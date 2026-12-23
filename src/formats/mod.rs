@@ -10,3 +10,6 @@ pub mod json;
 /// Native parallel Apache Parquet reader with Page Index pruning and dictionary pushdown.
 #[cfg(feature = "fmt-parquet")]
 pub mod parquet;
+/// YAML 1.2 lossless Concrete Syntax Tree (CST) parser, tape projector, and edit driver.
+#[cfg(feature = "fmt-yaml")]
+pub mod yaml;

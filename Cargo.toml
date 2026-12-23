@@ -25,7 +25,7 @@ path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
 [features]
-default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec"]
+default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec"]
 std = []
 cst = []
 fmt-json = []

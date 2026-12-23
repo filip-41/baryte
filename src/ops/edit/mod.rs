@@ -80,6 +80,8 @@ pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEdit
                 JsonDialect::from_format_id(format).ok_or(EditError::InvalidTarget)?,
             ))
         }
+        #[cfg(feature = "fmt-yaml")]
+        FormatId::Yaml => Ok(crate::formats::yaml::cst::yaml_driver()),
         _ => Err(EditError::InvalidTarget),
     }
 }
