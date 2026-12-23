@@ -1,0 +1,1732 @@
+//! Strict RFC 8259 one-pass JSON parser and public `validate`/`build`/`parse` entry points.
+//!
+//! Design invariants:
+//! - Operates directly on raw `(p, end)` pointers with `base` used only when emitting offsets.
+//! - Uses `tier::ParserTier` monomorphization so per-ISA helpers and entry points compile with
+//!   matching target features (ARM64 NEON, x86-64 V2/V3/V4, Wasm128, Portable).
+//! - Carries `dk = (depth << 1) | in_obj` in one register so comma dispatch never reads the
+//!   container stack; the stack is read only on container close (`}` / `]`).
+//! - Zero-allocation inline stacks up to `INLINE_DEPTH` (1024), spilling to cold `Vec`s up to
+//!   `opts.max_depth` (`DEFAULT_MAX_DEPTH = 10_000`).
+
+use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+
+use crate::formats::json::common::{
+    CANCEL_CHECK_INTERVAL, ParseOptions, dk_close_byte, dk_depth, dk_from_parent, dk_is_obj,
+    is_obj_close, is_valid_value_follow, is_ws, pack_dk, push_overflow, scan_literal_ptr,
+};
+use crate::formats::json::gaps::{GAP_OFF, GAP_TOTAL, MemberGaps, gap_next};
+use crate::formats::json::numblocks::NumBlockStop;
+use crate::formats::json::scan::{
+    INDENT_CLOSE, INDENT_OPEN, INDENT_SAME, IndentState, expect_colon, scan_and_emit_member_key,
+    scan_and_emit_number, scan_and_emit_string, skip_ws, skip_ws_after_colon, skip_ws_indent,
+};
+use crate::formats::json::tier::{ParserTier, dispatch_parser_tier};
+use crate::host::CancelToken;
+use crate::kern::json::JsonKernel;
+use crate::kern::{IsaTier, detect_tier};
+use crate::model::{
+    DemandSink, INLINE_DEPTH, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, TapeSink,
+    TreeTape, ValidateSink, node_flags,
+};
+
+pub(super) enum MemberRunExit {
+    After,
+    Value,
+    Stop(u64),
+    Err(ParseError),
+}
+
+struct ParseStacks {
+    stack: [MaybeUninit<u8>; INLINE_DEPTH],
+    m_stack: [MaybeUninit<u16>; INLINE_DEPTH],
+    stack_ovf: Vec<u8>,
+    m_stack_ovf: Vec<u16>,
+}
+
+impl ParseStacks {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            stack: [const { MaybeUninit::uninit() }; INLINE_DEPTH],
+            m_stack: [const { MaybeUninit::uninit() }; INLINE_DEPTH],
+            stack_ovf: Vec::new(),
+            m_stack_ovf: Vec::new(),
+        }
+    }
+
+    // Overflow push helpers take `&mut Vec` separately (never `&mut ParseStacks`) so LLVM can
+    // prove the inline `stack`/`m_stack` arrays never escape into cold `#[inline(never)]` calls.
+    #[cold]
+    #[inline(never)]
+    fn push_arr_ovf_vec(
+        stack_ovf: &mut Vec<u8>,
+        depth: usize,
+        max_depth: usize,
+        parent_byte: u8,
+        off: usize,
+    ) -> Result<(), ParseError> {
+        if depth >= max_depth {
+            return Err(ParseError::new(off, ParseErrorKind::DepthExceeded));
+        }
+        push_overflow(stack_ovf, parent_byte, off)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_obj_ovf_vecs(
+        stack_ovf: &mut Vec<u8>,
+        m_stack_ovf: &mut Vec<u16>,
+        depth: usize,
+        max_depth: usize,
+        parent_byte: u8,
+        parent_m: u16,
+        off: usize,
+    ) -> Result<(), ParseError> {
+        if depth >= max_depth {
+            return Err(ParseError::new(off, ParseErrorKind::DepthExceeded));
+        }
+        push_overflow(stack_ovf, parent_byte, off)?;
+        push_overflow(m_stack_ovf, parent_m, off)
+    }
+
+    #[inline(always)]
+    unsafe fn pop_close(&mut self, depth: usize) -> u8 {
+        if depth < INLINE_DEPTH {
+            // SAFETY: Caller guarantees `stack[depth]` was initialized on container open.
+            unsafe { self.stack.get_unchecked(depth).assume_init() }
+        } else {
+            self.stack_ovf.pop().unwrap_or(0)
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn pop_m(&mut self, depth: usize) -> usize {
+        if depth < INLINE_DEPTH {
+            // SAFETY: Caller guarantees `m_stack[depth]` was initialized on object open.
+            unsafe { usize::from(self.m_stack.get_unchecked(depth).assume_init()) }
+        } else {
+            usize::from(self.m_stack_ovf.pop().unwrap_or(GAP_OFF as u16))
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn peek_m(&self, depth: usize) -> usize {
+        if depth < INLINE_DEPTH {
+            // SAFETY: Caller guarantees `m_stack[depth]` was initialized on object open.
+            unsafe { usize::from(self.m_stack.get_unchecked(depth).assume_init()) }
+        } else {
+            usize::from(*self.m_stack_ovf.last().unwrap_or(&(GAP_OFF as u16)))
+        }
+    }
+}
+
+/// Cold `SinkAction::Stop` follow-byte validation and error classification shared by all
+/// completed-value stop sites (keeps cold branches out of hot parser loops).
+#[cold]
+#[inline(never)]
+unsafe fn finish_stop_value(
+    np: *const u8,
+    base: *const u8,
+    end: *const u8,
+    dk: usize,
+    allow_trailing: bool,
+    self_delim: bool,
+    stop_err: ParseErrorKind,
+) -> Result<u64, ParseError> {
+    // SAFETY: Caller guarantees `base <= np <= end`.
+    unsafe {
+        let off = np.offset_from(base) as usize;
+        if np < end && !is_valid_value_follow(*np, dk, allow_trailing, self_delim) {
+            let kind = if dk >= 2 {
+                ParseErrorKind::UnexpectedByte
+            } else if !allow_trailing {
+                ParseErrorKind::TrailingBytes
+            } else {
+                stop_err
+            };
+            return Err(ParseError::new(off, kind));
+        }
+        Ok(off as u64)
+    }
+}
+
+/// Cold handler for `NumBlockStop != None` exits from `run_number_blocks`.
+#[cold]
+#[inline(never)]
+unsafe fn finish_numblocks_stop(
+    stop_p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    stop_kind: NumBlockStop,
+    out_dep: usize,
+    allow_trailing: bool,
+) -> Result<u64, ParseError> {
+    // SAFETY: Caller guarantees `base <= stop_p <= end` and `stop_kind != NumBlockStop::None`.
+    unsafe {
+        match stop_kind {
+            NumBlockStop::Abort => Err(ParseError::new(
+                stop_p.offset_from(base) as usize,
+                ParseErrorKind::SinkAborted,
+            )),
+            NumBlockStop::StopOpen => Ok(stop_p.offset_from(base) as u64),
+            NumBlockStop::StopScalar | NumBlockStop::StopClose => {
+                // Inside `run_number_blocks`, every depth in `floor..=max` is an Array,
+                // so `pack_dk(out_dep, false)` is the exact active container `dk`.
+                let self_delim = stop_kind == NumBlockStop::StopClose;
+                let stop_err = if self_delim {
+                    ParseErrorKind::UnexpectedByte
+                } else {
+                    ParseErrorKind::InvalidNumber
+                };
+                finish_stop_value(
+                    stop_p,
+                    base,
+                    end,
+                    pack_dk(out_dep, false),
+                    allow_trailing,
+                    self_delim,
+                    stop_err,
+                )
+            }
+            NumBlockStop::None => unreachable!(),
+        }
+    }
+}
+
+/// Core 1-pass JSON parser; inlined into ISA-specialized entry points.
+/// Guarantees `sink.finish_regs` is invoked on every exit path (success or error).
+#[inline(always)]
+pub(super) fn parse_core_with_gaps<S: DemandSink, T: ParserTier>(
+    gap_slice: &[u8],
+    rec_lo: usize,
+    rec_hi: usize,
+    gaps: &mut MemberGaps,
+    sink: &mut S,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    let mut stacks = ParseStacks::new();
+    let regs = sink.init_regs();
+    let (regs, res) = parse_core_body::<S, T>(
+        gap_slice,
+        rec_lo,
+        rec_hi,
+        gaps,
+        sink,
+        regs,
+        &mut stacks,
+        opts,
+    );
+    sink.finish_regs(regs);
+    res
+}
+
+#[inline(always)]
+pub(super) fn parse_core<S: DemandSink, T: ParserTier>(
+    src: &[u8],
+    sink: &mut S,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    let mut gaps = MemberGaps::new();
+    parse_core_with_gaps::<S, T>(src, 0, src.len(), &mut gaps, sink, opts)
+}
+
+const NDJSON_RECORD_AHEAD: usize = 256;
+
+/// Single-tier chunk-level NDJSON validator: keeps `MemberGaps` warm across lines in `range`,
+/// frames lines with tier-native `memchr_delim`, and passes up to `NDJSON_RECORD_AHEAD` bytes of
+/// lookahead into out-of-line `parse_entry_with_gaps` so SIMD string/gap probes avoid `<16 B`
+/// tails on line endings. Falls back to strict single-line parsing on any malformed or multi-line
+/// record for exact error kinds and offsets.
+#[inline(always)]
+pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
+    src: &[u8],
+    range: core::ops::Range<usize>,
+    file_offset_base: usize,
+    gaps: &mut MemberGaps,
+    opts: ParseOptions,
+    limit: Option<u64>,
+    cancel: &dyn CancelToken,
+) -> (u64, Option<ParseError>) {
+    let (chunk_lo, chunk_hi) = (range.start, range.end);
+    let mut sink = ValidateSink;
+    let src_len = src.len();
+    debug_assert!(chunk_lo <= chunk_hi && chunk_hi <= src_len);
+    let base = src.as_ptr();
+    let mut pos = chunk_lo;
+    let mut emitted = 0u64;
+    let mut seen_iters = 0u64;
+    let fast_opts = ParseOptions {
+        max_depth: opts.max_depth,
+        allow_bom: false,
+        allow_trailing: true,
+    };
+    let strict_opts = ParseOptions {
+        max_depth: opts.max_depth,
+        allow_bom: false,
+        allow_trailing: false,
+    };
+
+    while pos < chunk_hi {
+        if (seen_iters & (CANCEL_CHECK_INTERVAL - 1)) == 0 && cancel.is_cancelled() {
+            return (
+                emitted,
+                Some(ParseError::new(
+                    file_offset_base + pos,
+                    ParseErrorKind::Cancelled,
+                )),
+            );
+        }
+        seen_iters += 1;
+
+        // SAFETY: `pos < chunk_hi <= src_len` and caller verified `T`'s ISA tier.
+        let (rec_end, next_pos) = unsafe {
+            match T::Kernel::memchr_delim(src.get_unchecked(pos..chunk_hi), b'\n') {
+                Some(rel) => {
+                    let nl = pos + rel;
+                    let re = if nl > pos && *base.add(nl - 1) == b'\r' {
+                        nl - 1
+                    } else {
+                        nl
+                    };
+                    (re, nl + 1)
+                }
+                None => (chunk_hi, chunk_hi),
+            }
+        };
+
+        let line_start = pos;
+        pos = next_pos;
+        if line_start == rec_end {
+            continue;
+        }
+        // Fast skip for blank lines without scanning non-ws-prefixed lines (99.9% `{` / `[`).
+        // SAFETY: `line_start < rec_end <= src_len`.
+        if unsafe { *base.add(line_start) } <= b' '
+            && src[line_start..rec_end].iter().all(|&b| is_ws(b))
+        {
+            continue;
+        }
+
+        let walk_end = rec_end.saturating_add(NDJSON_RECORD_AHEAD).min(src_len);
+        // SAFETY: Caller verified `T`'s ISA tier. Out-of-line call avoids doubling register pressure
+        // inside the inner parse loop from the outer line-framing variables.
+        let res = unsafe {
+            T::parse_entry_with_gaps(src, line_start, walk_end, gaps, &mut sink, fast_opts)
+        };
+
+        let fast_ok = match res {
+            Ok(consumed) => {
+                let end_p = line_start + (consumed as usize);
+                end_p == rec_end
+                    || (end_p < rec_end && src[end_p..rec_end].iter().all(|&b| is_ws(b)))
+            }
+            Err(_) => false,
+        };
+
+        if !fast_ok {
+            // SAFETY: Caller verified `T`'s ISA tier.
+            let exact = unsafe {
+                T::parse_entry_with_gaps(src, line_start, rec_end, gaps, &mut sink, strict_opts)
+            };
+            if let Err(mut e) = exact {
+                e.offset = e
+                    .offset
+                    .saturating_add((file_offset_base + line_start) as u64);
+                return (emitted, Some(e));
+            }
+        }
+
+        emitted += 1;
+        if let Some(lim) = limit
+            && emitted >= lim
+        {
+            break;
+        }
+    }
+
+    (emitted, None)
+}
+
+/// Dedicated out-of-line tight loop for flush wide/non-repeating object members (`m >= GAP_TOTAL`,
+/// `!S::CAN_SKIP`). Keeping it out-of-line lets LLVM hoist all SWAR constants into registers.
+#[inline(always)]
+pub(super) unsafe fn run_member_run_impl<S: DemandSink, T: ParserTier>(
+    mut p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    mut m: usize,
+    mut ind: IndentState,
+    sink: &mut S,
+    mut regs: S::Regs,
+) -> (*const u8, usize, IndentState, S::Regs, MemberRunExit) {
+    // SAFETY: Caller guarantees `base <= p < end`, `*p == b'"'`, inside an object (`dk >= 3`).
+    unsafe {
+        let src_len = end.offset_from(base) as usize;
+        macro_rules! check_val_act {
+            ($vact:expr, $vnp:expr, $self_delim:expr, $stop_err:expr) => {
+                if $vact != SinkAction::Continue {
+                    if $vact == SinkAction::Abort {
+                        return (
+                            $vnp,
+                            m,
+                            ind,
+                            regs,
+                            MemberRunExit::Err(ParseError::new(
+                                $vnp.offset_from(base) as usize,
+                                ParseErrorKind::SinkAborted,
+                            )),
+                        );
+                    }
+                    if $vact == SinkAction::Stop {
+                        return match finish_stop_value(
+                            $vnp,
+                            base,
+                            end,
+                            3,
+                            false,
+                            $self_delim,
+                            $stop_err,
+                        ) {
+                            Ok(off) => ($vnp, m, ind, regs, MemberRunExit::Stop(off)),
+                            Err(e) => ($vnp, m, ind, regs, MemberRunExit::Err(e)),
+                        };
+                    }
+                }
+            };
+        }
+
+        loop {
+            let (np, nr, act) = match scan_and_emit_member_key::<S, T>(p, base, end, sink, regs) {
+                Ok(v) => v,
+                Err(e) => return (p, m, ind, regs, MemberRunExit::Err(e)),
+            };
+            regs = nr;
+            let key_end_off = np.offset_from(base) as usize;
+            if act == SinkAction::Abort {
+                return (
+                    np,
+                    m,
+                    ind,
+                    regs,
+                    MemberRunExit::Err(ParseError::new(key_end_off, ParseErrorKind::SinkAborted)),
+                );
+            }
+            if act == SinkAction::Stop {
+                return (np, m, ind, regs, MemberRunExit::Stop(key_end_off as u64));
+            }
+            p = np;
+            m = gap_next(m);
+            p = match expect_colon::<T>(p, base, end) {
+                Ok(np) => np,
+                Err(e) => return (p, m, ind, regs, MemberRunExit::Err(e)),
+            };
+            if p >= end {
+                return (
+                    p,
+                    m,
+                    ind,
+                    regs,
+                    MemberRunExit::Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                );
+            }
+            let vb = *p;
+            if vb == b'-' || vb.wrapping_sub(b'0') < 10 {
+                let (vnp, r3, vact) = match scan_and_emit_number(p, base, end, false, sink, regs) {
+                    Ok(v) => v,
+                    Err(e) => return (p, m, ind, regs, MemberRunExit::Err(e)),
+                };
+                regs = r3;
+                check_val_act!(vact, vnp, false, ParseErrorKind::InvalidNumber);
+                p = vnp;
+            } else if vb == b'"' {
+                let (vnp, vnr, vact, _) =
+                    match scan_and_emit_string::<S, T>(p, base, end, sink, regs, NodeRole::Value) {
+                        Ok(v) => v,
+                        Err(e) => return (p, m, ind, regs, MemberRunExit::Err(e)),
+                    };
+                regs = vnr;
+                check_val_act!(vact, vnp, true, ParseErrorKind::UnexpectedByte);
+                p = vnp;
+            } else {
+                p = skip_ws_after_colon::<T>(p, end);
+                return (p, m, ind, regs, MemberRunExit::Value);
+            }
+            if p < end && *p == b',' {
+                p = p.add(1);
+                if p < end && *p == b'"' {
+                    continue;
+                }
+                if p >= end {
+                    return (
+                        p,
+                        m,
+                        ind,
+                        regs,
+                        MemberRunExit::Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                    );
+                }
+                (p, ind) = skip_ws_indent::<T, INDENT_SAME>(p, end, ind);
+                if p >= end {
+                    return (
+                        p,
+                        m,
+                        ind,
+                        regs,
+                        MemberRunExit::Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                    );
+                }
+                if *p == b'"' {
+                    continue;
+                }
+                return (
+                    p,
+                    m,
+                    ind,
+                    regs,
+                    MemberRunExit::Err(ParseError::new(
+                        p.offset_from(base) as usize,
+                        ParseErrorKind::UnexpectedByte,
+                    )),
+                );
+            }
+            return (p, m, ind, regs, MemberRunExit::After);
+        }
+    }
+}
+
+/// Dedicated out-of-line tight loop for consecutive array opens (`[[[[`) within `fast_depth`.
+/// Passes/returns `S::Regs` by value so `parse_core_body` never spills `TapeRegs` to the stack.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_open_run<S: DemandSink>(
+    p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    depth: usize,
+    fast_depth: usize,
+    stacks: &mut ParseStacks,
+    sink: &mut S,
+    regs: S::Regs,
+) -> (*const u8, usize, S::Regs, SinkAction) {
+    // SAFETY: Caller guarantees `base <= p < end`, `*p == b'['`, `depth < fast_depth <= INLINE_DEPTH`,
+    // and `stacks.stack[depth]` already stores the outer parent close byte.
+    unsafe {
+        let mut cur_p = p;
+        let mut cur_depth = depth;
+        let mut last_p = p;
+        let max_opens = fast_depth - depth;
+        let (regs, act) = sink.open_inline_run(regs, max_opens, || {
+            last_p = cur_p;
+            let off = cur_p.offset_from(base) as u64;
+            let np = cur_p.add(1);
+            let nd = cur_depth + 1;
+            let more = np < end && *np == b'[' && nd < fast_depth;
+            if more {
+                stacks.stack.get_unchecked_mut(nd).write(b']');
+                cur_p = np;
+                cur_depth = nd;
+            }
+            (off, NodeKind::Array, NodeRole::Value, more)
+        });
+        if act == SinkAction::Abort {
+            return (last_p, pack_dk(cur_depth + 1, false), regs, act);
+        }
+        (last_p.add(1), pack_dk(cur_depth + 1, false), regs, act)
+    }
+}
+
+/// Dedicated out-of-line tight loop for consecutive container closes (`]` / `}`) within
+/// `INLINE_DEPTH`. Passes/returns `S::Regs` by value and delegates to `close_inline_run`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_close_run<S: DemandSink>(
+    p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    dk: usize,
+    mut m: usize,
+    stacks: &ParseStacks,
+    sink: &mut S,
+    regs: S::Regs,
+) -> (*const u8, usize, usize, S::Regs, SinkAction) {
+    // SAFETY: Caller guarantees `base <= p < end`, `1 <= dk_depth(dk) <= INLINE_DEPTH`, and
+    // `*p == dk_close_byte(dk)`.
+    unsafe {
+        let mut cur_p = p;
+        let mut depth = dk_depth(dk);
+        let mut close_ch = dk_close_byte(dk);
+        let (regs, act) = sink.close_inline_run(regs, || {
+            let off = cur_p.offset_from(base) as u64;
+            let is_obj = is_obj_close(close_ch);
+            let kind = if is_obj {
+                NodeKind::Object
+            } else {
+                NodeKind::Array
+            };
+            depth -= 1;
+            cur_p = cur_p.add(1);
+            if is_obj {
+                m = usize::from(stacks.m_stack.get_unchecked(depth).assume_init());
+            }
+            close_ch = stacks.stack.get_unchecked(depth).assume_init();
+            let more = depth > 0 && cur_p < end && *cur_p == close_ch;
+            (off, kind, more)
+        });
+        (cur_p, dk_from_parent(depth, close_ch), m, regs, act)
+    }
+}
+
+/// Cold close loop when nesting depth exceeds `INLINE_DEPTH`.
+/// Takes `&stack`/`&m_stack` and `&mut *_ovf` separately (never `&mut ParseStacks`) so LLVM
+/// proves the inline arrays do not escape as mutable into cold calls.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_close_overflow<S: DemandSink>(
+    mut p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    dk: usize,
+    mut m: usize,
+    stack: &[MaybeUninit<u8>; INLINE_DEPTH],
+    m_stack: &[MaybeUninit<u16>; INLINE_DEPTH],
+    stack_ovf: &mut Vec<u8>,
+    m_stack_ovf: &mut Vec<u16>,
+    sink: &mut S,
+    mut r: S::Regs,
+) -> (*const u8, usize, usize, S::Regs, SinkAction) {
+    // SAFETY: Caller guarantees `base <= p < end`, `dk_depth(dk) > INLINE_DEPTH`, and
+    // `*p == dk_close_byte(dk)`.
+    unsafe {
+        let mut depth = dk_depth(dk);
+        let mut close_ch = dk_close_byte(dk);
+        loop {
+            let is_obj = is_obj_close(close_ch);
+            let kind = if is_obj {
+                NodeKind::Object
+            } else {
+                NodeKind::Array
+            };
+            let (r2, act) = sink.on_close(r, p.offset_from(base) as u64, kind);
+            r = r2;
+            depth -= 1;
+            p = p.add(1);
+            if is_obj {
+                m = if depth < INLINE_DEPTH {
+                    usize::from(m_stack.get_unchecked(depth).assume_init())
+                } else {
+                    usize::from(m_stack_ovf.pop().unwrap_or(GAP_OFF as u16))
+                };
+            }
+            close_ch = if depth < INLINE_DEPTH {
+                stack.get_unchecked(depth).assume_init()
+            } else {
+                stack_ovf.pop().unwrap_or(0)
+            };
+            if act != SinkAction::Continue || depth == 0 || p >= end || *p != close_ch {
+                return (p, dk_from_parent(depth, close_ch), m, r, act);
+            }
+        }
+    }
+}
+
+struct SkipRestOut<R> {
+    p: *const u8,
+    dk: usize,
+    m: usize,
+    regs: R,
+    early: Option<Result<u64, ParseError>>,
+}
+
+/// Cold `SinkAction::SkipRestOfContainer` drain loop (only instantiated when `S::CAN_SKIP`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn skip_rest_of_containers<S: DemandSink, T: ParserTier>(
+    mut p: *const u8,
+    base: *const u8,
+    end: *const u8,
+    mut dk: usize,
+    mut m: usize,
+    max_depth: usize,
+    allow_trailing: bool,
+    stacks: &mut ParseStacks,
+    sink: &mut S,
+    mut regs: S::Regs,
+) -> SkipRestOut<S::Regs> {
+    // SAFETY: Caller guarantees `base <= p <= end`, `S::CAN_SKIP`, and `T`'s ISA tier is supported.
+    unsafe {
+        while dk >= 2 {
+            let is_obj = dk_is_obj(dk);
+            let close_p = match T::skip_json_rest_of_container(
+                p,
+                base,
+                end,
+                is_obj,
+                dk_depth(dk),
+                max_depth,
+                true,
+            ) {
+                Ok(cp) => cp,
+                Err(e) => {
+                    return SkipRestOut {
+                        p,
+                        dk,
+                        m,
+                        regs,
+                        early: Some(Err(e)),
+                    };
+                }
+            };
+            let depth = dk_depth(dk) - 1;
+            let close_ch = stacks.pop_close(depth);
+            if is_obj {
+                m = stacks.pop_m(depth);
+            }
+            dk = dk_from_parent(depth, close_ch);
+            let kind = if is_obj {
+                NodeKind::Object
+            } else {
+                NodeKind::Array
+            };
+            let (r2, act) = sink.on_close(regs, close_p.offset_from(base) as u64, kind);
+            regs = r2;
+            p = close_p.add(1);
+            match act {
+                SinkAction::Continue => break,
+                SinkAction::SkipRestOfContainer => continue,
+                SinkAction::Abort => {
+                    return SkipRestOut {
+                        p,
+                        dk,
+                        m,
+                        regs,
+                        early: Some(Err(ParseError::new(
+                            p.offset_from(base) as usize,
+                            ParseErrorKind::SinkAborted,
+                        ))),
+                    };
+                }
+                SinkAction::Stop => {
+                    let res = finish_stop_value(
+                        p,
+                        base,
+                        end,
+                        dk,
+                        allow_trailing,
+                        true,
+                        ParseErrorKind::UnexpectedByte,
+                    );
+                    return SkipRestOut {
+                        p,
+                        dk,
+                        m,
+                        regs,
+                        early: Some(res),
+                    };
+                }
+                SinkAction::SkipSubtree => {
+                    debug_assert!(false, "SkipSubtree is invalid on on_close");
+                    break;
+                }
+            }
+        }
+        SkipRestOut {
+            p,
+            dk,
+            m,
+            regs,
+            early: None,
+        }
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn parse_core_body<S: DemandSink, T: ParserTier>(
+    gap_slice: &[u8],
+    rec_lo: usize,
+    rec_hi: usize,
+    gaps: &mut MemberGaps,
+    sink: &mut S,
+    mut regs: S::Regs,
+    stacks: &mut ParseStacks,
+    opts: ParseOptions,
+) -> (S::Regs, Result<u64, ParseError>) {
+    // Hot register state carried through `'val` and `'after`:
+    //   p    - current read cursor in `base..=end`
+    //   dk   - `(depth << 1) | in_obj` (container depth + object/array bit)
+    //   m    - active `MemberGaps` slot (`< GAP_TOTAL` live, `>= GAP_TOTAL` dormant/off)
+    //   ind  - predicted indentation (`IndentState`)
+    //   regs - sink cursor state (`S::Regs`, kept in registers by value)
+    debug_assert!(rec_lo <= rec_hi && rec_hi <= gap_slice.len());
+    let src_len = rec_hi - rec_lo;
+    let max_depth = opts.max_depth;
+    let fast_depth = max_depth.min(INLINE_DEPTH);
+    let gap_base = gap_slice.as_ptr();
+    // SAFETY: `rec_lo <= rec_hi <= gap_slice.len()`; deriving `base` and `end` from `gap_base`
+    // preserves `gap_slice`'s full read provenance for `MemberGaps::match_slot` across NDJSON lines.
+    let (base, end, gap_end) = unsafe {
+        (
+            gap_base.add(rec_lo),
+            gap_base.add(rec_hi),
+            gap_base.add(gap_slice.len()),
+        )
+    };
+    let start_off = if opts.allow_bom && gap_slice[rec_lo..rec_hi].starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        3
+    } else {
+        0
+    };
+    // SAFETY: `start_off <= src_len` and `T`'s ISA tier is verified by caller.
+    let mut p = unsafe { skip_ws::<T>(base.add(start_off), end) };
+    if p >= end {
+        // SAFETY: `p` is within `base..=end`.
+        return (
+            regs,
+            Err(ParseError::new(
+                unsafe { p.offset_from(base) as usize },
+                ParseErrorKind::Empty,
+            )),
+        );
+    }
+
+    let mut dk = 0usize;
+    let mut ind = IndentState::START;
+    let mut skip_rest = false;
+    let mut m = if gap_slice.len() >= 128 {
+        GAP_TOTAL
+    } else {
+        GAP_OFF
+    };
+    stacks.stack[0].write(0);
+    let root_close: u64;
+
+    // Handles `SinkAction` after a completed scalar value or container close.
+    macro_rules! handle_done_act {
+        ($act:expr, $np:expr, $self_delim:expr, $stop_err:expr) => {
+            if $act != SinkAction::Continue {
+                match $act {
+                    SinkAction::Abort => {
+                        return (
+                            regs,
+                            Err(ParseError::new(
+                                $np.offset_from(base) as usize,
+                                ParseErrorKind::SinkAborted,
+                            )),
+                        );
+                    }
+                    SinkAction::Stop => {
+                        return (
+                            regs,
+                            finish_stop_value(
+                                $np,
+                                base,
+                                end,
+                                dk,
+                                opts.allow_trailing,
+                                $self_delim,
+                                $stop_err,
+                            ),
+                        );
+                    }
+                    SinkAction::SkipRestOfContainer => {
+                        debug_assert!(S::CAN_SKIP, "SkipRestOfContainer requires CAN_SKIP = true");
+                        if S::CAN_SKIP && dk >= 2 {
+                            skip_rest = true;
+                        }
+                    }
+                    SinkAction::SkipSubtree => {
+                        debug_assert!(false, "SkipSubtree is invalid on scalar Value or on_close");
+                    }
+                    SinkAction::Continue => {}
+                }
+            }
+        };
+    }
+
+    // Handles `SinkAction` after `on_open` for `{` or `[`.
+    macro_rules! handle_open_act {
+        ($act:expr, $kind:expr, $depth:expr, $restore_m:block, $on_skip:block) => {
+            if $act != SinkAction::Continue {
+                match $act {
+                    SinkAction::Abort => {
+                        return (
+                            regs,
+                            Err(ParseError::new(
+                                p.offset_from(base) as usize,
+                                ParseErrorKind::SinkAborted,
+                            )),
+                        );
+                    }
+                    SinkAction::Stop => {
+                        return (regs, Ok(p.add(1).offset_from(base) as u64));
+                    }
+                    SinkAction::SkipSubtree | SinkAction::SkipRestOfContainer => {
+                        debug_assert!(S::CAN_SKIP, "Skip* requires CAN_SKIP = true");
+                        if S::CAN_SKIP {
+                            let parent_close = stacks.pop_close($depth);
+                            $restore_m
+                            dk = dk_from_parent($depth, parent_close);
+                            let close_p = match T::skip_json_rest_of_container(
+                                p.add(1),
+                                base,
+                                end,
+                                $kind == NodeKind::Object,
+                                $depth + 1,
+                                max_depth,
+                                false,
+                            ) {
+                                Ok(cp) => cp,
+                                Err(e) => return (regs, Err(e)),
+                            };
+                            p = close_p.add(1);
+                            $on_skip
+                        }
+                    }
+                    SinkAction::Continue => {}
+                }
+            }
+        };
+    }
+
+    // Handles `SinkAction` after `on_scalar(Key)` (Abort/Stop return; Skip* validates+skips value).
+    macro_rules! handle_key_act {
+        ($act:expr, $err_off:expr, $on_skip:block, $on_cont:block) => {
+            match $act {
+                SinkAction::Continue => $on_cont,
+                SinkAction::Abort => {
+                    return (
+                        regs,
+                        Err(ParseError::new($err_off, ParseErrorKind::SinkAborted)),
+                    );
+                }
+                SinkAction::Stop => {
+                    return (regs, Ok($err_off as u64));
+                }
+                SinkAction::SkipSubtree | SinkAction::SkipRestOfContainer => {
+                    debug_assert!(S::CAN_SKIP, "Skip* requires CAN_SKIP = true");
+                    if S::CAN_SKIP {
+                        p = match T::skip_json_value(p, base, end, dk, max_depth) {
+                            Ok(np) => np,
+                            Err(e) => return (regs, Err(e)),
+                        };
+                        if $act == SinkAction::SkipRestOfContainer {
+                            skip_rest = true;
+                        }
+                        $on_skip
+                    } else {
+                        $on_cont
+                    }
+                }
+            }
+        };
+    }
+
+    // Attempts `MemberGaps::match_slot` for the current object slot, emitting the key on hit.
+    macro_rules! try_match_gap {
+        ($val_lbl:lifetime, $advance_open_ind:expr, $on_skip:block) => {
+            if m < GAP_TOTAL
+                && let Some((val_p, key_lo, key_len, has_nl)) =
+                    gaps.match_slot::<T>(m, p, base, end, gap_base, gap_end)
+            {
+                if $advance_open_ind && has_nl {
+                    ind = ind.advance_open();
+                }
+                let (r2, act) = sink.on_scalar(
+                    regs,
+                    key_lo,
+                    key_len,
+                    NodeKind::String,
+                    NodeRole::Key,
+                    node_flags::PURE_ASCII,
+                );
+                regs = r2;
+                m = gap_next(m);
+                p = val_p;
+                handle_key_act!(act, (key_lo + u64::from(key_len) + 1) as usize, $on_skip, {
+                    continue $val_lbl;
+                });
+            }
+        };
+    }
+
+    // Scans `"key" <ws> : <ws>`, updates `MemberGaps`, and dispatches key `SinkAction`.
+    macro_rules! parse_key_and_colon {
+        ($val_lbl:lifetime, $gap_start:expr, $parent_m_expr:expr, $on_skip:block) => {
+            let key_start = p.add(1);
+            let (np, nr, act, pure_key) =
+                match scan_and_emit_string::<S, T>(p, base, end, sink, regs, NodeRole::Key) {
+                    Ok(v) => v,
+                    Err(e) => return (regs, Err(e)),
+                };
+            regs = nr;
+            let key_end_off = np.offset_from(base) as usize;
+            if act == SinkAction::Abort {
+                return (
+                    regs,
+                    Err(ParseError::new(key_end_off, ParseErrorKind::SinkAborted)),
+                );
+            }
+            if act == SinkAction::Stop {
+                return (regs, Ok(key_end_off as u64));
+            }
+            let key_len = np.offset_from(key_start) as usize - 1;
+            p = match expect_colon::<T>(np, base, end) {
+                Ok(after_colon) => after_colon,
+                Err(e) => return (regs, Err(e)),
+            };
+            p = skip_ws_after_colon::<T>(p, end);
+            if m < GAP_TOTAL && !gaps.is_slot_dead(m) {
+                let pm = $parent_m_expr;
+                m = gaps.learn_or_retire(
+                    m, pm, $gap_start, key_start, key_len, p, gap_base, gap_end, pure_key,
+                );
+            } else {
+                m = gap_next(m);
+            }
+            handle_key_act!(act, key_end_off, $on_skip, {
+                continue $val_lbl;
+            });
+        };
+    }
+
+    // SAFETY: Every dereference below is guarded by `p < end`; `depth < INLINE_DEPTH` guards inline stack writes.
+    unsafe {
+        'val: loop {
+            if p >= end {
+                return (
+                    regs,
+                    Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                );
+            }
+
+            match *p {
+                b'"' => {
+                    let (np, nr, act, _) = match scan_and_emit_string::<S, T>(
+                        p,
+                        base,
+                        end,
+                        sink,
+                        regs,
+                        NodeRole::Value,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return (regs, Err(e)),
+                    };
+                    regs = nr;
+                    handle_done_act!(act, np, true, ParseErrorKind::UnexpectedByte);
+                    p = np;
+                }
+
+                b'-' | b'0'..=b'9' => {
+                    let (np, r2, act) = match scan_and_emit_number(
+                        p,
+                        base,
+                        end,
+                        dk < 2 && opts.allow_trailing,
+                        sink,
+                        regs,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return (regs, Err(e)),
+                    };
+                    regs = r2;
+                    handle_done_act!(act, np, false, ParseErrorKind::InvalidNumber);
+                    p = np;
+                    if !S::CAN_SKIP && !dk_is_obj(dk) && dk >= 2 {
+                        // Tight run of comma-separated numbers inside an array (optional single
+                        // space after `,`), flowing straight into `run_number_blocks` on `],[`.
+                        while p < end && *p == b',' {
+                            let mut np = p.add(1);
+                            if np < end && *np == b' ' {
+                                np = np.add(1);
+                            }
+                            if np < end && (*np == b'-' || (*np).wrapping_sub(b'0') < 10) {
+                                let (np2, r3, act2) =
+                                    match scan_and_emit_number(np, base, end, false, sink, regs) {
+                                        Ok(v) => v,
+                                        Err(e) => return (regs, Err(e)),
+                                    };
+                                regs = r3;
+                                handle_done_act!(act2, np2, false, ParseErrorKind::InvalidNumber);
+                                p = np2;
+                                continue;
+                            }
+                            (p, ind) = skip_ws_indent::<T, INDENT_SAME>(np, end, ind);
+                            continue 'val;
+                        }
+                        if dk_depth(dk) < INLINE_DEPTH
+                            && end.offset_from(p) >= 64
+                            && *p == b']'
+                            && *p.add(1) == b','
+                            && *p.add(2) == b'['
+                        {
+                            let nb_cap = fast_depth;
+                            let (last, r2, stop_p, stop_kind, out_dep) = T::run_number_blocks::<S>(
+                                p,
+                                base,
+                                end,
+                                dk_depth(dk),
+                                &mut stacks.stack[..nb_cap],
+                                sink,
+                                regs,
+                            );
+                            regs = r2;
+                            if stop_kind != NumBlockStop::None {
+                                return (
+                                    regs,
+                                    finish_numblocks_stop(
+                                        stop_p,
+                                        base,
+                                        end,
+                                        stop_kind,
+                                        out_dep,
+                                        opts.allow_trailing,
+                                    ),
+                                );
+                            }
+                            dk = pack_dk(out_dep, false);
+                            if !last.is_null() {
+                                if *last == b'[' {
+                                    (p, ind) =
+                                        skip_ws_indent::<T, INDENT_OPEN>(last.add(1), end, ind);
+                                    if p >= end {
+                                        return (
+                                            regs,
+                                            Err(ParseError::new(
+                                                src_len,
+                                                ParseErrorKind::UnexpectedEof,
+                                            )),
+                                        );
+                                    }
+                                    if *p == b']' {
+                                        let d = dk_depth(dk) - 1;
+                                        let parent_close = stacks.pop_close(d);
+                                        dk = dk_from_parent(d, parent_close);
+                                        let (r3, act) = sink.on_close(
+                                            regs,
+                                            p.offset_from(base) as u64,
+                                            NodeKind::Array,
+                                        );
+                                        regs = r3;
+                                        let np = p.add(1);
+                                        handle_done_act!(
+                                            act,
+                                            np,
+                                            true,
+                                            ParseErrorKind::UnexpectedByte
+                                        );
+                                        p = np;
+                                    } else {
+                                        continue 'val;
+                                    }
+                                } else if *last == b']' {
+                                    p = last.add(1);
+                                } else {
+                                    p = last;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                b'{' => 'open_obj: {
+                    let depth = dk_depth(dk);
+                    let parent_m = m;
+                    let parent_byte = dk_close_byte(dk);
+                    if depth < fast_depth {
+                        stacks.stack.get_unchecked_mut(depth).write(parent_byte);
+                        stacks
+                            .m_stack
+                            .get_unchecked_mut(depth)
+                            .write(parent_m as u16);
+                    } else if let Err(e) = ParseStacks::push_obj_ovf_vecs(
+                        &mut stacks.stack_ovf,
+                        &mut stacks.m_stack_ovf,
+                        depth,
+                        max_depth,
+                        parent_byte,
+                        parent_m as u16,
+                        p.offset_from(base) as usize,
+                    ) {
+                        return (regs, Err(e));
+                    }
+                    dk = pack_dk(depth + 1, true);
+                    let (r2, act) = sink.on_open(
+                        regs,
+                        p.offset_from(base) as u64,
+                        NodeKind::Object,
+                        NodeRole::Value,
+                    );
+                    regs = r2;
+                    handle_open_act!(
+                        act,
+                        NodeKind::Object,
+                        depth,
+                        {
+                            m = stacks.pop_m(depth);
+                        },
+                        {
+                            break 'open_obj;
+                        }
+                    );
+                    m = gaps.enter_object(parent_m);
+                    p = p.add(1);
+                    try_match_gap!('val, true, {
+                        break 'open_obj;
+                    });
+                    let gap_start = p;
+                    if p >= end {
+                        return (
+                            regs,
+                            Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                        );
+                    }
+                    if *p != b'"' {
+                        if *p <= b' ' {
+                            (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p, end, ind);
+                            if p >= end {
+                                return (
+                                    regs,
+                                    Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                                );
+                            }
+                        }
+                        if *p == b'}' {
+                            let parent_close = stacks.pop_close(depth);
+                            m = stacks.pop_m(depth);
+                            dk = dk_from_parent(depth, parent_close);
+                            let (r2, act) =
+                                sink.on_close(regs, p.offset_from(base) as u64, NodeKind::Object);
+                            regs = r2;
+                            let np = p.add(1);
+                            handle_done_act!(act, np, true, ParseErrorKind::UnexpectedByte);
+                            p = np;
+                            break 'open_obj;
+                        } else if *p != b'"' {
+                            return (
+                                regs,
+                                Err(ParseError::new(
+                                    p.offset_from(base) as usize,
+                                    ParseErrorKind::UnexpectedByte,
+                                )),
+                            );
+                        }
+                    }
+                    parse_key_and_colon!('val, gap_start, parent_m, {});
+                }
+
+                b'[' => loop {
+                    let mut depth = dk_depth(dk);
+                    let parent_byte = dk_close_byte(dk);
+                    if S::IS_NOOP && depth < fast_depth {
+                        stacks.stack.get_unchecked_mut(depth).write(parent_byte);
+                        depth += 1;
+                        p = p.add(1);
+                        while p < end && *p == b'[' && depth < fast_depth {
+                            stacks.stack.get_unchecked_mut(depth).write(b']');
+                            depth += 1;
+                            p = p.add(1);
+                        }
+                        dk = pack_dk(depth, false);
+                    } else if !S::CAN_SKIP
+                        && depth < fast_depth
+                        && p.add(1) < end
+                        && *p.add(1) == b'['
+                    {
+                        stacks.stack.get_unchecked_mut(depth).write(parent_byte);
+                        let (np, ndk, nr, act) =
+                            run_open_run::<S>(p, base, end, depth, fast_depth, stacks, sink, regs);
+                        regs = nr;
+                        dk = ndk;
+                        p = np;
+                        if act == SinkAction::Abort {
+                            return (
+                                regs,
+                                Err(ParseError::new(
+                                    p.offset_from(base) as usize,
+                                    ParseErrorKind::SinkAborted,
+                                )),
+                            );
+                        }
+                        if act == SinkAction::Stop {
+                            return (regs, Ok(p.offset_from(base) as u64));
+                        }
+                    } else {
+                        if depth < fast_depth {
+                            stacks.stack.get_unchecked_mut(depth).write(parent_byte);
+                        } else if let Err(e) = ParseStacks::push_arr_ovf_vec(
+                            &mut stacks.stack_ovf,
+                            depth,
+                            max_depth,
+                            parent_byte,
+                            p.offset_from(base) as usize,
+                        ) {
+                            return (regs, Err(e));
+                        }
+                        dk = pack_dk(depth + 1, false);
+                        let (r2, act) = sink.on_open(
+                            regs,
+                            p.offset_from(base) as u64,
+                            NodeKind::Array,
+                            NodeRole::Value,
+                        );
+                        regs = r2;
+                        handle_open_act!(act, NodeKind::Array, depth, {}, {
+                            break;
+                        });
+                        p = p.add(1);
+                    }
+                    (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p, end, ind);
+                    if p >= end {
+                        return (
+                            regs,
+                            Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                        );
+                    }
+                    let nb = *p;
+                    if nb == b'[' {
+                        continue;
+                    }
+                    if nb == b']' {
+                        let d = dk_depth(dk) - 1;
+                        let parent_close = stacks.pop_close(d);
+                        dk = dk_from_parent(d, parent_close);
+                        let (r2, act) =
+                            sink.on_close(regs, p.offset_from(base) as u64, NodeKind::Array);
+                        regs = r2;
+                        let np = p.add(1);
+                        handle_done_act!(act, np, true, ParseErrorKind::UnexpectedByte);
+                        p = np;
+                        break;
+                    }
+                    continue 'val;
+                },
+
+                _ => {
+                    let (np, kind) = match scan_literal_ptr(p, end) {
+                        Ok(v) => v,
+                        Err((ep, kind)) => {
+                            return (
+                                regs,
+                                Err(ParseError::new(ep.offset_from(base) as usize, kind)),
+                            );
+                        }
+                    };
+                    if dk < 2
+                        && opts.allow_trailing
+                        && np < end
+                        && !is_valid_value_follow(*np, 0, true, false)
+                    {
+                        return (
+                            regs,
+                            Err(ParseError::new(
+                                np.offset_from(base) as usize,
+                                ParseErrorKind::InvalidLiteral,
+                            )),
+                        );
+                    }
+                    let lo = p.offset_from(base) as u64;
+                    let llen = np.offset_from(p) as u32;
+                    let (r2, act) = sink.on_scalar(regs, lo, llen, kind, NodeRole::Value, 0);
+                    regs = r2;
+                    handle_done_act!(act, np, false, ParseErrorKind::InvalidLiteral);
+                    p = np;
+                }
+            }
+
+            // `'after`: register-only `dk` dispatch for `,`, `}`, `]` with tight close runs.
+            loop {
+                if S::CAN_SKIP && skip_rest {
+                    skip_rest = false;
+                    let out = skip_rest_of_containers::<S, T>(
+                        p,
+                        base,
+                        end,
+                        dk,
+                        m,
+                        max_depth,
+                        opts.allow_trailing,
+                        stacks,
+                        sink,
+                        regs,
+                    );
+                    p = out.p;
+                    dk = out.dk;
+                    m = out.m;
+                    regs = out.regs;
+                    if let Some(res) = out.early {
+                        return (regs, res);
+                    }
+                }
+
+                if dk < 2 {
+                    root_close = p.offset_from(base) as u64;
+                    break 'val;
+                }
+                if dk_is_obj(dk) {
+                    if !S::CAN_SKIP && m < GAP_TOTAL {
+                        // Tight repeating-schema member loop: stays out of `'val`/`'after`
+                        // across consecutive string, number, and literal fields.
+                        while let Some((val_p, key_lo, key_len, _)) =
+                            gaps.match_slot::<T>(m, p, base, end, gap_base, gap_end)
+                        {
+                            let (r2, act) = sink.on_scalar(
+                                regs,
+                                key_lo,
+                                key_len,
+                                NodeKind::String,
+                                NodeRole::Key,
+                                node_flags::PURE_ASCII,
+                            );
+                            regs = r2;
+                            m = gap_next(m);
+                            if act == SinkAction::Abort {
+                                return (
+                                    regs,
+                                    Err(ParseError::new(
+                                        (key_lo + u64::from(key_len) + 1) as usize,
+                                        ParseErrorKind::SinkAborted,
+                                    )),
+                                );
+                            }
+                            if act == SinkAction::Stop {
+                                return (regs, Ok(key_lo + u64::from(key_len) + 1));
+                            }
+                            p = val_p;
+                            let vb = *p;
+                            if vb == b'"' {
+                                let (np, nr, vact, _) = match scan_and_emit_string::<S, T>(
+                                    p,
+                                    base,
+                                    end,
+                                    sink,
+                                    regs,
+                                    NodeRole::Value,
+                                ) {
+                                    Ok(v) => v,
+                                    Err(e) => return (regs, Err(e)),
+                                };
+                                regs = nr;
+                                handle_done_act!(vact, np, true, ParseErrorKind::UnexpectedByte);
+                                p = np;
+                                continue;
+                            }
+                            if vb == b'-' || vb.wrapping_sub(b'0') < 10 {
+                                let (np, r3, vact) =
+                                    match scan_and_emit_number(p, base, end, false, sink, regs) {
+                                        Ok(v) => v,
+                                        Err(e) => return (regs, Err(e)),
+                                    };
+                                regs = r3;
+                                handle_done_act!(vact, np, false, ParseErrorKind::InvalidNumber);
+                                p = np;
+                                continue;
+                            }
+                            if vb == b't' || vb == b'f' || vb == b'n' {
+                                let (np, kind) = match scan_literal_ptr(p, end) {
+                                    Ok(v) => v,
+                                    Err((ep, kind)) => {
+                                        return (
+                                            regs,
+                                            Err(ParseError::new(
+                                                ep.offset_from(base) as usize,
+                                                kind,
+                                            )),
+                                        );
+                                    }
+                                };
+                                let lo = p.offset_from(base) as u64;
+                                let llen = np.offset_from(p) as u32;
+                                let (r3, vact) =
+                                    sink.on_scalar(regs, lo, llen, kind, NodeRole::Value, 0);
+                                regs = r3;
+                                handle_done_act!(vact, np, false, ParseErrorKind::InvalidLiteral);
+                                p = np;
+                                continue;
+                            }
+                            continue 'val;
+                        }
+                    } else {
+                        try_match_gap!('val, false, {
+                            continue;
+                        });
+                    }
+                }
+                if p >= end {
+                    return (
+                        regs,
+                        Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                    );
+                }
+                let gap_start = p;
+                let mut sep = *p;
+                if sep <= b' ' {
+                    (p, ind) = skip_ws_indent::<T, INDENT_CLOSE>(p, end, ind);
+                    if p >= end {
+                        return (
+                            regs,
+                            Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                        );
+                    }
+                    sep = *p;
+                }
+
+                if sep == b',' {
+                    p = p.add(1);
+                    if !dk_is_obj(dk) {
+                        (p, ind) = skip_ws_indent::<T, INDENT_SAME>(p, end, ind);
+                        continue 'val;
+                    }
+                    if p >= end {
+                        return (
+                            regs,
+                            Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                        );
+                    }
+                    if !S::CAN_SKIP && m >= GAP_TOTAL && *p == b'"' {
+                        let (np, nm, nind, nr, exit) =
+                            T::run_member_run::<S>(p, base, end, m, ind, sink, regs);
+                        p = np;
+                        m = nm;
+                        ind = nind;
+                        regs = nr;
+                        match exit {
+                            MemberRunExit::After => continue,
+                            MemberRunExit::Value => continue 'val,
+                            MemberRunExit::Stop(off) => return (regs, Ok(off)),
+                            MemberRunExit::Err(e) => return (regs, Err(e)),
+                        }
+                    }
+                    if *p != b'"' {
+                        (p, ind) = skip_ws_indent::<T, INDENT_SAME>(p, end, ind);
+                        if p >= end {
+                            return (
+                                regs,
+                                Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
+                            );
+                        }
+                        if *p != b'"' {
+                            return (
+                                regs,
+                                Err(ParseError::new(
+                                    p.offset_from(base) as usize,
+                                    ParseErrorKind::UnexpectedByte,
+                                )),
+                            );
+                        }
+                    }
+                    parse_key_and_colon!('val, gap_start, stacks.peek_m(dk_depth(dk) - 1), {
+                        continue;
+                    });
+                }
+
+                let expect_close = dk_close_byte(dk);
+                if sep == expect_close {
+                    let mut depth = dk_depth(dk);
+                    if depth <= INLINE_DEPTH {
+                        // Emit first close inline (zero call overhead on shallow docs), then
+                        // hand off consecutive multi-close runs (`]]]]`) to `run_close_run`.
+                        let is_obj = is_obj_close(expect_close);
+                        let kind = if is_obj {
+                            NodeKind::Object
+                        } else {
+                            NodeKind::Array
+                        };
+                        let (r2, act) = sink.on_close(regs, p.offset_from(base) as u64, kind);
+                        regs = r2;
+                        depth -= 1;
+                        p = p.add(1);
+                        if is_obj {
+                            m = usize::from(stacks.m_stack.get_unchecked(depth).assume_init());
+                        }
+                        let close_ch = stacks.stack.get_unchecked(depth).assume_init();
+                        dk = dk_from_parent(depth, close_ch);
+                        if act != SinkAction::Continue {
+                            handle_done_act!(act, p, true, ParseErrorKind::UnexpectedByte);
+                        } else if depth > 0 && p < end && *p == close_ch {
+                            let (np, ndk, nm, nr, act2) =
+                                run_close_run::<S>(p, base, end, dk, m, stacks, sink, regs);
+                            regs = nr;
+                            p = np;
+                            dk = ndk;
+                            m = nm;
+                            handle_done_act!(act2, p, true, ParseErrorKind::UnexpectedByte);
+                        }
+                    } else {
+                        let (np, ndk, nm, nr, act) = run_close_overflow::<S>(
+                            p,
+                            base,
+                            end,
+                            dk,
+                            m,
+                            &stacks.stack,
+                            &stacks.m_stack,
+                            &mut stacks.stack_ovf,
+                            &mut stacks.m_stack_ovf,
+                            sink,
+                            regs,
+                        );
+                        regs = nr;
+                        p = np;
+                        dk = ndk;
+                        m = nm;
+                        handle_done_act!(act, p, true, ParseErrorKind::UnexpectedByte);
+                    }
+                } else {
+                    return (
+                        regs,
+                        Err(ParseError::new(
+                            p.offset_from(base) as usize,
+                            ParseErrorKind::UnexpectedByte,
+                        )),
+                    );
+                }
+            }
+        }
+
+        if !opts.allow_trailing {
+            p = skip_ws::<T>(p, end);
+            if p != end {
+                return (
+                    regs,
+                    Err(ParseError::new(
+                        p.offset_from(base) as usize,
+                        ParseErrorKind::TrailingBytes,
+                    )),
+                );
+            }
+        }
+        (regs, Ok(root_close))
+    }
+}
+
+/// Parses strict RFC 8259 JSON into `sink` using an explicit [`IsaTier`] and [`ParseOptions`].
+///
+/// Returns the byte offset immediately past the root value (or the early-stop offset when `sink`
+/// returns [`SinkAction::Stop`]).
+#[doc(hidden)]
+#[inline]
+pub fn parse_with_tier<S: DemandSink>(
+    src: &[u8],
+    sink: &mut S,
+    tier: IsaTier,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    dispatch_parser_tier!(tier, parse_entry(src, sink, opts))
+}
+
+/// Parses strict RFC 8259 JSON into `sink` with custom [`ParseOptions`].
+///
+/// Returns the byte offset immediately past the root value (or the early-stop offset if `sink`
+/// returns [`SinkAction::Stop`]).
+#[inline]
+pub fn parse_with_options<S: DemandSink>(
+    src: &[u8],
+    sink: &mut S,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    parse_with_tier(src, sink, detect_tier(), opts)
+}
+
+/// Parses strict RFC 8259 JSON into `sink` using default [`ParseOptions`].
+///
+/// Returns the byte offset immediately past the root value (or the early-stop offset if `sink`
+/// returns [`SinkAction::Stop`]).
+#[inline]
+pub fn parse<S: DemandSink>(src: &[u8], sink: &mut S) -> Result<u64, ParseError> {
+    parse_with_tier(src, sink, detect_tier(), ParseOptions::default())
+}
+
+/// Internal NDJSON / RFC 7464 entry reusing a chunk-scoped `MemberGaps` table across records.
+/// Parses `&gap_slice[rec_lo..rec_hi]` while keeping `gap_slice`'s full read provenance.
+#[inline]
+pub(crate) fn parse_with_gaps<S: DemandSink>(
+    gap_slice: &[u8],
+    rec_lo: usize,
+    rec_hi: usize,
+    gaps: &mut MemberGaps,
+    sink: &mut S,
+    tier: IsaTier,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    dispatch_parser_tier!(
+        tier,
+        parse_entry_with_gaps(gap_slice, rec_lo, rec_hi, gaps, sink, opts)
+    )
+}
+
+/// Internal chunk-level NDJSON validator dispatched once per chunk.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_ndjson_chunk(
+    src: &[u8],
+    range: core::ops::Range<usize>,
+    file_offset_base: usize,
+    gaps: &mut MemberGaps,
+    tier: IsaTier,
+    opts: ParseOptions,
+    limit: Option<u64>,
+    cancel: &dyn CancelToken,
+) -> (u64, Option<ParseError>) {
+    dispatch_parser_tier!(
+        tier,
+        validate_ndjson_chunk(src, range, file_offset_base, gaps, opts, limit, cancel)
+    )
+}
+
+/// Validates strict RFC 8259 JSON using an explicit [`IsaTier`] and [`ParseOptions`].
+#[doc(hidden)]
+#[inline]
+pub fn validate_with_tier(src: &[u8], tier: IsaTier, opts: ParseOptions) -> Result<(), ParseError> {
+    let mut sink = ValidateSink;
+    let _ = parse_with_tier(src, &mut sink, tier, opts)?;
+    Ok(())
+}
+
+/// Validates strict RFC 8259 JSON without allocating a document, using custom [`ParseOptions`].
+#[inline]
+pub fn validate_with_options(src: &[u8], opts: ParseOptions) -> Result<(), ParseError> {
+    validate_with_tier(src, detect_tier(), opts)
+}
+
+/// Validates strict RFC 8259 JSON without allocating a document.
+#[inline]
+pub fn validate(src: &[u8]) -> Result<(), ParseError> {
+    validate_with_tier(src, detect_tier(), ParseOptions::default())
+}
+
+/// Parses strict RFC 8259 JSON into a [`TreeTape`] using an explicit [`IsaTier`] and [`ParseOptions`].
+#[doc(hidden)]
+#[inline]
+pub fn build_with_tier(
+    src: &[u8],
+    tier: IsaTier,
+    opts: ParseOptions,
+) -> Result<TreeTape<'_>, ParseError> {
+    let mut sink = TapeSink::new(src);
+    match parse_with_tier(src, &mut sink, tier, opts) {
+        Ok(root_close) => sink.finish(root_close),
+        Err(e) if e.kind == ParseErrorKind::SinkAborted => match sink.failure_kind() {
+            Some(kind) => Err(ParseError::from_u64(e.offset, kind)),
+            None => Err(e),
+        },
+        Err(e) => Err(e),
+    }
+}
+
+/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`] using custom [`ParseOptions`].
+#[inline]
+pub fn build_with_options(src: &[u8], opts: ParseOptions) -> Result<TreeTape<'_>, ParseError> {
+    build_with_tier(src, detect_tier(), opts)
+}
+
+/// Parses strict RFC 8259 JSON into a zero-copy [`TreeTape`].
+#[inline]
+pub fn build(src: &[u8]) -> Result<TreeTape<'_>, ParseError> {
+    build_with_tier(src, detect_tier(), ParseOptions::default())
+}

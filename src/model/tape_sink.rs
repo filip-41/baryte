@@ -1,0 +1,534 @@
+//! Crate-internal `TreeTape` builder implementing `DemandSink`.
+
+use alloc::vec::Vec;
+use core::mem::{MaybeUninit, size_of};
+
+use super::{
+    ChildCount, DemandSink, INLINE_DEPTH, MAX_SCALAR_LEN, Node, NodeKind, NodeRole, ParseError,
+    ParseErrorKind, SinkAction, TreeTape, default_close_inline_run, default_open_inline_run,
+    node_flags,
+};
+
+/// Register-resident cursor state for `TapeSink`, passed by value so raw `Node` stores do not
+/// alias cursor fields.
+///
+/// `top` packs `(open_idx << 32) | children`:
+/// - `children` (low 32 bits) counts direct values in the active container.
+/// - `wrapping_add(1)` cannot carry into `open_idx` because every emitted child allocates a node
+///   and total nodes are bounded by `MAX_TAPE_NODES <= u32::MAX`.
+#[derive(Clone, Copy)]
+pub(crate) struct TapeRegs {
+    out: *mut Node,
+    top: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TapeFailure {
+    None,
+    NodeLimit,
+    OutOfMemory,
+}
+
+/// Format-agnostic `TreeTape<'src>` builder supporting source-backed spans, arena-backed
+/// `on_scalar_bytes`, inline `on_typed_scalar`, and stack-allocated depth up to `INLINE_DEPTH`
+/// with cold heap spill for deeper nesting.
+pub(crate) struct TapeSink<'src> {
+    base: *mut Node,
+    out_end: *mut Node,
+    len: usize,
+    depth: usize,
+    failure: TapeFailure,
+    tape: TreeTape<'src>,
+    frames: [MaybeUninit<u64>; INLINE_DEPTH],
+    frames_overflow: Vec<u64>,
+}
+
+// Maximum nodes addressable by both `u32` `NodeIdx` and `Vec<Node>` (`isize::MAX` bytes on 32-bit).
+const MAX_TAPE_NODES: usize = {
+    let by_u32 = u32::MAX as usize;
+    let by_isize = (isize::MAX as usize) / size_of::<Node>();
+    if by_u32 < by_isize { by_u32 } else { by_isize }
+};
+
+impl<'src> TapeSink<'src> {
+    #[inline]
+    #[must_use]
+    pub fn new(src: &'src [u8]) -> Self {
+        // Any valid JSON of N bytes has at most N/2 + 1 nodes. Reserve the exact upper bound up to
+        // 32 MiB (zero reallocations on dense trees, zero extra page faults on sparse text).
+        let cap = if src.len() <= (32 << 20) {
+            (src.len() >> 1).saturating_add(16).min(MAX_TAPE_NODES)
+        } else {
+            (src.len() >> 3).clamp(16, MAX_TAPE_NODES.min(4 << 20))
+        };
+        let mut tape = TreeTape::new(src);
+        let _ = tape.nodes.try_reserve(cap);
+        Self {
+            base: core::ptr::null_mut(),
+            out_end: core::ptr::null_mut(),
+            len: 0,
+            depth: 0,
+            failure: TapeFailure::None,
+            tape,
+            frames: [const { MaybeUninit::uninit() }; INLINE_DEPTH],
+            frames_overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn failure_kind(&self) -> Option<ParseErrorKind> {
+        match self.failure {
+            TapeFailure::None => None,
+            TapeFailure::NodeLimit => Some(ParseErrorKind::NodeLimitExceeded),
+            TapeFailure::OutOfMemory => Some(ParseErrorKind::OutOfMemory),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn finish(mut self, root_close: u64) -> Result<TreeTape<'src>, ParseError> {
+        if let Some(kind) = self.failure_kind() {
+            return Err(ParseError::from_u64(root_close, kind));
+        }
+        assert!(self.len <= self.tape.nodes.capacity());
+        // SAFETY: `finish_regs` recorded `self.len <= capacity` nodes initialized through `regs.out`.
+        unsafe {
+            self.tape.nodes.set_len(self.len);
+        }
+        if self.tape.counts.len() > 1 {
+            self.tape.counts.sort_unstable_by_key(|c| c.node);
+        }
+        self.tape.root_close = root_close;
+        Ok(self.tape)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold(&mut self, out: *mut Node) -> *mut Node {
+        // SAFETY: `self.base..out` was initialized since last grow/init and `tape.nodes` has not been touched.
+        let len = unsafe { out.offset_from(self.base) as usize };
+        if len >= MAX_TAPE_NODES {
+            self.failure = TapeFailure::NodeLimit;
+            self.out_end = out;
+            return out;
+        }
+        // SAFETY: `len <= capacity`.
+        unsafe {
+            self.tape.nodes.set_len(len);
+        }
+        let want = len.max(16).min(MAX_TAPE_NODES - len);
+        if self.tape.nodes.try_reserve(want).is_err() {
+            self.failure = TapeFailure::OutOfMemory;
+            let base = self.tape.nodes.as_mut_ptr();
+            self.base = base;
+            // SAFETY: `len <= tape.nodes.capacity()`.
+            let cur = unsafe { base.add(len) };
+            self.out_end = cur;
+            return cur;
+        }
+        let new_cap = self.tape.nodes.capacity().min(MAX_TAPE_NODES);
+        let new_base = self.tape.nodes.as_mut_ptr();
+        self.base = new_base;
+        // SAFETY: `len <= new_cap <= tape.nodes.capacity()`.
+        unsafe {
+            self.out_end = new_base.add(new_cap);
+            new_base.add(len)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow_count(&mut self, node: u32, count: u32) -> bool {
+        if self.tape.counts.try_reserve(1).is_err() {
+            self.failure = TapeFailure::OutOfMemory;
+            return false;
+        }
+        self.tape.counts.push(ChildCount { node, count });
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow_frame(&mut self, top: u64) -> bool {
+        if self.frames_overflow.try_reserve(1).is_err() {
+            self.failure = TapeFailure::OutOfMemory;
+            return false;
+        }
+        self.frames_overflow.push(top);
+        true
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_overflow_frame(&mut self) -> u64 {
+        self.frames_overflow.pop().unwrap_or(0)
+    }
+
+    #[inline(always)]
+    fn write_node(&mut self, mut regs: TapeRegs, lo: u64, hi: u64) -> (TapeRegs, SinkAction) {
+        if regs.out == self.out_end {
+            regs.out = self.grow_cold(regs.out);
+            if regs.out == self.out_end {
+                return (regs, SinkAction::Abort);
+            }
+        }
+        // SAFETY: `regs.out < self.out_end` guarantees 16 writable 8-byte-aligned bytes.
+        unsafe {
+            let dst = regs.out.cast::<u64>();
+            dst.write(lo);
+            dst.add(1).write(hi);
+            regs.out = regs.out.add(1);
+        }
+        (regs, SinkAction::Continue)
+    }
+
+    #[inline(always)]
+    fn write_scalar(
+        &mut self,
+        mut regs: TapeRegs,
+        lo: u64,
+        n: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> (TapeRegs, SinkAction) {
+        if role == NodeRole::Value {
+            regs.top = regs.top.wrapping_add(1);
+        }
+        let hi = u64::from(n)
+            | (u64::from(kind as u8) << 32)
+            | (u64::from(role as u8) << 40)
+            | (u64::from(flags) << 48);
+        self.write_node(regs, lo, hi)
+    }
+}
+
+impl DemandSink for TapeSink<'_> {
+    const CAN_SKIP: bool = false;
+    type Regs = TapeRegs;
+
+    #[inline(always)]
+    fn init_regs(&mut self) -> TapeRegs {
+        let cap = self.tape.nodes.capacity().min(MAX_TAPE_NODES);
+        let base = self.tape.nodes.as_mut_ptr();
+        self.base = base;
+        // SAFETY: `cap <= tape.nodes.capacity()`.
+        self.out_end = unsafe { base.add(cap) };
+        self.depth = 0;
+        TapeRegs { out: base, top: 0 }
+    }
+
+    #[inline(always)]
+    fn finish_regs(&mut self, regs: TapeRegs) {
+        // SAFETY: `self.base <= regs.out` in one allocation.
+        self.len = unsafe { regs.out.offset_from(self.base) as usize };
+    }
+
+    #[inline(always)]
+    fn on_scalar(
+        &mut self,
+        regs: TapeRegs,
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> (TapeRegs, SinkAction) {
+        self.write_scalar(regs, lo, len, kind, role, flags)
+    }
+
+    #[cold]
+    fn on_scalar_bytes(
+        &mut self,
+        regs: TapeRegs,
+        bytes: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> (TapeRegs, SinkAction) {
+        debug_assert_eq!(
+            flags & node_flags::NEEDS_DECODE,
+            0,
+            "arena-backed strings must be decoded (NEEDS_DECODE == 0)"
+        );
+        if bytes.len() > MAX_SCALAR_LEN {
+            self.failure = TapeFailure::NodeLimit;
+            return (regs, SinkAction::Abort);
+        }
+        let lo = self.tape.arena.len() as u64;
+        if self.tape.arena.try_reserve(bytes.len()).is_err() {
+            self.failure = TapeFailure::OutOfMemory;
+            return (regs, SinkAction::Abort);
+        }
+        self.tape.arena.extend_from_slice(bytes);
+        self.write_scalar(
+            regs,
+            lo,
+            bytes.len() as u32,
+            kind,
+            role,
+            flags | node_flags::IN_ARENA,
+        )
+    }
+
+    #[cold]
+    fn on_typed_scalar(
+        &mut self,
+        regs: TapeRegs,
+        payload: u64,
+        meta: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> (TapeRegs, SinkAction) {
+        self.write_scalar(regs, payload, meta, kind, role, flags)
+    }
+
+    #[inline(always)]
+    fn on_open(
+        &mut self,
+        mut regs: TapeRegs,
+        lo: u64,
+        kind: NodeKind,
+        role: NodeRole,
+    ) -> (TapeRegs, SinkAction) {
+        if regs.out == self.out_end {
+            regs.out = self.grow_cold(regs.out);
+            if regs.out == self.out_end {
+                return (regs, SinkAction::Abort);
+            }
+        }
+        if role == NodeRole::Value {
+            regs.top = regs.top.wrapping_add(1);
+        }
+        let d = self.depth;
+        if d < INLINE_DEPTH {
+            // SAFETY: Checked `d < INLINE_DEPTH`.
+            unsafe {
+                self.frames.get_unchecked_mut(d).write(regs.top);
+            }
+        } else if !self.push_overflow_frame(regs.top) {
+            return (regs, SinkAction::Abort);
+        }
+        self.depth = d + 1;
+        // SAFETY: `self.base <= regs.out` in one allocation; `out_end <= base + u32::MAX`.
+        let idx = unsafe { regs.out.offset_from(self.base) as u32 };
+        regs.top = u64::from(idx) << 32;
+        let hi = 1u64 | (u64::from(kind as u8) << 32) | (u64::from(role as u8) << 40);
+        // SAFETY: `regs.out < self.out_end`.
+        unsafe {
+            let dst = regs.out.cast::<u64>();
+            dst.write(lo);
+            dst.add(1).write(hi);
+            regs.out = regs.out.add(1);
+        }
+        (regs, SinkAction::Continue)
+    }
+
+    #[inline(always)]
+    fn on_close(
+        &mut self,
+        mut regs: TapeRegs,
+        _close_offset: u64,
+        _kind: NodeKind,
+    ) -> (TapeRegs, SinkAction) {
+        debug_assert!(self.depth > 0, "unbalanced TapeSink::on_close");
+        let open_idx = (regs.top >> 32) as u32;
+        let children = regs.top as u32;
+        // SAFETY: `TapeSink` is crate-internal and callers strictly balance `on_open`/`on_close`,
+        // so `self.depth > 0` and `open_idx < cur_idx` within `self.base..regs.out`.
+        unsafe {
+            let cur_idx = regs.out.offset_from(self.base) as u32;
+            let node = &mut *self.base.add(open_idx as usize);
+            node.n = cur_idx - open_idx;
+            if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
+                node.flags = children as u16;
+            } else {
+                node.flags = node_flags::CONTAINER_MAX_CHILDREN;
+                if !self.push_overflow_count(open_idx, children) {
+                    return (regs, SinkAction::Abort);
+                }
+            }
+            let d = self.depth - 1;
+            self.depth = d;
+            regs.top = if d < INLINE_DEPTH {
+                self.frames.get_unchecked(d).assume_init()
+            } else {
+                self.pop_overflow_frame()
+            };
+        }
+        (regs, SinkAction::Continue)
+    }
+
+    #[inline(always)]
+    fn open_inline_run<F>(
+        &mut self,
+        regs: TapeRegs,
+        max_opens: usize,
+        mut step_open: F,
+    ) -> (TapeRegs, SinkAction)
+    where
+        F: FnMut() -> (u64, NodeKind, NodeRole, bool),
+    {
+        if max_opens == 0 || self.depth.saturating_add(max_opens) > INLINE_DEPTH {
+            return default_open_inline_run(self, regs, max_opens, step_open);
+        }
+        let (mut out, mut top, mut depth, mut out_end) =
+            (regs.out, regs.top, self.depth, self.out_end);
+        // SAFETY: `self.base <= out` in one allocation; `out_end <= base + u32::MAX`.
+        let mut idx = unsafe { out.offset_from(self.base) as u32 };
+        let frames = self.frames.as_mut_ptr();
+        let mut rem = max_opens;
+        loop {
+            let (lo, kind, role, more) = step_open();
+            rem -= 1;
+            if out == out_end {
+                out = self.grow_cold(out);
+                out_end = self.out_end;
+                if out == out_end {
+                    self.depth = depth;
+                    return (TapeRegs { out, top }, SinkAction::Abort);
+                }
+                // SAFETY: `self.base <= out` after `grow_cold`.
+                idx = unsafe { out.offset_from(self.base) as u32 };
+            }
+            if role == NodeRole::Value {
+                top = top.wrapping_add(1);
+            }
+            // SAFETY: `depth < INLINE_DEPTH` (`init_depth + max_opens <= INLINE_DEPTH`) and `out < out_end`.
+            unsafe {
+                (*frames.add(depth)).write(top);
+                depth += 1;
+                top = u64::from(idx) << 32;
+                let hi = 1u64 | (u64::from(kind as u8) << 32) | (u64::from(role as u8) << 40);
+                let dst = out.cast::<u64>();
+                dst.write(lo);
+                dst.add(1).write(hi);
+                out = out.add(1);
+                idx = idx.wrapping_add(1);
+            }
+            if !more || rem == 0 {
+                self.depth = depth;
+                return (TapeRegs { out, top }, SinkAction::Continue);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn close_inline_run<F>(&mut self, regs: TapeRegs, mut step_close: F) -> (TapeRegs, SinkAction)
+    where
+        F: FnMut() -> (u64, NodeKind, bool),
+    {
+        if self.depth == 0 || self.depth > INLINE_DEPTH {
+            return default_close_inline_run(self, regs, step_close);
+        }
+        let (out, mut top, mut depth, base) = (regs.out, regs.top, self.depth, self.base);
+        // SAFETY: `base <= out` in one allocation.
+        let cur_idx = unsafe { out.offset_from(base) as u32 };
+        let frames = self.frames.as_ptr();
+        loop {
+            let (_, _, more) = step_close();
+            let (open_idx, children) = ((top >> 32) as u32, top as u32);
+            // SAFETY: `open_idx < cur_idx` within `base..out`; `depth - 1 < INLINE_DEPTH`.
+            unsafe {
+                let node = &mut *base.add(open_idx as usize);
+                node.n = cur_idx - open_idx;
+                if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
+                    node.flags = children as u16;
+                } else {
+                    node.flags = node_flags::CONTAINER_MAX_CHILDREN;
+                    if !self.push_overflow_count(open_idx, children) {
+                        self.depth = depth;
+                        return (TapeRegs { out, top }, SinkAction::Abort);
+                    }
+                }
+                depth -= 1;
+                top = (*frames.add(depth)).assume_init();
+            }
+            if !more || depth == 0 {
+                self.depth = depth;
+                return (TapeRegs { out, top }, SinkAction::Continue);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_tape_node_arena_and_container_len() {
+        let mut sink = TapeSink::new(br#"["hi"]"#);
+        let mut regs = sink.init_regs();
+        let (r, act) = sink.on_open(regs, 0, NodeKind::Array, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            2,
+            2,
+            NodeKind::String,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar_bytes(
+            regs,
+            b"decoded",
+            NodeKind::String,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let ts_meta = 42u32 | (1u32 << 16);
+        let (r, act) = sink.on_typed_scalar(
+            regs,
+            1_700_000_000,
+            ts_meta,
+            NodeKind::Timestamp64,
+            NodeRole::Value,
+            0,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_close(regs, 5, NodeKind::Array);
+        assert_eq!(act, SinkAction::Continue);
+        sink.finish_regs(r);
+        let tape = sink.finish(6).expect("tape finish");
+
+        assert_eq!(tape.nodes().len(), 4);
+        assert_eq!(tape.root_close(), 6);
+        assert!(tape.nodes()[0].is_container());
+        assert_eq!(tape.container_len(0), Some(3));
+        assert_eq!(tape.container_len(1), None);
+        assert_eq!(tape.raw_bytes(tape.nodes()[0]), None);
+        assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"hi".as_slice()));
+        assert_eq!(tape.src_bytes(tape.nodes()[1]), Some(b"hi".as_slice()));
+        assert_eq!(tape.raw_bytes(tape.nodes()[2]), Some(b"decoded".as_slice()));
+        assert_eq!(tape.src_bytes(tape.nodes()[2]), None);
+        assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Timestamp64));
+        assert_eq!(tape.nodes()[3].n(), ts_meta);
+        assert_eq!(tape.raw_bytes(tape.nodes()[3]), None);
+        assert_eq!(tape.src_bytes(tape.nodes()[3]), None);
+
+        for v in 0..=16u8 {
+            let k = ParseErrorKind::from_u8(v).expect("valid error kind");
+            assert_eq!(k as u8, v);
+        }
+        assert_eq!(ParseErrorKind::from_u8(17), None);
+
+        let corrupt = Node {
+            lo: 0,
+            n: 1,
+            kind: 99,
+            role: 99,
+            flags: 0,
+        };
+        assert_eq!(corrupt.kind(), None);
+        assert_eq!(corrupt.role(), None);
+        assert_eq!(tape.raw_bytes(corrupt), None);
+    }
+}

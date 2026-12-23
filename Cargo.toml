@@ -13,9 +13,20 @@ name = "baryte"
 path = "src/main.rs"
 required-features = ["std"]
 
+[[example]]
+name = "bench_json"
+path = "examples/bench_json.rs"
+required-features = ["std", "fmt-json"]
+
+[[example]]
+name = "find_first_key"
+path = "examples/find_first_key.rs"
+required-features = ["std", "fmt-json"]
+
 [features]
-default = ["std"]
+default = ["std", "fmt-json"]
 std = []
+fmt-json = []
 
 [profile.release]
 opt-level = 3

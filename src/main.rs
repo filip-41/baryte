@@ -16,22 +16,20 @@ fn write_line(s: &str) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    match env::args_os().nth(1) {
-        None => write_line(&format!(
+    let arg = env::args_os().nth(1);
+    match arg.as_deref().and_then(|s| s.to_str()) {
+        None | Some("-h" | "--help") => write_line(&format!(
             "baryte {VERSION}\n\nUsage: baryte [-h|--help] [-V|--version]"
         )),
-        Some(arg) if arg == "-h" || arg == "--help" => write_line(&format!(
-            "baryte {VERSION}\n\nUsage: baryte [-h|--help] [-V|--version]"
-        )),
-        Some(arg) if arg == "-V" || arg == "--version" => write_line(&format!(
+        Some("-V" | "--version") => write_line(&format!(
             "baryte {VERSION} (isa={})",
             kern::detect_tier().as_str()
         )),
-        Some(arg) => {
+        _ => {
             let _ = writeln!(
                 io::stderr().lock(),
                 "baryte: unimplemented: {}",
-                arg.to_string_lossy()
+                arg.unwrap_or_default().to_string_lossy()
             );
             ExitCode::from(2)
         }
