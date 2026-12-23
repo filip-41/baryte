@@ -85,10 +85,7 @@ fn scalar_bits_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
     }
 }
 
-fn batch_row_count<B>(batches: &[VectorBatch<'_>]) -> usize
-where
-    B: ?Sized,
-{
+fn batch_row_count(batches: &[VectorBatch<'_>]) -> usize {
     batches.iter().map(VectorBatch::len).sum()
 }
 
@@ -204,8 +201,8 @@ fuzz_target!(|data: &[u8]| {
     let ok_schema_and_rows = match (&res_slice, &res_read_at) {
         (Ok((sa, ba)), Ok((sb, bb))) => {
             assert_eq!(sa, sb, "read_csv schema mismatch (opts={opts:?})");
-            let rows_a = batch_row_count::<()>(ba);
-            let rows_b = batch_row_count::<()>(bb);
+            let rows_a = batch_row_count(ba);
+            let rows_b = batch_row_count(bb);
             assert_eq!(
                 rows_a, rows_b,
                 "read_csv row count mismatch (opts={opts:?})"
@@ -259,7 +256,7 @@ fuzz_target!(|data: &[u8]| {
                         match csv_src.next_batch(&mut m, &mut st, &mut batch) {
                             Ok(true) => {
                                 filtered_rows += batch.len();
-                                if batch.len() > 0 {
+                                if !batch.is_empty() {
                                     let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
                                     for c in &batch.columns {
                                         let _ = c.slice_row_scalar(phys, &batch.buffers);
@@ -309,17 +306,14 @@ fuzz_target!(|data: &[u8]| {
                 let mut st = read_at_src.new_worker_state();
                 let mut batch = read_at_src.new_batch();
                 while let Some(mut m) = read_at_src.claim_morsel() {
-                    loop {
-                        match read_at_src.next_batch(&mut m, &mut st, &mut batch, &NeverCancel) {
-                            Ok(true) => {
-                                if batch.len() > 0 {
-                                    let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
-                                    for c in &batch.columns {
-                                        let _ = c.slice_row_scalar(phys, &batch.buffers);
-                                    }
-                                }
+                    while let Ok(true) =
+                        read_at_src.next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+                    {
+                        if !batch.is_empty() {
+                            let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
+                            for c in &batch.columns {
+                                let _ = c.slice_row_scalar(phys, &batch.buffers);
                             }
-                            Ok(false) | Err(_) => break,
                         }
                     }
                 }

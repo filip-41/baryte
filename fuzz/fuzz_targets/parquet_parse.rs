@@ -105,7 +105,7 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
                 LogicalType::Bool => ScalarValue::Bool((mode & 0x40) != 0),
                 LogicalType::Utf8 => ScalarValue::Utf8(String::from("a")),
                 LogicalType::Binary => ScalarValue::Binary(vec![b'a']),
-                LogicalType::Null | LogicalType::Dict { .. } => ScalarValue::Null,
+                LogicalType::Null | LogicalType::Dict { .. } | _ => ScalarValue::Null,
             };
             ScanPredicate {
                 col: 0,

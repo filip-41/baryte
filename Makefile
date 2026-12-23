@@ -13,6 +13,8 @@ test:
 	cargo test --no-default-features --features std
 	cargo test --lib --no-default-features
 	cargo test --lib --no-default-features --features fmt-json
+	cargo test --lib --no-default-features --features cst
+	cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 	cargo test --lib --no-default-features --features engine-vec
 	cargo test --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec
 
@@ -21,6 +23,8 @@ lint:
 	cargo clippy --all-targets --no-default-features --features std -- -D warnings
 	cargo clippy --lib --no-default-features -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
+	cargo clippy --lib --no-default-features --features cst -- -D warnings
+	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml -- -D warnings
 	cargo clippy --lib --no-default-features --features engine-vec -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec -- -D warnings
 	RUSTFLAGS="-D missing-docs" cargo check --lib
@@ -30,6 +34,7 @@ wasm:
 	cargo check --lib --no-default-features --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
@@ -40,17 +45,20 @@ wasm:
 	fi
 
 miri:
-	cargo +nightly miri test --lib --no-default-features --features std,fmt-json,fmt-csv,fmt-parquet,engine-vec
-	cargo +nightly miri test --lib --no-default-features --features fmt-json
-	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features std,fmt-json,fmt-csv,fmt-parquet,engine-vec
-	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features fmt-json
+	cargo +nightly miri test --lib --no-default-features --features std,cst,fmt-json,fmt-yaml,fmt-xml,fmt-csv,fmt-parquet,engine-vec
+	cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
+	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features std,cst,fmt-json,fmt-yaml,fmt-xml,fmt-csv,fmt-parquet,engine-vec
+	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 
 asan:
-	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance -Zbuild-std --target $(HOST_TARGET)
+	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test cst_jsonc --test cst_yaml --test cst_xml -Zbuild-std --target $(HOST_TARGET)
 
 fuzz-smoke:
 	cargo +nightly fuzz run json_parallel -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
 	cargo +nightly fuzz run json_stream_and_skip -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
+	cargo +nightly fuzz run csv_parse -- -max_total_time=15 -max_len=4096
+	cargo +nightly fuzz run parquet_parse -- -max_total_time=15 -max_len=4096
+	cargo +nightly fuzz run cst_roundtrip_and_edit -- -dict=fuzz/dicts/cst.dict -max_total_time=15 -max_len=8192
 
 clean:
 	cargo clean

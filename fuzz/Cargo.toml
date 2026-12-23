@@ -13,7 +13,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "fmt-json", "fmt-csv", "fmt-parquet"]
+features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet"]
 
 [[bin]]
 name = "json_parallel"
@@ -39,6 +39,13 @@ bench = false
 [[bin]]
 name = "parquet_parse"
 path = "fuzz_targets/parquet_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cst_roundtrip_and_edit"
+path = "fuzz_targets/cst_roundtrip_and_edit.rs"
 test = false
 doc = false
 bench = false

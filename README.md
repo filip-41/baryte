@@ -6,13 +6,13 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 ## Planned Features
 
-- **Querying:** `sq` (Stury Query, `.sq` scripts, namespaced modules, recursion, closures, structural/union types) as the default language, alongside pure `jq 1.8.2`, `SQL`, `JSONPath`, `XPath`, `CSS`, and cut-bounded `~peg` grammars, composable via `~lang{...}` embeds.
+- **Querying:** `sq` (Stury Query, `.sq` scripts, namespaced `import`, bounded recursion, closures, structural/union types, declarative `over (...)` windows, `rollup`/`cube`/`grouping_sets`, `right_join`/`full_join`, auto-streaming `inputs`) as the default language, alongside pure `jq 1.8.2`, `SQL` (with approximate `UltraLogLog`/`KLL` sketches and `SUMMARIZE`), `JSONPath`, `XPath`, `CSS`, and cut-bounded `~peg` grammars, composable via `~lang(expr){...}` embeds and heterogeneous cross-format joins with Hive partition pruning.
 - **Formats:** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow, CBOR, MessagePack, XML, HTML (including streaming rewriter), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables.
 - **Streaming I/O:** End-to-end streaming decompression (`zlib-rs`, Brotli, Zstd/LZ4), SIMD chunked UTF-8/16/32 and CP1252 transcoding, unified zero-DOM `--stream` across all formats, streaming Parquet/Arrow/`.sty`/table output, and multi-offset / non-draining stdin auto-detection.
 - **Native storage:** `.sty` binary container (Vortex-compatible columnar encodings and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections) and `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore (`.stury` reserved for a future text format).
-- **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, sub-quadratic patch application, and semistructured 3-way merge.
-- **Schemas & typed codecs:** Tiered bytecode JSON Schema, XSD 1.0/1.1, SQL DDL, structural schema `impact` checks, portability lints, zero-`syn` compile-time `#[derive]` codecs, and multi-target `schema gen` (Rust, TypeScript, Python).
-- **Distribution:** One core Rust library and CLI crate (`stury`, plus thin `stury-derive`, `bindings/c/` Arrow C Data/Stream + cursor ABI, and free-threaded `bindings/python/` Arrow PyCapsule wheels) and WebAssembly (`wasm32-unknown-unknown` / WASI) targets.
+- **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, primary-key columnar & cross-format semantic `diff`, semistructured MIT 3-way `merge`, and a zero-config `stury merge-driver` for Git.
+- **Schemas, profiling & typed codecs:** Tiered bytecode JSON Schema 2020-12 (subsumption, minimal witness synthesis, OpenAPI `diff --compat`), XSD 1.0/1.1, SQL DDL, 2-pass MDL probabilistic inference, static `check --filter` & workspace `stury impact`, `schema migrate`, single-pass `stury inspect` Data X-Ray, portability lints, zero-`syn` `#[derive]` codecs + opt-in zero-copy `serde` `Deserializer`, and multi-target `schema gen` (Rust, TypeScript, Python).
+- **Distribution:** One core Rust library and CLI crate (`stury`, plus thin `stury-derive`, `bindings/c/` Arrow C Data/Stream + cursor ABI, and free-threaded `bindings/python/` Arrow PyCapsule + lossless `edit_file` wheels) and WebAssembly (`wasm32-unknown-unknown` / WASI) targets.
 
 ## Planned Architecture vs `stury` 0.x (Odin)
 
@@ -37,7 +37,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 ### Milestone 1 — Core Proof Points
 - [x] Validate and parse large JSON (single-thread and multi-core single-document) and NDJSON / RFC 7464 / concatenated streams (including early-key `stop_early`, strict UTF-8/number checks, and cursor-sliced multi-core NDJSON) faster than `stury` 0.x
 - [x] Run filtered aggregations, high-cardinality `GROUP BY`, and sliding windows on multi-million-row CSV and Parquet at or above DuckDB speed using a push-based morsel vectorized engine (`StringView` + `Dict` + adaptive chunk compaction, `< 1–2 ms` small-file CLI latency)
-- [ ] Perform byte-preserving edits on JSONC, YAML (anchors/merge/flow↔block), and XML (repeated-element virtual arrays + namespaces) through one shared contiguous lossless CST without corrupting formatting
+- [x] Perform byte-preserving edits on JSONC, YAML (anchors/merge/flow↔block), and XML (repeated-element virtual arrays + namespaces) through one shared contiguous lossless CST without corrupting formatting
 
 ### Milestone 2 — Querying & Analysis
 - [ ] Query and reshape any supported format using `sq` by default (`.sq` scripts, namespaced `import`, bounded recursion/closures, structural/union types, streaming `group`, byte-preserving `sq update`)

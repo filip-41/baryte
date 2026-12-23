@@ -26,6 +26,8 @@ jobs:
       - run: cargo clippy --all-targets --no-default-features --features std -- -D warnings
       - run: cargo clippy --lib --no-default-features -- -D warnings
       - run: cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features cst -- -D warnings
+      - run: cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml -- -D warnings
       - run: cargo clippy --lib --no-default-features --features engine-vec -- -D warnings
       - run: cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec -- -D warnings
       - if: matrix.os == 'ubuntu-latest'
@@ -40,6 +42,8 @@ jobs:
       - run: cargo test --no-default-features --features std
       - run: cargo test --lib --no-default-features
       - run: cargo test --lib --no-default-features --features fmt-json
+      - run: cargo test --lib --no-default-features --features cst
+      - run: cargo test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
       - run: cargo test --lib --no-default-features --features engine-vec
       - run: cargo test --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec
 
@@ -53,6 +57,7 @@ jobs:
       - run: cargo check --all-targets --no-default-features --features std
       - run: cargo check --lib --no-default-features
       - run: cargo check --lib --no-default-features --features fmt-json
+      - run: cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 
   wasm:
     runs-on: ubuntu-latest
@@ -70,6 +75,7 @@ jobs:
       - env:
           RUSTFLAGS: -C target-feature=+simd128
         run: cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
+      - run: cargo check --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml --target wasm32-unknown-unknown
       - run: cargo check --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec --target wasm32-unknown-unknown
       - env:
           RUSTFLAGS: -C target-feature=+simd128
@@ -106,10 +112,10 @@ jobs:
           key: miri-${{ matrix.name }}
       - env:
           MIRIFLAGS: ${{ matrix.flags }}
-        run: cargo +nightly miri test --lib --no-default-features --features std,fmt-json,fmt-csv,fmt-parquet,engine-vec
+        run: cargo +nightly miri test --lib --no-default-features --features std,cst,fmt-json,fmt-yaml,fmt-xml,fmt-csv,fmt-parquet,engine-vec
       - env:
           MIRIFLAGS: ${{ matrix.flags }}
-        run: cargo +nightly miri test --lib --no-default-features --features fmt-json
+        run: cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 
   asan:
     runs-on: ubuntu-latest
@@ -123,4 +129,4 @@ jobs:
           key: asan
       - env:
           RUSTFLAGS: -Zsanitizer=address
-        run: cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance -Zbuild-std --target x86_64-unknown-linux-gnu
+        run: cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test cst_jsonc --test cst_yaml --test cst_xml -Zbuild-std --target x86_64-unknown-linux-gnu
