@@ -82,6 +82,9 @@ pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEdit
         }
         #[cfg(feature = "fmt-yaml")]
         FormatId::Yaml => Ok(crate::formats::yaml::cst::yaml_driver()),
+        #[cfg(feature = "fmt-xml")]
+        FormatId::Xml => Ok(crate::formats::xml::cst::xml_driver()),
+        #[cfg(not(all(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")))]
         _ => Err(EditError::InvalidTarget),
     }
 }
