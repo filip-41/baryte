@@ -7,7 +7,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 ## Current Status & Building
 
 Currently implemented:
-- Strict RFC 8259 JSON validation (`formats::json::validate`), zero-copy preorder tape building (`formats::json::build`), and custom streaming sinks (`model::DemandSink`).
+- Strict RFC 8259 JSON validation (`formats::json::validate`), zero-copy preorder tape building (`formats::json::build`), custom streaming sinks (`model::DemandSink`), and parallel single-document JSON validation and tape building (`formats::json::{validate_parallel, build_parallel}`).
 - Parallel NDJSON and RFC 7464 JSON-seq streaming plus serial concatenated JSON (`formats::json::{validate_stream, process_stream}`) backed by caller-owned scoped thread pools (`host::ThreadPoolExecutor`).
 - `no_std + alloc` core (features: `std`, `fmt-json`), ARM64 NEON / x86-64 SSE4.2–AVX-512 / Wasm SIMD128 kernels, and a `--help`/`--version` CLI stub.
 

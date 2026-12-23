@@ -1,10 +1,15 @@
 use core::arch::aarch64::*;
+use core::mem::MaybeUninit;
 
+#[cfg(not(all(target_feature = "aes", not(miri))))]
+use super::prefix_xor_portable;
 use super::{
-    ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U, EscapedState, JsonKernel,
-    KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK, ScanEscaped64, Utf8Scan,
-    eq_bytes_up_to_16_gpr, escaped_mask, eval_u_escape_masks, find_utf8_tail_stop,
-    finish_escaped_block, memchr_tail, scan_utf8_string_loop_scalar, string_stop_bytes_8,
+    BlockMasks, ChunkSummary, ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U,
+    EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
+    PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, eq_bytes_up_to_16_gpr,
+    escaped_mask, eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop,
+    finish_escaped_block, load_par_block_ptr, memchr_tail, scan_utf8_string_loop_scalar,
+    string_stop_bytes_8,
 };
 
 pub(crate) struct Arm64Neon;
@@ -76,6 +81,22 @@ unsafe fn first_nonzero_16(stop: uint8x16_t) -> usize {
     (nibbles.trailing_zeros() >> 2) as usize
 }
 
+/// Combines three mutually disjoint 16-byte masks; uses 1-uop `EOR3` when `+sha3` is enabled.
+#[inline(always)]
+unsafe fn or3_disjoint(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+    // SAFETY: Caller runs under NEON (and `+sha3` is compile-time enabled in the cfg branch).
+    unsafe {
+        #[cfg(all(target_feature = "sha3", not(miri)))]
+        {
+            veor3q_u8(a, b, c)
+        }
+        #[cfg(not(all(target_feature = "sha3", not(miri))))]
+        {
+            vorrq_u8(vorrq_u8(a, b), c)
+        }
+    }
+}
+
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn ascii_stop_16_neon(
@@ -84,10 +105,26 @@ unsafe fn ascii_stop_16_neon(
     vbs: uint8x16_t,
     v20: int8x16_t,
 ) -> uint8x16_t {
-    vorrq_u8(
-        vorrq_u8(vceqq_u8(v, vq), vceqq_u8(v, vbs)),
-        vcltq_s8(vreinterpretq_s8_u8(v), v20),
-    )
+    // SAFETY: `v == '"'`, `v == '\\'`, and `(v as i8) < 0x20` are pairwise disjoint for all u8.
+    unsafe {
+        or3_disjoint(
+            vceqq_u8(v, vq),
+            vceqq_u8(v, vbs),
+            vcltq_s8(vreinterpretq_s8_u8(v), v20),
+        )
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+unsafe fn utf8_stop_16_neon(
+    v: uint8x16_t,
+    vq: uint8x16_t,
+    vbs: uint8x16_t,
+    v20: uint8x16_t,
+) -> uint8x16_t {
+    // SAFETY: `v == '"'`, `v == '\\'`, and `v < 0x20` are pairwise disjoint for all u8.
+    unsafe { or3_disjoint(vceqq_u8(v, vq), vceqq_u8(v, vbs), vcltq_u8(v, v20)) }
 }
 
 #[inline]
@@ -106,7 +143,9 @@ unsafe fn skip_clean_ascii_64_neon(
             let s1 = ascii_stop_16_neon(vld1q_u8(p.add(16)), vq, vbs, v20);
             let s2 = ascii_stop_16_neon(vld1q_u8(p.add(32)), vq, vbs, v20);
             let s3 = ascii_stop_16_neon(vld1q_u8(p.add(48)), vq, vbs, v20);
-            if vmaxvq_u8(vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3))) != 0 {
+            let any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+            // Every lane is 0x00 or 0xFF, so the lowest non-zero byte sums to 0xFF or 0xFE (never 0).
+            if vpaddd_u64(vreinterpretq_u64_u8(any)) != 0 {
                 break;
             }
             p = p.add(64);
@@ -152,7 +191,7 @@ unsafe fn kl_step_16(
         vqsubq_u8(v, vdupq_n_u8(0xE0 - 0x80)),
         vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
     );
-    let must = vandq_u8(vextq_u8::<14>(prev_lead, cur_lead), vdupq_n_u8(0x80));
+    let ext = vextq_u8::<14>(prev_lead, cur_lead);
     let mask_0f = vdupq_n_u8(0x0F);
     let pairs = vandq_u8(
         vandq_u8(
@@ -161,7 +200,13 @@ unsafe fn kl_step_16(
         ),
         vqtbl1q_u8(oh, vshrq_n_u8::<4>(v)),
     );
-    (veorq_u8(must, pairs), cur_lead)
+    // `pairs ^ (ext & 0x80)` == `pairs ^ (ext & !0x7F)` = 1-uop `BCAX` when `+sha3` is enabled.
+    #[cfg(all(target_feature = "sha3", not(miri)))]
+    // SAFETY: `+sha3` is compile-time enabled in this `cfg` branch.
+    let err = unsafe { vbcaxq_u8(pairs, ext, vdupq_n_u8(0x7F)) };
+    #[cfg(not(all(target_feature = "sha3", not(miri))))]
+    let err = veorq_u8(vandq_u8(ext, vdupq_n_u8(0x80)), pairs);
+    (err, cur_lead)
 }
 
 #[inline]
@@ -240,16 +285,12 @@ impl JsonKernel for Arm64Neon {
         // SAFETY: Caller guarantees 16 readable bytes at `p` and NEON support.
         unsafe {
             let v = vld1q_u8(p);
-            let w = vorrq_u8(
-                vorrq_u8(
-                    vceqq_u8(v, vdupq_n_u8(b' ')),
-                    vceqq_u8(v, vdupq_n_u8(b'\n')),
-                ),
-                vorrq_u8(
-                    vceqq_u8(v, vdupq_n_u8(b'\r')),
-                    vceqq_u8(v, vdupq_n_u8(b'\t')),
-                ),
+            let w3 = or3_disjoint(
+                vceqq_u8(v, vdupq_n_u8(b' ')),
+                vceqq_u8(v, vdupq_n_u8(b'\n')),
+                vceqq_u8(v, vdupq_n_u8(b'\r')),
             );
+            let w = vorrq_u8(w3, vceqq_u8(v, vdupq_n_u8(b'\t')));
             first_nonzero_16(vmvnq_u8(w))
         }
     }
@@ -355,8 +396,9 @@ impl JsonKernel for Arm64Neon {
                 );
 
                 if (quotes | slash | ctl | st.odd) == 0 {
-                    st.p = st.p.add(64);
-                    st.safe_p = st.p;
+                    let p_fast = skip_clean_ascii_64_neon(st.p.add(64), end, vq, vbs, v20);
+                    st.p = p_fast;
+                    st.safe_p = p_fast;
                     st.safe_non_ascii = st.has_non_ascii;
                     continue;
                 }
@@ -385,18 +427,20 @@ impl JsonKernel for Arm64Neon {
                     fold_tst4_neon!(c0, c1, c2, c3, v_let_u, bits),
                     fold_tst4_neon!(c0, c1, c2, c3, v_u, bits),
                 );
-                let (hex, d) = pack2_neon(
-                    fold_tst4_neon!(c0, c1, c2, c3, v_hex, bits),
-                    fold_tst4_neon!(c0, c1, c2, c3, v_d, bits),
-                );
 
                 let u = u_raw & escaped;
-                let digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
-                let mut esc_bad = (escaped & !letter) | (digits & !hex) | ((u >> 60) << 60);
+                let mut esc_bad = escaped & !letter;
+                let mut digits = 0u64;
                 let mut non_ascii_u = 0u64;
                 let mut high = 0u64;
 
                 if u != 0 {
+                    let (hex, d) = pack2_neon(
+                        fold_tst4_neon!(c0, c1, c2, c3, v_hex, bits),
+                        fold_tst4_neon!(c0, c1, c2, c3, v_d, bits),
+                    );
+                    digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
+                    esc_bad |= (digits & !hex) | ((u >> 60) << 60);
                     let b0 = vorrq_u8(v0, v_or20);
                     let b1 = vorrq_u8(v1, v_or20);
                     let b2 = vorrq_u8(v2, v_or20);
@@ -444,17 +488,6 @@ impl JsonKernel for Arm64Neon {
                 ) {
                     return res;
                 }
-
-                // After any completed block with no trailing odd backslash, skip runs of clean
-                // 64 B ASCII blocks via `umaxv` with zero bitmask packing.
-                if st.odd == 0 {
-                    let p_fast = skip_clean_ascii_64_neon(st.p, end, vq, vbs, v20);
-                    if p_fast != st.p {
-                        st.p = p_fast;
-                        st.safe_p = p_fast;
-                        st.safe_non_ascii = st.has_non_ascii;
-                    }
-                }
             }
 
             st.fallback()
@@ -474,7 +507,9 @@ impl JsonKernel for Arm64Neon {
                 let s1 = ascii_stop_16_neon(vld1q_u8(p.add(16)), vq, vbs, v20);
                 let s2 = ascii_stop_16_neon(vld1q_u8(p.add(32)), vq, vbs, v20);
                 let s3 = ascii_stop_16_neon(vld1q_u8(p.add(48)), vq, vbs, v20);
-                if vmaxvq_u8(vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3))) != 0 {
+                let any = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
+                // Every lane is 0x00 or 0xFF, so `addp.2d` == 0 iff all 16 lanes are 0.
+                if vpaddd_u64(vreinterpretq_u64_u8(any)) != 0 {
                     return p.add(first_nonzero_64(s0, s1, s2, s3));
                 }
                 p = p.add(64);
@@ -507,10 +542,7 @@ impl JsonKernel for Arm64Neon {
         unsafe {
             if try_short && end.offset_from(p) >= 16 {
                 let v0 = vld1q_u8(p);
-                let s0 = vorrq_u8(
-                    vorrq_u8(vceqq_u8(v0, vq), vceqq_u8(v0, vbs)),
-                    vcltq_u8(v0, v20),
-                );
+                let s0 = utf8_stop_16_neon(v0, vq, vbs, v20);
                 let k0 = first_nonzero_16(s0);
                 if k0 < 16 {
                     if k0 == 0 {
@@ -533,10 +565,7 @@ impl JsonKernel for Arm64Neon {
                 }
                 if end.offset_from(p) >= 32 {
                     let v1 = vld1q_u8(p.add(16));
-                    let s1 = vorrq_u8(
-                        vorrq_u8(vceqq_u8(v1, vq), vceqq_u8(v1, vbs)),
-                        vcltq_u8(v1, v20),
-                    );
+                    let s1 = utf8_stop_16_neon(v1, vq, vbs, v20);
                     let k1 = first_nonzero_16(s1);
                     if k1 < 16 {
                         let w1 = vandq_u8(v1, vld1q_u8(LEAD_MASK.as_ptr().add(32 - k1)));
@@ -571,22 +600,10 @@ impl JsonKernel for Arm64Neon {
                     let v2 = vld1q_u8(p.add(32));
                     let v3 = vld1q_u8(p.add(48));
 
-                    let s0 = vorrq_u8(
-                        vorrq_u8(vceqq_u8(v0, vq), vceqq_u8(v0, vbs)),
-                        vcltq_u8(v0, v20),
-                    );
-                    let s1 = vorrq_u8(
-                        vorrq_u8(vceqq_u8(v1, vq), vceqq_u8(v1, vbs)),
-                        vcltq_u8(v1, v20),
-                    );
-                    let s2 = vorrq_u8(
-                        vorrq_u8(vceqq_u8(v2, vq), vceqq_u8(v2, vbs)),
-                        vcltq_u8(v2, v20),
-                    );
-                    let s3 = vorrq_u8(
-                        vorrq_u8(vceqq_u8(v3, vq), vceqq_u8(v3, vbs)),
-                        vcltq_u8(v3, v20),
-                    );
+                    let s0 = utf8_stop_16_neon(v0, vq, vbs, v20);
+                    let s1 = utf8_stop_16_neon(v1, vq, vbs, v20);
+                    let s2 = utf8_stop_16_neon(v2, vq, vbs, v20);
+                    let s3 = utf8_stop_16_neon(v3, vq, vbs, v20);
                     let any_stop = vorrq_u8(vorrq_u8(s0, s1), vorrq_u8(s2, s3));
                     let v_or = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
                     let mm = vreinterpretq_u64_u8(vpmaxq_u8(any_stop, v_or));
@@ -707,6 +724,197 @@ impl JsonKernel for Arm64Neon {
                 p = p.add(16);
             }
             memchr_tail(src, p.offset_from(base) as usize, delim)
+        }
+    }
+
+    #[cfg_attr(target_feature = "neon", inline)]
+    #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
+    unsafe fn scan_parallel_chunk<const BUILD: bool>(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        doc_start: usize,
+        is_last_chunk: bool,
+        init_esc_in: u64,
+        out_masks: &mut [MaybeUninit<BlockMasks>],
+        out_bs_ctrl_bits: &mut [u64],
+    ) -> ChunkSummary {
+        let chunk_len = chunk_end - chunk_start;
+        let num_blocks = chunk_len.div_ceil(64);
+        debug_assert_eq!(out_masks.len(), num_blocks);
+
+        #[inline(always)]
+        fn prefix_xor(x: u64) -> u64 {
+            #[cfg(all(target_feature = "aes", not(miri)))]
+            {
+                // SAFETY: `+aes` (PMULL) is compile-time enabled in this `cfg` branch.
+                unsafe { vmull_p64(x, !0u64) as u64 }
+            }
+            #[cfg(not(all(target_feature = "aes", not(miri))))]
+            {
+                prefix_xor_portable(x)
+            }
+        }
+
+        // SAFETY: All static LUTs are 16 bytes; all loads are bounds-checked against `chunk_end`.
+        unsafe {
+            let bits = vld1q_u8(BIT_MASK.as_ptr());
+            let lo_lut = vld1q_u8(PAR_CLS_LO_LUT.as_ptr());
+            let hi_lut = vld1q_u8(PAR_CLS_HI_LUT.as_ptr());
+            let bh = vld1q_u8(KL_BEFORE_HIGH.as_ptr());
+            let bl = vld1q_u8(KL_BEFORE_LOW.as_ptr());
+            let oh = vld1q_u8(KL_OWN_HIGH.as_ptr());
+            let mask_0f = vdupq_n_u8(0x0F);
+            let v20_s = vdupq_n_s8(0x20);
+            let v_op = vdupq_n_u8(0x04);
+            let v_st_other = vdupq_n_u8(0x38);
+            let v_st_all = vdupq_n_u8(0x3C);
+            let v_ws = vdupq_n_u8(0x03);
+            let v_qt = vdupq_n_u8(0x40);
+            let v_bs = vdupq_n_u8(0x80);
+
+            let mut kl_prev = vdupq_n_u8(0);
+            let mut kl_prev_lead = vdupq_n_u8(0);
+            let mut prev_has_hi = false;
+            if let Some(pre) = fill_prechunk_utf8_tail::<16>(src, chunk_start, doc_start) {
+                prev_has_hi = true;
+                kl_prev = vld1q_u8(pre.as_ptr());
+                let p1 = vextq_u8::<15>(vdupq_n_u8(0), kl_prev);
+                kl_prev_lead = vorrq_u8(
+                    vqsubq_u8(kl_prev, vdupq_n_u8(0xE0 - 0x80)),
+                    vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
+                );
+            }
+            let mut kl_err_acc = vdupq_n_u8(0);
+            let mut acc = ParChunkAcc::<BUILD>::new(chunk_len, init_esc_in);
+            let base_ptr = src.as_ptr().add(chunk_start);
+            let full_blocks = chunk_len / 64;
+            let mut pad_buf = [b' '; 64];
+
+            for b_idx in 0..num_blocks {
+                let (blk_ptr, valid_len, is_partial) =
+                    load_par_block_ptr(base_ptr, chunk_len, full_blocks, b_idx, &mut pad_buf);
+
+                let v0 = vld1q_u8(blk_ptr);
+                let v1 = vld1q_u8(blk_ptr.add(16));
+                let v2 = vld1q_u8(blk_ptr.add(32));
+                let v3 = vld1q_u8(blk_ptr.add(48));
+
+                let c0 = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v0, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v0)),
+                );
+                let c1 = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v1, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v1)),
+                );
+                let c2 = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v2, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v2)),
+                );
+                let c3 = vandq_u8(
+                    vqtbl1q_u8(lo_lut, vandq_u8(v3, mask_0f)),
+                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v3)),
+                );
+
+                let (bs, qt) = pack2_neon(
+                    fold_tst4_neon!(c0, c1, c2, c3, v_bs, bits),
+                    fold_tst4_neon!(c0, c1, c2, c3, v_qt, bits),
+                );
+                // Signed `< 0x20` captures both `< 0x20` controls and `>= 0x80` high bytes;
+                // combine with `bs` in GPR (`special = ctl_or_hi | bs`) to save 8 NEON ops/block.
+                let f_ctl_hi = fold64_neon(
+                    vcltq_s8(vreinterpretq_s8_u8(v0), v20_s),
+                    vcltq_s8(vreinterpretq_s8_u8(v1), v20_s),
+                    vcltq_s8(vreinterpretq_s8_u8(v2), v20_s),
+                    vcltq_s8(vreinterpretq_s8_u8(v3), v20_s),
+                    bits,
+                );
+                let (op, st_other, ws, ctl_or_hi) = if BUILD {
+                    let (op, st_other) = pack2_neon(
+                        fold_tst4_neon!(c0, c1, c2, c3, v_op, bits),
+                        fold_tst4_neon!(c0, c1, c2, c3, v_st_other, bits),
+                    );
+                    let (ws, ctl_or_hi) =
+                        pack2_neon(fold_tst4_neon!(c0, c1, c2, c3, v_ws, bits), f_ctl_hi);
+                    (op, st_other, ws, ctl_or_hi)
+                } else {
+                    // `!BUILD` only needs merged `op | st_other` (0x3C), saving 1 fold64 + umov.
+                    let (st_all, ws) = pack2_neon(
+                        fold_tst4_neon!(c0, c1, c2, c3, v_st_all, bits),
+                        fold_tst4_neon!(c0, c1, c2, c3, v_ws, bits),
+                    );
+                    let s3 = vpadd_u8(vget_low_u8(f_ctl_hi), vget_high_u8(f_ctl_hi));
+                    let ctl_or_hi = vget_lane_u64::<0>(vreinterpret_u64_u8(s3));
+                    (st_all, 0, ws, ctl_or_hi)
+                };
+                let special = ctl_or_hi | bs;
+
+                // Because `ws` (`\t\n\r `) contains zero `>= 0x80` bytes, `(ctl_or_hi & !ws) == 0`
+                // guarantees all 64 bytes are ASCII — skipping `or_all` + `umaxv` on ASCII JSON.
+                let has_hi = if (ctl_or_hi & !ws) != 0 {
+                    let or_all = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+                    vmaxvq_u8(or_all) >= 0x80
+                } else {
+                    false
+                };
+                if has_hi || prev_has_hi {
+                    let (e0, l0) = kl_step_16(kl_prev, kl_prev_lead, v0, bh, bl, oh);
+                    if has_hi {
+                        let (e1, l1) = kl_step_16(v0, l0, v1, bh, bl, oh);
+                        let (e2, l2) = kl_step_16(v1, l1, v2, bh, bl, oh);
+                        let (e3, l3) = kl_step_16(v2, l2, v3, bh, bl, oh);
+                        kl_err_acc =
+                            vorrq_u8(kl_err_acc, vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)));
+                        kl_prev = v3;
+                        kl_prev_lead = l3;
+                        prev_has_hi = vmaxvq_u8(v3) >= 0x80;
+                    } else {
+                        kl_err_acc = vorrq_u8(kl_err_acc, e0);
+                        kl_prev = vdupq_n_u8(0);
+                        kl_prev_lead = vdupq_n_u8(0);
+                        prev_has_hi = false;
+                    }
+                }
+
+                let has_bs_ctrl = if special == 0 {
+                    false
+                } else if !has_hi || bs != 0 || (ctl_or_hi & ws) != 0 {
+                    true
+                } else {
+                    let min_all = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
+                    vminvq_u8(min_all) < 0x20
+                };
+
+                acc.push_block(
+                    b_idx,
+                    valid_len,
+                    is_partial,
+                    bs,
+                    qt,
+                    op,
+                    st_other,
+                    ws,
+                    special,
+                    has_bs_ctrl,
+                    prefix_xor,
+                    out_masks,
+                    out_bs_ctrl_bits,
+                );
+            }
+
+            if is_last_chunk && prev_has_hi {
+                let lim = vld1q_u8(KL_OPEN_LIMIT.as_ptr());
+                kl_err_acc = vorrq_u8(kl_err_acc, vqsubq_u8(kl_prev, lim));
+            }
+            acc.finish(
+                src,
+                chunk_start,
+                chunk_end,
+                num_blocks,
+                vmaxvq_u8(kl_err_acc) != 0,
+                out_bs_ctrl_bits,
+            )
         }
     }
 }

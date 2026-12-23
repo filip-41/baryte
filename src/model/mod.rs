@@ -1,6 +1,8 @@
 //! Core data model: preorder tape nodes, streaming sinks, parse errors, and JSON string decoding.
 
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+pub(crate) mod parallel;
+#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 mod tape_sink;
 mod unescape;
 
@@ -196,6 +198,25 @@ const _: () = {
 };
 
 impl Node {
+    /// Constructs a raw 16-byte preorder tape node (crate-internal builder helper).
+    #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+    #[inline(always)]
+    pub(crate) const fn new_raw(
+        lo: u64,
+        n: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> Self {
+        Self {
+            lo,
+            n,
+            kind: kind as u8,
+            role: role as u8,
+            flags,
+        }
+    }
+
     /// Byte offset into [`TreeTape::src`] (or [`TreeTape::arena`] when [`node_flags::IN_ARENA`] is
     /// set), opening delimiter offset for containers, or raw 64-bit value for inline typed scalars
     /// ([`NodeKind::is_inline_typed`]).
@@ -289,6 +310,26 @@ impl<'src> TreeTape<'src> {
             arena: Vec::new(),
             counts: Vec::new(),
             root_close: 0,
+        }
+    }
+
+    /// Wraps pre-built parallel tape components with zero copies.
+    #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_parallel_parts(
+        src: &'src [u8],
+        nodes: Vec<Node>,
+        arena: Vec<u8>,
+        counts: Vec<ChildCount>,
+        root_close: u64,
+    ) -> Self {
+        Self {
+            src,
+            nodes,
+            arena,
+            counts,
+            root_close,
         }
     }
 
@@ -611,19 +652,30 @@ pub trait DemandSink {
         kind: NodeKind,
     ) -> (Self::Regs, SinkAction);
 
-    /// Internal batch hook for consecutive container opens within `INLINE_DEPTH`.
+    /// Internal batch hook for consecutive array opens (`[[[[`) within `INLINE_DEPTH`.
+    /// Returns `(regs, action, opened_count)`.
     #[doc(hidden)]
     #[inline(always)]
-    fn open_inline_run<F>(
+    fn open_array_run(
         &mut self,
         regs: Self::Regs,
-        max_opens: usize,
-        step_open: F,
-    ) -> (Self::Regs, SinkAction)
-    where
-        F: FnMut() -> (u64, NodeKind, NodeRole, bool),
-    {
-        default_open_inline_run(self, regs, max_opens, step_open)
+        start_off: u64,
+        count: usize,
+    ) -> (Self::Regs, SinkAction, usize) {
+        default_open_array_run(self, regs, start_off, count)
+    }
+
+    /// Internal batch hook for consecutive array closes (`]]]]`) within `INLINE_DEPTH`.
+    /// Returns `(regs, action, closed_count)`.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn close_array_run(
+        &mut self,
+        regs: Self::Regs,
+        start_off: u64,
+        count: usize,
+    ) -> (Self::Regs, SinkAction, usize) {
+        default_close_array_run(self, regs, start_off, count)
     }
 
     /// Internal batch hook for consecutive container closes within `INLINE_DEPTH`.
@@ -638,24 +690,37 @@ pub trait DemandSink {
 }
 
 #[inline(always)]
-pub(super) fn default_open_inline_run<S: DemandSink + ?Sized, F>(
+pub(super) fn default_open_array_run<S: DemandSink + ?Sized>(
     sink: &mut S,
     mut regs: S::Regs,
-    max_opens: usize,
-    mut step_open: F,
-) -> (S::Regs, SinkAction)
-where
-    F: FnMut() -> (u64, NodeKind, NodeRole, bool),
-{
-    for _ in 0..max_opens {
-        let (lo, kind, role, more) = step_open();
-        let (r, act) = sink.on_open(regs, lo, kind, role);
+    start_off: u64,
+    count: usize,
+) -> (S::Regs, SinkAction, usize) {
+    for i in 0..count {
+        let (r, act) = sink.on_open(regs, start_off + i as u64, NodeKind::Array, NodeRole::Value);
         regs = r;
-        if act != SinkAction::Continue || !more {
-            return (regs, act);
+        if act != SinkAction::Continue {
+            return (regs, act, i + 1);
         }
     }
-    (regs, SinkAction::Continue)
+    (regs, SinkAction::Continue, count)
+}
+
+#[inline(always)]
+pub(super) fn default_close_array_run<S: DemandSink + ?Sized>(
+    sink: &mut S,
+    mut regs: S::Regs,
+    start_off: u64,
+    count: usize,
+) -> (S::Regs, SinkAction, usize) {
+    for i in 0..count {
+        let (r, act) = sink.on_close(regs, start_off + i as u64, NodeKind::Array);
+        regs = r;
+        if act != SinkAction::Continue {
+            return (regs, act, i + 1);
+        }
+    }
+    (regs, SinkAction::Continue, count)
 }
 
 #[inline(always)]
@@ -718,5 +783,25 @@ impl DemandSink for ValidateSink {
     #[inline(always)]
     fn on_close(&mut self, _regs: (), _close_offset: u64, _kind: NodeKind) -> ((), SinkAction) {
         ((), SinkAction::Continue)
+    }
+
+    #[inline(always)]
+    fn open_array_run(
+        &mut self,
+        _regs: (),
+        _start_off: u64,
+        count: usize,
+    ) -> ((), SinkAction, usize) {
+        ((), SinkAction::Continue, count)
+    }
+
+    #[inline(always)]
+    fn close_array_run(
+        &mut self,
+        _regs: (),
+        _start_off: u64,
+        count: usize,
+    ) -> ((), SinkAction, usize) {
+        ((), SinkAction::Continue, count)
     }
 }

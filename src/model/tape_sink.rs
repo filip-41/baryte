@@ -5,8 +5,8 @@ use core::mem::{MaybeUninit, size_of};
 
 use super::{
     ChildCount, DemandSink, INLINE_DEPTH, MAX_SCALAR_LEN, Node, NodeKind, NodeRole, ParseError,
-    ParseErrorKind, SinkAction, TreeTape, default_close_inline_run, default_open_inline_run,
-    node_flags,
+    ParseErrorKind, SinkAction, TreeTape, default_close_array_run, default_close_inline_run,
+    default_open_array_run, node_flags,
 };
 
 /// Register-resident cursor state for `TapeSink`, passed by value so raw `Node` stores do not
@@ -44,7 +44,7 @@ pub(crate) struct TapeSink<'src> {
 }
 
 // Maximum nodes addressable by both `u32` `NodeIdx` and `Vec<Node>` (`isize::MAX` bytes on 32-bit).
-const MAX_TAPE_NODES: usize = {
+pub(super) const MAX_TAPE_NODES: usize = {
     let by_u32 = u32::MAX as usize;
     let by_isize = (isize::MAX as usize) / size_of::<Node>();
     if by_u32 < by_isize { by_u32 } else { by_isize }
@@ -105,9 +105,15 @@ impl<'src> TapeSink<'src> {
     #[cold]
     #[inline(never)]
     fn grow_cold(&mut self, out: *mut Node) -> *mut Node {
+        self.grow_cold_for(out, 1)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold_for(&mut self, out: *mut Node, need: usize) -> *mut Node {
         // SAFETY: `self.base..out` was initialized since last grow/init and `tape.nodes` has not been touched.
         let len = unsafe { out.offset_from(self.base) as usize };
-        if len >= MAX_TAPE_NODES {
+        if len >= MAX_TAPE_NODES || need > MAX_TAPE_NODES - len {
             self.failure = TapeFailure::NodeLimit;
             self.out_end = out;
             return out;
@@ -116,7 +122,7 @@ impl<'src> TapeSink<'src> {
         unsafe {
             self.tape.nodes.set_len(len);
         }
-        let want = len.max(16).min(MAX_TAPE_NODES - len);
+        let want = len.max(16).max(need).min(MAX_TAPE_NODES - len);
         if self.tape.nodes.try_reserve(want).is_err() {
             self.failure = TapeFailure::OutOfMemory;
             let base = self.tape.nodes.as_mut_ptr();
@@ -361,56 +367,168 @@ impl DemandSink for TapeSink<'_> {
     }
 
     #[inline(always)]
-    fn open_inline_run<F>(
+    fn open_array_run(
         &mut self,
         regs: TapeRegs,
-        max_opens: usize,
-        mut step_open: F,
-    ) -> (TapeRegs, SinkAction)
-    where
-        F: FnMut() -> (u64, NodeKind, NodeRole, bool),
-    {
-        if max_opens == 0 || self.depth.saturating_add(max_opens) > INLINE_DEPTH {
-            return default_open_inline_run(self, regs, max_opens, step_open);
+        start_off: u64,
+        count: usize,
+    ) -> (TapeRegs, SinkAction, usize) {
+        if count == 0 || self.depth.saturating_add(count) > INLINE_DEPTH {
+            return default_open_array_run(self, regs, start_off, count);
         }
-        let (mut out, mut top, mut depth, mut out_end) =
-            (regs.out, regs.top, self.depth, self.out_end);
-        // SAFETY: `self.base <= out` in one allocation; `out_end <= base + u32::MAX`.
-        let mut idx = unsafe { out.offset_from(self.base) as u32 };
-        let frames = self.frames.as_mut_ptr();
-        let mut rem = max_opens;
-        loop {
-            let (lo, kind, role, more) = step_open();
-            rem -= 1;
-            if out == out_end {
-                out = self.grow_cold(out);
-                out_end = self.out_end;
-                if out == out_end {
-                    self.depth = depth;
-                    return (TapeRegs { out, top }, SinkAction::Abort);
-                }
-                // SAFETY: `self.base <= out` after `grow_cold`.
-                idx = unsafe { out.offset_from(self.base) as u32 };
+        let mut out = regs.out;
+        // SAFETY: `out <= self.out_end` in one allocation.
+        if unsafe { self.out_end.offset_from(out) as usize } < count {
+            out = self.grow_cold_for(out, count);
+            // SAFETY: `out <= self.out_end` after `grow_cold_for`.
+            if unsafe { self.out_end.offset_from(out) as usize } < count {
+                // Fall back to scalar so `NodeLimit`/`OutOfMemory` reports at the exact node.
+                return default_open_array_run(
+                    self,
+                    TapeRegs { out, top: regs.top },
+                    start_off,
+                    count,
+                );
             }
-            if role == NodeRole::Value {
-                top = top.wrapping_add(1);
-            }
-            // SAFETY: `depth < INLINE_DEPTH` (`init_depth + max_opens <= INLINE_DEPTH`) and `out < out_end`.
-            unsafe {
-                (*frames.add(depth)).write(top);
-                depth += 1;
-                top = u64::from(idx) << 32;
-                let hi = 1u64 | (u64::from(kind as u8) << 32) | (u64::from(role as u8) << 40);
-                let dst = out.cast::<u64>();
+        }
+        let depth = self.depth;
+        // SAFETY: `self.base <= out`, `out + count <= self.out_end`, `depth + count <= INLINE_DEPTH`.
+        unsafe {
+            let idx = out.offset_from(self.base) as u32;
+            let frames = self.frames.as_mut_ptr().add(depth);
+            let hi = 1u64
+                | (u64::from(NodeKind::Array as u8) << 32)
+                | (u64::from(NodeRole::Value as u8) << 40);
+
+            // First open increments parent's child count and saves parent frame.
+            (*frames).write(regs.top.wrapping_add(1));
+            let mut dst = out.cast::<u64>();
+            dst.write(start_off);
+            dst.add(1).write(hi);
+            dst = dst.add(2);
+
+            // Remaining `count - 1` opens each have the preceding array as parent with 1 child.
+            let mut i = 1usize;
+            while i + 4 <= count {
+                let f0 = (u64::from(idx.wrapping_add(i as u32 - 1)) << 32) | 1;
+                let f1 = (u64::from(idx.wrapping_add(i as u32)) << 32) | 1;
+                let f2 = (u64::from(idx.wrapping_add(i as u32 + 1)) << 32) | 1;
+                let f3 = (u64::from(idx.wrapping_add(i as u32 + 2)) << 32) | 1;
+                (*frames.add(i)).write(f0);
+                (*frames.add(i + 1)).write(f1);
+                (*frames.add(i + 2)).write(f2);
+                (*frames.add(i + 3)).write(f3);
+
+                let lo = start_off + i as u64;
                 dst.write(lo);
                 dst.add(1).write(hi);
-                out = out.add(1);
-                idx = idx.wrapping_add(1);
+                dst.add(2).write(lo + 1);
+                dst.add(3).write(hi);
+                dst.add(4).write(lo + 2);
+                dst.add(5).write(hi);
+                dst.add(6).write(lo + 3);
+                dst.add(7).write(hi);
+                dst = dst.add(8);
+                i += 4;
             }
-            if !more || rem == 0 {
-                self.depth = depth;
-                return (TapeRegs { out, top }, SinkAction::Continue);
+            while i < count {
+                (*frames.add(i)).write((u64::from(idx.wrapping_add(i as u32 - 1)) << 32) | 1);
+                dst.write(start_off + i as u64);
+                dst.add(1).write(hi);
+                dst = dst.add(2);
+                i += 1;
             }
+
+            self.depth = depth + count;
+            let new_top = u64::from(idx.wrapping_add(count as u32 - 1)) << 32;
+            (
+                TapeRegs {
+                    out: out.add(count),
+                    top: new_top,
+                },
+                SinkAction::Continue,
+                count,
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn close_array_run(
+        &mut self,
+        regs: TapeRegs,
+        start_off: u64,
+        count: usize,
+    ) -> (TapeRegs, SinkAction, usize) {
+        if count == 0 || self.depth < count || self.depth > INLINE_DEPTH {
+            return default_close_array_run(self, regs, start_off, count);
+        }
+        let (out, mut top, mut depth, base) = (regs.out, regs.top, self.depth, self.base);
+        // SAFETY: `base <= out` in one allocation; `count <= depth <= INLINE_DEPTH`.
+        unsafe {
+            let cur_idx = out.offset_from(base) as u32;
+            let frames = self.frames.as_ptr();
+            let hi_base =
+                (u64::from(NodeKind::Array as u8) << 32) | (u64::from(NodeRole::Value as u8) << 40);
+            let max_ch = u32::from(node_flags::CONTAINER_MAX_CHILDREN);
+            let mut rem = count;
+
+            while rem >= 4 {
+                let t0 = top;
+                let t1 = (*frames.add(depth - 1)).assume_init();
+                let t2 = (*frames.add(depth - 2)).assume_init();
+                let t3 = (*frames.add(depth - 3)).assume_init();
+                let (c0, c1, c2, c3) = (t0 as u32, t1 as u32, t2 as u32, t3 as u32);
+                if (c0 | c1 | c2 | c3) >= max_ch {
+                    break;
+                }
+                let (o0, o1, o2, o3) = (
+                    (t0 >> 32) as u32,
+                    (t1 >> 32) as u32,
+                    (t2 >> 32) as u32,
+                    (t3 >> 32) as u32,
+                );
+                base.add(o0 as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(u64::from(cur_idx - o0) | hi_base | (u64::from(c0) << 48));
+                base.add(o1 as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(u64::from(cur_idx - o1) | hi_base | (u64::from(c1) << 48));
+                base.add(o2 as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(u64::from(cur_idx - o2) | hi_base | (u64::from(c2) << 48));
+                base.add(o3 as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(u64::from(cur_idx - o3) | hi_base | (u64::from(c3) << 48));
+                depth -= 4;
+                top = (*frames.add(depth)).assume_init();
+                rem -= 4;
+            }
+            while rem > 0 {
+                let open_idx = (top >> 32) as u32;
+                let children = top as u32;
+                if children < max_ch {
+                    base.add(open_idx as usize).cast::<u64>().add(1).write(
+                        u64::from(cur_idx - open_idx) | hi_base | (u64::from(children) << 48),
+                    );
+                } else {
+                    let node = &mut *base.add(open_idx as usize);
+                    node.n = cur_idx - open_idx;
+                    node.flags = node_flags::CONTAINER_MAX_CHILDREN;
+                    if !self.push_overflow_count(open_idx, children) {
+                        self.depth = depth;
+                        return (TapeRegs { out, top }, SinkAction::Abort, count - rem + 1);
+                    }
+                }
+                depth -= 1;
+                top = (*frames.add(depth)).assume_init();
+                rem -= 1;
+            }
+            self.depth = depth;
+            (TapeRegs { out, top }, SinkAction::Continue, count)
         }
     }
 

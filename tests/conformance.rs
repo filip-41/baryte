@@ -9,8 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use baryte::formats::json::{
-    ParseOptions, build, build_with_tier, parse_with_tier, validate_with_tier,
+    ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
+    build_with_tier, parse_with_tier, validate_parallel, validate_parallel_with_tier_and_chunk,
+    validate_with_options, validate_with_tier,
 };
+use baryte::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
 use baryte::kern::IsaTier;
 use baryte::model::{
     DEFAULT_MAX_DEPTH, DemandSink, INLINE_DEPTH, NodeKind, NodeRole, ParseErrorKind, SinkAction,
@@ -637,4 +640,263 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
     )
     .unwrap_err();
     assert_eq!(err.kind, ParseErrorKind::Cancelled);
+}
+
+#[test]
+fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
+    let pool4 = ThreadPoolExecutor::new(4);
+    let inline = InlineExecutor;
+    let opts = ParseOptions::default();
+    let active_tier = baryte::kern::detect_tier();
+
+    let assert_exact_parity = |src: &[u8], o: ParseOptions, cs: usize, tier: IsaTier| {
+        let ref_v = validate_with_options(src, o);
+        let par_v = validate_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
+        assert_eq!(par_v, ref_v, "validate mismatch cs={cs} tier={tier:?}");
+
+        let ref_b = build_with_options(src, o);
+        let par_b = build_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
+        match (ref_b, par_b) {
+            (Ok(rt), Ok(pt)) => {
+                assert_eq!(
+                    pt.nodes(),
+                    rt.nodes(),
+                    "nodes mismatch cs={cs} tier={tier:?}"
+                );
+                assert_eq!(
+                    pt.root_close(),
+                    rt.root_close(),
+                    "root_close mismatch cs={cs} tier={tier:?}"
+                );
+                for (i, n) in rt.nodes().iter().enumerate() {
+                    if n.is_container() {
+                        assert_eq!(
+                            pt.container_len(i as u32),
+                            rt.container_len(i as u32),
+                            "container_len mismatch at {i} cs={cs} tier={tier:?}"
+                        );
+                    }
+                }
+            }
+            (Err(re), Err(pe)) => {
+                assert_eq!(pe, re, "build error mismatch cs={cs} tier={tier:?}");
+            }
+            (r, p) => panic!(
+                "build ok/err mismatch cs={cs} tier={tier:?}: ref={:?} par={:?}",
+                r.as_ref().map(|t| t.nodes().len()),
+                p.as_ref().map(|t| t.nodes().len())
+            ),
+        }
+    };
+
+    // 1. Adversarial boundary-straddling tokens across alignments at cs = 64.
+    let boundary_cases: &[&[u8]] = &[
+        b"12345678901234567890",
+        b"-0.123456789e+10",
+        b"01",
+        b"123true",
+        b"true123",
+        b"true",
+        b"false",
+        b"null",
+        b"\"hello \\\" world \\\\ end\"",
+        b"\"\\\\\\\"still string\"",
+        b"\"\\uD83D\\uDE00\"",
+        b"\"\\uD83D\\uD83D\\uDE00\"",
+        b"\"\\uD83D\\u0041\"",
+        b"\"\\u123\"",
+        b"\"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\xA6\x80\"",
+        b"\"bad \xE2\x82\"",
+        b"\"overlong \xC0\xAF\"",
+        b"[1 \"bad\\x\"]",
+        b"{\"bad\\x\": 1}",
+        b"[1 01]",
+        b"[1 [[[]]]]",
+        b"\"unclosed \\x tail",
+        b"\"unclosed \xFF tail",
+        b"\"unclosed \\uD800a tail",
+        b"   ",
+        b"\xEF\xBB\xBF{\"bom\":true}",
+        b"{\"a\":1} trailing",
+    ];
+    for &case in boundary_cases {
+        for pad in [0usize, 1, 58, 59, 60, 61, 62, 63, 64, 65] {
+            let mut buf = vec![b' '; pad];
+            buf.extend_from_slice(case);
+            assert_exact_parity(&buf, opts, 64, active_tier);
+            if active_tier != IsaTier::Portable && (60..=64).contains(&pad) {
+                assert_exact_parity(&buf, opts, 64, IsaTier::Portable);
+            }
+        }
+    }
+
+    // 2. Pathological inputs: deep nesting, max_depth boundary, giant multi-chunk number,
+    //    multi-chunk backslash string, and >65535 overflow ChildCount spanning chunks.
+    let mut deep_ok = vec![b'['; 2_000];
+    deep_ok.extend_from_slice(b"42");
+    deep_ok.extend(std::iter::repeat_n(b']', 2_000));
+    assert_exact_parity(&deep_ok, opts, 64, active_tier);
+    assert_exact_parity(
+        &deep_ok,
+        ParseOptions {
+            max_depth: 500,
+            ..opts
+        },
+        64,
+        active_tier,
+    );
+
+    let mut giant_num = vec![b'1'; 256];
+    giant_num[128] = b'.';
+    assert_exact_parity(&giant_num, opts, 64, active_tier);
+
+    // > 64 B valid number straddling a chunk boundary (exercises unbounded lookback to plans[c-1].start).
+    let mut long_straddle_num = vec![b' '; 56];
+    long_straddle_num.extend_from_slice(b"[1.");
+    long_straddle_num.extend(std::iter::repeat_n(b'0', 72));
+    long_straddle_num.extend_from_slice(b", 1, 2]");
+    assert_exact_parity(&long_straddle_num, opts, 128, active_tier);
+
+    // Single-chunk `all_scalar` number followed by non-`all_scalar` chunk with invalid trailing bytes.
+    let mut all_scalar_bad_root = vec![b'1'; 64];
+    all_scalar_bad_root.extend_from_slice(b"0abc  ");
+    assert_exact_parity(&all_scalar_bad_root, opts, 64, active_tier);
+
+    let mut all_scalar_bad_arr = vec![b'['];
+    all_scalar_bad_arr.extend(std::iter::repeat_n(b' ', 63));
+    all_scalar_bad_arr.extend(std::iter::repeat_n(b'1', 64));
+    all_scalar_bad_arr.extend_from_slice(b"0true]");
+    assert_exact_parity(&all_scalar_bad_arr, opts, 64, active_tier);
+
+    // `GiantNumStart` inside a local container opened from a locked outer array (child count = 4).
+    let mut locked_giant = Vec::new();
+    locked_giant.push(b'[');
+    locked_giant.push(b'0');
+    locked_giant.extend(std::iter::repeat_n(b' ', 62)); // chunk 0 ends at 64
+    locked_giant.extend_from_slice(b", 1, 2, [1");
+    locked_giant.extend(std::iter::repeat_n(b'0', 54)); // chunk 1 ends at 128
+    locked_giant.extend(std::iter::repeat_n(b'0', 64)); // chunk 2 all_scalar
+    locked_giant.extend_from_slice(b"0]]");
+    assert_exact_parity(&locked_giant, opts, 64, active_tier);
+
+    // `<= 18`-digit integer straddling into a short `all_scalar` final chunk (exact `INT_FAST` parity).
+    let mut short_int_giant = vec![b' '; 58];
+    short_int_giant.extend_from_slice(b"123456789012"); // 6 bytes in chunk 0, 6 bytes all_scalar chunk 1
+    assert_exact_parity(&short_int_giant, opts, 64, active_tier);
+
+    // Huge `max_depth` (`i32::MAX`, `usize::MAX`) must never wrap negative in depth checking.
+    for huge_depth in [i32::MAX as usize, usize::MAX] {
+        assert_exact_parity(
+            &deep_ok,
+            ParseOptions {
+                max_depth: huge_depth,
+                ..opts
+            },
+            64,
+            active_tier,
+        );
+    }
+
+    // Huge `chunk_size` clamped cleanly without arithmetic overflow or OOM.
+    for huge_cs in [1usize << 40, usize::MAX] {
+        assert_exact_parity(b"[1,2,3]", opts, huge_cs, active_tier);
+    }
+
+    // Multi-block escaped + UTF-8 string exercising `validate_block_by_mask` and tail zero-init.
+    let mut multi_esc = Vec::from(&b"[\""[..]);
+    for _ in 0..8 {
+        multi_esc.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaa\\nbbbbbbbbbbbbbbbbbbbb\\u00e9");
+    }
+    multi_esc.extend_from_slice(b"\"]");
+    assert_exact_parity(&multi_esc, opts, 128, active_tier);
+
+    let mut bs_str = Vec::with_capacity(300);
+    bs_str.push(b'"');
+    bs_str.extend(std::iter::repeat_n(b'\\', 256));
+    bs_str.push(b'"');
+    assert_exact_parity(&bs_str, opts, 64, active_tier);
+
+    let mut big_arr = Vec::with_capacity(140_000);
+    big_arr.push(b'[');
+    for i in 0..70_000u32 {
+        if i > 0 {
+            big_arr.push(b',');
+        }
+        big_arr.push(b'1');
+    }
+    big_arr.push(b']');
+    assert_exact_parity(&big_arr, opts, 4096, active_tier);
+
+    // 3. Public `validate_parallel` / `build_parallel` gating + `allow_trailing` + `allow_bom`.
+    let trailing = b"{\"a\":1} {\"b\":2}";
+    let trailing_opts = ParseOptions {
+        allow_trailing: true,
+        ..opts
+    };
+    assert!(validate_parallel(trailing, trailing_opts, &pool4, &NeverCancel).is_ok());
+    let tp = build_parallel(trailing, trailing_opts, &pool4, &NeverCancel).unwrap();
+    assert_eq!(tp.root_close(), 7);
+
+    let bom_off = ParseOptions {
+        allow_bom: false,
+        ..opts
+    };
+    assert_exact_parity(b"\xEF\xBB\xBF{}", bom_off, 64, active_tier);
+
+    // 4. All 318 JSONTestSuite cases when sibling `stury` repo is present.
+    let jts_dir = stury_root().join("test/fixtures/json_test_suite");
+    if jts_dir.is_dir() {
+        let mut count = 0usize;
+        let mut entries: Vec<_> = fs::read_dir(&jts_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let data = fs::read(&p).unwrap();
+            assert_exact_parity(&data, opts, 64, active_tier);
+            if data.len() > 64 {
+                let _ = validate_parallel_with_tier_and_chunk(
+                    &data,
+                    opts,
+                    &inline,
+                    &NeverCancel,
+                    active_tier,
+                    128,
+                );
+            }
+            count += 1;
+        }
+        assert!(count >= 300, "expected full JSONTestSuite, saw {count}");
+    }
+
+    // 5. Real fixtures when sibling `stury` repo is present.
+    let fixtures_dir = stury_root().join("bench/fixtures");
+    if fixtures_dir.is_dir() {
+        for rel in [
+            "corpus/twitter.json",
+            "corpus/citm_catalog.json",
+            "corpus/canada.json",
+            "logs.json",
+            "documents.json",
+            "wide.json",
+            "nested.json",
+            "deep.json",
+            "escape.json",
+            "utf8.json",
+            "longtext.json",
+            "pretty.json",
+        ] {
+            let p = fixtures_dir.join(rel);
+            if let Ok(data) = fs::read(&p) {
+                let ref_t = build(&data).unwrap();
+                validate_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
+                let par_t = build_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
+                assert_eq!(par_t.nodes(), ref_t.nodes(), "fixture {rel}");
+                assert_eq!(par_t.root_close(), ref_t.root_close(), "fixture {rel}");
+            }
+        }
+    }
 }

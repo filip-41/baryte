@@ -14,9 +14,9 @@ const SLOT_SLEEPING: u8 = 3;
 #[cfg(not(miri))]
 const WORKER_SPIN_MICROS: u64 = 200;
 
-/// Cache-line-isolated per-worker handoff slot. Hot bursts stay purely atomic with zero
-/// mutex/condvar traffic; workers park on their private `Condvar` after spinning briefly.
-#[repr(align(64))]
+/// 128-byte cache-line-isolated per-worker handoff slot (prevents Apple Silicon 128 B and x86 64 B
+/// false sharing). Hot bursts stay purely atomic; workers park on `wake_cv` after brief spinning.
+#[repr(align(128))]
 struct WorkerSlot {
     state: AtomicU8,
     wake_mu: Mutex<()>,
@@ -33,13 +33,25 @@ impl WorkerSlot {
     }
 }
 
+#[repr(align(128))]
+struct PaddedCounter(AtomicUsize);
+
+impl core::ops::Deref for PaddedCounter {
+    type Target = AtomicUsize;
+    #[inline(always)]
+    fn deref(&self) -> &AtomicUsize {
+        &self.0
+    }
+}
+
 struct Shared {
     slots: Box<[WorkerSlot]>,
     // Type-erased `&(dyn Fn(usize, usize) + Sync)` valid strictly while `remaining > 0`
     // and `run_parallel` has not yet passed its completion barrier (including on unwind).
     task_ptr: AtomicPtr<()>,
     active_workers: AtomicUsize,
-    remaining: AtomicUsize,
+    // Isolated onto its own 128 B cache line so worker `fetch_sub` never invalidates `task_ptr`.
+    remaining: PaddedCounter,
     caller_sleeping: AtomicBool,
     caller_mu: Mutex<()>,
     caller_cv: Condvar,
@@ -59,7 +71,7 @@ impl Shared {
             slots,
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             active_workers: AtomicUsize::new(0),
-            remaining: AtomicUsize::new(0),
+            remaining: PaddedCounter(AtomicUsize::new(0)),
             caller_sleeping: AtomicBool::new(false),
             caller_mu: Mutex::new(()),
             caller_cv: Condvar::new(),

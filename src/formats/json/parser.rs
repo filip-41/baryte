@@ -449,6 +449,28 @@ pub(super) unsafe fn run_member_run_impl<S: DemandSink, T: ParserTier>(
                 regs = vnr;
                 check_val_act!(vact, vnp, true, ParseErrorKind::UnexpectedByte);
                 p = vnp;
+            } else if vb == b't' || vb == b'f' || vb == b'n' {
+                let (vnp, kind) = match scan_literal_ptr(p, end) {
+                    Ok(v) => v,
+                    Err((ep, kind)) => {
+                        return (
+                            p,
+                            m,
+                            ind,
+                            regs,
+                            MemberRunExit::Err(ParseError::new(
+                                ep.offset_from(base) as usize,
+                                kind,
+                            )),
+                        );
+                    }
+                };
+                let lo = p.offset_from(base) as u64;
+                let llen = vnp.offset_from(p) as u32;
+                let (r3, vact) = sink.on_scalar(regs, lo, llen, kind, NodeRole::Value, 0);
+                regs = r3;
+                check_val_act!(vact, vnp, false, ParseErrorKind::InvalidLiteral);
+                p = vnp;
             } else {
                 p = skip_ws_after_colon::<T>(p, end);
                 return (p, m, ind, regs, MemberRunExit::Value);
@@ -496,6 +518,27 @@ pub(super) unsafe fn run_member_run_impl<S: DemandSink, T: ParserTier>(
     }
 }
 
+/// Counts consecutive `b'['` bytes starting at `p`, up to `limit` (using 8-byte SWAR).
+#[inline(always)]
+unsafe fn count_open_brackets(p: *const u8, limit: usize) -> usize {
+    const ALL_OPEN: u64 = 0x5B5B_5B5B_5B5B_5B5B;
+    let mut n = 0usize;
+    // SAFETY: Caller guarantees `limit` readable bytes at `p`.
+    unsafe {
+        while n + 8 <= limit {
+            let diff = u64::from_le(p.add(n).cast::<u64>().read_unaligned()) ^ ALL_OPEN;
+            if diff != 0 {
+                return n + (diff.trailing_zeros() >> 3) as usize;
+            }
+            n += 8;
+        }
+        while n < limit && *p.add(n) == b'[' {
+            n += 1;
+        }
+    }
+    n
+}
+
 /// Dedicated out-of-line tight loop for consecutive array opens (`[[[[`) within `fast_depth`.
 /// Passes/returns `S::Regs` by value so `parse_core_body` never spills `TapeRegs` to the stack.
 #[inline(never)]
@@ -513,27 +556,21 @@ unsafe fn run_open_run<S: DemandSink>(
     // SAFETY: Caller guarantees `base <= p < end`, `*p == b'['`, `depth < fast_depth <= INLINE_DEPTH`,
     // and `stacks.stack[depth]` already stores the outer parent close byte.
     unsafe {
-        let mut cur_p = p;
-        let mut cur_depth = depth;
-        let mut last_p = p;
-        let max_opens = fast_depth - depth;
-        let (regs, act) = sink.open_inline_run(regs, max_opens, || {
-            last_p = cur_p;
-            let off = cur_p.offset_from(base) as u64;
-            let np = cur_p.add(1);
-            let nd = cur_depth + 1;
-            let more = np < end && *np == b'[' && nd < fast_depth;
-            if more {
-                stacks.stack.get_unchecked_mut(nd).write(b']');
-                cur_p = np;
-                cur_depth = nd;
-            }
-            (off, NodeKind::Array, NodeRole::Value, more)
-        });
-        if act == SinkAction::Abort {
-            return (last_p, pack_dk(cur_depth + 1, false), regs, act);
+        let limit = (fast_depth - depth).min(end.offset_from(p) as usize);
+        let count = count_open_brackets(p, limit);
+        debug_assert!(count >= 1);
+        if count > 1 {
+            core::ptr::write_bytes(
+                stacks.stack.as_mut_ptr().add(depth + 1).cast::<u8>(),
+                b']',
+                count - 1,
+            );
         }
-        (last_p.add(1), pack_dk(cur_depth + 1, false), regs, act)
+        let (regs, act, done) = sink.open_array_run(regs, p.offset_from(base) as u64, count);
+        if act == SinkAction::Abort {
+            return (p.add(done - 1), pack_dk(depth + done, false), regs, act);
+        }
+        (p.add(done), pack_dk(depth + done, false), regs, act)
     }
 }
 
@@ -549,14 +586,44 @@ unsafe fn run_close_run<S: DemandSink>(
     mut m: usize,
     stacks: &ParseStacks,
     sink: &mut S,
-    regs: S::Regs,
+    mut regs: S::Regs,
 ) -> (*const u8, usize, usize, S::Regs, SinkAction) {
+    const ALL_CLOSE: u64 = 0x5D5D_5D5D_5D5D_5D5D;
     // SAFETY: Caller guarantees `base <= p < end`, `1 <= dk_depth(dk) <= INLINE_DEPTH`, and
     // `*p == dk_close_byte(dk)`.
     unsafe {
         let mut cur_p = p;
         let mut depth = dk_depth(dk);
         let mut close_ch = dk_close_byte(dk);
+
+        if close_ch == b']' && depth >= 8 && end.offset_from(cur_p) >= 8 {
+            let mut run = 0usize;
+            while depth - run >= 8 && end.offset_from(cur_p.add(run)) >= 8 {
+                let pw = cur_p.add(run).cast::<u64>().read_unaligned();
+                let sw = stacks
+                    .stack
+                    .as_ptr()
+                    .add(depth - run - 8)
+                    .cast::<u64>()
+                    .read_unaligned();
+                if (pw ^ ALL_CLOSE) | (sw ^ ALL_CLOSE) != 0 {
+                    break;
+                }
+                run += 8;
+            }
+            if run > 0 {
+                let (r2, act, done) =
+                    sink.close_array_run(regs, cur_p.offset_from(base) as u64, run);
+                regs = r2;
+                cur_p = cur_p.add(done);
+                depth -= done;
+                close_ch = b']';
+                if act != SinkAction::Continue || depth == 0 || cur_p >= end || *cur_p != b']' {
+                    return (cur_p, dk_from_parent(depth, close_ch), m, regs, act);
+                }
+            }
+        }
+
         let (regs, act) = sink.close_inline_run(regs, || {
             let off = cur_p.offset_from(base) as u64;
             let is_obj = is_obj_close(close_ch);
@@ -1227,10 +1294,18 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                         stacks.stack.get_unchecked_mut(depth).write(parent_byte);
                         depth += 1;
                         p = p.add(1);
-                        while p < end && *p == b'[' && depth < fast_depth {
-                            stacks.stack.get_unchecked_mut(depth).write(b']');
-                            depth += 1;
-                            p = p.add(1);
+                        if p < end && *p == b'[' && depth < fast_depth {
+                            let count = count_open_brackets(
+                                p,
+                                (fast_depth - depth).min(end.offset_from(p) as usize),
+                            );
+                            core::ptr::write_bytes(
+                                stacks.stack.as_mut_ptr().add(depth).cast::<u8>(),
+                                b']',
+                                count,
+                            );
+                            depth += count;
+                            p = p.add(count);
                         }
                         dk = pack_dk(depth, false);
                     } else if !S::CAN_SKIP

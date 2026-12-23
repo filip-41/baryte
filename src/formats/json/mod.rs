@@ -13,6 +13,19 @@
 //! assert_eq!(tape.container_len(0), Some(2));
 //! ```
 //!
+//! Validate or build a large single JSON document in parallel across a caller-owned
+//! [`Executor`](crate::host::Executor):
+//!
+//! ```
+//! use baryte::formats::json::{ParseOptions, build_parallel, validate_parallel};
+//! use baryte::host::{InlineExecutor, NeverCancel};
+//!
+//! let src = br#"{"items": [1, 2, 3], "ok": true}"#;
+//! validate_parallel(src, ParseOptions::default(), &InlineExecutor, &NeverCancel).unwrap();
+//! let tape = build_parallel(src, ParseOptions::default(), &InlineExecutor, &NeverCancel).unwrap();
+//! assert_eq!(tape.container_len(0), Some(2));
+//! ```
+//!
 //! Validate an NDJSON stream:
 //!
 //! ```
@@ -34,6 +47,7 @@ mod common;
 mod gaps;
 mod ndjson;
 mod numblocks;
+mod parallel;
 mod parser;
 mod scan;
 mod skip;
@@ -46,6 +60,9 @@ pub use ndjson::{
 };
 #[doc(hidden)]
 pub use ndjson::{process_stream_with_tier, validate_stream_with_tier};
+pub use parallel::{build_parallel, validate_parallel};
+#[doc(hidden)]
+pub use parallel::{build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk};
 pub use parser::{
     build, build_with_options, parse, parse_with_options, validate, validate_with_options,
 };
@@ -831,5 +848,89 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st_lim.emitted, 11);
+    }
+
+    #[test]
+    fn miri_covers_parallel_single_doc_validate_build_and_errors() {
+        use crate::host::{AtomicCancelToken, InlineExecutor, NeverCancel};
+
+        let opts = ParseOptions::default();
+        let exec = InlineExecutor;
+
+        // Multi-chunk doc with nested arrays (`[[[[...]]]]`), objects, escapes, UTF-8, numbers,
+        // and literals so `DisjointBuf`, `ParallelTapeBuf`, `LocalStack` SWAR runs, and Phase 2B
+        // cross-chunk reconciliation all run under Miri (both `std` and `no_std + fmt-json`).
+        let mut doc = alloc::vec::Vec::new();
+        doc.extend_from_slice(
+            r#"{"arr":[[[[[[[[[[[1,2,3,4,5,6,7,8,9,10]]]]]]]]]]],"s":"caf\u00e9 \uD83D\uDE00 \"hi\"","u":"zażółć gęślą jaźń","m":{"a":true,"b":false,"c":null,"d":-12.5e+2},"big":"#
+                .as_bytes(),
+        );
+        doc.extend(core::iter::repeat_n(b'9', 80));
+        doc.push(b'}');
+
+        let ref_tape = build(&doc).unwrap();
+        for cs in [64usize, 128] {
+            for tier in [IsaTier::Portable, crate::kern::detect_tier()] {
+                validate_parallel_with_tier_and_chunk(&doc, opts, &exec, &NeverCancel, tier, cs)
+                    .unwrap();
+                let par_tape =
+                    build_parallel_with_tier_and_chunk(&doc, opts, &exec, &NeverCancel, tier, cs)
+                        .unwrap();
+                assert_eq!(par_tape.nodes(), ref_tape.nodes());
+                assert_eq!(par_tape.root_close(), ref_tape.root_close());
+            }
+        }
+
+        // First-error precedence invariants + depth limit + cancellation.
+        let bad = br#"[1 "bad\x"]"#;
+        let ref_err = validate(bad).unwrap_err();
+        let par_err = validate_parallel_with_tier_and_chunk(
+            bad,
+            opts,
+            &exec,
+            &NeverCancel,
+            IsaTier::Portable,
+            64,
+        )
+        .unwrap_err();
+        assert_eq!(par_err, ref_err);
+
+        let cancel = AtomicCancelToken::new();
+        cancel.cancel();
+        let c_err = validate_parallel(&doc, opts, &exec, &cancel).unwrap_err();
+        assert_eq!(c_err.kind, ParseErrorKind::Cancelled);
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn miri_covers_parallel_single_doc_multithreaded() {
+        use crate::host::{NeverCancel, ThreadPoolExecutor};
+
+        let mut doc = alloc::vec::Vec::from(&b"["[..]);
+        for i in 0..40 {
+            if i > 0 {
+                doc.push(b',');
+            }
+            doc.extend_from_slice(
+                alloc::format!(
+                    "{{\"id\":{i},\"nested\":[[[[[[[[[{i}]]]]]]]]],\"s\":\"v\\n{i} é\"}}"
+                )
+                .as_bytes(),
+            );
+        }
+        doc.push(b']');
+        let ref_tape = build(&doc).unwrap();
+        let pool = ThreadPoolExecutor::new(2);
+        let par_tape = build_parallel_with_tier_and_chunk(
+            &doc,
+            ParseOptions::default(),
+            &pool,
+            &NeverCancel,
+            IsaTier::Portable,
+            64,
+        )
+        .unwrap();
+        assert_eq!(par_tape.nodes(), ref_tape.nodes());
+        assert_eq!(par_tape.root_close(), ref_tape.root_close());
     }
 }

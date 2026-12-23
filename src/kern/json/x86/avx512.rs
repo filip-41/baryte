@@ -1,11 +1,13 @@
 use core::arch::x86_64::*;
+use core::mem::MaybeUninit;
 
-use super::X86V4;
 use super::avx2::scan_utf8_string_loop_avx2;
 use super::sse::{scan_non_ws_16_sse, scan_string_16_sse};
+use super::{X86V3, X86V4};
 use crate::kern::json::{
-    ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U, EscapedState, JsonKernel,
-    ScanEscaped64, Utf8Scan, escaped_mask, eval_u_escape_masks, finish_escaped_block, memchr_tail,
+    BlockMasks, ChunkSummary, ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U,
+    EscapedState, JsonKernel, ScanEscaped64, Utf8Scan, escaped_mask, eval_u_escape_masks,
+    finish_escaped_block, memchr_tail,
 };
 
 impl JsonKernel for X86V4 {
@@ -219,5 +221,34 @@ impl JsonKernel for X86V4 {
             }
         }
         memchr_tail(src, i, delim)
+    }
+
+    #[inline]
+    #[target_feature(
+        enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq,avx512f,avx512cd,avx512bw,avx512vl,avx512dq,avx512vbmi,vpclmulqdq"
+    )]
+    unsafe fn scan_parallel_chunk<const BUILD: bool>(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        doc_start: usize,
+        is_last_chunk: bool,
+        init_esc_in: u64,
+        out_masks: &mut [MaybeUninit<BlockMasks>],
+        out_bs_ctrl_bits: &mut [u64],
+    ) -> ChunkSummary {
+        // SAFETY: `X86V4` is a strict superset of `X86V3`.
+        unsafe {
+            X86V3::scan_parallel_chunk::<BUILD>(
+                src,
+                chunk_start,
+                chunk_end,
+                doc_start,
+                is_last_chunk,
+                init_esc_in,
+                out_masks,
+                out_bs_ctrl_bits,
+            )
+        }
     }
 }

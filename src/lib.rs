@@ -1,8 +1,9 @@
 //! High-performance structured data parsing and streaming library.
 //!
 //! `baryte` provides strict RFC 8259 JSON validation, zero-copy flat-tape document building
-//! ([`model::TreeTape`]), custom streaming sinks ([`model::DemandSink`]), and parallel NDJSON /
-//! RFC 7464 / concatenated stream processing.
+//! ([`model::TreeTape`]), parallel single-document JSON validation and tape building, custom
+//! streaming sinks ([`model::DemandSink`]), and parallel NDJSON / RFC 7464 / concatenated stream
+//! processing.
 //!
 //! The crate is `no_std + alloc` compatible (disable default features and enable `fmt-json` as
 //! needed), contains no global mutable state, and takes concurrency and cancellation capabilities

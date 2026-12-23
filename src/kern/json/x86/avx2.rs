@@ -1,12 +1,14 @@
 use core::arch::x86_64::*;
+use core::mem::MaybeUninit;
 
 use super::X86V3;
 use super::sse::{scan_non_ws_16_sse, scan_string_16_sse};
 use crate::kern::json::{
-    ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U, EscapedState, JsonKernel,
-    KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK, ScanEscaped64, Utf8Scan,
-    escaped_mask, eval_u_escape_masks, find_utf8_tail_stop, finish_escaped_block, memchr_tail,
-    scan_utf8_string_loop_scalar,
+    BlockMasks, ChunkSummary, ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U,
+    EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
+    PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, escaped_mask,
+    eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop, finish_escaped_block,
+    load_par_block_ptr, memchr_tail, scan_utf8_string_loop_scalar,
 };
 
 #[inline]
@@ -272,15 +274,17 @@ unsafe fn scan_escaped_string_64_avx2(p: *const u8, end: *const u8) -> ScanEscap
 
             let letter = tst2(c0, c1, v_let_u);
             let u = tst2(c0, c1, v_u) & escaped;
-            let hex = tst2(c0, c1, v_hex);
-            let d = tst2(c0, c1, v_d);
 
-            let digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
-            let mut esc_bad = (escaped & !letter) | (digits & !hex) | ((u >> 60) << 60);
+            let mut esc_bad = escaped & !letter;
+            let mut digits = 0u64;
             let mut non_ascii_u = 0u64;
             let mut high = 0u64;
 
             if u != 0 {
+                let hex = tst2(c0, c1, v_hex);
+                let d = tst2(c0, c1, v_d);
+                digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
+                esc_bad |= (digits & !hex) | ((u >> 60) << 60);
                 let b0 = _mm256_or_si256(v0, v_or20);
                 let b1 = _mm256_or_si256(v1, v_or20);
                 let lt8 = pack64_avx2(_mm256_cmpgt_epi8(v_8, b0), _mm256_cmpgt_epi8(v_8, b1));
@@ -462,5 +466,174 @@ impl JsonKernel for X86V3 {
             }
         }
         memchr_tail(src, i, delim)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    unsafe fn scan_parallel_chunk<const BUILD: bool>(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        doc_start: usize,
+        is_last_chunk: bool,
+        init_esc_in: u64,
+        out_masks: &mut [MaybeUninit<BlockMasks>],
+        out_bs_ctrl_bits: &mut [u64],
+    ) -> ChunkSummary {
+        let chunk_len = chunk_end - chunk_start;
+        let num_blocks = chunk_len.div_ceil(64);
+        debug_assert_eq!(out_masks.len(), num_blocks);
+
+        // SAFETY: All static LUTs are 16 bytes; all loads are bounds-checked against `chunk_end`.
+        unsafe {
+            let lo16 = _mm_loadu_si128(PAR_CLS_LO_LUT.as_ptr().cast());
+            let hi16 = _mm_loadu_si128(PAR_CLS_HI_LUT.as_ptr().cast());
+            let lo_lut = _mm256_broadcastsi128_si256(lo16);
+            let hi_lut = _mm256_broadcastsi128_si256(hi16);
+            let bh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast()));
+            let bl = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast()));
+            let oh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast()));
+            let mask_0f = _mm256_set1_epi8(0x0F);
+            let zero = _mm256_setzero_si256();
+            let v20 = _mm256_set1_epi8(0x20);
+            let v1f = _mm256_set1_epi8(0x1F);
+            let v_st_other = _mm256_set1_epi8(0x38);
+            let v_st_all = _mm256_set1_epi8(0x3C);
+            let v_ws = _mm256_set1_epi8(0x03);
+            let all_ones_128 = _mm_set1_epi8(-1);
+
+            let mut kl_prev = zero;
+            let mut kl_prev_lead = zero;
+            let mut prev_has_hi = false;
+            if let Some(pre) = fill_prechunk_utf8_tail::<32>(src, chunk_start, doc_start) {
+                prev_has_hi = true;
+                kl_prev = _mm256_loadu_si256(pre.as_ptr().cast());
+                let prev_hi = _mm256_permute2x128_si256::<0x21>(zero, kl_prev);
+                let p1 = _mm256_alignr_epi8::<15>(kl_prev, prev_hi);
+                kl_prev_lead = _mm256_or_si256(
+                    _mm256_subs_epu8(kl_prev, _mm256_set1_epi8((0xE0u8 - 0x80u8) as i8)),
+                    _mm256_subs_epu8(p1, _mm256_set1_epi8((0xF0u8 - 0x80u8) as i8)),
+                );
+            }
+            let mut kl_err_acc = zero;
+            let mut acc = ParChunkAcc::<BUILD>::new(chunk_len, init_esc_in);
+            let base_ptr = src.as_ptr().add(chunk_start);
+            let full_blocks = chunk_len / 64;
+            let mut pad_buf = [b' '; 64];
+
+            for b_idx in 0..num_blocks {
+                let (blk_ptr, valid_len, is_partial) =
+                    load_par_block_ptr(base_ptr, chunk_len, full_blocks, b_idx, &mut pad_buf);
+
+                let v0 = _mm256_loadu_si256(blk_ptr.cast());
+                let v1 = _mm256_loadu_si256(blk_ptr.add(32).cast());
+
+                macro_rules! cls32 {
+                    ($v:expr) => {
+                        _mm256_and_si256(
+                            _mm256_shuffle_epi8(lo_lut, _mm256_and_si256($v, mask_0f)),
+                            _mm256_shuffle_epi8(
+                                hi_lut,
+                                _mm256_and_si256(_mm256_srli_epi16::<4>($v), mask_0f),
+                            ),
+                        )
+                    };
+                }
+                let c0 = cls32!(v0);
+                let c1 = cls32!(v1);
+
+                let bs = pack64_avx2(c0, c1);
+                let qt = pack64_avx2(_mm256_slli_epi16::<1>(c0), _mm256_slli_epi16::<1>(c1));
+                let (op, st_other) = if BUILD {
+                    (
+                        pack64_avx2(_mm256_slli_epi16::<5>(c0), _mm256_slli_epi16::<5>(c1)),
+                        pack64_avx2(
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_st_other), zero),
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_st_other), zero),
+                        ),
+                    )
+                } else {
+                    (
+                        pack64_avx2(
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_st_all), zero),
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_st_all), zero),
+                        ),
+                        0,
+                    )
+                };
+                let ws = pack64_avx2(
+                    _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_ws), zero),
+                    _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_ws), zero),
+                );
+                let ctl_or_hi = pack64_avx2(_mm256_cmpgt_epi8(v20, v0), _mm256_cmpgt_epi8(v20, v1));
+                let special = ctl_or_hi | bs;
+
+                let has_hi = if (ctl_or_hi & !ws) != 0 {
+                    _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) != 0
+                } else {
+                    false
+                };
+                if has_hi || prev_has_hi {
+                    let (e0, l0) = kl_step_32_avx2(kl_prev, kl_prev_lead, v0, bh, bl, oh);
+                    if has_hi {
+                        let (e1, l1) = kl_step_32_avx2(v0, l0, v1, bh, bl, oh);
+                        kl_err_acc = _mm256_or_si256(kl_err_acc, _mm256_or_si256(e0, e1));
+                        kl_prev = v1;
+                        kl_prev_lead = l1;
+                        prev_has_hi = _mm256_movemask_epi8(v1) != 0;
+                    } else {
+                        kl_err_acc = _mm256_or_si256(kl_err_acc, e0);
+                        kl_prev = zero;
+                        kl_prev_lead = zero;
+                        prev_has_hi = false;
+                    }
+                }
+
+                let has_bs_ctrl = if special == 0 {
+                    false
+                } else if !has_hi || bs != 0 || (ctl_or_hi & ws) != 0 {
+                    true
+                } else {
+                    let bc0 = _mm256_cmpeq_epi8(_mm256_subs_epu8(v0, v1f), zero);
+                    let bc1 = _mm256_cmpeq_epi8(_mm256_subs_epu8(v1, v1f), zero);
+                    _mm256_movemask_epi8(_mm256_or_si256(bc0, bc1)) != 0
+                };
+
+                acc.push_block(
+                    b_idx,
+                    valid_len,
+                    is_partial,
+                    bs,
+                    qt,
+                    op,
+                    st_other,
+                    ws,
+                    special,
+                    has_bs_ctrl,
+                    |x| {
+                        _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0x00>(
+                            _mm_cvtsi64_si128(x as i64),
+                            all_ones_128,
+                        )) as u64
+                    },
+                    out_masks,
+                    out_bs_ctrl_bits,
+                );
+            }
+
+            if is_last_chunk && prev_has_hi {
+                let lim = _mm_loadu_si128(KL_OPEN_LIMIT.as_ptr().cast());
+                let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(kl_prev), lim);
+                kl_err_acc = _mm256_or_si256(kl_err_acc, _mm256_zextsi128_si256(open));
+            }
+            acc.finish(
+                src,
+                chunk_start,
+                chunk_end,
+                num_blocks,
+                _mm256_testz_si256(kl_err_acc, kl_err_acc) == 0,
+                out_bs_ctrl_bits,
+            )
+        }
     }
 }

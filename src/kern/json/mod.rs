@@ -5,16 +5,35 @@
 
 #[cfg(target_arch = "aarch64")]
 mod neon;
+mod par_scan;
 mod portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+use core::mem::MaybeUninit;
+
 use crate::kern::{IsaTier, detect_tier};
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use neon::Arm64Neon;
+#[cfg(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", not(all(target_feature = "aes", not(miri))))
+))]
+use par_scan::prefix_xor_portable;
+use par_scan::scan_parallel_chunk_portable;
+pub(crate) use par_scan::{BlockMasks, ChunkSummary};
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+use par_scan::{
+    PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, fill_prechunk_utf8_tail, load_par_block_ptr,
+};
+#[cfg(feature = "fmt-json")]
+pub(crate) use par_scan::{
+    SUM_ALL_DIGITS, SUM_ALL_SCALAR, SUM_ENDS_SCALAR_0, SUM_ENDS_SCALAR_1, SUM_HAS_BS_OR_CTRL,
+    SUM_KL_UTF8_ERR, SUM_QUOTE_PARITY_0, SUM_STARTS_SCALAR_0,
+};
 pub(crate) use portable::Portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) use wasm::WasmSimd128;
@@ -307,7 +326,6 @@ pub(super) unsafe fn eq_bytes_up_to_16_gpr(a: *const u8, b: *const u8, n: usize)
 }
 
 /// Branchless odd-backslash escape mask over 64 bytes (`prev_odd` carries 0 or 1 across blocks).
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
 #[inline(always)]
 #[must_use]
 pub(crate) const fn escaped_mask(mut slash: u64, prev_odd: &mut u64) -> u64 {
@@ -398,6 +416,79 @@ pub(super) fn memchr_delim_swar(src: &[u8], delim: u8) -> Option<usize> {
     memchr_tail(src, i, delim)
 }
 
+/// Outcome of validating one multi-byte UTF-8 codepoint starting at `p` (`*p >= 0x80`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Utf8Char {
+    /// Valid sequence of length `2..=4` bytes.
+    Ok(usize),
+    /// Valid prefix cut short by `end`.
+    Truncated,
+    /// Ill-formed lead or continuation byte.
+    Invalid,
+}
+
+/// Validates a single non-ASCII UTF-8 codepoint at `p` (`p < end`, `*p >= 0x80`).
+///
+/// # Safety
+/// Caller must ensure `p < end` point into one readable allocation.
+#[inline(always)]
+pub(crate) unsafe fn validate_utf8_char_scalar(p: *const u8, end: *const u8) -> Utf8Char {
+    // SAFETY: Caller guarantees `p < end` in one readable allocation; every offset is guarded by `rem`.
+    unsafe {
+        let rem = end.offset_from(p) as usize;
+        let b0 = *p;
+        if b0 < 0xC2 {
+            Utf8Char::Invalid
+        } else if b0 < 0xE0 {
+            if rem < 2 {
+                return Utf8Char::Truncated;
+            }
+            if (*p.add(1) & 0xC0) != 0x80 {
+                return Utf8Char::Invalid;
+            }
+            Utf8Char::Ok(2)
+        } else if b0 < 0xF0 {
+            if rem < 2 {
+                return Utf8Char::Truncated;
+            }
+            let b1 = *p.add(1);
+            if (b1 & 0xC0) != 0x80 || (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
+                return Utf8Char::Invalid;
+            }
+            if rem < 3 {
+                return Utf8Char::Truncated;
+            }
+            if (*p.add(2) & 0xC0) != 0x80 {
+                return Utf8Char::Invalid;
+            }
+            Utf8Char::Ok(3)
+        } else if b0 < 0xF5 {
+            if rem < 2 {
+                return Utf8Char::Truncated;
+            }
+            let b1 = *p.add(1);
+            if (b1 & 0xC0) != 0x80 || (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) {
+                return Utf8Char::Invalid;
+            }
+            if rem < 3 {
+                return Utf8Char::Truncated;
+            }
+            if (*p.add(2) & 0xC0) != 0x80 {
+                return Utf8Char::Invalid;
+            }
+            if rem < 4 {
+                return Utf8Char::Truncated;
+            }
+            if (*p.add(3) & 0xC0) != 0x80 {
+                return Utf8Char::Invalid;
+            }
+            Utf8Char::Ok(4)
+        } else {
+            Utf8Char::Invalid
+        }
+    }
+}
+
 /// Scalar byte-by-byte UTF-8 validator up to `"`, `\`, `< 0x20`, or `end`.
 /// Distinguishes valid truncated prefixes at EOF (`Utf8Scan::Truncated`) from already ill-formed
 /// prefixes (`Utf8Scan::Invalid(lead_ptr)`).
@@ -424,54 +515,10 @@ pub(crate) unsafe fn scan_utf8_string_loop_scalar(p: *const u8, end: *const u8) 
                 continue;
             }
             saw_non_ascii = true;
-            if b0 < 0xC2 {
-                return Utf8Scan::Invalid(p.add(i));
-            } else if b0 < 0xE0 {
-                if i + 1 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                if (*p.add(i + 1) & 0xC0) != 0x80 {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                i += 2;
-            } else if b0 < 0xF0 {
-                if i + 1 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                let b1 = *p.add(i + 1);
-                if (b1 & 0xC0) != 0x80 || (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                if i + 2 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                if (*p.add(i + 2) & 0xC0) != 0x80 {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                i += 3;
-            } else if b0 < 0xF5 {
-                if i + 1 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                let b1 = *p.add(i + 1);
-                if (b1 & 0xC0) != 0x80 || (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                if i + 2 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                if (*p.add(i + 2) & 0xC0) != 0x80 {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                if i + 3 >= len {
-                    return Utf8Scan::Truncated;
-                }
-                if (*p.add(i + 3) & 0xC0) != 0x80 {
-                    return Utf8Scan::Invalid(p.add(i));
-                }
-                i += 4;
-            } else {
-                return Utf8Scan::Invalid(p.add(i));
+            match validate_utf8_char_scalar(p.add(i), end) {
+                Utf8Char::Ok(step) => i += step,
+                Utf8Char::Truncated => return Utf8Scan::Truncated,
+                Utf8Char::Invalid => return Utf8Scan::Invalid(p.add(i)),
             }
         }
         Utf8Scan::Stop {
@@ -560,40 +607,70 @@ pub(crate) trait JsonKernel {
     /// # Safety
     /// Caller must ensure `K`'s ISA tier is supported.
     unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize>;
+
+    /// Phase 1A 64-byte structural classification, escape carry, quote parity, Keiser-Lemire
+    /// UTF-8 check, and dual 1-slot `TreeTape` node counting for parallel single-document parsing.
+    ///
+    /// # Safety
+    /// Caller must ensure `K`'s ISA tier is supported, `doc_start <= chunk_start <= chunk_end <= src.len()`,
+    /// `out_masks.len() == (chunk_end - chunk_start).div_ceil(64)`, and
+    /// `out_bs_ctrl_bits.len() >= out_masks.len().div_ceil(64)`.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scan_parallel_chunk<const BUILD: bool>(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        doc_start: usize,
+        is_last_chunk: bool,
+        init_esc_in: u64,
+        out_masks: &mut [MaybeUninit<BlockMasks>],
+        out_bs_ctrl_bits: &mut [u64],
+    ) -> ChunkSummary {
+        scan_parallel_chunk_portable::<BUILD>(
+            src,
+            chunk_start,
+            chunk_end,
+            doc_start,
+            is_last_chunk,
+            init_esc_in,
+            out_masks,
+            out_bs_ctrl_bits,
+        )
+    }
 }
 
 macro_rules! call_tier_kernel {
-    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
+    ($tier:expr, $method:ident $(::< $($g:tt),+ >)? ( $($arg:expr),* $(,)? )) => {{
         let tier = $tier;
         #[cfg(target_arch = "aarch64")]
         if tier == IsaTier::Arm64Neon {
             // SAFETY: Caller verified `tier.is_supported()` (or clamped) and satisfies preconditions.
-            return unsafe { Arm64Neon::$method($($arg),*) };
+            return unsafe { Arm64Neon::$method $(::< $($g),+ >)? ($($arg),*) };
         }
         #[cfg(target_arch = "x86_64")]
         match tier {
             IsaTier::X86V4 => {
                 // SAFETY: Caller verified AVX-512 support.
-                return unsafe { X86V4::$method($($arg),*) };
+                return unsafe { X86V4::$method $(::< $($g),+ >)? ($($arg),*) };
             }
             IsaTier::X86V3 => {
                 // SAFETY: Caller verified AVX2 support.
-                return unsafe { X86V3::$method($($arg),*) };
+                return unsafe { X86V3::$method $(::< $($g),+ >)? ($($arg),*) };
             }
             IsaTier::X86V2 => {
                 // SAFETY: Caller verified SSE4.2 support.
-                return unsafe { X86V2::$method($($arg),*) };
+                return unsafe { X86V2::$method $(::< $($g),+ >)? ($($arg),*) };
             }
             _ => {}
         }
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if tier == IsaTier::WasmSimd128 {
             // SAFETY: Compiled with `+simd128`.
-            return unsafe { WasmSimd128::$method($($arg),*) };
+            return unsafe { WasmSimd128::$method $(::< $($g),+ >)? ($($arg),*) };
         }
         let _ = tier;
         // SAFETY: `Portable` requires no ISA extensions.
-        unsafe { Portable::$method($($arg),*) }
+        unsafe { Portable::$method $(::< $($g),+ >)? ($($arg),*) }
     }};
 }
 
@@ -612,6 +689,34 @@ pub fn memchr_delim_with_tier(src: &[u8], delim: u8, tier: IsaTier) -> Option<us
 #[must_use]
 pub fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
     memchr_delim_with_tier(src, delim, detect_tier())
+}
+
+/// Runs Phase 1A structural chunk classification using an explicit [`IsaTier`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn scan_parallel_chunk_with_tier<const BUILD: bool>(
+    tier: IsaTier,
+    src: &[u8],
+    chunk_start: usize,
+    chunk_end: usize,
+    doc_start: usize,
+    is_last_chunk: bool,
+    init_esc_in: u64,
+    out_masks: &mut [MaybeUninit<BlockMasks>],
+    out_bs_ctrl_bits: &mut [u64],
+) -> ChunkSummary {
+    call_tier_kernel!(
+        tier.clamp_supported(),
+        scan_parallel_chunk::<BUILD>(
+            src,
+            chunk_start,
+            chunk_end,
+            doc_start,
+            is_last_chunk,
+            init_esc_in,
+            out_masks,
+            out_bs_ctrl_bits,
+        )
+    )
 }
 
 #[cfg(test)]

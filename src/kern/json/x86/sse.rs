@@ -1,11 +1,14 @@
 use core::arch::x86_64::*;
+use core::mem::MaybeUninit;
 
 use super::X86V2;
 use crate::kern::json::{
-    ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U, EscapedState, JsonKernel,
-    KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK, ScanEscaped64, Utf8Scan,
-    eq_bytes_up_to_16_gpr, escaped_mask, eval_u_escape_masks, find_utf8_tail_stop,
-    finish_escaped_block, memchr_tail, scan_utf8_string_loop_scalar,
+    BlockMasks, ChunkSummary, ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U,
+    EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
+    PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, eq_bytes_up_to_16_gpr,
+    escaped_mask, eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop,
+    finish_escaped_block, load_par_block_ptr, memchr_tail, prefix_xor_portable,
+    scan_utf8_string_loop_scalar,
 };
 
 #[inline]
@@ -350,15 +353,17 @@ unsafe fn scan_escaped_string_64_sse(p: *const u8, end: *const u8) -> ScanEscape
 
             let letter = tst4(c0, c1, c2, c3, v_let_u);
             let u = tst4(c0, c1, c2, c3, v_u) & escaped;
-            let hex = tst4(c0, c1, c2, c3, v_hex);
-            let d = tst4(c0, c1, c2, c3, v_d);
 
-            let digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
-            let mut esc_bad = (escaped & !letter) | (digits & !hex) | ((u >> 60) << 60);
+            let mut esc_bad = escaped & !letter;
+            let mut digits = 0u64;
             let mut non_ascii_u = 0u64;
             let mut high = 0u64;
 
             if u != 0 {
+                let hex = tst4(c0, c1, c2, c3, v_hex);
+                let d = tst4(c0, c1, c2, c3, v_d);
+                digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
+                esc_bad |= (digits & !hex) | ((u >> 60) << 60);
                 let b0 = _mm_or_si128(v0, v_or20);
                 let b1 = _mm_or_si128(v1, v_or20);
                 let b2 = _mm_or_si128(v2, v_or20);
@@ -589,5 +594,195 @@ impl JsonKernel for X86V2 {
             }
         }
         memchr_tail(src, i, delim)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    unsafe fn scan_parallel_chunk<const BUILD: bool>(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        doc_start: usize,
+        is_last_chunk: bool,
+        init_esc_in: u64,
+        out_masks: &mut [MaybeUninit<BlockMasks>],
+        out_bs_ctrl_bits: &mut [u64],
+    ) -> ChunkSummary {
+        let chunk_len = chunk_end - chunk_start;
+        let num_blocks = chunk_len.div_ceil(64);
+        debug_assert_eq!(out_masks.len(), num_blocks);
+
+        // SAFETY: All static LUTs are 16 bytes; all loads are bounds-checked against `chunk_end`.
+        unsafe {
+            let lo_lut = _mm_loadu_si128(PAR_CLS_LO_LUT.as_ptr().cast());
+            let hi_lut = _mm_loadu_si128(PAR_CLS_HI_LUT.as_ptr().cast());
+            let bh = _mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast());
+            let bl = _mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast());
+            let oh = _mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast());
+            let mask_0f = _mm_set1_epi8(0x0F);
+            let zero = _mm_setzero_si128();
+            let v20 = _mm_set1_epi8(0x20);
+            let v1f = _mm_set1_epi8(0x1F);
+            let v_st_other = _mm_set1_epi8(0x38);
+            let v_st_all = _mm_set1_epi8(0x3C);
+            let v_ws = _mm_set1_epi8(0x03);
+
+            let mut kl_prev = zero;
+            let mut kl_prev_lead = zero;
+            let mut prev_has_hi = false;
+            if let Some(pre) = fill_prechunk_utf8_tail::<16>(src, chunk_start, doc_start) {
+                prev_has_hi = true;
+                kl_prev = _mm_loadu_si128(pre.as_ptr().cast());
+                let p1 = _mm_alignr_epi8(kl_prev, zero, 15);
+                kl_prev_lead = _mm_or_si128(
+                    _mm_subs_epu8(kl_prev, _mm_set1_epi8((0xE0u8 - 0x80u8) as i8)),
+                    _mm_subs_epu8(p1, _mm_set1_epi8((0xF0u8 - 0x80u8) as i8)),
+                );
+            }
+            let mut kl_err_acc = zero;
+            let mut acc = ParChunkAcc::<BUILD>::new(chunk_len, init_esc_in);
+            let base_ptr = src.as_ptr().add(chunk_start);
+            let full_blocks = chunk_len / 64;
+            let mut pad_buf = [b' '; 64];
+
+            for b_idx in 0..num_blocks {
+                let (blk_ptr, valid_len, is_partial) =
+                    load_par_block_ptr(base_ptr, chunk_len, full_blocks, b_idx, &mut pad_buf);
+
+                let v0 = _mm_loadu_si128(blk_ptr.cast());
+                let v1 = _mm_loadu_si128(blk_ptr.add(16).cast());
+                let v2 = _mm_loadu_si128(blk_ptr.add(32).cast());
+                let v3 = _mm_loadu_si128(blk_ptr.add(48).cast());
+
+                macro_rules! cls16 {
+                    ($v:expr) => {
+                        _mm_and_si128(
+                            _mm_shuffle_epi8(lo_lut, _mm_and_si128($v, mask_0f)),
+                            _mm_shuffle_epi8(hi_lut, _mm_and_si128(_mm_srli_epi16($v, 4), mask_0f)),
+                        )
+                    };
+                }
+                let c0 = cls16!(v0);
+                let c1 = cls16!(v1);
+                let c2 = cls16!(v2);
+                let c3 = cls16!(v3);
+
+                let bs = pack64_sse(c0, c1, c2, c3);
+                let qt = pack64_sse(
+                    _mm_slli_epi16(c0, 1),
+                    _mm_slli_epi16(c1, 1),
+                    _mm_slli_epi16(c2, 1),
+                    _mm_slli_epi16(c3, 1),
+                );
+                let (op, st_other) = if BUILD {
+                    (
+                        pack64_sse(
+                            _mm_slli_epi16(c0, 5),
+                            _mm_slli_epi16(c1, 5),
+                            _mm_slli_epi16(c2, 5),
+                            _mm_slli_epi16(c3, 5),
+                        ),
+                        pack64_sse(
+                            _mm_cmpgt_epi8(_mm_and_si128(c0, v_st_other), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c1, v_st_other), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c2, v_st_other), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c3, v_st_other), zero),
+                        ),
+                    )
+                } else {
+                    (
+                        pack64_sse(
+                            _mm_cmpgt_epi8(_mm_and_si128(c0, v_st_all), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c1, v_st_all), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c2, v_st_all), zero),
+                            _mm_cmpgt_epi8(_mm_and_si128(c3, v_st_all), zero),
+                        ),
+                        0,
+                    )
+                };
+                let ws = pack64_sse(
+                    _mm_cmpgt_epi8(_mm_and_si128(c0, v_ws), zero),
+                    _mm_cmpgt_epi8(_mm_and_si128(c1, v_ws), zero),
+                    _mm_cmpgt_epi8(_mm_and_si128(c2, v_ws), zero),
+                    _mm_cmpgt_epi8(_mm_and_si128(c3, v_ws), zero),
+                );
+                let ctl_or_hi = pack64_sse(
+                    _mm_cmplt_epi8(v0, v20),
+                    _mm_cmplt_epi8(v1, v20),
+                    _mm_cmplt_epi8(v2, v20),
+                    _mm_cmplt_epi8(v3, v20),
+                );
+                let special = ctl_or_hi | bs;
+
+                let has_hi = if (ctl_or_hi & !ws) != 0 {
+                    let or_all = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                    _mm_movemask_epi8(or_all) != 0
+                } else {
+                    false
+                };
+                if has_hi || prev_has_hi {
+                    let (e0, l0) = kl_step_16_sse(kl_prev, kl_prev_lead, v0, bh, bl, oh);
+                    if has_hi {
+                        let (e1, l1) = kl_step_16_sse(v0, l0, v1, bh, bl, oh);
+                        let (e2, l2) = kl_step_16_sse(v1, l1, v2, bh, bl, oh);
+                        let (e3, l3) = kl_step_16_sse(v2, l2, v3, bh, bl, oh);
+                        kl_err_acc = _mm_or_si128(
+                            kl_err_acc,
+                            _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3)),
+                        );
+                        kl_prev = v3;
+                        kl_prev_lead = l3;
+                        prev_has_hi = _mm_movemask_epi8(v3) != 0;
+                    } else {
+                        kl_err_acc = _mm_or_si128(kl_err_acc, e0);
+                        kl_prev = zero;
+                        kl_prev_lead = zero;
+                        prev_has_hi = false;
+                    }
+                }
+
+                let has_bs_ctrl = if special == 0 {
+                    false
+                } else if !has_hi || bs != 0 || (ctl_or_hi & ws) != 0 {
+                    true
+                } else {
+                    let bc0 = _mm_cmpeq_epi8(_mm_subs_epu8(v0, v1f), zero);
+                    let bc1 = _mm_cmpeq_epi8(_mm_subs_epu8(v1, v1f), zero);
+                    let bc2 = _mm_cmpeq_epi8(_mm_subs_epu8(v2, v1f), zero);
+                    let bc3 = _mm_cmpeq_epi8(_mm_subs_epu8(v3, v1f), zero);
+                    _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(bc0, bc1), _mm_or_si128(bc2, bc3)))
+                        != 0
+                };
+
+                acc.push_block(
+                    b_idx,
+                    valid_len,
+                    is_partial,
+                    bs,
+                    qt,
+                    op,
+                    st_other,
+                    ws,
+                    special,
+                    has_bs_ctrl,
+                    prefix_xor_portable,
+                    out_masks,
+                    out_bs_ctrl_bits,
+                );
+            }
+
+            if is_last_chunk && prev_has_hi {
+                let lim = _mm_loadu_si128(KL_OPEN_LIMIT.as_ptr().cast());
+                kl_err_acc = _mm_or_si128(kl_err_acc, _mm_subs_epu8(kl_prev, lim));
+            }
+            acc.finish(
+                src,
+                chunk_start,
+                chunk_end,
+                num_blocks,
+                _mm_testz_si128(kl_err_acc, kl_err_acc) == 0,
+                out_bs_ctrl_bits,
+            )
+        }
     }
 }
