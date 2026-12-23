@@ -187,6 +187,68 @@ impl<'src> MorselSource<'src> for CsvMorselSource<'src> {
     }
 }
 
+/// [`MorselSource`] adapter wrapping bounded-RAM streaming [`crate::formats::csv::CsvReadAtSource`].
+#[cfg(feature = "fmt-csv")]
+pub struct CsvReadAtMorselSource {
+    inner: crate::formats::csv::CsvReadAtSource,
+}
+
+#[cfg(feature = "fmt-csv")]
+impl CsvReadAtMorselSource {
+    /// Wraps a constructed [`crate::formats::csv::CsvReadAtSource`].
+    #[inline]
+    #[must_use]
+    pub const fn new(inner: crate::formats::csv::CsvReadAtSource) -> Self {
+        Self { inner }
+    }
+
+    /// Returns a reference to the underlying [`crate::formats::csv::CsvReadAtSource`].
+    #[inline]
+    #[must_use]
+    pub const fn inner(&self) -> &crate::formats::csv::CsvReadAtSource {
+        &self.inner
+    }
+}
+
+#[cfg(feature = "fmt-csv")]
+impl MorselSource<'static> for CsvReadAtMorselSource {
+    type Morsel = crate::formats::csv::CsvReadAtMorsel;
+    type WorkerState = crate::formats::csv::CsvReadAtWorkerState;
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        self.inner.projected_types()
+    }
+
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.inner.num_morsels().max(1)
+    }
+
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        self.inner.claim_morsel()
+    }
+
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        self.inner.new_worker_state()
+    }
+
+    #[inline]
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, EngineError> {
+        self.inner
+            .next_batch(morsel, state, out, cancel)
+            .map_err(Into::into)
+    }
+}
+
 /// [`MorselSource`] adapter wrapping [`crate::formats::parquet::ParquetSource`].
 #[cfg(feature = "fmt-parquet")]
 pub struct ParquetMorselSource {

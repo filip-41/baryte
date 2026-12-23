@@ -125,7 +125,8 @@ pub(super) fn eval_op_on_partition(
         } => Ok(eval_lag_lead_slice(
             &batch.columns[*col],
             &batch.buffers,
-            order,
+            Some(order),
+            n,
             0,
             n,
             *offset,
@@ -140,7 +141,8 @@ pub(super) fn eval_op_on_partition(
         } => Ok(eval_lag_lead_slice(
             &batch.columns[*col],
             &batch.buffers,
-            order,
+            Some(order),
+            n,
             0,
             n,
             *offset,
@@ -213,7 +215,8 @@ pub(super) fn eval_op_on_partition(
 pub(super) fn eval_lag_lead_slice(
     col: &ColumnVector,
     src_bufs: &[BufferBacking<'_>],
-    full_order: &[u32],
+    full_order: Option<&[u32]>,
+    n_total: usize,
     start: usize,
     end: usize,
     offset: usize,
@@ -221,7 +224,6 @@ pub(super) fn eval_lag_lead_slice(
     default: Option<&ScalarValue>,
     out_bufs: &mut Vec<BufferBacking<'static>>,
 ) -> ColumnVector {
-    let n_total = full_order.len();
     let block_len = end - start;
     let ty = unwrap_dict_type(&col.logical_type);
     let mut dst = ColumnVector::new_empty(ty, block_len);
@@ -238,7 +240,7 @@ pub(super) fn eval_lag_lead_slice(
         };
         match target_idx {
             Some(ti) => {
-                let phys = full_order[ti] as usize;
+                let phys = full_order.map_or(ti, |o| o[ti] as usize);
                 if col_row_is_null(col, phys) {
                     let b = bm.get_or_insert_with(|| ValidityBitmap::all_valid(block_len));
                     b.set_null(dst_r);
@@ -275,7 +277,7 @@ pub(super) fn eval_lag_lead_slice(
     if !str_arena.is_empty() {
         out_bufs.push(BufferBacking::from_vec(str_arena));
     }
-    dst.validity = bm.and_then(|b| if b.all_are_valid() { None } else { Some(b) });
+    dst.validity = bm.filter(|b| !b.all_are_valid());
     dst
 }
 

@@ -12,12 +12,14 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
+use crate::host::IoError;
 use crate::model::columnar::LogicalType;
 
 pub use reader::{
-    CsvMorsel, CsvSource, CsvWorkerState, read_csv_batches, read_csv_batches_with_schema,
+    CsvMorsel, CsvReadAtMorsel, CsvReadAtSource, CsvReadAtWorkerState, CsvSource, CsvWorkerState,
+    read_csv_batches, read_csv_batches_with_schema, read_csv_read_at_batches,
 };
-pub use sniffer::sniff_csv;
+pub use sniffer::{sniff_csv, sniff_csv_read_at};
 
 /// Default parallel morsel chunk size (`2 MiB`).
 pub const DEFAULT_CHUNK_SIZE: usize = 2 << 20;
@@ -123,8 +125,64 @@ pub enum CsvError {
         /// Byte offset of the oversized field.
         offset: usize,
     },
+    /// Underlying [`crate::host::ReadAt`] I/O failure.
+    Io(IoError),
+    /// Allocation failed or exceeded the configured [`crate::model::columnar::BudgetAccount`].
+    OutOfMemory,
     /// Scan was cancelled via [`crate::host::CancelToken`].
     Cancelled,
+}
+
+impl CsvError {
+    #[inline]
+    pub(crate) fn add_offset(self, base: usize) -> Self {
+        if base == 0 {
+            return self;
+        }
+        match self {
+            Self::UnclosedQuote { offset } => Self::UnclosedQuote {
+                offset: offset.saturating_add(base),
+            },
+            Self::MalformedQuote { offset } => Self::MalformedQuote {
+                offset: offset.saturating_add(base),
+            },
+            Self::ColumnCountMismatch {
+                offset,
+                expected,
+                found,
+            } => Self::ColumnCountMismatch {
+                offset: offset.saturating_add(base),
+                expected,
+                found,
+            },
+            Self::TypeParseError {
+                offset,
+                column,
+                expected,
+            } => Self::TypeParseError {
+                offset: offset.saturating_add(base),
+                column,
+                expected,
+            },
+            Self::InvalidUtf8 { offset } => Self::InvalidUtf8 {
+                offset: offset.saturating_add(base),
+            },
+            Self::ScalarTooLarge { offset } => Self::ScalarTooLarge {
+                offset: offset.saturating_add(base),
+            },
+            other => other,
+        }
+    }
+}
+
+impl From<IoError> for CsvError {
+    #[inline]
+    fn from(err: IoError) -> Self {
+        match err {
+            IoError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Io(other),
+        }
+    }
 }
 
 impl fmt::Display for CsvError {
@@ -162,6 +220,8 @@ impl fmt::Display for CsvError {
             Self::ScalarTooLarge { offset } => {
                 write!(f, "CSV field at byte offset {offset} exceeds 2 GiB limit")
             }
+            Self::Io(e) => write!(f, "CSV I/O error: {e}"),
+            Self::OutOfMemory => f.write_str("CSV memory budget exceeded"),
             Self::Cancelled => f.write_str("CSV scan cancelled"),
         }
     }
@@ -567,5 +627,324 @@ mod tests {
             .unwrap();
             assert_eq!(collect_rows(&got), want, "chunk_size={chunk_size} mismatch");
         }
+    }
+
+    #[test]
+    fn read_at_source_miri_safe_non_slice_and_budget() {
+        use crate::host::{IoError, ReadAt};
+        use crate::model::columnar::BudgetAccount;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct NonSliceReadAt {
+            data: Vec<u8>,
+            max_read: AtomicUsize,
+        }
+        impl ReadAt for NonSliceReadAt {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+                let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
+                buf.copy_from_slice(slice);
+                self.max_read.fetch_max(buf.len(), Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        struct TestBudget {
+            limit: usize,
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for TestBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+                if prev + bytes > self.limit {
+                    self.used.fetch_sub(bytes, Ordering::SeqCst);
+                    false
+                } else {
+                    true
+                }
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+            }
+        }
+
+        let mut csv = String::from("id,tag,long_note\n");
+        for i in 0..24i64 {
+            csv.push_str(&format!(
+                "{i},t{i},\"row_{i}\n\"\"quoted\"\"_payload_exceeding_12_bytes\"\n"
+            ));
+        }
+        let bytes = csv.as_bytes();
+        let (schema_ref, base) = read_csv_batches(
+            bytes,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let want = collect_rows(&base);
+
+        let reader_raw = Arc::new(NonSliceReadAt {
+            data: bytes.to_vec(),
+            max_read: AtomicUsize::new(0),
+        });
+        let reader: Arc<dyn ReadAt> = Arc::clone(&reader_raw) as Arc<dyn ReadAt>;
+        let sniffed = sniff_csv_read_at(reader.as_ref(), &CsvOptions::default()).unwrap();
+        assert_eq!(sniffed, schema_ref);
+
+        for chunk_size in [64usize, 128, 256] {
+            reader_raw.max_read.store(0, Ordering::Relaxed);
+            let (_, got) = read_csv_read_at_batches(
+                Arc::clone(&reader),
+                CsvOptions {
+                    chunk_size,
+                    ..CsvOptions::default()
+                },
+                None,
+                Vec::new(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            assert_eq!(
+                collect_rows(&got),
+                want,
+                "read_at chunk_size={chunk_size} mismatch"
+            );
+            assert!(
+                reader_raw.max_read.load(Ordering::Relaxed) <= bytes.len().min(32 * 1024 + 3),
+                "read size must stay bounded"
+            );
+        }
+
+        // Verify budget tracking releases exact bytes on drop and enforces OOM on tiny cap.
+        let budget = Arc::new(TestBudget {
+            limit: 64 * 1024,
+            used: AtomicUsize::new(0),
+        });
+        let src = CsvReadAtSource::new(
+            Arc::clone(&reader),
+            sniffed.clone(),
+            CsvOptions {
+                chunk_size: 128,
+                ..CsvOptions::default()
+            },
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
+        let mut st = src.new_worker_state();
+        let mut batch = src.new_batch();
+        while let Some(mut m) = src.claim_morsel() {
+            while src
+                .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+                .unwrap()
+            {
+                assert!(
+                    budget.used.load(Ordering::SeqCst) > 0,
+                    "out-of-line >12B strings should reserve budget"
+                );
+            }
+        }
+        drop(batch);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 0);
+
+        // Inline-only projection (`[0, 1]`) allocates ZERO TrackedBufs even with a 0-byte budget!
+        let zero_budget = Arc::new(TestBudget {
+            limit: 0,
+            used: AtomicUsize::new(0),
+        });
+        let src_inline = CsvReadAtSource::new(
+            Arc::clone(&reader),
+            sniffed.clone(),
+            CsvOptions {
+                chunk_size: 128,
+                ..CsvOptions::default()
+            },
+            Some(&[0, 1]),
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&zero_budget) as Arc<dyn BudgetAccount>);
+        let mut st_in = src_inline.new_worker_state();
+        let mut b_in = src_inline.new_batch();
+        while let Some(mut m) = src_inline.claim_morsel() {
+            while src_inline
+                .next_batch(&mut m, &mut st_in, &mut b_in, &NeverCancel)
+                .unwrap()
+            {
+                assert!(b_in.buffers.is_empty());
+            }
+        }
+
+        // Tiny budget rejects out-of-line >12B strings with OutOfMemory.
+        let src_oom = CsvReadAtSource::new(
+            reader,
+            sniffed,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(zero_budget as Arc<dyn BudgetAccount>);
+        let mut st_o = src_oom.new_worker_state();
+        let mut b_o = src_oom.new_batch();
+        let mut m_o = src_oom.claim_morsel().unwrap();
+        assert_eq!(
+            src_oom.next_batch(&mut m_o, &mut st_o, &mut b_o, &NeverCancel),
+            Err(CsvError::OutOfMemory)
+        );
+    }
+
+    #[test]
+    fn sniff_csv_read_at_large_row0_and_bom_parity() {
+        use crate::host::{IoError, ReadAt};
+
+        struct PlainReadAt(Vec<u8>);
+        impl ReadAt for PlainReadAt {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+                let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        // Case 1: unquoted 40 KiB header row.
+        let mut unquoted_40k = String::with_capacity(42 * 1024);
+        for i in 0..4000usize {
+            if i > 0 {
+                unquoted_40k.push(',');
+            }
+            unquoted_40k.push_str(&format!("col_{i:06}"));
+        }
+        unquoted_40k.push('\n');
+        for i in 0..4000usize {
+            if i > 0 {
+                unquoted_40k.push(',');
+            }
+            unquoted_40k.push('1');
+        }
+        unquoted_40k.push('\n');
+        assert!(unquoted_40k.len() > 40 * 1024);
+        let r1 = PlainReadAt(unquoted_40k.as_bytes().to_vec());
+        assert_eq!(
+            sniff_csv_read_at(&r1, &CsvOptions::default()).unwrap(),
+            sniff_csv(unquoted_40k.as_bytes(), &CsvOptions::default()).unwrap()
+        );
+
+        // Case 2: quoted 40 KiB header field crossing 32 KiB with embedded newline and `""`.
+        let mut quoted_40k = String::with_capacity(46 * 1024);
+        quoted_40k.push_str("id,\"");
+        for _ in 0..5000 {
+            quoted_40k.push_str("abcd\"\"ef\n");
+        }
+        quoted_40k.push_str("\",val\n1,hello,2.5\n");
+        assert!(quoted_40k.len() > 40 * 1024);
+        let r2 = PlainReadAt(quoted_40k.as_bytes().to_vec());
+        assert_eq!(
+            sniff_csv_read_at(&r2, &CsvOptions::default()).unwrap(),
+            sniff_csv(quoted_40k.as_bytes(), &CsvOptions::default()).unwrap()
+        );
+
+        // Case 3: UTF-8 BOM + >32 KiB file where the last byte of the 32 KiB post-BOM window
+        // shifts type inference if BOM bytes were counted against SNIFF_SAMPLE_BYTES.
+        let mut bom_csv = vec![0xEFu8, 0xBB, 0xBF];
+        bom_csv.extend_from_slice(b"k,v\n");
+        while bom_csv.len() < 32 * 1024 - 4 {
+            bom_csv.extend_from_slice(b"1,2\n");
+        }
+        // Row right at the 32 KiB + 3 boundary contains a float that only falls inside the
+        // 32 KiB post-BOM sample when BOM bytes are excluded from the 32 KiB cap.
+        bom_csv.extend_from_slice(b"1,3.5\n1,4\n");
+        assert!(bom_csv.len() > 32 * 1024 + 3);
+        let r3 = PlainReadAt(bom_csv.clone());
+        assert_eq!(
+            sniff_csv_read_at(&r3, &CsvOptions::default()).unwrap(),
+            sniff_csv(&bom_csv, &CsvOptions::default()).unwrap()
+        );
+    }
+
+    #[test]
+    fn read_at_streaming_single_mid_scan_cancellation() {
+        use crate::host::{AtomicCancelToken, IoError, ReadAt};
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfterReads {
+            data: Vec<u8>,
+            reads: AtomicUsize,
+            cancel_on_read: usize,
+            token: Arc<AtomicCancelToken>,
+        }
+        impl ReadAt for CancelAfterReads {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                let n = self.reads.fetch_add(1, Ordering::SeqCst) + 1;
+                if n >= self.cancel_on_read {
+                    self.token.cancel();
+                }
+                let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+                let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+                let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
+                buf.copy_from_slice(slice);
+                Ok(())
+            }
+        }
+
+        // Build a >300 KiB CSV so `chunk_size = 256 KiB` with `InlineExecutor` enters
+        // `ReadAtMode::StreamingSingle` and needs multiple streaming windows.
+        let mut csv = String::with_capacity(320 * 1024);
+        csv.push_str("a,b\n");
+        let row_target = if cfg!(miri) { 100usize } else { 20_000usize };
+        for i in 0..row_target {
+            csv.push_str(&format!("{i},payload_{i:06}\n"));
+        }
+        if !cfg!(miri) {
+            assert!(csv.len() > 300 * 1024);
+        }
+
+        let token = Arc::new(AtomicCancelToken::new());
+        let reader_raw = Arc::new(CancelAfterReads {
+            data: csv.into_bytes(),
+            reads: AtomicUsize::new(0),
+            cancel_on_read: 2,
+            token: Arc::clone(&token),
+        });
+        let reader: Arc<dyn ReadAt> = Arc::clone(&reader_raw) as Arc<dyn ReadAt>;
+        let opts = CsvOptions {
+            chunk_size: if cfg!(miri) { 256 } else { 256 * 1024 },
+            ..CsvOptions::default()
+        };
+        let err = read_csv_read_at_batches(
+            reader,
+            opts,
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            token.as_ref(),
+        )
+        .unwrap_err();
+        assert_eq!(err, CsvError::Cancelled);
     }
 }

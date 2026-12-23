@@ -728,8 +728,7 @@ pub(crate) fn concat_to_owned_batch(
     }
 
     for (c_idx, bm_opt) in out_valids.into_iter().enumerate() {
-        out.columns[c_idx].validity =
-            bm_opt.and_then(|bm| if bm.all_are_valid() { None } else { Some(bm) });
+        out.columns[c_idx].validity = bm_opt.filter(|bm| !bm.all_are_valid());
     }
     if !str_arena.is_empty() {
         out.buffers.push(BufferBacking::from_vec(str_arena));
@@ -1029,8 +1028,7 @@ pub(crate) fn gather_to_owned_batches(batch: &VectorBatch<'_>, indices: &[u32]) 
                     );
                 }
             }
-            out.columns[c_idx].validity =
-                bm.and_then(|b| if b.all_are_valid() { None } else { Some(b) });
+            out.columns[c_idx].validity = bm.filter(|b| !b.all_are_valid());
         }
         if !str_arena.is_empty() {
             out.buffers.push(BufferBacking::from_vec(str_arena));
@@ -1258,8 +1256,7 @@ impl TopKCollector {
                 }
             }
             for (c_idx, bm_opt) in valids.into_iter().enumerate() {
-                batch.columns[c_idx].validity =
-                    bm_opt.and_then(|b| if b.all_are_valid() { None } else { Some(b) });
+                batch.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
             }
             if !str_arena.is_empty() {
                 batch.buffers.push(BufferBacking::from_vec(str_arena));

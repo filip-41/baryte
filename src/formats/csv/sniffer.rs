@@ -13,15 +13,74 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::host::ReadAt;
 use crate::model::columnar::LogicalType;
 
 use super::parse_num::{parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast};
 use super::{CsvColumn, CsvError, CsvOptions, CsvSchema};
 
 const SNIFF_SAMPLE_BYTES: usize = 32 * 1024;
+const MAX_SNIFF_ROW0_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNIFF_EXTEND_STEP: usize = 1024 * 1024;
 const SNIFF_MAX_ROWS: usize = 128;
-const CANDIDATE_DELIMS: [u8; 4] = [b',', b'\t', b';', b'|'];
+const CANDIDATE_DELIMS: [u8; 4] = *b",\t;|";
 const UTF8_BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+#[derive(Clone, Copy)]
+enum Row0State {
+    FieldStart,
+    InQuoted,
+    InQuotedSawQuote,
+    InUnquoted,
+}
+
+impl Row0State {
+    fn advance(&mut self, bytes: &[u8], delim: u8, quote: u8) -> bool {
+        for &b in bytes {
+            *self = match *self {
+                Self::FieldStart => {
+                    if b == quote {
+                        Self::InQuoted
+                    } else if b == delim {
+                        Self::FieldStart
+                    } else if b == b'\n' {
+                        return true;
+                    } else {
+                        Self::InUnquoted
+                    }
+                }
+                Self::InQuoted => {
+                    if b == quote {
+                        Self::InQuotedSawQuote
+                    } else {
+                        Self::InQuoted
+                    }
+                }
+                Self::InQuotedSawQuote => {
+                    if b == quote {
+                        Self::InQuoted
+                    } else if b == delim {
+                        Self::FieldStart
+                    } else if b == b'\n' {
+                        return true;
+                    } else {
+                        Self::InUnquoted
+                    }
+                }
+                Self::InUnquoted => {
+                    if b == delim {
+                        Self::FieldStart
+                    } else if b == b'\n' {
+                        return true;
+                    } else {
+                        Self::InUnquoted
+                    }
+                }
+            };
+        }
+        false
+    }
+}
 
 #[derive(Debug, Clone)]
 struct SampleField {
@@ -173,9 +232,10 @@ fn extract_sample_rows(
     delim: u8,
     quote: u8,
     reject_errors: bool,
+    is_eof: bool,
 ) -> Result<Vec<SampleRow>, CsvError> {
     let sample_limit = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
-    let is_full_file = sample_limit == src.len();
+    let is_full_file = is_eof && sample_limit == src.len();
     let mut rows = Vec::new();
     let mut pos = start;
 
@@ -322,6 +382,52 @@ fn infer_has_header(rows: &[SampleRow]) -> bool {
 /// Samples at most 32 KiB of input (unless the header row itself exceeds 32 KiB) so small-file
 /// latency stays sub-millisecond.
 pub fn sniff_csv(src: &[u8], opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
+    sniff_csv_inner(src, opts, true)
+}
+
+/// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from a [`ReadAt`] source.
+///
+/// Samples at most `32 KiB` after any UTF-8 BOM (extending in bounded chunks only until row 0
+/// closes at an unquoted `\n` or EOF), matching [`sniff_csv`] while avoiding full-file reads.
+pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
+    if let Some(slice) = reader.as_slice() {
+        return sniff_csv(slice, opts);
+    }
+    let total_len = reader.len();
+    let init_len = total_len.min((SNIFF_SAMPLE_BYTES + UTF8_BOM.len()) as u64) as usize;
+    let mut buf = vec![0u8; init_len];
+    if init_len > 0 {
+        reader.read_exact_at(0, &mut buf)?;
+    }
+
+    let start = if buf.starts_with(&UTF8_BOM) {
+        UTF8_BOM.len()
+    } else {
+        0
+    };
+    if start < buf.len() && (buf.len() as u64) < total_len {
+        let sample_end = buf.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
+        let delimiter = opts
+            .delimiter
+            .unwrap_or_else(|| detect_delimiter(&buf[start..sample_end], false, opts.quote));
+        let mut row0 = Row0State::FieldStart;
+        let mut terminated = row0.advance(&buf[start..], delimiter, opts.quote);
+        let max_len = total_len.min(MAX_SNIFF_ROW0_BYTES as u64) as usize;
+        let mut step = SNIFF_SAMPLE_BYTES;
+        while !terminated && buf.len() < max_len {
+            let old_len = buf.len();
+            let add = step.min(max_len - old_len);
+            buf.resize(old_len + add, 0);
+            reader.read_exact_at(old_len as u64, &mut buf[old_len..])?;
+            terminated = row0.advance(&buf[old_len..], delimiter, opts.quote);
+            step = (step.saturating_mul(2)).min(MAX_SNIFF_EXTEND_STEP);
+        }
+    }
+
+    sniff_csv_inner(&buf, opts, (buf.len() as u64) == total_len)
+}
+
+fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSchema, CsvError> {
     let start = if src.starts_with(&UTF8_BOM) { 3 } else { 0 };
     if start >= src.len() {
         return Ok(CsvSchema {
@@ -335,10 +441,21 @@ pub fn sniff_csv(src: &[u8], opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
 
     let sample_end = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
     let delimiter = opts.delimiter.unwrap_or_else(|| {
-        detect_delimiter(&src[start..sample_end], sample_end == src.len(), opts.quote)
+        detect_delimiter(
+            &src[start..sample_end],
+            is_eof && sample_end == src.len(),
+            opts.quote,
+        )
     });
 
-    let rows = extract_sample_rows(src, start, delimiter, opts.quote, opts.reject_errors)?;
+    let rows = extract_sample_rows(
+        src,
+        start,
+        delimiter,
+        opts.quote,
+        opts.reject_errors,
+        is_eof,
+    )?;
     if rows.is_empty() {
         return Ok(CsvSchema {
             columns: Vec::new(),

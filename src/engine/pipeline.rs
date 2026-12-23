@@ -16,14 +16,14 @@ use crate::model::columnar::{BATCH_SIZE, LogicalType, OwnedBatch, ScanPredicate,
 use super::budget::BudgetPool;
 use super::filter::apply_filter;
 use super::hash_agg::{
-    LOCAL_HT_LIMIT, SINGLE_WORKER_HT_LIMIT, UngroupedState, WorkerGroupedState,
-    aggregate_output_schema, merge_grouped_workers,
+    LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, aggregate_output_schema,
+    merge_grouped_workers,
 };
 use super::profile::{OperatorProfile, QueryProfile};
 use super::project::{apply_project, project_schema};
 use super::sort::{TopKCollector, sort_batches};
 use super::source::MorselSource;
-use super::window::eval_window;
+use super::window::{WindowPartitionCollector, eval_window_owned, eval_window_partitioned};
 use super::{EngineConfig, EngineError};
 
 /// Terminal operator consuming batches pushed through a [`Pipeline`].
@@ -171,11 +171,11 @@ impl Pipeline {
             crate::ir::EvalDialect::Sql3vl | crate::ir::EvalDialect::Bq => CmpMode::Sql3vl,
         };
 
-        let collected_states: SyncLock<Vec<WorkerResult>> =
+        let collected_states: SyncLock<Vec<(usize, WorkerResult)>> =
             SyncLock::new(Vec::with_capacity(workers));
         let first_err: SyncLock<Option<EngineError>> = SyncLock::new(None);
 
-        let run_worker = || {
+        let run_worker = |wid: usize| {
             let mut local_metrics = WorkerMetrics::default();
             let mut worker_state = source.new_worker_state();
             let mut batch = VectorBatch::new_with_schema(scan_schema, BATCH_SIZE);
@@ -183,7 +183,7 @@ impl Pipeline {
             let mut chunker = budget.chunker();
 
             let local_ht_limit = if workers <= 1 {
-                SINGLE_WORKER_HT_LIMIT
+                usize::MAX
             } else {
                 LOCAL_HT_LIMIT
             };
@@ -318,19 +318,22 @@ impl Pipeline {
             // Release worker chunker reservation before moving state into finalizer.
             drop(chunker);
             collected_states.with(|all| {
-                all.push(WorkerResult {
-                    sink: sink_acc,
-                    metrics: local_metrics,
-                });
+                all.push((
+                    wid,
+                    WorkerResult {
+                        sink: sink_acc,
+                        metrics: local_metrics,
+                    },
+                ));
             });
         };
 
         // Small-input bypass: skip `exec.run_parallel` completely when only 1 worker is needed.
         if workers <= 1 {
-            run_worker();
+            run_worker(0);
         } else {
-            exec.run_parallel(workers, &|_wid, _active| {
-                run_worker();
+            exec.run_parallel(workers, &|wid, _active| {
+                run_worker(wid);
             });
         }
 
@@ -341,10 +344,11 @@ impl Pipeline {
             return Err(EngineError::Cancelled);
         }
 
-        let worker_results = collected_states.into_inner();
+        let mut worker_results = collected_states.into_inner();
+        worker_results.sort_unstable_by_key(|(wid, _)| *wid);
         let mut total_metrics = WorkerMetrics::default();
         let mut sink_accs = Vec::with_capacity(worker_results.len());
-        for wr in worker_results {
+        for (_, wr) in worker_results {
             total_metrics.add(&wr.metrics);
             sink_accs.push(wr.sink);
         }
@@ -464,6 +468,7 @@ enum WorkerSinkAcc {
     UngroupedAgg(UngroupedState),
     GroupedAgg(Box<WorkerGroupedState>),
     TopK(TopKCollector),
+    WindowPartitioned(Box<WindowPartitionCollector>),
 }
 
 impl WorkerSinkAcc {
@@ -475,7 +480,16 @@ impl WorkerSinkAcc {
         local_ht_limit: usize,
     ) -> Result<Self, EngineError> {
         match sink {
-            Sink::Collect | Sink::Sort(_) | Sink::Window(_) => Ok(Self::Collect(Vec::new())),
+            Sink::Collect | Sink::Sort(_) => Ok(Self::Collect(Vec::new())),
+            Sink::Window(spec) => {
+                if spec.partition_by.is_empty() {
+                    Ok(Self::Collect(Vec::new()))
+                } else {
+                    Ok(Self::WindowPartitioned(Box::new(
+                        WindowPartitionCollector::new(schema, &spec.partition_by, seed),
+                    )))
+                }
+            }
             Sink::HashAggregate(spec) => {
                 if spec.group_by.is_empty() {
                     Ok(Self::UngroupedAgg(UngroupedState::new(&spec.aggs, schema)?))
@@ -526,6 +540,10 @@ impl WorkerSinkAcc {
                 st.consume_batch(batch, spec, seed, chunker, spilled_counter)
             }
             Self::TopK(collector) => collector.push_batch(batch),
+            Self::WindowPartitioned(collector) => {
+                collector.push_batch(batch);
+                Ok(())
+            }
         }
     }
 }
@@ -600,8 +618,19 @@ fn finalize_sink(
             Ok(merged.finish())
         }
         Sink::Window(spec) => {
-            let all = collect_sorted_batches(accs);
-            eval_window(&all, spec, exec, cancel)
+            if spec.partition_by.is_empty() {
+                let all = collect_sorted_batches(accs);
+                eval_window_owned(all, spec, exec, cancel)
+            } else {
+                let collectors: Vec<WindowPartitionCollector> = accs
+                    .into_iter()
+                    .filter_map(|acc| match acc {
+                        WorkerSinkAcc::WindowPartitioned(c) => Some(*c),
+                        _ => None,
+                    })
+                    .collect();
+                eval_window_partitioned(collectors, spec, exec, cancel)
+            }
         }
     }
 }

@@ -44,9 +44,6 @@ use table::LocalTable;
 /// Maximum distinct groups held in a worker-local hash table when multiple workers run
 /// concurrently before switching to radix-partitioned aggregation.
 pub(crate) const LOCAL_HT_LIMIT: usize = 16_384;
-/// Higher worker-local hash table cap for single-worker runs without memory pressure so
-/// medium-high cardinality queries avoid double-pass staging when the table fits in cache.
-pub(crate) const SINGLE_WORKER_HT_LIMIT: usize = 1_048_576;
 /// Number of radix partitions (`2^6`) selected by the top 6 bits of the 64-bit group hash.
 pub(super) const NUM_PARTITIONS: usize = 64;
 pub(super) const EMPTY_GROUP_U32: u32 = u32::MAX;
@@ -512,15 +509,15 @@ fn sum_i64_4way(slice: &[i64]) -> (i128, u64) {
     let mut s1 = 0i128;
     let mut s2 = 0i128;
     let mut s3 = 0i128;
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         s0 = s0.wrapping_add(i128::from(c[0]));
         s1 = s1.wrapping_add(i128::from(c[1]));
         s2 = s2.wrapping_add(i128::from(c[2]));
         s3 = s3.wrapping_add(i128::from(c[3]));
     }
     let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    for &x in chunks.remainder() {
+    for &x in rem {
         total = total.wrapping_add(i128::from(x));
     }
     (total, slice.len() as u64)
@@ -532,15 +529,15 @@ fn sum_i32_4way(slice: &[i32]) -> (i128, u64) {
     let mut s1 = 0i64;
     let mut s2 = 0i64;
     let mut s3 = 0i64;
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         s0 += i64::from(c[0]);
         s1 += i64::from(c[1]);
         s2 += i64::from(c[2]);
         s3 += i64::from(c[3]);
     }
     let mut total = i128::from(s0) + i128::from(s1) + i128::from(s2) + i128::from(s3);
-    for &x in chunks.remainder() {
+    for &x in rem {
         total += i128::from(x);
     }
     (total, slice.len() as u64)
@@ -552,15 +549,15 @@ fn sum_f64_4way(slice: &[f64]) -> (f64, u64) {
     let mut s1 = 0.0f64;
     let mut s2 = 0.0f64;
     let mut s3 = 0.0f64;
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         s0 += c[0];
         s1 += c[1];
         s2 += c[2];
         s3 += c[3];
     }
     let mut total = (s0 + s1) + (s2 + s3);
-    for &x in chunks.remainder() {
+    for &x in rem {
         total += x;
     }
     (total, slice.len() as u64)
@@ -570,8 +567,8 @@ fn sum_f64_4way(slice: &[f64]) -> (f64, u64) {
 fn min_i64_4way(slice: &[i64]) -> Option<i64> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         if c[0] < m0 {
             m0 = c[0];
         }
@@ -586,7 +583,7 @@ fn min_i64_4way(slice: &[i64]) -> Option<i64> {
         }
     }
     let mut m = m0.min(m1).min(m2.min(m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         if x < m {
             m = x;
         }
@@ -598,8 +595,8 @@ fn min_i64_4way(slice: &[i64]) -> Option<i64> {
 fn max_i64_4way(slice: &[i64]) -> Option<i64> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         if c[0] > m0 {
             m0 = c[0];
         }
@@ -614,7 +611,7 @@ fn max_i64_4way(slice: &[i64]) -> Option<i64> {
         }
     }
     let mut m = m0.max(m1).max(m2.max(m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         if x > m {
             m = x;
         }
@@ -626,8 +623,8 @@ fn max_i64_4way(slice: &[i64]) -> Option<i64> {
 fn min_i32_4way(slice: &[i32]) -> Option<i32> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         if c[0] < m0 {
             m0 = c[0];
         }
@@ -642,7 +639,7 @@ fn min_i32_4way(slice: &[i32]) -> Option<i32> {
         }
     }
     let mut m = m0.min(m1).min(m2.min(m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         if x < m {
             m = x;
         }
@@ -654,8 +651,8 @@ fn min_i32_4way(slice: &[i32]) -> Option<i32> {
 fn max_i32_4way(slice: &[i32]) -> Option<i32> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         if c[0] > m0 {
             m0 = c[0];
         }
@@ -670,7 +667,7 @@ fn max_i32_4way(slice: &[i32]) -> Option<i32> {
         }
     }
     let mut m = m0.max(m1).max(m2.max(m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         if x > m {
             m = x;
         }
@@ -682,15 +679,15 @@ fn max_i32_4way(slice: &[i32]) -> Option<i32> {
 fn min_f64_4way(slice: &[f64]) -> Option<f64> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         m0 = f64_min(m0, c[0]);
         m1 = f64_min(m1, c[1]);
         m2 = f64_min(m2, c[2]);
         m3 = f64_min(m3, c[3]);
     }
     let mut m = f64_min(f64_min(m0, m1), f64_min(m2, m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         m = f64_min(m, x);
     }
     Some(m)
@@ -700,15 +697,15 @@ fn min_f64_4way(slice: &[f64]) -> Option<f64> {
 fn max_f64_4way(slice: &[f64]) -> Option<f64> {
     let first = *slice.first()?;
     let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let mut chunks = slice.chunks_exact(4);
-    for c in &mut chunks {
+    let (chunks, rem) = slice.as_chunks::<4>();
+    for c in chunks {
         m0 = f64_max(m0, c[0]);
         m1 = f64_max(m1, c[1]);
         m2 = f64_max(m2, c[2]);
         m3 = f64_max(m3, c[3]);
     }
     let mut m = f64_max(f64_max(m0, m1), f64_max(m2, m3));
-    for &x in chunks.remainder() {
+    for &x in rem {
         m = f64_max(m, x);
     }
     Some(m)

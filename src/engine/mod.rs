@@ -30,11 +30,11 @@ pub use pipeline::{Pipeline, Sink};
 pub use profile::{OperatorProfile, QueryProfile};
 pub use project::{apply_project, project_schema};
 pub use sort::{TopKCollector, sort_batches, topk_batches};
-#[cfg(feature = "fmt-csv")]
-pub use source::CsvMorselSource;
 #[cfg(feature = "fmt-parquet")]
 pub use source::ParquetMorselSource;
 pub use source::{BatchSliceSource, MorselSource};
+#[cfg(feature = "fmt-csv")]
+pub use source::{CsvMorselSource, CsvReadAtMorselSource};
 pub use window::{eval_window, window_output_schema};
 
 /// Error returned during vectorized query planning or execution.
@@ -106,6 +106,8 @@ impl From<crate::formats::csv::CsvError> for EngineError {
     fn from(err: crate::formats::csv::CsvError) -> Self {
         match err {
             crate::formats::csv::CsvError::Cancelled => Self::Cancelled,
+            crate::formats::csv::CsvError::OutOfMemory => Self::OutOfMemory,
+            crate::formats::csv::CsvError::Io(e) => e.into(),
             other => Self::Csv(other),
         }
     }

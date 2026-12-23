@@ -65,18 +65,16 @@ fn scan_block_64_portable(blk: &[u8; 64], delim: u8, quote: u8) -> CsvBlockMasks
 fn count_quotes_portable(src: &[u8], quote: u8) -> u64 {
     let splat = u64::from_ne_bytes([quote; 8]);
     let mut count = 0u64;
-    let mut chunks = src.chunks_exact(8);
-    for chunk in &mut chunks {
-        let w = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = src.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
         let x = w ^ splat;
         // Lane-isolated zero-byte test: zero carry across lanes so adjacent matches never corrupt.
         let z =
             !(((x & 0x7F7F_7F7F_7F7F_7F7F) + 0x7F7F_7F7F_7F7F_7F7F) | x | 0x7F7F_7F7F_7F7F_7F7F);
         count += u64::from(z.count_ones());
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         count += u64::from(b == quote);
     }
     count

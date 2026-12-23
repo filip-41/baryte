@@ -610,8 +610,7 @@ fn rows_to_owned_batch(rows: &[Vec<ScalarValue>], schema: &[LogicalType]) -> Own
         }
     }
     for (c_idx, bm_opt) in valids.into_iter().enumerate() {
-        batch.columns[c_idx].validity =
-            bm_opt.and_then(|b| if b.all_are_valid() { None } else { Some(b) });
+        batch.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
     }
     if !str_arena.is_empty() {
         batch.buffers.push(BufferBacking::from_vec(str_arena));

@@ -10,9 +10,15 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
-use stury::formats::csv::{CsvOptions, CsvSource, read_csv_batches, sniff_csv};
-use stury::host::{Executor, InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::formats::csv::{
+    CsvOptions, CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches, sniff_csv,
+    sniff_csv_read_at,
+};
+use stury::host::{
+    Executor, FileReadAt, InlineExecutor, IoError, NeverCancel, ReadAt, ThreadPoolExecutor,
+};
 use stury::model::columnar::{
     CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
 };
@@ -382,4 +388,264 @@ id,name,score,active,dt\n\
         assert_eq!(row[3], ScalarValue::Bool(want_active));
         assert_eq!(row[4], ScalarValue::Int32(want_days));
     }
+}
+
+/// Non-slice `ReadAt` wrapper to force true streaming/chunked `ReadAt` execution on any buffer.
+struct StreamingReadAt(Vec<u8>);
+
+impl ReadAt for StreamingReadAt {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+        let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+        let slice = self.0.get(start..end).ok_or(IoError::UnexpectedEof)?;
+        buf.copy_from_slice(slice);
+        Ok(())
+    }
+}
+
+#[test]
+fn read_at_exhaustive_chunk_boundary_sweep_1t_and_4t() {
+    let pool1 = ThreadPoolExecutor::new(1);
+    let pool4 = ThreadPoolExecutor::new(4);
+
+    for pad in 0..=140usize {
+        let filler = "a".repeat(pad);
+        let csv = format!(
+            "id,note,val\n\
+             1,{filler},10\n\
+             2,\"open\nembedded\r\nwith \"\"quotes\"\" and,commas\",20\n\
+             3,\"second\nmultiline\nspanning\nchunks\",30\n\
+             4,tail_row,40\n"
+        );
+        let bytes = csv.as_bytes();
+        let (schema_ref, ref_batches) = read_csv_batches(
+            bytes,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .expect("baseline read");
+        let want = collect_rows(&ref_batches);
+        let reader: Arc<dyn ReadAt> = Arc::new(StreamingReadAt(bytes.to_vec()));
+        assert_eq!(
+            sniff_csv_read_at(reader.as_ref(), &CsvOptions::default()).unwrap(),
+            schema_ref
+        );
+
+        for chunk_size in [64usize, 128, 256] {
+            for (label, exec) in [
+                ("1t", &pool1 as &dyn Executor),
+                ("4t", &pool4 as &dyn Executor),
+            ] {
+                let (_, batches) = read_csv_read_at_batches(
+                    Arc::clone(&reader),
+                    CsvOptions {
+                        chunk_size,
+                        ..CsvOptions::default()
+                    },
+                    None,
+                    Vec::new(),
+                    exec,
+                    &NeverCancel,
+                )
+                .expect("read_at chunked read");
+                assert_eq!(
+                    collect_rows(&batches),
+                    want,
+                    "read_at mismatch pad={pad} chunk_size={chunk_size} exec={label}"
+                );
+            }
+        }
+    }
+
+    // Multi-chunk quoted field spanning > 4 consecutive 64-byte chunks with embedded `\n`.
+    let long_quoted = format!(
+        "k,text,n\n1,\"{}\n{}\n{}\n{}\",100\n2,after,200\n",
+        "A".repeat(70),
+        "B".repeat(70),
+        "C".repeat(70),
+        "D".repeat(70),
+    );
+    let bytes = long_quoted.as_bytes();
+    let (_, want_b) = read_csv_batches(
+        bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let want = collect_rows(&want_b);
+    let reader: Arc<dyn ReadAt> = Arc::new(StreamingReadAt(bytes.to_vec()));
+    for chunk_size in [64usize, 128, 256] {
+        let (_, b4) = read_csv_read_at_batches(
+            Arc::clone(&reader),
+            CsvOptions {
+                chunk_size,
+                ..CsvOptions::default()
+            },
+            None,
+            Vec::new(),
+            &pool4,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(
+            collect_rows(&b4),
+            want,
+            "read_at multi-chunk span chunk_size={chunk_size}"
+        );
+    }
+}
+
+#[test]
+fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
+    let pool1 = ThreadPoolExecutor::new(1);
+    let pool4 = ThreadPoolExecutor::new(4);
+
+    // > 320 KiB CSV exercising both 1t StreamingSingle and 4t parallel Chunks with >12 B strings,
+    // embedded newlines, doubled quotes, and filter-before-parse pushdown.
+    let mut csv = String::with_capacity(420_000);
+    csv.push_str("id,tag,note,score,active\n");
+    for i in 0..5_000i64 {
+        let tag = format!("tag_{:02}", i % 50);
+        let note = if i % 7 == 0 {
+            format!("\"row_{i}\n\"\"quoted\"\"_long_payload_exceeding_12_bytes\"")
+        } else {
+            format!("plain_long_note_payload_{i:06}")
+        };
+        let score = format!("{}.{:02}", i % 200, (i * 13) % 100);
+        let active = if i % 3 == 0 { "true" } else { "false" };
+        csv.push_str(&format!("{i},{tag},{note},{score},{active}\n"));
+    }
+    assert!(csv.len() > 256 * 1024);
+
+    let tmp_path =
+        std::env::temp_dir().join(format!("stury_csv_read_at_{}.csv", std::process::id()));
+    fs::write(&tmp_path, &csv).expect("write temp csv");
+
+    let file_reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(&tmp_path).expect("open file"));
+    let proj = [0usize, 1, 2, 3, 4];
+    let preds = vec![
+        ScanPredicate {
+            col: 3,
+            op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Float64(150.0)),
+        },
+        ScanPredicate {
+            col: 4,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Bool(true)),
+        },
+    ];
+
+    let (schema_mem, mem_batches) = read_csv_batches(
+        csv.as_bytes(),
+        CsvOptions::default(),
+        Some(&proj),
+        preds.clone(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let want = collect_rows(&mem_batches);
+    assert!(!want.is_empty());
+
+    let (schema_1t, batches_1t) = read_csv_read_at_batches(
+        Arc::clone(&file_reader),
+        CsvOptions::default(),
+        Some(&proj),
+        preds.clone(),
+        &pool1,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(schema_1t, schema_mem);
+    assert_eq!(collect_rows(&batches_1t), want, "1t StreamingSingle parity");
+
+    let (schema_4t, batches_4t) = read_csv_read_at_batches(
+        Arc::clone(&file_reader),
+        CsvOptions::default(),
+        Some(&proj),
+        preds.clone(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(schema_4t, schema_mem);
+    assert_eq!(collect_rows(&batches_4t), want, "4t parallel Chunks parity");
+
+    // Verify numeric + inline-only projection allocates ZERO TrackedBufs per batch via FileReadAt.
+    let src_inline = CsvReadAtSource::new(
+        Arc::clone(&file_reader),
+        schema_4t,
+        CsvOptions::default(),
+        Some(&[0, 1, 3]),
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert!(src_inline.num_morsels() >= 2);
+    let mut st = src_inline.new_worker_state();
+    let mut batch = src_inline.new_batch();
+    let mut counted = 0usize;
+    while let Some(mut m) = src_inline.claim_morsel() {
+        while src_inline
+            .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+            .unwrap()
+        {
+            assert!(
+                batch.buffers.is_empty(),
+                "inline <=12B strings + numerics must allocate zero TrackedBufs"
+            );
+            counted += batch.len();
+        }
+    }
+    assert_eq!(counted, 5_000);
+
+    // Exact differential test against DuckDB CLI if available.
+    if let Some(duckdb) = find_duckdb() {
+        let sql = format!(
+            "SELECT COUNT(*), SUM(id), ROUND(SUM(score), 2) \
+             FROM read_csv('{}', header=true) \
+             WHERE score >= 150.0 AND active = true",
+            tmp_path.display()
+        );
+        let output = Command::new(&duckdb)
+            .args(["-list", "-noheader", "-separator", "\t", "-c", &sql])
+            .output()
+            .expect("run duckdb");
+        assert!(
+            output.status.success(),
+            "duckdb failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).unwrap();
+        let parts: Vec<&str> = line.trim().split('\t').collect();
+        let duck_cnt: usize = parts[0].parse().unwrap();
+        let duck_sum_id: i64 = parts[1].parse().unwrap();
+        let duck_sum_score: f64 = parts[2].parse().unwrap();
+
+        let mut got_sum_id = 0i64;
+        let mut got_sum_score = 0.0f64;
+        for r in &want {
+            if let ScalarValue::Int64(id) = r[0] {
+                got_sum_id += id;
+            }
+            if let ScalarValue::Float64(s) = r[3] {
+                got_sum_score += s;
+            }
+        }
+        assert_eq!(want.len(), duck_cnt);
+        assert_eq!(got_sum_id, duck_sum_id);
+        assert!((got_sum_score - duck_sum_score).abs() < 1e-2);
+    }
+
+    let _ = fs::remove_file(&tmp_path);
 }

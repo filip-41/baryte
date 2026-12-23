@@ -580,7 +580,7 @@ fn eval_unary(
                 let truthy = col_as_bool(arg, i, dialect)?;
                 out.push(u8::from(!truthy));
             }
-            let validity = bm.and_then(|b| if b.all_are_valid() { None } else { Some(b) });
+            let validity = bm.filter(|b| !b.all_are_valid());
             Ok(ColumnVector {
                 logical_type: LogicalType::Bool,
                 data: ColumnData::FlatBool(out),

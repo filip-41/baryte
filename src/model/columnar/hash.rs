@@ -55,13 +55,12 @@ pub fn hash_bytes_long(bytes: &[u8], seed: u64) -> u64 {
         return wymix(w0 ^ WY_K0, w1 ^ (seed ^ WY_K2 ^ (len as u64)));
     }
     let mut state = seed ^ wymix(seed ^ WY_K0, WY_K1);
-    let mut chunks = bytes.chunks_exact(16);
-    for chunk in &mut chunks {
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
         let w0 = read_u64_le(&chunk[0..8]);
         let w1 = read_u64_le(&chunk[8..16]);
         state = wymix(w0 ^ WY_K1, w1 ^ state);
     }
-    let rem = chunks.remainder();
     if rem.len() > 8 {
         let w0 = read_u64_le(&rem[0..8]);
         state = wymix(w0 ^ WY_K2, state ^ WY_K0);

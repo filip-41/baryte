@@ -113,8 +113,9 @@ pub(crate) fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
         30 => unpack32_const::<30>(src, out),
         31 => unpack32_const::<31>(src, out),
         32 => {
-            for (dst, chunk) in out.iter_mut().zip(src.chunks_exact(4)) {
-                *dst = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let (chunks, _) = src.as_chunks::<4>();
+            for (dst, &chunk) in out.iter_mut().zip(chunks) {
+                *dst = u32::from_le_bytes(chunk);
             }
         }
         _ => unreachable!("bit_width > 32"),
@@ -133,10 +134,9 @@ pub(crate) fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
         return;
     }
     if bit_width == 64 {
-        for (dst, chunk) in out.iter_mut().zip(src.chunks_exact(8)) {
-            *dst = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
+        let (chunks, _) = src.as_chunks::<8>();
+        for (dst, &chunk) in out.iter_mut().zip(chunks) {
+            *dst = u64::from_le_bytes(chunk);
         }
         return;
     }
@@ -501,8 +501,9 @@ impl<'a> PlainDecoder<'a> {
                 .ok_or(ParquetError::Corrupt("PLAIN i32 length overflow"))?,
         )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            out.push(i32::from_le_bytes(chunk));
         }
         Ok(())
     }
@@ -517,8 +518,9 @@ impl<'a> PlainDecoder<'a> {
                 .ok_or(ParquetError::Corrupt("PLAIN u32 length overflow"))?,
         )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(4) {
-            let v = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            let v = u32::from_le_bytes(chunk);
             out.push(i64::from(v));
         }
         Ok(())
@@ -530,10 +532,9 @@ impl<'a> PlainDecoder<'a> {
                 .ok_or(ParquetError::Corrupt("PLAIN i64 length overflow"))?,
         )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(8) {
-            out.push(i64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
+        let (chunks, _) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            out.push(i64::from_le_bytes(chunk));
         }
         Ok(())
     }
@@ -548,10 +549,9 @@ impl<'a> PlainDecoder<'a> {
                 .ok_or(ParquetError::Corrupt("PLAIN f32 length overflow"))?,
         )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(4) {
-            out.push(f64::from(f32::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3],
-            ])));
+        let (chunks, _) = bytes.as_chunks::<4>();
+        for &chunk in chunks {
+            out.push(f64::from(f32::from_le_bytes(chunk)));
         }
         Ok(())
     }
@@ -562,10 +562,9 @@ impl<'a> PlainDecoder<'a> {
                 .ok_or(ParquetError::Corrupt("PLAIN f64 length overflow"))?,
         )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(8) {
-            out.push(f64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]));
+        let (chunks, _) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            out.push(f64::from_le_bytes(chunk));
         }
         Ok(())
     }
