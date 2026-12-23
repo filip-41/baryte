@@ -3,3 +3,5 @@
 /bench/results/
 /fuzz/artifacts/
 /fuzz/corpus/
+/fuzz/target/
+/fuzz/Cargo.lock

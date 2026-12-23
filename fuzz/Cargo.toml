@@ -1,0 +1,31 @@
+[package]
+name = "baryte-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.baryte]
+path = ".."
+
+[[bin]]
+name = "json_parallel"
+path = "fuzz_targets/json_parallel.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_stream_and_skip"
+path = "fuzz_targets/json_stream_and_skip.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

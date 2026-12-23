@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := check
-.PHONY: check fmt test lint wasm miri asan clean
+.PHONY: check fmt test lint wasm miri asan fuzz-smoke clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 
@@ -39,6 +39,10 @@ miri:
 
 asan:
 	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --lib --test conformance -Zbuild-std --target $(HOST_TARGET)
+
+fuzz-smoke:
+	cargo +nightly fuzz run json_parallel -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
+	cargo +nightly fuzz run json_stream_and_skip -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
 
 clean:
 	cargo clean

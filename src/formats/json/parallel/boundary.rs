@@ -149,13 +149,8 @@ pub(super) fn find_str_chunk_resume(
         return s_c;
     }
 
-    if plans[c].esc_in != 0 && s_c > open_q + 1 {
-        return match validate_escape_at(src, s_c - 1) {
-            Ok((np, _)) => np.min(seg_end),
-            Err(_) => seg_end,
-        };
-    }
-
+    // Check preceding high surrogates BEFORE `esc_in != 0`, because `\uD83D\ | uDE00` has
+    // `esc_in == 1` at `s_c` (from the low surrogate's `\`) while the pair starts at `s_c - 7`.
     for d in (6..=11).rev() {
         if s_c >= d {
             let p = s_c - d;
@@ -173,6 +168,13 @@ pub(super) fn find_str_chunk_resume(
                 }
             }
         }
+    }
+
+    if plans[c].esc_in != 0 && s_c > open_q + 1 {
+        return match validate_escape_at(src, s_c - 1) {
+            Ok((np, _)) => np.min(seg_end),
+            Err(_) => seg_end,
+        };
     }
 
     for d in (2..=5).rev() {

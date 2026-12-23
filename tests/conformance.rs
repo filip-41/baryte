@@ -324,15 +324,20 @@ fn pure_ascii_flag_respects_unicode_escapes_and_allow_trailing() {
     }
 }
 
+fn json_test_suite_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/JSONTestSuite/test_parsing")
+}
+
 #[test]
 fn json_test_suite_and_stury_differential_oracle() {
-    let root = stury_root();
-    let suite_dir = root.join("src/formats/json/test/conformance/JSONTestSuite/test_parsing");
-    if !suite_dir.is_dir() {
-        return;
-    }
+    let suite_dir = json_test_suite_dir();
+    assert!(
+        suite_dir.is_dir(),
+        "vendored JSONTestSuite missing at {}",
+        suite_dir.display()
+    );
 
-    let stury_bin = root.join("build/stury");
+    let stury_bin = stury_root().join("build/stury");
     let has_stury = stury_bin.is_file();
 
     let mut entries: Vec<_> = fs::read_dir(suite_dir)
@@ -352,6 +357,33 @@ fn json_test_suite_and_stury_differential_oracle() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let data = fs::read(&path).expect("read test file");
         let valid = assert_tiers_agree(&name, &data);
+
+        if valid {
+            let tape = build(&data).unwrap();
+            let mut scratch = Vec::new();
+            for &node in tape.nodes() {
+                if node.kind() == Some(NodeKind::String) {
+                    tape.decode_string(node, &mut scratch)
+                        .expect("string node")
+                        .unwrap_or_else(|e| panic!("{name}: decode_string failed: {e:?}"));
+                    let s = std::str::from_utf8(&scratch)
+                        .unwrap_or_else(|e| panic!("{name}: invalid UTF-8 after decode: {e}"));
+                    let pure_ascii = (node.flags() & node_flags::PURE_ASCII) != 0;
+                    assert_eq!(
+                        s.is_ascii(),
+                        pure_ascii,
+                        "{name}: PURE_ASCII mismatch for {s:?}"
+                    );
+                    let raw = tape.raw_bytes(node).unwrap();
+                    let needs_decode = (node.flags() & node_flags::NEEDS_DECODE) != 0;
+                    assert_eq!(
+                        raw.contains(&b'\\'),
+                        needs_decode,
+                        "{name}: NEEDS_DECODE mismatch for {raw:?}"
+                    );
+                }
+            }
+        }
 
         if name.starts_with("y_") {
             y_count += 1;
@@ -802,6 +834,16 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
         assert_exact_parity(b"[1,2,3]", opts, huge_cs, active_tier);
     }
 
+    // Surrogate pair split right after the low surrogate's `\` (`\uD83D\ | uDE00`) followed by a
+    // later escape error inside the same chunk (regression from differential fuzzing).
+    let mut surr_split_bs = Vec::from(&b"[\""[..]);
+    surr_split_bs.extend(std::iter::repeat_n(b'p', 55)); // 2 + 55 = 57
+    surr_split_bs.extend_from_slice(br"\uD83D\uDE00"); // `\` at 63 -> esc_in=1 at chunk 1 (64)
+    surr_split_bs.extend(std::iter::repeat_n(b'p', 40));
+    surr_split_bs.extend_from_slice(br"\uD83D\x"); // real error inside chunk 1!
+    surr_split_bs.extend(std::iter::repeat_n(0xFFu8, 64)); // later error in chunk 2
+    assert_exact_parity(&surr_split_bs, opts, 64, active_tier);
+
     // Multi-block escaped + UTF-8 string exercising `validate_block_by_mask` and tail zero-init.
     let mut multi_esc = Vec::from(&b"[\""[..]);
     for _ in 0..8 {
@@ -843,34 +885,33 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
     };
     assert_exact_parity(b"\xEF\xBB\xBF{}", bom_off, 64, active_tier);
 
-    // 4. All 318 JSONTestSuite cases when sibling `stury` repo is present.
-    let jts_dir = stury_root().join("test/fixtures/json_test_suite");
-    if jts_dir.is_dir() {
-        let mut count = 0usize;
-        let mut entries: Vec<_> = fs::read_dir(&jts_dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-            .collect();
-        entries.sort();
-        for p in entries {
-            let data = fs::read(&p).unwrap();
-            assert_exact_parity(&data, opts, 64, active_tier);
-            if data.len() > 64 {
-                let _ = validate_parallel_with_tier_and_chunk(
-                    &data,
-                    opts,
-                    &inline,
-                    &NeverCancel,
-                    active_tier,
-                    128,
-                );
-            }
-            count += 1;
+    // 4. All 318 vendored JSONTestSuite cases (always runs in CI).
+    let jts_dir = json_test_suite_dir();
+    assert!(jts_dir.is_dir(), "vendored JSONTestSuite missing");
+    let mut count = 0usize;
+    let mut entries: Vec<_> = fs::read_dir(&jts_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    entries.sort();
+    for p in entries {
+        let data = fs::read(&p).unwrap();
+        assert_exact_parity(&data, opts, 64, active_tier);
+        if data.len() > 64 {
+            let _ = validate_parallel_with_tier_and_chunk(
+                &data,
+                opts,
+                &inline,
+                &NeverCancel,
+                active_tier,
+                128,
+            );
         }
-        assert!(count >= 300, "expected full JSONTestSuite, saw {count}");
+        count += 1;
     }
+    assert!(count >= 300, "expected full JSONTestSuite, saw {count}");
 
     // 5. Real fixtures when sibling `stury` repo is present.
     let fixtures_dir = stury_root().join("bench/fixtures");
@@ -896,6 +937,127 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
                 let par_t = build_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
                 assert_eq!(par_t.nodes(), ref_t.nodes(), "fixture {rel}");
                 assert_eq!(par_t.root_close(), ref_t.root_close(), "fixture {rel}");
+            }
+        }
+    }
+}
+
+#[test]
+fn skip_and_stop_every_node_parity() {
+    #[derive(Clone, Copy)]
+    enum Trigger {
+        Stop,
+        SkipSubtree,
+        SkipRest,
+    }
+
+    struct ActionAtSink {
+        target: usize,
+        trigger: Trigger,
+        seen: usize,
+        events: Vec<(u64, u32, u8, u8)>,
+    }
+
+    impl DemandSink for ActionAtSink {
+        const CAN_SKIP: bool = true;
+        type Regs = ();
+
+        fn init_regs(&mut self) {}
+        fn finish_regs(&mut self, _: ()) {}
+
+        fn on_scalar(
+            &mut self,
+            _: (),
+            lo: u64,
+            len: u32,
+            kind: NodeKind,
+            role: NodeRole,
+            _: u16,
+        ) -> ((), SinkAction) {
+            let idx = self.seen;
+            self.seen += 1;
+            self.events.push((lo, len, kind as u8, role as u8));
+            let act = if idx == self.target {
+                match self.trigger {
+                    Trigger::Stop => SinkAction::Stop,
+                    Trigger::SkipSubtree => SinkAction::Continue,
+                    Trigger::SkipRest => {
+                        if role == NodeRole::Key {
+                            SinkAction::Continue
+                        } else {
+                            SinkAction::SkipRestOfContainer
+                        }
+                    }
+                }
+            } else {
+                SinkAction::Continue
+            };
+            ((), act)
+        }
+
+        fn on_open(&mut self, _: (), lo: u64, kind: NodeKind, role: NodeRole) -> ((), SinkAction) {
+            let idx = self.seen;
+            self.seen += 1;
+            self.events.push((lo, 1, kind as u8, role as u8));
+            let act = if idx == self.target {
+                match self.trigger {
+                    Trigger::Stop => SinkAction::Stop,
+                    Trigger::SkipSubtree => SinkAction::SkipSubtree,
+                    Trigger::SkipRest => SinkAction::Continue,
+                }
+            } else {
+                SinkAction::Continue
+            };
+            ((), act)
+        }
+
+        fn on_close(&mut self, _: (), lo: u64, kind: NodeKind) -> ((), SinkAction) {
+            let idx = self.seen;
+            self.seen += 1;
+            self.events.push((lo, 0, kind as u8, 255));
+            let act = if idx == self.target {
+                match self.trigger {
+                    Trigger::Stop => SinkAction::Stop,
+                    Trigger::SkipSubtree => SinkAction::Continue,
+                    Trigger::SkipRest => SinkAction::SkipRestOfContainer,
+                }
+            } else {
+                SinkAction::Continue
+            };
+            ((), act)
+        }
+    }
+
+    let doc = br#"{"a":[1,2,{"x":"caf\u00e9","y":[true,false,null,{}]}],"b":{"k1":"v1","k2":[10,-20.5e2,[[30]]]},"c":"end"}"#;
+    let opts = ParseOptions::default();
+
+    for target in 0..40 {
+        for trigger in [Trigger::Stop, Trigger::SkipSubtree, Trigger::SkipRest] {
+            let mut ref_sink = ActionAtSink {
+                target,
+                trigger,
+                seen: 0,
+                events: Vec::new(),
+            };
+            let ref_res = parse_with_tier(doc, &mut ref_sink, IsaTier::Portable, opts);
+            assert!(
+                ref_res.is_ok(),
+                "portable failed target={target}: {ref_res:?}"
+            );
+
+            for tier in supported_tiers() {
+                let mut sink = ActionAtSink {
+                    target,
+                    trigger,
+                    seen: 0,
+                    events: Vec::new(),
+                };
+                let res = parse_with_tier(doc, &mut sink, tier, opts);
+                assert_eq!(res, ref_res, "tier={tier:?} target={target}");
+                assert_eq!(
+                    sink.events, ref_sink.events,
+                    "tier={tier:?} target={target}"
+                );
             }
         }
     }
