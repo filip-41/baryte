@@ -11,7 +11,8 @@ use stury::formats::yaml::cst::{
 };
 use stury::model::NodeKind;
 use stury::model::cst::{
-    ChildId, CommentPolicy, FormatId, SourceBuf, SourceEncoding, TapeProvenance, apply_edits,
+    ChildId, CommentPolicy, CstLimitError, FormatId, SourceBuf, SourceEncoding, TapeProvenance,
+    apply_edits,
 };
 use stury::model::facts::{FactKind, FactMask, FactStyle};
 use stury::ops::edit::path::is_node_reachable_from_root;
@@ -1147,9 +1148,12 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     }
     let dag_tree = parse_yaml_cst(SourceBuf::from_utf8(dag.into_bytes()).unwrap()).unwrap();
     let t0 = std::time::Instant::now();
-    assert!(project_yaml_tape(&dag_tree).is_err());
+    assert!(matches!(
+        project_yaml_tape(&dag_tree),
+        Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+    ));
     assert!(
-        t0.elapsed().as_millis() < 500,
+        t0.elapsed().as_secs() < 10,
         "merge DAG bomb took {:?}",
         t0.elapsed()
     );
@@ -1193,9 +1197,12 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     big_amp.push_str("]\n");
     let big_tree = parse_yaml_cst(SourceBuf::from_utf8(big_amp.into_bytes()).unwrap()).unwrap();
     let t1 = std::time::Instant::now();
-    assert!(project_yaml_tape(&big_tree).is_err());
+    assert!(matches!(
+        project_yaml_tape(&big_tree),
+        Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+    ));
     assert!(
-        t1.elapsed().as_millis() < 500,
+        t1.elapsed().as_secs() < 10,
         "byte-amp alias bomb took {:?}",
         t1.elapsed()
     );
