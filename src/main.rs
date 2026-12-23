@@ -1,7 +1,7 @@
-use baryte::{VERSION, kern};
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;
+use stury::{VERSION, kern};
 
 fn write_line(s: &str) -> ExitCode {
     let mut out = io::stdout().lock();
@@ -9,7 +9,7 @@ fn write_line(s: &str) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) if e.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            let _ = writeln!(io::stderr().lock(), "baryte: write failed: {e}");
+            let _ = writeln!(io::stderr().lock(), "stury: write failed: {e}");
             ExitCode::FAILURE
         }
     }
@@ -19,16 +19,16 @@ fn main() -> ExitCode {
     let arg = env::args_os().nth(1);
     match arg.as_deref().and_then(|s| s.to_str()) {
         None | Some("-h" | "--help") => write_line(&format!(
-            "baryte {VERSION}\n\nUsage: baryte [-h|--help] [-V|--version]"
+            "stury {VERSION}\n\nUsage: stury [-h|--help] [-V|--version]"
         )),
         Some("-V" | "--version") => write_line(&format!(
-            "baryte {VERSION} (isa={})",
+            "stury {VERSION} (isa={})",
             kern::detect_tier().as_str()
         )),
         _ => {
             let _ = writeln!(
                 io::stderr().lock(),
-                "baryte: unimplemented: {}",
+                "stury: unimplemented: {}",
                 arg.unwrap_or_default().to_string_lossy()
             );
             ExitCode::from(2)

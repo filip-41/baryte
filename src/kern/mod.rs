@@ -3,9 +3,8 @@
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod json;
 
-pub use json::memchr_delim;
-#[doc(hidden)]
-pub use json::memchr_delim_with_tier;
+#[cfg(feature = "fmt-json")]
+pub(crate) use json::memchr_delim_with_tier;
 
 /// Supported CPU SIMD instruction-set tiers.
 ///

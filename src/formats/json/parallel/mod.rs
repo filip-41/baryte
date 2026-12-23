@@ -34,7 +34,90 @@ use crate::model::{ChildCount, ParseError, ParseErrorKind, TreeTape};
 
 use boundary::NumDfaState;
 use phase2a::process_chunk_phase2;
-use phase2b::reconcile_phase2b;
+use phase2b::Phase2bState;
+
+/// Default wave byte budget for `validate_parallel` (`32 MiB` input -> `<= 16 MiB` `BlockMasks`),
+/// keeping peak scratch heap bounded even on multi-gigabyte documents.
+const VAL_WAVE_BYTES: usize = 32 << 20;
+
+/// Lightweight inline-first buffer (`no_std + alloc`, zero heap allocation up to `N` elements).
+enum SmallBuf<T: Copy, const N: usize> {
+    Inline { len: u8, buf: [MaybeUninit<T>; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    #[inline(always)]
+    const fn new() -> Self {
+        const { assert!(N <= u8::MAX as usize) };
+        Self::Inline {
+            len: 0,
+            buf: [const { MaybeUninit::uninit() }; N],
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, buf } => {
+                // SAFETY: `0..*len` were initialized via `try_push`, and `T: Copy`.
+                unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<T>(), *len as usize) }
+            }
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline(always)]
+    fn try_push(&mut self, val: T) -> bool {
+        match self {
+            Self::Inline { len, buf } if (*len as usize) < N => {
+                let idx = *len as usize;
+                // SAFETY: Checked `idx < N`.
+                unsafe {
+                    buf.get_unchecked_mut(idx).write(val);
+                }
+                *len = (idx + 1) as u8;
+                true
+            }
+            _ => self.push_spill_or_heap(val),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_spill_or_heap(&mut self, val: T) -> bool {
+        match self {
+            Self::Inline { len, buf } => {
+                let cur = *len as usize;
+                let mut v = Vec::new();
+                if v.try_reserve(cur.saturating_mul(2).max(16)).is_err() {
+                    return false;
+                }
+                // SAFETY: `0..cur` were initialized via `try_push`, and `T: Copy`.
+                let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<T>(), cur) };
+                v.extend_from_slice(slice);
+                v.push(val);
+                *self = Self::Heap(v);
+                true
+            }
+            Self::Heap(v) => {
+                if v.try_reserve(1).is_err() {
+                    return false;
+                }
+                v.push(val);
+                true
+            }
+        }
+    }
+}
 
 /// 10-state strict RFC 8259 pushdown automaton state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,17 +261,66 @@ enum SkelEvent {
 }
 
 /// Per-chunk output produced by Phase 2A and reconciled serially by Phase 2B.
-#[derive(Default)]
 struct ChunkResult {
-    pub skeleton: Vec<SkelEvent>,
-    pub depth_peaks: Vec<DepthPeak>,
+    pub skeleton: SmallBuf<SkelEvent, 16>,
+    pub depth_peaks: SmallBuf<DepthPeak, 8>,
     pub local_counts: Vec<ChildCount>,
     pub head_str_err: Option<ParseError>,
+    pub head_str_close_pos: usize,
     pub head_str_flags: u8,
-    pub head_str_closed: bool,
     pub tail_str_node: Option<(u32, u8)>,
     pub written_nodes: u32,
     pub oom: bool,
+}
+
+impl Default for ChunkResult {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            skeleton: SmallBuf::new(),
+            depth_peaks: SmallBuf::new(),
+            local_counts: Vec::new(),
+            head_str_err: None,
+            head_str_close_pos: usize::MAX,
+            head_str_flags: 0,
+            tail_str_node: None,
+            written_nodes: 0,
+            oom: false,
+        }
+    }
+}
+
+impl ChunkResult {
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.skeleton.clear();
+        self.depth_peaks.clear();
+        self.local_counts.clear();
+        self.head_str_err = None;
+        self.head_str_close_pos = usize::MAX;
+        self.head_str_flags = 0;
+        self.tail_str_node = None;
+        self.written_nodes = 0;
+        self.oom = false;
+    }
+
+    #[inline(always)]
+    pub(super) fn push_skel(&mut self, ev: SkelEvent) -> bool {
+        if !self.skeleton.try_push(ev) {
+            self.oom = true;
+            return false;
+        }
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn push_peak(&mut self, pk: DepthPeak) -> bool {
+        if !self.depth_peaks.try_push(pk) {
+            self.oom = true;
+            return false;
+        }
+        true
+    }
 }
 
 /// Validates a single RFC 8259 JSON document in parallel across [`Executor`] `exec` with
@@ -216,7 +348,7 @@ pub fn validate_parallel(
         return validate_with_tier(src, tier, opts);
     }
     let csize = default_chunk_size(src.len(), exec.parallelism());
-    par_core::<false>(src, opts, exec, cancel, tier, csize).map(|_| ())
+    par_core::<false>(src, opts, exec, cancel, tier, csize, VAL_WAVE_BYTES).map(|_| ())
 }
 
 /// Builds a zero-copy [`TreeTape`] for a single RFC 8259 JSON document in parallel across
@@ -245,7 +377,7 @@ pub fn build_parallel<'src>(
         return build_with_tier(src, tier, opts);
     }
     let csize = default_chunk_size(src.len(), exec.parallelism());
-    par_core::<true>(src, opts, exec, cancel, tier, csize).map(|opt| opt.unwrap())
+    par_core::<true>(src, opts, exec, cancel, tier, csize, usize::MAX).map(|opt| opt.unwrap())
 }
 
 /// Unconditionally runs parallel single-document validation with an explicit [`IsaTier`] and
@@ -259,13 +391,45 @@ pub fn validate_parallel_with_tier_and_chunk(
     tier: IsaTier,
     chunk_size: usize,
 ) -> Result<(), ParseError> {
+    validate_parallel_with_tier_chunk_and_wave(
+        src,
+        opts,
+        exec,
+        cancel,
+        tier,
+        chunk_size,
+        VAL_WAVE_BYTES,
+    )
+}
+
+/// Unconditionally runs parallel single-document validation with explicit [`IsaTier`],
+/// `chunk_size`, and `wave_bytes` budget (for multi-wave boundary differential testing).
+#[doc(hidden)]
+pub fn validate_parallel_with_tier_chunk_and_wave(
+    src: &[u8],
+    opts: ParseOptions,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    tier: IsaTier,
+    chunk_size: usize,
+    wave_bytes: usize,
+) -> Result<(), ParseError> {
     if cancel.is_cancelled() {
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     if opts.allow_trailing {
         return validate_with_tier(src, tier, opts);
     }
-    par_core::<false>(src, opts, exec, cancel, tier.clamp_supported(), chunk_size).map(|_| ())
+    par_core::<false>(
+        src,
+        opts,
+        exec,
+        cancel,
+        tier.clamp_supported(),
+        chunk_size,
+        wave_bytes,
+    )
+    .map(|_| ())
 }
 
 /// Unconditionally runs parallel single-document tape building with an explicit [`IsaTier`] and
@@ -285,55 +449,81 @@ pub fn build_parallel_with_tier_and_chunk<'src>(
     if opts.allow_trailing {
         return build_with_tier(src, tier, opts);
     }
-    par_core::<true>(src, opts, exec, cancel, tier.clamp_supported(), chunk_size)
-        .map(|opt| opt.unwrap())
+    par_core::<true>(
+        src,
+        opts,
+        exec,
+        cancel,
+        tier.clamp_supported(),
+        chunk_size,
+        usize::MAX,
+    )
+    .map(|opt| opt.unwrap())
 }
 
-/// Serial Phase 1B `O(K)` prefix resolution: computes exact escape carry, string entry parity,
-/// `prev_quote_before` / `next_quote_after`, and exact per-chunk tape base offsets.
+/// Prefix state carried across Phase 1B waves.
+struct Phase1bCarry {
+    esc_in: u8,
+    str_in: bool,
+    prev_ends_scalar: bool,
+    prev_q: usize,
+    tape_cursor: u64,
+}
+
+impl Phase1bCarry {
+    const fn new() -> Self {
+        Self {
+            esc_in: 0,
+            str_in: false,
+            prev_ends_scalar: false,
+            prev_q: usize::MAX,
+            tape_cursor: 0,
+        }
+    }
+}
+
+/// Serial Phase 1B `O(K)` prefix resolution for one wave: computes exact escape carry, string
+/// entry parity, `prev_quote_before` / `next_quote_after`, and exact per-chunk tape base offsets.
 #[allow(clippy::too_many_arguments)]
 fn resolve_phase1b<const BUILD: bool>(
     src: &[u8],
     part: ChunkPartition,
+    w_start: usize,
+    wave_len: usize,
+    has_more_waves: bool,
     bs_words_per_chunk: usize,
     tier: IsaTier,
     cancel: &dyn CancelToken,
+    carry: &mut Phase1bCarry,
     summaries: &mut [ChunkSummary],
     masks_buf: &mut [MaybeUninit<BlockMasks>],
     bs_ctrl_buf: &mut [u64],
-) -> Result<(Vec<ChunkPlan>, u64), ParseError> {
-    let mut plans = Vec::new();
-    if plans.try_reserve_exact(part.num_chunks).is_err() {
-        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-    }
+    plans: &mut Vec<ChunkPlan>,
+) -> Result<(), ParseError> {
+    plans.clear();
 
-    let mut esc_in = 0u8;
-    let mut str_in = false;
-    let mut prev_ends_scalar = false;
-    let mut tape_cursor = 0u64;
-
-    for (c, sum_slot) in summaries.iter_mut().enumerate() {
-        if (c & 63) == 0 && cancel.is_cancelled() {
+    for (c_local, sum_slot) in summaries[..wave_len].iter_mut().enumerate() {
+        if (c_local & 63) == 0 && cancel.is_cancelled() {
             return Err(ParseError::new(0, ParseErrorKind::Cancelled));
         }
-        let (cs, ce) = part.bounds(c, src.len());
+        let c_global = w_start + c_local;
+        let (cs, ce) = part.bounds(c_global, src.len());
         let clen = ce - cs;
-        let blk_base = c * part.blocks_per_full_chunk;
-        let w_base = c * bs_words_per_chunk;
+        let blk_base = c_local * part.blocks_per_full_chunk;
+        let w_base = c_local * bs_words_per_chunk;
         let mut sum = *sum_slot;
 
         // Exact single-bit escape-carry flip (`< 0.001%` of chunks): re-scan with `esc_in = 1`.
-        if esc_in == 1 && (sum.r_prefix as usize) < clen && sum.b_star == b'"' {
+        if carry.esc_in == 1 && (sum.r_prefix as usize) < clen && sum.b_star == b'"' {
             let nblk = sum.num_blocks as usize;
             let w_cnt = nblk.div_ceil(64);
-            bs_ctrl_buf[w_base..w_base + w_cnt].fill(0);
             sum = scan_parallel_chunk_with_tier::<BUILD>(
                 tier,
                 src,
                 cs,
                 ce,
                 part.doc_start,
-                c + 1 == part.num_chunks,
+                c_global + 1 == part.num_chunks,
                 1,
                 &mut masks_buf[blk_base..blk_base + nblk],
                 &mut bs_ctrl_buf[w_base..w_base + w_cnt],
@@ -342,20 +532,20 @@ fn resolve_phase1b<const BUILD: bool>(
         }
 
         let quote_parity = (sum.flags & SUM_QUOTE_PARITY_0) != 0;
-        let str_out = str_in ^ quote_parity;
+        let str_out = carry.str_in ^ quote_parity;
         let starts_scalar_0 = (sum.flags & SUM_STARTS_SCALAR_0) != 0;
-        let ends_scalar = if str_in {
+        let ends_scalar = if carry.str_in {
             (sum.flags & SUM_ENDS_SCALAR_1) != 0
         } else {
             (sum.flags & SUM_ENDS_SCALAR_0) != 0
         };
 
         let node_count = if BUILD {
-            if str_in {
+            if carry.str_in {
                 sum.nodes_if_str1
             } else {
                 let mut n = sum.nodes_if_str0;
-                if prev_ends_scalar && starts_scalar_0 {
+                if carry.prev_ends_scalar && starts_scalar_0 {
                     n -= 1;
                 }
                 n
@@ -365,12 +555,12 @@ fn resolve_phase1b<const BUILD: bool>(
         };
 
         let tape_base_u32 = if BUILD {
-            if tape_cursor > u64::from(u32::MAX) {
+            if carry.tape_cursor > u64::from(u32::MAX) {
                 return Err(ParseError::new(cs, ParseErrorKind::NodeLimitExceeded));
             }
-            let tb = tape_cursor as u32;
-            tape_cursor += u64::from(node_count);
-            if tape_cursor > u64::from(u32::MAX) {
+            let tb = carry.tape_cursor as u32;
+            carry.tape_cursor += u64::from(node_count);
+            if carry.tape_cursor > u64::from(u32::MAX) {
                 return Err(ParseError::new(cs, ParseErrorKind::NodeLimitExceeded));
             }
             tb
@@ -387,45 +577,58 @@ fn resolve_phase1b<const BUILD: bool>(
             tape_base: tape_base_u32,
             node_count,
             next_quote_after: usize::MAX,
-            prev_quote_before: usize::MAX,
-            esc_in,
-            str_in,
+            prev_quote_before: carry.prev_q,
+            esc_in: carry.esc_in,
+            str_in: carry.str_in,
             str_out,
-            prev_ends_scalar,
+            prev_ends_scalar: carry.prev_ends_scalar,
             check_utf8: (sum.flags & SUM_KL_UTF8_ERR) != 0,
             has_bs_or_ctrl: (sum.flags & SUM_HAS_BS_OR_CTRL) != 0,
             all_scalar: (sum.flags & SUM_ALL_SCALAR) != 0,
             all_digits: (sum.flags & SUM_ALL_DIGITS) != 0,
         });
 
-        esc_in = if (sum.r_prefix as usize) == clen {
-            esc_in ^ ((clen & 1) as u8)
+        if sum.last_quote_0 != u32::MAX {
+            carry.prev_q = cs + sum.last_quote_0 as usize;
+        }
+        carry.esc_in = if (sum.r_prefix as usize) == clen {
+            carry.esc_in ^ ((clen & 1) as u8)
         } else {
             (sum.r_suffix & 1) as u8
         };
-        str_in = str_out;
-        prev_ends_scalar = ends_scalar;
+        carry.str_in = str_out;
+        carry.prev_ends_scalar = ends_scalar;
     }
 
-    let mut prev_q = usize::MAX;
-    for c in 0..part.num_chunks {
-        plans[c].prev_quote_before = prev_q;
-        if summaries[c].last_quote_0 != u32::MAX {
-            prev_q = plans[c].start + summaries[c].last_quote_0 as usize;
-        }
-    }
     let mut next_q = usize::MAX;
-    for c in (0..part.num_chunks).rev() {
-        plans[c].next_quote_after = next_q;
-        if summaries[c].first_quote_0 != u32::MAX {
-            next_q = plans[c].start + summaries[c].first_quote_0 as usize;
+    for c_local in (0..wave_len).rev() {
+        plans[c_local].next_quote_after = next_q;
+        if summaries[c_local].first_quote_0 != u32::MAX {
+            next_q = plans[c_local].start + summaries[c_local].first_quote_0 as usize;
         }
-        if c + 1 < part.num_chunks && plans[c + 1].check_utf8 {
-            plans[c].check_utf8 = true;
+        if c_local + 1 < wave_len && plans[c_local + 1].check_utf8 {
+            plans[c_local].check_utf8 = true;
+        }
+    }
+    // At a wave boundary, the next wave's Keiser-Lemire UTF-8 scan has not run yet; force exact
+    // UTF-8 validation on the wave's final chunk only if its last 3 bytes contain any non-ASCII.
+    if has_more_waves && let Some(last) = plans.last_mut() {
+        let tail_lo = last.end.saturating_sub(3).max(last.start);
+        if src[tail_lo..last.end].iter().any(|&b| b >= 0x80) {
+            last.check_utf8 = true;
         }
     }
 
-    Ok((plans, tape_cursor))
+    Ok(())
+}
+
+#[inline]
+fn try_vec_exact<T>(n: usize) -> Result<Vec<T>, ParseError> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
+    }
+    Ok(v)
 }
 
 fn par_core<'src, const BUILD: bool>(
@@ -435,6 +638,7 @@ fn par_core<'src, const BUILD: bool>(
     cancel: &dyn CancelToken,
     tier: IsaTier,
     chunk_size: usize,
+    wave_bytes: usize,
 ) -> Result<Option<TreeTape<'src>>, ParseError> {
     let doc_start = if opts.allow_bom && src.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
@@ -446,139 +650,176 @@ fn par_core<'src, const BUILD: bool>(
     }
 
     let part = ChunkPartition::new(src.len(), doc_start, chunk_size);
+    let wave_chunks = if BUILD {
+        part.num_chunks
+    } else {
+        (wave_bytes / part.chunk_size).max(1).min(part.num_chunks)
+    };
+    let max_wave_blocks = if wave_chunks == part.num_chunks {
+        part.total_blocks
+    } else {
+        wave_chunks * part.blocks_per_full_chunk
+    };
+
     // Align per-chunk `bs_ctrl` stride to 16 `u64`s (128 B) to eliminate cross-core false sharing.
     let bs_words_per_chunk = part.blocks_per_full_chunk.div_ceil(64).next_multiple_of(16);
-    let total_bs_words = part.num_chunks * bs_words_per_chunk;
+    let total_bs_words = wave_chunks * bs_words_per_chunk;
 
     // Uninitialized `BlockMasks` allocation so Phase 1A faults pages in parallel across cores.
-    let mut masks_buf: Vec<MaybeUninit<BlockMasks>> = Vec::new();
-    if masks_buf.try_reserve_exact(part.total_blocks).is_err() {
-        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-    }
-    // SAFETY: `MaybeUninit<BlockMasks>` requires no initialization; Phase 1A writes every slot.
+    let mut masks_buf: Vec<MaybeUninit<BlockMasks>> = try_vec_exact(max_wave_blocks)?;
+    // SAFETY: `MaybeUninit<BlockMasks>` requires no initialization; Phase 1A writes every active slot.
     unsafe {
-        masks_buf.set_len(part.total_blocks);
+        masks_buf.set_len(max_wave_blocks);
     }
 
-    let mut bs_ctrl_buf: Vec<u64> = Vec::new();
-    if bs_ctrl_buf.try_reserve_exact(total_bs_words).is_err() {
-        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-    }
+    let mut bs_ctrl_buf: Vec<u64> = try_vec_exact(total_bs_words)?;
     bs_ctrl_buf.resize(total_bs_words, 0);
 
-    let mut summaries: Vec<ChunkSummary> = Vec::new();
-    if summaries.try_reserve_exact(part.num_chunks).is_err() {
-        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-    }
-    summaries.resize(part.num_chunks, ChunkSummary::default());
+    let mut summaries: Vec<ChunkSummary> = try_vec_exact(wave_chunks)?;
+    summaries.resize(wave_chunks, ChunkSummary::default());
 
-    // Phase 1A: Parallel SIMD structural classification & dual node popcount.
+    let mut plans: Vec<ChunkPlan> = try_vec_exact(wave_chunks)?;
+
+    let mut results: Vec<ChunkResult> = try_vec_exact(wave_chunks)?;
+    results.resize_with(wave_chunks, ChunkResult::default);
+
     let batch = if part.chunk_size < 4096 { 8 } else { 1 };
-    {
-        let masks_shared = DisjointBuf::from_slice(&mut masks_buf);
-        let bs_shared = DisjointBuf::from_slice(&mut bs_ctrl_buf);
-        let sum_shared = DisjointBuf::from_slice(&mut summaries);
-
-        if parallel_chunks(exec, cancel, part.num_chunks, batch, |c| {
-            let (cs, ce) = part.bounds(c, src.len());
-            let nblk = (ce - cs).div_ceil(64);
-            let blk_base = c * part.blocks_per_full_chunk;
-            let w_base = c * bs_words_per_chunk;
-            let w_cnt = nblk.div_ceil(64);
-            // SAFETY: Chunk index `c` is uniquely claimed by this worker.
-            let out_m = unsafe { masks_shared.slice_mut(blk_base, nblk) };
-            // SAFETY: Disjoint 128 B-aligned range per chunk `c`.
-            let out_bc = unsafe { bs_shared.slice_mut(w_base, w_cnt) };
-            let sum = scan_parallel_chunk_with_tier::<BUILD>(
-                tier,
-                src,
-                cs,
-                ce,
-                doc_start,
-                c + 1 == part.num_chunks,
-                0,
-                out_m,
-                out_bc,
-            );
-            // SAFETY: Unique chunk index `c`.
-            unsafe {
-                *sum_shared.get_mut(c) = sum;
-            }
-        }) {
-            return Err(ParseError::new(0, ParseErrorKind::Cancelled));
-        }
-    }
-
-    // Phase 1B: Serial `O(K)` algebraic prefix resolution & exact tape pre-sizing.
-    let (plans, tape_cursor) = resolve_phase1b::<BUILD>(
-        src,
-        part,
-        bs_words_per_chunk,
-        tier,
-        cancel,
-        &mut summaries,
-        &mut masks_buf,
-        &mut bs_ctrl_buf,
-    )?;
-
-    // SAFETY: Every element of `masks_buf` was initialized by Phase 1A.
-    let masks_init: &[BlockMasks] = unsafe {
-        core::slice::from_raw_parts(masks_buf.as_ptr().cast::<BlockMasks>(), part.total_blocks)
-    };
-
-    // Allocate exact pre-sized flat tape buffer (parallel first-touch in Phase 2A).
-    let mut tape_buf = if BUILD {
-        ParallelTapeBuf::new(tape_cursor as usize).map_err(|k| ParseError::new(0, k))?
-    } else {
-        ParallelTapeBuf::empty()
-    };
-    let mut results: Vec<ChunkResult> = Vec::new();
-    if results.try_reserve_exact(part.num_chunks).is_err() {
-        return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-    }
-    results.resize_with(part.num_chunks, ChunkResult::default);
-
-    // Phase 2A: Parallel token validation, L1D folding, and direct-to-tape writes.
-    {
-        let tape_shared = tape_buf.disjoint();
-        let res_shared = DisjointBuf::from_slice(&mut results);
-        let plans_ref = &plans;
-        let bs_ctrl_ref = &bs_ctrl_buf;
-
-        if parallel_chunks(exec, cancel, part.num_chunks, batch, |c| {
-            let slice = if BUILD {
-                // SAFETY: `[tape_base..tape_base + node_count]` is strictly disjoint per chunk `c`.
-                unsafe {
-                    tape_shared.slice_mut(
-                        plans_ref[c].tape_base as usize,
-                        plans_ref[c].node_count as usize,
-                    )
-                }
-            } else {
-                &mut []
-            };
-            let r =
-                process_chunk_phase2::<BUILD>(src, plans_ref, masks_init, bs_ctrl_ref, c, slice);
-            // SAFETY: Unique chunk index `c`.
-            unsafe {
-                *res_shared.get_mut(c) = r;
-            }
-        }) {
-            return Err(ParseError::new(0, ParseErrorKind::Cancelled));
-        }
-    }
-
-    // Phase 2B: Serial `O(K)` 10-state PDA, `max_depth`, first-error, and cross-chunk patching.
+    let mut carry = Phase1bCarry::new();
+    let mut prev_wave_last_plan: Option<ChunkPlan> = None;
+    let mut pda = Phase2bState::new()?;
+    let mut tape_buf = ParallelTapeBuf::empty();
     let mut counts = Vec::new();
-    let root_close = reconcile_phase2b::<BUILD>(
-        src,
-        &plans,
-        &results,
-        opts.max_depth,
-        cancel,
-        tape_buf.as_mut_slice(),
-        &mut counts,
-    )?;
+
+    let mut w_start = 0usize;
+    while w_start < part.num_chunks {
+        let wave_len = (part.num_chunks - w_start).min(wave_chunks);
+        let w_end = w_start + wave_len;
+        let has_more_waves = w_end < part.num_chunks;
+
+        // Phase 1A: Parallel SIMD structural classification & dual node popcount.
+        {
+            let masks_shared = DisjointBuf::from_slice(&mut masks_buf);
+            let bs_shared = DisjointBuf::from_slice(&mut bs_ctrl_buf);
+            let sum_shared = DisjointBuf::from_slice(&mut summaries[..wave_len]);
+
+            if parallel_chunks(exec, cancel, wave_len, batch, |c_local| {
+                let c_global = w_start + c_local;
+                let (cs, ce) = part.bounds(c_global, src.len());
+                let nblk = (ce - cs).div_ceil(64);
+                let blk_base = c_local * part.blocks_per_full_chunk;
+                let w_base = c_local * bs_words_per_chunk;
+                let w_cnt = nblk.div_ceil(64);
+                // SAFETY: Chunk index `c_local` is uniquely claimed by this worker.
+                let out_m = unsafe { masks_shared.slice_mut(blk_base, nblk) };
+                // SAFETY: Disjoint 128 B-aligned range per chunk `c_local`.
+                let out_bc = unsafe { bs_shared.slice_mut(w_base, w_cnt) };
+                let sum = scan_parallel_chunk_with_tier::<BUILD>(
+                    tier,
+                    src,
+                    cs,
+                    ce,
+                    doc_start,
+                    c_global + 1 == part.num_chunks,
+                    0,
+                    out_m,
+                    out_bc,
+                );
+                // SAFETY: Unique chunk index `c_local`.
+                unsafe {
+                    *sum_shared.get_mut(c_local) = sum;
+                }
+            }) {
+                return Err(ParseError::new(0, ParseErrorKind::Cancelled));
+            }
+        }
+
+        // Phase 1B: Serial `O(K)` algebraic prefix resolution & exact tape pre-sizing.
+        resolve_phase1b::<BUILD>(
+            src,
+            part,
+            w_start,
+            wave_len,
+            has_more_waves,
+            bs_words_per_chunk,
+            tier,
+            cancel,
+            &mut carry,
+            &mut summaries,
+            &mut masks_buf,
+            &mut bs_ctrl_buf,
+            &mut plans,
+        )?;
+
+        let wave_blocks = plans
+            .last()
+            .map_or(0, |last| last.block_base + last.num_blocks);
+        // SAFETY: Every element in `0..wave_blocks` was initialized by Phase 1A for this wave.
+        let masks_init: &[BlockMasks] = unsafe {
+            core::slice::from_raw_parts(masks_buf.as_ptr().cast::<BlockMasks>(), wave_blocks)
+        };
+
+        // Allocate exact pre-sized flat tape buffer on the single `BUILD` wave.
+        if BUILD {
+            tape_buf = ParallelTapeBuf::new(carry.tape_cursor as usize)
+                .map_err(|k| ParseError::new(0, k))?;
+        }
+
+        // Phase 2A: Parallel token validation, L1D folding, and direct-to-tape writes.
+        {
+            let tape_shared = tape_buf.disjoint();
+            let res_shared = DisjointBuf::from_slice(&mut results[..wave_len]);
+            let plans_ref = &plans;
+            let bs_ctrl_ref = &bs_ctrl_buf;
+            let prev_wave_last = prev_wave_last_plan;
+            let wave_has_giant_num = pda.has_giant_num();
+
+            if parallel_chunks(exec, cancel, wave_len, batch, |c_local| {
+                let slice = if BUILD {
+                    // SAFETY: `[tape_base..tape_base + node_count]` is strictly disjoint per chunk.
+                    unsafe {
+                        tape_shared.slice_mut(
+                            plans_ref[c_local].tape_base as usize,
+                            plans_ref[c_local].node_count as usize,
+                        )
+                    }
+                } else {
+                    &mut []
+                };
+                // SAFETY: Unique chunk index `c_local`.
+                let res = unsafe { res_shared.get_mut(c_local) };
+                process_chunk_phase2::<BUILD>(
+                    src,
+                    plans_ref,
+                    prev_wave_last,
+                    wave_has_giant_num,
+                    has_more_waves,
+                    masks_init,
+                    bs_ctrl_ref,
+                    c_local,
+                    slice,
+                    res,
+                );
+            }) {
+                return Err(ParseError::new(0, ParseErrorKind::Cancelled));
+            }
+        }
+
+        // Phase 2B: Serial `O(K)` 10-state PDA, `max_depth`, first-error, and cross-chunk patching.
+        pda.step_wave::<BUILD>(
+            src,
+            &plans,
+            &results[..wave_len],
+            opts.max_depth,
+            cancel,
+            tape_buf.as_mut_slice(),
+            &mut counts,
+        )?;
+
+        prev_wave_last_plan = plans.last().copied();
+        w_start = w_end;
+    }
+
+    let root_close = pda.finish::<BUILD>(src, tape_buf.as_mut_slice())?;
 
     if BUILD {
         // Unconditional `O(K)` safety guard verifying every pre-sized tape slot was initialized.
@@ -589,8 +830,8 @@ fn par_core<'src, const BUILD: bool>(
                 r.written_nodes, p.node_count
             );
         }
-        // SAFETY: `reconcile_phase2b` proved strict validity and the loop above verified every
-        // slot `0..tape_cursor` was initialized by Phase 2A.
+        // SAFETY: `pda.finish` proved strict validity and the loop above verified every slot
+        // `0..tape_cursor` was initialized by Phase 2A.
         let tape = unsafe { tape_buf.finish(src, Vec::new(), counts, root_close) };
         Ok(Some(tape))
     } else {

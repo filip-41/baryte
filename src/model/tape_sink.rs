@@ -53,14 +53,11 @@ pub(super) const MAX_TAPE_NODES: usize = {
 impl<'src> TapeSink<'src> {
     #[inline]
     #[must_use]
-    pub fn new(src: &'src [u8]) -> Self {
-        // Any valid JSON of N bytes has at most N/2 + 1 nodes. Reserve the exact upper bound up to
-        // 32 MiB (zero reallocations on dense trees, zero extra page faults on sparse text).
-        let cap = if src.len() <= (32 << 20) {
-            (src.len() >> 1).saturating_add(16).min(MAX_TAPE_NODES)
-        } else {
-            (src.len() >> 3).clamp(16, MAX_TAPE_NODES.min(4 << 20))
-        };
+    pub(crate) fn new(src: &'src [u8]) -> Self {
+        // Reserve ~1x input size (`src.len() / 16` 16-byte nodes, clamped to `[16, 4 Mi]`) so
+        // typical/sparse JSON avoids over-allocation while `grow_cold_for` doubles cleanly on
+        // dense or deeply nested container trees.
+        let cap = (src.len() >> 4).clamp(16, MAX_TAPE_NODES.min(4 << 20));
         let mut tape = TreeTape::new(src);
         let _ = tape.nodes.try_reserve(cap);
         Self {
@@ -77,7 +74,7 @@ impl<'src> TapeSink<'src> {
 
     #[inline]
     #[must_use]
-    pub fn failure_kind(&self) -> Option<ParseErrorKind> {
+    pub(crate) fn failure_kind(&self) -> Option<ParseErrorKind> {
         match self.failure {
             TapeFailure::None => None,
             TapeFailure::NodeLimit => Some(ParseErrorKind::NodeLimitExceeded),

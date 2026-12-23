@@ -3,8 +3,8 @@
 //! Run on explicit files:
 //! `cargo run --release --example bench_json -- file1.json file2.json`
 //!
-//! Or, when a fixture directory is available via `BARYTE_FIXTURES_DIR`:
-//! `BARYTE_FIXTURES_DIR=/path/to/json-files cargo run --release --example bench_json`
+//! Or, when a fixture directory is available via `STURY_FIXTURES_DIR`:
+//! `STURY_FIXTURES_DIR=/path/to/json-files cargo run --release --example bench_json`
 
 use std::env;
 use std::fs;
@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-use baryte::formats::json::{build, validate};
-use baryte::kern::detect_tier;
+use stury::formats::json::{build, validate};
+use stury::kern::detect_tier;
 
 fn median_ns<F: FnMut() -> u64>(mut f: F, iters: usize) -> (f64, u64) {
     let mut chk = 0u64;
@@ -51,7 +51,7 @@ fn collect_inputs() -> Vec<(String, PathBuf)> {
             .collect();
     }
 
-    if let Ok(dir) = env::var("BARYTE_FIXTURES_DIR") {
+    if let Ok(dir) = env::var("STURY_FIXTURES_DIR") {
         let mut files = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -103,12 +103,12 @@ fn main() {
             "usage: cargo run --release --example bench_json -- <file1.json> [file2.json ...]"
         );
         eprintln!(
-            "   or: BARYTE_FIXTURES_DIR=/path/to/dir cargo run --release --example bench_json"
+            "   or: STURY_FIXTURES_DIR=/path/to/dir cargo run --release --example bench_json"
         );
         process::exit(2);
     }
 
-    println!("baryte JSON benchmark (isa={})", detect_tier().as_str());
+    println!("stury JSON benchmark (isa={})", detect_tier().as_str());
     println!();
     println!(
         "{:<16} {:>8} {:>9} | {:>10} {:>10}",

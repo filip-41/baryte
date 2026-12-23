@@ -236,44 +236,19 @@ impl<const BUILD: bool> LocalStack<BUILD> {
             self.len = end_len;
             return true;
         }
-        let need = end_len - INLINE_DEPTH;
-        if need > self.kinds_ovf.len() {
-            let extra = need - self.kinds_ovf.len();
-            if self.kinds_ovf.try_reserve(extra).is_err()
-                || self.open_rels_ovf.try_reserve(extra).is_err()
-                || (BUILD && self.frames_ovf.try_reserve(extra).is_err())
-            {
-                return false;
-            }
-        }
         let last = run_len - 1;
         for i in 0..run_len {
-            let rel = start_rel + i as u32;
-            let ni = first_node_idx + i as u32;
-            let ch = u32::from(i < last);
-            if self.len < INLINE_DEPTH {
-                // SAFETY: Checked `self.len < INLINE_DEPTH`.
-                unsafe {
-                    self.kinds.get_unchecked_mut(self.len).write(b']');
-                    self.open_rels.get_unchecked_mut(self.len).write(rel);
-                    if BUILD {
-                        self.frames.get_unchecked_mut(self.len).write(BuildFrame {
-                            open_node_idx: ni,
-                            children: ch,
-                        });
-                    }
-                }
-            } else {
-                self.kinds_ovf.push(b']');
-                self.open_rels_ovf.push(rel);
-                if BUILD {
-                    self.frames_ovf.push(BuildFrame {
-                        open_node_idx: ni,
-                        children: ch,
-                    });
-                }
+            if !self.push(
+                start_rel + i as u32,
+                first_node_idx + i as u32,
+                false,
+                false,
+            ) {
+                return false;
             }
-            self.len += 1;
+            if BUILD && i < last {
+                self.inc_top_children();
+            }
         }
         true
     }
@@ -476,10 +451,10 @@ impl<const BUILD: bool> LocalStack<BUILD> {
         }
     }
 
-    /// Flushes remaining open local frames into `skeleton`, run-length compressing consecutive
+    /// Flushes remaining open local frames into `res`, run-length compressing consecutive
     /// `[` opens (`open_rel + 1`, `open_node_idx + 1`, `children == 1`) into `UnmatchedOpenRun`.
     /// Always emits `from_depth_zero: i == 0` so Phase 2B counts `lstack[0]` in its parent.
-    fn flush_unmatched_opens(&self, s_c: usize, skeleton: &mut Vec<SkelEvent>) -> bool {
+    fn flush_unmatched_opens(&self, s_c: usize, res: &mut ChunkResult) -> bool {
         let mut i = 0usize;
         while i < self.len {
             let from_d0 = i == 0;
@@ -507,31 +482,29 @@ impl<const BUILD: bool> LocalStack<BUILD> {
                 }
                 let cnt = end - i;
                 if cnt >= 2 {
-                    if skeleton.try_reserve(1).is_err() {
-                        return false;
-                    }
                     let tail_children = self.get_build_frame(end - 1).children;
-                    skeleton.push(SkelEvent::UnmatchedOpenRun {
+                    if !res.push_skel(SkelEvent::UnmatchedOpenRun {
                         pos: s_c + rel0 as usize,
                         count: cnt as u32,
                         node_idx: bf0.open_node_idx,
                         tail_children,
                         from_depth_zero: from_d0,
-                    });
+                    }) {
+                        return false;
+                    }
                     i = end;
                     continue;
                 }
             }
-            if skeleton.try_reserve(1).is_err() {
-                return false;
-            }
-            skeleton.push(SkelEvent::UnmatchedOpen {
+            if !res.push_skel(SkelEvent::UnmatchedOpen {
                 pos: s_c + rel0 as usize,
                 is_obj,
                 node_idx: bf0.open_node_idx,
                 local_children: bf0.children,
                 from_depth_zero: from_d0,
-            });
+            }) {
+                return false;
+            }
             i += 1;
         }
         true
@@ -563,9 +536,9 @@ impl OuterCtx {
     }
 
     #[inline(always)]
-    fn flush(&mut self, skeleton: &mut Vec<SkelEvent>) {
+    fn flush(&mut self, res: &mut ChunkResult) {
         if let OuterMode::LockedObj(st) | OuterMode::LockedArr(st) = self.mode {
-            skeleton.push(SkelEvent::FoldedRun {
+            let _ = res.push_skel(SkelEvent::FoldedRun {
                 add_children: self.run_children,
                 end_state: st,
             });
@@ -580,29 +553,20 @@ impl OuterCtx {
         end: usize,
         node_idx: u32,
         is_key: bool,
-        skeleton: &mut Vec<SkelEvent>,
+        res: &mut ChunkResult,
     ) {
         match self.mode {
-            OuterMode::Unknown => skeleton.push(SkelEvent::Str {
-                open_pos,
-                end,
-                node_idx,
-            }),
-            OuterMode::UnknownAfterComma => {
-                skeleton.push(SkelEvent::Str {
+            OuterMode::Unknown | OuterMode::UnknownAfterComma | OuterMode::UnknownAfterCommaStr => {
+                let _ = res.push_skel(SkelEvent::Str {
                     open_pos,
                     end,
                     node_idx,
                 });
-                self.mode = OuterMode::UnknownAfterCommaStr;
-            }
-            OuterMode::UnknownAfterCommaStr => {
-                skeleton.push(SkelEvent::Str {
-                    open_pos,
-                    end,
-                    node_idx,
-                });
-                self.mode = OuterMode::Unknown;
+                self.mode = if self.mode == OuterMode::UnknownAfterComma {
+                    OuterMode::UnknownAfterCommaStr
+                } else {
+                    OuterMode::Unknown
+                };
             }
             OuterMode::LockedObj(_) => {
                 if is_key {
@@ -620,17 +584,16 @@ impl OuterCtx {
     }
 
     #[inline(always)]
-    fn on_val(&mut self, pos: usize, end: usize, skeleton: &mut Vec<SkelEvent>) {
+    fn on_val(&mut self, pos: usize, end: usize, res: &mut ChunkResult) {
         match self.mode {
-            OuterMode::Unknown => skeleton.push(SkelEvent::Val { pos, end }),
-            OuterMode::UnknownAfterComma => {
-                skeleton.push(SkelEvent::Val { pos, end });
-                self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
-                self.run_children = 0;
-            }
-            OuterMode::UnknownAfterCommaStr => {
-                skeleton.push(SkelEvent::Val { pos, end });
-                self.mode = OuterMode::Unknown;
+            OuterMode::Unknown | OuterMode::UnknownAfterComma | OuterMode::UnknownAfterCommaStr => {
+                let _ = res.push_skel(SkelEvent::Val { pos, end });
+                if self.mode == OuterMode::UnknownAfterComma {
+                    self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
+                    self.run_children = 0;
+                } else {
+                    self.mode = OuterMode::Unknown;
+                }
             }
             OuterMode::LockedObj(_) => {
                 self.run_children += 1;
@@ -644,12 +607,74 @@ impl OuterCtx {
     }
 }
 
+/// Skips the remaining unquoted scalar tail bytes starting at `s_c`, returning `Some(next)` if
+/// more bytes remain in `[s_c, e_c)`.
+#[inline]
+fn skip_scalar_tail_in_chunk(src: &[u8], s_c: usize, e_c: usize) -> Option<usize> {
+    let mut q = s_c;
+    while q < e_c && is_scalar_byte_outside(src[q]) {
+        q += 1;
+    }
+    (q < e_c).then_some(q)
+}
+
+/// Cold error emission helper shared across string, giant-number, and main token paths.
+#[cold]
+#[inline(never)]
+fn emit_local_or_open_err<const BUILD: bool>(
+    s_c: usize,
+    lstack: &LocalStack<BUILD>,
+    outer: &mut OuterCtx,
+    res: &mut ChunkResult,
+    err_pos: usize,
+    kind: ParseErrorKind,
+) {
+    if !lstack.is_empty() && lstack.root_from_d0 {
+        let _ = res.push_skel(SkelEvent::OpenContainerErr {
+            open_pos: s_c + lstack.get_open_rel(0) as usize,
+            err_pos,
+            kind,
+        });
+    } else {
+        if lstack.is_empty() {
+            outer.flush(res);
+        }
+        let _ = res.push_skel(SkelEvent::LocalErr { err_pos, kind });
+    }
+}
+
+/// Flushes open local frames + `SetState` (or `outer` when `lstack` is empty). Returns `false` on OOM.
+#[inline]
+fn flush_open_state<const BUILD: bool>(
+    s_c: usize,
+    lstack: &LocalStack<BUILD>,
+    local_state: PdaState,
+    outer: &mut OuterCtx,
+    res: &mut ChunkResult,
+) -> bool {
+    if !lstack.is_empty() {
+        if !lstack.root_from_d0 {
+            outer.flush(res);
+        }
+        if !lstack.flush_unmatched_opens(s_c, res) {
+            return false;
+        }
+        res.push_skel(SkelEvent::SetState { state: local_state })
+    } else {
+        outer.flush(res);
+        true
+    }
+}
+
 /// Resolves boundary-straddling strings or unquoted scalars entering chunk `c`.
 /// Returns `Some(start_pos)` inside `[s_c, e_c)` where token iteration should begin, or `None`
 /// if chunk `c` is fully consumed (or encountered a head string error recorded in `res`).
+#[allow(clippy::too_many_arguments)]
 fn resolve_chunk_head(
     src: &[u8],
     plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
+    wave_has_giant_num: bool,
     masks: &[BlockMasks],
     bs_ctrl: &[u64],
     c: usize,
@@ -660,6 +685,14 @@ fn resolve_chunk_head(
     let e_c = plan.end;
     if s_c >= e_c {
         return None;
+    }
+
+    // Active giant multi-chunk number carried across a wave boundary into chunk 0 of this wave.
+    if c == 0 && wave_has_giant_num {
+        if plan.all_scalar {
+            return None;
+        }
+        return skip_scalar_tail_in_chunk(src, s_c, e_c);
     }
 
     // Interior `all_scalar` chunk of a multi-chunk number (only after a number head, never `true|123`).
@@ -689,7 +722,7 @@ fn resolve_chunk_head(
             }
         }
         let seg_end = first_q.unwrap_or(e_c);
-        let resume = find_str_chunk_resume(src, plans, c, seg_end);
+        let resume = find_str_chunk_resume(src, plans, prev_wave_last_plan, c, seg_end);
         match validate_string_span_fast(
             src,
             s_c,
@@ -708,30 +741,34 @@ fn resolve_chunk_head(
         }
         return match first_q {
             Some(close_q) if close_q + 1 < e_c => {
-                res.head_str_closed = true;
+                res.head_str_close_pos = close_q;
                 Some(close_q + 1)
             }
-            Some(_) => {
-                res.head_str_closed = true;
+            Some(close_q) => {
+                res.head_str_close_pos = close_q;
                 None
             }
             None => None,
         };
     }
 
-    // 2. Unquoted scalar straddling `s_c` from chunk `c - 1`.
+    // 2. Unquoted scalar straddling `s_c` from chunk `c - 1` (or previous wave's final chunk).
     if plan.prev_ends_scalar && is_scalar_byte_outside(src[s_c]) {
-        // Only skip giant-number tail when `GiantNumStart` was actually active in chunk `c - 1`
-        // (i.e. `c >= 2 && plans[c - 1].all_scalar && plans[c - 1].prev_ends_scalar`).
-        if c >= 2 && plans[c - 1].all_scalar && plans[c - 1].prev_ends_scalar {
-            let mut q = s_c;
-            while q < e_c && is_scalar_byte_outside(src[q]) {
-                q += 1;
-            }
-            return (q < e_c).then_some(q);
+        // Only skip giant-number tail when `GiantNumStart` was actually active in chunk `c - 1`.
+        if (c >= 2 || (c == 1 && wave_has_giant_num))
+            && plans[c - 1].all_scalar
+            && plans[c - 1].prev_ends_scalar
+        {
+            return skip_scalar_tail_in_chunk(src, s_c, e_c);
         }
-        // Scan back to `plans[c - 1].start` (bounded by `chunk_size`, never truncated at 64 B!).
-        let prev_start = plans[c - 1].start;
+        // Scan back to previous chunk's start (bounded by `chunk_size`, never truncated at 64 B!).
+        let prev_start = if c > 0 {
+            plans[c - 1].start
+        } else {
+            prev_wave_last_plan
+                .expect("prev_ends_scalar at wave start requires prev wave plan")
+                .start
+        };
         let mut tok_start = s_c;
         while tok_start > prev_start && is_scalar_byte_outside(src[tok_start - 1]) {
             tok_start -= 1;
@@ -755,25 +792,45 @@ fn resolve_chunk_head(
 }
 
 /// Phase 2A parallel worker dispatch specialized on `STR_IN` to eliminate per-block branching.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn process_chunk_phase2<const BUILD: bool>(
     src: &[u8],
     plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
+    wave_has_giant_num: bool,
+    has_more_waves: bool,
     all_masks: &[BlockMasks],
     all_bs_ctrl: &[u64],
     c: usize,
     tape_slice: &mut [MaybeUninit<Node>],
-) -> ChunkResult {
+    res: &mut ChunkResult,
+) {
     if plans[c].str_in {
-        process_chunk_phase2_inner::<BUILD, true>(src, plans, all_masks, all_bs_ctrl, c, tape_slice)
-    } else {
-        process_chunk_phase2_inner::<BUILD, false>(
+        process_chunk_phase2_inner::<BUILD, true>(
             src,
             plans,
+            prev_wave_last_plan,
+            wave_has_giant_num,
+            has_more_waves,
             all_masks,
             all_bs_ctrl,
             c,
             tape_slice,
-        )
+            res,
+        );
+    } else {
+        process_chunk_phase2_inner::<BUILD, false>(
+            src,
+            plans,
+            prev_wave_last_plan,
+            wave_has_giant_num,
+            has_more_waves,
+            all_masks,
+            all_bs_ctrl,
+            c,
+            tape_slice,
+            res,
+        );
     }
 }
 
@@ -816,22 +873,13 @@ fn handle_general_string<const BUILD: bool>(
                         err_pos: usize,
                         kind: ParseErrorKind| {
         if needs_head_check {
-            res.skeleton.push(SkelEvent::StrErr {
+            let _ = res.push_skel(SkelEvent::StrErr {
                 open_pos: pos,
                 err_pos,
                 kind,
             });
-        } else if !lstack.is_empty() && lstack.root_from_d0 {
-            res.skeleton.push(SkelEvent::OpenContainerErr {
-                open_pos: s_c + lstack.get_open_rel(0) as usize,
-                err_pos,
-                kind,
-            });
         } else {
-            if lstack.is_empty() {
-                outer.flush(&mut res.skeleton);
-            }
-            res.skeleton.push(SkelEvent::LocalErr { err_pos, kind });
+            emit_local_or_open_err(s_c, lstack, outer, res, err_pos, kind);
         }
     };
 
@@ -851,25 +899,17 @@ fn handle_general_string<const BUILD: bool>(
                 );
                 if let Err(err) = tail_res {
                     emit_str_err(res, lstack, outer, err.offset as usize, err.kind);
-                } else if !lstack.is_empty() && lstack.root_from_d0 {
-                    if !lstack.flush_unmatched_opens(s_c, &mut res.skeleton) {
-                        res.oom = true;
-                        return StrAction::ReturnEarly;
-                    }
-                    res.skeleton.push(SkelEvent::SetState {
-                        state: *local_state,
-                    });
-                    res.skeleton.push(SkelEvent::StrUnclosed {
-                        open_pos: pos,
-                        is_locked: true,
-                    });
                 } else {
-                    if lstack.is_empty() && is_locked_ctx {
-                        outer.flush(&mut res.skeleton);
+                    if !lstack.is_empty() {
+                        if !flush_open_state(s_c, lstack, *local_state, outer, res) {
+                            return StrAction::ReturnEarly;
+                        }
+                    } else if is_locked_ctx {
+                        outer.flush(res);
                     }
-                    res.skeleton.push(SkelEvent::StrUnclosed {
+                    let _ = res.push_skel(SkelEvent::StrUnclosed {
                         open_pos: pos,
-                        is_locked: is_locked_ctx,
+                        is_locked: !lstack.is_empty() || is_locked_ctx,
                     });
                 }
                 return StrAction::ReturnEarly;
@@ -924,7 +964,7 @@ fn handle_general_string<const BUILD: bool>(
     } else {
         0
     };
-    if spans_next {
+    if BUILD && spans_next {
         res.tail_str_node = Some((g_idx, seg_flags));
     }
 
@@ -940,7 +980,7 @@ fn handle_general_string<const BUILD: bool>(
             };
         }
     } else {
-        outer.on_str(pos, close_q + 1, g_idx, is_key, &mut res.skeleton);
+        outer.on_str(pos, close_q + 1, g_idx, is_key, res);
     }
 
     if spans_next {
@@ -950,7 +990,7 @@ fn handle_general_string<const BUILD: bool>(
     }
 }
 
-/// Cold handler for a giant multi-chunk number entering an `all_scalar` next chunk.
+/// Cold handler for a giant multi-chunk number entering an `all_scalar` next chunk or wave boundary.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -979,8 +1019,8 @@ fn handle_giant_num_start<const BUILD: bool>(
         let err_pos = pos + 1 + err_rel;
         let is_follow = prev_st.is_follow_err(src[err_pos]);
         if is_follow && needs_head_check {
-            res.skeleton.push(SkelEvent::Val { pos, end: err_pos });
-            res.skeleton.push(SkelEvent::ScalarErr {
+            let _ = res.push_skel(SkelEvent::Val { pos, end: err_pos });
+            let _ = res.push_skel(SkelEvent::ScalarErr {
                 start_pos: err_pos,
                 err_pos,
                 kind: ParseErrorKind::UnexpectedByte,
@@ -991,20 +1031,9 @@ fn handle_giant_num_start<const BUILD: bool>(
             } else {
                 ParseErrorKind::InvalidNumber
             };
-            if !lstack.is_empty() && lstack.root_from_d0 {
-                res.skeleton.push(SkelEvent::OpenContainerErr {
-                    open_pos: s_c + lstack.get_open_rel(0) as usize,
-                    err_pos,
-                    kind,
-                });
-            } else {
-                if lstack.is_empty() {
-                    outer.flush(&mut res.skeleton);
-                }
-                res.skeleton.push(SkelEvent::LocalErr { err_pos, kind });
-            }
+            emit_local_or_open_err(s_c, lstack, outer, res, err_pos, kind);
         } else {
-            res.skeleton.push(SkelEvent::ScalarErr {
+            let _ = res.push_skel(SkelEvent::ScalarErr {
                 start_pos: pos,
                 err_pos,
                 kind: ParseErrorKind::InvalidNumber,
@@ -1019,44 +1048,34 @@ fn handle_giant_num_start<const BUILD: bool>(
         0
     };
     if !lstack.is_empty() {
-        if !lstack.root_from_d0 {
-            outer.flush(&mut res.skeleton);
-        }
-        if !lstack.flush_unmatched_opens(s_c, &mut res.skeleton) {
-            res.oom = true;
+        if !flush_open_state(s_c, lstack, local_state, outer, res) {
             return;
         }
-        res.skeleton
-            .push(SkelEvent::SetState { state: local_state });
-        res.skeleton.push(SkelEvent::GiantNumStart {
-            start_pos: pos,
-            node_idx: g_idx,
-            dfa_state: end_st,
-            has_fe,
-            is_locked: true,
-        });
-    } else {
-        if !needs_head_check {
-            outer.flush(&mut res.skeleton);
-        }
-        res.skeleton.push(SkelEvent::GiantNumStart {
-            start_pos: pos,
-            node_idx: g_idx,
-            dfa_state: end_st,
-            has_fe,
-            is_locked: !needs_head_check,
-        });
+    } else if !needs_head_check {
+        outer.flush(res);
     }
+    let _ = res.push_skel(SkelEvent::GiantNumStart {
+        start_pos: pos,
+        node_idx: g_idx,
+        dfa_state: end_st,
+        has_fe,
+        is_locked: !lstack.is_empty() || !needs_head_check,
+    });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
     src: &[u8],
     plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
+    wave_has_giant_num: bool,
+    has_more_waves: bool,
     all_masks: &[BlockMasks],
     all_bs_ctrl: &[u64],
     c: usize,
     tape_slice: &mut [MaybeUninit<Node>],
-) -> ChunkResult {
+    res: &mut ChunkResult,
+) {
     let plan = plans[c];
     let s_c = plan.start;
     let e_c = plan.end;
@@ -1064,12 +1083,22 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
     let bs_ctrl_words = plan.num_blocks.div_ceil(64);
     let bs_ctrl = &all_bs_ctrl[plan.bs_ctrl_word_base..plan.bs_ctrl_word_base + bs_ctrl_words];
 
-    let mut res = ChunkResult::default();
-    let Some(start_pos) = resolve_chunk_head(src, plans, masks, bs_ctrl, c, &mut res) else {
-        return res;
+    res.reset();
+    let Some(start_pos) = resolve_chunk_head(
+        src,
+        plans,
+        prev_wave_last_plan,
+        wave_has_giant_num,
+        masks,
+        bs_ctrl,
+        c,
+        res,
+    ) else {
+        return;
     };
 
     let next_all_scalar = c + 1 < plans.len() && plans[c + 1].all_scalar;
+    let at_wave_end = has_more_waves && c + 1 == plans.len();
     let mut writer = ChunkTapeWriter::new(tape_slice, plan.tape_base);
     let mut lstack = LocalStack::<BUILD>::new();
     let mut local_state = PdaState::RootStart;
@@ -1082,34 +1111,22 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
             let signed_rel = (lstack.len() as i32) - unmatched_closes;
             if signed_rel > max_signed_rel_depth {
                 max_signed_rel_depth = signed_rel;
-                res.depth_peaks.push(DepthPeak {
+                if !res.push_peak(DepthPeak {
                     open_pos: $open_pos,
                     count: 1,
                     start_rel_depth: signed_rel,
-                });
+                }) {
+                    return;
+                }
             }
         };
     }
 
     macro_rules! emit_local_or_open_err {
         ($err_pos:expr, $kind:expr) => {{
-            if !lstack.is_empty() && lstack.root_from_d0 {
-                res.skeleton.push(SkelEvent::OpenContainerErr {
-                    open_pos: s_c + lstack.get_open_rel(0) as usize,
-                    err_pos: $err_pos,
-                    kind: $kind,
-                });
-            } else {
-                if lstack.is_empty() {
-                    outer.flush(&mut res.skeleton);
-                }
-                res.skeleton.push(SkelEvent::LocalErr {
-                    err_pos: $err_pos,
-                    kind: $kind,
-                });
-            }
+            emit_local_or_open_err(s_c, &lstack, &mut outer, res, $err_pos, $kind);
             res.written_nodes = writer.written();
-            return res;
+            return;
         }};
     }
 
@@ -1259,7 +1276,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             };
                         }
                     } else {
-                        outer.on_str(pos, close_q + 1, g_idx, is_key, &mut res.skeleton);
+                        outer.on_str(pos, close_q + 1, g_idx, is_key, res);
                     }
                     if close_blk != b_idx {
                         seek_to!(close_q + 1);
@@ -1442,7 +1459,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     &mut local_state,
                     &mut outer,
                     &mut writer,
-                    &mut res,
+                    res,
                 ) {
                     StrAction::Continue(next_pos) => {
                         if next_pos >= e_c {
@@ -1453,7 +1470,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     StrAction::BreakChunk => break 'tok_loop,
                     StrAction::ReturnEarly => {
                         res.written_nodes = writer.written();
-                        return res;
+                        return;
                     }
                 }
             }
@@ -1474,7 +1491,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                 };
                 if !lstack.push((pos - s_c) as u32, open_node_idx, is_obj, from_d0) {
                     res.oom = true;
-                    return res;
+                    return;
                 }
                 record_depth_peak!(pos);
                 local_state = if is_obj {
@@ -1483,7 +1500,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     PdaState::ArrStart
                 };
 
-                // SWAR consecutive `[` run compression (`[[[[...` in `deep`/`nested`).
+                // SWAR consecutive `[` run compression (deeply nested arrays).
                 if !is_obj && pos + 1 < e_c && src[pos + 1] == b'[' {
                     let run_start = pos + 1;
                     let run_len = count_byte_run(src, run_start, e_c, b'[');
@@ -1491,11 +1508,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     let last_rel_depth = first_rel_depth + (run_len as i32) - 1;
                     if last_rel_depth > max_signed_rel_depth {
                         let skip = (max_signed_rel_depth + 1 - first_rel_depth).max(0) as usize;
-                        res.depth_peaks.push(DepthPeak {
+                        if !res.push_peak(DepthPeak {
                             open_pos: run_start + skip,
                             count: (run_len - skip) as u32,
                             start_rel_depth: first_rel_depth + (skip as i32),
-                        });
+                        }) {
+                            return;
+                        }
                         max_signed_rel_depth = last_rel_depth;
                     }
                     let first_ni = if BUILD {
@@ -1505,7 +1524,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     };
                     if !lstack.push_array_run((run_start - s_c) as u32, first_ni, run_len) {
                         res.oom = true;
-                        return res;
+                        return;
                     }
                     seek_to!(run_start + run_len);
                 }
@@ -1526,7 +1545,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         )
                     {
                         res.oom = true;
-                        return res;
+                        return;
                     }
                     let mut close_end = pos + 1;
                     if !lstack.is_empty() && close_end < e_c {
@@ -1539,7 +1558,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         );
                         if !ok {
                             res.oom = true;
-                            return res;
+                            return;
                         }
                         if np > close_end {
                             close_end = np;
@@ -1554,7 +1573,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             PdaState::ArrAfterVal
                         };
                     } else {
-                        outer.on_val(s_c + last_rel as usize, close_end, &mut res.skeleton);
+                        outer.on_val(s_c + last_rel as usize, close_end, res);
                     }
                     if close_end > pos + 1 {
                         seek_to!(close_end);
@@ -1565,13 +1584,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             if !is_obj || !st.can_close(true) {
                                 emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
                             }
-                            outer.flush(&mut res.skeleton);
+                            outer.flush(res);
                         }
                         OuterMode::LockedArr(st) => {
                             if is_obj || !st.can_close(false) {
                                 emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
                             }
-                            outer.flush(&mut res.skeleton);
+                            outer.flush(res);
                         }
                         _ => {}
                     }
@@ -1581,12 +1600,14 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         0
                     };
                     let total = 1 + extra;
-                    res.skeleton.push(SkelEvent::UnmatchedCloseRun {
+                    if !res.push_skel(SkelEvent::UnmatchedCloseRun {
                         pos,
                         count: total as u32,
                         is_obj,
                         cur_node_idx: writer.cur_global_idx(),
-                    });
+                    }) {
+                        return;
+                    }
                     unmatched_closes += total as i32;
                     outer.mode = OuterMode::Unknown;
                     if extra > 0 {
@@ -1604,12 +1625,16 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                 } else {
                     match outer.mode {
                         OuterMode::Unknown | OuterMode::UnknownAfterCommaStr => {
-                            res.skeleton.push(SkelEvent::Colon { pos });
+                            if !res.push_skel(SkelEvent::Colon { pos }) {
+                                return;
+                            }
                             outer.mode = OuterMode::LockedObj(PdaState::ObjAfterColon);
                             outer.run_children = 0;
                         }
                         OuterMode::UnknownAfterComma => {
-                            res.skeleton.push(SkelEvent::Colon { pos });
+                            if !res.push_skel(SkelEvent::Colon { pos }) {
+                                return;
+                            }
                             outer.mode = OuterMode::Unknown;
                         }
                         OuterMode::LockedObj(PdaState::ObjAfterKey) => {
@@ -1632,15 +1657,21 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                 } else {
                     match outer.mode {
                         OuterMode::Unknown => {
-                            res.skeleton.push(SkelEvent::Comma { pos });
+                            if !res.push_skel(SkelEvent::Comma { pos }) {
+                                return;
+                            }
                             outer.mode = OuterMode::UnknownAfterComma;
                         }
                         OuterMode::UnknownAfterComma => {
-                            res.skeleton.push(SkelEvent::Comma { pos });
+                            if !res.push_skel(SkelEvent::Comma { pos }) {
+                                return;
+                            }
                             outer.mode = OuterMode::Unknown;
                         }
                         OuterMode::UnknownAfterCommaStr => {
-                            res.skeleton.push(SkelEvent::Comma { pos });
+                            if !res.push_skel(SkelEvent::Comma { pos }) {
+                                return;
+                            }
                             outer.mode = OuterMode::LockedArr(PdaState::ArrAfterComma);
                             outer.run_children = 0;
                         }
@@ -1660,9 +1691,11 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
             _ => {
                 let needs_head_check = check_val_pos!(pos, false);
                 let is_num_start = ch == b'-' || ch.wrapping_sub(b'0') < 10;
+                let handoff_giant = next_all_scalar
+                    || (at_wave_end && e_c < src.len() && is_scalar_byte_outside(src[e_c]));
 
                 if is_num_start
-                    && next_all_scalar
+                    && handoff_giant
                     && src[pos..e_c].iter().all(|&b| is_scalar_byte_outside(b))
                 {
                     handle_giant_num_start(
@@ -1676,10 +1709,10 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         local_state,
                         &mut outer,
                         &mut writer,
-                        &mut res,
+                        res,
                     );
                     res.written_nodes = writer.written();
-                    return res;
+                    return;
                 }
 
                 let scan_res = if is_num_start {
@@ -1694,13 +1727,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     Ok(v) => v,
                     Err(err) => {
                         if needs_head_check {
-                            res.skeleton.push(SkelEvent::ScalarErr {
+                            let _ = res.push_skel(SkelEvent::ScalarErr {
                                 start_pos: pos,
                                 err_pos: err.offset as usize,
                                 kind: err.kind,
                             });
                             res.written_nodes = writer.written();
-                            return res;
+                            return;
                         }
                         emit_local_or_open_err!(err.offset as usize, err.kind);
                     }
@@ -1709,13 +1742,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                 let tlen = tok_end - pos;
                 if tlen > MAX_SCALAR_LEN {
                     if needs_head_check {
-                        res.skeleton.push(SkelEvent::ScalarErr {
+                        let _ = res.push_skel(SkelEvent::ScalarErr {
                             start_pos: pos,
                             err_pos: pos,
                             kind: ParseErrorKind::NodeLimitExceeded,
                         });
                         res.written_nodes = writer.written();
-                        return res;
+                        return;
                     }
                     emit_local_or_open_err!(pos, ParseErrorKind::NodeLimitExceeded);
                 }
@@ -1732,7 +1765,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         PdaState::ArrAfterVal
                     };
                 } else {
-                    outer.on_val(pos, tok_end, &mut res.skeleton);
+                    outer.on_val(pos, tok_end, res);
                 }
 
                 if tok_end < e_c && is_scalar_byte_outside(src[tok_end]) {
@@ -1744,13 +1777,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     {
                         emit_local_or_open_err!(tok_end, ParseErrorKind::UnexpectedByte);
                     }
-                    res.skeleton.push(SkelEvent::ScalarErr {
+                    let _ = res.push_skel(SkelEvent::ScalarErr {
                         start_pos: tok_end,
                         err_pos: tok_end,
                         kind: ParseErrorKind::UnexpectedByte,
                     });
                     res.written_nodes = writer.written();
-                    return res;
+                    return;
                 }
 
                 if tok_end >= e_c {
@@ -1784,8 +1817,8 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             && lstack.len() >= 2
                             && !lstack.get_is_obj(lstack.len() - 2)
                         {
-                            // Inline `],[` coordinate-pair hop (`canada.json`): close inner array,
-                            // consume `,`, open next inner array at the exact same depth!
+                            // Inline `],[` coordinate-pair array hop: close inner array,
+                            // consume `,`, open next inner array at the exact same depth.
                             let saved_b = b_idx;
                             let saved_wb = word_bits;
                             word_bits &= word_bits - 1;
@@ -1822,7 +1855,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                 )
                             {
                                 res.oom = true;
-                                return res;
+                                return;
                             }
                             lstack.inc_top_children();
                             let ni = if BUILD {
@@ -1832,7 +1865,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             };
                             if !lstack.push((o_pos - s_c) as u32, ni, false, false) {
                                 res.oom = true;
-                                return res;
+                                return;
                             }
                             local_state = PdaState::ArrStart;
                         } else {
@@ -1880,20 +1913,9 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
         }
     }
 
-    if !lstack.is_empty() {
-        if !lstack.root_from_d0 {
-            outer.flush(&mut res.skeleton);
-        }
-        if !lstack.flush_unmatched_opens(s_c, &mut res.skeleton) {
-            res.oom = true;
-            return res;
-        }
-        res.skeleton
-            .push(SkelEvent::SetState { state: local_state });
-    } else {
-        outer.flush(&mut res.skeleton);
+    if !flush_open_state(s_c, &lstack, local_state, &mut outer, res) {
+        return;
     }
 
     res.written_nodes = writer.written();
-    res
 }

@@ -14,7 +14,7 @@ mod x86;
 
 use core::mem::MaybeUninit;
 
-use crate::kern::{IsaTier, detect_tier};
+use crate::kern::IsaTier;
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) use neon::Arm64Neon;
@@ -675,20 +675,10 @@ macro_rules! call_tier_kernel {
 }
 
 /// Finds the first occurrence of `delim` in `src` using an explicit [`IsaTier`].
-#[doc(hidden)]
 #[inline]
 #[must_use]
-pub fn memchr_delim_with_tier(src: &[u8], delim: u8, tier: IsaTier) -> Option<usize> {
+pub(crate) fn memchr_delim_with_tier(src: &[u8], delim: u8, tier: IsaTier) -> Option<usize> {
     call_tier_kernel!(tier.clamp_supported(), memchr_delim(src, delim))
-}
-
-/// Finds the byte index of the first occurrence of `delim` in `src`.
-///
-/// Uses the best SIMD tier supported by the current CPU.
-#[inline]
-#[must_use]
-pub fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-    memchr_delim_with_tier(src, delim, detect_tier())
 }
 
 /// Runs Phase 1A structural chunk classification using an explicit [`IsaTier`].
@@ -805,7 +795,10 @@ mod tests {
             assert_eq!(memchr_delim_with_tier(hay, b'\n', tier), Some(64));
             assert_eq!(memchr_delim_with_tier(hay, 0x1E, tier), None);
         }
-        assert_eq!(memchr_delim(b"", b'\n'), None);
+        assert_eq!(
+            memchr_delim_with_tier(b"", b'\n', crate::kern::detect_tier()),
+            None
+        );
     }
 
     #[test]

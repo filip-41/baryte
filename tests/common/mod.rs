@@ -1,8 +1,8 @@
 #![allow(dead_code)]
 
-use baryte::formats::json::{ParseOptions, parse_with_tier};
-use baryte::kern::{IsaTier, detect_tier};
-use baryte::model::{
+use stury::formats::json::{ParseOptions, parse_with_tier};
+use stury::kern::{IsaTier, detect_tier};
+use stury::model::{
     DemandSink, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, node_flags,
     unescape_json_string,
 };

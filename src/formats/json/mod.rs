@@ -5,7 +5,7 @@
 //! Validate or build a zero-copy [`TreeTape`](crate::model::TreeTape):
 //!
 //! ```
-//! use baryte::formats::json;
+//! use stury::formats::json;
 //!
 //! let src = br#"{"ok": true, "n": 42}"#;
 //! json::validate(src).unwrap();
@@ -17,8 +17,8 @@
 //! [`Executor`](crate::host::Executor):
 //!
 //! ```
-//! use baryte::formats::json::{ParseOptions, build_parallel, validate_parallel};
-//! use baryte::host::{InlineExecutor, NeverCancel};
+//! use stury::formats::json::{ParseOptions, build_parallel, validate_parallel};
+//! use stury::host::{InlineExecutor, NeverCancel};
 //!
 //! let src = br#"{"items": [1, 2, 3], "ok": true}"#;
 //! validate_parallel(src, ParseOptions::default(), &InlineExecutor, &NeverCancel).unwrap();
@@ -29,8 +29,8 @@
 //! Validate an NDJSON stream:
 //!
 //! ```
-//! use baryte::formats::json::{Framing, StreamOptions, validate_stream};
-//! use baryte::host::{InlineExecutor, NeverCancel};
+//! use stury::formats::json::{Framing, StreamOptions, validate_stream};
+//! use stury::host::{InlineExecutor, NeverCancel};
 //!
 //! let ndjson = b"{\"a\":1}\n{\"a\":2}\n";
 //! let stats = validate_stream(
@@ -62,7 +62,10 @@ pub use ndjson::{
 pub use ndjson::{process_stream_with_tier, validate_stream_with_tier};
 pub use parallel::{build_parallel, validate_parallel};
 #[doc(hidden)]
-pub use parallel::{build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk};
+pub use parallel::{
+    build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk,
+    validate_parallel_with_tier_chunk_and_wave,
+};
 pub use parser::{
     build, build_with_options, parse, parse_with_options, validate, validate_with_options,
 };
@@ -425,9 +428,8 @@ mod tests {
     #[test]
     fn boundary_truncated_unicode_escapes_rejected_across_tiers() {
         let def = ParseOptions::default();
-        // Regression test: a truncated `\u...` immediately before a 64-byte boundary-straddling
-        // `\uXXXX` or surrogate pair `\uD83D\uDE00` must fail across every SIMD tier and agree
-        // exactly with `Portable` on both `validate_with_tier` and `build_with_tier`.
+        // A truncated `\u...` immediately before a 64-byte boundary-straddling `\uXXXX` or
+        // surrogate pair `\uD83D\uDE00` must fail across every SIMD tier and agree with `Portable`.
         let prefixes: &[&[u8]] = &[b"\\u", b"\\u0", b"\\u00", b"\\u000"];
         let suffixes: &[&[u8]] = &[b"\\u0041", b"\\uD83D\\uDE00"];
         for &pref in prefixes {
@@ -873,6 +875,16 @@ mod tests {
             for tier in [IsaTier::Portable, crate::kern::detect_tier()] {
                 validate_parallel_with_tier_and_chunk(&doc, opts, &exec, &NeverCancel, tier, cs)
                     .unwrap();
+                validate_parallel_with_tier_chunk_and_wave(
+                    &doc,
+                    opts,
+                    &exec,
+                    &NeverCancel,
+                    tier,
+                    cs,
+                    cs,
+                )
+                .unwrap();
                 let par_tape =
                     build_parallel_with_tier_and_chunk(&doc, opts, &exec, &NeverCancel, tier, cs)
                         .unwrap();

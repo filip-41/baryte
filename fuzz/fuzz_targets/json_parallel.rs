@@ -2,14 +2,15 @@
 
 use std::sync::OnceLock;
 
-use baryte::formats::json::{
-    ParseOptions, build_parallel_with_tier_and_chunk, build_with_tier,
-    validate_parallel_with_tier_and_chunk, validate_with_tier,
-};
-use baryte::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
-use baryte::kern::{IsaTier, detect_tier};
-use baryte::model::{NodeKind, node_flags};
 use libfuzzer_sys::fuzz_target;
+use stury::formats::json::{
+    ParseOptions, build_parallel_with_tier_and_chunk, build_with_tier,
+    validate_parallel_with_tier_and_chunk, validate_parallel_with_tier_chunk_and_wave,
+    validate_with_tier,
+};
+use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::kern::{IsaTier, detect_tier};
+use stury::model::{NodeKind, node_flags};
 
 fn shared_pool() -> &'static ThreadPoolExecutor {
     static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
@@ -90,6 +91,25 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(
         par_v, ref_v,
         "parallel validate mismatch (cs={chunk_size}, tier={par_tier:?}, opts={opts:?})"
+    );
+
+    let wave_size = if (b1 & 4) == 0 {
+        chunk_size
+    } else {
+        chunk_size * 2
+    };
+    let wave_v = validate_parallel_with_tier_chunk_and_wave(
+        src,
+        opts,
+        &InlineExecutor,
+        &NeverCancel,
+        par_tier,
+        chunk_size,
+        wave_size,
+    );
+    assert_eq!(
+        wave_v, ref_v,
+        "wave validate mismatch (cs={chunk_size}, wave={wave_size}, tier={par_tier:?}, opts={opts:?})"
     );
 
     let par_b = build_parallel_with_tier_and_chunk(

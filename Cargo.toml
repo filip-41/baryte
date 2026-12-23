@@ -1,15 +1,16 @@
 [package]
-name = "baryte"
+name = "stury"
 version = "0.0.1-dev"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 description = "Multi-format data engine, library, and CLI"
-repository = "https://github.com/filip-41/baryte"
+repository = "https://github.com/filip-41/stury-rs"
 readme = "README.md"
+exclude = ["tests/fixtures/", "fuzz/", "lab/"]
 
 [[bin]]
-name = "baryte"
+name = "stury"
 path = "src/main.rs"
 required-features = ["std"]
 

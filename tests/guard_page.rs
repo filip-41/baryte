@@ -16,14 +16,14 @@ use core::ffi::c_void;
 use core::ptr;
 use core::slice;
 
-use baryte::formats::json::{
+use common::find_first_key_with_tier;
+use stury::formats::json::{
     Framing, ParseOptions, PrefilterMode, StreamOptions, build_with_tier, parse_with_tier,
     validate_stream_with_tier, validate_with_tier,
 };
-use baryte::host::{InlineExecutor, NeverCancel};
-use baryte::kern::IsaTier;
-use baryte::model::{DemandSink, NodeKind, NodeRole, SinkAction};
-use common::find_first_key_with_tier;
+use stury::host::{InlineExecutor, NeverCancel};
+use stury::kern::IsaTier;
+use stury::model::{DemandSink, NodeKind, NodeRole, SinkAction};
 
 fn supported_tiers() -> Vec<IsaTier> {
     IsaTier::ALL
@@ -174,7 +174,7 @@ fn guard_page_json_all_lengths_and_shapes() {
         b"\"unterminated\\",
         b"{\"a\":1, \"b\": \"\\uD800\"}",
         b"{\"a\":1} trailing",
-        // Trailing-comma OOB regression reproducers right at `PROT_NONE` boundary.
+        // Trailing-comma inputs right at the `PROT_NONE` boundary.
         br#"{"a":0,"b":1234567890123456,"#,
         br#"{"a":0,"key_123456789":1,"#,
         // `run_number_blocks` (>= 160 B coordinate array-of-arrays).

@@ -20,7 +20,7 @@ pub use unescape::{unescape_json_string, unescape_json_string_append};
 pub type NodeIdx = u32;
 
 /// Container nesting depth handled on the stack before spilling to a heap vector.
-pub const INLINE_DEPTH: usize = 1024;
+pub(crate) const INLINE_DEPTH: usize = 1024;
 
 /// Default maximum container nesting depth accepted by parsers.
 pub const DEFAULT_MAX_DEPTH: usize = 10_000;
@@ -303,7 +303,7 @@ pub struct TreeTape<'src> {
 impl<'src> TreeTape<'src> {
     /// Creates an empty tape referencing `src`.
     #[must_use]
-    pub const fn new(src: &'src [u8]) -> Self {
+    pub(super) const fn new(src: &'src [u8]) -> Self {
         Self {
             src,
             nodes: Vec::new(),
@@ -495,9 +495,10 @@ pub enum ParseErrorKind {
 
 impl ParseErrorKind {
     /// Converts a raw `u8` discriminant back into a [`ParseErrorKind`].
+    #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
     #[inline]
     #[must_use]
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         match v {
             0 => Some(Self::Empty),
             1 => Some(Self::TrailingBytes),

@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Explicit per-layer allowed internal dependencies (matches `AGENTS.md`).
+/// Explicit per-layer allowed internal dependencies (acyclic bottom-up module DAG).
 fn allowed_deps(layer: &str) -> Option<&'static [&'static str]> {
     match layer {
         "kern" => Some(&["kern"]),
@@ -788,7 +788,7 @@ fn layer_checker_catches_all_bypass_vectors() {
     let mut v7 = Vec::new();
     check_source_file(
         Path::new("lib.rs"),
-        "#[path = \"formats/json/mod.rs\"] mod cheat;\nextern crate self as baryte;\nstatic  mut X: u8 = 0;\nstatic O: std::sync::Once = std::sync::Once::new();\nthread_local ! { static T: u8 = 0; }\n",
+        "#[path = \"formats/json/mod.rs\"] mod cheat;\nextern crate self as stury;\nstatic  mut X: u8 = 0;\nstatic O: std::sync::Once = std::sync::Once::new();\nthread_local ! { static T: u8 = 0; }\n",
         &mut v7,
     );
     assert_eq!(

@@ -1,6 +1,6 @@
 //! Caller-supplied execution and cancellation capabilities.
 //!
-//! `baryte` has no global thread pools or background runtime. Parallel operations accept an
+//! `stury` has no global thread pools or background runtime. Parallel operations accept an
 //! [`Executor`] and a [`CancelToken`] explicitly so callers control concurrency and cancellation
 //! in both `std` and `no_std` environments.
 

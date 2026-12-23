@@ -97,18 +97,32 @@ fn validate_utf8_char_at(src: &[u8], pos: usize) -> Result<usize, ParseError> {
 
 /// Exact `O(1)`-amortized check whether byte `p` is preceded by an odd number of `\` bytes.
 #[inline]
-fn is_byte_escaped(src: &[u8], plans: &[ChunkPlan], p: usize, mut c_p: usize) -> bool {
+fn is_byte_escaped(
+    src: &[u8],
+    plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
+    p: usize,
+    mut c_p: usize,
+) -> bool {
     while c_p > 0 && p < plans[c_p].start {
         c_p -= 1;
     }
-    let chunk_start = plans[c_p].start;
+    let (chunk_start, esc_in) = if p < plans[c_p].start {
+        let prev = prev_wave_last_plan.expect("p < wave start requires prev wave plan");
+        // Invariant: `find_str_chunk_resume` looks back at most 17 bytes (`d <= 11`, `p - 6`),
+        // and every non-final chunk has length >= 64, so `prev` always covers `p`.
+        debug_assert!(p >= prev.start);
+        (prev.start, prev.esc_in)
+    } else {
+        (plans[c_p].start, plans[c_p].esc_in)
+    };
     let mut q = p;
     while q > chunk_start && src[q - 1] == b'\\' {
         q -= 1;
     }
     let parity = ((p - q) & 1) as u8;
     if q == chunk_start {
-        (parity ^ plans[c_p].esc_in) != 0
+        (parity ^ esc_in) != 0
     } else {
         parity != 0
     }
@@ -118,6 +132,7 @@ fn is_byte_escaped(src: &[u8], plans: &[ChunkPlan], p: usize, mut c_p: usize) ->
 fn is_unescaped_high_surrogate_at(
     src: &[u8],
     plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
     p: usize,
     open_q: usize,
     c_hint: usize,
@@ -125,7 +140,10 @@ fn is_unescaped_high_surrogate_at(
     if p <= open_q || p + 6 > src.len() {
         return false;
     }
-    if src[p] != b'\\' || src[p + 1] != b'u' || is_byte_escaped(src, plans, p, c_hint) {
+    if src[p] != b'\\'
+        || src[p + 1] != b'u'
+        || is_byte_escaped(src, plans, prev_wave_last_plan, p, c_hint)
+    {
         return false;
     }
     matches!(
@@ -140,6 +158,7 @@ fn is_unescaped_high_surrogate_at(
 pub(super) fn find_str_chunk_resume(
     src: &[u8],
     plans: &[ChunkPlan],
+    prev_wave_last_plan: Option<ChunkPlan>,
     c: usize,
     seg_end: usize,
 ) -> usize {
@@ -154,9 +173,18 @@ pub(super) fn find_str_chunk_resume(
     for d in (6..=11).rev() {
         if s_c >= d {
             let p = s_c - d;
-            if p > open_q && is_unescaped_high_surrogate_at(src, plans, p, open_q, c) {
-                let prev_also_hi =
-                    p >= 6 && is_unescaped_high_surrogate_at(src, plans, p - 6, open_q, c);
+            if p > open_q
+                && is_unescaped_high_surrogate_at(src, plans, prev_wave_last_plan, p, open_q, c)
+            {
+                let prev_also_hi = p >= 6
+                    && is_unescaped_high_surrogate_at(
+                        src,
+                        plans,
+                        prev_wave_last_plan,
+                        p - 6,
+                        open_q,
+                        c,
+                    );
                 if !prev_also_hi {
                     if let Ok((np, _)) = validate_escape_at(src, p) {
                         if np > s_c {
@@ -184,7 +212,7 @@ pub(super) fn find_str_chunk_resume(
                 && p + 2 <= src.len()
                 && src[p] == b'\\'
                 && src[p + 1] == b'u'
-                && !is_byte_escaped(src, plans, p, c)
+                && !is_byte_escaped(src, plans, prev_wave_last_plan, p, c)
             {
                 return match validate_escape_at(src, p) {
                     Ok((np, _)) if np > s_c => np.min(seg_end),

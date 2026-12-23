@@ -8,25 +8,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use baryte::formats::json::{
+use common::{FoundSpan, find_first_key, find_first_key_with_tier};
+use stury::formats::json::{
     ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
     build_with_tier, parse_with_tier, validate_parallel, validate_parallel_with_tier_and_chunk,
-    validate_with_options, validate_with_tier,
+    validate_parallel_with_tier_chunk_and_wave, validate_with_options, validate_with_tier,
 };
-use baryte::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
-use baryte::kern::IsaTier;
-use baryte::model::{
-    DEFAULT_MAX_DEPTH, DemandSink, INLINE_DEPTH, NodeKind, NodeRole, ParseErrorKind, SinkAction,
-    ValidateSink, node_flags,
+use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::kern::IsaTier;
+use stury::model::{
+    DEFAULT_MAX_DEPTH, DemandSink, NodeKind, NodeRole, ParseErrorKind, SinkAction, ValidateSink,
+    node_flags,
 };
-use common::{FoundSpan, find_first_key, find_first_key_with_tier};
+
+const INLINE_DEPTH: usize = 1024;
 
 fn supported_tiers() -> impl Iterator<Item = IsaTier> {
     IsaTier::ALL.into_iter().filter(|t| t.is_supported())
 }
 
 fn stury_root() -> PathBuf {
-    if let Ok(p) = std::env::var("BARYTE_STURY_ROOT") {
+    if let Ok(p) = std::env::var("STURY_REF_ROOT") {
         return PathBuf::from(p);
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -405,7 +407,9 @@ fn json_test_suite_and_stury_differential_oracle() {
                     .expect("run stury oracle");
                 let stury_valid = status.status.success();
                 if valid != stury_valid {
-                    stury_diffs.push(format!("{name}: baryte={valid}, stury={stury_valid}"));
+                    stury_diffs.push(format!(
+                        "{name}: stury-rs={valid}, stury-odin={stury_valid}"
+                    ));
                 }
             }
         }
@@ -442,11 +446,11 @@ fn real_fixtures_simd_matches_portable() {
 
 #[test]
 fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
-    use baryte::formats::json::{
+    use stury::formats::json::{
         Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamVisitor,
         process_stream_with_tier, validate_stream_with_tier,
     };
-    use baryte::host::{
+    use stury::host::{
         AtomicCancelToken, Executor, InlineExecutor, NeverCancel, ThreadPoolExecutor,
     };
 
@@ -473,7 +477,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
             rec_lo: u64,
             parse_opts: ParseOptions,
             tier: IsaTier,
-        ) -> Result<(u64, bool), baryte::model::ParseError> {
+        ) -> Result<(u64, bool), stury::model::ParseError> {
             // Exercise `ctx.parse` (worker-local `MemberGaps` reuse) for full strict validation.
             let mut vs = ValidateSink;
             let consumed = ctx.parse(rec, rec_lo, &mut vs, tier, parse_opts)?;
@@ -577,7 +581,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                     chunk_size: cs,
                     ..StreamOptions::default()
                 },
-                baryte::kern::detect_tier(),
+                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
                 &proj,
@@ -598,7 +602,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                     limit: Some(40),
                     ..StreamOptions::default()
                 },
-                baryte::kern::detect_tier(),
+                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
                 &proj,
@@ -623,7 +627,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
                     limit: Some(41),
                     ..StreamOptions::default()
                 },
-                baryte::kern::detect_tier(),
+                stury::kern::detect_tier(),
                 exec,
                 &NeverCancel,
                 &proj,
@@ -648,7 +652,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
             },
             ..StreamOptions::default()
         },
-        baryte::kern::detect_tier(),
+        stury::kern::detect_tier(),
         &pool4,
         &NeverCancel,
     )
@@ -666,7 +670,7 @@ fn parallel_ndjson_rfc7464_concat_determinism_and_limit() {
             chunk_size: 32,
             ..StreamOptions::default()
         },
-        baryte::kern::detect_tier(),
+        stury::kern::detect_tier(),
         &pool4,
         &cancel,
     )
@@ -679,12 +683,29 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
     let pool4 = ThreadPoolExecutor::new(4);
     let inline = InlineExecutor;
     let opts = ParseOptions::default();
-    let active_tier = baryte::kern::detect_tier();
+    let active_tier = stury::kern::detect_tier();
 
     let assert_exact_parity = |src: &[u8], o: ParseOptions, cs: usize, tier: IsaTier| {
         let ref_v = validate_with_options(src, o);
         let par_v = validate_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
         assert_eq!(par_v, ref_v, "validate mismatch cs={cs} tier={tier:?}");
+        if cs <= 4096 {
+            for wave_bytes in [cs, cs.saturating_mul(2)] {
+                let par_w = validate_parallel_with_tier_chunk_and_wave(
+                    src,
+                    o,
+                    &pool4,
+                    &NeverCancel,
+                    tier,
+                    cs,
+                    wave_bytes,
+                );
+                assert_eq!(
+                    par_w, ref_v,
+                    "wave validate mismatch cs={cs} wave={wave_bytes} tier={tier:?}"
+                );
+            }
+        }
 
         let ref_b = build_with_options(src, o);
         let par_b = build_parallel_with_tier_and_chunk(src, o, &pool4, &NeverCancel, tier, cs);
@@ -750,9 +771,16 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
         b"   ",
         b"\xEF\xBB\xBF{\"bom\":true}",
         b"{\"a\":1} trailing",
+        b"{\"long_key_crossing_wave_boundary\": \"long_val_crossing_wave_boundary\", \"k2\": 12345678901234567890}",
+        b"{\"k\": \"caf\xC3\xA9 \xE2\x82\xAC \xF0\x9F\xA6\x80 \\uD83D\\uDE00 \\\"esc\\\"\", \"n\": -0.5e+12}",
+        b"[\"a\", \"unclosed across waves \\u0041 \xC3\xA9",
+        b"[\"a\", \"unclosed with bad esc \\x across waves",
+        b"[1, \"bad_utf8_at_wave \xE2\x82\"]",
     ];
     for &case in boundary_cases {
-        for pad in [0usize, 1, 58, 59, 60, 61, 62, 63, 64, 65] {
+        for pad in [
+            0usize, 1, 58, 59, 60, 61, 62, 63, 64, 65, 122, 125, 126, 127, 128, 129,
+        ] {
             let mut buf = vec![b' '; pad];
             buf.extend_from_slice(case);
             assert_exact_parity(&buf, opts, 64, active_tier);
@@ -835,7 +863,7 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
     }
 
     // Surrogate pair split right after the low surrogate's `\` (`\uD83D\ | uDE00`) followed by a
-    // later escape error inside the same chunk (regression from differential fuzzing).
+    // later escape error inside the same chunk.
     let mut surr_split_bs = Vec::from(&b"[\""[..]);
     surr_split_bs.extend(std::iter::repeat_n(b'p', 55)); // 2 + 55 = 57
     surr_split_bs.extend_from_slice(br"\uD83D\uDE00"); // `\` at 63 -> esc_in=1 at chunk 1 (64)
@@ -934,6 +962,16 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
             if let Ok(data) = fs::read(&p) {
                 let ref_t = build(&data).unwrap();
                 validate_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
+                validate_parallel_with_tier_chunk_and_wave(
+                    &data,
+                    opts,
+                    &pool4,
+                    &NeverCancel,
+                    active_tier,
+                    64 * 1024,
+                    256 * 1024,
+                )
+                .unwrap();
                 let par_t = build_parallel(&data, opts, &pool4, &NeverCancel).unwrap();
                 assert_eq!(par_t.nodes(), ref_t.nodes(), "fixture {rel}");
                 assert_eq!(par_t.root_close(), ref_t.root_close(), "fixture {rel}");

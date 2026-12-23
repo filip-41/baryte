@@ -1,6 +1,6 @@
 //! High-performance structured data parsing and streaming library.
 //!
-//! `baryte` provides strict RFC 8259 JSON validation, zero-copy flat-tape document building
+//! `stury` provides strict RFC 8259 JSON validation, zero-copy flat-tape document building
 //! ([`model::TreeTape`]), parallel single-document JSON validation and tape building, custom
 //! streaming sinks ([`model::DemandSink`]), and parallel NDJSON / RFC 7464 / concatenated stream
 //! processing.
@@ -14,9 +14,9 @@
 //! ```
 //! # #[cfg(feature = "fmt-json")]
 //! # {
-//! use baryte::formats::json;
+//! use stury::formats::json;
 //!
-//! let src = br#"{"name": "baryte", "values": [1, 2, 3]}"#;
+//! let src = br#"{"name": "stury", "values": [1, 2, 3]}"#;
 //! json::validate(src).expect("valid JSON");
 //!
 //! let tape = json::build(src).expect("build tape");
@@ -28,7 +28,7 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 #[cfg(not(target_endian = "little"))]
-compile_error!("baryte requires a little-endian target");
+compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 

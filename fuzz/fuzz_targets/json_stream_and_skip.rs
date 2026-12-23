@@ -2,13 +2,13 @@
 
 use std::sync::OnceLock;
 
-use baryte::formats::json::{
+use libfuzzer_sys::fuzz_target;
+use stury::formats::json::{
     Framing, ParseOptions, StreamOptions, parse_with_tier, validate_stream_with_tier,
 };
-use baryte::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
-use baryte::kern::{IsaTier, detect_tier};
-use baryte::model::{DemandSink, NodeKind, NodeRole, SinkAction, unescape_json_string};
-use libfuzzer_sys::fuzz_target;
+use stury::host::{InlineExecutor, NeverCancel, ThreadPoolExecutor};
+use stury::kern::{IsaTier, detect_tier};
+use stury::model::{DemandSink, NodeKind, NodeRole, SinkAction, unescape_json_string};
 
 fn shared_pool() -> &'static ThreadPoolExecutor {
     static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();

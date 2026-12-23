@@ -12,8 +12,8 @@ use std::env;
 use std::fs;
 use std::process;
 
-use baryte::formats::json::parse;
-use baryte::model::{
+use stury::formats::json::parse;
+use stury::model::{
     DemandSink, NodeKind, NodeRole, ParseError, ParseErrorKind, SinkAction, node_flags,
     unescape_json_string,
 };
