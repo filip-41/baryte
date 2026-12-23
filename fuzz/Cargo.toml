@@ -13,7 +13,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "fmt-json"]
+features = ["std", "fmt-json", "fmt-csv", "fmt-parquet"]
 
 [[bin]]
 name = "json_parallel"
@@ -25,6 +25,20 @@ bench = false
 [[bin]]
 name = "json_stream_and_skip"
 path = "fuzz_targets/json_stream_and_skip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "csv_parse"
+path = "fuzz_targets/csv_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "parquet_parse"
+path = "fuzz_targets/parquet_parse.rs"
 test = false
 doc = false
 bench = false

@@ -1386,3 +1386,114 @@ fn malicious_i32_max_num_values_returns_err_cleanly() {
         "expected OutOfMemory or Corrupt for i32::MAX DictionaryPage, got {e2:?}"
     );
 }
+
+#[test]
+fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
+    // Regression test for ASan fuzzer finding: a corrupt Parquet footer declaring trillions of
+    // rows in a single RowGroup previously caused `split_row_ranges` to allocate millions of
+    // sub-morsels and OOM inside `ParquetSource::with_options`.
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let off = file.len() as i64;
+    // Minimal 1-value PLAIN INT32 DataPage (non-null, value = 42).
+    let payload = [2u8, 0, 0, 0, 0x02, 0x01, 42, 0, 0, 0];
+    let mut dph = ThriftWriter::new();
+    let mut last = 0i16;
+    dph.field_i32(&mut last, 1, 0); // DATA_PAGE
+    dph.field_i32(&mut last, 2, payload.len() as i32);
+    dph.field_i32(&mut last, 3, payload.len() as i32);
+    dph.field(&mut last, 5, 12);
+    {
+        let mut dl = 0i16;
+        dph.field_i32(&mut dl, 1, 1);
+        dph.field_i32(&mut dl, 2, 0); // PLAIN
+        dph.field_i32(&mut dl, 3, 3); // RLE
+        dph.field_i32(&mut dl, 4, 3); // RLE
+        dph.stop();
+    }
+    dph.stop();
+    file.extend_from_slice(&dph.0);
+    file.extend_from_slice(&payload);
+    let total = file.len() as i64 - off;
+
+    let forged_rows: i64 = 10_000_000_000_000;
+    let mut fm = ThriftWriter::new();
+    let mut flast = 0i16;
+    fm.field_i32(&mut flast, 1, 2);
+    fm.field(&mut flast, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 1); // INT32
+        fm.field_i32(&mut sl, 3, 1); // OPTIONAL
+        fm.field_bytes(&mut sl, 4, b"x");
+        fm.stop();
+    }
+    fm.field_i64(&mut flast, 3, forged_rows);
+    fm.field(&mut flast, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 1);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b'x');
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, forged_rows);
+                fm.field_i64(&mut ml, 6, total);
+                fm.field_i64(&mut ml, 7, total);
+                fm.field_i64(&mut ml, 9, off);
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total);
+        fm.field_i64(&mut rgl, 3, forged_rows);
+        fm.stop();
+    }
+    fm.stop();
+    let footer_len = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&footer_len.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
+    let source = ParquetSource::with_options(
+        Arc::clone(&reader),
+        ParquetReadOptions {
+            target_parallelism: 2,
+            ..ParquetReadOptions::default()
+        },
+    )
+    .expect("opening forged row-count file must stay bounded and not OOM");
+    assert!(
+        source.num_morsels() <= 16,
+        "sub-morsel count must be capped, got {}",
+        source.num_morsels()
+    );
+
+    let err =
+        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+    assert!(
+        matches!(err, ParquetError::Corrupt(_)),
+        "expected Corrupt when forged RowGroup runs out of page data, got {err:?}"
+    );
+}

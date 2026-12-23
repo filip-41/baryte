@@ -33,6 +33,9 @@ use metadata::{
 /// Sub-morsel row targets for splitting large row groups in low-RG files.
 const SUB_MORSEL_ROWS_SMALL: u64 = 65_536;
 const SUB_MORSEL_ROWS_LARGE: u64 = 131_072;
+/// Hard ceiling on sub-morsels created per row group so a corrupt/huge `RowGroup::num_rows`
+/// header cannot trigger unbounded sub-morsel allocation.
+const MAX_SUB_MORSELS_PER_RG: u64 = 1024;
 
 /// Configuration options for [`ParquetSource::with_options`].
 #[derive(Clone)]
@@ -352,9 +355,13 @@ impl ParquetSource {
                     }
                 }
                 if any_oi || total_rows > SUB_MORSEL_ROWS_LARGE {
+                    let max_sub_morsels =
+                        (target_par.saturating_mul(8) as u64).clamp(16, MAX_SUB_MORSELS_PER_RG);
+                    let min_chunk_for_cap = total_rows.div_ceil(max_sub_morsels);
                     let target_chunk = total_rows
                         .div_ceil(target_par as u64)
-                        .clamp(SUB_MORSEL_ROWS_SMALL, SUB_MORSEL_ROWS_LARGE);
+                        .clamp(SUB_MORSEL_ROWS_SMALL, SUB_MORSEL_ROWS_LARGE)
+                        .max(min_chunk_for_cap);
                     for sub_ranges in split_row_ranges(&surviving, target_chunk) {
                         let morsel_idx = morsels.len();
                         morsels.push(PlannedMorsel {
