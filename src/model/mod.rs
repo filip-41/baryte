@@ -2,9 +2,22 @@
 //! and Arrow-compatible columnar vectors.
 
 pub mod columnar;
+#[cfg(feature = "cst")]
+pub mod cst;
+pub mod facts;
+
+macro_rules! ref_getters {
+    ($($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
+        $(#[$doc])* #[inline] #[must_use] pub fn $name(&self) -> $ret { let $s = self; $body }
+    )*};
+}
+pub(crate) use ref_getters;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod parallel;
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+#[cfg_attr(
+    not(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")),
+    allow(dead_code)
+)]
 mod tape_sink;
 mod unescape;
 
@@ -12,10 +25,12 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 
-#[cfg(feature = "fmt-json")]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) use tape_sink::TapeSink;
 #[cfg(feature = "fmt-json")]
-pub(crate) use unescape::{decode_hex4_bytes, hex_nibble};
+pub(crate) use unescape::decode_hex4_bytes;
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+pub(crate) use unescape::hex_nibble;
 pub use unescape::{unescape_json_string, unescape_json_string_append};
 
 /// Zero-based index of a [`Node`] inside a [`TreeTape`].
@@ -201,7 +216,10 @@ const _: () = {
 
 impl Node {
     /// Constructs a raw 16-byte preorder tape node (crate-internal builder helper).
-    #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+    #[cfg_attr(
+        not(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")),
+        allow(dead_code)
+    )]
     #[inline(always)]
     pub(crate) const fn new_raw(
         lo: u64,

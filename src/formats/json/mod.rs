@@ -44,6 +44,8 @@
 //! ```
 
 mod common;
+#[cfg(feature = "cst")]
+pub mod cst;
 mod gaps;
 mod ndjson;
 mod numblocks;

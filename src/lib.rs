@@ -49,6 +49,8 @@ pub mod host;
 pub mod ir;
 pub mod kern;
 pub mod model;
+#[cfg(feature = "cst")]
+pub mod ops;
 
 /// Crate version string (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
