@@ -1,0 +1,698 @@
+//! High-level push-based morsel execution [`Pipeline`].
+//!
+//! Owns the single outer [`Executor::run_parallel`] scan/consume loop with reusable worker-local
+//! [`VectorBatch`]es (and at most one sequential second outer `run_parallel` for partition merge
+//! or parallel window evaluation), never nesting parallel calls.
+
+use alloc::boxed::Box;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::host::{CancelToken, Clock, Executor, SyncLock};
+use crate::ir::{AggregateSpec, CmpMode, Expr, SortKey, WindowSpec, extract_scan_predicates};
+use crate::model::columnar::{BATCH_SIZE, LogicalType, OwnedBatch, ScanPredicate, VectorBatch};
+
+use super::budget::BudgetPool;
+use super::filter::apply_filter;
+use super::hash_agg::{
+    LOCAL_HT_LIMIT, SINGLE_WORKER_HT_LIMIT, UngroupedState, WorkerGroupedState,
+    aggregate_output_schema, merge_grouped_workers,
+};
+use super::profile::{OperatorProfile, QueryProfile};
+use super::project::{apply_project, project_schema};
+use super::sort::{TopKCollector, sort_batches};
+use super::source::MorselSource;
+use super::window::eval_window;
+use super::{EngineConfig, EngineError};
+
+/// Terminal operator consuming batches pushed through a [`Pipeline`].
+#[derive(Debug, Clone)]
+pub enum Sink {
+    /// Materializes all surviving batches in deterministic `batch_seq` order.
+    Collect,
+    /// Executes grouped or ungrouped adaptive hash aggregation.
+    HashAggregate(AggregateSpec),
+    /// Sorts all surviving rows by `SortKey`s using bit-skipping radix sort.
+    Sort(Vec<SortKey>),
+    /// Maintains per-worker bounded heaps of size `limit` and merges them into sorted top-`K` rows.
+    TopK {
+        /// Ordering keys.
+        keys: Vec<SortKey>,
+        /// Maximum number of output rows to retain.
+        limit: usize,
+    },
+    /// Evaluates SQL window functions over partitioned/ordered rows.
+    Window(WindowSpec),
+}
+
+impl Sink {
+    const fn profile_name(&self) -> &'static str {
+        match self {
+            Self::Collect => "Collect",
+            Self::HashAggregate(_) => "HashAggregate",
+            Self::Sort(_) => "Sort",
+            Self::TopK { .. } => "TopK",
+            Self::Window(_) => "Window",
+        }
+    }
+}
+
+/// Push-based morsel pipeline (`MorselSource` -> optional `Filter` -> optional `Project` -> `Sink`).
+#[derive(Debug, Clone)]
+pub struct Pipeline {
+    config: EngineConfig,
+    filter: Option<Expr>,
+    project: Option<Vec<Expr>>,
+    sink: Sink,
+}
+
+impl Pipeline {
+    /// Creates a new pipeline with `config` and default [`Sink::Collect`].
+    #[inline]
+    #[must_use]
+    pub fn new(config: EngineConfig) -> Self {
+        Self {
+            config,
+            filter: None,
+            project: None,
+            sink: Sink::Collect,
+        }
+    }
+
+    /// Attaches a residual vectorized filter expression evaluated on every batch.
+    #[inline]
+    #[must_use]
+    pub fn with_filter(mut self, expr: Expr) -> Self {
+        self.filter = Some(expr);
+        self
+    }
+
+    /// Attaches an optional residual filter expression (`None` leaves the pipeline unfiltered).
+    #[inline]
+    #[must_use]
+    pub fn with_optional_filter(mut self, expr: Option<Expr>) -> Self {
+        self.filter = expr;
+        self
+    }
+
+    /// Attaches a vectorized projection list evaluated after any filter.
+    #[inline]
+    #[must_use]
+    pub fn with_project(mut self, exprs: Vec<Expr>) -> Self {
+        self.project = Some(exprs);
+        self
+    }
+
+    /// Sets the terminal [`Sink`] operator.
+    #[inline]
+    #[must_use]
+    pub fn with_sink(mut self, sink: Sink) -> Self {
+        self.sink = sink;
+        self
+    }
+
+    /// Helper delegating to [`extract_scan_predicates`] to split a filter expression into
+    /// format-pushable [`ScanPredicate`]s and any residual [`Expr`] for [`Self::with_optional_filter`].
+    #[inline]
+    #[must_use]
+    pub fn split_filter(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>) {
+        extract_scan_predicates(expr)
+    }
+
+    /// Executes the full pipeline against `source` using caller-provided `exec`, `cancel`, and
+    /// `clock`, returning the materialized output batches and per-operator [`QueryProfile`].
+    pub fn execute<'src, S: MorselSource<'src>>(
+        &self,
+        source: &S,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+        clock: &dyn Clock,
+    ) -> Result<(Vec<OwnedBatch>, QueryProfile), EngineError> {
+        let t_start = clock.now_ns();
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        let scan_schema = source.schema();
+        let post_proj_schema: Vec<LogicalType> = match &self.project {
+            Some(exprs) => project_schema(scan_schema, exprs)?,
+            None => scan_schema.to_vec(),
+        };
+
+        // Pre-validate sink schemas upfront before launching workers.
+        if let Sink::HashAggregate(spec) = &self.sink {
+            let _ = aggregate_output_schema(&post_proj_schema, spec)?;
+        }
+        if let Sink::Window(spec) = &self.sink {
+            let _ = super::window::window_output_schema(&post_proj_schema, spec)?;
+        }
+        if let Sink::Sort(keys) | Sink::TopK { keys, .. } = &self.sink {
+            for k in keys {
+                if k.col >= post_proj_schema.len() {
+                    return Err(EngineError::ColumnOutOfBounds {
+                        index: k.col,
+                        num_columns: post_proj_schema.len(),
+                    });
+                }
+            }
+        }
+
+        let budget = BudgetPool::new(self.config.memory_limit, self.config.spill_io.clone());
+        let spilled_bytes = AtomicU64::new(0);
+        let requested_workers = source
+            .suggested_parallelism()
+            .min(exec.parallelism())
+            .max(1);
+        let workers = budget.recommended_workers(requested_workers);
+
+        let cmp_mode = match self.config.dialect {
+            crate::ir::EvalDialect::Jq2vl => CmpMode::JqTotalOrder,
+            crate::ir::EvalDialect::Sql3vl | crate::ir::EvalDialect::Bq => CmpMode::Sql3vl,
+        };
+
+        let collected_states: SyncLock<Vec<WorkerResult>> =
+            SyncLock::new(Vec::with_capacity(workers));
+        let first_err: SyncLock<Option<EngineError>> = SyncLock::new(None);
+
+        let run_worker = || {
+            let mut local_metrics = WorkerMetrics::default();
+            let mut worker_state = source.new_worker_state();
+            let mut batch = VectorBatch::new_with_schema(scan_schema, BATCH_SIZE);
+            let mut sel_scratch = Vec::with_capacity(BATCH_SIZE);
+            let mut chunker = budget.chunker();
+
+            let local_ht_limit = if workers <= 1 {
+                SINGLE_WORKER_HT_LIMIT
+            } else {
+                LOCAL_HT_LIMIT
+            };
+            let mut sink_acc = match WorkerSinkAcc::new(
+                &self.sink,
+                &post_proj_schema,
+                self.config.hash_seed,
+                cmp_mode,
+                local_ht_limit,
+            ) {
+                Ok(acc) => acc,
+                Err(e) => {
+                    first_err.with(|slot| {
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                    });
+                    return;
+                }
+            };
+
+            while let Some(mut morsel) = source.claim_morsel() {
+                if cancel.is_cancelled() {
+                    first_err.with(|slot| {
+                        if slot.is_none() {
+                            *slot = Some(EngineError::Cancelled);
+                        }
+                    });
+                    return;
+                }
+                loop {
+                    let t0 = clock.now_ns();
+                    let has_batch =
+                        match source.next_batch(&mut morsel, &mut worker_state, &mut batch, cancel)
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                first_err.with(|slot| {
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                });
+                                return;
+                            }
+                        };
+                    let t1 = clock.now_ns();
+                    local_metrics.scan_ns += t1.saturating_sub(t0);
+                    if !has_batch {
+                        break;
+                    }
+                    let scan_rows = batch.len() as u64;
+                    local_metrics.scan_rows += scan_rows;
+                    local_metrics.scan_batches += 1;
+
+                    // Optional Filter stage.
+                    if let Some(filter_expr) = &self.filter {
+                        let tf0 = clock.now_ns();
+                        local_metrics.filter_rows_in += scan_rows;
+                        local_metrics.filter_batches += 1;
+                        if let Err(e) = apply_filter(
+                            &mut batch,
+                            filter_expr,
+                            self.config.dialect,
+                            &mut sel_scratch,
+                        ) {
+                            first_err.with(|slot| {
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                            });
+                            return;
+                        }
+                        let tf1 = clock.now_ns();
+                        local_metrics.filter_ns += tf1.saturating_sub(tf0);
+                        local_metrics.filter_rows_out += batch.len() as u64;
+                        if batch.is_empty() {
+                            continue;
+                        }
+                    }
+
+                    // Optional Project stage followed by sink consumption.
+                    let active_rows = batch.len() as u64;
+                    let projected_opt = if let Some(proj_exprs) = &self.project {
+                        let tp0 = clock.now_ns();
+                        local_metrics.proj_rows_in += active_rows;
+                        local_metrics.proj_batches += 1;
+                        let projected = match apply_project(&batch, proj_exprs, self.config.dialect)
+                        {
+                            Ok(p) => p,
+                            Err(e) => {
+                                first_err.with(|slot| {
+                                    if slot.is_none() {
+                                        *slot = Some(e);
+                                    }
+                                });
+                                return;
+                            }
+                        };
+                        let tp1 = clock.now_ns();
+                        local_metrics.proj_ns += tp1.saturating_sub(tp0);
+                        local_metrics.proj_rows_out += projected.len() as u64;
+                        Some(projected)
+                    } else {
+                        None
+                    };
+
+                    let sink_batch = projected_opt.as_ref().unwrap_or(&batch);
+                    let ts0 = clock.now_ns();
+                    local_metrics.sink_rows_in += sink_batch.len() as u64;
+                    local_metrics.sink_batches += 1;
+                    let res = sink_acc.consume(
+                        sink_batch,
+                        &self.sink,
+                        self.config.hash_seed,
+                        &mut chunker,
+                        &spilled_bytes,
+                    );
+                    let ts1 = clock.now_ns();
+                    local_metrics.sink_ns += ts1.saturating_sub(ts0);
+
+                    if let Err(e) = res {
+                        first_err.with(|slot| {
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                        });
+                        return;
+                    }
+                }
+            }
+
+            // Release worker chunker reservation before moving state into finalizer.
+            drop(chunker);
+            collected_states.with(|all| {
+                all.push(WorkerResult {
+                    sink: sink_acc,
+                    metrics: local_metrics,
+                });
+            });
+        };
+
+        // Small-input bypass: skip `exec.run_parallel` completely when only 1 worker is needed.
+        if workers <= 1 {
+            run_worker();
+        } else {
+            exec.run_parallel(workers, &|_wid, _active| {
+                run_worker();
+            });
+        }
+
+        if let Some(err) = first_err.into_inner() {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+
+        let worker_results = collected_states.into_inner();
+        let mut total_metrics = WorkerMetrics::default();
+        let mut sink_accs = Vec::with_capacity(worker_results.len());
+        for wr in worker_results {
+            total_metrics.add(&wr.metrics);
+            sink_accs.push(wr.sink);
+        }
+
+        // Finalize sink (may execute one sequential second outer `exec.run_parallel` for
+        // radix-partitioned aggregation merge or parallel window evaluation).
+        let tf_start = clock.now_ns();
+        let output_batches = finalize_sink(
+            &self.sink,
+            sink_accs,
+            &post_proj_schema,
+            self.config.hash_seed,
+            cmp_mode,
+            &budget,
+            &spilled_bytes,
+            exec,
+            cancel,
+        )?;
+        let tf_end = clock.now_ns();
+        total_metrics.sink_ns += tf_end.saturating_sub(tf_start);
+
+        let sink_rows_out: u64 = output_batches.iter().map(|b| b.len() as u64).sum();
+        let peak_mem = budget.peak();
+        let spilled_total = spilled_bytes.load(Ordering::Relaxed);
+
+        let mut ops = Vec::with_capacity(4);
+        ops.push(OperatorProfile {
+            name: "Scan",
+            rows_in: 0,
+            rows_out: total_metrics.scan_rows,
+            batches: total_metrics.scan_batches,
+            time_ns: total_metrics.scan_ns,
+            peak_mem_bytes: 0,
+            spilled_bytes: 0,
+        });
+        if self.filter.is_some() {
+            ops.push(OperatorProfile {
+                name: "Filter",
+                rows_in: total_metrics.filter_rows_in,
+                rows_out: total_metrics.filter_rows_out,
+                batches: total_metrics.filter_batches,
+                time_ns: total_metrics.filter_ns,
+                peak_mem_bytes: 0,
+                spilled_bytes: 0,
+            });
+        }
+        if self.project.is_some() {
+            ops.push(OperatorProfile {
+                name: "Project",
+                rows_in: total_metrics.proj_rows_in,
+                rows_out: total_metrics.proj_rows_out,
+                batches: total_metrics.proj_batches,
+                time_ns: total_metrics.proj_ns,
+                peak_mem_bytes: 0,
+                spilled_bytes: 0,
+            });
+        }
+        ops.push(OperatorProfile {
+            name: self.sink.profile_name(),
+            rows_in: total_metrics.sink_rows_in,
+            rows_out: sink_rows_out,
+            batches: total_metrics.sink_batches,
+            time_ns: total_metrics.sink_ns,
+            peak_mem_bytes: peak_mem,
+            spilled_bytes: spilled_total,
+        });
+
+        let total_ns = clock.now_ns().saturating_sub(t_start);
+        Ok((output_batches, QueryProfile { ops, total_ns }))
+    }
+}
+
+#[derive(Default)]
+struct WorkerMetrics {
+    scan_rows: u64,
+    scan_batches: u64,
+    scan_ns: u64,
+    filter_rows_in: u64,
+    filter_rows_out: u64,
+    filter_batches: u64,
+    filter_ns: u64,
+    proj_rows_in: u64,
+    proj_rows_out: u64,
+    proj_batches: u64,
+    proj_ns: u64,
+    sink_rows_in: u64,
+    sink_batches: u64,
+    sink_ns: u64,
+}
+
+impl WorkerMetrics {
+    fn add(&mut self, other: &Self) {
+        self.scan_rows += other.scan_rows;
+        self.scan_batches += other.scan_batches;
+        self.scan_ns += other.scan_ns;
+        self.filter_rows_in += other.filter_rows_in;
+        self.filter_rows_out += other.filter_rows_out;
+        self.filter_batches += other.filter_batches;
+        self.filter_ns += other.filter_ns;
+        self.proj_rows_in += other.proj_rows_in;
+        self.proj_rows_out += other.proj_rows_out;
+        self.proj_batches += other.proj_batches;
+        self.proj_ns += other.proj_ns;
+        self.sink_rows_in += other.sink_rows_in;
+        self.sink_batches += other.sink_batches;
+        self.sink_ns += other.sink_ns;
+    }
+}
+
+struct WorkerResult {
+    sink: WorkerSinkAcc,
+    metrics: WorkerMetrics,
+}
+
+enum WorkerSinkAcc {
+    Collect(Vec<OwnedBatch>),
+    UngroupedAgg(UngroupedState),
+    GroupedAgg(Box<WorkerGroupedState>),
+    TopK(TopKCollector),
+}
+
+impl WorkerSinkAcc {
+    fn new(
+        sink: &Sink,
+        schema: &[LogicalType],
+        seed: u64,
+        cmp_mode: CmpMode,
+        local_ht_limit: usize,
+    ) -> Result<Self, EngineError> {
+        match sink {
+            Sink::Collect | Sink::Sort(_) | Sink::Window(_) => Ok(Self::Collect(Vec::new())),
+            Sink::HashAggregate(spec) => {
+                if spec.group_by.is_empty() {
+                    Ok(Self::UngroupedAgg(UngroupedState::new(&spec.aggs, schema)?))
+                } else {
+                    Ok(Self::GroupedAgg(Box::new(WorkerGroupedState::new(
+                        spec,
+                        schema,
+                        seed,
+                        local_ht_limit,
+                    )?)))
+                }
+            }
+            Sink::TopK { keys, limit } => Ok(Self::TopK(TopKCollector::new(
+                schema.to_vec(),
+                keys.clone(),
+                *limit,
+                cmp_mode,
+            )?)),
+        }
+    }
+
+    fn consume(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        sink: &Sink,
+        seed: u64,
+        chunker: &mut super::budget::BudgetChunker<'_>,
+        spilled_counter: &AtomicU64,
+    ) -> Result<(), EngineError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Collect(out) => {
+                let mut owned = batch.clone().into_owned();
+                owned.compact();
+                out.push(owned);
+                Ok(())
+            }
+            Self::UngroupedAgg(st) => {
+                st.consume_batch(batch);
+                Ok(())
+            }
+            Self::GroupedAgg(st) => {
+                let Sink::HashAggregate(spec) = sink else {
+                    unreachable!()
+                };
+                st.consume_batch(batch, spec, seed, chunker, spilled_counter)
+            }
+            Self::TopK(collector) => collector.push_batch(batch),
+        }
+    }
+}
+
+fn collect_sorted_batches(accs: Vec<WorkerSinkAcc>) -> Vec<OwnedBatch> {
+    let mut all = Vec::new();
+    for acc in accs {
+        if let WorkerSinkAcc::Collect(bs) = acc {
+            all.extend(bs);
+        }
+    }
+    all.sort_by_key(|b| b.batch_seq);
+    all
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_sink(
+    sink: &Sink,
+    accs: Vec<WorkerSinkAcc>,
+    schema: &[LogicalType],
+    seed: u64,
+    cmp_mode: CmpMode,
+    budget: &BudgetPool,
+    spilled_counter: &AtomicU64,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    match sink {
+        Sink::Collect => Ok(collect_sorted_batches(accs)),
+        Sink::HashAggregate(spec) => {
+            let out_schema = aggregate_output_schema(schema, spec)?;
+            if spec.group_by.is_empty() {
+                let mut combined = UngroupedState::new(&spec.aggs, schema)?;
+                for acc in accs {
+                    if let WorkerSinkAcc::UngroupedAgg(st) = acc {
+                        combined.merge(&st);
+                    }
+                }
+                Ok(vec![combined.finish(&out_schema)])
+            } else {
+                let workers: Vec<WorkerGroupedState> = accs
+                    .into_iter()
+                    .filter_map(|acc| match acc {
+                        WorkerSinkAcc::GroupedAgg(w) => Some(*w),
+                        _ => None,
+                    })
+                    .collect();
+                merge_grouped_workers(
+                    workers,
+                    spec,
+                    schema,
+                    &out_schema,
+                    seed,
+                    budget,
+                    spilled_counter,
+                    exec,
+                    cancel,
+                )
+            }
+        }
+        Sink::Sort(keys) => {
+            let all = collect_sorted_batches(accs);
+            sort_batches(&all, keys, cmp_mode, exec, cancel)
+        }
+        Sink::TopK { keys, limit } => {
+            let mut merged = TopKCollector::new(schema.to_vec(), keys.clone(), *limit, cmp_mode)?;
+            for acc in accs {
+                if let WorkerSinkAcc::TopK(c) = acc {
+                    merged.merge(c);
+                }
+            }
+            Ok(merged.finish())
+        }
+        Sink::Window(spec) => {
+            let all = collect_sorted_batches(accs);
+            eval_window(&all, spec, exec, cancel)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{InlineExecutor, NeverCancel, NoopClock};
+    use crate::ir::{AggOp, BinaryOp};
+    use crate::model::columnar::{ColumnData, ScalarValue};
+
+    #[test]
+    fn pipeline_filter_project_hash_agg_and_profile() {
+        let mut b = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Float64], 10);
+        if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+            v.extend_from_slice(&[1, 1, 2, 2, 3, 3, 4, 4]);
+        }
+        if let ColumnData::FlatF64(v) = &mut b.columns[1].data {
+            v.extend_from_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+        }
+        b.raw_len = 8;
+
+        let batches = [b];
+        let src = super::super::BatchSliceSource::from_batches(&batches);
+        let filter = Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(2)));
+        let project = vec![
+            Expr::col(0),
+            Expr::binary(
+                BinaryOp::Mul,
+                Expr::col(1),
+                Expr::lit(ScalarValue::Float64(2.0)),
+            ),
+        ];
+        let agg = AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
+        };
+
+        let pipe = Pipeline::new(EngineConfig::default())
+            .with_filter(filter)
+            .with_project(project)
+            .with_sink(Sink::HashAggregate(agg));
+
+        let (out, profile) = pipe
+            .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
+            .unwrap();
+        assert_eq!(profile.ops.len(), 4);
+        assert_eq!(profile.ops[0].name, "Scan");
+        assert_eq!(profile.ops[0].rows_out, 8);
+        assert_eq!(profile.ops[1].name, "Filter");
+        assert_eq!(profile.ops[1].rows_out, 6);
+        assert_eq!(profile.ops[2].name, "Project");
+        assert_eq!(profile.ops[2].rows_out, 6);
+        assert_eq!(profile.ops[3].name, "HashAggregate");
+        assert_eq!(profile.ops[3].rows_out, 3);
+        let explain = profile.format_explain_analyze();
+        assert!(explain.contains("HashAggregate"));
+
+        let mut rows = Vec::new();
+        for batch in &out {
+            for r in 0..batch.len() {
+                rows.push((
+                    batch.columns[0].slice_row_scalar(r, &batch.buffers),
+                    batch.columns[1].slice_row_scalar(r, &batch.buffers),
+                    batch.columns[2].slice_row_scalar(r, &batch.buffers),
+                ));
+            }
+        }
+        rows.sort_by_key(|r| match r.0 {
+            ScalarValue::Int64(k) => k,
+            _ => 0,
+        });
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Float64(140.0)
+                ),
+                (
+                    ScalarValue::Int64(3),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Float64(220.0)
+                ),
+                (
+                    ScalarValue::Int64(4),
+                    ScalarValue::Int64(2),
+                    ScalarValue::Float64(300.0)
+                ),
+            ]
+        );
+    }
+}

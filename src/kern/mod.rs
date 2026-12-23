@@ -1,5 +1,7 @@
 //! Runtime CPU feature detection and SIMD-accelerated byte primitives.
 
+#[cfg(feature = "fmt-csv")]
+pub(crate) mod csv;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod json;
 

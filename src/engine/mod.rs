@@ -1,0 +1,177 @@
+//! Push-based morsel-driven vectorized execution engine (`no_std + alloc`, zero global state).
+//!
+//! Executes columnar pipelines over [`MorselSource`]s (in-memory batches, CSV, Parquet) using
+//! caller-supplied [`crate::host::Executor`], [`crate::host::CancelToken`], [`crate::host::Clock`],
+//! and optional [`crate::host::SpillIo`]. Includes vectorized filtering, projection, adaptive
+//! hash aggregation with bounded-memory spill/skew fallback, bit-skipping radix sort and TopK,
+//! O(1)-amortized sliding window evaluation, and per-operator profiling.
+
+mod budget;
+mod filter;
+mod hash_agg;
+mod pipeline;
+mod profile;
+mod project;
+mod sort;
+mod source;
+mod window;
+
+use alloc::sync::Arc;
+use core::fmt;
+
+use crate::host::{IoError, SpillIo};
+use crate::ir::EvalDialect;
+use crate::model::columnar::LogicalType;
+
+pub use budget::{BUDGET_CHUNK_BYTES, BudgetChunker, BudgetGuard, BudgetPool};
+pub use filter::{apply_filter, eval_expr};
+pub use hash_agg::{aggregate_batches, aggregate_output_schema};
+pub use pipeline::{Pipeline, Sink};
+pub use profile::{OperatorProfile, QueryProfile};
+pub use project::{apply_project, project_schema};
+pub use sort::{TopKCollector, sort_batches, topk_batches};
+#[cfg(feature = "fmt-csv")]
+pub use source::CsvMorselSource;
+#[cfg(feature = "fmt-parquet")]
+pub use source::ParquetMorselSource;
+pub use source::{BatchSliceSource, MorselSource};
+pub use window::{eval_window, window_output_schema};
+
+/// Error returned during vectorized query planning or execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineError {
+    /// Execution exceeded the configured memory budget and could not spill.
+    OutOfMemory,
+    /// Execution was aborted cooperatively via [`crate::host::CancelToken`].
+    Cancelled,
+    /// Underlying host I/O or spill failure.
+    Io(IoError),
+    /// Referenced column index is out of bounds for the active batch schema.
+    ColumnOutOfBounds {
+        /// Referenced column index.
+        index: usize,
+        /// Available column count.
+        num_columns: usize,
+    },
+    /// Expression or operator received incompatible operand types.
+    TypeMismatch(&'static str),
+    /// Invalid or unsupported operator configuration.
+    InvalidPlan(&'static str),
+    /// Integer division or modulo by zero under strict SQL semantics.
+    DivisionByZero,
+    /// Underlying CSV scan error.
+    #[cfg(feature = "fmt-csv")]
+    Csv(crate::formats::csv::CsvError),
+    /// Underlying Parquet scan error.
+    #[cfg(feature = "fmt-parquet")]
+    Parquet(crate::formats::parquet::ParquetError),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfMemory => f.write_str("engine memory budget exceeded"),
+            Self::Cancelled => f.write_str("query execution cancelled"),
+            Self::Io(e) => write!(f, "engine I/O error: {e}"),
+            Self::ColumnOutOfBounds { index, num_columns } => write!(
+                f,
+                "column index {index} out of bounds for schema with {num_columns} columns"
+            ),
+            Self::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
+            Self::InvalidPlan(msg) => write!(f, "invalid execution plan: {msg}"),
+            Self::DivisionByZero => f.write_str("division by zero"),
+            #[cfg(feature = "fmt-csv")]
+            Self::Csv(e) => write!(f, "CSV source error: {e}"),
+            #[cfg(feature = "fmt-parquet")]
+            Self::Parquet(e) => write!(f, "Parquet source error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for EngineError {}
+
+impl From<IoError> for EngineError {
+    #[inline]
+    fn from(err: IoError) -> Self {
+        match err {
+            IoError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Io(other),
+        }
+    }
+}
+
+#[cfg(feature = "fmt-csv")]
+impl From<crate::formats::csv::CsvError> for EngineError {
+    #[inline]
+    fn from(err: crate::formats::csv::CsvError) -> Self {
+        match err {
+            crate::formats::csv::CsvError::Cancelled => Self::Cancelled,
+            other => Self::Csv(other),
+        }
+    }
+}
+
+#[cfg(feature = "fmt-parquet")]
+impl From<crate::formats::parquet::ParquetError> for EngineError {
+    #[inline]
+    fn from(err: crate::formats::parquet::ParquetError) -> Self {
+        match err {
+            crate::formats::parquet::ParquetError::Cancelled => Self::Cancelled,
+            crate::formats::parquet::ParquetError::OutOfMemory => Self::OutOfMemory,
+            other => Self::Parquet(other),
+        }
+    }
+}
+
+/// Configuration parameters for a vectorized [`Pipeline`] run.
+#[derive(Clone)]
+pub struct EngineConfig {
+    /// Hard memory reservation ceiling in bytes enforced by [`BudgetPool`].
+    pub memory_limit: usize,
+    /// Optional external spill storage used when operators exceed memory pressure.
+    pub spill_io: Option<Arc<dyn SpillIo>>,
+    /// Deterministic 64-bit seed used for hash tables and radix partitioning.
+    pub hash_seed: u64,
+    /// Expression evaluation dialect.
+    pub dialect: EvalDialect,
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("memory_limit", &self.memory_limit)
+            .field("has_spill_io", &self.spill_io.is_some())
+            .field("hash_seed", &self.hash_seed)
+            .field("dialect", &self.dialect)
+            .finish()
+    }
+}
+
+impl Default for EngineConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            memory_limit: usize::MAX,
+            spill_io: None,
+            hash_seed: 0x9e37_79b9_7f4a_7c15,
+            dialect: EvalDialect::Sql3vl,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn unwrap_dict_type(ty: &LogicalType) -> LogicalType {
+    match ty {
+        LogicalType::Dict { value_type, .. } => (**value_type).clone(),
+        other => other.clone(),
+    }
+}
+
+#[inline]
+pub(crate) fn check_col(index: usize, num_columns: usize) -> Result<(), EngineError> {
+    if index >= num_columns {
+        Err(EngineError::ColumnOutOfBounds { index, num_columns })
+    } else {
+        Ok(())
+    }
+}

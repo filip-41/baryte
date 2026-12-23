@@ -1,13 +1,23 @@
-//! High-performance structured data parsing and streaming library.
+//! High-performance multi-format data parsing, columnar representation, and vectorized execution.
 //!
-//! `stury` provides strict RFC 8259 JSON validation, zero-copy flat-tape document building
-//! ([`model::TreeTape`]), parallel single-document JSON validation and tape building, custom
-//! streaming sinks ([`model::DemandSink`]), and parallel NDJSON / RFC 7464 / concatenated stream
-//! processing.
+//! `stury` provides:
+//! - Strict RFC 8259 JSON validation, zero-copy flat-tape document building
+//!   ([`model::TreeTape`]), parallel single-document JSON parsing, custom streaming sinks
+//!   ([`model::DemandSink`]), and parallel NDJSON / RFC 7464 / concatenated stream processing.
+//! - Parallel SIMD RFC 4180 CSV/TSV sniffing and scanning with projection and filter-before-parse
+//!   pushdown (`formats::csv`).
+//! - Native parallel Apache Parquet reading with RowGroup + Page Index pruning, dictionary
+//!   predicate pushdown, coalesced [`host::ReadAt`] range fetches, and zero-copy string pages
+//!   (`formats::parquet`).
+//! - Arrow-compatible columnar [`model::columnar::VectorBatch`] chunks with 16-byte
+//!   [`model::columnar::StringView`]s and budget-tracked buffers (`model::columnar`).
+//! - Dialect-neutral query IR (`ir`) and a push-based morsel vectorized execution engine
+//!   (`engine`) with filtering, projection, adaptive hash aggregation with external spill,
+//!   bit-skipping radix sort / TopK, and O(1)-amortized sliding windows.
 //!
-//! The crate is `no_std + alloc` compatible (disable default features and enable `fmt-json` as
-//! needed), contains no global mutable state, and takes concurrency and cancellation capabilities
-//! explicitly via [`host::Executor`] and [`host::CancelToken`].
+//! The crate is `no_std + alloc` compatible (disable default features and enable the desired
+//! format/engine features), contains no global mutable state, and accepts concurrency, I/O,
+//! clock, and cancellation capabilities explicitly via [`host`].
 //!
 //! # Quick Start
 //!
@@ -32,8 +42,12 @@ compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 
+#[cfg(feature = "engine-vec")]
+pub mod engine;
 pub mod formats;
 pub mod host;
+#[cfg(feature = "engine-vec")]
+pub mod ir;
 pub mod kern;
 pub mod model;
 

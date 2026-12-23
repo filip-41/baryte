@@ -6,21 +6,27 @@
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
+mod io;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;
+
+pub use io::{
+    Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt, Rng, SliceReadAt, SpillHandle,
+    SpillIo, SplitMix64,
+};
+#[cfg(feature = "std")]
+pub use io::{FileReadAt, MonotonicClock, TempSpillIo, os_seed};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 
 /// Portable internal lock (`std::sync::Mutex` under `std`, Acquire/Release TTAS spinlock under
 /// `no_std`).
 #[cfg(feature = "std")]
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) struct SyncLock<T>(std::sync::Mutex<T>);
 
 #[cfg(feature = "std")]
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 impl<T> SyncLock<T> {
     #[inline]
     pub(crate) fn new(val: T) -> Self {
@@ -33,6 +39,15 @@ impl<T> SyncLock<T> {
         f(&mut *guard)
     }
 
+    #[cfg_attr(
+        not(any(
+            feature = "fmt-json",
+            feature = "fmt-csv",
+            feature = "fmt-parquet",
+            feature = "engine-vec"
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.0.into_inner().unwrap_or_else(|e| e.into_inner())
@@ -40,7 +55,6 @@ impl<T> SyncLock<T> {
 }
 
 #[cfg(not(feature = "std"))]
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) struct SyncLock<T> {
     locked: AtomicBool,
     data: core::cell::UnsafeCell<T>,
@@ -54,7 +68,6 @@ unsafe impl<T: Send> Sync for SyncLock<T> {}
 unsafe impl<T: Send> Send for SyncLock<T> {}
 
 #[cfg(not(feature = "std"))]
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 impl<T> SyncLock<T> {
     #[inline]
     pub(crate) fn new(val: T) -> Self {
@@ -87,6 +100,15 @@ impl<T> SyncLock<T> {
         }
     }
 
+    #[cfg_attr(
+        not(any(
+            feature = "fmt-json",
+            feature = "fmt-csv",
+            feature = "fmt-parquet",
+            feature = "engine-vec"
+        )),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.data.into_inner()

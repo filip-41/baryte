@@ -8,8 +8,8 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 - **Querying:** `sq` (Stury Query, `.sq` scripts, namespaced modules, recursion, closures, structural/union types) as the default language, alongside pure `jq 1.8.2`, `SQL`, `JSONPath`, `XPath`, `CSS`, and cut-bounded `~peg` grammars, composable via `~lang{...}` embeds.
 - **Formats:** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow, CBOR, MessagePack, XML, HTML (including streaming rewriter), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables.
-- **Streaming I/O:** End-to-end streaming decompression (`zlib-rs`, Brotli, Zstd/LZ4), SIMD chunked UTF-8/16/32 and CP1252 transcoding, unified zero-DOM `--stream` across all formats, streaming Parquet/Arrow/`.bstury`/table output, and multi-offset / non-draining stdin auto-detection.
-- **Native storage:** `.bstury` binary container (Vortex-compatible columnar encodings and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections) and `.sturydb/` single-writer VLog/WAL/MVCC indexed filestore (`.stury` reserved for a future text format).
+- **Streaming I/O:** End-to-end streaming decompression (`zlib-rs`, Brotli, Zstd/LZ4), SIMD chunked UTF-8/16/32 and CP1252 transcoding, unified zero-DOM `--stream` across all formats, streaming Parquet/Arrow/`.sty`/table output, and multi-offset / non-draining stdin auto-detection.
+- **Native storage:** `.sty` binary container (Vortex-compatible columnar encodings and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections) and `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore (`.stury` reserved for a future text format).
 - **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, sub-quadratic patch application, and semistructured 3-way merge.
 - **Schemas & typed codecs:** Tiered bytecode JSON Schema, XSD 1.0/1.1, SQL DDL, structural schema `impact` checks, portability lints, zero-`syn` compile-time `#[derive]` codecs, and multi-target `schema gen` (Rust, TypeScript, Python).
 - **Distribution:** One core Rust library and CLI crate (`stury`, plus thin `stury-derive`, `bindings/c/` Arrow C Data/Stream + cursor ABI, and free-threaded `bindings/python/` Arrow PyCapsule wheels) and WebAssembly (`wasm32-unknown-unknown` / WASI) targets.
@@ -28,7 +28,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 | **Language & safety** | Pinned Odin dev build; manual lifetimes and refcounting | Stable Rust with arena-scoped values, injected host capabilities, and seeded DST | Stops UAF/lifetime bugs and catches storage/WAL corruption deterministically |
 | **`sq` ergonomics** | Flat `include`, no recursion/closures, `==` forces facts, `group` cliffs | Namespaced `import`, bounded recursion/closures, structural/union types, streaming `group`, byte-preserving `sq update` | Makes `sq` a complete daily-driver language without `~jq` workarounds |
 | **C ABI & ecosystem** | CLI-heavy; unversioned C ABI with no doc cursor or arena-less details | Rust crate, lightweight Python PyCapsule wheel (no `pyarrow` dep), versioned cursor + Arrow C ABI, Wasm SIMD | Makes zero-copy embedding practical across Rust, Python, C, and browsers |
-| **Filestore & merge** | Full manifest rewrite per op; all-or-nothing 3-way merge fallback | VLog + group-commit WAL + lock-free snapshot `.sturydb/`, guarded semistructured CST 3-way merge | Scales storage ops to `O(1)` and eliminates silent duplicate-key merge bugs |
+| **Filestore & merge** | Full manifest rewrite per op; all-or-nothing 3-way merge fallback | VLog + group-commit WAL + lock-free snapshot `.dbsty/`, guarded semistructured CST 3-way merge | Scales storage ops to `O(1)` and eliminates silent duplicate-key merge bugs |
 | **Excel/ODS & XSD** | Raw XML patching; XSD fields inside `448 B` schema nodes | Streaming SheetReader + Arrow formula families + surgical OOXML writeback; tiered Blaze schema VM | Makes both fast, reliable, first-class features |
 | **Diagnostics & CLI** | Basic `--explain`; thin errors; overloaded exit codes; stdin probing bugs | Cold two-pass spans, `--explain-analyze`, quarantine breakers, pipe-safe stdout/exit codes, PGO releases | Clear errors across CLI/libs and reliable pipe/ETL/agent workflows |
 
@@ -36,7 +36,7 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 ### Milestone 1 — Core Proof Points
 - [x] Validate and parse large JSON (single-thread and multi-core single-document) and NDJSON / RFC 7464 / concatenated streams (including early-key `stop_early`, strict UTF-8/number checks, and cursor-sliced multi-core NDJSON) faster than `stury` 0.x
-- [ ] Run filtered aggregations, high-cardinality `GROUP BY`, and sliding windows on multi-million-row CSV and Parquet at or above DuckDB speed using a push-based morsel vectorized engine (`StringView` + `Dict` + adaptive chunk compaction, `< 1–2 ms` small-file CLI latency)
+- [x] Run filtered aggregations, high-cardinality `GROUP BY`, and sliding windows on multi-million-row CSV and Parquet at or above DuckDB speed using a push-based morsel vectorized engine (`StringView` + `Dict` + adaptive chunk compaction, `< 1–2 ms` small-file CLI latency)
 - [ ] Perform byte-preserving edits on JSONC, YAML (anchors/merge/flow↔block), and XML (repeated-element virtual arrays + namespaces) through one shared contiguous lossless CST without corrupting formatting
 
 ### Milestone 2 — Querying & Analysis
@@ -56,8 +56,8 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 - [ ] Compare, apply sub-quadratic patches, and perform guarded semistructured 3-way merges across formats (`diff`, `merge`)
 
 ### Milestone 4 — Native Format, Storage & Schemas
-- [ ] Save, load, stream-write, and selectively query `.bstury` binary files built on Vortex-compatible encodings and Parquet VARIANT auto-shredding with optional compressed lossless CST/trivia sections
-- [ ] Create, stream-ingest, sync, edit, index, and fuzzy-search VLog/WAL/MVCC `.sturydb/` filestores (`db`), verified with seeded Deterministic Simulation Testing
+- [ ] Save, load, stream-write, and selectively query `.sty` binary files built on Vortex-compatible encodings and Parquet VARIANT auto-shredding with optional compressed lossless CST/trivia sections
+- [ ] Create, stream-ingest, sync, edit, index, and fuzzy-search VLog/WAL/MVCC `.dbsty/` filestores (`db`), verified with seeded Deterministic Simulation Testing
 - [ ] Validate, infer, diff (structural `impact`), lint (`--portable`, unknown keywords), generate models (`Rust`, `TypeScript`, `Python`), and sample data with tiered bytecode JSON Schema, XSD 1.0/1.1, and SQL DDL
 - [ ] Decode and encode typed Rust structs directly via zero-`syn` `#[derive(SturyDecode, SturyEncode)]` with zero runtime reflection
 

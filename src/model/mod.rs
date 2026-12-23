@@ -1,5 +1,7 @@
-//! Core data model: preorder tape nodes, streaming sinks, parse errors, and JSON string decoding.
+//! Core data model: preorder tape nodes, streaming sinks, parse errors, JSON string decoding,
+//! and Arrow-compatible columnar vectors.
 
+pub mod columnar;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod parallel;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
