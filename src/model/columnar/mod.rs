@@ -125,6 +125,13 @@ impl TrackedBuf {
     pub const fn reserved_bytes(&self) -> usize {
         self.reserved
     }
+
+    /// Returns the attached [`BudgetAccount`], if any.
+    #[inline]
+    #[must_use]
+    pub fn budget_account(&self) -> Option<&Arc<dyn BudgetAccount>> {
+        self.acct.as_ref()
+    }
 }
 
 impl Drop for TrackedBuf {
@@ -232,6 +239,48 @@ impl<'src> BufferBacking<'src> {
         }
     }
 
+    /// Returns the attached [`BudgetAccount`] for an owned tracked buffer, or `None` for borrowed
+    /// or untracked buffers.
+    #[inline]
+    #[must_use]
+    pub fn budget_account(&self) -> Option<&Arc<dyn BudgetAccount>> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned { buf, .. } => buf.budget_account(),
+        }
+    }
+
+    /// Converts a borrowed backing buffer into an owned `'static` buffer, reserving its byte length
+    /// against `budget` when provided; already-owned buffers transfer with zero copies and keep
+    /// their existing tracking.
+    ///
+    /// Returns `None` if `budget` denies the reservation.
+    #[must_use]
+    pub fn into_owned_with_budget(
+        self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Option<BufferBacking<'static>> {
+        match self {
+            Self::Borrowed(s) => {
+                let len = s.len();
+                if let Some(acct) = budget
+                    && len > 0
+                {
+                    if !acct.try_reserve(len) {
+                        return None;
+                    }
+                    let data = s.to_vec();
+                    Some(BufferBacking::from_tracked(Arc::new(
+                        TrackedBuf::with_budget(data, len, Arc::clone(acct)),
+                    )))
+                } else {
+                    Some(BufferBacking::from_vec(s.to_vec()))
+                }
+            }
+            Self::Owned { buf, offset, len } => Some(BufferBacking::Owned { buf, offset, len }),
+        }
+    }
+
     /// Converts a borrowed backing buffer into an owned `'static` buffer; already-owned buffers
     /// transfer with zero copies.
     #[must_use]
@@ -259,6 +308,7 @@ pub enum TimeUnit {
 
 /// Logical type metadata attached to every [`ColumnVector`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LogicalType {
     /// Always-null column.
     Null,
@@ -301,6 +351,7 @@ pub enum LogicalType {
 
 /// Owned compact scalar value for constants, predicates, statistics, and row materialization.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum ScalarValue {
     /// SQL/JSON `null`.
     Null,

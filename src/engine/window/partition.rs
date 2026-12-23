@@ -8,9 +8,10 @@
 //! dropping its consumed staging chunks, evaluates all partitions in that bucket, and drops the
 //! bucket batch before moving to the next bucket.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::WindowSpec;
@@ -20,6 +21,9 @@ use crate::model::columnar::{
     VectorBatch,
 };
 
+use super::super::budget::{
+    BudgetPool, OwnedBudgetGuard, estimate_batch_untracked_bytes, logical_type_row_width,
+};
 use super::super::sort::{
     col_row_is_null, copy_non_null_row, is_dense_sorted_parallel, push_default_slot,
     sort_dense_indices,
@@ -109,8 +113,9 @@ impl StagedBucket {
         batch: &VectorBatch<'_>,
         schema: &[LogicalType],
         mut phys_rows: &[u32],
-    ) {
+    ) -> usize {
         self.total_rows += phys_rows.len();
+        let mut arena_added = 0usize;
         while !phys_rows.is_empty() {
             if self
                 .active
@@ -127,6 +132,7 @@ impl StagedBucket {
             let take = phys_rows.len().min(space);
             let (head, tail) = phys_rows.split_at(take);
             let start_len = active.len;
+            let arena_before = active.str_arena.len();
             active.ensure_cap(start_len + take);
 
             for (c_idx, src_col) in batch.columns.iter().enumerate() {
@@ -188,9 +194,11 @@ impl StagedBucket {
                 }
             }
 
+            arena_added = arena_added.saturating_add(active.str_arena.len() - arena_before);
             active.len += take;
             phys_rows = tail;
         }
+        arena_added
     }
 }
 
@@ -200,6 +208,8 @@ pub(crate) struct WindowPartitionCollector {
     partition_by: Vec<usize>,
     seed: u64,
     single_i64_part_col: Option<usize>,
+    row_fixed_bytes: usize,
+    staged_bytes: usize,
     buckets: Vec<StagedBucket>,
     bucket_ids_scratch: Vec<u8>,
     grouped_rows_scratch: Vec<u32>,
@@ -208,6 +218,10 @@ pub(crate) struct WindowPartitionCollector {
 impl WindowPartitionCollector {
     pub(crate) fn new(schema: &[LogicalType], partition_by: &[usize], seed: u64) -> Self {
         let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
+        let row_fixed_bytes: usize = flat_schema
+            .iter()
+            .map(logical_type_row_width)
+            .fold(0usize, usize::saturating_add);
         let single_i64_part_col = if partition_by.len() == 1
             && matches!(
                 flat_schema[partition_by[0]],
@@ -225,10 +239,17 @@ impl WindowPartitionCollector {
             partition_by: partition_by.to_vec(),
             seed,
             single_i64_part_col,
+            row_fixed_bytes,
+            staged_bytes: 0,
             buckets,
             bucket_ids_scratch: Vec::with_capacity(BATCH_SIZE),
             grouped_rows_scratch: Vec::with_capacity(BATCH_SIZE),
         }
+    }
+
+    #[inline]
+    pub(crate) const fn staged_bytes(&self) -> usize {
+        self.staged_bytes
     }
 
     pub(crate) fn push_batch(&mut self, batch: &VectorBatch<'_>) {
@@ -294,6 +315,7 @@ impl WindowPartitionCollector {
             }
         }
 
+        let mut arena_added = 0usize;
         for b in 0..PARTITION_BUCKETS {
             let cnt = counts[b] as usize;
             if cnt == 0 {
@@ -301,8 +323,16 @@ impl WindowPartitionCollector {
             }
             let lo = starts[b] as usize;
             let hi = lo + cnt;
-            self.buckets[b].push_rows(batch, &self.schema, &self.grouped_rows_scratch[lo..hi]);
+            arena_added = arena_added.saturating_add(self.buckets[b].push_rows(
+                batch,
+                &self.schema,
+                &self.grouped_rows_scratch[lo..hi],
+            ));
         }
+        self.staged_bytes = self
+            .staged_bytes
+            .saturating_add(active.saturating_mul(self.row_fixed_bytes))
+            .saturating_add(arena_added);
     }
 }
 
@@ -581,7 +611,9 @@ fn eval_materialized_bucket(
 /// bucket-evaluation pass, freeing each bucket's staging chunks as soon as it is materialized.
 pub(crate) fn eval_window_partitioned(
     collectors: Vec<WindowPartitionCollector>,
+    input_guards: Vec<OwnedBudgetGuard>,
     spec: &WindowSpec,
+    budget: Option<&Arc<BudgetPool>>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -630,7 +662,18 @@ pub(crate) fn eval_window_partitioned(
         let b_only = non_empty_buckets[0];
         let staged = core::mem::take(&mut per_bucket_raw[b_only]);
         drop(per_bucket_raw);
+        let out_schema = super::window_output_schema(&schema, spec)?;
+        let out_row_w: usize = out_schema
+            .iter()
+            .map(logical_type_row_width)
+            .fold(0usize, usize::saturating_add);
+        let _out_guard = if let Some(b) = budget {
+            Some(b.try_reserve(total_rows.saturating_mul(out_row_w))?)
+        } else {
+            None
+        };
         let bucket_batch = materialize_bucket_owned(staged, &schema, total_rows, None);
+        drop(input_guards);
         let all_same = (1..bucket_batch.len())
             .all(|r| partition_rows_equal(&bucket_batch, 0, r, &spec.partition_by));
         if all_same {
@@ -658,39 +701,59 @@ pub(crate) fn eval_window_partitioned(
     work_order.sort_unstable_by(|&a, &b| {
         bucket_totals[non_empty_buckets[b]].cmp(&bucket_totals[non_empty_buckets[a]])
     });
-    let workers = exec.parallelism().min(num_active).max(1);
+    let raw_workers = exec.parallelism().min(num_active).max(1);
+    let workers = budget.map_or(raw_workers, |b| {
+        b.recommended_workers_with_floor(raw_workers, 256 * 1024)
+    });
     type BucketOut = Option<Result<Vec<OwnedBatch>, EngineError>>;
     let results: SyncLock<Vec<BucketOut>> = SyncLock::new((0..num_active).map(|_| None).collect());
     let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
 
-    let eval_slot =
-        |slot: usize, pool: &mut ChunkVecPool| -> Result<Vec<OwnedBatch>, EngineError> {
-            let b_id = non_empty_buckets[slot];
-            let staged = per_bucket[b_id].with(core::mem::take);
-            let bucket_batch =
-                materialize_bucket_owned(staged, &schema, bucket_totals[b_id], Some(pool));
-            eval_materialized_bucket(bucket_batch, spec, seed, cancel, Some(pool))
-        };
+    let eval_slot = |slot: usize,
+                     pool: &mut ChunkVecPool,
+                     chunker: &mut Option<super::super::budget::BudgetChunker<'_>>|
+     -> Result<Vec<OwnedBatch>, EngineError> {
+        let b_id = non_empty_buckets[slot];
+        let staged = per_bucket[b_id].with(core::mem::take);
+        let bucket_batch =
+            materialize_bucket_owned(staged, &schema, bucket_totals[b_id], Some(pool));
+        let batches = eval_materialized_bucket(bucket_batch, spec, seed, cancel, Some(pool))?;
+        if let Some(ch) = chunker.as_mut() {
+            let out_bytes: usize = batches
+                .iter()
+                .map(estimate_batch_untracked_bytes)
+                .fold(0usize, usize::saturating_add);
+            ch.track_add(out_bytes)?;
+        }
+        Ok(batches)
+    };
 
     if workers <= 1 {
         let mut pool = ChunkVecPool::default();
+        let mut out_chunker = budget.map(|b| b.chunker());
         let mut all = Vec::new();
         for slot in 0..num_active {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            all.extend(eval_slot(slot, &mut pool)?);
+            all.extend(eval_slot(slot, &mut pool, &mut out_chunker)?);
         }
+        drop(per_bucket);
+        drop(input_guards);
+        drop(out_chunker);
         for (seq, b) in all.iter_mut().enumerate() {
             b.batch_seq = seq as u64;
         }
         return Ok(all);
     }
 
+    let worker_guards: SyncLock<Vec<OwnedBudgetGuard>> = SyncLock::new(Vec::with_capacity(workers));
     exec.run_parallel(workers, &|_wid, _active| {
         let mut pool = ChunkVecPool::default();
+        let mut out_chunker = budget.map(|b| b.chunker());
         loop {
-            if cancel.is_cancelled() {
+            if cancel.is_cancelled() || aborted.load(AtomicOrdering::Relaxed) {
                 break;
             }
             let work_i = next_idx.fetch_add(1, AtomicOrdering::Relaxed);
@@ -698,14 +761,26 @@ pub(crate) fn eval_window_partitioned(
                 break;
             }
             let slot = work_order[work_i];
-            let res = eval_slot(slot, &mut pool);
+            let res = eval_slot(slot, &mut pool, &mut out_chunker);
+            if res.is_err() {
+                aborted.store(true, AtomicOrdering::Relaxed);
+            }
             results.with(|out| {
                 out[slot] = Some(res);
             });
         }
+        if let (Some(b), Some(ch)) = (budget, out_chunker) {
+            let raw = ch.into_raw();
+            if raw > 0 {
+                worker_guards.with(|gs| gs.push(OwnedBudgetGuard::from_raw(Arc::clone(b), raw)));
+            }
+        }
     });
 
+    drop(per_bucket);
+    drop(input_guards);
     if cancel.is_cancelled() {
+        drop(worker_guards);
         return Err(EngineError::Cancelled);
     }
 
@@ -713,6 +788,7 @@ pub(crate) fn eval_window_partitioned(
     for res in results.into_inner().into_iter().flatten() {
         all.extend(res?);
     }
+    drop(worker_guards);
     for (seq, b) in all.iter_mut().enumerate() {
         b.batch_seq = seq as u64;
     }

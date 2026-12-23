@@ -13,6 +13,7 @@ use super::{BufferBacking, ColumnData, ColumnVector, ScalarValue, StringView};
 
 /// Binary comparison operator for [`PredicateOp::Cmp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum CmpOp {
     /// Equal (`=`).
     Eq,
@@ -30,6 +31,7 @@ pub enum CmpOp {
 
 /// Format-agnostic single-column filter predicate.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum PredicateOp {
     /// Comparison against a constant scalar.
     Cmp(CmpOp, ScalarValue),

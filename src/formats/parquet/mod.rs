@@ -27,6 +27,7 @@ pub use thrift::{CompressionCodec, Encoding, PhysicalType};
 
 /// Error returned while opening, planning, or decoding an Apache Parquet file.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParquetError {
     /// Underlying [`crate::host::ReadAt`] I/O failure.
     Io(IoError),
@@ -56,6 +57,21 @@ impl fmt::Display for ParquetError {
 }
 
 impl core::error::Error for ParquetError {}
+
+impl From<ParquetError> for crate::model::SourceError {
+    fn from(err: ParquetError) -> Self {
+        use crate::model::SourceErrorKind;
+        let kind = match &err {
+            ParquetError::Cancelled => SourceErrorKind::Cancelled,
+            ParquetError::OutOfMemory => SourceErrorKind::OutOfMemory,
+            ParquetError::Io(e) => SourceErrorKind::Io(*e),
+            ParquetError::InvalidArgument(_) => SourceErrorKind::InvalidArgument,
+            ParquetError::Unsupported(_) => SourceErrorKind::Unsupported,
+            ParquetError::Corrupt(_) => SourceErrorKind::Corrupt,
+        };
+        Self::new("parquet", kind, alloc::format!("{err}"))
+    }
+}
 
 impl From<IoError> for ParquetError {
     #[inline]

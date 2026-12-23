@@ -12,7 +12,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::host::SyncLock;
 
 /// `no_std`-compatible I/O and spill error classification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IoError {
     /// Reached end of file or buffer before reading the requested number of bytes.
     UnexpectedEof,

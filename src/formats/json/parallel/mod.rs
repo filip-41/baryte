@@ -18,10 +18,7 @@ use core::mem::MaybeUninit;
 
 use crate::formats::json::common::ParseOptions;
 use crate::formats::json::parser::{build_with_tier, validate_with_tier};
-use crate::host::parallel::{
-    ChunkPartition, DisjointBuf, PAR_MIN_BYTES, PAR_MIN_THREADS, default_chunk_size,
-    parallel_chunks,
-};
+use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor};
 use crate::kern::json::{
     BlockMasks, ChunkSummary, SUM_ALL_DIGITS, SUM_ALL_SCALAR, SUM_ENDS_SCALAR_0, SUM_ENDS_SCALAR_1,
@@ -35,6 +32,79 @@ use crate::model::{ChildCount, ParseError, ParseErrorKind, TreeTape};
 use boundary::NumDfaState;
 use phase2a::process_chunk_phase2;
 use phase2b::Phase2bState;
+
+/// Minimum document size (256 KiB) for automatic two-phase parallel single-document JSON dispatch.
+const PAR_MIN_BYTES: usize = 256 * 1024;
+
+/// Minimum worker count (`Executor::parallelism()`) for automatic two-phase single-document JSON
+/// dispatch. Below 3 threads the two-phase instruction overhead outweighs thread scaling.
+const PAR_MIN_THREADS: usize = 3;
+
+/// Maximum chunk size (256 MiB), keeping all chunk-relative offsets (`u32`) and signed depth
+/// deltas (`i32`) safely bounded even on multi-gigabyte inputs.
+const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024;
+
+/// Chooses a chunk size balancing L1D/L2 locality with dynamic work-stealing across `workers`
+/// heterogeneous cores (~4 chunks per worker, clamped to `[16 KiB, 64 KiB]`).
+#[inline]
+#[must_use]
+const fn default_chunk_size(len: usize, workers: usize) -> usize {
+    let w = if workers == 0 { 1 } else { workers };
+    let target = len / (w * 4);
+    if target < 16 * 1024 {
+        16 * 1024
+    } else if target > 64 * 1024 {
+        64 * 1024
+    } else {
+        target.next_multiple_of(4096)
+    }
+}
+
+/// 64-byte-block-aligned chunk geometry for the two-phase parallel JSON parser.
+#[derive(Debug, Clone, Copy)]
+struct ChunkPartition {
+    doc_start: usize,
+    chunk_size: usize,
+    num_chunks: usize,
+    blocks_per_full_chunk: usize,
+    total_blocks: usize,
+}
+
+impl ChunkPartition {
+    /// Partitions `src_len - doc_start` bytes into 64-byte-aligned chunks clamped safely to
+    /// `[64, MAX_CHUNK_SIZE]` and capped to `payload_len` (rounded up to 64 B) so oversized
+    /// `chunk_size` arguments never overflow or over-allocate metadata buffers.
+    #[inline]
+    #[must_use]
+    fn new(src_len: usize, doc_start: usize, chunk_size: usize) -> Self {
+        let payload_len = src_len - doc_start;
+        let max_useful = payload_len.clamp(64, MAX_CHUNK_SIZE);
+        let csize = chunk_size
+            .clamp(64, MAX_CHUNK_SIZE)
+            .min(max_useful)
+            .next_multiple_of(64);
+        let num_chunks = payload_len.div_ceil(csize);
+        let blocks_per_full_chunk = csize / 64;
+        let total_blocks = payload_len.div_ceil(64);
+        Self {
+            doc_start,
+            chunk_size: csize,
+            num_chunks,
+            blocks_per_full_chunk,
+            total_blocks,
+        }
+    }
+
+    /// Returns `(chunk_start, chunk_end)` byte offsets in `src` for chunk `c`.
+    #[inline(always)]
+    #[must_use]
+    const fn bounds(&self, c: usize, src_len: usize) -> (usize, usize) {
+        let cs = self.doc_start + c * self.chunk_size;
+        let ce = cs.saturating_add(self.chunk_size);
+        let ce = if ce < src_len { ce } else { src_len };
+        (cs, ce)
+    }
+}
 
 /// Default wave byte budget for `validate_parallel` (`32 MiB` input -> `<= 16 MiB` `BlockMasks`),
 /// keeping peak scratch heap bounded even on multi-gigabyte documents.

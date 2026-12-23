@@ -26,6 +26,7 @@ use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
 
+use super::budget::{BudgetPool, OwnedBudgetGuard, logical_type_row_width};
 use super::sort::{
     cmp_multi_keys, col_row_is_null, concat_to_owned_batch_parallel, copy_non_null_row,
     is_dense_sorted_parallel, push_default_slot, sort_dense_indices, split_dense_owned_batch,
@@ -374,14 +375,17 @@ pub fn eval_window(
     let _out_schema = window_output_schema(&in_schema, spec)?;
 
     let combined = concat_to_owned_batch_parallel(batches, &in_schema, exec);
-    eval_window_combined(combined, spec, exec, cancel)
+    eval_window_combined(combined, spec, None, exec, cancel)
 }
 
 /// Evaluates a [`WindowSpec`] consuming owned input `batches` by value so they are dropped
-/// immediately after concatenation and before window output arrays are allocated.
+/// immediately after concatenation and before window output arrays are allocated, enforcing
+/// `budget` when provided.
 pub(crate) fn eval_window_owned(
     batches: Vec<OwnedBatch>,
+    input_guards: Vec<OwnedBudgetGuard>,
     spec: &WindowSpec,
+    budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -397,16 +401,53 @@ pub(crate) fn eval_window_owned(
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let _out_schema = window_output_schema(&in_schema, spec)?;
+    let out_schema = window_output_schema(&in_schema, spec)?;
+
+    let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
+    let in_row_w: usize = in_schema
+        .iter()
+        .map(logical_type_row_width)
+        .fold(0usize, usize::saturating_add);
+    let out_row_w: usize = out_schema
+        .iter()
+        .map(logical_type_row_width)
+        .fold(0usize, usize::saturating_add);
+    let buf_bytes: usize = batches
+        .iter()
+        .flat_map(|b| b.buffers.iter())
+        .map(BufferBacking::len)
+        .fold(0usize, usize::saturating_add);
+    let combined_est = total_rows
+        .saturating_mul(in_row_w)
+        .saturating_add(buf_bytes);
+    let _combined_guard = if let Some(pool) = budget
+        && combined_est > 0
+    {
+        Some(pool.try_reserve(combined_est)?)
+    } else {
+        None
+    };
 
     let combined = concat_to_owned_batch_parallel(&batches, &in_schema, exec);
     drop(batches);
-    eval_window_combined(combined, spec, exec, cancel)
+    drop(input_guards);
+
+    let out_est = total_rows.saturating_mul(out_row_w);
+    let _out_guard = if let Some(pool) = budget
+        && out_est > 0
+    {
+        Some(pool.try_reserve(out_est)?)
+    } else {
+        None
+    };
+
+    eval_window_combined(combined, spec, budget, exec, cancel)
 }
 
 fn eval_window_combined(
     combined: OwnedBatch,
     spec: &WindowSpec,
+    budget: Option<&BudgetPool>,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
@@ -529,7 +570,10 @@ fn eval_window_combined(
     }
 
     let num_active = non_empty_buckets.len();
-    let workers = exec.parallelism().min(num_active).max(1);
+    let raw_workers = exec.parallelism().min(num_active).max(1);
+    let workers = budget.map_or(raw_workers, |b| {
+        b.recommended_workers_with_floor(raw_workers, 256 * 1024)
+    });
     type BucketOut = Option<Result<Vec<OwnedBatch>, EngineError>>;
     let results: SyncLock<Vec<BucketOut>> = SyncLock::new((0..num_active).map(|_| None).collect());
     let next_idx = AtomicUsize::new(0);
@@ -979,8 +1023,15 @@ mod tests {
 
         let mut col = WindowPartitionCollector::new(&schema, &spec.partition_by, 0x1234_5678);
         col.push_batch(&batch);
-        let streamed_out =
-            eval_window_partitioned(vec![col], &spec, &InlineExecutor, &NeverCancel).unwrap();
+        let streamed_out = eval_window_partitioned(
+            vec![col],
+            Vec::new(),
+            &spec,
+            None,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
 
         let collect = |bs: &[OwnedBatch]| {
             let mut rows = Vec::new();

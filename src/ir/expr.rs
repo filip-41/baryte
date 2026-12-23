@@ -8,6 +8,7 @@ use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, ScanP
 
 /// Binary operator for arithmetic, comparison, and boolean logic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum BinaryOp {
     /// Addition (`+`).
     Add,
@@ -71,6 +72,7 @@ impl BinaryOp {
 
 /// Unary operator for negation, boolean inversion, and null tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum UnaryOp {
     /// Arithmetic negation (`-x`).
     Neg,
@@ -84,6 +86,7 @@ pub enum UnaryOp {
 
 /// Typed scalar expression tree evaluated over columnar batches.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum Expr {
     /// Reference to a zero-based column index in the current batch.
     Col(usize),

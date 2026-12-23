@@ -457,6 +457,7 @@ pub struct ParseError {
 
 /// Error categories returned by parsers and stream processors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 #[repr(u8)]
 pub enum ParseErrorKind {
     /// Input contained only whitespace (no root value).
@@ -550,6 +551,62 @@ impl fmt::Display for ParseError {
 }
 
 impl core::error::Error for ParseError {}
+
+/// Format-agnostic classification for errors originating in a format reader or scan source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SourceErrorKind {
+    /// Syntax error, malformed framing, or corrupt file/stream payload.
+    Corrupt,
+    /// Type conversion failure or schema mismatch in source data.
+    TypeMismatch,
+    /// Valid format feature outside the reader's supported subset.
+    Unsupported,
+    /// Caller supplied an invalid argument (for example, an out-of-bounds column index).
+    InvalidArgument,
+    /// Underlying host I/O error.
+    Io(crate::host::IoError),
+    /// Allocation failed or memory budget exceeded.
+    OutOfMemory,
+    /// Operation was cancelled cooperatively via [`crate::host::CancelToken`].
+    Cancelled,
+}
+
+/// Format-agnostic error emitted by a format reader or scan source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceError {
+    /// Short lowercase format identifier (for example, `"csv"`, `"parquet"`, `"json"`).
+    pub format: &'static str,
+    /// Machine-readable error classification.
+    pub kind: SourceErrorKind,
+    /// Human-readable diagnostic message from the underlying format reader.
+    pub message: alloc::string::String,
+}
+
+impl SourceError {
+    /// Creates a new [`SourceError`].
+    #[inline]
+    #[must_use]
+    pub fn new(
+        format: &'static str,
+        kind: SourceErrorKind,
+        message: impl Into<alloc::string::String>,
+    ) -> Self {
+        Self {
+            format,
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} source error: {}", self.format, self.message)
+    }
+}
+
+impl core::error::Error for SourceError {}
 
 /// Streaming event consumer driven directly by parsers without allocating a [`TreeTape`].
 ///

@@ -17,12 +17,12 @@ use crate::host::{CancelToken, Executor};
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash::{f64_to_sortable_u64, i32_to_sortable_u32, i64_to_sortable_u64};
 use crate::model::columnar::{
-    BATCH_SIZE, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
-    StringView, ValidityBitmap, VectorBatch,
+    BATCH_SIZE, BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch,
+    ScalarValue, StringView, TrackedBuf, ValidityBitmap, VectorBatch,
 };
 
 use super::EngineError;
-use super::budget::BudgetPool;
+use super::budget::{BudgetChunker, BudgetPool};
 
 /// Threshold below which insertion/comparison sort beats radix histogram setup.
 const RADIX_THRESHOLD: usize = 64;
@@ -1159,19 +1159,6 @@ fn estimate_sort_bytes(batches: &[VectorBatch<'_>], schema: &[LogicalType]) -> u
         .saturating_add(buf_bytes)
 }
 
-struct SortBudgetGuard<'a> {
-    budget: &'a BudgetPool,
-    reserved: usize,
-}
-
-impl Drop for SortBudgetGuard<'_> {
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.budget.release_raw(self.reserved);
-        }
-    }
-}
-
 /// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
 /// [`BudgetPool`] ceiling and leveraging parallel concatenation on `exec`.
 pub(crate) fn sort_batches_with_budget(
@@ -1196,11 +1183,7 @@ pub(crate) fn sort_batches_with_budget(
     let _budget_guard = if let Some(pool) = budget {
         let est = estimate_sort_bytes(batches, &schema);
         if est > 0 {
-            pool.reserve_raw(est)?;
-            Some(SortBudgetGuard {
-                budget: pool,
-                reserved: est,
-            })
+            Some(pool.try_reserve(est)?)
         } else {
             None
         }
@@ -1265,6 +1248,25 @@ impl Ord for TopKEntry {
     }
 }
 
+#[inline]
+fn scalar_heap_bytes(val: &ScalarValue) -> usize {
+    let extra = match val {
+        ScalarValue::Utf8(s) => s.len(),
+        ScalarValue::Binary(b) => b.len(),
+        _ => 0,
+    };
+    core::mem::size_of::<ScalarValue>().saturating_add(extra)
+}
+
+#[inline]
+fn topk_entry_bytes(row: &[ScalarValue]) -> usize {
+    core::mem::size_of::<TopKEntry>().saturating_add(
+        row.iter()
+            .map(scalar_heap_bytes)
+            .fold(0usize, usize::saturating_add),
+    )
+}
+
 /// Per-worker bounded binary-heap TopK collector (`ORDER BY ... LIMIT k`).
 ///
 /// Rejects worse rows directly against the heap root without allocating, keeping memory strictly
@@ -1276,6 +1278,7 @@ pub struct TopKCollector {
     limit: usize,
     cmp_mode: CmpMode,
     heap: BinaryHeap<TopKEntry>,
+    heap_bytes: usize,
 }
 
 impl TopKCollector {
@@ -1307,11 +1310,21 @@ impl TopKCollector {
             limit,
             cmp_mode,
             heap: BinaryHeap::with_capacity(limit.min(4096) + 1),
+            heap_bytes: 0,
         })
     }
 
     /// Consumes a batch into this worker's bounded TopK heap.
     pub fn push_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
+        self.push_batch_with_chunker(batch, None)
+    }
+
+    /// Consumes a batch into this worker's bounded TopK heap, enforcing `chunker` when provided.
+    pub(crate) fn push_batch_with_chunker(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        mut chunker: Option<&mut BudgetChunker<'_>>,
+    ) -> Result<(), EngineError> {
         if self.limit == 0 || batch.is_empty() {
             return Ok(());
         }
@@ -1355,43 +1368,96 @@ impl TopKCollector {
             for col in &batch.columns {
                 row.push(col.slice_row_scalar(phys, &batch.buffers));
             }
+            let entry_bytes = topk_entry_bytes(&row);
             let entry = TopKEntry {
                 row,
                 keys: Arc::clone(&self.keys),
                 cmp_mode: self.cmp_mode,
             };
             if self.heap.len() < self.limit {
+                let next_bytes = self.heap_bytes.saturating_add(entry_bytes);
+                if let Some(ch) = chunker.as_deref_mut() {
+                    ch.set_usage(next_bytes)?;
+                }
                 self.heap.push(entry);
+                self.heap_bytes = next_bytes;
             } else if let Some(mut top) = self.heap.peek_mut() {
+                let old_bytes = topk_entry_bytes(&top.row);
+                let next_bytes = self
+                    .heap_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry_bytes);
+                if let Some(ch) = chunker.as_deref_mut()
+                    && next_bytes > self.heap_bytes
+                {
+                    ch.set_usage(next_bytes)?;
+                }
                 *top = entry;
+                self.heap_bytes = next_bytes;
             }
         }
 
+        if let Some(ch) = chunker {
+            ch.set_usage(self.heap_bytes)?;
+        }
         Ok(())
     }
 
     /// Merges another worker's [`TopKCollector`] into `self`, preserving the top `limit` rows.
     pub fn merge(&mut self, other: Self) {
+        let _ = self.merge_with_chunker(other, None);
+    }
+
+    /// Merges another worker's [`TopKCollector`] into `self`, enforcing `chunker` when provided.
+    pub(crate) fn merge_with_chunker(
+        &mut self,
+        other: Self,
+        mut chunker: Option<&mut BudgetChunker<'_>>,
+    ) -> Result<(), EngineError> {
         if self.limit == 0 {
-            return;
+            return Ok(());
         }
         for entry in other.heap {
+            let entry_bytes = topk_entry_bytes(&entry.row);
             if self.heap.len() < self.limit {
+                let next_bytes = self.heap_bytes.saturating_add(entry_bytes);
+                if let Some(ch) = chunker.as_deref_mut() {
+                    ch.set_usage(next_bytes)?;
+                }
                 self.heap.push(entry);
+                self.heap_bytes = next_bytes;
             } else if let Some(mut top) = self.heap.peek_mut()
                 && entry < *top
             {
+                let old_bytes = topk_entry_bytes(&top.row);
+                let next_bytes = self
+                    .heap_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(entry_bytes);
+                if let Some(ch) = chunker.as_deref_mut()
+                    && next_bytes > self.heap_bytes
+                {
+                    ch.set_usage(next_bytes)?;
+                }
                 *top = entry;
+                self.heap_bytes = next_bytes;
             }
         }
+        if let Some(ch) = chunker {
+            ch.set_usage(self.heap_bytes)?;
+        }
+        Ok(())
     }
 
-    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es.
-    #[must_use]
-    pub fn finish(self) -> Vec<OwnedBatch> {
+    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es, tracking newly allocated
+    /// string backing buffers against `budget` when provided.
+    pub(crate) fn finish_with_budget(
+        self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
         let sorted = self.heap.into_sorted_vec();
         if sorted.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let mut out_batches = Vec::with_capacity(sorted.len().div_ceil(BATCH_SIZE));
         for (seq, chunk) in sorted.chunks(BATCH_SIZE).enumerate() {
@@ -1418,13 +1484,30 @@ impl TopKCollector {
                 batch.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
             }
             if !str_arena.is_empty() {
-                batch.buffers.push(BufferBacking::from_vec(str_arena));
+                if let Some(acct) = budget {
+                    let len = str_arena.len();
+                    if !acct.try_reserve(len) {
+                        return Err(EngineError::OutOfMemory);
+                    }
+                    batch.buffers.push(BufferBacking::from_tracked(Arc::new(
+                        TrackedBuf::with_budget(str_arena, len, Arc::clone(acct)),
+                    )));
+                } else {
+                    batch.buffers.push(BufferBacking::from_vec(str_arena));
+                }
             }
             batch.raw_len = chunk.len();
             batch.batch_seq = seq as u64;
             out_batches.push(batch);
         }
-        out_batches
+        Ok(out_batches)
+    }
+
+    /// Emits the final sorted `<= limit` rows as [`OwnedBatch`]es.
+    #[must_use]
+    pub fn finish(self) -> Vec<OwnedBatch> {
+        self.finish_with_budget(None)
+            .expect("untracked TopK finish cannot fail")
     }
 }
 

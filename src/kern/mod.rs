@@ -61,6 +61,7 @@ impl ClampedTier {
 ///
 /// Use [`detect_tier`] to query the highest tier supported by the current CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum IsaTier {
     /// Portable scalar / SWAR implementation available on every target.
     Portable,

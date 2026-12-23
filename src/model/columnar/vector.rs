@@ -8,6 +8,7 @@ use super::{BufferBacking, LogicalType, ScalarValue, StringView, ValidityBitmap}
 
 /// Decoupled physical storage backing a [`ColumnVector`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ColumnData {
     /// Contiguous `i32` array (backs `Int32`, `Date32`, `Decimal(p <= 9)`).
     FlatI32(Vec<i32>),

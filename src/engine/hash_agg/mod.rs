@@ -1103,7 +1103,8 @@ pub(crate) fn merge_grouped_workers(
         Ok(table.into_batches(out_schema))
     };
 
-    let n_workers = budget.recommended_workers(exec.parallelism().min(NUM_PARTITIONS));
+    let n_workers =
+        budget.recommended_workers_with_floor(exec.parallelism().min(NUM_PARTITIONS), 256 * 1024);
     if n_workers <= 1 {
         let mut all = Vec::new();
         for p in 0..NUM_PARTITIONS {

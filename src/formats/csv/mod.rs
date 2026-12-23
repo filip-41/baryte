@@ -79,6 +79,7 @@ pub struct CsvSchema {
 
 /// Error returned by CSV sniffing or scanning.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CsvError {
     /// Input reached EOF inside an unclosed quoted field.
     UnclosedQuote {
@@ -228,6 +229,25 @@ impl fmt::Display for CsvError {
 }
 
 impl core::error::Error for CsvError {}
+
+impl From<CsvError> for crate::model::SourceError {
+    fn from(err: CsvError) -> Self {
+        use crate::model::SourceErrorKind;
+        let kind = match &err {
+            CsvError::Cancelled => SourceErrorKind::Cancelled,
+            CsvError::OutOfMemory => SourceErrorKind::OutOfMemory,
+            CsvError::Io(e) => SourceErrorKind::Io(*e),
+            CsvError::InvalidColumnIndex { .. } => SourceErrorKind::InvalidArgument,
+            CsvError::TypeParseError { .. } => SourceErrorKind::TypeMismatch,
+            CsvError::UnclosedQuote { .. }
+            | CsvError::MalformedQuote { .. }
+            | CsvError::ColumnCountMismatch { .. }
+            | CsvError::InvalidUtf8 { .. }
+            | CsvError::ScalarTooLarge { .. } => SourceErrorKind::Corrupt,
+        };
+        Self::new("csv", kind, alloc::format!("{err}"))
+    }
+}
 
 #[cfg(test)]
 mod tests {

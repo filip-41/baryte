@@ -309,14 +309,16 @@ fn apply_filter_inner(
 }
 
 /// Evaluates `expr` over the active rows of `batch`, returning a dense [`ColumnVector`] of length
-/// `batch.len()`.
-pub fn eval_expr(
-    batch: &VectorBatch<'_>,
+/// `batch.len()` paired with the [`BufferBacking`] slice required to resolve any out-of-line
+/// [`StringView`]s in the returned column.
+pub fn eval_expr<'src>(
+    batch: &VectorBatch<'src>,
     expr: &Expr,
     dialect: EvalDialect,
-) -> Result<ColumnVector, EngineError> {
+) -> Result<(ColumnVector, Vec<BufferBacking<'src>>), EngineError> {
     let mut bufs = batch.buffers.clone();
-    eval_expr_with_bufs(batch, expr, dialect, &mut bufs)
+    let col = eval_expr_with_bufs(batch, expr, dialect, &mut bufs)?;
+    Ok((col, bufs))
 }
 
 /// Evaluates `expr` over the active rows of `batch`, appending any newly allocated string backing
@@ -1578,7 +1580,7 @@ mod tests {
         };
 
         // Constant(Binary) vs StringView (both operand orders).
-        let cmp_r = eval_expr(
+        let (cmp_r, _) = eval_expr(
             &batch,
             &Expr::binary(
                 BinaryOp::Eq,
@@ -1590,7 +1592,7 @@ mod tests {
         .unwrap();
         assert!(matches!(cmp_r.data, ColumnData::FlatBool(ref v) if v == &[1, 0]));
 
-        let cmp_l = eval_expr(
+        let (cmp_l, _) = eval_expr(
             &batch,
             &Expr::binary(
                 BinaryOp::Eq,
@@ -1603,7 +1605,7 @@ mod tests {
         assert!(matches!(cmp_l.data, ColumnData::FlatBool(ref v) if v == &[0, 1]));
 
         // Constant(Utf8) -> Int64 and Float64 casts.
-        let cast_i64 = eval_expr(
+        let (cast_i64, _) = eval_expr(
             &batch,
             &Expr::cast(
                 Expr::lit(ScalarValue::Utf8(alloc::string::String::from(" -42 "))),
@@ -1614,7 +1616,7 @@ mod tests {
         .unwrap();
         assert!(matches!(cast_i64.data, ColumnData::FlatI64(ref v) if v == &[-42, -42]));
 
-        let cast_f64 = eval_expr(
+        let (cast_f64, _) = eval_expr(
             &batch,
             &Expr::cast(
                 Expr::lit(ScalarValue::Utf8(alloc::string::String::from(" 3.5 "))),
@@ -1624,6 +1626,33 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(cast_f64.data, ColumnData::FlatF64(ref v) if v == &[3.5, 3.5]));
+    }
+
+    #[test]
+    fn eval_expr_cast_int64_to_out_of_line_utf8_preserves_backing_buffers() {
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 2);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[123_456_789_012_345, -987_654_321_098_765]);
+        }
+        batch.raw_len = 2;
+
+        let (col, bufs) = eval_expr(
+            &batch,
+            &Expr::cast(Expr::col(0), LogicalType::Utf8),
+            EvalDialect::Sql3vl,
+        )
+        .unwrap();
+        let ColumnData::StringView(views) = &col.data else {
+            panic!("expected StringView column");
+        };
+        assert!(!views[0].is_inline());
+        assert!(!views[1].is_inline());
+        assert_eq!(views[0].as_bytes(&bufs), b"123456789012345");
+        assert_eq!(views[1].as_bytes(&bufs), b"-987654321098765");
+        assert_eq!(
+            col.slice_row_scalar(0, &bufs),
+            ScalarValue::Utf8(alloc::string::String::from("123456789012345"))
+        );
     }
 
     #[test]
@@ -1649,22 +1678,19 @@ mod tests {
         let cross_lt = Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::col(1));
 
         // 1. Sql3vl: NULL propagates everywhere; cross-type compare is TypeMismatch.
-        let r = eval_expr(&batch, &eq_null, EvalDialect::Sql3vl).unwrap();
-        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
-        assert_eq!(r.slice_row_scalar(1, &batch.buffers), ScalarValue::Null);
+        let (r, bufs) = eval_expr(&batch, &eq_null, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Null);
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Null);
 
-        let r = eval_expr(&batch, &ne_one, EvalDialect::Sql3vl).unwrap();
-        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        let (r, bufs) = eval_expr(&batch, &ne_one, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Null);
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &lt_one, EvalDialect::Sql3vl).unwrap();
-        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+        let (r, bufs) = eval_expr(&batch, &lt_one, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Null);
 
-        let r = eval_expr(&batch, &not_null, EvalDialect::Sql3vl).unwrap();
-        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+        let (r, bufs) = eval_expr(&batch, &not_null, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Null);
         assert!(matches!(
             eval_expr(&batch, &cross_lt, EvalDialect::Sql3vl),
             Err(EngineError::TypeMismatch(_))
@@ -1672,97 +1698,49 @@ mod tests {
 
         // 2. Jq2vl: 2-valued total order (null == null -> true, null != 1 -> true, null < 1 -> true,
         //    not null -> true, number < string -> true).
-        let r = eval_expr(&batch, &eq_null, EvalDialect::Jq2vl).unwrap();
+        let (r, bufs) = eval_expr(&batch, &eq_null, EvalDialect::Jq2vl).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &ne_one, EvalDialect::Jq2vl).unwrap();
+        let (r, bufs) = eval_expr(&batch, &ne_one, EvalDialect::Jq2vl).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &lt_one, EvalDialect::Jq2vl).unwrap();
+        let (r, bufs) = eval_expr(&batch, &lt_one, EvalDialect::Jq2vl).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &not_null, EvalDialect::Jq2vl).unwrap();
+        let (r, bufs) = eval_expr(&batch, &not_null, EvalDialect::Jq2vl).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
 
-        let r = eval_expr(&batch, &cross_lt, EvalDialect::Jq2vl).unwrap();
+        let (r, bufs) = eval_expr(&batch, &cross_lt, EvalDialect::Jq2vl).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(true));
 
         // 3. Sq: 2VL ==/!=, < returns false on null and requires compatible types, not null -> true.
-        let r = eval_expr(&batch, &eq_null, EvalDialect::Sq).unwrap();
+        let (r, bufs) = eval_expr(&batch, &eq_null, EvalDialect::Sq).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &ne_one, EvalDialect::Sq).unwrap();
+        let (r, bufs) = eval_expr(&batch, &ne_one, EvalDialect::Sq).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &lt_one, EvalDialect::Sq).unwrap();
+        let (r, bufs) = eval_expr(&batch, &lt_one, EvalDialect::Sq).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
-        assert_eq!(
-            r.slice_row_scalar(1, &batch.buffers),
-            ScalarValue::Bool(false)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(false));
+        assert_eq!(r.slice_row_scalar(1, &bufs), ScalarValue::Bool(false));
 
-        let r = eval_expr(&batch, &not_null, EvalDialect::Sq).unwrap();
+        let (r, bufs) = eval_expr(&batch, &not_null, EvalDialect::Sq).unwrap();
         assert!(r.validity.is_none());
-        assert_eq!(
-            r.slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Bool(true)
-        );
+        assert_eq!(r.slice_row_scalar(0, &bufs), ScalarValue::Bool(true));
         assert!(matches!(
             eval_expr(&batch, &cross_lt, EvalDialect::Sq),
             Err(EngineError::TypeMismatch(_))

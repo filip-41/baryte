@@ -7,7 +7,6 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 mod io;
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod parallel;
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 mod pool;

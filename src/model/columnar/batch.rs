@@ -1,10 +1,13 @@
 //! Vectorized morsel batch ([`VectorBatch`]) with zero-copy buffer ownership, selection vectors,
 //! adaptive row compaction, and dead-buffer compaction.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::{BufferBacking, ColumnData, ColumnVector, LogicalType, StringView};
+use super::{
+    BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, StringView, TrackedBuf,
+};
 
 /// Maximum byte length of a single packed buffer created by [`VectorBatch::compact_dead_buffers`],
 /// guaranteeing every Arrow `StringView` offset stays strictly below `i32::MAX`.
@@ -66,19 +69,41 @@ fn count_live_view_bytes(col: &ColumnVector, sel: Option<&[u32]>, raw_len: usize
     }
 }
 
+fn flush_pack_buf<'src>(
+    cur_buf: &mut Vec<u8>,
+    new_bufs: &mut Vec<BufferBacking<'src>>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    remaining_reserved: &mut usize,
+) {
+    if cur_buf.is_empty() {
+        return;
+    }
+    let flushed = core::mem::take(cur_buf);
+    if let Some(acct) = budget {
+        let len = flushed.len();
+        *remaining_reserved = remaining_reserved.saturating_sub(len);
+        new_bufs.push(BufferBacking::from_tracked(Arc::new(
+            TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
+        )));
+    } else {
+        new_bufs.push(BufferBacking::from_vec(flushed));
+    }
+}
+
 fn pack_one_view<'src>(
     sv: StringView,
     old_bufs: &[BufferBacking<'_>],
     new_bufs: &mut Vec<BufferBacking<'src>>,
     cur_buf: &mut Vec<u8>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    remaining_reserved: &mut usize,
 ) -> StringView {
     if sv.is_inline() {
         return sv;
     }
     let bytes = sv.as_bytes(old_bufs);
     if !cur_buf.is_empty() && cur_buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES {
-        let flushed = core::mem::take(cur_buf);
-        new_bufs.push(BufferBacking::from_vec(flushed));
+        flush_pack_buf(cur_buf, new_bufs, budget, remaining_reserved);
     }
     let buf_idx = u32::try_from(new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
     let offset = u32::try_from(cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
@@ -102,12 +127,16 @@ fn clear_non_inline_views(col: &mut ColumnVector) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn rewrite_column_views<'src>(
     col: &mut ColumnVector,
     sel: Option<&[u32]>,
+    raw_len: usize,
     old_bufs: &[BufferBacking<'_>],
     new_bufs: &mut Vec<BufferBacking<'src>>,
     cur_buf: &mut Vec<u8>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    remaining_reserved: &mut usize,
 ) {
     let validity = col.validity.as_ref();
     match &mut col.data {
@@ -122,16 +151,30 @@ fn rewrite_column_views<'src>(
                 for (idx, sv) in views.iter_mut().enumerate() {
                     let valid = validity.is_none_or(|bm| bm.is_valid(idx));
                     if active[idx] && valid {
-                        *sv = pack_one_view(*sv, old_bufs, new_bufs, cur_buf);
+                        *sv = pack_one_view(
+                            *sv,
+                            old_bufs,
+                            new_bufs,
+                            cur_buf,
+                            budget,
+                            remaining_reserved,
+                        );
                     } else {
                         *sv = StringView::EMPTY;
                     }
                 }
             } else {
                 for (idx, sv) in views.iter_mut().enumerate() {
-                    let valid = validity.is_none_or(|bm| bm.is_valid(idx));
+                    let valid = idx < raw_len && validity.is_none_or(|bm| bm.is_valid(idx));
                     if valid {
-                        *sv = pack_one_view(*sv, old_bufs, new_bufs, cur_buf);
+                        *sv = pack_one_view(
+                            *sv,
+                            old_bufs,
+                            new_bufs,
+                            cur_buf,
+                            budget,
+                            remaining_reserved,
+                        );
                     } else {
                         *sv = StringView::EMPTY;
                     }
@@ -139,7 +182,17 @@ fn rewrite_column_views<'src>(
             }
         }
         ColumnData::Dictionary { values, .. } => {
-            rewrite_column_views(values, None, old_bufs, new_bufs, cur_buf);
+            let vlen = values.len();
+            rewrite_column_views(
+                values,
+                None,
+                vlen,
+                old_bufs,
+                new_bufs,
+                cur_buf,
+                budget,
+                remaining_reserved,
+            );
         }
         _ => {}
     }
@@ -235,8 +288,23 @@ impl<'src> VectorBatch<'src> {
     /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into a fresh owned buffer when
     /// `live_bytes * 4 < backing_bytes`, releasing dead input/decode backing memory.
     ///
+    /// Preserves any [`BudgetAccount`] already attached to this batch's owned backing buffers.
     /// Returns `true` if backing buffers were compacted.
     pub fn compact_dead_buffers(&mut self) -> bool {
+        self.compact_dead_buffers_with_budget(None)
+    }
+
+    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into fresh owned buffer(s)
+    /// when `live_bytes * 4 < backing_bytes`, reserving the packed byte length against `budget`
+    /// when provided (or against any [`BudgetAccount`] already attached to this batch's owned
+    /// backing buffers when `budget` is `None`).
+    ///
+    /// Returns `false` without mutating views or buffers if compaction is unnecessary or if the
+    /// budget denies the reservation.
+    pub fn compact_dead_buffers_with_budget(
+        &mut self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> bool {
         let backing_bytes: usize = self.buffers.iter().map(BufferBacking::len).sum();
         if backing_bytes == 0 {
             return false;
@@ -258,13 +326,49 @@ impl<'src> VectorBatch<'src> {
             return true;
         }
 
+        let inherited = if budget.is_none() {
+            self.buffers
+                .iter()
+                .find_map(BufferBacking::budget_account)
+                .cloned()
+        } else {
+            None
+        };
+        let eff_budget = budget.or(inherited.as_ref());
+
+        let mut remaining_reserved = 0usize;
+        if let Some(acct) = eff_budget {
+            if !acct.try_reserve(live_bytes) {
+                return false;
+            }
+            remaining_reserved = live_bytes;
+        }
+
         let mut new_bufs: Vec<BufferBacking<'src>> = Vec::new();
         let mut cur_buf = Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES));
+        let raw_len = self.raw_len;
         for col in &mut self.columns {
-            rewrite_column_views(col, sel_slice, &self.buffers, &mut new_bufs, &mut cur_buf);
+            rewrite_column_views(
+                col,
+                sel_slice,
+                raw_len,
+                &self.buffers,
+                &mut new_bufs,
+                &mut cur_buf,
+                eff_budget,
+                &mut remaining_reserved,
+            );
         }
-        if !cur_buf.is_empty() {
-            new_bufs.push(BufferBacking::from_vec(cur_buf));
+        flush_pack_buf(
+            &mut cur_buf,
+            &mut new_bufs,
+            eff_budget,
+            &mut remaining_reserved,
+        );
+        if let Some(acct) = eff_budget
+            && remaining_reserved > 0
+        {
+            acct.release(remaining_reserved);
         }
         self.buffers = new_bufs;
         true
@@ -280,6 +384,29 @@ impl<'src> VectorBatch<'src> {
         assert!(idx <= i32::MAX as u32, "buffer index exceeds i32::MAX");
         self.buffers.push(buf);
         idx
+    }
+
+    /// Converts all borrowed backing buffers into owned `'static` buffers, reserving their byte
+    /// lengths against `budget` when provided; already-owned buffers transfer with zero copies.
+    ///
+    /// Returns `None` if `budget` denies a reservation (rolling back any reservations already
+    /// acquired by this call).
+    #[must_use]
+    pub fn into_owned_with_budget(
+        self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Option<OwnedBatch> {
+        let mut buffers = Vec::with_capacity(self.buffers.len());
+        for buf in self.buffers {
+            buffers.push(buf.into_owned_with_budget(budget)?);
+        }
+        Some(VectorBatch {
+            columns: self.columns,
+            buffers,
+            sel: self.sel,
+            raw_len: self.raw_len,
+            batch_seq: self.batch_seq,
+        })
     }
 
     /// Converts all borrowed backing buffers into owned `'static` buffers; already-owned buffers
@@ -383,5 +510,96 @@ mod tests {
             _ => unreachable!(),
         };
         assert_eq!(cap0, cap0_after);
+    }
+
+    #[test]
+    fn compact_dead_buffers_with_budget_preserves_tracking_and_handles_denial() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CappedBudget {
+            limit: usize,
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for CappedBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                let mut cur = self.used.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = cur.checked_add(bytes) else {
+                        return false;
+                    };
+                    if next > self.limit {
+                        return false;
+                    }
+                    match self.used.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+
+        // Backing buffer is 200 bytes; 1 live out-of-line string is 20 bytes (20*4 < 200).
+        let big = b"0123456789_keep_this____________________________________________________________________________________________________________________________________________________________________________________";
+        assert_eq!(big.len(), 200);
+
+        // 1. Borrowed -> into_owned_with_budget -> compact_dead_buffers_with_budget -> drop.
+        let budget = Arc::new(CappedBudget {
+            limit: 256,
+            used: AtomicUsize::new(0),
+        });
+        let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
+
+        let mut b = VectorBatch::new_with_schema(&[LogicalType::Utf8], 4);
+        let idx = b.push_buffer(BufferBacking::Borrowed(big));
+        if let ColumnData::StringView(v) = &mut b.columns[0].data {
+            v.push(StringView::new_outline(&big[0..20], idx, 0));
+        }
+        b.raw_len = 1;
+
+        let mut owned = b.into_owned_with_budget(Some(&acct)).unwrap();
+        assert_eq!(budget.used.load(Ordering::Acquire), 200);
+
+        // Calling `compact_dead_buffers()` (None) inherits the tracked buffer's BudgetAccount
+        // instead of dropping tracked bytes to 0!
+        assert!(owned.compact_dead_buffers());
+        assert_eq!(budget.used.load(Ordering::Acquire), 20);
+        assert_eq!(
+            owned.columns[0].slice_row_scalar(0, &owned.buffers),
+            ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
+        );
+        drop(owned);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+
+        // 2. Budget denial skips compaction without corrupting StringViews.
+        let tight = Arc::new(CappedBudget {
+            limit: 205, // holds initial 200 B, denies extra 20 B temporary packed buffer
+            used: AtomicUsize::new(0),
+        });
+        let tight_acct: Arc<dyn BudgetAccount> = Arc::clone(&tight) as Arc<dyn BudgetAccount>;
+        let mut b2 = VectorBatch::new_with_schema(&[LogicalType::Utf8], 2);
+        let idx2 = b2.push_buffer(BufferBacking::Borrowed(big));
+        if let ColumnData::StringView(v) = &mut b2.columns[0].data {
+            v.push(StringView::new_outline(&big[0..20], idx2, 0));
+        }
+        b2.raw_len = 1;
+
+        let mut owned2 = b2.into_owned_with_budget(Some(&tight_acct)).unwrap();
+        assert_eq!(tight.used.load(Ordering::Acquire), 200);
+        assert!(!owned2.compact_dead_buffers_with_budget(Some(&tight_acct)));
+        assert_eq!(tight.used.load(Ordering::Acquire), 200);
+        assert_eq!(
+            owned2.columns[0].slice_row_scalar(0, &owned2.buffers),
+            ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
+        );
+        drop(owned2);
+        assert_eq!(tight.used.load(Ordering::Acquire), 0);
     }
 }

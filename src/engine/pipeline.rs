@@ -5,6 +5,7 @@
 //! or parallel window evaluation), never nesting parallel calls.
 
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -14,9 +15,11 @@ use crate::ir::{
     AggregateSpec, CmpMode, EvalDialect, Expr, SortKey, WindowSpec, extract_scan_predicates,
     extract_scan_predicates_for,
 };
-use crate::model::columnar::{BATCH_SIZE, LogicalType, OwnedBatch, ScanPredicate, VectorBatch};
+use crate::model::columnar::{
+    BATCH_SIZE, BudgetAccount, LogicalType, OwnedBatch, ScanPredicate, VectorBatch,
+};
 
-use super::budget::BudgetPool;
+use super::budget::{BudgetPool, OwnedBudgetGuard, estimate_batch_untracked_bytes};
 use super::filter::apply_filter;
 use super::hash_agg::{
     LOCAL_HT_LIMIT, UngroupedState, WorkerGroupedState, aggregate_output_schema,
@@ -31,6 +34,7 @@ use super::{EngineConfig, EngineError};
 
 /// Terminal operator consuming batches pushed through a [`Pipeline`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Sink {
     /// Materializes all surviving batches in deterministic `batch_seq` order.
     Collect,
@@ -57,6 +61,15 @@ impl Sink {
             Self::Sort(_) => "Sort",
             Self::TopK { .. } => "TopK",
             Self::Window(_) => "Window",
+        }
+    }
+
+    const fn worker_mem_floor(&self) -> usize {
+        const STATEFUL_OP_FLOOR: usize = 256 * 1024;
+        match self {
+            Self::Collect | Self::TopK { .. } => 0,
+            Self::HashAggregate(spec) if spec.group_by.is_empty() => 0,
+            Self::HashAggregate(_) | Self::Sort(_) | Self::Window(_) => STATEFUL_OP_FLOOR,
         }
     }
 }
@@ -173,13 +186,21 @@ impl Pipeline {
             }
         }
 
-        let budget = BudgetPool::new(self.config.memory_limit, self.config.spill_io.clone());
+        let budget: Arc<BudgetPool> = match &self.config.budget_pool {
+            Some(pool) => Arc::clone(pool),
+            None => Arc::new(BudgetPool::new(
+                self.config.memory_limit,
+                self.config.spill_io.clone(),
+            )),
+        };
+        let budget_acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
         let spilled_bytes = AtomicU64::new(0);
         let requested_workers = source
             .suggested_parallelism()
             .min(exec.parallelism())
             .max(1);
-        let workers = budget.recommended_workers(requested_workers);
+        let workers =
+            budget.recommended_workers_with_floor(requested_workers, self.sink.worker_mem_floor());
 
         let cmp_mode = self.config.dialect.cmp_mode();
 
@@ -310,6 +331,7 @@ impl Pipeline {
                         sink_batch,
                         &self.sink,
                         self.config.hash_seed,
+                        &budget_acct,
                         &mut chunker,
                         &spilled_bytes,
                     );
@@ -327,13 +349,31 @@ impl Pipeline {
                 }
             }
 
-            // Release worker chunker reservation before moving state into finalizer.
-            drop(chunker);
+            // Retain worker reservation across handoff for Collect/Sort/TopK/Window so
+            // concurrent workers and finalizers remain capped by the shared `BudgetPool`.
+            // GroupedAgg finalization manages its own per-partition spill budget.
+            let budget_guard = if matches!(
+                sink_acc,
+                WorkerSinkAcc::Collect(_)
+                    | WorkerSinkAcc::TopK(_)
+                    | WorkerSinkAcc::WindowPartitioned(_)
+            ) {
+                let raw = chunker.into_raw();
+                if raw > 0 {
+                    Some(OwnedBudgetGuard::from_raw(Arc::clone(&budget), raw))
+                } else {
+                    None
+                }
+            } else {
+                drop(chunker);
+                None
+            };
             collected_states.with(|all| {
                 all.push((
                     wid,
                     WorkerResult {
                         sink: sink_acc,
+                        budget_guard,
                         metrics: local_metrics,
                     },
                 ));
@@ -360,9 +400,13 @@ impl Pipeline {
         worker_results.sort_unstable_by_key(|(wid, _)| *wid);
         let mut total_metrics = WorkerMetrics::default();
         let mut sink_accs = Vec::with_capacity(worker_results.len());
+        let mut sink_guards = Vec::with_capacity(worker_results.len());
         for (_, wr) in worker_results {
             total_metrics.add(&wr.metrics);
             sink_accs.push(wr.sink);
+            if let Some(g) = wr.budget_guard {
+                sink_guards.push(g);
+            }
         }
 
         // Finalize sink (may execute one sequential second outer `exec.run_parallel` for
@@ -371,10 +415,12 @@ impl Pipeline {
         let output_batches = finalize_sink(
             &self.sink,
             sink_accs,
+            sink_guards,
             &post_proj_schema,
             self.config.hash_seed,
             cmp_mode,
             &budget,
+            &budget_acct,
             &spilled_bytes,
             exec,
             cancel,
@@ -472,6 +518,7 @@ impl WorkerMetrics {
 
 struct WorkerResult {
     sink: WorkerSinkAcc,
+    budget_guard: Option<OwnedBudgetGuard>,
     metrics: WorkerMetrics,
 }
 
@@ -528,6 +575,7 @@ impl WorkerSinkAcc {
         batch: &VectorBatch<'_>,
         sink: &Sink,
         seed: u64,
+        budget_acct: &Arc<dyn BudgetAccount>,
         chunker: &mut super::budget::BudgetChunker<'_>,
         spilled_counter: &AtomicU64,
     ) -> Result<(), EngineError> {
@@ -536,8 +584,16 @@ impl WorkerSinkAcc {
         }
         match self {
             Self::Collect(out) => {
-                let mut owned = batch.clone().into_owned();
-                owned.compact();
+                let mut cloned = batch.clone();
+                cloned.compact();
+                if !cloned.buffers.is_empty() {
+                    cloned.compact_dead_buffers_with_budget(Some(budget_acct));
+                }
+                let owned = cloned
+                    .into_owned_with_budget(Some(budget_acct))
+                    .ok_or(EngineError::OutOfMemory)?;
+                let col_bytes = estimate_batch_untracked_bytes(&owned);
+                chunker.track_add(col_bytes)?;
                 out.push(owned);
                 Ok(())
             }
@@ -551,10 +607,10 @@ impl WorkerSinkAcc {
                 };
                 st.consume_batch(batch, spec, seed, chunker, spilled_counter)
             }
-            Self::TopK(collector) => collector.push_batch(batch),
+            Self::TopK(collector) => collector.push_batch_with_chunker(batch, Some(chunker)),
             Self::WindowPartitioned(collector) => {
                 collector.push_batch(batch);
-                Ok(())
+                chunker.set_usage(collector.staged_bytes())
             }
         }
     }
@@ -575,17 +631,24 @@ fn collect_sorted_batches(accs: Vec<WorkerSinkAcc>) -> Vec<OwnedBatch> {
 fn finalize_sink(
     sink: &Sink,
     accs: Vec<WorkerSinkAcc>,
+    sink_guards: Vec<OwnedBudgetGuard>,
     schema: &[LogicalType],
     seed: u64,
     cmp_mode: CmpMode,
-    budget: &BudgetPool,
+    budget: &Arc<BudgetPool>,
+    budget_acct: &Arc<dyn BudgetAccount>,
     spilled_counter: &AtomicU64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
     match sink {
-        Sink::Collect => Ok(collect_sorted_batches(accs)),
+        Sink::Collect => {
+            let out = collect_sorted_batches(accs);
+            drop(sink_guards);
+            Ok(out)
+        }
         Sink::HashAggregate(spec) => {
+            drop(sink_guards);
             let out_schema = aggregate_output_schema(schema, spec)?;
             if spec.group_by.is_empty() {
                 let mut combined = UngroupedState::new(&spec.aggs, schema)?;
@@ -618,21 +681,28 @@ fn finalize_sink(
         }
         Sink::Sort(keys) => {
             let all = collect_sorted_batches(accs);
-            sort_batches_with_budget(&all, keys, cmp_mode, Some(budget), exec, cancel)
+            let out = sort_batches_with_budget(&all, keys, cmp_mode, Some(budget), exec, cancel)?;
+            drop(all);
+            drop(sink_guards);
+            Ok(out)
         }
         Sink::TopK { keys, limit } => {
             let mut merged = TopKCollector::new(schema.to_vec(), keys.clone(), *limit, cmp_mode)?;
+            let mut merge_chunker = budget.chunker();
             for acc in accs {
                 if let WorkerSinkAcc::TopK(c) = acc {
-                    merged.merge(c);
+                    merged.merge_with_chunker(c, Some(&mut merge_chunker))?;
                 }
             }
-            Ok(merged.finish())
+            drop(sink_guards);
+            let out = merged.finish_with_budget(Some(budget_acct))?;
+            drop(merge_chunker);
+            Ok(out)
         }
         Sink::Window(spec) => {
             if spec.partition_by.is_empty() {
                 let all = collect_sorted_batches(accs);
-                eval_window_owned(all, spec, exec, cancel)
+                eval_window_owned(all, sink_guards, spec, Some(budget), exec, cancel)
             } else {
                 let collectors: Vec<WindowPartitionCollector> = accs
                     .into_iter()
@@ -641,7 +711,7 @@ fn finalize_sink(
                         _ => None,
                     })
                     .collect();
-                eval_window_partitioned(collectors, spec, exec, cancel)
+                eval_window_partitioned(collectors, sink_guards, spec, Some(budget), exec, cancel)
             }
         }
     }
@@ -735,5 +805,119 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn shared_budget_pool_caps_collect_topk_and_window_and_releases_to_zero() {
+        use crate::ir::{FrameBound, FrameKind, WindowFrame, WindowOp};
+        use crate::model::columnar::{BufferBacking, StringView};
+
+        // Build a batch with 256 rows and out-of-line (> 12 B) borrowed strings (~10 KiB total).
+        let mut backing = Vec::new();
+        let mut views = Vec::with_capacity(256);
+        let mut ids = Vec::with_capacity(256);
+        let mut parts = Vec::with_capacity(256);
+        for i in 0..256i64 {
+            ids.push(i);
+            parts.push(i % 4);
+            let s = alloc::format!("shared_budget_payload_row_{i:04}");
+            let off = backing.len() as u32;
+            backing.extend_from_slice(s.as_bytes());
+            views.push(StringView::new_outline(s.as_bytes(), 0, off));
+        }
+
+        let make_batch = || {
+            let mut b = VectorBatch::new_with_schema(
+                &[LogicalType::Int64, LogicalType::Int64, LogicalType::Utf8],
+                256,
+            );
+            b.columns[0].data = ColumnData::FlatI64(ids.clone());
+            b.columns[1].data = ColumnData::FlatI64(parts.clone());
+            b.columns[2].data = ColumnData::StringView(views.clone());
+            b.buffers.push(BufferBacking::Borrowed(&backing));
+            b.raw_len = 256;
+            b
+        };
+
+        let sinks = [
+            Sink::Collect,
+            Sink::TopK {
+                keys: vec![SortKey::desc(0)],
+                limit: 128,
+            },
+            Sink::Window(WindowSpec::new(
+                Vec::new(),
+                vec![SortKey::asc(0)],
+                WindowFrame {
+                    kind: FrameKind::Rows,
+                    start: FrameBound::Preceding(2),
+                    end: FrameBound::CurrentRow,
+                },
+                vec![WindowOp::Sum(0)],
+            )),
+            Sink::Window(WindowSpec::new(
+                vec![1],
+                vec![SortKey::asc(0)],
+                WindowFrame {
+                    kind: FrameKind::Rows,
+                    start: FrameBound::Preceding(2),
+                    end: FrameBound::CurrentRow,
+                },
+                vec![WindowOp::Sum(0)],
+            )),
+        ];
+
+        for sink in sinks {
+            // 1. Generous shared BudgetPool succeeds, records peak > 0, and returns used == 0 on drop.
+            let generous = Arc::new(BudgetPool::new(4 * 1024 * 1024, None));
+            let batches = [make_batch()];
+            let src = super::super::BatchSliceSource::from_batches(&batches);
+            let pipe = Pipeline::new(EngineConfig {
+                budget_pool: Some(Arc::clone(&generous)),
+                ..EngineConfig::default()
+            })
+            .with_sink(sink.clone());
+            let (out, _) = pipe
+                .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
+                .unwrap();
+            assert!(!out.is_empty());
+            assert!(
+                generous.peak() > 0,
+                "expected shared BudgetPool peak > 0 for {:?}",
+                sink.profile_name()
+            );
+            drop(out);
+            assert_eq!(
+                generous.used(),
+                0,
+                "shared BudgetPool must return to 0 after drop for {:?}",
+                sink.profile_name()
+            );
+
+            // 2. Tight shared BudgetPool denies with OutOfMemory and leaves used == 0.
+            let tight = Arc::new(BudgetPool::new(256, None));
+            let batches2 = [make_batch()];
+            let src2 = super::super::BatchSliceSource::from_batches(&batches2);
+            let tight_pipe = Pipeline::new(EngineConfig {
+                budget_pool: Some(Arc::clone(&tight)),
+                ..EngineConfig::default()
+            })
+            .with_sink(sink.clone());
+            let err = tight_pipe
+                .execute(&src2, &InlineExecutor, &NeverCancel, &NoopClock)
+                .unwrap_err();
+            assert_eq!(
+                err,
+                EngineError::OutOfMemory,
+                "expected OutOfMemory for {:?}",
+                sink.profile_name()
+            );
+            assert_eq!(
+                tight.used(),
+                0,
+                "shared BudgetPool must return to 0 on OOM for {:?}",
+                sink.profile_name()
+            );
+        }
     }
 }

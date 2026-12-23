@@ -39,6 +39,7 @@ pub use window::{eval_window, window_output_schema};
 
 /// Error returned during vectorized query planning or execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EngineError {
     /// Execution exceeded the configured memory budget and could not spill.
     OutOfMemory,
@@ -59,12 +60,8 @@ pub enum EngineError {
     InvalidPlan(&'static str),
     /// Integer division or modulo by zero under strict SQL semantics.
     DivisionByZero,
-    /// Underlying CSV scan error.
-    #[cfg(feature = "fmt-csv")]
-    Csv(crate::formats::csv::CsvError),
-    /// Underlying Parquet scan error.
-    #[cfg(feature = "fmt-parquet")]
-    Parquet(crate::formats::parquet::ParquetError),
+    /// Format-agnostic error returned by a [`MorselSource`].
+    Source(crate::model::SourceError),
 }
 
 impl fmt::Display for EngineError {
@@ -80,10 +77,7 @@ impl fmt::Display for EngineError {
             Self::TypeMismatch(msg) => write!(f, "type mismatch: {msg}"),
             Self::InvalidPlan(msg) => write!(f, "invalid execution plan: {msg}"),
             Self::DivisionByZero => f.write_str("division by zero"),
-            #[cfg(feature = "fmt-csv")]
-            Self::Csv(e) => write!(f, "CSV source error: {e}"),
-            #[cfg(feature = "fmt-parquet")]
-            Self::Parquet(e) => write!(f, "Parquet source error: {e}"),
+            Self::Source(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -100,16 +94,23 @@ impl From<IoError> for EngineError {
     }
 }
 
+impl From<crate::model::SourceError> for EngineError {
+    #[inline]
+    fn from(err: crate::model::SourceError) -> Self {
+        match err.kind {
+            crate::model::SourceErrorKind::Cancelled => Self::Cancelled,
+            crate::model::SourceErrorKind::OutOfMemory => Self::OutOfMemory,
+            crate::model::SourceErrorKind::Io(e) => e.into(),
+            _ => Self::Source(err),
+        }
+    }
+}
+
 #[cfg(feature = "fmt-csv")]
 impl From<crate::formats::csv::CsvError> for EngineError {
     #[inline]
     fn from(err: crate::formats::csv::CsvError) -> Self {
-        match err {
-            crate::formats::csv::CsvError::Cancelled => Self::Cancelled,
-            crate::formats::csv::CsvError::OutOfMemory => Self::OutOfMemory,
-            crate::formats::csv::CsvError::Io(e) => e.into(),
-            other => Self::Csv(other),
-        }
+        crate::model::SourceError::from(err).into()
     }
 }
 
@@ -117,21 +118,24 @@ impl From<crate::formats::csv::CsvError> for EngineError {
 impl From<crate::formats::parquet::ParquetError> for EngineError {
     #[inline]
     fn from(err: crate::formats::parquet::ParquetError) -> Self {
-        match err {
-            crate::formats::parquet::ParquetError::Cancelled => Self::Cancelled,
-            crate::formats::parquet::ParquetError::OutOfMemory => Self::OutOfMemory,
-            other => Self::Parquet(other),
-        }
+        crate::model::SourceError::from(err).into()
     }
 }
 
 /// Configuration parameters for a vectorized [`Pipeline`] run.
 #[derive(Clone)]
 pub struct EngineConfig {
-    /// Hard memory reservation ceiling in bytes enforced by [`BudgetPool`].
+    /// Hard memory reservation ceiling in bytes enforced by [`BudgetPool`] when
+    /// [`Self::budget_pool`] is `None`.
     pub memory_limit: usize,
-    /// Optional external spill storage used when operators exceed memory pressure.
+    /// Optional external spill storage used when operators exceed memory pressure (when
+    /// [`Self::budget_pool`] is `None`).
     pub spill_io: Option<Arc<dyn SpillIo>>,
+    /// Optional shared [`BudgetPool`] reused across format readers and this pipeline.
+    ///
+    /// When `Some`, [`Pipeline::execute`] charges operator memory directly to this pool (using
+    /// its configured limit and spill backend) instead of constructing a separate per-run pool.
+    pub budget_pool: Option<Arc<BudgetPool>>,
     /// Deterministic 64-bit seed used for hash tables and radix partitioning.
     pub hash_seed: u64,
     /// Expression evaluation dialect.
@@ -143,6 +147,7 @@ impl fmt::Debug for EngineConfig {
         f.debug_struct("EngineConfig")
             .field("memory_limit", &self.memory_limit)
             .field("has_spill_io", &self.spill_io.is_some())
+            .field("has_budget_pool", &self.budget_pool.is_some())
             .field("hash_seed", &self.hash_seed)
             .field("dialect", &self.dialect)
             .finish()
@@ -155,6 +160,7 @@ impl Default for EngineConfig {
         Self {
             memory_limit: usize::MAX,
             spill_io: None,
+            budget_pool: None,
             hash_seed: 0x9e37_79b9_7f4a_7c15,
             dialect: EvalDialect::Sql3vl,
         }

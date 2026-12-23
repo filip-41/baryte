@@ -7,6 +7,7 @@ use crate::model::columnar::ScalarValue;
 
 /// Aggregate reduction operation over a group or full relation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AggOp {
     /// Total row count including nulls (`COUNT(*)`).
     CountStar,
@@ -68,6 +69,7 @@ impl SortKey {
 
 /// Window function evaluated over a partitioned and ordered relation.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum WindowOp {
     /// Sequential 1-based row number within each partition (`ROW_NUMBER()`).
     RowNumber,
@@ -109,6 +111,7 @@ pub enum WindowOp {
 
 /// Unit governing how window frame offsets are interpreted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FrameKind {
     /// Physical row-offset frame (`ROWS BETWEEN ...`).
     Rows,
@@ -118,6 +121,7 @@ pub enum FrameKind {
 
 /// Endpoint of a [`WindowFrame`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FrameBound {
     /// Start of the partition (`UNBOUNDED PRECEDING`).
     UnboundedPreceding,

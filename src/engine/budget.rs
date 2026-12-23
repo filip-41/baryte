@@ -5,7 +5,9 @@ use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CachePadded, SpillIo};
-use crate::model::columnar::BudgetAccount;
+use crate::model::columnar::{
+    BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, VectorBatch,
+};
 
 use super::EngineError;
 
@@ -95,15 +97,35 @@ impl BudgetPool {
     #[inline]
     #[must_use]
     pub fn recommended_workers(&self, requested: usize) -> usize {
-        let req = requested.max(1);
-        if self.limit == 0 || !self.is_under_pressure() {
-            return if self.limit == 0 { 1 } else { req };
+        self.recommended_workers_with_floor(requested, 0)
+    }
+
+    /// Returns a recommended worker count clamped by both a per-worker memory floor (`op_floor`
+    /// bytes) and current memory pressure.
+    ///
+    /// When `op_floor > 0`, workers are capped to `requested.min((self.limit / (2 * op_floor)).max(1))`
+    /// so small memory budgets avoid multiplying stateful per-worker buffers across too many
+    /// threads. Under pressure (`>= 75%` used) the count is halved; at `>= 90%` it clamps to `1`.
+    #[inline]
+    #[must_use]
+    pub fn recommended_workers_with_floor(&self, requested: usize, op_floor: usize) -> usize {
+        let mut w = requested.max(1);
+        if self.limit == 0 {
+            return 1;
+        }
+        if op_floor > 0 {
+            let denom = op_floor.saturating_mul(2);
+            let max_by_budget = (self.limit / denom).max(1);
+            w = w.min(max_by_budget);
+        }
+        if !self.is_under_pressure() {
+            return w;
         }
         let ninety_pct = (self.limit / 10) * 9 + ((self.limit % 10) * 9) / 10;
         if self.used() >= ninety_pct {
             1
         } else {
-            (req / 2).max(1)
+            (w / 2).max(1)
         }
     }
 
@@ -322,6 +344,17 @@ impl<'a> BudgetChunker<'a> {
     pub const fn local_used(&self) -> usize {
         self.used_local
     }
+
+    /// Consumes this chunker without releasing its reservation, returning the reserved byte count
+    /// for transfer into an [`OwnedBudgetGuard`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn into_raw(mut self) -> usize {
+        let r = self.reserved;
+        self.reserved = 0;
+        self.used_local = 0;
+        r
+    }
 }
 
 impl Drop for BudgetChunker<'_> {
@@ -329,6 +362,99 @@ impl Drop for BudgetChunker<'_> {
     fn drop(&mut self) {
         self.release_all();
     }
+}
+
+/// Owned RAII budget reservation holding an `Arc<BudgetPool>` so worker-accumulated reservations
+/// remain accounted for across scan-to-finalize handoff until the underlying state is dropped.
+#[derive(Debug)]
+pub(crate) struct OwnedBudgetGuard {
+    pool: Arc<BudgetPool>,
+    reserved: usize,
+}
+
+impl OwnedBudgetGuard {
+    #[inline]
+    pub(crate) const fn from_raw(pool: Arc<BudgetPool>, reserved: usize) -> Self {
+        Self { pool, reserved }
+    }
+}
+
+impl Drop for OwnedBudgetGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.pool.release_raw(self.reserved);
+            self.reserved = 0;
+        }
+    }
+}
+
+/// Returns the per-row fixed storage width in bytes for `ty`.
+#[inline]
+pub(crate) fn logical_type_row_width(ty: &LogicalType) -> usize {
+    match ty {
+        LogicalType::Null => 0,
+        LogicalType::Bool => 1,
+        LogicalType::Int32 | LogicalType::Date32 => 4,
+        LogicalType::Int64 | LogicalType::Timestamp64 { .. } | LogicalType::Float64 => 8,
+        LogicalType::Decimal { precision, .. } => {
+            if *precision <= 9 {
+                4
+            } else if *precision <= 18 {
+                8
+            } else {
+                16
+            }
+        }
+        LogicalType::Utf8 | LogicalType::Binary | LogicalType::Dict { .. } => 16,
+    }
+}
+
+/// Estimates untracked heap bytes held by `col` (data array + optional validity bitmap).
+pub(crate) fn estimate_col_bytes(col: &ColumnVector) -> usize {
+    let data_bytes = match &col.data {
+        ColumnData::FlatI32(v) => v.len().saturating_mul(4),
+        ColumnData::FlatI64(v) => v.len().saturating_mul(8),
+        ColumnData::FlatI128(v) => v.len().saturating_mul(16),
+        ColumnData::FlatF64(v) => v.len().saturating_mul(8),
+        ColumnData::FlatBool(v) => v.len(),
+        ColumnData::StringView(v) => v.len().saturating_mul(16),
+        ColumnData::Dictionary { keys, values } => keys
+            .len()
+            .saturating_mul(4)
+            .saturating_add(estimate_col_bytes(values)),
+        ColumnData::Constant { .. } => 0,
+    };
+    let valid_bytes = col.validity.as_ref().map_or(0, |bm| bm.len().div_ceil(8));
+    data_bytes.saturating_add(valid_bytes)
+}
+
+/// Estimates heap bytes held by `batch` that are NOT already accounted for by a tracked
+/// [`crate::model::columnar::TrackedBuf`].
+pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
+    let col_bytes: usize = batch
+        .columns
+        .iter()
+        .map(estimate_col_bytes)
+        .fold(0usize, usize::saturating_add);
+    let sel_bytes = batch.sel.as_ref().map_or(0, |s| s.len().saturating_mul(4));
+    let untracked_buf_bytes: usize = batch
+        .buffers
+        .iter()
+        .map(|b| match b {
+            BufferBacking::Borrowed(s) => s.len(),
+            BufferBacking::Owned { buf, len, .. } => {
+                if buf.budget_account().is_some() {
+                    0
+                } else {
+                    *len
+                }
+            }
+        })
+        .fold(0usize, usize::saturating_add);
+    col_bytes
+        .saturating_add(sel_bytes)
+        .saturating_add(untracked_buf_bytes)
 }
 
 #[cfg(test)]
@@ -395,5 +521,26 @@ mod tests {
             assert_eq!(pool.used(), 0);
         }
         assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn recommended_workers_with_floor_clamps_small_budgets_and_pressure() {
+        let floor = 256 * 1024;
+        // 1 MiB budget with 256 KiB floor -> 1 MiB / (2 * 256 KiB) = 2 workers max.
+        let small = BudgetPool::new(1024 * 1024, None);
+        assert_eq!(small.recommended_workers_with_floor(16, floor), 2);
+        assert_eq!(small.recommended_workers_with_floor(16, 0), 16);
+
+        // Under >= 75% pressure, 2 workers halves to 1.
+        let _g = small.try_reserve(800 * 1024).unwrap();
+        assert_eq!(small.recommended_workers_with_floor(16, floor), 1);
+        drop(_g);
+
+        // Budget smaller than 2 * op_floor always clamps to 1 (never 0).
+        let tiny = BudgetPool::new(64 * 1024, None);
+        assert_eq!(tiny.recommended_workers_with_floor(8, floor), 1);
+
+        // Huge floor never overflows `2 * op_floor`.
+        assert_eq!(small.recommended_workers_with_floor(8, usize::MAX), 1);
     }
 }

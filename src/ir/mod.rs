@@ -9,7 +9,7 @@
 mod expr;
 mod plan;
 
-#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
+#[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_compatible_conjunct_with;
 pub use expr::{BinaryOp, Expr, UnaryOp, extract_scan_predicates, extract_scan_predicates_for};
 pub use plan::{
@@ -18,6 +18,7 @@ pub use plan::{
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum EvalDialect {
     /// Standard SQL three-valued logic (`NULL` propagates through comparisons and logic).
     #[default]
@@ -45,6 +46,7 @@ impl EvalDialect {
 
 /// Ordering comparison mode used by sort, top-k, and window operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub enum CmpMode {
     /// SQL three-valued ordering with explicit `nulls_first` placement and canonical float order.
     #[default]
