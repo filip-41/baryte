@@ -12,6 +12,8 @@ libfuzzer-sys = "0.4"
 
 [dependencies.stury]
 path = ".."
+default-features = false
+features = ["std", "fmt-json"]
 
 [[bin]]
 name = "json_parallel"

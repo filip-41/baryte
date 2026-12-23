@@ -928,13 +928,19 @@ fn parallel_single_doc_parity_fixtures_jts_and_adversarial() {
         let data = fs::read(&p).unwrap();
         assert_exact_parity(&data, opts, 64, active_tier);
         if data.len() > 64 {
-            let _ = validate_parallel_with_tier_and_chunk(
-                &data,
-                opts,
-                &inline,
-                &NeverCancel,
-                active_tier,
-                128,
+            assert_eq!(
+                validate_parallel_with_tier_and_chunk(
+                    &data,
+                    opts,
+                    &inline,
+                    &NeverCancel,
+                    active_tier,
+                    128,
+                )
+                .is_ok(),
+                stury::formats::json::validate(&data).is_ok(),
+                "128B chunk parallel mismatch on {}",
+                p.display()
             );
         }
         count += 1;

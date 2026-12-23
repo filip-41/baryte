@@ -82,9 +82,15 @@ impl TrackedBuf {
     }
 
     /// Wraps `data` together with an exact `reserved` byte count to be released to `acct` on drop.
+    ///
+    /// Shrinks any excess vector capacity when `data.capacity() > data.len()` so backing
+    /// allocations stay bounded by `reserved`.
     #[inline]
     #[must_use]
-    pub fn with_budget(data: Vec<u8>, reserved: usize, acct: Arc<dyn BudgetAccount>) -> Self {
+    pub fn with_budget(mut data: Vec<u8>, reserved: usize, acct: Arc<dyn BudgetAccount>) -> Self {
+        if data.capacity() > data.len() {
+            data.shrink_to_fit();
+        }
         Self {
             data,
             reserved,

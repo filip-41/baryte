@@ -947,4 +947,137 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, CsvError::Cancelled);
     }
+
+    #[test]
+    fn sniffer_skips_leading_blanks_and_fixes_single_row_and_text_headers() {
+        // Leading blank lines before header row should not anchor schema width to 1 column.
+        let blanks = b"\n\r\n\nid,val\n1,10\n2,20\n";
+        let (schema, batches) = read_csv_batches(
+            blanks,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert!(schema.has_header);
+        assert_eq!(schema.columns.len(), 2);
+        assert_eq!(schema.columns[0].name, "id");
+        assert_eq!(schema.columns[1].name, "val");
+        assert_eq!(collect_rows(&batches).len(), 2);
+
+        // Single-row all-text CSV defaults to `has_header = false` (never drops the only row).
+        let single = b"alice,bob\n";
+        let (s_single, b_single) = read_csv_batches(
+            single,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert!(!s_single.has_header);
+        assert_eq!(collect_rows(&b_single).len(), 1);
+
+        // Multi-row all-text CSV with non-identifier / duplicate row0 does not drop row0.
+        let dup_text = b"foo,foo\nbar,baz\n";
+        let s_dup = sniff_csv(dup_text, &CsvOptions::default()).unwrap();
+        assert!(!s_dup.has_header);
+
+        let punct_text = b"123abc,hello!\nbar,baz\n";
+        let s_punct = sniff_csv(punct_text, &CsvOptions::default()).unwrap();
+        assert!(!s_punct.has_header);
+
+        // Multi-row all-text CSV with clean distinct identifiers still detects a header.
+        let clean_hdr = b"first_name,last_name\nalice,smith\nbob,jones\n";
+        let s_hdr = sniff_csv(clean_hdr, &CsvOptions::default()).unwrap();
+        assert!(s_hdr.has_header);
+        assert_eq!(s_hdr.columns[0].name, "first_name");
+    }
+
+    #[test]
+    fn streaming_read_at_unclosed_quote_respects_budget_cap() {
+        use crate::host::ReadAt;
+        use crate::model::columnar::BudgetAccount;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        struct TightBudget {
+            limit: usize,
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for TightBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                let mut cur = self.used.load(Ordering::Relaxed);
+                loop {
+                    let next = cur.saturating_add(bytes);
+                    if next > self.limit {
+                        return false;
+                    }
+                    match self.used.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return true,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+
+        // Non-slice ReadAt with > 256 KiB payload and an unclosed quote inside the first chunk.
+        struct NonSliceReader(Vec<u8>);
+        impl ReadAt for NonSliceReader {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+                let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+                buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+                Ok(())
+            }
+        }
+
+        let mut raw = Vec::with_capacity(300 * 1024);
+        raw.extend_from_slice(b"a,b\n");
+        raw.extend_from_slice(b"1,\"unclosed_stray_quote");
+        raw.resize(300 * 1024, b'x');
+        let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(raw));
+        let budget = Arc::new(TightBudget {
+            limit: 8 * 1024,
+            used: AtomicUsize::new(0),
+        });
+        let opts = CsvOptions {
+            chunk_size: 256 * 1024,
+            ..CsvOptions::default()
+        };
+        let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
+        let src = CsvReadAtSource::new(
+            reader,
+            schema,
+            opts,
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
+        let mut st = src.new_worker_state();
+        let mut batch = src.new_batch();
+        let mut m = src.claim_morsel().unwrap();
+        let err = src
+            .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+            .unwrap_err();
+        assert_eq!(err, CsvError::OutOfMemory);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
 }

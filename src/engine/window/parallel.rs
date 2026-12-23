@@ -7,20 +7,20 @@ use core::cmp::Ordering;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{CmpMode, FrameBound, FrameKind, SortKey, WindowOp, WindowSpec};
+use crate::ir::{FrameBound, FrameKind, WindowOp, WindowSpec};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue,
     ValidityBitmap, VectorBatch,
 };
 
 use super::super::sort::{
-    cmp_scalars, col_row_is_null, copy_non_null_row, push_default_slot,
-    push_scalar_into_col_data_with_buf_idx, split_dense_owned_batch,
+    col_row_is_null, copy_non_null_row, push_default_slot, push_scalar_into_col_data_with_buf_idx,
+    split_dense_owned_batch,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::agg::{
-    cmp_window_val, eval_bounded_f64_minmax_direct, eval_bounded_f64_sum_direct,
-    eval_lag_lead_slice, eval_op_on_partition,
+    cmp_minmax_scalars, cmp_window_val, eval_bounded_f64_minmax_direct,
+    eval_bounded_f64_sum_direct, eval_lag_lead_slice, eval_op_on_partition,
 };
 use super::frame::bounded_rows_offsets;
 use super::{build_partition_batches_auto, sum_output_type};
@@ -354,7 +354,7 @@ fn eval_bounded_win_cols(
                 true,
                 default.as_ref(),
                 out_bufs,
-            ),
+            )?,
             WindowOp::Lead {
                 col,
                 offset,
@@ -370,7 +370,7 @@ fn eval_bounded_win_cols(
                 false,
                 default.as_ref(),
                 out_bufs,
-            ),
+            )?,
             other => {
                 let needs_slice = local_start != 0 || local_end != sub_len;
                 let (sub_order, sub_bounds, slice_sel) = lazy_fallback.get_or_insert_with(|| {
@@ -794,7 +794,7 @@ fn eval_unbounded_prefix_parallel(
                     let replace = match a {
                         None => true,
                         Some(cur) => {
-                            let ord = cmp_scalars(b, cur, &SortKey::asc(0), CmpMode::Sql3vl);
+                            let ord = cmp_minmax_scalars(b, cur);
                             if is_max {
                                 ord == Ordering::Greater
                             } else {
@@ -1066,8 +1066,7 @@ fn eval_prefix_block(
                         let take = match &cur {
                             None => true,
                             Some(prev) => {
-                                let ord =
-                                    cmp_scalars(&cand, prev, &SortKey::asc(0), CmpMode::Sql3vl);
+                                let ord = cmp_minmax_scalars(&cand, prev);
                                 if is_max {
                                     ord == Ordering::Greater
                                 } else {
@@ -1114,7 +1113,7 @@ fn eval_prefix_block(
                 true,
                 default.as_ref(),
                 &mut out_bufs,
-            ),
+            )?,
             WindowOp::Lead {
                 col,
                 offset,
@@ -1130,7 +1129,7 @@ fn eval_prefix_block(
                 false,
                 default.as_ref(),
                 &mut out_bufs,
-            ),
+            )?,
             WindowOp::Rank | WindowOp::DenseRank => unreachable!(),
         };
         out_cols.push(col);

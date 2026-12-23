@@ -5,7 +5,7 @@
 //! Tail blocks shorter than 64 bytes are always stack-copied into `[u8; 64]` so loads never cross
 //! `src.len()` (guard-page and Miri safe).
 
-use crate::kern::IsaTier;
+use crate::kern::{ClampedTier, IsaTier};
 
 /// Bitmasks locating CSV structural bytes within one 64-byte block (bit `i` = byte `offset + i`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,25 +16,6 @@ pub(crate) struct CsvBlockMasks {
     pub delim: u64,
     /// Positions equal to `b'\n'`.
     pub nl: u64,
-    /// Positions equal to `b'\r'`.
-    pub cr: u64,
-}
-
-/// Portable 6-shift SWAR prefix-XOR (`CLMUL(x, !0)` equivalent).
-///
-/// Maps a bitmask of quote positions to an inside-quote mask where each opening quote toggles bits
-/// from `0` to `1` and each closing quote toggles bits back to `0`. Runs in ~6 integer ops with
-/// zero NEON-to-GPR transfer latency.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    x
 }
 
 #[inline(always)]
@@ -52,9 +33,6 @@ fn scan_block_64_portable(blk: &[u8; 64], delim: u8, quote: u8) -> CsvBlockMasks
         }
         if b == b'\n' {
             m.nl |= bit;
-        }
-        if b == b'\r' {
-            m.cr |= bit;
         }
         i += 1;
     }
@@ -113,6 +91,13 @@ mod neon {
         (vgetq_lane_u64::<0>(ab), vgetq_lane_u64::<1>(ab))
     }
 
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn pack1(a: uint8x16_t) -> u64 {
+        let aa = vreinterpretq_u64_u8(vpaddq_u8(a, a));
+        vgetq_lane_u64::<0>(aa)
+    }
+
     /// # Safety
     /// Caller guarantees NEON support and at least 64 readable bytes at `ptr`.
     #[inline]
@@ -129,12 +114,11 @@ mod neon {
             let bits = vld1q_u8(BIT_MASK.as_ptr());
             let (quote_mask, delim_mask) =
                 pack2(fold_eq4(v, quote, bits), fold_eq4(v, delim, bits));
-            let (nl_mask, cr_mask) = pack2(fold_eq4(v, b'\n', bits), fold_eq4(v, b'\r', bits));
+            let nl_mask = pack1(fold_eq4(v, b'\n', bits));
             CsvBlockMasks {
                 quote: quote_mask,
                 delim: delim_mask,
                 nl: nl_mask,
-                cr: cr_mask,
             }
         }
     }
@@ -223,7 +207,6 @@ mod x86 {
                 quote: pack_eq4_sse(v, quote),
                 delim: pack_eq4_sse(v, delim),
                 nl: pack_eq4_sse(v, b'\n'),
-                cr: pack_eq4_sse(v, b'\r'),
             }
         }
     }
@@ -309,7 +292,6 @@ mod x86 {
                 quote: pack_eq2_avx2(v0, v1, quote),
                 delim: pack_eq2_avx2(v0, v1, delim),
                 nl: pack_eq2_avx2(v0, v1, b'\n'),
-                cr: pack_eq2_avx2(v0, v1, b'\r'),
             }
         }
     }
@@ -413,7 +395,6 @@ mod wasm {
                 quote: pack_eq4_wasm(v, quote),
                 delim: pack_eq4_wasm(v, delim),
                 nl: pack_eq4_wasm(v, b'\n'),
-                cr: pack_eq4_wasm(v, b'\r'),
             }
         }
     }
@@ -503,23 +484,23 @@ unsafe fn scan_block_64_dispatched(
 }
 
 /// Classifies up to 64 bytes of `src` starting at `offset` into CSV structural bitmasks using
-/// `tier` (clamped safely to the current CPU's capabilities).
+/// a pre-clamped [`ClampedTier`], avoiding per-block runtime CPU feature detection.
 ///
 /// Partial tails (`src.len() - offset < 64`) are stack-copied into `[u8; 64]` and masked to valid
 /// bits, never reading past `src.len()`.
-#[inline]
+#[inline(always)]
 #[must_use]
-pub(crate) fn scan_csv_block_with_tier(
+pub(crate) fn scan_csv_block_clamped(
     src: &[u8],
     offset: usize,
     delim: u8,
     quote: u8,
-    tier: IsaTier,
+    tier: ClampedTier,
 ) -> CsvBlockMasks {
     if offset >= src.len() {
         return CsvBlockMasks::default();
     }
-    let tier = tier.clamp_supported();
+    let tier = tier.get();
     let rem = src.len() - offset;
     if rem >= 64 {
         // SAFETY: `offset + 64 <= src.len()` guarantees 64 readable bytes.
@@ -533,19 +514,31 @@ pub(crate) fn scan_csv_block_with_tier(
         m.quote &= valid_mask;
         m.delim &= valid_mask;
         m.nl &= valid_mask;
-        m.cr &= valid_mask;
         m
     }
 }
 
-/// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on `tier`.
-///
-/// Callers use `count == 0` to dispatch onto the quote-free fast path and `(count & 1) != 0` to
-/// resolve exact cross-chunk quote entry parity in parallel boundary snapping.
+/// Classifies up to 64 bytes of `src` starting at `offset` into CSV structural bitmasks using
+/// `tier` (clamped safely to the current CPU's capabilities).
+#[cfg(test)]
 #[inline]
 #[must_use]
-pub(crate) fn scan_csv_quote_parity_with_tier(src: &[u8], quote: u8, tier: IsaTier) -> u64 {
-    let tier = tier.clamp_supported();
+pub(crate) fn scan_csv_block_with_tier(
+    src: &[u8],
+    offset: usize,
+    delim: u8,
+    quote: u8,
+    tier: IsaTier,
+) -> CsvBlockMasks {
+    scan_csv_block_clamped(src, offset, delim, quote, ClampedTier::new(tier))
+}
+
+/// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on a
+/// pre-clamped [`ClampedTier`].
+#[inline]
+#[must_use]
+pub(crate) fn scan_csv_quote_parity_clamped(src: &[u8], quote: u8, tier: ClampedTier) -> u64 {
+    let tier = tier.get();
     #[cfg(target_arch = "aarch64")]
     if tier == IsaTier::Arm64Neon {
         // SAFETY: `tier` was clamped to supported NEON.
@@ -571,9 +564,18 @@ pub(crate) fn scan_csv_quote_parity_with_tier(src: &[u8], quote: u8, tier: IsaTi
     count_quotes_portable(src, quote)
 }
 
+/// Counts total occurrences of `quote` in `src` using a tight SIMD accumulation loop on `tier`.
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(crate) fn scan_csv_quote_parity_with_tier(src: &[u8], quote: u8, tier: IsaTier) -> u64 {
+    scan_csv_quote_parity_clamped(src, quote, ClampedTier::new(tier))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kern::prefix_xor_u64;
     use alloc::vec::Vec;
 
     #[test]

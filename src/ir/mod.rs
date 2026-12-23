@@ -9,7 +9,9 @@
 mod expr;
 mod plan;
 
-pub use expr::{BinaryOp, Expr, UnaryOp, extract_scan_predicates};
+#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
+pub(crate) use expr::try_lower_compatible_conjunct_with;
+pub use expr::{BinaryOp, Expr, UnaryOp, extract_scan_predicates, extract_scan_predicates_for};
 pub use plan::{
     AggOp, AggregateSpec, FrameBound, FrameKind, SortKey, WindowFrame, WindowOp, WindowSpec,
 };
@@ -20,10 +22,25 @@ pub enum EvalDialect {
     /// Standard SQL three-valued logic (`NULL` propagates through comparisons and logic).
     #[default]
     Sql3vl,
-    /// Two-valued jq logic (`null` and `false` are falsy; all other values are truthy).
+    /// Two-valued jq logic (`null` and `false` are falsy; all other values are truthy; total
+    /// cross-type ordering via [`CmpMode::JqTotalOrder`]).
     Jq2vl,
-    /// BigQuery-compatible SQL three-valued logic with safe division-by-zero (`NULL`).
-    Bq,
+    /// Odin `sq` query dialect (`absent` != `null`): two-valued `==`/`!=` (`null == null` is
+    /// `true`, `null != x` is `true`), `<`/`<=`/`>`/`>=` return `false` on `null` and require
+    /// compatible types, `not null` is `true`, and safe division-by-zero returns `null`.
+    Sq,
+}
+
+impl EvalDialect {
+    /// Returns the ordering [`CmpMode`] paired with this evaluation dialect.
+    #[inline]
+    #[must_use]
+    pub const fn cmp_mode(self) -> CmpMode {
+        match self {
+            Self::Sql3vl | Self::Sq => CmpMode::Sql3vl,
+            Self::Jq2vl => CmpMode::JqTotalOrder,
+        }
+    }
 }
 
 /// Ordering comparison mode used by sort, top-k, and window operators.

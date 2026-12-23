@@ -6,6 +6,7 @@
 //! falling back to unstable comparison sort below 64 rows and tie-breaking multi-key runs.
 
 use alloc::collections::BinaryHeap;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -21,9 +22,77 @@ use crate::model::columnar::{
 };
 
 use super::EngineError;
+use super::budget::BudgetPool;
 
 /// Threshold below which insertion/comparison sort beats radix histogram setup.
 const RADIX_THRESHOLD: usize = 64;
+
+/// Exact `no_std` comparison between an `i128` and an `f64` under canonical float ordering
+/// (`NaN < -inf < finite < +inf`, `-0.0 == +0.0`).
+#[inline]
+pub(crate) fn cmp_i128_f64(i: i128, f: f64) -> Ordering {
+    if f.is_nan() {
+        return Ordering::Greater;
+    }
+    if f == 0.0 {
+        return i.cmp(&0);
+    }
+    let bits = f.to_bits();
+    let neg = (bits >> 63) != 0;
+    let exp = ((bits >> 52) & 0x7FF) as i32;
+    if exp == 0x7FF {
+        return if neg {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        };
+    }
+    if neg && i >= 0 {
+        return Ordering::Greater;
+    }
+    if !neg && i <= 0 {
+        return Ordering::Less;
+    }
+
+    let abs_i = i.unsigned_abs();
+    let unb_exp = if exp == 0 { -1022 } else { exp - 1023 };
+    let mag_ord = if unb_exp < 0 {
+        Ordering::Greater
+    } else if unb_exp >= 128 {
+        Ordering::Less
+    } else {
+        let mant = (1u128 << 52) | u128::from(bits & 0x000F_FFFF_FFFF_FFFF);
+        if unb_exp >= 52 {
+            let f_int = mant << (unb_exp - 52);
+            abs_i.cmp(&f_int)
+        } else {
+            let shift = 52 - unb_exp;
+            let f_int = mant >> shift;
+            let has_frac = (mant & ((1u128 << shift) - 1)) != 0;
+            match abs_i.cmp(&f_int) {
+                Ordering::Equal => {
+                    if has_frac {
+                        Ordering::Less
+                    } else {
+                        Ordering::Equal
+                    }
+                }
+                other => other,
+            }
+        }
+    };
+    if neg { mag_ord.reverse() } else { mag_ord }
+}
+
+#[inline]
+fn scalar_as_i128(s: &ScalarValue) -> Option<i128> {
+    match *s {
+        ScalarValue::Int32(v) => Some(i128::from(v)),
+        ScalarValue::Int64(v) => Some(i128::from(v)),
+        ScalarValue::Int128(v) => Some(v),
+        _ => None,
+    }
+}
 
 /// Compares two [`ScalarValue`]s under a [`SortKey`] and [`CmpMode`].
 #[inline]
@@ -62,7 +131,18 @@ pub(crate) fn cmp_scalars(
         }
         (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.as_bytes().cmp(y.as_bytes()),
         (ScalarValue::Binary(x), ScalarValue::Binary(y)) => x.as_slice().cmp(y.as_slice()),
-        _ => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
+        (ScalarValue::Float64(f), other) => match scalar_as_i128(other) {
+            Some(i) => cmp_i128_f64(i, *f).reverse(),
+            None => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
+        },
+        (other, ScalarValue::Float64(f)) => match scalar_as_i128(other) {
+            Some(i) => cmp_i128_f64(i, *f),
+            None => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
+        },
+        _ => match (scalar_as_i128(a), scalar_as_i128(b)) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
+        },
     };
 
     if key.descending { base.reverse() } else { base }
@@ -576,11 +656,18 @@ pub(crate) fn concat_to_owned_batch_parallel(
         return concat_to_owned_batch(batches, schema);
     }
 
-    // Verify all batches are dense, non-null, flat fixed-width columns.
+    // Verify all batches are dense, non-null, flat fixed-width columns with matching storage
+    // discriminants across every batch.
+    let first = &batches[0];
+    if first.columns.len() != schema.len() {
+        return concat_to_owned_batch(batches, schema);
+    }
     let all_flat_fixed = batches.iter().all(|b| {
         b.sel.is_none()
-            && b.columns.iter().all(|c| {
+            && b.columns.len() == schema.len()
+            && b.columns.iter().zip(&first.columns).all(|(c, f)| {
                 c.validity.is_none()
+                    && core::mem::discriminant(&c.data) == core::mem::discriminant(&f.data)
                     && matches!(
                         c.data,
                         ColumnData::FlatI32(_)
@@ -1041,12 +1128,58 @@ pub(crate) fn gather_to_owned_batches(batch: &VectorBatch<'_>, indices: &[u32]) 
     out_batches
 }
 
-/// Sorts all rows across `batches` according to `keys` and `cmp_mode`.
-pub fn sort_batches(
+fn estimate_sort_bytes(batches: &[VectorBatch<'_>], schema: &[LogicalType]) -> usize {
+    let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
+    let row_width: usize = schema
+        .iter()
+        .map(|ty| match ty {
+            LogicalType::Bool => 1,
+            LogicalType::Int32 | LogicalType::Date32 => 4,
+            LogicalType::Int64 | LogicalType::Timestamp64 { .. } | LogicalType::Float64 => 8,
+            LogicalType::Decimal { precision, .. } => {
+                if *precision <= 9 {
+                    4
+                } else if *precision <= 18 {
+                    8
+                } else {
+                    16
+                }
+            }
+            LogicalType::Utf8 | LogicalType::Binary | LogicalType::Dict { .. } => 16,
+            LogicalType::Null => 0,
+        })
+        .sum();
+    let buf_bytes: usize = batches
+        .iter()
+        .flat_map(|b| b.buffers.iter())
+        .map(BufferBacking::len)
+        .sum();
+    total_rows
+        .saturating_mul(row_width.saturating_add(4))
+        .saturating_add(buf_bytes)
+}
+
+struct SortBudgetGuard<'a> {
+    budget: &'a BudgetPool,
+    reserved: usize,
+}
+
+impl Drop for SortBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0 {
+            self.budget.release_raw(self.reserved);
+        }
+    }
+}
+
+/// Sorts all rows across `batches` according to `keys` and `cmp_mode`, enforcing an optional
+/// [`BudgetPool`] ceiling and leveraging parallel concatenation on `exec`.
+pub(crate) fn sort_batches_with_budget(
     batches: &[VectorBatch<'_>],
     keys: &[SortKey],
     cmp_mode: CmpMode,
-    _exec: &dyn Executor,
+    budget: Option<&BudgetPool>,
+    exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<OwnedBatch>, EngineError> {
     if cancel.is_cancelled() {
@@ -1060,7 +1193,22 @@ pub fn sort_batches(
         .iter()
         .map(|c| c.logical_type.clone())
         .collect();
-    let combined = concat_to_owned_batch(batches, &schema);
+    let _budget_guard = if let Some(pool) = budget {
+        let est = estimate_sort_bytes(batches, &schema);
+        if est > 0 {
+            pool.reserve_raw(est)?;
+            Some(SortBudgetGuard {
+                budget: pool,
+                reserved: est,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let combined = concat_to_owned_batch_parallel(batches, &schema, exec);
     if combined.is_empty() {
         return Ok(Vec::new());
     }
@@ -1071,10 +1219,21 @@ pub fn sort_batches(
     Ok(gather_to_owned_batches(&combined, &order))
 }
 
+/// Sorts all rows across `batches` according to `keys` and `cmp_mode`.
+pub fn sort_batches(
+    batches: &[VectorBatch<'_>],
+    keys: &[SortKey],
+    cmp_mode: CmpMode,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    sort_batches_with_budget(batches, keys, cmp_mode, None, exec, cancel)
+}
+
 #[derive(Debug, Clone)]
 struct TopKEntry {
     row: Vec<ScalarValue>,
-    keys: Vec<SortKey>,
+    keys: Arc<[SortKey]>,
     cmp_mode: CmpMode,
 }
 
@@ -1096,7 +1255,7 @@ impl Ord for TopKEntry {
     fn cmp(&self, other: &Self) -> Ordering {
         // Max-heap order: the *worst* element among the top-K sits at the root of BinaryHeap
         // so it can be evicted in O(log K) whenever a strictly better row arrives.
-        for k in &self.keys {
+        for k in self.keys.iter() {
             let ord = cmp_scalars(&self.row[k.col], &other.row[k.col], k, self.cmp_mode);
             if ord != Ordering::Equal {
                 return ord;
@@ -1113,7 +1272,7 @@ impl Ord for TopKEntry {
 #[derive(Debug, Clone)]
 pub struct TopKCollector {
     schema: Vec<LogicalType>,
-    keys: Vec<SortKey>,
+    keys: Arc<[SortKey]>,
     limit: usize,
     cmp_mode: CmpMode,
     heap: BinaryHeap<TopKEntry>,
@@ -1144,7 +1303,7 @@ impl TopKCollector {
             .collect();
         Ok(Self {
             schema: flat_schema,
-            keys,
+            keys: Arc::from(keys),
             limit,
             cmp_mode,
             heap: BinaryHeap::with_capacity(limit.min(4096) + 1),
@@ -1157,7 +1316,7 @@ impl TopKCollector {
             return Ok(());
         }
         let n_cols = batch.columns.len();
-        for k in &self.keys {
+        for k in self.keys.iter() {
             if k.col >= n_cols {
                 return Err(EngineError::ColumnOutOfBounds {
                     index: k.col,
@@ -1173,7 +1332,7 @@ impl TopKCollector {
                 && let Some(worst) = self.heap.peek()
             {
                 let mut ord = Ordering::Equal;
-                for k in &self.keys {
+                for k in self.keys.iter() {
                     ord = cmp_col_row_vs_scalar(
                         &batch.columns[k.col],
                         &batch.buffers,
@@ -1198,7 +1357,7 @@ impl TopKCollector {
             }
             let entry = TopKEntry {
                 row,
-                keys: self.keys.clone(),
+                keys: Arc::clone(&self.keys),
                 cmp_mode: self.cmp_mode,
             };
             if self.heap.len() < self.limit {
@@ -1366,5 +1525,82 @@ mod tests {
             }
         }
         assert_eq!(top_rows, all_rows[..15]);
+    }
+
+    #[test]
+    fn cmp_scalars_cross_type_numerics_are_exact() {
+        let asc = SortKey::asc(0);
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64(2),
+                &ScalarValue::Float64(1.5),
+                &asc,
+                CmpMode::JqTotalOrder
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64(1),
+                &ScalarValue::Float64(1.5),
+                &asc,
+                CmpMode::JqTotalOrder
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64(-1),
+                &ScalarValue::Float64(-1.5),
+                &asc,
+                CmpMode::JqTotalOrder
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64(-2),
+                &ScalarValue::Float64(-1.5),
+                &asc,
+                CmpMode::JqTotalOrder
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64((1i64 << 54) + 1),
+                &ScalarValue::Float64((1i64 << 54) as f64),
+                &asc,
+                CmpMode::JqTotalOrder
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int32(42),
+                &ScalarValue::Int64(42),
+                &asc,
+                CmpMode::Sql3vl
+            ),
+            Ordering::Equal
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int128(i128::MAX),
+                &ScalarValue::Float64(170_141_183_460_469_231_731_687_303_715_884_105_728.0),
+                &asc,
+                CmpMode::Sql3vl
+            ),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_scalars(
+                &ScalarValue::Int64(0),
+                &ScalarValue::Float64(f64::NAN),
+                &asc,
+                CmpMode::Sql3vl
+            ),
+            Ordering::Greater
+        );
     }
 }

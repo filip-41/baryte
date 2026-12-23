@@ -945,4 +945,48 @@ mod tests {
         assert_eq!(par_tape.nodes(), ref_tape.nodes());
         assert_eq!(par_tape.root_close(), ref_tape.root_close());
     }
+
+    #[test]
+    fn parallel_giant_number_leading_zero_after_minus_rejected() {
+        use crate::host::{InlineExecutor, NeverCancel};
+
+        let opts = ParseOptions::default();
+        let exec = InlineExecutor;
+        // Place `-` at byte 63 (the final byte of chunk 0 for chunk_size = 64) so chunk 1 is
+        // an all-scalar, all-digits chunk starting with `0` (e.g. `05...` or `050...`).
+        for &(tail, expect_ok) in &[
+            (&b"05"[..], false),
+            (&b"050"[..], false),
+            (&b"0"[..], true),
+            (&b"0.5"[..], true),
+        ] {
+            let mut doc = alloc::vec![b' '; 63];
+            doc.push(b'-');
+            doc.extend_from_slice(tail);
+            // Make chunk 1 full-length when testing the all_scalar && all_digits fast path.
+            if !expect_ok {
+                doc.resize(64 + 64, b'5');
+            }
+            let serial_ok = validate(&doc).is_ok();
+            assert_eq!(serial_ok, expect_ok, "serial check for tail={tail:?}");
+            for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+                let par_res = validate_parallel_with_tier_and_chunk(
+                    &doc,
+                    opts,
+                    &exec,
+                    &NeverCancel,
+                    tier,
+                    64,
+                );
+                assert_eq!(
+                    par_res.is_ok(),
+                    serial_ok,
+                    "parallel mismatch on tier={tier:?} tail={tail:?}"
+                );
+                if !expect_ok {
+                    assert_eq!(par_res.unwrap_err().kind, ParseErrorKind::InvalidNumber);
+                }
+            }
+        }
+    }
 }

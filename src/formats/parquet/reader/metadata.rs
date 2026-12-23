@@ -1,11 +1,12 @@
 //! Parquet footer parsing, flat schema resolution, Page Index loading, and coalesced `ReadAt`
 //! byte-range fetching.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::host::ReadAt;
-use crate::model::columnar::{LogicalType, TimeUnit};
+use crate::model::columnar::{BudgetAccount, LogicalType, TimeUnit, TrackedBuf};
 
 use super::super::ParquetError;
 use super::super::prune::{ColumnMeta, RowRange};
@@ -24,7 +25,7 @@ const COALESCE_GAP_BYTES: u64 = 64 * 1024;
 #[derive(Debug)]
 pub(super) struct FetchedSpan {
     pub(super) start: u64,
-    pub(super) data: Vec<u8>,
+    pub(super) data: TrackedBuf,
 }
 
 pub(super) struct MorselBytes<'a> {
@@ -59,7 +60,7 @@ impl<'a> MorselBytes<'a> {
         if end > span.data.len() {
             return Err(ParquetError::Corrupt("page exceeds fetched span"));
         }
-        Ok(&span.data[rel..])
+        Ok(&span.data.as_slice()[rel..])
     }
 
     pub(super) fn exact_at(&self, offset: u64, len: usize) -> Result<&'a [u8], ParquetError> {
@@ -410,10 +411,22 @@ pub(super) fn ranges_overlap(ranges: &[RowRange], start: u64, end: u64) -> bool 
 pub(super) fn fetch_coalesced_ranges(
     reader: &dyn ReadAt,
     ranges: &mut [(u64, u64)],
+    max_page_bytes: usize,
+    budget: &Option<Arc<dyn BudgetAccount>>,
 ) -> Result<Vec<FetchedSpan>, ParquetError> {
     if ranges.is_empty() {
         return Ok(Vec::new());
     }
+    let file_len = reader.len();
+    for &(_, e) in ranges.iter() {
+        if e > file_len {
+            return Err(ParquetError::Corrupt(
+                "coalesced fetch range exceeds file length",
+            ));
+        }
+    }
+    let max_span = max_page_bytes.max(16 * 1024 * 1024) as u64;
+
     ranges.sort_unstable_by_key(|&(s, e)| (s, e));
     let mut merged: Vec<(u64, u64)> = Vec::new();
     for &(s, e) in ranges.iter() {
@@ -422,6 +435,7 @@ pub(super) fn fetch_coalesced_ranges(
         }
         if let Some(last) = merged.last_mut()
             && s <= last.1.saturating_add(COALESCE_GAP_BYTES)
+            && e.max(last.1).saturating_sub(last.0) <= max_span
         {
             last.1 = last.1.max(e);
         } else {
@@ -431,13 +445,52 @@ pub(super) fn fetch_coalesced_ranges(
 
     let mut spans = Vec::with_capacity(merged.len());
     for (s, e) in merged {
-        let len = usize::try_from(e - s).map_err(|_| ParquetError::OutOfMemory)?;
+        let span_u64 = e - s;
+        if span_u64 > max_span {
+            return Err(ParquetError::OutOfMemory);
+        }
+        let len = usize::try_from(span_u64).map_err(|_| ParquetError::OutOfMemory)?;
+        if let Some(acct) = budget
+            && !acct.try_reserve(len)
+        {
+            return Err(ParquetError::OutOfMemory);
+        }
         let mut data = Vec::new();
-        data.try_reserve_exact(len)
-            .map_err(|_| ParquetError::OutOfMemory)?;
+        if data.try_reserve_exact(len).is_err() {
+            if let Some(acct) = budget {
+                acct.release(len);
+            }
+            return Err(ParquetError::OutOfMemory);
+        }
         data.resize(len, 0);
-        reader.read_exact_at(s, &mut data)?;
-        spans.push(FetchedSpan { start: s, data });
+        if let Err(err) = reader.read_exact_at(s, &mut data) {
+            if let Some(acct) = budget {
+                acct.release(len);
+            }
+            return Err(err.into());
+        }
+        let tracked = match budget {
+            Some(acct) => TrackedBuf::with_budget(data, len, Arc::clone(acct)),
+            None => TrackedBuf::new(data),
+        };
+        spans.push(FetchedSpan {
+            start: s,
+            data: tracked,
+        });
     }
     Ok(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::OwnedReadAt;
+
+    #[test]
+    fn coalesced_fetch_rejects_range_past_file_end() {
+        let reader = OwnedReadAt::from_vec(vec![0u8; 64]);
+        let mut ranges = vec![(0u64, 128u64)];
+        let err = fetch_coalesced_ranges(&reader, &mut ranges, 1024 * 1024, &None).unwrap_err();
+        assert!(matches!(err, ParquetError::Corrupt(_)));
+    }
 }

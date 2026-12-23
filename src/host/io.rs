@@ -410,7 +410,7 @@ impl SpillIo for MemSpillIo {
 #[cfg(feature = "std")]
 struct TempSpillFile {
     path: std::path::PathBuf,
-    file: std::fs::File,
+    file: Option<std::fs::File>,
     len: u64,
 }
 
@@ -589,7 +589,14 @@ impl SpillIo for TempSpillIo {
             .create_new(true)
             .open(&path)?;
         self.files.with(|map| {
-            map.insert(id, TempSpillFile { path, file, len: 0 });
+            map.insert(
+                id,
+                TempSpillFile {
+                    path,
+                    file: Some(file),
+                    len: 0,
+                },
+            );
         });
         Ok(SpillHandle(id))
     }
@@ -608,7 +615,8 @@ impl SpillIo for TempSpillIo {
                     return Err(IoError::SpillLimitExceeded);
                 }
             }
-            file_write_all_at(&mut entry.file, offset, data)?;
+            let file = entry.file.as_mut().ok_or(IoError::Other)?;
+            file_write_all_at(file, offset, data)?;
             if delta > 0 {
                 entry.len = new_end;
                 self.used_bytes.fetch_add(delta, Ordering::Release);
@@ -631,21 +639,35 @@ impl SpillIo for TempSpillIo {
             if end > entry.len {
                 return Err(IoError::UnexpectedEof);
             }
-            file_read_exact_at(&mut entry.file, offset, buf)
+            let file = entry.file.as_mut().ok_or(IoError::Other)?;
+            file_read_exact_at(file, offset, buf)
         })
     }
 
     fn remove(&self, handle: SpillHandle) -> Result<(), IoError> {
-        let entry = self
+        let mut entry = self
             .files
             .with(|map| map.remove(&handle.0))
             .ok_or(IoError::NotFound)?;
-        let len = entry.len;
-        let path = entry.path;
-        drop(entry.file);
-        let res = std::fs::remove_file(&path);
-        self.used_bytes.fetch_sub(len, Ordering::Release);
-        res.map_err(IoError::from)
+        // Close the OS handle before unlinking (required on Windows).
+        entry.file = None;
+        match std::fs::remove_file(&entry.path) {
+            Ok(()) => {
+                self.used_bytes.fetch_sub(entry.len, Ordering::Release);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.used_bytes.fetch_sub(entry.len, Ordering::Release);
+                Err(IoError::from(err))
+            }
+            Err(err) => {
+                // Re-insert so `used_bytes` and Drop cleanup stay accurate.
+                self.files.with(|map| {
+                    map.insert(handle.0, entry);
+                });
+                Err(IoError::from(err))
+            }
+        }
     }
 
     #[inline]

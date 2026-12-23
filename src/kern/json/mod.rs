@@ -694,6 +694,27 @@ pub(crate) fn scan_parallel_chunk_with_tier<const BUILD: bool>(
     out_masks: &mut [MaybeUninit<BlockMasks>],
     out_bs_ctrl_bits: &mut [u64],
 ) -> ChunkSummary {
+    assert!(
+        chunk_start <= chunk_end && chunk_end <= src.len(),
+        "scan_parallel_chunk_with_tier: chunk bounds {chunk_start}..{chunk_end} out of range for len {}",
+        src.len()
+    );
+    assert!(
+        doc_start <= chunk_start,
+        "scan_parallel_chunk_with_tier: doc_start ({doc_start}) exceeds chunk_start ({chunk_start})"
+    );
+    let num_blocks = (chunk_end - chunk_start).div_ceil(64);
+    let num_bs_words = num_blocks.div_ceil(64);
+    assert_eq!(
+        out_masks.len(),
+        num_blocks,
+        "scan_parallel_chunk_with_tier: out_masks length mismatch"
+    );
+    assert_eq!(
+        out_bs_ctrl_bits.len(),
+        num_bs_words,
+        "scan_parallel_chunk_with_tier: out_bs_ctrl_bits length mismatch"
+    );
     call_tier_kernel!(
         tier.clamp_supported(),
         scan_parallel_chunk::<BUILD>(

@@ -567,6 +567,10 @@ unsafe fn run_open_run<S: DemandSink>(
             );
         }
         let (regs, act, done) = sink.open_array_run(regs, p.offset_from(base) as u64, count);
+        assert!(
+            done >= 1 && done <= count,
+            "DemandSink::open_array_run returned out-of-range done={done} for count={count}"
+        );
         if act == SinkAction::Abort {
             return (p.add(done - 1), pack_dk(depth + done, false), regs, act);
         }
@@ -614,6 +618,10 @@ unsafe fn run_close_run<S: DemandSink>(
             if run > 0 {
                 let (r2, act, done) =
                     sink.close_array_run(regs, cur_p.offset_from(base) as u64, run);
+                assert!(
+                    done <= run && done <= depth,
+                    "DemandSink::close_array_run returned out-of-range done={done} for run={run}, depth={depth}"
+                );
                 regs = r2;
                 cur_p = cur_p.add(done);
                 depth -= done;
@@ -624,7 +632,12 @@ unsafe fn run_close_run<S: DemandSink>(
             }
         }
 
+        let mut can_step = true;
         let (regs, act) = sink.close_inline_run(regs, || {
+            assert!(
+                can_step && depth > 0 && cur_p < end,
+                "DemandSink::close_inline_run stepped past available closes"
+            );
             let off = cur_p.offset_from(base) as u64;
             let is_obj = is_obj_close(close_ch);
             let kind = if is_obj {
@@ -639,6 +652,7 @@ unsafe fn run_close_run<S: DemandSink>(
             }
             close_ch = stacks.stack.get_unchecked(depth).assume_init();
             let more = depth > 0 && cur_p < end && *cur_p == close_ch;
+            can_step = more;
             (off, kind, more)
         });
         (cur_p, dk_from_parent(depth, close_ch), m, regs, act)

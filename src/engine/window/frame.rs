@@ -51,6 +51,7 @@ pub(super) fn compute_peer_bounds(
     batch: &OwnedBatch,
     order: &[u32],
     order_by: &[SortKey],
+    cmp_mode: CmpMode,
 ) -> (Vec<usize>, Vec<usize>) {
     let n = order.len();
     if n == 0 {
@@ -70,7 +71,7 @@ pub(super) fn compute_peer_bounds(
                 order[i] as usize,
                 order[j] as usize,
                 order_by,
-                CmpMode::Sql3vl,
+                cmp_mode,
             ) == Ordering::Equal
         {
             j += 1;
@@ -85,17 +86,183 @@ pub(super) fn compute_peer_bounds(
 }
 
 #[inline]
+fn order_val_as_i128(col: &ColumnVector, row: usize) -> Option<i128> {
+    if col_row_is_null(col, row) {
+        return None;
+    }
+    match &col.data {
+        ColumnData::FlatI32(v) => Some(i128::from(v[row])),
+        ColumnData::FlatI64(v) => Some(i128::from(v[row])),
+        ColumnData::FlatI128(v) => Some(v[row]),
+        _ => None,
+    }
+}
+
+#[inline]
 fn order_val_as_f64(col: &ColumnVector, row: usize) -> Option<f64> {
     if col_row_is_null(col, row) {
         return None;
     }
     match &col.data {
-        ColumnData::FlatI32(v) => Some(f64::from(v[row])),
-        ColumnData::FlatI64(v) => Some(v[row] as f64),
-        ColumnData::FlatI128(v) => Some(v[row] as f64),
         ColumnData::FlatF64(v) => Some(v[row]),
         _ => None,
     }
+}
+
+fn compute_range_bounds_i128(
+    vals: &[Option<i128>],
+    desc: bool,
+    frame: WindowFrame,
+    peer_start: &[usize],
+    peer_end: &[usize],
+) -> Vec<(usize, usize)> {
+    let n = vals.len();
+    let mut bounds = Vec::with_capacity(n);
+    let mut lo_ptr = 0usize;
+    let mut hi_ptr = 0usize;
+
+    for i in 0..n {
+        let Some(cur) = vals[i] else {
+            let lo = match frame.start {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::UnboundedFollowing => peer_start[n - 1],
+                _ => peer_start[i],
+            };
+            let hi = match frame.end {
+                FrameBound::UnboundedPreceding => peer_end[0],
+                FrameBound::UnboundedFollowing => n - 1,
+                _ => peer_end[i],
+            };
+            bounds.push(if lo > hi { (1, 0) } else { (lo, hi) });
+            continue;
+        };
+
+        let lo = match frame.start {
+            FrameBound::UnboundedPreceding => 0,
+            FrameBound::UnboundedFollowing => n - 1,
+            FrameBound::CurrentRow => peer_start[i],
+            FrameBound::Preceding(k) => {
+                let target = if desc {
+                    cur.saturating_add(i128::from(k))
+                } else {
+                    cur.saturating_sub(i128::from(k))
+                };
+                while lo_ptr < n {
+                    match vals[lo_ptr] {
+                        Some(v) => {
+                            let before = if desc { v > target } else { v < target };
+                            if before {
+                                lo_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => {
+                            if lo_ptr < i {
+                                lo_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                lo_ptr
+            }
+            FrameBound::Following(k) => {
+                let target = if desc {
+                    cur.saturating_sub(i128::from(k))
+                } else {
+                    cur.saturating_add(i128::from(k))
+                };
+                while lo_ptr < n {
+                    match vals[lo_ptr] {
+                        Some(v) => {
+                            let before = if desc { v > target } else { v < target };
+                            if before {
+                                lo_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => {
+                            if lo_ptr < i {
+                                lo_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                lo_ptr
+            }
+        };
+
+        let hi_opt: Option<usize> = match frame.end {
+            FrameBound::UnboundedFollowing => Some(n - 1),
+            FrameBound::UnboundedPreceding => Some(0),
+            FrameBound::CurrentRow => Some(peer_end[i]),
+            FrameBound::Preceding(k) => {
+                let target = if desc {
+                    cur.saturating_add(i128::from(k))
+                } else {
+                    cur.saturating_sub(i128::from(k))
+                };
+                while hi_ptr < n {
+                    match vals[hi_ptr] {
+                        Some(v) => {
+                            let within = if desc { v >= target } else { v <= target };
+                            if within {
+                                hi_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => {
+                            if hi_ptr < i {
+                                hi_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                hi_ptr.checked_sub(1)
+            }
+            FrameBound::Following(k) => {
+                let target = if desc {
+                    cur.saturating_sub(i128::from(k))
+                } else {
+                    cur.saturating_add(i128::from(k))
+                };
+                while hi_ptr < n {
+                    match vals[hi_ptr] {
+                        Some(v) => {
+                            let within = if desc { v >= target } else { v <= target };
+                            if within {
+                                hi_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        None => {
+                            if hi_ptr < i {
+                                hi_ptr += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+                hi_ptr.checked_sub(1)
+            }
+        };
+
+        match hi_opt {
+            Some(hi) if lo <= hi && hi < n => bounds.push((lo, hi)),
+            _ => bounds.push((1, 0)),
+        }
+    }
+    bounds
 }
 
 /// Computes inclusive `[lo, hi]` window frame bounds for every row `i` in `0..order.len()`.
@@ -186,6 +353,24 @@ pub(super) fn compute_frame_bounds(
             let key = order_by[0];
             let col = &batch.columns[key.col];
             let desc = key.descending;
+
+            match &col.data {
+                ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_) => {
+                    let vals: Vec<Option<i128>> = order
+                        .iter()
+                        .map(|&r| order_val_as_i128(col, r as usize))
+                        .collect();
+                    return Ok(compute_range_bounds_i128(
+                        &vals, desc, frame, peer_start, peer_end,
+                    ));
+                }
+                ColumnData::FlatF64(_) => {}
+                _ => {
+                    return Err(EngineError::InvalidPlan(
+                        "RANGE frame with numeric offset requires a numeric ORDER BY column",
+                    ));
+                }
+            }
 
             let vals: Vec<Option<f64>> = order
                 .iter()

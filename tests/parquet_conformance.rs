@@ -715,7 +715,7 @@ fn build_indexed_parquet_fixture(n_pages: usize, rows_per_page: usize) -> Vec<u8
         ci.field(&mut last, 1, 9); // null_pages
         ci.list_hdr(2, col.locs.len());
         for _ in 0..col.locs.len() {
-            ci.0.push(0);
+            ci.0.push(2); // Thrift Compact CT_BOOL_FALSE = 0x02
         }
         ci.field(&mut last, 2, 9); // min_values
         ci.list_hdr(8, col.mins.len());
@@ -843,73 +843,78 @@ fn build_indexed_parquet_fixture(n_pages: usize, rows_per_page: usize) -> Vec<u8
 fn page_index_between_prunes_over_90_percent_and_matches_duckdb() {
     // 100 sorted pages * 1,000 rows/page = 100,000 rows (~1.6 MiB).
     let bytes = build_indexed_parquet_fixture(100, 1000);
-    let tmp = TempFileGuard::new("page_index_100pages");
-    std::fs::write(tmp.path(), &bytes).unwrap();
 
     // Selective Between hitting only pages 57..=59 (3 out of 100 pages -> 97% pruned!).
-    let lo_ts = 1_000_000_000i64 + 57_500 * 1000;
-    let hi_ts = 1_000_000_000i64 + 59_250 * 1000;
+    let lo_row = 57_500i64;
+    let hi_row = 59_250i64;
+    let lo_ts = 1_000_000_000i64 + lo_row * 1000;
+    let hi_ts = 1_000_000_000i64 + hi_row * 1000;
+    let expected_rows = (hi_row - lo_row + 1) as usize;
+    let expected_sum_ts: i64 = (lo_row..=hi_row).map(|r| 1_000_000_000 + r * 1000).sum();
+    let expected_sum_val: i64 = (lo_row..=hi_row).map(|r| r * 3 + 7).sum();
 
-    // Cross-validate exact rows/count/sum with DuckDB on the exact same file!
+    // Deterministic pure-Rust stury verification (ALWAYS runs in CI, even without DuckDB).
+    let counting = Arc::new(CountingReadAt {
+        inner: OwnedReadAt::from_vec(bytes.clone()),
+        bytes_read: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+    });
+    let reader: Arc<dyn ReadAt> = Arc::clone(&counting) as Arc<dyn ReadAt>;
+
+    let pred = ScanPredicate {
+        col: 0,
+        op: PredicateOp::Between {
+            lo: ScalarValue::Int64(lo_ts),
+            hi: ScalarValue::Int64(hi_ts),
+            lo_inclusive: true,
+            hi_inclusive: true,
+        },
+    };
+    let source = ParquetSource::new(Arc::clone(&reader), None, vec![pred.clone()], None).unwrap();
+    let stats = source.stats();
+    assert_eq!(stats.pages_total, 100);
+    assert_eq!(
+        stats.pages_pruned, 97,
+        "expected 97% page pruning, got {stats:?}"
+    );
+
+    let batches =
+        read_parquet_batches(reader, None, vec![pred], &InlineExecutor, &NeverCancel).unwrap();
+    assert_eq!(total_rows(&batches), expected_rows);
+
+    let mut got_ts = 0i64;
+    let mut got_val = 0i64;
+    for b in &batches {
+        if let (ColumnData::FlatI64(ts), ColumnData::FlatI64(val)) =
+            (&b.columns[0].data, &b.columns[1].data)
+        {
+            got_ts += ts.iter().copied().sum::<i64>();
+            got_val += val.iter().copied().sum::<i64>();
+        }
+    }
+    assert_eq!(got_ts, expected_sum_ts);
+    assert_eq!(got_val, expected_sum_val);
+
+    // Verify coalesced ReadAt read far less than the 1.6 MiB file (only footer + indexes + 3 pages per col!).
+    let bytes_read = counting.bytes_read.load(Ordering::Relaxed);
+    assert!(
+        bytes_read < (bytes.len() as u64) / 4,
+        "expected <25% of file bytes read due to Page Index skip, read {bytes_read} / {}",
+        bytes.len()
+    );
+
+    // Cross-validate exact rows/count/sum with DuckDB on the exact same file when present.
     if duckdb_bin().is_some() {
+        let tmp = TempFileGuard::new("page_index_100pages");
+        std::fs::write(tmp.path(), &bytes).unwrap();
         let p = tmp.path().to_str().unwrap();
         let duck = run_duckdb(&format!(
             "SELECT COUNT(*), SUM(ts), SUM(val) FROM read_parquet('{p}') WHERE ts BETWEEN {lo_ts} AND {hi_ts};"
         ));
         let parts: Vec<&str> = duck.trim().split(',').collect();
-        assert_eq!(parts[0].parse::<usize>().unwrap(), 1751);
-        let expected_sum_ts: i64 = parts[1].parse().unwrap();
-        let expected_sum_val: i64 = parts[2].parse().unwrap();
-
-        let counting = Arc::new(CountingReadAt {
-            inner: OwnedReadAt::from_vec(bytes.clone()),
-            bytes_read: AtomicU64::new(0),
-            calls: AtomicU64::new(0),
-        });
-        let reader: Arc<dyn ReadAt> = Arc::clone(&counting) as Arc<dyn ReadAt>;
-
-        let pred = ScanPredicate {
-            col: 0,
-            op: PredicateOp::Between {
-                lo: ScalarValue::Int64(lo_ts),
-                hi: ScalarValue::Int64(hi_ts),
-                lo_inclusive: true,
-                hi_inclusive: true,
-            },
-        };
-        let source =
-            ParquetSource::new(Arc::clone(&reader), None, vec![pred.clone()], None).unwrap();
-        let stats = source.stats();
-        assert_eq!(stats.pages_total, 100);
-        assert_eq!(
-            stats.pages_pruned, 97,
-            "expected 97% page pruning, got {stats:?}"
-        );
-
-        let batches =
-            read_parquet_batches(reader, None, vec![pred], &InlineExecutor, &NeverCancel).unwrap();
-        assert_eq!(total_rows(&batches), 1751);
-
-        let mut got_ts = 0i64;
-        let mut got_val = 0i64;
-        for b in &batches {
-            if let (ColumnData::FlatI64(ts), ColumnData::FlatI64(val)) =
-                (&b.columns[0].data, &b.columns[1].data)
-            {
-                got_ts += ts.iter().copied().sum::<i64>();
-                got_val += val.iter().copied().sum::<i64>();
-            }
-        }
-        assert_eq!(got_ts, expected_sum_ts);
-        assert_eq!(got_val, expected_sum_val);
-
-        // Verify coalesced ReadAt read far less than the 1.6 MiB file (only footer + indexes + 3 pages per col!).
-        let bytes_read = counting.bytes_read.load(Ordering::Relaxed);
-        assert!(
-            bytes_read < (bytes.len() as u64) / 4,
-            "expected <25% of file bytes read due to Page Index skip, read {bytes_read} / {}",
-            bytes.len()
-        );
+        assert_eq!(parts[0].parse::<usize>().unwrap(), expected_rows);
+        assert_eq!(parts[1].parse::<i64>().unwrap(), expected_sum_ts);
+        assert_eq!(parts[2].parse::<i64>().unwrap(), expected_sum_val);
     }
 }
 

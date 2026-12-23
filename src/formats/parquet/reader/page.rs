@@ -178,6 +178,26 @@ pub(super) fn page_encoding(hdr: &PageHeader) -> Result<Encoding, ParquetError> 
     }
 }
 
+/// Validates a `FixedLenByteArray` column's positive `type_length`, optionally enforcing an upper
+/// bound (such as 16 bytes for `Decimal`).
+fn require_flba_len(meta: &ColumnMeta, max_len: Option<usize>) -> Result<usize, ParquetError> {
+    let raw = meta.type_length.ok_or(ParquetError::Corrupt(
+        "missing FixedLenByteArray type_length",
+    ))?;
+    let tl = usize::try_from(raw)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or(ParquetError::Corrupt(
+            "invalid FixedLenByteArray type_length",
+        ))?;
+    if max_len.is_some_and(|max| tl > max) {
+        return Err(ParquetError::Corrupt(
+            "FixedLenByteArray type_length exceeds maximum",
+        ));
+    }
+    Ok(tl)
+}
+
 /// Validates that `num_values` declared in a `PLAIN` dictionary page fits within `payload_len`
 /// bytes and `max_page_bytes` before allocating output storage.
 fn validate_plain_dict_count(
@@ -198,8 +218,8 @@ fn validate_plain_dict_count(
             .checked_mul(8)
             .ok_or(ParquetError::Corrupt("dictionary num_values overflow"))?,
         PhysicalType::FixedLenByteArray => {
-            let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                .map_err(|_| ParquetError::Corrupt("invalid dictionary type_length"))?;
+            let max_len = matches!(meta.logical_type, LogicalType::Decimal { .. }).then_some(16);
+            let tl = require_flba_len(meta, max_len)?;
             num_values
                 .checked_mul(tl)
                 .ok_or(ParquetError::Corrupt("dictionary num_values overflow"))?
@@ -627,11 +647,11 @@ pub(super) fn open_data_page(
             } else {
                 let mut dec = DeltaBinaryPackedDecoder::new(values_slice)?;
                 let count = dec.remaining_values();
-                if count > max_page_bytes {
+                if count.saturating_mul(core::mem::size_of::<i64>()) > max_page_bytes {
                     return Err(ParquetError::OutOfMemory);
                 }
                 let mut v = Vec::new();
-                v.try_reserve_exact(count)
+                v.try_reserve_exact(count.min(4096))
                     .map_err(|_| ParquetError::OutOfMemory)?;
                 dec.read_i64(count, &mut v)?;
                 v
@@ -644,7 +664,8 @@ pub(super) fn open_data_page(
                     "DELTA_LENGTH_BYTE_ARRAY is only supported for BYTE_ARRAY",
                 ));
             }
-            let st = DeltaLengthByteArrayState::new(page_buf.as_slice(), values_start)?;
+            let st =
+                DeltaLengthByteArrayState::new(page_buf.as_slice(), values_start, max_page_bytes)?;
             ActivePageValues::DeltaLengthByteArray(st)
         }
         Encoding::DeltaByteArray => {
@@ -854,8 +875,7 @@ pub(super) fn skip_rows_in_page(
                     *byte_pos += dec.byte_pos();
                 }
                 PhysicalType::FixedLenByteArray => {
-                    let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                        .map_err(|_| ParquetError::Corrupt("invalid type_length"))?;
+                    let tl = require_flba_len(meta, None)?;
                     dec.skip_fixed(non_null, tl)?;
                     *byte_pos += dec.byte_pos();
                 }
@@ -941,8 +961,7 @@ fn decode_plain_non_null(
         ColumnData::FlatI32(v) => match meta.physical_type {
             PhysicalType::Int32 => dec.read_i32(n, v)?,
             PhysicalType::FixedLenByteArray => {
-                let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                    .map_err(|_| ParquetError::Corrupt("invalid decimal type_length"))?;
+                let tl = require_flba_len(meta, Some(16))?;
                 dec.read_fixed_decimal_i32(n, tl, v)?;
             }
             _ => {
@@ -955,8 +974,7 @@ fn decode_plain_non_null(
             PhysicalType::Int64 => dec.read_i64(n, v)?,
             PhysicalType::Int32 if meta.is_uint32 => dec.read_u32_as_i64(n, v)?,
             PhysicalType::FixedLenByteArray => {
-                let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                    .map_err(|_| ParquetError::Corrupt("invalid decimal type_length"))?;
+                let tl = require_flba_len(meta, Some(16))?;
                 dec.read_fixed_decimal_i64(n, tl, v)?;
             }
             _ => {
@@ -966,8 +984,7 @@ fn decode_plain_non_null(
             }
         },
         ColumnData::FlatI128(v) => {
-            let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                .map_err(|_| ParquetError::Corrupt("invalid decimal128 type_length"))?;
+            let tl = require_flba_len(meta, Some(16))?;
             dec.read_fixed_decimal_i128(n, tl, v)?;
         }
         ColumnData::FlatF64(v) => match meta.physical_type {
@@ -984,8 +1001,7 @@ fn decode_plain_non_null(
                 let _ = dec.read_byte_array_views(n, base_offset, buf_idx, v)?;
             }
             PhysicalType::FixedLenByteArray => {
-                let tl = usize::try_from(meta.type_length.unwrap_or(0))
-                    .map_err(|_| ParquetError::Corrupt("invalid fixed type_length"))?;
+                let tl = require_flba_len(meta, None)?;
                 let _ = dec.read_fixed_len_views(n, tl, base_offset, buf_idx, v)?;
             }
             _ => {
@@ -1328,4 +1344,69 @@ pub(super) fn decode_page_values_chunk(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::string::String;
+
+    fn flba_meta(logical_type: LogicalType, type_length: Option<i32>) -> ColumnMeta {
+        ColumnMeta {
+            name: String::from("c"),
+            file_col_idx: 0,
+            physical_type: PhysicalType::FixedLenByteArray,
+            logical_type,
+            type_length,
+            max_def_level: 0,
+            is_uint32: false,
+            is_uint64: false,
+        }
+    }
+
+    #[test]
+    fn flba_zero_missing_and_oversized_decimal_rejected_without_panic() {
+        let zero = flba_meta(LogicalType::Binary, Some(0));
+        let none = flba_meta(LogicalType::Binary, None);
+        let big_dec = flba_meta(
+            LogicalType::Decimal {
+                precision: 20,
+                scale: 2,
+            },
+            Some(20),
+        );
+
+        assert!(matches!(
+            validate_plain_dict_count(&zero, 4, 16, 1024),
+            Err(ParquetError::Corrupt(_))
+        ));
+        assert!(matches!(
+            validate_plain_dict_count(&none, 4, 16, 1024),
+            Err(ParquetError::Corrupt(_))
+        ));
+        assert!(matches!(
+            validate_plain_dict_count(&big_dec, 1, 20, 1024),
+            Err(ParquetError::Corrupt(_))
+        ));
+
+        let mut col = ColumnVector::new_empty(
+            LogicalType::Decimal {
+                precision: 12,
+                scale: 2,
+            },
+            4,
+        );
+        let zero_dec = flba_meta(
+            LogicalType::Decimal {
+                precision: 12,
+                scale: 2,
+            },
+            Some(0),
+        );
+        let mut plain = PlainDecoder::new(&[0u8; 16]);
+        assert!(matches!(
+            decode_plain_non_null(&zero_dec, &mut plain, 2, 0, 0, &mut col),
+            Err(ParquetError::Corrupt(_))
+        ));
+    }
 }

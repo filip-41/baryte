@@ -161,6 +161,84 @@ pub const fn i32_to_sortable_u32(v: i32) -> u32 {
     (v as u32) ^ (1u32 << 31)
 }
 
+/// Seeded 64-bit hash of a signed 128-bit integer.
+#[inline]
+#[must_use]
+pub const fn hash_i128(v: i128, seed: u64) -> u64 {
+    let lo = hash_i64(v as i64, seed);
+    let hi = hash_i64((v >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
+    mix64(lo ^ hi.rotate_left(17))
+}
+
+/// Seeded 64-bit hash of a `NULL` key value.
+#[inline]
+#[must_use]
+pub const fn hash_null_key(seed: u64) -> u64 {
+    mix64(seed ^ 0x9e37_79b9_7f4a_7c15)
+}
+
+/// Maps an `f64` to an order-preserving `u64` key for `MIN`/`MAX` aggregation matching DuckDB
+/// (`-inf < finite < +inf < NaN`, with `-0.0 == +0.0`).
+#[inline(always)]
+#[must_use]
+pub const fn f64_to_minmax_u64(v: f64) -> u64 {
+    if v.is_nan() {
+        u64::MAX
+    } else {
+        f64_to_sortable_u64(v)
+    }
+}
+
+/// Seeded 64-bit hash of a [`super::ScalarValue`].
+#[inline]
+#[must_use]
+pub fn hash_scalar(val: &super::ScalarValue, seed: u64) -> u64 {
+    match val {
+        super::ScalarValue::Null => hash_null_key(seed),
+        super::ScalarValue::Bool(b) => hash_i64(i64::from(*b), seed),
+        super::ScalarValue::Int32(v) => hash_i64(i64::from(*v), seed),
+        super::ScalarValue::Int64(v) => hash_i64(*v, seed),
+        super::ScalarValue::Int128(v) => hash_i128(*v, seed),
+        super::ScalarValue::Float64(v) => hash_f64(*v, seed),
+        super::ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
+        super::ScalarValue::Binary(b) => hash_bytes(b.as_slice(), seed),
+    }
+}
+
+/// Seeded 64-bit hash of one row inside a [`super::ColumnVector`].
+#[inline]
+#[must_use]
+pub fn hash_col_row(
+    col: &super::ColumnVector,
+    bufs: &[super::BufferBacking<'_>],
+    row: usize,
+    seed: u64,
+) -> u64 {
+    let is_null = col.validity.as_ref().is_some_and(|bm| !bm.is_valid(row))
+        || matches!(
+            col.data,
+            super::ColumnData::Constant {
+                value: super::ScalarValue::Null,
+                ..
+            }
+        );
+    if is_null {
+        return hash_null_key(seed);
+    }
+    match &col.data {
+        super::ColumnData::FlatI32(v) => hash_i64(i64::from(v[row]), seed),
+        super::ColumnData::FlatI64(v) => hash_i64(v[row], seed),
+        super::ColumnData::FlatI128(v) => hash_i128(v[row], seed),
+        super::ColumnData::FlatF64(v) => hash_f64(v[row], seed),
+        super::ColumnData::FlatBool(v) => hash_i64(i64::from(v[row] != 0), seed),
+        super::ColumnData::StringView(v) => hash_string_view(v[row], bufs, seed),
+        super::ColumnData::Dictionary { keys, values } => {
+            hash_col_row(values, bufs, keys[row] as usize, seed)
+        }
+        super::ColumnData::Constant { value, .. } => hash_scalar(value, seed),
+    }
+}
+
 /// Seeded 64-bit hash of an `f64` using canonical total-order normalization (`-0.0 == +0.0`,
 /// all `NaN` bit patterns hash identically).
 #[inline]

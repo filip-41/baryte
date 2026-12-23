@@ -42,8 +42,11 @@ fn count_live_view_bytes(col: &ColumnVector, sel: Option<&[u32]>, raw_len: usize
                 Some(indices) => {
                     for &r in indices {
                         let idx = r as usize;
-                        if col.is_valid(idx) && !views[idx].is_inline() {
-                            live = live.saturating_add(views[idx].len());
+                        if let Some(sv) = views.get(idx)
+                            && col.is_valid(idx)
+                            && !sv.is_inline()
+                        {
+                            live = live.saturating_add(sv.len());
                         }
                     }
                 }
@@ -81,6 +84,22 @@ fn pack_one_view<'src>(
     let offset = u32::try_from(cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
     cur_buf.extend_from_slice(bytes);
     sv.with_loc(buf_idx, offset)
+}
+
+fn clear_non_inline_views(col: &mut ColumnVector) {
+    match &mut col.data {
+        ColumnData::StringView(views) => {
+            for sv in views.iter_mut() {
+                if !sv.is_inline() {
+                    *sv = StringView::EMPTY;
+                }
+            }
+        }
+        ColumnData::Dictionary { values, .. } => {
+            clear_non_inline_views(values);
+        }
+        _ => {}
+    }
 }
 
 fn rewrite_column_views<'src>(
@@ -233,13 +252,7 @@ impl<'src> VectorBatch<'src> {
         }
         if live_bytes == 0 {
             for col in &mut self.columns {
-                rewrite_column_views(
-                    col,
-                    sel_slice,
-                    &self.buffers,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                );
+                clear_non_inline_views(col);
             }
             self.buffers.clear();
             return true;

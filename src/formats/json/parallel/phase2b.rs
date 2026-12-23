@@ -233,7 +233,21 @@ impl Phase2bState {
         if plan.all_scalar {
             if plan.all_digits {
                 gn.dfa_state = match gn.dfa_state {
-                    NumDfaState::AfterMinus | NumDfaState::IntDigits => NumDfaState::IntDigits,
+                    NumDfaState::AfterMinus => {
+                        let len = plan.end - plan.start;
+                        if len > 0 && src[plan.start] == b'0' {
+                            if len > 1 {
+                                return Err(ParseError::new(
+                                    plan.start + 1,
+                                    ParseErrorKind::InvalidNumber,
+                                ));
+                            }
+                            NumDfaState::AfterZero
+                        } else {
+                            NumDfaState::IntDigits
+                        }
+                    }
+                    NumDfaState::IntDigits => NumDfaState::IntDigits,
                     NumDfaState::AfterDot | NumDfaState::FracDigits => NumDfaState::FracDigits,
                     NumDfaState::AfterExp | NumDfaState::AfterExpSign | NumDfaState::ExpDigits => {
                         NumDfaState::ExpDigits

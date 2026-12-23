@@ -709,15 +709,15 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
          ORDER BY part_k, ord_k, row_id;"
     ));
 
-    let spec_rows = WindowSpec {
-        partition_by: vec![0],
-        order_by: vec![SortKey::asc(1), SortKey::asc(2)],
-        frame: WindowFrame {
+    let spec_rows = WindowSpec::new(
+        vec![0],
+        vec![SortKey::asc(1), SortKey::asc(2)],
+        WindowFrame {
             kind: FrameKind::Rows,
             start: FrameBound::Preceding(10),
             end: FrameBound::CurrentRow,
         },
-        funcs: vec![
+        vec![
             WindowOp::RowNumber,
             WindowOp::Rank,
             WindowOp::DenseRank,
@@ -736,7 +736,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             WindowOp::Min(3),
             WindowOp::Max(3),
         ],
-    };
+    );
 
     let pipe_rows = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_rows));
     let clock = MonotonicClock::new();
@@ -835,21 +835,21 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
          FROM read_parquet('{pq_path}')
          ORDER BY part_k, ord_k, row_id;"
     ));
-    let spec_range = WindowSpec {
-        partition_by: vec![0],
-        order_by: vec![SortKey::asc(1)],
-        frame: WindowFrame {
+    let spec_range = WindowSpec::new(
+        vec![0],
+        vec![SortKey::asc(1)],
+        WindowFrame {
             kind: FrameKind::Range,
             start: FrameBound::Preceding(3),
             end: FrameBound::CurrentRow,
         },
-        funcs: vec![
+        vec![
             WindowOp::Rank,
             WindowOp::DenseRank,
             WindowOp::Sum(2),
             WindowOp::Count(3),
         ],
-    };
+    );
     let pipe_range = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_range));
     let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
     let src = ParquetMorselSource::new(ParquetSource::new(reader, None, Vec::new(), None).unwrap());
@@ -918,11 +918,11 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             end: FrameBound::CurrentRow,
         },
     ] {
-        let spec_single = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
+        let spec_single = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
             frame,
-            funcs: vec![
+            vec![
                 WindowOp::RowNumber,
                 WindowOp::Sum(1),
                 WindowOp::Avg(1),
@@ -934,7 +934,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
                     default: Some(ScalarValue::Float64(-1.0)),
                 },
             ],
-        };
+        );
         let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_single));
 
         let r1: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(big_pq.path()).unwrap());
@@ -1176,4 +1176,657 @@ fn shared_budget_pool_between_parquet_source_and_hash_aggregate() {
         Err(ParquetError::OutOfMemory)
     );
     assert_eq!(tiny.used(), 0);
+}
+
+// ============================================================================
+// Pure-Rust deterministic CI conformance suite (runs unconditionally without DuckDB!)
+// ============================================================================
+
+struct MinimalThriftWriter(Vec<u8>);
+
+impl MinimalThriftWriter {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn uleb(&mut self, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            self.0.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+    fn zigzag_i32(&mut self, v: i32) {
+        self.uleb(((v << 1) ^ (v >> 31)) as u32 as u64);
+    }
+    fn zigzag_i64(&mut self, v: i64) {
+        self.uleb(((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn field(&mut self, last: &mut i16, id: i16, ty: u8) {
+        let delta = id - *last;
+        assert!(delta > 0 && delta <= 15);
+        self.0.push(((delta as u8) << 4) | (ty & 0x0F));
+        *last = id;
+    }
+    fn field_i32(&mut self, last: &mut i16, id: i16, v: i32) {
+        self.field(last, id, 5);
+        self.zigzag_i32(v);
+    }
+    fn field_i64(&mut self, last: &mut i16, id: i16, v: i64) {
+        self.field(last, id, 6);
+        self.zigzag_i64(v);
+    }
+    fn field_bytes(&mut self, last: &mut i16, id: i16, b: &[u8]) {
+        self.field(last, id, 8);
+        self.uleb(b.len() as u64);
+        self.0.extend_from_slice(b);
+    }
+    fn list_hdr(&mut self, elem_ty: u8, len: usize) {
+        if len < 15 {
+            self.0.push(((len as u8) << 4) | (elem_ty & 0x0F));
+        } else {
+            self.0.push(0xF0 | (elem_ty & 0x0F));
+            self.uleb(len as u64);
+        }
+    }
+    fn stop(&mut self) {
+        self.0.push(0);
+    }
+}
+
+/// Builds a pure-Rust Parquet file with 2 REQUIRED INT64 columns (`ts`, `val`), `n_pages` sorted
+/// data pages of `rows_per_page` rows, and Thrift Compact `ColumnIndex` + `OffsetIndex`.
+fn build_pure_rust_indexed_parquet(n_pages: usize, rows_per_page: usize) -> Vec<u8> {
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let total_rows = (n_pages * rows_per_page) as i64;
+
+    struct ColBuild {
+        data_offset: i64,
+        total_bytes: i64,
+        locs: Vec<(i64, i32, i64)>,
+        mins: Vec<Vec<u8>>,
+        maxs: Vec<Vec<u8>>,
+        ci_offset: i64,
+        ci_len: i32,
+        oi_offset: i64,
+        oi_len: i32,
+        rg_min: Vec<u8>,
+        rg_max: Vec<u8>,
+    }
+
+    let mut cols = Vec::new();
+    for col_id in 0..2 {
+        let data_offset = file.len() as i64;
+        let (mut locs, mut mins, mut maxs) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut rg_min, mut rg_max) = (i64::MAX, i64::MIN);
+        for p in 0..n_pages {
+            let first_row = (p * rows_per_page) as i64;
+            let mut payload = Vec::with_capacity(rows_per_page * 8);
+            let (mut pmin, mut pmax) = (i64::MAX, i64::MIN);
+            for r in 0..rows_per_page {
+                let row = first_row + r as i64;
+                let v = if col_id == 0 {
+                    row * 10
+                } else {
+                    (row * 7) % 1000
+                };
+                pmin = pmin.min(v);
+                pmax = pmax.max(v);
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            rg_min = rg_min.min(pmin);
+            rg_max = rg_max.max(pmax);
+
+            let page_offset = file.len() as i64;
+            let mut ph = MinimalThriftWriter::new();
+            let mut last = 0i16;
+            ph.field_i32(&mut last, 1, 0); // DATA_PAGE
+            ph.field_i32(&mut last, 2, payload.len() as i32);
+            ph.field_i32(&mut last, 3, payload.len() as i32);
+            ph.field(&mut last, 5, 12);
+            {
+                let mut dl = 0i16;
+                ph.field_i32(&mut dl, 1, rows_per_page as i32);
+                ph.field_i32(&mut dl, 2, 0); // PLAIN
+                ph.field_i32(&mut dl, 3, 3); // RLE
+                ph.field_i32(&mut dl, 4, 3); // RLE
+                ph.stop();
+            }
+            ph.stop();
+            let page_bytes = (ph.0.len() + payload.len()) as i32;
+            file.extend_from_slice(&ph.0);
+            file.extend_from_slice(&payload);
+            locs.push((page_offset, page_bytes, first_row));
+            mins.push(pmin.to_le_bytes().to_vec());
+            maxs.push(pmax.to_le_bytes().to_vec());
+        }
+        let total_bytes = file.len() as i64 - data_offset;
+        cols.push(ColBuild {
+            data_offset,
+            total_bytes,
+            locs,
+            mins,
+            maxs,
+            ci_offset: 0,
+            ci_len: 0,
+            oi_offset: 0,
+            oi_len: 0,
+            rg_min: rg_min.to_le_bytes().to_vec(),
+            rg_max: rg_max.to_le_bytes().to_vec(),
+        });
+    }
+
+    for col in &mut cols {
+        let mut ci = MinimalThriftWriter::new();
+        let mut last = 0i16;
+        ci.field(&mut last, 1, 9);
+        ci.list_hdr(2, col.locs.len());
+        for _ in 0..col.locs.len() {
+            ci.0.push(2); // CT_BOOL_FALSE
+        }
+        ci.field(&mut last, 2, 9);
+        ci.list_hdr(8, col.mins.len());
+        for m in &col.mins {
+            ci.uleb(m.len() as u64);
+            ci.0.extend_from_slice(m);
+        }
+        ci.field(&mut last, 3, 9);
+        ci.list_hdr(8, col.maxs.len());
+        for m in &col.maxs {
+            ci.uleb(m.len() as u64);
+            ci.0.extend_from_slice(m);
+        }
+        ci.field_i32(&mut last, 4, 1);
+        ci.field(&mut last, 5, 9);
+        ci.list_hdr(6, col.locs.len());
+        for _ in 0..col.locs.len() {
+            ci.zigzag_i64(0);
+        }
+        ci.stop();
+        col.ci_offset = file.len() as i64;
+        col.ci_len = ci.0.len() as i32;
+        file.extend_from_slice(&ci.0);
+
+        let mut oi = MinimalThriftWriter::new();
+        let mut ol = 0i16;
+        oi.field(&mut ol, 1, 9);
+        oi.list_hdr(12, col.locs.len());
+        for &(off, sz, first_row) in &col.locs {
+            let mut pl = 0i16;
+            oi.field_i64(&mut pl, 1, off);
+            oi.field_i32(&mut pl, 2, sz);
+            oi.field_i64(&mut pl, 3, first_row);
+            oi.stop();
+        }
+        oi.stop();
+        col.oi_offset = file.len() as i64;
+        col.oi_len = oi.0.len() as i32;
+        file.extend_from_slice(&oi.0);
+    }
+
+    let mut fm = MinimalThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 3);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 2);
+        fm.stop();
+    }
+    for name in [b"ts".as_slice(), b"val".as_slice()] {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 2); // INT64
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, name);
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, total_rows);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 2);
+        for (idx, col) in cols.iter().enumerate() {
+            let cname = if idx == 0 {
+                b"ts".as_slice()
+            } else {
+                b"val".as_slice()
+            };
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, col.data_offset);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 2);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(cname.len() as u64);
+                fm.0.extend_from_slice(cname);
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, total_rows);
+                fm.field_i64(&mut ml, 6, col.total_bytes);
+                fm.field_i64(&mut ml, 7, col.total_bytes);
+                fm.field_i64(&mut ml, 9, col.data_offset);
+                fm.field(&mut ml, 12, 12);
+                {
+                    let mut stl = 0i16;
+                    fm.field_i64(&mut stl, 3, 0);
+                    fm.field_bytes(&mut stl, 5, &col.rg_max);
+                    fm.field_bytes(&mut stl, 6, &col.rg_min);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut ccl, 4, col.oi_offset);
+            fm.field_i32(&mut ccl, 5, col.oi_len);
+            fm.field_i64(&mut ccl, 6, col.ci_offset);
+            fm.field_i32(&mut ccl, 7, col.ci_len);
+            fm.stop();
+        }
+        let total_rg_bytes: i64 = cols.iter().map(|c| c.total_bytes).sum();
+        fm.field_i64(&mut rgl, 2, total_rg_bytes);
+        fm.field_i64(&mut rgl, 3, total_rows);
+        fm.stop();
+    }
+    fm.stop();
+
+    let footer_len = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&footer_len.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    file
+}
+
+#[test]
+fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
+    use stury::engine::CsvReadAtMorselSource;
+    use stury::formats::csv::{CsvReadAtSource, sniff_csv_read_at};
+    use stury::host::OwnedReadAt;
+
+    let mut csv = String::from("id,grp,val\n");
+    let mut want_cnt = 0i64;
+    let mut want_sum = 0.0f64;
+    let mut want_min = f64::INFINITY;
+    let mut want_max = f64::NEG_INFINITY;
+    for i in 0..8_000i64 {
+        let grp = i % 7;
+        let is_null = i % 11 == 0;
+        let val = ((i * 37) % 1000) as f64 / 10.0 - 25.0;
+        if is_null {
+            csv.push_str(&format!("{i},{grp},\n"));
+        } else {
+            csv.push_str(&format!("{i},{grp},{val:.1}\n"));
+        }
+        if (2000..6500).contains(&i) && (!is_null || grp == 3) {
+            want_cnt += 1;
+            if !is_null {
+                want_sum += val;
+                want_min = want_min.min(val);
+                want_max = want_max.max(val);
+            }
+        }
+    }
+
+    let filter = Expr::binary(
+        BinaryOp::And,
+        Expr::binary(
+            BinaryOp::And,
+            Expr::binary(
+                BinaryOp::Ge,
+                Expr::col(0),
+                Expr::lit(ScalarValue::Int64(2000)),
+            ),
+            Expr::binary(
+                BinaryOp::Lt,
+                Expr::col(0),
+                Expr::lit(ScalarValue::Int64(6500)),
+            ),
+        ),
+        Expr::binary(
+            BinaryOp::Or,
+            Expr::unary(UnaryOp::IsNotNull, Expr::col(2)),
+            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(3))),
+        ),
+    );
+    let (pushed, residual) = Pipeline::split_filter(&filter);
+    assert_eq!(pushed.len(), 2);
+    assert!(residual.is_some());
+
+    let agg = AggregateSpec {
+        group_by: Vec::new(),
+        aggs: vec![
+            AggOp::CountStar,
+            AggOp::Sum(2),
+            AggOp::Min(2),
+            AggOp::Max(2),
+        ],
+    };
+    let pipe = Pipeline::new(EngineConfig::default())
+        .with_optional_filter(residual)
+        .with_sink(Sink::HashAggregate(agg));
+
+    let raw = csv.into_bytes();
+    let opts = CsvOptions {
+        chunk_size: 8192,
+        ..CsvOptions::default()
+    };
+    let clock = MonotonicClock::new();
+    let pool4 = ThreadPoolExecutor::new(4);
+
+    let run = |exec: &dyn Executor| {
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(raw.clone()));
+        let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
+        let src = CsvReadAtSource::new(
+            reader,
+            schema,
+            opts.clone(),
+            None,
+            pushed.clone(),
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
+        let ms = CsvReadAtMorselSource::new(src);
+        let (out, _) = pipe.execute(&ms, exec, &NeverCancel, &clock).unwrap();
+        collect_rows(&out)
+    };
+
+    let r1 = run(&InlineExecutor);
+    let r4 = run(&pool4);
+    assert_eq!(r1.len(), 1);
+    assert_eq!(r4.len(), 1);
+    assert_eq!(r1[0][0], ScalarValue::Int64(want_cnt));
+    assert_eq!(r4[0][0], ScalarValue::Int64(want_cnt));
+    let (ScalarValue::Float64(s1), ScalarValue::Float64(s4)) = (&r1[0][1], &r4[0][1]) else {
+        panic!("expected Float64 sum");
+    };
+    assert_f64_close(*s1, want_sum, "csv_read_at 1t sum");
+    assert_f64_close(*s4, want_sum, "csv_read_at 4t sum");
+    assert_eq!(r1[0][2], ScalarValue::Float64(want_min));
+    assert_eq!(r4[0][2], ScalarValue::Float64(want_min));
+    assert_eq!(r1[0][3], ScalarValue::Float64(want_max));
+    assert_eq!(r4[0][3], ScalarValue::Float64(want_max));
+}
+
+#[test]
+fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
+    use stury::engine::BatchSliceSource;
+    use stury::model::columnar::{
+        BufferBacking, ColumnData, LogicalType, StringView, ValidityBitmap, VectorBatch,
+    };
+
+    // 52,000 rows spanning 26,000 distinct Int64 and StringView keys (inline + out-of-line)
+    // triggering adaptive radix-partitioned aggregation, plus a low-card nullable group key.
+    let schema = vec![
+        LogicalType::Int64,
+        LogicalType::Int64,
+        LogicalType::Utf8,
+        LogicalType::Int64,
+    ];
+    let mut batches = Vec::new();
+    let total_rows = 52_000usize;
+    let batch_sz = 2048usize;
+    for base in (0..total_rows).step_by(batch_sz) {
+        let len = (total_rows - base).min(batch_sz);
+        let mut b = VectorBatch::new_with_schema(&schema, len);
+        let mut arena = Vec::new();
+        let mut low_bm = ValidityBitmap::all_valid(len);
+        for local in 0..len {
+            let i = (base + local) as i64;
+            let low_k = i % 5;
+            if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+                if i % 13 == 0 {
+                    low_bm.set_null(local);
+                    v.push(0);
+                } else {
+                    v.push(low_k);
+                }
+            }
+            let hi_k = i % 26_000;
+            if let ColumnData::FlatI64(v) = &mut b.columns[1].data {
+                v.push(hi_k);
+            }
+            let s = if hi_k % 2 == 0 {
+                format!("k{hi_k}") // inline <= 12 B
+            } else {
+                format!("long_group_key_{hi_k:06}") // out-of-line > 12 B
+            };
+            if let ColumnData::StringView(v) = &mut b.columns[2].data {
+                let bytes = s.as_bytes();
+                if let Some(inl) = StringView::try_new_inline(bytes) {
+                    v.push(inl);
+                } else {
+                    let off = arena.len() as u32;
+                    arena.extend_from_slice(bytes);
+                    v.push(StringView::new_outline(bytes, 0, off));
+                }
+            }
+            if let ColumnData::FlatI64(v) = &mut b.columns[3].data {
+                v.push((i % 100) + 1);
+            }
+        }
+        b.columns[0].validity = Some(low_bm);
+        if !arena.is_empty() {
+            b.buffers.push(BufferBacking::from_vec(arena));
+        }
+        b.raw_len = len;
+        b.batch_seq = batches.len() as u64;
+        batches.push(b);
+    }
+
+    let pool4 = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+
+    for (label, group_by, expected_groups) in [
+        ("low_card_nullable", vec![0], 6usize),
+        ("high_card_i64", vec![1], 26_000usize),
+        ("high_card_str", vec![2], 26_000usize),
+    ] {
+        let pipe =
+            Pipeline::new(EngineConfig::default()).with_sink(Sink::HashAggregate(AggregateSpec {
+                group_by,
+                aggs: vec![AggOp::CountStar, AggOp::Sum(3)],
+            }));
+        let src1 = BatchSliceSource::new(schema.clone(), &batches);
+        let (o1, _) = pipe
+            .execute(&src1, &InlineExecutor, &NeverCancel, &clock)
+            .unwrap();
+        let src4 = BatchSliceSource::new(schema.clone(), &batches);
+        let (o4, _) = pipe.execute(&src4, &pool4, &NeverCancel, &clock).unwrap();
+
+        let mut r1 = collect_rows(&o1);
+        let mut r4 = collect_rows(&o4);
+        assert_eq!(r1.len(), expected_groups, "{label} 1t group count");
+        assert_eq!(r4.len(), expected_groups, "{label} 4t group count");
+        r1.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        r4.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(r1, r4, "{label} 1t vs 4t parity");
+    }
+}
+
+#[test]
+fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
+    use stury::engine::BatchSliceSource;
+    use stury::model::columnar::{ColumnData, LogicalType, VectorBatch};
+
+    let pool4 = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+
+    // 1. Multi-partition ROWS + RANGE parity (1t vs 4t).
+    let schema = vec![LogicalType::Int64, LogicalType::Int64, LogicalType::Float64];
+    let mut batch = VectorBatch::new_with_schema(&schema, 200);
+    for i in 0..200i64 {
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.push(i % 4);
+        }
+        if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
+            v.push((i / 4) * 2);
+        }
+        if let ColumnData::FlatF64(v) = &mut batch.columns[2].data {
+            v.push((i % 17) as f64 + 0.5);
+        }
+    }
+    batch.raw_len = 200;
+
+    for frame in [
+        WindowFrame {
+            kind: FrameKind::Rows,
+            start: FrameBound::Preceding(5),
+            end: FrameBound::CurrentRow,
+        },
+        WindowFrame {
+            kind: FrameKind::Range,
+            start: FrameBound::Preceding(6),
+            end: FrameBound::CurrentRow,
+        },
+    ] {
+        let spec = WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            frame,
+            vec![
+                WindowOp::RowNumber,
+                WindowOp::Rank,
+                WindowOp::Sum(2),
+                WindowOp::Min(2),
+                WindowOp::Max(2),
+            ],
+        );
+        let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec));
+        let s1 = BatchSliceSource::new(schema.clone(), std::slice::from_ref(&batch));
+        let (o1, _) = pipe
+            .execute(&s1, &InlineExecutor, &NeverCancel, &clock)
+            .unwrap();
+        let s4 = BatchSliceSource::new(schema.clone(), std::slice::from_ref(&batch));
+        let (o4, _) = pipe.execute(&s4, &pool4, &NeverCancel, &clock).unwrap();
+        let mut r1 = collect_rows(&o1);
+        let mut r4 = collect_rows(&o4);
+        r1.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        r4.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        assert_eq!(r1, r4);
+    }
+
+    // 2. Single-partition parallel (>= 16,384 rows) vs serial exact parity.
+    let n = 20_000usize;
+    let sp_schema = vec![LogicalType::Int64, LogicalType::Float64];
+    let mut sp = VectorBatch::new_with_schema(&sp_schema, n);
+    if let ColumnData::FlatI64(v) = &mut sp.columns[0].data {
+        v.extend(0..n as i64);
+    }
+    if let ColumnData::FlatF64(v) = &mut sp.columns[1].data {
+        v.extend((0..n).map(|i| ((i * 19) % 100) as f64 / 4.0));
+    }
+    sp.raw_len = n;
+
+    let sp_spec = WindowSpec::new(
+        Vec::new(),
+        vec![SortKey::asc(0)],
+        WindowFrame {
+            kind: FrameKind::Rows,
+            start: FrameBound::Preceding(10),
+            end: FrameBound::CurrentRow,
+        },
+        vec![WindowOp::RowNumber, WindowOp::Sum(1), WindowOp::Max(1)],
+    );
+    let sp_pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(sp_spec));
+    let sp1 = BatchSliceSource::new(sp_schema.clone(), std::slice::from_ref(&sp));
+    let (b1, _) = sp_pipe
+        .execute(&sp1, &InlineExecutor, &NeverCancel, &clock)
+        .unwrap();
+    let sp4 = BatchSliceSource::new(sp_schema, std::slice::from_ref(&sp));
+    let (b4, _) = sp_pipe.execute(&sp4, &pool4, &NeverCancel, &clock).unwrap();
+    let r1 = collect_rows(&b1);
+    let r4 = collect_rows(&b4);
+    assert_eq!(r1.len(), n);
+    assert_eq!(r1, r4);
+}
+
+#[test]
+fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
+    use stury::engine::{BudgetPool, EngineError};
+    use stury::host::OwnedReadAt;
+    use stury::model::columnar::BudgetAccount;
+
+    // 1. 100 sorted pages * 1,000 rows = 100,000 rows; pushdown BETWEEN prunes 97% of pages and
+    //    TopK returns exact top 25 rows ordered by `val DESC, ts DESC`.
+    let bytes = build_pure_rust_indexed_parquet(100, 1000);
+    let lo_ts = 57_500 * 10i64;
+    let hi_ts = 59_250 * 10i64;
+    let filter = Expr::between(
+        Expr::col(0),
+        Expr::lit(ScalarValue::Int64(lo_ts)),
+        Expr::lit(ScalarValue::Int64(hi_ts)),
+        true,
+        true,
+    );
+    let (pushed, residual) = Pipeline::split_filter(&filter);
+    assert_eq!(pushed.len(), 1);
+    assert!(residual.is_none());
+
+    let budget = Arc::new(BudgetPool::new(64 * 1024 * 1024, None));
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes.clone()));
+    let pq = ParquetSource::new(
+        reader,
+        None,
+        pushed,
+        Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+    )
+    .unwrap();
+    assert_eq!(pq.stats().pages_total, 100);
+    assert_eq!(pq.stats().pages_pruned, 97);
+
+    let keys = vec![SortKey::desc(1), SortKey::desc(0)];
+    let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::TopK {
+        keys: keys.clone(),
+        limit: 25,
+    });
+    let pool4 = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+    let (top_batches, _) = pipe
+        .execute(&ParquetMorselSource::new(pq), &pool4, &NeverCancel, &clock)
+        .unwrap();
+    let top_rows = collect_rows(&top_batches);
+    assert_eq!(top_rows.len(), 25);
+
+    let mut expected: Vec<(i64, i64)> = (57_500i64..=59_250i64)
+        .map(|r| (r * 10, (r * 7) % 1000))
+        .collect();
+    expected.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    expected.truncate(25);
+    let want_rows: Vec<Vec<ScalarValue>> = expected
+        .into_iter()
+        .map(|(ts, val)| vec![ScalarValue::Int64(ts), ScalarValue::Int64(val)])
+        .collect();
+    assert_eq!(top_rows, want_rows);
+    assert_eq!(budget.used(), 0);
+
+    // 2. Verify `Sink::Sort` respects `EngineConfig::memory_limit` via shared `BudgetPool`.
+    let reader2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
+    let pq2 = ParquetSource::new(reader2, None, Vec::new(), None).unwrap();
+    let tight_pipe = Pipeline::new(EngineConfig {
+        memory_limit: 1024, // far below 100k rows (~2 MB)
+        ..EngineConfig::default()
+    })
+    .with_sink(Sink::Sort(keys));
+    let err = tight_pipe
+        .execute(
+            &ParquetMorselSource::new(pq2),
+            &InlineExecutor,
+            &NeverCancel,
+            &clock,
+        )
+        .unwrap_err();
+    assert_eq!(err, EngineError::OutOfMemory);
 }

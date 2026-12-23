@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
-use crate::ir::{CmpMode, WindowSpec};
+use crate::ir::WindowSpec;
 use crate::model::columnar::hash::hash_i64;
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap,
@@ -391,6 +391,130 @@ fn materialize_bucket_owned(
 }
 
 /// Evaluates all partitions within one materialized bucket `OwnedBatch` and drops it on exit.
+/// Inline-then-open-addressed grouper for one radix bucket (`O(N)` worst-case across high
+/// partition cardinalities while staying allocation-free for tiny buckets).
+pub(super) struct BucketGroupIndex {
+    pub(super) groups: Vec<(u64, Vec<u32>)>,
+    index_table: Vec<u32>,
+    index_mask: usize,
+    seed: u64,
+}
+
+impl BucketGroupIndex {
+    #[inline]
+    pub(super) fn new(seed: u64) -> Self {
+        Self {
+            groups: Vec::new(),
+            index_table: Vec::new(),
+            index_mask: 0,
+            seed,
+        }
+    }
+
+    fn rebuild(&mut self, is_raw_i64: bool) {
+        let cap = (self.groups.len() * 4).next_power_of_two().max(64);
+        self.index_table.clear();
+        self.index_table.resize(cap, u32::MAX);
+        self.index_mask = cap - 1;
+        for (gid, &(k, _)) in self.groups.iter().enumerate() {
+            let h = if is_raw_i64 {
+                hash_i64(k as i64, self.seed)
+            } else {
+                k
+            };
+            let mut slot = (h as usize) & self.index_mask;
+            while self.index_table[slot] != u32::MAX {
+                slot = (slot + 1) & self.index_mask;
+            }
+            self.index_table[slot] = gid as u32;
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_i64(&mut self, k_bits: u64, row: u32) {
+        if self.index_table.is_empty() {
+            if let Some((_, grows)) = self.groups.iter_mut().find(|(gk, _)| *gk == k_bits) {
+                grows.push(row);
+            } else {
+                self.groups.push((k_bits, vec![row]));
+                if self.groups.len() >= 16 {
+                    self.rebuild(true);
+                }
+            }
+        } else {
+            if self.groups.len() * 2 >= self.index_table.len() {
+                self.rebuild(true);
+            }
+            let mut slot = (hash_i64(k_bits as i64, self.seed) as usize) & self.index_mask;
+            loop {
+                let entry = self.index_table[slot];
+                if entry == u32::MAX {
+                    let gid = self.groups.len() as u32;
+                    self.groups.push((k_bits, vec![row]));
+                    self.index_table[slot] = gid;
+                    break;
+                }
+                if self.groups[entry as usize].0 == k_bits {
+                    self.groups[entry as usize].1.push(row);
+                    break;
+                }
+                slot = (slot + 1) & self.index_mask;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_general(
+        &mut self,
+        batch: &OwnedBatch,
+        partition_by: &[usize],
+        h: u64,
+        row: u32,
+    ) {
+        if self.index_table.is_empty() {
+            for (gh, grows) in &mut self.groups {
+                if *gh == h
+                    && partition_rows_equal(batch, grows[0] as usize, row as usize, partition_by)
+                {
+                    grows.push(row);
+                    return;
+                }
+            }
+            self.groups.push((h, vec![row]));
+            if self.groups.len() >= 16 {
+                self.rebuild(false);
+            }
+        } else {
+            if self.groups.len() * 2 >= self.index_table.len() {
+                self.rebuild(false);
+            }
+            let mut slot = (h as usize) & self.index_mask;
+            loop {
+                let entry = self.index_table[slot];
+                if entry == u32::MAX {
+                    let gid = self.groups.len() as u32;
+                    self.groups.push((h, vec![row]));
+                    self.index_table[slot] = gid;
+                    break;
+                }
+                let (gh, grows) = &mut self.groups[entry as usize];
+                if *gh == h
+                    && partition_rows_equal(batch, grows[0] as usize, row as usize, partition_by)
+                {
+                    grows.push(row);
+                    break;
+                }
+                slot = (slot + 1) & self.index_mask;
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn into_groups(self) -> Vec<(u64, Vec<u32>)> {
+        self.groups
+    }
+}
+
 fn eval_materialized_bucket(
     bucket_batch: OwnedBatch,
     spec: &WindowSpec,
@@ -416,125 +540,21 @@ fn eval_materialized_bucket(
         None
     };
 
-    // Group row indices by exact partition key. Uses a tiny inline linear scan for <= 16 distinct
-    // keys (common case: 1..3 keys per bucket) and promotes to an open-addressed index table for
-    // high-cardinality PARTITION BY so worst-case remains O(N).
-    let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
-    let mut index_table: Vec<u32> = Vec::new();
-    let mut index_mask: usize = 0;
-
-    let rebuild_index =
-        |groups: &[(u64, Vec<u32>)], table: &mut Vec<u32>, mask: &mut usize, is_raw_i64: bool| {
-            let cap = (groups.len() * 4).next_power_of_two().max(64);
-            table.clear();
-            table.resize(cap, u32::MAX);
-            *mask = cap - 1;
-            for (gid, &(k, _)) in groups.iter().enumerate() {
-                let h = if is_raw_i64 {
-                    hash_i64(k as i64, seed)
-                } else {
-                    k
-                };
-                let mut slot = (h as usize) & *mask;
-                while table[slot] != u32::MAX {
-                    slot = (slot + 1) & *mask;
-                }
-                table[slot] = gid as u32;
-            }
-        };
-
+    let mut grouper = BucketGroupIndex::new(seed);
     if let Some(p_col) = single_i64_part_col {
         let ColumnData::FlatI64(vals) = &bucket_batch.columns[p_col].data else {
             unreachable!()
         };
         for (r, &k) in vals[..n].iter().enumerate() {
-            let k_bits = k as u64;
-            if index_table.is_empty() {
-                if let Some((_, grows)) = groups.iter_mut().find(|(gk, _)| *gk == k_bits) {
-                    grows.push(r as u32);
-                } else {
-                    groups.push((k_bits, vec![r as u32]));
-                    if groups.len() >= 16 {
-                        rebuild_index(&groups, &mut index_table, &mut index_mask, true);
-                    }
-                }
-            } else {
-                if groups.len() * 2 >= index_table.len() {
-                    rebuild_index(&groups, &mut index_table, &mut index_mask, true);
-                }
-                let mut slot = (hash_i64(k, seed) as usize) & index_mask;
-                loop {
-                    let entry = index_table[slot];
-                    if entry == u32::MAX {
-                        let gid = groups.len() as u32;
-                        groups.push((k_bits, vec![r as u32]));
-                        index_table[slot] = gid;
-                        break;
-                    }
-                    if groups[entry as usize].0 == k_bits {
-                        groups[entry as usize].1.push(r as u32);
-                        break;
-                    }
-                    slot = (slot + 1) & index_mask;
-                }
-            }
+            grouper.push_i64(k as u64, r as u32);
         }
     } else {
         for r in 0..n {
             let h = hash_partition_row(&bucket_batch, r, &spec.partition_by, seed);
-            if index_table.is_empty() {
-                let mut placed = false;
-                for (gh, grows) in &mut groups {
-                    if *gh == h
-                        && partition_rows_equal(
-                            &bucket_batch,
-                            grows[0] as usize,
-                            r,
-                            &spec.partition_by,
-                        )
-                    {
-                        grows.push(r as u32);
-                        placed = true;
-                        break;
-                    }
-                }
-                if !placed {
-                    groups.push((h, vec![r as u32]));
-                    if groups.len() >= 16 {
-                        rebuild_index(&groups, &mut index_table, &mut index_mask, false);
-                    }
-                }
-            } else {
-                if groups.len() * 2 >= index_table.len() {
-                    rebuild_index(&groups, &mut index_table, &mut index_mask, false);
-                }
-                let mut slot = (h as usize) & index_mask;
-                loop {
-                    let entry = index_table[slot];
-                    if entry == u32::MAX {
-                        let gid = groups.len() as u32;
-                        groups.push((h, vec![r as u32]));
-                        index_table[slot] = gid;
-                        break;
-                    }
-                    let (gh, grows) = &mut groups[entry as usize];
-                    if *gh == h
-                        && partition_rows_equal(
-                            &bucket_batch,
-                            grows[0] as usize,
-                            r,
-                            &spec.partition_by,
-                        )
-                    {
-                        grows.push(r as u32);
-                        break;
-                    }
-                    slot = (slot + 1) & index_mask;
-                }
-            }
+            grouper.push_general(&bucket_batch, &spec.partition_by, h, r as u32);
         }
     }
-    drop(index_table);
+    let groups = grouper.into_groups();
 
     let mut bucket_batches = Vec::new();
     let single_group = groups.len() == 1;
@@ -542,7 +562,8 @@ fn eval_materialized_bucket(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let already_sorted = sort_subset_rows(&bucket_batch, &mut rows, &spec.order_by);
+        let already_sorted =
+            sort_subset_rows(&bucket_batch, &mut rows, &spec.order_by, spec.cmp_mode);
         let ord_opt = if single_group && already_sorted {
             None
         } else {
@@ -614,11 +635,11 @@ pub(crate) fn eval_window_partitioned(
             .all(|r| partition_rows_equal(&bucket_batch, 0, r, &spec.partition_by));
         if all_same {
             let already_sorted = spec.order_by.is_empty()
-                || is_dense_sorted_parallel(&bucket_batch, &spec.order_by, CmpMode::Sql3vl, exec);
+                || is_dense_sorted_parallel(&bucket_batch, &spec.order_by, spec.cmp_mode, exec);
             if already_sorted {
                 return eval_single_partition_parallel(&bucket_batch, None, spec, exec, cancel);
             }
-            let order = sort_dense_indices(&bucket_batch, &spec.order_by, CmpMode::Sql3vl)?;
+            let order = sort_dense_indices(&bucket_batch, &spec.order_by, spec.cmp_mode)?;
             return eval_single_partition_parallel(&bucket_batch, Some(&order), spec, exec, cancel);
         }
         let mut all = eval_materialized_bucket(bucket_batch, spec, seed, cancel, None)?;

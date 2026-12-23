@@ -104,7 +104,12 @@ fn cmp_stats_scalars(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     }
 }
 
-/// Sound row-group / page-index pruning test.
+/// Sound SQL three-valued logic (3VL) row-group / page-index statistics pruning test.
+///
+/// Evaluates `pred` under SQL 3VL semantics where comparisons against `NULL` produce unknown/false
+/// (only [`PredicateOp::IsNull`] matches `NULL` values). Non-3VL dialects where `NULL` can satisfy
+/// equality/inequality/ordering comparisons must keep such conjuncts in the residual filter rather
+/// than pushing them here (see `crate::ir::extract_scan_predicates_for`).
 ///
 /// Returns `false` **only** when the statistics `(min, max, null_count, row_count)` prove that no
 /// row in the group can satisfy `pred`. Returns `true` whenever a match is possible or statistics

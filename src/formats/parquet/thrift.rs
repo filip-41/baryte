@@ -370,22 +370,7 @@ impl<'a> CompactReader<'a> {
 
     #[inline]
     pub(crate) fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
-        let mut out = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let b = self.read_u8()?;
-            if shift == 63 && (b & 0xFE) != 0 {
-                return Err(ParquetError::Corrupt("Thrift varint64 overflow"));
-            }
-            out |= u64::from(b & 0x7F) << shift;
-            if (b & 0x80) == 0 {
-                return Ok(out);
-            }
-            shift += 7;
-            if shift >= 70 {
-                return Err(ParquetError::Corrupt("Thrift varint64 too long"));
-            }
-        }
+        super::read_uleb128_u64(self.buf, &mut self.pos)
     }
 
     #[inline]
@@ -402,14 +387,12 @@ impl<'a> CompactReader<'a> {
 
     #[inline]
     pub(crate) fn read_zigzag_i32(&mut self) -> Result<i32, ParquetError> {
-        let n = self.read_varint_u32()?;
-        Ok(((n >> 1) as i32) ^ -((n & 1) as i32))
+        super::read_zigzag_i32(self.buf, &mut self.pos)
     }
 
     #[inline]
     pub(crate) fn read_zigzag_i64(&mut self) -> Result<i64, ParquetError> {
-        let n = self.read_varint_u64()?;
-        Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
+        super::read_zigzag_i64(self.buf, &mut self.pos)
     }
 
     fn read_field_header(
@@ -465,7 +448,7 @@ impl<'a> CompactReader<'a> {
             return Err(ParquetError::Corrupt("unexpected Thrift list element type"));
         }
         let mut out = Vec::new();
-        out.try_reserve_exact(len)
+        out.try_reserve_exact(len.min(4096))
             .map_err(|_| ParquetError::OutOfMemory)?;
         for _ in 0..len {
             out.push(read_elem(self)?);
@@ -477,7 +460,7 @@ impl<'a> CompactReader<'a> {
         let len = self.read_varint_u32()? as usize;
         let slice = self.read_exact(len)?;
         let mut out = Vec::new();
-        out.try_reserve_exact(len)
+        out.try_reserve_exact(len.min(4096))
             .map_err(|_| ParquetError::OutOfMemory)?;
         out.extend_from_slice(slice);
         Ok(out)
@@ -837,7 +820,8 @@ impl<'a> CompactReader<'a> {
         while let Some((fid, ft)) = self.read_field_header(&mut last)? {
             match (fid, ft) {
                 (1, CT_LIST) => {
-                    ci.null_pages = self.read_list(CT_BOOL_FALSE, |r| Ok(r.read_u8()? != 0))?;
+                    ci.null_pages =
+                        self.read_list(CT_BOOL_FALSE, |r| Ok(r.read_u8()? == CT_BOOL_TRUE))?;
                 }
                 (2, CT_LIST) => ci.min_values = self.read_list(CT_BINARY, Self::read_bytes)?,
                 (3, CT_LIST) => ci.max_values = self.read_list(CT_BINARY, Self::read_bytes)?,
@@ -972,8 +956,8 @@ mod tests {
         let mut ci_buf = vec![
             (1 << 4) | CT_LIST,
             (2 << 4) | CT_BOOL_FALSE,
-            0,
-            1,
+            CT_BOOL_FALSE,
+            CT_BOOL_TRUE,
             (1 << 4) | CT_LIST,
             (2 << 4) | CT_BINARY,
             1,
@@ -996,5 +980,20 @@ mod tests {
         assert_eq!(ci.min_values, vec![b"a".to_vec(), Vec::new()]);
         assert_eq!(ci.max_values, vec![b"z".to_vec(), Vec::new()]);
         assert_eq!(ci.null_counts, Some(vec![0, 50]));
+    }
+
+    #[test]
+    fn decode_column_index_bool_list_compact_encoding() {
+        // Thrift Compact Protocol encodes bool list elements as 0x01 = true, 0x02 = false.
+        let ci_buf = vec![
+            (1 << 4) | CT_LIST,
+            (3 << 4) | CT_BOOL_FALSE,
+            0x02,
+            0x01,
+            0x02,
+            0,
+        ];
+        let ci = CompactReader::new(&ci_buf).read_column_index().unwrap();
+        assert_eq!(ci.null_pages, vec![false, true, false]);
     }
 }

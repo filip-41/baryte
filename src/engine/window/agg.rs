@@ -5,18 +5,94 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::ir::WindowOp;
-use crate::model::columnar::hash::f64_to_sortable_u64;
+use crate::ir::{CmpMode, SortKey, WindowOp};
+use crate::model::columnar::hash::f64_to_minmax_u64;
 use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
 };
 
 use super::super::sort::{
-    col_row_is_null, copy_non_null_row_with_buf_idx, push_default_slot,
+    cmp_scalars, col_row_is_null, copy_non_null_row_with_buf_idx, push_default_slot,
     push_scalar_into_col_data_with_buf_idx,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::sum_output_type;
+
+/// Validates and coerces a `LAG`/`LEAD` default scalar against the target column's [`LogicalType`].
+pub(super) fn coerce_lag_lead_default(
+    ty: &LogicalType,
+    def: &ScalarValue,
+) -> Result<ScalarValue, EngineError> {
+    if def.is_null() {
+        return Ok(ScalarValue::Null);
+    }
+    let base = unwrap_dict_type(ty);
+    match (&base, def) {
+        (LogicalType::Bool, ScalarValue::Bool(b)) => Ok(ScalarValue::Bool(*b)),
+        (
+            LogicalType::Int32
+            | LogicalType::Date32
+            | LogicalType::Decimal {
+                precision: 0..=9, ..
+            },
+            ScalarValue::Int32(x),
+        ) => Ok(ScalarValue::Int32(*x)),
+        (
+            LogicalType::Int32
+            | LogicalType::Date32
+            | LogicalType::Decimal {
+                precision: 0..=9, ..
+            },
+            ScalarValue::Int64(x),
+        ) => i32::try_from(*x)
+            .map(ScalarValue::Int32)
+            .map_err(|_| EngineError::TypeMismatch("LAG/LEAD default overflows Int32 column")),
+        (
+            LogicalType::Int64
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Decimal {
+                precision: 10..=18, ..
+            },
+            ScalarValue::Int64(x),
+        ) => Ok(ScalarValue::Int64(*x)),
+        (
+            LogicalType::Int64
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Decimal {
+                precision: 10..=18, ..
+            },
+            ScalarValue::Int32(x),
+        ) => Ok(ScalarValue::Int64(i64::from(*x))),
+        (LogicalType::Decimal { precision, .. }, ScalarValue::Int128(x)) if *precision > 18 => {
+            Ok(ScalarValue::Int128(*x))
+        }
+        (LogicalType::Decimal { precision, .. }, ScalarValue::Int64(x)) if *precision > 18 => {
+            Ok(ScalarValue::Int128(i128::from(*x)))
+        }
+        (LogicalType::Decimal { precision, .. }, ScalarValue::Int32(x)) if *precision > 18 => {
+            Ok(ScalarValue::Int128(i128::from(*x)))
+        }
+        (LogicalType::Float64, ScalarValue::Float64(x)) => Ok(ScalarValue::Float64(*x)),
+        (LogicalType::Float64, ScalarValue::Int32(x)) => Ok(ScalarValue::Float64(f64::from(*x))),
+        (LogicalType::Float64, ScalarValue::Int64(x)) => Ok(ScalarValue::Float64(*x as f64)),
+        (LogicalType::Utf8, ScalarValue::Utf8(s)) => Ok(ScalarValue::Utf8(s.clone())),
+        (LogicalType::Binary, ScalarValue::Binary(b)) => Ok(ScalarValue::Binary(b.clone())),
+        _ => Err(EngineError::TypeMismatch(
+            "LAG/LEAD default scalar is incompatible with target column type",
+        )),
+    }
+}
+
+/// DuckDB-compatible `MIN`/`MAX` scalar comparison (`-inf < finite < +inf < NaN`).
+#[inline]
+pub(super) fn cmp_minmax_scalars(a: &ScalarValue, b: &ScalarValue) -> Ordering {
+    match (a, b) {
+        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
+            f64_to_minmax_u64(*x).cmp(&f64_to_minmax_u64(*y))
+        }
+        _ => cmp_scalars(a, b, &SortKey::asc(0), CmpMode::Sql3vl),
+    }
+}
 
 /// Two-Stack Sliding Window Aggregator (SWAG) for floating-point `(sum, count)` with O(1)
 /// amortized push/pop and zero floating-point subtraction drift.
@@ -122,7 +198,7 @@ pub(super) fn eval_op_on_partition(
             col,
             offset,
             default,
-        } => Ok(eval_lag_lead_slice(
+        } => eval_lag_lead_slice(
             &batch.columns[*col],
             &batch.buffers,
             Some(order),
@@ -133,12 +209,12 @@ pub(super) fn eval_op_on_partition(
             true,
             default.as_ref(),
             out_bufs,
-        )),
+        ),
         WindowOp::Lead {
             col,
             offset,
             default,
-        } => Ok(eval_lag_lead_slice(
+        } => eval_lag_lead_slice(
             &batch.columns[*col],
             &batch.buffers,
             Some(order),
@@ -149,7 +225,7 @@ pub(super) fn eval_op_on_partition(
             false,
             default.as_ref(),
             out_bufs,
-        )),
+        ),
         WindowOp::CountStar => {
             let mut vals = Vec::with_capacity(n);
             for &(lo, hi) in bounds {
@@ -223,9 +299,13 @@ pub(super) fn eval_lag_lead_slice(
     is_lag: bool,
     default: Option<&ScalarValue>,
     out_bufs: &mut Vec<BufferBacking<'static>>,
-) -> ColumnVector {
+) -> Result<ColumnVector, EngineError> {
     let block_len = end - start;
     let ty = unwrap_dict_type(&col.logical_type);
+    let coerced_default = match default {
+        Some(def) => Some(coerce_lag_lead_default(&ty, def)?),
+        None => None,
+    };
     let mut dst = ColumnVector::new_empty(ty, block_len);
     let mut bm: Option<ValidityBitmap> = None;
     let mut str_arena = Vec::new();
@@ -256,7 +336,7 @@ pub(super) fn eval_lag_lead_slice(
                     );
                 }
             }
-            None => match default {
+            None => match coerced_default.as_ref() {
                 Some(def) if !def.is_null() => {
                     push_scalar_into_col_data_with_buf_idx(
                         def,
@@ -278,7 +358,7 @@ pub(super) fn eval_lag_lead_slice(
         out_bufs.push(BufferBacking::from_vec(str_arena));
     }
     dst.validity = bm.filter(|b| !b.all_are_valid());
-    dst
+    Ok(dst)
 }
 
 /// Exact prefix-sum integer `SUM` or Two-Stack SWAG floating-point `SUM`.
@@ -600,7 +680,7 @@ pub(super) fn cmp_window_val(
         ColumnData::FlatI32(v) => v[a].cmp(&v[b]),
         ColumnData::FlatI64(v) => v[a].cmp(&v[b]),
         ColumnData::FlatI128(v) => v[a].cmp(&v[b]),
-        ColumnData::FlatF64(v) => f64_to_sortable_u64(v[a]).cmp(&f64_to_sortable_u64(v[b])),
+        ColumnData::FlatF64(v) => f64_to_minmax_u64(v[a]).cmp(&f64_to_minmax_u64(v[b])),
         ColumnData::FlatBool(v) => (v[a] != 0).cmp(&(v[b] != 0)),
         ColumnData::StringView(v) => v[a].cmp_with_buffers(&v[b], bufs, bufs),
         _ => Ordering::Equal,
@@ -735,7 +815,7 @@ pub(super) fn eval_bounded_f64_minmax_direct(
 
     #[inline(always)]
     fn push_val(deq: &mut VecDeque<(usize, u64, f64)>, pos: usize, v: f64, is_max: bool) {
-        let k = f64_to_sortable_u64(v);
+        let k = f64_to_minmax_u64(v);
         if is_max {
             while let Some(&(_, back_k, _)) = deq.back() {
                 if k >= back_k {

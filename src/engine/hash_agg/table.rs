@@ -5,8 +5,8 @@ use alloc::vec::Vec;
 
 use crate::ir::{AggOp, AggregateSpec};
 use crate::model::columnar::hash::{
-    f64_to_sortable_u64, hash_bytes, hash_bytes_long, hash_f64, hash_i64, hash_inline_words,
-    hash_string_view, mix64,
+    f64_to_sortable_u64, hash_bytes, hash_bytes_long, hash_col_row, hash_i64, hash_inline_words,
+    hash_null_key, hash_string_view, mix64,
 };
 use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, StringView,
@@ -788,11 +788,6 @@ fn null_flags_to_bitmap(is_null: &[u8]) -> Option<ValidityBitmap> {
 }
 
 #[inline]
-const fn hash_null_key(seed: u64) -> u64 {
-    mix64(seed ^ 0x243f_6a88_85a3_08d3)
-}
-
-#[inline]
 const fn make_dir_entry(hash: u64, gid: u32) -> u64 {
     let salt = (hash >> 48) & 0x7fff;
     (salt << 48) | (gid as u64)
@@ -816,79 +811,14 @@ pub(super) fn hash_batch_keys(
     seed: u64,
 ) -> u64 {
     if key_cols.len() == 1 {
-        return hash_single_col(batch, key_cols[0], row, seed);
+        return hash_col_row(&batch.columns[key_cols[0]], &batch.buffers, row, seed);
     }
     let mut h = seed;
     for &c in key_cols {
-        let vh = hash_single_col(batch, c, row, seed);
+        let vh = hash_col_row(&batch.columns[c], &batch.buffers, row, seed);
         h = mix64(h ^ vh.wrapping_add(0x9e37_79b9_7f4a_7c15));
     }
     h
-}
-
-#[inline]
-fn hash_single_col(batch: &VectorBatch<'_>, c: usize, row: usize, seed: u64) -> u64 {
-    let col = &batch.columns[c];
-    if col_row_is_null(col, row) {
-        return hash_null_key(seed);
-    }
-    match &col.data {
-        ColumnData::FlatI32(v) => hash_i64(i64::from(v[row]), seed),
-        ColumnData::FlatI64(v) => hash_i64(v[row], seed),
-        ColumnData::FlatI128(v) => {
-            let lo = hash_i64(v[row] as i64, seed);
-            let hi = hash_i64((v[row] >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-            mix64(lo ^ hi.rotate_left(17))
-        }
-        ColumnData::FlatF64(v) => hash_f64(v[row], seed),
-        ColumnData::FlatBool(v) => hash_i64(i64::from(v[row] != 0), seed),
-        ColumnData::StringView(v) => hash_string_view(v[row], &batch.buffers, seed),
-        ColumnData::Dictionary { keys, values } => {
-            hash_col_val(values, &batch.buffers, keys[row] as usize, seed)
-        }
-        ColumnData::Constant { value, .. } => hash_scalar(value, seed),
-    }
-}
-
-#[inline]
-fn hash_col_val(col: &ColumnVector, bufs: &[BufferBacking<'_>], row: usize, seed: u64) -> u64 {
-    if col_row_is_null(col, row) {
-        return hash_null_key(seed);
-    }
-    match &col.data {
-        ColumnData::FlatI32(v) => hash_i64(i64::from(v[row]), seed),
-        ColumnData::FlatI64(v) => hash_i64(v[row], seed),
-        ColumnData::FlatI128(v) => {
-            let lo = hash_i64(v[row] as i64, seed);
-            let hi = hash_i64((v[row] >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-            mix64(lo ^ hi.rotate_left(17))
-        }
-        ColumnData::FlatF64(v) => hash_f64(v[row], seed),
-        ColumnData::FlatBool(v) => hash_i64(i64::from(v[row] != 0), seed),
-        ColumnData::StringView(v) => hash_string_view(v[row], bufs, seed),
-        ColumnData::Dictionary { keys, values } => {
-            hash_col_val(values, bufs, keys[row] as usize, seed)
-        }
-        ColumnData::Constant { value, .. } => hash_scalar(value, seed),
-    }
-}
-
-#[inline]
-fn hash_scalar(val: &ScalarValue, seed: u64) -> u64 {
-    match val {
-        ScalarValue::Null => hash_null_key(seed),
-        ScalarValue::Bool(b) => hash_i64(i64::from(*b), seed),
-        ScalarValue::Int32(v) => hash_i64(i64::from(*v), seed),
-        ScalarValue::Int64(v) => hash_i64(*v, seed),
-        ScalarValue::Int128(v) => {
-            let lo = hash_i64(*v as i64, seed);
-            let hi = hash_i64((*v >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-            mix64(lo ^ hi.rotate_left(17))
-        }
-        ScalarValue::Float64(v) => hash_f64(*v, seed),
-        ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
-        ScalarValue::Binary(b) => hash_bytes(b.as_slice(), seed),
-    }
 }
 
 pub(super) struct GeneralAggTable {
@@ -1110,7 +1040,7 @@ impl GeneralAggTable {
                     if cached != EMPTY_GROUP_U32 {
                         group_ids.push(cached);
                     } else {
-                        let h = hash_col_val(values, &batch.buffers, code, self.seed);
+                        let h = hash_col_row(values, &batch.buffers, code, self.seed);
                         let g = self.get_or_insert_col_entry(values, &batch.buffers, code, h);
                         dict_map[code] = g;
                         group_ids.push(g);

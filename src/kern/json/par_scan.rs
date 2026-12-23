@@ -74,17 +74,7 @@ pub(super) static PAR_CLS_HI_LUT: [u8; 16] = [
     0x01, 0x00, 0x52, 0x20, 0x00, 0x8C, 0x00, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// Portable 6-shift prefix-XOR (`CLMUL(x, !0)` equivalent) for non-CLMUL tiers and Miri.
-#[inline(always)]
-pub(super) const fn prefix_xor_portable(mut x: u64) -> u64 {
-    x ^= x << 1;
-    x ^= x << 2;
-    x ^= x << 4;
-    x ^= x << 8;
-    x ^= x << 16;
-    x ^= x << 32;
-    x
-}
+pub(super) use crate::kern::prefix_xor_u64 as prefix_xor_portable;
 
 /// Copies up to 4 bytes preceding `chunk_start` (floored at `doc_start`) into the tail of an
 /// `N`-byte zeroed buffer when any of the last 3 bytes is non-ASCII (`>= 0x80`), seeding

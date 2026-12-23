@@ -784,7 +784,12 @@ impl ParquetSource {
                     ranges.push((chunk_start, chunk_end));
                 }
             }
-            morsel.fetched = fetch_coalesced_ranges(&*self.reader, &mut ranges)?;
+            morsel.fetched = fetch_coalesced_ranges(
+                &*self.reader,
+                &mut ranges,
+                self.max_page_bytes,
+                &self.budget,
+            )?;
         }
 
         let view = MorselBytes {

@@ -26,8 +26,8 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor, IoError, ReadAt, SyncLock};
-use crate::kern::csv::{prefix_xor_u64, scan_csv_block_with_tier, scan_csv_quote_parity_with_tier};
-use crate::kern::{IsaTier, detect_tier};
+use crate::kern::csv::{scan_csv_block_clamped, scan_csv_quote_parity_clamped};
+use crate::kern::{ClampedTier, prefix_xor_u64};
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, ColumnData, LogicalType, OwnedBatch, PredicateOp,
     ScalarValue, ScanPredicate, StringView, TrackedBuf, ValidityBitmap, VectorBatch,
@@ -40,6 +40,9 @@ use super::{CsvError, CsvOptions, CsvSchema, DEFAULT_CHUNK_SIZE};
 
 const PAR_CSV_MIN_BYTES: usize = 256 * 1024;
 const LOOKAHEAD_STRIP_BYTES: usize = 4096;
+/// Safety ceiling on streaming single-record window extension (64 MiB) so an unclosed quote never
+/// buffers gigabytes into RAM.
+const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
 const SPAN_MISSING: u8 = 1 << 0;
 const SPAN_QUOTED: u8 = 1 << 1;
 const SPAN_HAS_DOUBLED_QUOTE: u8 = 1 << 2;
@@ -101,7 +104,7 @@ pub struct CsvWorkerState {
 struct CsvScanPlan {
     schema: CsvSchema,
     opts: CsvOptions,
-    tier: IsaTier,
+    tier: ClampedTier,
     proj_cols: Vec<usize>,
     proj_types: Vec<LogicalType>,
     schema_to_slot: Vec<u32>,
@@ -179,7 +182,7 @@ impl CsvScanPlan {
         Ok(Self {
             schema,
             opts,
-            tier: detect_tier(),
+            tier: ClampedTier::detect(),
             proj_cols,
             proj_types,
             schema_to_slot,
@@ -205,7 +208,7 @@ impl CsvScanPlan {
             sub_sel_a: Vec::with_capacity(BATCH_SIZE),
             sub_sel_b: Vec::with_capacity(BATCH_SIZE),
             unescape_tmp: Vec::with_capacity(256),
-            col_unescape: Vec::with_capacity(1024),
+            col_unescape: Vec::new(),
         }
     }
 
@@ -441,7 +444,7 @@ impl CsvScanPlan {
         let (mut row, mut col) = (0usize, 0usize);
 
         while blk_base < end {
-            let mut m = scan_csv_block_with_tier(src, blk_base, delim, quote, tier);
+            let mut m = scan_csv_block_clamped(src, blk_base, delim, quote, tier);
             let rem = end - blk_base;
             if rem < 64 {
                 let valid = (1u64 << rem) - 1;
@@ -512,7 +515,7 @@ impl CsvScanPlan {
         let (mut row, mut col) = (0usize, 0usize);
 
         while blk_base < end {
-            let mut m = scan_csv_block_with_tier(src, blk_base, delim, quote, tier);
+            let mut m = scan_csv_block_clamped(src, blk_base, delim, quote, tier);
             let rem = end - blk_base;
             if rem < 64 {
                 let valid = (1u64 << rem) - 1;
@@ -971,13 +974,13 @@ fn find_unquoted_nl_in_slice(
     buf: &[u8],
     delim: u8,
     quote: u8,
-    tier: IsaTier,
+    tier: ClampedTier,
     prev_in_quote: &mut u64,
     saw_quote: &mut bool,
 ) -> Option<usize> {
     let mut blk = 0usize;
     while blk < buf.len() {
-        let mut m = scan_csv_block_with_tier(buf, blk, delim, quote, tier);
+        let mut m = scan_csv_block_clamped(buf, blk, delim, quote, tier);
         let rem = buf.len() - blk;
         if rem < 64 {
             let valid = (1u64 << rem) - 1;
@@ -1007,7 +1010,7 @@ fn find_next_unquoted_nl_end(
     delim: u8,
     quote: u8,
     init_in_quote: bool,
-    tier: IsaTier,
+    tier: ClampedTier,
 ) -> usize {
     let mut prev_in_quote = if init_in_quote { !0u64 } else { 0u64 };
     let mut saw_quote = false;
@@ -1030,7 +1033,7 @@ fn find_next_unquoted_nl_end_read_at(
     delim: u8,
     quote: u8,
     init_in_quote: bool,
-    tier: IsaTier,
+    tier: ClampedTier,
     scratch: &mut [u8; LOOKAHEAD_STRIP_BYTES],
     cancel: &dyn CancelToken,
 ) -> Result<usize, CsvError> {
@@ -1054,6 +1057,21 @@ fn find_next_unquoted_nl_end_read_at(
     Ok(file_len)
 }
 
+struct StreamBudgetGuard<'a> {
+    budget: Option<&'a Arc<dyn BudgetAccount>>,
+    reserved: usize,
+}
+
+impl Drop for StreamBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.reserved > 0
+            && let Some(acct) = self.budget
+        {
+            acct.release(self.reserved);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extend_window_to_unquoted_nl_read_at(
     reader: &dyn ReadAt,
@@ -1062,7 +1080,8 @@ fn extend_window_to_unquoted_nl_read_at(
     delim: u8,
     quote: u8,
     init_in_quote: bool,
-    tier: IsaTier,
+    tier: ClampedTier,
+    budget: Option<&Arc<dyn BudgetAccount>>,
     dst: &mut Vec<u8>,
     cancel: &dyn CancelToken,
 ) -> Result<bool, CsvError> {
@@ -1070,6 +1089,10 @@ fn extend_window_to_unquoted_nl_read_at(
     let mut prev_in_quote = if init_in_quote { !0u64 } else { 0u64 };
     let mut saw_quote = false;
     let mut pos = start_pos;
+    let mut guard = StreamBudgetGuard {
+        budget,
+        reserved: 0,
+    };
     while pos < file_end {
         if cancel.is_cancelled() {
             return Err(CsvError::Cancelled);
@@ -1077,13 +1100,33 @@ fn extend_window_to_unquoted_nl_read_at(
         let to_read = (file_end - pos).min(scratch.len());
         let buf = &mut scratch[..to_read];
         reader.read_exact_at(pos as u64, buf)?;
-        if let Some(rel_end) =
-            find_unquoted_nl_in_slice(buf, delim, quote, tier, &mut prev_in_quote, &mut saw_quote)
-        {
-            dst.extend_from_slice(&buf[..rel_end]);
+        let (chunk, done) = match find_unquoted_nl_in_slice(
+            buf,
+            delim,
+            quote,
+            tier,
+            &mut prev_in_quote,
+            &mut saw_quote,
+        ) {
+            Some(rel_end) => (&buf[..rel_end], true),
+            None => (&buf[..], false),
+        };
+        let next_len = dst.len().saturating_add(chunk.len());
+        if next_len > MAX_STREAM_RECORD_BYTES {
+            return Err(CsvError::OutOfMemory);
+        }
+        if let Some(acct) = guard.budget {
+            if !acct.try_reserve(chunk.len()) {
+                return Err(CsvError::OutOfMemory);
+            }
+            guard.reserved += chunk.len();
+        }
+        dst.try_reserve(chunk.len())
+            .map_err(|_| CsvError::OutOfMemory)?;
+        dst.extend_from_slice(chunk);
+        if done {
             return Ok(saw_quote);
         }
-        dst.extend_from_slice(buf);
         pos += to_read;
     }
     Ok(saw_quote)
@@ -1096,7 +1139,7 @@ fn plan_slice_chunks(
     opts: &CsvOptions,
     delim: u8,
     quote: u8,
-    tier: IsaTier,
+    tier: ClampedTier,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<Vec<ChunkRange>, CsvError> {
@@ -1112,7 +1155,7 @@ fn plan_slice_chunks(
     };
 
     if use_single_morsel {
-        let has_quotes = scan_csv_quote_parity_with_tier(&src[data_start..], quote, tier) > 0;
+        let has_quotes = scan_csv_quote_parity_clamped(&src[data_start..], quote, tier) > 0;
         return Ok(vec![ChunkRange {
             start: data_start,
             end: src.len(),
@@ -1134,7 +1177,7 @@ fn plan_slice_chunks(
     let cancelled = parallel_chunks(exec, cancel, num_raw, 1, |c| {
         let cs = data_start.saturating_add(c.saturating_mul(eff_chunk));
         let ce = cs.saturating_add(eff_chunk).min(src.len());
-        let cnt = scan_csv_quote_parity_with_tier(&src[cs..ce], quote, tier);
+        let cnt = scan_csv_quote_parity_clamped(&src[cs..ce], quote, tier);
         // SAFETY: Every chunk index `c` in `0..num_raw` is exclusively owned by one call.
         unsafe {
             *disj.get_mut(c) = cnt;
@@ -1436,7 +1479,7 @@ impl CsvReadAtSource {
             if is_small {
                 let mut buf = vec![0u8; data_len];
                 reader.read_exact_at(data_start as u64, &mut buf)?;
-                let has_quotes = scan_csv_quote_parity_with_tier(&buf, quote, tier) > 0;
+                let has_quotes = scan_csv_quote_parity_clamped(&buf, quote, tier) > 0;
                 ReadAtMode::SmallOwned {
                     buf,
                     data_start,
@@ -1486,7 +1529,7 @@ impl CsvReadAtSource {
                             });
                             break;
                         }
-                        let cnt = scan_csv_quote_parity_with_tier(chunk_slice, quote, tier);
+                        let cnt = scan_csv_quote_parity_clamped(chunk_slice, quote, tier);
                         // SAFETY: Every `c` in `0..num_raw` is claimed at most once.
                         unsafe {
                             *disj.get_mut(c) = cnt;
@@ -1819,7 +1862,7 @@ impl CsvReadAtSource {
                 state.chunk_buf.resize(base_len, 0);
                 self.reader
                     .read_exact_at(win_start as u64, &mut state.chunk_buf)?;
-                let q_cnt = scan_csv_quote_parity_with_tier(
+                let q_cnt = scan_csv_quote_parity_clamped(
                     &state.chunk_buf,
                     self.plan.schema.quote,
                     self.plan.tier,
@@ -1836,6 +1879,7 @@ impl CsvReadAtSource {
                         self.plan.schema.quote,
                         (q_cnt & 1) != 0,
                         self.plan.tier,
+                        self.budget.as_ref(),
                         &mut state.chunk_buf,
                         cancel,
                     )?;

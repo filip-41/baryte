@@ -54,9 +54,23 @@ fn infer_expr_type(input_schema: &[LogicalType], expr: &Expr) -> Result<LogicalT
                     precision: 38,
                     scale: 0,
                 })
-            } else if matches!(lt, LogicalType::Int64 | LogicalType::Timestamp64 { .. })
-                || matches!(rt, LogicalType::Int64 | LogicalType::Timestamp64 { .. })
-            {
+            } else if matches!(
+                lt,
+                LogicalType::Int64
+                    | LogicalType::Timestamp64 { .. }
+                    | LogicalType::Decimal {
+                        precision: 10..=18,
+                        ..
+                    }
+            ) || matches!(
+                rt,
+                LogicalType::Int64
+                    | LogicalType::Timestamp64 { .. }
+                    | LogicalType::Decimal {
+                        precision: 10..=18,
+                        ..
+                    }
+            ) {
                 Ok(LogicalType::Int64)
             } else {
                 Ok(LogicalType::Int32)
@@ -72,16 +86,40 @@ fn unwrap_dict(ty: LogicalType) -> LogicalType {
     }
 }
 
+fn column_uses_string_buffers(col: &crate::model::columnar::ColumnVector) -> bool {
+    match &col.data {
+        crate::model::columnar::ColumnData::StringView(_) => true,
+        crate::model::columnar::ColumnData::Dictionary { values, .. } => {
+            column_uses_string_buffers(values)
+        }
+        _ => false,
+    }
+}
+
 /// Evaluates projection `exprs` over `batch`, emitting a dense projected [`VectorBatch`].
 ///
 /// [`Expr::Col`] entries pass columns through directly (zero-copy for backing buffers) when no
 /// selection vector is active, and materialize arithmetic/cast expressions via vectorized loops.
+/// Backing buffers are omitted when no projected output column contains [`crate::model::columnar::StringView`]
+/// data and compacted when dead buffer memory dominates.
 pub fn apply_project<'src>(
     batch: &VectorBatch<'src>,
     exprs: &[Expr],
     dialect: EvalDialect,
 ) -> Result<VectorBatch<'src>, EngineError> {
-    let mut buffers = batch.buffers.clone();
+    let may_need_input_bufs = !batch.buffers.is_empty()
+        && exprs.iter().any(|expr| match expr {
+            Expr::Col(idx) => batch
+                .columns
+                .get(*idx)
+                .is_some_and(column_uses_string_buffers),
+            _ => true,
+        });
+    let mut buffers = if may_need_input_bufs {
+        batch.buffers.clone()
+    } else {
+        Vec::new()
+    };
     let mut columns = Vec::with_capacity(exprs.len());
 
     for expr in exprs {
@@ -106,13 +144,22 @@ pub fn apply_project<'src>(
         }
     }
 
-    Ok(VectorBatch {
+    let out_uses_bufs = columns.iter().any(column_uses_string_buffers);
+    if !out_uses_bufs {
+        buffers.clear();
+    }
+
+    let mut out = VectorBatch {
         columns,
         buffers,
         sel: None,
         raw_len: batch.len(),
         batch_seq: batch.batch_seq,
-    })
+    };
+    if out_uses_bufs && !out.buffers.is_empty() {
+        out.compact_dead_buffers();
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -157,6 +204,49 @@ mod tests {
         assert_eq!(
             out.columns[2].slice_row_scalar(1, &out.buffers),
             ScalarValue::Utf8(alloc::string::String::from("4"))
+        );
+    }
+
+    #[test]
+    fn project_decimal_10_to_18_infers_int64_and_feeds_topk() {
+        use crate::ir::{CmpMode, SortKey};
+
+        let dec_ty = LogicalType::Decimal {
+            precision: 12,
+            scale: 2,
+        };
+        let mut batch = VectorBatch::new_with_schema(&[dec_ty.clone(), dec_ty.clone()], 4);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[100_000_000_000, 250_000_000_000, 50_000_000_000]);
+        }
+        if let ColumnData::FlatI64(v) = &mut batch.columns[1].data {
+            v.extend_from_slice(&[25_000_000_000, 75_000_000_000, 10_000_000_000]);
+        }
+        batch.raw_len = 3;
+
+        let exprs = vec![Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1))];
+        let out_schema = project_schema(&[dec_ty.clone(), dec_ty], &exprs).unwrap();
+        assert_eq!(out_schema, vec![LogicalType::Int64]);
+
+        let projected = apply_project(&batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        let mut topk = super::super::TopKCollector::new(
+            out_schema,
+            vec![SortKey::desc(0)],
+            2,
+            CmpMode::Sql3vl,
+        )
+        .unwrap();
+        topk.push_batch(&projected).unwrap();
+        let top = topk.finish();
+        assert_eq!(top.len(), 1);
+        assert_eq!(top[0].len(), 2);
+        assert_eq!(
+            top[0].columns[0].slice_row_scalar(0, &top[0].buffers),
+            ScalarValue::Int64(325_000_000_000)
+        );
+        assert_eq!(
+            top[0].columns[0].slice_row_scalar(1, &top[0].buffers),
+            ScalarValue::Int64(125_000_000_000)
         );
     }
 }

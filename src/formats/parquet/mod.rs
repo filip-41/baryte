@@ -66,3 +66,42 @@ impl From<IoError> for ParquetError {
         }
     }
 }
+
+/// Reads an unsigned LEB128 varint (`u64`) from `src` starting at `*pos`.
+#[inline]
+pub(crate) fn read_uleb128_u64(src: &[u8], pos: &mut usize) -> Result<u64, ParquetError> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    loop {
+        let Some(&b) = src.get(*pos) else {
+            return Err(ParquetError::Corrupt("truncated varint"));
+        };
+        *pos += 1;
+        if shift == 63 && (b & 0xFE) != 0 {
+            return Err(ParquetError::Corrupt("varint64 overflow"));
+        }
+        out |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Ok(out);
+        }
+        shift += 7;
+        if shift >= 70 {
+            return Err(ParquetError::Corrupt("varint64 too long"));
+        }
+    }
+}
+
+/// Reads a ZigZag-encoded signed 32-bit integer from `src` starting at `*pos`.
+#[inline]
+pub(crate) fn read_zigzag_i32(src: &[u8], pos: &mut usize) -> Result<i32, ParquetError> {
+    let n = u32::try_from(read_uleb128_u64(src, pos)?)
+        .map_err(|_| ParquetError::Corrupt("varint32 overflow"))?;
+    Ok(((n >> 1) as i32) ^ -((n & 1) as i32))
+}
+
+/// Reads a ZigZag-encoded signed 64-bit integer from `src` starting at `*pos`.
+#[inline]
+pub(crate) fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, ParquetError> {
+    let n = read_uleb128_u64(src, pos)?;
+    Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
+}

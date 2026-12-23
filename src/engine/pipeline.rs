@@ -10,7 +10,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::{CancelToken, Clock, Executor, SyncLock};
-use crate::ir::{AggregateSpec, CmpMode, Expr, SortKey, WindowSpec, extract_scan_predicates};
+use crate::ir::{
+    AggregateSpec, CmpMode, EvalDialect, Expr, SortKey, WindowSpec, extract_scan_predicates,
+    extract_scan_predicates_for,
+};
 use crate::model::columnar::{BATCH_SIZE, LogicalType, OwnedBatch, ScanPredicate, VectorBatch};
 
 use super::budget::BudgetPool;
@@ -21,7 +24,7 @@ use super::hash_agg::{
 };
 use super::profile::{OperatorProfile, QueryProfile};
 use super::project::{apply_project, project_schema};
-use super::sort::{TopKCollector, sort_batches};
+use super::sort::{TopKCollector, sort_batches_with_budget};
 use super::source::MorselSource;
 use super::window::{WindowPartitionCollector, eval_window_owned, eval_window_partitioned};
 use super::{EngineConfig, EngineError};
@@ -120,6 +123,18 @@ impl Pipeline {
         extract_scan_predicates(expr)
     }
 
+    /// Schema- and dialect-aware variant of [`Self::split_filter`] delegating to
+    /// [`extract_scan_predicates_for`].
+    #[inline]
+    #[must_use]
+    pub fn split_filter_for(
+        expr: &Expr,
+        schema: &[LogicalType],
+        dialect: EvalDialect,
+    ) -> (Vec<ScanPredicate>, Option<Expr>) {
+        extract_scan_predicates_for(expr, schema, dialect)
+    }
+
     /// Executes the full pipeline against `source` using caller-provided `exec`, `cancel`, and
     /// `clock`, returning the materialized output batches and per-operator [`QueryProfile`].
     pub fn execute<'src, S: MorselSource<'src>>(
@@ -166,10 +181,7 @@ impl Pipeline {
             .max(1);
         let workers = budget.recommended_workers(requested_workers);
 
-        let cmp_mode = match self.config.dialect {
-            crate::ir::EvalDialect::Jq2vl => CmpMode::JqTotalOrder,
-            crate::ir::EvalDialect::Sql3vl | crate::ir::EvalDialect::Bq => CmpMode::Sql3vl,
-        };
+        let cmp_mode = self.config.dialect.cmp_mode();
 
         let collected_states: SyncLock<Vec<(usize, WorkerResult)>> =
             SyncLock::new(Vec::with_capacity(workers));
@@ -606,7 +618,7 @@ fn finalize_sink(
         }
         Sink::Sort(keys) => {
             let all = collect_sorted_batches(accs);
-            sort_batches(&all, keys, cmp_mode, exec, cancel)
+            sort_batches_with_budget(&all, keys, cmp_mode, Some(budget), exec, cancel)
         }
         Sink::TopK { keys, limit } => {
             let mut merged = TopKCollector::new(schema.to_vec(), keys.clone(), *limit, cmp_mode)?;

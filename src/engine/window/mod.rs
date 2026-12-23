@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{CmpMode, FrameKind, SortKey, WindowOp, WindowSpec};
-use crate::model::columnar::hash::{f64_to_sortable_u64, hash_bytes, hash_f64, hash_i64, mix64};
+use crate::model::columnar::hash::{f64_to_sortable_u64, hash_col_row, hash_i64, mix64};
 use crate::model::columnar::{
     BufferBacking, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
@@ -32,11 +32,12 @@ use super::sort::{
 };
 use super::{EngineError, check_col, unwrap_dict_type};
 
-use agg::eval_op_on_partition;
+use agg::{coerce_lag_lead_default, eval_op_on_partition};
 use frame::{bounded_rows_offsets, compute_frame_bounds, compute_peer_bounds, validate_frame};
 use parallel::{
     BOUNDED_BLOCK_ROWS, ChunkVecPool, eval_bounded_block_split, eval_single_partition_parallel,
 };
+use partition::BucketGroupIndex;
 pub(crate) use partition::{WindowPartitionCollector, eval_window_partitioned};
 
 /// Minimum partition size to trigger single-partition parallel block evaluation.
@@ -78,12 +79,26 @@ pub fn window_output_schema(
                 check_col(c, n)?;
                 sum_output_type(&input_schema[c])?
             }
-            WindowOp::Min(c)
-            | WindowOp::Max(c)
-            | WindowOp::Lag { col: c, .. }
-            | WindowOp::Lead { col: c, .. } => {
+            WindowOp::Min(c) | WindowOp::Max(c) => {
                 check_col(c, n)?;
                 unwrap_dict_type(&input_schema[c])
+            }
+            WindowOp::Lag {
+                col: c,
+                ref default,
+                ..
+            }
+            | WindowOp::Lead {
+                col: c,
+                ref default,
+                ..
+            } => {
+                check_col(c, n)?;
+                let ty = unwrap_dict_type(&input_schema[c]);
+                if let Some(def) = default {
+                    let _ = coerce_lag_lead_default(&ty, def)?;
+                }
+                ty
             }
         };
         out.push(ty);
@@ -124,42 +139,6 @@ pub(super) fn hash_partition_row(
         h = mix64(h ^ v_hash.wrapping_add(0x9e37_79b9_7f4a_7c15));
     }
     h
-}
-
-#[inline]
-fn hash_col_row(col: &ColumnVector, buffers: &[BufferBacking<'_>], phys: usize, seed: u64) -> u64 {
-    if col_row_is_null(col, phys) {
-        return 0x9e37_79b9_7f4a_7c15;
-    }
-    match &col.data {
-        ColumnData::FlatI32(v) => hash_i64(i64::from(v[phys]), seed),
-        ColumnData::FlatI64(v) => hash_i64(v[phys], seed),
-        ColumnData::FlatI128(v) => {
-            let lo = hash_i64(v[phys] as i64, seed);
-            let hi = hash_i64((v[phys] >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-            mix64(lo ^ hi.rotate_left(17))
-        }
-        ColumnData::FlatF64(v) => hash_f64(v[phys], seed),
-        ColumnData::FlatBool(v) => hash_i64(i64::from(v[phys] != 0), seed),
-        ColumnData::StringView(v) => hash_bytes(v[phys].as_bytes(buffers), seed),
-        ColumnData::Dictionary { keys, values } => {
-            hash_col_row(values, buffers, keys[phys] as usize, seed)
-        }
-        ColumnData::Constant { value, .. } => match value {
-            crate::model::columnar::ScalarValue::Null => 0x9e37_79b9_7f4a_7c15,
-            crate::model::columnar::ScalarValue::Int32(x) => hash_i64(i64::from(*x), seed),
-            crate::model::columnar::ScalarValue::Int64(x) => hash_i64(*x, seed),
-            crate::model::columnar::ScalarValue::Int128(x) => {
-                let lo = hash_i64(*x as i64, seed);
-                let hi = hash_i64((*x >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-                mix64(lo ^ hi.rotate_left(17))
-            }
-            crate::model::columnar::ScalarValue::Float64(x) => hash_f64(*x, seed),
-            crate::model::columnar::ScalarValue::Bool(x) => hash_i64(i64::from(*x), seed),
-            crate::model::columnar::ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
-            crate::model::columnar::ScalarValue::Binary(b) => hash_bytes(b, seed),
-        },
-    }
 }
 
 #[inline]
@@ -307,7 +286,7 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
             }
         };
         let (ps, pe) = if spec.frame.kind == FrameKind::Range || has_rank_ops {
-            compute_peer_bounds(combined, ord_slice, &spec.order_by)
+            compute_peer_bounds(combined, ord_slice, &spec.order_by, spec.cmp_mode)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -342,9 +321,14 @@ fn sort_rows_by_ord_slice<T: Ord + Copy>(vals: &[T], rows: &mut [u32], desc: boo
     false
 }
 
-/// Sorts `rows` according to `order_by`, returning `true` iff `rows` was already sorted and
-/// left untouched.
-pub(super) fn sort_subset_rows(batch: &OwnedBatch, rows: &mut [u32], order_by: &[SortKey]) -> bool {
+/// Sorts `rows` according to `order_by` and `cmp_mode`, returning `true` iff `rows` was already
+/// sorted and left untouched.
+pub(super) fn sort_subset_rows(
+    batch: &OwnedBatch,
+    rows: &mut [u32],
+    order_by: &[SortKey],
+    cmp_mode: CmpMode,
+) -> bool {
     if rows.len() <= 1 || order_by.is_empty() {
         return true;
     }
@@ -362,7 +346,7 @@ pub(super) fn sort_subset_rows(batch: &OwnedBatch, rows: &mut [u32], order_by: &
         }
     }
     rows.sort_unstable_by(|&a, &b| {
-        cmp_multi_keys(batch, a as usize, b as usize, order_by, CmpMode::Sql3vl)
+        cmp_multi_keys(batch, a as usize, b as usize, order_by, cmp_mode)
     });
     false
 }
@@ -434,14 +418,14 @@ fn eval_window_combined(
     // Single-partition fast path (`PARTITION BY` empty).
     if spec.partition_by.is_empty() {
         let already_sorted = spec.order_by.is_empty()
-            || is_dense_sorted_parallel(&combined, &spec.order_by, CmpMode::Sql3vl, exec);
+            || is_dense_sorted_parallel(&combined, &spec.order_by, spec.cmp_mode, exec);
         if already_sorted {
             if n >= SINGLE_PART_PAR_MIN_ROWS && exec.parallelism() > 1 {
                 return eval_single_partition_parallel(&combined, None, spec, exec, cancel);
             }
             return build_partition_batches_auto(&combined, None, spec, None);
         }
-        let order = sort_dense_indices(&combined, &spec.order_by, CmpMode::Sql3vl)?;
+        let order = sort_dense_indices(&combined, &spec.order_by, spec.cmp_mode)?;
         if n >= SINGLE_PART_PAR_MIN_ROWS && exec.parallelism() > 1 {
             return eval_single_partition_parallel(&combined, Some(&order), spec, exec, cancel);
         }
@@ -535,11 +519,11 @@ fn eval_window_combined(
         });
         if all_same {
             let already_sorted = spec.order_by.is_empty()
-                || is_dense_sorted_parallel(&combined, &spec.order_by, CmpMode::Sql3vl, exec);
+                || is_dense_sorted_parallel(&combined, &spec.order_by, spec.cmp_mode, exec);
             if already_sorted {
                 return eval_single_partition_parallel(&combined, None, spec, exec, cancel);
             }
-            let order = sort_dense_indices(&combined, &spec.order_by, CmpMode::Sql3vl)?;
+            let order = sort_dense_indices(&combined, &spec.order_by, spec.cmp_mode)?;
             return eval_single_partition_parallel(&combined, Some(&order), spec, exec, cancel);
         }
     }
@@ -552,48 +536,28 @@ fn eval_window_combined(
 
     let eval_bucket = |slot: usize| -> Result<Vec<OwnedBatch>, EngineError> {
         let b_id = non_empty_buckets[slot];
-        let mut groups: Vec<(u64, Vec<u32>)> = Vec::new();
+        let mut grouper = BucketGroupIndex::new(seed);
         if single_i64_part_col.is_some() {
             for wb in &worker_buckets {
                 for &(k_bits, r) in &wb[b_id] {
-                    if let Some((_, grows)) = groups.iter_mut().find(|(gk, _)| *gk == k_bits) {
-                        grows.push(r);
-                    } else {
-                        groups.push((k_bits, vec![r]));
-                    }
+                    grouper.push_i64(k_bits, r);
                 }
             }
         } else {
             for wb in &worker_buckets {
                 for &(h, r) in &wb[b_id] {
-                    let mut placed = false;
-                    for (gh, grows) in &mut groups {
-                        if *gh == h
-                            && partition_rows_equal(
-                                &combined,
-                                grows[0] as usize,
-                                r as usize,
-                                &spec.partition_by,
-                            )
-                        {
-                            grows.push(r);
-                            placed = true;
-                            break;
-                        }
-                    }
-                    if !placed {
-                        groups.push((h, vec![r]));
-                    }
+                    grouper.push_general(&combined, &spec.partition_by, h, r);
                 }
             }
         }
+        let groups = grouper.into_groups();
 
         let mut bucket_batches = Vec::new();
         for (_, mut rows) in groups {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            sort_subset_rows(&combined, &mut rows, &spec.order_by);
+            sort_subset_rows(&combined, &mut rows, &spec.order_by, spec.cmp_mode);
             bucket_batches.extend(build_partition_batches_auto(
                 &combined,
                 Some(&rows),
@@ -665,21 +629,21 @@ mod tests {
         }
         batch.raw_len = 5;
 
-        let spec = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
-            frame: WindowFrame {
+        let spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![
+            vec![
                 WindowOp::Sum(1),
                 WindowOp::Avg(1),
                 WindowOp::Min(1),
                 WindowOp::Max(1),
             ],
-        };
+        );
 
         let out = eval_window(&[batch], &spec, &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(out.len(), 1);
@@ -716,15 +680,15 @@ mod tests {
         }
         batch.raw_len = 6;
 
-        let spec = WindowSpec {
-            partition_by: vec![0],
-            order_by: vec![SortKey::asc(1)],
-            frame: WindowFrame {
+        let spec = WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            WindowFrame {
                 kind: FrameKind::Range,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![
+            vec![
                 WindowOp::RowNumber,
                 WindowOp::Rank,
                 WindowOp::DenseRank,
@@ -740,7 +704,7 @@ mod tests {
                     default: None,
                 },
             ],
-        };
+        );
 
         let out = eval_window(&[batch], &spec, &InlineExecutor, &NeverCancel).unwrap();
         let mut rows = Vec::new();
@@ -795,16 +759,16 @@ mod tests {
             }
             batch.raw_len = n;
 
-            let direct_spec = WindowSpec {
-                partition_by: Vec::new(),
-                order_by: vec![SortKey::asc(0)],
-                frame: WindowFrame {
+            let direct_spec = WindowSpec::new(
+                Vec::new(),
+                vec![SortKey::asc(0)],
+                WindowFrame {
                     kind: FrameKind::Rows,
                     start: FrameBound::Preceding(1),
                     end: FrameBound::CurrentRow,
                 },
-                funcs: vec![WindowOp::Min(1), WindowOp::Max(1)],
-            };
+                vec![WindowOp::Min(1), WindowOp::Max(1)],
+            );
             // Including `WindowOp::Rank` forces the general `eval_framed_minmax` path.
             let general_spec = WindowSpec {
                 funcs: vec![WindowOp::Rank, WindowOp::Min(1), WindowOp::Max(1)],
@@ -863,20 +827,20 @@ mod tests {
         batch.raw_len = 5;
 
         for descending in [false, true] {
-            let spec = WindowSpec {
-                partition_by: Vec::new(),
-                order_by: vec![SortKey {
+            let spec = WindowSpec::new(
+                Vec::new(),
+                vec![SortKey {
                     col: 0,
                     descending,
                     nulls_first: false,
                 }],
-                frame: WindowFrame {
+                WindowFrame {
                     kind: FrameKind::Range,
                     start: FrameBound::Preceding(1),
                     end: FrameBound::Following(1),
                 },
-                funcs: vec![WindowOp::CountStar, WindowOp::Sum(1)],
-            };
+                vec![WindowOp::CountStar, WindowOp::Sum(1)],
+            );
             let out = eval_window(&[batch.clone()], &spec, &InlineExecutor, &NeverCancel).unwrap();
             let b = &out[0];
             let mut got = Vec::new();
@@ -916,32 +880,32 @@ mod tests {
         batch.raw_len = 3;
 
         // Negative Preceding(-1) must fail cleanly with InvalidPlan.
-        let neg_spec = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
-            frame: WindowFrame {
+        let neg_spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(-1),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![WindowOp::CountStar],
-        };
+            vec![WindowOp::CountStar],
+        );
         assert!(matches!(
             eval_window(&[batch.clone()], &neg_spec, &InlineExecutor, &NeverCancel),
             Err(EngineError::InvalidPlan(_))
         ));
 
         // Following(i64::MAX) must saturate cleanly without overflow or truncation.
-        let max_spec = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
-            frame: WindowFrame {
+        let max_spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::Following(i64::MAX),
             },
-            funcs: vec![WindowOp::CountStar, WindowOp::Sum(0)],
-        };
+            vec![WindowOp::CountStar, WindowOp::Sum(0)],
+        );
         let out = eval_window(&[batch], &max_spec, &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(
             out[0].columns[1].slice_row_scalar(0, &out[0].buffers),
@@ -953,12 +917,12 @@ mod tests {
         );
 
         // Window SUM(Date32) must be rejected by schema validation.
-        let date_spec = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: Vec::new(),
-            frame: WindowFrame::default(),
-            funcs: vec![WindowOp::Sum(0)],
-        };
+        let date_spec = WindowSpec::new(
+            Vec::new(),
+            Vec::new(),
+            WindowFrame::default(),
+            vec![WindowOp::Sum(0)],
+        );
         assert!(matches!(
             window_output_schema(&[LogicalType::Date32], &date_spec),
             Err(EngineError::TypeMismatch(_))
@@ -1000,16 +964,16 @@ mod tests {
         batch.buffers.push(BufferBacking::from_vec(arena));
         batch.raw_len = 128;
 
-        let spec = WindowSpec {
-            partition_by: vec![0],
-            order_by: vec![SortKey::asc(1)],
-            frame: WindowFrame {
+        let spec = WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
-        };
+            vec![WindowOp::Sum(2), WindowOp::Min(2), WindowOp::RowNumber],
+        );
 
         let ref_out = eval_window(&[batch.clone()], &spec, &InlineExecutor, &NeverCancel).unwrap();
 
@@ -1128,15 +1092,15 @@ mod tests {
         };
 
         let batches = vec![b0, b1, b2, b3];
-        let spec = WindowSpec {
-            partition_by: vec![0],
-            order_by: vec![SortKey::asc(1)],
-            frame: WindowFrame {
+        let spec = WindowSpec::new(
+            vec![0],
+            vec![SortKey::asc(1)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(2),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![
+            vec![
                 WindowOp::RowNumber,
                 WindowOp::Sum(2),
                 WindowOp::Lag {
@@ -1145,7 +1109,7 @@ mod tests {
                     default: None,
                 },
             ],
-        };
+        );
 
         let ref_out = eval_window(&batches, &spec, &InlineExecutor, &NeverCancel).unwrap();
 
@@ -1193,15 +1157,15 @@ mod tests {
         batch.raw_len = n;
 
         // `ROWS BETWEEN 10000000 PRECEDING AND CURRENT ROW` (exceeds BOUNDED_BLOCK_ROWS).
-        let spec_prec = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
-            frame: WindowFrame {
+        let spec_prec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::Preceding(10_000_000),
                 end: FrameBound::CurrentRow,
             },
-            funcs: vec![
+            vec![
                 WindowOp::Sum(1),
                 WindowOp::Lag {
                     col: 1,
@@ -1209,7 +1173,7 @@ mod tests {
                     default: None,
                 },
             ],
-        };
+        );
         let out_prec =
             eval_window(&[batch.clone()], &spec_prec, &InlineExecutor, &NeverCancel).unwrap();
         let mut seen = 0usize;
@@ -1233,16 +1197,16 @@ mod tests {
         assert_eq!(seen, n);
 
         // `ROWS BETWEEN CURRENT ROW AND i64::MAX FOLLOWING`.
-        let spec_foll = WindowSpec {
-            partition_by: Vec::new(),
-            order_by: vec![SortKey::asc(0)],
-            frame: WindowFrame {
+        let spec_foll = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
                 kind: FrameKind::Rows,
                 start: FrameBound::CurrentRow,
                 end: FrameBound::Following(i64::MAX),
             },
-            funcs: vec![WindowOp::Sum(1)],
-        };
+            vec![WindowOp::Sum(1)],
+        );
         let out_foll = eval_window(&[batch], &spec_foll, &InlineExecutor, &NeverCancel).unwrap();
         let mut seen_f = 0usize;
         for (seq, b) in out_foll.iter().enumerate() {
@@ -1257,5 +1221,144 @@ mod tests {
             seen_f += b.len();
         }
         assert_eq!(seen_f, n);
+    }
+
+    #[test]
+    fn range_i64_past_2_pow_53_is_exact_and_non_numeric_range_rejected() {
+        let base = 1i64 << 54;
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 4);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[base, base + 1, base + 2, base + 4]);
+        }
+        batch.raw_len = 4;
+
+        // `RANGE BETWEEN 1 PRECEDING AND CURRENT ROW` must distinguish `base+1` from `base+2`.
+        let spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame {
+                kind: FrameKind::Range,
+                start: FrameBound::Preceding(1),
+                end: FrameBound::CurrentRow,
+            },
+            vec![WindowOp::CountStar],
+        );
+        let out = eval_window(&[batch], &spec, &InlineExecutor, &NeverCancel).unwrap();
+        let counts: Vec<ScalarValue> = (0..4)
+            .map(|r| out[0].columns[1].slice_row_scalar(r, &out[0].buffers))
+            .collect();
+        assert_eq!(
+            counts,
+            vec![
+                ScalarValue::Int64(1), // {base}
+                ScalarValue::Int64(2), // {base, base+1}
+                ScalarValue::Int64(2), // {base+1, base+2}
+                ScalarValue::Int64(1), // {base+4}
+            ]
+        );
+
+        // Non-numeric Utf8 ORDER BY with RANGE numeric offset must fail with InvalidPlan.
+        let mut str_batch = VectorBatch::new_with_schema(&[LogicalType::Utf8], 2);
+        if let ColumnData::StringView(v) = &mut str_batch.columns[0].data {
+            v.push(crate::model::columnar::StringView::new_inline(b"a"));
+            v.push(crate::model::columnar::StringView::new_inline(b"b"));
+        }
+        str_batch.raw_len = 2;
+        assert!(matches!(
+            eval_window(&[str_batch], &spec, &InlineExecutor, &NeverCancel),
+            Err(EngineError::InvalidPlan(_))
+        ));
+    }
+
+    #[test]
+    fn lag_lead_default_type_validation_and_coercion() {
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64], 3);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[10, 20, 30]);
+        }
+        batch.raw_len = 3;
+
+        // Incompatible Utf8 default on Int64 column must return TypeMismatch.
+        let bad_spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame::default(),
+            vec![WindowOp::Lag {
+                col: 0,
+                offset: 1,
+                default: Some(ScalarValue::Utf8(alloc::string::String::from("bad"))),
+            }],
+        );
+        assert!(matches!(
+            eval_window(&[batch.clone()], &bad_spec, &InlineExecutor, &NeverCancel),
+            Err(EngineError::TypeMismatch(_))
+        ));
+
+        // Widening Int32 default on Int64 column coerces cleanly instead of pushing 0.
+        let ok_spec = WindowSpec::new(
+            Vec::new(),
+            vec![SortKey::asc(0)],
+            WindowFrame::default(),
+            vec![WindowOp::Lag {
+                col: 0,
+                offset: 1,
+                default: Some(ScalarValue::Int32(-7)),
+            }],
+        );
+        let out = eval_window(&[batch], &ok_spec, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(
+            out[0].columns[1].slice_row_scalar(0, &out[0].buffers),
+            ScalarValue::Int64(-7)
+        );
+    }
+
+    #[test]
+    fn nan_minmax_consistent_between_hash_agg_and_window_matching_duckdb() {
+        use crate::engine::{BatchSliceSource, EngineConfig, Pipeline, Sink};
+        use crate::host::NoopClock;
+        use crate::ir::{AggOp, AggregateSpec};
+
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Float64], 3);
+        if let ColumnData::FlatF64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[1.0, f64::NAN, 5.0]);
+        }
+        batch.raw_len = 3;
+
+        let src = BatchSliceSource::from_batches(core::slice::from_ref(&batch));
+        let (agg_out, _) = Pipeline::new(EngineConfig::default())
+            .with_sink(Sink::HashAggregate(AggregateSpec {
+                group_by: Vec::new(),
+                aggs: vec![AggOp::Min(0), AggOp::Max(0)],
+            }))
+            .execute(&src, &InlineExecutor, &NeverCancel, &NoopClock)
+            .unwrap();
+        assert_eq!(
+            agg_out[0].columns[0].slice_row_scalar(0, &agg_out[0].buffers),
+            ScalarValue::Float64(1.0)
+        );
+        assert!(matches!(
+            agg_out[0].columns[1].slice_row_scalar(0, &agg_out[0].buffers),
+            ScalarValue::Float64(v) if v.is_nan()
+        ));
+
+        let win_spec = WindowSpec::new(
+            Vec::new(),
+            Vec::new(),
+            WindowFrame {
+                kind: FrameKind::Rows,
+                start: FrameBound::UnboundedPreceding,
+                end: FrameBound::UnboundedFollowing,
+            },
+            vec![WindowOp::Min(0), WindowOp::Max(0)],
+        );
+        let win_out = eval_window(&[batch], &win_spec, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(
+            win_out[0].columns[1].slice_row_scalar(0, &win_out[0].buffers),
+            ScalarValue::Float64(1.0)
+        );
+        assert!(matches!(
+            win_out[0].columns[2].slice_row_scalar(0, &win_out[0].buffers),
+            ScalarValue::Float64(v) if v.is_nan()
+        ));
     }
 }

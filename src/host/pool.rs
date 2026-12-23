@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use super::Executor;
+use super::{CachePadded, Executor};
 
 const SLOT_IDLE: u8 = 0;
 const SLOT_HANDED: u8 = 1;
@@ -33,17 +33,6 @@ impl WorkerSlot {
     }
 }
 
-#[repr(align(128))]
-struct PaddedCounter(AtomicUsize);
-
-impl core::ops::Deref for PaddedCounter {
-    type Target = AtomicUsize;
-    #[inline(always)]
-    fn deref(&self) -> &AtomicUsize {
-        &self.0
-    }
-}
-
 struct Shared {
     slots: Box<[WorkerSlot]>,
     // Type-erased `&(dyn Fn(usize, usize) + Sync)` valid strictly while `remaining > 0`
@@ -51,7 +40,7 @@ struct Shared {
     task_ptr: AtomicPtr<()>,
     active_workers: AtomicUsize,
     // Isolated onto its own 128 B cache line so worker `fetch_sub` never invalidates `task_ptr`.
-    remaining: PaddedCounter,
+    remaining: CachePadded<AtomicUsize>,
     caller_sleeping: AtomicBool,
     caller_mu: Mutex<()>,
     caller_cv: Condvar,
@@ -71,7 +60,7 @@ impl Shared {
             slots,
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             active_workers: AtomicUsize::new(0),
-            remaining: PaddedCounter(AtomicUsize::new(0)),
+            remaining: CachePadded::new(AtomicUsize::new(0)),
             caller_sleeping: AtomicBool::new(false),
             caller_mu: Mutex::new(()),
             caller_cv: Condvar::new(),

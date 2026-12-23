@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::model::columnar::StringView;
 
-use super::ParquetError;
+use super::{ParquetError, read_uleb128_u64, read_zigzag_i64};
 
 /// Unpacks a single `BW`-bit value at lane `LANE` from `src` (length `BW * 4`).
 #[inline(always)]
@@ -158,36 +158,6 @@ pub(crate) fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
         }
         *dst = v & mask;
     }
-}
-
-/// Reads a Parquet ULEB128 varint (`u64`) from `src` starting at `*pos`.
-#[inline]
-pub(crate) fn read_uleb128_u64(src: &[u8], pos: &mut usize) -> Result<u64, ParquetError> {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let Some(&b) = src.get(*pos) else {
-            return Err(ParquetError::Corrupt("truncated varint"));
-        };
-        *pos += 1;
-        if shift == 63 && (b & 0xFE) != 0 {
-            return Err(ParquetError::Corrupt("varint64 overflow"));
-        }
-        out |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Ok(out);
-        }
-        shift += 7;
-        if shift >= 70 {
-            return Err(ParquetError::Corrupt("varint64 too long"));
-        }
-    }
-}
-
-#[inline]
-fn read_zigzag_i64(src: &[u8], pos: &mut usize) -> Result<i64, ParquetError> {
-    let n = read_uleb128_u64(src, pos)?;
-    Ok(((n >> 1) as i64) ^ -((n & 1) as i64))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -925,7 +895,8 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
     }
 
     pub(crate) fn read_i64(&mut self, n: usize, out: &mut Vec<i64>) -> Result<(), ParquetError> {
-        out.reserve(n);
+        out.try_reserve(n.min(4096))
+            .map_err(|_| ParquetError::OutOfMemory)?;
         for _ in 0..n {
             out.push(self.next_i64()?);
         }
@@ -945,8 +916,12 @@ pub(crate) struct DeltaLengthByteArrayState {
 
 impl DeltaLengthByteArrayState {
     /// Parses the leading `DELTA_BINARY_PACKED` length stream and positions `byte_offset` at the
-    /// start of the concatenated raw string bytes.
-    pub(crate) fn new(page_buf: &[u8], values_start: usize) -> Result<Self, ParquetError> {
+    /// start of the concatenated raw string bytes, enforcing `max_page_bytes`.
+    pub(crate) fn new(
+        page_buf: &[u8],
+        values_start: usize,
+        max_page_bytes: usize,
+    ) -> Result<Self, ParquetError> {
         if values_start >= page_buf.len() {
             return Ok(Self {
                 lengths: Vec::new(),
@@ -956,9 +931,12 @@ impl DeltaLengthByteArrayState {
         }
         let mut len_dec = DeltaBinaryPackedDecoder::new(&page_buf[values_start..])?;
         let count = len_dec.remaining_values();
+        if count.saturating_mul(core::mem::size_of::<u32>()) > max_page_bytes {
+            return Err(ParquetError::OutOfMemory);
+        }
         let mut lengths = Vec::new();
         lengths
-            .try_reserve_exact(count)
+            .try_reserve_exact(count.min(4096))
             .map_err(|_| ParquetError::OutOfMemory)?;
         let mut total_bytes = 0usize;
         for _ in 0..count {
@@ -1174,5 +1152,19 @@ mod tests {
         assert_eq!(decode_be_decimal_i128(&[0xFF]).unwrap(), -1);
         assert_eq!(decode_be_decimal_i128(&[0x00]).unwrap(), 0);
         assert!(decode_be_decimal_i128(&[]).is_err());
+    }
+
+    #[test]
+    fn delta_length_byte_array_rejects_huge_total_values() {
+        // Header claims block_size=128, miniblocks=4, total_values=500_000_000, first_value=1.
+        let mut buf = Vec::new();
+        encode_uleb(128, &mut buf);
+        encode_uleb(4, &mut buf);
+        encode_uleb(500_000_000, &mut buf);
+        encode_zigzag(1, &mut buf);
+        assert_eq!(
+            DeltaLengthByteArrayState::new(&buf, 0, 1024 * 1024).unwrap_err(),
+            ParquetError::OutOfMemory
+        );
     }
 }

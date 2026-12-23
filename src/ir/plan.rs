@@ -2,6 +2,7 @@
 
 use alloc::vec::Vec;
 
+use super::CmpMode;
 use crate::model::columnar::ScalarValue;
 
 /// Aggregate reduction operation over a group or full relation.
@@ -163,4 +164,34 @@ pub struct WindowSpec {
     pub frame: WindowFrame,
     /// Window functions appended to the output schema in order.
     pub funcs: Vec<WindowOp>,
+    /// Ordering comparison mode used for `order_by` sorting and peer grouping.
+    pub cmp_mode: CmpMode,
+}
+
+impl WindowSpec {
+    /// Creates a new [`WindowSpec`] with [`CmpMode::Sql3vl`].
+    #[inline]
+    #[must_use]
+    pub fn new(
+        partition_by: Vec<usize>,
+        order_by: Vec<SortKey>,
+        frame: WindowFrame,
+        funcs: Vec<WindowOp>,
+    ) -> Self {
+        Self {
+            partition_by,
+            order_by,
+            frame,
+            funcs,
+            cmp_mode: CmpMode::Sql3vl,
+        }
+    }
+
+    /// Sets the ordering [`CmpMode`] for intra-partition sorting and peer detection.
+    #[inline]
+    #[must_use]
+    pub const fn with_cmp_mode(mut self, cmp_mode: CmpMode) -> Self {
+        self.cmp_mode = cmp_mode;
+        self
+    }
 }

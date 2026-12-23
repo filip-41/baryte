@@ -310,6 +310,8 @@ impl AggValueState {
     }
 }
 
+/// DuckDB-compatible `MIN` float order (`-inf < finite < +inf < NaN`): returns `NaN` only when
+/// both operands are `NaN`, otherwise the smaller finite/infinite value.
 #[inline(always)]
 pub(super) fn f64_min(a: f64, b: f64) -> f64 {
     if a.is_nan() {
@@ -321,14 +323,16 @@ pub(super) fn f64_min(a: f64, b: f64) -> f64 {
     }
 }
 
+/// DuckDB-compatible `MAX` float order (`-inf < finite < +inf < NaN`): `NaN` sorts greater than
+/// `+inf`, matching DuckDB `v2.0.1` across both `hash_agg` and `window`.
 #[inline(always)]
 pub(super) fn f64_max(a: f64, b: f64) -> f64 {
     if a.is_nan() {
-        b
-    } else if b.is_nan() || a >= b {
         a
-    } else {
+    } else if b.is_nan() || b > a {
         b
+    } else {
+        a
     }
 }
 

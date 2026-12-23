@@ -5,7 +5,7 @@
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use super::{CancelToken, Executor};
+use super::{CachePadded, CancelToken, Executor};
 
 /// Minimum document size (256 KiB) for automatic two-phase parallel single-document dispatch.
 pub(crate) const PAR_MIN_BYTES: usize = 256 * 1024;
@@ -80,23 +80,6 @@ impl ChunkPartition {
     }
 }
 
-/// 128-byte cache-line-padded atomic counter preventing false sharing on Apple Silicon (128 B)
-/// and x86-64 (64 B).
-#[repr(align(128))]
-struct PaddedAtomic(AtomicUsize);
-
-impl PaddedAtomic {
-    #[inline]
-    const fn new(v: usize) -> Self {
-        Self(AtomicUsize::new(v))
-    }
-
-    #[inline(always)]
-    fn fetch_add(&self, n: usize, order: Ordering) -> usize {
-        self.0.fetch_add(n, order)
-    }
-}
-
 /// Lifetime-bound disjoint mutable view over a pre-allocated buffer shared across scoped workers.
 ///
 /// Safety relies on callers enforcing mutually exclusive index ranges per chunk ID.
@@ -163,7 +146,7 @@ where
     }
     let batch = batch.max(1);
     let workers = exec.parallelism().min(num_chunks).max(1);
-    let next = PaddedAtomic::new(0);
+    let next = CachePadded::new(AtomicUsize::new(0));
     let cancelled = AtomicBool::new(false);
 
     exec.run_parallel(workers, &|_wid, _active| loop {

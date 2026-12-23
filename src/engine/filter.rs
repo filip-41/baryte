@@ -9,131 +9,16 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::ir::{BinaryOp, EvalDialect, Expr, UnaryOp};
+use crate::ir::{
+    BinaryOp, CmpMode, EvalDialect, Expr, SortKey, UnaryOp, try_lower_compatible_conjunct_with,
+};
 use crate::model::columnar::{
-    BufferBacking, CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp, ScalarValue,
-    StringView, ValidityBitmap, VectorBatch, eval_column_predicate,
+    BufferBacking, CmpOp, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView,
+    ValidityBitmap, VectorBatch, eval_column_predicate,
 };
 
 use super::EngineError;
-use super::sort::col_row_is_null;
-
-/// Returns `true` if `scalar` can be handled natively by [`eval_column_predicate`] against a
-/// column of `logical_type` without cross-family coercion.
-fn predicate_scalar_compatible(logical_type: &LogicalType, scalar: &ScalarValue) -> bool {
-    let base = match logical_type {
-        LogicalType::Dict { value_type, .. } => value_type.as_ref(),
-        other => other,
-    };
-    if scalar.is_null() {
-        return true;
-    }
-    match base {
-        LogicalType::Bool => matches!(scalar, ScalarValue::Bool(_)),
-        LogicalType::Int32 | LogicalType::Date32 => {
-            matches!(
-                scalar,
-                ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_)
-            )
-        }
-        LogicalType::Int64 | LogicalType::Timestamp64 { .. } | LogicalType::Decimal { .. } => {
-            matches!(
-                scalar,
-                ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_)
-            )
-        }
-        LogicalType::Float64 => matches!(scalar, ScalarValue::Float64(_) | ScalarValue::Int32(_)),
-        LogicalType::Utf8 | LogicalType::Binary => {
-            matches!(scalar, ScalarValue::Utf8(_) | ScalarValue::Binary(_))
-        }
-        LogicalType::Null => true,
-        LogicalType::Dict { .. } => false,
-    }
-}
-
-fn try_extract_compatible_col_pred(
-    expr: &Expr,
-    batch: &VectorBatch<'_>,
-) -> Option<(usize, PredicateOp)> {
-    match expr {
-        Expr::Unary { op, arg } => {
-            let Expr::Col(col) = arg.as_ref() else {
-                return None;
-            };
-            if *col >= batch.columns.len() {
-                return None;
-            }
-            match op {
-                UnaryOp::IsNull => Some((*col, PredicateOp::IsNull)),
-                UnaryOp::IsNotNull => Some((*col, PredicateOp::IsNotNull)),
-                UnaryOp::Neg | UnaryOp::Not => None,
-            }
-        }
-        Expr::Binary { op, lhs, rhs } => match (lhs.as_ref(), rhs.as_ref()) {
-            (Expr::Col(col), Expr::Lit(val)) => {
-                let cmp = op.to_cmp_op()?;
-                let c = batch.columns.get(*col)?;
-                if !predicate_scalar_compatible(&c.logical_type, val) {
-                    return None;
-                }
-                Some((*col, PredicateOp::Cmp(cmp, val.clone())))
-            }
-            (Expr::Lit(val), Expr::Col(col)) => {
-                let cmp = op.flip_cmp()?;
-                let c = batch.columns.get(*col)?;
-                if !predicate_scalar_compatible(&c.logical_type, val) {
-                    return None;
-                }
-                Some((*col, PredicateOp::Cmp(cmp, val.clone())))
-            }
-            _ => None,
-        },
-        Expr::Between {
-            arg,
-            lo,
-            hi,
-            lo_inclusive,
-            hi_inclusive,
-        } => match (arg.as_ref(), lo.as_ref(), hi.as_ref()) {
-            (Expr::Col(col), Expr::Lit(lo_v), Expr::Lit(hi_v)) => {
-                let c = batch.columns.get(*col)?;
-                if !predicate_scalar_compatible(&c.logical_type, lo_v)
-                    || !predicate_scalar_compatible(&c.logical_type, hi_v)
-                {
-                    return None;
-                }
-                Some((
-                    *col,
-                    PredicateOp::Between {
-                        lo: lo_v.clone(),
-                        hi: hi_v.clone(),
-                        lo_inclusive: *lo_inclusive,
-                        hi_inclusive: *hi_inclusive,
-                    },
-                ))
-            }
-            _ => None,
-        },
-        Expr::InList { arg, list } => {
-            let Expr::Col(col) = arg.as_ref() else {
-                return None;
-            };
-            let c = batch.columns.get(*col)?;
-            let mut vals = Vec::with_capacity(list.len());
-            for item in list {
-                let Expr::Lit(v) = item else {
-                    return None;
-                };
-                if !predicate_scalar_compatible(&c.logical_type, v) {
-                    return None;
-                }
-                vals.push(v.clone());
-            }
-            Some((*col, PredicateOp::InList(vals)))
-        }
-        _ => None,
-    }
-}
+use super::sort::{cmp_scalars, col_row_is_null};
 
 #[inline(always)]
 fn eval_ord(ord: Ordering, cmp: CmpOp) -> bool {
@@ -333,15 +218,17 @@ fn apply_filter_inner(
         return Ok(());
     }
 
-    // Fast path 1: tight column predicate (SQL 3VL & Bq).
-    if matches!(dialect, EvalDialect::Sql3vl | EvalDialect::Bq)
-        && let Some((col_idx, op)) = try_extract_compatible_col_pred(expr, batch)
-    {
-        let col = &batch.columns[col_idx];
+    // Fast path 1: tight column predicate when semantics match SQL 3VL `eval_column_predicate`.
+    if let Some(pred) = try_lower_compatible_conjunct_with(
+        expr,
+        |idx| batch.columns.get(idx).map(|c| &c.logical_type),
+        dialect,
+    ) {
+        let col = &batch.columns[pred.col];
         eval_column_predicate(
             col,
             &batch.buffers,
-            &op,
+            &pred.op,
             batch.sel.as_deref(),
             batch.raw_len,
             sel_scratch,
@@ -385,7 +272,7 @@ fn apply_filter_inner(
         }
         ColumnData::Constant { value, .. } => {
             let keep = match dialect {
-                EvalDialect::Sql3vl | EvalDialect::Bq => matches!(value, ScalarValue::Bool(true)),
+                EvalDialect::Sql3vl | EvalDialect::Sq => matches!(value, ScalarValue::Bool(true)),
                 EvalDialect::Jq2vl => {
                     !matches!(value, ScalarValue::Null | ScalarValue::Bool(false))
                 }
@@ -559,15 +446,16 @@ fn eval_unary(
             })
         }
         UnaryOp::Not => {
+            let two_valued = matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
             let mut out = Vec::with_capacity(len);
-            let mut bm = if dialect == EvalDialect::Jq2vl {
+            let mut bm = if two_valued {
                 None
             } else {
                 Some(ValidityBitmap::all_valid(len))
             };
             for i in 0..len {
                 if col_row_is_null(arg, i) {
-                    if dialect == EvalDialect::Jq2vl {
+                    if two_valued {
                         out.push(1);
                     } else {
                         out.push(0);
@@ -849,26 +737,33 @@ fn eval_binary(
         return eval_logic(op, lhs, rhs, len, dialect);
     }
 
-    // Handle Null constant short-circuit.
-    if matches!(
+    // Handle Null constant short-circuit for SQL 3VL comparisons and all arithmetic ops.
+    let lhs_const_null = matches!(
         lhs.data,
         ColumnData::Constant {
             value: ScalarValue::Null,
             ..
         }
-    ) || matches!(
+    );
+    let rhs_const_null = matches!(
         rhs.data,
         ColumnData::Constant {
             value: ScalarValue::Null,
             ..
         }
-    ) {
-        if op.to_cmp_op().is_some() {
-            return Ok(ColumnVector {
-                logical_type: LogicalType::Bool,
-                data: ColumnData::FlatBool(vec![0u8; len]),
-                validity: Some(ValidityBitmap::all_null(len)),
-            });
+    );
+    if lhs_const_null || rhs_const_null {
+        if let Some(cmp) = op.to_cmp_op() {
+            if dialect == EvalDialect::Sql3vl {
+                return Ok(ColumnVector {
+                    logical_type: LogicalType::Bool,
+                    data: ColumnData::FlatBool(vec![0u8; len]),
+                    validity: Some(ValidityBitmap::all_null(len)),
+                });
+            }
+            let l = materialize_flat_if_needed(lhs, len);
+            let r = materialize_flat_if_needed(rhs, len);
+            return eval_cmp_vectors(cmp, &l, &r, bufs, None, len, dialect);
         }
         return Ok(ColumnVector {
             logical_type: LogicalType::Null,
@@ -885,7 +780,7 @@ fn eval_binary(
     let mut validity = combine_validity(l.validity.as_ref(), r.validity.as_ref(), len);
 
     if let Some(cmp) = op.to_cmp_op() {
-        return eval_cmp_vectors(cmp, &l, &r, bufs, validity, len);
+        return eval_cmp_vectors(cmp, &l, &r, bufs, validity, len, dialect);
     }
 
     // Arithmetic ops (+, -, *, /, %).
@@ -923,7 +818,7 @@ fn eval_binary(
                             continue;
                         }
                         if b[i] == 0 {
-                            if dialect == EvalDialect::Bq {
+                            if dialect == EvalDialect::Sq {
                                 let bm =
                                     validity.get_or_insert_with(|| ValidityBitmap::all_valid(len));
                                 bm.set_null(i);
@@ -971,7 +866,7 @@ fn eval_binary(
                 }
                 BinaryOp::Div => {
                     for i in 0..len {
-                        if dialect == EvalDialect::Bq && b[i] == 0.0 {
+                        if dialect == EvalDialect::Sq && b[i] == 0.0 {
                             let bm = validity.get_or_insert_with(|| ValidityBitmap::all_valid(len));
                             bm.set_null(i);
                             out[i] = 0.0;
@@ -982,7 +877,7 @@ fn eval_binary(
                 }
                 BinaryOp::Mod => {
                     for i in 0..len {
-                        if dialect == EvalDialect::Bq && b[i] == 0.0 {
+                        if dialect == EvalDialect::Sq && b[i] == 0.0 {
                             let bm = validity.get_or_insert_with(|| ValidityBitmap::all_valid(len));
                             bm.set_null(i);
                             out[i] = 0.0;
@@ -1039,7 +934,7 @@ fn eval_logic(
     for i in 0..len {
         let ln = col_row_is_null(lhs, i);
         let rn = col_row_is_null(rhs, i);
-        if dialect == EvalDialect::Jq2vl {
+        if matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq) {
             let lv = if ln {
                 false
             } else {
@@ -1099,6 +994,39 @@ fn eval_logic(
     })
 }
 
+fn apply_non_3vl_null_cmp(
+    out: &mut [u8],
+    cmp: CmpOp,
+    l: &ColumnVector,
+    r: &ColumnVector,
+    dialect: EvalDialect,
+) {
+    for (i, slot) in out.iter_mut().enumerate() {
+        let ln = col_row_is_null(l, i);
+        let rn = col_row_is_null(r, i);
+        if !ln && !rn {
+            continue;
+        }
+        *slot = match dialect {
+            EvalDialect::Jq2vl => {
+                let ord = match (ln, rn) {
+                    (true, true) => Ordering::Equal,
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => unreachable!(),
+                };
+                u8::from(eval_ord(ord, cmp))
+            }
+            EvalDialect::Sq => match cmp {
+                CmpOp::Eq => u8::from(ln && rn),
+                CmpOp::Ne => u8::from(ln != rn),
+                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => 0,
+            },
+            EvalDialect::Sql3vl => unreachable!(),
+        };
+    }
+}
+
 fn eval_cmp_vectors(
     cmp: CmpOp,
     l: &ColumnVector,
@@ -1106,8 +1034,20 @@ fn eval_cmp_vectors(
     bufs: &[BufferBacking<'_>],
     validity: Option<ValidityBitmap>,
     len: usize,
+    dialect: EvalDialect,
 ) -> Result<ColumnVector, EngineError> {
     let mut out = vec![0u8; len];
+    let out_validity = if dialect == EvalDialect::Sql3vl {
+        validity
+    } else {
+        None
+    };
+    let fix_nulls = |out: &mut [u8]| {
+        if dialect != EvalDialect::Sql3vl {
+            apply_non_3vl_null_cmp(out, cmp, l, r, dialect);
+        }
+    };
+
     if let (Some(lk), Some(rk)) = (num_kind(l), num_kind(r)) {
         match promote_num(lk, rk) {
             NumKind::F64 => {
@@ -1140,10 +1080,11 @@ fn eval_cmp_vectors(
                 }
             }
         }
+        fix_nulls(&mut out);
         return Ok(ColumnVector {
             logical_type: LogicalType::Bool,
             data: ColumnData::FlatBool(out),
-            validity,
+            validity: out_validity,
         });
     }
 
@@ -1214,17 +1155,59 @@ fn eval_cmp_vectors(
             let m = u8::from(eval_ord(ab.cmp(bb), cmp));
             out.fill(m);
         }
-        _ => {
-            return Err(EngineError::TypeMismatch(
-                "incompatible types for comparison",
-            ));
-        }
+        _ => match dialect {
+            EvalDialect::Jq2vl => {
+                let key = SortKey::asc(0);
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let la = l.slice_row_scalar(i, bufs);
+                    let rb = r.slice_row_scalar(i, bufs);
+                    let ord = cmp_scalars(&la, &rb, &key, CmpMode::JqTotalOrder);
+                    *slot = u8::from(eval_ord(ord, cmp));
+                }
+                return Ok(ColumnVector {
+                    logical_type: LogicalType::Bool,
+                    data: ColumnData::FlatBool(out),
+                    validity: None,
+                });
+            }
+            EvalDialect::Sq => {
+                let any_null_col = matches!(l.logical_type, LogicalType::Null)
+                    || matches!(r.logical_type, LogicalType::Null);
+                if matches!(cmp, CmpOp::Eq | CmpOp::Ne) {
+                    // Incompatible non-null values are unequal; nulls handled below.
+                    out.fill(u8::from(cmp == CmpOp::Ne));
+                    apply_non_3vl_null_cmp(&mut out, cmp, l, r, dialect);
+                    return Ok(ColumnVector {
+                        logical_type: LogicalType::Bool,
+                        data: ColumnData::FlatBool(out),
+                        validity: None,
+                    });
+                }
+                if any_null_col {
+                    // Ordered comparison against NULL always returns false in `Sq`.
+                    return Ok(ColumnVector {
+                        logical_type: LogicalType::Bool,
+                        data: ColumnData::FlatBool(out),
+                        validity: None,
+                    });
+                }
+                return Err(EngineError::TypeMismatch(
+                    "incompatible types for comparison",
+                ));
+            }
+            EvalDialect::Sql3vl => {
+                return Err(EngineError::TypeMismatch(
+                    "incompatible types for comparison",
+                ));
+            }
+        },
     }
 
+    fix_nulls(&mut out);
     Ok(ColumnVector {
         logical_type: LogicalType::Bool,
         data: ColumnData::FlatBool(out),
-        validity,
+        validity: out_validity,
     })
 }
 
@@ -1641,5 +1624,162 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(cast_f64.data, ColumnData::FlatF64(ref v) if v == &[3.5, 3.5]));
+    }
+
+    #[test]
+    fn dialect_semantics_sql3vl_jq2vl_sq() {
+        // Row 0: (NULL, "a"), Row 1: (1, "b")
+        let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Utf8], 2);
+        if let ColumnData::FlatI64(v) = &mut batch.columns[0].data {
+            v.extend_from_slice(&[0, 1]);
+        }
+        let mut bm = ValidityBitmap::all_valid(2);
+        bm.set_null(0);
+        batch.columns[0].validity = Some(bm);
+        if let ColumnData::StringView(v) = &mut batch.columns[1].data {
+            v.push(StringView::new_inline(b"a"));
+            v.push(StringView::new_inline(b"b"));
+        }
+        batch.raw_len = 2;
+
+        let eq_null = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Null));
+        let ne_one = Expr::binary(BinaryOp::Ne, Expr::col(0), Expr::lit(ScalarValue::Int64(1)));
+        let lt_one = Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::lit(ScalarValue::Int64(1)));
+        let not_null = Expr::unary(UnaryOp::Not, Expr::lit(ScalarValue::Null));
+        let cross_lt = Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::col(1));
+
+        // 1. Sql3vl: NULL propagates everywhere; cross-type compare is TypeMismatch.
+        let r = eval_expr(&batch, &eq_null, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+        assert_eq!(r.slice_row_scalar(1, &batch.buffers), ScalarValue::Null);
+
+        let r = eval_expr(&batch, &ne_one, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &lt_one, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+
+        let r = eval_expr(&batch, &not_null, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(r.slice_row_scalar(0, &batch.buffers), ScalarValue::Null);
+        assert!(matches!(
+            eval_expr(&batch, &cross_lt, EvalDialect::Sql3vl),
+            Err(EngineError::TypeMismatch(_))
+        ));
+
+        // 2. Jq2vl: 2-valued total order (null == null -> true, null != 1 -> true, null < 1 -> true,
+        //    not null -> true, number < string -> true).
+        let r = eval_expr(&batch, &eq_null, EvalDialect::Jq2vl).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &ne_one, EvalDialect::Jq2vl).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &lt_one, EvalDialect::Jq2vl).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &not_null, EvalDialect::Jq2vl).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+
+        let r = eval_expr(&batch, &cross_lt, EvalDialect::Jq2vl).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+
+        // 3. Sq: 2VL ==/!=, < returns false on null and requires compatible types, not null -> true.
+        let r = eval_expr(&batch, &eq_null, EvalDialect::Sq).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &ne_one, EvalDialect::Sq).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &lt_one, EvalDialect::Sq).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+        assert_eq!(
+            r.slice_row_scalar(1, &batch.buffers),
+            ScalarValue::Bool(false)
+        );
+
+        let r = eval_expr(&batch, &not_null, EvalDialect::Sq).unwrap();
+        assert!(r.validity.is_none());
+        assert_eq!(
+            r.slice_row_scalar(0, &batch.buffers),
+            ScalarValue::Bool(true)
+        );
+        assert!(matches!(
+            eval_expr(&batch, &cross_lt, EvalDialect::Sq),
+            Err(EngineError::TypeMismatch(_))
+        ));
+
+        // Verify `apply_filter` respects `Sq` and `Jq2vl` without wrongly pushing `col != 1` to 3VL.
+        let mut b_sq = batch.clone();
+        let mut scratch = Vec::new();
+        apply_filter(&mut b_sq, &ne_one, EvalDialect::Sq, &mut scratch).unwrap();
+        assert_eq!(b_sq.len(), 1);
+        assert_eq!(
+            b_sq.columns[1].slice_row_scalar(0, &b_sq.buffers),
+            ScalarValue::Utf8(alloc::string::String::from("a"))
+        );
+
+        let mut b_jq = batch;
+        apply_filter(&mut b_jq, &lt_one, EvalDialect::Jq2vl, &mut scratch).unwrap();
+        assert_eq!(b_jq.len(), 1);
     }
 }

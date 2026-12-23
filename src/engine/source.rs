@@ -43,7 +43,8 @@ pub trait MorselSource<'src>: Send + Sync {
     ) -> Result<bool, EngineError>;
 }
 
-/// Zero-overhead in-memory [`MorselSource`] streaming an existing slice of [`VectorBatch`]es.
+/// In-memory [`MorselSource`] streaming an existing slice of [`VectorBatch`]es into worker output
+/// batches (cloning column vectors while sharing owned backing buffers via `Arc`).
 pub struct BatchSliceSource<'a> {
     batches: &'a [VectorBatch<'a>],
     schema: Vec<LogicalType>,

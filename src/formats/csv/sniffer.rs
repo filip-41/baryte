@@ -336,19 +336,49 @@ fn extract_sample_rows(
     Ok(rows)
 }
 
+fn skip_leading_blank_lines(src: &[u8], mut pos: usize) -> usize {
+    while pos < src.len() {
+        if src[pos] == b'\n' {
+            pos += 1;
+        } else if src[pos] == b'\r' && pos + 1 < src.len() && src[pos + 1] == b'\n' {
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn looks_like_header_name(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    let last = *bytes.last().unwrap();
+    if last == b' ' || last == b'\t' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.' | b'/'))
+}
+
 fn infer_has_header(rows: &[SampleRow]) -> bool {
     let Some(row0) = rows.first() else {
         return false;
     };
+    if rows.len() == 1 {
+        return false;
+    }
     let row0_all_text = !row0.fields.is_empty()
         && row0.fields.iter().all(|f| {
             !f.bytes.is_empty() && InferredType::Empty.refine(&f.bytes) == InferredType::Utf8
         });
     if !row0_all_text {
         return false;
-    }
-    if rows.len() == 1 {
-        return true;
     }
 
     let ncols = row0.fields.len();
@@ -369,7 +399,7 @@ fn infer_has_header(rows: &[SampleRow]) -> bool {
 
     let mut seen_names: Vec<&[u8]> = Vec::with_capacity(ncols);
     for f in &row0.fields {
-        if f.bytes.len() > 128 || seen_names.contains(&f.bytes.as_slice()) {
+        if !looks_like_header_name(&f.bytes) || seen_names.contains(&f.bytes.as_slice()) {
             return false;
         }
         seen_names.push(&f.bytes);
@@ -400,11 +430,12 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
         reader.read_exact_at(0, &mut buf)?;
     }
 
-    let start = if buf.starts_with(&UTF8_BOM) {
+    let bom_end = if buf.starts_with(&UTF8_BOM) {
         UTF8_BOM.len()
     } else {
         0
     };
+    let start = skip_leading_blank_lines(&buf, bom_end);
     if start < buf.len() && (buf.len() as u64) < total_len {
         let sample_end = buf.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
         let delimiter = opts
@@ -428,7 +459,8 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
 }
 
 fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSchema, CsvError> {
-    let start = if src.starts_with(&UTF8_BOM) { 3 } else { 0 };
+    let bom_end = if src.starts_with(&UTF8_BOM) { 3 } else { 0 };
+    let start = skip_leading_blank_lines(src, bom_end);
     if start >= src.len() {
         return Ok(CsvSchema {
             columns: Vec::new(),

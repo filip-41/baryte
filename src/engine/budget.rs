@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::host::SpillIo;
+use crate::host::{CachePadded, SpillIo};
 use crate::model::columnar::BudgetAccount;
 
 use super::EngineError;
@@ -12,23 +12,13 @@ use super::EngineError;
 /// Default coarse reservation chunk size (`64 KiB`) keeping hot loops off atomic instructions.
 pub const BUDGET_CHUNK_BYTES: usize = 64 * 1024;
 
-#[repr(align(128))]
-struct PaddedAtomicUsize(AtomicUsize);
-
-impl PaddedAtomicUsize {
-    #[inline]
-    const fn new(val: usize) -> Self {
-        Self(AtomicUsize::new(val))
-    }
-}
-
 /// Lock-free memory budget pool shared across operators in a single query execution.
 ///
 /// Implements [`BudgetAccount`] so owned [`crate::model::columnar::TrackedBuf`] allocations release
 /// their exact byte reservations automatically on drop.
 pub struct BudgetPool {
-    used: PaddedAtomicUsize,
-    peak: PaddedAtomicUsize,
+    used: CachePadded<AtomicUsize>,
+    peak: CachePadded<AtomicUsize>,
     limit: usize,
     spill: Option<Arc<dyn SpillIo>>,
 }
@@ -55,8 +45,8 @@ impl BudgetPool {
     #[must_use]
     pub fn new(limit: usize, spill: Option<Arc<dyn SpillIo>>) -> Self {
         Self {
-            used: PaddedAtomicUsize::new(0),
-            peak: PaddedAtomicUsize::new(0),
+            used: CachePadded::new(AtomicUsize::new(0)),
+            peak: CachePadded::new(AtomicUsize::new(0)),
             limit,
             spill,
         }

@@ -8,6 +8,55 @@ pub(crate) mod json;
 #[cfg(feature = "fmt-json")]
 pub(crate) use json::memchr_delim_with_tier;
 
+/// Portable 6-shift SWAR prefix-XOR (`CLMUL(x, !0)` equivalent).
+///
+/// Maps a bitmask of delimiter/quote positions to an inside-region mask where each match toggles
+/// subsequent bits. Runs in 6 integer ops with zero SIMD-to-GPR transfer latency.
+#[cfg_attr(not(any(feature = "fmt-json", feature = "fmt-csv")), allow(dead_code))]
+#[inline(always)]
+#[must_use]
+pub(crate) const fn prefix_xor_u64(mut x: u64) -> u64 {
+    x ^= x << 1;
+    x ^= x << 2;
+    x ^= x << 4;
+    x ^= x << 8;
+    x ^= x << 16;
+    x ^= x << 32;
+    x
+}
+
+/// An [`IsaTier`] already clamped to the current CPU's supported capabilities.
+///
+/// Constructing this once outside hot block loops avoids repeated runtime feature detection.
+#[cfg(feature = "fmt-csv")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ClampedTier(IsaTier);
+
+#[cfg(feature = "fmt-csv")]
+impl ClampedTier {
+    /// Clamps `tier` once against the current CPU's capabilities.
+    #[cfg(test)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn new(tier: IsaTier) -> Self {
+        Self(tier.clamp_supported())
+    }
+
+    /// Detects and returns the highest supported [`IsaTier`] for the current CPU.
+    #[inline]
+    #[must_use]
+    pub(crate) fn detect() -> Self {
+        Self(detect_tier())
+    }
+
+    /// Returns the underlying verified-supported [`IsaTier`].
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn get(self) -> IsaTier {
+        self.0
+    }
+}
+
 /// Supported CPU SIMD instruction-set tiers.
 ///
 /// Use [`detect_tier`] to query the highest tier supported by the current CPU.

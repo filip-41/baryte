@@ -3,6 +3,7 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use super::EvalDialect;
 use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate};
 
 /// Binary operator for arithmetic, comparison, and boolean logic.
@@ -285,8 +286,116 @@ fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
+/// Returns `true` if `scalar` can be handled natively by SQL 3VL [`ScanPredicate`] evaluation
+/// against a column of `logical_type` without cross-family coercion.
+fn predicate_scalar_compatible(logical_type: &LogicalType, scalar: &ScalarValue) -> bool {
+    let base = match logical_type {
+        LogicalType::Dict { value_type, .. } => value_type.as_ref(),
+        other => other,
+    };
+    if scalar.is_null() {
+        return true;
+    }
+    match base {
+        LogicalType::Bool => matches!(scalar, ScalarValue::Bool(_)),
+        LogicalType::Int32
+        | LogicalType::Date32
+        | LogicalType::Int64
+        | LogicalType::Timestamp64 { .. }
+        | LogicalType::Decimal { .. } => {
+            matches!(
+                scalar,
+                ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_)
+            )
+        }
+        LogicalType::Float64 => matches!(scalar, ScalarValue::Float64(_) | ScalarValue::Int32(_)),
+        LogicalType::Utf8 | LogicalType::Binary => {
+            matches!(scalar, ScalarValue::Utf8(_) | ScalarValue::Binary(_))
+        }
+        LogicalType::Null => true,
+        LogicalType::Dict { .. } => false,
+    }
+}
+
+/// Returns `true` if `op` has identical semantics under `dialect` and SQL 3VL scan-predicate
+/// evaluation (in particular, never matching `NULL` rows under `dialect` when SQL 3VL drops them).
+fn predicate_safe_for_dialect(op: &PredicateOp, dialect: EvalDialect) -> bool {
+    match op {
+        PredicateOp::IsNull | PredicateOp::IsNotNull => true,
+        PredicateOp::Cmp(cmp, val) => match dialect {
+            EvalDialect::Sql3vl => true,
+            EvalDialect::Sq => !val.is_null() && *cmp != CmpOp::Ne,
+            EvalDialect::Jq2vl => {
+                !val.is_null() && matches!(cmp, CmpOp::Eq | CmpOp::Gt | CmpOp::Ge)
+            }
+        },
+        PredicateOp::Between { lo, hi, .. } => match dialect {
+            EvalDialect::Sql3vl => true,
+            EvalDialect::Sq | EvalDialect::Jq2vl => !lo.is_null() && !hi.is_null(),
+        },
+        PredicateOp::InList(vals) => match dialect {
+            EvalDialect::Sql3vl => true,
+            EvalDialect::Sq | EvalDialect::Jq2vl => vals.iter().all(|v| !v.is_null()),
+        },
+    }
+}
+
+/// Lowers a single non-`And` conjunct into a [`ScanPredicate`] validated against a column-type
+/// lookup `col_type` and `dialect` without allocating a temporary schema vector.
+#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
+pub(crate) fn try_lower_compatible_conjunct_with<'a>(
+    expr: &Expr,
+    col_type: impl Fn(usize) -> Option<&'a LogicalType>,
+    dialect: EvalDialect,
+) -> Option<ScanPredicate> {
+    let pred = try_lower_conjunct(expr)?;
+    if !predicate_safe_for_dialect(&pred.op, dialect) {
+        return None;
+    }
+    let col_ty = col_type(pred.col)?;
+    let compat = match &pred.op {
+        PredicateOp::IsNull | PredicateOp::IsNotNull => true,
+        PredicateOp::Cmp(_, val) => predicate_scalar_compatible(col_ty, val),
+        PredicateOp::Between { lo, hi, .. } => {
+            predicate_scalar_compatible(col_ty, lo) && predicate_scalar_compatible(col_ty, hi)
+        }
+        PredicateOp::InList(vals) => vals.iter().all(|v| predicate_scalar_compatible(col_ty, v)),
+    };
+    compat.then_some(pred)
+}
+
+/// Lowers a single non-`And` conjunct into a [`ScanPredicate`] validated against `schema` (if
+/// provided) and `dialect`.
+#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
+pub(crate) fn try_lower_compatible_conjunct(
+    expr: &Expr,
+    schema: Option<&[LogicalType]>,
+    dialect: EvalDialect,
+) -> Option<ScanPredicate> {
+    match schema {
+        Some(cols) => try_lower_compatible_conjunct_with(expr, |c| cols.get(c), dialect),
+        None => {
+            let pred = try_lower_conjunct(expr)?;
+            predicate_safe_for_dialect(&pred.op, dialect).then_some(pred)
+        }
+    }
+}
+
+/// Splits top-level `AND` conjuncts of `expr` into schema- and dialect-verified [`ScanPredicate`]s
+/// suitable for SQL 3VL format scan pushdown, leaving type-mismatched or non-3VL null-matching
+/// conjuncts in the residual [`Expr`].
+#[must_use]
+pub fn extract_scan_predicates_for(
+    expr: &Expr,
+    schema: &[LogicalType],
+    dialect: EvalDialect,
+) -> (Vec<ScanPredicate>, Option<Expr>) {
+    extract_scan_predicates_inner(expr, Some(schema), dialect)
+}
+
 /// Splits top-level `AND` conjuncts of `expr` into [`ScanPredicate`]s suitable for format scan
-/// pushdown, plus any residual [`Expr`] that must be evaluated in the vectorized filter.
+/// pushdown under [`EvalDialect::Sql3vl`], plus any residual [`Expr`] that must be evaluated in
+/// the vectorized filter.
 ///
 /// Pushable forms:
 /// - `Col op Lit` and flipped `Lit op Col` (`=`, `!=`, `<`, `<=`, `>`, `>=`)
@@ -295,6 +404,14 @@ fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// - `IsNull(Col)` and `IsNotNull(Col)`
 #[must_use]
 pub fn extract_scan_predicates(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>) {
+    extract_scan_predicates_inner(expr, None, EvalDialect::Sql3vl)
+}
+
+fn extract_scan_predicates_inner(
+    expr: &Expr,
+    schema: Option<&[LogicalType]>,
+    dialect: EvalDialect,
+) -> (Vec<ScanPredicate>, Option<Expr>) {
     let mut conjuncts = Vec::new();
     collect_conjuncts(expr, &mut conjuncts);
 
@@ -302,7 +419,7 @@ pub fn extract_scan_predicates(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>
     let mut residual: Option<Expr> = None;
 
     for conj in conjuncts {
-        if let Some(pred) = try_lower_conjunct(conj) {
+        if let Some(pred) = try_lower_compatible_conjunct(conj, schema, dialect) {
             pushed.push(pred);
         } else {
             let owned = conj.clone();

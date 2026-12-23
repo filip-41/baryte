@@ -21,6 +21,51 @@ pub use io::{FileReadAt, MonotonicClock, TempSpillIo, os_seed};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 
+/// 128-byte cache-line-padded wrapper preventing false sharing on Apple Silicon (128 B) and
+/// x86-64 (64 B).
+#[cfg_attr(
+    not(any(
+        feature = "std",
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "engine-vec"
+    )),
+    allow(dead_code)
+)]
+#[repr(align(128))]
+pub(crate) struct CachePadded<T>(pub(crate) T);
+
+#[cfg_attr(
+    not(any(
+        feature = "std",
+        feature = "fmt-json",
+        feature = "fmt-csv",
+        feature = "engine-vec"
+    )),
+    allow(dead_code)
+)]
+impl<T> CachePadded<T> {
+    #[inline]
+    pub(crate) const fn new(val: T) -> Self {
+        Self(val)
+    }
+}
+
+impl<T> core::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> core::ops::DerefMut for CachePadded<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
 /// Portable internal lock (`std::sync::Mutex` under `std`, Acquire/Release TTAS spinlock under
 /// `no_std`).
 #[cfg(feature = "std")]
