@@ -35,6 +35,8 @@ INPUT, OUTPUT & SUBCOMMAND OPTIONS:
                                hcl, xml, html, ini, dotenv, properties, lua, cbor, msgpack,
                                parquet, arrow, xlsx, ods
   --to FORMAT                  Any writable format above or raw
+  -o/--output FILE             Write output to FILE instead of stdout
+  --force                      Allow writing binary formats to an interactive terminal
   --facts-policy MODE          preserve, drop, strict
   --emit-patch                 Emit RFC 6902 JSON Patch (diff)
   --key COLS                   Primary key column(s) for diff/merge
@@ -160,6 +162,8 @@ pub(crate) struct CliOptions {
     pub(crate) files: Vec<String>,
     pub(crate) from: Option<FormatId>,
     pub(crate) to: Option<OutputFormat>,
+    pub(crate) output_file: Option<String>,
+    pub(crate) force: bool,
     pub(crate) facts_policy: CliFactsPolicy,
     pub(crate) emit_patch: bool,
     pub(crate) keys: Vec<String>,
@@ -445,6 +449,10 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
                     OutputFormat::Format(f)
                 });
             }
+            Short('o') | Long("output") => {
+                o.output_file = Some(next_val(&mut p, "-o/--output")?);
+            }
+            Long("force") => o.force = true,
             Long("facts-policy") => {
                 let v = next_val(&mut p, "--facts-policy")?;
                 o.facts_policy = match v.to_ascii_lowercase().as_str() {
@@ -594,6 +602,12 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     }
     if o.in_place && o.check {
         return Err(uerr("--in-place and --check cannot be combined"));
+    }
+    if o.in_place && o.output_file.is_some() {
+        return Err(uerr("--in-place and --output cannot be combined"));
+    }
+    if o.check && o.output_file.is_some() {
+        return Err(uerr("--check and --output cannot be combined"));
     }
     if o.in_place && o.subcommand == Subcommand::Diff {
         return Err(uerr("--in-place is not supported with 'diff'"));

@@ -22,7 +22,10 @@ pub use crate::formats::dispatch::ReadOptions;
 pub use crate::model::format::{CapFlags, Duplicates, FormatCaps, FormatId, RecordFraming};
 pub use crate::model::write::{FactsPolicy, WriteOptions, WriteReport};
 #[cfg(feature = "cst")]
-pub use crate::ops::diff::{DiffOp, DiffOptions, DiffValue};
+pub use crate::ops::diff::{
+    ConflictKind, ConflictStrategy, DiffError, DiffOp, DiffOptions, DiffValue, MergeConflict,
+    MergeError, MergeOptions, MergeResult, PatchError, PatchOptions,
+};
 #[cfg(feature = "cst")]
 pub use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
@@ -137,13 +140,15 @@ impl From<SourceError> for Error {
             SK::OutOfMemory => E::LimitExceeded,
             SK::Cancelled => E::Cancelled,
         };
-        let off = ["at byte ", "at offset ", "at "].iter().find_map(|p| {
-            let tail = err.message.rsplit_once(p)?.1;
-            tail.split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse()
-                .ok()
-        });
+        let off = ["at byte offset ", "at byte ", "at offset ", "at "]
+            .iter()
+            .find_map(|p| {
+                let tail = err.message.rsplit_once(p)?.1;
+                tail.split(|c: char| !c.is_ascii_digit())
+                    .next()?
+                    .parse()
+                    .ok()
+            });
         let (format, message) = (
             FormatId::from_name(err.format),
             Cow::Owned(err.message.clone()),
@@ -184,6 +189,38 @@ err_from! {
     };
     #[cfg(feature = "cst")]
     crate::ops::diff::DiffError => |e| if matches!(e, crate::ops::diff::DiffError::DepthExceeded) { ErrorKind::LimitExceeded } else { ErrorKind::Diff };
+    #[cfg(feature = "cst")]
+    crate::ops::diff::PatchError => |e| match e {
+        crate::ops::diff::PatchError::DepthExceeded
+        | crate::ops::diff::PatchError::BudgetExceeded => ErrorKind::LimitExceeded,
+        crate::ops::diff::PatchError::InvalidPatchJson { .. }
+        | crate::ops::diff::PatchError::InvalidPointer { .. } => ErrorKind::Syntax,
+        crate::ops::diff::PatchError::UnspellableValue(_) => ErrorKind::TypeMismatch,
+        crate::ops::diff::PatchError::CstEdit(
+            crate::ops::edit::EditError::SyntaxError
+            | crate::ops::edit::EditError::Limit(crate::model::cst::CstLimitError::InvalidUtf8),
+        ) => ErrorKind::Syntax,
+        crate::ops::diff::PatchError::CstEdit(crate::ops::edit::EditError::Limit(_)) => {
+            ErrorKind::LimitExceeded
+        }
+        _ => ErrorKind::Diff,
+    };
+    #[cfg(feature = "cst")]
+    crate::ops::diff::MergeError => |e| match e {
+        crate::ops::diff::MergeError::DepthExceeded => ErrorKind::LimitExceeded,
+        crate::ops::diff::MergeError::Patch(
+            crate::ops::diff::PatchError::DepthExceeded
+            | crate::ops::diff::PatchError::BudgetExceeded,
+        ) => ErrorKind::LimitExceeded,
+        crate::ops::diff::MergeError::CstEdit(
+            crate::ops::edit::EditError::SyntaxError
+            | crate::ops::edit::EditError::Limit(crate::model::cst::CstLimitError::InvalidUtf8),
+        ) => ErrorKind::Syntax,
+        crate::ops::diff::MergeError::CstEdit(crate::ops::edit::EditError::Limit(_)) => {
+            ErrorKind::LimitExceeded
+        }
+        _ => ErrorKind::Diff,
+    };
     #[cfg(feature = "query-core")]
     crate::ops::query::QueryError => |_e| ErrorKind::Query;
 }
@@ -246,6 +283,101 @@ fn emit_batches(
     Ok(out)
 }
 
+fn wrap_json_docs_array(docs: Vec<Vec<u8>>, opts: &WriteOptions) -> Vec<u8> {
+    if docs.len() <= 1 {
+        return docs.into_iter().next().unwrap_or_default();
+    }
+    let total: usize = docs.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total + docs.len() * 4 + 8);
+    if opts.compact {
+        out.push(b'[');
+        for (i, d) in docs.iter().enumerate() {
+            if i > 0 {
+                out.push(b',');
+            }
+            let body = d.strip_suffix(b"\n").unwrap_or(d);
+            out.extend_from_slice(body);
+        }
+        out.extend_from_slice(b"]\n");
+        return out;
+    }
+    let step: Vec<u8> = if opts.tab {
+        alloc::vec![b'\t']
+    } else {
+        alloc::vec![b' '; opts.indent as usize]
+    };
+    out.extend_from_slice(b"[\n");
+    for (i, d) in docs.iter().enumerate() {
+        if i > 0 {
+            out.extend_from_slice(b",\n");
+        }
+        let body = d.strip_suffix(b"\n").unwrap_or(d);
+        for (li, line) in body.split(|&b| b == b'\n').enumerate() {
+            if li > 0 {
+                out.push(b'\n');
+            }
+            out.extend_from_slice(&step);
+            out.extend_from_slice(line);
+        }
+    }
+    out.extend_from_slice(b"\n]\n");
+    out
+}
+
+#[cfg(feature = "cst")]
+fn try_format_json_cst(
+    bytes: &[u8],
+    from: FormatId,
+    to: FormatId,
+    ro: &ReadOptions,
+    opts: &WriteOptions,
+) -> Result<Option<Vec<u8>>, Error> {
+    if !matches!(from, FormatId::Jsonc | FormatId::Json5)
+        || !matches!(to, FormatId::Jsonc | FormatId::Json5)
+        || !from.is_strict_subset_of(to)
+        || !ro.preserve_facts
+        || opts.sort_keys
+        || opts.ascii
+        || opts.color
+        || opts.raw_output
+        || opts.join_output
+        || opts.nul_terminated
+    {
+        return Ok(None);
+    }
+    if dispatch::cst_driver(from).is_none() {
+        return Ok(None);
+    }
+    if ro.max_depth.is_some() || ro.max_nodes.is_some() {
+        dispatch::with_doc_tape::<(), Error>(bytes, from, ro, |_, _| Ok(()))?;
+    }
+    let mut sess = EditSession::parse(bytes, from).map_err(|e| Error::from(e).tag(from))?;
+    let fmt_res = if opts.compact {
+        sess.block_to_flow(EditTarget::Path(&[]))
+    } else {
+        sess.flow_to_block(EditTarget::Path(&[]), opts.indent as usize, opts.tab)
+    };
+    match fmt_res {
+        Ok(()) | Err(crate::ops::edit::EditError::InvalidTarget) => {}
+        Err(crate::ops::edit::EditError::LayoutConflict)
+            if opts.facts_policy != FactsPolicy::Refuse =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(Error::from(e).tag(to)),
+    }
+    let eo = EditOptions {
+        target_format: Some(to),
+        verify: false,
+        ..Default::default()
+    };
+    let mut out = sess.commit(eo).map_err(|e| Error::from(e).tag(to))?.bytes;
+    if !out.is_empty() && !out.ends_with(b"\n") {
+        out.push(b'\n');
+    }
+    Ok(Some(out))
+}
+
 /// Converts `bytes` from `from` into `to`, streaming multi-doc tree formats and columnar tables.
 pub fn convert(
     bytes: &[u8],
@@ -253,20 +385,59 @@ pub fn convert(
     to: FormatId,
     opts: &WriteOptions,
 ) -> Result<Vec<u8>, Error> {
-    use CapFlags as C;
     let (fc, tc) = (from.caps(), to.caps());
-    let (ff, tf) = (fc.flags, tc.flags);
     let ro = ReadOptions {
         preserve_facts: !fc.native_facts.is_empty()
             && (opts.facts_policy == FactsPolicy::Refuse || !tc.native_facts.is_empty()),
         ..Default::default()
     };
+    convert_with_read_options(bytes, from, to, &ro, opts)
+}
+
+/// Internal conversion entrypoint accepting explicit [`ReadOptions`] (depth/node/facts controls).
+pub fn convert_with_read_options(
+    bytes: &[u8],
+    from: FormatId,
+    to: FormatId,
+    ro: &ReadOptions,
+    opts: &WriteOptions,
+) -> Result<Vec<u8>, Error> {
+    use CapFlags as C;
+    let (fc, tc) = (from.caps(), to.caps());
+    let (ff, tf) = (fc.flags, tc.flags);
     let werr = |e: WriteError| Error::from(e).tag(to);
 
+    #[cfg(feature = "cst")]
+    if let Some(formatted) = try_format_json_cst(bytes, from, to, ro, opts)? {
+        return Ok(formatted);
+    }
+
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_TREE) {
+        if to == FormatId::Json && ff.contains(C::MULTI_DOC) {
+            let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
+            let mut docs = Vec::new();
+            for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {
+                let eff_fa = ro.preserve_facts.then_some(fa).flatten();
+                let mut doc_buf = Vec::new();
+                let rep = w.write_tree(t, eff_fa, &mut doc_buf).map_err(werr)?;
+                if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
+                    return Err(Error::msg(
+                        ErrorKind::TypeMismatch,
+                        Some(to),
+                        "conversion would drop semantic facts",
+                    ));
+                }
+                docs.push(doc_buf);
+                Ok(())
+            })?;
+            let mut tail = Vec::new();
+            w.finish(&mut tail).map_err(werr)?;
+            return Ok(wrap_json_docs_array(docs, opts));
+        }
         let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
         let (mut out, mut docs) = (Vec::new(), 0usize);
-        for_each_doc_tape::<Error>(bytes, from, &ro, |t, fa| {
+        for_each_doc_tape::<Error>(bytes, from, ro, |t, fa| {
+            let eff_fa = ro.preserve_facts.then_some(fa).flatten();
             docs += 1;
             if docs > 1 && !tf.contains(C::MULTI_DOC) {
                 return Err(Error::msg(
@@ -275,7 +446,7 @@ pub fn convert(
                     "target format does not support multiple documents",
                 ));
             }
-            let rep = w.write_tree(t, fa, &mut out).map_err(werr)?;
+            let rep = w.write_tree(t, eff_fa, &mut out).map_err(werr)?;
             if opts.facts_policy == FactsPolicy::Refuse && !rep.dropped_facts.is_empty() {
                 return Err(Error::msg(
                     ErrorKind::TypeMismatch,
@@ -291,7 +462,7 @@ pub fn convert(
 
     #[cfg(feature = "__columnar")]
     if ff.contains(C::READ_TABLE) && tf.contains(C::WRITE_BATCH) && to != FormatId::Json {
-        match read_table_batches(bytes, from, &ro, &InlineExecutor, &NeverCancel) {
+        match read_table_batches(bytes, from, ro, &InlineExecutor, &NeverCancel) {
             Ok(t) => return emit_batches(to, opts, &t.names, &t.schema, &t.batches),
             Err(e) if e.kind == SK::Unsupported && ff.contains(C::READ_TREE) => {}
             Err(e) => return Err(e.into()),
@@ -301,7 +472,7 @@ pub fn convert(
     #[cfg(feature = "__columnar")]
     if ff.contains(C::READ_TABLE) && tf.contains(C::WRITE_TREE) {
         use crate::model::columnar::ScalarValue;
-        let tbl = read_table_batches(bytes, from, &ro, &InlineExecutor, &NeverCancel)?;
+        let tbl = read_table_batches(bytes, from, ro, &InlineExecutor, &NeverCancel)?;
         let mut w = make_tree_writer(to, opts.clone()).map_err(werr)?;
         let mut out = Vec::new();
         if tf.contains(C::MULTI_DOC) {
@@ -343,7 +514,7 @@ pub fn convert(
         use crate::model::columnar::{LogicalType, ScalarValue};
         use crate::ops::query::{BatchTableSource, QueryError, TableSource};
         let mut sources = Vec::new();
-        for_each_doc_tape::<Error>(bytes, from, &ro, |tape, fa| {
+        for_each_doc_tape::<Error>(bytes, from, ro, |tape, fa| {
             if opts.facts_policy == FactsPolicy::Refuse
                 && !(crate::model::write::present_facts(tape, fa) - tc.native_facts).is_empty()
             {
@@ -507,6 +678,82 @@ pub fn edit(bytes: &[u8], format: FormatId) -> Result<EditSession, Error> {
     EditSession::parse(bytes, format).map_err(|e| Error::from(e).tag(format))
 }
 
+#[cfg(feature = "cst")]
+fn load_diff_value(bytes: &[u8], fmt: FormatId) -> Result<DiffValue, Error> {
+    let fl = fmt.caps().flags;
+    let ro = ReadOptions::default();
+    if fl.contains(CapFlags::READ_TREE) {
+        let mut docs = Vec::new();
+        for_each_doc_tape::<Error>(bytes, fmt, &ro, |t, _| {
+            docs.push(DiffValue::from_tape(t, 0));
+            Ok(())
+        })?;
+        return Ok(if docs.len() == 1 {
+            docs.pop().unwrap()
+        } else {
+            DiffValue::Array(docs)
+        });
+    }
+    #[cfg(feature = "__columnar")]
+    if fl.contains(CapFlags::READ_TABLE) {
+        use crate::model::columnar::ScalarValue;
+        let tbl = read_table_batches(bytes, fmt, &ro, &InlineExecutor, &NeverCancel)?;
+        let mut rows = Vec::new();
+        for b in &tbl.batches {
+            for i in 0..b.len() {
+                let p = b.sel.as_ref().map_or(i, |s| s[i] as usize);
+                let row = tbl
+                    .names
+                    .iter()
+                    .enumerate()
+                    .map(|(c, n)| (n.as_str().into(), b.columns[c].slice_row_typed_scalar(p)))
+                    .collect();
+                rows.push(ScalarValue::Struct(row));
+            }
+        }
+        return Ok(DiffValue::from_scalar(&ScalarValue::List(rows)));
+    }
+    Err(Error::msg(
+        ErrorKind::UnsupportedFormat,
+        Some(fmt),
+        "diff not supported for format",
+    ))
+}
+
+/// Computes a semantic structural diff between `old` (in `old_fmt`) and `new` (in `new_fmt`).
+///
+/// Supports cross-format comparisons, multi-document streams (`ndjson`, `yaml`, `cbor`, `msgpack`,
+/// `json-seq`), and columnar tabular formats (`csv`, `tsv`, `parquet`, `arrow`, `xlsx`, `ods`).
+#[cfg(feature = "cst")]
+pub fn diff_formats(
+    old: &[u8],
+    old_fmt: FormatId,
+    new: &[u8],
+    new_fmt: FormatId,
+    opts: &DiffOptions<'_>,
+) -> Result<DiffResult, Error> {
+    let (of, nf) = (old_fmt.caps().flags, new_fmt.caps().flags);
+    if of.contains(CapFlags::READ_TREE)
+        && nf.contains(CapFlags::READ_TREE)
+        && !of.contains(CapFlags::MULTI_DOC)
+        && !nf.contains(CapFlags::MULTI_DOC)
+    {
+        let ro = ReadOptions::default();
+        return dispatch::with_doc_tape::<DiffResult, Error>(old, old_fmt, &ro, |a, _| {
+            dispatch::with_doc_tape::<DiffResult, Error>(new, new_fmt, &ro, |b, _| {
+                Ok(DiffResult {
+                    ops: crate::ops::diff::diff_tapes(a, b, opts)?,
+                })
+            })
+        });
+    }
+    let a = load_diff_value(old, old_fmt)?;
+    let b = load_diff_value(new, new_fmt)?;
+    Ok(DiffResult {
+        ops: crate::ops::diff::diff_values(&a, &b, opts)?,
+    })
+}
+
 /// Computes a semantic structural diff between `old` and `new` in `format`.
 #[cfg(feature = "cst")]
 pub fn diff(
@@ -515,14 +762,85 @@ pub fn diff(
     format: FormatId,
     opts: &DiffOptions<'_>,
 ) -> Result<DiffResult, Error> {
-    let ro = ReadOptions::default();
-    dispatch::with_doc_tape::<DiffResult, Error>(old, format, &ro, |a, _| {
-        dispatch::with_doc_tape::<DiffResult, Error>(new, format, &ro, |b, _| {
-            Ok(DiffResult {
-                ops: crate::ops::diff::diff_tapes(a, b, opts)?,
-            })
-        })
-    })
+    diff_formats(old, format, new, format, opts)
+}
+
+/// Performs a 3-way semantic merge of `(base, ours, theirs)` in `format`, preserving comments and
+/// formatting losslessly for CST-backed formats.
+#[cfg(feature = "cst")]
+pub fn merge(
+    base: &[u8],
+    ours: &[u8],
+    theirs: &[u8],
+    format: FormatId,
+    opts: &MergeOptions<'_>,
+) -> Result<MergeResult, Error> {
+    let fl = format.caps().flags;
+    if fl.contains(CapFlags::HAS_CST) {
+        if dispatch::cst_driver(format).is_none() {
+            return Err(Error::msg(
+                ErrorKind::UnsupportedFeature,
+                Some(format),
+                "CST driver feature not enabled",
+            ));
+        }
+        return crate::ops::diff::merge_cst(base, ours, theirs, format, opts)
+            .map_err(|e| Error::from(e).tag(format));
+    }
+    #[cfg(feature = "__columnar")]
+    if fl.contains(CapFlags::READ_TREE | CapFlags::WRITE_TREE) {
+        let (vb, vo, vt) = (
+            load_diff_value(base, format)?,
+            load_diff_value(ours, format)?,
+            load_diff_value(theirs, format)?,
+        );
+        let (merged, conflicts) = crate::ops::diff::merge_values(&vb, &vo, &vt, opts)
+            .map_err(|e| Error::from(e).tag(format))?;
+        if !conflicts.is_empty() {
+            return Ok(MergeResult::Conflicts {
+                output: Vec::new(),
+                conflicts,
+            });
+        }
+        let mut out = Vec::new();
+        let werr = |e: WriteError| Error::from(e).tag(format);
+        let mut w = make_tree_writer(format, WriteOptions::default()).map_err(werr)?;
+        w.write_scalar(&merged.to_scalar(), &mut out)
+            .map_err(werr)?;
+        w.finish(&mut out).map_err(werr)?;
+        return Ok(MergeResult::Clean(out));
+    }
+    Err(Error::msg(
+        ErrorKind::UnsupportedFormat,
+        Some(format),
+        "merge not supported for format",
+    ))
+}
+
+/// Applies RFC 6902 [`DiffOp`] patch operations losslessly onto `bytes` in `format`.
+#[cfg(feature = "cst")]
+pub fn patch(
+    bytes: &[u8],
+    format: FormatId,
+    ops: &[DiffOp],
+    opts: EditOptions,
+) -> Result<CommitResult, Error> {
+    if !format.caps().flags.contains(CapFlags::HAS_CST) {
+        return Err(Error::msg(
+            ErrorKind::UnsupportedFormat,
+            Some(format),
+            "patch requires a CST-backed format",
+        ));
+    }
+    if dispatch::cst_driver(format).is_none() {
+        return Err(Error::msg(
+            ErrorKind::UnsupportedFeature,
+            Some(format),
+            "CST driver feature not enabled",
+        ));
+    }
+    crate::ops::diff::apply_patch_cst(bytes, format, ops, opts)
+        .map_err(|e| Error::from(e).tag(format))
 }
 
 #[cfg(all(
@@ -693,5 +1011,149 @@ mod tests {
         assert_eq!(err.format(), Some(FormatId::Json));
         assert!(err.offset().is_some());
         assert!(core::error::Error::source(&err).is_some());
+    }
+
+    #[test]
+    fn facade_diff_formats_merge_patch_and_csv_error_offset() {
+        // Cross-format diff (JSON vs YAML, JSON vs TOML, multi-doc NDJSON, CSV).
+        let d_jy = diff_formats(
+            br#"{"a":1,"b":"hi"}"#,
+            FormatId::Json,
+            b"a: 1\nb: bye\n",
+            FormatId::Yaml,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(d_jy.len(), 1);
+        assert!(d_jy.to_json_patch().unwrap().contains("\"replace\""));
+
+        let d_jt = diff_formats(
+            br#"{"k":10}"#,
+            FormatId::Json,
+            b"k = 10\n",
+            FormatId::Toml,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        assert!(d_jt.is_empty());
+
+        let d_nd = diff_formats(
+            b"{\"id\":1}\n{\"id\":2}\n",
+            FormatId::Ndjson,
+            b"{\"id\":1}\n{\"id\":3}\n",
+            FormatId::Ndjson,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(d_nd.len(), 1);
+
+        let d_csv = diff_formats(
+            b"id,name\n1,ada\n",
+            FormatId::Csv,
+            b"id,name\n1,grace\n",
+            FormatId::Csv,
+            &DiffOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(d_csv.len(), 1);
+
+        // Lossless 3-way CST merge preserving comments.
+        let base = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 2\n}\n";
+        let ours = b"// cfg\n{\n  \"a\": 10,\n  \"b\": 2\n}\n";
+        let theirs = b"// cfg\n{\n  \"a\": 1,\n  \"b\": 20\n}\n";
+        let merged = merge(
+            base,
+            ours,
+            theirs,
+            FormatId::Jsonc,
+            &MergeOptions::default(),
+        )
+        .unwrap();
+        let MergeResult::Clean(mbytes) = merged else {
+            panic!("expected clean merge");
+        };
+        let ms = core::str::from_utf8(&mbytes).unwrap();
+        assert!(ms.contains("// cfg"), "{ms}");
+        assert!(ms.contains("\"a\": 10") && ms.contains("\"b\": 20"), "{ms}");
+
+        // Lossless CST patch preserving comments.
+        let ops = vec![DiffOp::Replace {
+            path: "/b".into(),
+            old_value: None,
+            value: DiffValue::Int(99),
+        }];
+        let patched = patch(base, FormatId::Jsonc, &ops, EditOptions::default()).unwrap();
+        let ps = core::str::from_utf8(&patched.bytes).unwrap();
+        assert!(ps.contains("// cfg") && ps.contains("\"b\": 99"), "{ps}");
+
+        // `From<PatchError>` and `From<MergeError>` convert into `stury::Error`.
+        let perr: Error = PatchError::DepthExceeded.into();
+        assert_eq!(perr.kind(), ErrorKind::LimitExceeded);
+        let merr: Error = MergeError::DepthExceeded.into();
+        assert_eq!(merr.kind(), ErrorKind::LimitExceeded);
+
+        // CSV error extracts byte offset from `"at byte offset N"`.
+        let csv_err = validate(b"a,b\n\"unclosed,1\n", FormatId::Csv).unwrap_err();
+        assert_eq!(csv_err.kind(), ErrorKind::Syntax);
+        assert_eq!(csv_err.format(), Some(FormatId::Csv));
+        assert_eq!(csv_err.offset(), Some(4));
+    }
+
+    #[test]
+    fn facade_convert_multidoc_to_json_array_and_jsonc_comment_preserve() {
+        let compact = WriteOptions {
+            compact: true,
+            ..WriteOptions::default()
+        };
+        let ndjson = b"{\"k\":1}\n{\"k\":2}\n{\"k\":3}\n";
+        let arr = convert(ndjson, FormatId::Ndjson, FormatId::Json, &compact).unwrap();
+        assert_eq!(arr, b"[{\"k\":1},{\"k\":2},{\"k\":3}]\n");
+
+        let pretty = convert(
+            ndjson,
+            FormatId::Ndjson,
+            FormatId::Json,
+            &WriteOptions::default(),
+        )
+        .unwrap();
+        validate(&pretty, FormatId::Json).unwrap();
+        assert!(pretty.starts_with(b"[\n  {\n"));
+
+        let yaml_multi = b"---\na: 1\n---\na: 2\n";
+        let y_arr = convert(yaml_multi, FormatId::Yaml, FormatId::Json, &compact).unwrap();
+        assert_eq!(y_arr, b"[{\"a\":1},{\"a\":2}]\n");
+
+        // RFC 7464 with leading whitespace before 0x1E works and wraps into JSON array.
+        let rfc = b"  \n\x1e{\"n\":1}\n\x1e{\"n\":2}\n";
+        let r_arr = convert(rfc, FormatId::Rfc7464, FormatId::Json, &compact).unwrap();
+        assert_eq!(r_arr, b"[{\"n\":1},{\"n\":2}]\n");
+
+        // JSONC and JSON5 formatting preserves comments.
+        let jsonc = b"// header\n{\"a\": 1, /* mid */ \"b\": 2}\n";
+        let jc_fmt = convert(
+            jsonc,
+            FormatId::Jsonc,
+            FormatId::Jsonc,
+            &WriteOptions::default(),
+        )
+        .unwrap();
+        let jc_s = core::str::from_utf8(&jc_fmt).unwrap();
+        assert!(
+            jc_s.contains("// header") && jc_s.contains("/* mid */"),
+            "{jc_s}"
+        );
+        validate(&jc_fmt, FormatId::Jsonc).unwrap();
+
+        let json5 = b"// cfg\n{a: 'hi', b: 0x10,}\n";
+        let j5_fmt = convert(
+            json5,
+            FormatId::Json5,
+            FormatId::Json5,
+            &WriteOptions::default(),
+        )
+        .unwrap();
+        let j5_s = core::str::from_utf8(&j5_fmt).unwrap();
+        assert!(j5_s.contains("// cfg") && j5_s.contains("'hi'"), "{j5_s}");
+        validate(&j5_fmt, FormatId::Json5).unwrap();
     }
 }

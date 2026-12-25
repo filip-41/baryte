@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
-#[cfg(any(feature = "fmt-html", feature = "cst"))]
+#[cfg(any(feature = "fmt-html", feature = "cst", feature = "fmt-json"))]
 use alloc::format;
+#[cfg(feature = "__columnar")]
+use alloc::string::String;
 #[cfg(any(feature = "fmt-parquet", feature = "fmt-arrow"))]
 use alloc::sync::Arc;
-#[cfg(feature = "__columnar")]
-use alloc::{string::String, vec::Vec};
+use alloc::vec::Vec;
 
 #[allow(unused_imports)]
 use crate::formats as fmts;
@@ -33,6 +34,10 @@ pub struct ReadOptions {
     pub preserve_facts: bool,
     /// Optional delimited field separator override (`None` uses `,` for CSV and `\t` for TSV).
     pub delimiter: Option<u8>,
+    /// Optional maximum container nesting depth (`None` uses the format's default limit).
+    pub max_depth: Option<usize>,
+    /// Optional maximum tree tape node count (`None` imposes no explicit node-count cap).
+    pub max_nodes: Option<usize>,
 }
 
 /// Columnar tabular scan output returned by [`read_table_batches`].
@@ -148,7 +153,9 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
     let _ = &opts;
     let writer: Result<Box<dyn FormatWriter>, WriteError> = match fmt {
         #[cfg(feature = "fmt-json")]
-        F::Json | F::Ndjson | F::Rfc7464 => bx!(fmts::json::write::JsonWriter::new(fmt, opts)),
+        F::Json | F::Jsonc | F::Json5 | F::Ndjson | F::Rfc7464 => {
+            bx!(fmts::json::write::JsonWriter::new(fmt, opts))
+        }
         #[cfg(feature = "fmt-config")]
         F::Toml => bx!(fmts::toml::write::TomlWriter::new(opts)),
         #[cfg(feature = "fmt-config")]
@@ -252,60 +259,112 @@ fn open_sheet(bytes: &[u8], fmt: F) -> Result<super::sheet::SheetReader<'_>, Sou
     Ok(r)
 }
 
-/// Parses a single document in `fmt` into a zero-copy [`TreeTape`] (and optional [`TreeFacts`]).
-pub fn with_doc_tape<T, E: From<SourceError>>(
+fn tape_max_depth(tape: &TreeTape<'_>) -> usize {
+    let nodes = tape.nodes();
+    let mut ends: Vec<usize> = Vec::new();
+    let mut max_depth = 0usize;
+    for (i, &n) in nodes.iter().enumerate() {
+        while ends.last().is_some_and(|&e| i >= e) {
+            ends.pop();
+        }
+        if n.is_container() && n.kind() != Some(crate::model::NodeKind::Document) {
+            ends.push(i.saturating_add((n.n() as usize).max(1)));
+            if ends.len() > max_depth {
+                max_depth = ends.len();
+            }
+        }
+    }
+    max_depth
+}
+
+fn check_tape_limits(fmt: F, opts: &ReadOptions, tape: &TreeTape<'_>) -> Result<(), SourceError> {
+    if let Some(max_n) = opts.max_nodes
+        && tape.nodes().len() > max_n
+    {
+        return Err(se(
+            fmt,
+            K::OutOfMemory,
+            "node count exceeds --max-nodes limit",
+        ));
+    }
+    if let Some(max_d) = opts.max_depth
+        && tape_max_depth(tape) > max_d
+    {
+        return Err(se(
+            fmt,
+            K::Corrupt,
+            "nesting depth exceeds --max-depth limit",
+        ));
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn with_doc_tape_dyn(
     bytes: &[u8],
     fmt: F,
     opts: &ReadOptions,
-    f: impl FnOnce(&TreeTape<'_>, Option<&TreeFacts>) -> Result<T, E>,
-) -> Result<T, E> {
+    cb: &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>),
+) -> Result<(), SourceError> {
     if !fmt.caps().flags.contains(C::READ_TREE) {
-        return Err(se(fmt, K::Unsupported, "format has no tree reader").into());
+        return Err(se(fmt, K::Unsupported, "format has no tree reader"));
     }
-    let _ = (bytes, opts, &f);
+    let _ = (bytes, opts, &cb);
+    let mut invoke = |tape: &TreeTape<'_>, facts: Option<&TreeFacts>| -> Result<(), SourceError> {
+        check_tape_limits(fmt, opts, tape)?;
+        cb(tape, facts);
+        Ok(())
+    };
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Ndjson | F::Rfc7464 => {
             let b = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
             let body = if fmt == F::Rfc7464 {
-                b.strip_prefix(b"\x1E")
+                let ws = b
+                    .iter()
+                    .position(|&c| !matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(b.len());
+                b[ws..]
+                    .strip_prefix(b"\x1E")
                     .ok_or_else(|| se(fmt, K::Corrupt, "RFC 7464 must start with 0x1E"))?
             } else {
                 bytes
             };
-            f(
-                &fmts::json::build(body).map_err(|e| {
-                    let s = SourceError::from(e);
-                    se(fmt, s.kind, &s.message)
-                })?,
-                None,
-            )
+            let po = fmts::json::ParseOptions {
+                max_depth: opts.max_depth.unwrap_or(10_000),
+                ..Default::default()
+            };
+            let tape = fmts::json::build_with_options(body, po).map_err(|e| {
+                let s = SourceError::from(e);
+                se(fmt, s.kind, &s.message)
+            })?;
+            invoke(&tape, None)
         }
         #[cfg(feature = "fmt-xml")]
         F::Xml => {
             let (t, fa) = fmts::xml::parse_xml_to_tape(bytes).map_err(|e| ed(fmt, e))?;
-            f(&t, fa.as_ref())
+            invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-html")]
         F::Html => {
             let (t, fa) = fmts::html::parse_html(bytes)
                 .map_err(|e| se(fmt, K::OutOfMemory, &format!("{e}")))?;
-            f(&t, fa.as_ref())
+            invoke(&t, fa.as_ref())
         }
         #[cfg(feature = "fmt-config")]
-        F::Toml if !opts.preserve_facts => f(
-            &fmts::toml::parse_toml_tape(bytes).map_err(|e| ed(fmt, e))?,
-            None,
-        ),
+        F::Toml if !opts.preserve_facts => {
+            let t = fmts::toml::parse_toml_tape(bytes).map_err(|e| ed(fmt, e))?;
+            invoke(&t, None)
+        }
         #[cfg(feature = "fmt-binary")]
         F::Cbor => {
             let d = fmts::cbor::parse(bytes).map_err(SourceError::from)?;
-            f(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
+            invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
         #[cfg(feature = "fmt-binary")]
         F::MsgPack => {
             let d = fmts::msgpack::parse(bytes).map_err(SourceError::from)?;
-            f(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
+            invoke(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
@@ -315,62 +374,113 @@ pub fn with_doc_tape<T, E: From<SourceError>>(
                     let s = SourceError::from(e);
                     se(fmt, s.kind, &s.message)
                 })?;
-            f(&t, None)
+            invoke(&t, None)
         }
         _ => {
+            #[cfg(all(feature = "fmt-json", feature = "cst"))]
+            if matches!(fmt, F::Jsonc | F::Json5)
+                && let Some(md) = opts.max_depth
+            {
+                let dialect = fmts::json::cst::JsonDialect::from_format_id(fmt).unwrap();
+                let sb = SourceBuf::from_utf8(bytes.to_vec())
+                    .map_err(|e| ed(fmt, EditError::Limit(e)))?;
+                let tree = fmts::json::cst::parse_json_cst_with_depth(sb, dialect, md)
+                    .map_err(|e| ed(fmt, e))?;
+                let (t, fa, _) =
+                    fmts::json::cst::project_json_tape(&tree).map_err(|e| ed(fmt, e))?;
+                return invoke(&t, fa.as_ref());
+            }
             #[cfg(feature = "cst")]
             if let Some(drv) = cst_driver(fmt) {
                 let sb = SourceBuf::from_utf8(bytes.to_vec())
                     .map_err(|e| ed(fmt, EditError::Limit(e)))?;
                 let tree = drv.parse(sb).map_err(|e| ed(fmt, e))?;
                 let (t, fa, _) = drv.project_tape(&tree).map_err(|e| ed(fmt, e))?;
-                return f(&t, fa.as_ref());
+                return invoke(&t, fa.as_ref());
             }
-            Err(se(fmt, K::Unsupported, "feature not enabled: tree reader").into())
+            Err(se(fmt, K::Unsupported, "feature not enabled: tree reader"))
         }
     }
 }
 
-/// Streams zero or more documents in `fmt` as [`TreeTape`]s into `f` (multi-doc for `Ndjson`,
-/// `Rfc7464`, `Cbor`, `MsgPack`, `Yaml`; single-doc otherwise).
-pub fn for_each_doc_tape<E: From<SourceError>>(
+/// Parses a single document in `fmt` into a zero-copy [`TreeTape`] (and optional [`TreeFacts`]).
+pub fn with_doc_tape<T, E: From<SourceError>>(
     bytes: &[u8],
     fmt: F,
     opts: &ReadOptions,
-    #[allow(unused_mut)] mut f: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
-) -> Result<(), E> {
+    f: impl FnOnce(&TreeTape<'_>, Option<&TreeFacts>) -> Result<T, E>,
+) -> Result<T, E> {
+    let mut f = Some(f);
+    let mut out: Option<Result<T, E>> = None;
+    with_doc_tape_dyn(bytes, fmt, opts, &mut |t, fa| {
+        if let Some(func) = f.take() {
+            out = Some(func(t, fa));
+        }
+    })?;
+    match out {
+        Some(res) => res,
+        None => Err(se(fmt, K::Corrupt, "tree reader produced no document").into()),
+    }
+}
+
+#[inline(never)]
+fn for_each_doc_tape_dyn(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+    cb: &mut dyn FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> bool,
+) -> Result<(), SourceError> {
     #[cfg(feature = "fmt-binary")]
     macro_rules! bstream {
         ($err:ty, $fn:path) => {{
-            enum Se<U> {
+            enum Se {
                 B($err),
-                U(U),
+                Lim(SourceError),
+                Stop,
             }
-            impl<U> From<$err> for Se<U> {
+            impl From<$err> for Se {
                 fn from(e: $err) -> Self {
                     Self::B(e)
                 }
             }
-            $fn(bytes, |t, fa| f(t, fa).map_err(Se::U)).map_err(|e| match e {
-                Se::B(b) => SourceError::from(b).into(),
-                Se::U(u) => u,
-            })
+            let res = $fn(bytes, |t, fa| {
+                if let Err(le) = check_tape_limits(fmt, opts, t) {
+                    return Err(Se::Lim(le));
+                }
+                if cb(t, fa) { Ok(()) } else { Err(Se::Stop) }
+            });
+            match res {
+                Ok(()) | Err(Se::Stop) => Ok(()),
+                Err(Se::Lim(le)) => Err(le),
+                Err(Se::B(b)) => Err(SourceError::from(b)),
+            }
         }};
     }
     match fmt {
         #[cfg(feature = "fmt-json")]
         F::Ndjson | F::Rfc7464 => {
             let rs = fmt == F::Rfc7464;
-            let (bom_len, body) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+            let (bom_len, raw_body) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
                 Some(rest) => (3usize, rest),
                 None => (0usize, bytes),
             };
+            let lead_ws = if rs {
+                raw_body
+                    .iter()
+                    .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                    .unwrap_or(raw_body.len())
+            } else {
+                0
+            };
+            let base_off = bom_len + lead_ws;
+            let body = &raw_body[lead_ws..];
             if rs && !body.is_empty() && body[0] != 0x1E {
-                return Err(se(fmt, K::Corrupt, "RFC 7464 must start with 0x1E").into());
+                return Err(se(fmt, K::Corrupt, "RFC 7464 must start with 0x1E"));
             }
             let (delim, mut pos) = (if rs { 0x1E } else { b'\n' }, 0usize);
             let po = fmts::json::ParseOptions {
                 allow_bom: false,
+                max_depth: opts.max_depth.unwrap_or(10_000),
                 ..Default::default()
             };
             while pos < body.len() {
@@ -392,12 +502,11 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
                     return Err(se(
                         fmt,
                         K::Corrupt,
-                        &alloc::format!(
+                        &format!(
                             "RFC 7464 truncated number without trailing whitespace at byte {}",
-                            s + bom_len
+                            s + base_off
                         ),
-                    )
-                    .into());
+                    ));
                 }
                 let rec = raw_rec.strip_suffix(b"\r").unwrap_or(raw_rec);
                 if !rec
@@ -405,11 +514,14 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
                     .all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
                 {
                     let t = fmts::json::build_with_options(rec, po).map_err(|mut err| {
-                        err.offset = err.offset.saturating_add((s + bom_len) as u64);
+                        err.offset = err.offset.saturating_add((s + base_off) as u64);
                         let se_err = SourceError::from(err);
                         se(fmt, se_err.kind, &se_err.message)
                     })?;
-                    f(&t, None)?;
+                    check_tape_limits(fmt, opts, &t)?;
+                    if !cb(&t, None) {
+                        return Ok(());
+                    }
                 }
                 pos = e + usize::from(!rs);
             }
@@ -431,12 +543,39 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
             for i in 0..yc::document_nodes(&tree).len() {
                 let (t, fa, _) =
                     yc::project_yaml_document_tape(&tree, i, D::Refuse).map_err(|e| ed(fmt, e))?;
-                f(&t, fa.as_ref())?;
+                check_tape_limits(fmt, opts, &t)?;
+                if !cb(&t, fa.as_ref()) {
+                    return Ok(());
+                }
             }
             Ok(())
         }
-        _ => with_doc_tape(bytes, fmt, opts, f),
+        _ => with_doc_tape_dyn(bytes, fmt, opts, &mut |t, fa| {
+            let _ = cb(t, fa);
+        }),
     }
+}
+
+/// Streams zero or more documents in `fmt` as [`TreeTape`]s into `f` (multi-doc for `Ndjson`,
+/// `Rfc7464`, `Cbor`, `MsgPack`, `Yaml`; single-doc otherwise).
+pub fn for_each_doc_tape<E: From<SourceError>>(
+    bytes: &[u8],
+    fmt: F,
+    opts: &ReadOptions,
+    mut f: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut err: Option<E> = None;
+    let res = for_each_doc_tape_dyn(bytes, fmt, opts, &mut |t, fa| match f(t, fa) {
+        Ok(()) => true,
+        Err(e) => {
+            err = Some(e);
+            false
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
+    }
+    res.map_err(Into::into)
 }
 
 /// Validates `bytes` as `fmt` (fast native validators -> columnar drain -> [`with_doc_tape`]).
@@ -451,29 +590,48 @@ pub fn validate_bytes(
         return Err(se(fmt, K::Cancelled, "cancelled"));
     }
     let _ = (exec, cancel);
+    let has_node_cap = opts.max_nodes.is_some();
     match fmt {
         #[cfg(feature = "fmt-json")]
-        F::Json => fmts::json::validate_parallel(bytes, Default::default(), exec, cancel)
-            .map_err(Into::into),
+        F::Json if !has_node_cap => {
+            let po = fmts::json::ParseOptions {
+                max_depth: opts.max_depth.unwrap_or(10_000),
+                ..Default::default()
+            };
+            fmts::json::validate_parallel(bytes, po, exec, cancel).map_err(Into::into)
+        }
         #[cfg(feature = "fmt-json")]
-        F::Ndjson | F::Rfc7464 => {
+        F::Json => with_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| {}),
+        #[cfg(feature = "fmt-json")]
+        F::Ndjson | F::Rfc7464 if !has_node_cap => {
             use fmts::json::Framing::{Ndjson, Rfc7464};
             let fr = if fmt == F::Ndjson { Ndjson } else { Rfc7464 };
-            fmts::json::validate_stream(bytes, fr, Default::default(), exec, cancel)
+            let so = fmts::json::StreamOptions {
+                parse: fmts::json::ParseOptions {
+                    max_depth: opts.max_depth.unwrap_or(10_000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            fmts::json::validate_stream(bytes, fr, so, exec, cancel)
                 .map(|_| ())
                 .map_err(|e| {
                     let s = SourceError::from(e);
                     se(fmt, s.kind, &s.message)
                 })
         }
+        #[cfg(feature = "fmt-json")]
+        F::Ndjson | F::Rfc7464 => for_each_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-config")]
-        F::Toml => fmts::toml::validate(bytes).map_err(|e| ed(fmt, e)),
+        F::Toml if opts.max_depth.is_none() && !has_node_cap => {
+            fmts::toml::validate(bytes).map_err(|e| ed(fmt, e))
+        }
         #[cfg(feature = "fmt-yaml")]
-        F::Yaml => for_each_doc_tape::<SourceError>(bytes, F::Yaml, opts, |_, _| Ok(())),
+        F::Yaml => for_each_doc_tape_dyn(bytes, F::Yaml, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-binary")]
-        F::Cbor => for_each_doc_tape::<SourceError>(bytes, F::Cbor, opts, |_, _| Ok(())),
+        F::Cbor => for_each_doc_tape_dyn(bytes, F::Cbor, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-binary")]
-        F::MsgPack => for_each_doc_tape::<SourceError>(bytes, F::MsgPack, opts, |_, _| Ok(())),
+        F::MsgPack => for_each_doc_tape_dyn(bytes, F::MsgPack, opts, &mut |_, _| true),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
             open_sheet(bytes, fmt)?
@@ -489,7 +647,7 @@ pub fn validate_bytes(
             read_table_batches(bytes, fmt, opts, exec, cancel).map(|_| ())
         }
         f if f.caps().flags.contains(C::READ_TREE) => {
-            with_doc_tape(bytes, fmt, opts, |_, _| Ok(()))
+            with_doc_tape_dyn(bytes, fmt, opts, &mut |_, _| {})
         }
         _ => Err(se(fmt, K::Unsupported, "feature not enabled: validator")),
     }

@@ -1230,7 +1230,7 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
 
     let raw_crlf = run_cli(&["--jq", "-R", "-c", "."], Some(b"abc\r\n"));
     assert_eq!(code_of(&raw_crlf), 0);
-    assert_eq!(stdout_str(&raw_crlf), "\"abc\\r\"\n");
+    assert_eq!(stdout_str(&raw_crlf), "\"abc\"\n");
 
     let val_bad_utf8 = run_cli(
         &["validate", "--from", "ndjson"],
@@ -1331,12 +1331,19 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
         assert_eq!(stdout_str(&html_css), "hi\n");
     }
 
-    let seq_rs = run_cli(
+    // RFC 7464 allows leading whitespace before 0x1E, but rejects unframed garbage and truncated numbers.
+    let seq_ws = run_cli(&["--jq", "--seq", "-c", "."], Some(b"  \n\x1e{\"a\":1}\n"));
+    assert_eq!(code_of(&seq_ws), 0, "stderr={}", stderr_str(&seq_ws));
+    assert_eq!(seq_ws.stdout, b"\x1e{\"a\":1}\n");
+
+    let seq_junk = run_cli(
         &["--jq", "--seq", "-c", "."],
         Some(b"junk-before-rs\x1e{\"a\":1}\n"),
     );
-    assert_eq!(code_of(&seq_rs), 0, "stderr={}", stderr_str(&seq_rs));
-    assert_eq!(seq_rs.stdout, b"\x1e{\"a\":1}\n");
+    assert_eq!(code_of(&seq_junk), 5, "stderr={}", stderr_str(&seq_junk));
+
+    let seq_trunc = run_cli(&["--jq", "--seq", "-c", "."], Some(b"\x1e123\x1e456\n"));
+    assert_eq!(code_of(&seq_trunc), 5, "stderr={}", stderr_str(&seq_trunc));
 
     let slurp_nd = dir.write("multi.ndjson", "1\n2\n3\n");
     let sql_slurp = run_cli(
@@ -3520,29 +3527,49 @@ fn cli_facts_policy_multi_doc_guard_and_multi_doc_diff() {
     let nd1 = dir.write("a.ndjson", "{\"a\":1}\n{\"a\":2}\n");
     let nd2 = dir.write("b.ndjson", "{\"a\":1}\n{\"a\":3}\n");
 
-    // 1. MULTI_DOC guard applies uniformly across preserve, drop, and strict.
+    // 1. MULTI_DOC guard rejects single-doc non-JSON targets uniformly, while `--to json` wraps into an array.
     for policy in ["preserve", "drop", "strict"] {
-        for target in ["json", "toml"] {
-            let out = run_cli(
-                &[
-                    "fmt",
-                    "--facts-policy",
-                    policy,
-                    "--from",
-                    "ndjson",
-                    "--to",
-                    target,
-                    nd1.to_str().unwrap(),
-                ],
-                None,
-            );
-            assert_ne!(
-                code_of(&out),
-                0,
-                "expected multi-doc rejection for policy={policy} to={target}, got stdout={}",
-                stdout_str(&out)
-            );
-        }
+        let to_toml = run_cli(
+            &[
+                "fmt",
+                "--facts-policy",
+                policy,
+                "--from",
+                "ndjson",
+                "--to",
+                "toml",
+                nd1.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_ne!(
+            code_of(&to_toml),
+            0,
+            "expected multi-doc rejection for policy={policy} to=toml, got stdout={}",
+            stdout_str(&to_toml)
+        );
+
+        let to_json = run_cli(
+            &[
+                "fmt",
+                "-c",
+                "--facts-policy",
+                policy,
+                "--from",
+                "ndjson",
+                "--to",
+                "json",
+                nd1.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&to_json),
+            0,
+            "expected multi-doc JSON array for policy={policy}, stderr={}",
+            stderr_str(&to_json)
+        );
+        assert_eq!(stdout_str(&to_json), "[{\"a\":1},{\"a\":2}]\n");
     }
 
     // 2. --facts-policy strict rejects TOML comments -> CSV.
@@ -3945,4 +3972,443 @@ fn cli_diff_rejects_in_place_with_usage_error() {
     }
     assert_eq!(fs::read_to_string(&a).unwrap(), "{\"x\":1}\n");
     assert_eq!(fs::read_to_string(&b).unwrap(), "{\"x\":2}\n");
+}
+
+fn make_gzip(raw: &[u8]) -> Vec<u8> {
+    let mut out = vec![0u8; zlib_rs::compress_bound(raw.len()).saturating_add(64)];
+    let (written, rc) = zlib_rs::compress_slice(
+        &mut out,
+        raw,
+        zlib_rs::DeflateConfig {
+            window_bits: 16 + 15,
+            ..zlib_rs::DeflateConfig::default()
+        },
+    );
+    assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    written.to_vec()
+}
+
+fn make_lz4_frame_uncompressed_and_compressed(raw: &[u8]) -> Vec<u8> {
+    // Valid LZ4 Frame: magic + FLG(v01, B.Indep=1) + BD(64KB) + HC + compressed block + EndMark.
+    let mut frame = vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82];
+    if !raw.is_empty() {
+        // Encode raw as a single literal-only LZ4 block (works for any small payload).
+        let mut blk = Vec::new();
+        let mut rem = raw.len();
+        if rem < 15 {
+            blk.push((rem as u8) << 4);
+        } else {
+            blk.push(0xF0);
+            rem -= 15;
+            while rem >= 255 {
+                blk.push(255);
+                rem -= 255;
+            }
+            blk.push(rem as u8);
+        }
+        blk.extend_from_slice(raw);
+        frame.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&blk);
+    }
+    frame.extend_from_slice(&0u32.to_le_bytes());
+    frame
+}
+
+fn encode_utf16(s: &str, be: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(if be { &[0xFE, 0xFF] } else { &[0xFF, 0xFE] });
+    }
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&if be { u.to_be_bytes() } else { u.to_le_bytes() });
+    }
+    out
+}
+
+fn encode_utf32(s: &str, be: bool, bom: bool) -> Vec<u8> {
+    let mut out = Vec::new();
+    if bom {
+        out.extend_from_slice(if be {
+            &[0x00, 0x00, 0xFE, 0xFF]
+        } else {
+            &[0xFF, 0xFE, 0x00, 0x00]
+        });
+    }
+    for ch in s.chars() {
+        let cp = ch as u32;
+        out.extend_from_slice(&if be {
+            cp.to_be_bytes()
+        } else {
+            cp.to_le_bytes()
+        });
+    }
+    out
+}
+
+#[test]
+fn cli_transparent_decompression_and_utf16_utf32_transcoding() {
+    let dir = TempDir::new("decomp-tx");
+    let json_bytes = br#"{"user":"ada","score":42}"#;
+    let ndjson_bytes = b"{\"k\":1}\n{\"k\":2}\n";
+
+    // Gzip file (.json.gz + .ndjson.gz suffix stripping) and piped gzip stdin.
+    let gz_json = dir.write("sample.json.gz", make_gzip(json_bytes));
+    let out_gz = run_cli(&["--jq", "-r", ".user", gz_json.to_str().unwrap()], None);
+    assert_eq!(code_of(&out_gz), 0, "stderr: {}", stderr_str(&out_gz));
+    assert_eq!(stdout_str(&out_gz), "ada\n");
+
+    let gz_nd = dir.write("rows.ndjson.gz", make_gzip(ndjson_bytes));
+    let out_nd = run_cli(&["--jq", ".k", gz_nd.to_str().unwrap()], None);
+    assert_eq!(code_of(&out_nd), 0, "stderr: {}", stderr_str(&out_nd));
+    assert_eq!(stdout_str(&out_nd), "1\n2\n");
+
+    let gz_stdin = run_cli(&["--jq", ".score"], Some(&make_gzip(json_bytes)));
+    assert_eq!(code_of(&gz_stdin), 0, "stderr: {}", stderr_str(&gz_stdin));
+    assert_eq!(stdout_str(&gz_stdin), "42\n");
+
+    // Zstd file (.json.zst) and piped zstd stdin.
+    #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm")))]
+    {
+        let zst_bytes = zstd::bulk::compress(json_bytes, 1).unwrap();
+        let zst_file = dir.write("sample.json.zst", &zst_bytes);
+        let out_zst = run_cli(&["--jq", "-r", ".user", zst_file.to_str().unwrap()], None);
+        assert_eq!(code_of(&out_zst), 0, "stderr: {}", stderr_str(&out_zst));
+        assert_eq!(stdout_str(&out_zst), "ada\n");
+
+        let zst_stdin = run_cli(&["--jq", ".score"], Some(&zst_bytes));
+        assert_eq!(code_of(&zst_stdin), 0, "stderr: {}", stderr_str(&zst_stdin));
+        assert_eq!(stdout_str(&zst_stdin), "42\n");
+    }
+
+    // LZ4 frame file (.json.lz4) and piped lz4 stdin.
+    let lz4_bytes = make_lz4_frame_uncompressed_and_compressed(json_bytes);
+    let lz4_file = dir.write("sample.json.lz4", &lz4_bytes);
+    let out_lz4 = run_cli(&["--jq", "-r", ".user", lz4_file.to_str().unwrap()], None);
+    assert_eq!(code_of(&out_lz4), 0, "stderr: {}", stderr_str(&out_lz4));
+    assert_eq!(stdout_str(&out_lz4), "ada\n");
+
+    let lz4_stdin = run_cli(&["--jq", ".score"], Some(&lz4_bytes));
+    assert_eq!(code_of(&lz4_stdin), 0, "stderr: {}", stderr_str(&lz4_stdin));
+    assert_eq!(stdout_str(&lz4_stdin), "42\n");
+
+    // Decompression memory cap rejects oversized expanded payload cleanly with exit 5.
+    let big_json = format!("{{\"s\":\"{}\"}}", "a".repeat(32_768));
+    let bomb_gz = dir.write("bomb.json.gz", make_gzip(big_json.as_bytes()));
+    let capped = run_cli(
+        &[
+            "--max-memory",
+            "1024",
+            "--jq",
+            ".",
+            bomb_gz.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&capped), 5, "stderr: {}", stderr_str(&capped));
+
+    // UTF-16LE/BE & UTF-32LE/BE transparent transcoding (files, stdin, and gzipped UTF-16LE).
+    let text = "{\"city\":\"Zürich\",\"n\":7}\n";
+    for (name, bytes) in [
+        ("u16le.json", encode_utf16(text, false, true)),
+        ("u16be.json", encode_utf16(text, true, true)),
+        ("u32le.json", encode_utf32(text, false, true)),
+        ("u32be.json", encode_utf32(text, true, true)),
+    ] {
+        let p = dir.write(name, &bytes);
+        let q = run_cli(&["--jq", "-r", ".city", p.to_str().unwrap()], None);
+        assert_eq!(code_of(&q), 0, "{name} stderr: {}", stderr_str(&q));
+        assert_eq!(stdout_str(&q), "Zürich\n", "{name}");
+
+        let q_in = run_cli(&["--jq", ".n"], Some(&bytes));
+        assert_eq!(
+            code_of(&q_in),
+            0,
+            "{name} stdin stderr: {}",
+            stderr_str(&q_in)
+        );
+        assert_eq!(stdout_str(&q_in), "7\n", "{name} stdin");
+    }
+
+    let gz_u16 = dir.write("combo.json.gz", make_gzip(&encode_utf16(text, false, true)));
+    let combo = run_cli(&["--jq", "-r", ".city", gz_u16.to_str().unwrap()], None);
+    assert_eq!(code_of(&combo), 0, "stderr: {}", stderr_str(&combo));
+    assert_eq!(stdout_str(&combo), "Zürich\n");
+}
+
+#[test]
+fn cli_fmt_jsonc_json5_preserves_comments_and_multidoc_to_json_array() {
+    let dir = TempDir::new("fmt-jsonc-multi");
+
+    // `stury fmt` and `stury fmt -i` preserve comments in JSONC & JSON5.
+    let jc = dir.write(
+        "cfg.jsonc",
+        "// top comment\n{\"a\":1,/* inline */\"b\":2}\n",
+    );
+    let fmt_jc = run_cli(&["fmt", jc.to_str().unwrap()], None);
+    assert_eq!(code_of(&fmt_jc), 0, "stderr: {}", stderr_str(&fmt_jc));
+    let s_jc = stdout_str(&fmt_jc);
+    assert!(
+        s_jc.contains("// top comment") && s_jc.contains("/* inline */"),
+        "{s_jc}"
+    );
+
+    let fmt_jc_i = run_cli(&["fmt", "-i", jc.to_str().unwrap()], None);
+    assert_eq!(code_of(&fmt_jc_i), 0, "stderr: {}", stderr_str(&fmt_jc_i));
+    let on_disk = fs::read_to_string(&jc).unwrap();
+    assert!(
+        on_disk.contains("// top comment") && on_disk.contains("/* inline */"),
+        "{on_disk}"
+    );
+    // Formatted file passes `stury fmt --check` idempotently.
+    let chk = run_cli(&["fmt", "--check", jc.to_str().unwrap()], None);
+    assert_eq!(code_of(&chk), 0, "stderr: {}", stderr_str(&chk));
+
+    let j5 = dir.write("cfg.json5", "// header\n{key: 'val', num: 0x10,}\n");
+    let fmt_j5 = run_cli(&["fmt", j5.to_str().unwrap()], None);
+    assert_eq!(code_of(&fmt_j5), 0, "stderr: {}", stderr_str(&fmt_j5));
+    let s_j5 = stdout_str(&fmt_j5);
+    assert!(
+        s_j5.contains("// header") && s_j5.contains("'val'"),
+        "{s_j5}"
+    );
+
+    // Multi-doc streams convert cleanly to a valid JSON array under `stury fmt --to json`.
+    let nd = dir.write("docs.ndjson", "{\"a\":1}\n{\"a\":2}\n");
+    let nd_json = run_cli(&["fmt", "-c", "--to", "json", nd.to_str().unwrap()], None);
+    assert_eq!(code_of(&nd_json), 0, "stderr: {}", stderr_str(&nd_json));
+    assert_eq!(stdout_str(&nd_json), "[{\"a\":1},{\"a\":2}]\n");
+
+    let ym = dir.write("docs.yaml", "---\na: 1\n---\na: 2\n");
+    let ym_json = run_cli(&["fmt", "-c", "--to", "json", ym.to_str().unwrap()], None);
+    assert_eq!(code_of(&ym_json), 0, "stderr: {}", stderr_str(&ym_json));
+    assert_eq!(stdout_str(&ym_json), "[{\"a\":1},{\"a\":2}]\n");
+
+    // INI supports `--tab` via `CapFlags::WRITE_PRETTY`.
+    let ini = dir.write("a.ini", "[sec]\nk = v\n");
+    let ini_tab = run_cli(&["fmt", "--tab", ini.to_str().unwrap()], None);
+    assert_eq!(code_of(&ini_tab), 0, "stderr: {}", stderr_str(&ini_tab));
+}
+
+#[test]
+fn cli_nav_peg_batch_outputs_and_empty_stream_tables() {
+    let dir = TempDir::new("nav-peg-batch");
+    let items = dir.write(
+        "items.json",
+        r#"{"items":[{"id":1,"name":"a"},{"id":2,"name":"b"}]}"#,
+    );
+
+    // JSONPath -> CSV and Parquet.
+    let jp_csv = run_cli(
+        &[
+            "--jsonpath",
+            "--to",
+            "csv",
+            "$.items[*]",
+            items.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jp_csv), 0, "stderr: {}", stderr_str(&jp_csv));
+    assert_eq!(stdout_str(&jp_csv), "id,name\n1,a\n2,b\n");
+
+    let pq_path = dir.path("nav.parquet");
+    let jp_pq = run_cli(
+        &[
+            "--jsonpath",
+            "--to",
+            "parquet",
+            "-o",
+            pq_path.to_str().unwrap(),
+            "$.items[*]",
+            items.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jp_pq), 0, "stderr: {}", stderr_str(&jp_pq));
+    assert!(fs::read(&pq_path).unwrap().starts_with(b"PAR1"));
+
+    // XPath -> CSV and CSS -> Arrow IPC.
+    let xml = dir.write("doc.xml", "<root><item>x</item><item>y</item></root>");
+    let xp_csv = run_cli(
+        &[
+            "--xpath",
+            "--to",
+            "csv",
+            "//item/text()",
+            xml.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xp_csv), 0, "stderr: {}", stderr_str(&xp_csv));
+    assert_eq!(stdout_str(&xp_csv), "value\nx\ny\n");
+
+    let html = dir.write("p.html", "<div><p>one</p><p>two</p></div>");
+    let css_arrow = run_cli(
+        &["--css", "--to", "arrow", "p text{}", html.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&css_arrow), 0, "stderr: {}", stderr_str(&css_arrow));
+    assert!(css_arrow.stdout.starts_with(b"ARROW1\0\0"));
+
+    // PEG -> CSV.
+    let peg_in = dir.write("kv.txt", "host=db01");
+    let peg_csv = run_cli(
+        &[
+            "--peg",
+            "--to",
+            "csv",
+            "main <- { k: [a-z]+ '=' v: [a-z0-9]+ }",
+            peg_in.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&peg_csv), 0, "stderr: {}", stderr_str(&peg_csv));
+    assert_eq!(stdout_str(&peg_csv), "k,v\nhost,db01\n");
+
+    // Empty streams emit valid Arrow/XLSX/ODS/CSV and cleanly error (exit 5) on 0-column Parquet.
+    let empty_arrow = run_cli(&["--jq", "-n", "--to", "arrow", "empty"], None);
+    assert_eq!(
+        code_of(&empty_arrow),
+        0,
+        "stderr: {}",
+        stderr_str(&empty_arrow)
+    );
+    assert!(empty_arrow.stdout.starts_with(b"ARROW1\0\0"));
+    assert!(empty_arrow.stdout.ends_with(b"ARROW1"));
+
+    for fmt in ["xlsx", "ods"] {
+        let empty_sh = run_cli(&["--jq", "-n", "--to", fmt, "empty"], None);
+        assert_eq!(
+            code_of(&empty_sh),
+            0,
+            "{fmt} stderr: {}",
+            stderr_str(&empty_sh)
+        );
+        assert!(
+            empty_sh.stdout.starts_with(b"PK\x03\x04"),
+            "{fmt} must emit valid ZIP"
+        );
+    }
+
+    let empty_csv = run_cli(&["--jq", "-n", "--to", "csv", "empty"], None);
+    assert_eq!(code_of(&empty_csv), 0, "stderr: {}", stderr_str(&empty_csv));
+    assert!(empty_csv.stdout.is_empty());
+
+    let empty_pq = run_cli(&["--jq", "-n", "--to", "parquet", "empty"], None);
+    assert_eq!(code_of(&empty_pq), 5, "stderr: {}", stderr_str(&empty_pq));
+    assert!(empty_pq.stdout.is_empty());
+}
+
+#[test]
+fn cli_ux_limits_crlf_raw_input_and_tty_guards() {
+    let dir = TempDir::new("ux-guards");
+
+    // `-R` strips both `\r\n` and `\n`.
+    let crlf = run_cli(
+        &["--jq", "-R", "-c", "."],
+        Some(b"alpha\r\nbeta\r\ngamma\n"),
+    );
+    assert_eq!(code_of(&crlf), 0, "stderr: {}", stderr_str(&crlf));
+    assert_eq!(stdout_str(&crlf), "\"alpha\"\n\"beta\"\n\"gamma\"\n");
+
+    // `--max-depth` and `--max-nodes` enforced consistently across validate, fmt, and query.
+    let deep_yaml = dir.write("deep.yaml", "a:\n  b:\n    c: 1\n");
+    let v_depth = run_cli(
+        &["validate", "--max-depth", "2", deep_yaml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&v_depth), 5, "stderr: {}", stderr_str(&v_depth));
+    let f_depth = run_cli(
+        &["fmt", "--max-depth", "2", deep_yaml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&f_depth), 5, "stderr: {}", stderr_str(&f_depth));
+    let q_depth = run_cli(
+        &["--jq", "--max-depth", "2", ".", deep_yaml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&q_depth), 5, "stderr: {}", stderr_str(&q_depth));
+
+    let many_json = dir.write("many.json", r#"{"a":1,"b":2,"c":3,"d":4}"#);
+    let v_nodes = run_cli(
+        &["validate", "--max-nodes", "4", many_json.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&v_nodes), 5, "stderr: {}", stderr_str(&v_nodes));
+    let f_nodes = run_cli(
+        &["fmt", "--max-nodes", "4", many_json.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&f_nodes), 5, "stderr: {}", stderr_str(&f_nodes));
+    let q_nodes = run_cli(
+        &["--jq", "--max-nodes", "4", ".", many_json.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&q_nodes), 5, "stderr: {}", stderr_str(&q_nodes));
+
+    // Real PTY tests on Unix: binary stdout refusal (exit 2) + `--force` override + TTY stdin refusal on `check`/`fmt`.
+    #[cfg(unix)]
+    if Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        let py_pty = |args: &[&str]| -> (i32, String) {
+            let py = r#"
+import os, pty, select, subprocess, sys
+m, s = pty.openpty()
+p = subprocess.Popen(sys.argv[1:], stdin=s, stdout=s, stderr=s, close_fds=True)
+os.close(s)
+buf = bytearray()
+while True:
+    r, _, _ = select.select([m], [], [], 5.0)
+    if not r:
+        p.kill()
+        break
+    try:
+        chunk = os.read(m, 4096)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    except OSError:
+        break
+os.close(m)
+rc = p.wait(timeout=5)
+sys.stdout.buffer.write(f"{rc}\n".encode() + buf)
+"#;
+            let mut cmd = Command::new("python3");
+            cmd.arg("-c").arg(py).arg(bin()).args(args);
+            let out = cmd.output().expect("python3 pty harness");
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let (code_s, body) = text.split_once('\n').unwrap_or(("-1", ""));
+            (code_s.trim().parse().unwrap_or(-1), body.to_owned())
+        };
+
+        let sample = dir.write("s.json", "{\"a\":1}\n");
+        let (rc_bin, msg_bin) = py_pty(&["fmt", "--to", "cbor", sample.to_str().unwrap()]);
+        assert_eq!(rc_bin, 2, "binary stdout to TTY must exit 2: {msg_bin}");
+        assert!(
+            msg_bin.contains("--output") && msg_bin.contains("--force"),
+            "{msg_bin}"
+        );
+
+        let (rc_force, msg_force) =
+            py_pty(&["fmt", "--force", "--to", "cbor", sample.to_str().unwrap()]);
+        assert_eq!(
+            rc_force, 0,
+            "binary stdout with --force must succeed: {msg_force}"
+        );
+
+        let (rc_chk, msg_chk) = py_pty(&["check"]);
+        assert_eq!(
+            rc_chk, 2,
+            "check with no files on TTY stdin must exit 2: {msg_chk}"
+        );
+
+        let (rc_fmt, msg_fmt) = py_pty(&["fmt"]);
+        assert_eq!(
+            rc_fmt, 2,
+            "fmt with no files on TTY stdin must exit 2: {msg_fmt}"
+        );
+    }
 }

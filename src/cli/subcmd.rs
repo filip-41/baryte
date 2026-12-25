@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::fmt::Display;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
 
 use stury::engine::{EngineError, PipelineGraph, Sink, WriterBatchSink};
@@ -21,8 +21,8 @@ use super::dispatch::{
     emit_bytes, input_files, map_write_err, scan_table_to_scalar_rows, source_err_to_cli,
     table_source_from_input,
 };
-use super::io::{InputSource, LazyExecutor, open_input};
-use super::render::{OutWriter, build_write_options_for};
+use super::io::{InputSource, LazyExecutor, open_input_bounded};
+use super::render::{OutWriter, build_write_options_for, check_binary_stdout_tty};
 
 type Res = Result<RunExit, E>;
 
@@ -130,42 +130,18 @@ fn format_one(
         return Ok((out, orig));
     }
 
-    if o.facts_policy == FP::Drop
-        && ff.contains(C::READ_TREE)
-        && tf.contains(C::WRITE_TREE)
-        && !in_f.caps().native_facts.is_empty()
-        && !out_f.caps().native_facts.is_empty()
-    {
-        let raw = src.read_all_bounded(o.max_memory)?;
-        let ro = ReadOptions {
-            preserve_facts: false,
-            delimiter: o.delimiter,
-        };
-        let mut tw = make_tree_writer(out_f, wo).map_err(|e| at(&e))?;
-        let (mut out, mut docs) = (Vec::new(), 0usize);
-        for_each_doc_tape::<FE>(&raw, in_f, &ro, |t, _| {
-            docs += 1;
-            if docs > 1 && !tf.contains(C::MULTI_DOC) {
-                return Err(FE::Cli(E::rt_at(
-                    &nm,
-                    "target format does not support multiple documents",
-                )));
-            }
-            tw.write_tree(t, None, &mut out)
-                .map_err(|e| FE::Cli(at(&e)))?;
-            Ok(())
-        })
-        .map_err(|e| match e {
-            FE::Src(s) => source_err_to_cli(&nm, s),
-            FE::Cli(c) => c,
-        })?;
-        tw.finish(&mut out).map_err(|e| at(&e))?;
-        return Ok((out, Some(raw)));
-    }
-
     if !custom_tbl {
         let raw = src.read_all_bounded(o.max_memory)?;
-        let out = stury::convert(&raw, in_f, out_f, &wo).map_err(|e| {
+        let (fc, tc) = (in_f.caps(), out_f.caps());
+        let ro = ReadOptions {
+            preserve_facts: o.facts_policy != FP::Drop
+                && !fc.native_facts.is_empty()
+                && (o.facts_policy == FP::Strict || !tc.native_facts.is_empty()),
+            delimiter: o.delimiter,
+            max_depth: o.max_depth,
+            max_nodes: o.max_nodes,
+        };
+        let out = stury::convert_with_read_options(&raw, in_f, out_f, &ro, &wo).map_err(|e| {
             if o.facts_policy == FP::Strict && e.message().contains("semantic facts") {
                 E::rt_at(&nm, format!("--facts-policy strict: {e}"))
             } else {
@@ -208,13 +184,19 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
     if o.in_place && (o.files.is_empty() || o.files.iter().any(|f| f == "-")) {
         return Err(E::usage("stury: --in-place requires regular file path(s)"));
     }
+    if o.files.is_empty() && io::stdin().is_terminal() {
+        return Err(E::usage("stury: fmt requires input file(s) or piped stdin"));
+    }
+    if let Some(OutputFormat::Format(out_f)) = o.to {
+        check_binary_stdout_tty(o, out_f)?;
+    }
     let (ex, mut out, mut dirty_any) = (
         LazyExecutor::new(o.threads),
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
         false,
     );
     for fp in input_files(o) {
-        let mut src = open_input(fp)?;
+        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
         let in_f = src.detect_format(o.from, fp);
         let out_f = match o.to {
             Some(OutputFormat::Format(f)) => f,
@@ -224,9 +206,11 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
             None if in_f.caps().flags.intersects(C::WRITE_TREE | C::WRITE_BATCH) => in_f,
             None => F::Json,
         };
+        check_binary_stdout_tty(o, out_f)?;
         let (ff, tf) = (in_f.caps().flags, out_f.caps().flags);
         let stream_direct = !o.check
             && !o.in_place
+            && o.output_file.is_none()
             && ff.contains(C::READ_TABLE)
             && tf.contains(C::WRITE_BATCH)
             && out_f != F::Json
@@ -234,7 +218,7 @@ pub(crate) fn run_fmt(o: &CliOptions) -> Res {
             && in_f != F::Ndjson;
         if stream_direct {
             let wo = build_write_options_for(o, out_f);
-            let shared = SharedWrite(Arc::new(Mutex::new(OutWriter::new(o.unbuffered))));
+            let shared = SharedWrite(Arc::new(Mutex::new(OutWriter::for_options(o)?)));
             if let Some(ex) = stream_table_to_batch(src, in_f, out_f, o, wo, &ex, shared.clone())? {
                 return Ok(ex);
             }
@@ -308,12 +292,15 @@ pub(crate) fn run_diff(o: &CliOptions) -> Res {
         ));
     }
     let (po, pn) = (o.files[0].as_str(), o.files[1].as_str());
-    let (mut so, mut sn) = (open_input(Some(po))?, open_input(Some(pn))?);
+    let (mut so, mut sn) = (
+        open_input_bounded(Some(po), o.max_memory, o.from)?,
+        open_input_bounded(Some(pn), o.max_memory, o.from)?,
+    );
     let (fo, fn_) = (
         so.detect_format(o.from, Some(po)),
         sn.detect_format(o.from, Some(pn)),
     );
-    let (pool, mut out) = (LazyExecutor::new(o.threads), OutWriter::new(o.unbuffered));
+    let (pool, mut out) = (LazyExecutor::new(o.threads), OutWriter::for_options(o)?);
 
     if !o.keys.is_empty()
         && !o.emit_patch
@@ -483,11 +470,12 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         o.files[2].as_str(),
     );
     let (sb, mut so, st) = (
-        open_input(Some(pb))?,
-        open_input(Some(po))?,
-        open_input(Some(pt))?,
+        open_input_bounded(Some(pb), o.max_memory, o.from)?,
+        open_input_bounded(Some(po), o.max_memory, o.from)?,
+        open_input_bounded(Some(pt), o.max_memory, o.from)?,
     );
     let fmt = so.detect_format(o.from, Some(po));
+    check_binary_stdout_tty(o, fmt)?;
     let (base, ours, theirs) = (
         sb.read_all_bounded(o.max_memory)?,
         so.read_all_bounded(o.max_memory)?,
@@ -505,7 +493,7 @@ pub(crate) fn run_merge(o: &CliOptions) -> Res {
         max_depth: o.max_depth.unwrap_or(DEFAULT_MAX_DEPTH),
         ..Default::default()
     };
-    let mut out = OutWriter::new(o.unbuffered);
+    let mut out = OutWriter::for_options(o)?;
     let log_cs = |cs: &[stury::ops::diff::MergeConflict]| {
         let mut se = io::stderr().lock();
         for c in cs {

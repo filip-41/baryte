@@ -269,8 +269,18 @@ impl FormatId {
 
         match self {
             Self::Json => mk_caps(PAR | CST | RT | JSON_W, F::NONE, D::Last, None),
-            Self::Jsonc => mk_caps(CST | COM | RT, F::COMMENT, D::Last, None),
-            Self::Json5 => mk_caps(CST | COM | NFF | RT, STYLE_COMMENT, D::Last, None),
+            Self::Jsonc => mk_caps(
+                CST | COM | RT | WT | WP | WS | WA,
+                F::COMMENT,
+                D::Last,
+                None,
+            ),
+            Self::Json5 => mk_caps(
+                CST | COM | NFF | RT | WT | WP | WS | WA,
+                STYLE_COMMENT,
+                D::Last,
+                None,
+            ),
             Self::Ndjson => mk_caps(
                 SR | PAR | TAB | MD | RT | RTB | ND_W,
                 F::NONE,
@@ -307,7 +317,8 @@ impl FormatId {
             Self::Hcl => mk_caps(COM | CFG_PRETTY, STYLE_COMMENT, D::Last, None),
             Self::Cbor => mk_caps(BIN_TREE, F::CBOR_TAG.union(F::RAW_NUMERIC), D::Last, None),
             Self::MsgPack => mk_caps(BIN_TREE, F::MSGPACK_EXT, D::Last, None),
-            Self::Ini | Self::Dotenv => mk_caps(COM | CFG_FLAT, F::STYLE, D::Last, None),
+            Self::Ini => mk_caps(COM | CFG_PRETTY, F::STYLE, D::Last, None),
+            Self::Dotenv => mk_caps(COM | CFG_FLAT, F::STYLE, D::Last, None),
             Self::Properties => mk_caps(COM | CFG_FLAT, F::NONE, D::Last, None),
             Self::Lua => mk_caps(COM | NSK | NFF | CFG_PRETTY, F::STYLE, D::Last, None),
             Self::Xlsx | Self::Ods => mk_caps(TAB | NT | RTB | RT | WB, F::NONE, D::Last, None),

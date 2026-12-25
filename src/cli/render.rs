@@ -5,7 +5,8 @@
 
 use std::env;
 use std::fmt::Write as _;
-use std::io::{self, BufWriter, IsTerminal, Stdout};
+use std::fs::File;
+use std::io::{self, BufWriter, IsTerminal, Stdout, Write};
 
 use stury::engine::nav::{NavResult, NavValue};
 use stury::engine::vm::{
@@ -23,20 +24,88 @@ use stury::model::{NodeKind, NodeRole, TreeTape, node_flags};
 use stury::ops::query::{BatchTableSource, TableSource};
 
 use super::args::{CliFactsPolicy, CliOptions, ColorMode, OutputFormat};
+use super::diag::CliError;
+
+pub(crate) fn is_binary_output_format(fmt: FormatId) -> bool {
+    matches!(
+        fmt,
+        FormatId::Cbor
+            | FormatId::MsgPack
+            | FormatId::Parquet
+            | FormatId::ArrowIpc
+            | FormatId::Xlsx
+            | FormatId::Ods
+    )
+}
+
+pub(crate) fn check_binary_stdout_tty(o: &CliOptions, out_f: FormatId) -> Result<(), CliError> {
+    if is_binary_output_format(out_f)
+        && o.output_file.is_none()
+        && !o.in_place
+        && !o.check
+        && !o.force
+        && io::stdout().is_terminal()
+    {
+        return Err(CliError::usage(format!(
+            "stury: refusing to write binary format '{}' directly to a terminal (use -o/--output FILE, pipe/redirect stdout, or pass --force)",
+            out_f.name()
+        )));
+    }
+    Ok(())
+}
+
+enum OutSink {
+    Stdout(BufWriter<Stdout>),
+    File(BufWriter<File>),
+}
+
+impl Write for OutSink {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Stdout(w) => w.write(buf),
+            Self::File(w) => w.write(buf),
+        }
+    }
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Stdout(w) => w.flush(),
+            Self::File(w) => w.flush(),
+        }
+    }
+}
 
 pub(crate) struct OutWriter {
-    inner: StdWrite<BufWriter<Stdout>>,
+    inner: StdWrite<OutSink>,
     flush_each: bool,
 }
 
 impl OutWriter {
     pub(crate) fn new(unbuffered: bool) -> Self {
         let tty = io::stdout().is_terminal();
-        let inner = StdWrite::new(BufWriter::with_capacity(256 * 1024, io::stdout()));
+        let inner = StdWrite::new(OutSink::Stdout(BufWriter::with_capacity(
+            256 * 1024,
+            io::stdout(),
+        )));
         Self {
             inner,
             flush_each: unbuffered || tty,
         }
+    }
+    pub(crate) fn for_options(o: &CliOptions) -> Result<Self, CliError> {
+        if let Some(ref path) = o.output_file {
+            if path == "-" {
+                return Ok(Self::new(o.unbuffered));
+            }
+            let file =
+                File::create(path).map_err(|e| CliError::usage(format!("stury: {path}: {e}")))?;
+            return Ok(Self {
+                inner: StdWrite::new(OutSink::File(BufWriter::with_capacity(256 * 1024, file))),
+                flush_each: o.unbuffered,
+            });
+        }
+        Ok(Self::new(o.unbuffered))
     }
     #[inline]
     pub(crate) fn maybe_flush(&mut self) -> Result<(), IoError> {
@@ -73,7 +142,8 @@ pub(crate) fn build_write_options_for(o: &CliOptions, fmt: FormatId) -> WriteOpt
         ColorMode::Always => true,
         ColorMode::Never => false,
         ColorMode::Auto => {
-            io::stdout().is_terminal()
+            o.output_file.is_none()
+                && io::stdout().is_terminal()
                 && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
                 && !raw
         }
@@ -109,7 +179,7 @@ pub(crate) fn build_write_options(o: &CliOptions) -> (FormatId, WriteOptions) {
 }
 
 #[inline]
-fn is_batch_only(f: FormatId) -> bool {
+pub(crate) fn is_batch_only(f: FormatId) -> bool {
     let fl = f.caps().flags;
     fl.contains(CapFlags::WRITE_BATCH) && !fl.contains(CapFlags::WRITE_TREE)
 }
@@ -255,6 +325,67 @@ impl HandleFormatter {
         out.write_all(raw)?;
         Ok(true)
     }
+}
+
+pub(crate) fn write_nav_result_to_sink(
+    res: &NavResult,
+    tape: &TreeTape<'_>,
+    fmt: FormatId,
+    opts: &WriteOptions,
+    sink: &mut SqValueSink,
+    out: &mut OutWriter,
+) -> Result<(u64, Option<bool>), WriteError> {
+    if matches!(sink, SqValueSink::Tree(_)) {
+        return write_nav_result(res, tape, fmt, opts, out);
+    }
+    let handles = match &res.value {
+        NavValue::NodeSet(h) => h,
+        scalar => {
+            let (sc, b) = match scalar {
+                NavValue::Boolean(b) => (ScalarValue::Bool(*b), *b),
+                NavValue::Number(n) => (ScalarValue::Float64(*n), true),
+                NavValue::String(s) => (ScalarValue::Utf8(s.clone()), true),
+                NavValue::NodeSet(_) => unreachable!(),
+            };
+            let (mut em, mut tr) = (0u64, None);
+            sink.emit_values(&[sc], out, &mut em, &mut tr)?;
+            return Ok((em, Some(b)));
+        }
+    };
+    let (mut em, mut tr, mut sc) = (0u64, None, Vec::new());
+    for &h in handles {
+        let idx = h as usize;
+        if idx >= tape.nodes().len() {
+            continue;
+        }
+        let val = match &res.display_suffix {
+            DisplaySuffix::Text => ScalarValue::Utf8(elem_text(tape, idx)),
+            DisplaySuffix::Attr(name) => {
+                let Some(v) = elem_attrs(tape, idx, &mut sc)
+                    .and_then(|e| e.1.into_iter().find(|(k, _)| k == name).map(|(_, v)| v))
+                else {
+                    continue;
+                };
+                ScalarValue::Utf8(v)
+            }
+            DisplaySuffix::Html => ScalarValue::Utf8(elem_xml(tape, idx, &mut sc)),
+            DisplaySuffix::Json => elem_pup(tape, idx, &mut sc),
+            DisplaySuffix::Default => {
+                let n = tape.nodes()[idx];
+                if opts.raw_output && n.kind() == Some(NodeKind::Element) {
+                    ScalarValue::Utf8(elem_text(tape, idx))
+                } else {
+                    match n.kind() {
+                        Some(NodeKind::Element) => elem_pup(tape, idx, &mut sc),
+                        Some(NodeKind::Attr) => ScalarValue::Utf8(nlossy(tape, n)),
+                        _ => tape.to_scalar(idx),
+                    }
+                }
+            }
+        };
+        sink.emit_values(&[val], out, &mut em, &mut tr)?;
+    }
+    Ok((em, tr))
 }
 
 pub(crate) fn write_nav_result(
@@ -537,6 +668,14 @@ pub(crate) fn write_scalars_as_table(
     out: &mut dyn ByteWrite,
 ) -> Result<(), WriteError> {
     if rows.is_empty() {
+        if fmt == FormatId::Parquet {
+            return Err(WriteError::UnsupportedValue(
+                "cannot write Parquet output with 0 columns (empty result)",
+            ));
+        }
+        let mut w = make_batch_writer(fmt, wo)?;
+        w.begin(&[], &[], out)?;
+        let _ = w.finish(out)?;
         return Ok(());
     }
     let items: Vec<ScalarValue> = match rows.as_slice() {

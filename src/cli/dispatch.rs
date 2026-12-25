@@ -32,10 +32,13 @@ use super::diag::{
     CliError as E, EXIT_FALSE_OR_DIRTY, EXIT_NO_OUTPUT, EXIT_OK, EXIT_RUNTIME, line_col,
 };
 use super::io::{
-    InputSource, LazyExecutor, open_input, peek_read_at, read_text_file, resolve_library_paths,
-    write_in_place_atomic,
+    InputSource, LazyExecutor, open_input_bounded, open_input_raw, peek_read_at, read_text_file,
+    resolve_library_paths, write_in_place_atomic,
 };
-use super::render::{CliBatchSink, OutWriter, build_write_options};
+use super::render::{
+    CliBatchSink, OutWriter, SqValueSink, build_write_options, check_binary_stdout_tty,
+    is_batch_only, write_nav_result_to_sink,
+};
 
 type Res = Result<RunExit, E>;
 type OptExit = Result<Option<RunExit>, E>;
@@ -160,7 +163,8 @@ fn for_each_line(
             }
             s
         } else {
-            buf.strip_suffix(b"\n").unwrap_or(&buf)
+            let s = buf.strip_suffix(b"\n").unwrap_or(&buf);
+            s.strip_suffix(b"\r").unwrap_or(s)
         };
         if let Some(ex) = f(ln, b)? {
             return Ok(Some(ex));
@@ -189,10 +193,26 @@ fn jopts(md: Option<usize>, tr: bool) -> fjson::ParseOptions {
     }
 }
 
+fn check_tape_node_cap(nm: &str, max_nodes: Option<usize>, tape: &TreeTape<'_>) -> Result<(), E> {
+    if let Some(cap) = max_nodes
+        && tape.nodes().len() > cap
+    {
+        return Err(E::rt_at(
+            nm,
+            format!(
+                "node count ({}) exceeds --max-nodes ({cap})",
+                tape.nodes().len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn for_each_json(
     raw: &[u8],
     f: &str,
     md: Option<usize>,
+    mn: Option<usize>,
     u: bool,
     mut cb: impl FnMut(&[u8], &TreeTape<'_>, i64) -> OptExit,
 ) -> OptExit {
@@ -209,6 +229,7 @@ fn for_each_json(
         let sl = &body[pos..];
         let t = fjson::build_with_options(sl, po)
             .map_err(|e| jerr(f, body, pos + e.offset as usize, e.kind, u))?;
+        check_tape_node_cap(f, mn, &t)?;
         ln += memchr::memchr_iter(b'\n', &body[sc..pos]).count() as i64;
         sc = pos;
         if let Some(ex) = cb(sl, &t, ln)? {
@@ -219,15 +240,60 @@ fn for_each_json(
     Ok(None)
 }
 
-fn for_each_rs(bytes: &[u8], mut cb: impl FnMut(usize, usize, &[u8]) -> OptExit) -> OptExit {
-    let (mut pos, mut idx) = (0usize, 0usize);
-    while let Some(rel) = memchr::memchr(0x1E, &bytes[pos..]) {
-        let s = pos + rel + 1;
-        let e = memchr::memchr(0x1E, &bytes[s..]).map_or(bytes.len(), |r| s + r);
-        let seg = &bytes[s..e];
+fn for_each_rs(
+    bytes: &[u8],
+    nm: &str,
+    mut cb: impl FnMut(usize, usize, &[u8]) -> OptExit,
+) -> OptExit {
+    let (bom_len, body) = match bytes.strip_prefix(b"\xEF\xBB\xBF") {
+        Some(rest) => (3usize, rest),
+        None => (0usize, bytes),
+    };
+    let lead_ws = body
+        .iter()
+        .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        .unwrap_or(body.len());
+    if lead_ws == body.len() {
+        return Ok(None);
+    }
+    if body[lead_ws] != 0x1E {
+        let abs = bom_len + lead_ws;
+        let (l, c) = line_col(bytes, abs);
+        return Err(E::parse_with_snippet(
+            format!("stury: {nm}:{l}:{c}: parse error: RFC 7464 must start with 0x1E"),
+            bytes,
+            abs,
+        ));
+    }
+    let (mut pos, mut idx) = (lead_ws, 0usize);
+    while pos < body.len() {
+        let s = pos + 1;
+        let e = memchr::memchr(0x1E, &body[s..]).map_or(body.len(), |r| s + r);
+        let seg = &body[s..e];
+        if seg
+            .last()
+            .is_some_and(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            && let Some(fi) = seg
+                .iter()
+                .position(|&b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+            && (seg[fi] == b'-' || seg[fi].is_ascii_digit())
+            && seg[fi..]
+                .iter()
+                .all(|&b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+        {
+            let abs = bom_len + s + fi;
+            let (l, c) = line_col(bytes, abs);
+            return Err(E::parse_with_snippet(
+                format!(
+                    "stury: {nm}:{l}:{c}: parse error: RFC 7464 truncated number without trailing whitespace"
+                ),
+                bytes,
+                abs,
+            ));
+        }
         if !seg.iter().all(u8::is_ascii_whitespace) {
             idx += 1;
-            if let Some(ex) = cb(idx, s, seg)? {
+            if let Some(ex) = cb(idx, bom_len + s, seg)? {
                 return Ok(Some(ex));
             }
         }
@@ -251,11 +317,21 @@ impl From<SourceError> for DocW {
     }
 }
 
+fn read_opts_from_cli(o: &CliOptions) -> ReadOptions {
+    ReadOptions {
+        delimiter: o.delimiter,
+        max_depth: o.max_depth,
+        max_nodes: o.max_nodes,
+        ..Default::default()
+    }
+}
+
 fn with_tape<R>(
     raw: &[u8],
     fmt: F,
     nm: &str,
     ctx: Option<&str>,
+    ro: &ReadOptions,
     f: impl FnOnce(&TreeTape<'_>) -> Result<R, E>,
 ) -> Result<R, E> {
     if !fmt.caps().flags.contains(C::READ_TREE) {
@@ -268,10 +344,7 @@ fn with_tape<R>(
         };
         return Err(E::usage(m));
     }
-    with_doc_tape::<R, DocW>(raw, fmt, &ReadOptions::default(), |t, _| {
-        f(t).map_err(DocW::Cli)
-    })
-    .map_err(|e| match e {
+    with_doc_tape::<R, DocW>(raw, fmt, ro, |t, _| f(t).map_err(DocW::Cli)).map_err(|e| match e {
         DocW::Src(s) => E::rt_at(nm, s),
         DocW::Cli(c) => c,
         DocW::Stop(_) => unreachable!(),
@@ -282,9 +355,10 @@ fn for_each_doc(
     raw: &[u8],
     fmt: F,
     nm: &str,
+    ro: &ReadOptions,
     mut f: impl FnMut(&TreeTape<'_>) -> OptExit,
 ) -> OptExit {
-    match for_each_doc_tape::<DocW>(raw, fmt, &ReadOptions::default(), |t, _| {
+    match for_each_doc_tape::<DocW>(raw, fmt, ro, |t, _| {
         f(t).map_err(DocW::Cli)?
             .map_or(Ok(()), |ex| Err(DocW::Stop(ex)))
     }) {
@@ -323,7 +397,8 @@ fn collect_inputs(
                 scan_table_to_scalar_rows(t.as_ref(), ex.select(None), ctx.0, &mut out)?
             }
             Item::Doc(raw, f) => {
-                for_each_doc(raw, f, ctx.0, |t| {
+                let ro = read_opts_from_cli(o);
+                for_each_doc(raw, f, ctx.0, &ro, |t| {
                     out.push(t.to_scalar(0));
                     Ok(None)
                 })?;
@@ -347,14 +422,14 @@ fn drive_inputs(
         let mut all = String::new();
         for f in &files {
             all.push_str(&String::from_utf8_lossy(
-                &open_input(*f)?.read_all_bounded(o.max_memory)?,
+                &open_input_bounded(*f, o.max_memory, o.from)?.read_all_bounded(o.max_memory)?,
             ));
         }
         return visit(Item::Raw(&all), DocCtx(first, 0, 1));
     }
     if o.raw_input {
         for (fi, f) in files.iter().enumerate() {
-            let src = open_input(*f)?;
+            let src = open_input_bounded(*f, o.max_memory, o.from)?;
             let nm = src.name().to_owned();
             let mut r = into_br(src);
             if let Some(e) = for_each_line(&mut *r, &nm, false, o.max_memory, |ln, b| {
@@ -393,7 +468,7 @@ fn drive_inputs(
             }
             continue;
         }
-        let mut src = open_input(*fp)?;
+        let mut src = open_input_bounded(*fp, o.max_memory, o.from)?;
         let nm = src.name().to_owned();
         let fmt = src.detect_format(o.from, *fp);
         let exit = match fmt {
@@ -404,6 +479,7 @@ fn drive_inputs(
                 let res = for_each_line(&mut *r, &nm, true, o.max_memory, |ln, b| {
                     let t = fjson::build_with_options(b, po)
                         .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                    check_tape_node_cap(&nm, o.max_nodes, &t)?;
                     if !dec {
                         dec = true;
                         if b.iter().find(|c| !c.is_ascii_whitespace()) == Some(&b'{') {
@@ -430,15 +506,20 @@ fn drive_inputs(
                     src.read_all_bounded(o.max_memory)?,
                     jopts(o.max_depth, false),
                 );
-                for_each_rs(&b, |ri, _, seg| match fjson::build_with_options(seg, po) {
-                    Ok(t) => visit(Item::Json(seg, &t), DocCtx(&nm, fidx, ri as i64)),
-                    Err(e) => {
-                        let _ = writeln!(
-                            io::stderr().lock(),
-                            "stury: {nm}: skipping corrupt RFC 7464 record: {:?}",
-                            e.kind
-                        );
-                        Ok(None)
+                for_each_rs(&b, &nm, |ri, _, seg| {
+                    match fjson::build_with_options(seg, po) {
+                        Ok(t) => {
+                            check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                            visit(Item::Json(seg, &t), DocCtx(&nm, fidx, ri as i64))
+                        }
+                        Err(e) => {
+                            let _ = writeln!(
+                                io::stderr().lock(),
+                                "stury: {nm}: skipping corrupt RFC 7464 record: {:?}",
+                                e.kind
+                            );
+                            Ok(None)
+                        }
                     }
                 })?
             }
@@ -448,7 +529,7 @@ fn drive_inputs(
             )?,
             F::Json => {
                 let raw = src.read_all_bounded(o.max_memory)?;
-                for_each_json(&raw, &nm, o.max_depth, false, |s, t, ln| {
+                for_each_json(&raw, &nm, o.max_depth, o.max_nodes, false, |s, t, ln| {
                     visit(Item::Json(s, t), DocCtx(&nm, fidx, ln))
                 })?
             }
@@ -543,6 +624,9 @@ fn make_engine(o: &CliOptions) -> QueryEngine {
 pub(crate) fn run_query(o: &CliOptions) -> Res {
     if o.in_place || o.check {
         return run_edit(o);
+    }
+    if let Some(OutputFormat::Format(out_f)) = o.to {
+        check_binary_stdout_tty(o, out_f)?;
     }
     if o.stream {
         if o.lang != QueryLang::Jq {
@@ -640,7 +724,7 @@ impl StreamSink {
 fn run_json_stream(o: &CliOptions) -> Res {
     use stury::ops::query::{JsonStreamConfig, StreamEvent, stream_json_zero_dom};
     let (out_f, wopts) = build_write_options(o);
-    let mut out = OutWriter::new(o.unbuffered);
+    let mut out = OutWriter::for_options(o)?;
     let cfg = JsonStreamConfig {
         stream_errors: o.stream_errors,
         max_depth: o.max_depth.unwrap_or(512),
@@ -659,7 +743,7 @@ fn run_json_stream(o: &CliOptions) -> Res {
     {
         let mut raw = StreamSink::Raw(make_tree_writer(out_f, wopts).map_err(E::use_err)?, 0, None);
         for fp in input_files(o) {
-            let b = open_input(fp)?.read_all_bounded(o.max_memory)?;
+            let b = open_input_bounded(fp, o.max_memory, o.from)?.read_all_bounded(o.max_memory)?;
             let r = fjson::stream::stream_json_fused_truncated(&b, d, cfg, |v| {
                 raw.emit_cb(&v, &mut out, &mut stop)
             });
@@ -699,7 +783,7 @@ fn run_json_stream(o: &CliOptions) -> Res {
     } else {
         let (collect, mut acc) = (uses_in || o.slurp, Vec::new());
         for fp in input_files(o) {
-            let b = open_input(fp)?.read_all_bounded(o.max_memory)?;
+            let b = open_input_bounded(fp, o.max_memory, o.from)?.read_all_bounded(o.max_memory)?;
             let r = stream_json_zero_dom(&b, cfg, |ev| {
                 let p = match &ev {
                     StreamEvent::Leaf { path, .. }
@@ -987,7 +1071,7 @@ impl JqRunner {
 
 fn parse_jscalars(b: &[u8], n: &str, u: bool) -> Result<Vec<ScalarValue>, E> {
     let mut out = Vec::new();
-    for_each_json(b, n, None, u, |_, t, _| {
+    for_each_json(b, n, None, None, u, |_, t, _| {
         out.push(t.to_scalar(0));
         Ok(None)
     })?;
@@ -1173,7 +1257,7 @@ fn run_jq(o: &CliOptions) -> Res {
 
     let (out_f, wopts) = build_write_options(o);
     let (mut out, cfg, clock, t0) = (
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
         jq_cfg(o),
         MonotonicClock::new(),
         Instant::now(),
@@ -1190,13 +1274,14 @@ fn run_jq(o: &CliOptions) -> Res {
         && o.with_tables.is_empty()
         && !jq_uses_hooks(&c.program, &vars)
         && fast_json
-        && o.max_depth.is_none();
+        && o.max_depth.is_none()
+        && o.max_nodes.is_none();
     if hybrid_ok {
         let fp = Some(o.files[0].as_str());
         if o.from
             .or_else(|| super::io::detect_format_from_path(fp))
             .is_none_or(|f| f == F::Ndjson)
-            && let Ok(mut src) = open_input(fp)
+            && let Ok(mut src) = open_input_bounded(fp, o.max_memory, o.from)
             && let InputSource::Random {
                 ref reader,
                 ref name,
@@ -1314,7 +1399,8 @@ fn run_jq(o: &CliOptions) -> Res {
         }
         Item::Doc(raw, f) => {
             let mut idx = 0i64;
-            for_each_doc(raw, f, ctx.0, |t| {
+            let ro = read_opts_from_cli(o);
+            for_each_doc(raw, f, ctx.0, &ro, |t| {
                 idx += 1;
                 if matches!(
                     t.nodes().first().and_then(|n| n.kind()),
@@ -1374,7 +1460,7 @@ fn run_jq(o: &CliOptions) -> Res {
 // ============================================================================
 
 fn load_table(p: &str, f: Option<F>, o: &CliOptions) -> Result<Arc<dyn TableSource>, E> {
-    let mut src = open_input(Some(p))?;
+    let mut src = open_input_bounded(Some(p), o.max_memory, f)?;
     let fmt = src.detect_format(f, Some(p));
     table_source_from_input(src, fmt, o)
 }
@@ -1419,6 +1505,7 @@ pub(crate) fn table_source_from_input(
             other,
             &nm,
             None,
+            &read_opts_from_cli(o),
             |t| {
                 Ok(Arc::new(BatchTableSource::from_tree_tape(t).map_err(rt)?)
                     as Arc<dyn TableSource>)
@@ -1453,7 +1540,7 @@ fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<PrimaryTable>,
         return Ok(None);
     }
     if let Some(first) = o.files.first() {
-        let mut src = open_input(Some(first))?;
+        let mut src = open_input_bounded(Some(first), o.max_memory, o.from)?;
         let (len, fmt) = (src.byte_len(), src.detect_format(o.from, Some(first)));
         if tab_only {
             let ok_nd = fmt == F::Ndjson
@@ -1476,7 +1563,7 @@ fn probe_primary(o: &CliOptions, tab_only: bool) -> Result<Option<PrimaryTable>,
         };
     }
     if !io::stdin().is_terminal() && (!tab_only || o.from.is_some_and(is_table)) {
-        let mut src = open_input(None)?;
+        let mut src = open_input_bounded(None, o.max_memory, o.from)?;
         let fmt = src.detect_format(o.from, None);
         if tab_only && !is_table(fmt) {
             return Ok(None);
@@ -1513,7 +1600,7 @@ fn exec_plan(
     let mut sink = CliBatchSink::new(
         out_f,
         wopts,
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
         plan.output_names.clone(),
         plan.output_schema.clone(),
         scalar,
@@ -1761,8 +1848,8 @@ fn run_sq(o: &CliOptions) -> Res {
     }
 
     let (out_f, wopts) = build_write_options(o);
-    let mut out = OutWriter::new(o.unbuffered);
-    let mut sink = super::render::SqValueSink::new(out_f, wopts).map_err(E::use_err)?;
+    let mut out = OutWriter::for_options(o)?;
+    let mut sink = SqValueSink::new(out_f, wopts).map_err(E::use_err)?;
     let (mut docs, mut em, mut tr) = (0u64, 0u64, None);
     let sr: Vec<&str> = prep.paths.iter().map(String::as_str).collect();
     let (ld, ro) = (SqLoader, sq_ro(o, &lbl, &sr, &SqLoader, &prep.clock));
@@ -1836,14 +1923,20 @@ fn run_sq(o: &CliOptions) -> Res {
                 eval_sc(ScalarValue::List(rows), &[], &dr)
             }
             Item::Doc(raw, f) => {
+                let ro = read_opts_from_cli(o);
                 if f.caps().flags.contains(C::HAS_CST) {
+                    if o.max_depth.is_some() || o.max_nodes.is_some() {
+                        for_each_doc(raw, f, ctx.0, &ro, |_| Ok(None))?;
+                    }
                     return emit_v(
                         prep.eng
                             .eval_compiled_sq_doc(&prep.c, raw, f, &dr)
                             .map(|x| x.values),
                     );
                 }
-                return for_each_doc(raw, f, ctx.0, |t| emit_v(eval_sc(t.to_scalar(0), &[], &dr)));
+                return for_each_doc(raw, f, ctx.0, &ro, |t| {
+                    emit_v(eval_sc(t.to_scalar(0), &[], &dr))
+                });
             }
         };
         emit_v(res)
@@ -1921,7 +2014,7 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
         Ok(Ok(None))
     };
     for fp in input_files(o) {
-        let mut src = open_input(fp)?;
+        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
         let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
         let ex = match fmt {
             F::Ndjson => for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, b| {
@@ -1930,7 +2023,7 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
             })?,
             F::Rfc7464 => {
                 let b = src.read_all_bounded(o.max_memory)?;
-                for_each_rs(&b, |_, off, seg| {
+                for_each_rs(&b, &nm, |_, off, seg| {
                     chk(
                         seg,
                         F::Json,
@@ -1949,11 +2042,12 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
                 }
                 if f == F::Json
                     && o.max_depth.is_none()
+                    && o.max_nodes.is_none()
                     && let Ok(ex) = chk(&raw, F::Json, &nm, 0, true)?
                 {
                     ex
                 } else if f == F::Json {
-                    for_each_json(&raw, &nm, o.max_depth, false, |s, t, ln| {
+                    for_each_json(&raw, &nm, o.max_depth, o.max_nodes, false, |s, t, ln| {
                         let n = (t.root_close() as usize).max(1).min(s.len());
                         chk(
                             &s[..n],
@@ -1965,6 +2059,10 @@ fn run_sq_check_body(o: &CliOptions, script: &str, prep: &SqPrep) -> Res {
                         .map(|r| r.unwrap_or(None))
                     })?
                 } else {
+                    if o.max_depth.is_some() || o.max_nodes.is_some() {
+                        let ro = read_opts_from_cli(o);
+                        for_each_doc(&raw, f, &nm, &ro, |_| Ok(None))?;
+                    }
                     chk(&raw, f, &nm, 0, false)?.unwrap_or(None)
                 }
             }
@@ -2080,9 +2178,10 @@ fn run_nav(o: &CliOptions) -> Res {
     }
     let ((out_f, wopts), mut out, t0) = (
         build_write_options(o),
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
         Instant::now(),
     );
+    let mut nav_sink = SqValueSink::new(out_f, wopts.clone()).map_err(E::use_err)?;
     let nopts = NavOptions {
         max_steps: o
             .max_steps
@@ -2090,16 +2189,22 @@ fn run_nav(o: &CliOptions) -> Res {
             .unwrap_or(DEFAULT_MAX_NAV_STEPS),
         ..Default::default()
     };
+    let ro = read_opts_from_cli(o);
     let (mut docs, mut total, mut tr) = (0u64, 0u64, None);
     for fp in input_files(o) {
-        let mut src = open_input(fp)?;
+        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
         let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
         let raw = src.read_all_bounded(o.max_memory)?;
-        let res = with_tape(&raw, fmt, &nm, Some(o.lang.name()), |t| {
+        let res = with_tape(&raw, fmt, &nm, Some(o.lang.name()), &ro, |t| {
             docs += 1;
             let nr = eval_plan(t, &plan, &nopts).map_err(E::rt)?;
-            Ok(super::render::write_nav_result(
-                &nr, t, out_f, &wopts, &mut out,
+            Ok(write_nav_result_to_sink(
+                &nr,
+                t,
+                out_f,
+                &wopts,
+                &mut nav_sink,
+                &mut out,
             ))
         })?;
         match res {
@@ -2111,6 +2216,11 @@ fn run_nav(o: &CliOptions) -> Res {
             }
             Err(e) => return map_write_err(e),
         }
+    }
+    if is_batch_only(out_f)
+        && let Err(e) = nav_sink.finish(&mut out)
+    {
+        return map_write_err(e);
     }
     emit_analyze(
         o,
@@ -2167,32 +2277,43 @@ fn run_peg(o: &CliOptions) -> Res {
     }
     let ((out_f, wopts), mut out, mut sc, t0) = (
         build_write_options(o),
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
         PegScratch::new(),
         Instant::now(),
     );
-    let mut w = make_tree_writer(out_f, wopts).map_err(E::use_err)?;
-    let (mut lines, mut em) = (0u64, 0u64);
+    let mut peg_sink = SqValueSink::new(out_f, wopts).map_err(E::use_err)?;
+    let (mut lines, mut em, mut tr) = (0u64, 0u64, None);
     for fp in input_files(o) {
-        let raw = open_input(fp)?.read_all_bounded(o.max_memory)?;
+        let raw = open_input_bounded(fp, o.max_memory, o.from)?.read_all_bounded(o.max_memory)?;
         lines += raw.iter().filter(|&&b| b == b'\n').count() as u64
             + u64::from(!raw.is_empty() && !raw.ends_with(b"\n"));
         match peg.parse_to_tape(&raw, true, &lim, &mut sc) {
-            Ok(tr) if !tr.tape.nodes().is_empty() => {
-                if let Err(e) = w.write_tree(&tr.tape, None, &mut out) {
-                    return map_write_err(e);
+            Ok(tr_out) if !tr_out.tape.nodes().is_empty() => {
+                check_tape_node_cap(fp.unwrap_or("<stdin>"), o.max_nodes, &tr_out.tape)?;
+                match &mut peg_sink {
+                    SqValueSink::Tree(w) => {
+                        if let Err(e) = w.write_tree(&tr_out.tape, None, &mut out) {
+                            return map_write_err(e);
+                        }
+                        let _ = out.maybe_flush();
+                        em += 1;
+                        tr = Some(true);
+                    }
+                    SqValueSink::Tabular(..) => {
+                        let val = tr_out.tape.to_scalar(0);
+                        if let Err(e) = peg_sink.emit_values(&[val], &mut out, &mut em, &mut tr) {
+                            return map_write_err(e);
+                        }
+                    }
                 }
-                let _ = out.maybe_flush();
-                em += 1;
             }
             Ok(_) => {
                 if let Ok(m) = peg.parse(&raw, true, &lim, &mut sc) {
-                    let s = String::from_utf8_lossy(&raw[..m.end_pos]).into_owned();
-                    if let Err(e) = w.write_scalar(&ScalarValue::Utf8(s), &mut out) {
+                    let s =
+                        ScalarValue::Utf8(String::from_utf8_lossy(&raw[..m.end_pos]).into_owned());
+                    if let Err(e) = peg_sink.emit_values(&[s], &mut out, &mut em, &mut tr) {
                         return map_write_err(e);
                     }
-                    let _ = out.maybe_flush();
-                    em += 1;
                 }
             }
             Err(PegError::NoMatch(d)) => {
@@ -2205,7 +2326,7 @@ fn run_peg(o: &CliOptions) -> Res {
             Err(e) => return Err(E::runtime(format!("stury: peg error: {e}"))),
         }
     }
-    if let Err(e) = w.finish(&mut out) {
+    if let Err(e) = peg_sink.finish(&mut out) {
         return map_write_err(e);
     }
     emit_analyze(o, "peg", &format!("lines={lines} matches={em}"), t0);
@@ -2217,6 +2338,11 @@ fn run_peg(o: &CliOptions) -> Res {
 // ============================================================================
 
 pub(crate) fn run_validate(o: &CliOptions) -> Res {
+    if !o.null_input && o.files.is_empty() && io::stdin().is_terminal() {
+        return Err(E::usage(
+            "stury: validate/check requires input file(s) or piped stdin",
+        ));
+    }
     if (o.filter_file.is_some() || o.explicit_lang) && o.lang == QueryLang::Sq {
         let (s, lbl) = if let Some(ref fp) = o.filter_file {
             (read_text_file(fp, o.max_memory)?, fp.clone())
@@ -2238,15 +2364,9 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
             o.lang.name()
         )));
     }
-    let (pool, ro) = (
-        LazyExecutor::new(o.threads),
-        ReadOptions {
-            delimiter: o.delimiter,
-            ..Default::default()
-        },
-    );
+    let (pool, ro) = (LazyExecutor::new(o.threads), read_opts_from_cli(o));
     for fp in input_files(o) {
-        let mut src = open_input(fp)?;
+        let mut src = open_input_bounded(fp, o.max_memory, o.from)?;
         let (nm, ex, fmt) = (
             src.name().to_owned(),
             pool.select(src.byte_len()),
@@ -2255,8 +2375,14 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
         if fmt == F::Ndjson && matches!(src, InputSource::Stream { .. }) {
             let po = jopts(o.max_depth, false);
             for_each_line(&mut *into_br(src), &nm, true, o.max_memory, |ln, b| {
-                fjson::validate_with_options(b, po)
-                    .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                if o.max_nodes.is_some() {
+                    let t = fjson::build_with_options(b, po)
+                        .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                    check_tape_node_cap(&nm, o.max_nodes, &t)?;
+                } else {
+                    fjson::validate_with_options(b, po)
+                        .map_err(|e| jline_err(&nm, ln, b, e.offset, e.kind))?;
+                }
                 Ok(None)
             })?;
             continue;
@@ -2269,6 +2395,7 @@ pub(crate) fn run_validate(o: &CliOptions) -> Res {
         }
         let raw = src.read_all_bounded(o.max_memory)?;
         if let Some(md) = o.max_depth
+            && o.max_nodes.is_none()
             && matches!(fmt, F::Json | F::Ndjson | F::Rfc7464)
         {
             let po = fjson::ParseOptions {
@@ -2566,10 +2693,10 @@ fn run_cst_edit_loop(
         },
         false,
         0u64,
-        OutWriter::new(o.unbuffered),
+        OutWriter::for_options(o)?,
     );
     for fp in input_files(o) {
-        let mut src = open_input(fp)?;
+        let mut src = open_input_raw(fp, o.max_memory, o.from)?;
         let (nm, fmt) = (src.name().to_owned(), src.detect_format(o.from, fp));
         let raw = src.read_all_bounded(o.max_memory)?;
         if !fmt.caps().flags.contains(C::HAS_CST) {
