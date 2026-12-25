@@ -27,6 +27,12 @@ pub enum IoError {
     SpillLimitExceeded,
     /// Memory allocation failed while servicing the I/O operation.
     OutOfMemory,
+    /// Downstream consumer closed the pipe or stream before writing completed.
+    BrokenPipe,
+    /// Input stream or frame data was structurally corrupt or invalid.
+    Corrupt,
+    /// Requested I/O operation is unsupported by this stream or backend.
+    Unsupported,
     /// Unclassified host I/O error.
     Other,
 }
@@ -40,6 +46,9 @@ impl fmt::Display for IoError {
             Self::PermissionDenied => "permission denied",
             Self::SpillLimitExceeded => "spill byte limit exceeded",
             Self::OutOfMemory => "out of memory",
+            Self::BrokenPipe => "broken pipe",
+            Self::Corrupt => "corrupt stream data",
+            Self::Unsupported => "unsupported I/O operation",
             Self::Other => "host I/O error",
         })
     }
@@ -57,7 +66,282 @@ impl From<std::io::Error> for IoError {
             ErrorKind::NotFound => Self::NotFound,
             ErrorKind::PermissionDenied => Self::PermissionDenied,
             ErrorKind::OutOfMemory => Self::OutOfMemory,
+            ErrorKind::BrokenPipe => Self::BrokenPipe,
+            ErrorKind::InvalidData => Self::Corrupt,
+            ErrorKind::Unsupported => Self::Unsupported,
             _ => Self::Other,
+        }
+    }
+}
+
+/// Sequential byte-stream reader (`no_std + alloc` compatible).
+pub trait ByteRead: Send {
+    /// Reads `1..=buf.len()` bytes into `buf`, returning `Ok(0)` only on clean EOF.
+    ///
+    /// Implementations retry `EINTR` internally.
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError>;
+}
+
+/// Sequential byte-stream writer (`no_std + alloc` compatible).
+pub trait ByteWrite: Send {
+    /// Writes up to `buf.len()` bytes and returns the number of bytes written.
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError>;
+
+    /// Writes every byte in `buf`, looping over short writes.
+    fn write_all(&mut self, mut buf: &[u8]) -> Result<(), IoError> {
+        while !buf.is_empty() {
+            let n = self.write(buf)?;
+            if n == 0 {
+                return Err(IoError::Other);
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+
+    /// Flushes any buffered output bytes.
+    fn flush(&mut self) -> Result<(), IoError>;
+}
+
+impl ByteRead for &[u8] {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let n = buf.len().min(self.len());
+        buf[..n].copy_from_slice(&self[..n]);
+        *self = &self[n..];
+        Ok(n)
+    }
+}
+
+impl<R: ByteRead + ?Sized> ByteRead for &mut R {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        (**self).read(buf)
+    }
+}
+
+impl ByteRead for Box<dyn ByteRead> {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        (**self).read(buf)
+    }
+}
+
+impl ByteWrite for Vec<u8> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        self.try_reserve(buf.len())
+            .map_err(|_| IoError::OutOfMemory)?;
+        self.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
+impl<W: ByteWrite + ?Sized> ByteWrite for &mut W {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write(buf)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), IoError> {
+        (**self).flush()
+    }
+}
+
+impl ByteWrite for Box<dyn ByteWrite> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write(buf)
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> Result<(), IoError> {
+        (**self).flush()
+    }
+}
+
+/// Sequential [`ByteRead`] cursor over any random-access [`ReadAt`] reader.
+#[derive(Debug, Clone)]
+pub struct ReadAtByteRead<R> {
+    reader: R,
+    pos: u64,
+}
+
+impl<R: ReadAt> ReadAtByteRead<R> {
+    /// Creates a sequential reader positioned at byte offset `0`.
+    #[inline]
+    #[must_use]
+    pub const fn new(reader: R) -> Self {
+        Self { reader, pos: 0 }
+    }
+
+    /// Returns the current byte offset within the underlying [`ReadAt`] reader.
+    #[inline]
+    #[must_use]
+    pub const fn position(&self) -> u64 {
+        self.pos
+    }
+
+    /// Consumes this cursor and returns the underlying [`ReadAt`] reader.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+}
+
+impl<R: ReadAt> ByteRead for ReadAtByteRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        let len = self.reader.len();
+        if self.pos >= len || buf.is_empty() {
+            return Ok(0);
+        }
+        let rem = len - self.pos;
+        let to_read = (buf.len() as u64).min(rem) as usize;
+        self.reader.read_exact_at(self.pos, &mut buf[..to_read])?;
+        self.pos += to_read as u64;
+        Ok(to_read)
+    }
+}
+
+impl<R: ReadAt + ?Sized> ReadAt for Arc<R> {
+    #[inline]
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        (**self).read_exact_at(offset, buf)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> Option<&[u8]> {
+        (**self).as_slice()
+    }
+}
+
+/// Adapter bridging any [`std::io::Read`] into [`ByteRead`] with automatic `EINTR` retry.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct StdRead<R>(pub R);
+
+#[cfg(feature = "std")]
+impl<R> StdRead<R> {
+    /// Wraps `inner` as a [`ByteRead`].
+    #[inline]
+    #[must_use]
+    pub const fn new(inner: R) -> Self {
+        Self(inner)
+    }
+
+    /// Returns a shared reference to the wrapped reader.
+    #[inline]
+    #[must_use]
+    pub const fn get_ref(&self) -> &R {
+        &self.0
+    }
+
+    /// Returns a mutable reference to the wrapped reader.
+    #[inline]
+    #[must_use]
+    pub const fn get_mut(&mut self) -> &mut R {
+        &mut self.0
+    }
+
+    /// Consumes this adapter and returns the wrapped reader.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> R {
+        self.0
+    }
+}
+
+#[cfg(feature = "std")]
+impl<R: std::io::Read + Send> ByteRead for StdRead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, IoError> {
+        loop {
+            match self.0.read(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IoError::from(e)),
+            }
+        }
+    }
+}
+
+/// Adapter bridging any [`std::io::Write`] into [`ByteWrite`] with `EINTR` retry and
+/// [`IoError::BrokenPipe`] classification.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct StdWrite<W>(pub W);
+
+#[cfg(feature = "std")]
+impl<W> StdWrite<W> {
+    /// Wraps `inner` as a [`ByteWrite`].
+    #[inline]
+    #[must_use]
+    pub const fn new(inner: W) -> Self {
+        Self(inner)
+    }
+
+    /// Returns a shared reference to the wrapped writer.
+    #[inline]
+    #[must_use]
+    pub const fn get_ref(&self) -> &W {
+        &self.0
+    }
+
+    /// Returns a mutable reference to the wrapped writer.
+    #[inline]
+    #[must_use]
+    pub const fn get_mut(&mut self) -> &mut W {
+        &mut self.0
+    }
+
+    /// Consumes this adapter and returns the wrapped writer.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.0
+    }
+}
+
+#[cfg(feature = "std")]
+impl<W: std::io::Write + Send> ByteWrite for StdWrite<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+        loop {
+            match self.0.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IoError::from(e)),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        loop {
+            match self.0.flush() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IoError::from(e)),
+            }
         }
     }
 }

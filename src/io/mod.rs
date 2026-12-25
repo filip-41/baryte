@@ -126,14 +126,7 @@ impl Drop for SlabPool {
     }
 }
 
-/// Delimiter framing mode for [`snap_chunk_end`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RecordFraming {
-    /// Newline-delimited records (`\n`, NDJSON / JSON Lines).
-    Newline,
-    /// RFC 7464 JSON Text Sequences prefixed by ASCII Record Separator (`0x1E`).
-    RecordSeparator,
-}
+pub use crate::model::format::RecordFraming;
 
 /// Snaps a candidate chunk boundary `target` forward to the next record boundary in `buf` using
 /// SIMD `memchr`.

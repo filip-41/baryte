@@ -6,8 +6,10 @@ pub mod columnar;
 pub mod cst;
 #[cfg_attr(not(feature = "fmt-xml"), allow(dead_code))]
 pub mod facts;
+pub mod format;
 #[cfg(feature = "__columnar")]
 pub mod stream;
+pub mod write;
 
 macro_rules! ref_getters {
     ($($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(

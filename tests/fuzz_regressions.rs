@@ -211,6 +211,7 @@ fn replay_cst_regressions() {
             FormatId::Json5 => parse_json_cst(buf, JsonDialect::Json5),
             FormatId::Yaml => parse_yaml_cst(buf),
             FormatId::Xml => parse_xml_cst(buf),
+            _ => unreachable!(),
         }
         .unwrap_or_else(|e| panic!("failed parsing {}: {e:?}", path.display()));
         assert_eq!(tree.render(), bytes, "Law 1: {}", path.display());
@@ -230,6 +231,7 @@ fn replay_cst_regressions() {
                 let (t, _, p) = project_xml_tape(&tree).unwrap();
                 assert_eq!(t.nodes().len(), p.len());
             }
+            _ => unreachable!(),
         }
 
         // Law 3: `apply_batch` atomic rollback on error.

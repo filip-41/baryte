@@ -10,9 +10,10 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::host::{CancelToken, Executor, SyncLock};
+use crate::host::{ByteWrite, CancelToken, Executor, SyncLock};
 use crate::ir::{AggregateSpec, CmpMode, SortKey, WindowSpec};
 use crate::model::columnar::{BudgetAccount, LogicalType, OwnedBatch, VectorBatch};
+use crate::model::write::{FormatBatchWriter, WriteReport};
 
 use super::super::EngineError;
 use super::super::budget::{
@@ -30,6 +31,109 @@ use super::super::window::{
 };
 use super::spool::{push_all_batches, take_to_owned_batch};
 use super::{BatchSink, StageArtifact};
+
+/// Streaming [`BatchSink`] writing every incoming [`OwnedBatch`] directly into a
+/// [`FormatBatchWriter`] + [`ByteWrite`] and dropping the batch immediately (O(batch) RAM).
+pub struct WriterBatchSink<W: FormatBatchWriter, O: ByteWrite> {
+    writer: W,
+    out: O,
+    column_names: Vec<alloc::string::String>,
+    schema: Vec<LogicalType>,
+    started: bool,
+    finished: bool,
+    rows_written: u64,
+    report: WriteReport,
+}
+
+impl<W: FormatBatchWriter, O: ByteWrite> WriterBatchSink<W, O> {
+    /// Creates a new [`WriterBatchSink`] streaming batches to `writer` and `out`.
+    #[must_use]
+    pub const fn new(
+        writer: W,
+        out: O,
+        column_names: Vec<alloc::string::String>,
+        schema: Vec<LogicalType>,
+    ) -> Self {
+        Self {
+            writer,
+            out,
+            column_names,
+            schema,
+            started: false,
+            finished: false,
+            rows_written: 0,
+            report: WriteReport {
+                bytes_written: 0,
+                dropped_facts: crate::model::facts::FactMask::NONE,
+            },
+        }
+    }
+
+    /// Total rows streamed through this sink so far.
+    #[inline]
+    #[must_use]
+    pub const fn rows_written(&self) -> u64 {
+        self.rows_written
+    }
+
+    /// Final [`WriteReport`] populated after [`BatchSink::finish`].
+    #[inline]
+    #[must_use]
+    pub const fn report(&self) -> WriteReport {
+        self.report
+    }
+
+    /// Consumes the sink and returns the underlying `(writer, out)`.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> (W, O) {
+        (self.writer, self.out)
+    }
+
+    fn ensure_started(&mut self, batch_schema: Option<&[LogicalType]>) -> Result<(), EngineError> {
+        if self.started {
+            return Ok(());
+        }
+        if self.schema.is_empty()
+            && let Some(bs) = batch_schema
+        {
+            self.schema = bs.to_vec();
+        }
+        let name_refs: Vec<&str> = self
+            .column_names
+            .iter()
+            .map(alloc::string::String::as_str)
+            .collect();
+        self.writer.begin(&name_refs, &self.schema, &mut self.out)?;
+        self.started = true;
+        Ok(())
+    }
+}
+
+impl<W: FormatBatchWriter, O: ByteWrite> BatchSink for WriterBatchSink<W, O> {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        if !self.started {
+            let inferred: Vec<LogicalType> = batch
+                .columns
+                .iter()
+                .map(|c| c.logical_type.clone())
+                .collect();
+            self.ensure_started(Some(&inferred))?;
+        }
+        self.rows_written += batch.len() as u64;
+        self.writer.write_batch(&batch, &mut self.out)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        if !self.finished {
+            self.ensure_started(None)?;
+            self.report = self.writer.finish(&mut self.out)?;
+            self.finished = true;
+        }
+        Ok(())
+    }
+}
 
 /// Shared per-stage context passed into [`PipelineSink`] workers and finalization.
 pub struct SinkContext<'a> {

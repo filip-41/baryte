@@ -9,18 +9,18 @@ use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
 use crate::engine::stdlib::scalars_to_column;
-#[cfg(feature = "lang-jq")]
-use crate::engine::vm::JqRunOutcome;
 use crate::engine::vm::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession,
     ValueHandle as VH, ValueTag as VT, VmStore, eval_jq_program, handle_to_scalar_checked,
     write_handle_json_checked,
 };
 #[cfg(feature = "lang-jq")]
-use crate::engine::{EngineError, apply_filter_arena, apply_project_arena};
+use crate::engine::vm::{JqRunOutcome, YieldStop, is_truthy};
 #[cfg(feature = "lang-jq")]
-use crate::host::Executor;
+use crate::engine::{EngineError, apply_filter_arena, apply_project_arena};
 use crate::host::{CancelToken, Clock};
+#[cfg(feature = "lang-jq")]
+use crate::host::{Executor, IoError};
 #[cfg(feature = "lang-jq")]
 use crate::ir::PlanOp;
 use crate::ir::{EmbedMode, JqEmbedSpec, JqProgram};
@@ -28,6 +28,8 @@ use crate::lang::is_format_tag;
 #[cfg(feature = "lang-jq")]
 use crate::model::columnar::{ColumnData, ColumnVector};
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
+#[cfg(feature = "lang-jq")]
+use crate::model::write::WriteError;
 
 use super::{BatchTableSource, EmbedProvider, EmbedRegistry, QueryEngine, QueryError, make_batch};
 
@@ -405,9 +407,7 @@ impl EmbedProvider for PegEmbedProvider {
         );
         let mut eval_str = |s: &str, out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
             match eng.parse_to_tape(s.as_bytes(), true, &lim, &mut sc) {
-                Ok(tr) if !tr.tape.nodes().is_empty() => {
-                    out.push(super::tape_node_to_scalar(&tr.tape, 0))
-                }
+                Ok(tr) if !tr.tape.nodes().is_empty() => out.push(tr.tape.to_scalar(0)),
                 Ok(_) => {
                     if let Ok(m) = eng.parse(s.as_bytes(), true, &lim, &mut sc) {
                         out.push(ScalarValue::Utf8(String::from(&s[..m.end_pos])));
@@ -798,6 +798,24 @@ fn project_embed_mode(
     })
 }
 
+/// Outcome returned by streaming [`QueryEngine::eval_jq_stream`].
+#[cfg(feature = "lang-jq")]
+#[derive(Debug, Clone)]
+pub struct JqStreamOutcome {
+    /// Total values emitted to the caller callback.
+    pub emitted: u64,
+    /// Truthiness of the last emitted value (`None` if zero values were emitted).
+    pub last_truthy: Option<bool>,
+    /// Classified jq exit code (`0..=5` or explicit `halt_error(n)`).
+    pub exit_code: i32,
+    /// `true` when execution stopped via `halt` or `halt_error(n)`.
+    pub halted: bool,
+    /// `true` when the output sink reported [`IoError::BrokenPipe`] and evaluation stopped early.
+    pub broken_pipe: bool,
+    /// Terminal runtime or write error, if any.
+    pub error: Option<JqEvalError>,
+}
+
 #[cfg(feature = "lang-jq")]
 impl QueryEngine {
     /// Compiles a jq 1.8.2 filter string (including 3-step compile-time hybrid prefix split).
@@ -812,6 +830,157 @@ impl QueryEngine {
         opts: &JqCompileOptions<'_>,
     ) -> Result<CompiledJq, QueryError> {
         compile_jq_with_options(src, opts).map_err(|e| QueryError::Embed(alloc::format!("{e}")))
+    }
+
+    /// Evaluates a compiled jq [`JqSession`] over one input [`VH`], streaming each yielded
+    /// [`VH`] directly to `on_emit` in bounded chunks (`chunk_yield`) and stopping immediately on
+    /// [`IoError::BrokenPipe`] without materializing all outputs in RAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_jq_stream<F>(
+        &self,
+        session: &mut JqSession<'_>,
+        mut input: VH,
+        store: &mut VmStore<'_>,
+        cfg: JqRunConfig,
+        hooks: &mut JqRuntimeHooks<'_>,
+        chunk_yield: usize,
+        mut on_emit: F,
+    ) -> JqStreamOutcome
+    where
+        F: FnMut(VH, &VmStore<'_>) -> Result<(), WriteError>,
+    {
+        for (k, v) in &self.params {
+            hooks
+                .vars
+                .entry(k.clone())
+                .or_insert_with(|| store.from_scalar(v));
+        }
+        let yield_cap = chunk_yield.max(1);
+        let mut emitted = 0u64;
+        let mut last_truthy = None;
+        let mut batch: Vec<VH> = Vec::with_capacity(yield_cap.min(64));
+
+        let mut run_loop = |active_hooks: &mut JqRuntimeHooks<'_>| -> JqStreamOutcome {
+            session.reset_for_row(store, active_hooks);
+            loop {
+                batch.clear();
+                let step = session.step_row(
+                    &mut input,
+                    &mut batch,
+                    yield_cap,
+                    store,
+                    cfg,
+                    active_hooks,
+                    None,
+                    &mut [],
+                );
+                for &h in &batch {
+                    emitted += 1;
+                    last_truthy = Some(is_truthy(h, store));
+                    if let Err(err) = on_emit(h, store) {
+                        if matches!(err, WriteError::Io(IoError::BrokenPipe)) {
+                            return JqStreamOutcome {
+                                emitted,
+                                last_truthy,
+                                exit_code: 0,
+                                halted: true,
+                                broken_pipe: true,
+                                error: None,
+                            };
+                        }
+                        let msg = alloc::format!("{err}");
+                        return JqStreamOutcome {
+                            emitted,
+                            last_truthy,
+                            exit_code: crate::ir::JqExitCode::Runtime.code(),
+                            halted: false,
+                            broken_pipe: false,
+                            error: Some(JqEvalError {
+                                kind: JqEvalErrorKind::Runtime,
+                                message: msg,
+                                exit_code: crate::ir::JqExitCode::Runtime.code(),
+                            }),
+                        };
+                    }
+                }
+                match step {
+                    Ok(YieldStop::BatchFull) => {
+                        if !session.has_live_forks() {
+                            break;
+                        }
+                    }
+                    Ok(YieldStop::RowDone) => break,
+                    Err(err) => {
+                        if let JqEvalErrorKind::Halt(code) = err.kind {
+                            let report_err = (code != 0 && !err.message.is_empty()).then_some(err);
+                            return JqStreamOutcome {
+                                emitted,
+                                last_truthy,
+                                exit_code: code,
+                                halted: true,
+                                broken_pipe: false,
+                                error: report_err,
+                            };
+                        }
+                        let code = err.exit_code;
+                        return JqStreamOutcome {
+                            emitted,
+                            last_truthy,
+                            exit_code: code,
+                            halted: false,
+                            broken_pipe: false,
+                            error: Some(err),
+                        };
+                    }
+                }
+            }
+            let exit_code = if cfg.exit_status {
+                match last_truthy {
+                    None => crate::ir::JqExitCode::NoOutput.code(),
+                    Some(false) => crate::ir::JqExitCode::FalseOrNull.code(),
+                    Some(true) => crate::ir::JqExitCode::Ok.code(),
+                }
+            } else {
+                crate::ir::JqExitCode::Ok.code()
+            };
+            JqStreamOutcome {
+                emitted,
+                last_truthy,
+                exit_code,
+                halted: false,
+                broken_pipe: false,
+                error: None,
+            }
+        };
+
+        if hooks.embed_hook.is_none() {
+            let mut embed_hook =
+                RegistryEmbedHook::from_engine(self).with_runtime(cfg, hooks.clock, hooks.cancel);
+            let mut scoped = JqRuntimeHooks {
+                clock: hooks.clock,
+                cancel: hooks.cancel,
+                env: core::mem::take(&mut hooks.env),
+                vars: core::mem::take(&mut hooks.vars),
+                extra_inputs: core::mem::take(&mut hooks.extra_inputs),
+                input_filename: hooks.input_filename.take(),
+                input_line_number: hooks.input_line_number,
+                doc_index: hooks.doc_index,
+                file_index: hooks.file_index,
+                embed_hook: Some(&mut embed_hook),
+                modulemeta_hook: hooks.modulemeta_hook,
+                debug_out: core::mem::take(&mut hooks.debug_out),
+            };
+            let out = run_loop(&mut scoped);
+            hooks.env = scoped.env;
+            hooks.vars = scoped.vars;
+            hooks.extra_inputs = scoped.extra_inputs;
+            hooks.input_filename = scoped.input_filename;
+            hooks.input_line_number = scoped.input_line_number;
+            hooks.debug_out = scoped.debug_out;
+            out
+        } else {
+            run_loop(hooks)
+        }
     }
 
     /// Evaluates a compiled jq query against a single [`ScalarValue`] input.

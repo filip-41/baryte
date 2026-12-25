@@ -8,6 +8,8 @@ mod decode;
 mod reader;
 mod scan;
 mod sniffer;
+/// Streaming RFC 4180 CSV/TSV batch writer.
+pub mod write;
 
 use alloc::string::String;
 use alloc::vec::Vec;

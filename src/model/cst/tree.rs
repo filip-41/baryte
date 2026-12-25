@@ -1040,6 +1040,7 @@ impl CstBuilder {
             FormatId::Json | FormatId::Jsonc | FormatId::Json5 => (14, 7, 5, 5),
             FormatId::Yaml => (10, 6, 4, 5),
             FormatId::Xml => (10, 5, 4, 6),
+            _ => (12, 6, 4, 5),
         };
         Self {
             tree: CstTree {

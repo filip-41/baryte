@@ -37,21 +37,7 @@ pub use trivia::{
     detect_newline_style_opt, is_multiline_interior,
 };
 
-/// Document format identifier for a [`CstTree`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum FormatId {
-    /// Strict RFC 8259 JSON.
-    Json = 0,
-    /// JSON with comments and optional trailing commas.
-    Jsonc = 1,
-    /// JSON5 superset.
-    Json5 = 2,
-    /// YAML 1.2 (block and flow collections).
-    Yaml = 3,
-    /// XML 1.0/1.1 markup.
-    Xml = 4,
-}
+pub use crate::model::format::FormatId;
 
 /// Format-neutral syntax node kind tag stored on [`CstNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

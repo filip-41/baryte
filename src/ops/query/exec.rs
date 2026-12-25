@@ -10,11 +10,11 @@ use alloc::vec::Vec;
 
 use crate::engine::stdlib::{scalar_to_f64, scalar_to_string, scalars_to_column};
 use crate::engine::{
-    ArtifactStore, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig, EngineError,
-    FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact,
-    LimitSink, OpFactory, OperatorProfile, OrdScalar, PipelineGraph, PipelineStage, ProjectOp,
-    PushOperator, QueryProfile, Sink, StageId, aggregate_batches, eval_expr_arena,
-    hash_join_batches,
+    ArtifactStore, BatchSink, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig,
+    EngineError, FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource,
+    JoinBuildArtifact, LimitSink, OpFactory, OperatorProfile, OrdScalar, PipelineGraph,
+    PipelineStage, ProjectOp, PushOperator, QueryProfile, Sink, StageId, aggregate_batches,
+    eval_expr_arena, hash_join_batches,
 };
 use crate::host::{CancelToken, Clock, Executor};
 use crate::ir::{
@@ -27,7 +27,7 @@ use crate::model::columnar::{
 };
 
 use super::{
-    OwnedBatchMorselSource, QueryEngine, QueryError, QueryPlan, QueryResult,
+    OwnedBatchMorselSource, QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult,
     format_explain_analyze_text, make_batch, rows_to_batch, single_col_batch,
 };
 
@@ -256,6 +256,82 @@ struct ExecState<'a> {
     cte_tables: BTreeMap<String, (Vec<LogicalType>, Vec<OwnedBatch>)>,
     profile_ops: Vec<OperatorProfile>,
     force_grace_join: bool,
+}
+
+pub(super) fn execute_plan_into_sink(
+    engine: &QueryEngine,
+    plan: &QueryPlan,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    clock: &dyn Clock,
+    sink: &mut dyn BatchSink,
+) -> Result<QueryStreamResult, QueryError> {
+    let t0 = clock.now_ns();
+    let mut run_plan = plan.optimized.plan.clone();
+    substitute_params(run_plan.exprs_mut(), &engine.params)?;
+    let budget = engine
+        .options
+        .engine
+        .budget_pool
+        .clone()
+        .unwrap_or_else(|| {
+            Arc::new(BudgetPool::new(
+                engine.options.engine.memory_limit,
+                engine.options.engine.spill_io.clone(),
+            ))
+        });
+    let mut state = ExecState {
+        engine,
+        plan_ref: plan,
+        exec,
+        cancel,
+        clock,
+        budget,
+        delim_tables: BTreeMap::new(),
+        cte_tables: BTreeMap::new(),
+        profile_ops: Vec::new(),
+        force_grace_join: false,
+    };
+    let root = run_plan.root().ok_or_else(|| invalid_plan("empty plan"))?;
+    let (names, schema) = if can_lower_to_dag(&run_plan, root, false) {
+        let cfg = EngineConfig {
+            budget_pool: Some(Arc::clone(&state.budget)),
+            ..state.engine.options.engine.clone()
+        };
+        let mut dag = DagBuilder::new(cfg, Arc::new(run_plan.exprs().clone()));
+        let lowered = state.lower_dag_node(&run_plan, root, &mut dag, None, false)?;
+        let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
+        let graph = dag.graph.with_output_stage(out_sid);
+        let src_refs: Vec<&dyn DynMorselSource<'static>> =
+            dag.sources.iter().map(Box::as_ref).collect();
+        let (_, prof) =
+            graph.execute_dag_into_sink(&src_refs, state.exec, state.cancel, state.clock, sink)?;
+        state.profile_ops.extend(prof.ops);
+        (names, expected_schema)
+    } else {
+        let (names, schema, batches) = state.eval_node(&run_plan, root)?;
+        for b in batches {
+            sink.push_batch(b)?;
+        }
+        sink.finish()?;
+        (names, schema)
+    };
+    Ok(QueryStreamResult {
+        column_names: if names.is_empty() {
+            plan.output_names.clone()
+        } else {
+            names
+        },
+        schema: if schema.is_empty() {
+            plan.output_schema.clone()
+        } else {
+            schema
+        },
+        profile: QueryProfile {
+            ops: state.profile_ops,
+            total_ns: clock.now_ns().saturating_sub(t0),
+        },
+    })
 }
 
 pub(super) fn execute_plan(

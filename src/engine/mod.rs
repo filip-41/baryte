@@ -89,7 +89,7 @@ pub use hash_join::{
 pub use pipeline::{
     ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, FilterOp, LimitSink, OpFactory,
     OpStatus, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, Sink,
-    SinkContext, StageArtifact, StageId, VmPushOp, WorkerSink,
+    SinkContext, StageArtifact, StageId, VmPushOp, WorkerSink, WriterBatchSink,
 };
 #[cfg(feature = "engine-vec")]
 pub use profile::{OperatorProfile, QueryProfile};
@@ -170,6 +170,20 @@ impl From<IoError> for EngineError {
         match err {
             IoError::OutOfMemory => Self::OutOfMemory,
             other => Self::Io(other),
+        }
+    }
+}
+
+#[cfg(feature = "engine-vec")]
+impl From<crate::model::write::WriteError> for EngineError {
+    #[inline]
+    fn from(err: crate::model::write::WriteError) -> Self {
+        use crate::model::write::WriteError;
+        match err {
+            WriteError::Io(e) => Self::from(e),
+            WriteError::OutOfMemory => Self::OutOfMemory,
+            WriteError::UnsupportedValue(msg) => Self::TypeMismatch(msg),
+            WriteError::BadOption(msg) => Self::InvalidPlan(msg),
         }
     }
 }

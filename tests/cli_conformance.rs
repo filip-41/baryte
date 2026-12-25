@@ -1,0 +1,987 @@
+//! End-to-end real-binary CLI conformance, cold-start latency, SIGPIPE, jq 1.8.2 flag matrix,
+//! multi-language query, validate/check, lossless edit, and streaming seam tests.
+
+#![cfg(feature = "cli")]
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_stury")
+}
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("stury-cli-test-{tag}-{}-{id}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write(&self, name: &str, data: impl AsRef<[u8]>) -> PathBuf {
+        let p = self.path(name);
+        fs::write(&p, data.as_ref()).expect("write temp fixture");
+        p
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_cli(args: &[&str], stdin: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    let mut child = cmd.spawn().expect("spawn stury");
+    if let Some(input) = stdin {
+        let mut sin = child.stdin.take().expect("stdin pipe");
+        sin.write_all(input).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait stury")
+}
+
+fn stdout_str(out: &Output) -> String {
+    String::from_utf8(out.stdout.clone()).expect("utf8 stdout")
+}
+
+fn stderr_str(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn code_of(out: &Output) -> i32 {
+    out.status.code().unwrap_or(-1)
+}
+
+fn parquet_fixture() -> PathBuf {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    // Locate any shipped parquet fixture, or synthesize a tiny valid Parquet file if absent.
+    for cand in [
+        p.join("sample.parquet"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/parquet/sample.parquet"),
+    ] {
+        if cand.exists() {
+            return cand;
+        }
+    }
+    PathBuf::new()
+}
+
+#[test]
+fn cold_start_latency_gate() {
+    let measure = |args: &[&str], stdin: Option<&[u8]>| -> f64 {
+        // Warmup once to avoid cold filesystem/dyld page-fault skew.
+        let warm = run_cli(args, stdin);
+        assert_eq!(code_of(&warm), 0, "warmup failed: {}", stderr_str(&warm));
+        let mut times_ms = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let out = run_cli(args, stdin);
+            let dt = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(code_of(&out), 0);
+            times_ms.push(dt);
+        }
+        times_ms.sort_by(f64::total_cmp);
+        times_ms[times_ms.len() / 2]
+    };
+
+    let v_med = measure(&["--version"], None);
+    let h_med = measure(&["--help"], None);
+    let q_med = measure(&["--jq", "."], Some(b"1"));
+
+    let v_out = run_cli(&["--version"], None);
+    assert!(stdout_str(&v_out).starts_with("stury "));
+    assert!(stdout_str(&v_out).contains("(isa="));
+
+    let h_out = run_cli(&["--help"], None);
+    assert!(stdout_str(&h_out).contains("USAGE:"));
+
+    let q_out = run_cli(&["--jq", "."], Some(b"1"));
+    assert_eq!(stdout_str(&q_out), "1\n");
+
+    #[cfg(not(debug_assertions))]
+    {
+        assert!(
+            v_med < 2.5,
+            "stury --version cold start median {v_med:.3} ms >= 2.5 ms"
+        );
+        assert!(
+            h_med < 2.5,
+            "stury --help cold start median {h_med:.3} ms >= 2.5 ms"
+        );
+        assert!(
+            q_med < 2.5,
+            "stury --jq '.' <<< '1' cold start median {q_med:.3} ms >= 2.5 ms"
+        );
+    }
+    #[cfg(debug_assertions)]
+    let _ = (v_med, h_med, q_med);
+}
+
+#[test]
+fn exit_codes_0_to_5_and_halt_error() {
+    let dir = TempDir::new("exits");
+    let good_json = dir.write("good.json", r#"{"a": 1}"#);
+    let bad_json = dir.write("bad.json", r#"{"a": 01}"#);
+
+    // Exit 0
+    assert_eq!(code_of(&run_cli(&["--jq", ".a"], Some(b"{\"a\":1}"))), 0);
+    assert_eq!(code_of(&run_cli(&["--jq", "."], Some(b""))), 0);
+    assert_eq!(
+        code_of(&run_cli(&["validate", good_json.to_str().unwrap()], None)),
+        0
+    );
+    assert_eq!(code_of(&run_cli(&["--jq", "-ne", "true"], None)), 0);
+
+    // Exit 1
+    assert_eq!(code_of(&run_cli(&["--jq", "-ne", "false"], None)), 1);
+    assert_eq!(code_of(&run_cli(&["--jq", "-ne", "null"], None)), 1);
+
+    // Exit 2 (usage / flag errors)
+    for bad_args in [
+        &["--no-such-flag"][..],
+        &["--jq", "--sql", "."][..],
+        &["--jq", "--indent", "9", "."][..],
+        &["--jq", "--to", "ndjson", "--tab", "."][..],
+        &["--jq", "--to", "ndjson", "--indent", "2", "."][..],
+        &["--jq", ".", "/nonexistent/stury_missing_file_xyz.json"][..],
+        &["--jq", "-n", "--argjson", "x", "notjson", "$x"][..],
+        &["--jq", "--threads", "0", "-n", "1"][..],
+        &["--jq", "--argfile", "a", "b", "-n", "1"][..],
+        &["--peg"][..],
+        &[
+            "edit",
+            "--in-place",
+            "--check",
+            ".a = 1",
+            good_json.to_str().unwrap(),
+        ][..],
+    ] {
+        let out = run_cli(bad_args, Some(b"{}"));
+        assert_eq!(
+            code_of(&out),
+            2,
+            "expected exit 2 for {bad_args:?}, got {} (stderr: {})",
+            code_of(&out),
+            stderr_str(&out)
+        );
+    }
+
+    // Duplicate --with -> exit 2
+    let p = good_json.to_str().unwrap();
+    let w1 = format!("t={p}");
+    let out = run_cli(&["--sql", "--with", &w1, "--with", &w1, "SELECT 1"], None);
+    assert_eq!(code_of(&out), 2);
+
+    // Exit 3 (compile errors across languages + caret snippet on stderr)
+    for (lang, bad_q) in [
+        ("--jq", "1 + * 2"),
+        ("--sql", "SELECT FROM WHERE"),
+        ("--jsonpath", "$[bad???]"),
+        ("--xpath", "//*[unclosed"),
+        ("--css", "div > > span"),
+        ("--peg", "broken ==="),
+    ] {
+        let out = run_cli(&[lang, bad_q], Some(b"{}"));
+        assert_eq!(
+            code_of(&out),
+            3,
+            "expected exit 3 for {lang} {bad_q:?}, got {} (stderr: {})",
+            code_of(&out),
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains('^'),
+            "expected caret snippet on stderr for {lang}: {}",
+            stderr_str(&out)
+        );
+    }
+
+    // Exit 4 (-e with zero outputs)
+    assert_eq!(code_of(&run_cli(&["--jq", "-ne", "empty"], None)), 4);
+
+    // Exit 5 (parse / runtime errors)
+    assert_eq!(code_of(&run_cli(&["--jq", "."], Some(b"{bad"))), 5);
+    assert_eq!(
+        code_of(&run_cli(&["validate", bad_json.to_str().unwrap()], None)),
+        5
+    );
+    assert_eq!(
+        code_of(&run_cli(&["--jq", "-n", r#"error("boom")"#], None)),
+        5
+    );
+    // --stream --stream-errors: 0 valid events -> exit 5; >=1 valid event -> exit 0
+    assert_eq!(
+        code_of(&run_cli(&["--jq", "--stream-errors"], Some(b"x"))),
+        5
+    );
+    let partial_stream = run_cli(&["--jq", "--stream-errors"], Some(b"[1,x]"));
+    assert_eq!(code_of(&partial_stream), 0);
+    assert!(
+        stdout_str(&partial_stream).contains("[[0],1]")
+            || stdout_str(&partial_stream).contains("[\n")
+    );
+
+    // halt_error(N) -> exit N
+    assert_eq!(code_of(&run_cli(&["--jq", "-n", "halt_error(7)"], None)), 7);
+}
+
+#[test]
+fn sigpipe_and_pipe_streaming() {
+    let mut child = Command::new(bin())
+        .args(["--jq", "-n", "range(1000000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stury");
+
+    {
+        let stdout = child.stdout.take().expect("stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut first_line = String::new();
+        reader.read_line(&mut first_line).expect("read first line");
+        assert_eq!(first_line, "0\n");
+        // Drop `reader` and stdout pipe immediately to trigger BrokenPipe/SIGPIPE.
+    }
+
+    let out = child.wait_with_output().expect("wait");
+    let err = stderr_str(&out);
+    assert!(
+        !err.contains("Broken pipe") && !err.contains("panic"),
+        "unexpected stderr spam on SIGPIPE: {err}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert!(
+            out.status.signal() == Some(13) || out.status.code() == Some(141),
+            "expected SIGPIPE (13) or exit 141, got {:?}",
+            out.status
+        );
+    }
+
+    // Piped stdin, explicit `-`, multi-file concat, -R, -R -s, -s, -n, --seq
+    let dir = TempDir::new("pipes");
+    let f1 = dir.write("f1.json", "1\n2\n");
+    let f2 = dir.write("f2.json", "3\n");
+    let cat = run_cli(
+        &[
+            "--jq",
+            "-c",
+            ".",
+            f1.to_str().unwrap(),
+            f2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&cat), 0);
+    assert_eq!(stdout_str(&cat), "1\n2\n3\n");
+
+    let dash = run_cli(&["--jq", "-c", ".", "-"], Some(b"42"));
+    assert_eq!(code_of(&dash), 0);
+    assert_eq!(stdout_str(&dash), "42\n");
+
+    let raw_lines = run_cli(&["--jq", "-Rc", "."], Some(b"alpha\nbeta\n"));
+    assert_eq!(code_of(&raw_lines), 0);
+    assert_eq!(stdout_str(&raw_lines), "\"alpha\"\n\"beta\"\n");
+
+    let raw_slurp = run_cli(&["--jq", "-Rsc", "."], Some(b"a\nb\n"));
+    assert_eq!(code_of(&raw_slurp), 0);
+    assert_eq!(stdout_str(&raw_slurp), "\"a\\nb\\n\"\n");
+
+    let slurp = run_cli(&["--jq", "-sc", "."], Some(b"1\n2\n3\n"));
+    assert_eq!(code_of(&slurp), 0);
+    assert_eq!(stdout_str(&slurp), "[1,2,3]\n");
+
+    // --seq in query mode skips corrupt record and warns on stderr; exit 0
+    let seq_in = b"\x1e{\"a\":1}\n\x1e{bad\n\x1e{\"a\":2}\n";
+    let seq_q = run_cli(&["--jq", "--seq", "-c", ".a"], Some(seq_in));
+    assert_eq!(code_of(&seq_q), 0);
+    assert_eq!(stdout_str(&seq_q), "1\n2\n");
+    assert!(!stderr_str(&seq_q).is_empty());
+
+    // --seq in validate mode fails exit 5 on corrupt record
+    let seq_v = run_cli(&["validate", "--seq"], Some(seq_in));
+    assert_eq!(code_of(&seq_v), 5);
+}
+
+#[test]
+fn jq_182_full_flag_matrix() {
+    let dir = TempDir::new("jq_flags");
+
+    // -c, -r, -j, --raw-output0 (and NUL refusal -> exit 5)
+    assert_eq!(
+        stdout_str(&run_cli(
+            &["--jq", "-c", "."],
+            Some(b"{\"b\": 1, \"a\": 2}")
+        )),
+        "{\"b\":1,\"a\":2}\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "-r", "."], Some(b"\"hello\""))),
+        "hello\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "-j", ".[]"], Some(b"[\"a\",\"b\"]"))),
+        "ab"
+    );
+    let nul_ok = run_cli(&["--jq", "--raw-output0", ".[]"], Some(b"[\"a\",\"b\"]"));
+    assert_eq!(code_of(&nul_ok), 0);
+    assert_eq!(nul_ok.stdout, b"a\0b\0");
+    let nul_bad = run_cli(&["--jq", "--raw-output0", "."], Some(br#""a\u0000b""#));
+    assert_eq!(code_of(&nul_bad), 5);
+
+    // -S, -a, --tab, --indent -1|0|2|4, last-wins with -c
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "-cS", "."], Some(b"{\"z\":1,\"a\":2}"))),
+        "{\"a\":2,\"z\":1}\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "-ca", "."], Some("\"café\"".as_bytes()))),
+        "\"caf\\u00e9\"\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "--tab", "."], Some(b"[1]"))),
+        "[\n\t1\n]\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "--indent", "4", "."], Some(b"[1]"))),
+        "[\n    1\n]\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "--indent", "0", "."], Some(b"[1]"))),
+        "[\n1\n]\n"
+    );
+    // Last-wins: --indent 4 -c -> compact; -c --indent 2 -> pretty
+    assert_eq!(
+        stdout_str(&run_cli(
+            &["--jq", "--indent", "4", "-c", "."],
+            Some(b"[1]")
+        )),
+        "[1]\n"
+    );
+    assert_eq!(
+        stdout_str(&run_cli(
+            &["--jq", "-c", "--indent", "2", "."],
+            Some(b"[1]")
+        )),
+        "[\n  1\n]\n"
+    );
+
+    // -C / -M / $JQ_COLORS
+    let colored = Command::new(bin())
+        .args(["--jq", "-C", "-n", "1"])
+        .env("JQ_COLORS", "1;30:0;39:0;39:1;35:0;32:1;39:1;39:1;34")
+        .output()
+        .expect("run -C");
+    assert_eq!(code_of(&colored), 0);
+    assert!(stdout_str(&colored).contains("\x1b[1;35m1\x1b[0m"));
+
+    let mono = run_cli(&["--jq", "-C", "-M", "-n", "1"], None);
+    assert_eq!(stdout_str(&mono), "1\n");
+
+    // -f extension auto-select (.jq)
+    let flt_file = dir.write("pick.jq", ".x + 1");
+    let from_f = run_cli(&["-f", flt_file.to_str().unwrap()], Some(b"{\"x\":41}"));
+    assert_eq!(code_of(&from_f), 0);
+    assert_eq!(stdout_str(&from_f), "42\n");
+
+    // -L module import
+    let mod_dir = dir.path("mods");
+    fs::create_dir_all(&mod_dir).unwrap();
+    fs::write(mod_dir.join("math.jq"), "def double: . * 2;\n").unwrap();
+    let mod_out = run_cli(
+        &[
+            "--jq",
+            "-L",
+            mod_dir.to_str().unwrap(),
+            r#"import "math" as m; m::double"#,
+        ],
+        Some(b"21"),
+    );
+    assert_eq!(code_of(&mod_out), 0, "stderr: {}", stderr_str(&mod_out));
+    assert_eq!(stdout_str(&mod_out), "42\n");
+
+    // --arg, --argjson (with `-` values!), --rawfile, --slurpfile, --args, --jsonargs
+    let raw_f = dir.write("raw.txt", "hello-raw");
+    let slurp_f = dir.write("slurp.json", "10\n20\n");
+    let bind_out = run_cli(
+        &[
+            "--jq",
+            "-nc",
+            "--arg",
+            "s",
+            "-dash-val",
+            "--argjson",
+            "n",
+            "-42",
+            "--rawfile",
+            "rf",
+            raw_f.to_str().unwrap(),
+            "--slurpfile",
+            "sf",
+            slurp_f.to_str().unwrap(),
+            "{s: $s, n: $n, rf: $rf, sf: $sf, named_n: $ARGS.named.n, pos: $ARGS.positional}",
+            "--args",
+            "first",
+            "-second",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&bind_out), 0, "stderr: {}", stderr_str(&bind_out));
+    assert_eq!(
+        stdout_str(&bind_out),
+        "{\"s\":\"-dash-val\",\"n\":-42,\"rf\":\"hello-raw\",\"sf\":[10,20],\"named_n\":-42,\"pos\":[\"first\",\"-second\"]}\n"
+    );
+
+    let jargs_out = run_cli(
+        &[
+            "--jq",
+            "-nc",
+            "$ARGS.positional",
+            "--jsonargs",
+            "1",
+            "-2",
+            "\"ok\"",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jargs_out), 0, "stderr: {}", stderr_str(&jargs_out));
+    assert_eq!(stdout_str(&jargs_out), "[1,-2,\"ok\"]\n");
+
+    // --indent -1 (equivalent to --tab)
+    assert_eq!(
+        stdout_str(&run_cli(&["--jq", "--indent", "-1", "."], Some(b"[1]"))),
+        "[\n\t1\n]\n"
+    );
+
+    // $ENV, $FILENAME, $DOCINDEX, $FILEINDEX, and `inputs`
+    let env_out = Command::new(bin())
+        .args(["--jq", "-nr", "$ENV.STURY_CLI_ENV_TEST"])
+        .env("STURY_CLI_ENV_TEST", "hello_env")
+        .output()
+        .expect("run $ENV");
+    assert_eq!(code_of(&env_out), 0);
+    assert_eq!(stdout_str(&env_out), "hello_env\n");
+
+    let mf1 = dir.write("m1.json", "10\n20\n");
+    let mf2 = dir.write("m2.json", "30\n");
+    let meta_out = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "[., $DOCINDEX, $FILEINDEX]",
+            mf1.to_str().unwrap(),
+            mf2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&meta_out), 0, "stderr: {}", stderr_str(&meta_out));
+    assert_eq!(stdout_str(&meta_out), "[10,0,0]\n[20,1,0]\n[30,2,1]\n");
+
+    let inputs_out = run_cli(&["--jq", "-nc", "[inputs]"], Some(b"1\n2\n3\n"));
+    assert_eq!(
+        code_of(&inputs_out),
+        0,
+        "stderr: {}",
+        stderr_str(&inputs_out)
+    );
+    assert_eq!(stdout_str(&inputs_out), "[1,2,3]\n");
+}
+
+#[test]
+fn all_query_languages_and_cross_format_streaming() {
+    let dir = TempDir::new("langs");
+
+    // Default `sq` gives clean actionable notice when built without `lang-sq`
+    let sq_out = run_cli(&["input"], Some(b"{}"));
+    assert_eq!(code_of(&sq_out), 2);
+    assert!(stderr_str(&sq_out).contains("--jq"));
+
+    // Multi-format SQL join (--with CSV x JSON) + --to csv / tsv / ndjson + --explain / --explain-analyze
+    let users_csv = dir.write("users.csv", "id,name\n1,Alice\n2,Bob\n3,Carol\n");
+    let scores_ndjson = dir.write(
+        "scores.ndjson",
+        "{\"id\":1,\"score\":95}\n{\"id\":2,\"score\":88}\n",
+    );
+    let with_scores = format!("scores={}", scores_ndjson.to_str().unwrap());
+
+    let sql_csv = run_cli(
+        &[
+            "--sql",
+            "--with",
+            &with_scores,
+            "--to",
+            "csv",
+            "SELECT u.name, s.score FROM input AS u JOIN scores AS s ON u.id = s.id ORDER BY u.id",
+            users_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_csv), 0, "stderr: {}", stderr_str(&sql_csv));
+    assert_eq!(stdout_str(&sql_csv), "name,score\nAlice,95\nBob,88\n");
+
+    let sql_tsv = run_cli(
+        &[
+            "--sql",
+            "--to",
+            "tsv",
+            "SELECT name FROM input WHERE id = 2",
+            users_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_tsv), 0);
+    assert_eq!(stdout_str(&sql_tsv), "name\nBob\n");
+
+    // --explain & --explain-analyze on stderr
+    let exp = run_cli(
+        &[
+            "--sql",
+            "--explain",
+            "SELECT id FROM input WHERE id > 1",
+            users_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&exp), 0);
+    assert!(stdout_str(&exp).is_empty());
+    assert!(stderr_str(&exp).contains("Optimized Physical Plan"));
+
+    let exp_an = run_cli(
+        &[
+            "--sql",
+            "--explain-analyze",
+            "--to",
+            "ndjson",
+            "SELECT id FROM input WHERE id > 1 ORDER BY id",
+            users_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&exp_an), 0);
+    assert_eq!(stdout_str(&exp_an), "{\"id\":2}\n{\"id\":3}\n");
+    assert!(stderr_str(&exp_an).contains("Execution Profile"));
+
+    // --null-missing-columns
+    let nmc = run_cli(
+        &[
+            "--sql",
+            "--null-missing-columns",
+            "--to",
+            "ndjson",
+            "SELECT id, missing_col FROM input WHERE id = 1",
+            users_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&nmc), 0, "stderr: {}", stderr_str(&nmc));
+    assert_eq!(stdout_str(&nmc), "{\"id\":1,\"missing_col\":null}\n");
+
+    // --threads 1 vs --threads 4 byte-identical output determinism
+    let mut big_csv = String::from("id,val\n");
+    for i in 0..5000 {
+        big_csv.push_str(&format!("{i},{}\n", i * 3));
+    }
+    let big_path = dir.write("big.csv", big_csv);
+    let t1 = run_cli(
+        &[
+            "--sql",
+            "--threads",
+            "1",
+            "--to",
+            "csv",
+            "SELECT id, val FROM input WHERE id < 50 ORDER BY id",
+            big_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    let t4 = run_cli(
+        &[
+            "--sql",
+            "--threads",
+            "4",
+            "--to",
+            "csv",
+            "SELECT id, val FROM input WHERE id < 50 ORDER BY id",
+            big_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&t1), 0);
+    assert_eq!(code_of(&t4), 0);
+    assert_eq!(t1.stdout, t4.stdout);
+
+    // --jsonpath
+    let jp = run_cli(
+        &["--jsonpath", "-c", "$.items[?@.n > 5].name"],
+        Some(br#"{"items":[{"name":"a","n":2},{"name":"b","n":8}]}"#),
+    );
+    assert_eq!(code_of(&jp), 0, "stderr: {}", stderr_str(&jp));
+    assert_eq!(stdout_str(&jp), "\"b\"\n");
+
+    // --xpath + --xpath-ns
+    let xml = br#"<feed xmlns:a="http://example.com/atom"><a:entry><a:title>Hello</a:title></a:entry></feed>"#;
+    let xp = run_cli(
+        &[
+            "--xpath",
+            "--xpath-ns",
+            "a=http://example.com/atom",
+            "-r",
+            "string(//a:entry/a:title)",
+        ],
+        Some(xml),
+    );
+    assert_eq!(code_of(&xp), 0, "stderr: {}", stderr_str(&xp));
+    assert_eq!(stdout_str(&xp), "Hello\n");
+
+    // --css (pup text{}, attr{}, json{})
+    let html_xml = br#"<div><a class="story" href="https://stury.dev">Read</a></div>"#;
+    let css_txt = run_cli(&["--css", "a.story text{}"], Some(html_xml));
+    assert_eq!(code_of(&css_txt), 0, "stderr: {}", stderr_str(&css_txt));
+    assert_eq!(stdout_str(&css_txt), "Read\n");
+
+    let css_attr = run_cli(&["--css", "a.story attr{href}"], Some(html_xml));
+    assert_eq!(code_of(&css_attr), 0, "stderr: {}", stderr_str(&css_attr));
+    assert_eq!(stdout_str(&css_attr), "https://stury.dev\n");
+
+    let css_json = run_cli(&["--css", "-c", "a.story json{}"], Some(html_xml));
+    assert_eq!(code_of(&css_json), 0, "stderr: {}", stderr_str(&css_json));
+    assert!(stdout_str(&css_json).contains("\"tag\":\"a\""));
+    assert!(stdout_str(&css_json).contains("\"text\":\"Read\""));
+
+    // --peg
+    let peg_out = run_cli(
+        &["--peg", "-c", "main <- [a-z]+ '=' [0-9]+"],
+        Some(b"port=8080"),
+    );
+    assert_eq!(code_of(&peg_out), 0, "stderr: {}", stderr_str(&peg_out));
+    assert_eq!(stdout_str(&peg_out), "\"port=8080\"\n");
+
+    // CSV --delimiter, --no-header, --ragged
+    let semi_csv = dir.write("semi.csv", "1;alpha\n2;beta\n");
+    let semi_out = run_cli(
+        &[
+            "--sql",
+            "--delimiter",
+            ";",
+            "--no-header",
+            "--to",
+            "ndjson",
+            "SELECT column0, column1 FROM input ORDER BY column0",
+            semi_csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&semi_out), 0, "stderr: {}", stderr_str(&semi_out));
+    assert_eq!(
+        stdout_str(&semi_out),
+        "{\"column0\":1,\"column1\":\"alpha\"}\n{\"column0\":2,\"column1\":\"beta\"}\n"
+    );
+
+    let ragged_csv = dir.write("ragged.csv", "a,b\n1,2\n3\n");
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--ragged", ragged_csv.to_str().unwrap()],
+            None
+        )),
+        0
+    );
+
+    // Optional Parquet check if fixture exists or duckdb can synthesize one
+    let pq = parquet_fixture();
+    if !pq.as_os_str().is_empty() {
+        let pq_out = run_cli(&["validate", pq.to_str().unwrap()], None);
+        assert_eq!(code_of(&pq_out), 0);
+    } else if Path::new("/opt/homebrew/bin/duckdb").exists() {
+        let pq_path = dir.path("gen.parquet");
+        let gen_ok = Command::new("/opt/homebrew/bin/duckdb")
+            .args([
+                "-c",
+                &format!(
+                    "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
+                    pq_path.display()
+                ),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        if gen_ok {
+            let pq_val = run_cli(&["validate", pq_path.to_str().unwrap()], None);
+            assert_eq!(code_of(&pq_val), 0, "stderr: {}", stderr_str(&pq_val));
+            let pq_sql = run_cli(
+                &[
+                    "--sql",
+                    "--to",
+                    "csv",
+                    "SELECT name FROM input WHERE id = 2",
+                    pq_path.to_str().unwrap(),
+                ],
+                None,
+            );
+            assert_eq!(code_of(&pq_sql), 0, "stderr: {}", stderr_str(&pq_sql));
+            assert_eq!(stdout_str(&pq_sql), "name\nbob\n");
+        }
+    }
+}
+
+#[test]
+fn validate_check_and_lossless_edit() {
+    let dir = TempDir::new("edit_val");
+
+    // Validate across JSON, NDJSON (empty ok), JSON (empty fails), CSV, YAML, XML
+    assert_eq!(code_of(&run_cli(&["validate"], Some(b"{\"a\":1}"))), 0);
+    assert_eq!(code_of(&run_cli(&["check"], Some(b""))), 5);
+    assert_eq!(
+        code_of(&run_cli(&["validate", "--from", "ndjson"], Some(b""))),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--from", "ndjson"],
+            Some(b"{\"a\":1}\n{\"b\":2}\n")
+        )),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--from", "ndjson"],
+            Some(b"{\"a\":1}\n{bad}\n")
+        )),
+        5
+    );
+    let csv_ok = dir.write("ok.csv", "a,b\n1,2\n3,4\n");
+    let csv_bad = dir.write("bad.csv", "a,b\n1,\"unclosed\n");
+    assert_eq!(
+        code_of(&run_cli(&["check", csv_ok.to_str().unwrap()], None)),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(&["check", csv_bad.to_str().unwrap()], None)),
+        5
+    );
+    let yaml_ok = dir.write("ok.yaml", "name: stury\nport: 8080\n");
+    let xml_ok = dir.write("ok.xml", "<root><item id=\"1\">ok</item></root>");
+    let xml_bad = dir.write("bad.xml", "<root><unclosed></root>");
+    assert_eq!(
+        code_of(&run_cli(&["validate", yaml_ok.to_str().unwrap()], None)),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(&["validate", xml_ok.to_str().unwrap()], None)),
+        0
+    );
+    assert_eq!(
+        code_of(&run_cli(&["validate", xml_bad.to_str().unwrap()], None)),
+        5
+    );
+
+    // Lossless JSONC edit with --check and --in-place preserving comments & untouched bytes
+    let jsonc_src = "{\n  // keep this comment\n  \"port\": 8080,\n  \"host\": \"localhost\",\n}\n";
+    let jsonc_file = dir.write("cfg.jsonc", jsonc_src);
+
+    // --check when dirty -> exit 1, file untouched
+    let chk_dirty = run_cli(
+        &[
+            "edit",
+            "--check",
+            ".port = 9090",
+            jsonc_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_dirty), 1, "stderr: {}", stderr_str(&chk_dirty));
+    assert_eq!(fs::read_to_string(&jsonc_file).unwrap(), jsonc_src);
+
+    // --check when clean -> exit 0
+    let chk_clean = run_cli(
+        &[
+            "edit",
+            "--check",
+            ".port = 8080",
+            jsonc_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_clean), 0);
+
+    // --in-place atomic write preserves comment & trailing comma
+    let ip = run_cli(
+        &["edit", "-i", ".port = 9090", jsonc_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&ip), 0, "stderr: {}", stderr_str(&ip));
+    let updated = fs::read_to_string(&jsonc_file).unwrap();
+    assert!(updated.contains("// keep this comment"));
+    assert!(updated.contains("\"port\": 9090,"));
+    assert!(updated.contains("\"host\": \"localhost\","));
+
+    // --in-place refuses `-` (exit 2)
+    assert_eq!(
+        code_of(&run_cli(&["edit", "-i", ".port = 1", "-"], Some(b"{}"))),
+        2
+    );
+
+    // --in-place refuses symlinks (exit 5)
+    #[cfg(unix)]
+    {
+        let link_path = dir.path("link.jsonc");
+        std::os::unix::fs::symlink(&jsonc_file, &link_path).unwrap();
+        let sym_out = run_cli(
+            &["edit", "-i", ".port = 1234", link_path.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(code_of(&sym_out), 5);
+    }
+
+    // YAML lossless edit preserving comments
+    let yaml_src = "# service config\nname: api\nreplicas: 2 # old\n";
+    let yaml_file = dir.write("svc.yaml", yaml_src);
+    let y_edit = run_cli(
+        &["edit", "-i", ".replicas = 5", yaml_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&y_edit), 0, "stderr: {}", stderr_str(&y_edit));
+    let y_updated = fs::read_to_string(&yaml_file).unwrap();
+    assert!(y_updated.contains("# service config"));
+    assert!(y_updated.contains("replicas: 5"));
+
+    // RFC 6902 JSON Patch edit on JSONC
+    let patch_out = run_cli(
+        &[
+            "edit",
+            r#"[{"op":"replace","path":"/port","value":7070}]"#,
+            jsonc_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&patch_out), 0, "stderr: {}", stderr_str(&patch_out));
+    assert!(stdout_str(&patch_out).contains("// keep this comment"));
+    assert!(stdout_str(&patch_out).contains("\"port\": 7070,"));
+}
+
+#[test]
+fn library_streaming_writers_and_execute_into_sink() {
+    use std::sync::Arc;
+    use stury::engine::WriterBatchSink;
+    use stury::formats::{make_batch_writer, make_tree_writer};
+    use stury::host::{
+        ByteRead, ByteWrite, InlineExecutor, IoError, NeverCancel, NoopClock, ReadAtByteRead,
+        SliceReadAt,
+    };
+    use stury::model::columnar::ScalarValue;
+    use stury::model::format::{CapFlags, FormatId};
+    use stury::model::write::{WriteError, WriteOptions};
+    use stury::ops::query::{CsvTableSource, QueryEngine};
+
+    // ByteRead / ReadAtByteRead / ByteWrite round-trip
+    let ra = SliceReadAt::new(b"abcdef");
+    let mut cursor = ReadAtByteRead::new(ra);
+    let mut buf = [0u8; 4];
+    assert_eq!(cursor.read(&mut buf).unwrap(), 4);
+    assert_eq!(&buf, b"abcd");
+    assert_eq!(cursor.read(&mut buf).unwrap(), 2);
+    assert_eq!(&buf[..2], b"ef");
+    assert_eq!(cursor.read(&mut buf).unwrap(), 0);
+
+    // FormatCaps & make_tree_writer
+    assert!(FormatId::Json.caps().flags.contains(CapFlags::WRITE_TREE));
+    assert!(FormatId::Json.is_strict_subset_of(FormatId::Json5));
+    let mut w = make_tree_writer(
+        FormatId::Json,
+        WriteOptions {
+            compact: true,
+            sort_keys: true,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    let mut out_bytes = Vec::new();
+    let tape = stury::formats::json::build(br#"{"b":1,"a":2}"#).unwrap();
+    let rep = w.write_tree(&tape, None, &mut out_bytes).unwrap();
+    assert_eq!(out_bytes, b"{\"a\":2,\"b\":1}\n");
+    assert_eq!(rep.bytes_written as usize, out_bytes.len());
+
+    // execute_into_sink + WriterBatchSink (zero Vec<OwnedBatch> materialization)
+    let csv = CsvTableSource::from_bytes(b"k,v\na,10\nb,20\n".to_vec()).unwrap();
+    let engine = QueryEngine::new().with_primary(Arc::new(csv));
+    let plan = engine
+        .compile_sql("SELECT k, v * 2 AS doubled FROM input ORDER BY k")
+        .unwrap();
+    let bw = make_batch_writer(FormatId::Ndjson, WriteOptions::default()).unwrap();
+    let mut sink = WriterBatchSink::new(
+        bw,
+        Vec::<u8>::new(),
+        plan.output_names.clone(),
+        plan.output_schema.clone(),
+    );
+    let _stream_res = engine
+        .execute_into_sink(&plan, &InlineExecutor, &NeverCancel, &NoopClock, &mut sink)
+        .unwrap();
+    assert_eq!(sink.rows_written(), 2);
+    let (_, emitted_bytes) = sink.into_inner();
+    assert_eq!(
+        String::from_utf8(emitted_bytes).unwrap(),
+        "{\"k\":\"a\",\"doubled\":20}\n{\"k\":\"b\",\"doubled\":40}\n"
+    );
+
+    // eval_jq_stream early exit on BrokenPipe
+    let compiled = engine.compile_jq("range(100000)").unwrap();
+    let mut store = stury::engine::vm::VmStore::new(b"");
+    let mut session = stury::engine::vm::JqSession::new(&compiled.program);
+    let mut hooks = stury::engine::vm::JqRuntimeHooks::default();
+    let mut seen = 0u64;
+    let outcome = engine.eval_jq_stream(
+        &mut session,
+        stury::engine::vm::ValueHandle::NULL,
+        &mut store,
+        stury::engine::vm::JqRunConfig::default(),
+        &mut hooks,
+        8,
+        |_h, _st| {
+            seen += 1;
+            if seen >= 3 {
+                Err(WriteError::Io(IoError::BrokenPipe))
+            } else {
+                Ok(())
+            }
+        },
+    );
+    assert!(outcome.broken_pipe);
+    assert_eq!(seen, 3);
+
+    // WriteScalar via ByteWrite Vec<u8>
+    let mut out2 = Vec::new();
+    let mut jw2 = make_tree_writer(
+        FormatId::Json,
+        WriteOptions {
+            compact: true,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    jw2.write_scalar(&ScalarValue::Int64(99), &mut out2)
+        .unwrap();
+    assert_eq!(out2, b"99\n");
+    ByteWrite::flush(&mut out2).unwrap();
+}

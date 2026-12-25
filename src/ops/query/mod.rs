@@ -21,6 +21,8 @@ pub mod stream {
 }
 
 pub use crate::lang::is_format_tag;
+#[cfg(feature = "lang-jq")]
+pub use jq_wire::JqStreamOutcome;
 pub use jq_wire::{JqQueryResult, RegistryEmbedHook, validate_embed_tag};
 pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
 #[cfg(feature = "fmt-json")]
@@ -38,7 +40,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::engine::opt::{OptimizedPlan, OptimizerConfig, format_plan_tree, optimize_plan};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::{
-    DynMorselSource, EngineConfig, EngineError, MorselSource, PipelineGraph, QueryProfile,
+    BatchSink, DynMorselSource, EngineConfig, EngineError, MorselSource, PipelineGraph,
+    QueryProfile,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::PlanArena;
@@ -680,11 +683,6 @@ impl BatchTableSource {
     }
 }
 
-#[cfg_attr(not(all(feature = "fmt-json", feature = "lang-jq")), allow(dead_code))]
-pub(super) fn tape_node_to_scalar(tape: &TreeTape<'_>, idx: usize) -> ScalarValue {
-    tape.to_scalar(idx)
-}
-
 macro_rules! impl_table_source_meta {
     ($schema_field:ident, $hint:expr) => {
         fn table_schema(&self) -> TableSchema {
@@ -1108,15 +1106,29 @@ pub trait EmbedProvider: Send + Sync {
 pub struct EmbedRegistry {
     providers: BTreeMap<String, Arc<dyn EmbedProvider>>,
     custom_langs: BTreeSet<String>,
+    include_builtins: bool,
 }
 
 impl fmt::Debug for EmbedRegistry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmbedRegistry")
-            .field("langs", &self.providers.keys().collect::<Vec<_>>())
+            .field("include_builtins", &self.include_builtins)
+            .field("custom_langs", &self.providers.keys().collect::<Vec<_>>())
             .finish()
     }
 }
+
+static SQL_BUILTIN_EMBED: jq_wire::SqlEmbedProvider = jq_wire::SqlEmbedProvider;
+#[cfg(feature = "lang-jq")]
+static JQ_BUILTIN_EMBED: jq_wire::JqEmbedProvider = jq_wire::JqEmbedProvider;
+#[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+static PEG_BUILTIN_EMBED: jq_wire::PegEmbedProvider = jq_wire::PegEmbedProvider;
+#[cfg(all(
+    feature = "engine-nav",
+    feature = "lang-nav",
+    any(feature = "fmt-json", feature = "fmt-xml")
+))]
+static NAV_BUILTIN_EMBED: NavEmbedProvider = NavEmbedProvider;
 
 impl EmbedRegistry {
     /// Creates an empty [`EmbedRegistry`].
@@ -1125,36 +1137,20 @@ impl EmbedRegistry {
         Self {
             providers: BTreeMap::new(),
             custom_langs: BTreeSet::new(),
+            include_builtins: false,
         }
     }
 
-    /// Creates a registry pre-populated with all built-in enabled language providers (`jsonpath`,
-    /// `xpath`, `css`, `sql`, `jq`, `peg` according to enabled crate features).
+    /// Creates a registry backed by static built-in enabled language providers (`jsonpath`,
+    /// `xpath`, `css`, `sql`, `jq`, `peg` according to enabled crate features) with zero heap
+    /// allocations.
     #[must_use]
-    pub fn with_builtins() -> Self {
-        let mut reg = Self::new();
-        reg.register_builtin("sql", Arc::new(jq_wire::SqlEmbedProvider));
-        #[cfg(feature = "lang-jq")]
-        reg.register_builtin("jq", Arc::new(jq_wire::JqEmbedProvider));
-        #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
-        reg.register_builtin("peg", Arc::new(jq_wire::PegEmbedProvider));
-        #[cfg(all(
-            feature = "engine-nav",
-            feature = "lang-nav",
-            any(feature = "fmt-json", feature = "fmt-xml")
-        ))]
-        {
-            let nav: Arc<dyn EmbedProvider> = Arc::new(NavEmbedProvider);
-            #[cfg(feature = "fmt-json")]
-            reg.register_builtin("jsonpath", Arc::clone(&nav));
-            reg.register_builtin("xpath", Arc::clone(&nav));
-            reg.register_builtin("css", nav);
+    pub const fn with_builtins() -> Self {
+        Self {
+            providers: BTreeMap::new(),
+            custom_langs: BTreeSet::new(),
+            include_builtins: true,
         }
-        reg
-    }
-
-    fn register_builtin(&mut self, lang: &str, provider: Arc<dyn EmbedProvider>) {
-        self.providers.insert(lang.to_ascii_lowercase(), provider);
     }
 
     /// Registers `provider` under case-insensitive language key `lang`.
@@ -1169,10 +1165,33 @@ impl EmbedRegistry {
         self.custom_langs.contains(&lang.to_ascii_lowercase())
     }
 
-    /// Resolves a registered provider by case-insensitive language name.
+    /// Resolves a registered provider by case-insensitive language name (custom override first,
+    /// then static zero-allocation built-in fallback).
     #[must_use]
-    pub fn get(&self, lang: &str) -> Option<&Arc<dyn EmbedProvider>> {
-        self.providers.get(&lang.to_ascii_lowercase())
+    pub fn get(&self, lang: &str) -> Option<&dyn EmbedProvider> {
+        let key = lang.to_ascii_lowercase();
+        if let Some(p) = self.providers.get(&key) {
+            return Some(p.as_ref());
+        }
+        if !self.include_builtins {
+            return None;
+        }
+        match key.as_str() {
+            "sql" => Some(&SQL_BUILTIN_EMBED),
+            #[cfg(feature = "lang-jq")]
+            "jq" => Some(&JQ_BUILTIN_EMBED),
+            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+            "peg" => Some(&PEG_BUILTIN_EMBED),
+            #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
+            "jsonpath" => Some(&NAV_BUILTIN_EMBED),
+            #[cfg(all(
+                feature = "engine-nav",
+                feature = "lang-nav",
+                any(feature = "fmt-json", feature = "fmt-xml")
+            ))]
+            "xpath" | "css" => Some(&NAV_BUILTIN_EMBED),
+            _ => None,
+        }
     }
 }
 
@@ -1327,6 +1346,25 @@ impl QueryResult {
     }
 }
 
+/// Metadata and profile returned by streaming [`QueryEngine::execute_into_sink`].
+#[derive(Debug, Clone)]
+pub struct QueryStreamResult {
+    /// Output column names.
+    pub column_names: Vec<String>,
+    /// Output logical column types.
+    pub schema: Vec<LogicalType>,
+    /// Per-operator execution profile for `--explain-analyze`.
+    pub profile: QueryProfile,
+}
+
+impl QueryStreamResult {
+    /// Formats a clean `--explain-analyze` report combining the optimized plan and `QueryProfile`.
+    #[must_use]
+    pub fn format_explain_analyze(&self, plan: &QueryPlan) -> String {
+        format_explain_analyze_text(&plan.optimized.plan, &self.profile)
+    }
+}
+
 /// Capability-driven unified query engine binding named [`TableSource`]s, scalar `$param` values,
 /// and [`EmbedRegistry`] providers.
 pub struct QueryEngine {
@@ -1429,6 +1467,19 @@ impl QueryEngine {
         clock: &dyn Clock,
     ) -> Result<QueryResult, QueryError> {
         exec::execute_plan(self, plan, exec, cancel, clock)
+    }
+
+    /// Executes a compiled [`QueryPlan`], streaming output batches directly into `sink` without
+    /// buffering the full query result in memory.
+    pub fn execute_into_sink(
+        &self,
+        plan: &QueryPlan,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+        clock: &dyn Clock,
+        sink: &mut dyn BatchSink,
+    ) -> Result<QueryStreamResult, QueryError> {
+        exec::execute_plan_into_sink(self, plan, exec, cancel, clock, sink)
     }
 
     /// Convenience helper compiling and executing a SQL query string in one call.

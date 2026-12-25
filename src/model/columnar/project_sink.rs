@@ -33,19 +33,7 @@ const FLAG_ROOT_NULL: u16 = 1 << 1;
 const FLAG_IN_VARIANT: u16 = 1 << 2;
 const TRIE_HASH_THRESHOLD: usize = 8;
 
-/// Duplicate object-key resolution policy for columnar projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Duplicates {
-    /// Keep the last occurrence of a repeated key (RFC 8259 / jq default).
-    #[default]
-    Last,
-    /// Keep the first occurrence (enables early `SkipSubtree` / `SkipRestOfContainer`).
-    First,
-    /// Reject duplicate keys (bypasses [`ColumnarProjectSink`]).
-    Refuse,
-    /// Retain all duplicate keys (bypasses [`ColumnarProjectSink`]).
-    All,
-}
+pub use crate::model::format::Duplicates;
 
 /// Target column type specification for a projected path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

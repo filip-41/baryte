@@ -56,6 +56,7 @@ mod skip;
 mod source;
 pub mod stream;
 mod tier;
+pub mod write;
 
 pub use crate::model::columnar::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
