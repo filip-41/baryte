@@ -2737,7 +2737,8 @@ fn run_cst_edit_loop(
     ))
 }
 
-fn try_fast_json_edit(
+fn try_fast_edit(
+    fmt: F,
     raw: &[u8],
     ops: &[EditOp],
     eo: EditOptions,
@@ -2771,7 +2772,11 @@ fn try_fast_json_edit(
             EditOp::Add(..) | EditOp::Del(_) => unreachable!(),
         })
         .collect();
-    EditSession::try_fast_json_commit(raw, &bops, eo)
+    match fmt {
+        F::Json => EditSession::try_fast_json_commit(raw, &bops, eo),
+        F::Hcl => EditSession::try_fast_hcl_commit(raw, &bops, eo),
+        _ => Ok(None),
+    }
 }
 
 pub(crate) fn run_edit(o: &CliOptions) -> Res {
@@ -2822,8 +2827,8 @@ pub(crate) fn run_edit(o: &CliOptions) -> Res {
     let ops = parse_edit_script(&script)?;
     let (ex, _, _) = run_cst_edit_loop(o, |nm, raw, fmt, eo| {
         let ee = |e: EditError| E::rt_at(nm, e);
-        if fmt == F::Json
-            && let Some(c) = try_fast_json_edit(raw, &ops, eo).map_err(ee)?
+        if matches!(fmt, F::Json | F::Hcl)
+            && let Some(c) = try_fast_edit(fmt, raw, &ops, eo).map_err(ee)?
         {
             return Ok(Ok(c));
         }

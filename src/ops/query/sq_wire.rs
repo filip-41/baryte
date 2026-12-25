@@ -661,6 +661,35 @@ impl QueryEngine {
             )));
         }
 
+        #[cfg(feature = "fmt-config")]
+        if format == FormatId::Hcl
+            && let Some(sets) = compiled
+                .bytecode
+                .as_ref()
+                .and_then(extract_static_root_sets)
+        {
+            if opts.cancel.is_some_and(CancelToken::is_cancelled) {
+                return Err(QueryError::SqRuntime(String::from("cancelled")));
+            }
+            let steps: Vec<_> = sets
+                .iter()
+                .map(|(k, _)| [EditStep::Key(k.as_str())])
+                .collect();
+            let ops: Vec<_> = steps
+                .iter()
+                .zip(&sets)
+                .map(|(p, (_, v))| BatchEditOp::Set {
+                    path: p.as_slice(),
+                    value: v.clone(),
+                })
+                .collect();
+            if let Some(c) = EditSession::try_fast_hcl_commit(bytes, &ops, edit_opts)
+                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?
+            {
+                return Ok(c);
+            }
+        }
+
         #[cfg(feature = "fmt-json")]
         let precomputed = if format == FormatId::Json {
             if let Some(sets) = compiled

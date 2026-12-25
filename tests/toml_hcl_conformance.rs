@@ -2523,6 +2523,8 @@ fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
                 "expected reject for control byte 0x{bad:02x} at offset {len}"
             );
         }
+    }
+}
 
 #[test]
 fn hcl_fast_edit_matches_cst_session_byte_for_byte_across_paths_comments_and_encodings() {
