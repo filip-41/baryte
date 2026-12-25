@@ -844,6 +844,19 @@ impl DynamicFilter {
         sel_out: &mut Vec<u32>,
         to_i64: impl Fn(T) -> i64 + Copy,
     ) {
+        if let FilterRepr::Sbbf256 { filter, .. } = &self.repr {
+            filter.eval_i64_batch(
+                vals,
+                bm,
+                sel_in,
+                raw_len,
+                self.seed,
+                self.int_bounds(),
+                sel_out,
+                to_i64,
+            );
+            return;
+        }
         macro_rules! run_pred {
             ($k:ident => $cond:expr) => {{
                 for_sel_rows!(sel_in, raw_len, |r| {
@@ -1431,5 +1444,71 @@ mod tests {
         );
         assert!(!df_f64.is_exact_for_types(&LogicalType::Date32, &LogicalType::Date32));
         assert!(!df_f64.is_exact_for_types(&LogicalType::Int64, &LogicalType::Int64));
+    }
+
+    #[test]
+    fn sbbf256_batch_eval_matches_scalar_across_bounds_nulls_and_sel() {
+        let seed = 0x9e37_79b9_7f4a_7c15;
+        let build_keys: Vec<i64> = (0..2_000)
+            .map(|i| i * 19 - 10_000)
+            .chain([i64::MIN, i64::MAX])
+            .collect();
+        let df = DynamicFilter::build_from_i64(
+            0,
+            build_keys,
+            seed,
+            DynamicFilterConfig::default(),
+            None,
+        );
+        assert_eq!(df.tier(), DynamicFilterTier::Tier2Sbbf256);
+
+        let probe: Vec<i64> = (-12_000..12_000)
+            .step_by(7)
+            .chain([i64::MIN, i64::MAX])
+            .collect();
+        let n = probe.len();
+        let mut bm = super::super::ValidityBitmap::all_valid(n);
+        for i in (0..n).step_by(11) {
+            bm.set_null(i);
+        }
+        let col_non_null =
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(probe.clone()));
+        let col_nullable = ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(probe.clone()),
+            Some(bm.clone()),
+        );
+        let sel_in: Vec<u32> = (0..n as u32).filter(|&r| r % 3 != 0).collect();
+
+        let expected = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
+            let mut out = Vec::new();
+            let it: Vec<usize> = match sel {
+                None => (0..n).collect(),
+                Some(s) => s.iter().map(|&r| r as usize).collect(),
+            };
+            for r in it {
+                if (!nullable || bm.is_valid(r)) && df.may_match_i64(probe[r]) {
+                    out.push(r as u32);
+                }
+            }
+            out
+        };
+
+        let mut got = Vec::new();
+        df.eval_column(&col_non_null, None, n, &mut got, None);
+        assert_eq!(got, expected(false, None));
+        df.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
+        assert_eq!(got, expected(false, Some(&sel_in)));
+        df.eval_column(&col_nullable, None, n, &mut got, None);
+        assert_eq!(got, expected(true, None));
+        df.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
+        assert_eq!(got, expected(true, Some(&sel_in)));
+
+        // Single-block SBBF (`mask == 0`, `shift == 64`) must not shift-overflow.
+        let one_blk = Sbbf256::with_ndv(1);
+        assert_eq!(one_blk.num_blocks(), 1);
+        let df_one = DynamicFilter::from_sbbf256_i64(0, one_blk, 1, (0, 100), seed, false);
+        df_one.eval_column(&col_non_null, None, n, &mut got, None);
+        assert!(got.is_empty());
     }
 }

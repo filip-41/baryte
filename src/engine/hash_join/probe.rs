@@ -417,6 +417,25 @@ fn flush_non_null_chunks(
     Ok(())
 }
 
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting read prefetch hint on baseline x86_64 SSE.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", not(miri)),
+        all(target_arch = "x86_64", not(miri))
+    )))]
+    let _ = ptr;
+}
+
 /// Unified 2-stage MLP `CHUNK = 64` unchained probe across `(i64, RowId)` and self-contained
 /// inline fixed-width `(i64, u64)` / `(i64, [u8; 24])` payloads (`Inner`/`Right`/`Left`/`Full`/
 /// `Semi`/`Anti`), splitting hash+slot+tag calculation from `dir[slot + 1]` loads for MLP.
@@ -468,9 +487,10 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
         [0u16; CHUNK],
         [0u64; CHUNK],
     );
-    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_entry) = (
+    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
         [0u32; CHUNK + 1],
         [0i64; CHUNK + 1],
+        [0usize; CHUNK + 1],
         [0usize; CHUNK + 1],
         [0u64; CHUNK + 1],
     );
@@ -482,10 +502,14 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
         let mut fill_lane = |j: usize, row: u32, raw_k: T| {
             let pk = to_i64(raw_k);
             let h = hash_numeric_i64(pk, seed);
+            let slot = (h >> shift) as usize;
             chunk_row[j] = row;
             chunk_key[j] = pk;
-            chunk_slot[j] = (h >> shift) as usize;
+            chunk_slot[j] = slot;
             chunk_tag[j] = bloom_tag(h);
+            if let Some(p) = dir.get(slot + 1) {
+                prefetch_read(p);
+            }
         };
         match active_rows {
             None => {
@@ -512,9 +536,16 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
                     n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
                 }
                 for c in 0..n_cand {
+                    let s = (dir[cand_slot[c]] >> 16) as usize;
+                    cand_start[c] = s;
+                    if let Some(p) = entries.get(s) {
+                        prefetch_read(p);
+                    }
+                }
+                for c in 0..n_cand {
                     let (pk, s, e, prow) = (
                         cand_key[c],
-                        (dir[cand_slot[c]] >> 16) as usize,
+                        cand_start[c],
                         (cand_entry[c] >> 16) as usize,
                         cand_row[c],
                     );

@@ -809,6 +809,16 @@ impl ParquetSource {
             }
             for &pcol in active_payload_cols {
                 morsel.cursors[pcol].advance_to(row_start, &mut ctx)?;
+                if !all_survived
+                    && morsel.cursors[pcol].try_decode_rows_selected(
+                        batch_rows,
+                        &state.sel_a,
+                        &mut ctx,
+                        &mut out.columns[pcol],
+                    )?
+                {
+                    continue;
+                }
                 morsel.cursors[pcol].decode_rows(batch_rows, &mut ctx, &mut out.columns[pcol])?;
                 if !all_survived {
                     out.columns[pcol].compact_by_sel(&state.sel_a);

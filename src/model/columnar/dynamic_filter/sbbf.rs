@@ -5,7 +5,27 @@ use alloc::vec::Vec;
 
 use crate::host::{Executor, SyncLock};
 
+use super::super::ValidityBitmap;
 use super::super::hash::hash_numeric_i64;
+
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting read prefetch hint on baseline x86_64 SSE.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", not(miri)),
+        all(target_arch = "x86_64", not(miri))
+    )))]
+    let _ = ptr;
+}
 
 const SBBF_SALT: [u32; 8] = [
     0x47b6_137b,
@@ -158,19 +178,195 @@ impl Sbbf256 {
         }
     }
 
+    #[inline(always)]
+    fn contains_in_block(b: &[u32; 8], h: u64) -> bool {
+        let k = (h ^ (h >> 32)) as u32;
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vbicq_u32, vdupq_n_u32, vld1q_u32, vmaxvq_u32, vmulq_u32, vorrq_u32,
+                vreinterpretq_s32_u32, vshlq_u32, vshrq_n_u32,
+            };
+            // SAFETY: `SBBF_SALT` and `b` each hold 8 contiguous `u32` lanes; loading 4 lanes at
+            // offsets 0 and 4 is strictly in-bounds and properly 4-byte aligned.
+            unsafe {
+                let vk = vdupq_n_u32(k);
+                let ones = vdupq_n_u32(1);
+                let s_lo = vld1q_u32(SBBF_SALT.as_ptr());
+                let s_hi = vld1q_u32(SBBF_SALT.as_ptr().add(4));
+                let sh_lo = vshrq_n_u32::<27>(vmulq_u32(vk, s_lo));
+                let sh_hi = vshrq_n_u32::<27>(vmulq_u32(vk, s_hi));
+                let m_lo = vshlq_u32(ones, vreinterpretq_s32_u32(sh_lo));
+                let m_hi = vshlq_u32(ones, vreinterpretq_s32_u32(sh_hi));
+                let b_lo = vld1q_u32(b.as_ptr());
+                let b_hi = vld1q_u32(b.as_ptr().add(4));
+                let miss = vorrq_u32(vbicq_u32(m_lo, b_lo), vbicq_u32(m_hi, b_hi));
+                vmaxvq_u32(miss) == 0
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
+        {
+            use core::arch::x86_64::{
+                __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_set1_epi32,
+                _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_testc_si256,
+            };
+            // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; `_mm256_loadu_si256` permits unaligned
+            // 32-byte loads and AVX2 is verified by `target_feature = "avx2"`.
+            unsafe {
+                let vk = _mm256_set1_epi32(k as i32);
+                let salt = _mm256_loadu_si256(SBBF_SALT.as_ptr().cast::<__m256i>());
+                let sh = _mm256_srli_epi32::<27>(_mm256_mullo_epi32(vk, salt));
+                let mask = _mm256_sllv_epi32(_mm256_set1_epi32(1), sh);
+                let blk = _mm256_loadu_si256(b.as_ptr().cast::<__m256i>());
+                _mm256_testc_si256(blk, mask) != 0
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "x86_64", target_feature = "avx2", not(miri))
+        )))]
+        {
+            let mut hit = !0u32;
+            let mut i = 0;
+            while i < 8 {
+                hit &= b[i] >> (k.wrapping_mul(SBBF_SALT[i]) >> 27);
+                i += 1;
+            }
+            (hit & 1) != 0
+        }
+    }
+
     /// Tests whether a 64-bit hash may belong to the filter (zero false negatives).
     #[inline(always)]
     #[must_use]
     pub fn contains_hash(&self, h: u64) -> bool {
-        let k = (h ^ (h >> 32)) as u32;
-        let b = &self.blocks[self.block_index(h)];
-        let mut hit = !0u32;
-        let mut i = 0;
-        while i < 8 {
-            hit &= b[i] >> (k.wrapping_mul(SBBF_SALT[i]) >> 27);
-            i += 1;
+        Self::contains_in_block(&self.blocks[self.block_index(h)], h)
+    }
+
+    /// `CHUNK = 64` MLP batch scan over flat integer keys, prefetching target 256-bit blocks
+    /// before evaluating SIMD block masks with branchless selection compaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_i64_batch<T: Copy>(
+        &self,
+        vals: &[T],
+        bm: Option<&ValidityBitmap>,
+        sel_in: Option<&[u32]>,
+        raw_len: usize,
+        seed: u64,
+        int_bounds: Option<(i64, i64)>,
+        sel_out: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        const CHUNK: usize = 64;
+        let blocks = self.blocks.as_slice();
+        let mask = self.mask;
+        let shift = self.shift;
+        if blocks.len() != mask + 1 {
+            return;
         }
-        (hit & 1) != 0
+        let bounds_u = match int_bounds {
+            Some((lo, hi)) if lo > hi => return,
+            Some((lo, hi)) => Some((lo as u64, (hi as u64).wrapping_sub(lo as u64))),
+            None => None,
+        };
+        let mut c_row = [0u32; CHUNK];
+        let mut c_hash = [0u64; CHUNK];
+        let mut c_bi = [0usize; CHUNK];
+        let mut out_buf = [0u32; CHUNK];
+
+        macro_rules! blk_idx {
+            ($h:expr) => {
+                if mask == 0 {
+                    0
+                } else {
+                    (($h >> shift) as usize) & mask
+                }
+            };
+        }
+
+        macro_rules! flush_chunk {
+            ($n_cand:expr) => {{
+                let mut out_n = 0usize;
+                for i in 0..$n_cand {
+                    let hit = Self::contains_in_block(&blocks[c_bi[i] & mask], c_hash[i]);
+                    out_buf[out_n] = c_row[i];
+                    out_n += usize::from(hit);
+                }
+                sel_out.extend_from_slice(&out_buf[..out_n]);
+            }};
+        }
+
+        if sel_in.is_none() && bm.is_none() {
+            let mut pos = 0usize;
+            while pos < raw_len {
+                let clen = (raw_len - pos).min(CHUNK);
+                let mut n_cand = 0usize;
+                if let Some((lo_u, span_u)) = bounds_u {
+                    for (j, &raw_k) in vals[pos..pos + clen].iter().enumerate() {
+                        let k = to_i64(raw_k);
+                        if (k as u64).wrapping_sub(lo_u) <= span_u {
+                            let h = hash_numeric_i64(k, seed);
+                            let bi = blk_idx!(h);
+                            prefetch_read(&blocks[bi]);
+                            c_row[n_cand] = (pos + j) as u32;
+                            c_hash[n_cand] = h;
+                            c_bi[n_cand] = bi;
+                            n_cand += 1;
+                        }
+                    }
+                } else {
+                    for (j, &raw_k) in vals[pos..pos + clen].iter().enumerate() {
+                        let h = hash_numeric_i64(to_i64(raw_k), seed);
+                        let bi = blk_idx!(h);
+                        prefetch_read(&blocks[bi]);
+                        c_row[j] = (pos + j) as u32;
+                        c_hash[j] = h;
+                        c_bi[j] = bi;
+                    }
+                    n_cand = clen;
+                }
+                flush_chunk!(n_cand);
+                pos += clen;
+            }
+            return;
+        }
+
+        let mut n_cand = 0usize;
+        macro_rules! push_row {
+            ($r:expr, $raw_k:expr) => {{
+                if bm.is_none_or(|v| v.is_valid($r)) {
+                    let k = to_i64($raw_k);
+                    if bounds_u.is_none_or(|(lo_u, span_u)| (k as u64).wrapping_sub(lo_u) <= span_u)
+                    {
+                        let h = hash_numeric_i64(k, seed);
+                        let bi = blk_idx!(h);
+                        prefetch_read(&blocks[bi]);
+                        c_row[n_cand] = $r as u32;
+                        c_hash[n_cand] = h;
+                        c_bi[n_cand] = bi;
+                        n_cand += 1;
+                        if n_cand == CHUNK {
+                            flush_chunk!(n_cand);
+                            n_cand = 0;
+                        }
+                    }
+                }
+            }};
+        }
+        match sel_in {
+            None => {
+                for (r, &raw_k) in vals[..raw_len].iter().enumerate() {
+                    push_row!(r, raw_k);
+                }
+            }
+            Some(sel) => {
+                for &r_u32 in sel {
+                    let r = r_u32 as usize;
+                    push_row!(r, vals[r]);
+                }
+            }
+        }
+        flush_chunk!(n_cand);
     }
 
     /// Merges `other` into `self` via block-wise bitwise OR.

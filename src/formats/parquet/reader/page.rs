@@ -1215,6 +1215,73 @@ pub(super) fn decode_page_values_chunk(
     Ok(())
 }
 
+/// Fast-path gather for heavily filtered batches on non-null single-page PLAIN fixed-width
+/// payload columns (`f64`/`f32`/`i64`/`u64`/`i32`/`u32`), avoiding full-batch decode + compact.
+pub(super) fn try_gather_plain_selected(
+    meta: &ColumnMeta,
+    ap: &mut ActivePage,
+    total_rows: usize,
+    sel: &[u32],
+    out_col: &mut ColumnVector<'static>,
+) -> Result<bool, ParquetError> {
+    if ap.def_bitmap.is_some() || ap.rows_remaining < total_rows {
+        return Ok(false);
+    }
+    let ActivePageValues::Plain {
+        values_start,
+        byte_pos,
+        ..
+    } = &mut ap.values
+    else {
+        return Ok(false);
+    };
+    let page_bytes = ap.page_buf.as_slice();
+    macro_rules! gather_fixed {
+        ($dst:expr, $w:literal, $conv:expr) => {{
+            let byte_len = total_rows
+                .checked_mul($w)
+                .ok_or(ParquetError::Corrupt("PLAIN gather length overflow"))?;
+            let base = *values_start + *byte_pos;
+            let end = base
+                .checked_add(byte_len)
+                .ok_or(ParquetError::Corrupt("PLAIN gather offset overflow"))?;
+            let raw = page_bytes
+                .get(base..end)
+                .ok_or(ParquetError::Corrupt("truncated PLAIN page"))?;
+            let (chunks, _) = raw.as_chunks::<$w>();
+            $dst.reserve(sel.len());
+            for &r in sel {
+                $dst.push(($conv)(chunks[r as usize]));
+            }
+            *byte_pos += byte_len;
+        }};
+    }
+    match (&mut out_col.data, meta.physical_type) {
+        (ColumnData::FlatF64(dst), PhysicalType::Double) => {
+            gather_fixed!(dst, 8, f64::from_le_bytes);
+        }
+        (ColumnData::FlatI64(dst), PhysicalType::Int64) => {
+            gather_fixed!(dst, 8, i64::from_le_bytes);
+        }
+        (ColumnData::FlatU64(dst), PhysicalType::Int64) => {
+            gather_fixed!(dst, 8, u64::from_le_bytes);
+        }
+        (ColumnData::FlatI32(dst), PhysicalType::Int32) => {
+            gather_fixed!(dst, 4, i32::from_le_bytes);
+        }
+        (ColumnData::FlatI64(dst), PhysicalType::Int32) if meta.is_uint32 => {
+            gather_fixed!(dst, 4, |c| i64::from(u32::from_le_bytes(c)));
+        }
+        (ColumnData::FlatF64(dst), PhysicalType::Float) => {
+            gather_fixed!(dst, 4, |c| f64::from(f32::from_le_bytes(c)));
+        }
+        _ => return Ok(false),
+    }
+    ap.rows_remaining -= total_rows;
+    out_col.set_arrow_validity(None);
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

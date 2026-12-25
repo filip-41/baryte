@@ -26,7 +26,8 @@ use super::super::spill::{decode_scalar_slice, encode_scalar_into};
 use super::super::unwrap_dict_type;
 use super::state::{
     GroupAggStates, build_variant_column_from_framed, extract_bool, extract_bytes, extract_f64,
-    extract_i64, extract_i128, extract_variant_framed, unpack_i64_col, unpack_i128_col,
+    extract_i64, extract_i128, extract_variant_framed, prefetch_read, prefetch_write,
+    unpack_i64_col, unpack_i128_col,
 };
 use super::{EMPTY_DIR_U64, EMPTY_GROUP_U32};
 
@@ -87,7 +88,7 @@ fn consume_dict_col(
 
 fn finalize_agg_batches(
     mut columns: Vec<ColumnVector<'static>>,
-    aggs: GroupAggStates,
+    mut aggs: GroupAggStates,
     agg_schema: &[LogicalType],
     raw_len: usize,
 ) -> Vec<OwnedBatch> {
@@ -95,8 +96,15 @@ fn finalize_agg_batches(
         return Vec::new();
     }
     if raw_len <= BATCH_SIZE {
-        for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-            columns.push(agg_col.into_column(ty.clone()));
+        if let Some(v) = aggs.fused_cs.take() {
+            let (cnt_col, sum_col) =
+                super::state::CountSumF64::into_chunk_cols(&v, agg_schema[1].clone());
+            columns.push(cnt_col);
+            columns.push(sum_col);
+        } else {
+            for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
+                columns.push(agg_col.into_column(ty.clone()));
+            }
         }
         return vec![VectorBatch::dense(columns, raw_len, 0)];
     }
@@ -122,8 +130,19 @@ fn finalize_agg_batches(
     for col in columns {
         push_col(col);
     }
-    for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-        push_col(agg_col.into_column(ty.clone()));
+    if let Some(mut v) = aggs.fused_cs.take() {
+        // Drop unused vector slack capacity before chunking so peak RSS stays bounded.
+        v.shrink_to_fit();
+        for (dst, chunk) in out_batches.iter_mut().zip(v.chunks(BATCH_SIZE)) {
+            let (cnt_col, sum_col) =
+                super::state::CountSumF64::into_chunk_cols(chunk, agg_schema[1].clone());
+            dst.columns.push(cnt_col);
+            dst.columns.push(sum_col);
+        }
+    } else {
+        for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
+            push_col(agg_col.into_column(ty.clone()));
+        }
     }
     out_batches
 }
@@ -160,7 +179,7 @@ impl Int64AggTable {
             mask: cap - 1,
             null_group: None,
             keys: Vec::new(),
-            aggs: GroupAggStates::new(ops, input_schema)?,
+            aggs: GroupAggStates::new_grouped(ops, input_schema)?,
         })
     }
 
@@ -238,6 +257,116 @@ impl Int64AggTable {
             .merge_partial_columns(&batch.columns[2..], sel, group_ids);
     }
 
+    /// `CHUNK = 64` 3-stage software-pipelined MLP probe for flat non-null integer slices:
+    /// Stage 1 hashes + prefetches `slots[slot]`, Stage 2 loads `gid` + prefetches `keys[gid]`,
+    /// Stage 3 verifies `keys[gid] == k` on fast hit and delegates empty/collision/rehash to
+    /// `get_or_insert_with_hash`.
+    fn consume_flat_i64_slice<T: Copy>(
+        &mut self,
+        vals: &[T],
+        group_ids: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        const CHUNK: usize = 64;
+        let n = vals.len();
+        let mut pos = 0usize;
+        let plain_hash = !matches!(self.key_type, LogicalType::Timestamp64 { .. })
+            && !matches!(self.key_type, LogicalType::Decimal { scale, .. } if scale != 0);
+        let mut c_key = [0i64; CHUNK];
+        let mut c_hash = [0u64; CHUNK];
+        let mut c_slot = [0usize; CHUNK];
+        let mut c_gid = [0u32; CHUNK];
+        let mut out_g = [0u32; CHUNK];
+        let mut retry_j = [0usize; CHUNK];
+        let mut retry_gid = [EMPTY_GROUP_U32; CHUNK];
+
+        while pos < n {
+            if self.slots.len() < 4096 {
+                let end = (pos + CHUNK).min(n);
+                for &raw in &vals[pos..end] {
+                    let k = to_i64(raw);
+                    let h = if plain_hash {
+                        hash_i64(k, self.seed)
+                    } else {
+                        self.hash_key(k)
+                    };
+                    group_ids.push(self.get_or_insert_with_hash(k, h));
+                }
+                pos = end;
+                continue;
+            }
+            let clen = (n - pos).min(CHUNK);
+            let (mask, seed) = (self.mask, self.seed);
+            let slots = self.slots.as_slice();
+            if plain_hash {
+                for (j, &raw) in vals[pos..pos + clen].iter().enumerate() {
+                    let k = to_i64(raw);
+                    let h = hash_i64(k, seed);
+                    let s = (h as usize) & mask;
+                    c_key[j] = k;
+                    c_hash[j] = h;
+                    c_slot[j] = s;
+                    if let Some(p) = slots.get(s) {
+                        prefetch_read(p);
+                    }
+                }
+            } else {
+                for (j, &raw) in vals[pos..pos + clen].iter().enumerate() {
+                    let k = to_i64(raw);
+                    let h = self.hash_key(k);
+                    let s = (h as usize) & mask;
+                    c_key[j] = k;
+                    c_hash[j] = h;
+                    c_slot[j] = s;
+                    if let Some(p) = slots.get(s) {
+                        prefetch_read(p);
+                    }
+                }
+            }
+            let keys = self.keys.as_slice();
+            for j in 0..clen {
+                let gid = slots[c_slot[j]];
+                c_gid[j] = gid;
+                if let Some(p) = keys.get(gid as usize) {
+                    prefetch_read(p);
+                }
+            }
+            let mut n_retry = 0usize;
+            for j in 0..clen {
+                let gid = c_gid[j];
+                let k = c_key[j];
+                if keys.get(gid as usize).copied() == Some(k) {
+                    out_g[j] = gid;
+                } else {
+                    let gid2 = if gid != EMPTY_GROUP_U32 {
+                        let g2 = slots[(c_slot[j] + 1) & mask];
+                        if let Some(p) = keys.get(g2 as usize) {
+                            prefetch_read(p);
+                        }
+                        g2
+                    } else {
+                        EMPTY_GROUP_U32
+                    };
+                    retry_j[n_retry] = j;
+                    retry_gid[n_retry] = gid2;
+                    n_retry += 1;
+                }
+            }
+            for r in 0..n_retry {
+                let j = retry_j[r];
+                let gid2 = retry_gid[r];
+                let k = c_key[j];
+                out_g[j] = if self.keys.get(gid2 as usize).copied() == Some(k) {
+                    gid2
+                } else {
+                    self.get_or_insert_with_hash(k, c_hash[j])
+                };
+            }
+            group_ids.extend_from_slice(&out_g[..clen]);
+            pos += clen;
+        }
+    }
+
     pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
         let n = batch.len();
         if n == 0 {
@@ -262,16 +391,12 @@ impl Int64AggTable {
         if sel.is_none() && col.is_fast_all_valid() {
             match &col.data {
                 ColumnData::FlatI64(vals) => {
-                    for &k in &vals[..n] {
-                        group_ids.push(self.get_or_insert(k));
-                    }
+                    self.consume_flat_i64_slice(&vals[..n], group_ids, |x| x);
                     self.aggs.update_batch(batch, group_ids);
                     return;
                 }
                 ColumnData::FlatI32(vals) => {
-                    for &k in &vals[..n] {
-                        group_ids.push(self.get_or_insert(i64::from(k)));
-                    }
+                    self.consume_flat_i64_slice(&vals[..n], group_ids, i64::from);
                     self.aggs.update_batch(batch, group_ids);
                     return;
                 }
@@ -314,22 +439,54 @@ macro_rules! impl_single_key_common {
             }
 
             fn grow(&mut self) {
+                const CHUNK: usize = 64;
                 let new_cap = (self.slots.len() * 2).max(256);
                 let new_mask = new_cap - 1;
                 // Drop old slot table before allocating the resized one to avoid peak-doubling RSS.
                 self.slots = Vec::new();
                 let mut new_slots = vec![$empty_slot; new_cap];
                 let null_gid = self.null_group;
-                for (gid, &k) in self.keys.iter().enumerate() {
-                    if null_gid == Some(gid as u32) {
-                        continue;
+                let n = self.keys.len();
+                if new_cap < 4096 {
+                    for (gid, &k) in self.keys.iter().enumerate() {
+                        if null_gid == Some(gid as u32) {
+                            continue;
+                        }
+                        let h = self.$hash_stored(k);
+                        let mut slot = (h as usize) & new_mask;
+                        while !($is_empty)(new_slots[slot]) {
+                            slot = (slot + 1) & new_mask;
+                        }
+                        new_slots[slot] = ($make_slot)(h, gid as u32);
                     }
-                    let h = self.$hash_stored(k);
-                    let mut slot = (h as usize) & new_mask;
-                    while !($is_empty)(new_slots[slot]) {
-                        slot = (slot + 1) & new_mask;
+                } else {
+                    let mut c_hash = [0u64; CHUNK];
+                    let mut c_slot = [0usize; CHUNK];
+                    let mut pos = 0usize;
+                    while pos < n {
+                        let clen = (n - pos).min(CHUNK);
+                        for (j, &k) in self.keys[pos..pos + clen].iter().enumerate() {
+                            let h = self.$hash_stored(k);
+                            let s = (h as usize) & new_mask;
+                            c_hash[j] = h;
+                            c_slot[j] = s;
+                            if let Some(p) = new_slots.get(s) {
+                                prefetch_write(p);
+                            }
+                        }
+                        for j in 0..clen {
+                            let gid = (pos + j) as u32;
+                            if null_gid == Some(gid) {
+                                continue;
+                            }
+                            let mut slot = c_slot[j];
+                            while !($is_empty)(new_slots[slot]) {
+                                slot = (slot + 1) & new_mask;
+                            }
+                            new_slots[slot] = ($make_slot)(c_hash[j], gid);
+                        }
+                        pos += clen;
                     }
-                    new_slots[slot] = ($make_slot)(h, gid as u32);
                 }
                 self.slots = new_slots;
                 self.mask = new_mask;
@@ -674,7 +831,7 @@ impl GeneralAggTable {
             hashes: Vec::new(),
             key_arena,
             str_arena: Vec::new(),
-            aggs: GroupAggStates::new(ops, input_schema)?,
+            aggs: GroupAggStates::new_grouped(ops, input_schema)?,
         })
     }
 
@@ -928,7 +1085,7 @@ impl StringAggTable {
             null_group: None,
             keys: Vec::new(),
             str_arena: Vec::new(),
-            aggs: GroupAggStates::new(ops, input_schema)?,
+            aggs: GroupAggStates::new_grouped(ops, input_schema)?,
         })
     }
 
@@ -1191,7 +1348,7 @@ fn build_partial_batch(
     aggs: GroupAggStates,
     n: usize,
 ) -> OwnedBatch {
-    let mut columns = Vec::with_capacity(1 + key_cols.len() + aggs.cols.len() * 2);
+    let mut columns = Vec::with_capacity(1 + key_cols.len() + aggs.ops.len() * 2);
     columns.push(ColumnVector::new(
         LogicalType::UInt64,
         ColumnData::FlatU64(hashes),

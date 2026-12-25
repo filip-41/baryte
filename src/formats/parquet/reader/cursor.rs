@@ -17,7 +17,7 @@ use super::metadata::{column_chunk_bounds, for_each_offset_page, pos_u64, ranges
 use super::page::{
     ActivePage, ActivePageValues, PageReadCtx, decode_dictionary_page, decode_page_values_chunk,
     gather_from_dict, open_data_page, page_encoding, page_num_rows, read_page_validity,
-    read_rle_dict_codes, skip_rows_in_page,
+    read_rle_dict_codes, skip_rows_in_page, try_gather_plain_selected,
 };
 
 #[derive(Debug, Clone)]
@@ -432,6 +432,35 @@ impl ColumnCursor {
             *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), raw_len);
         }
         gather_from_dict(dict, codes, validity, raw_len, sel, out_col)
+    }
+
+    /// Attempts a selected-row PLAIN fixed-width gather when `sel` is highly selective
+    /// (`<= 25%` surviving) and the batch fits within a single non-null PLAIN page.
+    /// Returns `Ok(true)` if the batch was decoded and compacted directly into `out_col`, or
+    /// `Ok(false)` without advancing the cursor so the caller can fall back to `decode_rows`.
+    pub(super) fn try_decode_rows_selected(
+        &mut self,
+        total_rows: usize,
+        sel: &[u32],
+        ctx: &mut PageReadCtx<'_, '_>,
+        out_col: &mut ColumnVector<'static>,
+    ) -> Result<bool, ParquetError> {
+        if total_rows == 0
+            || sel.len() * 4 > total_rows
+            || matches!(out_col.data, ColumnData::Dictionary { .. })
+        {
+            return Ok(false);
+        }
+        self.ensure_page_loaded(ctx)?;
+        let ap = self.active.as_mut().unwrap();
+        if try_gather_plain_selected(&self.meta, ap, total_rows, sel, out_col)? {
+            self.cur_row += total_rows as u64;
+            if ap.rows_remaining == 0 {
+                self.close_active_page(ctx.scratch);
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub(super) fn decode_rows(

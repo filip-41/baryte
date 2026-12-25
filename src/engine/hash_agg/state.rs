@@ -30,6 +30,44 @@ use super::super::unwrap_dict_type;
 
 pub(super) const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
+#[inline(always)]
+pub(super) fn prefetch_write<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm pstl1keep` is a non-faulting write prefetch hint with no side effects.
+    unsafe {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", not(miri)),
+        all(target_arch = "x86_64", not(miri))
+    )))]
+    let _ = ptr;
+}
+
+#[inline(always)]
+pub(super) fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: `prfm pldl1keep` is a non-faulting read prefetch hint with no side effects.
+    unsafe {
+        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) ptr, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: `_mm_prefetch` is a non-faulting prefetch hint on baseline x86_64 SSE.
+    unsafe {
+        core::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), core::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(
+        all(target_arch = "aarch64", not(miri)),
+        all(target_arch = "x86_64", not(miri))
+    )))]
+    let _ = ptr;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AggStateKind {
     Count,
@@ -682,15 +720,33 @@ impl GroupAggCol {
         group_ids: &[u32],
     ) {
         let n = group_ids.len();
+        const PREFETCH_DIST: usize = 16;
         macro_rules! update_sum_avg {
             ($col:expr, $sum:expr, $mark:expr, $is_cnt:expr, $add:expr, $extract:expr, $($flat_var:ident => $conv:expr),+) => {{
                 if sel.is_none() && $col.is_fast_all_valid() {
                     match &$col.data {
                         $(ColumnData::$flat_var(vals) => {
-                            for i in 0..n {
-                                let g = group_ids[i] as usize;
-                                $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
-                                if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
+                            if $sum.len() > 4096 {
+                                for i in 0..n {
+                                    if let Some(&pg) = group_ids.get(i + PREFETCH_DIST) {
+                                        let pg = pg as usize;
+                                        if let Some(p) = $sum.get(pg) {
+                                            prefetch_write(p);
+                                        }
+                                        if let Some(p) = $mark.get(pg) {
+                                            prefetch_write(p);
+                                        }
+                                    }
+                                    let g = group_ids[i] as usize;
+                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
+                                    if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
+                                }
+                            } else {
+                                for i in 0..n {
+                                    let g = group_ids[i] as usize;
+                                    $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
+                                    if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
+                                }
                             }
                             return;
                         })+
@@ -741,8 +797,19 @@ impl GroupAggCol {
         }
         match (op, self) {
             (AggOp::CountStar, Self::Count(counts)) => {
-                for &gid in group_ids {
-                    counts[gid as usize] += 1;
+                if counts.len() > 4096 {
+                    for i in 0..n {
+                        if let Some(&pg) = group_ids.get(i + PREFETCH_DIST)
+                            && let Some(p) = counts.get(pg as usize)
+                        {
+                            prefetch_write(p);
+                        }
+                        counts[group_ids[i] as usize] += 1;
+                    }
+                } else {
+                    for &gid in group_ids {
+                        counts[gid as usize] += 1;
+                    }
                 }
             }
             (AggOp::Count(c_idx), Self::Count(counts)) => {
@@ -915,9 +982,47 @@ fn update_minmax_bytes(
     }
 }
 
+const CS_HAS_BIT: u64 = 1u64 << 63;
+const CS_COUNT_MASK: u64 = !CS_HAS_BIT;
+
+/// Fused 16-byte AoS accumulator for `[CountStar, Sum(Float64)]` (1 cache line per group instead
+/// of 3 separate `counts`/`sum`/`has` allocations, and lower RSS).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub(super) struct CountSumF64 {
+    pub(super) count_and_has: u64,
+    pub(super) sum: f64,
+}
+
+impl CountSumF64 {
+    #[inline]
+    pub(super) fn into_chunk_cols(
+        chunk: &[Self],
+        sum_ty: LogicalType,
+    ) -> (ColumnVector<'static>, ColumnVector<'static>) {
+        let n = chunk.len();
+        let mut cnts = Vec::with_capacity(n);
+        let mut sums = Vec::with_capacity(n);
+        let mut bm: Option<ValidityBitmap> = None;
+        for (i, e) in chunk.iter().enumerate() {
+            cnts.push((e.count_and_has & CS_COUNT_MASK) as i64);
+            sums.push(e.sum);
+            if (e.count_and_has & CS_HAS_BIT) == 0 {
+                bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                    .set_null(i);
+            }
+        }
+        (
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(cnts)),
+            ColumnVector::with_validity(sum_ty, ColumnData::FlatF64(sums), bm),
+        )
+    }
+}
+
 pub(super) struct GroupAggStates {
     pub(super) ops: Vec<AggOp>,
     pub(super) cols: Vec<GroupAggCol>,
+    pub(super) fused_cs: Option<Vec<CountSumF64>>,
 }
 
 impl GroupAggStates {
@@ -929,28 +1034,82 @@ impl GroupAggStates {
         Ok(Self {
             ops: ops.to_vec(),
             cols,
+            fused_cs: None,
         })
+    }
+
+    /// Creates grouped aggregate states, fusing `[CountStar, Sum(Float64)]` into a single
+    /// 16-byte-per-group AoS buffer for 1-cache-line updates and lower peak memory.
+    pub(super) fn new_grouped(
+        ops: &[AggOp],
+        input_schema: &[LogicalType],
+    ) -> Result<Self, EngineError> {
+        if ops.len() == 2
+            && matches!(ops[0], AggOp::CountStar)
+            && let AggOp::Sum(c_idx) = ops[1]
+            && matches!(
+                agg_state_kind(ops[1], input_schema)?,
+                AggStateKind::SumAvgF64(false)
+            )
+        {
+            let _ = c_idx;
+            return Ok(Self {
+                ops: ops.to_vec(),
+                cols: Vec::new(),
+                fused_cs: Some(Vec::new()),
+            });
+        }
+        Self::new(ops, input_schema)
     }
 
     pub(super) fn from_kinds(ops: &[AggOp], kinds: &[AggStateKind]) -> Self {
         Self {
             ops: ops.to_vec(),
             cols: kinds.iter().copied().map(GroupAggCol::new).collect(),
+            fused_cs: None,
         }
     }
 
     #[inline]
     pub(super) fn push_empty_group(&mut self) {
+        if let Some(v) = &mut self.fused_cs {
+            v.push(CountSumF64 {
+                count_and_has: 0,
+                sum: 0.0,
+            });
+            return;
+        }
         for c in &mut self.cols {
             c.push_empty();
         }
     }
 
     pub(super) fn estimated_bytes(&self) -> usize {
+        if let Some(v) = &self.fused_cs {
+            return v.capacity() * core::mem::size_of::<CountSumF64>();
+        }
         self.cols.iter().map(GroupAggCol::estimated_bytes).sum()
     }
 
     pub(super) fn into_partial_columns(self) -> Vec<ColumnVector<'static>> {
+        if let Some(v) = self.fused_cs {
+            let n = v.len();
+            let (mut cnts, mut sums, mut has) = (
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+                Vec::with_capacity(n),
+            );
+            for e in v {
+                cnts.push((e.count_and_has & CS_COUNT_MASK) as i64);
+                sums.push(e.sum);
+                has.push(u64::from((e.count_and_has & CS_HAS_BIT) != 0));
+            }
+            return alloc::vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(cnts)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(sums)),
+                ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(has)),
+            ];
+        }
         let mut out = Vec::with_capacity(self.cols.len() * 2);
         for c in self.cols {
             c.into_partial_columns(&mut out);
@@ -966,6 +1125,34 @@ impl GroupAggStates {
         group_ids: &[u32],
     ) {
         let (n, mut c_pos) = (group_ids.len(), 0usize);
+        if let Some(dst) = &mut self.fused_cs {
+            if let (
+                ColumnData::FlatI64(cnts),
+                ColumnData::FlatF64(sums),
+                ColumnData::FlatU64(has),
+            ) = (&cols[0].data, &cols[1].data, &cols[2].data)
+            {
+                let prefetch = dst.len() > 4096;
+                const PD: usize = 32;
+                let lim = dst.len();
+                for i in 0..n {
+                    if prefetch
+                        && let Some(&pg) = group_ids.get(i + PD)
+                        && (pg as usize) < lim
+                    {
+                        prefetch_write(&dst[pg as usize]);
+                    }
+                    let p = sel.map_or(i, |s| s[i] as usize);
+                    let e = &mut dst[group_ids[i] as usize];
+                    e.count_and_has = e.count_and_has.wrapping_add(cnts[p] as u64);
+                    if has[p] > 0 {
+                        e.count_and_has |= CS_HAS_BIT;
+                        e.sum += sums[p];
+                    }
+                }
+            }
+            return;
+        }
         macro_rules! merge_sum {
             ($var:ident, $sum:expr, $mark:expr, $add:expr, $update_mark:expr) => {{
                 if let (ColumnData::$var(s), ColumnData::FlatU64(cnt)) =
@@ -1104,26 +1291,54 @@ impl GroupAggStates {
         let sel = batch.sel.as_deref();
         let n = group_ids.len();
 
-        // Fused fast path for `[CountStar, Sum(Float64)]` (single pass over `group_ids`).
-        if sel.is_none()
-            && self.ops.len() == 2
-            && matches!(self.ops[0], AggOp::CountStar)
-            && let AggOp::Sum(c_idx) = self.ops[1]
-            && batch.columns[c_idx].is_fast_all_valid()
-            && let ColumnData::FlatF64(vals) = &batch.columns[c_idx].data
-        {
-            let (first, rest) = self.cols.split_at_mut(1);
-            if let (GroupAggCol::Count(counts), GroupAggCol::SumF64(sum, has)) =
-                (&mut first[0], &mut rest[0])
+        if let Some(dst) = &mut self.fused_cs {
+            let AggOp::Sum(c_idx) = self.ops[1] else {
+                unreachable!("fused_cs requires [CountStar, Sum(Float64)]");
+            };
+            let col = &batch.columns[c_idx];
+            if sel.is_none()
+                && col.is_fast_all_valid()
+                && let ColumnData::FlatF64(vals) = &col.data
             {
-                for i in 0..n {
-                    let g = group_ids[i] as usize;
-                    counts[g] += 1;
-                    sum[g] += vals[i];
-                    has[g] = 1;
+                if dst.len() > 4096 {
+                    const PREFETCH_DIST: usize = 32;
+                    let lim = dst.len();
+                    let main_n = n.saturating_sub(PREFETCH_DIST);
+                    for i in 0..main_n {
+                        let pg = group_ids[i + PREFETCH_DIST] as usize;
+                        if pg < lim {
+                            prefetch_write(&dst[pg]);
+                        }
+                        let e = &mut dst[group_ids[i] as usize];
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += vals[i];
+                    }
+                    for i in main_n..n {
+                        let e = &mut dst[group_ids[i] as usize];
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += vals[i];
+                    }
+                } else {
+                    for i in 0..n {
+                        let e = &mut dst[group_ids[i] as usize];
+                        e.count_and_has = (e.count_and_has + 1) | CS_HAS_BIT;
+                        e.sum += vals[i];
+                    }
                 }
                 return;
             }
+            for i in 0..n {
+                let phys = sel.map_or(i, |s| s[i] as usize);
+                let e = &mut dst[group_ids[i] as usize];
+                e.count_and_has += 1;
+                if !col_row_is_null(col, phys)
+                    && let Some(v) = extract_f64(col, phys)
+                {
+                    e.count_and_has |= CS_HAS_BIT;
+                    e.sum += v;
+                }
+            }
+            return;
         }
 
         for (&op, agg_col) in self.ops.iter().zip(self.cols.iter_mut()) {
