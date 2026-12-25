@@ -21,8 +21,8 @@ use super::automata::{
 use super::index::{TapeBitSet, TapeIndex, decode_node_str, is_vns, push_normalized_key};
 use super::iregexp::IRegexp;
 use super::pred::{
-    XPathVal, eval_css_pred_single, eval_json_pred, eval_xpath_expr, eval_xpath_pred,
-    match_json_key, matches_node_test,
+    XPathVal, eval_css_pred_single, eval_inline_step_pred, eval_json_pred, eval_xpath_expr,
+    eval_xpath_pred, is_inline_step_pred, match_json_key, matches_node_test,
 };
 use super::{NavError, NavOptions, NavResult, NavValue};
 
@@ -182,35 +182,47 @@ fn try_automata_fast_path(
         }
         _ => return Ok(None),
     };
-    if ops.len() < 2 {
+    if ops.is_empty() {
         return Ok(None);
     }
-    let (mut axes, mut tests, mut all_desc) = (
-        Vec::with_capacity(ops.len()),
-        Vec::with_capacity(ops.len()),
-        true,
-    );
+    let dialect = plan.dialect;
+    let mut axes: Vec<NavAxis> = Vec::with_capacity(ops.len());
+    let mut tests: Vec<&NodeTest> = Vec::with_capacity(ops.len());
+    let mut step_preds: Vec<Vec<&NavPred>> = Vec::with_capacity(ops.len());
+    let (mut all_desc, mut all_elem, mut has_preds) = (true, true, false);
     for op in ops {
-        let NavOp::Step { axis, test } = op else {
-            return Ok(None);
+        let (axis, test, preds): (NavAxis, &NodeTest, &[NavPred]) = match op {
+            NavOp::Step { axis, test } => (*axis, test, &[]),
+            NavOp::StepFiltered { axis, test, preds } => (*axis, test, preds.as_slice()),
+            NavOp::Filter(pred) if !axes.is_empty() && is_inline_step_pred(pred, dialect) => {
+                has_preds = true;
+                step_preds.last_mut().unwrap().push(pred);
+                continue;
+            }
+            _ => return Ok(None),
         };
         if !matches!(axis, NavAxis::Child | NavAxis::Descendant)
             || matches!(
                 test,
                 NodeTest::Key { .. } | NodeTest::Index(_) | NodeTest::Slice { .. }
             )
+            || !preds.iter().all(|p| is_inline_step_pred(p, dialect))
         {
             return Ok(None);
         }
-        if *axis != NavAxis::Descendant {
-            all_desc = false;
-        }
-        axes.push(*axis);
+        all_desc &= axis == NavAxis::Descendant;
+        all_elem &= matches!(test, NodeTest::Element(_));
+        has_preds |= !preds.is_empty();
+        axes.push(axis);
         tests.push(test);
+        step_preds.push(preds.iter().collect());
+    }
+    if axes.is_empty() || (axes.len() == 1 && !has_preds && !all_elem) {
+        return Ok(None);
     }
     let mut out = Vec::new();
     let idx = ctx.idx;
-    if all_desc && axes.len() <= MAX_INTERVAL_STEPS {
+    if all_desc && !has_preds && !all_elem && axes.len() <= MAX_INTERVAL_STEPS {
         eval_interval_descendant_chain(
             idx,
             idx.first_content(root),
@@ -224,13 +236,20 @@ fn try_automata_fast_path(
         return Ok(Some(out));
     }
     if axes.len() <= MAX_BITPAR_STEPS {
+        let (html_mode, quirks_mode) = (ctx.html_mode, ctx.quirks_mode);
         eval_bit_parallel_chain(
             idx,
             root,
             &axes,
+            all_elem,
             &mut ctx.steps,
             ctx.max_steps,
-            |s, u| matches_node_test(idx, u, axes[s], tests[s]),
+            |s, u| {
+                matches_node_test(idx, u, axes[s], tests[s])
+                    && step_preds[s]
+                        .iter()
+                        .all(|&p| eval_inline_step_pred(idx, u, p, dialect, html_mode, quirks_mode))
+            },
             &mut out,
         )?;
         return Ok(Some(out));
@@ -925,23 +944,60 @@ fn eval_json_ops(
                 }
             }
             NavOp::JsonFilterChildren(pred) => {
-                let (mut kids_n, mut kids_p) = (Vec::new(), Vec::new());
-                for (i, &h) in cur.iter().enumerate() {
-                    kids_n.clear();
-                    kids_p.clear();
-                    let p = paths.as_deref().map(|ps| ps[i].as_str());
-                    emit_json_step(ctx.idx, h, p, &NodeTest::Any, |c, cp| {
-                        kids_n.push(c);
-                        if let Some(s) = cp {
-                            kids_p.push(s);
-                        }
-                    });
-                    for (ki, &c) in kids_n.iter().enumerate() {
-                        if eval_json_pred(ctx, c, pred)? {
-                            next_nodes.push(c);
-                            if let Some(np) = next_paths.as_mut() {
+                if let Some(cur_paths) = paths.as_deref() {
+                    let np = next_paths.as_mut().unwrap();
+                    let (mut kids_n, mut kids_p) = (Vec::new(), Vec::new());
+                    for (i, &h) in cur.iter().enumerate() {
+                        kids_n.clear();
+                        kids_p.clear();
+                        emit_json_step(
+                            ctx.idx,
+                            h,
+                            Some(cur_paths[i].as_str()),
+                            &NodeTest::Any,
+                            |c, cp| {
+                                kids_n.push(c);
+                                if let Some(s) = cp {
+                                    kids_p.push(s);
+                                }
+                            },
+                        );
+                        for (ki, &c) in kids_n.iter().enumerate() {
+                            if eval_json_pred(ctx, c, pred)? {
+                                next_nodes.push(c);
                                 np.push(core::mem::take(&mut kids_p[ki]));
                             }
+                        }
+                    }
+                } else {
+                    let nodes = ctx.idx.tape().nodes();
+                    for &h in cur.iter() {
+                        let Some(&n) = nodes.get(h as usize) else {
+                            continue;
+                        };
+                        let end = ctx.idx.node_end(h) as usize;
+                        match n.kind() {
+                            Some(NodeKind::Array) => {
+                                let mut c = h as usize + 1;
+                                while c < end {
+                                    let cid = c as u32;
+                                    if eval_json_pred(ctx, cid, pred)? {
+                                        next_nodes.push(cid);
+                                    }
+                                    c = ctx.idx.node_end(cid) as usize;
+                                }
+                            }
+                            Some(NodeKind::Object) => {
+                                let mut c = h as usize + 1;
+                                while c + 1 < end {
+                                    let v = (c + 1) as u32;
+                                    if eval_json_pred(ctx, v, pred)? {
+                                        next_nodes.push(v);
+                                    }
+                                    c = ctx.idx.node_end(v) as usize;
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -969,8 +1025,63 @@ fn eval_json_ops(
                             }
                         }
                     }
+                } else if let [b] = branches.as_slice()
+                    && let [NavOp::Step { test, .. }] = b.ops.as_slice()
+                {
+                    let tape = ctx.idx.tape();
+                    let nodes = tape.nodes();
+                    if let NodeTest::Key { name, hash16 } = test {
+                        for &root in cur.iter() {
+                            let end = ctx.idx.node_end(root) as usize;
+                            let mut i = root as usize;
+                            while i < end {
+                                ctx.charge_step()?;
+                                let n = nodes[i];
+                                match n.kind() {
+                                    Some(NodeKind::Object) => {
+                                        let obj_end = (i + n.n() as usize).min(nodes.len());
+                                        let mut c = i + 1;
+                                        while c + 1 < obj_end {
+                                            let v = (c + 1) as u32;
+                                            if match_json_key(tape, nodes[c], name, *hash16) {
+                                                next_nodes.push(v);
+                                            }
+                                            let vn = nodes[c + 1];
+                                            c = (c + 1)
+                                                + if vn.is_container() {
+                                                    vn.n() as usize
+                                                } else {
+                                                    1
+                                                };
+                                        }
+                                        i += 1;
+                                    }
+                                    Some(NodeKind::Array) if tape.is_all_scalar_array(i as u32) => {
+                                        i = (i + n.n() as usize).min(nodes.len());
+                                    }
+                                    _ => i += 1,
+                                }
+                            }
+                        }
+                    } else {
+                        for &root in cur.iter() {
+                            let end = ctx.idx.node_end(root) as usize;
+                            for (i, &n) in nodes.iter().enumerate().take(end).skip(root as usize) {
+                                ctx.charge_step()?;
+                                if n.role() == Some(NodeRole::Key)
+                                    || n.kind() == Some(NodeKind::Attr)
+                                {
+                                    continue;
+                                }
+                                emit_json_step(ctx.idx, i as u32, None, test, |c, _| {
+                                    next_nodes.push(c)
+                                });
+                            }
+                        }
+                    }
                 } else {
                     let nodes = ctx.idx.tape().nodes();
+                    let mut sub_n = Vec::with_capacity(8);
                     for &root in cur.iter() {
                         let end = ctx.idx.node_end(root) as usize;
                         for (i, &n) in nodes.iter().enumerate().take(end).skip(root as usize) {
@@ -979,9 +1090,10 @@ fn eval_json_ops(
                                 continue;
                             }
                             for b in branches {
-                                let mut sub_n = vec![i as u32];
+                                sub_n.clear();
+                                sub_n.push(i as u32);
                                 eval_json_ops(ctx, &mut sub_n, None, &b.ops)?;
-                                next_nodes.extend(sub_n);
+                                next_nodes.extend_from_slice(&sub_n);
                             }
                         }
                     }

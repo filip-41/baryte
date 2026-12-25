@@ -102,7 +102,7 @@ pub struct NameTest {
     pub ns_any: bool,
     /// Required local name (`None` matches any local name in the namespace).
     pub local: Option<String>,
-    /// Precomputed 16-bit screening hash of `local` (`0` if wildcard or case-insensitive).
+    /// Precomputed ASCII-case-folded 16-bit screening hash of `local` (`0` if wildcard).
     pub hash16: u16,
     /// ASCII case-insensitive local-name comparison (HTML elements/attributes).
     pub ascii_ci: bool,
@@ -119,8 +119,8 @@ impl NameTest {
         ascii_ci: bool,
     ) -> Self {
         let hash16 = match &local {
-            Some(l) if !ascii_ci => hash_name16(l.as_bytes()),
-            _ => 0,
+            Some(l) => hash_name16(l.as_bytes()),
+            None => 0,
         };
         Self {
             ns_uri,

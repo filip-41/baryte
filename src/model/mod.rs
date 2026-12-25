@@ -233,8 +233,9 @@ pub mod node_ns {
 /// leaving bits `40..48` for `ns_id` and bits `48..64` for `name_hash16`.
 pub(crate) const SPAN_OFFSET_MASK: u64 = (1u64 << 40) - 1;
 
-/// Computes a fast, constant-time 16-bit screening hash for an element local name, attribute
-/// local name, or object key. Always returns `1..=65535` so `0` unambiguously means unhashed.
+/// Computes a fast, constant-time ASCII-case-folded 16-bit screening hash for an element local
+/// name, attribute local name, or object key. Always returns `1..=65535` so `0` unambiguously
+/// means unhashed. Callers performing case-sensitive matching must still verify exact bytes on hit.
 #[inline(always)]
 #[must_use]
 pub const fn hash_name16(name: &[u8]) -> u16 {
@@ -242,14 +243,24 @@ pub const fn hash_name16(name: &[u8]) -> u16 {
     let h: u32 = if len == 0 {
         0x9E37_79B1
     } else if len >= 4 {
-        let a = u32::from_le_bytes([name[0], name[1], name[2], name[3]]);
-        let b = u32::from_le_bytes([name[len - 4], name[len - 3], name[len - 2], name[len - 1]]);
-        let mid = name[len >> 1] as u32;
+        let a = u32::from_le_bytes([
+            name[0].to_ascii_lowercase(),
+            name[1].to_ascii_lowercase(),
+            name[2].to_ascii_lowercase(),
+            name[3].to_ascii_lowercase(),
+        ]);
+        let b = u32::from_le_bytes([
+            name[len - 4].to_ascii_lowercase(),
+            name[len - 3].to_ascii_lowercase(),
+            name[len - 2].to_ascii_lowercase(),
+            name[len - 1].to_ascii_lowercase(),
+        ]);
+        let mid = name[len >> 1].to_ascii_lowercase() as u32;
         (a ^ b.rotate_left(11) ^ (mid << 19) ^ (len as u32)).wrapping_mul(0x9E37_79B1)
     } else {
-        let x = (name[0] as u32)
-            | ((name[len >> 1] as u32) << 8)
-            | ((name[len - 1] as u32) << 16)
+        let x = (name[0].to_ascii_lowercase() as u32)
+            | ((name[len >> 1].to_ascii_lowercase() as u32) << 8)
+            | ((name[len - 1].to_ascii_lowercase() as u32) << 16)
             | ((len as u32) << 24);
         x.wrapping_mul(0x9E37_79B1)
     };

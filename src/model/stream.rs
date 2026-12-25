@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -167,13 +168,54 @@ impl<'a, F: FnMut(StreamEvent) -> bool> StreamSink<'a, F> {
     }
 
     fn decode_str(&mut self, lo: u64, len: u32, flags: u16) -> String {
-        let raw = &self.src[lo as usize..lo as usize + len as usize];
-        if (flags & node_flags::NEEDS_DECODE) == 0 {
-            String::from_utf8_lossy(raw).into_owned()
-        } else {
-            let _ = unescape_json_string(raw, &mut self.unesc_buf);
-            String::from_utf8_lossy(&self.unesc_buf).into_owned()
+        decode_json_str(self.src, lo, len, flags, &mut self.unesc_buf)
+    }
+}
+
+#[inline]
+fn decode_json_str(src: &[u8], lo: u64, len: u32, flags: u16, unesc_buf: &mut Vec<u8>) -> String {
+    let raw = &src[lo as usize..lo as usize + len as usize];
+    if (flags & node_flags::NEEDS_DECODE) == 0 {
+        String::from_utf8_lossy(raw).into_owned()
+    } else {
+        let _ = unescape_json_string(raw, unesc_buf);
+        String::from_utf8_lossy(unesc_buf).into_owned()
+    }
+}
+
+#[inline]
+fn decode_scalar_number(raw: &[u8], flags: u16) -> ScalarValue {
+    if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
+        if !raw.is_empty() && raw.len() <= 18 {
+            let neg = raw[0] == b'-';
+            let digits = &raw[usize::from(neg)..];
+            if !digits.is_empty() {
+                let mut acc = 0i64;
+                let mut ok = true;
+                for &b in digits {
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 {
+                        ok = false;
+                        break;
+                    }
+                    acc = acc * 10 + i64::from(d);
+                }
+                if ok {
+                    return ScalarValue::Int64(if neg { -acc } else { acc });
+                }
+            }
         }
+        let s = core::str::from_utf8(raw).unwrap_or("0");
+        if let Ok(iv) = s.parse::<i64>() {
+            ScalarValue::Int64(iv)
+        } else if let Ok(iv) = s.parse::<i128>() {
+            ScalarValue::Int128(iv)
+        } else {
+            ScalarValue::Float64(s.parse::<f64>().unwrap_or(0.0))
+        }
+    } else {
+        let s = core::str::from_utf8(raw).unwrap_or("0");
+        ScalarValue::Float64(s.parse::<f64>().unwrap_or(0.0))
     }
 }
 
@@ -188,10 +230,7 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
             if parent.is_array {
                 let step = StreamPathStep::Index(parent.next_idx);
                 parent.next_idx += 1;
-                parent.last_step = Some(step.clone());
                 self.path.push(step);
-            } else {
-                parent.last_step = self.path.last().cloned();
             }
         }
         self.stack.push(Frame {
@@ -223,10 +262,7 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
             if parent.is_array {
                 let step = StreamPathStep::Index(parent.next_idx);
                 parent.next_idx += 1;
-                parent.last_step = Some(step.clone());
                 self.path.push(step);
-            } else {
-                parent.last_step = self.path.last().cloned();
             }
             true
         } else {
@@ -237,21 +273,15 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
             NodeKind::Null => ScalarValue::Null,
             NodeKind::False => ScalarValue::Bool(false),
             NodeKind::True => ScalarValue::Bool(true),
-            NodeKind::String => ScalarValue::Utf8(self.decode_str(lo, len, flags)),
+            NodeKind::String => ScalarValue::Utf8(decode_json_str(
+                self.src,
+                lo,
+                len,
+                flags,
+                &mut self.unesc_buf,
+            )),
             NodeKind::Number => {
-                let raw = &self.src[lo as usize..lo as usize + len as usize];
-                let s = core::str::from_utf8(raw).unwrap_or("0");
-                if (flags & node_flags::HAS_FRAC_OR_EXP) == 0 {
-                    if let Ok(iv) = s.parse::<i64>() {
-                        ScalarValue::Int64(iv)
-                    } else if let Ok(iv) = s.parse::<i128>() {
-                        ScalarValue::Int128(iv)
-                    } else {
-                        ScalarValue::Float64(s.parse::<f64>().unwrap_or(0.0))
-                    }
-                } else {
-                    ScalarValue::Float64(s.parse::<f64>().unwrap_or(0.0))
-                }
+                decode_scalar_number(&self.src[lo as usize..lo as usize + len as usize], flags)
             }
             _ => ScalarValue::Null,
         };
@@ -261,7 +291,10 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
             value: val,
         });
         if has_parent {
-            self.path.pop();
+            let popped = self.path.pop();
+            if let Some(parent) = self.stack.last_mut() {
+                parent.last_step = popped;
+            }
         }
         ((), act)
     }
@@ -291,10 +324,227 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
         } else {
             SinkAction::Continue
         };
-        if !self.stack.is_empty() {
-            self.path.pop();
+        if let Some(parent) = self.stack.last_mut() {
+            parent.last_step = self.path.pop();
         }
         ((), act)
+    }
+}
+
+enum FusedFrame {
+    Arr(Vec<ScalarValue>),
+    Obj {
+        fields: Vec<(Box<str>, ScalarValue)>,
+        pending_key: Option<Box<str>>,
+    },
+}
+
+/// Direct zero-DOM [`DemandSink`] reconstructing truncated [`ScalarValue`] documents without
+/// allocating intermediate [`StreamEvent`]s, path vectors, or cloned values.
+///
+/// Exact semantic equivalent of piping [`StreamSink`] into [`FusedFromStream::new`].
+pub struct FusedStreamSink<'a, F> {
+    src: &'a [u8],
+    truncate_depth: usize,
+    max_depth: usize,
+    max_nodes: usize,
+    depth: usize,
+    build_stack: Vec<FusedFrame>,
+    nodes_used: usize,
+    unesc_buf: Vec<u8>,
+    stopped_by_cb: bool,
+    error: Option<String>,
+    on_value: F,
+}
+
+impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
+    /// Creates a direct fused stream sink over `src` stripping `truncate_depth` outer containers.
+    #[must_use]
+    pub fn new(
+        src: &'a [u8],
+        truncate_depth: usize,
+        max_depth: usize,
+        max_nodes: usize,
+        on_value: F,
+    ) -> Self {
+        Self {
+            src,
+            truncate_depth,
+            max_depth,
+            max_nodes,
+            depth: 0,
+            build_stack: Vec::new(),
+            nodes_used: 0,
+            unesc_buf: Vec::new(),
+            stopped_by_cb: false,
+            error: None,
+            on_value,
+        }
+    }
+
+    /// Returns `true` if `on_value` returned `false` to stop traversal early.
+    #[inline]
+    #[must_use]
+    pub const fn stopped_by_cb(&self) -> bool {
+        self.stopped_by_cb
+    }
+
+    /// Consumes and returns any reconstruction limit error raised during streaming.
+    #[inline]
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
+    #[inline]
+    fn decode_boxed_str(&mut self, lo: u64, len: u32, flags: u16) -> Box<str> {
+        let raw = &self.src[lo as usize..lo as usize + len as usize];
+        if (flags & node_flags::NEEDS_DECODE) == 0
+            && let Ok(s) = core::str::from_utf8(raw)
+        {
+            return Box::from(s);
+        }
+        decode_json_str(self.src, lo, len, flags, &mut self.unesc_buf).into_boxed_str()
+    }
+
+    #[inline]
+    fn attach_to_parent(&mut self, val: ScalarValue) -> SinkAction {
+        let Some(frame) = self.build_stack.last_mut() else {
+            self.nodes_used = 0;
+            if !(self.on_value)(val) {
+                self.stopped_by_cb = true;
+                return SinkAction::Stop;
+            }
+            return SinkAction::Continue;
+        };
+        match frame {
+            FusedFrame::Arr(arr) => {
+                if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
+                    self.error = Some(String::from("fromstream memory/node limit exceeded"));
+                    return SinkAction::Abort;
+                }
+                self.nodes_used += 1;
+                arr.push(val);
+            }
+            FusedFrame::Obj {
+                fields,
+                pending_key,
+            } => {
+                let key = pending_key.take().unwrap_or_default();
+                if let Some((_, existing)) = fields.iter_mut().find(|(fk, _)| *fk == key) {
+                    *existing = val;
+                } else {
+                    if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
+                        self.error = Some(String::from("fromstream memory/node limit exceeded"));
+                        return SinkAction::Abort;
+                    }
+                    self.nodes_used += 1;
+                    fields.push((key, val));
+                }
+            }
+        }
+        SinkAction::Continue
+    }
+}
+
+impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
+    type Regs = ();
+    fn init_regs(&mut self) {}
+    fn finish_regs(&mut self, _: ()) {}
+
+    fn on_open(&mut self, _: (), _lo: u64, kind: NodeKind, _role: NodeRole) -> ((), SinkAction) {
+        if self.depth >= self.truncate_depth {
+            let rel = self.depth - self.truncate_depth;
+            if rel > self.max_depth {
+                self.error = Some(String::from("fromstream depth limit exceeded"));
+                return ((), SinkAction::Abort);
+            }
+            self.build_stack.push(if kind == NodeKind::Array {
+                FusedFrame::Arr(Vec::new())
+            } else {
+                FusedFrame::Obj {
+                    fields: Vec::new(),
+                    pending_key: None,
+                }
+            });
+        }
+        self.depth += 1;
+        ((), SinkAction::Continue)
+    }
+
+    fn on_scalar(
+        &mut self,
+        _: (),
+        lo: u64,
+        len: u32,
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+    ) -> ((), SinkAction) {
+        if role == NodeRole::Key {
+            if self.depth > self.truncate_depth {
+                let k = self.decode_boxed_str(lo, len, flags);
+                if let Some(FusedFrame::Obj { pending_key, .. }) = self.build_stack.last_mut() {
+                    *pending_key = Some(k);
+                }
+            }
+            return ((), SinkAction::Continue);
+        }
+        if self.truncate_depth > 0 && self.depth <= self.truncate_depth {
+            return ((), SinkAction::Continue);
+        }
+        if self.depth - self.truncate_depth > self.max_depth {
+            self.error = Some(String::from("fromstream depth limit exceeded"));
+            return ((), SinkAction::Abort);
+        }
+        let val = match kind {
+            NodeKind::Null => ScalarValue::Null,
+            NodeKind::False => ScalarValue::Bool(false),
+            NodeKind::True => ScalarValue::Bool(true),
+            NodeKind::String => ScalarValue::Utf8(decode_json_str(
+                self.src,
+                lo,
+                len,
+                flags,
+                &mut self.unesc_buf,
+            )),
+            NodeKind::Number => {
+                decode_scalar_number(&self.src[lo as usize..lo as usize + len as usize], flags)
+            }
+            _ => ScalarValue::Null,
+        };
+        ((), self.attach_to_parent(val))
+    }
+
+    fn on_close(&mut self, _: (), _close_off: u64, _kind: NodeKind) -> ((), SinkAction) {
+        self.depth = self.depth.saturating_sub(1);
+        if self.depth < self.truncate_depth {
+            return ((), SinkAction::Continue);
+        }
+        let Some(frame) = self.build_stack.pop() else {
+            return ((), SinkAction::Continue);
+        };
+        let (val, is_empty) = match frame {
+            FusedFrame::Arr(v) => {
+                let empty = v.is_empty();
+                (ScalarValue::List(v), empty)
+            }
+            FusedFrame::Obj { fields, .. } => {
+                let empty = fields.is_empty();
+                (ScalarValue::Struct(fields), empty)
+            }
+        };
+        if self.depth == self.truncate_depth {
+            self.nodes_used = 0;
+            if is_empty && self.truncate_depth > 0 {
+                return ((), SinkAction::Continue);
+            }
+            if !(self.on_value)(val) {
+                self.stopped_by_cb = true;
+                return ((), SinkAction::Stop);
+            }
+            return ((), SinkAction::Continue);
+        }
+        ((), self.attach_to_parent(val))
     }
 }
 

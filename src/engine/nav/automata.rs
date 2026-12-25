@@ -64,12 +64,14 @@ where
     Ok(())
 }
 
-/// 2. Bit-Parallel ASTA: mixed `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips.
+/// 2. Bit-Parallel ASTA: mixed `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips,
+///    attribute-slot jumps (`first_content`), and leaf-element fast skipping when `all_elem`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bit_parallel_chain<F>(
     idx: &TapeIndex<'_, '_>,
     root: u32,
     axes: &[NavAxis],
+    all_elem: bool,
     steps: &mut usize,
     max_steps: usize,
     mut matches_step: F,
@@ -109,12 +111,32 @@ where
             }
         }
         let active = child_m | desc_m;
-        let (node, node_end) = (nodes[i], idx.node_end(i as u32) as usize);
+        let node = nodes[i];
+        let node_end = if node.is_container() {
+            (i + node.n() as usize).min(nodes.len())
+        } else {
+            i + 1
+        };
         if active == 0 {
             i = node_end;
             continue;
         }
-        if node.role() == Some(NodeRole::Key) || node.kind() == Some(NodeKind::Attr) {
+        if all_elem {
+            if node.kind() != Some(NodeKind::Element) {
+                if node.is_container() {
+                    if desc_m == 0 {
+                        i = node_end;
+                    } else {
+                        stack.push((node_end, child_m, desc_m));
+                        child_m = 0;
+                        i = idx.first_content(i as u32) as usize;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        } else if node.role() == Some(NodeRole::Key) || node.kind() == Some(NodeKind::Attr) {
             i += 1;
             continue;
         }
@@ -140,10 +162,17 @@ where
                 i = node_end;
                 continue;
             }
+            let fc = idx.first_content(i as u32) as usize;
+            if fc >= node_end
+                || (all_elem && fc + 1 == node_end && nodes[fc].kind() != Some(NodeKind::Element))
+            {
+                i = node_end;
+                continue;
+            }
             stack.push((node_end, child_m, desc_m));
             child_m = next_c;
             desc_m = next_d;
-            i = idx.first_content(i as u32) as usize;
+            i = fc;
         } else {
             i += 1;
         }

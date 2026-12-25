@@ -251,7 +251,7 @@ impl MemberGaps {
             }
             let slot = self.slots.get_unchecked(m).assume_init();
             let n = slot.len() as usize;
-            if n == 0 || n > GAP_MAX || rec_end.offset_from(p) <= n as isize {
+            if n.wrapping_sub(1) >= GAP_MAX || rec_end.offset_from(p) <= n as isize {
                 return None;
             }
             let e = gap_base.add(slot.lo());
@@ -261,6 +261,45 @@ impl MemberGaps {
                 }
                 let key_lo = p.offset_from(rec_base) as u64 + slot.key_off();
                 return Some((p.add(n), key_lo, slot.key_len(), slot.has_newline()));
+            }
+        }
+        None
+    }
+
+    /// Specialized gap matcher for `ValidateSink` (`S::IS_NOOP`): skips `rec_base`, `key_lo`,
+    /// and `key_len`, returning `(val_ptr, first_val_byte, has_newline)` on hit.
+    #[inline(always)]
+    pub(super) unsafe fn match_slot_validate<T: ParserTier>(
+        &mut self,
+        m: usize,
+        p: *const u8,
+        rec_end: *const u8,
+        gap_base: *const u8,
+    ) -> Option<(*const u8, u8, bool)> {
+        // SAFETY: Caller guarantees `gap_base <= p <= rec_end <= gap_end`, `m < GAP_TOTAL`
+        // belongs to a live row, and `learn_or_retire` guarantees `gap_base + slot.lo` has
+        // `>= GAP_MAX` readable bytes. Because `rec_end <= gap_end`, checking
+        // `rec_end - p > GAP_MAX` simultaneously guards the 64 B SIMD load (`gap_end - p > 64`)
+        // and guarantees `p.add(n) < rec_end` for every `n in 1..=GAP_MAX`.
+        unsafe {
+            if rec_end.offset_from(p) <= GAP_MAX as isize {
+                return None;
+            }
+            let slot = self.slots.get_unchecked(m).assume_init();
+            let n = slot.len() as usize;
+            if n.wrapping_sub(1) >= GAP_MAX {
+                return None;
+            }
+            let e = gap_base.add(slot.lo());
+            if T::Kernel::eq_bytes_up_to_64(p, e, n) {
+                let vp = p.add(n);
+                let vb = *vp;
+                if vb > b' ' {
+                    if slot.had_miss() {
+                        self.slots.get_unchecked_mut(m).write(slot.clear_miss());
+                    }
+                    return Some((vp, vb, slot.has_newline()));
+                }
             }
         }
         None

@@ -13,29 +13,71 @@ use super::super::eval::{EvalCtx, eval_plan_from, eval_relative_has_contains};
 use super::super::index::{ElementView, TapeIndex, attr_ns_uri, is_vns};
 use super::{elem_allows_html_ci, matches_node_test};
 
-/// HTML Living Standard §4.16.3: 46 HTML attribute names matching ASCII case-insensitively.
-const HTML_CI_ATTRS_PACKED: &[u8] = b"|accept|accept-charset|align|alink|axis|bgcolor|charset|checked|clear|codetype|color|compact|declare|defer|dir|direction|disabled|enctype|face|frame|hreflang|http-equiv|lang|language|link|media|method|multiple|nohref|noresize|noshade|nowrap|readonly|rel|rev|rules|scope|scrolling|selected|shape|target|text|type|valign|valuetype|vlink|";
+/// HTML Living Standard §4.16.3: 46 HTML attribute names matching ASCII case-insensitively
+/// (strictly sorted in ASCII lexicographical order for O(log 46) binary search).
+const HTML_CI_ATTRS: [&[u8]; 46] = [
+    b"accept",
+    b"accept-charset",
+    b"align",
+    b"alink",
+    b"axis",
+    b"bgcolor",
+    b"charset",
+    b"checked",
+    b"clear",
+    b"codetype",
+    b"color",
+    b"compact",
+    b"declare",
+    b"defer",
+    b"dir",
+    b"direction",
+    b"disabled",
+    b"enctype",
+    b"face",
+    b"frame",
+    b"hreflang",
+    b"http-equiv",
+    b"lang",
+    b"language",
+    b"link",
+    b"media",
+    b"method",
+    b"multiple",
+    b"nohref",
+    b"noresize",
+    b"noshade",
+    b"nowrap",
+    b"readonly",
+    b"rel",
+    b"rev",
+    b"rules",
+    b"scope",
+    b"scrolling",
+    b"selected",
+    b"shape",
+    b"target",
+    b"text",
+    b"type",
+    b"valign",
+    b"valuetype",
+    b"vlink",
+];
 
 #[inline(always)]
-const fn html_ci_hash6(s: &[u8], start: usize, end: usize) -> u32 {
-    let len = end - start;
+const fn html_ci_hash6(s: &[u8]) -> u32 {
+    let len = s.len();
     if len == 0 {
         return 0;
     }
-    let (a, b) = ((s[start] | 0x20) as u32, (s[end - 1] | 0x20) as u32);
+    let (a, b) = ((s[0] | 0x20) as u32, (s[len - 1] | 0x20) as u32);
     (a.wrapping_mul(31) ^ b.wrapping_mul(17) ^ (len as u32).wrapping_mul(7)) & 63
 }
 
 const HTML_CI_ATTR_MASK: u64 = {
-    let (mut mask, mut i) = (0u64, 1usize);
-    while i < HTML_CI_ATTRS_PACKED.len() {
-        let start = i;
-        while i < HTML_CI_ATTRS_PACKED.len() && HTML_CI_ATTRS_PACKED[i] != b'|' {
-            i += 1;
-        }
-        if i > start {
-            mask |= 1u64 << html_ci_hash6(HTML_CI_ATTRS_PACKED, start, i);
-        }
+    let (mut mask, mut i) = (0u64, 0usize);
+    while i < HTML_CI_ATTRS.len() {
+        mask |= 1u64 << html_ci_hash6(HTML_CI_ATTRS[i]);
         i += 1;
     }
     mask
@@ -43,22 +85,18 @@ const HTML_CI_ATTR_MASK: u64 = {
 
 #[inline]
 pub(crate) fn is_html_ci_attr(name: &[u8]) -> bool {
-    if !(3..=14).contains(&name.len())
-        || (HTML_CI_ATTR_MASK & (1u64 << html_ci_hash6(name, 0, name.len()))) == 0
-    {
+    let len = name.len();
+    if !(3..=14).contains(&len) || (HTML_CI_ATTR_MASK & (1u64 << html_ci_hash6(name))) == 0 {
         return false;
     }
-    let mut pat = [b'|'; 16];
-    for (dst, &b) in pat[1..=name.len()].iter_mut().zip(name) {
+    let mut lower = [0u8; 14];
+    for (dst, &b) in lower[..len].iter_mut().zip(name) {
         *dst = b.to_ascii_lowercase();
     }
-    let needle = &pat[..name.len() + 2];
-    HTML_CI_ATTRS_PACKED
-        .windows(needle.len())
-        .any(|w| w == needle)
+    HTML_CI_ATTRS.binary_search(&&lower[..len]).is_ok()
 }
 
-fn eval_simple_attr(
+pub(crate) fn eval_simple_attr(
     idx: &TapeIndex<'_, '_>,
     handle: u32,
     attr: &[u8],
@@ -119,20 +157,11 @@ pub(crate) fn eval_attr_match(
     };
     let is_html = allow_html_fold && elem_allows_html_ci(elem, html_mode);
     let fold_name = is_html && !nt.ns_any && nt.ns_uri.is_none();
-    let fold_val = match case {
-        AttrCase::Sensitive => false,
-        AttrCase::Insensitive => true,
-        AttrCase::HtmlAuto => is_html && is_html_ci_attr(name.as_bytes()),
-    };
     let fc = tape.first_content(handle);
     let mut cur = handle as usize + 2;
     while cur + 1 < fc {
         let (k_node, v_node) = (nodes[cur], nodes[cur + 1]);
-        if !fold_name
-            && nt.hash16 != 0
-            && k_node.name_hash16() != 0
-            && k_node.name_hash16() != nt.hash16
-        {
+        if nt.hash16 != 0 && k_node.name_hash16() != 0 && k_node.name_hash16() != nt.hash16 {
             cur += 2;
             continue;
         }
@@ -148,15 +177,23 @@ pub(crate) fn eval_attr_match(
                     None => attr_ns_uri(tape, handle, (cur + 1) as u32).is_empty(),
                     Some(u) => attr_ns_uri(tape, handle, (cur + 1) as u32) == u.as_bytes(),
                 })
-            && (op == AttrOp::Exists
-                || match_attr_value(
-                    tape.raw_bytes(v_node).unwrap_or(b""),
-                    want.as_bytes(),
-                    op,
-                    fold_val,
-                ))
         {
-            return true;
+            if op == AttrOp::Exists {
+                return true;
+            }
+            let fold_val = match case {
+                AttrCase::Sensitive => false,
+                AttrCase::Insensitive => true,
+                AttrCase::HtmlAuto => is_html && is_html_ci_attr(name.as_bytes()),
+            };
+            if match_attr_value(
+                tape.raw_bytes(v_node).unwrap_or(b""),
+                want.as_bytes(),
+                op,
+                fold_val,
+            ) {
+                return true;
+            }
         }
         cur += 2;
     }

@@ -6,30 +6,46 @@ use alloc::borrow::Cow;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::ir::nav::{JsonPathFunc, NavCmpOp, NavPred};
+use crate::ir::nav::{JsonPathFunc, NavCmpOp, NavOp, NavPred, NodeTest};
 use crate::model::{Node, NodeKind, TreeTape, node_flags};
 
 use super::super::NavError;
 use super::super::eval::{EvalCtx, eval_plan_from};
-use super::super::index::decode_node_str;
+use super::super::index::{TapeIndex, decode_node_str};
 use super::super::iregexp::IRegexp;
 
 const MAX_IREGEXP_CACHE: usize = 256;
 
 #[derive(Debug, Clone)]
-enum JsonVal {
+enum JsonVal<'a> {
     Nothing,
     Null,
     Bool(bool),
     Int(i64),
     Float(f64),
-    Str(String),
+    Str(Cow<'a, str>),
     NodeRef(u32),
     Nodes(Vec<u32>),
 }
 
-impl JsonVal {
-    fn from_tape(tape: &TreeTape<'_>, idx: u32) -> Self {
+#[inline]
+fn parse_small_uint(b: &[u8]) -> Option<i64> {
+    if b.is_empty() || b.len() > 18 {
+        return None;
+    }
+    let mut acc = 0i64;
+    for &c in b {
+        let d = c.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + i64::from(d);
+    }
+    Some(acc)
+}
+
+impl<'a> JsonVal<'a> {
+    fn from_tape(tape: &'a TreeTape<'_>, idx: u32) -> Self {
         let Some(&n) = tape.nodes().get(idx as usize) else {
             return Self::Nothing;
         };
@@ -47,16 +63,21 @@ impl JsonVal {
             }
             Some(NodeKind::Float) => Self::Float(f64::from_bits(n.lo())),
             Some(NodeKind::Number) => {
-                let s = core::str::from_utf8(tape.raw_bytes(n).unwrap_or(b"")).unwrap_or("");
-                if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0
-                    && let Ok(i) = s.parse::<i64>()
-                {
-                    Self::Int(i)
-                } else {
-                    s.parse::<f64>().map_or(Self::Nothing, Self::Float)
+                let raw = tape.raw_bytes(n).unwrap_or(b"");
+                if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
+                    if let Some(i) = parse_small_uint(raw) {
+                        return Self::Int(i);
+                    }
+                    let s = core::str::from_utf8(raw).unwrap_or("");
+                    if let Ok(i) = s.parse::<i64>() {
+                        return Self::Int(i);
+                    }
+                    return s.parse::<f64>().map_or(Self::Nothing, Self::Float);
                 }
+                let s = core::str::from_utf8(raw).unwrap_or("");
+                s.parse::<f64>().map_or(Self::Nothing, Self::Float)
             }
-            Some(NodeKind::String) => Self::Str(decode_node_str(tape, n).into_owned()),
+            Some(NodeKind::String) => Self::Str(decode_node_str(tape, n)),
             _ => Self::NodeRef(idx),
         }
     }
@@ -68,6 +89,96 @@ impl JsonVal {
             _ => None,
         }
     }
+}
+
+/// Zero-alloc fast evaluator for singular JSONPath chains (`[Root?, (Step(Key) | Step(Index))+]`).
+/// Returns `None` if `ops` uses any other operator; returns `Some(Some(h))` on a unique hit and
+/// `Some(None)` when absent or duplicated (matching `ns.len() == 1`).
+#[inline]
+fn eval_singular_fast(
+    idx: &TapeIndex<'_, '_>,
+    start: u32,
+    ops: &[NavOp],
+    require_unique: bool,
+) -> Option<Option<u32>> {
+    let tape = idx.tape();
+    let nodes = tape.nodes();
+    let mut cur = start;
+    for op in ops {
+        match op {
+            NavOp::Root => cur = 0,
+            NavOp::Step {
+                test: NodeTest::Key { name, hash16 },
+                ..
+            } => {
+                let Some(&n) = nodes.get(cur as usize) else {
+                    return Some(None);
+                };
+                if n.kind() != Some(NodeKind::Object) {
+                    return Some(None);
+                }
+                let end = (cur as usize + n.n() as usize).min(nodes.len());
+                let mut c = cur as usize + 1;
+                let mut hit = None;
+                while c + 1 < end {
+                    let v = (c + 1) as u32;
+                    if match_json_key(tape, nodes[c], name, *hash16) {
+                        if hit.is_some() {
+                            return Some(None);
+                        }
+                        hit = Some(v);
+                        if !require_unique {
+                            break;
+                        }
+                    }
+                    let vn = nodes[c + 1];
+                    c = (c + 1)
+                        + if vn.is_container() {
+                            vn.n() as usize
+                        } else {
+                            1
+                        };
+                }
+                let Some(next) = hit else {
+                    return Some(None);
+                };
+                cur = next;
+            }
+            NavOp::Step {
+                test: NodeTest::Index(k),
+                ..
+            } => {
+                let Some(&n) = nodes.get(cur as usize) else {
+                    return Some(None);
+                };
+                if n.kind() != Some(NodeKind::Array) {
+                    return Some(None);
+                }
+                let len = tape.container_len(cur).unwrap_or(0) as i64;
+                let norm = if *k >= 0 { *k } else { len + *k };
+                if norm < 0 || norm >= len {
+                    return Some(None);
+                }
+                let target = norm as usize;
+                if tape.is_all_scalar_array(cur) {
+                    cur = cur + 1 + target as u32;
+                } else {
+                    let mut c = cur as usize + 1;
+                    for _ in 0..target {
+                        let cn = nodes[c];
+                        c += if cn.is_container() {
+                            cn.n() as usize
+                        } else {
+                            1
+                        };
+                    }
+                    cur = c as u32;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(Some(cur))
 }
 
 pub(crate) fn eval_json_pred(
@@ -82,10 +193,16 @@ pub(crate) fn eval_json_pred(
         NavPred::And(l, r) => Ok(eval_json_pred(ctx, node, l)? && eval_json_pred(ctx, node, r)?),
         NavPred::Or(l, r) => Ok(eval_json_pred(ctx, node, l)? || eval_json_pred(ctx, node, r)?),
         NavPred::CmpJson(op, l, r) => {
-            let (lv, rv) = (eval_json_val(ctx, node, l)?, eval_json_val(ctx, node, r)?);
+            let lv = eval_json_val(ctx, node, l)?;
+            let rv = eval_json_val(ctx, node, r)?;
             Ok(cmp_json(ctx.idx.tape(), *op, &lv, &rv))
         }
-        NavPred::Query { plan, .. } => Ok(!eval_plan_from(ctx, &[node], plan)?.is_empty()),
+        NavPred::Query { plan, .. } => {
+            if let Some(hit) = eval_singular_fast(ctx.idx, node, &plan.ops, false) {
+                return Ok(hit.is_some());
+            }
+            Ok(!eval_plan_from(ctx, &[node], plan)?.is_empty())
+        }
         NavPred::IRegexpMatch {
             input,
             pattern,
@@ -152,19 +269,25 @@ fn eval_json_nodes(
     }
 }
 
-fn eval_json_val(
-    ctx: &mut EvalCtx<'_, '_>,
+fn eval_json_val<'a, 'ctx: 'a, 'p: 'a>(
+    ctx: &mut EvalCtx<'ctx, '_>,
     node: u32,
-    expr: &NavPred,
-) -> Result<JsonVal, NavError> {
+    expr: &'p NavPred,
+) -> Result<JsonVal<'a>, NavError> {
     ctx.charge_step()?;
     match expr {
         NavPred::Null => Ok(JsonVal::Null),
         NavPred::Bool(b) => Ok(JsonVal::Bool(*b)),
         NavPred::Int(i) => Ok(JsonVal::Int(*i)),
         NavPred::Number(f) => Ok(JsonVal::Float(*f)),
-        NavPred::String(s) => Ok(JsonVal::Str(s.clone())),
+        NavPred::String(s) => Ok(JsonVal::Str(Cow::Borrowed(s.as_str()))),
         NavPred::Query { plan, singular } => {
+            if *singular && let Some(hit) = eval_singular_fast(ctx.idx, node, &plan.ops, true) {
+                return Ok(match hit {
+                    Some(h) => JsonVal::from_tape(ctx.idx.tape(), h),
+                    None => JsonVal::Nothing,
+                });
+            }
             let ns = eval_plan_from(ctx, &[node], plan)?;
             Ok(if *singular {
                 if ns.len() == 1 {
@@ -203,7 +326,7 @@ fn eval_json_val(
     }
 }
 
-fn cmp_json(tape: &TreeTape<'_>, op: NavCmpOp, l: &JsonVal, r: &JsonVal) -> bool {
+fn cmp_json(tape: &TreeTape<'_>, op: NavCmpOp, l: &JsonVal<'_>, r: &JsonVal<'_>) -> bool {
     match op {
         NavCmpOp::Eq => json_eq(tape, l, r),
         NavCmpOp::Ne => !json_eq(tape, l, r),
@@ -214,7 +337,7 @@ fn cmp_json(tape: &TreeTape<'_>, op: NavCmpOp, l: &JsonVal, r: &JsonVal) -> bool
     }
 }
 
-fn json_lt(l: &JsonVal, r: &JsonVal) -> bool {
+fn json_lt(l: &JsonVal<'_>, r: &JsonVal<'_>) -> bool {
     match (l, r) {
         (JsonVal::Int(a), JsonVal::Int(b)) => a < b,
         (JsonVal::Str(a), JsonVal::Str(b)) => a < b,
@@ -222,7 +345,7 @@ fn json_lt(l: &JsonVal, r: &JsonVal) -> bool {
     }
 }
 
-fn json_eq(tape: &TreeTape<'_>, l: &JsonVal, r: &JsonVal) -> bool {
+fn json_eq(tape: &TreeTape<'_>, l: &JsonVal<'_>, r: &JsonVal<'_>) -> bool {
     match (l, r) {
         (JsonVal::Nothing, JsonVal::Nothing) | (JsonVal::Null, JsonVal::Null) => true,
         (JsonVal::Bool(a), JsonVal::Bool(b)) => a == b,

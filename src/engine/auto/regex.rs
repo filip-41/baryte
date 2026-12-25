@@ -16,7 +16,7 @@ use regex_automata::nfa::thompson::{
     pikevm::{self, PikeVM},
 };
 use regex_automata::util::{captures::Captures, prefilter::Prefilter, syntax};
-use regex_automata::{Anchored, Input, MatchKind, PatternID};
+use regex_automata::{Anchored, Input, MatchKind, PatternID, Span};
 
 use crate::ir::auto::{
     DEFAULT_GROK_MAX_DEPTH, DEFAULT_GROK_MAX_OUTPUT_BYTES, ExpandedGrok, GrokCapture, GrokError,
@@ -192,8 +192,115 @@ pub struct CompiledRegex {
     onepass: Option<onepass::DFA>,
     pikevm: PikeVM,
     prefilter: Option<Prefilter>,
+    inner_prefilter: Option<Prefilter>,
     backend: RegexBackendKind,
     capture_backend: CaptureBackendKind,
+}
+
+/// Conservatively extracts the longest required ASCII byte literal (`>= 3` bytes, no `\n`) from
+/// a top-level concatenation in `pattern` (returning `None` on top-level alternation, flags, or
+/// case-insensitive mode). Used to accelerate [`CompiledRegex::count_matching_lines`].
+fn extract_required_inner_literal(pattern: &str, o: &RegexOptions) -> Option<Prefilter> {
+    if o.case_insensitive || pattern.len() < 3 {
+        return None;
+    }
+    let b = pattern.as_bytes();
+    let (mut i, mut cur, mut best) = (0usize, Vec::new(), Vec::new());
+    let flush = |cur: &mut Vec<u8>, best: &mut Vec<u8>| {
+        if cur.len() > best.len() {
+            best.clear();
+            best.extend_from_slice(cur);
+        }
+        cur.clear();
+    };
+    let skip_class = |b: &[u8], i: &mut usize| -> bool {
+        *i += 1;
+        *i += usize::from(b.get(*i) == Some(&b'^'));
+        *i += usize::from(b.get(*i) == Some(&b']'));
+        while *i < b.len() && b[*i] != b']' {
+            if b[*i] == b'\\' {
+                *i += 2;
+            } else if b[*i] == b'[' {
+                return false;
+            } else {
+                *i += 1;
+            }
+        }
+        *i += 1;
+        true
+    };
+    while i < b.len() {
+        match b[i] {
+            b'|' => return None,
+            b'(' => {
+                if b.get(i + 1) == Some(&b'?') {
+                    return None;
+                }
+                flush(&mut cur, &mut best);
+                let mut depth = 1usize;
+                i += 1;
+                while i < b.len() && depth > 0 {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'[' if !skip_class(b, &mut i) => return None,
+                        b'(' if b.get(i + 1) == Some(&b'?') => return None,
+                        b'(' => (depth += 1, i += 1).0,
+                        b')' => (depth -= 1, i += 1).0,
+                        _ => i += 1,
+                    }
+                }
+            }
+            b'[' => {
+                flush(&mut cur, &mut best);
+                if !skip_class(b, &mut i) {
+                    return None;
+                }
+            }
+            b'?' | b'*' => {
+                cur.pop();
+                flush(&mut cur, &mut best);
+                i += 1;
+            }
+            b'{' => {
+                if matches!(b.get(i + 1), Some(b'0' | b',')) {
+                    cur.pop();
+                }
+                flush(&mut cur, &mut best);
+                while i < b.len() && b[i] != b'}' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            b'+' | b'^' | b'$' | b'.' | b')' | b']' => {
+                flush(&mut cur, &mut best);
+                i += 1;
+            }
+            b'\\' => {
+                let Some(&esc) = b.get(i + 1) else {
+                    break;
+                };
+                if esc == b'Q' {
+                    return None;
+                }
+                if esc.is_ascii_punctuation() || esc == b' ' {
+                    cur.push(esc);
+                } else {
+                    flush(&mut cur, &mut best);
+                }
+                i += 2;
+            }
+            c if (0x20..=0x7E).contains(&c) => {
+                cur.push(c);
+                i += 1;
+            }
+            _ => {
+                flush(&mut cur, &mut best);
+                i += 1;
+            }
+        }
+    }
+    flush(&mut cur, &mut best);
+    (best.len() >= 3).then(|| Prefilter::new(MatchKind::LeftmostFirst, &[best.as_slice()]))?
 }
 
 fn regex_owner_hash(pattern: &str, o: &RegexOptions, is_iregexp: bool) -> u64 {
@@ -284,6 +391,7 @@ impl CompiledRegex {
         let hir =
             syntax::parse_with(pattern, &sc).map_err(|e| RegexError::Syntax(e.to_string()))?;
         let pre = Prefilter::from_hir_prefix(MatchKind::LeftmostFirst, &hir);
+        let inner_prefilter = extract_required_inner_literal(pattern, o);
         let nc = thompson::Config::new()
             .utf8(true)
             .nfa_size_limit(Some(o.nfa_size_limit));
@@ -332,6 +440,7 @@ impl CompiledRegex {
             onepass,
             pikevm,
             prefilter: pre,
+            inner_prefilter,
             backend,
             capture_backend,
         })
@@ -451,6 +560,46 @@ impl CompiledRegex {
             |()| self.pikevm.is_match(self.pv_cache(sc), inp),
             |m| m.is_some(),
         )
+    }
+
+    /// Counts `\n`-delimited lines in `buf` matching this regex with exact parity against
+    /// line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
+    /// candidate lines (`memrchr`/`memchr` for line bounds only on prefilter hits).
+    pub fn count_matching_lines(&self, buf: &[u8], scratch: &mut RegexScratch) -> usize {
+        if buf.is_empty() {
+            return 0;
+        }
+        let pre = self.inner_prefilter.as_ref().or(self.prefilter.as_ref());
+        if let Some(pre) = pre
+            && !self.is_match(b"", scratch)
+        {
+            let mut count = 0usize;
+            let mut pos = 0usize;
+            while pos < buf.len() {
+                let Some(span) = pre.find(buf, Span::from(pos..buf.len())) else {
+                    break;
+                };
+                let line_start =
+                    memchr::memrchr(b'\n', &buf[pos..span.start]).map_or(pos, |r| pos + r + 1);
+                let line_end =
+                    memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
+                if self.is_match(&buf[line_start..line_end], scratch) {
+                    count += 1;
+                }
+                pos = (line_end + 1).min(buf.len());
+            }
+            return count;
+        }
+        let mut count = 0usize;
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
+            if self.is_match(&buf[pos..nl], scratch) {
+                count += 1;
+            }
+            pos = (nl + 1).min(buf.len());
+        }
+        count
     }
 
     /// Returns `true` if the pattern matches the entire `hay` (`0..hay.len()`).
@@ -794,5 +943,68 @@ impl CompiledGrok {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line_by_line_count(re: &CompiledRegex, buf: &[u8]) -> usize {
+        let mut sc = re.new_scratch();
+        let (mut cnt, mut p) = (0usize, 0usize);
+        while p < buf.len() {
+            let nl = memchr::memchr(b'\n', &buf[p..]).map_or(buf.len(), |r| p + r);
+            if re.is_match(&buf[p..nl], &mut sc) {
+                cnt += 1;
+            }
+            p = (nl + 1).min(buf.len());
+        }
+        cnt
+    }
+
+    #[test]
+    fn count_matching_lines_matches_line_by_line_is_match_all_edge_cases() {
+        let corpora: &[&[u8]] = &[
+            b"",
+            b"\n",
+            b"\n\n",
+            b"foo",
+            b"foo\n",
+            b"foo\r\nbar\r\nfoo\r\n",
+            b"alpha\n\"GET /api/v2/checkout/42 HTTP/1.1\" 502 \n\"POST /api/v2/checkout/7 HTTP/1.1\" 200 \n\"PUT /api/v2/checkout/9 HTTP/1.1\" 504 ",
+            b"abc\ndef\r\n\n12345\nERROR-1\nerror-2\nab?cdef\nacdef\nabcdef\n",
+        ];
+        let specs: &[(&str, RegexOptions)] = &[
+            (
+                r#""[A-Z]+ /api/v2/checkout/[0-9]+ HTTP/1\.1" 50[0234] "#,
+                RegexOptions::default(),
+            ),
+            (r"^$", RegexOptions::default()),
+            (r"a*", RegexOptions::default()),
+            (r"foo$", RegexOptions::default()),
+            (r"foo\r?$", RegexOptions::default()),
+            (r"foo|bar", RegexOptions::default()),
+            (r"ab?cdef", RegexOptions::default()),
+            (r"a{0,2}cdef", RegexOptions::default()),
+            (r"[0-9]{3}", RegexOptions::default()),
+            (
+                r"error-[0-9]",
+                RegexOptions {
+                    case_insensitive: true,
+                    ..RegexOptions::default()
+                },
+            ),
+            (r"(?i)error-[0-9]", RegexOptions::default()),
+        ];
+        for (pat, opts) in specs {
+            let re = CompiledRegex::compile(pat, opts).unwrap();
+            let mut sc = re.new_scratch();
+            for &buf in corpora {
+                let got = re.count_matching_lines(buf, &mut sc);
+                let want = line_by_line_count(&re, buf);
+                assert_eq!(got, want, "parity mismatch for pat={pat:?}, buf={buf:?}");
+            }
+        }
     }
 }

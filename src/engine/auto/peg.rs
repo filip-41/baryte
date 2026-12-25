@@ -293,6 +293,8 @@ enum ParsedCapVal {
     Timestamp(i64),
 }
 
+const INLINE_COERCED_CAP: usize = 16;
+
 /// Reusable caller-owned execution scratch for [`PegEngine`] (zero global state).
 #[derive(Default)]
 pub struct PegScratch {
@@ -300,7 +302,8 @@ pub struct PegScratch {
     choices: Vec<ChoiceFrame>,
     caps: Vec<CapSlot>,
     cap_ends: Vec<u32>,
-    cap_vals: Vec<ParsedCapVal>,
+    coerced_vals: [(u32, ParsedCapVal); INLINE_COERCED_CAP],
+    coerced_len: u8,
     open_caps: Vec<OpenCap>,
     memo: Vec<MemoCell>,
     memo_epoch: u16,
@@ -331,7 +334,7 @@ impl PegScratch {
         self.choices.clear();
         self.caps.clear();
         self.cap_ends.clear();
-        self.cap_vals.clear();
+        self.coerced_len = 0;
         self.open_caps.clear();
         if !use_memo {
             return;
@@ -376,7 +379,6 @@ impl PegScratch {
             }
             self.caps.push(s);
             self.cap_ends.push(self.caps.len() as u32);
-            self.cap_vals.push(ParsedCapVal::None);
             OpenCap((self.caps.len() - 1) as u32, mode, c)
         } else if mode == CapMode::Emit && !matches!(c, CoerceKind::None | CoerceKind::Str) {
             OpenCap(s.lo, CapMode::Validate, c)
@@ -400,7 +402,9 @@ impl PegScratch {
         (*pos, *rule, *sup) = (ch.0 as usize, ch.6, ch.5);
         self.caps.truncate(ch.3 as usize);
         self.cap_ends.truncate(ch.3 as usize);
-        self.cap_vals.truncate(ch.3 as usize);
+        while self.coerced_len > 0 && self.coerced_vals[self.coerced_len as usize - 1].0 >= ch.3 {
+            self.coerced_len -= 1;
+        }
         self.open_caps.truncate(ch.4 as usize);
         Some(ch)
     }
@@ -1112,21 +1116,23 @@ impl PegEngine {
                                 sc.cap_ends[idx as usize] = sc.caps.len() as u32;
                                 let s = &mut sc.caps[idx as usize];
                                 s.hi = p32;
-                                (
-                                    s.lo as usize,
-                                    CoerceKind::from_u8(s.coerce).unwrap_or(CoerceKind::None),
-                                )
+                                (s.lo as usize, c)
                             }
                             CapMode::Validate => (idx as usize, c),
                             CapMode::Noop | CapMode::Container => (pos, CoerceKind::None),
                         };
-                        let Some(parsed) = parse_coercion(&inp[lo..pos], coerce) else {
-                            tr.fail_at(sup, lo, rule, || format!(":{coerce:?}"));
-                            fail = true;
-                            continue;
-                        };
-                        if mode == CapMode::Emit {
-                            sc.cap_vals[idx as usize] = parsed;
+                        if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
+                            let Some(parsed) = parse_coercion(&inp[lo..pos], coerce) else {
+                                tr.fail_at(sup, lo, rule, || format!(":{coerce:?}"));
+                                fail = true;
+                                continue;
+                            };
+                            if mode == CapMode::Emit
+                                && (sc.coerced_len as usize) < INLINE_COERCED_CAP
+                            {
+                                sc.coerced_vals[sc.coerced_len as usize] = (idx, parsed);
+                                sc.coerced_len += 1;
+                            }
                         }
                     }
                     pc += 1;
@@ -1159,7 +1165,6 @@ impl PegEngine {
                             .push(CapSlot::new(p32, p32, 0, CapEventKind::CloseContainer, 0));
                         let end_idx = sc.caps.len() as u32;
                         sc.cap_ends.push(end_idx);
-                        sc.cap_vals.push(ParsedCapVal::None);
                         sc.cap_ends[idx as usize] = end_idx;
                     }
                     pc += 1;
@@ -1177,7 +1182,6 @@ impl PegEngine {
                             0,
                         ));
                         sc.cap_ends.push(sc.caps.len() as u32);
-                        sc.cap_vals.push(ParsedCapVal::None);
                     }
                     pc += 1;
                 }
@@ -1272,13 +1276,22 @@ impl PegEngine {
                                         &self.program.consts[s.payload as usize],
                                     );
                                 } else {
+                                    let cached = if s.coerce > CoerceKind::Str as u8 {
+                                        sc.coerced_vals[..sc.coerced_len as usize]
+                                            .iter()
+                                            .rev()
+                                            .find_map(|&(idx, v)| (idx == ci as u32).then_some(v))
+                                            .unwrap_or(ParsedCapVal::None)
+                                    } else {
+                                        ParsedCapVal::None
+                                    };
                                     append_slice_col(
                                         col,
                                         row,
                                         src,
                                         st + s.lo as usize,
                                         &src[st + s.lo as usize..st + s.hi as usize],
-                                        sc.cap_vals[ci],
+                                        cached,
                                         &mut sc.batch_full_buf[fi],
                                     );
                                 }
