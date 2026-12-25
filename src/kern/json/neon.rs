@@ -239,18 +239,27 @@ impl JsonKernel for Arm64Neon {
     #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
     unsafe fn all_eq_byte_prefix(p: *const u8, k: usize, b: u8) -> bool {
         // SAFETY: Caller guarantees `k < 32` and 32 readable bytes at `p`.
+        // Pure-GPR overlapping loads avoid Apple Silicon NEON->GPR cross-domain stalls on
+        // pretty-printed 2-16 space indents.
         unsafe {
-            let v0 = vld1q_u8(p);
-            let v1 = vld1q_u8(p.add(16));
-            let mp = LEAD_MASK.as_ptr().add(32 - k);
-            let m0 = vld1q_u8(mp);
-            let m1 = vld1q_u8(mp.add(16));
-            let vb = vdupq_n_u8(b);
-            let diff = vorrq_u8(
-                vandq_u8(veorq_u8(v0, vb), m0),
-                vandq_u8(veorq_u8(v1, vb), m1),
-            );
-            vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpmaxq_u8(diff, diff))) == 0
+            let dup = u64::from(b).wrapping_mul(0x0101_0101_0101_0101);
+            if k <= 8 {
+                if k == 0 {
+                    return true;
+                }
+                let mask = u64::MAX >> ((8 - k) << 3);
+                return ((u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup) & mask) == 0;
+            }
+            if k <= 16 {
+                let d0 = u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup;
+                let d1 = u64::from_le(p.add(k - 8).cast::<u64>().read_unaligned()) ^ dup;
+                return (d0 | d1) == 0;
+            }
+            let d0 = u64::from_le(p.cast::<u64>().read_unaligned()) ^ dup;
+            let d1 = u64::from_le(p.add(8).cast::<u64>().read_unaligned()) ^ dup;
+            let d2 = u64::from_le(p.add(k - 16).cast::<u64>().read_unaligned()) ^ dup;
+            let d3 = u64::from_le(p.add(k - 8).cast::<u64>().read_unaligned()) ^ dup;
+            ((d0 | d1) | (d2 | d3)) == 0
         }
     }
 

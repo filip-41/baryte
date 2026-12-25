@@ -2236,3 +2236,285 @@ fn yaml_apply_batch_preserves_comments_and_rolls_back_atomically() {
     let keep_host_end = raw.windows(11).position(|w| w == b"# keep host").unwrap() + 11;
     assert!(res.edits.iter().all(|e| e.start >= keep_host_end));
 }
+
+fn verify_opts_unshare() -> EditOptions {
+    EditOptions {
+        verify: true,
+        edit_anchors: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn yaml_block_scalar_comments_merge_anchors_and_compact_seq() {
+    // 1. Block-scalar replace_raw & alias unshare with inline `# comment`.
+    let mut s = EditSession::parse(b"a: 1 # keep\nb: 2\n", FormatId::Yaml).unwrap();
+    s.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "|\n  hello\n")
+        .unwrap();
+    let out = s.commit(verify_opts()).unwrap();
+    let txt = core::str::from_utf8(&out.bytes).unwrap();
+    assert!(txt.contains("# keep"), "{txt}");
+    assert!(txt.contains("\nb: 2\n"), "{txt}");
+
+    let mut s2 =
+        EditSession::parse(b"a: &s |\n  hello\nb: *s # keep\nc: 2\n", FormatId::Yaml).unwrap();
+    s2.set_edit_anchors(true);
+    s2.set(
+        EditTarget::Path(&[EditStep::Key("a")]),
+        ValueSpec::String("x".into()),
+    )
+    .unwrap();
+    let out2 = s2.commit(verify_opts_unshare()).unwrap();
+    let txt2 = core::str::from_utf8(&out2.bytes).unwrap();
+    assert!(txt2.contains("# keep"), "{txt2}");
+    assert!(txt2.contains("\nc: 2\n"), "{txt2}");
+
+    // 2. materialize_inherited_entry: anchored block container + flow entries merged into block.
+    let mut m1 = EditSession::parse(
+        b"base: &b\n  a: &v\n    k: 1\nderived:\n  <<: *b\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    m1.set_edit_anchors(true);
+    m1.set(
+        EditTarget::Path(&[
+            EditStep::Key("derived"),
+            EditStep::Key("a"),
+            EditStep::Key("k"),
+        ]),
+        ValueSpec::Int(9),
+    )
+    .unwrap();
+    let mo1 = m1.commit(verify_opts_unshare()).unwrap();
+    let mt1 = core::str::from_utf8(&mo1.bytes).unwrap();
+    assert!(mt1.contains("k: 9"), "{mt1}");
+
+    let mut m2 = EditSession::parse(
+        b"base: &b {a: &v 1, \"c\":2, d}\nderived:\n  <<: *b\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    m2.set_edit_anchors(true);
+    m2.set(
+        EditTarget::Path(&[EditStep::Key("derived"), EditStep::Key("a")]),
+        ValueSpec::Int(10),
+    )
+    .unwrap();
+    m2.set(
+        EditTarget::Path(&[EditStep::Key("derived"), EditStep::Key("c")]),
+        ValueSpec::Int(20),
+    )
+    .unwrap();
+    m2.set(
+        EditTarget::Path(&[EditStep::Key("derived"), EditStep::Key("d")]),
+        ValueSpec::Int(30),
+    )
+    .unwrap();
+    let mo2 = m2.commit(verify_opts_unshare()).unwrap();
+    let mt2 = core::str::from_utf8(&mo2.bytes).unwrap();
+    assert_eq!(mt2.matches("&v").count(), 1, "anchor duplicated: {mt2}");
+
+    // 3. delete & rename on merge-inherited key expand & remove `<<: *b`.
+    let mut md = EditSession::parse(
+        b"base: &b\n  k: 1\n  m: 2\nderived:\n  <<: *b\n  x: 3\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    md.set_edit_anchors(true);
+    md.delete(EditTarget::Path(&[
+        EditStep::Key("derived"),
+        EditStep::Key("k"),
+    ]))
+    .unwrap();
+    let mdo = md.commit(verify_opts_unshare()).unwrap();
+    let mdo_tree = parse_yaml_cst(SourceBuf::from_utf8(mdo.bytes).unwrap()).unwrap();
+    let (tape, _, _) = project_yaml_tape(&mdo_tree).unwrap();
+    let d_idx = find_tape_member_val(&tape, 0, "derived").unwrap();
+    assert!(find_tape_member_val(&tape, d_idx, "k").is_none());
+    assert!(find_tape_member_val(&tape, d_idx, "m").is_some());
+
+    let mut mr = EditSession::parse(
+        b"base: &b\n  k: 1\nderived:\n  <<: *b\n  x: 2\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    mr.set_edit_anchors(true);
+    mr.rename(
+        EditTarget::Path(&[EditStep::Key("derived"), EditStep::Key("k")]),
+        "k2",
+    )
+    .unwrap();
+    let mro = mr.commit(verify_opts_unshare()).unwrap();
+    let mro_tree = parse_yaml_cst(SourceBuf::from_utf8(mro.bytes).unwrap()).unwrap();
+    let (rtape, _, _) = project_yaml_tape(&mro_tree).unwrap();
+    let rd = find_tape_member_val(&rtape, 0, "derived").unwrap();
+    assert!(find_tape_member_val(&rtape, rd, "k").is_none());
+    assert!(find_tape_member_val(&rtape, rd, "k2").is_some());
+
+    // 4. Key anchor safety on delete/rename & anchor order inversion on reorder.
+    let mut ka = EditSession::parse(b"&k key: 1\nb: *k\n", FormatId::Yaml).unwrap();
+    assert_eq!(
+        ka.delete(EditTarget::Path(&[EditStep::Key("key")])),
+        Err(EditError::AliasUnshare)
+    );
+    assert_eq!(
+        ka.rename(EditTarget::Path(&[EditStep::Key("key")]), "k2"),
+        Err(EditError::AliasUnshare)
+    );
+    ka.set_edit_anchors(true);
+    ka.delete(EditTarget::Path(&[EditStep::Key("key")]))
+        .unwrap();
+    let kao = ka.commit(verify_opts_unshare()).unwrap();
+    assert_eq!(core::str::from_utf8(&kao.bytes).unwrap(), "b: key\n");
+
+    let mut ro = EditSession::parse(b"a: &anc 1\nb: *anc\n", FormatId::Yaml).unwrap();
+    assert_eq!(
+        ro.reorder(EditTarget::Path(&[]), &[1, 0]),
+        Err(EditError::AliasUnshare)
+    );
+
+    // 5. Compact sequence-item mapping indentation after HeadComment / delete of commented key.
+    let mut cs = EditSession::parse(b"- a: 1\n  b: 2\n  c: 3\n", FormatId::Yaml).unwrap();
+    cs.set_fact(
+        EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]),
+        FactEdit::HeadComment("note".into()),
+    )
+    .unwrap();
+    cs.insert(
+        EditTarget::Path(&[EditStep::Index(0)]),
+        Position::First,
+        InsertSpec::Member {
+            key: "z".into(),
+            value: ValueSpec::Int(0),
+        },
+    )
+    .unwrap();
+    let cso = cs.commit(verify_opts()).unwrap();
+    let cstxt = core::str::from_utf8(&cso.bytes).unwrap();
+    assert_eq!(cstxt, "- # note\n  z: 0\n  a: 1\n  b: 2\n  c: 3\n");
+
+    let mut cs2 =
+        EditSession::parse(b"- a: 1\n  # note\n  b: 2\n  c: 3\n", FormatId::Yaml).unwrap();
+    cs2.delete(EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]))
+        .unwrap();
+    cs2.insert(
+        EditTarget::Path(&[EditStep::Index(0)]),
+        Position::First,
+        InsertSpec::Member {
+            key: "z".into(),
+            value: ValueSpec::Int(0),
+        },
+    )
+    .unwrap();
+    let cso2 = cs2.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&cso2.bytes).unwrap(),
+        "- # note\n  z: 0\n  b: 2\n  c: 3\n"
+    );
+}
+
+#[test]
+fn yaml_rollback_explicit_indent_projection_flow_and_merge_insert() {
+    // 1. EditSession single-op failure rolls back YAML alias unshare mutations.
+    let src = b"a: &anc\n  only: 1\nb: *anc\n";
+    let mut s = EditSession::parse(src, FormatId::Yaml).unwrap();
+    s.set_edit_anchors(true);
+    assert_eq!(
+        s.delete(EditTarget::Path(&[
+            EditStep::Key("a"),
+            EditStep::Key("only")
+        ])),
+        Err(EditError::LayoutConflict)
+    );
+    let res = s.commit(verify_opts()).unwrap();
+    assert_eq!(res.bytes, src);
+    assert!(res.unshared.is_empty());
+
+    // 2. replace_raw explicit block-scalar indent (`|1`, `>1`) preserves exact leading spaces.
+    let mut bi = EditSession::parse(b"a: old\n", FormatId::Yaml).unwrap();
+    bi.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "|1\n hello\n")
+        .unwrap();
+    let bio = bi.commit(verify_opts()).unwrap();
+    let bio_tree = parse_yaml_cst(SourceBuf::from_utf8(bio.bytes).unwrap()).unwrap();
+    let (btape, _, _) = project_yaml_tape(&bio_tree).unwrap();
+    let a_idx = find_tape_member_val(&btape, 0, "a").unwrap();
+    assert_eq!(decode_tape_str(&btape, a_idx), "hello\n");
+
+    // 3. Projection: same-mapping alias keys, `<<: *seq_of_maps`, nested alias provenance.
+    for doc in [
+        b"a: &k foo\n*k : 1\n".as_slice(),
+        b"&k a: 1\n*k : 2\n".as_slice(),
+    ] {
+        let t = parse_yaml_cst(SourceBuf::from_utf8(doc.to_vec()).unwrap()).unwrap();
+        let (tape, _, _) = project_yaml_tape(&t).unwrap();
+        assert!(tape.container_len(0).unwrap() >= 1);
+    }
+
+    let seq_merge = b"bases: &bases\n  - x: 1\n  - y: 2\nderived:\n  <<: *bases\n";
+    let smt = parse_yaml_cst(SourceBuf::from_utf8(seq_merge.to_vec()).unwrap()).unwrap();
+    let (sm_tape, _, _) = project_yaml_tape(&smt).unwrap();
+    let drv = find_tape_member_val(&sm_tape, 0, "derived").unwrap();
+    assert!(find_tape_member_val(&sm_tape, drv, "x").is_some());
+    assert!(find_tape_member_val(&sm_tape, drv, "y").is_some());
+
+    let nested_prov = b"v: &v 1\nbase: &b\n  k: *v\nderived:\n  <<: *b\n";
+    let mut np_sess = EditSession::parse(nested_prov, FormatId::Yaml).unwrap();
+    np_sess.set_edit_anchors(true);
+    let prov = {
+        let (tape, _, provs) = np_sess.project_tape().unwrap();
+        let drv = find_tape_member_val(&tape, 0, "derived").unwrap();
+        let kv = find_tape_member_val(&tape, drv, "k").unwrap();
+        provs[kv]
+    };
+    assert!(matches!(prov, TapeProvenance::YamlInherited { .. }));
+    let cid = np_sess.resolve_provenance_for_edit(prov).unwrap();
+    np_sess
+        .set(EditTarget::Node(cid), ValueSpec::Int(99))
+        .unwrap();
+    let np_out = np_sess.commit(verify_opts_unshare()).unwrap();
+    let np_txt = core::str::from_utf8(&np_out.bytes).unwrap();
+    assert!(
+        np_txt.contains("base: &b\n  k: *v\n"),
+        "mutated base instead of derived: {np_txt}"
+    );
+
+    // 4. block_to_flow `{*k : 1}` spacing & tagged empty scalar `!!str`.
+    let mut bf1 = EditSession::parse(b"k: &k foo\nm:\n  *k : 1\n", FormatId::Yaml).unwrap();
+    bf1.block_to_flow(EditTarget::Path(&[EditStep::Key("m")]))
+        .unwrap();
+    let bf1_out = bf1.commit(verify_opts()).unwrap();
+    assert!(
+        core::str::from_utf8(&bf1_out.bytes)
+            .unwrap()
+            .contains("{*k : 1}")
+    );
+
+    let mut bf2 = EditSession::parse(b"m:\n  x: !!str\n  y: 1\n", FormatId::Yaml).unwrap();
+    bf2.block_to_flow(EditTarget::Path(&[EditStep::Key("m")]))
+        .unwrap();
+    let bf2_out = bf2.commit(verify_opts()).unwrap();
+    let bf2_tree = parse_yaml_cst(SourceBuf::from_utf8(bf2_out.bytes).unwrap()).unwrap();
+    let (bf2_tape, _, _) = project_yaml_tape(&bf2_tree).unwrap();
+    let m_idx = find_tape_member_val(&bf2_tape, 0, "m").unwrap();
+    let x_idx = find_tape_member_val(&bf2_tape, m_idx, "x").unwrap();
+    assert_eq!(decode_tape_str(&bf2_tape, x_idx), "");
+
+    // 5. Inserting `<<: *b` merge key sets `node_flags::MERGED_MAP`.
+    let mut mi =
+        EditSession::parse(b"base: &b\n  x: 1\nderived:\n  y: 2\n", FormatId::Yaml).unwrap();
+    mi.set_edit_anchors(true);
+    mi.insert(
+        EditTarget::Path(&[EditStep::Key("derived")]),
+        Position::Last,
+        InsertSpec::Raw("<<: *b".into()),
+    )
+    .unwrap();
+    mi.set(
+        EditTarget::Path(&[EditStep::Key("derived"), EditStep::Key("x")]),
+        ValueSpec::Int(99),
+    )
+    .unwrap();
+    let mi_out = mi.commit(verify_opts_unshare()).unwrap();
+    let mi_txt = core::str::from_utf8(&mi_out.bytes).unwrap();
+    assert!(mi_txt.contains("x: 99"), "{mi_txt}");
+}

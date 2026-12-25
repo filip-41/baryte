@@ -25,21 +25,28 @@ use boundary::NumDfaState;
 use phase2a::process_chunk_phase2;
 use phase2b::Phase2bState;
 
-const PAR_MIN_BYTES: usize = 256 * 1024;
+const PAR_VAL_MIN_BYTES: usize = 512 * 1024;
+const PAR_BUILD_MIN_BYTES: usize = 1024 * 1024;
 const PAR_MIN_THREADS: usize = 3;
+const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
 const MAX_CHUNK_SIZE: usize = 256 * 1024 * 1024;
 const VAL_WAVE_BYTES: usize = 32 << 20;
 
-#[inline]
-const fn default_chunk_size(len: usize, workers: usize) -> usize {
-    let w = if workers == 0 { 1 } else { workers };
-    let target = len / (w * 4);
-    if target < 16 * 1024 {
-        16 * 1024
-    } else if target > 64 * 1024 {
-        64 * 1024
-    } else {
-        target.next_multiple_of(4096)
+struct CappedExec<'a> {
+    inner: &'a dyn Executor,
+    max_workers: usize,
+}
+
+impl Executor for CappedExec<'_> {
+    #[inline]
+    fn parallelism(&self) -> usize {
+        self.inner.parallelism().min(self.max_workers).max(1)
+    }
+
+    #[inline]
+    fn run_parallel(&self, workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+        self.inner
+            .run_parallel(workers.min(self.max_workers).max(1), task);
     }
 }
 
@@ -291,8 +298,8 @@ enum SkelEvent {
 }
 
 struct ChunkResult {
-    pub skeleton: SmallBuf<SkelEvent, 16>,
-    pub depth_peaks: SmallBuf<DepthPeak, 8>,
+    pub skeleton: SmallBuf<SkelEvent, 64>,
+    pub depth_peaks: SmallBuf<DepthPeak, 32>,
     pub local_counts: Vec<ChildCount>,
     pub head_str_err: Option<ParseError>,
     pub head_str_close_pos: usize,
@@ -363,16 +370,21 @@ pub fn validate_parallel(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     let tier = detect_tier();
-    if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
+    if opts.allow_trailing || src.len() < PAR_VAL_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS
+    {
         return validate_with_tier(src, tier, opts);
     }
+    let capped = CappedExec {
+        inner: exec,
+        max_workers: exec.parallelism().min((src.len() / (256 * 1024)).max(1)),
+    };
     par_core::<false>(
         src,
         opts,
-        exec,
+        &capped,
         cancel,
         tier,
-        default_chunk_size(src.len(), exec.parallelism()),
+        DEFAULT_CHUNK_SIZE,
         VAL_WAVE_BYTES,
     )
     .map(|_| ())
@@ -389,16 +401,23 @@ pub fn build_parallel<'src>(
         return Err(ParseError::new(0, ParseErrorKind::Cancelled));
     }
     let tier = detect_tier();
-    if opts.allow_trailing || src.len() < PAR_MIN_BYTES || exec.parallelism() < PAR_MIN_THREADS {
+    if opts.allow_trailing
+        || src.len() < PAR_BUILD_MIN_BYTES
+        || exec.parallelism() < PAR_MIN_THREADS
+    {
         return build_with_tier(src, tier, opts);
     }
+    let capped = CappedExec {
+        inner: exec,
+        max_workers: exec.parallelism().min((src.len() / (256 * 1024)).max(1)),
+    };
     par_core::<true>(
         src,
         opts,
-        exec,
+        &capped,
         cancel,
         tier,
-        default_chunk_size(src.len(), exec.parallelism()),
+        DEFAULT_CHUNK_SIZE,
         usize::MAX,
     )
     .map(Option::unwrap)

@@ -28,8 +28,9 @@ use super::thrift::{FileMetaData, OffsetIndex, PhysicalType};
 use cursor::ColumnCursor;
 use metadata::{
     FetchedSpan, MorselBytes, column_chunk_bounds, extract_flat_schema, fetch_coalesced_ranges,
-    load_offset_index, load_page_indexes, ranges_overlap, read_footer,
+    for_each_offset_page, load_offset_index, load_page_indexes, pos_u64, read_footer,
 };
+use page::PageReadCtx;
 
 const SUB_MORSEL_ROWS_SMALL: u64 = 65_536;
 const SUB_MORSEL_ROWS_LARGE: u64 = 131_072;
@@ -90,6 +91,28 @@ pub struct ParquetScanStats {
     pub pages_pruned: u64,
 }
 
+#[derive(Debug, Default)]
+struct MorselDynState {
+    dict_applied_gen: u64,
+    cache_gen: u64,
+    filter_cols: Vec<usize>,
+    payload_cols: Vec<usize>,
+    col_has_df: Vec<bool>,
+    applied_cols: Vec<bool>,
+    tautological_preds: Vec<bool>,
+    filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
+    filter_cache: Option<Arc<ColumnPredicate>>,
+    pred_from_filters: bool,
+}
+
+impl MorselDynState {
+    #[inline]
+    fn skip_dyn_pred(&self, col: usize, pi: usize) -> bool {
+        (self.pred_from_filters && self.col_has_df.get(col).copied().unwrap_or(false))
+            || self.tautological_preds.get(pi).copied().unwrap_or(false)
+    }
+}
+
 /// Claimed unit of parallel work inside a [`ParquetSource`].
 #[derive(Debug)]
 pub struct ParquetMorsel {
@@ -103,16 +126,7 @@ pub struct ParquetMorsel {
     fetched: Vec<FetchedSpan>,
     cursors: Vec<ColumnCursor>,
     tautological_preds: Vec<bool>,
-    dyn_dict_applied_gen: u64,
-    dyn_cache_gen: u64,
-    dyn_filter_cols: Vec<usize>,
-    dyn_payload_cols: Vec<usize>,
-    dyn_col_has_df: Vec<bool>,
-    dyn_applied_cols: Vec<bool>,
-    dyn_tautological_preds: Vec<bool>,
-    dyn_filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
-    dyn_filter_cache: Option<Arc<ColumnPredicate>>,
-    dyn_pred_from_filters: bool,
+    dyn_state: MorselDynState,
 }
 
 impl ParquetMorsel {
@@ -124,6 +138,16 @@ impl ParquetMorsel {
     }
 }
 
+#[derive(Debug, Default)]
+struct WorkerDynState {
+    filter_gen: u64,
+    filter_cache: Option<Arc<ColumnPredicate>>,
+    filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
+    always_false: bool,
+    pred_from_filters: bool,
+    gates: Vec<SelectivityGate>,
+}
+
 /// Reusable worker-local scratch buffers shared across morsels and batches.
 #[derive(Debug, Default)]
 pub struct ParquetWorkerState {
@@ -133,12 +157,7 @@ pub struct ParquetWorkerState {
     sel_a: Vec<u32>,
     sel_b: Vec<u32>,
     deferred_dicts: Vec<Option<DeferredDictCol>>,
-    dyn_filter_gen: u64,
-    dyn_filter_cache: Option<Arc<ColumnPredicate>>,
-    dyn_filters_cache: Option<Arc<[Arc<DynamicFilter>]>>,
-    dyn_always_false: bool,
-    dyn_pred_from_filters: bool,
-    dyn_gates: Vec<SelectivityGate>,
+    dyn_state: WorkerDynState,
 }
 
 #[derive(Debug)]
@@ -215,7 +234,27 @@ impl ParquetSource {
         reader: Arc<dyn ReadAt>,
         options: ParquetReadOptions,
     ) -> Result<Self, ParquetError> {
-        let file_meta = read_footer(&*reader, options.projection.as_deref(), true)?;
+        const SAFE_FOOTER_PROJ_LIMIT: usize = 65_536;
+        let footer_proj = options
+            .projection
+            .as_deref()
+            .filter(|p| p.iter().all(|&c| c < SAFE_FOOTER_PROJ_LIMIT));
+        let file_meta = read_footer(&*reader, footer_proj, true)?;
+        let declared_rows = u64::try_from(file_meta.num_rows)
+            .map_err(|_| ParquetError::Corrupt("negative Parquet file_meta num_rows"))?;
+        let mut rg_rows_sum = 0u64;
+        for rg in &file_meta.row_groups {
+            let r = u64::try_from(rg.num_rows)
+                .map_err(|_| ParquetError::Corrupt("negative Parquet RowGroup num_rows"))?;
+            rg_rows_sum = rg_rows_sum
+                .checked_add(r)
+                .ok_or(ParquetError::Corrupt("Parquet row count overflow"))?;
+        }
+        if declared_rows != rg_rows_sum {
+            return Err(ParquetError::Corrupt(
+                "Parquet file_meta.num_rows does not match sum of row group num_rows",
+            ));
+        }
         let (file_schema, leaf_max_rep) = extract_flat_schema(&file_meta.schema)?;
         let projection: Vec<usize> = options
             .projection
@@ -286,31 +325,24 @@ impl ParquetSource {
             }];
             let mut offset_indices = vec![None; projection.len()];
             if !options.predicates.is_empty() {
-                for &p_col in &filter_cols {
-                    if let Some((ci, oi)) =
-                        load_page_indexes(&*reader, &rg.columns[projection[p_col]])?
-                    {
-                        let col_preds: Vec<&ScanPredicate> = preds_by_col[p_col]
+                let preds_per_col: Vec<Vec<&ScanPredicate>> = (0..projection.len())
+                    .map(|p| {
+                        preds_by_col[p]
                             .iter()
                             .map(|&pi| &options.predicates[pi])
-                            .collect();
-                        if let Some((col_ranges, pt, pp)) = prune_column_pages(
-                            &ci,
-                            &oi,
-                            rg_rows,
-                            &projected_schema[p_col],
-                            &col_preds,
-                        ) {
-                            stats.pages_total += pt;
-                            stats.pages_pruned += pp;
-                            surviving = intersect_row_ranges(&surviving, &col_ranges);
-                        }
-                        offset_indices[p_col] = Some(oi);
-                        if surviving.is_empty() {
-                            break;
-                        }
-                    }
-                }
+                            .collect()
+                    })
+                    .collect();
+                prune_rg_page_indexes(
+                    &*reader,
+                    rg,
+                    &projection,
+                    &projected_schema,
+                    &preds_per_col,
+                    &mut surviving,
+                    &mut offset_indices,
+                    Some(&mut stats),
+                )?;
                 if surviving.is_empty() {
                     stats.row_groups_pruned += 1;
                     continue;
@@ -433,18 +465,11 @@ impl ParquetSource {
         let mut deferred_dicts = Vec::with_capacity(self.projection.len());
         deferred_dicts.resize_with(self.projection.len(), || None);
         ParquetWorkerState {
-            decompress_scratch: Vec::new(),
             decompressor: BlockDecompressor::new(),
-            code_scratch: Vec::new(),
             sel_a: Vec::with_capacity(BATCH_SIZE),
             sel_b: Vec::with_capacity(BATCH_SIZE),
             deferred_dicts,
-            dyn_filter_gen: 0,
-            dyn_filter_cache: None,
-            dyn_filters_cache: None,
-            dyn_always_false: false,
-            dyn_pred_from_filters: false,
-            dyn_gates: Vec::new(),
+            ..Default::default()
         }
     }
 
@@ -543,16 +568,11 @@ impl ParquetSource {
                 fetched: Vec::new(),
                 cursors: Vec::new(),
                 tautological_preds: Vec::new(),
-                dyn_dict_applied_gen: 0,
-                dyn_cache_gen: 0,
-                dyn_filter_cols: Vec::new(),
-                dyn_payload_cols: Vec::new(),
-                dyn_col_has_df: vec![false; self.projection.len()],
-                dyn_applied_cols: vec![false; self.projection.len()],
-                dyn_tautological_preds: Vec::new(),
-                dyn_filters_cache: None,
-                dyn_filter_cache: None,
-                dyn_pred_from_filters: false,
+                dyn_state: MorselDynState {
+                    col_has_df: vec![false; self.projection.len()],
+                    applied_cols: vec![false; self.projection.len()],
+                    ..Default::default()
+                },
             });
         }
     }
@@ -598,11 +618,11 @@ impl ParquetSource {
             }
 
             let has_dyn_late = self.refresh_dyn_state(state);
-            if state.dyn_always_false {
+            if state.dyn_state.always_false {
                 morsel.range_idx = morsel.row_ranges.len();
                 return Ok(false);
             }
-            if has_dyn_late && morsel.dyn_cache_gen != state.dyn_filter_gen {
+            if has_dyn_late && morsel.dyn_state.cache_gen != state.dyn_state.filter_gen {
                 self.sync_morsel_dyn_cache(morsel, state);
             }
 
@@ -610,36 +630,18 @@ impl ParquetSource {
                 full: self.reader.as_slice(),
                 spans: &morsel.fetched,
             };
-            macro_rules! adv {
-                ($c:expr, $row:expr) => {
-                    morsel.cursors[$c].advance_to(
-                        $row,
-                        &view,
-                        &mut state.decompress_scratch,
-                        &mut state.decompressor,
-                        &self.budget,
-                        self.max_page_bytes,
-                    )?
-                };
-            }
-            macro_rules! dec {
-                ($c:expr) => {
-                    morsel.cursors[$c].decode_rows(
-                        batch_rows,
-                        &view,
-                        &mut state.decompress_scratch,
-                        &mut state.decompressor,
-                        &self.budget,
-                        self.max_page_bytes,
-                        &mut out.columns[$c],
-                    )?
-                };
-            }
+            let mut ctx = PageReadCtx {
+                view: &view,
+                scratch: &mut state.decompress_scratch,
+                decompressor: &mut state.decompressor,
+                budget: &self.budget,
+                max_page_bytes: self.max_page_bytes,
+            };
 
             if self.predicates.is_empty() && !has_dyn_late {
                 for c in 0..self.projection.len() {
-                    adv!(c, row_start);
-                    dec!(c);
+                    morsel.cursors[c].advance_to(row_start, &mut ctx)?;
+                    morsel.cursors[c].decode_rows(batch_rows, &mut ctx, &mut out.columns[c])?;
                 }
                 out.raw_len = batch_rows;
                 return Ok(true);
@@ -654,38 +656,45 @@ impl ParquetSource {
                     .resize_with(self.projection.len(), || None);
             }
             let (active_filter_cols, active_payload_cols): (&[usize], &[usize]) = if has_dyn_late {
-                (&morsel.dyn_filter_cols, &morsel.dyn_payload_cols)
+                (
+                    &morsel.dyn_state.filter_cols,
+                    &morsel.dyn_state.payload_cols,
+                )
             } else {
                 (&self.filter_cols, &self.payload_cols)
             };
 
             let (mut have_sel, mut decoded_filters) = (false, 0usize);
-            morsel.dyn_applied_cols.fill(false);
+            morsel.dyn_state.applied_cols.fill(false);
             state.sel_a.clear();
-            let dyn_gen_matches = morsel.dyn_dict_applied_gen == state.dyn_filter_gen;
-            let dict_valid = morsel.dyn_dict_applied_gen == 0 || dyn_gen_matches;
+            let dyn_gen_matches = morsel.dyn_state.dict_applied_gen == state.dyn_state.filter_gen;
+            let dict_valid = morsel.dyn_state.dict_applied_gen == 0 || dyn_gen_matches;
+
+            macro_rules! commit_sel {
+                () => {
+                    core::mem::swap(&mut state.sel_a, &mut state.sel_b);
+                    have_sel = true;
+                    if state.sel_a.is_empty() {
+                        break;
+                    }
+                };
+            }
 
             for &fcol in active_filter_cols {
-                adv!(fcol, row_start);
+                morsel.cursors[fcol].advance_to(row_start, &mut ctx)?;
                 decoded_filters += 1;
                 let has_static_for_col = !self.preds_by_col[fcol].is_empty();
                 let dyn_already_in_dict = dyn_gen_matches
-                    && (morsel.dyn_col_has_df[fcol]
+                    && (morsel.dyn_state.col_has_df[fcol]
                         || morsel
-                            .dyn_filter_cache
+                            .dyn_state
+                            .filter_cache
                             .as_deref()
                             .is_some_and(|pred| pred.predicates().iter().any(|p| p.col == fcol)));
-                let can_use_dict = dict_valid
+                if dict_valid
                     && (has_static_for_col || dyn_already_in_dict)
-                    && morsel.cursors[fcol].can_filter_dict_codes(
-                        batch_rows,
-                        &view,
-                        &mut state.decompress_scratch,
-                        &mut state.decompressor,
-                        &self.budget,
-                        self.max_page_bytes,
-                    )?;
-                if can_use_dict {
+                    && morsel.cursors[fcol].can_filter_dict_codes(batch_rows, &mut ctx)?
+                {
                     let (mut codes, mut validity) = (Vec::new(), None);
                     morsel.cursors[fcol].decode_dict_codes_and_filter(
                         batch_rows,
@@ -694,23 +703,23 @@ impl ParquetSource {
                         &mut codes,
                         &mut validity,
                         &mut state.code_scratch,
-                        &mut state.decompress_scratch,
+                        ctx.scratch,
                     )?;
-                    core::mem::swap(&mut state.sel_a, &mut state.sel_b);
-                    have_sel = true;
                     if dyn_gen_matches {
-                        morsel.dyn_applied_cols[fcol] = true;
+                        morsel.dyn_state.applied_cols[fcol] = true;
                     }
-                    if state.sel_a.is_empty() {
-                        break;
-                    }
+                    commit_sel!();
                     state.deferred_dicts[fcol] = Some(DeferredDictCol {
                         codes,
                         validity,
                         raw_len: batch_rows,
                     });
                 } else {
-                    dec!(fcol);
+                    morsel.cursors[fcol].decode_rows(
+                        batch_rows,
+                        &mut ctx,
+                        &mut out.columns[fcol],
+                    )?;
                     for &pi in &self.preds_by_col[fcol] {
                         if morsel.tautological_preds.get(pi).copied().unwrap_or(false) {
                             continue;
@@ -722,18 +731,17 @@ impl ParquetSource {
                             batch_rows,
                             &mut state.sel_b,
                         );
-                        core::mem::swap(&mut state.sel_a, &mut state.sel_b);
-                        have_sel = true;
-                        if state.sel_a.is_empty() {
-                            break;
-                        }
+                        commit_sel!();
                     }
                     if have_sel && state.sel_a.is_empty() {
                         break;
                     }
-                    if let Some(dfs) = morsel.dyn_filters_cache.as_deref() {
-                        if state.dyn_gates.len() != dfs.len() {
-                            state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+                    if let Some(dfs) = morsel.dyn_state.filters_cache.as_deref() {
+                        if state.dyn_state.gates.len() != dfs.len() {
+                            state
+                                .dyn_state
+                                .gates
+                                .resize(dfs.len(), SelectivityGate::new());
                         }
                         for (di, df) in dfs.iter().enumerate() {
                             if df.col() != fcol {
@@ -744,29 +752,17 @@ impl ParquetSource {
                                 have_sel.then_some(state.sel_a.as_slice()),
                                 batch_rows,
                                 &mut state.sel_b,
-                                Some(&mut state.dyn_gates[di]),
+                                Some(&mut state.dyn_state.gates[di]),
                             );
-                            core::mem::swap(&mut state.sel_a, &mut state.sel_b);
-                            have_sel = true;
-                            if state.sel_a.is_empty() {
-                                break;
-                            }
+                            commit_sel!();
                         }
                     }
                     if have_sel && state.sel_a.is_empty() {
                         break;
                     }
-                    if !(morsel.dyn_pred_from_filters && morsel.dyn_col_has_df[fcol])
-                        && let Some(pred) = morsel.dyn_filter_cache.as_deref()
-                    {
+                    if let Some(pred) = morsel.dyn_state.filter_cache.as_deref() {
                         for (pi, p) in pred.predicates().iter().enumerate() {
-                            if p.col != fcol
-                                || morsel
-                                    .dyn_tautological_preds
-                                    .get(pi)
-                                    .copied()
-                                    .unwrap_or(false)
-                            {
+                            if p.col != fcol || morsel.dyn_state.skip_dyn_pred(fcol, pi) {
                                 continue;
                             }
                             eval_column_predicate(
@@ -776,14 +772,10 @@ impl ParquetSource {
                                 batch_rows,
                                 &mut state.sel_b,
                             );
-                            core::mem::swap(&mut state.sel_a, &mut state.sel_b);
-                            have_sel = true;
-                            if state.sel_a.is_empty() {
-                                break;
-                            }
+                            commit_sel!();
                         }
                     }
-                    morsel.dyn_applied_cols[fcol] = true;
+                    morsel.dyn_state.applied_cols[fcol] = true;
                     if have_sel && state.sel_a.is_empty() {
                         break;
                     }
@@ -795,7 +787,7 @@ impl ParquetSource {
                     .iter()
                     .chain(active_payload_cols)
                 {
-                    adv!(c, row_start + batch_rows as u64);
+                    morsel.cursors[c].advance_to(row_start + batch_rows as u64, &mut ctx)?;
                 }
                 continue;
             }
@@ -816,8 +808,8 @@ impl ParquetSource {
                 }
             }
             for &pcol in active_payload_cols {
-                adv!(pcol, row_start);
-                dec!(pcol);
+                morsel.cursors[pcol].advance_to(row_start, &mut ctx)?;
+                morsel.cursors[pcol].decode_rows(batch_rows, &mut ctx, &mut out.columns[pcol])?;
                 if !all_survived {
                     out.columns[pcol].compact_by_sel(&state.sel_a);
                 }
@@ -828,7 +820,7 @@ impl ParquetSource {
                 state.sel_a.len()
             };
             out.sel = None;
-            if morsel.dyn_dict_applied_gen != state.dyn_filter_gen
+            if morsel.dyn_state.dict_applied_gen != state.dyn_state.filter_gen
                 && self.apply_pending_dynamic_filters(out, morsel, state)
             {
                 continue;
@@ -842,61 +834,53 @@ impl ParquetSource {
         let Some(slot) = &self.dynamic_filter else {
             return false;
         };
+        let ds = &mut state.dyn_state;
         if slot.refresh_all_with_origin(
-            &mut state.dyn_filter_gen,
-            &mut state.dyn_filter_cache,
-            &mut state.dyn_filters_cache,
-            &mut state.dyn_always_false,
-            &mut state.dyn_pred_from_filters,
+            &mut ds.filter_gen,
+            &mut ds.filter_cache,
+            &mut ds.filters_cache,
+            &mut ds.always_false,
+            &mut ds.pred_from_filters,
         ) {
-            state.dyn_gates.clear();
+            ds.gates.clear();
         }
-        state.dyn_always_false
-            || state.dyn_filters_cache.is_some()
-            || state.dyn_filter_cache.is_some()
+        ds.always_false || ds.filters_cache.is_some() || ds.filter_cache.is_some()
     }
 
     fn sync_morsel_dyn_cache(&self, morsel: &mut ParquetMorsel, state: &ParquetWorkerState) {
         let ncols = self.projection.len();
-        morsel.dyn_filters_cache = state.dyn_filters_cache.clone();
-        morsel.dyn_filter_cache = state.dyn_filter_cache.clone();
-        morsel.dyn_pred_from_filters = state.dyn_pred_from_filters;
-        morsel.dyn_col_has_df.clear();
-        morsel.dyn_col_has_df.resize(ncols, false);
-        morsel.dyn_filter_cols.clear();
-        morsel.dyn_payload_cols.clear();
+        let (md, wd) = (&mut morsel.dyn_state, &state.dyn_state);
+        md.filters_cache = wd.filters_cache.clone();
+        md.filter_cache = wd.filter_cache.clone();
+        md.pred_from_filters = wd.pred_from_filters;
+        md.col_has_df.resize(ncols, false);
+        md.col_has_df.fill(false);
         let mut is_filter = vec![false; ncols];
         for &c in &self.filter_cols {
             is_filter[c] = true;
         }
-        if let Some(dfs) = morsel.dyn_filters_cache.as_deref() {
+        if let Some(dfs) = md.filters_cache.as_deref() {
             for df in dfs {
                 if df.col() < ncols {
-                    morsel.dyn_col_has_df[df.col()] = true;
+                    md.col_has_df[df.col()] = true;
                     is_filter[df.col()] = true;
                 }
             }
         }
-        morsel.dyn_tautological_preds.clear();
-        if let Some(pred) = morsel.dyn_filter_cache.as_deref() {
+        md.tautological_preds.clear();
+        if let Some(pred) = md.filter_cache.as_deref() {
             let rg = &self.file_meta.row_groups[morsel.rg_idx];
             for p in pred.predicates() {
                 let taut =
                     row_group_between_is_tautology(rg, &self.file_schema, &self.projection, p);
-                morsel.dyn_tautological_preds.push(taut);
+                md.tautological_preds.push(taut);
                 if p.col < ncols && !taut {
                     is_filter[p.col] = true;
                 }
             }
         }
-        for (c, &is_f) in is_filter.iter().enumerate() {
-            if is_f {
-                morsel.dyn_filter_cols.push(c);
-            } else {
-                morsel.dyn_payload_cols.push(c);
-            }
-        }
-        morsel.dyn_cache_gen = state.dyn_filter_gen;
+        (md.filter_cols, md.payload_cols) = (0..ncols).partition(|&c| is_filter[c]);
+        md.cache_gen = wd.filter_gen;
     }
 
     #[inline]
@@ -906,17 +890,24 @@ impl ParquetSource {
         morsel: &ParquetMorsel,
         state: &mut ParquetWorkerState,
     ) -> bool {
-        if let Some(dfs) = morsel.dyn_filters_cache.as_deref() {
-            if state.dyn_gates.len() != dfs.len() {
-                state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
+        let md = &morsel.dyn_state;
+        macro_rules! push_sel {
+            () => {
+                if state.sel_b.is_empty() {
+                    return true;
+                }
+                out.sel = Some(state.sel_b.clone());
+            };
+        }
+        if let Some(dfs) = md.filters_cache.as_deref() {
+            if state.dyn_state.gates.len() != dfs.len() {
+                state
+                    .dyn_state
+                    .gates
+                    .resize(dfs.len(), SelectivityGate::new());
             }
             for (di, df) in dfs.iter().enumerate() {
-                if morsel
-                    .dyn_applied_cols
-                    .get(df.col())
-                    .copied()
-                    .unwrap_or(false)
-                {
+                if md.applied_cols.get(df.col()).copied().unwrap_or(false) {
                     continue;
                 }
                 if df.is_always_false() {
@@ -930,27 +921,15 @@ impl ParquetSource {
                     out.sel.as_deref(),
                     out.raw_len,
                     &mut state.sel_b,
-                    Some(&mut state.dyn_gates[di]),
+                    Some(&mut state.dyn_state.gates[di]),
                 );
-                if state.sel_b.is_empty() {
-                    return true;
-                }
-                out.sel = Some(state.sel_b.clone());
-            }
-            if out.sel.is_some() {
-                out.compact();
+                push_sel!();
             }
         }
-        if let Some(pred) = morsel.dyn_filter_cache.as_deref() {
+        if let Some(pred) = md.filter_cache.as_deref() {
             for (pi, p) in pred.predicates().iter().enumerate() {
-                if morsel.dyn_applied_cols.get(p.col).copied().unwrap_or(false)
-                    || (morsel.dyn_pred_from_filters
-                        && morsel.dyn_col_has_df.get(p.col).copied().unwrap_or(false))
-                    || morsel
-                        .dyn_tautological_preds
-                        .get(pi)
-                        .copied()
-                        .unwrap_or(false)
+                if md.applied_cols.get(p.col).copied().unwrap_or(false)
+                    || md.skip_dyn_pred(p.col, pi)
                 {
                     continue;
                 }
@@ -964,14 +943,11 @@ impl ParquetSource {
                     out.raw_len,
                     &mut state.sel_b,
                 );
-                if state.sel_b.is_empty() {
-                    return true;
-                }
-                out.sel = Some(state.sel_b.clone());
+                push_sel!();
             }
-            if out.sel.is_some() {
-                out.compact();
-            }
+        }
+        if out.sel.is_some() {
+            out.compact();
         }
         false
     }
@@ -986,7 +962,7 @@ impl ParquetSource {
         let rg_rows = rg.num_rows as u64;
 
         let _ = self.refresh_dyn_state(state);
-        if state.dyn_always_false {
+        if state.dyn_state.always_false {
             morsel.row_ranges.clear();
             morsel.initialized = true;
             return Ok(());
@@ -994,40 +970,30 @@ impl ParquetSource {
 
         // Dynamic PageIndex pruning when runtime predicates were published after `ParquetSource::new`.
         let mut eff_offset_indices = planned.offset_indices.clone();
-        if let Some(dyn_pred) = &state.dyn_filter_cache {
+        if let Some(dyn_pred) = &state.dyn_state.filter_cache {
             let mut dyn_by_col: Vec<Vec<&ScanPredicate>> = vec![Vec::new(); self.projection.len()];
             for p in dyn_pred.predicates() {
                 if let Some(slot) = dyn_by_col.get_mut(p.col) {
                     slot.push(p);
                 }
             }
-            for (p_col, col_preds) in dyn_by_col.iter().enumerate() {
-                if col_preds.is_empty() {
-                    continue;
-                }
-                if let Some((ci, oi)) =
-                    load_page_indexes(&*self.reader, &rg.columns[self.projection[p_col]])?
-                {
-                    if let Some((col_ranges, _, _)) = prune_column_pages(
-                        &ci,
-                        &oi,
-                        rg_rows,
-                        &self.projected_schema[p_col],
-                        col_preds,
-                    ) {
-                        morsel.row_ranges = intersect_row_ranges(&morsel.row_ranges, &col_ranges);
-                    }
-                    eff_offset_indices[p_col] = Some(oi);
-                    if morsel.row_ranges.is_empty() {
-                        morsel.initialized = true;
-                        return Ok(());
-                    }
-                }
+            prune_rg_page_indexes(
+                &*self.reader,
+                rg,
+                &self.projection,
+                &self.projected_schema,
+                &dyn_by_col,
+                &mut morsel.row_ranges,
+                &mut eff_offset_indices,
+                None,
+            )?;
+            if morsel.row_ranges.is_empty() {
+                morsel.initialized = true;
+                return Ok(());
             }
             morsel.cur_row = morsel.row_ranges.first().map_or(0, |r| r.start);
         }
 
-        // Precompute tautological `Between` predicates for this RowGroup (skip per-row evaluation).
         morsel.tautological_preds = self
             .predicates
             .iter()
@@ -1035,7 +1001,6 @@ impl ParquetSource {
             .collect();
 
         if self.reader.as_slice().is_none() {
-            let pos_u64 = |v: i64, msg| u64::try_from(v).map_err(|_| ParquetError::Corrupt(msg));
             let mut ranges = Vec::new();
             for (p_col, &fc) in self.projection.iter().enumerate() {
                 let meta = rg.columns[fc]
@@ -1050,23 +1015,17 @@ impl ParquetSource {
                     if chunk_start < first_off {
                         ranges.push((chunk_start, first_off));
                     }
-                    let locs = &oi.page_locations;
-                    for (p, loc) in locs.iter().enumerate() {
-                        let p_start = pos_u64(loc.first_row_index, "negative first_row_index")?;
-                        let p_end = locs.get(p + 1).map_or(Ok(rg_rows), |n| {
-                            pos_u64(n.first_row_index, "negative first_row_index")
-                        })?;
-                        if ranges_overlap(&morsel.row_ranges, p_start, p_end) {
-                            let off = pos_u64(loc.offset, "negative page offset")?;
-                            let sz =
-                                pos_u64(i64::from(loc.compressed_page_size), "negative page size")?;
-                            ranges.push((
-                                off,
-                                off.checked_add(sz)
-                                    .ok_or(ParquetError::Corrupt("page byte range overflow"))?,
-                            ));
-                        }
-                    }
+                    for_each_offset_page(oi, rg_rows, &morsel.row_ranges, false, |loc, _, _| {
+                        let off = pos_u64(loc.offset, "negative page offset")?;
+                        let sz =
+                            pos_u64(i64::from(loc.compressed_page_size), "negative page size")?;
+                        ranges.push((
+                            off,
+                            off.checked_add(sz)
+                                .ok_or(ParquetError::Corrupt("page byte range overflow"))?,
+                        ));
+                        Ok(())
+                    })?;
                 } else {
                     ranges.push((chunk_start, chunk_end));
                 }
@@ -1079,14 +1038,21 @@ impl ParquetSource {
             )?;
         }
 
-        if state.dyn_filter_gen != 0 {
+        if state.dyn_state.filter_gen != 0 {
             self.sync_morsel_dyn_cache(morsel, state);
         }
         let view = MorselBytes {
             full: self.reader.as_slice(),
             spans: &morsel.fetched,
         };
-        morsel.dyn_dict_applied_gen = state.dyn_filter_gen;
+        let mut ctx = PageReadCtx {
+            view: &view,
+            scratch: &mut state.decompress_scratch,
+            decompressor: &mut state.decompressor,
+            budget: &self.budget,
+            max_page_bytes: self.max_page_bytes,
+        };
+        morsel.dyn_state.dict_applied_gen = state.dyn_state.filter_gen;
         morsel.cursors = (0..self.projection.len())
             .map(|p_col| {
                 let meta = rg.columns[self.projection[p_col]]
@@ -1098,23 +1064,20 @@ impl ParquetSource {
                     .filter(|&&pi| !morsel.tautological_preds[pi])
                     .map(|&pi| &self.predicates[pi])
                     .collect();
-                if !(morsel.dyn_pred_from_filters && morsel.dyn_col_has_df[p_col])
-                    && let Some(dp) = morsel.dyn_filter_cache.as_deref()
-                {
-                    for (pi, p) in dp.predicates().iter().enumerate() {
-                        if p.col == p_col
-                            && !morsel
-                                .dyn_tautological_preds
-                                .get(pi)
-                                .copied()
-                                .unwrap_or(false)
-                        {
-                            col_preds.push(p);
-                        }
-                    }
+                if let Some(dp) = morsel.dyn_state.filter_cache.as_deref() {
+                    col_preds.extend(
+                        dp.predicates()
+                            .iter()
+                            .enumerate()
+                            .filter(|&(pi, p)| {
+                                p.col == p_col && !morsel.dyn_state.skip_dyn_pred(p_col, pi)
+                            })
+                            .map(|(_, p)| p),
+                    );
                 }
                 let col_dyn: Vec<&DynamicFilter> = morsel
-                    .dyn_filters_cache
+                    .dyn_state
+                    .filters_cache
                     .as_deref()
                     .map(|dfs| {
                         dfs.iter()
@@ -1129,19 +1092,50 @@ impl ParquetSource {
                     rg_rows,
                     eff_offset_indices[p_col].as_ref(),
                     &morsel.row_ranges,
-                    &view,
                     &col_preds,
                     &col_dyn,
-                    &mut state.decompress_scratch,
-                    &mut state.decompressor,
-                    &self.budget,
-                    self.max_page_bytes,
+                    &mut ctx,
                 )
             })
             .collect::<Result<Vec<_>, _>>()?;
         morsel.initialized = true;
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prune_rg_page_indexes(
+    reader: &dyn ReadAt,
+    rg: &super::thrift::RowGroup,
+    projection: &[usize],
+    projected_schema: &[ColumnMeta],
+    preds_per_col: &[Vec<&ScanPredicate>],
+    surviving: &mut Vec<RowRange>,
+    offset_indices: &mut [Option<OffsetIndex>],
+    mut stats: Option<&mut ParquetScanStats>,
+) -> Result<(), ParquetError> {
+    let rg_rows = rg.num_rows as u64;
+    for (p_col, col_preds) in preds_per_col.iter().enumerate() {
+        if col_preds.is_empty() {
+            continue;
+        }
+        if let Some((ci, oi)) = load_page_indexes(reader, &rg.columns[projection[p_col]])? {
+            if let Some((col_ranges, pt, pp)) =
+                prune_column_pages(&ci, &oi, rg_rows, &projected_schema[p_col], col_preds)
+            {
+                if let Some(st) = stats.as_deref_mut() {
+                    st.pages_total += pt;
+                    st.pages_pruned += pp;
+                }
+                *surviving = intersect_row_ranges(surviving, &col_ranges);
+            }
+            offset_indices[p_col] = Some(oi);
+            if surviving.is_empty() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Convenience helper that reads all surviving batches from `reader` in parallel using `exec`.
@@ -1178,16 +1172,15 @@ pub fn read_parquet_batches(
     };
 
     exec.run_parallel(exec.parallelism(), &|_, _| {
-        let mut state = source.new_worker_state();
-        let mut local = Vec::new();
-        let schema = source.logical_schema();
-        let mut scratch = VectorBatch::new_with_schema(&schema, BATCH_SIZE);
+        let (mut state, mut local, schema) = (
+            source.new_worker_state(),
+            Vec::new(),
+            source.logical_schema(),
+        );
+        let new_batch = || VectorBatch::new_with_schema(&schema, BATCH_SIZE);
+        let mut scratch = new_batch();
 
         while !stop.load(Ordering::Acquire) {
-            if cancel.is_cancelled() {
-                fail(ParquetError::Cancelled);
-                break;
-            }
             let Some(mut morsel) = source.claim_morsel() else {
                 break;
             };
@@ -1197,10 +1190,7 @@ pub fn read_parquet_batches(
                     break;
                 }
                 match source.next_batch(&mut morsel, &mut state, &mut scratch) {
-                    Ok(true) => local.push(core::mem::replace(
-                        &mut scratch,
-                        VectorBatch::new_with_schema(&schema, BATCH_SIZE),
-                    )),
+                    Ok(true) => local.push(core::mem::replace(&mut scratch, new_batch())),
                     Ok(false) => break,
                     Err(e) => {
                         fail(e);

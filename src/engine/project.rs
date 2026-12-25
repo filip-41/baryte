@@ -6,7 +6,7 @@ use crate::ir::{BinaryOp, EvalDialect, Expr, ExprArena, ExprId, ExprNode, UnaryO
 use crate::model::columnar::{ColumnVector, LogicalType, OutlierRows, ValidityBitmap, VectorBatch};
 
 use super::eval_ops::scalar_logical_type;
-use super::filter::{eval_expr_arena, eval_expr_arena_capturing};
+use super::filter::{decimal_add_sub_type, eval_expr_arena, eval_expr_arena_capturing};
 use super::{EngineError, unwrap_dict_type};
 
 /// Computes the output schema produced by applying `exprs` to an `input_schema`.
@@ -146,6 +146,11 @@ fn infer_arena_expr_type(
             {
                 return Ok(LogicalType::Utf8);
             }
+            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
+                && let Some((precision, scale, _, _)) = decimal_add_sub_type(&lt, &rt)
+            {
+                return Ok(LogicalType::Decimal { precision, scale });
+            }
             let rank = |t: &LogicalType| match t {
                 LogicalType::Int32
                 | LogicalType::Decimal {
@@ -221,46 +226,30 @@ pub fn apply_project_arena<'src>(
 ) -> Result<VectorBatch<'src>, EngineError> {
     let preserve_outliers =
         batch.has_outliers() && matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
-    let mut columns: Vec<ColumnVector<'src>> = Vec::with_capacity(exprs.len());
-
+    let mut columns = Vec::with_capacity(exprs.len());
     for &expr in exprs {
-        match arena.node(expr) {
+        let col = match arena.node(expr) {
             Some(ExprNode::Col(col_id)) => {
                 let idx = col_id.0 as usize;
-                let col = batch
+                let mut cloned = batch
                     .columns
                     .get(idx)
                     .ok_or(EngineError::ColumnOutOfBounds {
                         index: idx,
                         num_columns: batch.columns.len(),
-                    })?;
-                let mut cloned = col.clone();
+                    })?
+                    .clone();
                 if let Some(sel) = &batch.sel {
                     cloned.compact_by_sel(sel);
                 }
-                columns.push(cloned);
+                cloned
             }
-            Some(_) if preserve_outliers => {
-                let (col, err_mask) = eval_expr_arena_capturing(batch, arena, expr, dialect)?;
-                for &(r, code) in err_mask.entries() {
-                    let phys = batch
-                        .sel
-                        .as_ref()
-                        .map_or(r as usize, |s| s[r as usize] as usize);
-                    if !batch.is_outlier(phys) {
-                        return Err(code.into_engine_error());
-                    }
-                }
-                columns.push(col);
-            }
-            Some(_) => {
-                columns.push(eval_expr_arena(batch, arena, expr, dialect)?);
-            }
+            Some(_) => eval_project_expr(batch, arena, expr, dialect, preserve_outliers)?,
             None => return Err(EngineError::InvalidPlan("ExprId out of bounds")),
-        }
+        };
+        columns.push(col);
     }
-
-    let (outlier_mask, outlier_rows) = match &batch.sel {
+    let outliers = match &batch.sel {
         Some(sel) => compact_outliers_by_sel(
             batch.outlier_mask.as_ref(),
             batch.outlier_rows.as_ref(),
@@ -268,18 +257,135 @@ pub fn apply_project_arena<'src>(
         ),
         None => (batch.outlier_mask.clone(), batch.outlier_rows.clone()),
     };
+    Ok(finish_project_batch(
+        columns,
+        batch.len(),
+        batch.batch_seq,
+        batch.batch_sub_seq,
+        outliers,
+    ))
+}
 
+/// Evaluates arena-indexed projection `exprs` over an owned `batch`, moving passthrough columns
+/// directly without cloning whenever each source column is referenced at most once.
+pub fn apply_project_arena_owned<'src>(
+    mut batch: VectorBatch<'src>,
+    arena: &ExprArena,
+    exprs: &[ExprId],
+    dialect: EvalDialect,
+) -> Result<VectorBatch<'src>, EngineError> {
+    let preserve_outliers =
+        batch.has_outliers() && matches!(dialect, EvalDialect::Jq2vl | EvalDialect::Sq);
+    let ncols = batch.columns.len();
+    let mut col_refs = alloc::vec![0u32; ncols];
+    let mut computed = Vec::with_capacity(exprs.len());
+    for &expr in exprs {
+        match arena.node(expr) {
+            Some(ExprNode::Col(col_id)) => {
+                let idx = col_id.0 as usize;
+                super::check_col(idx, ncols)?;
+                col_refs[idx] += 1;
+                computed.push(None);
+            }
+            Some(_) => computed.push(Some(eval_project_expr(
+                &batch,
+                arena,
+                expr,
+                dialect,
+                preserve_outliers,
+            )?)),
+            None => return Err(EngineError::InvalidPlan("ExprId out of bounds")),
+        }
+    }
+    let (raw_len, batch_seq, batch_sub_seq, sel) = (
+        batch.len(),
+        batch.batch_seq,
+        batch.batch_sub_seq,
+        batch.sel.take(),
+    );
+    let outliers = match &sel {
+        Some(s) => {
+            compact_outliers_by_sel(batch.outlier_mask.as_ref(), batch.outlier_rows.as_ref(), s)
+        }
+        None => (batch.outlier_mask.take(), batch.outlier_rows.take()),
+    };
+    let mut slots: Vec<Option<ColumnVector<'src>>> = batch.columns.into_iter().map(Some).collect();
+    let columns = exprs
+        .iter()
+        .zip(computed)
+        .map(|(&expr, comp)| {
+            comp.unwrap_or_else(|| {
+                let Some(ExprNode::Col(col_id)) = arena.node(expr) else {
+                    unreachable!()
+                };
+                let idx = col_id.0 as usize;
+                col_refs[idx] -= 1;
+                let mut c = if col_refs[idx] == 0 {
+                    slots[idx].take().expect("passthrough column slot")
+                } else {
+                    slots[idx]
+                        .as_ref()
+                        .expect("passthrough column slot")
+                        .clone()
+                };
+                if let Some(s) = &sel {
+                    c.compact_by_sel(s);
+                }
+                c
+            })
+        })
+        .collect();
+    Ok(finish_project_batch(
+        columns,
+        raw_len,
+        batch_seq,
+        batch_sub_seq,
+        outliers,
+    ))
+}
+
+fn finish_project_batch<'src>(
+    columns: Vec<ColumnVector<'src>>,
+    raw_len: usize,
+    batch_seq: u64,
+    batch_sub_seq: u32,
+    (outlier_mask, outlier_rows): (Option<ValidityBitmap>, Option<OutlierRows<'src>>),
+) -> VectorBatch<'src> {
     let mut out = VectorBatch {
         columns,
         sel: None,
-        raw_len: batch.len(),
-        batch_seq: batch.batch_seq,
-        batch_sub_seq: batch.batch_sub_seq,
+        raw_len,
+        batch_seq,
+        batch_sub_seq,
         outlier_mask,
         outlier_rows,
     };
     out.compact_dead_buffers();
-    Ok(out)
+    out
+}
+
+fn eval_project_expr<'src>(
+    batch: &VectorBatch<'src>,
+    arena: &ExprArena,
+    expr: ExprId,
+    dialect: EvalDialect,
+    preserve_outliers: bool,
+) -> Result<ColumnVector<'src>, EngineError> {
+    if preserve_outliers {
+        let (col, err_mask) = eval_expr_arena_capturing(batch, arena, expr, dialect)?;
+        for &(r, code) in err_mask.entries() {
+            let phys = batch
+                .sel
+                .as_ref()
+                .map_or(r as usize, |s| s[r as usize] as usize);
+            if !batch.is_outlier(phys) {
+                return Err(code.into_engine_error());
+            }
+        }
+        Ok(col)
+    } else {
+        eval_expr_arena(batch, arena, expr, dialect)
+    }
 }
 
 #[cfg(test)]
@@ -328,11 +434,15 @@ mod tests {
     }
 
     #[test]
-    fn project_decimal_10_to_18_infers_int64_and_feeds_topk() {
+    fn project_decimal_10_to_18_preserves_scale_and_feeds_topk() {
         use crate::ir::{CmpMode, SortKey};
 
         let dec_ty = LogicalType::Decimal {
             precision: 12,
+            scale: 2,
+        };
+        let dec_out = LogicalType::Decimal {
+            precision: 13,
             scale: 2,
         };
         let mut batch = VectorBatch::new_with_schema(&[dec_ty.clone(), dec_ty.clone()], 4);
@@ -346,9 +456,10 @@ mod tests {
 
         let exprs = vec![Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1))];
         let out_schema = project_schema(&[dec_ty.clone(), dec_ty], &exprs).unwrap();
-        assert_eq!(out_schema, vec![LogicalType::Int64]);
+        assert_eq!(out_schema, vec![dec_out.clone()]);
 
         let projected = apply_project(&batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(projected.columns[0].logical_type, dec_out);
         let mut topk = super::super::TopKCollector::new(
             out_schema,
             vec![SortKey::desc(0)],
@@ -361,12 +472,60 @@ mod tests {
         assert_eq!(top.len(), 1);
         assert_eq!(top[0].len(), 2);
         assert_eq!(
-            top[0].columns[0].slice_row_scalar(0),
-            ScalarValue::Int64(325_000_000_000)
+            top[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 325_000_000_000,
+                precision: 13,
+                scale: 2,
+            }
         );
         assert_eq!(
-            top[0].columns[0].slice_row_scalar(1),
-            ScalarValue::Int64(125_000_000_000)
+            top[0].columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Decimal128 {
+                value: 125_000_000_000,
+                precision: 13,
+                scale: 2,
+            }
+        );
+
+        // Mixed-scale Decimal(10, 2) + Decimal(10, 4) infers Decimal(13, 4) and matches apply_project.
+        let d2 = LogicalType::Decimal {
+            precision: 10,
+            scale: 2,
+        };
+        let d4 = LogicalType::Decimal {
+            precision: 10,
+            scale: 4,
+        };
+        let mixed_batch = VectorBatch {
+            columns: vec![
+                ColumnVector::new(d2.clone(), ColumnData::FlatI128(vec![1050])),
+                ColumnVector::new(d4.clone(), ColumnData::FlatI128(vec![12500])),
+            ],
+            sel: None,
+            raw_len: 1,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let mixed_schema = project_schema(&[d2, d4], &exprs).unwrap();
+        let mixed_proj = apply_project(&mixed_batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(
+            mixed_schema,
+            vec![LogicalType::Decimal {
+                precision: 13,
+                scale: 4,
+            }]
+        );
+        assert_eq!(mixed_proj.columns[0].logical_type, mixed_schema[0]);
+        assert_eq!(
+            mixed_proj.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 117_500,
+                precision: 13,
+                scale: 4,
+            }
         );
     }
 

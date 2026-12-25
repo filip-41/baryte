@@ -103,13 +103,13 @@ impl<'src> TapeSink<'src> {
 
     #[cold]
     #[inline(never)]
-    fn grow_cold(&mut self, out: *mut Node) -> *mut Node {
-        self.grow_cold_for(out, 1)
+    fn grow_cold(&mut self, out: *mut Node, byte_off: u64) -> *mut Node {
+        self.grow_cold_for(out, 1, byte_off)
     }
 
     #[cold]
     #[inline(never)]
-    fn grow_cold_for(&mut self, out: *mut Node, need: usize) -> *mut Node {
+    fn grow_cold_for(&mut self, out: *mut Node, need: usize, byte_off: u64) -> *mut Node {
         // SAFETY: `self.base..out` was initialized since last grow/init and `tape.nodes` has not been touched.
         let len = unsafe { out.offset_from(self.base) as usize };
         if len >= MAX_TAPE_NODES || need > MAX_TAPE_NODES - len {
@@ -121,8 +121,26 @@ impl<'src> TapeSink<'src> {
         unsafe {
             self.tape.nodes.set_len(len);
         }
-        let want = len.max(16).max(need).min(MAX_TAPE_NODES - len);
-        if self.tape.nodes.try_reserve(want).is_err() {
+        let src_len = self.tape.src().len();
+        let off = (byte_off & super::SPAN_OFFSET_MASK) as usize;
+        let target_total = if off > 0 && off < src_len && len >= 64 {
+            // Rate-extrapolated total nodes with +12.5% headroom (`* 9 / 8`), clamped to
+            // `[1.25x, 4x]` so uniform dense trees (e.g. `nested.json`) grow once without
+            // doubling past final size.
+            let est = ((len as u128) * (src_len as u128) / (off as u128)) * 9 / 8;
+            let est = est.min(MAX_TAPE_NODES as u128) as usize;
+            est.clamp(len.saturating_add(len >> 2), len.saturating_mul(4))
+        } else {
+            len.saturating_mul(2)
+        };
+        let want = target_total
+            .saturating_sub(len)
+            .max(16)
+            .max(need)
+            .min(MAX_TAPE_NODES - len);
+        if self.tape.nodes.try_reserve_exact(want).is_err()
+            && (want <= need || self.tape.nodes.try_reserve(need).is_err())
+        {
             self.failure = TapeFailure::OutOfMemory;
             let base = self.tape.nodes.as_mut_ptr();
             self.base = base;
@@ -170,9 +188,15 @@ impl<'src> TapeSink<'src> {
     }
 
     #[inline(always)]
-    fn write_node(&mut self, mut regs: TapeRegs, lo: u64, hi: u64) -> (TapeRegs, SinkAction) {
+    fn write_node(
+        &mut self,
+        mut regs: TapeRegs,
+        lo: u64,
+        hi: u64,
+        byte_off: u64,
+    ) -> (TapeRegs, SinkAction) {
         if regs.out == self.out_end {
-            regs.out = self.grow_cold(regs.out);
+            regs.out = self.grow_cold(regs.out, byte_off);
             if regs.out == self.out_end {
                 return (regs, SinkAction::Abort);
             }
@@ -225,7 +249,12 @@ impl<'src> TapeSink<'src> {
             | (u64::from(kind as u8) << 32)
             | (u64::from(role as u8) << 40)
             | (u64::from(flags) << 48);
-        self.write_node(regs, lo, hi)
+        let byte_off = if (flags & node_flags::IN_ARENA) != 0 || kind.is_inline_typed() {
+            0
+        } else {
+            lo
+        };
+        self.write_node(regs, lo, hi, byte_off)
     }
 }
 
@@ -318,8 +347,14 @@ impl DemandSink for TapeSink<'_> {
         kind: NodeKind,
         role: NodeRole,
     ) -> (TapeRegs, SinkAction) {
+        debug_assert_eq!(
+            role,
+            NodeRole::Value,
+            "containers must have NodeRole::Value"
+        );
         if regs.out == self.out_end {
-            regs.out = self.grow_cold(regs.out);
+            let byte_off = if kind == NodeKind::Element { 0 } else { lo };
+            regs.out = self.grow_cold(regs.out, byte_off);
             if regs.out == self.out_end {
                 return (regs, SinkAction::Abort);
             }
@@ -356,25 +391,34 @@ impl DemandSink for TapeSink<'_> {
         &mut self,
         mut regs: TapeRegs,
         _close_offset: u64,
-        _kind: NodeKind,
+        kind: NodeKind,
     ) -> (TapeRegs, SinkAction) {
         debug_assert!(self.depth > 0, "unbalanced TapeSink::on_close");
         let open_idx = (regs.top >> 32) as u32;
         let children = regs.top as u32;
         // SAFETY: `TapeSink` is crate-internal and callers strictly balance `on_open`/`on_close`,
         // so `self.depth > 0` and `open_idx < cur_idx` within `self.base..regs.out`.
+        // Containers always have `NodeRole::Value` (0), so one 8-byte `hi` store writes
+        // `(n, kind, role, flags)` without two separate RMW stores.
         unsafe {
             let cur_idx = regs.out.offset_from(self.base) as u32;
-            let node = &mut *self.base.add(open_idx as usize);
-            node.n = cur_idx - open_idx;
-            if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
-                node.flags = children as u16;
+            let flags = if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
+                children as u16
             } else {
-                node.flags = node_flags::CONTAINER_MAX_CHILDREN;
                 if !self.push_overflow_count(open_idx, children) {
                     return (regs, SinkAction::Abort);
                 }
-            }
+                node_flags::CONTAINER_MAX_CHILDREN
+            };
+            let hi = u64::from(cur_idx - open_idx)
+                | (u64::from(kind as u8) << 32)
+                | (u64::from(NodeRole::Value as u8) << 40)
+                | (u64::from(flags) << 48);
+            self.base
+                .add(open_idx as usize)
+                .cast::<u64>()
+                .add(1)
+                .write(hi);
             let d = self.depth - 1;
             self.depth = d;
             regs.top = if d < INLINE_DEPTH {
@@ -399,7 +443,7 @@ impl DemandSink for TapeSink<'_> {
         let mut out = regs.out;
         // SAFETY: `out <= self.out_end` in one allocation.
         if unsafe { self.out_end.offset_from(out) as usize } < count {
-            out = self.grow_cold_for(out, count);
+            out = self.grow_cold_for(out, count, start_off);
             // SAFETY: `out <= self.out_end` after `grow_cold_for`.
             if unsafe { self.out_end.offset_from(out) as usize } < count {
                 // Fall back to scalar so `NodeLimit`/`OutOfMemory` reports at the exact node.
@@ -565,21 +609,24 @@ impl DemandSink for TapeSink<'_> {
         let cur_idx = unsafe { out.offset_from(base) as u32 };
         let frames = self.frames.as_ptr();
         loop {
-            let (_, _, more) = step_close();
+            let (_, kind, more) = step_close();
             let (open_idx, children) = ((top >> 32) as u32, top as u32);
             // SAFETY: `open_idx < cur_idx` within `base..out`; `depth - 1 < INLINE_DEPTH`.
             unsafe {
-                let node = &mut *base.add(open_idx as usize);
-                node.n = cur_idx - open_idx;
-                if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
-                    node.flags = children as u16;
+                let flags = if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
+                    children as u16
                 } else {
-                    node.flags = node_flags::CONTAINER_MAX_CHILDREN;
                     if !self.push_overflow_count(open_idx, children) {
                         self.depth = depth;
                         return (TapeRegs { out, top }, SinkAction::Abort);
                     }
-                }
+                    node_flags::CONTAINER_MAX_CHILDREN
+                };
+                let hi = u64::from(cur_idx - open_idx)
+                    | (u64::from(kind as u8) << 32)
+                    | (u64::from(NodeRole::Value as u8) << 40)
+                    | (u64::from(flags) << 48);
+                base.add(open_idx as usize).cast::<u64>().add(1).write(hi);
                 depth -= 1;
                 top = (*frames.add(depth)).assume_init();
             }

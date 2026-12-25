@@ -251,6 +251,19 @@ impl From<CsvError> for crate::model::SourceError {
     }
 }
 
+crate::model::columnar::impl_format_morsel_source!(
+    CsvSource<'src>, 'src, CsvMorsel, CsvWorkerState,
+    |s, m, st, o, c| {
+        if c.is_cancelled() { return Err(CsvError::Cancelled.into()); }
+        CsvSource::next_batch(s, m, st, o).map_err(Into::into)
+    };
+    lt = 'src
+);
+crate::model::columnar::impl_format_morsel_source!(
+    CsvReadAtSource, 'static, CsvReadAtMorsel, CsvReadAtWorkerState,
+    |s, m, st, o, c| CsvReadAtSource::next_batch(s, m, st, o, c).map_err(Into::into)
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;

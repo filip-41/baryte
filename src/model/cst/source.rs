@@ -39,7 +39,7 @@ impl Default for SourceEncoding {
 
 /// Bit-packed 8-byte slice reference (`is_synth: 1 | offset: 32 | len: 31`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[repr(transparent)]
+#[repr(C, align(8))]
 pub struct SpanRef(u64);
 
 const _: () = assert!(size_of::<SpanRef>() == 8 && align_of::<SpanRef>() == 8);
@@ -131,7 +131,29 @@ struct SkewRun {
     _pad: u16,
 }
 
+impl SkewRun {
+    #[inline]
+    const fn new(utf8_offset: u32, orig_offset: u32, utf8_step: u8, orig_step: u8) -> Self {
+        Self {
+            utf8_offset,
+            orig_offset,
+            utf8_step,
+            orig_step,
+            _pad: 0,
+        }
+    }
+}
+
 const _: () = assert!(size_of::<SkewRun>() == 12 && align_of::<SkewRun>() == 4);
+
+macro_rules! offset_mappers {
+    ($($(#[$od:meta])* $off:ident, $(#[$rd:meta])* $rng:ident => $dir:expr;)*) => {$(
+        $(#[$od])* #[inline] #[must_use] pub fn $off(&self, o: usize) -> usize { self.map_offset(o, $dir) }
+        $(#[$rd])* #[inline] #[must_use] pub fn $rng(&self, r: Range<usize>) -> Range<usize> {
+            self.map_offset(r.start, $dir)..self.map_offset(r.end, $dir)
+        }
+    )*};
+}
 
 /// Sparse piecewise-linear UTF-8 <-> original byte-offset map (0 B for native UTF-8 without BOM).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -153,19 +175,12 @@ impl OffsetMap {
         }
     }
 
-    /// Returns `true` when UTF-8 offsets equal original byte offsets identically.
-    #[inline]
-    #[must_use]
-    pub fn is_identity(&self) -> bool {
-        self.runs.is_empty() && self.utf8_len == self.orig_len
-    }
-
-    /// Number of skew runs stored (`0` for native UTF-8 without BOM).
-    #[inline]
-    #[must_use]
-    pub fn run_count(&self) -> usize {
-        self.runs.len()
-    }
+    crate::model::ref_getters!(
+        /// Returns `true` when UTF-8 offsets equal original byte offsets identically.
+        fn is_identity -> bool = |s| s.runs.is_empty() && s.utf8_len == s.orig_len;
+        /// Number of skew runs stored (`0` for native UTF-8 without BOM).
+        fn run_count -> usize = |s| s.runs.len();
+    );
 
     fn map_offset(&self, pos: usize, utf8_to_orig: bool) -> usize {
         let (src_len, dst_len) = if utf8_to_orig {
@@ -196,30 +211,16 @@ impl OffsetMap {
         (d_off as usize) + ((pos - s_off as usize) / s_step as usize) * d_step as usize
     }
 
-    /// Maps a normalized UTF-8 offset to the original encoded byte offset.
-    #[inline]
-    #[must_use]
-    pub fn utf8_offset_to_orig(&self, o: usize) -> usize {
-        self.map_offset(o, true)
-    }
-    /// Maps a normalized UTF-8 byte range to the original encoded byte range.
-    #[inline]
-    #[must_use]
-    pub fn utf8_range_to_orig(&self, r: Range<usize>) -> Range<usize> {
-        self.map_offset(r.start, true)..self.map_offset(r.end, true)
-    }
-    /// Maps an original encoded byte offset back to the normalized UTF-8 offset.
-    #[inline]
-    #[must_use]
-    pub fn orig_offset_to_utf8(&self, o: usize) -> usize {
-        self.map_offset(o, false)
-    }
-    /// Maps an original encoded byte range back to the normalized UTF-8 byte range.
-    #[inline]
-    #[must_use]
-    pub fn orig_range_to_utf8(&self, r: Range<usize>) -> Range<usize> {
-        self.map_offset(r.start, false)..self.map_offset(r.end, false)
-    }
+    offset_mappers!(
+        /// Maps a normalized UTF-8 offset to the original encoded byte offset.
+        utf8_offset_to_orig,
+        /// Maps a normalized UTF-8 byte range to the original encoded byte range.
+        utf8_range_to_orig => true;
+        /// Maps an original encoded byte offset back to the normalized UTF-8 offset.
+        orig_offset_to_utf8,
+        /// Maps an original encoded byte range back to the normalized UTF-8 byte range.
+        orig_range_to_utf8 => false;
+    );
 }
 
 /// Immutable epoch-0 UTF-8 source bytes paired with original encoding and [`OffsetMap`].
@@ -249,14 +250,11 @@ impl SourceBuf {
     #[inline]
     #[must_use]
     pub fn detect_encoding(raw: &[u8]) -> SourceEncoding {
-        if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            SourceEncoding::Utf8 { has_bom: true }
-        } else if raw.starts_with(&[0xFF, 0xFE]) {
-            SourceEncoding::Utf16Le { has_bom: true }
-        } else if raw.starts_with(&[0xFE, 0xFF]) {
-            SourceEncoding::Utf16Be { has_bom: true }
-        } else {
-            SourceEncoding::Utf8 { has_bom: false }
+        match raw {
+            [0xEF, 0xBB, 0xBF, ..] => SourceEncoding::Utf8 { has_bom: true },
+            [0xFF, 0xFE, ..] => SourceEncoding::Utf16Le { has_bom: true },
+            [0xFE, 0xFF, ..] => SourceEncoding::Utf16Be { has_bom: true },
+            _ => SourceEncoding::Utf8 { has_bom: false },
         }
     }
 
@@ -272,13 +270,7 @@ impl SourceBuf {
                 let body = &raw[bom..];
                 core::str::from_utf8(body).map_err(|_| CstLimitError::InvalidUtf8)?;
                 let runs = if bom > 0 && !body.is_empty() {
-                    alloc::vec![SkewRun {
-                        utf8_offset: 0,
-                        orig_offset: bom as u32,
-                        utf8_step: 1,
-                        orig_step: 1,
-                        _pad: 0,
-                    }]
+                    alloc::vec![SkewRun::new(0, bom as u32, 1, 1)]
                 } else {
                     Vec::new()
                 };
@@ -394,13 +386,7 @@ fn decode_utf16(raw: &[u8], is_le: bool, has_bom: bool) -> Result<SourceBuf, Cst
             .last()
             .is_some_and(|r| r.utf8_step == u_len && r.orig_step == o_len)
         {
-            runs.push(SkewRun {
-                utf8_offset: utf8_pos as u32,
-                orig_offset: orig_pos as u32,
-                utf8_step: u_len,
-                orig_step: o_len,
-                _pad: 0,
-            });
+            runs.push(SkewRun::new(utf8_pos as u32, orig_pos as u32, u_len, o_len));
         }
         utf8.extend_from_slice(enc.as_bytes());
         orig_pos += o_len as usize;

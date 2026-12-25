@@ -6,6 +6,8 @@
 //! additionally enforces `window_log_max(25)` (32 MiB max window) across both C `zstd` and
 //! pure-Rust `ruzstd` to block Zstd window-bomb DoS attacks.
 
+#![cfg_attr(not(feature = "fmt-parquet"), allow(dead_code))]
+
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -13,11 +15,11 @@ use core::fmt;
 pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Default maximum Zstandard window log (`25` => `32 MiB` window) guarding against window bombs.
-pub const DEFAULT_ZSTD_WINDOW_LOG_MAX: u32 = 25;
+pub(crate) const DEFAULT_ZSTD_WINDOW_LOG_MAX: u32 = 25;
 
 /// Compression codec identifier shared across Layer-4 I/O and format readers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Codec {
+pub(crate) enum Codec {
     /// Uncompressed raw bytes.
     Uncompressed,
     /// Snappy raw block format.
@@ -136,7 +138,7 @@ unsafe fn copy_match_raw(
 }
 
 /// Decompresses a Snappy raw block into `out`, enforcing `max_bytes` against zip bombs.
-pub fn decompress_snappy(
+pub(crate) fn decompress_snappy(
     src: &[u8],
     out: &mut Vec<u8>,
     max_bytes: usize,
@@ -290,7 +292,7 @@ fn read_lz4_extra(
 }
 
 /// Decompresses an `LZ4_RAW` block into `out`, verifying `expected_len <= max_bytes`.
-pub fn decompress_lz4_raw(
+pub(crate) fn decompress_lz4_raw(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -453,7 +455,7 @@ fn decompress_gzip_portable(
 
 /// Decompresses a Gzip block into `out`, using `zlib-rs` on native targets and `miniz_oxide` on
 /// WebAssembly / Miri.
-pub fn decompress_gzip(
+pub(crate) fn decompress_gzip(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -624,7 +626,7 @@ fn new_zstd_dec(window_log_max: u32) -> Result<zstd::bulk::Decompressor<'static>
 
 /// Decompresses a Zstandard frame into `out` enforcing [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] (`25` =>
 /// `32 MiB` max window) and `expected_len <= max_bytes`.
-pub fn decompress_zstd(
+pub(crate) fn decompress_zstd(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -640,7 +642,7 @@ pub fn decompress_zstd(
 }
 
 /// Decompresses a Zstandard frame into `out` with an explicit `window_log_max` cap.
-pub fn decompress_zstd_with_window_log_max(
+pub(crate) fn decompress_zstd_with_window_log_max(
     src: &[u8],
     expected_len: usize,
     out: &mut Vec<u8>,
@@ -684,7 +686,7 @@ pub fn decompress_zstd_with_window_log_max(
 /// Reusable block decompressor caching a Zstandard context (`window_log_max(25)` = 32 MiB) when
 /// native C `zstd` is enabled.
 #[derive(Default)]
-pub struct BlockDecompressor {
+pub(crate) struct BlockDecompressor {
     #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
     zstd_ctx: Option<zstd::bulk::Decompressor<'static>>,
 }
@@ -708,7 +710,7 @@ impl BlockDecompressor {
 
     /// Decompresses a Zstandard frame reusing the cached context with
     /// [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] enforced.
-    pub fn decompress_zstd(
+    pub(crate) fn decompress_zstd(
         &mut self,
         src: &[u8],
         expected_len: usize,
@@ -739,7 +741,7 @@ impl BlockDecompressor {
     }
 
     /// Decompresses a block payload into `out` according to `codec`, reusing cached decoder state.
-    pub fn decompress_block(
+    pub(crate) fn decompress_block(
         &mut self,
         codec: Codec,
         src: &[u8],
@@ -755,7 +757,7 @@ impl BlockDecompressor {
 }
 
 /// Decompresses a block payload into `out` according to `codec`, enforcing `max_bytes`.
-pub fn decompress_block(
+pub(crate) fn decompress_block(
     codec: Codec,
     src: &[u8],
     expected_uncompressed_len: usize,

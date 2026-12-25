@@ -2,7 +2,7 @@
 
 #[cfg(feature = "fmt-csv")]
 pub(crate) mod csv;
-#[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
+#[cfg(feature = "fmt-json")]
 pub(crate) mod json;
 pub mod utf8;
 

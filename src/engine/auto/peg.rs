@@ -12,11 +12,11 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::engine::{EngineError, MorselSource};
 use crate::host::CancelToken;
 use crate::ir::auto::{
     CharClass, CoerceKind, ConstVal, MAX_MEMO_SLOTS, PegInstr, PegProgram, UNNAMED_FIELD,
 };
+use crate::model::columnar::MorselSource;
 use crate::model::columnar::parse_num::{
     parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast, parse_timestamp64_iso8601,
 };
@@ -238,8 +238,6 @@ pub struct PegMatch {
     pub end_pos: usize,
     /// VM steps executed.
     pub steps_used: u64,
-    /// Number of [`CapSlot`] entries committed in [`PegScratch::captures`].
-    pub capture_count: usize,
 }
 
 /// Result of [`PegEngine::parse_to_tape`]: zero-copy [`TreeTape`] plus 1:1 per-node byte spans.
@@ -284,6 +282,17 @@ enum CapMode {
 #[derive(Clone, Copy)]
 struct OpenCap(u32, CapMode, CoerceKind);
 
+#[derive(Clone, Copy, Default)]
+enum ParsedCapVal {
+    #[default]
+    None,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Date(i32),
+    Timestamp(i64),
+}
+
 /// Reusable caller-owned execution scratch for [`PegEngine`] (zero global state).
 #[derive(Default)]
 pub struct PegScratch {
@@ -291,10 +300,13 @@ pub struct PegScratch {
     choices: Vec<ChoiceFrame>,
     caps: Vec<CapSlot>,
     cap_ends: Vec<u32>,
+    cap_vals: Vec<ParsedCapVal>,
     open_caps: Vec<OpenCap>,
     memo: Vec<MemoCell>,
     memo_epoch: u16,
     regex_scratch: RegexScratch,
+    batch_seen: Vec<Option<usize>>,
+    batch_full_buf: Vec<Option<u32>>,
 }
 
 impl PegScratch {
@@ -319,6 +331,7 @@ impl PegScratch {
         self.choices.clear();
         self.caps.clear();
         self.cap_ends.clear();
+        self.cap_vals.clear();
         self.open_caps.clear();
         if !use_memo {
             return;
@@ -363,6 +376,7 @@ impl PegScratch {
             }
             self.caps.push(s);
             self.cap_ends.push(self.caps.len() as u32);
+            self.cap_vals.push(ParsedCapVal::None);
             OpenCap((self.caps.len() - 1) as u32, mode, c)
         } else if mode == CapMode::Emit && !matches!(c, CoerceKind::None | CoerceKind::Str) {
             OpenCap(s.lo, CapMode::Validate, c)
@@ -386,6 +400,7 @@ impl PegScratch {
         (*pos, *rule, *sup) = (ch.0 as usize, ch.6, ch.5);
         self.caps.truncate(ch.3 as usize);
         self.cap_ends.truncate(ch.3 as usize);
+        self.cap_vals.truncate(ch.3 as usize);
         self.open_caps.truncate(ch.4 as usize);
         Some(ch)
     }
@@ -509,6 +524,28 @@ impl<'src> TapeOut<'src> {
         self.spans.push(sp);
         Ok(())
     }
+    fn emit_typed(
+        &mut self,
+        payload: u64,
+        meta: u32,
+        nk: NodeKind,
+        sp: (u32, u32),
+    ) -> Result<(), PegError> {
+        let o = self
+            .sink
+            .on_typed_scalar(self.r, payload, meta, nk, NodeRole::Value, 0);
+        self.check(o)?;
+        self.spans.push(sp);
+        Ok(())
+    }
+    fn emit_span(&mut self, lo: u32, hi: u32, nk: NodeKind, flags: u16) -> Result<(), PegError> {
+        let o = self
+            .sink
+            .on_scalar(self.r, u64::from(lo), hi - lo, nk, NodeRole::Value, flags);
+        self.check(o)?;
+        self.spans.push((lo, hi));
+        Ok(())
+    }
     fn coerced(
         &mut self,
         inp: &'src [u8],
@@ -517,113 +554,72 @@ impl<'src> TapeOut<'src> {
         c: CoerceKind,
     ) -> Result<(), PegError> {
         let sl = &inp[lo as usize..hi as usize];
-        let o = match c {
-            CoerceKind::Int => self.sink.on_typed_scalar(
-                self.r,
+        match c {
+            CoerceKind::Int => self.emit_typed(
                 parse_i64_fast(sl).unwrap_or(0) as u64,
                 0,
                 NodeKind::Int,
-                NodeRole::Value,
-                0,
+                (lo, hi),
             ),
-            CoerceKind::Float => self.sink.on_typed_scalar(
-                self.r,
+            CoerceKind::Float => self.emit_typed(
                 parse_f64_fast(sl).unwrap_or(0.0).to_bits(),
                 0,
                 NodeKind::Float,
-                NodeRole::Value,
-                0,
+                (lo, hi),
             ),
-            CoerceKind::Date => self.sink.on_typed_scalar(
-                self.r,
+            CoerceKind::Date => self.emit_typed(
                 i64::from(parse_date32_ymd(sl).unwrap_or(0)) as u64,
                 0,
                 NodeKind::Date32,
-                NodeRole::Value,
-                0,
+                (lo, hi),
             ),
-            CoerceKind::Timestamp => self.sink.on_typed_scalar(
-                self.r,
+            CoerceKind::Timestamp => self.emit_typed(
                 parse_timestamp64_iso8601(sl, TimeUnit::Microsecond, false).unwrap_or(0) as u64,
                 u32::from(TimeUnit::Microsecond as u8) << 16,
                 NodeKind::Timestamp64,
-                NodeRole::Value,
-                0,
+                (lo, hi),
             ),
-            CoerceKind::Bool => self.sink.on_scalar(
-                self.r,
-                u64::from(lo),
-                hi - lo,
+            CoerceKind::Bool => self.emit_span(
+                lo,
+                hi,
                 if parse_bool_word(sl).unwrap_or(false) {
                     NodeKind::True
                 } else {
                     NodeKind::False
                 },
-                NodeRole::Value,
                 0,
             ),
-            CoerceKind::Null => self.sink.on_scalar(
-                self.r,
-                u64::from(lo),
-                hi - lo,
-                NodeKind::Null,
-                NodeRole::Value,
-                0,
-            ),
-            CoerceKind::None | CoerceKind::Str => self.sink.on_scalar(
-                self.r,
-                u64::from(lo),
-                hi - lo,
-                NodeKind::String,
-                NodeRole::Value,
-                ascii_flag(sl),
-            ),
-        };
-        self.check(o)?;
-        self.spans.push((lo, hi));
-        Ok(())
+            CoerceKind::Null => self.emit_span(lo, hi, NodeKind::Null, 0),
+            CoerceKind::None | CoerceKind::Str => {
+                self.emit_span(lo, hi, NodeKind::String, ascii_flag(sl))
+            }
+        }
     }
     fn const_val(&mut self, cv: &ConstVal, pos: u32) -> Result<(), PegError> {
-        let o = match cv {
-            ConstVal::Int(n) => {
-                self.sink
-                    .on_typed_scalar(self.r, *n as u64, 0, NodeKind::Int, NodeRole::Value, 0)
+        match cv {
+            ConstVal::Int(n) => self.emit_typed(*n as u64, 0, NodeKind::Int, (pos, pos)),
+            ConstVal::Float(f) => self.emit_typed(f.to_bits(), 0, NodeKind::Float, (pos, pos)),
+            ConstVal::Str(s) => {
+                let b = s.as_bytes();
+                let o = self.sink.on_scalar_bytes(
+                    self.r,
+                    b,
+                    NodeKind::String,
+                    NodeRole::Value,
+                    ascii_flag(b),
+                );
+                self.check(o)?;
+                self.spans.push((pos, pos));
+                Ok(())
             }
-            ConstVal::Float(f) => self.sink.on_typed_scalar(
-                self.r,
-                f.to_bits(),
-                0,
-                NodeKind::Float,
-                NodeRole::Value,
-                0,
-            ),
-            ConstVal::Str(s) => self.sink.on_scalar_bytes(
-                self.r,
-                s.as_bytes(),
-                NodeKind::String,
-                NodeRole::Value,
-                ascii_flag(s.as_bytes()),
-            ),
-            ConstVal::Bool(b) => self.sink.on_scalar(
-                self.r,
-                u64::from(pos),
-                0,
+            ConstVal::Bool(b) => self.emit_span(
+                pos,
+                pos,
                 if *b { NodeKind::True } else { NodeKind::False },
-                NodeRole::Value,
                 0,
             ),
-            ConstVal::Null => self.sink.on_scalar(
-                self.r,
-                u64::from(pos),
-                0,
-                NodeKind::Null,
-                NodeRole::Value,
-                0,
-            ),
-        };
-        self.check(o)?;
-        self.spans.push((pos, pos));
-        Ok(())
+            ConstVal::Null => self.emit_span(pos, pos, NodeKind::Null, 0),
+        }
     }
     fn finish(mut self, end_pos: usize) -> Result<PegTapeResult<'src>, PegError> {
         self.sink.finish_regs(self.r);
@@ -768,7 +764,6 @@ impl PegEngine {
             PegStatus::Ok => Ok(PegMatch {
                 end_pos: p1.1,
                 steps_used: p1.5,
-                capture_count: sc.caps.len(),
             }),
             PegStatus::NoMatch => {
                 if !diagnose {
@@ -1125,10 +1120,13 @@ impl PegEngine {
                             CapMode::Validate => (idx as usize, c),
                             CapMode::Noop | CapMode::Container => (pos, CoerceKind::None),
                         };
-                        if !validate_coercion(&inp[lo..pos], coerce) {
+                        let Some(parsed) = parse_coercion(&inp[lo..pos], coerce) else {
                             tr.fail_at(sup, lo, rule, || format!(":{coerce:?}"));
                             fail = true;
                             continue;
+                        };
+                        if mode == CapMode::Emit {
+                            sc.cap_vals[idx as usize] = parsed;
                         }
                     }
                     pc += 1;
@@ -1161,6 +1159,7 @@ impl PegEngine {
                             .push(CapSlot::new(p32, p32, 0, CapEventKind::CloseContainer, 0));
                         let end_idx = sc.caps.len() as u32;
                         sc.cap_ends.push(end_idx);
+                        sc.cap_vals.push(ParsedCapVal::None);
                         sc.cap_ends[idx as usize] = end_idx;
                     }
                     pc += 1;
@@ -1178,6 +1177,7 @@ impl PegEngine {
                             0,
                         ));
                         sc.cap_ends.push(sc.caps.len() as u32);
+                        sc.cap_vals.push(ParsedCapVal::None);
                     }
                     pc += 1;
                 }
@@ -1200,7 +1200,7 @@ impl PegEngine {
             caps,
             ends,
         };
-        tb.emit_val(0, caps.len(), 0, end_pos as u32)?;
+        tb.build(end_pos as u32)?;
         tb.out.finish(end_pos)
     }
 
@@ -1218,7 +1218,9 @@ impl PegEngine {
         cancel: &dyn CancelToken,
     ) -> Result<(), ScanErr> {
         let nf = self.program.fields.len();
-        let (mut seen, mut reg) = (vec![None::<CapSlot>; nf], vec![false; nf]);
+        sc.batch_seen.resize(nf, None);
+        sc.batch_full_buf.clear();
+        sc.batch_full_buf.resize(nf, None);
         while *pos < end && out.raw_len < bsz {
             if cancel.is_cancelled() {
                 return Err(ScanErr::Cancel);
@@ -1242,8 +1244,8 @@ impl PegEngine {
             ) {
                 Ok(m) => {
                     let row = out.raw_len;
-                    seen.fill(None);
-                    for &s in &sc.caps {
+                    sc.batch_seen.fill(None);
+                    for (ci, &s) in sc.caps.iter().enumerate() {
                         let fi = if s.kind == CapEventKind::Capture as u8
                             && s.payload != u32::from(UNNAMED_FIELD)
                         {
@@ -1256,22 +1258,31 @@ impl PegEngine {
                         if let Some(i) = fi
                             && i < nf
                         {
-                            seen[i] = Some(s);
+                            sc.batch_seen[i] = Some(ci);
                         }
                     }
                     for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
-                        match seen[fi] {
-                            Some(s) if s.kind == CapEventKind::Const as u8 => {
-                                append_const_col(col, row, &self.program.consts[s.payload as usize])
+                        match sc.batch_seen[fi] {
+                            Some(ci) => {
+                                let s = sc.caps[ci];
+                                if s.kind == CapEventKind::Const as u8 {
+                                    append_const_col(
+                                        col,
+                                        row,
+                                        &self.program.consts[s.payload as usize],
+                                    );
+                                } else {
+                                    append_slice_col(
+                                        col,
+                                        row,
+                                        src,
+                                        st + s.lo as usize,
+                                        &src[st + s.lo as usize..st + s.hi as usize],
+                                        sc.cap_vals[ci],
+                                        &mut sc.batch_full_buf[fi],
+                                    );
+                                }
                             }
-                            Some(s) => append_slice_col(
-                                col,
-                                row,
-                                src,
-                                st + s.lo as usize,
-                                &src[st + s.lo as usize..st + s.hi as usize],
-                                &mut reg[fi],
-                            ),
                             None => append_null_col(col, row),
                         }
                     }
@@ -1342,43 +1353,59 @@ fn append_slice_col<'src>(
     full: &'src [u8],
     lo: usize,
     sl: &[u8],
-    reg: &mut bool,
+    cached: ParsedCapVal,
+    full_buf_idx: &mut Option<u32>,
 ) {
     let ok = match &mut col.data {
         ColumnData::FlatI64(v) => {
-            let p = match col.logical_type {
-                LogicalType::Int64 => parse_i64_fast(sl),
-                LogicalType::Timestamp64 { unit, .. } => parse_timestamp64_iso8601(sl, unit, false),
+            let p = match (col.logical_type.clone(), cached) {
+                (LogicalType::Int64, ParsedCapVal::Int(n)) => Some(n),
+                (LogicalType::Int64, _) => parse_i64_fast(sl),
+                (
+                    LogicalType::Timestamp64 {
+                        unit: TimeUnit::Microsecond,
+                        ..
+                    },
+                    ParsedCapVal::Timestamp(ts),
+                ) => Some(ts),
+                (LogicalType::Timestamp64 { unit, .. }, _) => {
+                    parse_timestamp64_iso8601(sl, unit, false)
+                }
                 _ => None,
             };
             (v.push(p.unwrap_or(0)), p.is_some()).1
         }
         ColumnData::FlatI32(v) => {
-            let p = parse_date32_ymd(sl);
+            let p = match cached {
+                ParsedCapVal::Date(d) => Some(d),
+                _ => parse_date32_ymd(sl),
+            };
             (v.push(p.unwrap_or(0)), p.is_some()).1
         }
         ColumnData::FlatF64(v) => {
-            let p = parse_f64_fast(sl);
+            let p = match cached {
+                ParsedCapVal::Float(f) => Some(f),
+                _ => parse_f64_fast(sl),
+            };
             (v.push(p.unwrap_or(0.0)), p.is_some()).1
         }
         ColumnData::FlatBool(v) => {
-            let p = parse_bool_word(sl);
+            let p = match cached {
+                ParsedCapVal::Bool(b) => Some(b),
+                _ => parse_bool_word(sl),
+            };
             (v.push(u8::from(p.unwrap_or(false))), p.is_some()).1
         }
         ColumnData::StringView { views, buffers } => {
             let sv = StringView::try_new_inline(sl).unwrap_or_else(|| {
-                if !*reg {
-                    if buffers.is_empty() {
-                        let _ = buffers.push(BufferBacking::Borrowed(full));
-                    }
-                    *reg = true;
-                }
+                let bi = *full_buf_idx
+                    .get_or_insert_with(|| buffers.push(BufferBacking::Borrowed(full)));
                 u32::try_from(lo)
                     .ok()
-                    .and_then(|off| StringView::try_new_outline(sl, 0, off))
+                    .and_then(|off| StringView::try_new_outline(sl, bi, off))
                     .unwrap_or_else(|| {
-                        let bi = buffers.push(BufferBacking::from_vec(sl.to_vec()));
-                        StringView::new_outline(sl, bi, 0)
+                        let obi = buffers.push(BufferBacking::from_vec(sl.to_vec()));
+                        StringView::new_outline(sl, obi, 0)
                     })
             });
             (views.push(sv), true).1
@@ -1469,7 +1496,9 @@ impl<'src> PegBatchSource<'src> {
                 memchr::memchr(b'\n', &src[g..]).map_or(src.len(), |r| g + r + 1)
             };
             morsels.push((pos, end, lno));
-            lno += memchr::memchr_iter(b'\n', &src[pos..end]).count();
+            if opts.include_loc {
+                lno += memchr::memchr_iter(b'\n', &src[pos..end]).count();
+            }
             pos = end;
         }
         Self {
@@ -1512,7 +1541,7 @@ impl<'src> MorselSource<'src> for PegBatchSource<'src> {
         st: &mut Self::WorkerState,
         out: &mut VectorBatch<'src>,
         cancel: &dyn CancelToken,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<bool, crate::model::SourceError> {
         let bsz = self.opts.batch_size.clamp(1, BATCH_SIZE);
         if out.columns.len() == self.schema.len()
             && out
@@ -1530,12 +1559,16 @@ impl<'src> MorselSource<'src> for PegBatchSource<'src> {
                 self.src, &mut m.0, m.1, &mut m.2, bsz, &self.opts, &mut st.0, out, cancel,
             )
             .map_err(|e| match e {
-                ScanErr::Cancel => EngineError::Cancelled,
-                ScanErr::Peg(p) => EngineError::Source(crate::model::SourceError::new(
+                ScanErr::Cancel => crate::model::SourceError::new(
+                    "peg",
+                    crate::model::SourceErrorKind::Cancelled,
+                    "scan cancelled",
+                ),
+                ScanErr::Peg(p) => crate::model::SourceError::new(
                     "peg",
                     crate::model::SourceErrorKind::Corrupt,
                     p.to_string(),
-                )),
+                ),
             })?;
         if out.raw_len == 0 {
             return Ok(false);
@@ -1544,6 +1577,13 @@ impl<'src> MorselSource<'src> for PegBatchSource<'src> {
         m.4 += 1;
         Ok(true)
     }
+}
+
+enum TapeWork {
+    Val(usize, usize, u32, u32),
+    Items(usize, usize, NodeKind, usize),
+    CapVal(usize, usize),
+    Close(u32, NodeKind),
 }
 
 struct TapeBuilder<'a, 'src> {
@@ -1557,112 +1597,133 @@ impl TapeBuilder<'_, '_> {
     fn next_end(&self, k: usize, hi: usize) -> usize {
         (self.ends[k] as usize).min(hi).max(k + 1)
     }
-    fn emit_val(&mut self, lo: usize, hi: usize, lo_b: u32, hi_b: u32) -> Result<(), PegError> {
-        if lo >= hi {
-            return self.out.coerced(self.inp, lo_b, hi_b, CoerceKind::None);
-        }
-        let (s0, e0) = (self.caps[lo], self.next_end(lo, hi));
-        if is_open_cap(s0.kind)
-            && e0 == hi
-            && self.caps[e0 - 1].kind == CapEventKind::CloseContainer as u8
-        {
-            let nk = container_kind(s0.kind);
-            self.out.open(s0.lo, s0.hi, nk)?;
-            self.emit_items(lo + 1, e0 - 1, nk)?;
-            return self.out.close(s0.hi, nk);
-        }
-        if s0.kind == CapEventKind::Capture as u8
-            && s0.payload == u32::from(UNNAMED_FIELD)
-            && e0 == hi
-        {
-            return self.emit_cap_val(lo, e0);
-        }
-        let (mut named, mut k) = (false, lo);
-        while k < hi {
-            if is_named_slot(self.caps[k]) {
-                named = true;
-                break;
+
+    fn build(&mut self, end_pos: u32) -> Result<(), PegError> {
+        let mut stack = vec![TapeWork::Val(0, self.caps.len(), 0, end_pos)];
+        while let Some(task) = stack.pop() {
+            match task {
+                TapeWork::Val(lo, hi, lo_b, hi_b) => {
+                    if lo >= hi {
+                        self.out.coerced(self.inp, lo_b, hi_b, CoerceKind::None)?;
+                        continue;
+                    }
+                    let (s0, e0) = (self.caps[lo], self.next_end(lo, hi));
+                    if is_open_cap(s0.kind)
+                        && e0 == hi
+                        && self.caps[e0 - 1].kind == CapEventKind::CloseContainer as u8
+                    {
+                        let nk = container_kind(s0.kind);
+                        self.out.open(s0.lo, s0.hi, nk)?;
+                        stack.push(TapeWork::Close(s0.hi, nk));
+                        stack.push(TapeWork::Items(lo + 1, e0 - 1, nk, 0));
+                    } else if s0.kind == CapEventKind::Capture as u8
+                        && s0.payload == u32::from(UNNAMED_FIELD)
+                        && e0 == hi
+                    {
+                        stack.push(TapeWork::CapVal(lo, e0));
+                    } else {
+                        let (mut named, mut k) = (false, lo);
+                        while k < hi {
+                            if is_named_slot(self.caps[k]) {
+                                named = true;
+                                break;
+                            }
+                            k = self.next_end(k, hi);
+                        }
+                        let wk = if named {
+                            NodeKind::Object
+                        } else {
+                            NodeKind::Array
+                        };
+                        self.out.open(lo_b, hi_b, wk)?;
+                        stack.push(TapeWork::Close(hi_b, wk));
+                        stack.push(TapeWork::Items(lo, hi, wk, 0));
+                    }
+                }
+                TapeWork::Items(mut lo, hi, parent, mut anon) => {
+                    while lo < hi {
+                        let (s, next) = (self.caps[lo], self.next_end(lo, hi));
+                        if s.kind == CapEventKind::CloseContainer as u8 {
+                            lo += 1;
+                            continue;
+                        }
+                        if is_named_slot(s) {
+                            let (fi, sp) = if s.kind == CapEventKind::Const as u8 {
+                                (s.hi as usize, (s.lo, s.lo))
+                            } else {
+                                (s.payload as usize, (s.lo, s.hi))
+                            };
+                            if parent == NodeKind::Array {
+                                self.out.open(sp.0, sp.1, NodeKind::Object)?;
+                            }
+                            self.out.key(self.prog.fields[fi].name.as_bytes(), sp)?;
+                            if s.kind == CapEventKind::Const as u8 {
+                                self.out
+                                    .const_val(&self.prog.consts[s.payload as usize], s.lo)?;
+                                if parent == NodeKind::Array {
+                                    self.out.close(sp.1, NodeKind::Object)?;
+                                }
+                                lo = next;
+                                continue;
+                            }
+                            if next < hi {
+                                stack.push(TapeWork::Items(next, hi, parent, anon));
+                            }
+                            if parent == NodeKind::Array {
+                                stack.push(TapeWork::Close(sp.1, NodeKind::Object));
+                            }
+                            stack.push(TapeWork::CapVal(lo, next));
+                            break;
+                        }
+                        if parent == NodeKind::Object {
+                            let ak = format!("_{anon}");
+                            anon += 1;
+                            self.out.key(ak.as_bytes(), (s.lo, s.hi))?;
+                        }
+                        if next < hi {
+                            stack.push(TapeWork::Items(next, hi, parent, anon));
+                        }
+                        if is_open_cap(s.kind) {
+                            let nk = container_kind(s.kind);
+                            let ih = next
+                                - usize::from(
+                                    self.caps[next - 1].kind == CapEventKind::CloseContainer as u8,
+                                );
+                            self.out.open(s.lo, s.hi, nk)?;
+                            stack.push(TapeWork::Close(s.hi, nk));
+                            stack.push(TapeWork::Items(lo + 1, ih, nk, 0));
+                        } else {
+                            stack.push(TapeWork::CapVal(lo, next));
+                        }
+                        break;
+                    }
+                }
+                TapeWork::CapVal(idx, next) => {
+                    let s = self.caps[idx];
+                    if self.caps[idx + 1..next]
+                        .iter()
+                        .any(|&c| is_open_cap(c.kind) || is_named_slot(c))
+                    {
+                        stack.push(TapeWork::Val(idx + 1, next, s.lo, s.hi));
+                        continue;
+                    }
+                    let mut c = CoerceKind::from_u8(s.coerce).unwrap_or(CoerceKind::None);
+                    if c == CoerceKind::None
+                        && idx + 1 < next
+                        && self.caps[idx + 1].kind == CapEventKind::Capture as u8
+                        && self.caps[idx + 1].payload == u32::from(UNNAMED_FIELD)
+                        && self.caps[idx + 1].lo == s.lo
+                        && self.caps[idx + 1].hi == s.hi
+                    {
+                        c = CoerceKind::from_u8(self.caps[idx + 1].coerce)
+                            .unwrap_or(CoerceKind::None);
+                    }
+                    self.out.coerced(self.inp, s.lo, s.hi, c)?;
+                }
+                TapeWork::Close(hi_b, kind) => self.out.close(hi_b, kind)?,
             }
-            k = self.next_end(k, hi);
-        }
-        let wk = if named {
-            NodeKind::Object
-        } else {
-            NodeKind::Array
-        };
-        self.out.open(lo_b, hi_b, wk)?;
-        self.emit_items(lo, hi, wk)?;
-        self.out.close(hi_b, wk)
-    }
-    fn emit_items(&mut self, lo: usize, hi: usize, parent: NodeKind) -> Result<(), PegError> {
-        let (mut k, mut anon) = (lo, 0usize);
-        while k < hi {
-            let (s, next) = (self.caps[k], self.next_end(k, hi));
-            if s.kind == CapEventKind::CloseContainer as u8 {
-                k += 1;
-                continue;
-            }
-            if is_named_slot(s) {
-                let (fi, sp) = if s.kind == CapEventKind::Const as u8 {
-                    (s.hi as usize, (s.lo, s.lo))
-                } else {
-                    (s.payload as usize, (s.lo, s.hi))
-                };
-                if parent == NodeKind::Array {
-                    self.out.open(sp.0, sp.1, NodeKind::Object)?;
-                }
-                self.out.key(self.prog.fields[fi].name.as_bytes(), sp)?;
-                if s.kind == CapEventKind::Const as u8 {
-                    self.out
-                        .const_val(&self.prog.consts[s.payload as usize], s.lo)?;
-                } else {
-                    self.emit_cap_val(k, next)?;
-                }
-                if parent == NodeKind::Array {
-                    self.out.close(sp.1, NodeKind::Object)?;
-                }
-            } else {
-                if parent == NodeKind::Object {
-                    let ak = format!("_{anon}");
-                    anon += 1;
-                    self.out.key(ak.as_bytes(), (s.lo, s.hi))?;
-                }
-                if is_open_cap(s.kind) {
-                    let nk = container_kind(s.kind);
-                    let ih = next
-                        - usize::from(
-                            self.caps[next - 1].kind == CapEventKind::CloseContainer as u8,
-                        );
-                    self.out.open(s.lo, s.hi, nk)?;
-                    self.emit_items(k + 1, ih, nk)?;
-                    self.out.close(s.hi, nk)?;
-                } else {
-                    self.emit_cap_val(k, next)?;
-                }
-            }
-            k = next;
         }
         Ok(())
-    }
-    fn emit_cap_val(&mut self, idx: usize, next: usize) -> Result<(), PegError> {
-        let s = self.caps[idx];
-        if self.caps[idx + 1..next]
-            .iter()
-            .any(|&c| is_open_cap(c.kind) || is_named_slot(c))
-        {
-            return self.emit_val(idx + 1, next, s.lo, s.hi);
-        }
-        let mut c = CoerceKind::from_u8(s.coerce).unwrap_or(CoerceKind::None);
-        if c == CoerceKind::None
-            && idx + 1 < next
-            && self.caps[idx + 1].kind == CapEventKind::Capture as u8
-            && self.caps[idx + 1].payload == u32::from(UNNAMED_FIELD)
-            && self.caps[idx + 1].lo == s.lo
-            && self.caps[idx + 1].hi == s.hi
-        {
-            c = CoerceKind::from_u8(self.caps[idx + 1].coerce).unwrap_or(CoerceKind::None);
-        }
-        self.out.coerced(self.inp, s.lo, s.hi, c)
     }
 }
 
@@ -1688,17 +1749,17 @@ fn ascii_flag(b: &[u8]) -> u16 {
     }
 }
 
-fn validate_coercion(sl: &[u8], c: CoerceKind) -> bool {
+fn parse_coercion(sl: &[u8], c: CoerceKind) -> Option<ParsedCapVal> {
     match c {
-        CoerceKind::None | CoerceKind::Str => true,
-        CoerceKind::Int => parse_i64_fast(sl).is_some(),
-        CoerceKind::Float => parse_f64_fast(sl).is_some(),
-        CoerceKind::Bool => parse_bool_word(sl).is_some(),
-        CoerceKind::Date => parse_date32_ymd(sl).is_some(),
+        CoerceKind::None | CoerceKind::Str => Some(ParsedCapVal::None),
+        CoerceKind::Int => parse_i64_fast(sl).map(ParsedCapVal::Int),
+        CoerceKind::Float => parse_f64_fast(sl).map(ParsedCapVal::Float),
+        CoerceKind::Bool => parse_bool_word(sl).map(ParsedCapVal::Bool),
+        CoerceKind::Date => parse_date32_ymd(sl).map(ParsedCapVal::Date),
         CoerceKind::Timestamp => {
-            parse_timestamp64_iso8601(sl, TimeUnit::Microsecond, false).is_some()
+            parse_timestamp64_iso8601(sl, TimeUnit::Microsecond, false).map(ParsedCapVal::Timestamp)
         }
-        CoerceKind::Null => sl == b"null",
+        CoerceKind::Null => (sl == b"null").then_some(ParsedCapVal::None),
     }
 }
 
@@ -1758,5 +1819,130 @@ fn esc_byte(b: u8) -> String {
         b'\t' => String::from("\\t"),
         0x20..=0x7E => String::from(b as char),
         _ => format!("\\x{b:02X}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::NeverCancel;
+    use crate::ir::auto::{CapField, FirstSet, PegRuleInfo};
+    use crate::model::columnar::BufferBackingList;
+
+    #[test]
+    fn mixed_const_str_and_outline_capture_preserves_buffer_indices() {
+        // Row 0 emits a >12B ConstVal::Str on 'A'; row 1 captures a >12B slice on 'B'.
+        let long_const = "constant_string_exceeding_inline_len";
+        let prog = PegProgram {
+            rules: vec![PegRuleInfo {
+                name: String::from("entry"),
+                entry_pc: 0,
+                is_lexical: true,
+                is_silent: false,
+                emits_captures: true,
+                memo_slot: None,
+                first: FirstSet::EMPTY,
+            }],
+            entry_rule: 0,
+            skip_rule: None,
+            skip_pc: None,
+            insts: vec![
+                PegInstr::Choice(4, 0),
+                PegInstr::Char(b'A'),
+                PegInstr::EmitConst(0, 0),
+                PegInstr::Commit(10),
+                PegInstr::Char(b'B'),
+                PegInstr::OpenCap(0, CoerceKind::Str),
+                PegInstr::Choice(9, 0),
+                PegInstr::Any,
+                PegInstr::PartialCommit(7),
+                PegInstr::CloseCap,
+                PegInstr::Return,
+            ],
+            bytes: Vec::new(),
+            classes: Vec::new(),
+            regexes: Vec::new(),
+            fields: vec![CapField {
+                name: String::from("v"),
+                ty: LogicalType::Utf8,
+                coerce: CoerceKind::Str,
+            }],
+            consts: vec![ConstVal::Str(String::from(long_const))],
+            memo_count: 0,
+            auto_cuts: 0,
+        };
+        let eng = Arc::new(PegEngine::new(prog).unwrap());
+        let src = b"A\nBcaptured_slice_exceeding_inline_len\n";
+        let bs = PegBatchSource::new(eng, src, PegBatchOptions::default());
+        let mut m = bs.claim_morsel().unwrap();
+        let mut st = bs.new_worker_state();
+        let mut batch = VectorBatch::new_with_schema(bs.schema(), 16);
+        assert!(
+            bs.next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+                .unwrap()
+        );
+        assert_eq!(batch.raw_len, 2);
+        let ColumnData::StringView { views, buffers } = &batch.columns[0].data else {
+            panic!("expected StringView");
+        };
+        let bufs: &[BufferBacking<'_>] = match buffers {
+            BufferBackingList::Empty => &[],
+            BufferBackingList::One(b) => core::slice::from_ref(b),
+            BufferBackingList::Many(v) => v.as_slice(),
+        };
+        assert_eq!(views[0].as_bytes(bufs), long_const.as_bytes());
+        assert_eq!(
+            views[1].as_bytes(bufs),
+            b"captured_slice_exceeding_inline_len"
+        );
+    }
+
+    #[test]
+    fn parse_to_tape_handles_deep_nesting_without_stack_overflow() {
+        // Grammar: expr <- '(' @[ expr ] ')' / 'x'
+        let prog = PegProgram {
+            rules: vec![PegRuleInfo {
+                name: String::from("expr"),
+                entry_pc: 0,
+                is_lexical: true,
+                is_silent: false,
+                emits_captures: true,
+                memo_slot: None,
+                first: FirstSet::EMPTY,
+            }],
+            entry_rule: 0,
+            skip_rule: None,
+            skip_pc: None,
+            insts: vec![
+                PegInstr::Choice(7, 0),
+                PegInstr::Char(b'('),
+                PegInstr::OpenArr,
+                PegInstr::Call(0),
+                PegInstr::CloseContainer,
+                PegInstr::Char(b')'),
+                PegInstr::Commit(8),
+                PegInstr::Char(b'x'),
+                PegInstr::Return,
+            ],
+            bytes: Vec::new(),
+            classes: Vec::new(),
+            regexes: Vec::new(),
+            fields: Vec::new(),
+            consts: Vec::new(),
+            memo_count: 0,
+            auto_cuts: 0,
+        };
+        let eng = PegEngine::new(prog).unwrap();
+        let depth = 3_000usize;
+        let mut input = Vec::with_capacity(depth * 2 + 1);
+        input.resize(depth, b'(');
+        input.push(b'x');
+        input.resize(depth * 2 + 1, b')');
+        let mut sc = PegScratch::new();
+        let res = eng
+            .parse_to_tape(&input, false, &PegLimits::default(), &mut sc)
+            .unwrap();
+        assert_eq!(res.end_pos, input.len());
+        assert_eq!(res.tape.nodes()[0].kind(), Some(NodeKind::Array));
     }
 }

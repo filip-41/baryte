@@ -18,8 +18,8 @@ use super::super::pipeline::BatchSink;
 use super::super::row_store::{RowBlockStore, RowId, RowLayout};
 use super::super::sort::col_row_is_null;
 use super::super::unwrap_dict_type;
-use super::probe::{build_mark_column, eval_residual_3vl, materialize_join_chunk};
-use super::table::row_may_match_3vl;
+use super::probe::{build_mark_column, eval_residual_3vl};
+use super::table::{JoinHashTable, row_may_match_3vl};
 
 struct StreamCursor<'a> {
     batches: &'a [VectorBatch<'a>],
@@ -138,16 +138,15 @@ impl MergeOut {
         }
     }
 
-    fn push_left_only(
+    fn push_ids(
         &mut self,
-        b: &VectorBatch<'_>,
-        phys: usize,
+        lid: Option<RowId>,
+        rid: Option<RowId>,
         mark: Option<bool>,
         sink: &mut dyn BatchSink,
     ) -> Result<(), EngineError> {
-        let lid = self.l_store.append_row(b, phys)?;
-        self.l_ids.push(Some(lid));
-        self.r_ids.push(None);
+        self.l_ids.push(lid);
+        self.r_ids.push(rid);
         if self.kind == JoinKind::Mark {
             self.marks.push(mark);
         }
@@ -157,6 +156,17 @@ impl MergeOut {
         Ok(())
     }
 
+    fn push_left_only(
+        &mut self,
+        b: &VectorBatch<'_>,
+        phys: usize,
+        mark: Option<bool>,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), EngineError> {
+        let lid = self.l_store.append_row(b, phys)?;
+        self.push_ids(Some(lid), None, mark, sink)
+    }
+
     fn push_right_only(
         &mut self,
         b: &VectorBatch<'_>,
@@ -164,12 +174,7 @@ impl MergeOut {
         sink: &mut dyn BatchSink,
     ) -> Result<(), EngineError> {
         let rid = self.r_store.append_row(b, phys)?;
-        self.l_ids.push(None);
-        self.r_ids.push(Some(rid));
-        if self.l_ids.len() >= BATCH_SIZE {
-            self.flush(sink)?;
-        }
-        Ok(())
+        self.push_ids(None, Some(rid), None, sink)
     }
 
     fn push_pair(
@@ -182,12 +187,7 @@ impl MergeOut {
     ) -> Result<(), EngineError> {
         let lid = self.l_store.append_row(lb, lp)?;
         let rid = self.r_store.append_row(rb, rp)?;
-        self.l_ids.push(Some(lid));
-        self.r_ids.push(Some(rid));
-        if self.l_ids.len() >= BATCH_SIZE {
-            self.flush(sink)?;
-        }
-        Ok(())
+        self.push_ids(Some(lid), Some(rid), None, sink)
     }
 
     fn flush(&mut self, sink: &mut dyn BatchSink) -> Result<(), EngineError> {
@@ -365,21 +365,7 @@ impl<'a> MarkRightInfo<'a> {
                     cands.push(rid);
                 }
             }
-            if cands.is_empty() {
-                return Ok(false);
-            }
-            for chunk in cands.chunks(BATCH_SIZE) {
-                let l_rows = vec![lp as u32; chunk.len()];
-                let r_rows: Vec<Option<RowId>> = chunk.iter().copied().map(Some).collect();
-                let comb = materialize_join_chunk(lb, &l_rows, store, &r_rows, 0, None)?;
-                if eval_residual_3vl(&comb, spec)?
-                    .into_iter()
-                    .any(|f| f != Some(false))
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
+            JoinHashTable::any_cand_residual_not_false(store, lb, lp, &cands, spec, None)
         };
 
         let unknown = if l_null {
@@ -436,25 +422,32 @@ pub(crate) fn execute_sort_merge_join(
     let mut l_grp = RowBlockStore::new(RowLayout::new(&flat_left));
     let mut r_grp = RowBlockStore::new(RowLayout::new(&flat_right));
 
+    let emit_unmatched_l = |out: &mut MergeOut,
+                            lb: &VectorBatch<'_>,
+                            lp: usize,
+                            l_null: bool,
+                            sink: &mut dyn BatchSink|
+     -> Result<(), EngineError> {
+        if !emit_unmatched_left {
+            return Ok(());
+        }
+        let mark = match &mark_info {
+            Some(mi) => mi.eval_unmatched_mark(lb, lp, l_null, false, spec, cmp_mode)?,
+            None => None,
+        };
+        out.push_left_only(lb, lp, mark, sink)
+    };
+
     while let (Some((lb, lp)), Some((rb, rp))) = (l_cur.current(), r_cur.current()) {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        let l_null = has_disqualifying_null(lb, lp, &spec.left_keys, spec);
-        if l_null {
-            if emit_unmatched_left {
-                let mark = if let Some(mi) = &mark_info {
-                    mi.eval_unmatched_mark(lb, lp, true, false, spec, cmp_mode)?
-                } else {
-                    None
-                };
-                out.push_left_only(lb, lp, mark, sink)?;
-            }
+        if has_disqualifying_null(lb, lp, &spec.left_keys, spec) {
+            emit_unmatched_l(&mut out, lb, lp, true, sink)?;
             l_cur.advance();
             continue;
         }
-        let r_null = has_disqualifying_null(rb, rp, &spec.right_keys, spec);
-        if r_null {
+        if has_disqualifying_null(rb, rp, &spec.right_keys, spec) {
             if preserve_right {
                 out.push_right_only(rb, rp, sink)?;
             }
@@ -464,14 +457,7 @@ pub(crate) fn execute_sort_merge_join(
 
         match cmp_join_keys(lb, lp, rb, rp, spec, cmp_mode) {
             Ordering::Less => {
-                if emit_unmatched_left {
-                    let mark = if let Some(mi) = &mark_info {
-                        mi.eval_unmatched_mark(lb, lp, false, false, spec, cmp_mode)?
-                    } else {
-                        Some(false)
-                    };
-                    out.push_left_only(lb, lp, mark, sink)?;
-                }
+                emit_unmatched_l(&mut out, lb, lp, false, sink)?;
                 l_cur.advance();
             }
             Ordering::Greater => {
@@ -585,15 +571,8 @@ pub(crate) fn execute_sort_merge_join(
     }
 
     while let Some((lb, lp)) = l_cur.current() {
-        if emit_unmatched_left {
-            let mark = if let Some(mi) = &mark_info {
-                let l_null = has_disqualifying_null(lb, lp, &spec.left_keys, spec);
-                mi.eval_unmatched_mark(lb, lp, l_null, false, spec, cmp_mode)?
-            } else {
-                Some(false)
-            };
-            out.push_left_only(lb, lp, mark, sink)?;
-        }
+        let l_null = has_disqualifying_null(lb, lp, &spec.left_keys, spec);
+        emit_unmatched_l(&mut out, lb, lp, l_null, sink)?;
         l_cur.advance();
     }
     if preserve_right {

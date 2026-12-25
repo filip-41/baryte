@@ -497,7 +497,7 @@ impl SpillIo for MemSpillIo {
 
 #[cfg(feature = "std")]
 struct TempSpillFile {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     path: std::path::PathBuf,
     file: Option<PosFile>,
     grow_lock: SyncLock<()>,
@@ -617,7 +617,7 @@ impl SpillFile for TempSpillFile {
 impl Drop for TempSpillFile {
     fn drop(&mut self) {
         self.file = None;
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = std::fs::remove_file(&self.path);
         self.budget.release(self.len.swap(0, Ordering::AcqRel));
     }
@@ -630,15 +630,20 @@ impl SpillIo for TempSpillIo {
         let path = self
             .dir
             .join(alloc::format!("stury-spill-{:016x}-{id}.tmp", self.seed));
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+            opts.custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY);
+        }
+        let file = opts.open(&path)?;
         #[cfg(unix)]
         let _ = std::fs::remove_file(&path);
         Ok(Box::new(TempSpillFile {
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             path,
             file: Some(PosFile::new(file)),
             grow_lock: SyncLock::new(()),
@@ -724,10 +729,12 @@ impl Clock for NoopClock {
     }
 }
 
-/// Monotonic clock anchored to [`std::time::Instant::now`] at construction.
+/// Monotonic clock anchored to [`std::time::Instant::now`] at construction (no-op returning `0` on
+/// `wasm32-unknown-unknown`, where `Instant::now()` panics at runtime).
 #[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy)]
 pub struct MonotonicClock {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     origin: std::time::Instant,
 }
 
@@ -738,6 +745,7 @@ impl MonotonicClock {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             origin: std::time::Instant::now(),
         }
     }
@@ -755,7 +763,14 @@ impl Default for MonotonicClock {
 impl Clock for MonotonicClock {
     #[inline]
     fn now_ns(&self) -> u64 {
-        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
     }
 }
 

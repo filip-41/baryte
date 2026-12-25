@@ -11,8 +11,8 @@ use crate::model::columnar::hash::{
     hash_null_key, hash_numeric_decimal128, sortable_u64_to_f64,
 };
 use crate::model::columnar::{
-    BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, OwnedBatch,
-    ScalarValue, StringView, TrackedBuf, ValidityBitmap, VariantRef, VectorBatch,
+    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
+    OwnedBatch, ScalarValue, StringView, TrackedBuf, ValidityBitmap, VariantRef, VectorBatch,
     decode_variant_framed, timestamp_to_nanos,
 };
 
@@ -26,7 +26,7 @@ use super::super::spill::{decode_scalar_slice, encode_scalar_into};
 use super::super::unwrap_dict_type;
 use super::state::{
     GroupAggStates, build_variant_column_from_framed, extract_bool, extract_bytes, extract_f64,
-    extract_i64, extract_i128, extract_variant_framed,
+    extract_i64, extract_i128, extract_variant_framed, unpack_i64_col, unpack_i128_col,
 };
 use super::{EMPTY_DIR_U64, EMPTY_GROUP_U32};
 
@@ -47,14 +47,11 @@ fn intern_arena_view(bytes: &[u8], arena: &mut Vec<u8>) -> StringView {
     })
 }
 
-fn null_flags_to_bitmap(is_null: &[u8]) -> Option<ValidityBitmap> {
-    if is_null.iter().all(|&x| x == 0) {
-        return None;
-    }
-    let mut bm = ValidityBitmap::with_capacity(is_null.len());
-    for &x in is_null {
-        bm.push(x == 0);
-    }
+#[inline]
+fn single_null_bitmap(len: usize, null_group: Option<u32>) -> Option<ValidityBitmap> {
+    let g = null_group?;
+    let mut bm = ValidityBitmap::all_valid(len);
+    bm.set_null(g as usize);
     Some(bm)
 }
 
@@ -94,49 +91,55 @@ fn finalize_agg_batches(
     agg_schema: &[LogicalType],
     raw_len: usize,
 ) -> Vec<OwnedBatch> {
-    for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
-        columns.push(agg_col.into_column(ty.clone()));
+    if raw_len == 0 {
+        return Vec::new();
     }
-    split_dense_owned_batch(VectorBatch {
-        columns,
-        sel: None,
-        raw_len,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    })
+    if raw_len <= BATCH_SIZE {
+        for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
+            columns.push(agg_col.into_column(ty.clone()));
+        }
+        return vec![VectorBatch::dense(columns, raw_len, 0)];
+    }
+    // Chunk and drop one column at a time so full-size key/agg buffers are never held alongside
+    // the entire split output simultaneously.
+    let total_cols = columns.len() + agg_schema.len();
+    let mut out_batches: Vec<OwnedBatch> = Vec::new();
+    let mut push_col = |col: ColumnVector<'static>| {
+        let parts = split_dense_owned_batch(VectorBatch::dense(vec![col], raw_len, 0));
+        if out_batches.is_empty() {
+            out_batches = parts;
+            for b in &mut out_batches {
+                b.columns.reserve(total_cols.saturating_sub(1));
+            }
+        } else {
+            for (dst, mut part) in out_batches.iter_mut().zip(parts) {
+                if let Some(c) = part.columns.pop() {
+                    dst.columns.push(c);
+                }
+            }
+        }
+    };
+    for col in columns {
+        push_col(col);
+    }
+    for (agg_col, ty) in aggs.cols.into_iter().zip(agg_schema.iter()) {
+        push_col(agg_col.into_column(ty.clone()));
+    }
+    out_batches
 }
 
 // ============================================================================
 // Specialized Int64 / Int32 / Date32 / Timestamp64 Hash Table
 // ============================================================================
 
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct I64Slot {
-    key: i64,
-    gid: u32,
-    _pad: u32,
-}
-
-impl I64Slot {
-    const EMPTY: Self = Self {
-        key: 0,
-        gid: EMPTY_GROUP_U32,
-        _pad: 0,
-    };
-}
-
 pub(super) struct Int64AggTable {
     key_col: usize,
     key_type: LogicalType,
     seed: u64,
-    slots: Vec<I64Slot>,
+    slots: Vec<u32>,
     mask: usize,
     null_group: Option<u32>,
     keys: Vec<i64>,
-    is_null: Vec<u8>,
     aggs: GroupAggStates,
 }
 
@@ -153,25 +156,16 @@ impl Int64AggTable {
             key_col,
             key_type,
             seed,
-            slots: vec![I64Slot::EMPTY; cap],
+            slots: vec![EMPTY_GROUP_U32; cap],
             mask: cap - 1,
             null_group: None,
             keys: Vec::new(),
-            is_null: Vec::new(),
             aggs: GroupAggStates::new(ops, input_schema)?,
         })
     }
 
-    #[inline]
-    pub(super) fn num_groups(&self) -> usize {
-        self.keys.len()
-    }
-
     pub(super) fn estimated_bytes(&self) -> usize {
-        self.slots.capacity() * core::mem::size_of::<I64Slot>()
-            + self.keys.capacity() * 8
-            + self.is_null.capacity()
-            + self.aggs.estimated_bytes()
+        self.slots.capacity() * 4 + self.keys.capacity() * 8 + self.aggs.estimated_bytes()
     }
 
     #[inline(always)]
@@ -187,63 +181,23 @@ impl Int64AggTable {
         }
     }
 
-    fn grow(&mut self) {
-        let new_cap = (self.slots.len() * 2).max(256);
-        let new_mask = new_cap - 1;
-        let mut new_slots = vec![I64Slot::EMPTY; new_cap];
-        for (gid, (&k, &n)) in self.keys.iter().zip(self.is_null.iter()).enumerate() {
-            if n != 0 {
-                continue;
-            }
-            let mut slot = (self.hash_key(k) as usize) & new_mask;
-            while new_slots[slot].gid != EMPTY_GROUP_U32 {
-                slot = (slot + 1) & new_mask;
-            }
-            new_slots[slot] = I64Slot {
-                key: k,
-                gid: gid as u32,
-                _pad: 0,
-            };
-        }
-        self.slots = new_slots;
-        self.mask = new_mask;
-    }
-
-    #[inline]
-    fn get_or_insert_null(&mut self) -> u32 {
-        if let Some(g) = self.null_group {
-            return g;
-        }
-        let g = self.keys.len() as u32;
-        self.keys.push(0);
-        self.is_null.push(1);
-        self.aggs.push_empty_group();
-        self.null_group = Some(g);
-        g
-    }
-
     #[inline(always)]
     fn get_or_insert_with_hash(&mut self, key: i64, hash: u64) -> u32 {
         let mut slot = (hash as usize) & self.mask;
         loop {
-            let entry = self.slots[slot];
-            if entry.gid == EMPTY_GROUP_U32 {
+            let gid = self.slots[slot];
+            if gid == EMPTY_GROUP_U32 {
                 let new_g = self.keys.len() as u32;
-                self.slots[slot] = I64Slot {
-                    key,
-                    gid: new_g,
-                    _pad: 0,
-                };
+                self.slots[slot] = new_g;
                 self.keys.push(key);
-                self.is_null.push(0);
                 self.aggs.push_empty_group();
-                if self.keys.len() * 2 >= self.slots.len() {
+                if self.keys.len() >= (self.slots.len() >> 2) * 3 {
                     self.grow();
                 }
                 return new_g;
             }
-            if entry.key == key {
-                return entry.gid;
+            if self.keys[gid as usize] == key {
+                return gid;
             }
             slot = (slot + 1) & self.mask;
         }
@@ -337,53 +291,106 @@ impl Int64AggTable {
         self.aggs.update_batch(batch, group_ids);
     }
 
-    fn build_key_col(
-        key_type: LogicalType,
-        keys: Vec<i64>,
-        null_group: Option<u32>,
-        is_null: &[u8],
-    ) -> ColumnVector<'static> {
-        let key_bm = null_group.and_then(|_| null_flags_to_bitmap(is_null));
-        match key_type {
+    fn build_key_col(&mut self) -> ColumnVector<'static> {
+        let keys = core::mem::take(&mut self.keys);
+        let key_bm = single_null_bitmap(keys.len(), self.null_group);
+        match self.key_type.clone() {
             LogicalType::Int32 | LogicalType::Date32 => ColumnVector::with_validity(
-                key_type,
+                self.key_type.clone(),
                 ColumnData::FlatI32(keys.into_iter().map(|v| v as i32).collect()),
                 key_bm,
             ),
             other => ColumnVector::with_validity(other, ColumnData::FlatI64(keys), key_bm),
         }
     }
-
-    pub(super) fn into_partial_batch(self) -> Option<OwnedBatch> {
-        let n = self.keys.len();
-        if n == 0 {
-            return None;
-        }
-        let hashes: Vec<u64> = self
-            .keys
-            .iter()
-            .zip(&self.is_null)
-            .map(|(&k, &is_n)| {
-                if is_n != 0 {
-                    hash_null_key(self.seed)
-                } else {
-                    self.hash_key(k)
-                }
-            })
-            .collect();
-        let key_col = Self::build_key_col(self.key_type, self.keys, self.null_group, &self.is_null);
-        Some(build_partial_batch(hashes, vec![key_col], self.aggs, n))
-    }
-
-    pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
-        let n = self.keys.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        let key_col = Self::build_key_col(self.key_type, self.keys, self.null_group, &self.is_null);
-        finalize_agg_batches(vec![key_col], self.aggs, &out_schema[1..], n)
-    }
 }
+
+macro_rules! impl_single_key_common {
+    ($ty:ty, $empty_key:expr, $empty_slot:expr, $is_empty:expr, $make_slot:expr, $hash_stored:ident) => {
+        impl $ty {
+            #[inline]
+            pub(super) fn num_groups(&self) -> usize {
+                self.keys.len()
+            }
+
+            fn grow(&mut self) {
+                let new_cap = (self.slots.len() * 2).max(256);
+                let new_mask = new_cap - 1;
+                // Drop old slot table before allocating the resized one to avoid peak-doubling RSS.
+                self.slots = Vec::new();
+                let mut new_slots = vec![$empty_slot; new_cap];
+                let null_gid = self.null_group;
+                for (gid, &k) in self.keys.iter().enumerate() {
+                    if null_gid == Some(gid as u32) {
+                        continue;
+                    }
+                    let h = self.$hash_stored(k);
+                    let mut slot = (h as usize) & new_mask;
+                    while !($is_empty)(new_slots[slot]) {
+                        slot = (slot + 1) & new_mask;
+                    }
+                    new_slots[slot] = ($make_slot)(h, gid as u32);
+                }
+                self.slots = new_slots;
+                self.mask = new_mask;
+            }
+
+            #[inline]
+            fn get_or_insert_null(&mut self) -> u32 {
+                if let Some(g) = self.null_group {
+                    return g;
+                }
+                let g = self.keys.len() as u32;
+                self.keys.push($empty_key);
+                self.aggs.push_empty_group();
+                self.null_group = Some(g);
+                g
+            }
+
+            pub(super) fn into_partial_batch(mut self) -> Option<OwnedBatch> {
+                let n = self.keys.len();
+                if n == 0 {
+                    return None;
+                }
+                let null_gid = self.null_group;
+                let hashes: Vec<u64> = self
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(gid, &k)| {
+                        if null_gid == Some(gid as u32) {
+                            hash_null_key(self.seed)
+                        } else {
+                            self.$hash_stored(k)
+                        }
+                    })
+                    .collect();
+                self.slots = Vec::new();
+                let key_col = self.build_key_col();
+                Some(build_partial_batch(hashes, vec![key_col], self.aggs, n))
+            }
+
+            pub(super) fn into_batches(mut self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
+                let n = self.keys.len();
+                if n == 0 {
+                    return Vec::new();
+                }
+                self.slots = Vec::new();
+                let key_col = self.build_key_col();
+                finalize_agg_batches(vec![key_col], self.aggs, &out_schema[1..], n)
+            }
+        }
+    };
+}
+
+impl_single_key_common!(
+    Int64AggTable,
+    0i64,
+    EMPTY_GROUP_U32,
+    |s: u32| s == EMPTY_GROUP_U32,
+    |_, gid| gid,
+    hash_key
+);
 
 // ============================================================================
 // General / Multi-key Hash Table (8-byte salted directory + dense arena)
@@ -444,21 +451,16 @@ impl KeyArenaCol {
         str_arena: &[u8],
     ) -> bool {
         let row_null = col_row_is_null(col, row);
+        if self.is_null_at(gid) != row_null {
+            return false;
+        }
+        if row_null {
+            return true;
+        }
         match self {
-            Self::I64(v, n) => {
-                (n[gid] != 0) == row_null && (row_null || v[gid] == extract_fixed64_key(col, row))
-            }
-            Self::I128(v, n) => {
-                (n[gid] != 0) == row_null
-                    && (row_null || v[gid] == extract_i128(col, row).unwrap_or(0))
-            }
-            Self::Bytes(views, is_n, false) => {
-                if (is_n[gid] != 0) != row_null {
-                    return false;
-                }
-                if row_null {
-                    return true;
-                }
+            Self::I64(v, _) => v[gid] == extract_fixed64_key(col, row),
+            Self::I128(v, _) => v[gid] == extract_i128(col, row).unwrap_or(0),
+            Self::Bytes(views, _, false) => {
                 let stored = views[gid];
                 if let ColumnData::StringView {
                     views: src_views,
@@ -466,61 +468,35 @@ impl KeyArenaCol {
                 } = &col.data
                 {
                     let cand = src_views[row];
-                    if stored.head_u64() != cand.head_u64() {
-                        return false;
-                    }
-                    return if stored.is_inline() {
-                        stored.raw_tail() == cand.raw_tail()
-                    } else {
-                        let off = stored.offset().unwrap_or(0) as usize;
-                        str_arena[off + 4..off + stored.len()] == cand.as_bytes(buffers)[4..]
-                    };
+                    return stored.head_u64() == cand.head_u64()
+                        && if stored.is_inline() {
+                            stored.raw_tail() == cand.raw_tail()
+                        } else {
+                            let off = stored.offset().unwrap_or(0) as usize;
+                            str_arena[off + 4..off + stored.len()] == cand.as_bytes(buffers)[4..]
+                        };
                 }
                 view_slice(&stored, str_arena) == extract_bytes(col, row).unwrap_or(&[])
             }
-            Self::Bytes(views, is_n, true) => {
-                if (is_n[gid] != 0) != row_null {
-                    return false;
-                }
-                if row_null {
-                    return true;
-                }
+            Self::Bytes(views, _, true) => {
                 let Some(va) = decode_variant_framed(view_slice(&views[gid], str_arena))
                     .and_then(|(m, v)| VariantRef::decode(m, v))
                 else {
                     return false;
                 };
-                let vb = match &col.data {
-                    ColumnData::Variant(vc) => vc.value_ref(row),
-                    ColumnData::Dictionary { keys, values } => match &values.data {
-                        ColumnData::Variant(vc) => vc.value_ref(keys.get(row)),
-                        _ => None,
-                    },
-                    ColumnData::Constant {
-                        value: ScalarValue::Variant(b),
-                        ..
-                    } => decode_variant_framed(b).and_then(|(m, v)| VariantRef::decode(m, v)),
-                    _ => None,
-                };
-                vb.is_some_and(|r| va.cmp_jq_total(&r) == Ordering::Equal)
+                col.variant_ref_at(row)
+                    .is_some_and(|r| va.cmp_jq_total(&r) == Ordering::Equal)
             }
-            Self::Nested(views, is_n) => {
-                if (is_n[gid] != 0) != row_null {
-                    return false;
-                }
-                if row_null {
-                    return true;
-                }
-                decode_scalar_slice(view_slice(&views[gid], str_arena)).is_ok_and(|stored| {
+            Self::Nested(views, _) => decode_scalar_slice(view_slice(&views[gid], str_arena))
+                .is_ok_and(|stored| {
                     cmp_scalars(
                         &stored,
                         &col.slice_row_typed_scalar(row),
                         &SortKey::asc(0),
                         CmpMode::JqTotalOrder,
                     ) == Ordering::Equal
-                })
-            }
-            Self::Null(_) => row_null,
+                }),
+            Self::Null(_) => true,
         }
     }
 
@@ -552,46 +528,36 @@ impl KeyArenaCol {
     }
 
     fn push_from_batch(&mut self, col: &ColumnVector<'_>, row: usize, str_arena: &mut Vec<u8>) {
-        let is_null = col_row_is_null(col, row);
+        if col_row_is_null(col, row) {
+            self.push_null();
+            return;
+        }
         match self {
             Self::I64(v, n) => {
-                n.push(u8::from(is_null));
-                v.push(if is_null {
-                    0
-                } else {
-                    extract_fixed64_key(col, row)
-                });
+                n.push(0);
+                v.push(extract_fixed64_key(col, row));
             }
             Self::I128(v, n) => {
-                n.push(u8::from(is_null));
-                v.push(if is_null {
-                    0
-                } else {
-                    extract_i128(col, row).unwrap_or(0)
-                });
+                n.push(0);
+                v.push(extract_i128(col, row).unwrap_or(0));
             }
             Self::Bytes(views, n, is_var) => {
-                n.push(u8::from(is_null));
-                views.push(if is_null {
-                    StringView::EMPTY
-                } else if *is_var {
+                n.push(0);
+                let sv = if *is_var {
                     intern_arena_view(
                         &extract_variant_framed(col, row).unwrap_or_default(),
                         str_arena,
                     )
                 } else {
                     intern_arena_view(extract_bytes(col, row).unwrap_or(&[]), str_arena)
-                });
+                };
+                views.push(sv);
             }
             Self::Nested(views, n) => {
-                n.push(u8::from(is_null));
-                views.push(if is_null {
-                    StringView::EMPTY
-                } else {
-                    let mut buf = Vec::new();
-                    let _ = encode_scalar_into(&mut buf, &col.slice_row_typed_scalar(row));
-                    intern_arena_view(&buf, str_arena)
-                });
+                n.push(0);
+                let mut buf = Vec::new();
+                let _ = encode_scalar_into(&mut buf, &col.slice_row_typed_scalar(row));
+                views.push(intern_arena_view(&buf, str_arena));
             }
             Self::Null(cnt) => *cnt += 1,
         }
@@ -605,32 +571,22 @@ impl KeyArenaCol {
     ) -> ColumnVector<'static> {
         match self {
             Self::I64(v, n) => {
-                let data = match &ty {
-                    LogicalType::Float64 => ColumnData::FlatF64(
-                        v.into_iter()
-                            .map(|x| sortable_u64_to_f64(x as u64))
-                            .collect(),
-                    ),
-                    LogicalType::Bool => {
-                        ColumnData::FlatBool(v.into_iter().map(|x| u8::from(x != 0)).collect())
-                    }
-                    LogicalType::Int32
-                    | LogicalType::Date32
-                    | LogicalType::Decimal {
-                        precision: 0..=9, ..
-                    } => ColumnData::FlatI32(v.into_iter().map(|x| x as i32).collect()),
-                    _ => ColumnData::FlatI64(v),
-                };
-                ColumnVector::with_validity(ty, data, null_flags_to_bitmap(&n))
-            }
-            Self::I128(v, n) => {
-                let data = if matches!(ty, LogicalType::UInt64) {
-                    ColumnData::FlatU64(v.into_iter().map(|x| x as u64).collect())
+                let bm = ValidityBitmap::from_byte_flags(&n, false);
+                if matches!(ty, LogicalType::Float64) {
+                    ColumnVector::with_validity(
+                        ty,
+                        ColumnData::FlatF64(
+                            v.into_iter()
+                                .map(|x| sortable_u64_to_f64(x as u64))
+                                .collect(),
+                        ),
+                        bm,
+                    )
                 } else {
-                    ColumnData::FlatI128(v)
-                };
-                ColumnVector::with_validity(ty, data, null_flags_to_bitmap(&n))
+                    unpack_i64_col(ty, v, bm)
+                }
             }
+            Self::I128(v, n) => unpack_i128_col(ty, v, ValidityBitmap::from_byte_flags(&n, false)),
             Self::Bytes(views, n, false) => {
                 let buffers = match shared_arena {
                     Some(buf) => BufferBackingList::One(buf.clone()),
@@ -639,7 +595,7 @@ impl KeyArenaCol {
                 ColumnVector::with_validity(
                     ty,
                     ColumnData::StringView { views, buffers },
-                    null_flags_to_bitmap(&n),
+                    ValidityBitmap::from_byte_flags(&n, false),
                 )
             }
             Self::Bytes(views, n, true) => {
@@ -665,7 +621,7 @@ impl KeyArenaCol {
                     }
                 }
                 let _ = flush_col_arena(&mut col.data, &mut arena, None);
-                col.set_arrow_validity(null_flags_to_bitmap(&n));
+                col.set_arrow_validity(ValidityBitmap::from_byte_flags(&n, false));
                 col
             }
             Self::Null(len) => ColumnVector::new(
@@ -742,6 +698,8 @@ impl GeneralAggTable {
     fn grow(&mut self) {
         let new_cap = (self.dir.len() * 2).max(256);
         let new_mask = new_cap - 1;
+        // Drop old directory before allocating the resized one to avoid peak-doubling RSS.
+        self.dir = Vec::new();
         let mut new_dir = vec![EMPTY_DIR_U64; new_cap];
         for (gid, &h) in self.hashes.iter().enumerate() {
             let mut slot = (h as usize) & new_mask;
@@ -761,7 +719,7 @@ impl GeneralAggTable {
         eq: impl Fn(&[usize], &[KeyArenaCol], &[u8], usize) -> bool,
         push: impl FnOnce(&[usize], &mut [KeyArenaCol], &mut Vec<u8>),
     ) -> u32 {
-        if (self.hashes.len() + 1) * 2 >= self.dir.len() {
+        if self.hashes.len() + 1 >= (self.dir.len() >> 2) * 3 {
             self.grow();
         }
         let salt = (hash >> 48) & 0x7fff;
@@ -777,7 +735,7 @@ impl GeneralAggTable {
                 return gid;
             }
             if (entry >> 48) == salt {
-                let gid = entry as usize & 0xffff_ffff;
+                let gid = (entry & 0xffff_ffff) as usize;
                 if self.hashes[gid] == hash
                     && eq(&self.key_cols_idx, &self.key_arena, &self.str_arena, gid)
                 {
@@ -913,29 +871,30 @@ impl GeneralAggTable {
         if n == 0 {
             return Vec::new();
         }
+        drop(self.dir);
+        drop(self.hashes);
         let n_keys = self.key_arena.len();
         let key_cols = Self::build_key_cols(self.key_arena, self.key_types, &self.str_arena);
+        drop(self.str_arena);
         finalize_agg_batches(key_cols, self.aggs, &out_schema[n_keys..], n)
     }
 }
 
 // ============================================================================
-// Specialized Single-Key StringView Hash Table (inline 2-word compare + head fast-reject)
+// Specialized Single-Key StringView Hash Table (8-byte salted slots + dense keys)
 // ============================================================================
 
 #[derive(Clone, Copy)]
 #[repr(C)]
 struct StrSlot {
-    view: StringView,
-    gid: u32,
     hash_hi: u32,
+    gid: u32,
 }
 
 impl StrSlot {
     const EMPTY: Self = Self {
-        view: StringView::EMPTY,
-        gid: EMPTY_GROUP_U32,
         hash_hi: 0,
+        gid: EMPTY_GROUP_U32,
     };
 }
 
@@ -947,8 +906,6 @@ pub(super) struct StringAggTable {
     mask: usize,
     null_group: Option<u32>,
     keys: Vec<StringView>,
-    hashes: Vec<u64>,
-    is_null: Vec<u8>,
     str_arena: Vec<u8>,
     aggs: GroupAggStates,
 }
@@ -970,92 +927,51 @@ impl StringAggTable {
             mask: cap - 1,
             null_group: None,
             keys: Vec::new(),
-            hashes: Vec::new(),
-            is_null: Vec::new(),
             str_arena: Vec::new(),
             aggs: GroupAggStates::new(ops, input_schema)?,
         })
     }
 
-    #[inline]
-    pub(super) fn num_groups(&self) -> usize {
-        self.keys.len()
-    }
-
     pub(super) fn estimated_bytes(&self) -> usize {
         self.slots.capacity() * core::mem::size_of::<StrSlot>()
             + self.keys.capacity() * 16
-            + self.hashes.capacity() * 8
-            + self.is_null.capacity()
             + self.str_arena.capacity()
             + self.aggs.estimated_bytes()
     }
 
-    fn grow(&mut self) {
-        let new_cap = (self.slots.len() * 2).max(256);
-        let new_mask = new_cap - 1;
-        let mut new_slots = vec![StrSlot::EMPTY; new_cap];
-        for (gid, ((&sv, &h), &is_n)) in self
-            .keys
-            .iter()
-            .zip(&self.hashes)
-            .zip(&self.is_null)
-            .enumerate()
-        {
-            if is_n != 0 {
-                continue;
-            }
-            let mut slot = (h as usize) & new_mask;
-            while new_slots[slot].gid != EMPTY_GROUP_U32 {
-                slot = (slot + 1) & new_mask;
-            }
-            new_slots[slot] = StrSlot {
-                view: sv,
-                gid: gid as u32,
-                hash_hi: (h >> 32) as u32,
-            };
+    #[inline(always)]
+    fn hash_stored_view(&self, sv: StringView) -> u64 {
+        if sv.is_inline() {
+            let (lo, hi) = sv.words_u64();
+            hash_inline_words(lo, hi, self.seed)
+        } else {
+            hash_bytes_long(view_slice(&sv, &self.str_arena), self.seed)
         }
-        self.slots = new_slots;
-        self.mask = new_mask;
-    }
-
-    #[inline]
-    fn get_or_insert_null(&mut self) -> u32 {
-        if let Some(g) = self.null_group {
-            return g;
-        }
-        let g = self.keys.len() as u32;
-        self.keys.push(StringView::EMPTY);
-        self.hashes.push(hash_null_key(self.seed));
-        self.is_null.push(1);
-        self.aggs.push_empty_group();
-        self.null_group = Some(g);
-        g
     }
 
     #[inline(always)]
     fn get_or_insert_inline(&mut self, cand: StringView, hash: u64) -> u32 {
         let (cand_lo, cand_hi) = cand.words_u64();
+        let hash_hi = (hash >> 32) as u32;
         let mut slot = (hash as usize) & self.mask;
         loop {
             let entry = self.slots[slot];
             if entry.gid == EMPTY_GROUP_U32 {
                 let new_g = self.keys.len() as u32;
                 self.slots[slot] = StrSlot {
-                    view: cand,
+                    hash_hi,
                     gid: new_g,
-                    hash_hi: (hash >> 32) as u32,
                 };
                 self.keys.push(cand);
-                self.hashes.push(hash);
-                self.is_null.push(0);
                 self.aggs.push_empty_group();
-                if self.keys.len() * 2 >= self.slots.len() {
+                if self.keys.len() >= (self.slots.len() >> 2) * 3 {
                     self.grow();
                 }
                 return new_g;
             }
-            if entry.view.words_u64() == (cand_lo, cand_hi) {
+            if entry.hash_hi == hash_hi
+                && self.keys[entry.gid as usize].words_u64() == (cand_lo, cand_hi)
+            {
                 return entry.gid;
             }
             slot = (slot + 1) & self.mask;
@@ -1075,33 +991,33 @@ impl StringAggTable {
                 self.str_arena.extend_from_slice(cand_bytes);
                 let stored = StringView::new_outline(cand_bytes, 0, off);
                 self.slots[slot] = StrSlot {
-                    view: stored,
-                    gid: new_g,
                     hash_hi,
+                    gid: new_g,
                 };
                 self.keys.push(stored);
-                self.hashes.push(hash);
-                self.is_null.push(0);
                 self.aggs.push_empty_group();
-                if self.keys.len() * 2 >= self.slots.len() {
+                if self.keys.len() >= (self.slots.len() >> 2) * 3 {
                     self.grow();
                 }
                 return new_g;
             }
-            if entry.hash_hi == hash_hi && entry.view.head_u64() == cand_head {
-                let off = entry.view.offset().unwrap_or(0) as usize;
-                let eq = if len <= 16 {
-                    let a = &self.str_arena[off..off + len];
-                    let s = len - 8;
-                    u64::from_le_bytes(a[4..12].try_into().unwrap())
-                        == u64::from_le_bytes(cand_bytes[4..12].try_into().unwrap())
-                        && u64::from_le_bytes(a[s..len].try_into().unwrap())
-                            == u64::from_le_bytes(cand_bytes[s..len].try_into().unwrap())
-                } else {
-                    self.str_arena[off + 4..off + len] == cand_bytes[4..]
-                };
-                if eq {
-                    return entry.gid;
+            if entry.hash_hi == hash_hi {
+                let view = self.keys[entry.gid as usize];
+                if view.head_u64() == cand_head {
+                    let off = view.offset().unwrap_or(0) as usize;
+                    let eq = if len <= 16 {
+                        let a = &self.str_arena[off..off + len];
+                        let s = len - 8;
+                        u64::from_le_bytes(a[4..12].try_into().unwrap())
+                            == u64::from_le_bytes(cand_bytes[4..12].try_into().unwrap())
+                            && u64::from_le_bytes(a[s..len].try_into().unwrap())
+                                == u64::from_le_bytes(cand_bytes[s..len].try_into().unwrap())
+                    } else {
+                        self.str_arena[off + 4..off + len] == cand_bytes[4..]
+                    };
+                    if eq {
+                        return entry.gid;
+                    }
                 }
             }
             slot = (slot + 1) & self.mask;
@@ -1237,63 +1153,37 @@ impl StringAggTable {
             .merge_partial_columns(&batch.columns[2..], sel, group_ids);
     }
 
-    fn build_key_col(
-        key_type: LogicalType,
-        keys: Vec<StringView>,
-        str_arena: Vec<u8>,
-        null_group: Option<u32>,
-        is_null: &[u8],
-    ) -> ColumnVector<'static> {
+    fn build_key_col(&mut self) -> ColumnVector<'static> {
+        let keys = core::mem::take(&mut self.keys);
+        let str_arena = core::mem::take(&mut self.str_arena);
+        let len = keys.len();
         let buffers = if str_arena.is_empty() {
             BufferBackingList::Empty
         } else {
             BufferBackingList::One(BufferBacking::from_vec(str_arena))
         };
         ColumnVector::with_validity(
-            key_type,
+            self.key_type.clone(),
             ColumnData::StringView {
                 views: keys,
                 buffers,
             },
-            null_group.and_then(|_| null_flags_to_bitmap(is_null)),
+            single_null_bitmap(len, self.null_group),
         )
     }
-
-    pub(super) fn into_partial_batch(self) -> Option<OwnedBatch> {
-        let n = self.keys.len();
-        if n == 0 {
-            return None;
-        }
-        let key_col = Self::build_key_col(
-            self.key_type,
-            self.keys,
-            self.str_arena,
-            self.null_group,
-            &self.is_null,
-        );
-        Some(build_partial_batch(
-            self.hashes,
-            vec![key_col],
-            self.aggs,
-            n,
-        ))
-    }
-
-    pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
-        let n = self.keys.len();
-        if n == 0 {
-            return Vec::new();
-        }
-        let key_col = Self::build_key_col(
-            self.key_type,
-            self.keys,
-            self.str_arena,
-            self.null_group,
-            &self.is_null,
-        );
-        finalize_agg_batches(vec![key_col], self.aggs, &out_schema[1..], n)
-    }
 }
+
+impl_single_key_common!(
+    StringAggTable,
+    StringView::EMPTY,
+    StrSlot::EMPTY,
+    |s: StrSlot| s.gid == EMPTY_GROUP_U32,
+    |h: u64, gid| StrSlot {
+        hash_hi: (h >> 32) as u32,
+        gid,
+    },
+    hash_stored_view
+);
 
 fn build_partial_batch(
     hashes: Vec<u64>,
@@ -1308,15 +1198,7 @@ fn build_partial_batch(
     ));
     columns.extend(key_cols);
     columns.extend(aggs.into_partial_columns());
-    VectorBatch {
-        columns,
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
+    VectorBatch::dense(columns, n, 0)
 }
 
 pub(super) enum LocalTable {

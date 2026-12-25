@@ -34,6 +34,7 @@ pub(crate) struct EvalCtx<'a, 'src> {
     pub(crate) quirks_mode: bool,
     pub(crate) has_cache: Vec<(HasScope, *const NavPlan, TapeBitSet)>,
     pub(crate) iregexp_cache: BTreeMap<String, Option<IRegexp>>,
+    pub(crate) child_elems_cache: BTreeMap<u32, Vec<u32>>,
 }
 
 impl<'a, 'src> EvalCtx<'a, 'src> {
@@ -45,6 +46,29 @@ impl<'a, 'src> EvalCtx<'a, 'src> {
         } else {
             Ok(())
         }
+    }
+
+    /// Returns all direct `NodeKind::Element` children of `parent` in document order, cached per
+    /// parent so structural pseudo-classes (`:nth-child`, `:first-child`, etc.) run in `O(K log K)`.
+    pub(crate) fn child_elements(&mut self, parent: u32) -> Result<&[u32], NavError> {
+        if !self.child_elems_cache.contains_key(&parent) {
+            let nodes = self.idx.tape().nodes();
+            let p_end = self.idx.node_end(parent);
+            let mut kids = Vec::new();
+            let mut cur = self.idx.first_content(parent);
+            while cur < p_end {
+                self.charge_step()?;
+                if nodes[cur as usize].kind() == Some(NodeKind::Element) {
+                    kids.push(cur);
+                }
+                cur = self.idx.node_end(cur);
+            }
+            self.child_elems_cache.insert(parent, kids);
+        }
+        Ok(self
+            .child_elems_cache
+            .get(&parent)
+            .map_or(&[], Vec::as_slice))
     }
 }
 
@@ -61,13 +85,13 @@ pub(crate) fn execute_plan(
         quirks_mode: plan.quirks_mode || opts.quirks_mode,
         has_cache: Vec::new(),
         iregexp_cache: BTreeMap::new(),
+        child_elems_cache: BTreeMap::new(),
     };
     if idx.is_empty() {
         return Ok(NavResult {
             value: NavValue::NodeSet(Vec::new()),
             normalized_paths: Vec::new(),
             display_suffix: plan.display_suffix.clone(),
-            virtual_namespaces: Vec::new(),
         });
     }
     if plan.ops.len() == 1
@@ -83,27 +107,23 @@ pub(crate) fn execute_plan(
             value,
             normalized_paths: Vec::new(),
             display_suffix: plan.display_suffix.clone(),
-            virtual_namespaces: idx.snapshot_vns(),
         });
     }
-    if (plan.track_normalized_paths || opts.track_normalized_paths)
-        && plan.dialect == NavDialect::JsonPath
-    {
-        let mut cur = vec![(0u32, String::from("$"))];
-        eval_json_with_paths(&mut ctx, &mut cur, &plan.ops)?;
-        let (nodes, normalized_paths): (Vec<u32>, Vec<String>) = cur.into_iter().unzip();
+    if plan.dialect == NavDialect::JsonPath {
+        let track = plan.track_normalized_paths || opts.track_normalized_paths;
+        let mut nodes = vec![0u32];
+        let mut paths = track.then(|| vec![String::from("$")]);
+        eval_json_ops(&mut ctx, &mut nodes, paths.as_mut(), &plan.ops)?;
         return Ok(NavResult {
             value: NavValue::NodeSet(nodes),
-            normalized_paths,
+            normalized_paths: paths.unwrap_or_default(),
             display_suffix: plan.display_suffix.clone(),
-            virtual_namespaces: Vec::new(),
         });
     }
     Ok(NavResult {
         value: NavValue::NodeSet(eval_plan_from(&mut ctx, &[0], plan)?),
         normalized_paths: Vec::new(),
         display_suffix: plan.display_suffix.clone(),
-        virtual_namespaces: idx.snapshot_vns(),
     })
 }
 
@@ -119,8 +139,13 @@ pub(crate) fn eval_plan_from(
     {
         return Ok(Vec::new());
     }
+    if plan.dialect == NavDialect::JsonPath {
+        let mut nodes = start_nodes.to_vec();
+        eval_json_ops(ctx, &mut nodes, None, &plan.ops)?;
+        return Ok(nodes);
+    }
     if plan.order == NavResultOrder::DedupDocOrder
-        && let Some(fast) = try_automata_fast_path(ctx, start_nodes, plan)
+        && let Some(fast) = try_automata_fast_path(ctx, start_nodes, plan)?
     {
         return Ok(fast);
     }
@@ -149,16 +174,16 @@ fn try_automata_fast_path(
     ctx: &mut EvalCtx<'_, '_>,
     start_nodes: &[u32],
     plan: &NavPlan,
-) -> Option<Vec<u32>> {
+) -> Result<Option<Vec<u32>>, NavError> {
     let (root, ops) = match plan.ops.first() {
         Some(NavOp::Root) => (0u32, &plan.ops[1..]),
         _ if start_nodes.len() == 1 && !is_vns(start_nodes[0]) => {
             (start_nodes[0], plan.ops.as_slice())
         }
-        _ => return None,
+        _ => return Ok(None),
     };
     if ops.len() < 2 {
-        return None;
+        return Ok(None);
     }
     let (mut axes, mut tests, mut all_desc) = (
         Vec::with_capacity(ops.len()),
@@ -167,7 +192,7 @@ fn try_automata_fast_path(
     );
     for op in ops {
         let NavOp::Step { axis, test } = op else {
-            return None;
+            return Ok(None);
         };
         if !matches!(axis, NavAxis::Child | NavAxis::Descendant)
             || matches!(
@@ -175,7 +200,7 @@ fn try_automata_fast_path(
                 NodeTest::Key { .. } | NodeTest::Index(_) | NodeTest::Slice { .. }
             )
         {
-            return None;
+            return Ok(None);
         }
         if *axis != NavAxis::Descendant {
             all_desc = false;
@@ -184,28 +209,33 @@ fn try_automata_fast_path(
         tests.push(test);
     }
     let mut out = Vec::new();
+    let idx = ctx.idx;
     if all_desc && axes.len() <= MAX_INTERVAL_STEPS {
         eval_interval_descendant_chain(
-            ctx.idx,
-            ctx.idx.first_content(root),
-            ctx.idx.node_end(root),
+            idx,
+            idx.first_content(root),
+            idx.node_end(root),
             axes.len(),
-            |s, u| matches_node_test(ctx.idx, u, NavAxis::Descendant, tests[s]),
+            &mut ctx.steps,
+            ctx.max_steps,
+            |s, u| matches_node_test(idx, u, NavAxis::Descendant, tests[s]),
             &mut out,
-        );
-        return Some(out);
+        )?;
+        return Ok(Some(out));
     }
     if axes.len() <= MAX_BITPAR_STEPS {
         eval_bit_parallel_chain(
-            ctx.idx,
+            idx,
             root,
             &axes,
-            |s, u| matches_node_test(ctx.idx, u, axes[s], tests[s]),
+            &mut ctx.steps,
+            ctx.max_steps,
+            |s, u| matches_node_test(idx, u, axes[s], tests[s]),
             &mut out,
-        );
-        return Some(out);
+        )?;
+        return Ok(Some(out));
     }
-    None
+    Ok(None)
 }
 
 pub(crate) fn eval_relative_has_cached(
@@ -251,6 +281,7 @@ fn eval_relative_has_bitset(
     let nodes = ctx.idx.tape().nodes();
     let mut target_hits = TapeBitSet::new(nodes.len());
     for (i, &node) in nodes.iter().enumerate() {
+        ctx.charge_step()?;
         if node.kind() == Some(NodeKind::Element) && matches_compound_ops(ctx, i as u32, &sub.ops)?
         {
             target_hits.set(i);
@@ -321,6 +352,7 @@ fn try_fold_multi_step_has(
     for (seg_idx, (incoming, ops)) in segs.iter().enumerate().rev() {
         let mut hits = TapeBitSet::new(nodes.len());
         for (i, &node) in nodes.iter().enumerate() {
+            ctx.charge_step()?;
             if node.kind() != Some(NodeKind::Element)
                 || (seg_idx + 1 < segs.len() && !active.contains(i))
             {
@@ -445,36 +477,15 @@ fn eval_op(
         NavOp::Filter(pred) => eval_filter(ctx, cur, pred, dialect),
         NavOp::Union(branches) => {
             let mut out = Vec::new();
-            if order == NavResultOrder::PreserveList {
-                for &h in cur {
-                    for b in branches {
-                        out.extend(eval_plan_from(ctx, &[h], b)?);
-                    }
-                }
-            } else {
-                for b in branches {
-                    out.extend(eval_plan_from(ctx, cur, b)?);
-                }
+            for b in branches {
+                out.extend(eval_plan_from(ctx, cur, b)?);
+            }
+            if order == NavResultOrder::DedupDocOrder {
                 ctx.idx.sort_dedup_doc_order(&mut out);
             }
             Ok(out)
         }
-        NavOp::DescendantApply(branches) => {
-            let (mut out, nodes) = (Vec::new(), ctx.idx.tape().nodes());
-            for &root in cur {
-                let end = ctx.idx.node_end(root) as usize;
-                for (i, &n) in nodes.iter().enumerate().take(end).skip(root as usize) {
-                    ctx.charge_step()?;
-                    if n.role() == Some(NodeRole::Key) || n.kind() == Some(NodeKind::Attr) {
-                        continue;
-                    }
-                    for b in branches {
-                        out.extend(eval_plan_from(ctx, &[i as u32], b)?);
-                    }
-                }
-            }
-            Ok(out)
-        }
+        NavOp::DescendantApply(_) | NavOp::JsonFilterChildren(_) => Ok(Vec::new()),
         NavOp::RelativeHas { scope, sub } => {
             let cache_idx = eval_relative_has_cached(ctx, *scope, sub)?;
             let hits = &ctx.has_cache[cache_idx].2;
@@ -483,19 +494,6 @@ fn eval_op(
                 .copied()
                 .filter(|&h| !is_vns(h) && hits.contains(h as usize))
                 .collect())
-        }
-        NavOp::JsonFilterChildren(pred) => {
-            let (mut out, mut kids) = (Vec::new(), Vec::new());
-            for &h in cur {
-                kids.clear();
-                emit_json_step(ctx.idx, h, None, &NodeTest::Any, |c, _| kids.push(c));
-                for &c in &kids {
-                    if eval_json_pred(ctx, c, pred)? {
-                        out.push(c);
-                    }
-                }
-            }
-            Ok(out)
         }
         NavOp::EvalExpr(pred) => {
             let mut out = Vec::new();
@@ -526,27 +524,17 @@ fn eval_filter(
         return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(cur.len());
-    match dialect {
-        NavDialect::Css => {
-            for &h in cur {
-                if eval_css_pred_single(ctx, h, pred)? {
-                    out.push(h);
-                }
+    if dialect == NavDialect::Css {
+        for &h in cur {
+            if eval_css_pred_single(ctx, h, pred)? {
+                out.push(h);
             }
         }
-        NavDialect::JsonPath => {
-            for &h in cur {
-                if eval_json_pred(ctx, h, pred)? {
-                    out.push(h);
-                }
-            }
-        }
-        NavDialect::XPath => {
-            let last = cur.len();
-            for (i, &h) in cur.iter().enumerate() {
-                if eval_xpath_pred(ctx, h, i + 1, last, pred)? {
-                    out.push(h);
-                }
+    } else {
+        let last = cur.len();
+        for (i, &h) in cur.iter().enumerate() {
+            if eval_xpath_pred(ctx, h, i + 1, last, pred)? {
+                out.push(h);
             }
         }
     }
@@ -558,24 +546,10 @@ fn eval_step(
     cur: &[u32],
     axis: NavAxis,
     test: &NodeTest,
-    dialect: NavDialect,
+    _dialect: NavDialect,
     order: NavResultOrder,
 ) -> Result<Vec<u32>, NavError> {
     let mut out = Vec::new();
-    if matches!(
-        test,
-        NodeTest::Key { .. } | NodeTest::Index(_) | NodeTest::Slice { .. }
-    ) || (dialect == NavDialect::JsonPath && matches!(test, NodeTest::Any))
-    {
-        for &h in cur {
-            ctx.charge_step()?;
-            emit_json_step(ctx.idx, h, None, test, |c, _| out.push(c));
-        }
-        if order == NavResultOrder::DedupDocOrder {
-            ctx.idx.sort_dedup_doc_order(&mut out);
-        }
-        return Ok(out);
-    }
     if order == NavResultOrder::DedupDocOrder
         && matches!(
             axis,
@@ -627,6 +601,7 @@ fn eval_step(
                     (ctx.idx.node_end(h), ctx.idx.node_end(p))
                 };
                 while c < end {
+                    ctx.charge_step()?;
                     let val = if nodes[c as usize].role() == Some(NodeRole::Key)
                         && (c as usize + 1) < nodes.len()
                     {
@@ -646,6 +621,7 @@ fn eval_step(
                 {
                     let (mut c, fc) = (h + 2, ctx.idx.first_content(h));
                     while c + 1 < fc {
+                        ctx.charge_step()?;
                         if matches_node_test(ctx.idx, c + 1, axis, test) {
                             out.push(c + 1);
                         }
@@ -658,6 +634,7 @@ fn eval_step(
                     let mut vns = Vec::new();
                     ctx.idx.namespaces_of(h, &mut vns);
                     for vh in vns {
+                        ctx.charge_step()?;
                         if matches_node_test(ctx.idx, vh, axis, test) {
                             out.push(vh);
                         }
@@ -668,6 +645,7 @@ fn eval_step(
                 let mut sibs = Vec::new();
                 ctx.idx.collect_preceding_siblings_doc_order(h, &mut sibs);
                 for s in sibs {
+                    ctx.charge_step()?;
                     if matches_node_test(ctx.idx, s, axis, test) {
                         out.push(s);
                     }
@@ -750,7 +728,9 @@ fn eval_xpath_step_filtered(
         }
         out.extend(nodes);
     }
-    ctx.idx.sort_dedup_doc_order(&mut out);
+    if cur.len() > 1 || axis.is_reverse() {
+        ctx.idx.sort_dedup_doc_order(&mut out);
+    }
     Ok(out)
 }
 
@@ -897,76 +877,408 @@ fn emit_json_step(
     }
 }
 
-fn eval_json_with_paths(
+/// Unified JSONPath evaluator serving both plain evaluation (`paths = None`, zero `String`
+/// allocations) and RFC 9535 §2.7 normalized path tracking (`paths = Some(...)`).
+fn eval_json_ops(
     ctx: &mut EvalCtx<'_, '_>,
-    cur: &mut Vec<(u32, String)>,
+    cur: &mut Vec<u32>,
+    mut paths: Option<&mut Vec<String>>,
     ops: &[NavOp],
 ) -> Result<(), NavError> {
     for op in ops {
         ctx.charge_step()?;
-        let mut next: Vec<(u32, String)> = Vec::new();
+        if cur.is_empty() && !matches!(op, NavOp::Root | NavOp::Union(_)) {
+            break;
+        }
+        let mut next_nodes = Vec::new();
+        let mut next_paths = paths.as_ref().map(|_| Vec::new());
         match op {
-            NavOp::Root => next.push((0, String::from("$"))),
+            NavOp::Root => {
+                next_nodes.push(0);
+                if let Some(np) = next_paths.as_mut() {
+                    np.push(String::from("$"));
+                }
+            }
             NavOp::Step { test, .. } => {
-                for (h, p) in cur.iter() {
-                    emit_json_step(ctx.idx, *h, Some(p), test, |c, cp| {
-                        next.push((c, cp.unwrap()))
+                for (i, &h) in cur.iter().enumerate() {
+                    ctx.charge_step()?;
+                    let p = paths.as_deref().map(|ps| ps[i].as_str());
+                    emit_json_step(ctx.idx, h, p, test, |c, cp| {
+                        next_nodes.push(c);
+                        if let (Some(np), Some(s)) = (next_paths.as_mut(), cp) {
+                            np.push(s);
+                        }
                     });
                 }
             }
             NavOp::Union(branches) => {
-                for (h, p) in cur.iter() {
+                for (i, &h) in cur.iter().enumerate() {
                     for b in branches {
-                        let mut sub = vec![(*h, p.clone())];
-                        eval_json_with_paths(ctx, &mut sub, &b.ops)?;
-                        next.extend(sub);
+                        let mut sub_n = vec![h];
+                        let mut sub_p = paths.as_deref().map(|ps| vec![ps[i].clone()]);
+                        eval_json_ops(ctx, &mut sub_n, sub_p.as_mut(), &b.ops)?;
+                        next_nodes.extend(sub_n);
+                        if let (Some(np), Some(sp)) = (next_paths.as_mut(), sub_p) {
+                            np.extend(sp);
+                        }
                     }
                 }
             }
             NavOp::JsonFilterChildren(pred) => {
-                let mut kids = Vec::new();
-                for (h, p) in cur.iter() {
-                    kids.clear();
-                    emit_json_step(ctx.idx, *h, Some(p), &NodeTest::Any, |c, cp| {
-                        kids.push((c, cp.unwrap()))
+                let (mut kids_n, mut kids_p) = (Vec::new(), Vec::new());
+                for (i, &h) in cur.iter().enumerate() {
+                    kids_n.clear();
+                    kids_p.clear();
+                    let p = paths.as_deref().map(|ps| ps[i].as_str());
+                    emit_json_step(ctx.idx, h, p, &NodeTest::Any, |c, cp| {
+                        kids_n.push(c);
+                        if let Some(s) = cp {
+                            kids_p.push(s);
+                        }
                     });
-                    for (c, cp) in kids.drain(..) {
+                    for (ki, &c) in kids_n.iter().enumerate() {
                         if eval_json_pred(ctx, c, pred)? {
-                            next.push((c, cp));
+                            next_nodes.push(c);
+                            if let Some(np) = next_paths.as_mut() {
+                                np.push(core::mem::take(&mut kids_p[ki]));
+                            }
                         }
                     }
                 }
             }
             NavOp::DescendantApply(branches) => {
-                for (root, root_p) in cur.iter() {
-                    let mut stack = vec![(*root, root_p.clone())];
-                    while let Some((h, p)) = stack.pop() {
-                        ctx.charge_step()?;
-                        for b in branches {
-                            let mut sub = vec![(h, p.clone())];
-                            eval_json_with_paths(ctx, &mut sub, &b.ops)?;
-                            next.extend(sub);
+                if let Some(cur_paths) = paths.as_deref() {
+                    let np = next_paths.as_mut().unwrap();
+                    for (&root, root_p) in cur.iter().zip(cur_paths.iter()) {
+                        let mut stack = vec![(root, root_p.clone())];
+                        while let Some((h, p)) = stack.pop() {
+                            ctx.charge_step()?;
+                            for b in branches {
+                                let mut sub_n = vec![h];
+                                let mut sub_p = vec![p.clone()];
+                                eval_json_ops(ctx, &mut sub_n, Some(&mut sub_p), &b.ops)?;
+                                next_nodes.extend(sub_n);
+                                np.extend(sub_p);
+                            }
+                            let mut kids = Vec::new();
+                            emit_json_step(ctx.idx, h, Some(&p), &NodeTest::Any, |c, cp| {
+                                kids.push((c, cp.unwrap()))
+                            });
+                            for k in kids.into_iter().rev() {
+                                stack.push(k);
+                            }
                         }
-                        let mut kids = Vec::new();
-                        emit_json_step(ctx.idx, h, Some(&p), &NodeTest::Any, |c, cp| {
-                            kids.push((c, cp.unwrap()))
-                        });
-                        for k in kids.into_iter().rev() {
-                            stack.push(k);
+                    }
+                } else {
+                    let nodes = ctx.idx.tape().nodes();
+                    for &root in cur.iter() {
+                        let end = ctx.idx.node_end(root) as usize;
+                        for (i, &n) in nodes.iter().enumerate().take(end).skip(root as usize) {
+                            ctx.charge_step()?;
+                            if n.role() == Some(NodeRole::Key) || n.kind() == Some(NodeKind::Attr) {
+                                continue;
+                            }
+                            for b in branches {
+                                let mut sub_n = vec![i as u32];
+                                eval_json_ops(ctx, &mut sub_n, None, &b.ops)?;
+                                next_nodes.extend(sub_n);
+                            }
                         }
                     }
                 }
             }
             NavOp::Filter(pred) => {
-                for (h, p) in cur.iter() {
-                    if eval_json_pred(ctx, *h, pred)? {
-                        next.push((*h, p.clone()));
+                for (i, &h) in cur.iter().enumerate() {
+                    if eval_json_pred(ctx, h, pred)? {
+                        next_nodes.push(h);
+                        if let (Some(np), Some(cp)) = (next_paths.as_mut(), paths.as_deref()) {
+                            np.push(cp[i].clone());
+                        }
                     }
                 }
             }
             _ => {}
         }
-        *cur = next;
+        *cur = next_nodes;
+        if let (Some(dst), Some(src)) = (paths.as_deref_mut(), next_paths) {
+            *dst = src;
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::nav::{AttrCase, AttrOp, CssPseudo, NameTest, XPathFunc};
+    use crate::model::{Node, TreeTape, node_ns, pack_span_meta};
+
+    type TestElem<'a> = (&'a [u8], u8, &'a [(&'a [u8], &'a [u8])]);
+
+    fn make_elem_tape(children: &[TestElem<'_>]) -> (Vec<u8>, Vec<Node>) {
+        let mut buf = Vec::new();
+        let mut nodes = Vec::new();
+        let push_span = |buf: &mut Vec<u8>, bytes: &[u8]| -> (u64, u32) {
+            let off = buf.len() as u64;
+            buf.extend_from_slice(bytes);
+            (off, bytes.len() as u32)
+        };
+        nodes.push(Node::new_raw(0, 0, NodeKind::Document, NodeRole::Value, 0));
+        let root_idx = nodes.len();
+        nodes.push(Node::new_raw(0, 0, NodeKind::Element, NodeRole::Value, 0));
+        let (ro, rl) = push_span(&mut buf, b"root");
+        nodes.push(Node::new_raw(
+            pack_span_meta(ro, node_ns::NONE, 0),
+            rl,
+            NodeKind::String,
+            NodeRole::Key,
+            0,
+        ));
+        for &(tag, ns_id, attrs) in children {
+            let e_idx = nodes.len();
+            let elem_flags = if attrs.is_empty() { 0u8 } else { 1u8 }
+                | if ns_id == node_ns::HTML { 2u8 } else { 0u8 };
+            let lo = (attrs.len() as u64) | ((elem_flags as u64) << 32) | ((ns_id as u64) << 40);
+            nodes.push(Node::new_raw(lo, 0, NodeKind::Element, NodeRole::Value, 0));
+            let (to, tl) = push_span(&mut buf, tag);
+            nodes.push(Node::new_raw(
+                pack_span_meta(to, node_ns::NONE, 0),
+                tl,
+                NodeKind::String,
+                NodeRole::Key,
+                0,
+            ));
+            for &(ak, av) in attrs {
+                let (ko, kl) = push_span(&mut buf, ak);
+                nodes.push(Node::new_raw(
+                    pack_span_meta(ko, node_ns::NONE, 0),
+                    kl,
+                    NodeKind::String,
+                    NodeRole::Key,
+                    0,
+                ));
+                let (vo, vl) = push_span(&mut buf, av);
+                nodes.push(Node::new_raw(
+                    pack_span_meta(vo, node_ns::NONE, 0),
+                    vl,
+                    NodeKind::Attr,
+                    NodeRole::Value,
+                    0,
+                ));
+            }
+            let width = (nodes.len() - e_idx) as u32;
+            nodes[e_idx] = Node::new_raw(lo, width, NodeKind::Element, NodeRole::Value, 0);
+        }
+        let root_w = (nodes.len() - root_idx) as u32;
+        nodes[root_idx] = Node::new_raw(0, root_w, NodeKind::Element, NodeRole::Value, 0);
+        let doc_w = nodes.len() as u32;
+        nodes[0] = Node::new_raw(0, doc_w, NodeKind::Document, NodeRole::Value, 0);
+        (buf, nodes)
+    }
+
+    #[test]
+    fn css_nth_child_cached_and_step_limit_enforced() {
+        let items: Vec<TestElem<'_>> = vec![(b"item", node_ns::NONE, &[]); 500];
+        let (buf, nodes) = make_elem_tape(&items);
+        let tape = TreeTape::from_parallel_parts(&buf, nodes, Vec::new(), Vec::new(), 0);
+
+        let mut plan = NavPlan::with_ops(
+            NavDialect::Css,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: NodeTest::element(None, true, Some(String::from("item")), false),
+                },
+                NavOp::Filter(NavPred::CssPseudo(CssPseudo::NthChild {
+                    a: 2,
+                    b: 0,
+                    from_end: false,
+                    of_filter: None,
+                })),
+            ],
+        );
+        plan.order = NavResultOrder::DedupDocOrder;
+        let opts = NavOptions {
+            max_steps: 4_000,
+            ..NavOptions::default()
+        };
+        let res = crate::engine::nav::eval_plan(&tape, &plan, &opts).unwrap();
+        assert_eq!(res.value.as_nodes().unwrap().len(), 250);
+
+        let tiny = NavOptions {
+            max_steps: 20,
+            ..NavOptions::default()
+        };
+        assert_eq!(
+            crate::engine::nav::eval_plan(&tape, &plan, &tiny),
+            Err(NavError::StepLimitExceeded)
+        );
+        let id_plan = NavPlan::with_ops(
+            NavDialect::XPath,
+            vec![NavOp::EvalExpr(NavPred::XPathFunc(
+                XPathFunc::Id,
+                vec![NavPred::String(String::from("missing"))],
+            ))],
+        );
+        assert_eq!(
+            crate::engine::nav::eval_plan(&tape, &id_plan, &tiny),
+            Err(NavError::StepLimitExceeded)
+        );
+    }
+
+    #[test]
+    fn html_case_folding_skips_foreign_svg_namespace() {
+        let foreign_ns = node_ns::FIRST_INTERNED;
+        let items: &[TestElem<'_>] = &[
+            (b"DIV", node_ns::HTML, &[(b"VIEWBOX", b"1")]),
+            (b"linearGradient", foreign_ns, &[(b"viewBox", b"0 0 10 10")]),
+        ];
+        let (buf, nodes) = make_elem_tape(items);
+        let tape = TreeTape::from_parallel_parts(&buf, nodes, Vec::new(), Vec::new(), 0);
+        let html_opts = NavOptions {
+            html_mode: true,
+            ..NavOptions::default()
+        };
+
+        let div_plan = NavPlan::with_ops(
+            NavDialect::Css,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: NodeTest::element(None, true, Some(String::from("div")), true),
+                },
+                NavOp::Filter(NavPred::AttrMatch {
+                    name: NameTest::new(None, false, Some(String::from("viewbox")), true),
+                    op: AttrOp::Eq,
+                    value: String::from("1"),
+                    case: AttrCase::HtmlAuto,
+                }),
+            ],
+        );
+        assert_eq!(
+            crate::engine::nav::eval_plan(&tape, &div_plan, &html_opts)
+                .unwrap()
+                .value
+                .as_nodes()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let svg_wrong = NavPlan::with_ops(
+            NavDialect::Css,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: NodeTest::element(None, true, Some(String::from("lineargradient")), true),
+                },
+            ],
+        );
+        assert!(
+            crate::engine::nav::eval_plan(&tape, &svg_wrong, &html_opts)
+                .unwrap()
+                .value
+                .as_nodes()
+                .unwrap()
+                .is_empty()
+        );
+
+        let svg_exact = NavPlan::with_ops(
+            NavDialect::Css,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: NodeTest::element(None, true, Some(String::from("linearGradient")), true),
+                },
+                NavOp::Filter(NavPred::AttrMatch {
+                    name: NameTest::new(None, false, Some(String::from("viewbox")), true),
+                    op: AttrOp::Exists,
+                    value: String::new(),
+                    case: AttrCase::HtmlAuto,
+                }),
+            ],
+        );
+        assert!(
+            crate::engine::nav::eval_plan(&tape, &svg_exact, &html_opts)
+                .unwrap()
+                .value
+                .as_nodes()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn xpath_nodeset_cmp_and_following_sibling_honor_max_steps() {
+        use crate::ir::nav::NavCmpOp;
+        use alloc::boxed::Box;
+
+        let mut items_storage: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..300 {
+            items_storage.push((alloc::format!("item{i}").into_bytes(), Vec::new()));
+        }
+        let items: Vec<TestElem<'_>> = items_storage
+            .iter()
+            .map(|(n, _)| (n.as_slice(), node_ns::NONE, &[][..]))
+            .collect();
+        let (buf, nodes) = make_elem_tape(&items);
+        let tape = TreeTape::from_parallel_parts(&buf, nodes, Vec::new(), Vec::new(), 0);
+        let any_elem = NodeTest::element(None, true, None, false);
+
+        let all_elems = NavPlan::with_ops(
+            NavDialect::XPath,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: any_elem.clone(),
+                },
+            ],
+        );
+        // `//* < //*` compares every pair of nodes when all string values are non-numeric (`NaN`).
+        let cmp_plan = NavPlan::with_ops(
+            NavDialect::XPath,
+            vec![NavOp::EvalExpr(NavPred::CmpXPath(
+                NavCmpOp::Lt,
+                Box::new(NavPred::Query {
+                    plan: all_elems.clone(),
+                    singular: false,
+                }),
+                Box::new(NavPred::Query {
+                    plan: all_elems,
+                    singular: false,
+                }),
+            ))],
+        );
+        let sib_plan = NavPlan::with_ops(
+            NavDialect::XPath,
+            vec![
+                NavOp::Root,
+                NavOp::Step {
+                    axis: NavAxis::Descendant,
+                    test: any_elem.clone(),
+                },
+                NavOp::Step {
+                    axis: NavAxis::FollowingSibling,
+                    test: any_elem,
+                },
+            ],
+        );
+        let opts = NavOptions {
+            max_steps: 2_000,
+            ..NavOptions::default()
+        };
+        assert_eq!(
+            crate::engine::nav::eval_plan(&tape, &cmp_plan, &opts),
+            Err(NavError::StepLimitExceeded)
+        );
+        assert_eq!(
+            crate::engine::nav::eval_plan(&tape, &sib_plan, &opts),
+            Err(NavError::StepLimitExceeded)
+        );
+    }
 }

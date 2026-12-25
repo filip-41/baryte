@@ -1,72 +1,49 @@
 //! Bytecode compiler lowering jq 1.8.2 AST, lazily-pulled prelude definitions, and linked modules
-//! into compact 64-bit [`JqProgram`] instructions.
+//! into compact 64-bit [`JqProgram`] instructions with direct field-path fast-path fusions.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::ir::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EvalDialect, FACT_ATTR, HALT_WITH_VALUE, Instr, JqBinOp,
     JqEmbedSpec, JqFuncMeta, JqProgram, Op, STEP_OPT,
 };
-use crate::model::columnar::ScalarValue;
+use crate::model::columnar::ScalarValue as SV;
 
-use super::ast::*;
+use super::ast::{ExprKind as EK, *};
 use super::modules::LinkedModules;
 use super::parse::parse_prelude_def;
 use super::prelude::{find_prelude_def, is_known_builtin};
 use super::{JqCompileOptions, JqError, JqErrorKind, line_col_of};
 
-#[derive(Debug, Clone)]
-struct FuncEntry {
-    func_id: u32,
-    /// Lexical frame depth at which this function was defined (`0` = top-level).
-    def_depth: usize,
+/// Compact bytecode emitter DSL keeping multi-instruction sequences readable and concise.
+macro_rules! emit {
+    ($c:expr;) => {};
+    ($c:expr; r $op:ident($r:expr) $(, $($rest:tt)*)?) => {{ $c.op_r(Op::$op, $r); emit!($c; $($($rest)*)?); }};
+    ($c:expr; i $op:ident($i:expr) $(, $($rest:tt)*)?) => {{ $c.op_i(Op::$op, $i); emit!($c; $($($rest)*)?); }};
+    ($c:expr; f $op:ident($fl:expr, $r:expr, $i:expr) $(, $($rest:tt)*)?) => {{ $c.op_f(Op::$op, $fl, $r, $i); emit!($c; $($($rest)*)?); }};
+    ($c:expr; c($v:expr) $(, $($rest:tt)*)?) => {{ $c.emit_const($v); emit!($c; $($($rest)*)?); }};
+    ($c:expr; e($e:expr) $(, $($rest:tt)*)?) => {{ $c.compile_expr($e, false)?; emit!($c; $($($rest)*)?); }};
+    ($c:expr; p($pc:expr) $(, $($rest:tt)*)?) => {{ $c.patch($pc); emit!($c; $($($rest)*)?); }};
+    ($c:expr; $op:ident $(, $($rest:tt)*)?) => {{ $c.op(Op::$op); emit!($c; $($($rest)*)?); }};
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct ScopeFrame {
     locals: BTreeMap<String, u16>,
-    /// Filter parameters of the current `def` (`name -> param_idx`).
     params: BTreeMap<String, u16>,
-    /// Defined functions visible in this scope (`(name, arity) -> FuncEntry`).
-    defs: BTreeMap<(String, u16), FuncEntry>,
-    /// Active `label $name -> local_slot`.
+    defs: BTreeMap<(String, u16), (u32, usize)>,
     labels: BTreeMap<String, u16>,
     next_local: u16,
     next_acc: u16,
 }
 
-impl ScopeFrame {
-    fn new() -> Self {
-        Self {
-            locals: BTreeMap::new(),
-            params: BTreeMap::new(),
-            defs: BTreeMap::new(),
-            labels: BTreeMap::new(),
-            next_local: 0,
-            next_acc: 0,
-        }
-    }
-
-    fn alloc_local(&mut self) -> u16 {
-        let s = self.next_local;
-        self.next_local = self.next_local.saturating_add(1);
-        s
-    }
-
-    fn alloc_acc(&mut self) -> u16 {
-        let s = self.next_acc;
-        self.next_acc = self.next_acc.saturating_add(1);
-        s
-    }
-}
-
-struct PendingFunc {
+struct PendingUnit {
     func_id: u32,
-    decl: DefDecl,
+    decl: Option<DefDecl>,
+    expr: Option<Expr>,
     parent_scopes: Vec<ScopeFrame>,
     file: String,
     src: String,
@@ -74,19 +51,10 @@ struct PendingFunc {
     visible_aliases: Vec<(String, String)>,
 }
 
-struct PendingThunk {
-    func_id: u32,
-    expr: Expr,
-    parent_scopes: Vec<ScopeFrame>,
-    file: String,
-    src: String,
-    own_ns: Option<String>,
-    visible_aliases: Vec<(String, String)>,
-}
-
+#[derive(Default)]
 struct Compiler {
     code: Vec<Instr>,
-    consts: Vec<ScalarValue>,
+    consts: Vec<SV>,
     key_consts: Vec<String>,
     key_map: BTreeMap<String, u32>,
     funcs: Vec<JqFuncMeta>,
@@ -95,8 +63,7 @@ struct Compiler {
     global_map: BTreeMap<String, u32>,
     embeds: Vec<JqEmbedSpec>,
     scopes: Vec<ScopeFrame>,
-    pending_funcs: Vec<PendingFunc>,
-    pending_thunks: Vec<PendingThunk>,
+    pending: Vec<PendingUnit>,
     pulled_prelude: BTreeMap<(String, u16), u32>,
     used_prelude: BTreeSet<String>,
     cur_file: String,
@@ -117,28 +84,12 @@ pub(crate) fn compile_program(
 ) -> Result<(JqProgram, Vec<String>), JqError> {
     let mut c = Compiler {
         code: Vec::with_capacity(64),
-        consts: Vec::new(),
-        key_consts: Vec::new(),
-        key_map: BTreeMap::new(),
-        funcs: Vec::new(),
-        globals: Vec::new(),
-        global_inits: Vec::new(),
-        global_map: BTreeMap::new(),
-        embeds: Vec::new(),
-        scopes: vec![ScopeFrame::new()],
-        pending_funcs: Vec::new(),
-        pending_thunks: Vec::new(),
-        pulled_prelude: BTreeMap::new(),
-        used_prelude: BTreeSet::new(),
+        scopes: vec![ScopeFrame::default()],
         cur_file: String::from(file),
         cur_src: String::from(src),
-        cur_own_ns: None,
-        cur_aliases: Vec::new(),
         max_depth,
-        rec_depth: 0,
+        ..Compiler::default()
     };
-
-    // Standard built-in globals.
     for g in ["ENV", "DOCINDEX", "FILEINDEX", "FILENAME"] {
         c.intern_global(g, None);
     }
@@ -150,49 +101,36 @@ pub(crate) fn compile_program(
             c.intern_global(vn, Some((d.raw_text, d.content.clone())));
         }
     }
-
-    // Pre-register all linked module `def`s in root scope.
     for ld in &linked.defs {
-        let fid = c.reserve_func(&ld.qualified_name, ld.decl.params.len() as u16);
-        c.scopes[0].defs.insert(
-            (ld.qualified_name.clone(), ld.decl.params.len() as u16),
-            FuncEntry {
-                func_id: fid,
-                def_depth: 0,
-            },
-        );
+        let ar = ld.decl.params.len() as u16;
+        let fid = c.reserve_func(&ld.qualified_name, ar);
+        c.scopes[0]
+            .defs
+            .insert((ld.qualified_name.clone(), ar), (fid, 0));
     }
-    let root_snapshot = c.scopes.clone();
+    let root_snap = c.scopes.clone();
     for (idx, ld) in linked.defs.iter().enumerate() {
-        c.pending_funcs.push(PendingFunc {
+        c.pending.push(PendingUnit {
             func_id: idx as u32,
-            decl: ld.decl.clone(),
-            parent_scopes: root_snapshot.clone(),
+            decl: Some(ld.decl.clone()),
+            expr: None,
+            parent_scopes: root_snap.clone(),
             file: ld.file.clone(),
             src: ld.src.clone(),
             own_ns: ld.own_ns.clone(),
             visible_aliases: ld.visible_aliases.clone(),
         });
     }
-
-    // Entry sequence: LoadInput -> body -> Ret.
-    c.emit(Instr::new(Op::LoadInput, 0));
-    c.compile_expr(&parsed.body, false)?;
-    c.emit(Instr::new(Op::Ret, 0));
-    let entry_locals = c.scopes[0].next_local;
-    let entry_accs = c.scopes[0].next_acc;
-
-    // Drain all deferred functions, prelude defs, and thunks until fixpoint.
-    c.drain_pending()?;
-
+    emit!(c; LoadInput, e(&parsed.body), Ret);
+    let (entry_locals, entry_accs) = (c.scopes[0].next_local, c.scopes[0].next_acc);
+    while let Some(unit) = c.pending.pop() {
+        c.compile_pending(unit)?;
+    }
     let mut prog = JqProgram::new(c.code, c.consts, c.key_consts, EvalDialect::Jq2vl);
-    prog.funcs = c.funcs;
-    prog.globals = c.globals;
-    prog.global_inits = c.global_inits;
-    prog.embeds = c.embeds;
-    prog.module_meta = linked.module_meta.clone();
-    prog.entry_locals = entry_locals;
-    prog.entry_accs = entry_accs;
+    (prog.funcs, prog.globals, prog.global_inits, prog.embeds) =
+        (c.funcs, c.globals, c.global_inits, c.embeds);
+    (prog.module_meta, prog.entry_locals, prog.entry_accs) =
+        (linked.module_meta.clone(), entry_locals, entry_accs);
     Ok((prog, c.used_prelude.into_iter().collect()))
 }
 
@@ -203,19 +141,103 @@ impl Compiler {
         self.code.push(ins);
         pc
     }
-
     #[inline]
-    fn patch_imm(&mut self, pc: usize, target: usize) {
-        self.code[pc].imm32 = target as u32;
+    fn op(&mut self, op: Op) -> usize {
+        self.emit(Instr::new(op, 0))
+    }
+    #[inline]
+    fn op_i(&mut self, op: Op, imm: u32) -> usize {
+        self.emit(Instr::new(op, imm))
+    }
+    #[inline]
+    fn op_r(&mut self, op: Op, reg: u16) -> usize {
+        self.emit(Instr::with_reg(op, reg, 0))
+    }
+    #[inline]
+    fn op_f(&mut self, op: Op, fl: u8, r: u16, i: u32) -> usize {
+        self.emit(Instr::with_flags(op, fl, r, i))
+    }
+    #[inline]
+    fn patch(&mut self, pc: usize) {
+        self.code[pc].imm32 = self.code.len() as u32;
+    }
+    #[inline]
+    fn cur_scope_mut(&mut self) -> &mut ScopeFrame {
+        self.scopes.last_mut().expect("scope")
     }
 
-    fn intern_const(&mut self, val: ScalarValue) -> u32 {
+    #[inline]
+    fn alloc_local(&mut self) -> u16 {
+        let sc = self.cur_scope_mut();
+        let s = sc.next_local;
+        sc.next_local = s.saturating_add(1);
+        s
+    }
+
+    #[inline]
+    fn alloc_acc(&mut self) -> u16 {
+        let sc = self.cur_scope_mut();
+        let s = sc.next_acc;
+        sc.next_acc = s.saturating_add(1);
+        s
+    }
+
+    fn push_pending(&mut self, func_id: u32, decl: Option<DefDecl>, expr: Option<Expr>) {
+        self.pending.push(PendingUnit {
+            func_id,
+            decl,
+            expr,
+            parent_scopes: self.scopes.clone(),
+            file: self.cur_file.clone(),
+            src: self.cur_src.clone(),
+            own_ns: self.cur_own_ns.clone(),
+            visible_aliases: self.cur_aliases.clone(),
+        });
+    }
+
+    fn intern_const(&mut self, val: SV) -> u32 {
         if let Some(pos) = self.consts.iter().position(|c| const_eq(c, &val)) {
             return pos as u32;
         }
         let id = self.consts.len() as u32;
         self.consts.push(val);
         id
+    }
+
+    #[inline]
+    fn emit_const(&mut self, val: SV) {
+        let c = self.intern_const(val);
+        self.op_i(Op::PushConst, c);
+    }
+    #[inline]
+    fn emit_lit(&mut self, val: SV) {
+        emit!(self; CheckPath, Pop, c(val));
+    }
+
+    #[inline]
+    fn emit_key_spec(&mut self, path: &[String]) {
+        self.emit_const(match path {
+            [] => SV::Null,
+            [s] => SV::Utf8(s.clone()),
+            many => SV::List(many.iter().cloned().map(SV::Utf8).collect()),
+        });
+    }
+
+    #[inline]
+    fn emit_builtin(&mut self, name: &str, arity: u16) {
+        let kid = self.intern_key(name);
+        self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
+    }
+
+    #[inline]
+    fn emit_paused(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), JqError>,
+    ) -> Result<(), JqError> {
+        self.op_f(Op::PathBegin, 1, 0, 0);
+        let r = f(self);
+        self.op_f(Op::PathBegin, 2, 0, 0);
+        r
     }
 
     fn intern_key(&mut self, key: &str) -> u32 {
@@ -255,106 +277,91 @@ impl Compiler {
         id
     }
 
-    fn cur_scope_mut(&mut self) -> &mut ScopeFrame {
-        self.scopes.last_mut().expect("non-empty scope stack")
-    }
-
     fn err(&self, off: usize, kind: JqErrorKind, msg: impl Into<String>) -> JqError {
         JqError::at(&self.cur_src, &self.cur_file, off, kind, msg)
     }
 
-    fn drain_pending(&mut self) -> Result<(), JqError> {
-        loop {
-            if let Some(pf) = self.pending_funcs.pop() {
-                self.compile_pending_func(pf)?;
-            } else if let Some(pt) = self.pending_thunks.pop() {
-                self.compile_pending_thunk(pt)?;
-            } else {
-                break;
-            }
-        }
-        Ok(())
+    fn loc_const(&self, off: usize) -> SV {
+        let (line, _) = line_col_of(&self.cur_src, off);
+        SV::Struct(vec![
+            (
+                String::from("file").into_boxed_str(),
+                SV::Utf8(self.cur_file.clone()),
+            ),
+            (
+                String::from("line").into_boxed_str(),
+                SV::Int64(line as i64),
+            ),
+        ])
     }
 
-    fn compile_pending_func(&mut self, pf: PendingFunc) -> Result<(), JqError> {
-        let saved_scopes = core::mem::replace(&mut self.scopes, pf.parent_scopes);
-        let saved_file = core::mem::replace(&mut self.cur_file, pf.file);
-        let saved_src = core::mem::replace(&mut self.cur_src, pf.src);
-        let saved_ns = core::mem::replace(&mut self.cur_own_ns, pf.own_ns);
-        let saved_aliases = core::mem::replace(&mut self.cur_aliases, pf.visible_aliases);
+    fn is_unshadowed(&self, name: &str, arity: u16) -> bool {
+        let key = (String::from(name), arity);
+        self.scopes
+            .iter()
+            .rev()
+            .all(|sc| !(sc.defs.contains_key(&key) || (arity == 0 && sc.params.contains_key(name))))
+            && self.cur_own_ns.as_ref().is_none_or(|ns| {
+                !self.scopes[0]
+                    .defs
+                    .contains_key(&(alloc::format!("{ns}::{name}"), arity))
+            })
+    }
 
+    fn compile_pending(&mut self, u: PendingUnit) -> Result<(), JqError> {
+        let saved = (
+            core::mem::replace(&mut self.scopes, u.parent_scopes),
+            core::mem::replace(&mut self.cur_file, u.file),
+            core::mem::replace(&mut self.cur_src, u.src),
+            core::mem::replace(&mut self.cur_own_ns, u.own_ns),
+            core::mem::replace(&mut self.cur_aliases, u.visible_aliases),
+        );
         let entry_pc = self.code.len() as u32;
-        let mut frame = ScopeFrame::new();
-        for (idx, param) in pf.decl.params.iter().enumerate() {
-            let pname = if param.is_value {
-                alloc::format!("__vparam_{idx}")
-            } else {
-                param.name.clone()
-            };
-            frame.params.insert(pname, idx as u16);
-        }
-        self.scopes.push(frame);
-
-        // Desugar value parameters `def f($x): body` -> `_vparam_i as $x | body`.
-        let mut body = (*pf.decl.body).clone();
-        for (idx, param) in pf.decl.params.iter().enumerate().rev() {
-            if param.is_value {
-                let pcall = Expr::new(
-                    pf.decl.offset,
-                    ExprKind::Call {
-                        name: alloc::format!("__vparam_{idx}"),
-                        args: Vec::new(),
+        let mut frame = ScopeFrame::default();
+        let body = if let Some(decl) = u.decl {
+            for (idx, p) in decl.params.iter().enumerate() {
+                frame.params.insert(
+                    if p.is_value {
+                        alloc::format!("__vparam_{idx}")
+                    } else {
+                        p.name.clone()
                     },
-                );
-                body = Expr::new(
-                    pf.decl.offset,
-                    ExprKind::Bind(Box::new((
-                        pcall,
-                        vec![Pattern::Var(param.name.clone())],
-                        body,
-                    ))),
+                    idx as u16,
                 );
             }
-        }
-
+            let mut b = (*decl.body).clone();
+            for (idx, p) in decl.params.iter().enumerate().rev() {
+                if p.is_value {
+                    let pcall = Expr::new(
+                        decl.offset,
+                        EK::Call {
+                            name: alloc::format!("__vparam_{idx}"),
+                            args: Vec::new(),
+                        },
+                    );
+                    b = Expr::new(
+                        decl.offset,
+                        EK::Bind(Box::new((pcall, vec![Pattern::Var(p.name.clone())], b))),
+                    );
+                }
+            }
+            b
+        } else {
+            u.expr.unwrap()
+        };
+        self.scopes.push(frame);
         let res = self.compile_expr(&body, true);
-        let finished = self.scopes.pop().expect("func frame");
-        self.emit(Instr::new(Op::FuncRet, 0));
-
-        self.funcs[pf.func_id as usize].entry_pc = entry_pc;
-        self.funcs[pf.func_id as usize].num_locals = finished.next_local;
-        self.funcs[pf.func_id as usize].num_accs = finished.next_acc;
-
-        self.scopes = saved_scopes;
-        self.cur_file = saved_file;
-        self.cur_src = saved_src;
-        self.cur_own_ns = saved_ns;
-        self.cur_aliases = saved_aliases;
-        res
-    }
-
-    fn compile_pending_thunk(&mut self, pt: PendingThunk) -> Result<(), JqError> {
-        let saved_scopes = core::mem::replace(&mut self.scopes, pt.parent_scopes);
-        let saved_file = core::mem::replace(&mut self.cur_file, pt.file);
-        let saved_src = core::mem::replace(&mut self.cur_src, pt.src);
-        let saved_ns = core::mem::replace(&mut self.cur_own_ns, pt.own_ns);
-        let saved_aliases = core::mem::replace(&mut self.cur_aliases, pt.visible_aliases);
-
-        let entry_pc = self.code.len() as u32;
-        self.scopes.push(ScopeFrame::new());
-        let res = self.compile_expr(&pt.expr, true);
-        let finished = self.scopes.pop().expect("thunk frame");
-        self.emit(Instr::new(Op::FuncRet, 0));
-
-        self.funcs[pt.func_id as usize].entry_pc = entry_pc;
-        self.funcs[pt.func_id as usize].num_locals = finished.next_local;
-        self.funcs[pt.func_id as usize].num_accs = finished.next_acc;
-
-        self.scopes = saved_scopes;
-        self.cur_file = saved_file;
-        self.cur_src = saved_src;
-        self.cur_own_ns = saved_ns;
-        self.cur_aliases = saved_aliases;
+        let fin = self.scopes.pop().expect("func frame");
+        self.op(Op::FuncRet);
+        let m = &mut self.funcs[u.func_id as usize];
+        (m.entry_pc, m.num_locals, m.num_accs) = (entry_pc, fin.next_local, fin.next_acc);
+        (
+            self.scopes,
+            self.cur_file,
+            self.cur_src,
+            self.cur_own_ns,
+            self.cur_aliases,
+        ) = saved;
         res
     }
 
@@ -370,13 +377,11 @@ impl Compiler {
         let fid = self.reserve_func(name, arity);
         self.pulled_prelude.insert(key, fid);
         self.used_prelude.insert(alloc::format!("{name}/{arity}"));
-        // Isolate prelude defs from user and `include`d top-level `def`s by compiling them
-        // against a fresh empty root scope; recursive / cross-prelude calls resolve via
-        // `pulled_prelude` and `ensure_prelude_func`.
-        self.pending_funcs.push(PendingFunc {
+        self.pending.push(PendingUnit {
             func_id: fid,
-            decl,
-            parent_scopes: vec![ScopeFrame::new()],
+            decl: Some(decl),
+            expr: None,
+            parent_scopes: vec![ScopeFrame::default()],
             file: String::from("<builtin>"),
             src: String::from(pdef_src),
             own_ns: None,
@@ -399,570 +404,281 @@ impl Compiler {
         res
     }
 
+    fn compile_array_collect(&mut self, inner: &Expr) -> Result<(), JqError> {
+        let acc = self.alloc_acc();
+        self.emit_paused(|c| {
+            emit!(c; c(SV::List(Vec::new())), r AccInit(acc));
+            let cpc = c.op(Op::Comma);
+            emit!(c; e(inner), r ArrayPush(acc), p(cpc), Pop, r AccLoad(acc));
+            Ok(())
+        })?;
+        self.op(Op::CheckPath);
+        Ok(())
+    }
+
     fn compile_expr_inner(&mut self, expr: &Expr, tail: bool) -> Result<(), JqError> {
         match &expr.kind {
-            ExprKind::Identity => {}
-            ExprKind::RecurseDot => {
-                // `..` is identical to `recurse` (`recurse/0`).
-                let call = Expr::new(
-                    expr.offset,
-                    ExprKind::Call {
-                        name: String::from("recurse"),
-                        args: Vec::new(),
-                    },
-                );
-                self.compile_expr(&call, tail)?;
+            EK::Identity => {}
+            EK::RecurseDot => self.compile_call("recurse", &[], expr.offset, tail)?,
+            EK::Null => self.emit_lit(SV::Null),
+            EK::Bool(b) => self.emit_lit(SV::Bool(*b)),
+            EK::Num(NumLit::Int(n)) => self.emit_lit(SV::Int64(*n)),
+            EK::Num(NumLit::Float(f)) => self.emit_lit(SV::Float64(*f)),
+            EK::Num(NumLit::BigInt(s)) => {
+                let k = self.intern_key(s);
+                emit!(self; CheckPath, Pop, i PushBigInt(k));
             }
-            ExprKind::Null => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                let c = self.intern_const(ScalarValue::Null);
-                self.emit(Instr::new(Op::PushConst, c));
+            EK::Str(s) => self.emit_lit(SV::Utf8(s.clone())),
+            EK::Loc => {
+                let loc = self.loc_const(expr.offset);
+                self.emit_lit(loc);
             }
-            ExprKind::Bool(b) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                let c = self.intern_const(ScalarValue::Bool(*b));
-                self.emit(Instr::new(Op::PushConst, c));
+            EK::Format(fmt) => emit!(self; CheckPath, i Format(*fmt as u32)),
+            EK::Var(name) => {
+                self.op(Op::Pop);
+                self.emit_load_var(name, expr.offset)?;
             }
-            ExprKind::Num(nl) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                match nl {
-                    NumLit::Int(n) => {
-                        let c = self.intern_const(ScalarValue::Int64(*n));
-                        self.emit(Instr::new(Op::PushConst, c));
-                    }
-                    NumLit::Float(f) => {
-                        let c = self.intern_const(ScalarValue::Float64(*f));
-                        self.emit(Instr::new(Op::PushConst, c));
-                    }
-                    NumLit::BigInt(s) => {
-                        let k = self.intern_key(s);
-                        self.emit(Instr::new(Op::PushBigInt, k));
-                    }
-                }
-            }
-            ExprKind::Str(s) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                let c = self.intern_const(ScalarValue::Utf8(s.clone()));
-                self.emit(Instr::new(Op::PushConst, c));
-            }
-            ExprKind::Interp { format, parts } => {
-                self.emit(Instr::new(Op::CheckPath, 0));
+            EK::Interp { format, parts } => {
+                self.op(Op::CheckPath);
                 if parts.is_empty() {
-                    self.emit(Instr::new(Op::Pop, 0));
-                    let c = self.intern_const(ScalarValue::Utf8(String::new()));
-                    self.emit(Instr::new(Op::PushConst, c));
+                    emit!(self; Pop, c(SV::Utf8(String::new())));
                 } else {
-                    let in_slot = self.cur_scope_mut().alloc_local();
-                    self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
+                    let s = self.alloc_local();
+                    self.op_r(Op::StoreLocal, s);
                     for (idx, part) in parts.iter().enumerate() {
                         match part {
-                            InterpPart::Lit(s) => {
-                                let c = self.intern_const(ScalarValue::Utf8(s.clone()));
-                                self.emit(Instr::new(Op::PushConst, c));
-                            }
+                            InterpPart::Lit(l) => self.emit_const(SV::Utf8(l.clone())),
                             InterpPart::Expr(e) => {
-                                self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                                self.compile_expr(e, false)?;
-                                self.emit(Instr::new(Op::Format, *format as u32));
+                                emit!(self; r LoadLocal(s), e(e), i Format(*format as u32))
                             }
                         }
                         if idx > 0 {
-                            self.emit(Instr::with_flags(Op::BinOp, JqBinOp::Add as u8, 0, 0));
+                            self.op_f(Op::BinOp, JqBinOp::Add as u8, 0, 0);
                         }
                     }
                 }
             }
-            ExprKind::Format(fmt) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Format, *fmt as u32));
-            }
-            ExprKind::Loc => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                let (line, _) = line_col_of(&self.cur_src, expr.offset);
-                let obj = ScalarValue::Struct(vec![
-                    (
-                        String::from("file").into_boxed_str(),
-                        ScalarValue::Utf8(self.cur_file.clone()),
-                    ),
-                    (
-                        String::from("line").into_boxed_str(),
-                        ScalarValue::Int64(line as i64),
-                    ),
-                ]);
-                let c = self.intern_const(obj);
-                self.emit(Instr::new(Op::PushConst, c));
-            }
-            ExprKind::Var(name) => {
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit_load_var(name, expr.offset)?;
-            }
-            ExprKind::Array(inner) => {
-                let Some(inner_expr) = inner else {
-                    self.emit(Instr::new(Op::CheckPath, 0));
-                    self.emit(Instr::new(Op::Pop, 0));
-                    let c = self.intern_const(ScalarValue::List(Vec::new()));
-                    self.emit(Instr::new(Op::PushConst, c));
-                    return Ok(());
-                };
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                let acc = self.cur_scope_mut().alloc_acc();
-                let empty = self.intern_const(ScalarValue::List(Vec::new()));
-                self.emit(Instr::new(Op::PushConst, empty));
-                self.emit(Instr::with_reg(Op::AccInit, acc, 0));
-                let comma_pc = self.emit(Instr::new(Op::Comma, 0));
-                self.compile_expr(inner_expr, false)?;
-                self.emit(Instr::with_reg(Op::ArrayPush, acc, 0));
-                let done_pc = self.code.len();
-                self.patch_imm(comma_pc, done_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_reg(Op::AccLoad, acc, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                self.emit(Instr::new(Op::CheckPath, 0));
-            }
-            ExprKind::Object(entries) => {
-                if entries.is_empty() {
-                    self.emit(Instr::new(Op::CheckPath, 0));
-                    self.emit(Instr::new(Op::Pop, 0));
-                    self.emit(Instr::new(Op::ObjInit, 0));
-                    return Ok(());
-                }
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                // Stack: [input] -> [input, {}]
-                self.emit(Instr::new(Op::ObjInit, 0));
-                for ent in entries {
-                    // Key -> [input, obj, k]
-                    match (&ent.key, &ent.value) {
-                        (ObjKey::Ident(s), _) => {
-                            let c = self.intern_const(ScalarValue::Utf8(s.clone()));
-                            self.emit(Instr::new(Op::PushConst, c));
+            EK::Array(None) => self.emit_lit(SV::List(Vec::new())),
+            EK::Array(Some(inner)) => self.compile_array_collect(inner)?,
+            EK::Object(entries) if entries.is_empty() => emit!(self; CheckPath, Pop, ObjInit),
+            EK::Object(entries) => {
+                self.emit_paused(|c| {
+                    c.op(Op::ObjInit);
+                    for ent in entries {
+                        match (&ent.key, &ent.value) {
+                            (ObjKey::Ident(s), _) => c.emit_const(SV::Utf8(s.clone())),
+                            (ObjKey::Loc, _) => c.emit_const(SV::Utf8(String::from("__loc__"))),
+                            (ObjKey::Var(v), None) => c.emit_const(SV::Utf8(String::from(
+                                v.rsplit("::").next().unwrap_or(v),
+                            ))),
+                            (ObjKey::Var(v), Some(_)) => c.emit_load_var(v, expr.offset)?,
+                            (ObjKey::Expr(ke), _) => emit!(c; r Pick(1), e(ke)),
                         }
-                        (ObjKey::Loc, _) => {
-                            let c = self.intern_const(ScalarValue::Utf8(String::from("__loc__")));
-                            self.emit(Instr::new(Op::PushConst, c));
+                        match (&ent.key, &ent.value) {
+                            (_, Some(ve)) => emit!(c; r Pick(2), e(ve)),
+                            (ObjKey::Ident(s), None) => {
+                                let k = c.intern_key(s);
+                                emit!(c; r Pick(2), i Field(k));
+                            }
+                            (ObjKey::Loc, None) => {
+                                let loc = c.loc_const(expr.offset);
+                                c.emit_const(loc);
+                            }
+                            (ObjKey::Var(v), None) => c.emit_load_var(v, expr.offset)?,
+                            (ObjKey::Expr(_), None) => emit!(c; r Pick(2), r Pick(1), Index),
                         }
-                        (ObjKey::Var(v), None) => {
-                            let k = v.rsplit("::").next().unwrap_or(v);
-                            let c = self.intern_const(ScalarValue::Utf8(String::from(k)));
-                            self.emit(Instr::new(Op::PushConst, c));
-                        }
-                        (ObjKey::Var(v), Some(_)) => {
-                            // `{$y: 4}` uses the runtime value of `$y` as the key!
-                            self.emit_load_var(v, expr.offset)?;
-                        }
-                        (ObjKey::Expr(ke), _) => {
-                            self.emit(Instr::with_reg(Op::Pick, 1, 0));
-                            self.compile_expr(ke, false)?;
-                        }
+                        c.op(Op::ObjInsert);
                     }
-                    // Value -> [input, obj, k, v]
-                    match (&ent.key, &ent.value) {
-                        (_, Some(ve)) => {
-                            self.emit(Instr::with_reg(Op::Pick, 2, 0));
-                            self.compile_expr(ve, false)?;
-                        }
-                        (ObjKey::Ident(s), None) => {
-                            self.emit(Instr::with_reg(Op::Pick, 2, 0));
-                            let kc = self.intern_const(ScalarValue::Utf8(s.clone()));
-                            self.emit(Instr::new(Op::PushConst, kc));
-                            self.emit(Instr::new(Op::Index, 0));
-                        }
-                        (ObjKey::Loc, None) => {
-                            let (line, _) = line_col_of(&self.cur_src, expr.offset);
-                            let obj = ScalarValue::Struct(vec![
-                                (
-                                    String::from("file").into_boxed_str(),
-                                    ScalarValue::Utf8(self.cur_file.clone()),
-                                ),
-                                (
-                                    String::from("line").into_boxed_str(),
-                                    ScalarValue::Int64(line as i64),
-                                ),
-                            ]);
-                            let c = self.intern_const(obj);
-                            self.emit(Instr::new(Op::PushConst, c));
-                        }
-                        (ObjKey::Var(v), None) => {
-                            self.emit_load_var(v, expr.offset)?;
-                        }
-                        (ObjKey::Expr(_), None) => {
-                            // Shorthand `{"k"}` or `{"\(e)"}` indexes input by evaluated key!
-                            self.emit(Instr::with_reg(Op::Pick, 2, 0));
-                            self.emit(Instr::with_reg(Op::Pick, 1, 0));
-                            self.emit(Instr::new(Op::Index, 0));
-                        }
-                    }
-                    self.emit(Instr::new(Op::ObjInsert, 0));
-                }
-                self.emit(Instr::new(Op::Swap, 0));
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                self.emit(Instr::new(Op::CheckPath, 0));
+                    emit!(c; Swap, Pop);
+                    Ok(())
+                })?;
+                self.op(Op::CheckPath);
             }
-            ExprKind::Field { .. } => {
-                // Flatten chained `.a.b.c...` iteratively so deep field chains use O(1) stack.
-                let mut chain: Vec<(&str, bool)> = Vec::new();
-                let mut cur = expr;
-                while let ExprKind::Field { target, name, opt } = &cur.kind {
+            EK::Field { .. } => {
+                let (mut chain, mut cur) = (Vec::new(), expr);
+                while let EK::Field { target, name, opt } = &cur.kind {
                     chain.push((name.as_str(), *opt));
-                    cur = target.as_ref();
+                    cur = target;
                 }
                 self.compile_expr(cur, false)?;
                 for (name, opt) in chain.into_iter().rev() {
-                    let c = self.intern_const(ScalarValue::Utf8(String::from(name)));
-                    self.emit(Instr::new(Op::PushConst, c));
-                    self.emit(Instr::with_flags(
-                        Op::Index,
-                        if opt { STEP_OPT } else { 0 },
-                        0,
-                        0,
-                    ));
+                    let k = self.intern_key(name);
+                    self.op_f(Op::Field, if opt { STEP_OPT } else { 0 }, 0, k);
                 }
             }
-            ExprKind::Index { target, index, opt } => {
-                // Save outer input `.` for evaluating `index`!
-                // Wait: in jq `a[b]`, `b` is evaluated on the SAME input as `a`, NOT on the output of `a`!
-                // e.g. `{"a":[10,20],"i":1} | .a[.i]` -> `.a` and `.i` BOTH see `{"a":[10,20],"i":1}`!
-                let is_id = matches!(target.kind, ExprKind::Identity);
-                if is_id {
-                    self.emit(Instr::new(Op::Dup, 0));
-                    self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                    self.compile_expr(index, false)?;
-                    self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                    self.emit(Instr::with_flags(
-                        Op::Index,
-                        if *opt { STEP_OPT } else { 0 },
-                        0,
-                        0,
-                    ));
-                } else {
-                    self.emit(Instr::new(Op::Dup, 0));
-                    self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                    self.compile_expr(index, false)?;
-                    self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                    self.emit(Instr::new(Op::Swap, 0));
-                    self.compile_expr(target, false)?;
-                    self.emit(Instr::new(Op::Swap, 0));
-                    self.emit(Instr::with_flags(
-                        Op::Index,
-                        if *opt { STEP_OPT } else { 0 },
-                        0,
-                        0,
-                    ));
+            EK::Index { target, index, opt } => {
+                self.op(Op::Dup);
+                self.emit_paused(|c| c.compile_expr(index, false))?;
+                if !matches!(target.kind, EK::Identity) {
+                    emit!(self; Swap, e(target), Swap);
                 }
+                self.op_f(Op::Index, if *opt { STEP_OPT } else { 0 }, 0, 0);
             }
-            ExprKind::Slice {
+            EK::Slice {
                 target,
                 start,
                 end,
                 opt,
             } => {
-                // jq evaluates slice bounds outside target: `start` outermost, then `end`, then `target`!
-                // Wait: check `([1,2,3],[3,4,5])[(0,1):(2,3)]` -> start=0,end=2 (t=a,b), start=0,end=3 (t=a,b), start=1,end=2 (t=a,b), start=1,end=3 (t=a,b)!
-                // And `error("t")[:error("b")]` -> `"b"` (bounds evaluated BEFORE target!).
-                let in_slot = self.cur_scope_mut().alloc_local();
-                let s_slot = self.cur_scope_mut().alloc_local();
-                let e_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                if let Some(s) = start {
-                    self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                    self.compile_expr(s, false)?;
-                } else {
-                    let c = self.intern_const(ScalarValue::Null);
-                    self.emit(Instr::new(Op::PushConst, c));
-                }
-                self.emit(Instr::with_reg(Op::StoreLocal, s_slot, 0));
-                if let Some(e) = end {
-                    self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                    self.compile_expr(e, false)?;
-                } else {
-                    let c = self.intern_const(ScalarValue::Null);
-                    self.emit(Instr::new(Op::PushConst, c));
-                }
-                self.emit(Instr::with_reg(Op::StoreLocal, e_slot, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                self.compile_expr(target, false)?;
-                self.emit(Instr::with_reg(Op::LoadLocal, s_slot, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, e_slot, 0));
-                self.emit(Instr::with_flags(
-                    Op::Slice,
-                    if *opt { STEP_OPT } else { 0 },
-                    0,
-                    0,
-                ));
+                let (is, ss, es) = (self.alloc_local(), self.alloc_local(), self.alloc_local());
+                self.op_r(Op::StoreLocal, is);
+                self.emit_paused(|c| {
+                    for (bound, slot) in [(start, ss), (end, es)] {
+                        if let Some(b) = bound {
+                            emit!(c; r LoadLocal(is), e(b));
+                        } else {
+                            c.emit_const(SV::Null);
+                        }
+                        c.op_r(Op::StoreLocal, slot);
+                    }
+                    Ok(())
+                })?;
+                emit!(self; r LoadLocal(is), e(target), r LoadLocal(ss), r LoadLocal(es), f Slice(if *opt { STEP_OPT } else { 0 }, 0, 0));
             }
-            ExprKind::Iter { target, opt } => {
-                self.compile_expr(target, false)?;
-                self.emit(Instr::with_flags(
-                    Op::JqIter,
-                    if *opt { STEP_OPT } else { 0 },
-                    0,
-                    0,
-                ));
+            EK::Iter { target, opt } => {
+                emit!(self; e(target), f JqIter(if *opt { STEP_OPT } else { 0 }, 0, 0))
             }
-            ExprKind::Fact {
+            EK::Fact {
                 target,
                 name,
                 is_attr,
                 opt,
             } => {
-                let mut flags = if *opt { STEP_OPT } else { 0 };
-                if *is_attr {
-                    flags |= FACT_ATTR;
-                }
+                let fl = (if *opt { STEP_OPT } else { 0 }) | (if *is_attr { FACT_ATTR } else { 0 });
                 match name {
                     FactKey::Static(s) => {
-                        self.compile_expr(target, false)?;
                         let k = self.intern_key(s);
-                        self.emit(Instr::with_flags(Op::FactStep, flags, 0, k));
+                        emit!(self; e(target), f FactStep(fl, 0, k));
                     }
                     FactKey::Dynamic(ke) => {
-                        self.emit(Instr::new(Op::Dup, 0));
-                        self.compile_expr(ke, false)?;
-                        self.emit(Instr::new(Op::Swap, 0));
-                        self.compile_expr(target, false)?;
-                        self.emit(Instr::new(Op::Swap, 0));
-                        self.emit(Instr::with_flags(Op::FactStep, flags, 0, u32::MAX));
+                        emit!(self; Dup, e(ke), Swap, e(target), Swap, f FactStep(fl, 0, u32::MAX))
                     }
                 }
             }
-            ExprKind::Optional(inner) => {
-                let try_pc = self.emit(Instr::with_flags(Op::TryBegin, STEP_OPT, 0, 0));
-                self.compile_expr(inner, false)?;
-                self.emit(Instr::new(Op::TryEnd, 0));
-                let end_jump = self.emit(Instr::new(Op::Jump, 0));
-                let handler_pc = self.code.len();
-                self.patch_imm(try_pc, handler_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::new(Op::Empty, 0));
-                let end_pc = self.code.len();
-                self.patch_imm(end_jump, end_pc);
-            }
-            ExprKind::Pipe(_, _) => {
-                let mut stages = Vec::new();
-                let mut cur = expr;
-                while let ExprKind::Pipe(a, b) = &cur.kind {
-                    stages.push(a.as_ref());
-                    cur = b.as_ref();
-                }
-                stages.push(cur);
-                let last = stages.len() - 1;
-                for (i, st) in stages.into_iter().enumerate() {
-                    self.compile_expr(st, tail && i == last)?;
-                }
-            }
-            ExprKind::Comma(_, _) => {
-                let mut items = Vec::new();
-                let mut cur = expr;
-                while let ExprKind::Comma(a, b) = &cur.kind {
+            EK::Optional(inner) => self.compile_try(inner, None, tail)?,
+            EK::Try { body, catch } => self.compile_try(body, catch.as_deref(), tail)?,
+            EK::Pipe(_, _) => self.compile_pipe(expr, tail)?,
+            EK::Comma(_, _) => {
+                let (mut items, mut cur) = (Vec::new(), expr);
+                while let EK::Comma(a, b) = &cur.kind {
                     items.push(b.as_ref());
-                    cur = a.as_ref();
+                    cur = a;
                 }
                 items.push(cur);
                 items.reverse();
-                let mut end_jumps = Vec::with_capacity(items.len().saturating_sub(1));
-                let last = items.len() - 1;
+                let (mut ends, last) = (Vec::with_capacity(items.len() - 1), items.len() - 1);
                 for (i, it) in items.into_iter().enumerate() {
                     if i < last {
-                        let comma_pc = self.emit(Instr::new(Op::Comma, 0));
+                        let cpc = self.op(Op::Comma);
                         self.compile_expr(it, false)?;
-                        end_jumps.push(self.emit(Instr::new(Op::Jump, 0)));
-                        let next_pc = self.code.len();
-                        self.patch_imm(comma_pc, next_pc);
+                        ends.push(self.op(Op::Jump));
+                        self.patch(cpc);
                     } else {
                         self.compile_expr(it, tail)?;
                     }
                 }
-                let end_pc = self.code.len();
-                for j in end_jumps {
-                    self.patch_imm(j, end_pc);
+                for j in ends {
+                    self.patch(j);
                 }
             }
-            ExprKind::Alt(a, b) => {
-                let acc = self.cur_scope_mut().alloc_acc();
-                let f_const = self.intern_const(ScalarValue::Bool(false));
-                let t_const = self.intern_const(ScalarValue::Bool(true));
-                self.emit(Instr::new(Op::PushConst, f_const));
-                self.emit(Instr::with_reg(Op::AccInit, acc, 0));
-                let comma_pc = self.emit(Instr::new(Op::Comma, 0));
-                self.compile_expr(a, false)?;
-                self.emit(Instr::new(Op::Dup, 0));
-                let falsy_j = self.emit(Instr::new(Op::JumpIfFalse, 0));
-                self.emit(Instr::new(Op::PushConst, t_const));
-                self.emit(Instr::with_reg(Op::AccStep, acc, 0));
-                let end_j1 = self.emit(Instr::new(Op::Jump, 0));
-                let falsy_pc = self.code.len();
-                self.patch_imm(falsy_j, falsy_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::new(Op::Empty, 0));
-                let alt_pc = self.code.len();
-                self.patch_imm(comma_pc, alt_pc);
-                self.emit(Instr::with_reg(Op::AccLoad, acc, 0));
-                let skip_b = self.emit(Instr::new(Op::JumpIfTrue, 0));
+            EK::Alt(a, b) => {
+                let acc = self.alloc_acc();
+                emit!(self; c(SV::Bool(false)), r AccInit(acc));
+                let cpc = self.op(Op::Comma);
+                emit!(self; e(a), Dup);
+                let fj = self.op(Op::JumpIfFalse);
+                emit!(self; c(SV::Bool(true)), r AccStep(acc));
+                let e1 = self.op(Op::Jump);
+                emit!(self; p(fj), Pop, Empty, p(cpc), r AccLoad(acc));
+                let sb = self.op(Op::JumpIfTrue);
                 self.compile_expr(b, tail)?;
-                let end_j2 = self.emit(Instr::new(Op::Jump, 0));
-                let skip_pc = self.code.len();
-                self.patch_imm(skip_b, skip_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::new(Op::Empty, 0));
-                let end_pc = self.code.len();
-                self.patch_imm(end_j1, end_pc);
-                self.patch_imm(end_j2, end_pc);
+                let e2 = self.op(Op::Jump);
+                emit!(self; p(sb), Pop, Empty, p(e1), p(e2));
             }
-            ExprKind::And(a, b) => self.compile_short_circuit(a, b, true)?,
-            ExprKind::Or(a, b) => self.compile_short_circuit(a, b, false)?,
-            ExprKind::Binary { op, lhs, rhs } => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                // Evaluate RHS outer, LHS inner (matches jq 1.8.2 generator order).
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(rhs, false)?;
-                self.emit(Instr::new(Op::Swap, 0));
-                self.compile_expr(lhs, false)?;
-                self.emit(Instr::new(Op::Swap, 0));
-                self.emit(Instr::with_flags(Op::BinOp, *op as u8, 0, 0));
+            EK::And(a, b) => self.compile_short_circuit(a, b, true)?,
+            EK::Or(a, b) => self.compile_short_circuit(a, b, false)?,
+            EK::Binary { op, lhs, rhs } => {
+                emit!(self; CheckPath, Dup, e(rhs), Swap, e(lhs), Swap, f BinOp(*op as u8, 0, 0))
             }
-            ExprKind::Neg(inner) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.compile_expr(inner, false)?;
-                self.emit(Instr::new(Op::Neg, 0));
-            }
-            ExprKind::Update { op, lhs, rhs } => {
-                self.compile_update(*op, lhs, rhs, expr.offset)?;
-            }
-            ExprKind::If { branches, else_br } => {
-                let mut end_jumps = Vec::with_capacity(branches.len());
+            EK::Neg(inner) => emit!(self; CheckPath, e(inner), Neg),
+            EK::Update { op, lhs, rhs } => self.compile_update(*op, lhs, rhs, expr.offset)?,
+            EK::If { branches, else_br } => {
+                let mut ends = Vec::with_capacity(branches.len());
                 for (cond, then_br) in branches {
-                    self.emit(Instr::new(Op::Dup, 0));
-                    self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                    self.compile_expr(cond, false)?;
-                    self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                    let j_next = self.emit(Instr::new(Op::JumpIfFalse, 0));
+                    self.op(Op::Dup);
+                    self.emit_paused(|c| c.compile_expr(cond, false))?;
+                    let jn = self.op(Op::JumpIfFalse);
                     self.compile_expr(then_br, tail)?;
-                    end_jumps.push(self.emit(Instr::new(Op::Jump, 0)));
-                    let next_pc = self.code.len();
-                    self.patch_imm(j_next, next_pc);
+                    ends.push(self.op(Op::Jump));
+                    self.patch(jn);
                 }
                 if let Some(eb) = else_br {
                     self.compile_expr(eb, tail)?;
                 }
-                let end_pc = self.code.len();
-                for j in end_jumps {
-                    self.patch_imm(j, end_pc);
+                for j in ends {
+                    self.patch(j);
                 }
             }
-            ExprKind::Try { body, catch } => {
-                let flags = if catch.is_none() { STEP_OPT } else { 0 };
-                let try_pc = self.emit(Instr::with_flags(Op::TryBegin, flags, 0, 0));
-                self.compile_expr(body, false)?;
-                self.emit(Instr::new(Op::TryEnd, 0));
-                let end_jump = self.emit(Instr::new(Op::Jump, 0));
-                let handler_pc = self.code.len();
-                self.patch_imm(try_pc, handler_pc);
-                if let Some(h) = catch {
-                    self.compile_expr(h, tail)?;
-                } else {
-                    self.emit(Instr::new(Op::Pop, 0));
-                    self.emit(Instr::new(Op::Empty, 0));
-                }
-                let end_pc = self.code.len();
-                self.patch_imm(end_jump, end_pc);
-            }
-            ExprKind::Bind(b) => {
+            EK::Bind(b) => {
                 let (source, patterns, body) = b.as_ref();
-                let in_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                self.compile_expr(source, false)?;
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                let saved_locals = self.cur_scope_mut().locals.clone();
-                self.compile_patterns_bind(patterns, in_slot)?;
-                self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
+                let is = self.alloc_local();
+                emit!(self; Dup, r StoreLocal(is));
+                self.emit_paused(|c| c.compile_expr(source, false))?;
+                let saved = self.cur_scope_mut().locals.clone();
+                self.compile_patterns_bind(patterns, is)?;
+                self.op_r(Op::LoadLocal, is);
                 self.compile_expr(body, tail)?;
-                self.cur_scope_mut().locals = saved_locals;
+                self.cur_scope_mut().locals = saved;
             }
-            ExprKind::Reduce(b) => {
+            EK::Reduce(b) => {
                 let (source, patterns, init, update) = b.as_ref();
-                let acc = self.cur_scope_mut().alloc_acc();
-                let in_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(init, false)?;
-                self.emit(Instr::with_reg(Op::AccInit, acc, 0));
-                let comma_pc = self.emit(Instr::new(Op::Comma, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                self.compile_expr(source, false)?;
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                let saved_locals = self.cur_scope_mut().locals.clone();
-                self.compile_patterns_bind(patterns, in_slot)?;
-                self.emit(Instr::with_flags(Op::AccLoad, 1, acc, 0));
-                self.compile_expr(update, false)?;
-                self.emit(Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, acc, 0));
-                self.cur_scope_mut().locals = saved_locals;
-                let done_pc = self.code.len();
-                self.patch_imm(comma_pc, done_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_flags(Op::AccLoad, 1, acc, 0));
-            }
-            ExprKind::Foreach(b) => {
-                let ForeachExpr {
-                    source,
-                    patterns,
-                    init,
-                    update,
-                    extract,
-                } = b.as_ref();
-                let acc = self.cur_scope_mut().alloc_acc();
-                let in_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(init, false)?;
-                self.emit(Instr::with_reg(Op::AccInit, acc, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                self.compile_expr(source, false)?;
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                let saved_locals = self.cur_scope_mut().locals.clone();
-                self.compile_patterns_bind(patterns, in_slot)?;
-                self.emit(Instr::with_flags(Op::AccLoad, 1, acc, 0));
-                self.compile_expr(update, false)?;
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::AccStep, acc, 0));
-                if let Some(ex) = extract {
-                    self.compile_expr(ex, tail)?;
+                if let EK::Iter { target, opt: iopt } = &source.kind
+                    && matches!(target.kind, EK::Identity)
+                    && let [Pattern::Var(vn)] = patterns.as_slice()
+                    && let EK::Binary {
+                        op: bop @ (JqBinOp::Add | JqBinOp::Sub | JqBinOp::Mul),
+                        lhs,
+                        rhs,
+                    } = &update.kind
+                    && matches!(lhs.kind, EK::Identity)
+                    && let Some(path) = extract_var_field_path(rhs, vn)
+                {
+                    let code = (*bop as i64) | (i64::from(*iopt) << 8);
+                    let is = self.alloc_local();
+                    emit!(self; CheckPath, Dup, r StoreLocal(is), c(SV::Int64(code)));
+                    self.emit_key_spec(&path);
+                    emit!(self; r LoadLocal(is), e(init));
+                    self.emit_builtin("_reduce_field_op", 3);
+                    return Ok(());
                 }
-                self.cur_scope_mut().locals = saved_locals;
+                self.compile_fold(source, patterns, init, update, None, tail)?;
             }
-            ExprKind::Label { name, body } => {
-                let slot = self.cur_scope_mut().alloc_local();
-                let saved_labels = self.cur_scope_mut().labels.clone();
+            EK::Foreach(b) => self.compile_fold(
+                &b.source,
+                &b.patterns,
+                &b.init,
+                &b.update,
+                Some(b.extract.as_ref()),
+                tail,
+            )?,
+            EK::Label { name, body } => {
+                let slot = self.alloc_local();
+                let saved = self.cur_scope_mut().labels.clone();
                 self.cur_scope_mut().labels.insert(name.clone(), slot);
-                let label_pc = self.emit(Instr::with_reg(Op::Label, slot, 0));
+                let lpc = self.op_r(Op::Label, slot);
                 self.compile_expr(body, false)?;
-                let end_jump = self.emit(Instr::new(Op::Jump, 0));
-                let break_pc = self.code.len();
-                self.patch_imm(label_pc, break_pc);
-                self.emit(Instr::new(Op::Empty, 0));
-                let end_pc = self.code.len();
-                self.patch_imm(end_jump, end_pc);
-                self.cur_scope_mut().labels = saved_labels;
+                let ej = self.op(Op::Jump);
+                emit!(self; p(lpc), Empty, p(ej));
+                self.cur_scope_mut().labels = saved;
             }
-            ExprKind::Break(name) => {
-                let mut found = None;
-                for (hops, sc) in self.scopes.iter().rev().enumerate() {
-                    if let Some(&slot) = sc.labels.get(name) {
-                        found = Some((slot, hops as u32));
-                        break;
-                    }
-                }
-                let Some((slot, hops)) = found else {
+            EK::Break(name) => {
+                let Some((slot, hops)) = self
+                    .scopes
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .find_map(|(h, sc)| sc.labels.get(name).map(|&s| (s, h as u32)))
+                else {
                     return Err(self.err(
                         expr.offset,
                         JqErrorKind::Semantic,
@@ -971,40 +687,25 @@ impl Compiler {
                 };
                 self.emit(Instr::with_reg(Op::Break, slot, hops));
             }
-            ExprKind::Def { .. } => {
-                let saved_defs = self.cur_scope_mut().defs.clone();
+            EK::Def { .. } => {
+                let saved = self.cur_scope_mut().defs.clone();
                 let mut cur = expr;
-                while let ExprKind::Def { decl, rest } = &cur.kind {
-                    let arity = decl.params.len() as u16;
-                    let fid = self.reserve_func(&decl.name, arity);
-                    let def_depth = self.scopes.len() - 1;
-                    self.cur_scope_mut().defs.insert(
-                        (decl.name.clone(), arity),
-                        FuncEntry {
-                            func_id: fid,
-                            def_depth,
-                        },
-                    );
-                    let snap = self.scopes.clone();
-                    self.pending_funcs.push(PendingFunc {
-                        func_id: fid,
-                        decl: (**decl).clone(),
-                        parent_scopes: snap,
-                        file: self.cur_file.clone(),
-                        src: self.cur_src.clone(),
-                        own_ns: self.cur_own_ns.clone(),
-                        visible_aliases: self.cur_aliases.clone(),
-                    });
-                    cur = rest.as_ref();
+                while let EK::Def { decl, rest } = &cur.kind {
+                    let ar = decl.params.len() as u16;
+                    let fid = self.reserve_func(&decl.name, ar);
+                    let dd = self.scopes.len() - 1;
+                    self.cur_scope_mut()
+                        .defs
+                        .insert((decl.name.clone(), ar), (fid, dd));
+                    self.push_pending(fid, Some((**decl).clone()), None);
+                    cur = rest;
                 }
                 self.compile_expr(cur, tail)?;
-                self.cur_scope_mut().defs = saved_defs;
+                self.cur_scope_mut().defs = saved;
             }
-            ExprKind::Call { name, args } => {
-                self.compile_call(name, args, expr.offset, tail)?;
-            }
-            ExprKind::Embed(eb) => {
-                let embed_idx = self.embeds.len() as u32;
+            EK::Call { name, args } => self.compile_call(name, args, expr.offset, tail)?,
+            EK::Embed(eb) => {
+                let eid = self.embeds.len() as u32;
                 self.embeds.push(JqEmbedSpec {
                     lang: eb.lang.clone(),
                     body: eb.body.clone(),
@@ -1012,14 +713,110 @@ impl Compiler {
                     raw: eb.raw,
                 });
                 if let Some(a2) = &eb.arg2 {
-                    self.emit(Instr::new(Op::Dup, 0));
-                    self.compile_expr(a2, false)?;
-                    self.emit(Instr::with_flags(Op::Embed, EMBED_HAS_ARG2, 0, embed_idx));
+                    emit!(self; Dup, e(a2), f Embed(EMBED_HAS_ARG2, 0, eid));
                 } else {
-                    self.emit(Instr::new(Op::Embed, embed_idx));
+                    self.op_i(Op::Embed, eid);
                 }
             }
         }
+        Ok(())
+    }
+
+    fn compile_pipe(&mut self, expr: &Expr, tail: bool) -> Result<(), JqError> {
+        let (mut stages, mut cur) = (Vec::new(), expr);
+        while let EK::Pipe(a, b) = &cur.kind {
+            stages.push(a.as_ref());
+            cur = b;
+        }
+        stages.push(cur);
+        let (len, mut i) = (stages.len(), 0);
+        while i < len {
+            if i + 1 < len
+                && let EK::Call { name, args } = &stages[i].kind
+                && args.len() == 1
+            {
+                if name == "sort_by"
+                    && self.is_unshadowed("sort_by", 1)
+                    && let Some(path) = extract_pure_field_path(&args[0])
+                    && let Some(k) = match_top_k_slice(stages[i + 1])
+                {
+                    emit!(self; CheckPath, c(SV::Int64(k)));
+                    self.emit_key_spec(&path);
+                    self.emit_builtin("_sort_field", 2);
+                    i += 2;
+                    continue;
+                }
+                if name == "map"
+                    && self.is_unshadowed("map", 1)
+                    && self.is_unshadowed("add", 0)
+                    && let Some(path) = extract_pure_field_path(&args[0])
+                    && matches!(&stages[i + 1].kind, EK::Call { name: n2, args: a2 } if n2 == "add" && a2.is_empty())
+                {
+                    self.op(Op::CheckPath);
+                    self.emit_key_spec(&path);
+                    self.emit_builtin("_map_field_add", 1);
+                    i += 2;
+                    continue;
+                }
+            }
+            self.compile_expr(stages[i], tail && i + 1 == len)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn compile_fold(
+        &mut self,
+        source: &Expr,
+        patterns: &[Pattern],
+        init: &Expr,
+        update: &Expr,
+        foreach_extract: Option<Option<&Expr>>,
+        tail: bool,
+    ) -> Result<(), JqError> {
+        let (acc, is) = (self.alloc_acc(), self.alloc_local());
+        emit!(self; Dup, r StoreLocal(is), Dup, e(init), r AccInit(acc));
+        let comma_pc = foreach_extract.is_none().then(|| self.op(Op::Comma));
+        self.emit_paused(|c| c.compile_expr(source, false))?;
+        let saved = self.cur_scope_mut().locals.clone();
+        self.compile_patterns_bind(patterns, is)?;
+        emit!(self; f AccLoad(1, acc, 0), e(update));
+        if let Some(ext) = foreach_extract {
+            emit!(self; Dup, r AccStep(acc));
+            if let Some(ex) = ext {
+                self.compile_expr(ex, tail)?;
+            }
+        } else {
+            self.op_f(Op::AccStep, ACC_STEP_BACKTRACK, acc, 0);
+        }
+        self.cur_scope_mut().locals = saved;
+        if let Some(cpc) = comma_pc {
+            emit!(self; p(cpc), Pop, f AccLoad(1, acc, 0));
+        }
+        Ok(())
+    }
+
+    fn compile_try(
+        &mut self,
+        body: &Expr,
+        catch: Option<&Expr>,
+        tail: bool,
+    ) -> Result<(), JqError> {
+        let tpc = self.op_f(
+            Op::TryBegin,
+            if catch.is_none() { STEP_OPT } else { 0 },
+            0,
+            0,
+        );
+        emit!(self; e(body), TryEnd);
+        let ej = self.op(Op::Jump);
+        self.patch(tpc);
+        if let Some(h) = catch {
+            self.compile_expr(h, tail)?;
+        } else {
+            emit!(self; Pop, Empty);
+        }
+        self.patch(ej);
         Ok(())
     }
 
@@ -1027,24 +824,24 @@ impl Compiler {
         for (hops, sc) in self.scopes.iter().rev().enumerate() {
             if let Some(&slot) = sc.locals.get(name) {
                 if hops == 0 {
-                    // `flags = 1` distinguishes user variable loads from compiler temp slots.
-                    self.emit(Instr::with_flags(Op::LoadLocal, 1, slot, 0));
+                    self.op_f(Op::LoadLocal, 1, slot, 0);
                 } else {
-                    self.emit(Instr::with_flags(Op::LoadUpLocal, 1, slot, hops as u32));
+                    self.op_f(Op::LoadUpLocal, 1, slot, hops as u32);
                 }
                 return Ok(());
             }
         }
-        // Check own-namespace module globals before unqualified top-level globals.
-        if let Some(ref ns) = self.cur_own_ns {
-            let qual = alloc::format!("{ns}::{name}");
-            if let Some(&gid) = self.global_map.get(&qual) {
-                self.emit(Instr::new(Op::LoadGlobal, gid));
-                return Ok(());
-            }
-        }
-        if let Some(&gid) = self.global_map.get(name) {
-            self.emit(Instr::new(Op::LoadGlobal, gid));
+        let gid = self
+            .cur_own_ns
+            .as_ref()
+            .and_then(|ns| {
+                self.global_map
+                    .get(&alloc::format!("{ns}::{name}"))
+                    .copied()
+            })
+            .or_else(|| self.global_map.get(name).copied());
+        if let Some(gid) = gid {
+            self.op_i(Op::LoadGlobal, gid);
             return Ok(());
         }
         Err(self.err(
@@ -1055,134 +852,87 @@ impl Compiler {
     }
 
     fn compile_short_circuit(&mut self, a: &Expr, b: &Expr, is_and: bool) -> Result<(), JqError> {
-        let short_c = self.intern_const(ScalarValue::Bool(!is_and));
-        let pass_c = self.intern_const(ScalarValue::Bool(is_and));
-        let jmp_op = if is_and {
+        let jmp = if is_and {
             Op::JumpIfFalse
         } else {
             Op::JumpIfTrue
         };
-        self.emit(Instr::new(Op::Dup, 0));
-        self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-        self.compile_expr(a, false)?;
-        self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-        let j1 = self.emit(Instr::new(jmp_op, 0));
-        self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-        self.compile_expr(b, false)?;
-        self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-        let j2 = self.emit(Instr::new(jmp_op, 0));
-        self.emit(Instr::new(Op::PushConst, pass_c));
-        let j_end = self.emit(Instr::new(Op::Jump, 0));
-        let p1 = self.code.len();
-        self.patch_imm(j1, p1);
-        self.emit(Instr::new(Op::Pop, 0));
-        let p2 = self.code.len();
-        self.patch_imm(j2, p2);
-        self.emit(Instr::new(Op::PushConst, short_c));
-        let end_pc = self.code.len();
-        self.patch_imm(j_end, end_pc);
+        self.op(Op::Dup);
+        self.emit_paused(|c| c.compile_expr(a, false))?;
+        let j1 = self.op(jmp);
+        self.emit_paused(|c| c.compile_expr(b, false))?;
+        let j2 = self.op(jmp);
+        self.emit_const(SV::Bool(is_and));
+        let je = self.op(Op::Jump);
+        emit!(self; p(j1), Pop, p(j2), c(SV::Bool(!is_and)), p(je));
         Ok(())
     }
 
-    fn compile_patterns_bind(&mut self, patterns: &[Pattern], in_slot: u16) -> Result<(), JqError> {
+    fn compile_patterns_bind(&mut self, patterns: &[Pattern], is: u16) -> Result<(), JqError> {
         let mut all_vars = Vec::new();
         for p in patterns {
             collect_pattern_vars(p, &mut all_vars);
         }
-        let null_c = self.intern_const(ScalarValue::Null);
+        let null_c = self.intern_const(SV::Null);
         for v in &all_vars {
-            let s = self.cur_scope_mut().alloc_local();
+            let s = self.alloc_local();
             self.cur_scope_mut().locals.insert(v.clone(), s);
         }
         if patterns.len() == 1 {
-            return self.compile_pattern_bind(&patterns[0], in_slot);
+            return self.compile_pattern_bind(&patterns[0], is);
         }
-        let val_slot = self.cur_scope_mut().alloc_local();
-        self.emit(Instr::with_reg(Op::StoreLocal, val_slot, 0));
+        let vs = self.alloc_local();
+        self.op_r(Op::StoreLocal, vs);
         let mut ok_jumps = Vec::new();
         for (idx, p) in patterns.iter().enumerate() {
-            let is_last = idx + 1 == patterns.len();
-            if !is_last {
-                let try_pc = self.emit(Instr::with_flags(Op::TryBegin, 2, 0, 0));
-                for v in &all_vars {
-                    if let Some(&s) = self.cur_scope_mut().locals.get(v) {
-                        self.emit(Instr::new(Op::PushConst, null_c));
-                        self.emit(Instr::with_reg(Op::StoreLocal, s, 0));
-                    }
+            let tpc = (idx + 1 < patterns.len()).then(|| self.op_f(Op::TryBegin, 2, 0, 0));
+            for v in &all_vars {
+                if let Some(&s) = self.cur_scope_mut().locals.get(v) {
+                    emit!(self; i PushConst(null_c), r StoreLocal(s));
                 }
-                self.emit(Instr::with_reg(Op::LoadLocal, val_slot, 0));
-                self.compile_pattern_bind(p, in_slot)?;
-                ok_jumps.push(self.emit(Instr::new(Op::Jump, 0)));
-                let catch_pc = self.code.len();
-                self.patch_imm(try_pc, catch_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-            } else {
-                for v in &all_vars {
-                    if let Some(&s) = self.cur_scope_mut().locals.get(v) {
-                        self.emit(Instr::new(Op::PushConst, null_c));
-                        self.emit(Instr::with_reg(Op::StoreLocal, s, 0));
-                    }
-                }
-                self.emit(Instr::with_reg(Op::LoadLocal, val_slot, 0));
-                self.compile_pattern_bind(p, in_slot)?;
+            }
+            self.op_r(Op::LoadLocal, vs);
+            self.compile_pattern_bind(p, is)?;
+            if let Some(pc) = tpc {
+                ok_jumps.push(self.op(Op::Jump));
+                emit!(self; p(pc), Pop);
             }
         }
-        let done_pc = self.code.len();
         for j in ok_jumps {
-            self.patch_imm(j, done_pc);
+            self.patch(j);
         }
         Ok(())
     }
 
-    fn compile_pattern_bind(&mut self, pat: &Pattern, in_slot: u16) -> Result<(), JqError> {
-        // Expects matched value on top of stack; consumes it!
+    fn compile_pattern_bind(&mut self, pat: &Pattern, is: u16) -> Result<(), JqError> {
         match pat {
             Pattern::Var(v) => {
-                let slot = *self
-                    .cur_scope_mut()
-                    .locals
-                    .get(v)
-                    .expect("pattern var pre-allocated");
-                self.emit(Instr::with_reg(Op::StoreLocal, slot, 0));
+                let s = *self.cur_scope_mut().locals.get(v).expect("var");
+                self.op_r(Op::StoreLocal, s);
             }
             Pattern::Array(pats) => {
-                // jq evaluates array destructuring elements right-to-left (`ported.test:2791`).
-                let tmp = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::with_reg(Op::StoreLocal, tmp, 0));
+                let tmp = self.alloc_local();
+                self.op_r(Op::StoreLocal, tmp);
                 for (i, sub) in pats.iter().enumerate().rev() {
-                    self.emit(Instr::with_reg(Op::LoadLocal, tmp, 0));
-                    let idx_c = self.intern_const(ScalarValue::Int64(i as i64));
-                    self.emit(Instr::new(Op::PushConst, idx_c));
-                    self.emit(Instr::new(Op::Index, 0));
-                    self.compile_pattern_bind(sub, in_slot)?;
+                    emit!(self; r LoadLocal(tmp), c(SV::Int64(i as i64)), Index);
+                    self.compile_pattern_bind(sub, is)?;
                 }
             }
             Pattern::Object(entries) => {
-                let tmp = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::with_reg(Op::StoreLocal, tmp, 0));
+                let tmp = self.alloc_local();
+                self.op_r(Op::StoreLocal, tmp);
                 for ent in entries {
-                    self.emit(Instr::with_reg(Op::LoadLocal, tmp, 0));
+                    self.op_r(Op::LoadLocal, tmp);
                     match &ent.key {
-                        ObjPatKey::Static(k) => {
-                            let kc = self.intern_const(ScalarValue::Utf8(k.clone()));
-                            self.emit(Instr::new(Op::PushConst, kc));
-                        }
-                        ObjPatKey::Dynamic(ke) => {
-                            self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                            self.compile_expr(ke, false)?;
-                        }
+                        ObjPatKey::Static(k) => self.emit_const(SV::Utf8(k.clone())),
+                        ObjPatKey::Dynamic(ke) => emit!(self; r LoadLocal(is), e(ke)),
                     }
-                    self.emit(Instr::new(Op::Index, 0));
+                    self.op(Op::Index);
                     if let Some(vb) = &ent.var_binding {
-                        let vs = *self
-                            .cur_scope_mut()
-                            .locals
-                            .get(vb)
-                            .expect("shorthand var pre-allocated");
-                        self.emit(Instr::new(Op::Dup, 0));
-                        self.emit(Instr::with_reg(Op::StoreLocal, vs, 0));
+                        let vs = *self.cur_scope_mut().locals.get(vb).expect("var");
+                        emit!(self; Dup, r StoreLocal(vs));
                     }
-                    self.compile_pattern_bind(&ent.pat, in_slot)?;
+                    self.compile_pattern_bind(&ent.pat, is)?;
                 }
             }
         }
@@ -1198,135 +948,67 @@ impl Compiler {
     ) -> Result<(), JqError> {
         match op {
             UpdateOp::Assign => {
-                // `lhs = rhs`: evaluate `rhs` on outer input `.`; for each `$v`, set all paths of `lhs`!
-                let v_slot = self.cur_scope_mut().alloc_local();
-                let acc = self.cur_scope_mut().alloc_acc();
-                // Stack: [input]
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(rhs, false)?;
-                self.emit(Instr::with_reg(Op::StoreLocal, v_slot, 0));
-                // Now [input]
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::AccInit, acc, 0));
-                let comma_pc = self.emit(Instr::new(Op::Comma, 0));
-                self.emit(Instr::new(Op::PathBegin, 0));
-                self.compile_expr(lhs, false)?;
-                self.emit(Instr::new(Op::PathEnd, 0));
-                // Stack: [path_arr]
-                self.emit(Instr::with_reg(Op::AccLoad, acc, 0));
-                self.emit(Instr::new(Op::Swap, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, v_slot, 0));
-                self.emit(Instr::new(Op::SetPath, 0));
-                self.emit(Instr::with_flags(Op::AccStep, ACC_STEP_BACKTRACK, acc, 0));
-                let done_pc = self.code.len();
-                self.patch_imm(comma_pc, done_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_reg(Op::AccLoad, acc, 0));
+                let (vs, acc) = (self.alloc_local(), self.alloc_acc());
+                emit!(self; Dup, e(rhs), r StoreLocal(vs), Dup, r AccInit(acc));
+                let cpc = self.op(Op::Comma);
+                emit!(self; PathBegin, e(lhs), PathEnd, r AccLoad(acc), Swap, r LoadLocal(vs), SetPath,
+                      f AccStep(ACC_STEP_BACKTRACK, acc, 0), p(cpc), Pop, r AccLoad(acc));
             }
             UpdateOp::Modify => {
-                // `lhs |= rhs`:
-                // Iterate all `path(lhs)`; for each path `$p`, evaluate `first(rhs)` on
-                // `getpath($p)` wrapped in a hidden `Op::Label`/`Op::Break` so extra outputs or
-                // infinite generators in `rhs` terminate immediately after the first output.
-                // If `rhs` produces `empty`, record `$p` in `del_acc`; apply `delpaths` at end.
-                let val_acc = self.cur_scope_mut().alloc_acc();
-                let del_acc = self.cur_scope_mut().alloc_acc();
-                let path_slot = self.cur_scope_mut().alloc_local();
-                let lbl_slot = self.cur_scope_mut().alloc_local();
-                let nv_slot = self.cur_scope_mut().alloc_local();
-                let empty_list = self.intern_const(ScalarValue::List(Vec::new()));
-
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::AccInit, val_acc, 0));
-                self.emit(Instr::new(Op::PushConst, empty_list));
-                self.emit(Instr::with_reg(Op::AccInit, del_acc, 0));
-
-                let done_comma = self.emit(Instr::new(Op::Comma, 0));
-                self.emit(Instr::new(Op::PathBegin, 0));
-                self.compile_expr(lhs, false)?;
-                self.emit(Instr::new(Op::PathEnd, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, path_slot, 0));
-
-                let label_pc = self.emit(Instr::with_reg(Op::Label, lbl_slot, 0));
-                let after_rhs = self.emit(Instr::new(Op::Comma, 0));
-                self.emit(Instr::with_flags(Op::AccLoad, 2, val_acc, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, path_slot, 0));
-                self.emit(Instr::new(Op::GetPath, 0));
-                self.compile_expr(rhs, false)?;
-                self.emit(Instr::with_reg(Op::StoreLocal, nv_slot, 0));
-                self.emit(Instr::with_flags(Op::AccLoad, 1, val_acc, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, path_slot, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, nv_slot, 0));
-                self.emit(Instr::new(Op::SetPath, 0));
-                self.emit(Instr::with_reg(Op::AccStep, val_acc, 0));
-                self.emit(Instr::with_reg(Op::Break, lbl_slot, 0));
-
-                let after_rhs_pc = self.code.len();
-                self.patch_imm(after_rhs, after_rhs_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, path_slot, 0));
-                self.emit(Instr::with_reg(Op::ArrayPush, del_acc, 0));
-
-                let break_pc = self.code.len();
-                self.patch_imm(label_pc, break_pc);
-                self.emit(Instr::new(Op::Empty, 0));
-
-                let done_pc = self.code.len();
-                self.patch_imm(done_comma, done_pc);
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::with_reg(Op::AccLoad, val_acc, 0));
-                self.emit(Instr::with_reg(Op::AccLoad, del_acc, 0));
-                self.emit(Instr::new(Op::DelPaths, 0));
+                let (va, da) = (self.alloc_acc(), self.alloc_acc());
+                let (ps, ls, ns) = (self.alloc_local(), self.alloc_local(), self.alloc_local());
+                emit!(self; Dup, r AccInit(va), c(SV::List(Vec::new())), r AccInit(da));
+                let done_c = self.op(Op::Comma);
+                emit!(self; PathBegin, e(lhs), PathEnd, r StoreLocal(ps));
+                let lpc = self.op_r(Op::Label, ls);
+                let after_rhs = self.op(Op::Comma);
+                emit!(self; f AccLoad(2, va, 0), r LoadLocal(ps), GetPath, e(rhs), r StoreLocal(ns),
+                      f AccLoad(1, va, 0), r LoadLocal(ps), r LoadLocal(ns), SetPath, r AccStep(va), r Break(ls),
+                      p(after_rhs), Pop, r LoadLocal(ps), r ArrayPush(da), p(lpc), Empty,
+                      p(done_c), Pop, r AccLoad(va), r AccLoad(da), DelPaths);
             }
-            UpdateOp::Add
-            | UpdateOp::Sub
-            | UpdateOp::Mul
-            | UpdateOp::Div
-            | UpdateOp::Mod
-            | UpdateOp::Alt => {
-                // `lhs <op>= rhs` -> `rhs as $__u | lhs |= (. <op> $__u)`
-                let tmp_name = alloc::format!("__upd_{}", self.cur_scope_mut().next_local);
-                let var_expr = Expr::new(off, ExprKind::Var(tmp_name.clone()));
-                let id_expr = Expr::new(off, ExprKind::Identity);
-                let combined = match op {
-                    UpdateOp::Alt => {
-                        Expr::new(off, ExprKind::Alt(Box::new(id_expr), Box::new(var_expr)))
-                    }
+            _ => {
+                let tmp = alloc::format!("__upd_{}", self.cur_scope_mut().next_local);
+                let (ve, ie) = (
+                    Expr::new(off, EK::Var(tmp.clone())),
+                    Expr::new(off, EK::Identity),
+                );
+                let comb = match op {
+                    UpdateOp::Alt => Expr::new(off, EK::Alt(Box::new(ie), Box::new(ve))),
                     _ => {
                         let bop = match op {
                             UpdateOp::Add => JqBinOp::Add,
                             UpdateOp::Sub => JqBinOp::Sub,
                             UpdateOp::Mul => JqBinOp::Mul,
                             UpdateOp::Div => JqBinOp::Div,
-                            UpdateOp::Mod => JqBinOp::Mod,
-                            _ => unreachable!(),
+                            _ => JqBinOp::Mod,
                         };
                         Expr::new(
                             off,
-                            ExprKind::Binary {
+                            EK::Binary {
                                 op: bop,
-                                lhs: Box::new(id_expr),
-                                rhs: Box::new(var_expr),
+                                lhs: Box::new(ie),
+                                rhs: Box::new(ve),
                             },
                         )
                     }
                 };
-                let desugared = Expr::new(
+                let desug = Expr::new(
                     off,
-                    ExprKind::Bind(Box::new((
+                    EK::Bind(Box::new((
                         rhs.clone(),
-                        vec![Pattern::Var(tmp_name)],
+                        vec![Pattern::Var(tmp)],
                         Expr::new(
                             off,
-                            ExprKind::Update {
+                            EK::Update {
                                 op: UpdateOp::Modify,
                                 lhs: Box::new(lhs.clone()),
-                                rhs: Box::new(combined),
+                                rhs: Box::new(comb),
                             },
                         ),
                     ))),
                 );
-                self.compile_expr(&desugared, false)?;
+                self.compile_expr(&desug, false)?;
             }
         }
         Ok(())
@@ -1339,178 +1021,115 @@ impl Compiler {
         off: usize,
         tail: bool,
     ) -> Result<(), JqError> {
-        let arity = args.len();
-        let arity_u16 = arity as u16;
-        let cur_depth = self.scopes.len() - 1;
-
-        // 1. Module-internal aliased call (`local_alias::fn` -> `resolved_ns::fn`, last import wins).
+        let (arity, ar_u16, depth) = (args.len(), args.len() as u16, self.scopes.len() - 1);
         if let Some((alias, rest)) = name.split_once("::") {
-            for (local, resolved) in self.cur_aliases.iter().rev() {
-                if local == alias {
-                    let qual = alloc::format!("{resolved}::{rest}");
-                    if let Some(e) = self.scopes[0].defs.get(&(qual, arity_u16)) {
-                        return self.emit_call_def(e.func_id, cur_depth, args, tail);
-                    }
+            for (local, res) in self.cur_aliases.iter().rev() {
+                if local == alias
+                    && let Some(&(fid, _)) = self.scopes[0]
+                        .defs
+                        .get(&(alloc::format!("{res}::{rest}"), ar_u16))
+                {
+                    return self.emit_call_def(fid, depth, args, tail);
                 }
             }
         }
-
-        // 2. Lexical walk innermost-to-outermost, checking `defs` before `params` in each frame so
-        // an inner `def x: ...` properly shadows an enclosing filter parameter `x`.
-        let name_key = (String::from(name), arity_u16);
+        let key = (String::from(name), ar_u16);
         for (hops, sc) in self.scopes.iter().rev().enumerate() {
-            if let Some(e) = sc.defs.get(&name_key) {
-                return self.emit_call_def(
-                    e.func_id,
-                    cur_depth.saturating_sub(e.def_depth),
-                    args,
-                    tail,
-                );
+            if let Some(&(fid, dd)) = sc.defs.get(&key) {
+                return self.emit_call_def(fid, depth.saturating_sub(dd), args, tail);
             }
             if arity == 0
-                && let Some(&param_idx) = sc.params.get(name)
+                && let Some(&pi) = sc.params.get(name)
             {
-                self.emit(Instr::with_reg(Op::CallClosure, param_idx, hops as u32));
+                self.emit(Instr::with_reg(Op::CallClosure, pi, hops as u32));
                 return Ok(());
             }
         }
-
-        // 3. Module-internal unqualified call (`own_ns::name`).
         if !name.contains("::")
             && let Some(ref ns) = self.cur_own_ns
+            && let Some(&(fid, _)) = self.scopes[0]
+                .defs
+                .get(&(alloc::format!("{ns}::{name}"), ar_u16))
         {
-            let qual = alloc::format!("{ns}::{name}");
-            if let Some(e) = self.scopes[0].defs.get(&(qual, arity_u16)) {
-                return self.emit_call_def(e.func_id, cur_depth, args, tail);
-            }
+            return self.emit_call_def(fid, depth, args, tail);
         }
-
-        // 3. Special compiler-handled builtins (filter-taking or control-flow).
+        macro_rules! ret {
+            ($($b:tt)*) => {{ $($b)*; return Ok(()); }};
+        }
         match (name, arity) {
-            ("empty", 0) => {
-                self.emit(Instr::new(Op::Pop, 0));
-                self.emit(Instr::new(Op::Empty, 0));
-                return Ok(());
-            }
-            ("not", 0) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Not, 0));
-                return Ok(());
-            }
+            ("empty", 0) => ret!(emit!(self; Pop, Empty)),
+            ("not", 0) => ret!(emit!(self; CheckPath, Not)),
+            ("error", 0) => ret!(self.op(Op::Throw)),
+            ("error", 1) => ret!(emit!(self; e(&args[0]), Throw)),
+            ("halt", 0) => ret!(self.op(Op::Halt)),
+            ("halt_error", 1) => ret!(emit!(self; Dup, e(&args[0]), f Halt(HALT_WITH_VALUE, 0, 0))),
+            ("path", 1) => ret!(emit!(self; PathBegin, e(&args[0]), PathEnd)),
             ("select", 1) => {
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                self.emit(Instr::new(Op::Select, 0));
-                return Ok(());
-            }
-            ("error", 0) => {
-                self.emit(Instr::new(Op::Throw, 0));
-                return Ok(());
-            }
-            ("error", 1) => {
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::new(Op::Throw, 0));
-                return Ok(());
-            }
-            ("halt", 0) => {
-                self.emit(Instr::new(Op::Halt, 0));
-                return Ok(());
-            }
-            ("halt_error", 1) => {
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::with_flags(Op::Halt, HALT_WITH_VALUE, 0, 0));
-                return Ok(());
-            }
-            ("path", 1) => {
-                self.emit(Instr::new(Op::PathBegin, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::new(Op::PathEnd, 0));
-                return Ok(());
+                ret!(self.op(Op::Dup); self.emit_paused(|c| c.compile_expr(&args[0], false))?; self.op(Op::Select))
             }
             ("getpath", 1) => {
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_flags(Op::PathBegin, 1, 0, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::with_flags(Op::PathBegin, 2, 0, 0));
-                self.emit(Instr::new(Op::GetPath, 0));
-                return Ok(());
+                ret!(self.op(Op::Dup); self.emit_paused(|c| c.compile_expr(&args[0], false))?; self.op(Op::GetPath))
             }
-            ("setpath", 2) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                // jq evaluates `setpath(path; val)` right-to-left: `val` outer, `path` inner!
-                let in_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                self.compile_expr(&args[1], false)?;
-                self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::new(Op::Swap, 0));
-                self.emit(Instr::new(Op::SetPath, 0));
-                return Ok(());
+            ("delpaths", 1) => ret!(emit!(self; CheckPath, Dup, e(&args[0]), DelPaths)),
+            ("setpath", 2) => ret!(
+                let s = self.alloc_local();
+                emit!(self; CheckPath, Dup, r StoreLocal(s), r LoadLocal(s), e(&args[1]), r LoadLocal(s), e(&args[0]), Swap, SetPath)
+            ),
+            ("map", 1) => {
+                let ip = Expr::new(
+                    off,
+                    EK::Pipe(
+                        Box::new(Expr::new(
+                            off,
+                            EK::Iter {
+                                target: Box::new(Expr::new(off, EK::Identity)),
+                                opt: false,
+                            },
+                        )),
+                        Box::new(args[0].clone()),
+                    ),
+                );
+                return self.compile_array_collect(&ip);
             }
-            ("delpaths", 1) => {
-                self.emit(Instr::new(Op::CheckPath, 0));
-                self.emit(Instr::new(Op::Dup, 0));
-                self.compile_expr(&args[0], false)?;
-                self.emit(Instr::new(Op::DelPaths, 0));
+            ("sort_by" | "group_by" | "unique_by" | "min_by" | "max_by", 1)
+                if let Some(path) = extract_pure_field_path(&args[0]) =>
+            {
+                let (bn, extra) = match name {
+                    "sort_by" => ("_sort_field", Some(SV::Int64(-1))),
+                    "group_by" => ("_group_field", None),
+                    "unique_by" => ("_unique_field", None),
+                    _ => ("_minmax_field", Some(SV::Bool(name == "max_by"))),
+                };
+                let ar = 1 + u16::from(extra.is_some());
+                self.op(Op::CheckPath);
+                if let Some(c) = extra {
+                    self.emit_const(c);
+                }
+                self.emit_key_spec(&path);
+                self.emit_builtin(bn, ar);
                 return Ok(());
             }
             _ => {}
         }
-
-        // 4. Native value builtins (evaluate each arg on outer input `.`, then `Op::CallBuiltin`).
         if is_known_builtin(name, arity) {
-            if !matches!(
-                name,
-                "arrays"
-                    | "booleans"
-                    | "iterables"
-                    | "nulls"
-                    | "numbers"
-                    | "objects"
-                    | "scalars"
-                    | "strings"
-                    | "values"
-                    | "debug"
-                    | "stderr"
-                    | "input"
-                    | "inputs"
-            ) {
-                self.emit(Instr::new(Op::CheckPath, 0));
-            }
             if arity > 0 {
-                let in_slot = self.cur_scope_mut().alloc_local();
-                self.emit(Instr::new(Op::Dup, 0));
-                self.emit(Instr::with_reg(Op::StoreLocal, in_slot, 0));
-                if name == "range" {
-                    // `range($from; $to; $by)` is a jq value-param `def` evaluated left-to-right!
-                    for a in args {
-                        self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                        self.compile_expr(a, false)?;
-                    }
+                let s = self.alloc_local();
+                emit!(self; Dup, r StoreLocal(s));
+                let ord: Vec<&Expr> = if name == "range" {
+                    args.iter().collect()
                 } else {
-                    // Native C builtins (`pow`, `atan2`, `fma`, etc.) evaluate right-to-left.
-                    for a in args.iter().rev() {
-                        self.emit(Instr::with_reg(Op::LoadLocal, in_slot, 0));
-                        self.compile_expr(a, false)?;
-                    }
+                    args.iter().rev().collect()
+                };
+                for a in ord {
+                    emit!(self; r LoadLocal(s), e(a));
                 }
             }
-            let kid = self.intern_key(name);
-            self.emit(Instr::with_reg(Op::CallBuiltin, arity as u16, kid));
+            self.emit_builtin(name, arity as u16);
             return Ok(());
         }
-
-        // 5. Lazy prelude definition (parsed & compiled only on demand!).
-        if let Some(fid) = self.ensure_prelude_func(name, arity_u16)? {
-            let hops = self.scopes.len() - 1;
-            return self.emit_call_def(fid, hops, args, tail);
+        if let Some(fid) = self.ensure_prelude_func(name, ar_u16)? {
+            return self.emit_call_def(fid, depth, args, tail);
         }
-
         Err(self.err(
             off,
             JqErrorKind::Semantic,
@@ -1520,48 +1139,100 @@ impl Compiler {
 
     fn emit_call_def(
         &mut self,
-        func_id: u32,
-        def_hops: usize,
+        fid: u32,
+        hops: usize,
         args: &[Expr],
         tail: bool,
     ) -> Result<(), JqError> {
-        // Compile each filter argument as a closure thunk captured in the current lexical scope.
         for arg in args {
             let tid = self.reserve_func("<arg>", 0);
-            self.pending_thunks.push(PendingThunk {
-                func_id: tid,
-                expr: arg.clone(),
-                parent_scopes: self.scopes.clone(),
-                file: self.cur_file.clone(),
-                src: self.cur_src.clone(),
-                own_ns: self.cur_own_ns.clone(),
-                visible_aliases: self.cur_aliases.clone(),
-            });
-            self.emit(Instr::new(Op::MakeClosure, tid));
+            self.push_pending(tid, None, Some(arg.clone()));
+            self.op_i(Op::MakeClosure, tid);
         }
-        let op = if tail && def_hops <= u8::MAX as usize {
+        let op = if tail && hops <= u8::MAX as usize {
             Op::TailCallDef
         } else {
             Op::CallDef
         };
-        let hops_u8 = u8::try_from(def_hops).unwrap_or(u8::MAX);
-        self.emit(Instr::with_flags(op, hops_u8, args.len() as u16, func_id));
+        self.op_f(
+            op,
+            u8::try_from(hops).unwrap_or(u8::MAX),
+            args.len() as u16,
+            fid,
+        );
         Ok(())
+    }
+}
+
+fn extract_pure_field_path(mut expr: &Expr) -> Option<Vec<String>> {
+    let mut rev = Vec::new();
+    loop {
+        match &expr.kind {
+            EK::Identity => {
+                rev.reverse();
+                return Some(rev);
+            }
+            EK::Field {
+                target,
+                name,
+                opt: false,
+            } => {
+                rev.push(name.clone());
+                expr = target;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn extract_var_field_path(mut expr: &Expr, var_name: &str) -> Option<Vec<String>> {
+    let mut rev = Vec::new();
+    loop {
+        match &expr.kind {
+            EK::Var(v) if v == var_name => {
+                rev.reverse();
+                return Some(rev);
+            }
+            EK::Field {
+                target,
+                name,
+                opt: false,
+            } => {
+                rev.push(name.clone());
+                expr = target;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn match_top_k_slice(expr: &Expr) -> Option<i64> {
+    let EK::Slice {
+        target,
+        start,
+        end: Some(end_e),
+        opt: false,
+    } = &expr.kind
+    else {
+        return None;
+    };
+    if !matches!(target.kind, EK::Identity) {
+        return None;
+    }
+    let ok = matches!(
+        start.as_deref().map(|s| &s.kind),
+        None | Some(EK::Num(NumLit::Int(0)))
+    );
+    match (ok, &end_e.kind) {
+        (true, EK::Num(NumLit::Int(k))) if *k >= 0 => Some(*k),
+        _ => None,
     }
 }
 
 fn collect_pattern_vars(pat: &Pattern, out: &mut Vec<String>) {
     match pat {
-        Pattern::Var(v) => {
-            if !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        Pattern::Array(ps) => {
-            for p in ps {
-                collect_pattern_vars(p, out);
-            }
-        }
+        Pattern::Var(v) if !out.contains(v) => out.push(v.clone()),
+        Pattern::Array(ps) => ps.iter().for_each(|p| collect_pattern_vars(p, out)),
         Pattern::Object(es) => {
             for e in es {
                 if let Some(vb) = &e.var_binding
@@ -1572,12 +1243,13 @@ fn collect_pattern_vars(pat: &Pattern, out: &mut Vec<String>) {
                 collect_pattern_vars(&e.pat, out);
             }
         }
+        _ => {}
     }
 }
 
-fn const_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
+fn const_eq(a: &SV, b: &SV) -> bool {
     match (a, b) {
-        (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.to_bits() == y.to_bits(),
+        (SV::Float64(x), SV::Float64(y)) => x.to_bits() == y.to_bits(),
         _ => a == b,
     }
 }

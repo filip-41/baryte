@@ -9,7 +9,7 @@ use core::mem::size_of;
 use super::hash::{hash_bytes, mix64, runtime_hash_seed};
 use super::parse_num::{
     parse_date32_ymd, parse_decimal128_exact, parse_f64_fast, parse_i64_fast,
-    parse_timestamp64_iso8601,
+    parse_timestamp64_iso8601, scale_decimal128_exact,
 };
 use super::variant::{
     VARIANT_EMPTY_METADATA, VariantColumn, VariantScalar, VariantSubtreeEncoder, pack_variant_view,
@@ -19,7 +19,6 @@ use super::{
     BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
     MAX_BUFFER_CHUNK_BYTES, NumericDriftMode, OutlierRows, StringView, TimeUnit, VectorBatch,
 };
-use crate::host::Rng;
 use crate::model::{
     DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, ParseErrorKind, SinkAction, SourceError,
     SourceErrorKind, node_flags, unescape_json_string,
@@ -264,16 +263,6 @@ impl ProjectionPlan {
             drift_mode,
             runtime_hash_seed(paths.len() as u64 ^ 0x9e37_79b9_7f4a_7c15),
         )
-    }
-
-    /// Compiles dotted paths into a DFS-preorder projection trie seeded from `rng`.
-    pub fn compile_with_rng(
-        paths: &[(&[&str], ColSpec)],
-        dups: Duplicates,
-        drift_mode: NumericDriftMode,
-        rng: &mut impl Rng,
-    ) -> Result<Self, SourceError> {
-        Self::compile_with_seed(paths, dups, drift_mode, rng.next_u64())
     }
 
     /// Compiles dotted paths into a DFS-preorder projection trie with an explicit hash `seed`.
@@ -542,38 +531,40 @@ impl ColumnarProjectState {
         let mut chunks = core::mem::take(&mut self.decode_chunks);
         let mut needs_buf = vec![false; chunks.len()];
         for &(col_idx, _, ps) in &self.pending_decode {
-            if matches!(batch.columns[col_idx].data, ColumnData::StringView { .. }) {
-                needs_buf[ps.chunk_idx as usize] = true;
-            }
+            needs_buf[ps.chunk_idx as usize] |=
+                matches!(batch.columns[col_idx].data, ColumnData::StringView { .. });
         }
         for &(_, ps) in &self.pending_outliers {
             needs_buf[ps.chunk_idx as usize] = true;
         }
-
-        let mut chunk_bks: Vec<Option<BufferBacking<'src>>> = vec![None; chunks.len()];
-        for (c_idx, raw_buf) in chunks.iter_mut().enumerate() {
-            if needs_buf[c_idx] {
-                let bk = BufferBacking::from_vec_with_budget(core::mem::take(raw_buf), budget)
-                    .ok_or(ParseErrorKind::OutOfMemory)?;
-                chunk_bks[c_idx] = Some(bk);
-            }
-        }
+        let chunk_bks: Vec<Option<BufferBacking<'src>>> = chunks
+            .iter_mut()
+            .zip(needs_buf)
+            .map(|(raw_buf, need)| {
+                if need {
+                    BufferBacking::from_vec_with_budget(core::mem::take(raw_buf), budget)
+                        .map(Some)
+                        .ok_or(ParseErrorKind::OutOfMemory)
+                } else {
+                    Ok(None)
+                }
+            })
+            .collect::<Result<_, _>>()?;
         let mut var_packs: Vec<(usize, Vec<u8>)> = Vec::new();
         let mut var_tmp = Vec::new();
 
         for (col_idx, row_idx, ps) in self.pending_decode.drain(..) {
-            let c_idx = ps.chunk_idx as usize;
-            let range = ps.off as usize..(ps.off + ps.len) as usize;
+            let (c_idx, range) = (
+                ps.chunk_idx as usize,
+                ps.off as usize..(ps.off + ps.len) as usize,
+            );
             let slice = match &chunk_bks[c_idx] {
                 Some(bk) => &bk.as_slice()[range],
                 None => &chunks[c_idx][range],
             };
             match &mut batch.columns[col_idx].data {
                 ColumnData::StringView { views, buffers } => {
-                    let bk = chunk_bks[c_idx]
-                        .as_ref()
-                        .expect("StringView chunk must be built");
-                    let buf_idx = ensure_col_buf(buffers, bk);
+                    let buf_idx = ensure_col_buf(buffers, chunk_bks[c_idx].as_ref().unwrap());
                     views[row_idx] = StringView::new_outline(slice, buf_idx, ps.off);
                 }
                 ColumnData::Variant(vc) => {
@@ -584,13 +575,13 @@ impl ColumnarProjectState {
                         variant_enc::encode_str(&mut var_tmp, slice);
                         &var_tmp
                     };
-                    let pack = match var_packs.iter_mut().find(|(ci, _)| *ci == col_idx) {
-                        Some((_, p)) => p,
-                        None => {
+                    let pack =
+                        if let Some((_, p)) = var_packs.iter_mut().find(|(ci, _)| *ci == col_idx) {
+                            p
+                        } else {
                             var_packs.push((col_idx, Vec::new()));
                             &mut var_packs.last_mut().unwrap().1
-                        }
-                    };
+                        };
                     vc.values[row_idx] = pack_variant_view(payload, pack, &mut vc.buffers, budget)
                         .ok_or(ParseErrorKind::OutOfMemory)?;
                 }
@@ -601,15 +592,14 @@ impl ColumnarProjectState {
             if !pack.is_empty()
                 && let ColumnData::Variant(vc) = &mut batch.columns[col_idx].data
             {
-                let bk = BufferBacking::from_vec_with_budget(pack, budget)
-                    .ok_or(ParseErrorKind::OutOfMemory)?;
-                let _ = vc.buffers.push(bk);
+                let _ = vc.buffers.push(
+                    BufferBacking::from_vec_with_budget(pack, budget)
+                        .ok_or(ParseErrorKind::OutOfMemory)?,
+                );
             }
         }
         for (row_idx, ps) in self.pending_outliers.drain(..) {
-            let bk = chunk_bks[ps.chunk_idx as usize]
-                .as_ref()
-                .expect("outlier chunk must be built");
+            let bk = chunk_bks[ps.chunk_idx as usize].as_ref().unwrap();
             let slice = &bk.as_slice()[ps.off as usize..(ps.off + ps.len) as usize];
             let orows = batch.outlier_rows.get_or_insert_with(OutlierRows::default);
             let buf_idx = ensure_col_buf(&mut orows.buffers, bk);
@@ -645,18 +635,38 @@ fn bit_clear(w: &mut [u64], i: u16) {
     w[i as usize >> 6] &= !(1u64 << (i & 63));
 }
 
+macro_rules! for_proj_col {
+    ($col:expr, num($n:ident) => $on_num:expr, f64($f:ident) => $on_f64:expr, sv($s:ident) => $on_sv:expr, var($v:ident) => $on_var:expr) => {
+        match &mut $col.data {
+            ColumnData::FlatI32($n) => $on_num,
+            ColumnData::FlatI64($n) => $on_num,
+            ColumnData::FlatI128($n) => $on_num,
+            ColumnData::FlatBool($n) => $on_num,
+            ColumnData::FlatF64($f) => $on_f64,
+            ColumnData::StringView { views: $s, .. } => $on_sv,
+            ColumnData::Variant($v) => $on_var,
+            _ => {}
+        }
+    };
+}
+
+#[inline(always)]
+fn set_col_null(col: &mut ColumnVector<'_>, r: usize) {
+    col.set_null(r);
+    if let ColumnData::Variant(vc) = &mut col.data {
+        vc.values[r] = VariantColumn::null_view();
+    }
+}
+
 fn reset_cell_default(col: &mut ColumnVector<'_>, r: usize) {
     col.set_absent(r);
-    match &mut col.data {
-        ColumnData::FlatI32(v) => v[r] = 0,
-        ColumnData::FlatI64(v) => v[r] = 0,
-        ColumnData::FlatI128(v) => v[r] = 0,
-        ColumnData::FlatF64(v) => v[r] = 0.0,
-        ColumnData::FlatBool(v) => v[r] = 0,
-        ColumnData::StringView { views, .. } => views[r] = StringView::EMPTY,
-        ColumnData::Variant(vc) => vc.values[r] = VariantColumn::null_view(),
-        _ => {}
-    }
+    for_proj_col!(
+        col,
+        num(v) => v[r] = 0,
+        f64(v) => v[r] = 0.0,
+        sv(v) => v[r] = StringView::EMPTY,
+        var(vc) => vc.values[r] = VariantColumn::null_view()
+    );
 }
 
 enum DecodedScalar {
@@ -693,16 +703,13 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
     ) -> Self {
         let row_idx = batch.raw_len;
         for col in &mut batch.columns {
-            match &mut col.data {
-                ColumnData::FlatI32(v) => v.push(0),
-                ColumnData::FlatI64(v) => v.push(0),
-                ColumnData::FlatI128(v) => v.push(0),
-                ColumnData::FlatF64(v) => v.push(0.0),
-                ColumnData::FlatBool(v) => v.push(0),
-                ColumnData::StringView { views, .. } => views.push(StringView::EMPTY),
-                ColumnData::Variant(vc) => vc.values.push(VariantColumn::null_view()),
-                _ => {}
-            }
+            for_proj_col!(
+                col,
+                num(v) => v.push(0),
+                f64(v) => v.push(0.0),
+                sv(v) => v.push(StringView::EMPTY),
+                var(vc) => vc.values.push(VariantColumn::null_view())
+            );
             col.push_valid_row();
         }
         if let Some(om) = &mut batch.outlier_mask {
@@ -874,27 +881,28 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
     }
 
     #[inline(always)]
+    fn mark_bad_leaf(&mut self, slot: u16) {
+        bit_set(&mut self.state.bad_type_leaves, slot);
+        reset_cell_default(&mut self.batch.columns[slot as usize], self.row_idx);
+    }
+
+    #[inline(always)]
     fn write_decoded_scalar(&mut self, slot: usize, decoded: DecodedScalar) {
         let r = self.row_idx;
         let val = match decoded {
-            DecodedScalar::Null => {
-                self.batch.columns[slot].set_null(r);
-                if let ColumnData::Variant(vc) = &mut self.batch.columns[slot].data {
-                    vc.values[r] = VariantColumn::null_view();
-                }
-                return;
-            }
-            DecodedScalar::Date32(days) => {
+            DecodedScalar::Null => return set_col_null(&mut self.batch.columns[slot], r),
+            DecodedScalar::Outlier => return self.mark_bad_leaf(slot as u16),
+            DecodedScalar::Date32(d) => {
                 self.batch.columns[slot].set_valid(r);
                 if let ColumnData::FlatI32(v) = &mut self.batch.columns[slot].data {
-                    v[r] = days;
+                    v[r] = d;
                 }
                 return;
             }
-            DecodedScalar::Timestamp64(ticks) => {
+            DecodedScalar::Timestamp64(t) => {
                 self.batch.columns[slot].set_valid(r);
                 if let ColumnData::FlatI64(v) = &mut self.batch.columns[slot].data {
-                    v[r] = ticks;
+                    v[r] = t;
                 }
                 return;
             }
@@ -908,11 +916,6 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                 }
                 return;
             }
-            DecodedScalar::Outlier => {
-                bit_set(&mut self.state.bad_type_leaves, slot as u16);
-                reset_cell_default(&mut self.batch.columns[slot], r);
-                return;
-            }
             DecodedScalar::Value(v) => v,
         };
         let (spec, sql_drift) = (
@@ -923,9 +926,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             spec,
             ColSpec::Date32 | ColSpec::Timestamp64 { .. } | ColSpec::Decimal128 { .. }
         ) {
-            bit_set(&mut self.state.bad_type_leaves, slot as u16);
-            reset_cell_default(&mut self.batch.columns[slot], r);
-            return;
+            return self.mark_bad_leaf(slot as u16);
         }
         self.batch.columns[slot].set_valid(r);
         match (&mut self.batch.columns[slot].data, val) {
@@ -943,16 +944,12 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             {
                 let mut fvec: Vec<f64> = v.iter().map(|&x| x as f64).collect();
                 fvec[r] = f;
-                let validity = self.batch.columns[slot].validity().cloned();
-                let absent = self.batch.columns[slot]
-                    .absent()
-                    .cloned()
-                    .map(alloc::boxed::Box::new);
-                self.batch.columns[slot] = ColumnVector::with_validity_and_absent(
+                let col = &mut self.batch.columns[slot];
+                *col = ColumnVector::with_validity_and_absent(
                     LogicalType::Float64,
                     ColumnData::FlatF64(fvec),
-                    validity,
-                    absent,
+                    col.validity().cloned(),
+                    col.absent().cloned().map(alloc::boxed::Box::new),
                 );
             }
             (ColumnData::FlatF64(v), VariantScalar::F64(f)) => v[r] = f,
@@ -964,7 +961,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             }
             (ColumnData::StringView { views, .. }, VariantScalar::Str(sv)) => views[r] = sv,
             _ => {
-                let ok = matches!(
+                if !matches!(
                     (spec, val),
                     (ColSpec::AdaptiveNumeric | ColSpec::Dynamic, _)
                         | (ColSpec::Int64, VariantScalar::I64(_))
@@ -974,8 +971,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                         )
                         | (ColSpec::Bool, VariantScalar::Bool(_))
                         | (ColSpec::Utf8, VariantScalar::Str(_))
-                );
-                if !ok {
+                ) {
                     bit_set(&mut self.state.bad_type_leaves, slot as u16);
                 }
                 promote_flat_to_variant(&mut self.batch.columns[slot], r);
@@ -1062,11 +1058,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                     for slot in node.leaf_lo..node.leaf_hi {
                         self.mark_leaf_seen(&mut regs, slot);
                         self.state.invalidate_pending(slot as usize);
-                        self.batch.columns[slot as usize].set_null(r);
-                        if let ColumnData::Variant(vc) = &mut self.batch.columns[slot as usize].data
-                        {
-                            vc.values[r] = VariantColumn::null_view();
-                        }
+                        set_col_null(&mut self.batch.columns[slot as usize], r);
                     }
                 } else {
                     bit_set(&mut self.state.bad_type_nodes, child);
@@ -1083,13 +1075,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             return (regs, SinkAction::Abort);
         }
         self.mark_leaf_seen(&mut regs, target);
-        let act = if self.plan.dups == Duplicates::First
-            && self.all_node_leaves_seen(&regs, regs.cur_node)
-        {
-            SinkAction::SkipRestOfContainer
-        } else {
-            SinkAction::Continue
-        };
+        let act = self.after_leaf_action(&regs);
         (regs, act)
     }
 
@@ -1152,56 +1138,81 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
         }
     }
 
+    #[inline(always)]
+    fn dispatch_raw_scalar(
+        &mut self,
+        regs: ProjectRegs,
+        raw: &[u8],
+        kind: NodeKind,
+        role: NodeRole,
+        flags: u16,
+        on_raw_str: impl FnOnce(&mut Self, usize, &[u8]) -> StringView,
+    ) -> (ProjectRegs, SinkAction) {
+        if regs.depth == 0 {
+            return self.handle_root_scalar(regs, kind);
+        }
+        if (regs.flags & FLAG_IN_VARIANT) != 0 {
+            self.feed_variant_scalar(raw, kind, role, flags);
+            return (regs, SinkAction::Continue);
+        }
+        if role == NodeRole::Key {
+            return self.handle_key_maybe_escaped(regs, raw, flags);
+        }
+        self.handle_scalar_value(regs, kind, |this, slot| {
+            this.decode_scalar_common(slot, raw, kind, flags, |s, r| on_raw_str(s, slot, r))
+        })
+    }
+
+    #[inline(always)]
+    fn after_leaf_action(&self, regs: &ProjectRegs) -> SinkAction {
+        if self.plan.dups == Duplicates::First && self.all_node_leaves_seen(regs, regs.cur_node) {
+            SinkAction::SkipRestOfContainer
+        } else {
+            SinkAction::Continue
+        }
+    }
+
     #[inline]
     fn finish_variant_subtree(&mut self, mut regs: ProjectRegs) -> (ProjectRegs, SinkAction) {
         regs.flags &= !FLAG_IN_VARIANT;
         let slot_u16 = self.state.variant_slot;
         self.state.variant_slot = NO_MATCH;
-        let slot = slot_u16 as usize;
-        let r = self.row_idx;
+        let (slot, r) = (slot_u16 as usize, self.row_idx);
         let mut meta = core::mem::take(&mut self.state.variant_meta_scratch);
         let mut val = core::mem::take(&mut self.state.variant_val_scratch);
-        let ok = self.state.variant_enc.finish_into(&mut meta, &mut val);
-        if ok {
+        if self.state.variant_enc.finish_into(&mut meta, &mut val) {
             self.batch.columns[slot].set_valid(r);
             if let ColumnData::Variant(vc) = &mut self.batch.columns[slot].data {
-                if let Some(inline) = StringView::try_new_inline(&val) {
-                    vc.values[r] = inline;
-                } else {
+                vc.values[r] = StringView::try_new_inline(&val).unwrap_or_else(|| {
                     self.state.record_pending_variant(slot, r, &val);
-                    vc.values[r] = VariantColumn::null_view();
-                }
+                    VariantColumn::null_view()
+                });
             }
             if meta.as_slice() != VARIANT_EMPTY_METADATA {
-                if let Some(entry) = self
+                if let Some((_, dst)) = self
                     .state
                     .row_variant_meta
                     .iter_mut()
                     .find(|(c, _)| *c == slot)
                 {
-                    entry.1.clear();
-                    entry.1.extend_from_slice(&meta);
+                    dst.clear();
+                    dst.extend_from_slice(&meta);
                 } else {
                     self.state.row_variant_meta.push((slot, meta.clone()));
                 }
             }
         } else {
-            bit_set(&mut self.state.bad_type_leaves, slot_u16);
-            reset_cell_default(&mut self.batch.columns[slot], r);
+            self.mark_bad_leaf(slot_u16);
         }
-        self.state.variant_meta_scratch = meta;
-        self.state.variant_val_scratch = val;
+        (
+            self.state.variant_meta_scratch,
+            self.state.variant_val_scratch,
+        ) = (meta, val);
         if self.state.pending_error.is_some() {
             return (regs, SinkAction::Abort);
         }
         self.mark_leaf_seen(&mut regs, slot_u16);
-        let act = if self.plan.dups == Duplicates::First
-            && self.all_node_leaves_seen(&regs, regs.cur_node)
-        {
-            SinkAction::SkipRestOfContainer
-        } else {
-            SinkAction::Continue
-        };
+        let act = self.after_leaf_action(&regs);
         (regs, act)
     }
 
@@ -1318,45 +1329,29 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         role: NodeRole,
         flags: u16,
     ) -> (Self::Regs, SinkAction) {
-        if regs.depth == 0 {
-            return self.handle_root_scalar(regs, kind);
-        }
         let start = lo as usize;
         let raw = &self.parse_base[start..start + len as usize];
-        if (regs.flags & FLAG_IN_VARIANT) != 0 {
-            self.feed_variant_scalar(raw, kind, role, flags);
-            return (regs, SinkAction::Continue);
-        }
-        if role == NodeRole::Key {
-            return self.handle_key_maybe_escaped(regs, raw, flags);
-        }
-        self.handle_scalar_value(regs, kind, |this, slot| {
-            this.decode_scalar_common(slot, raw, kind, flags, |s, r| {
-                if let Some(inline) = StringView::try_new_inline(r) {
-                    inline
-                } else if let ColumnData::StringView { buffers, .. } =
-                    &mut s.batch.columns[slot].data
+        self.dispatch_raw_scalar(regs, raw, kind, role, flags, |s, slot, r| {
+            if let Some(inline) = StringView::try_new_inline(r) {
+                return inline;
+            }
+            if let ColumnData::StringView { buffers, .. } = &mut s.batch.columns[slot].data {
+                if let Some(cb) = s.chunk_buf
+                    && let Some(off) = s.parse_base_off.checked_add(lo as u32)
+                    && (off as usize).saturating_add(r.len())
+                        <= cb.len().min(MAX_BUFFER_CHUNK_BYTES)
                 {
-                    if let Some(cb) = s.chunk_buf
-                        && let Some(off) = s.parse_base_off.checked_add(lo as u32)
-                        && (off as usize).saturating_add(r.len())
-                            <= cb.len().min(MAX_BUFFER_CHUNK_BYTES)
-                    {
-                        let bidx = ensure_col_buf(buffers, cb);
-                        StringView::new_outline(r, bidx, off)
-                    } else if let Some(bbase) = s.borrowed_base {
-                        let bs = &bbase[start..start + len as usize];
-                        let bidx = buffers.push(BufferBacking::Borrowed(bs));
-                        StringView::new_outline(bs, bidx, 0)
-                    } else {
-                        s.state.record_pending(slot, s.row_idx, r);
-                        StringView::EMPTY
-                    }
-                } else {
-                    s.state.record_pending(slot, s.row_idx, r);
-                    StringView::EMPTY
+                    let bidx = ensure_col_buf(buffers, cb);
+                    return StringView::new_outline(r, bidx, off);
                 }
-            })
+                if let Some(bbase) = s.borrowed_base {
+                    let bs = &bbase[start..start + len as usize];
+                    let bidx = buffers.push(BufferBacking::Borrowed(bs));
+                    return StringView::new_outline(bs, bidx, 0);
+                }
+            }
+            s.state.record_pending(slot, s.row_idx, r);
+            StringView::EMPTY
         })
     }
 
@@ -1369,22 +1364,10 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         role: NodeRole,
         flags: u16,
     ) -> (Self::Regs, SinkAction) {
-        if regs.depth == 0 {
-            return self.handle_root_scalar(regs, kind);
-        }
-        if (regs.flags & FLAG_IN_VARIANT) != 0 {
-            self.feed_variant_scalar(bytes, kind, role, flags);
-            return (regs, SinkAction::Continue);
-        }
-        if role == NodeRole::Key {
-            return self.handle_key_maybe_escaped(regs, bytes, flags);
-        }
-        self.handle_scalar_value(regs, kind, |this, slot| {
-            this.decode_scalar_common(slot, bytes, kind, flags, |s, r| {
-                StringView::try_new_inline(r).unwrap_or_else(|| {
-                    s.state.record_pending(slot, s.row_idx, r);
-                    StringView::EMPTY
-                })
+        self.dispatch_raw_scalar(regs, bytes, kind, role, flags, |s, slot, r| {
+            StringView::try_new_inline(r).unwrap_or_else(|| {
+                s.state.record_pending(slot, s.row_idx, r);
+                StringView::EMPTY
             })
         })
     }
@@ -1416,11 +1399,9 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                 NodeKind::Int => enc.push_i64(payload as i64),
                 NodeKind::Uint => match i64::try_from(payload) {
                     Ok(n) => enc.push_i64(n),
-                    Err(_) => {
-                        enc.push_scalar_with(|o| {
-                            variant_enc::encode_decimal(o, i128::from(payload), 20, 0);
-                        });
-                    }
+                    Err(_) => enc.push_scalar_with(|o| {
+                        variant_enc::encode_decimal(o, i128::from(payload), 20, 0)
+                    }),
                 },
                 NodeKind::Float => {
                     let f = f64::from_bits(payload);
@@ -1431,10 +1412,9 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                     }
                 }
                 NodeKind::Date32 => {
-                    enc.push_scalar_with(|o| variant_enc::encode_date32(o, payload as i32));
+                    enc.push_scalar_with(|o| variant_enc::encode_date32(o, payload as i32))
                 }
                 NodeKind::Timestamp64 => {
-                    let tz_id = (meta & 0xFFFF) as u16;
                     let unit = match (meta >> 16) & 0x3 {
                         0 => TimeUnit::Second,
                         1 => TimeUnit::Millisecond,
@@ -1443,18 +1423,20 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
                     };
                     let mut ok = true;
                     enc.push_scalar_with(|o| {
-                        ok = variant_enc::encode_timestamp64(o, payload as i64, tz_id, unit);
+                        ok = variant_enc::encode_timestamp64(o, payload as i64, meta as u16, unit)
                     });
                     if !ok {
                         enc.mark_failed();
                     }
                 }
-                NodeKind::Decimal64 => {
-                    let (prec, scale) = ((meta & 0xFF) as u8, ((meta >> 8) & 0xFF) as i8);
-                    enc.push_scalar_with(|o| {
-                        variant_enc::encode_decimal(o, i128::from(payload as i64), prec, scale);
-                    });
-                }
+                NodeKind::Decimal64 => enc.push_scalar_with(|o| {
+                    variant_enc::encode_decimal(
+                        o,
+                        i128::from(payload as i64),
+                        meta as u8,
+                        (meta >> 8) as i8,
+                    );
+                }),
                 _ => enc.mark_failed(),
             }
             return (regs, SinkAction::Continue);
@@ -1466,64 +1448,43 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
             if kind == NodeKind::Null {
                 return DecodedScalar::Null;
             }
-            match this.plan.leaf_specs[slot] {
-                ColSpec::Date32 => {
-                    return if kind == NodeKind::Date32 {
-                        DecodedScalar::Date32(payload as i32)
+            match (this.plan.leaf_specs[slot], kind) {
+                (ColSpec::Date32, NodeKind::Date32) => DecodedScalar::Date32(payload as i32),
+                (ColSpec::Timestamp64 { unit, .. }, NodeKind::Timestamp64)
+                    if ((meta >> 16) & 0x3) == unit as u32 =>
+                {
+                    DecodedScalar::Timestamp64(payload as i64)
+                }
+                (ColSpec::Decimal128 { precision, scale }, NodeKind::Int | NodeKind::Uint) => {
+                    let v = if kind == NodeKind::Int {
+                        i128::from(payload as i64)
                     } else {
-                        DecodedScalar::Outlier
+                        i128::from(payload)
                     };
+                    scale_decimal128_exact(v < 0, v.unsigned_abs(), i32::from(scale), precision)
+                        .map_or(DecodedScalar::Outlier, DecodedScalar::Decimal128)
                 }
-                ColSpec::Timestamp64 { unit, .. } => {
-                    return if kind == NodeKind::Timestamp64 && ((meta >> 16) & 0x3) == unit as u32 {
-                        DecodedScalar::Timestamp64(payload as i64)
-                    } else {
-                        DecodedScalar::Outlier
-                    };
+                (ColSpec::Decimal128 { precision, scale }, NodeKind::Decimal64)
+                    if (meta >> 8) as i8 == scale
+                        && i128::from(payload as i64).unsigned_abs()
+                            < 10u128.pow(u32::from(precision)) =>
+                {
+                    DecodedScalar::Decimal128(i128::from(payload as i64))
                 }
-                ColSpec::Decimal128 { precision, scale } => {
-                    return match kind {
-                        NodeKind::Int => {
-                            scale_int_to_decimal128(i128::from(payload as i64), precision, scale)
-                                .map_or(DecodedScalar::Outlier, DecodedScalar::Decimal128)
-                        }
-                        NodeKind::Uint => {
-                            scale_int_to_decimal128(i128::from(payload), precision, scale)
-                                .map_or(DecodedScalar::Outlier, DecodedScalar::Decimal128)
-                        }
-                        NodeKind::Decimal64 => {
-                            let src_scale = ((meta >> 8) & 0xFF) as i8;
-                            if src_scale == scale
-                                && i128::from(payload as i64).unsigned_abs()
-                                    < 10u128.pow(u32::from(precision))
-                            {
-                                DecodedScalar::Decimal128(i128::from(payload as i64))
-                            } else {
-                                DecodedScalar::Outlier
-                            }
-                        }
-                        _ => DecodedScalar::Outlier,
-                    };
+                (ColSpec::Date32 | ColSpec::Timestamp64 { .. } | ColSpec::Decimal128 { .. }, _) => {
+                    DecodedScalar::Outlier
                 }
-                _ => {}
-            }
-            match kind {
-                NodeKind::True | NodeKind::False => {
+                (_, NodeKind::True | NodeKind::False) => {
                     DecodedScalar::Value(VariantScalar::Bool(kind == NodeKind::True))
                 }
-                NodeKind::Int => DecodedScalar::Value(VariantScalar::I64(payload as i64)),
-                NodeKind::Uint => match i64::try_from(payload) {
+                (_, NodeKind::Int) => DecodedScalar::Value(VariantScalar::I64(payload as i64)),
+                (_, NodeKind::Uint) => match i64::try_from(payload) {
                     Ok(n) => DecodedScalar::Value(VariantScalar::I64(n)),
                     Err(_) if this.plan.is_strict() => DecodedScalar::Outlier,
                     Err(_) => DecodedScalar::Value(VariantScalar::F64(payload as f64)),
                 },
-                NodeKind::Float => {
-                    let f = f64::from_bits(payload);
-                    if f.is_finite() {
-                        DecodedScalar::Value(VariantScalar::F64(f))
-                    } else {
-                        DecodedScalar::Outlier
-                    }
+                (_, NodeKind::Float) if f64::from_bits(payload).is_finite() => {
+                    DecodedScalar::Value(VariantScalar::F64(f64::from_bits(payload)))
                 }
                 _ => DecodedScalar::Outlier,
             }
@@ -1595,8 +1556,7 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         }
         self.mark_leaf_seen(&mut regs, target);
         self.state.invalidate_pending(slot);
-        reset_cell_default(&mut self.batch.columns[slot], self.row_idx);
-        bit_set(&mut self.state.bad_type_leaves, target);
+        self.mark_bad_leaf(target);
         (regs, SinkAction::SkipSubtree)
     }
 
@@ -1626,34 +1586,6 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         }
         (regs, SinkAction::Continue)
     }
-}
-
-#[inline]
-fn scale_int_to_decimal128(val: i128, precision: u8, scale: i8) -> Option<i128> {
-    if !(1..=38).contains(&precision) {
-        return None;
-    }
-    if val == 0 {
-        return Some(0);
-    }
-    let neg = val < 0;
-    let mut mag = val.unsigned_abs();
-    let shift = i32::from(scale);
-    if shift > 0 {
-        mag = mag.checked_mul(10u128.checked_pow(shift as u32)?)?;
-    } else if shift < 0 {
-        for _ in 0..(-shift) as u32 {
-            if !mag.is_multiple_of(10) {
-                return None;
-            }
-            mag /= 10;
-        }
-    }
-    if mag >= 10u128.pow(u32::from(precision)) {
-        return None;
-    }
-    let out = i128::try_from(mag).ok()?;
-    Some(if neg { -out } else { out })
 }
 
 #[cfg(test)]

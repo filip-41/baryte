@@ -25,14 +25,32 @@ use super::super::pipeline::{
     BatchSink, OpStatus, PipelineSink, PushOperator, SinkContext, StageArtifact, WorkerSink,
 };
 use super::super::row_store::{RowBlockStore, RowId, RowLayout};
-use super::super::sort::{
-    append_indexed_col_rows, col_row_is_null, flush_col_arena, push_default_slot,
-};
-use super::super::source::MorselSource;
+use super::super::sort::{col_row_is_null, gather_to_owned_batch_ex, push_default_slot};
 use super::super::unwrap_dict_type;
 use super::table::{
-    JoinHashTable, JoinTableKind, PerfectLayout, PrimaryIndex, UnchainedPayload, bloom_tag,
+    BuildKeyStats, JoinHashTable, JoinTableKind, PerfectLayout, PrimaryIndex, UnchainedPayload,
+    bloom_tag,
 };
+use crate::model::columnar::MorselSource;
+
+#[inline]
+fn allows_dynamic_filter(spec: &JoinSpec) -> bool {
+    matches!(
+        spec.kind,
+        JoinKind::Inner | JoinKind::Right | JoinKind::Semi
+    ) && !spec.key_null_eq(0)
+}
+
+#[inline]
+fn track_i64_key_col(spec: &JoinSpec, schema: &[LogicalType]) -> Option<usize> {
+    (spec.right_keys.len() == 1
+        && !spec.key_null_eq(0)
+        && matches!(
+            unwrap_dict_type(&schema[spec.right_keys[0]]),
+            LogicalType::Int32 | LogicalType::Int64
+        ))
+    .then_some(spec.right_keys[0])
+}
 
 /// Shared immutable build-side artifact published into [`super::super::ArtifactStore`] by
 /// [`HashJoinBuildSink`] and consumed lock-free by parallel [`HashJoinProbeOp`]s and
@@ -43,6 +61,7 @@ pub struct JoinBuildArtifact {
     pub(crate) spec: JoinSpec,
     pub(crate) build_schema: Vec<LogicalType>,
     pub(crate) dynamic_filter: Option<Arc<DynamicFilter>>,
+    pub(crate) df_pushed_to_scan: bool,
     pub(crate) left_delim: Option<SyncLock<Option<LeftDelimDedup>>>,
     pub(crate) _pinned_res: MemoryReservation,
 }
@@ -53,11 +72,13 @@ const _: () = {
 };
 
 impl JoinBuildArtifact {
-    /// Returns the number of rows stored on the build side.
-    #[inline]
-    #[must_use]
-    pub fn build_rows(&self) -> usize {
-        self.store.len()
+    crate::model::ref_getters! {
+        /// Returns the number of rows stored on the build side.
+        fn build_rows -> usize = |s| s.table.total_build_rows;
+        /// Returns the 4-tier [`DynamicFilter`] built from this build side, if enabled.
+        fn dynamic_filter -> Option<&Arc<DynamicFilter>> = |s| s.dynamic_filter.as_ref();
+        /// Returns the build side's logical schema.
+        fn build_schema -> &[LogicalType] = |s| &s.build_schema;
     }
 
     /// Returns which hash table strategy (`PerfectArray` or `Unchained`) was selected.
@@ -67,25 +88,76 @@ impl JoinBuildArtifact {
         self.table.kind()
     }
 
-    /// Returns the 4-tier [`DynamicFilter`] built from this build side, if enabled.
-    #[inline]
-    #[must_use]
-    pub fn dynamic_filter(&self) -> Option<&Arc<DynamicFilter>> {
-        self.dynamic_filter.as_ref()
-    }
-
-    /// Returns the build side's logical schema.
-    #[inline]
-    #[must_use]
-    pub fn build_schema(&self) -> &[LogicalType] {
-        &self.build_schema
-    }
-
     /// Returns the [`JoinSpec`] used to build this artifact.
     #[inline]
     #[must_use]
     pub const fn spec(&self) -> &JoinSpec {
         &self.spec
+    }
+
+    /// Shared builder used by both [`Self::build_from_batches`] and [`HashJoinBuildSink::finalize`].
+    #[allow(clippy::too_many_arguments)]
+    fn build_from_batch_refs(
+        refs: &[&VectorBatch<'_>],
+        flat_schema: Vec<LogicalType>,
+        spec: &JoinSpec,
+        seed: u64,
+        want_df: bool,
+        precomputed_stats: Option<&BuildKeyStats>,
+        mut res: MemoryReservation,
+        exec: Option<&dyn Executor>,
+        cancel: Option<&dyn CancelToken>,
+        df_pushed_to_scan: bool,
+    ) -> Result<(Self, Option<Arc<DynamicFilter>>), EngineError> {
+        let (store, table, df_opt) = if let Some(st) = precomputed_stats
+            && let Some(layout) =
+                JoinHashTable::can_build_inline_from_batches(&flat_schema, spec, st)
+            && layout.matches_batches(refs)
+        {
+            let (table, df_opt) = JoinHashTable::build_inline_from_batches(
+                refs, layout, st, spec, seed, want_df, exec,
+            )?;
+            res.set_usage(table.index_memory_bytes())?;
+            (
+                RowBlockStore::new(RowLayout::new(&flat_schema)),
+                table,
+                df_opt,
+            )
+        } else {
+            let store = RowBlockStore::from_batches_parallel(
+                RowLayout::new(&flat_schema),
+                refs,
+                exec,
+                cancel,
+                |bytes| res.set_usage(bytes),
+            )?;
+            let (table, df_opt) = JoinHashTable::build_with_stats(
+                &store,
+                spec,
+                seed,
+                want_df,
+                exec,
+                precomputed_stats,
+            )?;
+            res.set_usage(
+                store
+                    .estimated_bytes()
+                    .saturating_add(table.index_memory_bytes()),
+            )?;
+            (store, table, df_opt)
+        };
+        let df_arc = df_opt.map(Arc::new);
+        let art = Self {
+            store,
+            table,
+            spec: spec.clone(),
+            build_schema: flat_schema,
+            dynamic_filter: df_arc.clone(),
+            df_pushed_to_scan: df_pushed_to_scan && df_arc.is_some(),
+            left_delim: (spec.kind == JoinKind::LeftDelim).then(|| SyncLock::new(None)),
+            _pinned_res: res,
+        };
+        Ok((art, df_arc))
     }
 
     /// Builds a [`JoinBuildArtifact`] directly from in-memory right-side batches.
@@ -98,40 +170,28 @@ impl JoinBuildArtifact {
         exec: Option<&dyn Executor>,
     ) -> Result<Self, EngineError> {
         let flat_schema: Vec<LogicalType> = build_schema.iter().map(unwrap_dict_type).collect();
-        let mut res = budget.register_pinned_reservation();
         let refs: Vec<&VectorBatch<'_>> = build_batches.iter().collect();
-        let store = RowBlockStore::from_batches_parallel(
-            RowLayout::new(&flat_schema),
+        let want_df = allows_dynamic_filter(spec) && spec.dynamic_filter.enabled;
+        let track_kc = track_i64_key_col(spec, &flat_schema);
+        let mut stats = BuildKeyStats::empty();
+        if track_kc.is_some() {
+            for &b in &refs {
+                stats.record_batch(b, track_kc);
+            }
+        }
+        let (art, _) = Self::build_from_batch_refs(
             &refs,
-            exec,
-            None,
-            |bytes| res.set_usage(bytes),
-        )?;
-        let allow_df = matches!(
-            spec.kind,
-            JoinKind::Inner | JoinKind::Right | JoinKind::Semi
-        ) && !spec.key_null_eq(0);
-        let (table, df_opt) = JoinHashTable::build(
-            &store,
+            flat_schema,
             spec,
             seed,
-            allow_df && spec.dynamic_filter.enabled,
+            want_df,
+            track_kc.is_some().then_some(&stats),
+            budget.register_pinned_reservation(),
             exec,
+            None,
+            false,
         )?;
-        res.set_usage(
-            store
-                .estimated_bytes()
-                .saturating_add(table.index_memory_bytes()),
-        )?;
-        Ok(Self {
-            store,
-            table,
-            spec: spec.clone(),
-            build_schema: flat_schema,
-            dynamic_filter: df_opt.map(Arc::new),
-            left_delim: (spec.kind == JoinKind::LeftDelim).then(|| SyncLock::new(None)),
-            _pinned_res: res,
-        })
+        Ok(art)
     }
 }
 
@@ -200,51 +260,8 @@ impl LeftDelimDedup {
 /// Gathers non-empty `rows` (`<= BATCH_SIZE`) from `batch` into a dense [`OwnedBatch`].
 #[inline]
 pub(crate) fn gather_to_owned_batch(batch: &VectorBatch<'_>, rows: &[u32]) -> OwnedBatch {
+    debug_assert!(!rows.is_empty() && rows.len() <= BATCH_SIZE);
     gather_to_owned_batch_ex(batch, rows, false)
-}
-
-#[inline]
-fn gather_to_owned_batch_ex(
-    batch: &VectorBatch<'_>,
-    rows: &[u32],
-    is_identity: bool,
-) -> OwnedBatch {
-    let n = rows.len();
-    assert!(n > 0 && n <= BATCH_SIZE);
-    let mut columns = Vec::with_capacity(batch.columns.len());
-    for col in &batch.columns {
-        if is_identity && col.is_fast_all_valid() && col.absent().is_none() {
-            macro_rules! copy_flat {
-                ($($var:ident),+) => {
-                    match &col.data {
-                        $(ColumnData::$var(s) => {
-                            let mut v = Vec::with_capacity(n);
-                            v.extend_from_slice(&s[..n]);
-                            columns.push(ColumnVector::new(col.logical_type.clone(), ColumnData::$var(v)));
-                            continue;
-                        })+
-                        _ => {}
-                    }
-                };
-            }
-            copy_flat!(FlatI64, FlatF64, FlatI32, FlatU64, FlatI128, FlatBool);
-        }
-        let mut dst = ColumnVector::new_empty(col.logical_type.clone(), n);
-        let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
-        let _ = append_indexed_col_rows(col, rows, 0, &mut dst.data, &mut bm, &mut ab, &mut arena);
-        let _ = flush_col_arena(&mut dst.data, &mut arena, None);
-        dst.set_validity_and_absent(bm, ab);
-        columns.push(dst);
-    }
-    VectorBatch {
-        columns,
-        sel: None,
-        raw_len: n,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }
 }
 
 /// Builds a 3VL nullable `Bool` column from `marks` (`Some(true)`, `Some(false)`, `None`).
@@ -284,7 +301,22 @@ pub(crate) fn append_null_cols(batch: &mut OwnedBatch, schema: &[LogicalType]) {
     }
 }
 
+#[inline]
+fn attach_right_cols(
+    left_batch: &VectorBatch<'_>,
+    left_rows: &[u32],
+    left_identity: bool,
+    right_cols: Vec<ColumnVector<'static>>,
+    batch_seq: u64,
+) -> OwnedBatch {
+    let mut left_part = gather_to_owned_batch_ex(left_batch, left_rows, left_identity);
+    left_part.columns.extend(right_cols);
+    left_part.batch_seq = batch_seq;
+    left_part
+}
+
 /// Materializes a `(left_batch[left_rows], right_store[right_rows])` chunk.
+#[inline]
 pub(crate) fn materialize_join_chunk(
     left_batch: &VectorBatch<'_>,
     left_rows: &[u32],
@@ -314,13 +346,14 @@ fn materialize_join_chunk_opt(
     batch_seq: u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<OwnedBatch, EngineError> {
-    let mut left_part = gather_to_owned_batch_ex(left_batch, left_rows, left_identity);
-    let right_part = right_store.gather_optional_to_batch(right_rows, batch_seq, budget)?;
-    left_part.columns.extend(right_part.columns);
-    left_part.raw_len = left_rows.len();
-    left_part.sel = None;
-    left_part.batch_seq = batch_seq;
-    Ok(left_part)
+    let right = right_store.gather_optional_to_batch(right_rows, batch_seq, budget)?;
+    Ok(attach_right_cols(
+        left_batch,
+        left_rows,
+        left_identity,
+        right.columns,
+        batch_seq,
+    ))
 }
 
 #[inline]
@@ -333,13 +366,14 @@ fn materialize_join_chunk_non_null(
     batch_seq: u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<OwnedBatch, EngineError> {
-    let mut left_part = gather_to_owned_batch_ex(left_batch, left_rows, left_identity);
-    let right_part = right_store.gather_to_batch(right_rows, batch_seq, budget)?;
-    left_part.columns.extend(right_part.columns);
-    left_part.raw_len = left_rows.len();
-    left_part.sel = None;
-    left_part.batch_seq = batch_seq;
-    Ok(left_part)
+    let right = right_store.gather_to_batch(right_rows, batch_seq, budget)?;
+    Ok(attach_right_cols(
+        left_batch,
+        left_rows,
+        left_identity,
+        right.columns,
+        batch_seq,
+    ))
 }
 
 /// Reusable worker-local scratch buffers for [`HashJoinProbeOp`].
@@ -349,6 +383,249 @@ pub(crate) struct ProbeScratch {
     out_l: Vec<u32>,
     out_r: Vec<RowId>,
     out_r_opt: Vec<Option<RowId>>,
+    out_r_pairs: Vec<(i64, RowId)>,
+    out_pack8: Vec<(i64, u64)>,
+    out_pack24: Vec<(i64, [u8; 24])>,
+    out_nulls: Option<ValidityBitmap>,
+}
+
+fn flush_non_null_chunks(
+    probe_batch: &VectorBatch<'_>,
+    ident: bool,
+    store: &RowBlockStore,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    out_l: &mut Vec<u32>,
+    out_r: &mut Vec<RowId>,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    if out_l.is_empty() {
+        return Ok(());
+    }
+    for (lc, rc) in out_l.chunks(BATCH_SIZE).zip(out_r.chunks(BATCH_SIZE)) {
+        out_batches.push_back(materialize_join_chunk_non_null(
+            probe_batch,
+            lc,
+            ident && out_l.len() <= BATCH_SIZE,
+            store,
+            rc,
+            0,
+            budget,
+        )?);
+    }
+    out_l.clear();
+    out_r.clear();
+    Ok(())
+}
+
+/// Unified 2-stage MLP `CHUNK = 64` unchained probe across `(i64, RowId)` and self-contained
+/// inline fixed-width `(i64, u64)` / `(i64, [u8; 24])` payloads (`Inner`/`Right`/`Left`/`Full`/
+/// `Semi`/`Anti`), splitting hash+slot+tag calculation from `dir[slot + 1]` loads for MLP.
+#[allow(clippy::too_many_arguments)]
+fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
+    probe_batch: &VectorBatch<'_>,
+    keys: &[T],
+    active_rows: Option<&[u32]>,
+    active_len: usize,
+    kind: JoinKind,
+    seed: u64,
+    shift: u32,
+    dir: &[u64],
+    entries: &[(i64, P)],
+    zero_payload: P,
+    to_i64: impl Fn(T) -> i64 + Copy,
+    on_match: impl Fn(P) + Copy,
+    out_l: &mut Vec<u32>,
+    out_e: &mut Vec<(i64, P)>,
+    out_nulls: &mut Option<ValidityBitmap>,
+    out_batches: &mut VecDeque<OwnedBatch>,
+    mut materialize_right: impl FnMut(
+        &[(i64, P)],
+        Option<&ValidityBitmap>,
+    ) -> Result<Vec<ColumnVector<'static>>, EngineError>,
+) -> Result<(), EngineError> {
+    const CHUNK: usize = 64;
+    out_l.clear();
+    out_e.clear();
+    *out_nulls = None;
+
+    macro_rules! flush_entries {
+        ($ident:expr) => {
+            if !out_l.is_empty() {
+                let bm = out_nulls.take();
+                let right_cols = materialize_right(out_e, bm.as_ref())?;
+                let b = attach_right_cols(probe_batch, out_l, $ident, right_cols, 0);
+                out_batches.push_back(b);
+                out_l.clear();
+                out_e.clear();
+            }
+        };
+    }
+
+    let (mut chunk_row, mut chunk_key, mut chunk_slot, mut chunk_tag, mut chunk_entry) = (
+        [0u32; CHUNK],
+        [0i64; CHUNK],
+        [0usize; CHUNK],
+        [0u16; CHUNK],
+        [0u64; CHUNK],
+    );
+    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_entry) = (
+        [0u32; CHUNK + 1],
+        [0i64; CHUNK + 1],
+        [0usize; CHUNK + 1],
+        [0u64; CHUNK + 1],
+    );
+    let mut all_1to1 = active_rows.is_none();
+    let mut pos = 0usize;
+
+    while pos < active_len {
+        let clen = (active_len - pos).min(CHUNK);
+        let mut fill_lane = |j: usize, row: u32, raw_k: T| {
+            let pk = to_i64(raw_k);
+            let h = hash_numeric_i64(pk, seed);
+            chunk_row[j] = row;
+            chunk_key[j] = pk;
+            chunk_slot[j] = (h >> shift) as usize;
+            chunk_tag[j] = bloom_tag(h);
+        };
+        match active_rows {
+            None => {
+                for (j, &raw_k) in keys[pos..pos + clen].iter().enumerate() {
+                    fill_lane(j, (pos + j) as u32, raw_k);
+                }
+            }
+            Some(sel) => {
+                for (j, &r_u32) in sel[pos..pos + clen].iter().enumerate() {
+                    fill_lane(j, r_u32, keys[r_u32 as usize]);
+                }
+            }
+        }
+        match kind {
+            JoinKind::Inner | JoinKind::Right | JoinKind::Semi => {
+                let mut n_cand = 0usize;
+                for j in 0..clen {
+                    let slot = chunk_slot[j];
+                    let entry = dir[slot + 1];
+                    cand_row[n_cand] = chunk_row[j];
+                    cand_key[n_cand] = chunk_key[j];
+                    cand_slot[n_cand] = slot;
+                    cand_entry[n_cand] = entry;
+                    n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
+                }
+                for c in 0..n_cand {
+                    let (pk, s, e, prow) = (
+                        cand_key[c],
+                        (dir[cand_slot[c]] >> 16) as usize,
+                        (cand_entry[c] >> 16) as usize,
+                        cand_row[c],
+                    );
+                    if kind == JoinKind::Semi {
+                        if entries[s..e].iter().any(|&(k, _)| k == pk) {
+                            out_l.push(prow);
+                        }
+                    } else {
+                        for &(k, p) in &entries[s..e] {
+                            if k == pk {
+                                on_match(p);
+                                out_l.push(prow);
+                                out_e.push((k, p));
+                                if out_l.len() >= BATCH_SIZE {
+                                    flush_entries!(false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            JoinKind::Anti => {
+                for j in 0..clen {
+                    chunk_entry[j] = dir[chunk_slot[j] + 1];
+                }
+                for j in 0..clen {
+                    let entry = chunk_entry[j];
+                    let hit = (!entry & u64::from(chunk_tag[j])) == 0 && {
+                        let (s, e, pk) = (
+                            (dir[chunk_slot[j]] >> 16) as usize,
+                            (entry >> 16) as usize,
+                            chunk_key[j],
+                        );
+                        entries[s..e].iter().any(|&(k, _)| k == pk)
+                    };
+                    if !hit {
+                        out_l.push(chunk_row[j]);
+                    }
+                }
+            }
+            JoinKind::Left | JoinKind::Full => {
+                for j in 0..clen {
+                    chunk_entry[j] = dir[chunk_slot[j] + 1];
+                }
+                for j in 0..clen {
+                    let (prow, entry, mut matched) = (chunk_row[j], chunk_entry[j], 0usize);
+                    macro_rules! maybe_flush_left {
+                        () => {
+                            if out_l.len() >= BATCH_SIZE {
+                                let ident = all_1to1
+                                    && pos + j + 1 == active_len
+                                    && out_l.len() == probe_batch.raw_len;
+                                flush_entries!(ident);
+                                all_1to1 = false;
+                            }
+                        };
+                    }
+                    if (!entry & u64::from(chunk_tag[j])) == 0 {
+                        let (s, e, pk) = (
+                            (dir[chunk_slot[j]] >> 16) as usize,
+                            (entry >> 16) as usize,
+                            chunk_key[j],
+                        );
+                        for &(k, p) in &entries[s..e] {
+                            if k == pk {
+                                matched += 1;
+                                all_1to1 &= matched == 1;
+                                on_match(p);
+                                out_l.push(prow);
+                                out_e.push((k, p));
+                                if let Some(bm) = out_nulls.as_mut() {
+                                    bm.push(true);
+                                }
+                                maybe_flush_left!();
+                            }
+                        }
+                    }
+                    if matched == 0 {
+                        let row_pos = out_l.len();
+                        out_l.push(prow);
+                        out_e.push((0, zero_payload));
+                        out_nulls
+                            .get_or_insert_with(|| ValidityBitmap::all_valid(row_pos))
+                            .push(false);
+                        maybe_flush_left!();
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        pos += clen;
+    }
+
+    match kind {
+        JoinKind::Semi | JoinKind::Anti => {
+            let ident = active_rows.is_none() && out_l.len() == probe_batch.raw_len;
+            for chunk in out_l.chunks(BATCH_SIZE) {
+                out_batches.push_back(gather_to_owned_batch_ex(
+                    probe_batch,
+                    chunk,
+                    ident && out_l.len() <= BATCH_SIZE,
+                ));
+            }
+            out_l.clear();
+        }
+        JoinKind::Left | JoinKind::Full => {
+            flush_entries!(all_1to1 && out_l.len() == probe_batch.raw_len);
+        }
+        _ => flush_entries!(false),
+    }
+    Ok(())
 }
 
 /// Hoisted batch-level probe fast path for single-key all-valid `FlatI64`/`FlatI32` probe keys
@@ -360,7 +637,6 @@ fn probe_batch_i64_fast<T: Copy>(
     keys: &[T],
     active_rows: Option<&[u32]>,
     active_len: usize,
-    seq_counter: &mut u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
     scratch: &mut ProbeScratch,
     out_batches: &mut VecDeque<OwnedBatch>,
@@ -369,7 +645,6 @@ fn probe_batch_i64_fast<T: Copy>(
     let (spec, store, table) = (&artifact.spec, &artifact.store, &artifact.table);
     let kind = spec.kind;
     let mark_build = matches!(kind, JoinKind::Right | JoinKind::Full);
-    let preserve_left = matches!(kind, JoinKind::Left | JoinKind::Full);
 
     scratch.out_l.clear();
     scratch.out_r.clear();
@@ -377,78 +652,29 @@ fn probe_batch_i64_fast<T: Copy>(
 
     macro_rules! flush_non_null {
         ($ident:expr) => {
-            if !scratch.out_l.is_empty() {
-                if scratch.out_l.len() <= BATCH_SIZE {
-                    let b = materialize_join_chunk_non_null(
-                        probe_batch,
-                        &scratch.out_l,
-                        $ident,
-                        store,
-                        &scratch.out_r,
-                        *seq_counter,
-                        budget,
-                    )?;
-                    *seq_counter += 1;
-                    out_batches.push_back(b);
-                } else {
-                    for (lc, rc) in scratch
-                        .out_l
-                        .chunks(BATCH_SIZE)
-                        .zip(scratch.out_r.chunks(BATCH_SIZE))
-                    {
-                        let b = materialize_join_chunk_non_null(
-                            probe_batch,
-                            lc,
-                            false,
-                            store,
-                            rc,
-                            *seq_counter,
-                            budget,
-                        )?;
-                        *seq_counter += 1;
-                        out_batches.push_back(b);
-                    }
-                }
-                scratch.out_l.clear();
-                scratch.out_r.clear();
-            }
-        };
-    }
-    macro_rules! flush_left_only {
-        () => {
-            if !scratch.out_l.is_empty() {
-                if scratch.out_l.len() <= BATCH_SIZE {
-                    let ident = active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len;
-                    let mut b = gather_to_owned_batch_ex(probe_batch, &scratch.out_l, ident);
-                    b.batch_seq = *seq_counter;
-                    *seq_counter += 1;
-                    out_batches.push_back(b);
-                } else {
-                    for chunk in scratch.out_l.chunks(BATCH_SIZE) {
-                        let mut b = gather_to_owned_batch_ex(probe_batch, chunk, false);
-                        b.batch_seq = *seq_counter;
-                        *seq_counter += 1;
-                        out_batches.push_back(b);
-                    }
-                }
-                scratch.out_l.clear();
-            }
+            flush_non_null_chunks(
+                probe_batch,
+                $ident,
+                store,
+                budget,
+                &mut scratch.out_l,
+                &mut scratch.out_r,
+                out_batches,
+            )?
         };
     }
     macro_rules! flush_opt {
         ($ident:expr) => {
             if !scratch.out_l.is_empty() {
-                let b = materialize_join_chunk_opt(
+                out_batches.push_back(materialize_join_chunk_opt(
                     probe_batch,
                     &scratch.out_l,
                     $ident,
                     store,
                     &scratch.out_r_opt,
-                    *seq_counter,
+                    0,
                     budget,
-                )?;
-                *seq_counter += 1;
-                out_batches.push_back(b);
+                )?);
                 scratch.out_l.clear();
                 scratch.out_r_opt.clear();
             }
@@ -508,66 +734,71 @@ fn probe_batch_i64_fast<T: Copy>(
                             });
                         }
                     }
-                    flush_left_only!();
+                    let ident = active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len;
+                    for chunk in scratch.out_l.chunks(BATCH_SIZE) {
+                        out_batches.push_back(gather_to_owned_batch_ex(
+                            probe_batch,
+                            chunk,
+                            ident && scratch.out_l.len() <= BATCH_SIZE,
+                        ));
+                    }
+                    scratch.out_l.clear();
                 }
-                JoinKind::Inner | JoinKind::Right => match &perf.layout {
-                    PerfectLayout::DenseFull { row_ids } => {
-                        for_active!(r, k => {
-                            let off = (k as u64).wrapping_sub(min_u);
-                            if off < range_len {
-                                let rid = row_ids[off as usize];
-                                if mark_build {
-                                    table.mark_matched(rid);
-                                }
-                                scratch.out_l.push(r as u32);
-                                scratch.out_r.push(rid);
+                JoinKind::Inner | JoinKind::Right => {
+                    macro_rules! push_ir {
+                        ($r:expr, $rid:expr) => {{
+                            if mark_build {
+                                table.mark_matched($rid);
                             }
-                        });
-                        let ident =
-                            active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len;
-                        flush_non_null!(ident);
+                            scratch.out_l.push($r as u32);
+                            scratch.out_r.push($rid);
+                        }};
                     }
-                    PerfectLayout::UniqueSparse { present, row_ids } => {
-                        for_active!(r, k => {
-                            let off = (k as u64).wrapping_sub(min_u);
-                            if off < range_len {
-                                let idx = off as usize;
-                                if (present[idx >> 6] & (1u64 << (idx & 63))) != 0 {
-                                    let rid = row_ids[idx];
-                                    if mark_build {
-                                        table.mark_matched(rid);
-                                    }
-                                    scratch.out_l.push(r as u32);
-                                    scratch.out_r.push(rid);
+                    match &perf.layout {
+                        PerfectLayout::DenseFull { row_ids } => {
+                            for_active!(r, k => {
+                                let off = (k as u64).wrapping_sub(min_u);
+                                if off < range_len {
+                                    push_ir!(r, row_ids[off as usize]);
                                 }
-                            }
-                        });
-                        let ident =
-                            active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len;
-                        flush_non_null!(ident);
-                    }
-                    PerfectLayout::Multi { offsets, row_ids } => {
-                        for_active!(r, k => {
-                            let off = (k as u64).wrapping_sub(min_u);
-                            if off < range_len {
-                                let idx = off as usize;
-                                for &rid in
-                                    &row_ids[offsets[idx] as usize..offsets[idx + 1] as usize]
-                                {
-                                    if mark_build {
-                                        table.mark_matched(rid);
-                                    }
-                                    scratch.out_l.push(r as u32);
-                                    scratch.out_r.push(rid);
-                                    if scratch.out_l.len() >= BATCH_SIZE {
-                                        flush_non_null!(false);
+                            });
+                            flush_non_null!(
+                                active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len
+                            );
+                        }
+                        PerfectLayout::UniqueSparse { present, row_ids } => {
+                            for_active!(r, k => {
+                                let off = (k as u64).wrapping_sub(min_u);
+                                if off < range_len {
+                                    let idx = off as usize;
+                                    if (present[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                                        push_ir!(r, row_ids[idx]);
                                     }
                                 }
-                            }
-                        });
-                        flush_non_null!(false);
+                            });
+                            flush_non_null!(
+                                active_rows.is_none() && scratch.out_l.len() == probe_batch.raw_len
+                            );
+                        }
+                        PerfectLayout::Multi { offsets, row_ids } => {
+                            for_active!(r, k => {
+                                let off = (k as u64).wrapping_sub(min_u);
+                                if off < range_len {
+                                    let idx = off as usize;
+                                    for &rid in
+                                        &row_ids[offsets[idx] as usize..offsets[idx + 1] as usize]
+                                    {
+                                        push_ir!(r, rid);
+                                        if scratch.out_l.len() >= BATCH_SIZE {
+                                            flush_non_null!(false);
+                                        }
+                                    }
+                                }
+                            });
+                            flush_non_null!(false);
+                        }
                     }
-                },
+                }
                 JoinKind::Left | JoinKind::Full => {
                     let mut all_1to1 = active_rows.is_none();
                     for i in 0..active_len {
@@ -605,165 +836,77 @@ fn probe_batch_i64_fast<T: Copy>(
             Ok(true)
         }
         PrimaryIndex::Unchained(ut) => {
-            let UnchainedPayload::InlineI64(pairs) = &ut.payload else {
-                return Ok(false);
-            };
-            let seed = table.seed;
-            let shift = ut.slot_shift;
-            let dir = ut.dir.as_slice();
-            let pairs = pairs.as_slice();
-
-            if matches!(kind, JoinKind::Inner | JoinKind::Right | JoinKind::Semi) {
-                const CHUNK: usize = 64;
-                let mut cand_row = [0u32; CHUNK + 1];
-                let mut cand_key = [0i64; CHUNK + 1];
-                let mut cand_slot = [0usize; CHUNK + 1];
-                let mut cand_entry = [0u64; CHUNK + 1];
-
-                let mut pos = 0usize;
-                while pos < active_len {
-                    let clen = (active_len - pos).min(CHUNK);
-                    let mut n_cand = 0usize;
-                    match active_rows {
-                        None => {
-                            for (off, &raw_k) in keys[pos..pos + clen].iter().enumerate() {
-                                let pk = to_i64(raw_k);
-                                let h = hash_numeric_i64(pk, seed);
-                                let slot = (h >> shift) as usize;
-                                let entry = dir[slot + 1];
-                                let tag = u64::from(bloom_tag(h));
-                                cand_row[n_cand] = (pos + off) as u32;
-                                cand_key[n_cand] = pk;
-                                cand_slot[n_cand] = slot;
-                                cand_entry[n_cand] = entry;
-                                n_cand += usize::from((!entry & tag) == 0);
-                            }
-                        }
-                        Some(sel) => {
-                            for &r_u32 in &sel[pos..pos + clen] {
-                                let pk = to_i64(keys[r_u32 as usize]);
-                                let h = hash_numeric_i64(pk, seed);
-                                let slot = (h >> shift) as usize;
-                                let entry = dir[slot + 1];
-                                let tag = u64::from(bloom_tag(h));
-                                cand_row[n_cand] = r_u32;
-                                cand_key[n_cand] = pk;
-                                cand_slot[n_cand] = slot;
-                                cand_entry[n_cand] = entry;
-                                n_cand += usize::from((!entry & tag) == 0);
-                            }
-                        }
-                    }
-
-                    if kind == JoinKind::Semi {
-                        for c in 0..n_cand {
-                            let pk = cand_key[c];
-                            let s = (dir[cand_slot[c]] >> 16) as usize;
-                            let e = (cand_entry[c] >> 16) as usize;
-                            if pairs[s..e].iter().any(|&(k, _)| k == pk) {
-                                scratch.out_l.push(cand_row[c]);
-                            }
-                        }
-                    } else {
-                        for c in 0..n_cand {
-                            let pk = cand_key[c];
-                            let s = (dir[cand_slot[c]] >> 16) as usize;
-                            let e = (cand_entry[c] >> 16) as usize;
-                            let prow = cand_row[c];
-                            for &(k, rid) in &pairs[s..e] {
-                                if k == pk {
-                                    if mark_build {
-                                        table.mark_matched(rid);
-                                    }
-                                    scratch.out_l.push(prow);
-                                    scratch.out_r.push(rid);
-                                    if scratch.out_l.len() >= BATCH_SIZE {
-                                        flush_non_null!(false);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    pos += clen;
-                }
-                if kind == JoinKind::Semi {
-                    flush_left_only!();
-                } else {
-                    flush_non_null!(false);
-                }
-                return Ok(true);
+            let (seed, shift, dir) = (table.seed, ut.slot_shift, ut.dir.as_slice());
+            macro_rules! run_mlp {
+                ($entries:expr, $zero:expr, $on_match:expr, $out_e:expr, $mat:expr) => {{
+                    probe_unchained_pairs_mlp(
+                        probe_batch,
+                        keys,
+                        active_rows,
+                        active_len,
+                        kind,
+                        seed,
+                        shift,
+                        dir,
+                        $entries,
+                        $zero,
+                        to_i64,
+                        $on_match,
+                        &mut scratch.out_l,
+                        $out_e,
+                        &mut scratch.out_nulls,
+                        out_batches,
+                        $mat,
+                    )?;
+                    Ok(true)
+                }};
             }
-
-            if kind == JoinKind::Anti {
-                for i in 0..active_len {
-                    let phys = active_rows.map_or(i, |s| s[i] as usize);
-                    let pk = to_i64(keys[phys]);
-                    let h = hash_numeric_i64(pk, seed);
-                    let slot = (h >> shift) as usize;
-                    let entry = dir[slot + 1];
-                    let hit = (!entry & u64::from(bloom_tag(h))) == 0 && {
-                        let s = (dir[slot] >> 16) as usize;
-                        let e = (entry >> 16) as usize;
-                        pairs[s..e].iter().any(|&(k, _)| k == pk)
-                    };
-                    if !hit {
-                        scratch.out_l.push(phys as u32);
-                    }
-                }
-                flush_left_only!();
-                return Ok(true);
-            }
-
-            if preserve_left {
-                let mut all_1to1 = active_rows.is_none();
-                for i in 0..active_len {
-                    let phys = active_rows.map_or(i, |s| s[i] as usize);
-                    let pk = to_i64(keys[phys]);
-                    let h = hash_numeric_i64(pk, seed);
-                    let slot = (h >> shift) as usize;
-                    let entry = dir[slot + 1];
-                    let mut matched = 0usize;
-                    if (!entry & u64::from(bloom_tag(h))) == 0 {
-                        let s = (dir[slot] >> 16) as usize;
-                        let e = (entry >> 16) as usize;
-                        for &(k, rid) in &pairs[s..e] {
-                            if k == pk {
-                                matched += 1;
-                                if matched > 1 {
-                                    all_1to1 = false;
-                                }
-                                if mark_build {
-                                    table.mark_matched(rid);
-                                }
-                                scratch.out_l.push(phys as u32);
-                                scratch.out_r_opt.push(Some(rid));
-                                if scratch.out_l.len() >= BATCH_SIZE {
-                                    let ident = all_1to1
-                                        && i + 1 == active_len
-                                        && scratch.out_l.len() == probe_batch.raw_len;
-                                    flush_opt!(ident);
-                                    all_1to1 = false;
-                                }
-                            }
+            let inline_kind = matches!(
+                kind,
+                JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+            );
+            match &ut.payload {
+                UnchainedPayload::InlinePack8 { entries, layout } if inline_kind => run_mlp!(
+                    entries.as_slice(),
+                    0u64,
+                    |_| {},
+                    &mut scratch.out_pack8,
+                    |es, bm| Ok(layout.materialize_pack8(es, bm))
+                ),
+                UnchainedPayload::InlinePack24 { entries, layout } if inline_kind => run_mlp!(
+                    entries.as_slice(),
+                    [0u8; 24],
+                    |_| {},
+                    &mut scratch.out_pack24,
+                    |es, bm| Ok(layout.materialize_pack24(es, bm))
+                ),
+                UnchainedPayload::InlineI64(pairs) => run_mlp!(
+                    pairs.as_slice(),
+                    RowId(0),
+                    |rid| if mark_build {
+                        table.mark_matched(rid)
+                    },
+                    &mut scratch.out_r_pairs,
+                    |es, bm| {
+                        if let Some(vbm) = bm {
+                            scratch.out_r_opt.clear();
+                            scratch.out_r_opt.extend(
+                                es.iter()
+                                    .enumerate()
+                                    .map(|(i, &(_, rid))| vbm.is_valid(i).then_some(rid)),
+                            );
+                            Ok(store
+                                .gather_optional_to_batch(&scratch.out_r_opt, 0, budget)?
+                                .columns)
+                        } else {
+                            scratch.out_r.clear();
+                            scratch.out_r.extend(es.iter().map(|&(_, rid)| rid));
+                            Ok(store.gather_to_batch(&scratch.out_r, 0, budget)?.columns)
                         }
                     }
-                    if matched == 0 {
-                        scratch.out_l.push(phys as u32);
-                        scratch.out_r_opt.push(None);
-                        if scratch.out_l.len() >= BATCH_SIZE {
-                            let ident = all_1to1
-                                && i + 1 == active_len
-                                && scratch.out_l.len() == probe_batch.raw_len;
-                            flush_opt!(ident);
-                            all_1to1 = false;
-                        }
-                    }
-                }
-                let ident = all_1to1 && scratch.out_l.len() == probe_batch.raw_len;
-                flush_opt!(ident);
-                return Ok(true);
+                ),
+                _ => Ok(false),
             }
-            Ok(false)
         }
     }
 }
@@ -819,13 +962,42 @@ pub(crate) fn filter_residual_candidates(
     Ok(saw_null)
 }
 
+#[inline]
+fn emit_left_chunks(
+    probe_batch: &VectorBatch<'_>,
+    rows: &[u32],
+    null_right_schema: Option<&[LogicalType]>,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) {
+    for chunk in rows.chunks(BATCH_SIZE) {
+        let mut b = gather_to_owned_batch(probe_batch, chunk);
+        if let Some(rs) = null_right_schema {
+            append_null_cols(&mut b, rs);
+        }
+        out_batches.push_back(b);
+    }
+}
+
+#[inline]
+fn emit_mark_chunks(
+    probe_batch: &VectorBatch<'_>,
+    left_idx: &[u32],
+    marks: &[Option<bool>],
+    out_batches: &mut VecDeque<OwnedBatch>,
+) {
+    for (idx_chunk, m_chunk) in left_idx.chunks(BATCH_SIZE).zip(marks.chunks(BATCH_SIZE)) {
+        let mut out = gather_to_owned_batch(probe_batch, idx_chunk);
+        out.columns.push(build_mark_column(m_chunk));
+        out_batches.push_back(out);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn probe_batch_with_residual(
     artifact: &JoinBuildArtifact,
     probe_batch: &VectorBatch<'_>,
     active_rows: Option<&[u32]>,
     active_len: usize,
-    seq_counter: &mut u64,
     budget: Option<&Arc<dyn BudgetAccount>>,
     out_batches: &mut VecDeque<OwnedBatch>,
 ) -> Result<(), EngineError> {
@@ -855,14 +1027,8 @@ fn probe_batch_with_residual(
     macro_rules! eval_pair_chunk {
         () => {
             if !pair_l.is_empty() {
-                let mut comb = materialize_join_chunk(
-                    probe_batch,
-                    &pair_l,
-                    store,
-                    &pair_r,
-                    *seq_counter,
-                    budget,
-                )?;
+                let mut comb =
+                    materialize_join_chunk(probe_batch, &pair_l, store, &pair_r, 0, budget)?;
                 let flags = eval_residual_3vl(&comb, spec)?;
                 let mut keep_sel = if emit_pairs {
                     Vec::with_capacity(flags.len())
@@ -903,8 +1069,6 @@ fn probe_batch_with_residual(
                         comb.sel = Some(keep_sel);
                         comb.compact();
                     }
-                    comb.batch_seq = *seq_counter;
-                    *seq_counter += 1;
                     out_batches.push_back(comb);
                 }
                 pair_idx.clear();
@@ -930,26 +1094,23 @@ fn probe_batch_with_residual(
 
     match kind {
         JoinKind::Semi | JoinKind::Anti => {
-            let mut kept = Vec::with_capacity(active_len);
-            for (i, &matched) in row_matched.iter().enumerate() {
-                if (kind == JoinKind::Semi) == matched {
-                    kept.push(active_rows.map_or(i as u32, |s| s[i]));
-                }
-            }
-            for chunk in kept.chunks(BATCH_SIZE) {
-                let mut b = gather_to_owned_batch(probe_batch, chunk);
-                b.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(b);
-            }
+            let kept: Vec<u32> = row_matched
+                .iter()
+                .enumerate()
+                .filter(|&(_, &m)| (kind == JoinKind::Semi) == m)
+                .map(|(i, _)| active_rows.map_or(i as u32, |s| s[i]))
+                .collect();
+            emit_left_chunks(probe_batch, &kept, None, out_batches);
         }
         JoinKind::Mark => {
-            let mut left_idx = Vec::with_capacity(active_len);
-            let mut marks = Vec::with_capacity(active_len);
+            let (mut left_idx, mut marks) = (
+                Vec::with_capacity(active_len),
+                Vec::with_capacity(active_len),
+            );
             for i in 0..active_len {
                 let phys = active_rows.map_or(i, |s| s[i] as usize);
                 left_idx.push(phys as u32);
-                let m = if row_matched[i] {
+                marks.push(if row_matched[i] {
                     Some(true)
                 } else if row_res_null[i]
                     || table.probe_mark_has_null_match(store, probe_batch, phys, spec, budget)?
@@ -957,39 +1118,44 @@ fn probe_batch_with_residual(
                     None
                 } else {
                     Some(false)
-                };
-                marks.push(m);
+                });
             }
-            for (idx_chunk, m_chunk) in left_idx.chunks(BATCH_SIZE).zip(marks.chunks(BATCH_SIZE)) {
-                let mut out = gather_to_owned_batch(probe_batch, idx_chunk);
-                out.columns.push(build_mark_column(m_chunk));
-                out.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(out);
-            }
+            emit_mark_chunks(probe_batch, &left_idx, &marks, out_batches);
         }
         _ if preserve_left => {
-            let mut unm = Vec::new();
-            for (i, &matched) in row_matched.iter().enumerate() {
-                if !matched {
-                    unm.push(active_rows.map_or(i as u32, |s| s[i]));
-                }
-            }
-            for chunk in unm.chunks(BATCH_SIZE) {
-                let mut b = gather_to_owned_batch(probe_batch, chunk);
-                append_null_cols(&mut b, &artifact.build_schema);
-                b.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(b);
-            }
+            let unm: Vec<u32> = row_matched
+                .iter()
+                .enumerate()
+                .filter(|&(_, &m)| !m)
+                .map(|(i, _)| active_rows.map_or(i as u32, |s| s[i]))
+                .collect();
+            emit_left_chunks(probe_batch, &unm, Some(&artifact.build_schema), out_batches);
         }
         _ => {}
     }
     Ok(())
 }
 
+/// Probes `probe_batch` against `artifact` and immediately drains all emitted chunks into `sink`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn probe_and_drain_to_sink(
+    artifact: &JoinBuildArtifact,
+    probe_batch: &VectorBatch<'_>,
+    df_gate: &mut SelectivityGate,
+    seq_counter: &mut u64,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    out_q: &mut VecDeque<OwnedBatch>,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    probe_batch_into_chunks(artifact, probe_batch, df_gate, seq_counter, budget, out_q)?;
+    while let Some(ob) = out_q.pop_front() {
+        sink.push_batch(ob)?;
+    }
+    Ok(())
+}
+
 /// Probes `probe_batch` against `artifact`, pushing resulting [`OwnedBatch`] chunks (`<= BATCH_SIZE`)
-/// into `out_batches`.
+/// into `out_batches` with sequential `batch_seq` for direct non-pipeline callers.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn probe_batch_into_chunks(
     artifact: &JoinBuildArtifact,
@@ -1000,23 +1166,52 @@ pub(crate) fn probe_batch_into_chunks(
     out_batches: &mut VecDeque<OwnedBatch>,
 ) -> Result<(), EngineError> {
     let mut scratch = ProbeScratch::default();
+    let start_len = out_batches.len();
+    let mut sub_seq = 0u32;
     probe_batch_into_chunks_with_scratch(
         artifact,
         probe_batch,
         df_gate,
-        seq_counter,
+        &mut sub_seq,
         budget,
         &mut scratch,
         out_batches,
-    )
+    )?;
+    for b in out_batches.range_mut(start_len..) {
+        b.batch_seq = *seq_counter;
+        b.batch_sub_seq = 0;
+        *seq_counter += 1;
+    }
+    Ok(())
 }
 
+/// Probes `probe_batch` against `artifact`, preserving `probe_batch.batch_seq` and assigning
+/// monotonic per-input `batch_sub_seq` values on emitted chunks.
 #[allow(clippy::too_many_arguments)]
 fn probe_batch_into_chunks_with_scratch(
     artifact: &JoinBuildArtifact,
     probe_batch: &VectorBatch<'_>,
     df_gate: &mut SelectivityGate,
-    seq_counter: &mut u64,
+    sub_seq: &mut u32,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    let start_len = out_batches.len();
+    probe_batch_into_chunks_inner(artifact, probe_batch, df_gate, budget, scratch, out_batches)?;
+    let seq = probe_batch.batch_seq;
+    for b in out_batches.range_mut(start_len..) {
+        b.batch_seq = seq;
+        b.batch_sub_seq = *sub_seq;
+        *sub_seq = sub_seq.saturating_add(1);
+    }
+    Ok(())
+}
+
+fn probe_batch_into_chunks_inner(
+    artifact: &JoinBuildArtifact,
+    probe_batch: &VectorBatch<'_>,
+    df_gate: &mut SelectivityGate,
     budget: Option<&Arc<dyn BudgetAccount>>,
     scratch: &mut ProbeScratch,
     out_batches: &mut VecDeque<OwnedBatch>,
@@ -1025,8 +1220,8 @@ fn probe_batch_into_chunks_with_scratch(
     if n == 0 {
         return Ok(());
     }
-    let (spec, store, table) = (&artifact.spec, &artifact.store, &artifact.table);
-    let (kind, sel) = (spec.kind, probe_batch.sel.as_deref());
+    let (spec, sel) = (&artifact.spec, probe_batch.sel.as_deref());
+    let kind = spec.kind;
 
     // Semi-join fast path: exact Tier 0/1 DynamicFilter skips probe HT completely when types match.
     if kind == JoinKind::Semi
@@ -1047,10 +1242,7 @@ fn probe_batch_into_chunks_with_scratch(
                 None,
             );
             for chunk in scratch.out_l.chunks(BATCH_SIZE) {
-                let mut b = gather_to_owned_batch(probe_batch, chunk);
-                b.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(b);
+                out_batches.push_back(gather_to_owned_batch(probe_batch, chunk));
             }
             return Ok(());
         }
@@ -1058,10 +1250,9 @@ fn probe_batch_into_chunks_with_scratch(
 
     let use_amq = matches!(kind, JoinKind::Inner | JoinKind::Semi)
         && !spec.key_null_eq(0)
-        && artifact
-            .dynamic_filter
-            .as_ref()
-            .is_some_and(|df| df.is_always_false() || df_gate.is_active());
+        && artifact.dynamic_filter.as_ref().is_some_and(|df| {
+            df.is_always_false() || (!artifact.df_pushed_to_scan && df_gate.is_active())
+        });
     if use_amq && let Some(df) = &artifact.dynamic_filter {
         df.eval_column(
             &probe_batch.columns[spec.left_keys[0]],
@@ -1074,13 +1265,31 @@ fn probe_batch_into_chunks_with_scratch(
             return Ok(());
         }
     }
-    let amq_sel_taken = if use_amq {
-        Some(core::mem::take(&mut scratch.amq_sel))
-    } else {
-        None
-    };
-    let active_rows: Option<&[u32]> = amq_sel_taken.as_deref().or(sel);
+    let mut amq_sel_taken = use_amq.then(|| core::mem::take(&mut scratch.amq_sel));
+    let res = probe_batch_after_amq(
+        artifact,
+        probe_batch,
+        amq_sel_taken.as_deref().or(sel),
+        budget,
+        scratch,
+        out_batches,
+    );
+    if let Some(buf) = amq_sel_taken.take() {
+        scratch.amq_sel = buf;
+    }
+    res
+}
 
+fn probe_batch_after_amq(
+    artifact: &JoinBuildArtifact,
+    probe_batch: &VectorBatch<'_>,
+    active_rows: Option<&[u32]>,
+    budget: Option<&Arc<dyn BudgetAccount>>,
+    scratch: &mut ProbeScratch,
+    out_batches: &mut VecDeque<OwnedBatch>,
+) -> Result<(), EngineError> {
+    let (spec, store, table) = (&artifact.spec, &artifact.store, &artifact.table);
+    let kind = spec.kind;
     let mut delim_sel_buf = Vec::new();
     let active_rows = if let Some(lock) = &artifact.left_delim {
         let len = active_rows.map_or(probe_batch.raw_len, <[u32]>::len);
@@ -1103,9 +1312,6 @@ fn probe_batch_into_chunks_with_scratch(
             Ok(())
         })?;
         if delim_sel_buf.is_empty() {
-            if let Some(buf) = amq_sel_taken {
-                scratch.amq_sel = buf;
-            }
             return Ok(());
         }
         Some(delim_sel_buf.as_slice())
@@ -1115,19 +1321,14 @@ fn probe_batch_into_chunks_with_scratch(
 
     let active_len = active_rows.map_or(probe_batch.raw_len, <[u32]>::len);
     if spec.has_residual() {
-        let res = probe_batch_with_residual(
+        return probe_batch_with_residual(
             artifact,
             probe_batch,
             active_rows,
             active_len,
-            seq_counter,
             budget,
             out_batches,
         );
-        if let Some(buf) = amq_sel_taken {
-            scratch.amq_sel = buf;
-        }
-        return res;
     }
 
     // Hoisted vectorized fast path for single-key all-valid FlatI64 / FlatI32 probes.
@@ -1145,55 +1346,34 @@ fn probe_batch_into_chunks_with_scratch(
     {
         let key_col = &probe_batch.columns[spec.left_keys[0]];
         if key_col.is_fast_all_valid() {
+            macro_rules! run_fast {
+                ($keys:expr, $conv:expr) => {
+                    probe_batch_i64_fast(
+                        artifact,
+                        probe_batch,
+                        $keys,
+                        active_rows,
+                        active_len,
+                        budget,
+                        scratch,
+                        out_batches,
+                        $conv,
+                    )?
+                };
+            }
             let handled = match (&key_col.logical_type, &key_col.data) {
-                (LogicalType::Int64, ColumnData::FlatI64(keys)) if !table.build_key_is_date32 => {
-                    probe_batch_i64_fast(
-                        artifact,
-                        probe_batch,
-                        keys,
-                        active_rows,
-                        active_len,
-                        seq_counter,
-                        budget,
-                        scratch,
-                        out_batches,
-                        |x| x,
-                    )?
+                (LogicalType::Int64, ColumnData::FlatI64(ks)) if !table.build_key_is_date32 => {
+                    run_fast!(ks, |x| x)
                 }
-                (LogicalType::Int32, ColumnData::FlatI32(keys)) if !table.build_key_is_date32 => {
-                    probe_batch_i64_fast(
-                        artifact,
-                        probe_batch,
-                        keys,
-                        active_rows,
-                        active_len,
-                        seq_counter,
-                        budget,
-                        scratch,
-                        out_batches,
-                        i64::from,
-                    )?
+                (LogicalType::Int32, ColumnData::FlatI32(ks)) if !table.build_key_is_date32 => {
+                    run_fast!(ks, i64::from)
                 }
-                (LogicalType::Date32, ColumnData::FlatI32(keys)) if table.build_key_is_date32 => {
-                    probe_batch_i64_fast(
-                        artifact,
-                        probe_batch,
-                        keys,
-                        active_rows,
-                        active_len,
-                        seq_counter,
-                        budget,
-                        scratch,
-                        out_batches,
-                        i64::from,
-                    )?
+                (LogicalType::Date32, ColumnData::FlatI32(ks)) if table.build_key_is_date32 => {
+                    run_fast!(ks, i64::from)
                 }
                 _ => false,
             };
             if handled {
-                if let Some(buf) = amq_sel_taken {
-                    scratch.amq_sel = buf;
-                }
                 return Ok(());
             }
         }
@@ -1207,42 +1387,31 @@ fn probe_batch_into_chunks_with_scratch(
             for i in 0..active_len {
                 let phys = active_rows.map_or(i, |s| s[i] as usize);
                 table.probe_row_matches(store, probe_batch, phys, spec, &mut cand_rids);
-                let matched = !cand_rids.is_empty();
-                if (kind == JoinKind::Semi) == matched {
+                if (kind == JoinKind::Semi) != cand_rids.is_empty() {
                     kept.push(phys as u32);
                 }
             }
-            for chunk in kept.chunks(BATCH_SIZE) {
-                let mut b = gather_to_owned_batch(probe_batch, chunk);
-                b.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(b);
-            }
+            emit_left_chunks(probe_batch, &kept, None, out_batches);
             return Ok(());
         }
         JoinKind::Mark => {
-            let mut left_idx = Vec::with_capacity(active_len);
-            let mut marks = Vec::with_capacity(active_len);
+            let (mut left_idx, mut marks) = (
+                Vec::with_capacity(active_len),
+                Vec::with_capacity(active_len),
+            );
             for i in 0..active_len {
                 let phys = active_rows.map_or(i, |s| s[i] as usize);
                 left_idx.push(phys as u32);
                 table.probe_row_matches(store, probe_batch, phys, spec, &mut cand_rids);
-                let m = if !cand_rids.is_empty() {
+                marks.push(if !cand_rids.is_empty() {
                     Some(true)
                 } else if table.probe_mark_has_null_match(store, probe_batch, phys, spec, budget)? {
                     None
                 } else {
                     Some(false)
-                };
-                marks.push(m);
+                });
             }
-            for (idx_chunk, m_chunk) in left_idx.chunks(BATCH_SIZE).zip(marks.chunks(BATCH_SIZE)) {
-                let mut out = gather_to_owned_batch(probe_batch, idx_chunk);
-                out.columns.push(build_mark_column(m_chunk));
-                out.batch_seq = *seq_counter;
-                *seq_counter += 1;
-                out_batches.push_back(out);
-            }
+            emit_mark_chunks(probe_batch, &left_idx, &marks, out_batches);
             return Ok(());
         }
         _ => {}
@@ -1257,15 +1426,17 @@ fn probe_batch_into_chunks_with_scratch(
     macro_rules! flush_pairs {
         () => {
             if !out_l.is_empty() {
-                let b = materialize_join_chunk(
-                    probe_batch,
-                    &out_l,
-                    store,
-                    &out_r,
-                    *seq_counter,
-                    budget,
-                )?;
-                *seq_counter += 1;
+                let b = if table.has_inline_payload() {
+                    attach_right_cols(
+                        probe_batch,
+                        &out_l,
+                        false,
+                        table.gather_inline_optional_cols(&out_r),
+                        0,
+                    )
+                } else {
+                    materialize_join_chunk(probe_batch, &out_l, store, &out_r, 0, budget)?
+                };
                 out_batches.push_back(b);
                 out_l.clear();
                 out_r.clear();
@@ -1303,9 +1474,6 @@ fn probe_batch_into_chunks_with_scratch(
         }
     }
     flush_pairs!();
-    if let Some(buf) = amq_sel_taken {
-        scratch.amq_sel = buf;
-    }
     Ok(())
 }
 
@@ -1345,15 +1513,11 @@ pub(crate) fn build_null_left_batch(
     budget: Option<&Arc<dyn BudgetAccount>>,
 ) -> Result<OwnedBatch, EngineError> {
     let n = right_rids.len();
-    let mut out = VectorBatch {
-        columns: Vec::with_capacity(left_schema.len() + right_store.schema().len()),
-        sel: None,
-        raw_len: n,
+    let mut out = VectorBatch::dense(
+        Vec::with_capacity(left_schema.len() + right_store.schema().len()),
+        n,
         batch_seq,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    };
+    );
     append_null_cols(&mut out, left_schema);
     out.columns.extend(
         right_store
@@ -1399,6 +1563,8 @@ impl HashJoinBuildSink {
 struct BuildWorker {
     batches: Vec<OwnedBatch>,
     res: MemoryReservation,
+    track_i64_key_col: Option<usize>,
+    stats: BuildKeyStats,
 }
 
 impl WorkerSink for BuildWorker {
@@ -1425,6 +1591,7 @@ impl WorkerSink for BuildWorker {
         if !batch.is_empty() {
             self.res
                 .track_add(super::super::budget::estimate_batch_untracked_bytes(&batch))?;
+            self.stats.record_batch(&batch, self.track_i64_key_col);
             self.batches.push(batch);
         }
         Ok(false)
@@ -1461,12 +1628,14 @@ impl PipelineSink for HashJoinBuildSink {
 
     fn new_worker(
         &self,
-        _schema: &[LogicalType],
+        schema: &[LogicalType],
         ctx: &SinkContext<'_>,
     ) -> Result<Box<dyn WorkerSink>, EngineError> {
         Ok(Box::new(BuildWorker {
             batches: Vec::new(),
             res: ctx.budget.register_pinned_reservation(),
+            track_i64_key_col: track_i64_key_col(&self.spec, schema),
+            stats: BuildKeyStats::empty(),
         }))
     }
 
@@ -1483,53 +1652,39 @@ impl PipelineSink for HashJoinBuildSink {
             return Err(EngineError::Cancelled);
         }
         let flat_schema: Vec<LogicalType> = schema.iter().map(unwrap_dict_type).collect();
-        let mut pinned_res = ctx.budget.register_pinned_reservation();
-
         let mut all_batches = Vec::new();
+        let mut merged_stats = BuildKeyStats::empty();
+        let mut has_i64_stats = false;
         for w in workers {
             if let Ok(bw) = w.into_any().downcast::<BuildWorker>() {
+                has_i64_stats |= bw.track_i64_key_col.is_some();
+                merged_stats.merge(bw.stats);
                 all_batches.extend(bw.batches);
                 drop(bw.res);
             }
         }
         all_batches.sort_by_key(VectorBatch::seq);
         let refs: Vec<&VectorBatch<'_>> = all_batches.iter().collect();
-        let store = RowBlockStore::from_batches_parallel(
-            RowLayout::new(&flat_schema),
-            &refs,
-            Some(exec),
-            Some(cancel),
-            |bytes| pinned_res.set_usage(bytes),
-        )?;
-        drop(all_batches);
-
-        let allow_df = matches!(
-            self.spec.kind,
-            JoinKind::Inner | JoinKind::Right | JoinKind::Semi
-        ) && !self.spec.key_null_eq(0);
+        let allow_df = allows_dynamic_filter(&self.spec);
         let want_df =
             allow_df && (self.spec.dynamic_filter.enabled || self.dyn_filter_slot.is_some());
-        let (table, df_opt) =
-            JoinHashTable::build(&store, &self.spec, ctx.hash_seed, want_df, Some(exec))?;
-        pinned_res.set_usage(
-            store
-                .estimated_bytes()
-                .saturating_add(table.index_memory_bytes()),
+        let (art, df_arc) = JoinBuildArtifact::build_from_batch_refs(
+            &refs,
+            flat_schema,
+            &self.spec,
+            ctx.hash_seed,
+            want_df,
+            has_i64_stats.then_some(&merged_stats),
+            ctx.budget.register_pinned_reservation(),
+            Some(exec),
+            Some(cancel),
+            allow_df && self.dyn_filter_slot.is_some(),
         )?;
-
-        let df_arc = df_opt.map(Arc::new);
+        drop(all_batches);
         if allow_df && let (Some(slot), Some(df)) = (&self.dyn_filter_slot, &df_arc) {
             slot.publish_filters(vec![Arc::clone(df)]);
         }
-        Ok(Some(StageArtifact::Custom(Arc::new(JoinBuildArtifact {
-            store,
-            table,
-            spec: self.spec.clone(),
-            build_schema: flat_schema,
-            dynamic_filter: df_arc,
-            left_delim: (self.spec.kind == JoinKind::LeftDelim).then(|| SyncLock::new(None)),
-            _pinned_res: pinned_res,
-        }))))
+        Ok(Some(StageArtifact::Custom(Arc::new(art))))
     }
 }
 
@@ -1540,7 +1695,8 @@ pub struct HashJoinProbeOp {
     gate: SelectivityGate,
     scratch: ProbeScratch,
     queued: VecDeque<OwnedBatch>,
-    next_seq: u64,
+    last_seq: Option<u64>,
+    next_sub_seq: u32,
     budget: Option<Arc<dyn BudgetAccount>>,
 }
 
@@ -1554,7 +1710,8 @@ impl HashJoinProbeOp {
             gate: SelectivityGate::new(),
             scratch: ProbeScratch::default(),
             queued: VecDeque::new(),
-            next_seq: 0,
+            last_seq: None,
+            next_sub_seq: 0,
             budget: None,
         }
     }
@@ -1565,6 +1722,34 @@ impl HashJoinProbeOp {
     pub fn with_budget(mut self, budget: Arc<dyn BudgetAccount>) -> Self {
         self.budget = Some(budget);
         self
+    }
+
+    fn probe_input(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
+        let mut sub_seq = if self.last_seq == Some(batch.batch_seq) {
+            batch.batch_sub_seq.max(self.next_sub_seq)
+        } else {
+            self.last_seq = Some(batch.batch_seq);
+            batch.batch_sub_seq
+        };
+        probe_batch_into_chunks_with_scratch(
+            &self.artifact,
+            batch,
+            &mut self.gate,
+            &mut sub_seq,
+            self.budget.as_ref(),
+            &mut self.scratch,
+            &mut self.queued,
+        )?;
+        self.next_sub_seq = sub_seq;
+        Ok(())
+    }
+    fn pop_status(&mut self, output: &mut Option<OwnedBatch>) -> OpStatus {
+        *output = self.queued.pop_front();
+        if self.queued.is_empty() {
+            OpStatus::NeedMoreInput
+        } else {
+            OpStatus::HaveMoreOutput
+        }
     }
 }
 
@@ -1580,23 +1765,10 @@ impl PushOperator for HashJoinProbeOp {
         output: &mut Option<OwnedBatch>,
         _cancel: &dyn CancelToken,
     ) -> Option<Result<OpStatus, EngineError>> {
-        if let Err(e) = probe_batch_into_chunks_with_scratch(
-            &self.artifact,
-            batch,
-            &mut self.gate,
-            &mut self.next_seq,
-            self.budget.as_ref(),
-            &mut self.scratch,
-            &mut self.queued,
-        ) {
+        if let Err(e) = self.probe_input(batch) {
             return Some(Err(e));
         }
-        *output = self.queued.pop_front();
-        Some(Ok(if self.queued.is_empty() {
-            OpStatus::NeedMoreInput
-        } else {
-            OpStatus::HaveMoreOutput
-        }))
+        Some(Ok(self.pop_status(output)))
     }
 
     fn execute(
@@ -1605,22 +1777,9 @@ impl PushOperator for HashJoinProbeOp {
         output: &mut Option<OwnedBatch>,
     ) -> Result<OpStatus, EngineError> {
         if let Some(batch) = input {
-            probe_batch_into_chunks_with_scratch(
-                &self.artifact,
-                &batch,
-                &mut self.gate,
-                &mut self.next_seq,
-                self.budget.as_ref(),
-                &mut self.scratch,
-                &mut self.queued,
-            )?;
+            self.probe_input(&batch)?;
         }
-        *output = self.queued.pop_front();
-        Ok(if self.queued.is_empty() {
-            OpStatus::NeedMoreInput
-        } else {
-            OpStatus::HaveMoreOutput
-        })
+        Ok(self.pop_status(output))
     }
 
     fn finish(&mut self, output: &mut Option<OwnedBatch>) -> Result<OpStatus, EngineError> {
@@ -1710,9 +1869,13 @@ impl MorselSource<'static> for HashJoinRightEmitSource {
         rids: &mut Self::WorkerState,
         out: &mut VectorBatch<'static>,
         cancel: &dyn CancelToken,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<bool, crate::model::SourceError> {
         if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
+            return Err(crate::model::SourceError::new(
+                "hash_join",
+                crate::model::SourceErrorKind::Cancelled,
+                "join cancelled",
+            ));
         }
         let Some(chunk_idx) = morsel.take() else {
             return Ok(false);
@@ -1735,7 +1898,19 @@ impl MorselSource<'static> for HashJoinRightEmitSource {
             rids,
             chunk_idx as u64,
             self.budget.as_ref(),
-        )?;
+        )
+        .map_err(|e| {
+            crate::model::SourceError::new(
+                "hash_join",
+                match e {
+                    EngineError::OutOfMemory => crate::model::SourceErrorKind::OutOfMemory,
+                    EngineError::Cancelled => crate::model::SourceErrorKind::Cancelled,
+                    EngineError::Io(io) => crate::model::SourceErrorKind::Io(io),
+                    _ => crate::model::SourceErrorKind::Corrupt,
+                },
+                alloc::format!("{e}"),
+            )
+        })?;
         Ok(true)
     }
 }

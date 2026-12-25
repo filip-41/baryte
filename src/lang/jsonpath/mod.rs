@@ -16,6 +16,18 @@ use crate::lang::{CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, hex_n
 
 const MAX_SAFE_INT: i64 = (1i64 << 53) - 1;
 
+fn wrap_json_step(desc: bool, test: NodeTest) -> NavOp {
+    let s = NavOp::Step {
+        axis: NavAxis::Child,
+        test,
+    };
+    if desc {
+        NavOp::DescendantApply(vec![NavPlan::with_ops(NavDialect::JsonPath, vec![s])])
+    } else {
+        s
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExprType {
     Value,
@@ -129,32 +141,10 @@ impl<'a> Parser<'a> {
                         Some(b'*') => {
                             self.pos += 1;
                             singular = false;
-                            let s = NavOp::Step {
-                                axis: NavAxis::Child,
-                                test: NodeTest::Any,
-                            };
-                            ops.push(if desc {
-                                NavOp::DescendantApply(vec![NavPlan::with_ops(
-                                    NavDialect::JsonPath,
-                                    vec![s],
-                                )])
-                            } else {
-                                s
-                            });
+                            ops.push(wrap_json_step(desc, NodeTest::Any));
                         }
                         Some(_) => {
-                            let s = NavOp::Step {
-                                axis: NavAxis::Child,
-                                test: NodeTest::key(self.parse_shorthand()?),
-                            };
-                            ops.push(if desc {
-                                NavOp::DescendantApply(vec![NavPlan::with_ops(
-                                    NavDialect::JsonPath,
-                                    vec![s],
-                                )])
-                            } else {
-                                s
-                            });
+                            ops.push(wrap_json_step(desc, NodeTest::key(self.parse_shorthand()?)))
                         }
                         None => {
                             self.depth -= 1;
@@ -615,39 +605,21 @@ impl<'a> Parser<'a> {
     fn try_cmp_op(&mut self) -> Option<NavCmpOp> {
         let saved = self.pos;
         self.skip_s();
-        let op = match self.bytes.get(self.pos..self.pos + 2) {
-            Some(b"==") => {
-                self.pos += 2;
-                Some(NavCmpOp::Eq)
+        for &(tok, op) in &[
+            (b"==".as_slice(), NavCmpOp::Eq),
+            (b"!=", NavCmpOp::Ne),
+            (b"<=", NavCmpOp::Le),
+            (b">=", NavCmpOp::Ge),
+            (b"<", NavCmpOp::Lt),
+            (b">", NavCmpOp::Gt),
+        ] {
+            if self.bytes[self.pos..].starts_with(tok) {
+                self.pos += tok.len();
+                return Some(op);
             }
-            Some(b"!=") => {
-                self.pos += 2;
-                Some(NavCmpOp::Ne)
-            }
-            Some(b"<=") => {
-                self.pos += 2;
-                Some(NavCmpOp::Le)
-            }
-            Some(b">=") => {
-                self.pos += 2;
-                Some(NavCmpOp::Ge)
-            }
-            _ => match self.peek() {
-                Some(b'<') => {
-                    self.pos += 1;
-                    Some(NavCmpOp::Lt)
-                }
-                Some(b'>') => {
-                    self.pos += 1;
-                    Some(NavCmpOp::Gt)
-                }
-                _ => None,
-            },
-        };
-        if op.is_none() {
-            self.pos = saved;
         }
-        op
+        self.pos = saved;
+        None
     }
 
     fn starts_kw_literal(&self) -> bool {

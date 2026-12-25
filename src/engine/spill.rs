@@ -182,19 +182,16 @@ impl BufferedSpillWriter {
     pub fn write_u8(&mut self, v: u8) -> Result<(), EngineError> {
         self.write_all(&[v])
     }
-
     /// Writes a little-endian `u16`.
     #[inline]
     pub fn write_u16(&mut self, v: u16) -> Result<(), EngineError> {
         self.write_all(&v.to_le_bytes())
     }
-
     /// Writes a little-endian `u32`.
     #[inline]
     pub fn write_u32(&mut self, v: u32) -> Result<(), EngineError> {
         self.write_all(&v.to_le_bytes())
     }
-
     /// Writes a little-endian `u64`.
     #[inline]
     pub fn write_u64(&mut self, v: u64) -> Result<(), EngineError> {
@@ -205,6 +202,19 @@ impl BufferedSpillWriter {
     pub(crate) fn write_len_bytes(&mut self, bytes: &[u8]) -> Result<(), EngineError> {
         self.write_u32(to_u32(bytes.len())?)?;
         self.write_all(bytes)
+    }
+
+    #[inline]
+    fn write_le_slice<T: Copy, const N: usize>(
+        &mut self,
+        vals: &[T],
+        to_le: fn(T) -> [u8; N],
+    ) -> Result<(), EngineError> {
+        self.write_u32(to_u32(vals.len())?)?;
+        for &v in vals {
+            self.write_all(&to_le(v))?;
+        }
+        Ok(())
     }
 
     /// Flushes all buffered bytes to the underlying [`SpillFile`].
@@ -384,19 +394,16 @@ impl<'a> BufferedSpillReader<'a> {
         }
         Ok(self.read_arr::<1>()?[0])
     }
-
     /// Reads a little-endian `u16`.
     #[inline]
     pub fn read_u16(&mut self) -> Result<u16, EngineError> {
         Ok(u16::from_le_bytes(self.read_arr()?))
     }
-
     /// Reads a little-endian `u32`.
     #[inline]
     pub fn read_u32(&mut self) -> Result<u32, EngineError> {
         Ok(u32::from_le_bytes(self.read_arr()?))
     }
-
     /// Reads a little-endian `u64`.
     #[inline]
     pub fn read_u64(&mut self) -> Result<u64, EngineError> {
@@ -421,14 +428,22 @@ impl<'a> BufferedSpillReader<'a> {
     }
 
     #[inline]
-    fn read_time_unit(&mut self) -> Result<TimeUnit, EngineError> {
-        match self.read_u8()? {
-            0 => Ok(TimeUnit::Second),
-            1 => Ok(TimeUnit::Millisecond),
-            2 => Ok(TimeUnit::Microsecond),
-            3 => Ok(TimeUnit::Nanosecond),
-            _ => Err(invalid_io()),
+    fn read_le_vec<T, const N: usize>(
+        &mut self,
+        from_le: fn([u8; N]) -> T,
+    ) -> Result<Vec<T>, EngineError> {
+        let len = self.read_u32()? as usize;
+        ensure_valid!(len <= MAX_SPILL_ROWS);
+        let mut v = try_vec_checked::<T>(len, N, self.remaining())?;
+        for _ in 0..len {
+            v.push(from_le(self.read_arr::<N>()?));
         }
+        Ok(v)
+    }
+
+    #[inline]
+    fn read_time_unit(&mut self) -> Result<TimeUnit, EngineError> {
+        decode_time_unit(self.read_u8()?)
     }
 }
 
@@ -486,10 +501,7 @@ impl SpillBatchWriter {
             None => self.writer.write_u8(0)?,
             Some(sel) => {
                 self.writer.write_u8(1)?;
-                self.writer.write_u32(to_u32(sel.len())?)?;
-                for &idx in sel {
-                    self.writer.write_u32(idx)?;
-                }
+                self.writer.write_le_slice(sel, u32::to_le_bytes)?;
             }
         }
 
@@ -610,13 +622,8 @@ impl<'a> SpillBatchReader<'a> {
         let sel = match self.reader.read_u8()? {
             0 => None,
             1 => {
-                let sel_len = self.reader.read_u32()? as usize;
-                let mut v = try_vec_checked::<u32>(sel_len, 4, self.reader.remaining())?;
-                for _ in 0..sel_len {
-                    let idx = self.reader.read_u32()?;
-                    ensure_valid!((idx as usize) < raw_len);
-                    v.push(idx);
-                }
+                let v = self.reader.read_le_vec(u32::from_le_bytes)?;
+                ensure_valid!(v.iter().all(|&idx| (idx as usize) < raw_len));
                 Some(v)
             }
             _ => return Err(invalid_io()),
@@ -690,99 +697,81 @@ fn read_buffer_list(
     Ok(out)
 }
 
-fn write_logical_type(w: &mut BufferedSpillWriter, ty: &LogicalType) -> Result<(), EngineError> {
-    match ty {
-        LogicalType::Null => w.write_u8(0),
-        LogicalType::Bool => w.write_u8(1),
-        LogicalType::Int32 => w.write_u8(2),
-        LogicalType::Int64 => w.write_u8(3),
-        LogicalType::Float64 => w.write_u8(4),
-        LogicalType::Decimal { precision, scale } => {
-            w.write_u8(5)?;
-            w.write_u8(*precision)?;
-            w.write_u8(*scale as u8)
-        }
-        LogicalType::Date32 => w.write_u8(6),
-        LogicalType::Timestamp64 { unit, tz_id } => {
-            w.write_u8(7)?;
-            w.write_u8(*unit as u8)?;
-            w.write_u16(*tz_id)
-        }
-        LogicalType::Utf8 => w.write_u8(8),
-        LogicalType::Binary => w.write_u8(9),
-        LogicalType::Dict {
-            key_bits,
-            value_type,
-        } => {
-            w.write_u8(10)?;
-            w.write_u8(*key_bits)?;
-            write_logical_type(w, value_type)
-        }
-        LogicalType::Variant => w.write_u8(11),
-        LogicalType::UInt64 => w.write_u8(12),
-        LogicalType::Struct(fields) => {
-            w.write_u8(13)?;
-            w.write_u32(to_u32(fields.len())?)?;
-            for (name, fty) in fields.iter() {
-                w.write_len_bytes(name.as_bytes())?;
-                write_logical_type(w, fty)?;
+macro_rules! simple_logical_tags {
+    ($($tag:literal => $var:ident),+ $(,)?) => {
+        fn write_logical_type(w: &mut BufferedSpillWriter, ty: &LogicalType) -> Result<(), EngineError> {
+            match ty {
+                $(LogicalType::$var => w.write_u8($tag),)+
+                LogicalType::Decimal { precision, scale } => {
+                    w.write_all(&[5, *precision, *scale as u8])
+                }
+                LogicalType::Timestamp64 { unit, tz_id } => {
+                    w.write_all(&[7, *unit as u8])?;
+                    w.write_u16(*tz_id)
+                }
+                LogicalType::Dict { key_bits, value_type } => {
+                    w.write_all(&[10, *key_bits])?;
+                    write_logical_type(w, value_type)
+                }
+                LogicalType::Struct(fields) => {
+                    w.write_u8(13)?;
+                    w.write_u32(to_u32(fields.len())?)?;
+                    for (name, fty) in fields.iter() {
+                        w.write_len_bytes(name.as_bytes())?;
+                        write_logical_type(w, fty)?;
+                    }
+                    Ok(())
+                }
+                LogicalType::List(elem) => {
+                    w.write_u8(14)?;
+                    write_logical_type(w, elem)
+                }
             }
-            Ok(())
         }
-        LogicalType::List(elem) => {
-            w.write_u8(14)?;
-            write_logical_type(w, elem)
+
+        fn read_logical_type_depth(
+            r: &mut BufferedSpillReader<'_>,
+            depth: usize,
+        ) -> Result<LogicalType, EngineError> {
+            ensure_valid!(depth <= MAX_NEST_DEPTH);
+            match r.read_u8()? {
+                $($tag => Ok(LogicalType::$var),)+
+                5 => Ok(LogicalType::Decimal {
+                    precision: r.read_u8()?,
+                    scale: r.read_u8()? as i8,
+                }),
+                7 => Ok(LogicalType::Timestamp64 {
+                    unit: r.read_time_unit()?,
+                    tz_id: r.read_u16()?,
+                }),
+                10 => Ok(LogicalType::Dict {
+                    key_bits: r.read_u8()?,
+                    value_type: Box::new(read_logical_type_depth(r, depth + 1)?),
+                }),
+                13 => {
+                    let n = r.read_u32()? as usize;
+                    ensure_valid!(n <= MAX_SPILL_COLS);
+                    let mut fields =
+                        try_vec_checked::<(Box<str>, LogicalType)>(n, 5, r.remaining())?;
+                    for _ in 0..n {
+                        fields.push((r.read_boxed_str()?, read_logical_type_depth(r, depth + 1)?));
+                    }
+                    Ok(LogicalType::Struct(Arc::from(fields)))
+                }
+                14 => Ok(LogicalType::List(Box::new(read_logical_type_depth(
+                    r,
+                    depth + 1,
+                )?))),
+                _ => Err(invalid_io()),
+            }
         }
-    }
+    };
 }
 
-fn read_logical_type_depth(
-    r: &mut BufferedSpillReader<'_>,
-    depth: usize,
-) -> Result<LogicalType, EngineError> {
-    ensure_valid!(depth <= MAX_NEST_DEPTH);
-    match r.read_u8()? {
-        0 => Ok(LogicalType::Null),
-        1 => Ok(LogicalType::Bool),
-        2 => Ok(LogicalType::Int32),
-        3 => Ok(LogicalType::Int64),
-        4 => Ok(LogicalType::Float64),
-        5 => Ok(LogicalType::Decimal {
-            precision: r.read_u8()?,
-            scale: r.read_u8()? as i8,
-        }),
-        6 => Ok(LogicalType::Date32),
-        7 => Ok(LogicalType::Timestamp64 {
-            unit: r.read_time_unit()?,
-            tz_id: r.read_u16()?,
-        }),
-        8 => Ok(LogicalType::Utf8),
-        9 => Ok(LogicalType::Binary),
-        10 => Ok(LogicalType::Dict {
-            key_bits: r.read_u8()?,
-            value_type: Box::new(read_logical_type_depth(r, depth + 1)?),
-        }),
-        11 => Ok(LogicalType::Variant),
-        12 => Ok(LogicalType::UInt64),
-        13 => {
-            let n = r.read_u32()? as usize;
-            ensure_valid!(n <= MAX_SPILL_COLS);
-            let mut fields = Vec::with_capacity(n);
-            for _ in 0..n {
-                let name = String::from_utf8(r.read_len_bytes()?)
-                    .map_err(|_| invalid_io())?
-                    .into_boxed_str();
-                fields.push((name, read_logical_type_depth(r, depth + 1)?));
-            }
-            Ok(LogicalType::Struct(Arc::from(fields)))
-        }
-        14 => Ok(LogicalType::List(Box::new(read_logical_type_depth(
-            r,
-            depth + 1,
-        )?))),
-        _ => Err(invalid_io()),
-    }
-}
+simple_logical_tags!(
+    0 => Null, 1 => Bool, 2 => Int32, 3 => Int64, 4 => Float64,
+    6 => Date32, 8 => Utf8, 9 => Binary, 11 => Variant, 12 => UInt64,
+);
 
 fn write_bitmap(
     w: &mut BufferedSpillWriter,
@@ -793,12 +782,7 @@ fn write_bitmap(
         Some(b) => {
             w.write_u8(1)?;
             w.write_u32(to_u32(b.len())?)?;
-            let words = b.words();
-            w.write_u32(to_u32(words.len())?)?;
-            for &word in words {
-                w.write_u64(word)?;
-            }
-            Ok(())
+            w.write_le_slice(b.words(), u64::to_le_bytes)
         }
     }
 }
@@ -811,16 +795,9 @@ fn read_bitmap(
         0 => Ok(None),
         1 => {
             let len = r.read_u32()? as usize;
-            let n_words = r.read_u32()? as usize;
-            ensure_valid!(
-                len <= MAX_SPILL_ROWS
-                    && expected_len.is_none_or(|exp| len == exp)
-                    && n_words >= len.div_ceil(64)
-            );
-            let mut words = try_vec_checked::<u64>(n_words, 8, r.remaining())?;
-            for _ in 0..n_words {
-                words.push(r.read_u64()?);
-            }
+            ensure_valid!(len <= MAX_SPILL_ROWS && expected_len.is_none_or(|exp| len == exp));
+            let words = r.read_le_vec(u64::from_le_bytes)?;
+            ensure_valid!(words.len() >= len.div_ceil(64));
             Ok(Some(ValidityBitmap::from_words(words, len)))
         }
         _ => Err(invalid_io()),
@@ -828,6 +805,7 @@ fn read_bitmap(
 }
 
 trait ScalarSource {
+    fn remaining(&self) -> u64;
     fn read_bytes(&mut self, dst: &mut [u8]) -> Result<(), EngineError>;
     fn read_len_bytes(&mut self) -> Result<Vec<u8>, EngineError>;
     #[inline]
@@ -842,9 +820,19 @@ trait ScalarSource {
         self.read_bytes(&mut b)?;
         Ok(b)
     }
+    #[inline]
+    fn read_boxed_str(&mut self) -> Result<Box<str>, EngineError> {
+        Ok(String::from_utf8(self.read_len_bytes()?)
+            .map_err(|_| invalid_io())?
+            .into_boxed_str())
+    }
 }
 
 impl ScalarSource for BufferedSpillReader<'_> {
+    #[inline]
+    fn remaining(&self) -> u64 {
+        BufferedSpillReader::remaining(self)
+    }
     #[inline]
     fn read_bytes(&mut self, dst: &mut [u8]) -> Result<(), EngineError> {
         self.read_exact(dst)
@@ -856,6 +844,10 @@ impl ScalarSource for BufferedSpillReader<'_> {
 }
 
 impl ScalarSource for &[u8] {
+    #[inline]
+    fn remaining(&self) -> u64 {
+        self.len() as u64
+    }
     #[inline]
     fn read_bytes(&mut self, dst: &mut [u8]) -> Result<(), EngineError> {
         ensure_valid!(dst.len() <= self.len());
@@ -884,86 +876,120 @@ pub(crate) fn write_scalar(
     w.write_all(&buf)
 }
 
-/// Encodes a [`ScalarValue`] directly into a reusable byte buffer without spill I/O wrappers.
-pub(crate) fn encode_scalar_into(out: &mut Vec<u8>, val: &ScalarValue) -> Result<(), EngineError> {
-    let push_len = |out: &mut Vec<u8>, b: &[u8]| -> Result<(), EngineError> {
-        out.extend_from_slice(&to_u32(b.len())?.to_le_bytes());
-        out.extend_from_slice(b);
-        Ok(())
-    };
-    match val {
-        ScalarValue::Null => out.push(0),
-        ScalarValue::Absent => out.push(1),
-        ScalarValue::Bool(b) => out.extend_from_slice(&[2, u8::from(*b)]),
-        ScalarValue::Int32(v) => {
-            out.push(3);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ScalarValue::Int64(v) => {
-            out.push(4);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ScalarValue::Int128(v) => {
-            out.push(5);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ScalarValue::Float64(v) => {
-            out.push(6);
-            out.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        ScalarValue::Utf8(s) => {
-            out.push(7);
-            push_len(out, s.as_bytes())?;
-        }
-        ScalarValue::Binary(b) => {
-            out.push(8);
-            push_len(out, b)?;
-        }
-        ScalarValue::Date32(d) => {
-            out.push(9);
-            out.extend_from_slice(&d.to_le_bytes());
-        }
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-            out.push(10);
-            out.extend_from_slice(&ticks.to_le_bytes());
-            out.extend_from_slice(&tz_id.to_le_bytes());
-            out.push(*unit as u8);
-        }
-        ScalarValue::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => {
-            out.push(11);
-            out.extend_from_slice(&value.to_le_bytes());
-            out.extend_from_slice(&[*precision, *scale as u8]);
-        }
-        ScalarValue::Variant(b) => {
-            out.push(12);
-            push_len(out, b)?;
-        }
-        ScalarValue::UInt64(v) => {
-            out.push(13);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ScalarValue::Struct(fields) => {
-            out.push(14);
-            out.extend_from_slice(&to_u32(fields.len())?.to_le_bytes());
-            for (n, v) in fields {
-                push_len(out, n.as_bytes())?;
-                encode_scalar_into(out, v)?;
-            }
-        }
-        ScalarValue::List(items) => {
-            out.push(15);
-            out.extend_from_slice(&to_u32(items.len())?.to_le_bytes());
-            for it in items {
-                encode_scalar_into(out, it)?;
-            }
-        }
+#[inline]
+fn decode_time_unit(b: u8) -> Result<TimeUnit, EngineError> {
+    match b {
+        0 => Ok(TimeUnit::Second),
+        1 => Ok(TimeUnit::Millisecond),
+        2 => Ok(TimeUnit::Microsecond),
+        3 => Ok(TimeUnit::Nanosecond),
+        _ => Err(invalid_io()),
     }
-    Ok(())
 }
+
+macro_rules! prim_scalar_codec {
+    ($($tag:literal => $var:ident($ty:ty, $enc:expr, $dec:expr)),+ $(,)?) => {
+        /// Encodes a [`ScalarValue`] directly into a reusable byte buffer without spill I/O wrappers.
+        pub(crate) fn encode_scalar_into(out: &mut Vec<u8>, val: &ScalarValue) -> Result<(), EngineError> {
+            let push_len = |out: &mut Vec<u8>, b: &[u8]| -> Result<(), EngineError> {
+                out.extend_from_slice(&to_u32(b.len())?.to_le_bytes());
+                out.extend_from_slice(b);
+                Ok(())
+            };
+            match val {
+                $(ScalarValue::$var(v) => {
+                    out.push($tag);
+                    out.extend_from_slice(&($enc)(*v));
+                })+
+                ScalarValue::Null => out.push(0),
+                ScalarValue::Absent => out.push(1),
+                ScalarValue::Bool(b) => out.extend_from_slice(&[2, u8::from(*b)]),
+                ScalarValue::Utf8(s) => { out.push(7); push_len(out, s.as_bytes())?; }
+                ScalarValue::Binary(b) => { out.push(8); push_len(out, b)?; }
+                ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+                    out.push(10);
+                    out.extend_from_slice(&ticks.to_le_bytes());
+                    out.extend_from_slice(&tz_id.to_le_bytes());
+                    out.push(*unit as u8);
+                }
+                ScalarValue::Decimal128 { value, precision, scale } => {
+                    out.push(11);
+                    out.extend_from_slice(&value.to_le_bytes());
+                    out.extend_from_slice(&[*precision, *scale as u8]);
+                }
+                ScalarValue::Variant(b) => { out.push(12); push_len(out, b)?; }
+                ScalarValue::Struct(fields) => {
+                    out.push(14);
+                    out.extend_from_slice(&to_u32(fields.len())?.to_le_bytes());
+                    for (n, v) in fields {
+                        push_len(out, n.as_bytes())?;
+                        encode_scalar_into(out, v)?;
+                    }
+                }
+                ScalarValue::List(items) => {
+                    out.push(15);
+                    out.extend_from_slice(&to_u32(items.len())?.to_le_bytes());
+                    for it in items {
+                        encode_scalar_into(out, it)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn read_scalar_depth(r: &mut impl ScalarSource, depth: usize) -> Result<ScalarValue, EngineError> {
+            ensure_valid!(depth <= MAX_NEST_DEPTH);
+            match r.read_u8()? {
+                0 => Ok(ScalarValue::Null),
+                1 => Ok(ScalarValue::Absent),
+                2 => Ok(ScalarValue::Bool(r.read_u8()? != 0)),
+                $($tag => Ok(ScalarValue::$var(($dec)(r.read_arr()?))),)+
+                7 => String::from_utf8(r.read_len_bytes()?).map(ScalarValue::Utf8).map_err(|_| invalid_io()),
+                8 => Ok(ScalarValue::Binary(r.read_len_bytes()?)),
+                10 => Ok(ScalarValue::Timestamp64 {
+                    ticks: i64::from_le_bytes(r.read_arr()?),
+                    tz_id: u16::from_le_bytes(r.read_arr()?),
+                    unit: decode_time_unit(r.read_u8()?)?,
+                }),
+                11 => Ok(ScalarValue::Decimal128 {
+                    value: i128::from_le_bytes(r.read_arr()?),
+                    precision: r.read_u8()?,
+                    scale: r.read_u8()? as i8,
+                }),
+                12 => Ok(ScalarValue::Variant(r.read_len_bytes()?)),
+                14 => {
+                    let n = u32::from_le_bytes(r.read_arr()?) as usize;
+                    ensure_valid!(n <= MAX_SPILL_COLS);
+                    let mut fields =
+                        try_vec_checked::<(Box<str>, ScalarValue)>(n, 5, r.remaining())?;
+                    for _ in 0..n {
+                        fields.push((r.read_boxed_str()?, read_scalar_depth(r, depth + 1)?));
+                    }
+                    Ok(ScalarValue::Struct(fields))
+                }
+                15 => {
+                    let n = u32::from_le_bytes(r.read_arr()?) as usize;
+                    ensure_valid!(n <= MAX_SPILL_ROWS);
+                    let mut items = try_vec_checked::<ScalarValue>(n, 1, r.remaining())?;
+                    for _ in 0..n {
+                        items.push(read_scalar_depth(r, depth + 1)?);
+                    }
+                    Ok(ScalarValue::List(items))
+                }
+                _ => Err(invalid_io()),
+            }
+        }
+    };
+}
+
+prim_scalar_codec!(
+    3 => Int32(i32, i32::to_le_bytes, i32::from_le_bytes),
+    4 => Int64(i64, i64::to_le_bytes, i64::from_le_bytes),
+    5 => Int128(i128, i128::to_le_bytes, i128::from_le_bytes),
+    6 => Float64(f64, |v: f64| v.to_bits().to_le_bytes(), |b| f64::from_bits(u64::from_le_bytes(b))),
+    9 => Date32(i32, i32::to_le_bytes, i32::from_le_bytes),
+    13 => UInt64(u64, u64::to_le_bytes, u64::from_le_bytes),
+);
 
 /// Decodes a [`ScalarValue`] from a [`BufferedSpillReader`].
 pub(crate) fn read_scalar(r: &mut BufferedSpillReader<'_>) -> Result<ScalarValue, EngineError> {
@@ -975,70 +1001,12 @@ pub(crate) fn decode_scalar_slice(mut bytes: &[u8]) -> Result<ScalarValue, Engin
     read_scalar_depth(&mut bytes, 0)
 }
 
-fn read_scalar_depth(r: &mut impl ScalarSource, depth: usize) -> Result<ScalarValue, EngineError> {
-    ensure_valid!(depth <= MAX_NEST_DEPTH);
-    match r.read_u8()? {
-        0 => Ok(ScalarValue::Null),
-        1 => Ok(ScalarValue::Absent),
-        2 => Ok(ScalarValue::Bool(r.read_u8()? != 0)),
-        3 => Ok(ScalarValue::Int32(i32::from_le_bytes(r.read_arr()?))),
-        4 => Ok(ScalarValue::Int64(i64::from_le_bytes(r.read_arr()?))),
-        5 => Ok(ScalarValue::Int128(i128::from_le_bytes(r.read_arr()?))),
-        6 => Ok(ScalarValue::Float64(f64::from_bits(u64::from_le_bytes(
-            r.read_arr()?,
-        )))),
-        7 => String::from_utf8(r.read_len_bytes()?)
-            .map(ScalarValue::Utf8)
-            .map_err(|_| invalid_io()),
-        8 => Ok(ScalarValue::Binary(r.read_len_bytes()?)),
-        9 => Ok(ScalarValue::Date32(i32::from_le_bytes(r.read_arr()?))),
-        10 => Ok(ScalarValue::Timestamp64 {
-            ticks: i64::from_le_bytes(r.read_arr()?),
-            tz_id: u16::from_le_bytes(r.read_arr()?),
-            unit: match r.read_u8()? {
-                0 => TimeUnit::Second,
-                1 => TimeUnit::Millisecond,
-                2 => TimeUnit::Microsecond,
-                3 => TimeUnit::Nanosecond,
-                _ => return Err(invalid_io()),
-            },
-        }),
-        11 => Ok(ScalarValue::Decimal128 {
-            value: i128::from_le_bytes(r.read_arr()?),
-            precision: r.read_u8()?,
-            scale: r.read_u8()? as i8,
-        }),
-        12 => Ok(ScalarValue::Variant(r.read_len_bytes()?)),
-        13 => Ok(ScalarValue::UInt64(u64::from_le_bytes(r.read_arr()?))),
-        14 => {
-            let n = u32::from_le_bytes(r.read_arr()?) as usize;
-            ensure_valid!(n <= MAX_SPILL_COLS);
-            let mut fields = Vec::with_capacity(n);
-            for _ in 0..n {
-                let name = String::from_utf8(r.read_len_bytes()?)
-                    .map_err(|_| invalid_io())?
-                    .into_boxed_str();
-                fields.push((name, read_scalar_depth(r, depth + 1)?));
-            }
-            Ok(ScalarValue::Struct(fields))
-        }
-        15 => {
-            let n = u32::from_le_bytes(r.read_arr()?) as usize;
-            ensure_valid!(n <= MAX_SPILL_ROWS);
-            let mut items = Vec::with_capacity(n);
-            for _ in 0..n {
-                items.push(read_scalar_depth(r, depth + 1)?);
-            }
-            Ok(ScalarValue::List(items))
-        }
-        _ => Err(invalid_io()),
-    }
-}
-
-fn write_string_views(
+fn write_views_with_bufs(
     w: &mut BufferedSpillWriter,
     views: &[StringView],
+    buffers: &BufferBackingList<'_>,
 ) -> Result<(), EngineError> {
+    write_buffer_list(w, buffers)?;
     w.write_u32(to_u32(views.len())?)?;
     for &sv in views {
         let (lo, hi) = sv.words_u64();
@@ -1064,226 +1032,191 @@ fn validate_string_view(
     Ok(sv)
 }
 
-fn read_string_views(
+fn read_views_with_bufs(
     r: &mut BufferedSpillReader<'_>,
-    buffers: &[BufferBacking<'static>],
-) -> Result<Vec<StringView>, EngineError> {
+    budget: Option<&Arc<dyn BudgetAccount>>,
+) -> Result<(Vec<StringView>, BufferBackingList<'static>), EngineError> {
+    let buffers = read_buffer_list(r, budget)?;
     let len = r.read_u32()? as usize;
     ensure_valid!(len <= MAX_SPILL_ROWS);
     let mut views = try_vec_checked::<StringView>(len, 16, r.remaining())?;
     for _ in 0..len {
         let (lo, hi) = (r.read_u64()?, r.read_u64()?);
-        views.push(validate_string_view(lo, hi, buffers)?);
+        views.push(validate_string_view(lo, hi, buffers.as_slice())?);
     }
-    Ok(views)
+    Ok((views, buffers))
 }
 
-fn write_column(w: &mut BufferedSpillWriter, col: &ColumnVector<'_>) -> Result<(), EngineError> {
-    write_logical_type(w, &col.logical_type)?;
-    write_bitmap(w, col.validity())?;
-    write_bitmap(w, col.absent())?;
-    macro_rules! write_le_slice {
-        ($tag:expr, $v:expr) => {{
-            w.write_u8($tag)?;
-            w.write_u32(to_u32($v.len())?)?;
-            for &x in $v {
-                w.write_all(&x.to_le_bytes())?;
-            }
-        }};
-    }
-    match &col.data {
-        ColumnData::FlatI32(v) => write_le_slice!(0, v),
-        ColumnData::FlatI64(v) => write_le_slice!(1, v),
-        ColumnData::FlatI128(v) => write_le_slice!(2, v),
-        ColumnData::FlatF64(v) => write_le_slice!(3, v),
-        ColumnData::FlatBool(v) => {
-            w.write_u8(4)?;
-            w.write_len_bytes(v)?;
-        }
-        ColumnData::StringView { views, buffers } => {
-            w.write_u8(5)?;
-            write_buffer_list(w, buffers)?;
-            write_string_views(w, views)?;
-        }
-        ColumnData::Constant { value, len } => {
-            w.write_u8(6)?;
-            w.write_u32(to_u32(*len)?)?;
-            write_scalar(w, value)?;
-        }
-        ColumnData::Dictionary { keys, values } => {
-            w.write_u8(7)?;
-            match keys {
-                DictKeys::U16(k) => write_le_slice!(16, k),
-                DictKeys::U32(k) => write_le_slice!(32, k),
-            }
-            write_column(w, values)?;
-        }
-        ColumnData::Variant(vc) => {
-            w.write_u8(8)?;
-            match &vc.metadata {
-                VariantMeta::Shared(m) => {
-                    w.write_u8(0)?;
-                    w.write_len_bytes(m)?;
+macro_rules! flat_col_codec {
+    ($($tag:literal => $var:ident($ty:ty)),+ $(,)?) => {
+        fn write_column(w: &mut BufferedSpillWriter, col: &ColumnVector<'_>) -> Result<(), EngineError> {
+            write_logical_type(w, &col.logical_type)?;
+            write_bitmap(w, col.validity())?;
+            write_bitmap(w, col.absent())?;
+            match &col.data {
+                $(ColumnData::$var(v) => {
+                    w.write_u8($tag)?;
+                    w.write_le_slice(v, <$ty>::to_le_bytes)?;
+                })+
+                ColumnData::FlatBool(v) => {
+                    w.write_u8(4)?;
+                    w.write_len_bytes(v)?;
                 }
-                VariantMeta::PerRow { views, buffers } => {
-                    w.write_u8(1)?;
-                    write_buffer_list(w, buffers)?;
-                    write_string_views(w, views)?;
+                ColumnData::StringView { views, buffers } => {
+                    w.write_u8(5)?;
+                    write_views_with_bufs(w, views, buffers)?;
                 }
-            }
-            write_buffer_list(w, &vc.buffers)?;
-            write_string_views(w, &vc.values)?;
-        }
-        ColumnData::FlatU64(v) => write_le_slice!(9, v),
-        ColumnData::Struct { fields, len } => {
-            w.write_u8(10)?;
-            w.write_u32(to_u32(*len)?)?;
-            w.write_u32(to_u32(fields.len())?)?;
-            for (name, fcol) in fields {
-                w.write_len_bytes(name.as_bytes())?;
-                write_column(w, fcol)?;
-            }
-        }
-        ColumnData::List { offsets, values } => {
-            write_le_slice!(11, offsets);
-            write_column(w, values)?;
-        }
-    }
-    Ok(())
-}
-
-fn read_column_depth(
-    r: &mut BufferedSpillReader<'_>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-    depth: usize,
-) -> Result<ColumnVector<'static>, EngineError> {
-    ensure_valid!(depth <= MAX_NEST_DEPTH);
-    let logical_type = read_logical_type_depth(r, 0)?;
-    let validity = read_bitmap(r, None)?;
-    let absent = read_bitmap(r, None)?.map(Box::new);
-    macro_rules! read_le_vec {
-        ($ty:ty, $n:literal) => {{
-            let len = r.read_u32()? as usize;
-            ensure_valid!(len <= MAX_SPILL_ROWS);
-            let mut v = try_vec_checked::<$ty>(len, $n, r.remaining())?;
-            for _ in 0..len {
-                v.push(<$ty>::from_le_bytes(r.read_arr::<$n>()?));
-            }
-            v
-        }};
-    }
-    let data = match r.read_u8()? {
-        0 => ColumnData::FlatI32(read_le_vec!(i32, 4)),
-        1 => ColumnData::FlatI64(read_le_vec!(i64, 8)),
-        2 => ColumnData::FlatI128(read_le_vec!(i128, 16)),
-        3 => ColumnData::FlatF64(read_le_vec!(f64, 8)),
-        4 => {
-            let len = r.read_u32()? as usize;
-            ensure_valid!(len <= MAX_SPILL_ROWS);
-            let bytes = r.read_vec(len)?;
-            ensure_valid!(bytes.iter().all(|&b| b <= 1));
-            ColumnData::FlatBool(bytes)
-        }
-        5 => {
-            let buffers = read_buffer_list(r, budget)?;
-            let views = read_string_views(r, buffers.as_slice())?;
-            ensure_valid!(
-                !matches!(logical_type, LogicalType::Utf8)
-                    || views.iter().enumerate().all(|(i, sv)| {
-                        validity
-                            .as_ref()
-                            .is_some_and(|bm| i >= bm.len() || !bm.is_valid(i))
-                            || core::str::from_utf8(sv.as_bytes(buffers.as_slice())).is_ok()
-                    })
-            );
-            ColumnData::StringView { views, buffers }
-        }
-        6 => {
-            let len = r.read_u32()? as usize;
-            ensure_valid!(len <= MAX_SPILL_ROWS);
-            ColumnData::Constant {
-                value: read_scalar(r)?,
-                len,
-            }
-        }
-        7 => {
-            let keys = match r.read_u8()? {
-                16 => DictKeys::U16(read_le_vec!(u16, 2)),
-                32 => DictKeys::U32(read_le_vec!(u32, 4)),
-                _ => return Err(invalid_io()),
-            };
-            let values = Arc::new(read_column_depth(r, budget, depth + 1)?);
-            ensure_valid!((0..keys.len()).all(|i| keys.get(i) < values.len()));
-            ColumnData::Dictionary { keys, values }
-        }
-        8 => {
-            let meta = match r.read_u8()? {
-                0 => {
-                    let metadata = r.read_len_bytes()?;
-                    ensure_valid!(VariantMetadata::parse(&metadata).is_some());
-                    VariantMeta::from_shared(metadata)
+                ColumnData::Constant { value, len } => {
+                    w.write_u8(6)?;
+                    w.write_u32(to_u32(*len)?)?;
+                    write_scalar(w, value)?;
                 }
-                1 => {
-                    let mbufs = read_buffer_list(r, budget)?;
-                    let mviews = read_string_views(r, mbufs.as_slice())?;
-                    ensure_valid!(mviews.iter().all(|sv| {
-                        VariantMetadata::parse(sv.as_bytes(mbufs.as_slice())).is_some()
-                    }));
-                    VariantMeta::PerRow {
-                        views: mviews,
-                        buffers: mbufs,
+                ColumnData::Dictionary { keys, values } => {
+                    w.write_u8(7)?;
+                    match keys {
+                        DictKeys::U16(k) => { w.write_u8(16)?; w.write_le_slice(k, u16::to_le_bytes)?; }
+                        DictKeys::U32(k) => { w.write_u8(32)?; w.write_le_slice(k, u32::to_le_bytes)?; }
+                    }
+                    write_column(w, values)?;
+                }
+                ColumnData::Variant(vc) => {
+                    w.write_u8(8)?;
+                    match &vc.metadata {
+                        VariantMeta::Shared(m) => { w.write_u8(0)?; w.write_len_bytes(m)?; }
+                        VariantMeta::PerRow { views, buffers } => {
+                            w.write_u8(1)?;
+                            write_views_with_bufs(w, views, buffers)?;
+                        }
+                    }
+                    write_views_with_bufs(w, &vc.values, &vc.buffers)?;
+                }
+                ColumnData::Struct { fields, len } => {
+                    w.write_u8(10)?;
+                    w.write_u32(to_u32(*len)?)?;
+                    w.write_u32(to_u32(fields.len())?)?;
+                    for (name, fcol) in fields {
+                        w.write_len_bytes(name.as_bytes())?;
+                        write_column(w, fcol)?;
                     }
                 }
+                ColumnData::List { offsets, values } => {
+                    w.write_u8(11)?;
+                    w.write_le_slice(offsets, u32::to_le_bytes)?;
+                    write_column(w, values)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn read_column_depth(
+            r: &mut BufferedSpillReader<'_>,
+            budget: Option<&Arc<dyn BudgetAccount>>,
+            depth: usize,
+        ) -> Result<ColumnVector<'static>, EngineError> {
+            ensure_valid!(depth <= MAX_NEST_DEPTH);
+            let logical_type = read_logical_type_depth(r, 0)?;
+            let validity = read_bitmap(r, None)?;
+            let absent = read_bitmap(r, None)?.map(Box::new);
+            let data = match r.read_u8()? {
+                $($tag => ColumnData::$var(r.read_le_vec(<$ty>::from_le_bytes)?),)+
+                4 => {
+                    let len = r.read_u32()? as usize;
+                    ensure_valid!(len <= MAX_SPILL_ROWS);
+                    let bytes = r.read_vec(len)?;
+                    ensure_valid!(bytes.iter().all(|&b| b <= 1));
+                    ColumnData::FlatBool(bytes)
+                }
+                5 => {
+                    let (views, buffers) = read_views_with_bufs(r, budget)?;
+                    ensure_valid!(
+                        !matches!(logical_type, LogicalType::Utf8)
+                            || views.iter().enumerate().all(|(i, sv)| {
+                                validity
+                                    .as_ref()
+                                    .is_some_and(|bm| i >= bm.len() || !bm.is_valid(i))
+                                    || core::str::from_utf8(sv.as_bytes(buffers.as_slice())).is_ok()
+                            })
+                    );
+                    ColumnData::StringView { views, buffers }
+                }
+                6 => {
+                    let len = r.read_u32()? as usize;
+                    ensure_valid!(len <= MAX_SPILL_ROWS);
+                    ColumnData::Constant { value: read_scalar(r)?, len }
+                }
+                7 => {
+                    let keys = match r.read_u8()? {
+                        16 => DictKeys::U16(r.read_le_vec(u16::from_le_bytes)?),
+                        32 => DictKeys::U32(r.read_le_vec(u32::from_le_bytes)?),
+                        _ => return Err(invalid_io()),
+                    };
+                    let values = Arc::new(read_column_depth(r, budget, depth + 1)?);
+                    ensure_valid!((0..keys.len()).all(|i| keys.get(i) < values.len()));
+                    ColumnData::Dictionary { keys, values }
+                }
+                8 => {
+                    let meta = match r.read_u8()? {
+                        0 => {
+                            let metadata = r.read_len_bytes()?;
+                            ensure_valid!(VariantMetadata::parse(&metadata).is_some());
+                            VariantMeta::from_shared(metadata)
+                        }
+                        1 => {
+                            let (views, buffers) = read_views_with_bufs(r, budget)?;
+                            ensure_valid!(views.iter().all(|sv| {
+                                VariantMetadata::parse(sv.as_bytes(buffers.as_slice())).is_some()
+                            }));
+                            VariantMeta::PerRow { views, buffers }
+                        }
+                        _ => return Err(invalid_io()),
+                    };
+                    let (vviews, vbufs) = read_views_with_bufs(r, budget)?;
+                    if let VariantMeta::PerRow { views: ref mv, .. } = meta {
+                        ensure_valid!(mv.len() == vviews.len());
+                    }
+                    ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(meta, vviews, vbufs)))
+                }
+                10 => {
+                    let (len, n_fields) = (r.read_u32()? as usize, r.read_u32()? as usize);
+                    ensure_valid!(len <= MAX_SPILL_ROWS && n_fields <= MAX_SPILL_COLS);
+                    let mut fields =
+                        try_vec_checked::<(Box<str>, ColumnVector<'static>)>(n_fields, 8, r.remaining())?;
+                    for _ in 0..n_fields {
+                        let (name, fcol) = (r.read_boxed_str()?, read_column_depth(r, budget, depth + 1)?);
+                        ensure_valid!(fcol.len() == len);
+                        fields.push((name, fcol));
+                    }
+                    ColumnData::Struct { fields, len }
+                }
+                11 => {
+                    let offsets = r.read_le_vec(u32::from_le_bytes)?;
+                    ensure_valid!(!offsets.is_empty());
+                    let values = Box::new(read_column_depth(r, budget, depth + 1)?);
+                    ensure_valid!(
+                        offsets[0] == 0
+                            && offsets.windows(2).all(|w| w[0] <= w[1])
+                            && (*offsets.last().unwrap() as usize) <= values.len()
+                    );
+                    ColumnData::List { offsets, values }
+                }
                 _ => return Err(invalid_io()),
             };
-            let vbufs = read_buffer_list(r, budget)?;
-            let vviews = read_string_views(r, vbufs.as_slice())?;
-            if let VariantMeta::PerRow { views: ref mv, .. } = meta {
-                ensure_valid!(mv.len() == vviews.len());
-            }
-            ColumnData::Variant(Box::new(VariantColumn::from_meta_parts(
-                meta, vviews, vbufs,
-            )))
-        }
-        9 => ColumnData::FlatU64(read_le_vec!(u64, 8)),
-        10 => {
-            let len = r.read_u32()? as usize;
-            let n_fields = r.read_u32()? as usize;
-            ensure_valid!(len <= MAX_SPILL_ROWS && n_fields <= MAX_SPILL_COLS);
-            let mut fields = Vec::with_capacity(n_fields);
-            for _ in 0..n_fields {
-                let name = String::from_utf8(r.read_len_bytes()?)
-                    .map_err(|_| invalid_io())?
-                    .into_boxed_str();
-                let fcol = read_column_depth(r, budget, depth + 1)?;
-                ensure_valid!(fcol.len() == len);
-                fields.push((name, fcol));
-            }
-            ColumnData::Struct { fields, len }
-        }
-        11 => {
-            let offsets = read_le_vec!(u32, 4);
-            ensure_valid!(!offsets.is_empty());
-            let values = Box::new(read_column_depth(r, budget, depth + 1)?);
+            super::row_store::validate_column_type_parity(&logical_type, &data)?;
+            let mut col = ColumnVector::new(logical_type, data);
+            let col_len = col.len();
             ensure_valid!(
-                offsets[0] == 0
-                    && offsets.windows(2).all(|w| w[0] <= w[1])
-                    && (*offsets.last().unwrap() as usize) <= values.len()
+                validity.as_ref().is_none_or(|bm| bm.len() == col_len)
+                    && absent.as_ref().is_none_or(|ab| ab.len() == col_len)
             );
-            ColumnData::List { offsets, values }
+            col.set_validity_and_absent(validity, absent);
+            Ok(col)
         }
-        _ => return Err(invalid_io()),
     };
-    super::row_store::validate_column_type_parity(&logical_type, &data)?;
-    let mut col = ColumnVector::new(logical_type, data);
-    let col_len = col.len();
-    ensure_valid!(
-        validity.as_ref().is_none_or(|bm| bm.len() == col_len)
-            && absent.as_ref().is_none_or(|ab| ab.len() == col_len)
-    );
-    col.set_validity_and_absent(validity, absent);
-    Ok(col)
 }
+
+flat_col_codec!(
+    0 => FlatI32(i32), 1 => FlatI64(i64), 2 => FlatI128(i128), 3 => FlatF64(f64), 9 => FlatU64(u64),
+);
 
 /// Chooses a bounded per-reader spill block size for a `fanin`-way merge and reserves its
 /// aggregate buffer footprint against `pool`.
@@ -1759,5 +1692,17 @@ mod tests {
         assert!(res.used() >= 128 * 8);
         drop(res);
         assert_eq!(pool.used(), 0);
+
+        // Corrupt huge ScalarValue::List / Struct headers must fail with InvalidInput (never OOM).
+        let huge_list = [15u8, 0x00, 0x00, 0x00, 0x04]; // tag=List, n=67_108_864
+        assert_eq!(
+            decode_scalar_slice(&huge_list).unwrap_err(),
+            EngineError::Io(IoError::InvalidInput)
+        );
+        let huge_struct = [14u8, 0x00, 0x00, 0x01, 0x00]; // tag=Struct, n=65_536
+        assert_eq!(
+            decode_scalar_slice(&huge_struct).unwrap_err(),
+            EngineError::Io(IoError::InvalidInput)
+        );
     }
 }

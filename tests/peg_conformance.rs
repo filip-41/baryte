@@ -1145,7 +1145,7 @@ fn peg_phase2_diagnostics_consistency_and_packrat_mismatch_linear_time() {
 }
 
 #[test]
-fn grok_capture_validation_in_lex_regex_escapes_and_p2_limits() {
+fn grok_capture_validation_in_lex_regex_escapes_and_phase2_limits() {
     // 1. Grok capture name validation blocks regex injection.
     let mut reg = GrokRegistry::new();
     for bad in ["%{INT:bad-name}", "%{INT:1abc}", "%{INT:a>.*(?P<x}"] {

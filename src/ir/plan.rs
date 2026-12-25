@@ -33,44 +33,44 @@ pub enum AggOp {
     ApproxCountDistinct(usize),
     /// Approximate quantile `q` in `[0.0, 1.0]` via deterministic KLL sketch (`K = 200`).
     ApproxQuantile {
-        /// Zero-based source column index.
+        /// Source column index.
         col: usize,
-        /// Target quantile fraction in `[0.0, 1.0]`.
+        /// Target quantile in `[0.0, 1.0]`.
         q: f64,
     },
-    /// Approximate relative-error quantile `q` in `[0.0, 1.0]` with relative accuracy `alpha`
-    /// via bounded DDSketch.
+    /// Approximate relative-error quantile `q` via bounded DDSketch (`alpha > 0`).
     ApproxQuantileRel {
-        /// Zero-based source column index.
+        /// Source column index.
         col: usize,
-        /// Target quantile fraction in `[0.0, 1.0]`.
+        /// Target quantile in `[0.0, 1.0]`.
         q: f64,
-        /// Relative accuracy parameter (`alpha > 0`, e.g. `0.01`).
+        /// Relative accuracy parameter (`alpha > 0`).
         alpha: f64,
     },
     /// SQL `GROUPING(...)` bitmask column for `ROLLUP` / `CUBE` / `GROUPING SETS`.
-    ///
-    /// Bit `i` in `mask` selects `group_by[i]`; output bits are `1` when the corresponding column
-    /// is aggregated (NULL-padded) in the active grouping set and `0` when grouped.
     Grouping(u64),
+    /// SQL `GROUPING(arg_0, arg_1, ...)` with explicit argument order (positions in `group_by`).
+    GroupingOrdered {
+        /// Ordered zero-based positions in [`AggregateSpec::group_by`].
+        args: [u8; 22],
+        /// Number of active entries in `args`.
+        len: u8,
+    },
 }
 
-/// Specification for grouped, ungrouped, or multi-set (`ROLLUP`/`CUBE`/`GROUPING SETS`) hash
-/// aggregation.
+/// Specification for grouped, ungrouped, or multi-set (`ROLLUP`/`CUBE`/`GROUPING SETS`) hash aggregation.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AggregateSpec {
-    /// Zero-based group key column indices (empty for ungrouped global aggregation).
+    /// Zero-based group key column indices (empty for global aggregation).
     pub group_by: Vec<usize>,
-    /// Ordered list of aggregate operations to compute.
+    /// Ordered list of aggregate operations.
     pub aggs: Vec<AggOp>,
-    /// Optional grouping sets (each entry lists active column indices from [`Self::group_by`]).
-    ///
-    /// Empty means a single standard `group_by` set with zero overhead on normal queries.
+    /// Optional grouping sets (empty = single standard `group_by` set).
     pub grouping_sets: Vec<Vec<usize>>,
 }
 
 impl AggregateSpec {
-    /// Creates a standard single-set [`AggregateSpec`] with empty `grouping_sets`.
+    /// Creates a standard single-set [`AggregateSpec`].
     #[inline]
     #[must_use]
     pub const fn new(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
@@ -96,107 +96,92 @@ impl AggregateSpec {
         }
     }
 
-    /// Creates a `ROLLUP(group_by...)` specification emitting all `group_by.len() + 1` prefixes
-    /// from full detail down to the grand total `()`.
+    /// Creates a `ROLLUP(group_by...)` specification emitting all `group_by.len() + 1` prefixes.
     #[must_use]
     pub fn rollup(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
-        let mut sets = Vec::with_capacity(group_by.len() + 1);
-        for len in (0..=group_by.len()).rev() {
-            sets.push(group_by[..len].to_vec());
-        }
+        let grouping_sets = (0..=group_by.len())
+            .rev()
+            .map(|l| group_by[..l].to_vec())
+            .collect();
         Self {
             group_by,
             aggs,
-            grouping_sets: sets,
+            grouping_sets,
         }
     }
 
-    /// Creates a `CUBE(group_by...)` specification emitting all `2^k` subsets of `group_by`.
-    ///
-    /// # Panics
-    /// Panics if `group_by.len() > 20`.
+    /// Creates a `CUBE(group_by...)` specification emitting all `2^k` subsets (`k <= 20`).
     #[must_use]
     pub fn cube(group_by: Vec<usize>, aggs: Vec<AggOp>) -> Self {
         assert!(group_by.len() <= 20, "CUBE supports at most 20 columns");
         let n = group_by.len();
-        let total = 1usize << n;
-        let mut sets = Vec::with_capacity(total);
-        for mask in (0..total).rev() {
-            let mut s = Vec::new();
-            for (i, &col) in group_by.iter().enumerate() {
-                if (mask & (1usize << (n - 1 - i))) != 0 {
-                    s.push(col);
-                }
-            }
-            sets.push(s);
-        }
+        let grouping_sets = (0..(1usize << n))
+            .rev()
+            .map(|mask| {
+                group_by
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &c)| ((mask & (1usize << (n - 1 - i))) != 0).then_some(c))
+                    .collect()
+            })
+            .collect();
         Self {
             group_by,
             aggs,
-            grouping_sets: sets,
+            grouping_sets,
         }
     }
 }
 
-/// Relational join semantics supported by hash join and sort-merge join operators.
-///
-/// Throughout the engine, the **left** input is the probe side and the **right** input is the
-/// build side.
+/// Relational join semantics (`left` = probe, `right` = build).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum JoinKind {
-    /// Standard inner join emitting matching `(left, right)` pairs.
+    /// Standard inner join.
     Inner,
-    /// Left outer join preserving unmatched left rows with NULL-padded right columns.
+    /// Left outer join.
     Left,
-    /// Right outer join preserving unmatched right rows with NULL-padded left columns.
+    /// Right outer join.
     Right,
-    /// Full outer join preserving unmatched rows from both sides.
+    /// Full outer join.
     Full,
-    /// Left semi-join emitting each left row that has at least one matching right row.
+    /// Left semi-join.
     Semi,
-    /// Left anti-join emitting each left row that has zero matching right rows.
+    /// Left anti-join.
     Anti,
-    /// SQL 3VL mark join appending a nullable `Bool` mark column (`TRUE`/`FALSE`/`NULL`) to
-    /// every left row.
+    /// SQL 3VL mark join appending a nullable `Bool` mark column.
     Mark,
-    /// Scalar-subquery single join emitting `(left, right)` for 1 match, `(left, NULL)` for 0
-    /// matches, and raising [`crate::engine::EngineError::CardinalityViolation`] on `> 1` matches.
+    /// Scalar-subquery single join (errors with `CardinalityViolation` on `> 1` matches).
     Single,
-    /// Left duplicate-eliminating join (`delta(L) join_{IS NOT DISTINCT FROM} R`) for
-    /// decorrelated subquery execution.
+    /// Left duplicate-eliminating join (`delta(L) join R`).
     LeftDelim,
-    /// Right duplicate-eliminating join (`L join_{IS NOT DISTINCT FROM} delta(R)`) for
-    /// decorrelated subquery execution.
+    /// Right duplicate-eliminating join (`L join delta(R)`).
     RightDelim,
 }
 
 /// Runtime dynamic-filter pushdown configuration for hash join build stages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DynamicFilterPushdown {
-    /// When `true`, the build stage constructs and publishes a 4-tier `DynamicFilter`.
+    /// When `true`, builds and publishes a 4-tier `DynamicFilter`.
     pub enabled: bool,
     /// When `true`, prefers higher-precision `BinaryFuse16` pushdown for Parquet/CSV scans.
     pub high_penalty_pushdown: bool,
 }
 
-/// Complete specification for a relational join (`HashJoin`, `SortMergeJoin`, or `DelimJoin`).
+/// Complete specification for a relational join (`HashJoin` or `DelimJoin`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct JoinSpec {
-    /// Join semantics (`Inner`, `Left`, `Right`, `Full`, `Semi`, `Anti`, `Mark`, `Single`,
-    /// `LeftDelim`, `RightDelim`).
+    /// Join semantics.
     pub kind: JoinKind,
     /// Zero-based equality key column indices on the left (probe) input.
     pub left_keys: Vec<usize>,
     /// Zero-based equality key column indices on the right (build) input.
     pub right_keys: Vec<usize>,
-    /// Per-key `IS NOT DISTINCT FROM` flags (`true` matches `NULL == NULL`; empty defaults to
-    /// all `false`, except `LeftDelim`/`RightDelim` which default to `IS NOT DISTINCT FROM`).
+    /// Per-key `IS NOT DISTINCT FROM` flags (empty defaults to `false`, or `true` for delim joins).
     pub null_eq: Vec<bool>,
-    /// Optional arena-indexed residual predicate evaluated over concatenated
-    /// `[left_cols..., right_cols...]`.
+    /// Optional arena-indexed residual predicate over `[left_cols..., right_cols...]`.
     pub residual: Option<(ExprArena, ExprId)>,
-    /// Evaluation dialect governing residual predicate and 3VL mark semantics.
+    /// Evaluation dialect governing residual and 3VL mark semantics.
     pub dialect: EvalDialect,
     /// Runtime dynamic-filter pushdown configuration.
     pub dynamic_filter: DynamicFilterPushdown,
@@ -234,8 +219,7 @@ impl JoinSpec {
         self
     }
 
-    /// Convenience builder lowering a standalone [`Expr`] into the canonical [`ExprArena`]
-    /// residual predicate over `[left_cols..., right_cols...]`.
+    /// Lowers a standalone [`Expr`] into the canonical [`ExprArena`] residual predicate.
     #[inline]
     #[must_use]
     pub fn with_residual_expr(mut self, expr: Expr) -> Self {
@@ -272,11 +256,10 @@ impl JoinSpec {
     #[inline]
     #[must_use]
     pub fn key_null_eq(&self, i: usize) -> bool {
-        if let Some(&v) = self.null_eq.get(i) {
-            v
-        } else {
-            matches!(self.kind, JoinKind::LeftDelim | JoinKind::RightDelim)
-        }
+        self.null_eq.get(i).copied().unwrap_or(matches!(
+            self.kind,
+            JoinKind::LeftDelim | JoinKind::RightDelim
+        ))
     }
 }
 
@@ -446,35 +429,24 @@ impl FrameInterval {
             nanos,
         }
     }
-
     /// Creates a [`FrameInterval`] of `months` calendar months.
     #[inline]
     #[must_use]
     pub const fn from_months(months: i32) -> Self {
         Self::new(months, 0, 0)
     }
-
     /// Creates a [`FrameInterval`] of `days` whole days.
     #[inline]
     #[must_use]
     pub const fn from_days(days: i32) -> Self {
         Self::new(0, days, 0)
     }
-
     /// Creates a [`FrameInterval`] of `nanos` nanoseconds.
     #[inline]
     #[must_use]
     pub const fn from_nanos(nanos: i64) -> Self {
         Self::new(0, 0, nanos)
     }
-
-    /// Returns `true` if all components are zero.
-    #[inline]
-    #[must_use]
-    pub const fn is_zero(self) -> bool {
-        self.months == 0 && self.days == 0 && self.nanos == 0
-    }
-
     /// Returns `true` if any component is negative.
     #[inline]
     #[must_use]
@@ -649,13 +621,6 @@ pub enum PlanOp {
         /// Key columns for `DISTINCT ON` (empty means all columns).
         on_cols: Vec<usize>,
     },
-    /// Batch coalescing and lifetime-boundary dead-buffer compaction.
-    Coalesce {
-        /// Upstream input node.
-        input: PlanId,
-        /// Target row count per emitted batch.
-        target_batch_size: usize,
-    },
     /// Grouped or ungrouped hash aggregation.
     HashAggregate {
         /// Upstream input node.
@@ -700,15 +665,6 @@ pub enum PlanOp {
         /// Left (probe) input.
         left: PlanId,
         /// Right (build) input.
-        right: PlanId,
-        /// Join specification.
-        spec: JoinSpec,
-    },
-    /// Physical sort-merge join (`left` = probe, `right` = build).
-    SortMergeJoin {
-        /// Left input.
-        left: PlanId,
-        /// Right input.
         right: PlanId,
         /// Join specification.
         spec: JoinSpec,
@@ -862,13 +818,56 @@ pub enum PlanOp {
         /// Column index fed as `.` input.
         input_col: usize,
     },
-    /// Terminal sink boundary specifying deterministic order preservation.
-    Sink {
-        /// Upstream input node.
-        input: PlanId,
-        /// `true` when deterministic input order must be preserved.
-        maintain_order: bool,
-    },
+}
+
+macro_rules! dispatch_plan_children {
+    ($self:expr, |$c:ident| $body:expr) => {
+        match $self {
+            Self::Filter { input: $c, .. }
+            | Self::Project { input: $c, .. }
+            | Self::Distinct { input: $c, .. }
+            | Self::HashAggregate { input: $c, .. }
+            | Self::Window { input: $c, .. }
+            | Self::Sort { input: $c, .. }
+            | Self::TopK { input: $c, .. }
+            | Self::Limit { input: $c, .. }
+            | Self::Unnest { input: $c, .. }
+            | Self::Pivot { input: $c, .. }
+            | Self::Unpivot { input: $c, .. }
+            | Self::Describe { input: $c }
+            | Self::Summarize { input: $c }
+            | Self::Explain { input: $c, .. }
+            | Self::JqVm { input: $c, .. }
+            | Self::Embed {
+                input: Some($c), ..
+            } => {
+                $body;
+            }
+            Self::HashJoin { left, right, .. }
+            | Self::DependentJoin { left, right, .. }
+            | Self::DelimJoin { left, right, .. }
+            | Self::SetOp { left, right, .. }
+            | Self::RecursiveCte {
+                anchor: left,
+                step: right,
+                ..
+            } => {
+                {
+                    let $c = left;
+                    $body;
+                }
+                {
+                    let $c = right;
+                    $body;
+                }
+            }
+            Self::Scan { .. }
+            | Self::Values { .. }
+            | Self::DelimGet { .. }
+            | Self::CteRef { .. }
+            | Self::Embed { input: None, .. } => {}
+        }
+    };
 }
 
 impl PlanOp {
@@ -877,88 +876,78 @@ impl PlanOp {
         mut self,
         f: &mut impl FnMut(PlanId) -> Result<PlanId, E>,
     ) -> Result<Self, E> {
-        match &mut self {
-            Self::Filter { input, .. }
-            | Self::Project { input, .. }
-            | Self::Distinct { input, .. }
-            | Self::Coalesce { input, .. }
-            | Self::HashAggregate { input, .. }
-            | Self::Window { input, .. }
-            | Self::Sort { input, .. }
-            | Self::TopK { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Unnest { input, .. }
-            | Self::Pivot { input, .. }
-            | Self::Unpivot { input, .. }
-            | Self::Describe { input }
-            | Self::Summarize { input }
-            | Self::Explain { input, .. }
-            | Self::JqVm { input, .. }
-            | Self::Sink { input, .. } => *input = f(*input)?,
-            Self::HashJoin { left, right, .. }
-            | Self::SortMergeJoin { left, right, .. }
-            | Self::DependentJoin { left, right, .. }
-            | Self::DelimJoin { left, right, .. }
-            | Self::SetOp { left, right, .. } => {
-                *left = f(*left)?;
-                *right = f(*right)?;
-            }
-            Self::RecursiveCte { anchor, step, .. } => {
-                *anchor = f(*anchor)?;
-                *step = f(*step)?;
-            }
-            Self::Embed {
-                input: Some(inp), ..
-            } => *inp = f(*inp)?,
-            Self::Scan { .. }
-            | Self::Values { .. }
-            | Self::DelimGet { .. }
-            | Self::CteRef { .. }
-            | Self::Embed { input: None, .. } => {}
-        }
+        dispatch_plan_children!(&mut self, |c| *c = f(*c)?);
         Ok(self)
     }
 
     /// Invokes `f` on every direct child [`PlanId`] of this operator.
     pub fn for_each_child(&self, mut f: impl FnMut(PlanId)) {
+        dispatch_plan_children!(self, |c| f(*c));
+    }
+
+    /// Visits every [`ExprId`] directly owned by this operator (`in_plan == true` for expressions
+    /// in the plan's [`ExprArena`], `false` for join-local residual arenas).
+    pub fn try_visit_exprs<E>(
+        &self,
+        plan_exprs: &ExprArena,
+        f: &mut impl FnMut(&ExprArena, ExprId, bool) -> Result<(), E>,
+    ) -> Result<(), E> {
         match self {
-            Self::Filter { input, .. }
-            | Self::Project { input, .. }
-            | Self::Distinct { input, .. }
-            | Self::Coalesce { input, .. }
-            | Self::HashAggregate { input, .. }
-            | Self::Window { input, .. }
-            | Self::Sort { input, .. }
-            | Self::TopK { input, .. }
-            | Self::Limit { input, .. }
-            | Self::Unnest { input, .. }
-            | Self::Pivot { input, .. }
-            | Self::Unpivot { input, .. }
-            | Self::Describe { input }
-            | Self::Summarize { input }
-            | Self::Explain { input, .. }
-            | Self::JqVm { input, .. }
-            | Self::Sink { input, .. } => f(*input),
-            Self::HashJoin { left, right, .. }
-            | Self::SortMergeJoin { left, right, .. }
-            | Self::DependentJoin { left, right, .. }
-            | Self::DelimJoin { left, right, .. }
-            | Self::SetOp { left, right, .. } => {
-                f(*left);
-                f(*right);
+            Self::Filter { predicate, .. } => f(plan_exprs, *predicate, true)?,
+            Self::Project { exprs, .. } => {
+                for &e in exprs {
+                    f(plan_exprs, e, true)?;
+                }
             }
-            Self::RecursiveCte { anchor, step, .. } => {
-                f(*anchor);
-                f(*step);
+            Self::Values { rows } => {
+                for r in rows {
+                    for &e in r {
+                        f(plan_exprs, e, true)?;
+                    }
+                }
             }
-            Self::Embed {
-                input: Some(inp), ..
-            } => f(*inp),
-            Self::Scan { .. }
-            | Self::Values { .. }
-            | Self::DelimGet { .. }
-            | Self::CteRef { .. }
-            | Self::Embed { input: None, .. } => {}
+            Self::DependentJoin {
+                residual: Some(r), ..
+            } => f(plan_exprs, *r, true)?,
+            Self::HashJoin { spec, .. } | Self::DelimJoin { spec, .. } => {
+                if let Some((ra, rid)) = &spec.residual {
+                    f(ra, *rid, false)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Rewrites every [`ExprId`] directly owned by this operator in place.
+    pub fn rewrite_exprs(
+        &mut self,
+        plan_exprs: &mut ExprArena,
+        f: &mut impl FnMut(&mut ExprArena, ExprId) -> ExprId,
+    ) {
+        match self {
+            Self::Filter { predicate, .. } => *predicate = f(plan_exprs, *predicate),
+            Self::Project { exprs, .. } => {
+                for e in exprs {
+                    *e = f(plan_exprs, *e);
+                }
+            }
+            Self::Values { rows } => {
+                for r in rows {
+                    for e in r {
+                        *e = f(plan_exprs, *e);
+                    }
+                }
+            }
+            Self::DependentJoin {
+                residual: Some(r), ..
+            } => *r = f(plan_exprs, *r),
+            Self::HashJoin { spec, .. } | Self::DelimJoin { spec, .. } => {
+                if let Some((ra, rid)) = &mut spec.residual {
+                    *rid = f(ra, *rid);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -1004,11 +993,17 @@ impl<Op> PlanArena<Op> {
         }
     }
 
-    /// Returns a shared reference to the companion [`ExprArena`].
-    #[inline]
-    #[must_use]
-    pub const fn exprs(&self) -> &ExprArena {
-        &self.exprs
+    crate::model::ref_getters! {
+        /// Returns a shared reference to the companion [`ExprArena`].
+        fn exprs -> &ExprArena = |s| &s.exprs;
+        /// Returns the root [`PlanId`], if any.
+        fn root -> Option<PlanId> = |s| s.root;
+        /// Returns all nodes stored in this arena.
+        fn nodes -> &[PlanNode<Op>] = |s| &s.nodes;
+        /// Returns the number of nodes in this plan.
+        fn len -> usize = |s| s.nodes.len();
+        /// Returns `true` if this plan contains zero nodes.
+        fn is_empty -> bool = |s| s.nodes.is_empty();
     }
 
     /// Returns a mutable reference to the companion [`ExprArena`].
@@ -1053,13 +1048,6 @@ impl<Op> PlanArena<Op> {
         self.root = Some(root);
     }
 
-    /// Returns the root [`PlanId`], if any.
-    #[inline]
-    #[must_use]
-    pub const fn root(&self) -> Option<PlanId> {
-        self.root
-    }
-
     /// Returns the [`PlanNode`] at `id`.
     #[inline]
     #[must_use]
@@ -1072,33 +1060,5 @@ impl<Op> PlanArena<Op> {
     #[must_use]
     pub fn node_mut(&mut self, id: PlanId) -> Option<&mut PlanNode<Op>> {
         self.nodes.get_mut(id.0 as usize)
-    }
-
-    /// Returns all nodes stored in this arena.
-    #[inline]
-    #[must_use]
-    pub fn nodes(&self) -> &[PlanNode<Op>] {
-        &self.nodes
-    }
-
-    /// Returns a mutable slice of all nodes stored in this arena.
-    #[inline]
-    #[must_use]
-    pub fn nodes_mut(&mut self) -> &mut [PlanNode<Op>] {
-        &mut self.nodes
-    }
-
-    /// Returns the number of nodes in this plan.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Returns `true` if this plan contains zero nodes.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
     }
 }

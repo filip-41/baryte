@@ -6,29 +6,28 @@
 
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{string::String, vec, vec::Vec};
 
 use super::parse::{MAX_TAG_HANDLES_PER_DOC, MAX_TAG_PREFIX_BYTES, parse_tag_directive};
 use super::scalar::{
-    DecodedBlockScalar, ResolvedKey, YamlNumStyle, YamlScalarStyle, YamlScalarValue,
+    ResolvedKey as RK, YamlNumStyle, YamlScalarStyle as YSS, YamlScalarValue as YSV,
     decode_block_scalar, decode_double_quoted_cow, decode_plain_scalar_cow,
     decode_single_quoted_cow, resolve_yaml_scalar,
 };
 use super::{
-    detect_token_style, document_nodes, document_value_node, entry_key_node, entry_value_node,
-    node_anchor_token, node_base_indent_col, node_tag_token, scalar_payload_token,
+    anchor_bytes, document_nodes, document_value_node, entry_key_node, entry_value_node,
+    node_anchor_token, node_base_indent_col, node_tag_token, scalar_payload_token, token_style,
 };
 use crate::model::columnar::hash::{hash_bytes, mix64};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::record_token_comments_to_facts;
-use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::{ChildId, CstToken, CstTree, NodeId, TokenId, node_flags};
-use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
-use crate::model::facts::{FactKind, FactSpan, FactStyle, TreeFacts};
+use crate::model::cst::layout::EditError as EE;
+use crate::model::cst::tree::{ChildId, CstToken, CstTree, NodeId, TokenId, node_flags as NF};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
+use crate::model::facts::{FactKind as FK, FactSpan, FactStyle as FS, TreeFacts};
 use crate::model::{
-    DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags as tape_flags,
+    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
+    node_flags as tape_flags,
 };
 
 const MAX_PROJECTION_DEPTH: usize = 128;
@@ -98,14 +97,14 @@ pub enum DuplicateKeyPolicy {
     First,
     /// Preserve every entry in document order without deduplication.
     All,
-    /// Reject mappings containing duplicate resolved keys with [`EditError::SyntaxError`].
+    /// Reject mappings containing duplicate resolved keys with [`EE::SyntaxError`].
     Refuse,
 }
 
 /// Projects the first document of a YAML [`CstTree`] using [`DuplicateKeyPolicy::Last`].
 pub fn project_yaml_tape(
     tree: &CstTree,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     project_yaml_document_tape(tree, 0, DuplicateKeyPolicy::Last)
 }
 
@@ -113,7 +112,7 @@ pub fn project_yaml_tape(
 pub fn project_yaml_tape_with_policy(
     tree: &CstTree,
     dup_policy: DuplicateKeyPolicy,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     project_yaml_document_tape(tree, 0, dup_policy)
 }
 
@@ -122,7 +121,7 @@ pub fn project_yaml_document_tape(
     tree: &CstTree,
     doc_index: usize,
     dup_policy: DuplicateKeyPolicy,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     project_yaml_document_tape_with_limits(
         tree,
         doc_index,
@@ -137,11 +136,30 @@ pub fn project_yaml_document_tape_with_limits(
     doc_index: usize,
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
-) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let docs = document_nodes(tree);
-    let doc_nid = *docs.get(doc_index).ok_or(EditError::NotFound)?;
-    let root_val = document_value_node(tree, doc_nid).ok_or(EditError::InvalidTarget)?;
-    let tag_handles = collect_tag_handles(tree, doc_nid, &limits)?;
+    let doc_nid = *docs.get(doc_index).ok_or(EE::NotFound)?;
+    let root_val = document_value_node(tree, doc_nid).ok_or(EE::InvalidTarget)?;
+    let mut tag_handles = BTreeMap::new();
+    for &c in tree.children_of(doc_nid) {
+        if let Some(tid) = c
+            .as_node()
+            .filter(|&n| tree.is_kind(n, SK::YAML_DIRECTIVE))
+            .and_then(|n| tree.first_token(n))
+            && let Ok(text) = core::str::from_utf8(tree.token_bytes(tid))
+            && let Some((handle, pfx)) = parse_tag_directive(text, limits.max_tag_prefix_bytes)?
+        {
+            if tag_handles.len() >= limits.max_tag_handles {
+                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            }
+            if tag_handles
+                .insert(String::from(handle), String::from(pfx))
+                .is_some()
+            {
+                return Err(EE::SyntaxError);
+            }
+        }
+    }
     let mut sink = TapeSink::new(tree.source().as_bytes());
     let regs = sink.init_regs();
     let mut proj = YamlProjector {
@@ -167,7 +185,14 @@ pub fn project_yaml_document_tape_with_limits(
         scratch_merge_local: Vec::new(),
         scratch_merge_stack: Vec::new(),
     };
-    proj.record_doc_outer_comments(doc_nid, doc_index + 1 == docs.len());
+    proj.record_child_token_comments(doc_nid, 0);
+    if doc_index + 1 == docs.len()
+        && let Some(eof) = tree
+            .last_child_token(tree.root())
+            .filter(|&t| tree.is_tok_kind(t, TK::EOF))
+    {
+        proj.record_token_comments(eof, 0);
+    }
     proj.run_projection(root_val)?;
     proj.sink.finish_regs(proj.regs);
     let root_close = tree
@@ -177,7 +202,7 @@ pub fn project_yaml_document_tape_with_limits(
     let tape = proj
         .sink
         .finish(root_close)
-        .map_err(|_| EditError::Limit(CstLimitError::NodeLimitExceeded))?;
+        .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
     proj.facts.finalize();
     Ok((
         tape,
@@ -198,9 +223,9 @@ struct PreparedScalar<'a> {
     tid: TokenId,
     tok: CstToken,
     raw: &'a [u8],
-    style: YamlScalarStyle,
+    style: YSS,
     header_comment: Option<(usize, usize)>,
-    val: YamlScalarValue<'a>,
+    val: YSV<'a>,
 }
 
 enum PreparedKey<'a> {
@@ -209,122 +234,125 @@ enum PreparedKey<'a> {
 }
 
 enum EmitTask<'a> {
-    Node(NodeId, NodeRole, ProvCtx),
+    Node(NodeId, NR, ProvCtx),
     PreparedKey(Option<NodeId>, PreparedScalar<'a>, ProvCtx),
     TokenComments(NodeId),
     RegisterAnchors(NodeId),
     ExpandMerge(NodeId, NodeId, ProvCtx),
     PopMergeFrame,
-    CloseContainer(NodeId, u64, NodeKind),
+    CloseContainer(NodeId, u64, NK),
     PopAlias,
 }
 
-struct DirectEntry<'a>(
-    NodeId,
-    Option<ResolvedKey<'a>>,
-    Option<PreparedKey<'a>>,
-    bool,
-    bool,
-);
-struct MergeEntry<'a>(
-    NodeId,
-    NodeId,
-    NodeId,
-    ResolvedKey<'a>,
-    Option<PreparedKey<'a>>,
-    bool,
-);
+struct MapEntry<'a>(NodeId, Option<RK<'a>>, Option<PreparedKey<'a>>, bool);
 
 enum MergeTask {
     Target(NodeId, usize),
-    Map(NodeId, usize),
     PopAlias,
 }
 
 #[inline]
-fn hash_resolved_key(rk: &ResolvedKey<'_>, seed: u64) -> u64 {
+fn charge_budget(acc: &mut usize, add: usize, limit: usize) -> Result<(), EE> {
+    let next = acc.saturating_add(add);
+    (next <= limit)
+        .then(|| *acc = next)
+        .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
+}
+
+fn push_prepared_entry<'a>(
+    stack: &mut Vec<EmitTask<'a>>,
+    entry_nid: Option<NodeId>,
+    prepared: PreparedKey<'a>,
+    vn: NodeId,
+    ctx: ProvCtx,
+) {
+    match prepared {
+        PreparedKey::Scalar(key) => stack.push(EmitTask::PreparedKey(entry_nid, key, ctx)),
+        PreparedKey::Node(kn) => {
+            if let Some(en) = entry_nid {
+                stack.push(EmitTask::TokenComments(en));
+            }
+            stack.push(EmitTask::Node(kn, NR::Key, ctx));
+        }
+    }
+    stack.push(EmitTask::Node(vn, NR::Value, ctx));
+}
+
+#[inline]
+fn hash_resolved_key(rk: &RK<'_>, seed: u64) -> u64 {
     match rk {
-        ResolvedKey::Null => mix64(seed ^ 0x1111_2222_3333_4444),
-        ResolvedKey::Bool(true) => mix64(seed ^ 0x5555_6666_7777_8888),
-        ResolvedKey::Bool(false) => mix64(seed ^ 0x9999_aaaa_bbbb_cccc),
-        ResolvedKey::Int(b) => hash_bytes(b.as_ref(), seed ^ 0x2222_3333_4444_5555),
-        ResolvedKey::Float(b) => hash_bytes(b.as_ref(), seed ^ 0x3333_4444_5555_6666),
-        ResolvedKey::String(b) => hash_bytes(b.as_ref(), seed ^ 0x4444_5555_6666_7777),
-        ResolvedKey::Complex(b) => hash_bytes(b.as_slice(), seed ^ 0x5555_6666_7777_8888),
+        RK::Null => mix64(seed ^ 0x1111_2222_3333_4444),
+        RK::Bool(b) => mix64(
+            seed ^ if *b {
+                0x5555_6666_7777_8888
+            } else {
+                0x9999_aaaa_bbbb_cccc
+            },
+        ),
+        RK::Int(b) => hash_bytes(b.as_ref(), seed ^ 0x2222_3333_4444_5555),
+        RK::Float(b) => hash_bytes(b.as_ref(), seed ^ 0x3333_4444_5555_6666),
+        RK::String(b) => hash_bytes(b.as_ref(), seed ^ 0x4444_5555_6666_7777),
+        RK::Complex(b) => hash_bytes(b.as_slice(), seed ^ 0x5555_6666_7777_8888),
     }
 }
 
-fn dedup_entries<'a, T>(
-    entries: &mut [T],
+fn probe_slot(slots: &[u32], rk: &RK<'_>, seed: u64, mut eq: impl FnMut(usize) -> bool) -> usize {
+    let mask = slots.len() - 1;
+    let mut idx = (hash_resolved_key(rk, seed) as usize) & mask;
+    while slots[idx] != u32::MAX && !eq(slots[idx] as usize) {
+        idx = (idx + 1) & mask;
+    }
+    idx
+}
+
+fn dedup_entries(
+    entries: &mut [MapEntry<'_>],
     policy: DuplicateKeyPolicy,
     seed: u64,
     slots: &mut Vec<u32>,
-    key_of: impl Fn(&T) -> Option<&ResolvedKey<'a>>,
-    keep_mut: impl Fn(&mut T) -> &mut bool,
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     if policy == DuplicateKeyPolicy::All {
         return Ok(());
     }
-    let resolve_dup = |prev_keep: &mut bool, cur_keep: &mut bool| -> Result<bool, EditError> {
-        match policy {
-            DuplicateKeyPolicy::Refuse => Err(EditError::SyntaxError),
-            DuplicateKeyPolicy::First => {
-                *cur_keep = false;
-                Ok(false)
-            }
-            DuplicateKeyPolicy::Last => {
-                *prev_keep = false;
-                Ok(true)
-            }
-            DuplicateKeyPolicy::All => Ok(false),
-        }
-    };
-    if entries.len() <= SMALL_MAP_DEDUP_THRESHOLD {
-        for i in 0..entries.len() {
-            for j in 0..i {
-                if !*keep_mut(&mut entries[j]) {
-                    continue;
-                }
-                let dup = key_of(&entries[i]).is_some_and(|rk| key_of(&entries[j]) == Some(rk));
-                if dup {
-                    let (h, t) = entries.split_at_mut(i);
-                    if !resolve_dup(keep_mut(&mut h[j]), keep_mut(&mut t[0]))? {
-                        break;
-                    }
-                }
-            }
-        }
-        return Ok(());
+    let use_hash = entries.len() > SMALL_MAP_DEDUP_THRESHOLD;
+    if use_hash {
+        slots.clear();
+        slots.resize((entries.len() * 2).next_power_of_two().max(32), u32::MAX);
     }
-    let cap = (entries.len() * 2).next_power_of_two().max(32);
-    slots.clear();
-    slots.resize(cap, u32::MAX);
-    let mask = cap - 1;
     for i in 0..entries.len() {
-        let Some(rk_i) = key_of(&entries[i]) else {
+        let Some(rk_i) = entries[i].1.as_ref() else {
             continue;
         };
-        let mut idx = (hash_resolved_key(rk_i, seed) as usize) & mask;
-        while slots[idx] != u32::MAX {
-            let prev = slots[idx] as usize;
-            if key_of(&entries[prev]) == Some(rk_i) {
-                let (h, t) = entries.split_at_mut(i);
-                if resolve_dup(keep_mut(&mut h[prev]), keep_mut(&mut t[0]))? {
-                    slots[idx] = i as u32;
+        let (slot_idx, prev_opt) = if use_hash {
+            let idx = probe_slot(slots, rk_i, seed, |j| entries[j].1.as_ref() == Some(rk_i));
+            (idx, (slots[idx] != u32::MAX).then_some(slots[idx] as usize))
+        } else {
+            (
+                0,
+                (0..i).find(|&j| entries[j].3 && entries[j].1.as_ref() == Some(rk_i)),
+            )
+        };
+        match prev_opt {
+            Some(prev) => match policy {
+                DuplicateKeyPolicy::Refuse => return Err(EE::SyntaxError),
+                DuplicateKeyPolicy::First => entries[i].3 = false,
+                DuplicateKeyPolicy::Last => {
+                    entries[prev].3 = false;
+                    if use_hash {
+                        slots[slot_idx] = i as u32;
+                    }
                 }
-                break;
-            }
-            idx = (idx + 1) & mask;
-        }
-        if slots[idx] == u32::MAX {
-            slots[idx] = i as u32;
+                DuplicateKeyPolicy::All => {}
+            },
+            None if use_hash => slots[slot_idx] = i as u32,
+            None => {}
         }
     }
     Ok(())
 }
 
 struct KeySet<'a> {
-    keys: Vec<ResolvedKey<'a>>,
+    keys: Vec<RK<'a>>,
     slots: Vec<u32>,
 }
 
@@ -336,29 +364,15 @@ impl<'a> KeySet<'a> {
         }
     }
 
-    fn find_slot(
-        keys: &[ResolvedKey<'_>],
-        slots: &[u32],
-        rk: &ResolvedKey<'_>,
-        seed: u64,
-    ) -> usize {
-        let mask = slots.len() - 1;
-        let mut idx = (hash_resolved_key(rk, seed) as usize) & mask;
-        while slots[idx] != u32::MAX && &keys[slots[idx] as usize] != rk {
-            idx = (idx + 1) & mask;
-        }
-        idx
-    }
-
-    fn contains(&self, rk: &ResolvedKey<'_>, seed: u64) -> bool {
+    fn contains(&self, rk: &RK<'_>, seed: u64) -> bool {
         if self.slots.is_empty() {
             self.keys.iter().any(|k| k == rk)
         } else {
-            self.slots[Self::find_slot(&self.keys, &self.slots, rk, seed)] != u32::MAX
+            self.slots[probe_slot(&self.slots, rk, seed, |j| &self.keys[j] == rk)] != u32::MAX
         }
     }
 
-    fn insert(&mut self, rk: ResolvedKey<'a>, seed: u64) -> bool {
+    fn insert(&mut self, rk: RK<'a>, seed: u64) -> bool {
         if self.contains(&rk, seed) {
             return false;
         }
@@ -375,11 +389,12 @@ impl<'a> KeySet<'a> {
                 self.slots.clear();
                 self.slots.resize(cap, u32::MAX);
                 for (i, k) in self.keys.iter().enumerate() {
-                    let s = Self::find_slot(&self.keys, &self.slots, k, seed);
+                    let s = probe_slot(&self.slots, k, seed, |j| &self.keys[j] == k);
                     self.slots[s] = i as u32;
                 }
             } else {
-                let s = Self::find_slot(&self.keys, &self.slots, &self.keys[pos as usize], seed);
+                let k = &self.keys[pos as usize];
+                let s = probe_slot(&self.slots, k, seed, |j| &self.keys[j] == k);
                 self.slots[s] = pos;
             }
         }
@@ -404,10 +419,10 @@ struct YamlProjector<'a> {
     expanded_bytes: usize,
     expanded_tag_bytes: usize,
     merge_frames: Vec<(KeySet<'a>, KeySet<'a>)>,
-    scratch_direct: Vec<DirectEntry<'a>>,
+    scratch_direct: Vec<MapEntry<'a>>,
     scratch_hash_slots: Vec<u32>,
-    scratch_merge_out: Vec<MergeEntry<'a>>,
-    scratch_merge_local: Vec<MergeEntry<'a>>,
+    scratch_merge_out: Vec<MapEntry<'a>>,
+    scratch_merge_local: Vec<MapEntry<'a>>,
     scratch_merge_stack: Vec<MergeTask>,
 }
 
@@ -416,35 +431,21 @@ impl<'a> YamlProjector<'a> {
     fn next_idx(&self) -> u32 {
         self.prov.len() as u32
     }
-
     #[inline]
-    fn enter_depth(&mut self) -> Result<(), EditError> {
-        if self.depth >= self.limits.max_depth {
-            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
-        }
-        self.depth += 1;
-        Ok(())
+    fn enter_depth(&mut self) -> Result<(), EE> {
+        charge_budget(&mut self.depth, 1, self.limits.max_depth)
     }
-
     #[inline]
-    fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), EditError> {
-        self.expanded_bytes = self.expanded_bytes.saturating_add(bytes);
-        if self.expanded_bytes > self.limits.max_alias_bytes {
-            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
-        }
-        Ok(())
+    fn charge_expansion_bytes(&mut self, bytes: usize) -> Result<(), EE> {
+        charge_budget(&mut self.expanded_bytes, bytes, self.limits.max_alias_bytes)
     }
-
     #[inline]
-    fn charge_expansion_node(&mut self, extra_bytes: usize) -> Result<(), EditError> {
-        self.expanded_nodes = self.expanded_nodes.saturating_add(1);
-        if self.expanded_nodes > self.limits.max_alias_nodes {
-            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
-        }
+    fn charge_expansion_node(&mut self, extra_bytes: usize) -> Result<(), EE> {
+        charge_budget(&mut self.expanded_nodes, 1, self.limits.max_alias_nodes)?;
         self.charge_expansion_bytes(NODE_COST_BYTES.saturating_add(extra_bytes))
     }
 
-    fn make_prov(&self, nid: NodeId, ctx: ProvCtx) -> Result<TapeProvenance, EditError> {
+    fn make_prov(&self, nid: NodeId, ctx: ProvCtx) -> Result<TapeProvenance, EE> {
         Ok(match ctx {
             ProvCtx::Direct => TapeProvenance::Direct(ChildId::node(nid)?),
             ProvCtx::Alias(alias_site, anchor_node) => TapeProvenance::YamlAlias {
@@ -462,11 +463,11 @@ impl<'a> YamlProjector<'a> {
     fn check_act(
         &mut self,
         (regs, act): (<TapeSink<'a> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), EditError> {
+    ) -> Result<(), EE> {
         self.regs = regs;
         (act == SinkAction::Continue)
             .then_some(())
-            .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))
+            .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
     }
 
     #[inline]
@@ -477,37 +478,39 @@ impl<'a> YamlProjector<'a> {
     fn record_child_token_comments(&mut self, nid: NodeId, tape_idx: u32) {
         for &c in self.tree.children_of(nid) {
             if let Some(tid) = c.as_token() {
-                record_token_comments_to_facts(self.tree, &mut self.facts, tid, tape_idx);
+                self.record_token_comments(tid, tape_idx);
             }
         }
     }
 
-    fn record_doc_outer_comments(&mut self, doc_nid: NodeId, is_last_doc: bool) {
-        self.record_child_token_comments(doc_nid, 0);
-        if is_last_doc
-            && let Some(eof) = self.tree.last_child_token(self.tree.root())
-            && self.tree.is_tok_kind(eof, TokenKind::EOF)
-        {
-            self.record_token_comments(eof, 0);
-        }
+    fn register_subtree_anchors_impl(
+        &mut self,
+        root: NodeId,
+        mut saved: Option<&mut Vec<(&'a [u8], Option<NodeId>)>>,
+    ) {
+        super::anchors::walk_preorder(self.tree, vec![root], |nid| {
+            if let Some(name) = anchor_bytes(self.tree, nid) {
+                let prev = self.anchors.insert(name, nid);
+                if let Some(s) = saved.as_deref_mut() {
+                    s.push((name, prev));
+                }
+            }
+            true
+        });
     }
 
-    fn register_subtree_anchors(&mut self, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(nid) = stack.pop() {
-            if let Some(at) = node_anchor_token(self.tree, nid) {
-                let raw = self.tree.token_bytes(at);
-                self.anchors
-                    .insert(raw.strip_prefix(b"&").unwrap_or(raw), nid);
-            }
-            stack.extend(
-                self.tree
-                    .children_of(nid)
-                    .iter()
-                    .rev()
-                    .filter_map(|c| c.as_node()),
-            );
+    fn push_tok_fact(
+        &mut self,
+        tid: TokenId,
+        rel: usize,
+        len: usize,
+        tape_idx: u32,
+        fk: fn(FactSpan) -> FK,
+    ) {
+        if let Some(span) = self.token_subspan(tid, rel, len) {
+            self.facts.push(tape_idx, fk(span));
         }
+        self.record_token_comments(tid, tape_idx);
     }
 
     fn record_decorations(&mut self, nid: NodeId, tape_idx: u32, register: bool) {
@@ -515,17 +518,22 @@ impl<'a> YamlProjector<'a> {
             let raw = self.tree.token_bytes(at);
             let name = raw.strip_prefix(b"&").unwrap_or(raw);
             self.anchors.insert(name, nid);
-            if let Some(span) = self.token_subspan(at, raw.len() - name.len(), name.len()) {
-                self.facts.push(tape_idx, FactKind::YamlAnchor(span));
-            }
-            self.record_token_comments(at, tape_idx);
+            self.push_tok_fact(
+                at,
+                raw.len() - name.len(),
+                name.len(),
+                tape_idx,
+                FK::YamlAnchor,
+            );
         }
         if let Some(tt) = node_tag_token(self.tree, nid) {
-            let raw = self.tree.token_bytes(tt);
-            if let Some(span) = self.token_subspan(tt, 0, raw.len()) {
-                self.facts.push(tape_idx, FactKind::YamlTag(span));
-            }
-            self.record_token_comments(tt, tape_idx);
+            self.push_tok_fact(
+                tt,
+                0,
+                self.tree.token_bytes(tt).len(),
+                tape_idx,
+                FK::YamlTag,
+            );
         }
     }
 
@@ -534,22 +542,20 @@ impl<'a> YamlProjector<'a> {
         nid: NodeId,
         tape_idx: u32,
         ctx: ProvCtx,
-    ) -> Result<u64, EditError> {
-        let node = *self.tree.node(nid).ok_or(EditError::InvalidTarget)?;
+    ) -> Result<u64, EE> {
+        let flow = self
+            .tree
+            .node(nid)
+            .ok_or(EE::InvalidTarget)?
+            .has_flag(NF::FLOW);
         self.resolve_tag_str(nid)?;
         self.record_decorations(nid, tape_idx, matches!(ctx, ProvCtx::Direct));
-        self.facts.push(
-            tape_idx,
-            FactKind::Style(if node.has_flag(node_flags::FLOW) {
-                FactStyle::Flow
-            } else {
-                FactStyle::Block
-            }),
-        );
+        self.facts
+            .push(tape_idx, FK::Style(if flow { FS::Flow } else { FS::Block }));
         for &c in self.tree.children_of(nid) {
             if let Some(tid) = c
                 .as_token()
-                .filter(|&t| self.tree.is_tok_kind(t, TokenKind::PUNCT))
+                .filter(|&t| self.tree.is_tok_kind(t, TK::PUNCT))
             {
                 self.record_token_comments(tid, tape_idx);
             }
@@ -574,78 +580,71 @@ impl<'a> YamlProjector<'a> {
         }
     }
 
-    fn charge_tag_bytes(&mut self, len: usize) -> Result<(), EditError> {
-        self.expanded_tag_bytes = self.expanded_tag_bytes.saturating_add(len);
-        (self.expanded_tag_bytes <= self.limits.max_expanded_tag_bytes)
-            .then_some(())
-            .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))
-    }
-
-    fn resolve_tag_str(&mut self, nid: NodeId) -> Result<Option<Cow<'a, str>>, EditError> {
+    fn resolve_tag_str(&mut self, nid: NodeId) -> Result<Option<Cow<'a, str>>, EE> {
         let Some(tt) = node_tag_token(self.tree, nid) else {
             return Ok(None);
         };
-        let raw =
-            core::str::from_utf8(self.tree.token_bytes(tt)).map_err(|_| EditError::SyntaxError)?;
-        if let Some(inner) = raw.strip_prefix("!<").and_then(|s| s.strip_suffix('>')) {
-            self.charge_tag_bytes(inner.len())?;
-            return Ok(Some(Cow::Borrowed(inner)));
-        }
-        if raw == "!" {
-            self.charge_tag_bytes(1)?;
-            return Ok(Some(Cow::Borrowed(raw)));
-        }
-        let rest = raw.strip_prefix('!').ok_or(EditError::SyntaxError)?;
-        let (handle, suffix, named) = match rest.find('!') {
-            Some(b2) => (&raw[..=b2 + 1], &rest[b2 + 1..], true),
-            None => ("!", rest, false),
+        let raw = core::str::from_utf8(self.tree.token_bytes(tt)).map_err(|_| EE::SyntaxError)?;
+        let borrowed = if let Some(inner) = raw.strip_prefix("!<").and_then(|s| s.strip_suffix('>'))
+        {
+            inner
+        } else if raw == "!" {
+            raw
+        } else {
+            let rest = raw.strip_prefix('!').ok_or(EE::SyntaxError)?;
+            let (handle, suffix, named) = match rest.find('!') {
+                Some(b2) => (&raw[..=b2 + 1], &rest[b2 + 1..], true),
+                None => ("!", rest, false),
+            };
+            if let Some(pfx) = self.tag_handles.get(handle) {
+                let total = pfx.len().saturating_add(suffix.len());
+                charge_budget(
+                    &mut self.expanded_tag_bytes,
+                    total,
+                    self.limits.max_expanded_tag_bytes,
+                )?;
+                let mut full = String::with_capacity(total);
+                full.push_str(pfx.as_str());
+                full.push_str(suffix);
+                return Ok(Some(Cow::Owned(full)));
+            }
+            if named && handle != "!!" {
+                return Err(EE::SyntaxError);
+            }
+            raw
         };
-        if let Some(pfx_len) = self.tag_handles.get(handle).map(String::len) {
-            let total = pfx_len.saturating_add(suffix.len());
-            self.charge_tag_bytes(total)?;
-            let mut full = String::with_capacity(total);
-            full.push_str(self.tag_handles[handle].as_str());
-            full.push_str(suffix);
-            return Ok(Some(Cow::Owned(full)));
-        }
-        if named && handle != "!!" {
-            return Err(EditError::SyntaxError);
-        }
-        self.charge_tag_bytes(raw.len())?;
-        Ok(Some(Cow::Borrowed(raw)))
+        charge_budget(
+            &mut self.expanded_tag_bytes,
+            borrowed.len(),
+            self.limits.max_expanded_tag_bytes,
+        )?;
+        Ok(Some(Cow::Borrowed(borrowed)))
     }
 
-    fn lookup_anchor(&self, alias_nid: NodeId) -> Result<(TokenId, &'a [u8], NodeId), EditError> {
-        let tid = self
-            .tree
-            .first_token(alias_nid)
-            .ok_or(EditError::InvalidTarget)?;
+    fn lookup_anchor(&self, alias_nid: NodeId) -> Result<(TokenId, &'a [u8], NodeId), EE> {
+        let tid = self.tree.first_token(alias_nid).ok_or(EE::InvalidTarget)?;
         let name = self
             .tree
             .token_bytes(tid)
             .strip_prefix(b"*")
-            .ok_or(EditError::SyntaxError)?;
-        Ok((
-            tid,
-            name,
-            *self.anchors.get(name).ok_or(EditError::SyntaxError)?,
-        ))
+            .ok_or(EE::SyntaxError)?;
+        Ok((tid, name, *self.anchors.get(name).ok_or(EE::SyntaxError)?))
     }
 
-    fn push_alias_target(&mut self, target: NodeId) -> Result<(), EditError> {
+    fn push_alias_target(&mut self, target: NodeId) -> Result<(), EE> {
         if self.expanding.len() >= self.limits.max_alias_depth {
-            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
         }
         if self.expanding.contains(&target) {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         self.expanding.push(target);
         Ok(())
     }
 
-    fn run_projection(&mut self, root_val: NodeId) -> Result<(), EditError> {
+    fn run_projection(&mut self, root_val: NodeId) -> Result<(), EE> {
         let mut stack: Vec<EmitTask<'a>> = Vec::with_capacity(64);
-        stack.push(EmitTask::Node(root_val, NodeRole::Value, ProvCtx::Direct));
+        stack.push(EmitTask::Node(root_val, NR::Value, ProvCtx::Direct));
         while let Some(task) = stack.pop() {
             match task {
                 EmitTask::PopAlias => {
@@ -654,10 +653,9 @@ impl<'a> YamlProjector<'a> {
                 EmitTask::PopMergeFrame => {
                     self.merge_frames.pop();
                 }
-                EmitTask::RegisterAnchors(nid) => self.register_subtree_anchors(nid),
+                EmitTask::RegisterAnchors(nid) => self.register_subtree_anchors_impl(nid, None),
                 EmitTask::TokenComments(nid) => {
-                    let idx = self.next_idx();
-                    self.record_child_token_comments(nid, idx);
+                    self.record_child_token_comments(nid, self.next_idx())
                 }
                 EmitTask::CloseContainer(nid, lo, kind) => {
                     let close_off = self
@@ -670,104 +668,95 @@ impl<'a> YamlProjector<'a> {
                     self.depth -= 1;
                 }
                 EmitTask::ExpandMerge(target_map, merge_entry_nid, ctx) => {
-                    let mv = entry_value_node(self.tree, merge_entry_nid)
-                        .ok_or(EditError::InvalidTarget)?;
+                    let mv =
+                        entry_value_node(self.tree, merge_entry_nid).ok_or(EE::InvalidTarget)?;
                     let mut merge_out = core::mem::take(&mut self.scratch_merge_out);
                     merge_out.clear();
                     let res = self.collect_merge_entries(mv, &mut merge_out);
-                    if let Err(e) = res {
-                        merge_out.clear();
-                        self.scratch_merge_out = merge_out;
-                        return Err(e);
-                    }
-                    let (mark, seed) = (stack.len(), self.hash_seed);
-                    let (direct_keys, merged_seen) = self
-                        .merge_frames
-                        .last_mut()
-                        .ok_or(EditError::InvalidTarget)?;
-                    for MergeEntry(mk, mv, src_en, rk, prepared, _) in merge_out.drain(..) {
-                        if direct_keys.contains(&rk, seed) || !merged_seen.insert(rk, seed) {
-                            continue;
-                        }
-                        let inh = match ctx {
-                            ProvCtx::Direct => ProvCtx::Inherited(target_map, src_en),
-                            other => other,
-                        };
-                        match prepared {
-                            Some(PreparedKey::Scalar(key)) => {
-                                stack.push(EmitTask::PreparedKey(None, key, inh))
+                    if res.is_ok() {
+                        let (mark, seed) = (stack.len(), self.hash_seed);
+                        let (direct_keys, merged_seen) =
+                            self.merge_frames.last_mut().ok_or(EE::InvalidTarget)?;
+                        for MapEntry(src_en, rk, prepared, _) in merge_out.drain(..) {
+                            let (Some(rk), Some(prepared)) = (rk, prepared) else {
+                                continue;
+                            };
+                            if direct_keys.contains(&rk, seed) || !merged_seen.insert(rk, seed) {
+                                continue;
                             }
-                            _ => stack.push(EmitTask::Node(mk, NodeRole::Key, inh)),
+                            let mv =
+                                entry_value_node(self.tree, src_en).ok_or(EE::InvalidTarget)?;
+                            let inh = match ctx {
+                                ProvCtx::Direct => ProvCtx::Inherited(target_map, src_en),
+                                other => other,
+                            };
+                            push_prepared_entry(&mut stack, None, prepared, mv, inh);
                         }
-                        stack.push(EmitTask::Node(mv, NodeRole::Value, inh));
+                        stack[mark..].reverse();
                     }
-                    stack[mark..].reverse();
+                    merge_out.clear();
                     self.scratch_merge_out = merge_out;
+                    res?;
                 }
                 EmitTask::PreparedKey(entry_nid, key, ctx) => {
                     if let Some(enid) = entry_nid {
-                        let eidx = self.next_idx();
-                        self.record_child_token_comments(enid, eidx);
+                        self.record_child_token_comments(enid, self.next_idx());
                     }
                     if !matches!(ctx, ProvCtx::Direct) {
                         self.charge_expansion_node(0)?;
                     }
-                    self.emit_prepared_scalar(key, NodeRole::Key, ctx)?;
+                    self.emit_prepared_scalar(key, NR::Key, ctx)?;
                 }
                 EmitTask::Node(nid, role, ctx) => {
                     if !matches!(ctx, ProvCtx::Direct) {
                         self.charge_expansion_node(0)?;
                     }
-                    match self.tree.kind_of(nid).ok_or(EditError::InvalidTarget)? {
-                        SyntaxKind::SCALAR => {
+                    match self.tree.kind_of(nid).ok_or(EE::InvalidTarget)? {
+                        SK::SCALAR => {
                             let sc = self.prepare_scalar(nid)?;
                             self.emit_prepared_scalar(sc, role, ctx)?;
                         }
-                        SyntaxKind::YAML_ALIAS => {
+                        SK::YAML_ALIAS => {
                             let (tid, name, target) = self.lookup_anchor(nid)?;
                             let name_len = name.len();
                             self.push_alias_target(target)?;
-                            let tape_idx = self.next_idx();
-                            if let Some(span) = self.token_subspan(tid, 1, name_len) {
-                                self.facts.push(tape_idx, FactKind::YamlAlias(span));
-                            }
-                            self.record_token_comments(tid, tape_idx);
+                            self.push_tok_fact(tid, 1, name_len, self.next_idx(), FK::YamlAlias);
                             stack.push(EmitTask::PopAlias);
-                            stack.push(EmitTask::Node(target, role, ProvCtx::Alias(nid, target)));
+                            let next_ctx = match ctx {
+                                ProvCtx::Direct => ProvCtx::Alias(nid, target),
+                                other => other,
+                            };
+                            stack.push(EmitTask::Node(target, role, next_ctx));
                         }
-                        SyntaxKind::SEQUENCE | SyntaxKind::MAPPING if role == NodeRole::Key => {
+                        SK::SEQUENCE | SK::MAPPING if role == NR::Key => {
                             self.enter_depth()?;
                             let res = self.emit_complex_key(nid, ctx);
                             self.depth -= 1;
                             res?;
                         }
-                        SyntaxKind::SEQUENCE => {
+                        SK::SEQUENCE => {
                             self.enter_depth()?;
-                            let tape_idx = self.next_idx();
-                            let lo = self.record_container_header(nid, tape_idx, ctx)?;
+                            let lo = self.record_container_header(nid, self.next_idx(), ctx)?;
                             self.prov.push(self.make_prov(nid, ctx)?);
-                            let open =
-                                self.sink
-                                    .on_open(self.regs, lo, NodeKind::Array, NodeRole::Value);
+                            let open = self.sink.on_open(self.regs, lo, NK::Array, NR::Value);
                             self.check_act(open)?;
-                            stack.push(EmitTask::CloseContainer(nid, lo, NodeKind::Array));
+                            stack.push(EmitTask::CloseContainer(nid, lo, NK::Array));
                             for &c in self.tree.children_of(nid).iter().rev() {
-                                if let Some(item) = c
-                                    .as_node()
-                                    .filter(|&n| self.tree.is_kind(n, SyntaxKind::ITEM))
+                                if let Some(item) =
+                                    c.as_node().filter(|&n| self.tree.is_kind(n, SK::ITEM))
                                 {
                                     if let Some(vn) = entry_value_node(self.tree, item) {
-                                        stack.push(EmitTask::Node(vn, NodeRole::Value, ctx));
+                                        stack.push(EmitTask::Node(vn, NR::Value, ctx));
                                     }
                                     stack.push(EmitTask::TokenComments(item));
                                 }
                             }
                         }
-                        SyntaxKind::MAPPING => {
+                        SK::MAPPING => {
                             self.enter_depth()?;
                             self.push_mapping_tasks(nid, ctx, &mut stack)?;
                         }
-                        _ => return Err(EditError::InvalidTarget),
+                        _ => return Err(EE::InvalidTarget),
                     }
                 }
             }
@@ -775,7 +764,7 @@ impl<'a> YamlProjector<'a> {
         Ok(())
     }
 
-    fn emit_complex_key(&mut self, nid: NodeId, ctx: ProvCtx) -> Result<(), EditError> {
+    fn emit_complex_key(&mut self, nid: NodeId, ctx: ProvCtx) -> Result<(), EE> {
         self.resolve_tag_str(nid)?;
         if !matches!(ctx, ProvCtx::Direct) {
             self.charge_expansion_bytes(
@@ -796,16 +785,16 @@ impl<'a> YamlProjector<'a> {
         };
         let act = self
             .sink
-            .on_scalar_bytes(self.regs, &repr, NodeKind::String, NodeRole::Key, fl);
+            .on_scalar_bytes(self.regs, &repr, NK::String, NR::Key, fl);
         self.check_act(act)
     }
 
     fn emit_prepared_scalar(
         &mut self,
         sc: PreparedScalar<'a>,
-        role: NodeRole,
+        role: NR,
         ctx: ProvCtx,
-    ) -> Result<(), EditError> {
+    ) -> Result<(), EE> {
         let tape_idx = self.next_idx();
         self.record_decorations(sc.nid, tape_idx, matches!(ctx, ProvCtx::Direct));
         if !matches!(ctx, ProvCtx::Direct) {
@@ -815,42 +804,41 @@ impl<'a> YamlProjector<'a> {
         if let Some((lo, hi)) = sc.header_comment
             && let Some(span) = self.token_subspan(sc.tid, lo, hi - lo)
         {
-            self.facts.push(tape_idx, FactKind::Comment(span));
+            self.facts.push(tape_idx, FK::Comment(span));
         }
         if let Some(st) = match sc.style {
-            YamlScalarStyle::Single => Some(FactStyle::Single),
-            YamlScalarStyle::Double => Some(FactStyle::Double),
-            YamlScalarStyle::Literal => Some(FactStyle::Literal),
-            YamlScalarStyle::Folded => Some(FactStyle::Folded),
-            YamlScalarStyle::Plain => None,
+            YSS::Single => Some(FS::Single),
+            YSS::Double => Some(FS::Double),
+            YSS::Literal => Some(FS::Literal),
+            YSS::Folded => Some(FS::Folded),
+            YSS::Plain => None,
         } {
-            self.facts.push(tape_idx, FactKind::Style(st));
+            self.facts.push(tape_idx, FK::Style(st));
         }
         self.prov.push(self.make_prov(sc.nid, ctx)?);
         let (off, synth) = (u64::from(sc.tok.span.offset()), sc.tok.span.is_synth());
         let res = match sc.val {
-            YamlScalarValue::Null => {
-                if synth {
-                    self.sink
-                        .on_scalar_bytes(self.regs, b"null", NodeKind::Null, role, 0)
-                } else {
-                    self.sink
-                        .on_scalar(self.regs, off, 0, NodeKind::Null, role, 0)
-                }
-            }
-            YamlScalarValue::Bool(b) => {
+            YSV::Null => self.emit_atom(
+                !synth,
+                off,
+                if synth { b"null" } else { b"" },
+                NK::Null,
+                role,
+                0,
+            ),
+            YSV::Bool(b) => {
                 let (k, lit): (_, &[u8]) = if b {
-                    (NodeKind::True, b"true")
+                    (NK::True, b"true")
                 } else {
-                    (NodeKind::False, b"false")
+                    (NK::False, b"false")
                 };
                 self.emit_atom(!synth, off, if synth { lit } else { sc.raw }, k, role, 0)
             }
-            YamlScalarValue::Int(dec, nst) => {
-                if nst == YamlNumStyle::Hex {
-                    self.facts.push(tape_idx, FactKind::Style(FactStyle::Hex));
-                } else if nst == YamlNumStyle::Octal {
-                    self.facts.push(tape_idx, FactKind::Style(FactStyle::Octal));
+            YSV::Int(dec, nst) => {
+                match nst {
+                    YamlNumStyle::Hex => self.facts.push(tape_idx, FK::Style(FS::Hex)),
+                    YamlNumStyle::Octal => self.facts.push(tape_idx, FK::Style(FS::Octal)),
+                    YamlNumStyle::Decimal => {}
                 }
                 let dec_b = dec.as_ref();
                 let fl = if dec_b.strip_prefix(b"-").unwrap_or(dec_b).len() <= 18 {
@@ -858,31 +846,21 @@ impl<'a> YamlProjector<'a> {
                 } else {
                     0
                 };
-                self.emit_atom(
-                    !synth && dec_b == sc.raw,
-                    off,
-                    dec_b,
-                    NodeKind::Number,
-                    role,
-                    fl,
-                )
+                self.emit_atom(!synth && dec_b == sc.raw, off, dec_b, NK::Number, role, fl)
             }
-            YamlScalarValue::Float(dec) => {
-                let dec_b = dec.as_ref();
-                self.emit_atom(
-                    !synth && dec_b == sc.raw,
-                    off,
-                    dec_b,
-                    NodeKind::Number,
-                    role,
-                    tape_flags::HAS_FRAC_OR_EXP,
-                )
-            }
-            YamlScalarValue::NonFinite(f) => {
+            YSV::Float(dec) => self.emit_atom(
+                !synth && dec.as_ref() == sc.raw,
+                off,
+                dec.as_ref(),
+                NK::Number,
+                role,
+                tape_flags::HAS_FRAC_OR_EXP,
+            ),
+            YSV::NonFinite(f) => {
                 self.sink
-                    .on_typed_scalar(self.regs, f.to_bits(), 0, NodeKind::Float, role, 0)
+                    .on_typed_scalar(self.regs, f.to_bits(), 0, NK::Float, role, 0)
             }
-            YamlScalarValue::String(bytes) => {
+            YSV::String(bytes) => {
                 let slice = bytes.as_ref();
                 let fl = if slice.is_ascii() {
                     tape_flags::PURE_ASCII
@@ -890,10 +868,10 @@ impl<'a> YamlProjector<'a> {
                     0
                 };
                 self.emit_atom(
-                    !synth && sc.style == YamlScalarStyle::Plain && slice == sc.raw,
+                    !synth && sc.style == YSS::Plain && slice == sc.raw,
                     off,
                     slice,
-                    NodeKind::String,
+                    NK::String,
                     role,
                     fl,
                 )
@@ -908,8 +886,8 @@ impl<'a> YamlProjector<'a> {
         zero_copy: bool,
         off: u64,
         bytes: &[u8],
-        kind: NodeKind,
-        role: NodeRole,
+        kind: NK,
+        role: NR,
         flags: u16,
     ) -> (<TapeSink<'a> as DemandSink>::Regs, SinkAction) {
         if zero_copy {
@@ -921,13 +899,18 @@ impl<'a> YamlProjector<'a> {
         }
     }
 
-    fn prepare_scalar(&mut self, nid: NodeId) -> Result<PreparedScalar<'a>, EditError> {
-        let (_, tid) = scalar_payload_token(self.tree, nid).ok_or(EditError::InvalidTarget)?;
-        let tok = *self.tree.token(tid).ok_or(EditError::InvalidTarget)?;
+    fn prepare_scalar(&mut self, nid: NodeId) -> Result<PreparedScalar<'a>, EE> {
+        let (_, tid) = scalar_payload_token(self.tree, nid).ok_or(EE::InvalidTarget)?;
+        let tok = *self.tree.token(tid).ok_or(EE::InvalidTarget)?;
         let raw = self.tree.token_bytes(tid);
-        let style = detect_token_style(&tok, Some(raw)).unwrap_or(YamlScalarStyle::Plain);
-        let parent_indent = if matches!(style, YamlScalarStyle::Literal | YamlScalarStyle::Folded) {
-            scalar_parent_indent(self.tree, nid)
+        let style = token_style(self.tree, tid);
+        let parent_indent = if matches!(style, YSS::Literal | YSS::Folded) {
+            let p = self.tree.parent_of(nid);
+            if self.tree.is_kind(p, SK::YAML_DOCUMENT) {
+                0
+            } else {
+                node_base_indent_col(self.tree, p)
+            }
         } else {
             0
         };
@@ -950,51 +933,55 @@ impl<'a> YamlProjector<'a> {
         nid: NodeId,
         ctx: ProvCtx,
         stack: &mut Vec<EmitTask<'a>>,
-    ) -> Result<(), EditError> {
+    ) -> Result<(), EE> {
         let tape_idx = self.next_idx();
         let lo = self.record_container_header(nid, tape_idx, ctx)?;
         let mut direct = core::mem::take(&mut self.scratch_direct);
         let mut slots = core::mem::take(&mut self.scratch_hash_slots);
         direct.clear();
 
-        let res: Result<(), EditError> = (|| {
-            let mut has_any_merge = false;
-            for &c in self.tree.children_of(nid) {
-                let Some(en) = c.as_node() else { continue };
-                match self.tree.kind_of(en) {
-                    Some(SyntaxKind::YAML_MERGE_KEY) => {
-                        has_any_merge = true;
-                        direct.push(DirectEntry(en, None, None, true, true));
+        let res: Result<(), EE> = (|| {
+            let (mut has_any_merge, mut saved_anchors) = (false, Vec::new());
+            let scan_res: Result<(), EE> = (|| {
+                for &c in self.tree.children_of(nid) {
+                    let Some(en) = c.as_node() else { continue };
+                    match self.tree.kind_of(en) {
+                        Some(SK::YAML_MERGE_KEY) => {
+                            has_any_merge = true;
+                            direct.push(MapEntry(en, None, None, true));
+                        }
+                        Some(SK::ENTRY) => {
+                            let kn = entry_key_node(self.tree, en).ok_or(EE::InvalidTarget)?;
+                            let (rk, prepared) = self.resolve_key_prepared(kn)?;
+                            direct.push(MapEntry(en, Some(rk), Some(prepared), true));
+                        }
+                        _ => continue,
                     }
-                    Some(SyntaxKind::ENTRY) => {
-                        let kn = entry_key_node(self.tree, en).ok_or(EditError::InvalidTarget)?;
-                        let (rk, prepared) = self.resolve_key_prepared(kn)?;
-                        direct.push(DirectEntry(en, Some(rk), Some(prepared), false, true));
+                    if matches!(ctx, ProvCtx::Direct) {
+                        self.register_subtree_anchors_impl(en, Some(&mut saved_anchors));
                     }
-                    _ => {}
+                }
+                Ok(())
+            })();
+            for (name, prev) in saved_anchors.into_iter().rev() {
+                if let Some(old) = prev {
+                    self.anchors.insert(name, old);
+                } else {
+                    self.anchors.remove(name);
                 }
             }
+            scan_res?;
             let seed = self.hash_seed;
-            dedup_entries(
-                &mut direct,
-                self.dup_policy,
-                seed,
-                &mut slots,
-                |e| (!e.3).then_some(e.1.as_ref()).flatten(),
-                |e| &mut e.4,
-            )?;
+            dedup_entries(&mut direct, self.dup_policy, seed, &mut slots)?;
 
             self.prov.push(self.make_prov(nid, ctx)?);
-            let open = self
-                .sink
-                .on_open(self.regs, lo, NodeKind::Object, NodeRole::Value);
+            let open = self.sink.on_open(self.regs, lo, NK::Object, NR::Value);
             self.check_act(open)?;
-            stack.push(EmitTask::CloseContainer(nid, lo, NodeKind::Object));
+            stack.push(EmitTask::CloseContainer(nid, lo, NK::Object));
             if has_any_merge {
                 let mut direct_keys = KeySet::new();
                 for entry in direct.iter_mut() {
-                    if !entry.3
-                        && entry.4
+                    if entry.3
                         && let Some(rk) = entry.1.take()
                     {
                         direct_keys.insert(rk, seed);
@@ -1005,51 +992,40 @@ impl<'a> YamlProjector<'a> {
             }
             let mark = stack.len();
             for entry in &mut direct {
-                if !entry.4 {
+                if !entry.3 {
                     if matches!(ctx, ProvCtx::Direct) {
                         stack.push(EmitTask::RegisterAnchors(entry.0));
                     }
                     continue;
                 }
-                if entry.3 {
-                    stack.push(EmitTask::ExpandMerge(nid, entry.0, ctx));
+                if let Some(prepared) = entry.2.take() {
+                    let vn = entry_value_node(self.tree, entry.0).ok_or(EE::InvalidTarget)?;
+                    push_prepared_entry(stack, Some(entry.0), prepared, vn, ctx);
                 } else {
-                    let entry_nid = entry.0;
-                    let vn =
-                        entry_value_node(self.tree, entry_nid).ok_or(EditError::InvalidTarget)?;
-                    match entry.2.take().ok_or(EditError::InvalidTarget)? {
-                        PreparedKey::Scalar(key) => {
-                            stack.push(EmitTask::PreparedKey(Some(entry_nid), key, ctx))
-                        }
-                        PreparedKey::Node(kn) => {
-                            stack.push(EmitTask::TokenComments(entry_nid));
-                            stack.push(EmitTask::Node(kn, NodeRole::Key, ctx));
-                        }
-                    }
-                    stack.push(EmitTask::Node(vn, NodeRole::Value, ctx));
+                    stack.push(EmitTask::ExpandMerge(nid, entry.0, ctx));
                 }
             }
             stack[mark..].reverse();
             Ok(())
         })();
         direct.clear();
-        self.scratch_direct = direct;
-        self.scratch_hash_slots = slots;
+        (self.scratch_direct, self.scratch_hash_slots) = (direct, slots);
         res
     }
 
     fn collect_merge_entries(
         &mut self,
         root_target: NodeId,
-        out: &mut Vec<MergeEntry<'a>>,
-    ) -> Result<(), EditError> {
+        out: &mut Vec<MapEntry<'a>>,
+    ) -> Result<(), EE> {
         let mut stack = core::mem::take(&mut self.scratch_merge_stack);
         let mut local = core::mem::take(&mut self.scratch_merge_local);
         let mut slots = core::mem::take(&mut self.scratch_hash_slots);
         stack.clear();
         stack.push(MergeTask::Target(root_target, 0));
-        let max_merge_depth = self.limits.max_alias_depth.max(1);
-        let res: Result<(), EditError> = (|| {
+        let (max_merge_depth, saved_exp) =
+            (self.limits.max_alias_depth.max(1), self.expanding.len());
+        let res: Result<(), EE> = (|| {
             while let Some(task) = stack.pop() {
                 match task {
                     MergeTask::PopAlias => {
@@ -1057,123 +1033,112 @@ impl<'a> YamlProjector<'a> {
                     }
                     MergeTask::Target(target, mdepth) => {
                         if mdepth >= max_merge_depth {
-                            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+                            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                         }
                         self.charge_expansion_node(0)?;
-                        match self.tree.kind_of(target).ok_or(EditError::InvalidTarget)? {
-                            SyntaxKind::YAML_ALIAS => {
+                        match self.tree.kind_of(target).ok_or(EE::InvalidTarget)? {
+                            SK::YAML_ALIAS => {
                                 let (_, _, anchor) = self.lookup_anchor(target)?;
                                 self.push_alias_target(anchor)?;
                                 stack.push(MergeTask::PopAlias);
-                                stack.push(MergeTask::Map(anchor, mdepth + 1));
+                                stack.push(MergeTask::Target(anchor, mdepth + 1));
                             }
-                            SyntaxKind::MAPPING => stack.push(MergeTask::Map(target, mdepth + 1)),
-                            SyntaxKind::SEQUENCE => {
+                            SK::MAPPING => {
+                                local.clear();
+                                let nested_mark = stack.len();
+                                for &c in self.tree.children_of(target) {
+                                    let Some(en) = c.as_node() else { continue };
+                                    match self.tree.kind_of(en) {
+                                        Some(SK::ENTRY) => {
+                                            let mk = entry_key_node(self.tree, en)
+                                                .ok_or(EE::InvalidTarget)?;
+                                            let _ = entry_value_node(self.tree, en)
+                                                .ok_or(EE::InvalidTarget)?;
+                                            let kb = self
+                                                .tree
+                                                .first_token(mk)
+                                                .map_or(0, |t| self.tree.token_bytes(t).len());
+                                            self.charge_expansion_node(kb)?;
+                                            let (rk, prepared) = self.resolve_key_prepared(mk)?;
+                                            local.push(MapEntry(
+                                                en,
+                                                Some(rk),
+                                                Some(prepared),
+                                                true,
+                                            ));
+                                        }
+                                        Some(SK::YAML_MERGE_KEY) => {
+                                            self.charge_expansion_node(0)?;
+                                            if let Some(mv) = entry_value_node(self.tree, en) {
+                                                stack.push(MergeTask::Target(mv, mdepth + 1));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                stack[nested_mark..].reverse();
+                                dedup_entries(
+                                    &mut local,
+                                    self.dup_policy,
+                                    self.hash_seed,
+                                    &mut slots,
+                                )?;
+                                out.extend(local.drain(..).filter(|e| e.3));
+                            }
+                            SK::SEQUENCE => {
                                 let mark = stack.len();
                                 for &c in self.tree.children_of(target) {
-                                    let Some(item) = c
-                                        .as_node()
-                                        .filter(|&n| self.tree.is_kind(n, SyntaxKind::ITEM))
+                                    let Some(item) =
+                                        c.as_node().filter(|&n| self.tree.is_kind(n, SK::ITEM))
                                     else {
                                         continue;
                                     };
                                     let elem = entry_value_node(self.tree, item)
-                                        .ok_or(EditError::InvalidTarget)?;
+                                        .ok_or(EE::InvalidTarget)?;
                                     if !matches!(
-                                        self.tree.kind_of(elem).ok_or(EditError::InvalidTarget)?,
-                                        SyntaxKind::YAML_ALIAS | SyntaxKind::MAPPING
+                                        self.tree.kind_of(elem).ok_or(EE::InvalidTarget)?,
+                                        SK::YAML_ALIAS | SK::MAPPING
                                     ) {
-                                        return Err(EditError::SyntaxError);
+                                        return Err(EE::SyntaxError);
                                     }
                                     stack.push(MergeTask::Target(elem, mdepth + 1));
                                 }
                                 stack[mark..].reverse();
                             }
-                            _ => return Err(EditError::SyntaxError),
+                            _ => return Err(EE::SyntaxError),
                         }
-                    }
-                    MergeTask::Map(map_nid, mdepth) => {
-                        if !self.tree.is_kind(map_nid, SyntaxKind::MAPPING) {
-                            return Err(EditError::SyntaxError);
-                        }
-                        local.clear();
-                        let nested_mark = stack.len();
-                        for &c in self.tree.children_of(map_nid) {
-                            let Some(en) = c.as_node() else { continue };
-                            match self.tree.kind_of(en) {
-                                Some(SyntaxKind::ENTRY) => {
-                                    let mk = entry_key_node(self.tree, en)
-                                        .ok_or(EditError::InvalidTarget)?;
-                                    let mv = entry_value_node(self.tree, en)
-                                        .ok_or(EditError::InvalidTarget)?;
-                                    let key_bytes = self
-                                        .tree
-                                        .first_token(mk)
-                                        .map_or(0, |t| self.tree.token_bytes(t).len());
-                                    self.charge_expansion_node(key_bytes)?;
-                                    let (rk, prepared) = self.resolve_key_prepared(mk)?;
-                                    local.push(MergeEntry(mk, mv, en, rk, Some(prepared), true));
-                                }
-                                Some(SyntaxKind::YAML_MERGE_KEY) => {
-                                    self.charge_expansion_node(0)?;
-                                    if let Some(mv) = entry_value_node(self.tree, en) {
-                                        stack.push(MergeTask::Target(mv, mdepth));
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        stack[nested_mark..].reverse();
-                        dedup_entries(
-                            &mut local,
-                            self.dup_policy,
-                            self.hash_seed,
-                            &mut slots,
-                            |e| Some(&e.3),
-                            |e| &mut e.5,
-                        )?;
-                        out.extend(local.drain(..).filter(|e| e.5));
                     }
                 }
             }
             Ok(())
         })();
-        if res.is_err() {
-            while let Some(task) = stack.pop() {
-                if matches!(task, MergeTask::PopAlias) {
-                    self.expanding.pop();
-                }
-            }
-        }
+        self.expanding.truncate(saved_exp);
         stack.clear();
         local.clear();
-        self.scratch_merge_stack = stack;
-        self.scratch_merge_local = local;
-        self.scratch_hash_slots = slots;
+        (
+            self.scratch_merge_stack,
+            self.scratch_merge_local,
+            self.scratch_hash_slots,
+        ) = (stack, local, slots);
         res
     }
 
-    fn resolve_key_prepared(
-        &mut self,
-        key_nid: NodeId,
-    ) -> Result<(ResolvedKey<'a>, PreparedKey<'a>), EditError> {
-        if self.tree.is_kind(key_nid, SyntaxKind::SCALAR) {
+    fn resolve_key_prepared(&mut self, key_nid: NodeId) -> Result<(RK<'a>, PreparedKey<'a>), EE> {
+        if self.tree.is_kind(key_nid, SK::SCALAR) {
             let sc = self.prepare_scalar(key_nid)?;
-            return Ok((ResolvedKey::from_scalar(&sc.val), PreparedKey::Scalar(sc)));
+            return Ok((RK::from_scalar(&sc.val), PreparedKey::Scalar(sc)));
         }
         let (mut cur, saved_exp_len) = (key_nid, self.expanding.len());
-        let res = (|| -> Result<ResolvedKey<'a>, EditError> {
+        let res = (|| -> Result<RK<'a>, EE> {
             loop {
-                match self.tree.kind_of(cur).ok_or(EditError::InvalidTarget)? {
-                    SyntaxKind::SCALAR => {
-                        return Ok(ResolvedKey::from_scalar(&self.prepare_scalar(cur)?.val));
-                    }
-                    SyntaxKind::YAML_ALIAS => {
+                match self.tree.kind_of(cur).ok_or(EE::InvalidTarget)? {
+                    SK::SCALAR => return Ok(RK::from_scalar(&self.prepare_scalar(cur)?.val)),
+                    SK::YAML_ALIAS => {
                         let (_, _, target) = self.lookup_anchor(cur)?;
                         self.push_alias_target(target)?;
                         cur = target;
                     }
-                    _ => return Ok(ResolvedKey::Complex(self.canonical_complex_key(cur)?)),
+                    _ => return Ok(RK::Complex(self.canonical_complex_key(cur)?)),
                 }
             }
         })();
@@ -1181,24 +1146,14 @@ impl<'a> YamlProjector<'a> {
         Ok((res?, PreparedKey::Node(key_nid)))
     }
 
-    fn canonical_complex_key(&self, nid: NodeId) -> Result<Vec<u8>, EditError> {
+    fn canonical_complex_key(&self, nid: NodeId) -> Result<Vec<u8>, EE> {
         let mut out = Vec::new();
         self.tree.render_subtree_into(nid, &mut out);
         Ok(core::str::from_utf8(&out)
-            .map_err(|_| EditError::SyntaxError)?
+            .map_err(|_| EE::SyntaxError)?
             .trim()
             .as_bytes()
             .to_vec())
-    }
-}
-
-#[inline]
-fn scalar_parent_indent(tree: &CstTree, scalar_nid: NodeId) -> usize {
-    let parent = tree.parent_of(scalar_nid);
-    if tree.is_kind(parent, SyntaxKind::YAML_DOCUMENT) {
-        0
-    } else {
-        node_base_indent_col(tree, parent)
     }
 }
 
@@ -1206,14 +1161,14 @@ pub(crate) type DecodedCow<'a> = (Cow<'a, [u8]>, Option<(usize, usize)>);
 
 pub(crate) fn decode_scalar_token_cow(
     raw: &[u8],
-    style: YamlScalarStyle,
+    style: YSS,
     parent_indent: usize,
-) -> Result<DecodedCow<'_>, EditError> {
+) -> Result<DecodedCow<'_>, EE> {
     match style {
-        YamlScalarStyle::Plain => Ok((decode_plain_scalar_cow(raw), None)),
-        YamlScalarStyle::Single => Ok((decode_single_quoted_cow(raw)?, None)),
-        YamlScalarStyle::Double => Ok((decode_double_quoted_cow(raw)?, None)),
-        YamlScalarStyle::Literal | YamlScalarStyle::Folded => {
+        YSS::Plain => Ok((decode_plain_scalar_cow(raw), None)),
+        YSS::Single => Ok((decode_single_quoted_cow(raw)?, None)),
+        YSS::Double => Ok((decode_double_quoted_cow(raw)?, None)),
+        YSS::Literal | YSS::Folded => {
             let d = decode_block_scalar(raw, parent_indent)?;
             Ok((Cow::Owned(d.bytes), d.header_comment))
         }
@@ -1222,40 +1177,8 @@ pub(crate) fn decode_scalar_token_cow(
 
 pub(crate) fn decode_scalar_token(
     raw: &[u8],
-    style: YamlScalarStyle,
+    style: YSS,
     parent_indent: usize,
-) -> Result<DecodedBlockScalar, EditError> {
-    let (bytes, header_comment) = decode_scalar_token_cow(raw, style, parent_indent)?;
-    Ok(DecodedBlockScalar {
-        bytes: bytes.into_owned(),
-        header_comment,
-    })
-}
-
-fn collect_tag_handles(
-    tree: &CstTree,
-    doc_nid: NodeId,
-    limits: &YamlProjectionLimits,
-) -> Result<BTreeMap<String, String>, EditError> {
-    let mut handles = BTreeMap::new();
-    for &c in tree.children_of(doc_nid) {
-        if let Some(nid) = c
-            .as_node()
-            .filter(|&n| tree.is_kind(n, SyntaxKind::YAML_DIRECTIVE))
-            && let Some(tid) = tree.first_token(nid)
-            && let Ok(text) = core::str::from_utf8(tree.token_bytes(tid))
-            && let Some((handle, pfx)) = parse_tag_directive(text, limits.max_tag_prefix_bytes)?
-        {
-            if handles.len() >= limits.max_tag_handles {
-                return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
-            }
-            if handles
-                .insert(String::from(handle), String::from(pfx))
-                .is_some()
-            {
-                return Err(EditError::SyntaxError);
-            }
-        }
-    }
-    Ok(handles)
+) -> Result<Vec<u8>, EE> {
+    decode_scalar_token_cow(raw, style, parent_indent).map(|(b, _)| b.into_owned())
 }

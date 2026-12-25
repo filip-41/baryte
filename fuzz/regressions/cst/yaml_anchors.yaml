@@ -1,0 +1,7 @@
+# YAML anchors and block mapping
+base: &b
+  x: 1
+  y: "two"
+derived:
+  <<: *b
+  z: [10, 20, 30]

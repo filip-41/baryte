@@ -35,6 +35,22 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    /// Evaluates this comparison operator against an [`Ordering`].
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn matches(self, ord: Ordering) -> bool {
+        match self {
+            Self::Eq => matches!(ord, Ordering::Equal),
+            Self::Ne => !matches!(ord, Ordering::Equal),
+            Self::Lt => matches!(ord, Ordering::Less),
+            Self::Le => !matches!(ord, Ordering::Greater),
+            Self::Gt => matches!(ord, Ordering::Greater),
+            Self::Ge => !matches!(ord, Ordering::Less),
+        }
+    }
+}
+
 /// Format-agnostic single-column filter predicate.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -114,11 +130,8 @@ impl ColumnPredicate {
                 return;
             }
             match &mut batch.sel {
-                Some(dst) => {
-                    dst.clear();
-                    dst.extend_from_slice(sel_scratch);
-                }
-                None => batch.sel = Some(sel_scratch.clone()),
+                Some(dst) => core::mem::swap(dst, sel_scratch),
+                None => batch.sel = Some(core::mem::take(sel_scratch)),
             }
         }
     }
@@ -206,53 +219,15 @@ impl DynamicFilterSlot {
         self.generation.fetch_add(1, AtomicOrdering::Release) + 1
     }
 
-    /// Returns `true` if any published [`DynamicFilter`] is Tier 0 (`AlwaysFalse`).
-    #[inline]
-    #[must_use]
-    pub fn is_always_false(&self) -> bool {
-        self.generation() != 0 && self.inner.with(|s| s.always_false)
-    }
-
-    /// Returns the current publication generation (`0` before the first [`Self::publish`]).
-    #[inline]
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation.load(AtomicOrdering::Acquire)
-    }
-
-    /// Returns a cloned snapshot of the currently published [`ColumnPredicate`], if any.
-    #[inline]
-    #[must_use]
-    pub fn snapshot(&self) -> Option<Arc<ColumnPredicate>> {
-        (self.generation() != 0)
-            .then(|| self.inner.with(|s| s.predicate.clone()))
-            .flatten()
-    }
-
-    /// Returns a cloned snapshot of the currently published 4-tier [`DynamicFilter`]s, if any.
-    #[inline]
-    #[must_use]
-    pub fn filters_snapshot(&self) -> Option<Arc<[Arc<DynamicFilter>]>> {
-        (self.generation() != 0)
-            .then(|| self.inner.with(|s| s.filters.clone()))
-            .flatten()
-    }
-
-    /// Refreshes `cached` if [`Self::generation`] exceeds `*seen_gen`.
-    #[inline]
-    pub fn refresh_cached(
-        &self,
-        seen_gen: &mut u64,
-        cached: &mut Option<Arc<ColumnPredicate>>,
-    ) -> bool {
-        let cur = self.generation();
-        if cur != *seen_gen {
-            *cached = self.inner.with(|s| s.predicate.clone());
-            *seen_gen = cur;
-            true
-        } else {
-            false
-        }
+    crate::model::ref_getters! {
+        /// Returns `true` if any published [`DynamicFilter`] is Tier 0 (`AlwaysFalse`).
+        fn is_always_false -> bool = |s| s.generation() != 0 && s.inner.with(|i| i.always_false);
+        /// Returns the current publication generation (`0` before the first [`Self::publish`]).
+        fn generation -> u64 = |s| s.generation.load(AtomicOrdering::Acquire);
+        /// Returns a cloned snapshot of the currently published [`ColumnPredicate`], if any.
+        fn snapshot -> Option<Arc<ColumnPredicate>> = |s| (s.generation() != 0).then(|| s.inner.with(|i| i.predicate.clone())).flatten();
+        /// Returns a cloned snapshot of the currently published 4-tier [`DynamicFilter`]s, if any.
+        fn filters_snapshot -> Option<Arc<[Arc<DynamicFilter>]>> = |s| (s.generation() != 0).then(|| s.inner.with(|i| i.filters.clone())).flatten();
     }
 
     /// Refreshes both cached [`ColumnPredicate`] and 4-tier [`DynamicFilter`]s when generation
@@ -339,31 +314,13 @@ fn scalar_as_bytes(s: &ScalarValue) -> Option<&[u8]> {
 }
 
 #[inline(always)]
-pub(crate) fn eval_ord(ord: Ordering, op: CmpOp) -> bool {
-    match op {
-        CmpOp::Eq => ord == Ordering::Equal,
-        CmpOp::Ne => ord != Ordering::Equal,
-        CmpOp::Lt => ord == Ordering::Less,
-        CmpOp::Le => ord != Ordering::Greater,
-        CmpOp::Gt => ord == Ordering::Greater,
-        CmpOp::Ge => ord != Ordering::Less,
-    }
-}
-
-#[inline(always)]
 fn eval_f64_cmp(lhs: f64, rhs: f64, op: CmpOp) -> bool {
-    match op {
-        CmpOp::Eq => lhs == rhs,
-        CmpOp::Ne => lhs != rhs,
-        CmpOp::Lt => lhs < rhs,
-        CmpOp::Le => lhs <= rhs,
-        CmpOp::Gt => lhs > rhs,
-        CmpOp::Ge => lhs >= rhs,
-    }
+    lhs.partial_cmp(&rhs)
+        .map_or(op == CmpOp::Ne, |o| op.matches(o))
 }
 
 #[inline(always)]
-const fn bound_ops(lo_inc: bool, hi_inc: bool) -> (CmpOp, CmpOp) {
+pub(super) const fn bound_ops(lo_inc: bool, hi_inc: bool) -> (CmpOp, CmpOp) {
     (
         if lo_inc { CmpOp::Ge } else { CmpOp::Gt },
         if hi_inc { CmpOp::Le } else { CmpOp::Lt },
@@ -515,7 +472,7 @@ pub fn eval_stats_may_match(
                 return true;
             };
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
-            eval_ord(max_lo, lo_op) && eval_ord(min_hi, hi_op)
+            lo_op.matches(max_lo) && hi_op.matches(min_hi)
         }
         PredicateOp::InList(list) => {
             if null_count >= row_count || list.is_empty() {
@@ -690,7 +647,7 @@ pub(crate) fn cmp_decimal_vs_f64(v: i128, scale: i8, f: f64) -> Option<Ordering>
 
 #[inline]
 fn eval_opt_ord(ord: Option<Ordering>, op: CmpOp) -> bool {
-    ord.map_or(op == CmpOp::Ne, |o| eval_ord(o, op))
+    ord.map_or(op == CmpOp::Ne, |o| op.matches(o))
 }
 
 fn cmp_f64_vs_scalar(v: f64, target: &ScalarValue, op: CmpOp) -> Option<bool> {
@@ -706,7 +663,7 @@ fn cmp_f64_vs_scalar(v: f64, target: &ScalarValue, op: CmpOp) -> Option<bool> {
 
 fn cmp_i128_vs_scalar(v: i128, target: &ScalarValue, op: CmpOp) -> Option<bool> {
     if let Some((rhs, scale)) = scalar_as_decimal(target) {
-        Some(eval_ord(cmp_decimal128_exact(v, 0, rhs, scale), op))
+        Some(op.matches(cmp_decimal128_exact(v, 0, rhs, scale)))
     } else if let ScalarValue::Float64(rhs) = *target {
         Some(eval_opt_ord(cmp_decimal_vs_f64(v, 0, rhs), op))
     } else {
@@ -755,17 +712,30 @@ fn eval_rows(
 
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn eval_num_between_in<T: Copy, F: Fn(T, &ScalarValue, CmpOp) -> Option<bool>>(
+fn eval_num_slice<T: Copy, V: Copy>(
     vals: &[T],
     col: &ColumnVector,
     op: &PredicateOp,
     sel_in: Option<&[u32]>,
     raw_len: usize,
     sel_out: &mut Vec<u32>,
-    zero: T,
-    cmp_scalar: F,
+    to_fast: impl Fn(T) -> V,
+    as_fast: impl Fn(&ScalarValue) -> Option<V>,
+    cmp_fast: impl Fn(V, V, CmpOp) -> bool,
+    cmp_scalar: impl Fn(T, &ScalarValue, CmpOp) -> Option<bool>,
 ) {
     match op {
+        PredicateOp::Cmp(cmp, target) => {
+            if let Some(rhs) = as_fast(target) {
+                eval_rows(col, sel_in, raw_len, sel_out, |i| {
+                    cmp_fast(to_fast(vals[i]), rhs, *cmp)
+                });
+            } else if cmp_scalar(vals[0], target, *cmp).is_some() {
+                eval_rows(col, sel_in, raw_len, sel_out, |i| {
+                    cmp_scalar(vals[i], target, *cmp).unwrap_or(false)
+                });
+            }
+        }
         PredicateOp::Between {
             lo,
             hi,
@@ -773,7 +743,14 @@ fn eval_num_between_in<T: Copy, F: Fn(T, &ScalarValue, CmpOp) -> Option<bool>>(
             hi_inclusive,
         } => {
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
-            if cmp_scalar(zero, lo, lo_op).is_some() && cmp_scalar(zero, hi, hi_op).is_some() {
+            if let (Some(lo_v), Some(hi_v)) = (as_fast(lo), as_fast(hi)) {
+                eval_rows(col, sel_in, raw_len, sel_out, |i| {
+                    let v = to_fast(vals[i]);
+                    cmp_fast(v, lo_v, lo_op) && cmp_fast(v, hi_v, hi_op)
+                });
+            } else if cmp_scalar(vals[0], lo, lo_op).is_some()
+                && cmp_scalar(vals[0], hi, hi_op).is_some()
+            {
                 eval_rows(col, sel_in, raw_len, sel_out, |i| {
                     cmp_scalar(vals[i], lo, lo_op).unwrap_or(false)
                         && cmp_scalar(vals[i], hi, hi_op).unwrap_or(false)
@@ -798,137 +775,32 @@ fn eval_int_slice<T: Copy + Into<i128>>(
     raw_len: usize,
     sel_out: &mut Vec<u32>,
 ) {
-    match op {
-        PredicateOp::Cmp(cmp, target) => {
-            if let Some(rhs) = scalar_as_i128(target) {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    eval_ord(vals[i].into().cmp(&rhs), *cmp)
-                });
-            } else if cmp_i128_vs_scalar(0, target, *cmp).is_some() {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    cmp_i128_vs_scalar(vals[i].into(), target, *cmp).unwrap_or(false)
-                });
-            }
-        }
-        PredicateOp::Between {
-            lo,
-            hi,
-            lo_inclusive,
-            hi_inclusive,
-        } if let (Some(lo_v), Some(hi_v)) = (scalar_as_i128(lo), scalar_as_i128(hi)) => {
-            let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
+    if let PredicateOp::InList(list) = op
+        && !list.is_empty()
+        && !list
+            .iter()
+            .any(|s| matches!(s, ScalarValue::Float64(_) | ScalarValue::Decimal128 { .. }))
+    {
+        let targets: Vec<i128> = list.iter().filter_map(scalar_as_i128).collect();
+        if !targets.is_empty() {
             eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                let v = vals[i].into();
-                eval_ord(v.cmp(&lo_v), lo_op) && eval_ord(v.cmp(&hi_v), hi_op)
+                targets.contains(&vals[i].into())
             });
         }
-        PredicateOp::InList(list)
-            if !list.is_empty()
-                && !list.iter().any(|s| {
-                    matches!(s, ScalarValue::Float64(_) | ScalarValue::Decimal128 { .. })
-                }) =>
-        {
-            let targets: Vec<i128> = list.iter().filter_map(scalar_as_i128).collect();
-            if !targets.is_empty() {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    targets.contains(&vals[i].into())
-                });
-            }
-        }
-        _ => eval_num_between_in(
-            vals,
-            col,
-            op,
-            sel_in,
-            raw_len,
-            sel_out,
-            vals[0],
-            |v, s, c| cmp_i128_vs_scalar(v.into(), s, c),
-        ),
+        return;
     }
-}
-
-fn eval_f64_slice(
-    vals: &[f64],
-    col: &ColumnVector,
-    op: &PredicateOp,
-    sel_in: Option<&[u32]>,
-    raw_len: usize,
-    sel_out: &mut Vec<u32>,
-) {
-    match op {
-        PredicateOp::Cmp(cmp, target) => {
-            if let Some(rhs) = scalar_as_f64(target) {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    eval_f64_cmp(vals[i], rhs, *cmp)
-                });
-            } else if cmp_f64_vs_scalar(0.0, target, *cmp).is_some() {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    cmp_f64_vs_scalar(vals[i], target, *cmp).unwrap_or(false)
-                });
-            }
-        }
-        PredicateOp::Between {
-            lo,
-            hi,
-            lo_inclusive,
-            hi_inclusive,
-        } if let (Some(lo_v), Some(hi_v)) = (scalar_as_f64(lo), scalar_as_f64(hi)) => {
-            let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
-            eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                eval_f64_cmp(vals[i], lo_v, lo_op) && eval_f64_cmp(vals[i], hi_v, hi_op)
-            });
-        }
-        _ => eval_num_between_in(
-            vals,
-            col,
-            op,
-            sel_in,
-            raw_len,
-            sel_out,
-            0.0,
-            cmp_f64_vs_scalar,
-        ),
-    }
-}
-
-fn eval_bool_slice(
-    vals: &[u8],
-    col: &ColumnVector,
-    op: &PredicateOp,
-    sel_in: Option<&[u32]>,
-    raw_len: usize,
-    sel_out: &mut Vec<u32>,
-) {
-    match op {
-        PredicateOp::Cmp(cmp, ScalarValue::Bool(rhs)) => {
-            eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                eval_ord((vals[i] != 0).cmp(rhs), *cmp)
-            });
-        }
-        PredicateOp::Between {
-            lo: ScalarValue::Bool(lo_v),
-            hi: ScalarValue::Bool(hi_v),
-            lo_inclusive,
-            hi_inclusive,
-        } => {
-            let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
-            eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                let v = vals[i] != 0;
-                eval_ord(v.cmp(lo_v), lo_op) && eval_ord(v.cmp(hi_v), hi_op)
-            });
-        }
-        PredicateOp::InList(list) => {
-            let has_false = list.iter().any(|x| matches!(x, ScalarValue::Bool(false)));
-            let has_true = list.iter().any(|x| matches!(x, ScalarValue::Bool(true)));
-            if has_false || has_true {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                    if vals[i] != 0 { has_true } else { has_false }
-                });
-            }
-        }
-        _ => {}
-    }
+    eval_num_slice(
+        vals,
+        col,
+        op,
+        sel_in,
+        raw_len,
+        sel_out,
+        Into::into,
+        scalar_as_i128,
+        |a, b, c| c.matches(a.cmp(&b)),
+        |v, s, c| cmp_i128_vs_scalar(v.into(), s, c),
+    );
 }
 
 fn eval_string_view_slice(
@@ -963,7 +835,7 @@ fn eval_string_view_slice(
                 return;
             };
             eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                eval_ord(views[i].as_bytes(buffers).cmp(rhs), *cmp)
+                cmp.matches(views[i].as_bytes(buffers).cmp(rhs))
             });
         }
         PredicateOp::Between {
@@ -978,7 +850,7 @@ fn eval_string_view_slice(
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
             eval_rows(col, sel_in, raw_len, sel_out, |i| {
                 let b = views[i].as_bytes(buffers);
-                eval_ord(b.cmp(lo_b), lo_op) && eval_ord(b.cmp(hi_b), hi_op)
+                lo_op.matches(b.cmp(lo_b)) && hi_op.matches(b.cmp(hi_b))
             });
         }
         PredicateOp::InList(list) => {
@@ -993,7 +865,7 @@ fn eval_string_view_slice(
     }
 }
 
-fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
+pub(super) fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     cmp_stats_scalars(a, b).or_else(|| match (a, b) {
         (ScalarValue::Float64(fa), _) => scalar_as_decimal(b)
             .and_then(|(v, s)| cmp_decimal_vs_f64(v, s, *fa).map(Ordering::reverse)),
@@ -1024,7 +896,7 @@ fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
             {
                 return matches!(cmp, CmpOp::Ne);
             }
-            cmp_scalar_exact(value, target).is_some_and(|ord| eval_ord(ord, *cmp))
+            cmp_scalar_exact(value, target).is_some_and(|ord| cmp.matches(ord))
         }
         PredicateOp::Between {
             lo,
@@ -1033,8 +905,8 @@ fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
             hi_inclusive,
         } => {
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
-            cmp_scalar_exact(value, lo).is_some_and(|o| eval_ord(o, lo_op))
-                && cmp_scalar_exact(value, hi).is_some_and(|o| eval_ord(o, hi_op))
+            cmp_scalar_exact(value, lo).is_some_and(|o| lo_op.matches(o))
+                && cmp_scalar_exact(value, hi).is_some_and(|o| hi_op.matches(o))
         }
         PredicateOp::InList(list) => list
             .iter()
@@ -1129,8 +1001,36 @@ pub fn eval_column_predicate(
         ColumnData::FlatI64(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatU64(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatI128(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
-        ColumnData::FlatF64(v) => eval_f64_slice(v, col, op, sel_in, raw_len, sel_out),
-        ColumnData::FlatBool(v) => eval_bool_slice(v, col, op, sel_in, raw_len, sel_out),
+        ColumnData::FlatF64(v) => eval_num_slice(
+            v,
+            col,
+            op,
+            sel_in,
+            raw_len,
+            sel_out,
+            |x| x,
+            scalar_as_f64,
+            eval_f64_cmp,
+            cmp_f64_vs_scalar,
+        ),
+        ColumnData::FlatBool(v) => eval_num_slice(
+            v,
+            col,
+            op,
+            sel_in,
+            raw_len,
+            sel_out,
+            |b| b != 0,
+            |s| match s {
+                ScalarValue::Bool(b) => Some(*b),
+                _ => None,
+            },
+            |a, b, c| c.matches(a.cmp(&b)),
+            |v, s, c| match s {
+                ScalarValue::Bool(b) => Some(c.matches((v != 0).cmp(b))),
+                _ => None,
+            },
+        ),
         ColumnData::StringView { views, buffers } => {
             eval_string_view_slice(views, buffers.as_slice(), col, op, sel_in, raw_len, sel_out)
         }

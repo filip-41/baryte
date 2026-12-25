@@ -104,29 +104,30 @@ pub fn classify_inline_trailing(trailing: &[TriviaPiece]) -> TrailingSplit {
     }
 }
 
-/// Zone 1 (Banner) trivia pinned to the container's opening delimiter token.
-#[must_use]
-pub fn banner_trivia(tree: &CstTree, container: NodeId) -> &[TriviaPiece] {
-    tree.children_of(container)
-        .first()
-        .and_then(|c| c.as_token())
-        .map_or(&[], |t| tree.trailing_trivia(t))
+macro_rules! trivia_fns {
+    ($($(#[$m:meta])* $vis:vis fn $name:ident($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$(
+        $(#[$m])* #[inline] #[must_use] $vis fn $name($($a: $t),*) -> $r { $b }
+    )*};
 }
 
-/// Zone 4 (Footer) trivia pinned to the container's closing delimiter token.
-#[must_use]
-pub fn footer_trivia(tree: &CstTree, container: NodeId) -> &[TriviaPiece] {
-    tree.last_child_token(container)
-        .map_or(&[], |t| tree.leading_trivia(t))
-}
-
-/// Leading indentation bytes immediately preceding `node` on its starting line.
-#[must_use]
-pub fn leading_indent_bytes(tree: &CstTree, node: NodeId) -> Vec<u8> {
-    tree.first_token(node).map_or_else(Vec::new, |tok| {
-        extract_line_indent(tree, tree.leading_trivia(tok))
-    })
-}
+trivia_fns!(
+    /// Zone 1 (Banner) trivia pinned to the container's opening delimiter token.
+    #[cfg(test)] pub(crate) fn banner_trivia(tree: &CstTree, container: NodeId) -> &[TriviaPiece] = tree.children_of(container).first().and_then(|c| c.as_token()).map_or(&[], |t| tree.trailing_trivia(t));
+    /// Zone 4 (Footer) trivia pinned to the container's closing delimiter token.
+    #[cfg(test)] pub(crate) fn footer_trivia(tree: &CstTree, container: NodeId) -> &[TriviaPiece] = tree.last_child_token(container).map_or(&[], |t| tree.leading_trivia(t));
+    /// Leading indentation bytes immediately preceding `node` on its starting line.
+    pub fn leading_indent_bytes(tree: &CstTree, node: NodeId) -> Vec<u8> = tree.first_token(node).map_or_else(Vec::new, |t| extract_line_indent(tree, tree.leading_trivia(t)));
+    /// Returns `true` if `container` contains any newline strictly inside its interior.
+    pub fn is_multiline_interior(tree: &CstTree, container: NodeId) -> bool = find_interior_nl(tree, container, true).is_some();
+    /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container`.
+    pub fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'static [u8]> = find_interior_nl(tree, container, false);
+    /// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container` (defaults to `b"\n"`).
+    pub fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] = detect_newline_style_opt(tree, container).unwrap_or(b"\n");
+    fn find_newline_in_bytes(bytes: &[u8]) -> Option<&'static [u8]> = bytes.iter().position(|&b| b == b'\n').map(|p| if p > 0 && bytes[p - 1] == b'\r' { b"\r\n".as_slice() } else { b"\n".as_slice() });
+    fn leading_starts_at_line_start(leading: &[TriviaPiece], prev_had_nl: bool) -> bool = leading.iter().rev().find(|p| !p.kind().is_horizontal_ws()).map_or(prev_had_nl, |p| p.kind() == TriviaKind::Newline);
+    pub(crate) fn token_ends_with_nl(tree: &CstTree, tid: TokenId, check_trail: bool) -> bool = (check_trail && tree.trailing_trivia(tid).iter().rev().find(|p| !p.kind().is_horizontal_ws()).is_some_and(|p| p.kind() == TriviaKind::Newline)) || tree.is_tok_kind(tid, TokenKind::NEWLINE) || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'));
+    fn has_any_line_break(s: &str) -> bool = s.contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+);
 
 /// Extracts the indentation bytes from the final line of a leading trivia slice.
 #[must_use]
@@ -163,15 +164,6 @@ fn visit_interior_tokens<F: FnMut(TokenId, bool, bool) -> bool>(
     }
 }
 
-fn find_newline_in_bytes(bytes: &[u8]) -> Option<&'static [u8]> {
-    let pos = bytes.iter().position(|&b| b == b'\n')?;
-    Some(if pos > 0 && bytes[pos - 1] == b'\r' {
-        b"\r\n"
-    } else {
-        b"\n"
-    })
-}
-
 fn find_newline_slice(tree: &CstTree, trivia: &[TriviaPiece]) -> Option<&'static [u8]> {
     for &p in trivia {
         if p.kind() == TriviaKind::Newline {
@@ -190,34 +182,11 @@ fn find_newline_slice(tree: &CstTree, trivia: &[TriviaPiece]) -> Option<&'static
     None
 }
 
-fn leading_starts_at_line_start(leading: &[TriviaPiece], prev_had_nl: bool) -> bool {
-    match leading.iter().rev().find(|p| !p.kind().is_horizontal_ws()) {
-        Some(p) => p.kind() == TriviaKind::Newline,
-        None => prev_had_nl,
-    }
-}
-
-/// Returns `true` if `container` contains any newline strictly inside its interior.
-#[must_use]
-pub fn is_multiline_interior(tree: &CstTree, container: NodeId) -> bool {
-    let mut found = false;
-    visit_interior_tokens(tree, container, |tid, lead, trail| {
-        if (lead && find_newline_slice(tree, tree.leading_trivia(tid)).is_some())
-            || (trail && find_newline_slice(tree, tree.trailing_trivia(tid)).is_some())
-            || tree.is_tok_kind(tid, TokenKind::NEWLINE)
-            || tree.token_bytes(tid).contains(&b'\n')
-        {
-            found = true;
-            return false;
-        }
-        true
-    });
-    found
-}
-
-/// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container`.
-#[must_use]
-pub fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'static [u8]> {
+fn find_interior_nl(
+    tree: &CstTree,
+    container: NodeId,
+    count_nl_tok: bool,
+) -> Option<&'static [u8]> {
     let mut found = None;
     visit_interior_tokens(tree, container, |tid, lead, trail| {
         found = (lead
@@ -228,83 +197,59 @@ pub fn detect_newline_style_opt(tree: &CstTree, container: NodeId) -> Option<&'s
                 .then(|| find_newline_slice(tree, tree.trailing_trivia(tid)))
                 .flatten()
         })
-        .or_else(|| find_newline_in_bytes(tree.token_bytes(tid)));
+        .or_else(|| find_newline_in_bytes(tree.token_bytes(tid)))
+        .or_else(|| {
+            (count_nl_tok && tree.is_tok_kind(tid, TokenKind::NEWLINE)).then_some(b"\n".as_slice())
+        });
         found.is_none()
     });
     found
-}
-
-/// Detects the line-ending style (`b"\r\n"` vs `b"\n"`) strictly from interior tokens/trivia of `container` (defaults to `b"\n"`).
-#[must_use]
-pub fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] {
-    detect_newline_style_opt(tree, container).unwrap_or(b"\n")
 }
 
 /// Detects the indentation prefix used by interior children of `container`.
 #[must_use]
 pub fn detect_indent(tree: &CstTree, container: NodeId) -> Option<Vec<u8>> {
     let (first_tok, last_tok) = (tree.first_token(container), tree.last_token(container));
-    let mut prev_had_nl = false;
+    let indent_at = |tid: TokenId, prev_nl: bool| -> Option<Vec<u8>> {
+        let leading = tree.leading_trivia(tid);
+        if !leading_starts_at_line_start(leading, prev_nl) {
+            return None;
+        }
+        let mut v = extract_line_indent(tree, leading);
+        if tree.is_tok_kind(tid, TokenKind::INDENT) {
+            v.extend_from_slice(tree.token_bytes(tid));
+        }
+        (!v.is_empty()).then_some(v)
+    };
+    let mut prev_nl = false;
     for &child in tree.children_of(container) {
         if let Some(nid) = child.as_node() {
             if let Some(tid) = tree.first_token(nid)
                 && Some(tid) != first_tok
                 && Some(tid) != last_tok
+                && let Some(ind) = indent_at(tid, prev_nl)
             {
-                let leading = tree.leading_trivia(tid);
-                if leading_starts_at_line_start(leading, prev_had_nl) {
-                    let ind = token_line_indent(tree, tid, leading);
-                    if !ind.is_empty() {
-                        return Some(ind);
-                    }
-                }
+                return Some(ind);
             }
             if let Some(lt) = tree.last_token(nid) {
-                prev_had_nl = token_ends_with_nl(tree, lt, Some(lt) != last_tok);
+                prev_nl = token_ends_with_nl(tree, lt, Some(lt) != last_tok);
             }
         } else if let Some(tid) = child.as_token() {
-            prev_had_nl = token_ends_with_nl(tree, tid, Some(tid) != last_tok);
+            prev_nl = token_ends_with_nl(tree, tid, Some(tid) != last_tok);
         }
     }
-
     let (mut fallback, mut prev_nl) = (None, false);
     visit_interior_tokens(tree, container, |tid, lead, trail| {
         if lead && Some(tid) != last_tok {
-            let leading = tree.leading_trivia(tid);
-            if leading_starts_at_line_start(leading, prev_nl) {
-                let ind = token_line_indent(tree, tid, leading);
-                if !ind.is_empty() {
-                    fallback = Some(ind);
-                    return false;
-                }
+            fallback = indent_at(tid, prev_nl);
+            if fallback.is_some() {
+                return false;
             }
         }
         prev_nl = token_ends_with_nl(tree, tid, trail);
         true
     });
     fallback
-}
-
-#[inline]
-fn token_line_indent(tree: &CstTree, tid: TokenId, leading: &[TriviaPiece]) -> Vec<u8> {
-    let mut v = extract_line_indent(tree, leading);
-    if tree.is_tok_kind(tid, TokenKind::INDENT) {
-        v.extend_from_slice(tree.token_bytes(tid));
-    }
-    v
-}
-
-#[inline]
-fn token_ends_with_nl(tree: &CstTree, tid: TokenId, check_trail: bool) -> bool {
-    (check_trail
-        && tree
-            .trailing_trivia(tid)
-            .iter()
-            .rev()
-            .find(|p| !p.kind().is_horizontal_ws())
-            .is_some_and(|p| p.kind() == TriviaKind::Newline))
-        || tree.is_tok_kind(tid, TokenKind::NEWLINE)
-        || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'))
 }
 
 /// Comment syntax descriptor parameterizing [`CommentEditor`] across formats.
@@ -420,25 +365,26 @@ impl CommentEditor {
         } else {
             0
         };
-        let (mut ed, mut lead) = (BatchEditor::new(tree), Vec::new());
-        if det > 0 {
-            lead.extend_from_slice(&old_lead[..det]);
-        } else if preserve_detached
-            && let Some(&bom) = old_lead.first().filter(|p| p.kind() == TriviaKind::Other)
-        {
-            lead.push(bom);
-        }
-        if let Some(text) = body {
-            let blk = style.block_delims.is_some()
-                && (style.line_prefix.is_none() || has_any_line_break(text));
-            push_indent_trivia(&mut ed, indent, &mut lead)?;
-            lead.push(Self::make_piece(&mut ed, style, text, blk)?);
-            lead.push(ed.nl(nl)?);
-        }
-        push_indent_trivia(&mut ed, indent, &mut lead)?;
-        ed.set_lead(owner, tok, lead);
-        ed.commit()?;
-        Ok(())
+        BatchEditor::run(tree, |ed| {
+            let mut lead = Vec::new();
+            if det > 0 {
+                lead.extend_from_slice(&old_lead[..det]);
+            } else if preserve_detached
+                && let Some(&bom) = old_lead.first().filter(|p| p.kind() == TriviaKind::Other)
+            {
+                lead.push(bom);
+            }
+            if let Some(text) = body {
+                let blk = style.block_delims.is_some()
+                    && (style.line_prefix.is_none() || has_any_line_break(text));
+                push_indent_trivia(ed, indent, &mut lead)?;
+                lead.push(Self::make_piece(ed, style, text, blk)?);
+                lead.push(ed.nl(nl)?);
+            }
+            push_indent_trivia(ed, indent, &mut lead)?;
+            ed.set_lead(owner, tok, lead);
+            Ok(())
+        })
     }
 
     /// Replaces or deletes a Zone 3 same-line trailing inline comment on `(owner, tok)`.
@@ -451,28 +397,29 @@ impl CommentEditor {
     ) -> Result<(), EditError> {
         let old_tr = tree.trailing_trivia(tok).to_vec();
         let nl_pos = old_tr.iter().position(|p| p.kind() == TriviaKind::Newline);
-        let mut ed = BatchEditor::new(tree);
-        let tr = if let Some(text) = body {
-            let blk = style.block_delims.is_some()
-                && (style.line_prefix.is_none() || nl_pos.is_none() || has_any_line_break(text));
-            let mut v = vec![ed.sp()?, Self::make_piece(&mut ed, style, text, blk)?];
-            if let Some(p) = nl_pos {
-                v.extend_from_slice(&old_tr[p..]);
-            } else if style.line_prefix.is_some() {
-                v.extend(old_tr.into_iter().filter(|p| p.kind().is_horizontal_ws()));
+        BatchEditor::run(tree, |ed| {
+            let mut tr = Vec::new();
+            if let Some(text) = body {
+                let blk = style.block_delims.is_some()
+                    && (style.line_prefix.is_none()
+                        || nl_pos.is_none()
+                        || has_any_line_break(text));
+                tr.extend([ed.sp()?, Self::make_piece(ed, style, text, blk)?]);
             }
-            v
-        } else if let Some(p) = nl_pos {
-            old_tr[p..].to_vec()
-        } else {
-            old_tr
-                .into_iter()
-                .filter(|p| !p.kind().is_comment())
-                .collect()
-        };
-        ed.set_trail(owner, tok, tr);
-        ed.commit()?;
-        Ok(())
+            if let Some(p) = nl_pos {
+                tr.extend_from_slice(&old_tr[p..]);
+            } else if body.is_none() || style.line_prefix.is_some() {
+                tr.extend(old_tr.into_iter().filter(|p| {
+                    if body.is_some() {
+                        p.kind().is_horizontal_ws()
+                    } else {
+                        !p.kind().is_comment()
+                    }
+                }));
+            }
+            ed.set_trail(owner, tok, tr);
+            Ok(())
+        })
     }
 
     /// Replaces or deletes a Zone 4 footer comment on a container's closing token `(owner, tok)`.
@@ -488,33 +435,28 @@ impl CommentEditor {
         outer_indent: &[u8],
         body: Option<&str>,
     ) -> Result<(), EditError> {
-        let mut ed = BatchEditor::new(tree);
-        let mut lead = Vec::new();
-        if let Some(text) = body {
-            let use_block =
-                (!multiline || has_any_line_break(text)) && style.block_delims.is_some();
-            if use_block && style.line_prefix.is_some() {
-                lead.push(ed.sp()?);
-            } else {
-                push_indent_trivia(&mut ed, child_indent, &mut lead)?;
+        BatchEditor::run(tree, |ed| {
+            let mut lead = Vec::new();
+            if let Some(text) = body {
+                let use_block =
+                    (!multiline || has_any_line_break(text)) && style.block_delims.is_some();
+                if use_block && style.line_prefix.is_some() {
+                    lead.push(ed.sp()?);
+                } else {
+                    push_indent_trivia(ed, child_indent, &mut lead)?;
+                }
+                lead.push(Self::make_piece(ed, style, text, use_block)?);
+                if !use_block || multiline {
+                    lead.push(ed.nl(nl)?);
+                    push_indent_trivia(ed, outer_indent, &mut lead)?;
+                }
+            } else if multiline {
+                push_indent_trivia(ed, outer_indent, &mut lead)?;
             }
-            lead.push(Self::make_piece(&mut ed, style, text, use_block)?);
-            if !use_block || multiline {
-                lead.push(ed.nl(nl)?);
-                push_indent_trivia(&mut ed, outer_indent, &mut lead)?;
-            }
-        } else if multiline {
-            push_indent_trivia(&mut ed, outer_indent, &mut lead)?;
-        }
-        ed.set_lead(owner, close_tok, lead);
-        ed.commit()?;
-        Ok(())
+            ed.set_lead(owner, close_tok, lead);
+            Ok(())
+        })
     }
-}
-
-#[inline]
-fn has_any_line_break(s: &str) -> bool {
-    s.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 #[cfg(test)]

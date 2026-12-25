@@ -96,15 +96,6 @@ impl TableSchema {
     pub fn column_names(&self) -> Vec<String> {
         self.columns.iter().map(|c| c.name.clone()).collect()
     }
-
-    /// Returns logical types in schema order.
-    #[must_use]
-    pub fn logical_types(&self) -> Vec<LogicalType> {
-        self.columns
-            .iter()
-            .map(|c| c.logical_type.clone())
-            .collect()
-    }
 }
 
 /// Pure metadata catalog mapping relation names and the default primary input (`input` / `_` /
@@ -113,7 +104,6 @@ impl TableSchema {
 pub struct SqlCatalog {
     primary: Option<TableSchema>,
     tables: BTreeMap<String, TableSchema>,
-    virtual_columns: Vec<ColumnDef>,
 }
 
 impl SqlCatalog {
@@ -123,7 +113,6 @@ impl SqlCatalog {
         Self {
             primary: None,
             tables: BTreeMap::new(),
-            virtual_columns: Vec::new(),
         }
     }
 
@@ -144,12 +133,6 @@ impl SqlCatalog {
         self.tables.insert(name.into().to_ascii_lowercase(), schema);
     }
 
-    /// Registers optional virtual columns (such as `_path`, `_sheet`, `_line`) exposed on scans.
-    pub fn with_virtual_columns(mut self, cols: Vec<ColumnDef>) -> Self {
-        self.virtual_columns = cols;
-        self
-    }
-
     /// Resolves a table name (or primary input placeholder) to its [`TableSchema`].
     #[must_use]
     pub fn resolve_table(&self, name: &str) -> Option<&TableSchema> {
@@ -158,13 +141,6 @@ impl SqlCatalog {
         }
         let lower = name.to_ascii_lowercase();
         self.tables.get(&lower)
-    }
-
-    /// Returns registered virtual columns (`_path`, `_sheet`, `_line`, ...).
-    #[inline]
-    #[must_use]
-    pub fn virtual_columns(&self) -> &[ColumnDef] {
-        &self.virtual_columns
     }
 }
 

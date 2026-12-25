@@ -77,89 +77,51 @@ pub struct RowGroupColumnStats {
 /// Decodes raw Parquet statistics min/max bytes into a [`ScalarValue`].
 pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<ScalarValue> {
     match col.physical_type {
-        PhysicalType::Boolean => {
-            if bytes.len() == 1 {
-                Some(ScalarValue::Bool(bytes[0] != 0))
-            } else {
-                None
-            }
-        }
+        PhysicalType::Boolean => (bytes.len() == 1).then(|| ScalarValue::Bool(bytes[0] != 0)),
         PhysicalType::Int32 => {
-            if bytes.len() != 4 {
-                return None;
-            }
-            let raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if matches!(col.logical_type, LogicalType::Date32) {
-                Some(ScalarValue::Date32(raw))
-            } else if col.is_uint32 {
-                Some(ScalarValue::Int64(i64::from(raw as u32)))
-            } else {
-                Some(ScalarValue::Int32(raw))
-            }
+            let raw = i32::from_le_bytes(bytes.try_into().ok()?);
+            Some(match col.logical_type {
+                LogicalType::Date32 => ScalarValue::Date32(raw),
+                LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
+                    value: i128::from(raw),
+                    precision,
+                    scale,
+                },
+                _ if col.is_uint32 => ScalarValue::Int64(i64::from(raw as u32)),
+                _ => ScalarValue::Int32(raw),
+            })
         }
         PhysicalType::Int64 => {
-            if bytes.len() != 8 {
-                return None;
-            }
-            let arr = [
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ];
-            if let LogicalType::Timestamp64 { unit, tz_id } = col.logical_type {
-                Some(ScalarValue::Timestamp64 {
+            let arr: [u8; 8] = bytes.try_into().ok()?;
+            Some(match col.logical_type {
+                LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
                     ticks: i64::from_le_bytes(arr),
                     tz_id,
                     unit,
-                })
-            } else if col.is_uint64 {
-                Some(ScalarValue::UInt64(u64::from_le_bytes(arr)))
-            } else {
-                Some(ScalarValue::Int64(i64::from_le_bytes(arr)))
-            }
+                },
+                LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
+                    value: i128::from(i64::from_le_bytes(arr)),
+                    precision,
+                    scale,
+                },
+                _ if col.is_uint64 => ScalarValue::UInt64(u64::from_le_bytes(arr)),
+                _ => ScalarValue::Int64(i64::from_le_bytes(arr)),
+            })
         }
         PhysicalType::Float => {
-            if bytes.len() != 4 {
-                return None;
-            }
-            let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if v.is_nan() {
-                None
-            } else {
-                Some(ScalarValue::Float64(f64::from(v)))
-            }
+            let v = f32::from_le_bytes(bytes.try_into().ok()?);
+            (!v.is_nan()).then(|| ScalarValue::Float64(f64::from(v)))
         }
         PhysicalType::Double => {
-            if bytes.len() != 8 {
-                return None;
-            }
-            let v = f64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            if v.is_nan() {
-                None
-            } else {
-                Some(ScalarValue::Float64(v))
-            }
+            let v = f64::from_le_bytes(bytes.try_into().ok()?);
+            (!v.is_nan()).then_some(ScalarValue::Float64(v))
         }
-        PhysicalType::ByteArray => {
-            if matches!(col.logical_type, LogicalType::Utf8) {
-                core::str::from_utf8(bytes)
-                    .ok()
-                    .map(|s| ScalarValue::Utf8(String::from(s)))
-            } else {
-                Some(ScalarValue::Binary(bytes.to_vec()))
-            }
-        }
-        PhysicalType::FixedLenByteArray => match col.logical_type {
-            LogicalType::Decimal { precision, .. } => {
-                let v = decode_be_decimal_i128(bytes).ok()?;
-                if precision <= 9 {
-                    i32::try_from(v).ok().map(ScalarValue::Int32)
-                } else if precision <= 18 {
-                    i64::try_from(v).ok().map(ScalarValue::Int64)
-                } else {
-                    Some(ScalarValue::Int128(v))
-                }
-            }
+        PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => match col.logical_type {
+            LogicalType::Decimal { precision, scale } => Some(ScalarValue::Decimal128 {
+                value: decode_be_decimal_i128(bytes).ok()?,
+                precision,
+                scale,
+            }),
             LogicalType::Utf8 => core::str::from_utf8(bytes)
                 .ok()
                 .map(|s| ScalarValue::Utf8(String::from(s))),
@@ -225,6 +187,24 @@ pub(crate) fn extract_min_max(
     (None, None)
 }
 
+fn rg_col_stats<'a>(
+    rg: &'a RowGroup,
+    file_schema: &'a [ColumnMeta],
+    projection: &[usize],
+    proj_col: usize,
+) -> Option<(&'a ColumnMeta, &'a Statistics)> {
+    let &fc = projection.get(proj_col)?;
+    let col_meta = file_schema.get(fc)?;
+    let stats = rg
+        .columns
+        .get(fc)?
+        .meta_data
+        .as_ref()?
+        .statistics
+        .as_ref()?;
+    Some((col_meta, stats))
+}
+
 /// Returns `true` when RowGroup statistics prove a `Between` predicate is tautologically TRUE
 /// for every row in `rg` (`null_count == 0`, `[rg_min, rg_max]` fully inside `[lo, hi]`).
 pub(crate) fn row_group_between_is_tautology(
@@ -236,10 +216,7 @@ pub(crate) fn row_group_between_is_tautology(
     if rg.num_rows <= 0 || !matches!(pred.op, PredicateOp::Between { .. }) {
         return false;
     }
-    let Some(&file_col) = projection.get(pred.col) else {
-        return false;
-    };
-    let Some(col_meta) = file_schema.get(file_col) else {
+    let Some((col_meta, stats)) = rg_col_stats(rg, file_schema, projection, pred.col) else {
         return false;
     };
     if matches!(
@@ -248,12 +225,6 @@ pub(crate) fn row_group_between_is_tautology(
     ) {
         return false;
     }
-    let Some(meta) = rg.columns.get(file_col).and_then(|c| c.meta_data.as_ref()) else {
-        return false;
-    };
-    let Some(stats) = &meta.statistics else {
-        return false;
-    };
     let Some(nc) = stats.null_count.and_then(|c| u64::try_from(c).ok()) else {
         return false;
     };
@@ -277,19 +248,7 @@ pub(crate) fn row_group_may_match(
     }
     let rg_rows = rg.num_rows as u64;
     for pred in predicates {
-        let Some(&file_col) = projection.get(pred.col) else {
-            continue;
-        };
-        let Some(col_meta) = file_schema.get(file_col) else {
-            continue;
-        };
-        let Some(chunk) = rg.columns.get(file_col) else {
-            continue;
-        };
-        let Some(meta) = &chunk.meta_data else {
-            continue;
-        };
-        let Some(stats) = &meta.statistics else {
+        let Some((col_meta, stats)) = rg_col_stats(rg, file_schema, projection, pred.col) else {
             continue;
         };
         let (min_v, max_v) = extract_min_max(stats, col_meta);
@@ -314,6 +273,7 @@ pub(crate) fn prune_column_pages(
 ) -> Option<(Vec<RowRange>, u64, u64)> {
     let n_pages = off_idx.page_locations.len();
     if n_pages == 0
+        || off_idx.page_locations[0].first_row_index != 0
         || col_idx.null_pages.len() != n_pages
         || col_idx.min_values.len() != n_pages
         || col_idx.max_values.len() != n_pages
@@ -344,27 +304,22 @@ pub(crate) fn prune_column_pages(
             continue;
         }
 
-        let is_null_page = col_idx.null_pages[p];
-        let (min_v, max_v, null_count) = if is_null_page {
+        let (min_v, max_v, null_count) = if col_idx.null_pages[p] {
             (None, None, Some(page_rows))
         } else {
-            let min_v = decode_stat_scalar(&col_idx.min_values[p], col);
-            let max_v = decode_stat_scalar(&col_idx.max_values[p], col);
-            let nc = col_idx
-                .null_counts
-                .as_ref()
-                .and_then(|v| u64::try_from(v[p]).ok());
-            (min_v, max_v, nc)
+            (
+                decode_stat_scalar(&col_idx.min_values[p], col),
+                decode_stat_scalar(&col_idx.max_values[p], col),
+                col_idx
+                    .null_counts
+                    .as_ref()
+                    .and_then(|v| u64::try_from(v[p]).ok()),
+            )
         };
 
-        let mut keep = true;
-        for pred in col_preds {
-            if !eval_optional_stats(pred, min_v.as_ref(), max_v.as_ref(), null_count, page_rows) {
-                keep = false;
-                break;
-            }
-        }
-        if keep {
+        if col_preds.iter().all(|pred| {
+            eval_optional_stats(pred, min_v.as_ref(), max_v.as_ref(), null_count, page_rows)
+        }) {
             surviving.push(RowRange { start, end });
         } else {
             pruned += 1;

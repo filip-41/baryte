@@ -483,45 +483,7 @@ impl Ord for OrdScalar {
 #[inline]
 #[must_use]
 pub(crate) fn scalar_logical_type(v: &ScalarValue) -> LogicalType {
-    match v {
-        ScalarValue::Null | ScalarValue::Absent => LogicalType::Null,
-        ScalarValue::Bool(_) => LogicalType::Bool,
-        ScalarValue::Int32(_) => LogicalType::Int32,
-        ScalarValue::Date32(_) => LogicalType::Date32,
-        ScalarValue::Int64(_) => LogicalType::Int64,
-        ScalarValue::UInt64(_) => LogicalType::UInt64,
-        ScalarValue::Timestamp64 { unit, tz_id, .. } => LogicalType::Timestamp64 {
-            unit: *unit,
-            tz_id: *tz_id,
-        },
-        ScalarValue::Int128(_) => LogicalType::Decimal {
-            precision: 38,
-            scale: 0,
-        },
-        ScalarValue::Decimal128 {
-            precision, scale, ..
-        } => LogicalType::Decimal {
-            precision: *precision,
-            scale: *scale,
-        },
-        ScalarValue::Float64(_) => LogicalType::Float64,
-        ScalarValue::Utf8(_) => LogicalType::Utf8,
-        ScalarValue::Binary(_) => LogicalType::Binary,
-        ScalarValue::Variant(_) => LogicalType::Variant,
-        ScalarValue::List(items) => {
-            let elem_ty = items
-                .iter()
-                .find(|x| !x.is_null_or_absent())
-                .map_or(LogicalType::Null, scalar_logical_type);
-            LogicalType::List(alloc::boxed::Box::new(elem_ty))
-        }
-        ScalarValue::Struct(fields) => LogicalType::Struct(
-            fields
-                .iter()
-                .map(|(n, fv)| (n.clone(), scalar_logical_type(fv)))
-                .collect(),
-        ),
-    }
+    v.logical_type()
 }
 
 #[cfg(test)]

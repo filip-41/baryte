@@ -14,56 +14,11 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, SortKey};
+use crate::model::columnar::ScalarValue;
 use crate::model::columnar::hash::mix64;
-use crate::model::columnar::{ScalarValue, ln_f64};
 
 use super::eval_ops::cmp_scalars;
 use super::spill::{decode_scalar_slice, encode_scalar_into};
-
-#[inline]
-fn scale_pow2(val: f64, exp: i32) -> f64 {
-    if (-1022..=1023).contains(&exp) {
-        val * f64::from_bits(((exp + 1023) as u64) << 52)
-    } else if exp > 1023 {
-        val * f64::from_bits(2046u64 << 52)
-            * f64::from_bits((((exp - 1023).min(1023) + 1023) as u64) << 52)
-    } else {
-        val * f64::from_bits(1u64 << 52)
-            * f64::from_bits((((exp + 1022).max(-1022) + 1023) as u64) << 52)
-    }
-}
-
-#[inline]
-fn exp_f64(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x >= 709.782_712_893_384 {
-        return f64::INFINITY;
-    }
-    if x <= -745.133_219_101_941_2 {
-        return 0.0;
-    }
-    let k_f = x * core::f64::consts::LOG2_E;
-    let k = if k_f >= 0.0 {
-        (k_f + 0.5) as i32
-    } else {
-        (k_f - 0.5) as i32
-    };
-    let r = x - (k as f64) * core::f64::consts::LN_2;
-    let (mut term, mut sum) = (1.0, 1.0);
-    for i in 1..=12 {
-        term *= r / (i as f64);
-        sum += term;
-    }
-    scale_pow2(sum, k)
-}
-
-#[inline]
-fn floor_i32(x: f64) -> i32 {
-    let i = x as i32;
-    if (i as f64) > x { i - 1 } else { i }
-}
 
 #[inline]
 fn take_bytes<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Option<&'a [u8]> {
@@ -164,7 +119,7 @@ fn ull_reg_phi(r: u8) -> f64 {
             K2_D0_WEIGHT
         };
     }
-    scale_pow2(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32)) * AREA_MULT_QUARTER[d]
+    libm::ldexp(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32)) * AREA_MULT_QUARTER[d]
 }
 
 fn ull_expected_phi(lam: f64) -> f64 {
@@ -172,12 +127,12 @@ fn ull_expected_phi(lam: f64) -> f64 {
         return 1.0;
     }
     if lam > 60.0 {
-        return ULL_FGRA_C * exp_f64(-0.25 * ln_f64(lam));
+        return ULL_FGRA_C * libm::exp(-0.25 * libm::log(lam));
     }
-    let p1 = exp_f64(-lam * 0.5);
-    let p2 = exp_f64(-lam * 0.25);
+    let p1 = libm::exp(-lam * 0.5);
+    let p2 = libm::exp(-lam * 0.25);
     let base2 = p2 * (1.0 - p2);
-    let mut s = exp_f64(-lam)
+    let mut s = libm::exp(-lam)
         + p1 * (1.0 - p1) * K1_WEIGHT
         + base2 * (p1 * K2_D0_WEIGHT + (1.0 - p1) * K2_D2_WEIGHT);
     let mut u = lam * 0.125;
@@ -185,10 +140,10 @@ fn ull_expected_phi(lam: f64) -> f64 {
         if u < 1e-12 {
             break;
         }
-        let eu = exp_f64(-u);
+        let eu = libm::exp(-u);
         let e2u = eu * eu;
         let e4u = e2u * e2u;
-        let scale = scale_pow2(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32));
+        let scale = libm::ldexp(POW2_NEG_QUARTER[k & 3], -((k >> 2) as i32));
         let w = e2u * (e4u * AREA_MULT_QUARTER[0] + (1.0 - e4u) * AREA_MULT_QUARTER[1])
             + (1.0 - e2u) * (e4u * AREA_MULT_QUARTER[2] + (1.0 - e4u) * AREA_MULT_QUARTER[3]);
         s += eu * (1.0 - eu) * scale * w;
@@ -206,7 +161,7 @@ enum UllRepr {
 /// Mergeable UltraLogLog (Ertl, VLDB 2024) cardinality sketch with sorted sparse token mode and
 /// closed-form FGRA estimator (zero empirical correction tables).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UltraLogLog {
+pub(crate) struct UltraLogLog {
     repr: UllRepr,
 }
 
@@ -355,7 +310,7 @@ impl UltraLogLog {
             return 0.0;
         }
         if empty > (ULL_M * 7) / 8 {
-            return -(ULL_M as f64) * ln_f64((empty as f64) / (ULL_M as f64));
+            return -(ULL_M as f64) * libm::log((empty as f64) / (ULL_M as f64));
         }
         let mean_phi = z / (ULL_M as f64);
         let r2 = (ULL_FGRA_C / mean_phi) * (ULL_FGRA_C / mean_phi);
@@ -447,11 +402,11 @@ impl UltraLogLog {
 // ============================================================================
 
 /// Default KLL accuracy parameter (`K = 200` gives `±1.33%` normalized rank error at 99% confidence).
-pub const KLL_DEFAULT_K: usize = 200;
+pub(crate) const KLL_DEFAULT_K: usize = 200;
 
 /// Deterministic mergeable KLL quantile sketch over arbitrary ordered [`ScalarValue`]s.
 #[derive(Debug, Clone, PartialEq)]
-pub struct KllSketch {
+pub(crate) struct KllSketch {
     k: usize,
     n: u64,
     rng_state: u64,
@@ -597,13 +552,6 @@ impl KllSketch {
         }
     }
 
-    /// Returns total non-null items ingested.
-    #[inline]
-    #[must_use]
-    pub const fn count(&self) -> u64 {
-        self.n
-    }
-
     /// Returns the approximate quantile at rank fraction `q` in `[0.0, 1.0]`.
     #[must_use]
     pub fn quantile(&self, q: f64) -> Option<ScalarValue> {
@@ -699,9 +647,15 @@ impl KllSketch {
         };
         let (min_val, max_val) = (read_opt(&mut pos)?, read_opt(&mut pos)?);
         let n_levels = take_u32(bytes, &mut pos)? as usize;
+        if n_levels > 64 || n_levels > (bytes.len() - pos) / 4 {
+            return None;
+        }
         let mut compactors = Vec::with_capacity(n_levels);
         for _ in 0..n_levels {
             let len = take_u32(bytes, &mut pos)? as usize;
+            if len > (bytes.len() - pos) / 4 {
+                return None;
+            }
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
                 items.push(read_scalar(&mut pos)?);
@@ -724,7 +678,7 @@ impl KllSketch {
 // ============================================================================
 
 /// Default bounded bin cap per sign store for [`DdSketch`].
-pub const DDSKETCH_MAX_BINS: usize = 2_048;
+pub(crate) const DDSKETCH_MAX_BINS: usize = 2_048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CollapsingStore {
@@ -755,7 +709,8 @@ impl CollapsingStore {
             return;
         }
         if index < self.offset {
-            let diff = (self.offset - index) as usize;
+            let diff =
+                usize::try_from(i64::from(self.offset) - i64::from(index)).unwrap_or(usize::MAX);
             let new_len = self.counts.len().saturating_add(diff);
             if new_len <= self.max_bins {
                 let mut next = vec![0u64; new_len];
@@ -768,7 +723,7 @@ impl CollapsingStore {
             }
             return;
         }
-        let rel = (index - self.offset) as usize;
+        let rel = usize::try_from(i64::from(index) - i64::from(self.offset)).unwrap_or(usize::MAX);
         if rel < self.counts.len() {
             self.counts[rel] = self.counts[rel].saturating_add(count);
         } else if rel < self.max_bins {
@@ -782,7 +737,7 @@ impl CollapsingStore {
                 self.counts.resize(self.max_bins, 0);
                 self.counts[0] = collapsed;
                 self.counts[self.max_bins - 1] = count;
-                self.offset = index - (self.max_bins as i32 - 1);
+                self.offset = index.saturating_sub(self.max_bins as i32 - 1);
             } else {
                 let collapsed = self.counts[..=shift]
                     .iter()
@@ -794,7 +749,9 @@ impl CollapsingStore {
                 next[1..1 + tail].copy_from_slice(&self.counts[shift + 1..]);
                 next[self.max_bins - 1] = count;
                 self.counts = next;
-                self.offset += shift as i32;
+                self.offset = self
+                    .offset
+                    .saturating_add(shift.min(i32::MAX as usize) as i32);
             }
         }
     }
@@ -802,7 +759,7 @@ impl CollapsingStore {
     fn merge(&mut self, other: &Self) {
         for (i, &c) in other.counts.iter().enumerate() {
             if c > 0 {
-                self.add(other.offset + i as i32, c);
+                self.add(other.offset.saturating_add(i as i32), c);
             }
         }
     }
@@ -812,10 +769,11 @@ impl CollapsingStore {
         for (i, &c) in self.counts.iter().enumerate() {
             acc = acc.saturating_add(c);
             if acc >= target_rank {
-                return self.offset + i as i32;
+                return self.offset.saturating_add(i as i32);
             }
         }
-        self.offset + self.counts.len().saturating_sub(1) as i32
+        self.offset
+            .saturating_add(self.counts.len().saturating_sub(1) as i32)
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -831,6 +789,9 @@ impl CollapsingStore {
         let max_bins = take_u32(bytes, pos)? as usize;
         let offset = take_u32(bytes, pos)? as i32;
         let len = take_u32(bytes, pos)? as usize;
+        if len > DDSKETCH_MAX_BINS || len > (bytes.len() - *pos) / 8 {
+            return None;
+        }
         let (mut counts, mut total) = (Vec::with_capacity(len), 0u64);
         for _ in 0..len {
             let c = take_u64(bytes, pos)?;
@@ -848,7 +809,7 @@ impl CollapsingStore {
 
 /// Bounded relative-error quantile sketch (`DDSketch`) with exact additive merge.
 #[derive(Debug, Clone, PartialEq)]
-pub struct DdSketch {
+pub(crate) struct DdSketch {
     alpha: f64,
     gamma: f64,
     inv_ln_gamma: f64,
@@ -878,7 +839,7 @@ impl DdSketch {
         Self {
             alpha: a,
             gamma,
-            inv_ln_gamma: 1.0 / ln_f64(gamma),
+            inv_ln_gamma: 1.0 / libm::log(gamma),
             zero_count: 0,
             pos: CollapsingStore::new(DDSKETCH_MAX_BINS),
             neg: CollapsingStore::new(DDSKETCH_MAX_BINS),
@@ -887,7 +848,7 @@ impl DdSketch {
 
     #[inline]
     fn index_to_value(&self, idx: i32) -> f64 {
-        exp_f64((idx as f64) * ln_f64(self.gamma)) * (2.0 * self.gamma / (self.gamma + 1.0))
+        libm::exp((idx as f64) * libm::log(self.gamma)) * (2.0 * self.gamma / (self.gamma + 1.0))
     }
 
     /// Inserts a finite numeric value into the sketch (ignores `NaN` / non-finite).
@@ -898,9 +859,11 @@ impl DdSketch {
         }
         const MIN_MAG: f64 = 1e-12;
         if val > MIN_MAG {
-            self.pos.add(floor_i32(ln_f64(val) * self.inv_ln_gamma), 1);
+            self.pos
+                .add(libm::floor(libm::log(val) * self.inv_ln_gamma) as i32, 1);
         } else if val < -MIN_MAG {
-            self.neg.add(floor_i32(ln_f64(-val) * self.inv_ln_gamma), 1);
+            self.neg
+                .add(libm::floor(libm::log(-val) * self.inv_ln_gamma) as i32, 1);
         } else {
             self.zero_count = self.zero_count.saturating_add(1);
         }
@@ -917,14 +880,17 @@ impl DdSketch {
     #[inline]
     #[must_use]
     pub const fn count(&self) -> u64 {
-        self.neg.total + self.zero_count + self.pos.total
+        self.neg
+            .total
+            .saturating_add(self.zero_count)
+            .saturating_add(self.pos.total)
     }
 
     /// Returns the approximate quantile at fraction `q` in `[0.0, 1.0]`.
     #[must_use]
     pub fn quantile(&self, q: f64) -> Option<f64> {
         let total = self.count();
-        if total == 0 {
+        if total == 0 || q.is_nan() {
             return None;
         }
         let rank = ((q.clamp(0.0, 1.0) * (total as f64)) as u64).clamp(1, total);
@@ -1100,5 +1066,61 @@ mod tests {
             sk.quantile(1.0),
             Some(ScalarValue::Float64(v)) if v.is_nan()
         ));
+    }
+
+    #[test]
+    fn kll_and_ddsketch_decode_reject_corrupt_lengths() {
+        // KLL with corrupt n_levels = u32::MAX.
+        let mut kll_bad_levels = Vec::new();
+        kll_bad_levels.extend_from_slice(&200u32.to_le_bytes());
+        kll_bad_levels.extend_from_slice(&0u64.to_le_bytes());
+        kll_bad_levels.extend_from_slice(&0u64.to_le_bytes());
+        kll_bad_levels.extend_from_slice(&[0u8, 0u8]);
+        kll_bad_levels.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(KllSketch::decode(&kll_bad_levels).is_none());
+
+        // KLL with 1 level whose item length is u32::MAX.
+        let mut kll_bad_items = Vec::new();
+        kll_bad_items.extend_from_slice(&200u32.to_le_bytes());
+        kll_bad_items.extend_from_slice(&0u64.to_le_bytes());
+        kll_bad_items.extend_from_slice(&0u64.to_le_bytes());
+        kll_bad_items.extend_from_slice(&[0u8, 0u8]);
+        kll_bad_items.extend_from_slice(&1u32.to_le_bytes());
+        kll_bad_items.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(KllSketch::decode(&kll_bad_items).is_none());
+
+        // DdSketch with corrupt store len = u32::MAX.
+        let mut dd_bad = Vec::new();
+        dd_bad.extend_from_slice(&0.01f64.to_le_bytes());
+        dd_bad.extend_from_slice(&0u64.to_le_bytes());
+        dd_bad.extend_from_slice(&(DDSKETCH_MAX_BINS as u32).to_le_bytes());
+        dd_bad.extend_from_slice(&0i32.to_le_bytes());
+        dd_bad.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(DdSketch::decode(&dd_bad).is_none());
+    }
+
+    #[test]
+    fn ddsketch_nan_quantile_saturating_count_and_extreme_indices() {
+        let mut dd = DdSketch::new(0.01);
+        dd.update(10.0);
+        dd.update(20.0);
+        assert_eq!(dd.quantile(f64::NAN), None);
+
+        // Extreme i32 indices in CollapsingStore must not overflow.
+        let mut store = CollapsingStore::new(16);
+        store.add(i32::MIN, 1);
+        store.add(i32::MAX, 1);
+        assert_eq!(store.total, 2);
+
+        let mut store_rev = CollapsingStore::new(16);
+        store_rev.add(i32::MAX, 1);
+        store_rev.add(i32::MIN, 1);
+        assert_eq!(store_rev.total, 2);
+
+        // Count saturates instead of overflowing u64.
+        let mut sat = DdSketch::new(0.01);
+        sat.zero_count = u64::MAX;
+        sat.update(5.0);
+        assert_eq!(sat.count(), u64::MAX);
     }
 }

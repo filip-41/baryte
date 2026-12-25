@@ -9,19 +9,17 @@ use crate::ir::{
     CmpMode, FrameBound, FrameExclude, FrameKind, NullTreatment, WindowOp, WindowSpec,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, ValidityBitmap,
-    VectorBatch,
+    BATCH_SIZE, ColumnData, ColumnVector, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
 
 use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{
-    col_row_is_null, copy_non_null_row, flush_col_arena, push_default_slot, record_null_absent,
-    split_dense_owned_batch,
+    col_row_is_null, copy_non_null_row, flush_col_arena, push_default_slot, split_dense_owned_batch,
 };
 use super::super::{EngineError, unwrap_dict_type};
 use super::agg::{
-    eval_bounded_f64_minmax_direct, eval_bounded_f64_sum_direct, eval_lag_lead_slice,
-    eval_op_on_partition,
+    copy_or_null_row, eval_bounded_f64_minmax_direct, eval_bounded_f64_sum_direct,
+    eval_lag_lead_slice, eval_op_on_partition,
 };
 use super::frame::bounded_rows_offsets;
 use super::segtree::{CountMonoid, MinMaxRowMonoid, SumF64Monoid, SumI128Monoid, WindowMonoid};
@@ -114,16 +112,7 @@ impl ChunkVecPool {
 
 #[inline]
 fn is_flat_non_null_col(col: &ColumnVector<'_>) -> bool {
-    col.is_fast_all_valid()
-        && matches!(
-            col.data,
-            ColumnData::FlatI32(_)
-                | ColumnData::FlatI64(_)
-                | ColumnData::FlatU64(_)
-                | ColumnData::FlatI128(_)
-                | ColumnData::FlatF64(_)
-                | ColumnData::FlatBool(_)
-        )
+    col.is_fast_all_valid() && col.is_flat_fixed()
 }
 
 /// Copies input columns over `[start..end]` (or `full_order[start..end]`) into fresh output
@@ -160,12 +149,16 @@ pub(super) fn copy_input_columns_range(
         let (mut bm, mut ab, mut arena) = (None, None, Vec::new());
         for dst_r in 0..block_len {
             let phys = full_order.map_or(start + dst_r, |ord| ord[start + dst_r] as usize);
-            if col_row_is_null(col, phys) {
-                record_null_absent(col, phys, dst_r, block_len, &mut bm, &mut ab);
-                push_default_slot(&mut dst.data);
-            } else {
-                copy_non_null_row(col, phys, &mut dst.data, &mut arena);
-            }
+            copy_or_null_row(
+                col,
+                phys,
+                dst_r,
+                block_len,
+                &mut dst.data,
+                &mut bm,
+                &mut ab,
+                &mut arena,
+            );
         }
         let _ = flush_col_arena(&mut dst.data, &mut arena, None);
         dst.set_validity_and_absent(
@@ -178,7 +171,7 @@ pub(super) fn copy_input_columns_range(
 }
 
 /// Parallel work-stealing block driver collecting one `T` per block in `0..num_blocks`.
-fn run_blocks_parallel<T: Send>(
+pub(super) fn run_blocks_parallel<T: Send>(
     num_blocks: usize,
     workers: usize,
     exec: &dyn Executor,
@@ -474,30 +467,16 @@ pub(super) fn eval_bounded_block_split(
                     dispatch_flat_col!(&wcol.data, pool.as_deref_mut(), copy_flat_range, (lo, hi)),
                 ));
             }
-            out_batches.push(VectorBatch {
-                columns: cols,
-                sel: None,
-                raw_len: hi - lo,
-                batch_seq: 0,
-                batch_sub_seq: 0,
-                outlier_mask: None,
-                outlier_rows: None,
-            });
+            out_batches.push(VectorBatch::dense(cols, hi - lo, 0));
         }
         return Ok(out_batches);
     }
 
     let mut out_cols = copy_input_columns_range(combined, full_order, start, end);
     out_cols.extend(win_cols);
-    Ok(split_dense_owned_batch(VectorBatch {
-        columns: out_cols,
-        sel: None,
-        raw_len: block_len,
-        batch_seq: 0,
-        batch_sub_seq: 0,
-        outlier_mask: None,
-        outlier_rows: None,
-    }))
+    Ok(split_dense_owned_batch(VectorBatch::dense(
+        out_cols, block_len, 0,
+    )))
 }
 
 /// Generic two-pass parallel block prefix scan over any associative [`WindowMonoid`].
@@ -766,31 +745,15 @@ fn eval_unbounded_prefix_parallel(
     }
 
     let mut out_batches = Vec::with_capacity(n.div_ceil(BATCH_SIZE));
+    let mut iters: Vec<_> = per_func_blocks
+        .into_iter()
+        .map(IntoIterator::into_iter)
+        .collect();
     for b in 0..num_blocks {
         let (s, e) = (b * block_size, ((b + 1) * block_size).min(n));
         let mut cols = copy_input_columns_range(combined, order, s, e);
-        for fb in &mut per_func_blocks {
-            let wcol = core::mem::replace(
-                &mut fb[b],
-                ColumnVector::new(
-                    LogicalType::Null,
-                    ColumnData::Constant {
-                        value: ScalarValue::Null,
-                        len: 0,
-                    },
-                ),
-            );
-            cols.push(wcol);
-        }
-        out_batches.extend(split_dense_owned_batch(VectorBatch {
-            columns: cols,
-            sel: None,
-            raw_len: e - s,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        }));
+        cols.extend(iters.iter_mut().map(|it| it.next().unwrap()));
+        out_batches.extend(split_dense_owned_batch(VectorBatch::dense(cols, e - s, 0)));
     }
     for (seq, b) in out_batches.iter_mut().enumerate() {
         b.batch_seq = seq as u64;

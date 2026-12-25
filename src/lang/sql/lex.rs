@@ -122,15 +122,15 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             });
             continue;
         }
-        // Single-quoted string literal (`''` escapes a quote)
-        if b == b'\'' {
+        // Single-quoted string literal OR double-quoted / backtick-quoted identifier (`qq` escapes)
+        if matches!(b, b'\'' | b'"' | b'`') {
             i += 1;
             let mut s = String::new();
             let mut closed = false;
             while i < n {
-                if bytes[i] == b'\'' {
-                    if i + 1 < n && bytes[i + 1] == b'\'' {
-                        s.push('\'');
+                if bytes[i] == b {
+                    if i + 1 < n && bytes[i + 1] == b {
+                        s.push(b as char);
                         i += 2;
                     } else {
                         i += 1;
@@ -147,46 +147,19 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 return Err(SqlError::new(
                     start,
                     CompileErrorKind::Syntax,
-                    "unterminated string literal",
-                ));
-            }
-            out.push(Token {
-                kind: Tok::Str(s),
-                offset: start,
-            });
-            continue;
-        }
-        // Double-quoted or backtick-quoted identifier
-        if b == b'"' || b == b'`' {
-            let q = b;
-            i += 1;
-            let mut s = String::new();
-            let mut closed = false;
-            while i < n {
-                if bytes[i] == q {
-                    if i + 1 < n && bytes[i + 1] == q {
-                        s.push(q as char);
-                        i += 2;
+                    if b == b'\'' {
+                        "unterminated string literal"
                     } else {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    let ch = src[i..].chars().next().unwrap();
-                    s.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            if !closed {
-                return Err(SqlError::new(
-                    start,
-                    CompileErrorKind::Syntax,
-                    "unterminated quoted identifier",
+                        "unterminated quoted identifier"
+                    },
                 ));
             }
             out.push(Token {
-                kind: Tok::QuotedIdent(s),
+                kind: if b == b'\'' {
+                    Tok::Str(s)
+                } else {
+                    Tok::QuotedIdent(s)
+                },
                 offset: start,
             });
             continue;
@@ -262,33 +235,25 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
                 }
             }
             let text = &src[start..i];
-            if is_float {
-                let f: f64 = text.parse().map_err(|_| {
-                    SqlError::new(start, CompileErrorKind::Syntax, "invalid float literal")
-                })?;
-                out.push(Token {
-                    kind: Tok::Float(f),
-                    offset: start,
-                });
-            } else if let Ok(v) = text.parse::<i64>() {
-                out.push(Token {
-                    kind: Tok::Int(v),
-                    offset: start,
-                });
-            } else if let Ok(u) = text.parse::<u64>() {
-                out.push(Token {
-                    kind: Tok::BigInt(u),
-                    offset: start,
-                });
+            let kind = if !is_float && let Ok(v) = text.parse::<i64>() {
+                Tok::Int(v)
+            } else if !is_float && let Ok(u) = text.parse::<u64>() {
+                Tok::BigInt(u)
             } else {
-                let f: f64 = text.parse().map_err(|_| {
-                    SqlError::new(start, CompileErrorKind::Syntax, "invalid numeric literal")
-                })?;
-                out.push(Token {
-                    kind: Tok::Float(f),
-                    offset: start,
-                });
-            }
+                let msg = if is_float {
+                    "invalid float literal"
+                } else {
+                    "invalid numeric literal"
+                };
+                Tok::Float(
+                    text.parse()
+                        .map_err(|_| SqlError::new(start, CompileErrorKind::Syntax, msg))?,
+                )
+            };
+            out.push(Token {
+                kind,
+                offset: start,
+            });
             continue;
         }
         // Unquoted identifier / keyword
@@ -304,60 +269,37 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             continue;
         }
         // Two-char & single-char punctuation/operators
-        let two = (b, bytes.get(i + 1).copied().unwrap_or(0));
-        let tok = match two {
-            (b'|', b'|') => {
-                i += 2;
-                Tok::Concat
-            }
-            (b':', b':') => {
-                i += 2;
-                Tok::DoubleColon
-            }
-            (b'!', b'=') | (b'<', b'>') => {
-                i += 2;
-                Tok::Ne
-            }
-            (b'<', b'=') => {
-                i += 2;
-                Tok::Le
-            }
-            (b'>', b'=') => {
-                i += 2;
-                Tok::Ge
-            }
-            (b'=', b'=') => {
-                i += 2;
-                Tok::Eq
-            }
+        let (tok, step) = match (b, bytes.get(i + 1).copied().unwrap_or(0)) {
+            (b'|', b'|') => (Tok::Concat, 2),
+            (b':', b':') => (Tok::DoubleColon, 2),
+            (b'!', b'=') | (b'<', b'>') => (Tok::Ne, 2),
+            (b'<', b'=') => (Tok::Le, 2),
+            (b'>', b'=') => (Tok::Ge, 2),
+            (b'=', b'=') => (Tok::Eq, 2),
+            (b'(', _) => (Tok::LParen, 1),
+            (b')', _) => (Tok::RParen, 1),
+            (b'[', _) => (Tok::LBracket, 1),
+            (b']', _) => (Tok::RBracket, 1),
+            (b',', _) => (Tok::Comma, 1),
+            (b'.', _) => (Tok::Dot, 1),
+            (b';', _) => (Tok::Semicolon, 1),
+            (b'+', _) => (Tok::Plus, 1),
+            (b'-', _) => (Tok::Minus, 1),
+            (b'*', _) => (Tok::Star, 1),
+            (b'/', _) => (Tok::Slash, 1),
+            (b'%', _) => (Tok::Percent, 1),
+            (b'=', _) => (Tok::Eq, 1),
+            (b'<', _) => (Tok::Lt, 1),
+            (b'>', _) => (Tok::Gt, 1),
             _ => {
-                i += 1;
-                match b {
-                    b'(' => Tok::LParen,
-                    b')' => Tok::RParen,
-                    b'[' => Tok::LBracket,
-                    b']' => Tok::RBracket,
-                    b',' => Tok::Comma,
-                    b'.' => Tok::Dot,
-                    b';' => Tok::Semicolon,
-                    b'+' => Tok::Plus,
-                    b'-' => Tok::Minus,
-                    b'*' => Tok::Star,
-                    b'/' => Tok::Slash,
-                    b'%' => Tok::Percent,
-                    b'=' => Tok::Eq,
-                    b'<' => Tok::Lt,
-                    b'>' => Tok::Gt,
-                    _ => {
-                        return Err(SqlError::new(
-                            start,
-                            CompileErrorKind::Syntax,
-                            alloc::format!("unexpected character '{}'", b as char),
-                        ));
-                    }
-                }
+                return Err(SqlError::new(
+                    start,
+                    CompileErrorKind::Syntax,
+                    alloc::format!("unexpected character '{}'", b as char),
+                ));
             }
         };
+        i += step;
         out.push(Token {
             kind: tok,
             offset: start,

@@ -2,16 +2,24 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::ir::{JqBinOp, JqFormatKind};
 
-use super::ast::*;
-use super::lex::{Tok, Token, lex};
+use super::ast::{ExprKind as EK, *};
+use super::lex::{Tok as T, Token, lex};
 use super::{JqError, JqErrorKind};
 
-type PResult<T> = Result<T, Box<JqError>>;
+type PResult<R> = Result<R, Box<JqError>>;
+
+#[inline]
+fn ex(off: usize, kind: EK) -> Expr {
+    Expr::new(off, kind)
+}
+#[inline]
+fn bx(e: Expr) -> Box<Expr> {
+    Box::new(e)
+}
 
 struct Parser<'a> {
     src: &'a str,
@@ -27,31 +35,23 @@ pub(crate) fn parse_program(
     file: &str,
     max_depth: usize,
 ) -> Result<ParsedProgram, JqError> {
-    let toks = lex(src, file, max_depth)?;
-    let mut p = Parser {
-        src,
-        file,
-        toks,
-        pos: 0,
-        depth: 0,
-        max_depth,
-    };
-    let mut module_meta_json = None;
-    if matches!(p.cur_kind(), Tok::Module) {
+    let mut p = Parser::new(src, file, max_depth)?;
+    let module_meta_json = if p.eat(&T::Module) {
         let m_off = p.cur_offset();
-        p.bump();
-        let meta_expr = p.parse_object().map_err(|e| *e)?;
-        module_meta_json = Some(const_expr_to_json(&meta_expr, src, file, m_off)?);
-        p.expect(&Tok::Semi, "expected ';' after module header")
+        let meta = p.parse_object().map_err(|e| *e)?;
+        let json = const_expr_to_json(&meta, src, file, m_off)?;
+        p.expect(&T::Semi, "expected ';' after module header")
             .map_err(|e| *e)?;
-    }
+        Some(json)
+    } else {
+        None
+    };
     let mut imports = Vec::new();
-    while matches!(p.cur_kind(), Tok::Import | Tok::Include) {
+    while matches!(p.cur_kind(), T::Import | T::Include) {
         imports.push(p.parse_import().map_err(|e| *e)?);
     }
-    // Library modules may contain only `def` declarations (no trailing main expression).
     let (body, is_library_only) = p.parse_top_defs_or_expr().map_err(|e| *e)?;
-    if !matches!(p.cur_kind(), Tok::Eof) {
+    if !matches!(p.cur_kind(), T::Eof) {
         return Err(*p.err_cur(JqErrorKind::Syntax, "unexpected trailing token"));
     }
     Ok(ParsedProgram {
@@ -64,36 +64,58 @@ pub(crate) fn parse_program(
 
 /// Parses a prelude `def` snippet (always a single `def ...;`).
 pub(crate) fn parse_prelude_def(src: &str, max_depth: usize) -> Result<DefDecl, JqError> {
-    let toks = lex(src, "<builtin>", max_depth)?;
-    let mut p = Parser {
-        src,
-        file: "<builtin>",
-        toks,
-        pos: 0,
-        depth: 0,
-        max_depth,
-    };
-    p.parse_def_decl().map_err(|e| *e)
+    Parser::new(src, "<builtin>", max_depth)?
+        .parse_def_decl()
+        .map_err(|e| *e)
+}
+
+fn wrap_defs(defs: Vec<DefDecl>, mut body: Expr) -> Expr {
+    for decl in defs.into_iter().rev() {
+        body = ex(
+            decl.offset,
+            EK::Def {
+                decl: Box::new(decl),
+                rest: bx(body),
+            },
+        );
+    }
+    body
+}
+
+#[inline]
+fn is_non_str_const(k: &EK) -> bool {
+    matches!(
+        k,
+        EK::Null | EK::Bool(_) | EK::Num(_) | EK::Array(_) | EK::Object(_)
+    )
 }
 
 impl<'a> Parser<'a> {
+    fn new(src: &'a str, file: &'a str, max_depth: usize) -> Result<Self, JqError> {
+        Ok(Self {
+            src,
+            file,
+            toks: lex(src, file, max_depth)?,
+            pos: 0,
+            depth: 0,
+            max_depth,
+        })
+    }
+
     #[inline]
     fn cur(&self) -> &Token {
         &self.toks[self.pos.min(self.toks.len() - 1)]
     }
-
     #[inline]
-    fn cur_kind(&self) -> &Tok {
+    fn cur_kind(&self) -> &T {
         &self.cur().kind
     }
-
     #[inline]
     fn cur_offset(&self) -> usize {
         self.cur().offset
     }
-
     #[inline]
-    fn peek_kind(&self, ahead: usize) -> &Tok {
+    fn peek_kind(&self, ahead: usize) -> &T {
         &self.toks[(self.pos + ahead).min(self.toks.len() - 1)].kind
     }
 
@@ -107,37 +129,38 @@ impl<'a> Parser<'a> {
     }
 
     #[inline]
-    fn enter(&mut self) -> PResult<()> {
+    fn eat(&mut self, want: &T) -> bool {
+        if self.cur_kind() == want {
+            self.bump();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn with_depth<R>(&mut self, f: impl FnOnce(&mut Self) -> PResult<R>) -> PResult<R> {
         self.depth += 1;
         if self.depth > self.max_depth {
+            self.depth -= 1;
             return Err(self.err_cur(
                 JqErrorKind::Depth,
                 "expression nesting depth limit exceeded",
             ));
         }
-        Ok(())
-    }
-
-    #[inline]
-    fn leave(&mut self) {
-        self.depth = self.depth.saturating_sub(1);
+        let r = f(self);
+        self.depth -= 1;
+        r
     }
 
     fn err_cur(&self, kind: JqErrorKind, msg: impl Into<String>) -> Box<JqError> {
-        Box::new(JqError::at(
-            self.src,
-            self.file,
-            self.cur_offset(),
-            kind,
-            msg,
-        ))
+        self.err_at(self.cur_offset(), kind, msg)
     }
-
     fn err_at(&self, off: usize, kind: JqErrorKind, msg: impl Into<String>) -> Box<JqError> {
         Box::new(JqError::at(self.src, self.file, off, kind, msg))
     }
 
-    fn expect(&mut self, want: &Tok, msg: &str) -> PResult<usize> {
+    fn expect(&mut self, want: &T, msg: &str) -> PResult<usize> {
         if self.cur_kind() == want {
             let off = self.cur_offset();
             self.bump();
@@ -147,47 +170,80 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_import(&mut self) -> PResult<ImportDecl> {
-        let off = self.cur_offset();
-        let is_import = matches!(self.cur_kind(), Tok::Import);
-        self.bump();
-        let path = match self.cur_kind().clone() {
-            Tok::Str(s) => {
-                self.bump();
-                s
+    fn parse_sep<R>(
+        &mut self,
+        sep: &T,
+        end: &T,
+        mut f: impl FnMut(&mut Self) -> PResult<R>,
+    ) -> PResult<Vec<R>> {
+        let mut out = Vec::new();
+        while self.cur_kind() != end {
+            out.push(f(self)?);
+            if !self.eat(sep) {
+                break;
             }
-            _ => return Err(self.err_cur(JqErrorKind::Syntax, "expected module path string")),
+        }
+        Ok(out)
+    }
+
+    fn parse_defs(&mut self) -> PResult<Vec<DefDecl>> {
+        let mut defs = Vec::new();
+        while matches!(self.cur_kind(), T::Def) {
+            defs.push(self.parse_def_decl()?);
+        }
+        Ok(defs)
+    }
+
+    fn parse_alt_patterns(&mut self) -> PResult<Vec<Pattern>> {
+        let mut pats = vec![self.parse_pattern()?];
+        while self.eat(&T::AltPattern) {
+            pats.push(self.parse_pattern()?);
+        }
+        Ok(pats)
+    }
+
+    fn eat_static_key(&mut self) -> Option<String> {
+        let s = match self.cur_kind() {
+            T::Ident(s) | T::Str(s) => s.clone(),
+            k => String::from(keyword_str(k)?),
         };
+        self.bump();
+        Some(s)
+    }
+
+    fn parse_import(&mut self) -> PResult<ImportDecl> {
+        let (off, is_import) = (self.cur_offset(), matches!(self.cur_kind(), T::Import));
+        self.bump();
+        let T::Str(path) = self.cur_kind().clone() else {
+            return Err(self.err_cur(JqErrorKind::Syntax, "expected module path string"));
+        };
+        self.bump();
         let (alias, is_data) = if is_import {
-            self.expect(&Tok::As, "expected 'as' in import statement")?;
-            match self.cur_kind().clone() {
-                Tok::Ident(a) => {
-                    self.bump();
-                    (Some(a), false)
-                }
-                Tok::Var(v) => {
-                    self.bump();
-                    (Some(v), true)
-                }
+            self.expect(&T::As, "expected 'as' in import statement")?;
+            let pair = match self.cur_kind().clone() {
+                T::Ident(a) => (Some(a), false),
+                T::Var(v) => (Some(v), true),
                 _ => {
                     return Err(self.err_cur(
                         JqErrorKind::Syntax,
                         "expected module alias identifier or $variable after 'as'",
                     ));
                 }
-            }
+            };
+            self.bump();
+            pair
         } else {
             (None, false)
         };
-        let meta = if matches!(self.cur_kind(), Tok::LBrace) {
-            let meta_off = self.cur_offset();
-            let e = self.parse_object()?;
-            let _ = const_expr_to_json(&e, self.src, self.file, meta_off).map_err(Box::new)?;
-            Some(e)
-        } else {
-            None
-        };
-        self.expect(&Tok::Semi, "expected ';' after import/include statement")?;
+        let meta = matches!(self.cur_kind(), T::LBrace)
+            .then(|| -> PResult<Expr> {
+                let mo = self.cur_offset();
+                let e = self.parse_object()?;
+                let _ = const_expr_to_json(&e, self.src, self.file, mo).map_err(Box::new)?;
+                Ok(e)
+            })
+            .transpose()?;
+        self.expect(&T::Semi, "expected ';' after import/include statement")?;
         Ok(ImportDecl {
             path,
             alias,
@@ -198,124 +254,74 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top_defs_or_expr(&mut self) -> PResult<(Expr, bool)> {
-        if matches!(self.cur_kind(), Tok::Eof) {
-            return Ok((Expr::new(self.cur_offset(), ExprKind::Identity), true));
+        if matches!(self.cur_kind(), T::Eof) {
+            return Ok((ex(self.cur_offset(), EK::Identity), true));
         }
-        let mut defs = Vec::new();
-        while matches!(self.cur_kind(), Tok::Def) {
-            defs.push(self.parse_def_decl()?);
-        }
-        let is_lib = matches!(self.cur_kind(), Tok::Eof);
-        let mut body = if is_lib {
-            Expr::new(self.cur_offset(), ExprKind::Identity)
+        let defs = self.parse_defs()?;
+        let is_lib = matches!(self.cur_kind(), T::Eof);
+        let body = if is_lib {
+            ex(self.cur_offset(), EK::Identity)
         } else {
             self.parse_pipe_level(true)?
         };
-        for decl in defs.into_iter().rev() {
-            body = Expr::new(
-                decl.offset,
-                ExprKind::Def {
-                    decl: Box::new(decl),
-                    rest: Box::new(body),
-                },
-            );
-        }
-        Ok((body, is_lib))
+        Ok((wrap_defs(defs, body), is_lib))
     }
 
     fn parse_pipe_level(&mut self, allow_comma: bool) -> PResult<Expr> {
-        self.enter()?;
-        let res = if matches!(self.cur_kind(), Tok::Def | Tok::Label) {
-            self.parse_pipe_def_or_label(allow_comma)
-        } else {
-            let lhs = match self.parse_prec(if allow_comma { PREC_COMMA } else { PREC_ALT }) {
-                Ok(e) => e,
-                Err(e) => {
-                    self.leave();
-                    return Err(e);
-                }
-            };
-            match self.cur_kind() {
-                Tok::As => self.parse_pipe_as(lhs, allow_comma),
-                Tok::Pipe => {
-                    let off = self.cur_offset();
-                    self.bump();
-                    self.parse_pipe_level(allow_comma)
-                        .map(|rhs| Expr::new(off, ExprKind::Pipe(Box::new(lhs), Box::new(rhs))))
-                }
-                _ => Ok(lhs),
+        self.with_depth(|p| {
+            if matches!(p.cur_kind(), T::Def | T::Label) {
+                return p.parse_pipe_def_or_label(allow_comma);
             }
-        };
-        self.leave();
-        res
+            let lhs = p.parse_prec(if allow_comma { PREC_COMMA } else { PREC_ALT })?;
+            let off = p.cur_offset();
+            if p.eat(&T::As) {
+                let pats = p.parse_alt_patterns()?;
+                p.expect(&T::Pipe, "expected '|' after 'as' pattern")?;
+                Ok(ex(
+                    off,
+                    EK::Bind(Box::new((lhs, pats, p.parse_pipe_level(allow_comma)?))),
+                ))
+            } else if p.eat(&T::Pipe) {
+                Ok(ex(
+                    off,
+                    EK::Pipe(bx(lhs), bx(p.parse_pipe_level(allow_comma)?)),
+                ))
+            } else {
+                Ok(lhs)
+            }
+        })
     }
 
     #[inline(never)]
     fn parse_pipe_def_or_label(&mut self, allow_comma: bool) -> PResult<Expr> {
-        let mut defs = Vec::new();
-        while matches!(self.cur_kind(), Tok::Def) {
-            defs.push(self.parse_def_decl()?);
-        }
-        let mut expr = if matches!(self.cur_kind(), Tok::Label) {
+        let defs = self.parse_defs()?;
+        let expr = if matches!(self.cur_kind(), T::Label) {
             let off = self.cur_offset();
             self.bump();
-            let name = match self.cur_kind() {
-                Tok::Var(v) => {
-                    let s = v.clone();
-                    self.bump();
-                    s
-                }
-                _ => return Err(self.err_cur(JqErrorKind::Syntax, "expected $label after 'label'")),
+            let T::Var(name) = self.cur_kind().clone() else {
+                return Err(self.err_cur(JqErrorKind::Syntax, "expected $label after 'label'"));
             };
-            self.expect(&Tok::Pipe, "expected '|' after label $name")?;
-            let body = self.parse_pipe_level(allow_comma)?;
-            Expr::new(
+            self.bump();
+            self.expect(&T::Pipe, "expected '|' after label $name")?;
+            ex(
                 off,
-                ExprKind::Label {
+                EK::Label {
                     name,
-                    body: Box::new(body),
+                    body: bx(self.parse_pipe_level(allow_comma)?),
                 },
             )
         } else {
             self.parse_pipe_level(allow_comma)?
         };
-        for decl in defs.into_iter().rev() {
-            expr = Expr::new(
-                decl.offset,
-                ExprKind::Def {
-                    decl: Box::new(decl),
-                    rest: Box::new(expr),
-                },
-            );
-        }
-        Ok(expr)
-    }
-
-    #[inline(never)]
-    fn parse_pipe_as(&mut self, lhs: Expr, allow_comma: bool) -> PResult<Expr> {
-        let off = self.cur_offset();
-        self.bump();
-        let mut pats = vec![self.parse_pattern()?];
-        while matches!(self.cur_kind(), Tok::AltPattern) {
-            self.bump();
-            pats.push(self.parse_pattern()?);
-        }
-        self.expect(&Tok::Pipe, "expected '|' after 'as' pattern")?;
-        let body = self.parse_pipe_level(allow_comma)?;
-        Ok(Expr::new(off, ExprKind::Bind(Box::new((lhs, pats, body)))))
+        Ok(wrap_defs(defs, expr))
     }
 
     fn parse_def_decl(&mut self) -> PResult<DefDecl> {
-        let off = self.expect(&Tok::Def, "expected 'def'")?;
-        let name = match self.cur_kind().clone() {
-            Tok::Ident(s) => {
-                self.bump();
-                s
-            }
-            _ => {
-                return Err(self.err_cur(JqErrorKind::Syntax, "expected function name after 'def'"));
-            }
+        let off = self.expect(&T::Def, "expected 'def'")?;
+        let T::Ident(name) = self.cur_kind().clone() else {
+            return Err(self.err_cur(JqErrorKind::Syntax, "expected function name after 'def'"));
         };
+        self.bump();
         if name.contains("::") {
             return Err(self.err_at(
                 off,
@@ -323,71 +329,43 @@ impl<'a> Parser<'a> {
                 "function definition name cannot contain '::'",
             ));
         }
-        let mut params = Vec::new();
-        if matches!(self.cur_kind(), Tok::LParen) {
-            self.bump();
-            if !matches!(self.cur_kind(), Tok::RParen) {
-                loop {
-                    match self.cur_kind().clone() {
-                        Tok::Ident(p) => {
-                            self.bump();
-                            params.push(DefParam {
-                                name: p,
-                                is_value: false,
-                            });
-                        }
-                        Tok::Var(v) => {
-                            self.bump();
-                            params.push(DefParam {
-                                name: v,
-                                is_value: true,
-                            });
-                        }
-                        _ => {
-                            return Err(self.err_cur(
-                                JqErrorKind::Syntax,
-                                "expected parameter name in def(...)",
-                            ));
-                        }
+        let params = if self.eat(&T::LParen) {
+            let ps = self.parse_sep(&T::Semi, &T::RParen, |p| {
+                let (pname, is_value) = match p.cur_kind().clone() {
+                    T::Ident(n) => (n, false),
+                    T::Var(v) => (v, true),
+                    _ => {
+                        return Err(
+                            p.err_cur(JqErrorKind::Syntax, "expected parameter name in def(...)")
+                        );
                     }
-                    if matches!(self.cur_kind(), Tok::Semi) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            self.expect(&Tok::RParen, "expected ')' after def parameters")?;
-        }
-        self.expect(&Tok::Colon, "expected ':' after def signature")?;
+                };
+                p.bump();
+                Ok(DefParam {
+                    name: pname,
+                    is_value,
+                })
+            })?;
+            self.expect(&T::RParen, "expected ')' after def parameters")?;
+            ps
+        } else {
+            Vec::new()
+        };
+        self.expect(&T::Colon, "expected ':' after def signature")?;
         let body = self.parse_pipe_level(true)?;
-        self.expect(&Tok::Semi, "expected ';' after def body")?;
+        self.expect(&T::Semi, "expected ';' after def body")?;
         Ok(DefDecl {
             name,
             params,
-            body: Box::new(body),
+            body: bx(body),
             offset: off,
         })
     }
 
-    /// Iterative Pratt precedence-climbing parser covering `,`, `//`, update ops, `or`, `and`,
-    /// comparisons, `+`/`-`, and `*`/`/`/`%` in a single frame with explicit depth/chain guards.
     fn parse_prec(&mut self, min_prec: u8) -> PResult<Expr> {
-        let mut lhs = match self.cur_kind() {
-            Tok::Minus | Tok::Try => self.parse_unary()?,
-            _ => {
-                let e = self.parse_primary()?;
-                if is_postfix_start(self.cur_kind()) {
-                    self.parse_postfix_chain(e)?
-                } else {
-                    e
-                }
-            }
-        };
+        let mut lhs = self.parse_atom_or_unary()?;
         let max_chain = self.max_depth.saturating_mul(32).max(256);
-        let mut chain = 0usize;
-        let mut last_nonassoc: Option<u8> = None;
-
+        let (mut chain, mut last_nonassoc) = (0usize, None::<u8>);
         while let Some((prec, assoc, bkind)) = binop_prec(self.cur_kind()) {
             if prec < min_prec || last_nonassoc == Some(prec) {
                 break;
@@ -401,113 +379,81 @@ impl<'a> Parser<'a> {
             }
             let off = self.cur_offset();
             self.bump();
-
-            // `a, def f: ...; rest` scopes `def` at comma level without consuming an enclosing `|`.
-            if bkind == BinKind::Comma && matches!(self.cur_kind(), Tok::Def) {
-                let rhs = self.parse_comma_defs()?;
-                return Ok(Expr::new(
-                    off,
-                    ExprKind::Comma(Box::new(lhs), Box::new(rhs)),
-                ));
+            if bkind == BinKind::Comma && matches!(self.cur_kind(), T::Def) {
+                let rhs = self.with_depth(|p| {
+                    let ds = p.parse_defs()?;
+                    Ok(wrap_defs(ds, p.parse_prec(PREC_COMMA)?))
+                })?;
+                return Ok(ex(off, EK::Comma(bx(lhs), bx(rhs))));
             }
-
-            let next_min = match assoc {
-                Assoc::Left | Assoc::None => prec + 1,
-                Assoc::Right => prec,
-            };
-            self.enter()?;
-            let rhs_res = self.parse_prec(next_min);
-            self.leave();
-            let rhs = rhs_res?;
-
-            let kind = match bkind {
-                BinKind::Comma => ExprKind::Comma(Box::new(lhs), Box::new(rhs)),
-                BinKind::Alt => ExprKind::Alt(Box::new(lhs), Box::new(rhs)),
-                BinKind::Or => ExprKind::Or(Box::new(lhs), Box::new(rhs)),
-                BinKind::And => ExprKind::And(Box::new(lhs), Box::new(rhs)),
-                BinKind::Update(op) => ExprKind::Update {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
+            let rhs = self.with_depth(|p| {
+                p.parse_prec(if assoc == Assoc::Right {
+                    prec
+                } else {
+                    prec + 1
+                })
+            })?;
+            lhs = ex(
+                off,
+                match bkind {
+                    BinKind::Comma => EK::Comma(bx(lhs), bx(rhs)),
+                    BinKind::Alt => EK::Alt(bx(lhs), bx(rhs)),
+                    BinKind::Or => EK::Or(bx(lhs), bx(rhs)),
+                    BinKind::And => EK::And(bx(lhs), bx(rhs)),
+                    BinKind::Update(op) => EK::Update {
+                        op,
+                        lhs: bx(lhs),
+                        rhs: bx(rhs),
+                    },
+                    BinKind::Bin(op) => EK::Binary {
+                        op,
+                        lhs: bx(lhs),
+                        rhs: bx(rhs),
+                    },
                 },
-                BinKind::Bin(op) => ExprKind::Binary {
-                    op,
-                    lhs: Box::new(lhs),
-                    rhs: Box::new(rhs),
-                },
-            };
-            lhs = Expr::new(off, kind);
+            );
             last_nonassoc = (assoc == Assoc::None).then_some(prec);
         }
         Ok(lhs)
     }
 
-    #[inline(never)]
-    fn parse_comma_defs(&mut self) -> PResult<Expr> {
-        self.enter()?;
-        let mut defs = Vec::new();
-        while matches!(self.cur_kind(), Tok::Def) {
-            match self.parse_def_decl() {
-                Ok(d) => defs.push(d),
-                Err(e) => {
-                    self.leave();
-                    return Err(e);
+    fn parse_atom_or_unary(&mut self) -> PResult<Expr> {
+        match self.cur_kind() {
+            T::Minus | T::Try => self.parse_unary(),
+            _ => {
+                let e = self.parse_primary()?;
+                if is_postfix_start(self.cur_kind()) {
+                    self.parse_postfix_chain(e)
+                } else {
+                    Ok(e)
                 }
             }
         }
-        let res = self.parse_prec(PREC_COMMA);
-        self.leave();
-        let mut r = res?;
-        for decl in defs.into_iter().rev() {
-            r = Expr::new(
-                decl.offset,
-                ExprKind::Def {
-                    decl: Box::new(decl),
-                    rest: Box::new(r),
-                },
-            );
-        }
-        Ok(r)
     }
 
-    /// Unary `-` (iterative) and `try <unary> [catch <unary>]`.
     #[inline(never)]
     fn parse_unary(&mut self) -> PResult<Expr> {
-        if matches!(self.cur_kind(), Tok::Try) {
-            self.enter()?;
-            let off = self.cur_offset();
-            self.bump();
-            let body = match self.parse_unary() {
-                Ok(b) => b,
-                Err(e) => {
-                    self.leave();
-                    return Err(e);
-                }
-            };
-            let catch = if matches!(self.cur_kind(), Tok::Catch) {
-                self.bump();
-                match self.parse_unary() {
-                    Ok(c) => Some(Box::new(c)),
-                    Err(e) => {
-                        self.leave();
-                        return Err(e);
-                    }
-                }
-            } else {
-                None
-            };
-            self.leave();
-            return Ok(Expr::new(
-                off,
-                ExprKind::Try {
-                    body: Box::new(body),
-                    catch,
-                },
-            ));
+        if matches!(self.cur_kind(), T::Try) {
+            return self.with_depth(|p| {
+                let off = p.cur_offset();
+                p.bump();
+                let body = p.parse_unary()?;
+                let catch = p
+                    .eat(&T::Catch)
+                    .then(|| p.parse_unary().map(bx))
+                    .transpose()?;
+                Ok(ex(
+                    off,
+                    EK::Try {
+                        body: bx(body),
+                        catch,
+                    },
+                ))
+            });
         }
-        if matches!(self.cur_kind(), Tok::Minus) {
+        if matches!(self.cur_kind(), T::Minus) {
             let mut negs = Vec::new();
-            while matches!(self.cur_kind(), Tok::Minus) {
+            while matches!(self.cur_kind(), T::Minus) {
                 if self.depth + negs.len() >= self.max_depth {
                     return Err(self.err_cur(
                         JqErrorKind::Depth,
@@ -517,292 +463,214 @@ impl<'a> Parser<'a> {
                 negs.push(self.cur_offset());
                 self.bump();
             }
-            let mut expr = if matches!(self.cur_kind(), Tok::Try) {
+            let mut expr = if matches!(self.cur_kind(), T::Try) {
                 self.parse_unary()?
             } else {
-                let e = self.parse_primary()?;
-                if is_postfix_start(self.cur_kind()) {
-                    self.parse_postfix_chain(e)?
-                } else {
-                    e
-                }
+                self.parse_atom_or_unary()?
             };
             for off in negs.into_iter().rev() {
-                expr = Expr::new(off, ExprKind::Neg(Box::new(expr)));
+                expr = ex(off, EK::Neg(bx(expr)));
             }
             return Ok(expr);
         }
-        let e = self.parse_primary()?;
-        if is_postfix_start(self.cur_kind()) {
-            self.parse_postfix_chain(e)
-        } else {
-            Ok(e)
-        }
+        self.parse_atom_or_unary()
     }
 
     #[inline(never)]
     fn parse_postfix_chain(&mut self, mut expr: Expr) -> PResult<Expr> {
         let max_chain = self.max_depth.saturating_mul(32).max(256);
-        let mut chain = 0usize;
-        loop {
-            chain += 1;
-            if chain > max_chain {
-                return Err(self.err_cur(
-                    JqErrorKind::Depth,
-                    "expression nesting depth limit exceeded",
-                ));
-            }
+        for _ in 0..max_chain {
             let off = self.cur_offset();
-            match self.cur_kind() {
-                Tok::Field(name) => {
-                    let name = name.clone();
+            match self.cur_kind().clone() {
+                T::Field(name) => {
                     self.bump();
-                    let opt = self.eat_question();
-                    expr = Expr::new(
+                    expr = ex(
                         off,
-                        ExprKind::Field {
-                            target: Box::new(expr),
+                        EK::Field {
+                            target: bx(expr),
                             name,
-                            opt,
+                            opt: self.eat(&T::Question),
                         },
                     );
                 }
-                Tok::FactField(name) => {
-                    let name = name.clone();
+                T::FactField(name) | T::AttrField(name) => {
+                    let is_attr = matches!(self.cur_kind(), T::AttrField(_));
                     self.bump();
-                    let opt = self.eat_question();
-                    expr = Expr::new(
+                    expr = ex(
                         off,
-                        ExprKind::Fact {
-                            target: Box::new(expr),
+                        EK::Fact {
+                            target: bx(expr),
                             name: FactKey::Static(name),
-                            is_attr: false,
-                            opt,
+                            is_attr,
+                            opt: self.eat(&T::Question),
                         },
                     );
                 }
-                Tok::FactDynOpen => {
+                T::FactDynOpen | T::AttrDynOpen => {
+                    let is_attr = matches!(self.cur_kind(), T::AttrDynOpen);
                     self.bump();
                     let key = self.parse_pipe_level(true)?;
-                    self.expect(&Tok::RParen, "expected ')' closing .@(...)")?;
-                    let opt = self.eat_question();
-                    expr = Expr::new(
+                    self.expect(
+                        if is_attr { &T::RBracket } else { &T::RParen },
+                        if is_attr {
+                            "expected ']' closing .&[...]"
+                        } else {
+                            "expected ')' closing .@(...)"
+                        },
+                    )?;
+                    expr = ex(
                         off,
-                        ExprKind::Fact {
-                            target: Box::new(expr),
-                            name: FactKey::Dynamic(Box::new(key)),
-                            is_attr: false,
-                            opt,
+                        EK::Fact {
+                            target: bx(expr),
+                            name: FactKey::Dynamic(bx(key)),
+                            is_attr,
+                            opt: self.eat(&T::Question),
                         },
                     );
                 }
-                Tok::AttrField(name) => {
-                    let name = name.clone();
-                    self.bump();
-                    let opt = self.eat_question();
-                    expr = Expr::new(
-                        off,
-                        ExprKind::Fact {
-                            target: Box::new(expr),
-                            name: FactKey::Static(name),
-                            is_attr: true,
-                            opt,
-                        },
-                    );
-                }
-                Tok::AttrDynOpen => {
-                    self.bump();
-                    let key = self.parse_pipe_level(true)?;
-                    self.expect(&Tok::RBracket, "expected ']' closing .&[...]")?;
-                    let opt = self.eat_question();
-                    expr = Expr::new(
-                        off,
-                        ExprKind::Fact {
-                            target: Box::new(expr),
-                            name: FactKey::Dynamic(Box::new(key)),
-                            is_attr: true,
-                            opt,
-                        },
-                    );
-                }
-                Tok::Dot => {
-                    // Postfix `."str"` or `.["..."]` or `.[]` (jq 1.6+ allows `.a.[]` and `.a."b"`).
-                    match self.peek_kind(1) {
-                        Tok::Str(_) | Tok::StrStart(_) => {
-                            self.bump(); // consume '.'
-                            let mut key_expr = self.parse_string(JqFormatKind::Text)?;
-                            let opt = self.eat_question();
-                            expr = match core::mem::replace(&mut key_expr.kind, ExprKind::Null) {
-                                ExprKind::Str(s) => Expr::new(
+                T::Dot => match self.peek_kind(1) {
+                    T::Str(_) | T::StrStart(_) => {
+                        self.bump();
+                        let mut ke = self.parse_string(JqFormatKind::Text)?;
+                        let opt = self.eat(&T::Question);
+                        expr = match core::mem::replace(&mut ke.kind, EK::Null) {
+                            EK::Str(name) => ex(
+                                off,
+                                EK::Field {
+                                    target: bx(expr),
+                                    name,
+                                    opt,
+                                },
+                            ),
+                            other => {
+                                ke.kind = other;
+                                ex(
                                     off,
-                                    ExprKind::Field {
-                                        target: Box::new(expr),
-                                        name: s,
+                                    EK::Index {
+                                        target: bx(expr),
+                                        index: bx(ke),
                                         opt,
                                     },
-                                ),
-                                other => {
-                                    key_expr.kind = other;
-                                    Expr::new(
-                                        off,
-                                        ExprKind::Index {
-                                            target: Box::new(expr),
-                                            index: Box::new(key_expr),
-                                            opt,
-                                        },
-                                    )
-                                }
-                            };
-                        }
-                        Tok::LBracket => {
-                            self.bump(); // consume '.'
-                            expr = self.parse_bracket_suffix(expr)?;
-                        }
-                        _ => break,
+                                )
+                            }
+                        };
                     }
-                }
-                Tok::LBracket => {
-                    expr = self.parse_bracket_suffix(expr)?;
-                }
-                Tok::Question => {
+                    T::LBracket => {
+                        self.bump();
+                        expr = self.parse_bracket_suffix(expr)?;
+                    }
+                    _ => return Ok(expr),
+                },
+                T::LBracket => expr = self.parse_bracket_suffix(expr)?,
+                T::Question => {
                     self.bump();
-                    expr = Expr::new(off, ExprKind::Optional(Box::new(expr)));
+                    expr = ex(off, EK::Optional(bx(expr)));
                 }
-                _ => break,
+                _ => return Ok(expr),
             }
         }
-        Ok(expr)
-    }
-
-    fn eat_question(&mut self) -> bool {
-        if matches!(self.cur_kind(), Tok::Question) {
-            self.bump();
-            true
-        } else {
-            false
-        }
+        Err(self.err_cur(
+            JqErrorKind::Depth,
+            "expression nesting depth limit exceeded",
+        ))
     }
 
     fn parse_bracket_suffix(&mut self, target: Expr) -> PResult<Expr> {
-        let off = self.expect(&Tok::LBracket, "expected '['")?;
-        if matches!(self.cur_kind(), Tok::RBracket) {
-            self.bump();
-            return Ok(Expr::new(
+        let off = self.expect(&T::LBracket, "expected '['")?;
+        if self.eat(&T::RBracket) {
+            return Ok(ex(
                 off,
-                ExprKind::Iter {
-                    target: Box::new(target),
-                    opt: self.eat_question(),
+                EK::Iter {
+                    target: bx(target),
+                    opt: self.eat(&T::Question),
                 },
             ));
         }
-        let start = if matches!(self.cur_kind(), Tok::Colon) {
-            None
-        } else {
-            Some(Box::new(self.parse_pipe_level(true)?))
-        };
-        let kind = if matches!(self.cur_kind(), Tok::Colon) {
-            self.bump();
-            let end = if matches!(self.cur_kind(), Tok::RBracket) {
-                None
-            } else {
-                Some(Box::new(self.parse_pipe_level(true)?))
-            };
-            self.expect(&Tok::RBracket, "expected ']' closing slice")?;
-            ExprKind::Slice {
-                target: Box::new(target),
+        let start = (!matches!(self.cur_kind(), T::Colon))
+            .then(|| self.parse_pipe_level(true).map(bx))
+            .transpose()?;
+        let kind = if self.eat(&T::Colon) {
+            let end = (!matches!(self.cur_kind(), T::RBracket))
+                .then(|| self.parse_pipe_level(true).map(bx))
+                .transpose()?;
+            self.expect(&T::RBracket, "expected ']' closing slice")?;
+            EK::Slice {
+                target: bx(target),
                 start,
                 end,
-                opt: self.eat_question(),
+                opt: self.eat(&T::Question),
             }
         } else {
-            self.expect(&Tok::RBracket, "expected ']' closing index")?;
-            ExprKind::Index {
-                target: Box::new(target),
+            self.expect(&T::RBracket, "expected ']' closing index")?;
+            EK::Index {
+                target: bx(target),
                 index: start.unwrap(),
-                opt: self.eat_question(),
+                opt: self.eat(&T::Question),
             }
         };
-        Ok(Expr::new(off, kind))
+        Ok(ex(off, kind))
     }
 
     fn parse_primary(&mut self) -> PResult<Expr> {
         let off = self.cur_offset();
-        match self.cur_kind() {
-            Tok::LParen => {
+        macro_rules! tok {
+            ($k:expr) => {{
+                self.bump();
+                Ok(ex(off, $k))
+            }};
+        }
+        match *self.cur_kind() {
+            T::LParen => {
                 self.bump();
                 let e = self.parse_pipe_level(true)?;
-                self.expect(&Tok::RParen, "expected ')'")?;
+                self.expect(&T::RParen, "expected ')'")?;
                 Ok(e)
             }
-            Tok::LBracket => {
+            T::LBracket => {
                 self.bump();
-                let inner = if matches!(self.cur_kind(), Tok::RBracket) {
-                    None
-                } else {
-                    Some(Box::new(self.parse_pipe_level(true)?))
-                };
-                self.expect(&Tok::RBracket, "expected ']'")?;
-                Ok(Expr::new(off, ExprKind::Array(inner)))
+                let inner = (!matches!(self.cur_kind(), T::RBracket))
+                    .then(|| self.parse_pipe_level(true).map(bx))
+                    .transpose()?;
+                self.expect(&T::RBracket, "expected ']'")?;
+                Ok(ex(off, EK::Array(inner)))
             }
-            Tok::LBrace => self.parse_object(),
-            Tok::If => self.parse_if(),
-            Tok::Reduce => self.parse_reduce_or_foreach(false),
-            Tok::Foreach => self.parse_reduce_or_foreach(true),
-            Tok::Null => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Null))
-            }
-            Tok::True => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Bool(true)))
-            }
-            Tok::False => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Bool(false)))
-            }
-            Tok::Int(v) => {
-                let v = *v;
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Num(NumLit::Int(v))))
-            }
-            Tok::Float(f) => {
-                let f = *f;
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Num(NumLit::Float(f))))
-            }
-            Tok::Str(_) | Tok::StrStart(_) => self.parse_string(JqFormatKind::Text),
+            T::LBrace => self.parse_object(),
+            T::If => self.parse_if(),
+            T::Reduce => self.parse_reduce_or_foreach(false),
+            T::Foreach => self.parse_reduce_or_foreach(true),
+            T::Null => tok!(EK::Null),
+            T::True => tok!(EK::Bool(true)),
+            T::False => tok!(EK::Bool(false)),
+            T::Int(v) => tok!(EK::Num(NumLit::Int(v))),
+            T::Float(f) => tok!(EK::Num(NumLit::Float(f))),
+            T::Str(_) | T::StrStart(_) => self.parse_string(JqFormatKind::Text),
             _ => self.parse_primary_other(off),
         }
     }
 
     #[inline(never)]
     fn parse_primary_other(&mut self, off: usize) -> PResult<Expr> {
+        macro_rules! tok {
+            ($k:expr) => {{
+                self.bump();
+                Ok(ex(off, $k))
+            }};
+        }
         match self.cur_kind().clone() {
-            // Bare leading `.field`, `.@fact`, `.&attr`, `."str"`, `.[...]` return `Identity`
-            // without consuming so `parse_postfix_chain` handles them via a single path.
-            Tok::Field(_)
-            | Tok::FactField(_)
-            | Tok::FactDynOpen
-            | Tok::AttrField(_)
-            | Tok::AttrDynOpen => Ok(Expr::new(off, ExprKind::Identity)),
-            Tok::Dot => {
-                if !matches!(
-                    self.peek_kind(1),
-                    Tok::Str(_) | Tok::StrStart(_) | Tok::LBracket
-                ) {
+            T::Field(_) | T::FactField(_) | T::FactDynOpen | T::AttrField(_) | T::AttrDynOpen => {
+                Ok(ex(off, EK::Identity))
+            }
+            T::Dot => {
+                if !matches!(self.peek_kind(1), T::Str(_) | T::StrStart(_) | T::LBracket) {
                     self.bump();
                 }
-                Ok(Expr::new(off, ExprKind::Identity))
+                Ok(ex(off, EK::Identity))
             }
-            Tok::DotDot => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::RecurseDot))
-            }
-            Tok::BigInt(s) => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Num(NumLit::BigInt(s))))
-            }
-            Tok::Format(name) => {
+            T::DotDot => tok!(EK::RecurseDot),
+            T::BigInt(s) => tok!(EK::Num(NumLit::BigInt(s))),
+            T::Var(name) => tok!(EK::Var(name)),
+            T::Loc => tok!(EK::Loc),
+            T::Format(name) => {
                 self.bump();
                 let fmt = JqFormatKind::from_name(&name).ok_or_else(|| {
                     self.err_at(
@@ -811,48 +679,37 @@ impl<'a> Parser<'a> {
                         alloc::format!("@{name} is not a valid format"),
                     )
                 })?;
-                if matches!(self.cur_kind(), Tok::Str(_) | Tok::StrStart(_)) {
+                if matches!(self.cur_kind(), T::Str(_) | T::StrStart(_)) {
                     self.parse_string(fmt)
                 } else {
-                    Ok(Expr::new(off, ExprKind::Format(fmt)))
+                    Ok(ex(off, EK::Format(fmt)))
                 }
             }
-            Tok::Var(name) => {
+            T::Break => {
                 self.bump();
-                Ok(Expr::new(off, ExprKind::Var(name)))
+                let T::Var(v) = self.cur_kind().clone() else {
+                    return Err(self.err_cur(JqErrorKind::Syntax, "expected $label after 'break'"));
+                };
+                tok!(EK::Break(v))
             }
-            Tok::Loc => {
-                self.bump();
-                Ok(Expr::new(off, ExprKind::Loc))
-            }
-            Tok::Break => {
-                self.bump();
-                match self.cur_kind().clone() {
-                    Tok::Var(v) => {
-                        self.bump();
-                        Ok(Expr::new(off, ExprKind::Break(v)))
-                    }
-                    _ => Err(self.err_cur(JqErrorKind::Syntax, "expected $label after 'break'")),
-                }
-            }
-            Tok::Embed {
+            T::Embed {
                 lang,
                 body,
                 mode,
                 raw,
             } => {
                 self.bump();
-                let arg2 = if matches!(self.cur_kind(), Tok::LParen) {
-                    self.bump();
-                    let a = self.parse_pipe_level(true)?;
-                    self.expect(&Tok::RParen, "expected ')' after embed bindings argument")?;
-                    Some(a)
-                } else {
-                    None
-                };
-                Ok(Expr::new(
+                let arg2 = self
+                    .eat(&T::LParen)
+                    .then(|| -> PResult<Expr> {
+                        let a = self.parse_pipe_level(true)?;
+                        self.expect(&T::RParen, "expected ')' after embed bindings argument")?;
+                        Ok(a)
+                    })
+                    .transpose()?;
+                Ok(ex(
                     off,
-                    ExprKind::Embed(Box::new(EmbedExpr {
+                    EK::Embed(Box::new(EmbedExpr {
                         lang,
                         body,
                         mode,
@@ -861,24 +718,16 @@ impl<'a> Parser<'a> {
                     })),
                 ))
             }
-            Tok::Ident(name) => {
+            T::Ident(name) => {
                 self.bump();
-                let mut args = Vec::new();
-                if matches!(self.cur_kind(), Tok::LParen) {
-                    self.bump();
-                    if !matches!(self.cur_kind(), Tok::RParen) {
-                        loop {
-                            args.push(self.parse_pipe_level(true)?);
-                            if matches!(self.cur_kind(), Tok::Semi) {
-                                self.bump();
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(&Tok::RParen, "expected ')' after call arguments")?;
-                }
-                Ok(Expr::new(off, ExprKind::Call { name, args }))
+                let args = if self.eat(&T::LParen) {
+                    let xs = self.parse_sep(&T::Semi, &T::RParen, |p| p.parse_pipe_level(true))?;
+                    self.expect(&T::RParen, "expected ')' after call arguments")?;
+                    xs
+                } else {
+                    Vec::new()
+                };
+                Ok(ex(off, EK::Call { name, args }))
             }
             _ => Err(self.err_cur(JqErrorKind::Syntax, "unexpected token in expression")),
         }
@@ -887,30 +736,29 @@ impl<'a> Parser<'a> {
     fn parse_string(&mut self, fmt: JqFormatKind) -> PResult<Expr> {
         let off = self.cur_offset();
         match self.cur_kind().clone() {
-            Tok::Str(s) => {
+            T::Str(s) => {
                 self.bump();
-                Ok(Expr::new(off, ExprKind::Str(s)))
+                Ok(ex(off, EK::Str(s)))
             }
-            Tok::StrStart(first) => {
+            T::StrStart(first) => {
                 self.bump();
                 let mut parts = Vec::new();
                 if !first.is_empty() {
                     parts.push(InterpPart::Lit(first));
                 }
                 loop {
-                    let e = self.parse_pipe_level(true)?;
-                    parts.push(InterpPart::Expr(e));
+                    parts.push(InterpPart::Expr(self.parse_pipe_level(true)?));
                     match self.cur_kind().clone() {
-                        Tok::StrMid(mid) => {
+                        T::StrMid(m) => {
                             self.bump();
-                            if !mid.is_empty() {
-                                parts.push(InterpPart::Lit(mid));
+                            if !m.is_empty() {
+                                parts.push(InterpPart::Lit(m));
                             }
                         }
-                        Tok::StrEnd(tail) => {
+                        T::StrEnd(t) => {
                             self.bump();
-                            if !tail.is_empty() {
-                                parts.push(InterpPart::Lit(tail));
+                            if !t.is_empty() {
+                                parts.push(InterpPart::Lit(t));
                             }
                             break;
                         }
@@ -922,7 +770,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                Ok(Expr::new(off, ExprKind::Interp { format: fmt, parts }))
+                Ok(ex(off, EK::Interp { format: fmt, parts }))
             }
             _ => Err(self.err_cur(JqErrorKind::Syntax, "expected string literal")),
         }
@@ -930,16 +778,15 @@ impl<'a> Parser<'a> {
 
     #[inline(never)]
     fn parse_object(&mut self) -> PResult<Expr> {
-        let off = self.expect(&Tok::LBrace, "expected '{'")?;
+        let off = self.expect(&T::LBrace, "expected '{'")?;
         let mut entries = Vec::new();
-        while !matches!(self.cur_kind(), Tok::RBrace) {
+        while !matches!(self.cur_kind(), T::RBrace) {
             let key = self.parse_obj_key()?;
-            let value = if matches!(self.cur_kind(), Tok::Colon) {
-                self.bump();
+            let value = if self.eat(&T::Colon) {
                 Some(self.parse_pipe_level(false)?)
             } else {
                 if let ObjKey::Expr(ref ke) = key
-                    && !matches!(ke.kind, ExprKind::Str(_) | ExprKind::Interp { .. })
+                    && !matches!(ke.kind, EK::Str(_) | EK::Interp { .. })
                 {
                     return Err(self.err_cur(
                         JqErrorKind::Syntax,
@@ -949,9 +796,8 @@ impl<'a> Parser<'a> {
                 None
             };
             entries.push(ObjEntry { key, value });
-            if matches!(self.cur_kind(), Tok::Comma) {
-                self.bump();
-                if matches!(self.cur_kind(), Tok::RBrace) {
+            if self.eat(&T::Comma) {
+                if matches!(self.cur_kind(), T::RBrace) {
                     return Err(self.err_cur(
                         JqErrorKind::Syntax,
                         "unexpected '}' after trailing comma in object",
@@ -961,34 +807,22 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        self.expect(&Tok::RBrace, "expected '}' closing object")?;
-        Ok(Expr::new(off, ExprKind::Object(entries)))
+        self.expect(&T::RBrace, "expected '}' closing object")?;
+        Ok(ex(off, EK::Object(entries)))
     }
 
     fn parse_obj_key(&mut self) -> PResult<ObjKey> {
         match self.cur_kind().clone() {
-            Tok::Ident(s) => {
-                self.bump();
-                Ok(ObjKey::Ident(s))
-            }
-            k if keyword_str(&k).is_some() => {
-                let s = String::from(keyword_str(&k).unwrap());
-                self.bump();
-                Ok(ObjKey::Ident(s))
-            }
-            Tok::Var(v) => {
+            T::Str(_) | T::StrStart(_) => Ok(ObjKey::Expr(self.parse_string(JqFormatKind::Text)?)),
+            T::Var(v) => {
                 self.bump();
                 Ok(ObjKey::Var(v))
             }
-            Tok::Loc => {
+            T::Loc => {
                 self.bump();
                 Ok(ObjKey::Loc)
             }
-            Tok::Str(_) | Tok::StrStart(_) => {
-                let s = self.parse_string(JqFormatKind::Text)?;
-                Ok(ObjKey::Expr(s))
-            }
-            Tok::Format(name) => {
+            T::Format(name) => {
                 let off = self.cur_offset();
                 self.bump();
                 let fmt = JqFormatKind::from_name(&name).ok_or_else(|| {
@@ -998,22 +832,14 @@ impl<'a> Parser<'a> {
                         alloc::format!("@{name} is not a valid format"),
                     )
                 })?;
-                let s = self.parse_string(fmt)?;
-                Ok(ObjKey::Expr(s))
+                Ok(ObjKey::Expr(self.parse_string(fmt)?))
             }
-            Tok::LParen => {
+            T::LParen => {
                 let koff = self.cur_offset();
                 self.bump();
                 let e = self.parse_pipe_level(true)?;
-                self.expect(&Tok::RParen, "expected ')' closing computed object key")?;
-                if matches!(
-                    e.kind,
-                    ExprKind::Null
-                        | ExprKind::Bool(_)
-                        | ExprKind::Num(_)
-                        | ExprKind::Array(_)
-                        | ExprKind::Object(_)
-                ) {
+                self.expect(&T::RParen, "expected ')' closing computed object key")?;
+                if is_non_str_const(&e.kind) {
                     return Err(self.err_at(
                         koff,
                         JqErrorKind::Syntax,
@@ -1022,33 +848,31 @@ impl<'a> Parser<'a> {
                 }
                 Ok(ObjKey::Expr(e))
             }
-            _ => Err(self.err_cur(JqErrorKind::Syntax, "expected object key")),
+            _ => self
+                .eat_static_key()
+                .map(ObjKey::Ident)
+                .ok_or_else(|| self.err_cur(JqErrorKind::Syntax, "expected object key")),
         }
     }
 
     #[inline(never)]
     fn parse_if(&mut self) -> PResult<Expr> {
-        let off = self.expect(&Tok::If, "expected 'if'")?;
+        let off = self.expect(&T::If, "expected 'if'")?;
         let mut branches = Vec::new();
         loop {
             let c = self.parse_pipe_level(true)?;
-            self.expect(&Tok::Then, "expected 'then'")?;
-            let t = self.parse_pipe_level(true)?;
-            branches.push((c, t));
-            if matches!(self.cur_kind(), Tok::Elif) {
-                self.bump();
-            } else {
+            self.expect(&T::Then, "expected 'then'")?;
+            branches.push((c, self.parse_pipe_level(true)?));
+            if !self.eat(&T::Elif) {
                 break;
             }
         }
-        let else_br = if matches!(self.cur_kind(), Tok::Else) {
-            self.bump();
-            Some(Box::new(self.parse_pipe_level(true)?))
-        } else {
-            None
-        };
-        self.expect(&Tok::End, "expected 'end' closing 'if'")?;
-        Ok(Expr::new(off, ExprKind::If { branches, else_br }))
+        let else_br = self
+            .eat(&T::Else)
+            .then(|| self.parse_pipe_level(true).map(bx))
+            .transpose()?;
+        self.expect(&T::End, "expected 'end' closing 'if'")?;
+        Ok(ex(off, EK::If { branches, else_br }))
     }
 
     #[inline(never)]
@@ -1056,183 +880,136 @@ impl<'a> Parser<'a> {
         let off = self.cur_offset();
         self.bump();
         let source = self.parse_prec(PREC_COMMA)?;
-        self.expect(&Tok::As, "expected 'as'")?;
-        let mut patterns = vec![self.parse_pattern()?];
-        while matches!(self.cur_kind(), Tok::AltPattern) {
-            self.bump();
-            patterns.push(self.parse_pattern()?);
-        }
-        self.expect(&Tok::LParen, "expected '('")?;
+        self.expect(&T::As, "expected 'as'")?;
+        let patterns = self.parse_alt_patterns()?;
+        self.expect(&T::LParen, "expected '('")?;
         let init = self.parse_pipe_level(true)?;
-        self.expect(&Tok::Semi, "expected ';'")?;
+        self.expect(&T::Semi, "expected ';'")?;
         let update = self.parse_pipe_level(true)?;
-        let extract = if is_foreach && matches!(self.cur_kind(), Tok::Semi) {
-            self.bump();
-            Some(self.parse_pipe_level(true)?)
-        } else {
-            None
-        };
-        self.expect(&Tok::RParen, "expected ')'")?;
-        let kind = if is_foreach {
-            ExprKind::Foreach(Box::new(ForeachExpr {
-                source,
-                patterns,
-                init,
-                update,
-                extract,
-            }))
-        } else {
-            ExprKind::Reduce(Box::new((source, patterns, init, update)))
-        };
-        Ok(Expr::new(off, kind))
+        let extract = (is_foreach && self.eat(&T::Semi))
+            .then(|| self.parse_pipe_level(true))
+            .transpose()?;
+        self.expect(&T::RParen, "expected ')'")?;
+        Ok(ex(
+            off,
+            if is_foreach {
+                EK::Foreach(Box::new(ForeachExpr {
+                    source,
+                    patterns,
+                    init,
+                    update,
+                    extract,
+                }))
+            } else {
+                EK::Reduce(Box::new((source, patterns, init, update)))
+            },
+        ))
     }
 
     fn parse_pattern(&mut self) -> PResult<Pattern> {
-        self.enter()?;
-        let res = match self.cur_kind().clone() {
-            Tok::Var(v) => {
-                self.bump();
+        self.with_depth(|p| match p.cur_kind().clone() {
+            T::Var(v) => {
+                p.bump();
                 Ok(Pattern::Var(v))
             }
-            Tok::LBracket => {
-                self.bump();
-                let mut pats = Vec::new();
-                while !matches!(self.cur_kind(), Tok::RBracket) {
-                    pats.push(self.parse_pattern()?);
-                    if matches!(self.cur_kind(), Tok::Comma) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&Tok::RBracket, "expected ']' closing array pattern")?;
+            T::LBracket => {
+                p.bump();
+                let pats = p.parse_sep(&T::Comma, &T::RBracket, Self::parse_pattern)?;
+                p.expect(&T::RBracket, "expected ']' closing array pattern")?;
                 if pats.is_empty() {
                     return Err(
-                        self.err_cur(JqErrorKind::Syntax, "empty array pattern is not allowed")
+                        p.err_cur(JqErrorKind::Syntax, "empty array pattern is not allowed")
                     );
                 }
                 Ok(Pattern::Array(pats))
             }
-            Tok::LBrace => {
-                self.bump();
-                let mut entries = Vec::new();
-                while !matches!(self.cur_kind(), Tok::RBrace) {
-                    let entry = match self.cur_kind().clone() {
-                        Tok::Var(v) => {
-                            self.bump();
-                            if matches!(self.cur_kind(), Tok::Colon) {
-                                self.bump();
-                                let pat = self.parse_pattern()?;
-                                ObjPatEntry {
-                                    key: ObjPatKey::Static(v.clone()),
-                                    var_binding: Some(v),
-                                    pat,
-                                }
+            T::LBrace => {
+                p.bump();
+                let entries =
+                    p.parse_sep(&T::Comma, &T::RBrace, |p| match p.cur_kind().clone() {
+                        T::Var(v) => {
+                            p.bump();
+                            let (var_binding, pat) = if p.eat(&T::Colon) {
+                                (Some(v.clone()), p.parse_pattern()?)
                             } else {
-                                ObjPatEntry {
-                                    key: ObjPatKey::Static(v.clone()),
-                                    var_binding: None,
-                                    pat: Pattern::Var(v),
-                                }
-                            }
+                                (None, Pattern::Var(v.clone()))
+                            };
+                            Ok(ObjPatEntry {
+                                key: ObjPatKey::Static(v),
+                                var_binding,
+                                pat,
+                            })
                         }
-                        Tok::Ident(k) | Tok::Str(k) => {
-                            self.bump();
-                            self.expect(&Tok::Colon, "expected ':' in object pattern")?;
-                            ObjPatEntry {
-                                key: ObjPatKey::Static(k),
-                                var_binding: None,
-                                pat: self.parse_pattern()?,
-                            }
-                        }
-                        k if keyword_str(&k).is_some() => {
-                            let s = String::from(keyword_str(&k).unwrap());
-                            self.bump();
-                            self.expect(&Tok::Colon, "expected ':' in object pattern")?;
-                            ObjPatEntry {
-                                key: ObjPatKey::Static(s),
-                                var_binding: None,
-                                pat: self.parse_pattern()?,
-                            }
-                        }
-                        Tok::LParen => {
-                            let koff = self.cur_offset();
-                            self.bump();
-                            let ke = self.parse_pipe_level(true)?;
-                            self.expect(&Tok::RParen, "expected ')' in dynamic pattern key")?;
-                            if matches!(
-                                ke.kind,
-                                ExprKind::Null
-                                    | ExprKind::Bool(_)
-                                    | ExprKind::Num(_)
-                                    | ExprKind::Array(_)
-                                    | ExprKind::Object(_)
-                            ) {
-                                return Err(self.err_at(
+                        T::LParen => {
+                            let koff = p.cur_offset();
+                            p.bump();
+                            let ke = p.parse_pipe_level(true)?;
+                            p.expect(&T::RParen, "expected ')' in dynamic pattern key")?;
+                            if is_non_str_const(&ke.kind) {
+                                return Err(p.err_at(
                                     koff,
                                     JqErrorKind::Syntax,
                                     "Cannot use non-string constant as pattern key",
                                 ));
                             }
-                            self.expect(&Tok::Colon, "expected ':' in object pattern")?;
-                            ObjPatEntry {
-                                key: ObjPatKey::Dynamic(Box::new(ke)),
+                            p.expect(&T::Colon, "expected ':' in object pattern")?;
+                            Ok(ObjPatEntry {
+                                key: ObjPatKey::Dynamic(bx(ke)),
                                 var_binding: None,
-                                pat: self.parse_pattern()?,
-                            }
+                                pat: p.parse_pattern()?,
+                            })
                         }
                         _ => {
-                            return Err(self.err_cur(
-                                JqErrorKind::Syntax,
-                                "expected key or $var in object pattern",
-                            ));
+                            let k = p.eat_static_key().ok_or_else(|| {
+                                p.err_cur(
+                                    JqErrorKind::Syntax,
+                                    "expected key or $var in object pattern",
+                                )
+                            })?;
+                            p.expect(&T::Colon, "expected ':' in object pattern")?;
+                            Ok(ObjPatEntry {
+                                key: ObjPatKey::Static(k),
+                                var_binding: None,
+                                pat: p.parse_pattern()?,
+                            })
                         }
-                    };
-                    entries.push(entry);
-                    if matches!(self.cur_kind(), Tok::Comma) {
-                        self.bump();
-                    } else {
-                        break;
-                    }
-                }
-                self.expect(&Tok::RBrace, "expected '}' closing object pattern")?;
+                    })?;
+                p.expect(&T::RBrace, "expected '}' closing object pattern")?;
                 if entries.is_empty() {
                     return Err(
-                        self.err_cur(JqErrorKind::Syntax, "empty object pattern is not allowed")
+                        p.err_cur(JqErrorKind::Syntax, "empty object pattern is not allowed")
                     );
                 }
                 Ok(Pattern::Object(entries))
             }
-            _ => Err(self.err_cur(JqErrorKind::Syntax, "expected binding pattern")),
-        };
-        self.leave();
-        res
+            _ => Err(p.err_cur(JqErrorKind::Syntax, "expected binding pattern")),
+        })
     }
 }
 
-fn keyword_str(t: &Tok) -> Option<&'static str> {
+fn keyword_str(t: &T) -> Option<&'static str> {
     Some(match t {
-        Tok::As => "as",
-        Tok::Def => "def",
-        Tok::If => "if",
-        Tok::Then => "then",
-        Tok::Elif => "elif",
-        Tok::Else => "else",
-        Tok::End => "end",
-        Tok::And => "and",
-        Tok::Or => "or",
-        Tok::Reduce => "reduce",
-        Tok::Foreach => "foreach",
-        Tok::Try => "try",
-        Tok::Catch => "catch",
-        Tok::Label => "label",
-        Tok::Break => "break",
-        Tok::Import => "import",
-        Tok::Include => "include",
-        Tok::Module => "module",
-        Tok::True => "true",
-        Tok::False => "false",
-        Tok::Null => "null",
+        T::As => "as",
+        T::Def => "def",
+        T::If => "if",
+        T::Then => "then",
+        T::Elif => "elif",
+        T::Else => "else",
+        T::End => "end",
+        T::And => "and",
+        T::Or => "or",
+        T::Reduce => "reduce",
+        T::Foreach => "foreach",
+        T::Try => "try",
+        T::Catch => "catch",
+        T::Label => "label",
+        T::Break => "break",
+        T::Import => "import",
+        T::Include => "include",
+        T::Module => "module",
+        T::True => "true",
+        T::False => "false",
+        T::Null => "null",
         _ => return None,
     })
 }
@@ -1257,45 +1034,35 @@ fn write_const_json(
     off: usize,
 ) -> Result<(), JqError> {
     use core::fmt::Write as _;
+    let nc = |msg: &str| JqError::at(src, file, off, JqErrorKind::Syntax, msg);
     match &e.kind {
-        ExprKind::Null => out.push_str("null"),
-        ExprKind::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        ExprKind::Num(NumLit::Int(n)) => {
+        EK::Null => out.push_str("null"),
+        EK::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        EK::Num(NumLit::Int(n)) => {
             let _ = write!(out, "{n}");
         }
-        ExprKind::Num(NumLit::BigInt(s)) => out.push_str(s),
-        ExprKind::Num(NumLit::Float(f)) => {
-            if f.is_finite() {
-                let _ = write!(out, "{f}");
-            } else {
-                out.push_str("null");
-            }
+        EK::Num(NumLit::BigInt(s)) => out.push_str(s),
+        EK::Num(NumLit::Float(f)) if f.is_finite() => {
+            let _ = write!(out, "{f}");
         }
-        ExprKind::Neg(inner) => match &inner.kind {
-            ExprKind::Num(NumLit::Int(n)) => {
+        EK::Num(NumLit::Float(_)) => out.push_str("null"),
+        EK::Neg(inner) => match &inner.kind {
+            EK::Num(NumLit::Int(n)) => {
                 let _ = write!(out, "{}", -i128::from(*n));
             }
-            ExprKind::Num(NumLit::Float(f)) => {
+            EK::Num(NumLit::Float(f)) => {
                 let _ = write!(out, "{}", -*f);
             }
-            _ => {
-                return Err(JqError::at(
-                    src,
-                    file,
-                    off,
-                    JqErrorKind::Syntax,
-                    "Module metadata must be constant",
-                ));
-            }
+            _ => return Err(nc("Module metadata must be constant")),
         },
-        ExprKind::Str(s) => write_json_escaped(s, out),
-        ExprKind::Array(inner) => {
+        EK::Str(s) => write_json_escaped(s, out),
+        EK::Array(inner) => {
             out.push('[');
             if let Some(body) = inner {
                 let mut items = Vec::new();
                 flatten_comma(body, &mut items);
-                for (idx, it) in items.iter().enumerate() {
-                    if idx > 0 {
+                for (i, it) in items.iter().enumerate() {
+                    if i > 0 {
                         out.push(',');
                     }
                     write_const_json(it, out, src, file, off)?;
@@ -1303,79 +1070,51 @@ fn write_const_json(
             }
             out.push(']');
         }
-        ExprKind::Object(entries) => {
+        EK::Object(entries) => {
             out.push('{');
-            for (idx, ent) in entries.iter().enumerate() {
-                if idx > 0 {
+            for (i, ent) in entries.iter().enumerate() {
+                if i > 0 {
                     out.push(',');
                 }
                 let k = match &ent.key {
-                    ObjKey::Ident(s) => s.as_str(),
-                    ObjKey::Expr(Expr {
-                        kind: ExprKind::Str(s),
-                        ..
+                    ObjKey::Ident(s)
+                    | ObjKey::Expr(Expr {
+                        kind: EK::Str(s), ..
                     }) => s.as_str(),
-                    _ => {
-                        return Err(JqError::at(
-                            src,
-                            file,
-                            off,
-                            JqErrorKind::Syntax,
-                            "Module metadata keys must be constant strings",
-                        ));
-                    }
+                    _ => return Err(nc("Module metadata keys must be constant strings")),
                 };
                 write_json_escaped(k, out);
                 out.push(':');
-                let Some(val) = &ent.value else {
-                    return Err(JqError::at(
-                        src,
-                        file,
-                        off,
-                        JqErrorKind::Syntax,
-                        "Module metadata must be constant",
-                    ));
-                };
-                write_const_json(val, out, src, file, off)?;
+                let v = ent
+                    .value
+                    .as_ref()
+                    .ok_or_else(|| nc("Module metadata must be constant"))?;
+                write_const_json(v, out, src, file, off)?;
             }
             out.push('}');
         }
-        _ => {
-            return Err(JqError::at(
-                src,
-                file,
-                off,
-                JqErrorKind::Syntax,
-                "Module metadata must be constant",
-            ));
-        }
+        _ => return Err(nc("Module metadata must be constant")),
     }
     Ok(())
 }
 
 #[inline]
-fn is_postfix_start(t: &Tok) -> bool {
+fn is_postfix_start(t: &T) -> bool {
     matches!(
         t,
-        Tok::Field(_)
-            | Tok::FactField(_)
-            | Tok::FactDynOpen
-            | Tok::AttrField(_)
-            | Tok::AttrDynOpen
-            | Tok::Dot
-            | Tok::LBracket
-            | Tok::Question
+        T::Field(_)
+            | T::FactField(_)
+            | T::FactDynOpen
+            | T::AttrField(_)
+            | T::AttrDynOpen
+            | T::Dot
+            | T::LBracket
+            | T::Question
     )
 }
 
 const PREC_COMMA: u8 = 1;
 const PREC_ALT: u8 = 2;
-const PREC_UPDATE: u8 = 3;
-const PREC_OR: u8 = 4;
-const PREC_AND: u8 = 5;
-const PREC_CMP: u8 = 6;
-const PREC_ADD: u8 = 7;
-const PREC_MUL: u8 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Assoc {
@@ -1394,31 +1133,32 @@ enum BinKind {
     Bin(JqBinOp),
 }
 
-fn binop_prec(tok: &Tok) -> Option<(u8, Assoc, BinKind)> {
+fn binop_prec(tok: &T) -> Option<(u8, Assoc, BinKind)> {
+    use {Assoc as A, BinKind as BK, JqBinOp as B, UpdateOp as U};
     Some(match tok {
-        Tok::Comma => (PREC_COMMA, Assoc::Left, BinKind::Comma),
-        Tok::Alt => (PREC_ALT, Assoc::Right, BinKind::Alt),
-        Tok::Assign => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Assign)),
-        Tok::UpdatePipe => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Modify)),
-        Tok::UpdateAdd => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Add)),
-        Tok::UpdateSub => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Sub)),
-        Tok::UpdateMul => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Mul)),
-        Tok::UpdateDiv => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Div)),
-        Tok::UpdateMod => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Mod)),
-        Tok::UpdateAlt => (PREC_UPDATE, Assoc::Right, BinKind::Update(UpdateOp::Alt)),
-        Tok::Or => (PREC_OR, Assoc::Left, BinKind::Or),
-        Tok::And => (PREC_AND, Assoc::Left, BinKind::And),
-        Tok::Eq => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Eq)),
-        Tok::Ne => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Ne)),
-        Tok::Lt => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Lt)),
-        Tok::Le => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Le)),
-        Tok::Gt => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Gt)),
-        Tok::Ge => (PREC_CMP, Assoc::None, BinKind::Bin(JqBinOp::Ge)),
-        Tok::Plus => (PREC_ADD, Assoc::Left, BinKind::Bin(JqBinOp::Add)),
-        Tok::Minus => (PREC_ADD, Assoc::Left, BinKind::Bin(JqBinOp::Sub)),
-        Tok::Star => (PREC_MUL, Assoc::Left, BinKind::Bin(JqBinOp::Mul)),
-        Tok::Slash => (PREC_MUL, Assoc::Left, BinKind::Bin(JqBinOp::Div)),
-        Tok::Percent => (PREC_MUL, Assoc::Left, BinKind::Bin(JqBinOp::Mod)),
+        T::Comma => (1, A::Left, BK::Comma),
+        T::Alt => (2, A::Right, BK::Alt),
+        T::Assign => (3, A::Right, BK::Update(U::Assign)),
+        T::UpdatePipe => (3, A::Right, BK::Update(U::Modify)),
+        T::UpdateAdd => (3, A::Right, BK::Update(U::Add)),
+        T::UpdateSub => (3, A::Right, BK::Update(U::Sub)),
+        T::UpdateMul => (3, A::Right, BK::Update(U::Mul)),
+        T::UpdateDiv => (3, A::Right, BK::Update(U::Div)),
+        T::UpdateMod => (3, A::Right, BK::Update(U::Mod)),
+        T::UpdateAlt => (3, A::Right, BK::Update(U::Alt)),
+        T::Or => (4, A::Left, BK::Or),
+        T::And => (5, A::Left, BK::And),
+        T::Eq => (6, A::None, BK::Bin(B::Eq)),
+        T::Ne => (6, A::None, BK::Bin(B::Ne)),
+        T::Lt => (6, A::None, BK::Bin(B::Lt)),
+        T::Le => (6, A::None, BK::Bin(B::Le)),
+        T::Gt => (6, A::None, BK::Bin(B::Gt)),
+        T::Ge => (6, A::None, BK::Bin(B::Ge)),
+        T::Plus => (7, A::Left, BK::Bin(B::Add)),
+        T::Minus => (7, A::Left, BK::Bin(B::Sub)),
+        T::Star => (8, A::Left, BK::Bin(B::Mul)),
+        T::Slash => (8, A::Left, BK::Bin(B::Div)),
+        T::Percent => (8, A::Left, BK::Bin(B::Mod)),
         _ => return None,
     })
 }
@@ -1427,7 +1167,7 @@ fn flatten_comma<'a>(root: &'a Expr, out: &mut Vec<&'a Expr>) {
     let mut stack = vec![root];
     while let Some(e) = stack.pop() {
         match &e.kind {
-            ExprKind::Comma(a, b) => {
+            EK::Comma(a, b) => {
                 stack.push(b);
                 stack.push(a);
             }

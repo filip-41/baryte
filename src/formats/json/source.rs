@@ -561,10 +561,10 @@ impl NdjsonReadAtSource {
         let read_base = m.raw_start.saturating_sub(skip as u64);
         let (lead, want, max_avail) = (
             (m.raw_start - read_base) as usize,
-            (m.raw_end - m.raw_start) as usize,
-            (self.file_len - read_base) as usize,
+            usize::try_from(m.raw_end.saturating_sub(m.raw_start)).unwrap_or(usize::MAX),
+            usize::try_from(self.file_len.saturating_sub(read_base)).unwrap_or(usize::MAX),
         );
-        let init_len = (lead + want).min(max_avail);
+        let init_len = lead.saturating_add(want).min(max_avail);
         let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
         let mut guard = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
         let mut step = 65536usize;

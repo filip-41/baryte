@@ -1,7 +1,7 @@
 //! Parallel NDJSON, RFC 7464 (`0x1E`), and serial concatenated JSON streaming.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::formats::json::common::{CANCEL_CHECK_INTERVAL, ParseOptions, is_ws};
 use crate::formats::json::gaps::MemberGaps;
@@ -16,7 +16,6 @@ pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
 
 pub(crate) const RFC7464_RS: u8 = 0x1E;
 const WAVE_CHUNKS_PER_WORKER: usize = 4;
-const UNBOUNDED_VALIDATE_CHUNKS_PER_WORKER: usize = 12;
 
 /// Multi-record JSON stream framing format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,11 +468,8 @@ where
     } else {
         opts.max_workers.min(avail).max(1)
     };
-    let fine_steal = fast_ndjson_validate && opts.limit.is_none();
     let chunk_size = if workers > 1 && base_chunk == DEFAULT_STREAM_CHUNK_SIZE {
-        let div = if fine_steal {
-            workers.saturating_mul(UNBOUNDED_VALIDATE_CHUNKS_PER_WORKER)
-        } else if opts.limit.is_some() {
+        let div = if opts.limit.is_some() {
             workers.saturating_mul(2)
         } else {
             workers
@@ -532,11 +528,7 @@ where
         return Ok(stats);
     }
 
-    let cpw = if fine_steal {
-        UNBOUNDED_VALIDATE_CHUNKS_PER_WORKER
-    } else {
-        WAVE_CHUNKS_PER_WORKER
-    };
+    let cpw = WAVE_CHUNKS_PER_WORKER;
     let wave_cap = workers.saturating_mul(cpw).max(4);
     let (mut wave_start, mut wave_seq, mut wave_spans) =
         (start_off, 0usize, Vec::with_capacity(wave_cap));
@@ -765,6 +757,171 @@ impl<'src> StreamVisitor<'src> for ValidateVisitor {
     fn combine_chunk(&self, _: &mut (), _: ()) {}
 }
 
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn validate_ndjson_span(
+    src: &[u8],
+    c_start: usize,
+    c_end: usize,
+    gaps: &mut MemberGaps,
+    prev_end: &mut usize,
+    tier: IsaTier,
+    record_opts: ParseOptions,
+    limit: Option<u64>,
+    cancel: &dyn CancelToken,
+) -> (u64, Option<ParseError>) {
+    let (slice, range, base) = if src.len() <= u32::MAX as usize {
+        gaps.prepare_chunk(*prev_end, c_start);
+        *prev_end = c_end;
+        (src, c_start..c_end, 0)
+    } else {
+        gaps.reset();
+        (&src[c_start..c_end], 0..(c_end - c_start), c_start)
+    };
+    validate_ndjson_chunk(slice, range, base, gaps, tier, record_opts, limit, cancel)
+}
+
+/// Zero-allocation parallel NDJSON validator for unbounded streams (`opts.limit.is_none()`).
+fn validate_ndjson_unbounded(
+    src: &[u8],
+    start_off: usize,
+    opts: StreamOptions<'_>,
+    record_opts: ParseOptions,
+    tier: IsaTier,
+    executor: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<StreamStats, ParseError> {
+    let base_chunk = opts.chunk_size.max(1);
+    let avail = executor.parallelism().max(1);
+    let workers = if opts.max_workers == 0 {
+        avail
+    } else {
+        opts.max_workers.min(avail).max(1)
+    };
+    let chunk_size = if workers > 1 && base_chunk == DEFAULT_STREAM_CHUNK_SIZE {
+        src.len()
+            .saturating_sub(start_off)
+            .div_ceil(workers.saturating_mul(WAVE_CHUNKS_PER_WORKER))
+            .clamp(64 * 1024, base_chunk)
+    } else {
+        base_chunk
+    };
+
+    if workers == 1 || src.len().saturating_sub(start_off) <= chunk_size {
+        let (mut gaps, mut prev_end) = (MemberGaps::new(), start_off);
+        let (emitted, err) = validate_ndjson_span(
+            src,
+            start_off,
+            src.len(),
+            &mut gaps,
+            &mut prev_end,
+            tier,
+            record_opts,
+            None,
+            cancel,
+        );
+        return err.map_or(
+            Ok(StreamStats {
+                emitted,
+                skipped_prefilter: 0,
+            }),
+            Err,
+        );
+    }
+
+    const MAX_SPANS: usize = 128;
+    let wave_cap = workers
+        .saturating_mul(WAVE_CHUNKS_PER_WORKER)
+        .clamp(4, MAX_SPANS);
+    let (mut spans, mut wave_start, mut total_emitted) =
+        ([(0usize, 0usize); MAX_SPANS], start_off, 0u64);
+
+    while wave_start < src.len() {
+        if cancel.is_cancelled() {
+            return Err(ParseError::new(wave_start, ParseErrorKind::Cancelled));
+        }
+        let (mut num_chunks, mut cut_pos) = (0usize, wave_start);
+        while cut_pos < src.len() && num_chunks < wave_cap {
+            let cut_end = snap_chunk_end(src, cut_pos, chunk_size, Framing::Ndjson);
+            spans[num_chunks] = (cut_pos, cut_end);
+            num_chunks += 1;
+            cut_pos = cut_end;
+        }
+
+        let active_spans = &spans[..num_chunks];
+        let (next_idx, stop_offset, completed_chunks, wave_emitted) = (
+            AtomicUsize::new(0),
+            AtomicUsize::new(usize::MAX),
+            AtomicUsize::new(0),
+            AtomicU64::new(0),
+        );
+        let earliest_err: SyncLock<Option<ParseError>> = SyncLock::new(None);
+
+        executor.run_parallel(workers.min(num_chunks), &|_, _| {
+            let (mut gaps, mut prev_end, mut local_emitted, mut local_done) =
+                (MemberGaps::new(), wave_start, 0u64, 0usize);
+            while !cancel.is_cancelled() {
+                let rel = next_idx.fetch_add(1, Ordering::Relaxed);
+                if rel >= num_chunks || active_spans[rel].0 >= stop_offset.load(Ordering::Relaxed) {
+                    break;
+                }
+                let (c_start, c_end) = active_spans[rel];
+                let (emitted, err) = validate_ndjson_span(
+                    src,
+                    c_start,
+                    c_end,
+                    &mut gaps,
+                    &mut prev_end,
+                    tier,
+                    record_opts,
+                    None,
+                    cancel,
+                );
+                if let Some(e) = err {
+                    stop_offset.fetch_min(
+                        usize::try_from(e.offset).unwrap_or(c_end),
+                        Ordering::Relaxed,
+                    );
+                    earliest_err.with(|slot| {
+                        let replace = slot.is_none_or(|cur| {
+                            e.offset < cur.offset
+                                || (e.offset == cur.offset
+                                    && cur.kind == ParseErrorKind::Cancelled
+                                    && e.kind != ParseErrorKind::Cancelled)
+                        });
+                        if replace {
+                            *slot = Some(e);
+                        }
+                    });
+                    break;
+                }
+                local_emitted += emitted;
+                local_done += 1;
+            }
+            if local_emitted > 0 {
+                wave_emitted.fetch_add(local_emitted, Ordering::Relaxed);
+            }
+            if local_done > 0 {
+                completed_chunks.fetch_add(local_done, Ordering::Relaxed);
+            }
+        });
+
+        if let Some(err) = earliest_err.into_inner() {
+            return Err(err);
+        }
+        if completed_chunks.load(Ordering::Relaxed) < num_chunks {
+            return Err(ParseError::new(wave_start, ParseErrorKind::Cancelled));
+        }
+        total_emitted += wave_emitted.load(Ordering::Relaxed);
+        wave_start = cut_pos;
+    }
+
+    Ok(StreamStats {
+        emitted: total_emitted,
+        skipped_prefilter: 0,
+    })
+}
+
 /// Validates an NDJSON, RFC 7464, or concatenated JSON stream using an explicit [`IsaTier`].
 #[doc(hidden)]
 #[inline]
@@ -786,6 +943,17 @@ pub fn validate_stream_with_tier(
             return Ok(StreamStats::default());
         };
         let record_opts = per_record_parse_options(opts);
+        if opts.limit.is_none() {
+            return validate_ndjson_unbounded(
+                src,
+                start_off,
+                opts,
+                record_opts,
+                tier,
+                executor,
+                cancel,
+            );
+        }
         return run_delimited_stream(
             src,
             Framing::Ndjson,
@@ -795,19 +963,12 @@ pub fn validate_stream_with_tier(
             executor,
             cancel,
             |chunk_seq, c_start, c_end, limit, gaps, prev_end| {
-                let (slice, range, base) = if src.len() <= u32::MAX as usize {
-                    gaps.prepare_chunk(*prev_end, c_start);
-                    *prev_end = c_end;
-                    (src, c_start..c_end, 0)
-                } else {
-                    gaps.reset();
-                    (&src[c_start..c_end], 0..(c_end - c_start), c_start)
-                };
-                let (emitted, trailing_error) = validate_ndjson_chunk(
-                    slice,
-                    range,
-                    base,
+                let (emitted, trailing_error) = validate_ndjson_span(
+                    src,
+                    c_start,
+                    c_end,
                     gaps,
+                    prev_end,
                     tier,
                     record_opts,
                     limit,

@@ -14,7 +14,7 @@ fn allowed_deps(layer: &str) -> Option<&'static [&'static str]> {
         "io" => Some(&["kern", "host", "model", "io"]),
         "formats" => Some(&["kern", "host", "model", "io", "formats"]),
         "ir" => Some(&["model", "ir"]),
-        "engine" => Some(&["kern", "host", "model", "io", "formats", "ir", "engine"]),
+        "engine" => Some(&["kern", "host", "model", "io", "ir", "engine"]),
         "lang" => Some(&["model", "ir", "lang"]),
         "ops" => Some(&[
             "host", "model", "io", "formats", "ir", "engine", "lang", "ops",
@@ -394,11 +394,17 @@ fn inline_mod_segments_at(clean: &str, file_segs: &[String], target_pos: usize) 
     full
 }
 
-/// Computes module path components for a source file under `src/`, e.g. `formats/json/parser.rs` -> `["formats", "json", "parser"]`.
-fn module_segments(rel: &Path) -> Vec<String> {
-    let mut segs: Vec<String> = rel
-        .components()
-        .filter_map(|c| c.as_os_str().to_str().map(str::to_owned))
+/// Normalizes a `src/`-relative path to forward slashes so checks behave identically on Windows.
+fn normalize_rel(rel: &Path) -> String {
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+/// Computes module path components for a normalized source path under `src/`, e.g. `formats/json/parser.rs` -> `["formats", "json", "parser"]`.
+fn module_segments(rel_norm: &str) -> Vec<String> {
+    let mut segs: Vec<String> = rel_norm
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
         .collect();
     if let Some(last) = segs.last_mut() {
         if last == "mod.rs" || last == "lib.rs" || last == "main.rs" {
@@ -411,10 +417,11 @@ fn module_segments(rel: &Path) -> Vec<String> {
 }
 
 struct LayerCtx<'a> {
-    rel: &'a Path,
+    rel: &'a str,
     top: &'a str,
     allowed: &'a [&'static str],
     cur_fmt: Option<&'a str>,
+    is_engine_vm: bool,
 }
 
 fn check_resolved_path(
@@ -428,12 +435,16 @@ fn check_resolved_path(
         return;
     };
     if is_layer(target) && !ctx.allowed.contains(&target) {
-        violations.push(format!(
-            "{}:{line}: {via} from `{}` into `{target}` violates DAG (allowed: {:?})",
-            ctx.rel.display(),
-            ctx.top,
-            ctx.allowed
-        ));
+        // Narrow exception while `engine/vm` retains direct JSON parsing hooks.
+        let allowed_vm_json = ctx.is_engine_vm
+            && target == "formats"
+            && path.get(1).map(String::as_str) == Some("json");
+        if !allowed_vm_json {
+            violations.push(format!(
+                "{}:{line}: {via} from `{}` into `{target}` violates DAG (allowed: {:?})",
+                ctx.rel, ctx.top, ctx.allowed
+            ));
+        }
     }
     if let Some(from_fmt) = ctx.cur_fmt
         && target == "formats"
@@ -442,7 +453,7 @@ fn check_resolved_path(
     {
         violations.push(format!(
             "{}:{line}: {via} from format `{from_fmt}` into sibling format `{to_fmt}`",
-            ctx.rel.display()
+            ctx.rel
         ));
     }
 }
@@ -458,9 +469,11 @@ fn is_forbidden_std_path(path: &[String]) -> bool {
 
 /// Checks a single source file's content against the module DAG, ambient-I/O ban, and global-state rules.
 fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
-    let is_main = rel == Path::new("main.rs");
-    let is_lib = rel == Path::new("lib.rs");
-    let segs = module_segments(rel);
+    let rel_norm = normalize_rel(rel);
+    let rel_str = rel_norm.as_str();
+    let is_main = rel_str == "main.rs";
+    let is_lib = rel_str == "lib.rs";
+    let segs = module_segments(rel_str);
     let top = segs.first().map(String::as_str);
 
     // 0. Reject undeclared top-level files/modules outside the 10-layer DAG.
@@ -469,8 +482,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             Some(t) if allowed_deps(t).is_some() => {}
             _ => {
                 violations.push(format!(
-                    "{}:1: undeclared top-level module outside the 10-layer DAG",
-                    rel.display()
+                    "{rel_str}:1: undeclared top-level module outside the 10-layer DAG",
                 ));
                 return;
             }
@@ -493,8 +505,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                         && after_path.trim_start().starts_with('=')
                     {
                         violations.push(format!(
-                            "{}:{}: forbidden `#[path = ...]` module bypass",
-                            rel.display(),
+                            "{rel_str}:{}: forbidden `#[path = ...]` module bypass",
                             line_at(&clean, abs)
                         ));
                     }
@@ -512,8 +523,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     && r2.trim_start().starts_with("self")
                 {
                     violations.push(format!(
-                        "{}:{}: forbidden `extern crate self` DAG bypass",
-                        rel.display(),
+                        "{rel_str}:{}: forbidden `extern crate self` DAG bypass",
                         line_at(&clean, abs)
                     ));
                 }
@@ -527,7 +537,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         && let Some(allowed) = allowed_deps(top_layer)
     {
         let ctx = LayerCtx {
-            rel,
+            rel: rel_str,
             top: top_layer,
             allowed,
             cur_fmt: if top_layer == "formats" {
@@ -535,6 +545,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             } else {
                 None
             },
+            is_engine_vm: top_layer == "engine" && segs.get(1).map(String::as_str) == Some("vm"),
         };
 
         // 1a. `crate::...` references (arbitrary nested brace trees).
@@ -565,8 +576,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 let line = line_at(&clean, abs);
                 if ovf {
                     violations.push(format!(
-                        "{}:{line}: `super::` depth exceeds module depth ({})",
-                        rel.display(),
+                        "{rel_str}:{line}: `super::` depth exceeds module depth ({})",
                         eff_segs.len()
                     ));
                 }
@@ -592,8 +602,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 for path in paths {
                     if is_forbidden_std_path(&path) {
                         violations.push(format!(
-                            "{}:{line}: forbidden ambient OS access (`std::{}`) outside `host`/`cli`",
-                            rel.display(),
+                            "{rel_str}:{line}: forbidden ambient OS access (`std::{}`) outside `host`/`cli`",
                             path.join("::")
                         ));
                     }
@@ -616,8 +625,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     && (rest.starts_with("as ") || rest.starts_with(';'))
                 {
                     violations.push(format!(
-                        "{}:{}: forbidden `std` crate import/alias outside `host`/`cli`",
-                        rel.display(),
+                        "{rel_str}:{}: forbidden `std` crate import/alias outside `host`/`cli`",
                         line_at(&clean, abs)
                     ));
                 }
@@ -634,8 +642,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     && clean[abs + mac.len()..].trim_start().starts_with('!')
                 {
                     violations.push(format!(
-                        "{}:{}: forbidden ambient stdio macro (`{mac}!`) outside `host`/`cli`",
-                        rel.display(),
+                        "{rel_str}:{}: forbidden ambient stdio macro (`{mac}!`) outside `host`/`cli`",
                         line_at(&clean, abs)
                     ));
                 }
@@ -656,8 +663,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     || clean.as_bytes()[abs - 1] == b'_');
             if !test_mask[abs] && prev_ok && clean[abs + 12..].trim_start().starts_with('!') {
                 violations.push(format!(
-                    "{}:{}: forbidden global/thread-local mutable state (`thread_local!`)",
-                    rel.display(),
+                    "{rel_str}:{}: forbidden global/thread-local mutable state (`thread_local!`)",
                     line_at(&clean, abs)
                 ));
             }
@@ -679,8 +685,7 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                     && after_mut.starts_with(char::is_whitespace)
                 {
                     violations.push(format!(
-                        "{}:{}: forbidden global mutable state (`static mut`)",
-                        rel.display(),
+                        "{rel_str}:{}: forbidden global mutable state (`static mut`)",
                         line_at(&clean, abs)
                     ));
                 }
@@ -702,14 +707,36 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
                 ] {
                     if stmt.contains(bad) {
                         violations.push(format!(
-                            "{}:{}: forbidden mutable `static` using `{bad}`",
-                            rel.display(),
+                            "{rel_str}:{}: forbidden mutable `static` using `{bad}`",
                             line_at(&clean, abs)
                         ));
                     }
                 }
             }
             p = abs + 6;
+        }
+    }
+
+    // 4. Ban downward upper-layer `#[cfg(feature = "engine-*|lang-*|ops-*")]` in layers 1–5.
+    if matches!(top, Some("kern" | "host" | "model" | "io" | "formats")) {
+        for (idx, line_str) in raw.lines().enumerate() {
+            let trimmed = line_str.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            for prefix in [
+                "feature = \"engine-",
+                "feature = \"lang-",
+                "feature = \"ops-",
+            ] {
+                if trimmed.contains(prefix) {
+                    violations.push(format!(
+                        "{rel_str}:{}: forbidden downward feature gate `{prefix}...` in layer `{}`",
+                        idx + 1,
+                        top.unwrap_or("")
+                    ));
+                }
+            }
         }
     }
 }
@@ -828,5 +855,34 @@ fn layer_checker_catches_all_bypass_vectors() {
         v10.len(),
         5,
         "grouped sibling super, std::os, std alias, println!, newtype static: {v10:?}"
+    );
+
+    // Engine -> formats is banned (except narrow engine/vm -> formats::json), and downward feature
+    // gates in layers 1–5 are banned.
+    let mut v11 = Vec::new();
+    check_source_file(
+        Path::new("engine/pipeline/mod.rs"),
+        "use crate::formats::csv::CsvSource;\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new("engine/vm/jq_exec.rs"),
+        "use crate::formats::json::parse;\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new("formats/json/mod.rs"),
+        "#[cfg(feature = \"ops-query\")]\nfn bad() {}\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new(r"model\columnar\batch.rs"),
+        "#[cfg(feature = \"engine-vec\")]\nfn bad() {}\n",
+        &mut v11,
+    );
+    assert_eq!(
+        v11.len(),
+        3,
+        "engine->formats and downward feature gate checks (including Windows backslash paths): {v11:?}"
     );
 }

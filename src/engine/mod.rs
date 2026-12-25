@@ -20,6 +20,8 @@ mod filter;
 mod hash_agg;
 #[cfg(feature = "engine-vec")]
 mod hash_join;
+#[cfg(any(feature = "engine-nav", feature = "engine-peg"))]
+pub(crate) mod iregexp_syntax;
 #[cfg(feature = "engine-nav")]
 pub mod nav;
 #[cfg(feature = "engine-vec")]
@@ -35,11 +37,9 @@ mod radix_partition;
 #[cfg(feature = "engine-vec")]
 mod row_store;
 #[cfg(feature = "engine-vec")]
-pub mod sketches;
+pub(crate) mod sketches;
 #[cfg(feature = "engine-vec")]
 mod sort;
-#[cfg(feature = "engine-vec")]
-mod source;
 #[cfg(feature = "engine-vec")]
 mod spill;
 #[cfg(feature = "engine-vec")]
@@ -59,6 +59,10 @@ use crate::host::{IoError, SpillIo};
 #[cfg(feature = "engine-vec")]
 use crate::model::columnar::LogicalType;
 
+#[cfg(feature = "__columnar")]
+pub use crate::model::columnar::{
+    BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource,
+};
 #[cfg(feature = "engine-vec")]
 pub use budget::{
     BUDGET_CHUNK_BYTES, BudgetPool, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation, StageCancel,
@@ -83,10 +87,9 @@ pub use hash_join::{
 };
 #[cfg(feature = "engine-vec")]
 pub use pipeline::{
-    ArtifactStore, BatchSink, BatchSpool, CoalesceOp, CollectBatchSink, DynamicFilterBuilder,
-    FilterOp, LimitSink, OpFactory, OpStatus, PipelineGraph, PipelineSink, PipelineStage,
-    ProjectOp, PushOperator, Sink, SinkContext, StageArtifact, StageBarrierHook, StageId, VmPushOp,
-    WorkerSink,
+    ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, FilterOp, LimitSink, OpFactory,
+    OpStatus, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, Sink,
+    SinkContext, StageArtifact, StageId, VmPushOp, WorkerSink,
 };
 #[cfg(feature = "engine-vec")]
 pub use profile::{OperatorProfile, QueryProfile};
@@ -96,14 +99,6 @@ pub use project::{apply_project, apply_project_arena, project_schema, project_sc
 pub use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
 #[cfg(feature = "engine-vec")]
 pub use sort::{SortCollector, TopKCollector, sort_batches, topk_batches};
-#[cfg(all(feature = "engine-vec", feature = "fmt-parquet"))]
-pub use source::ParquetMorselSource;
-#[cfg(feature = "engine-vec")]
-pub use source::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
-#[cfg(all(feature = "engine-vec", feature = "fmt-csv"))]
-pub use source::{CsvMorselSource, CsvReadAtMorselSource};
-#[cfg(all(feature = "engine-vec", feature = "fmt-json"))]
-pub use source::{NdjsonMorselSource, NdjsonReadAtMorselSource};
 #[cfg(feature = "engine-vec")]
 pub use spill::{
     BufferedSpillReader, BufferedSpillWriter, SPILL_BLOCK_BYTES, SpillBatchReader,
@@ -192,22 +187,6 @@ impl From<crate::model::SourceError> for EngineError {
     }
 }
 
-#[cfg(all(feature = "engine-vec", feature = "fmt-csv"))]
-impl From<crate::formats::csv::CsvError> for EngineError {
-    #[inline]
-    fn from(err: crate::formats::csv::CsvError) -> Self {
-        crate::model::SourceError::from(err).into()
-    }
-}
-
-#[cfg(all(feature = "engine-vec", feature = "fmt-parquet"))]
-impl From<crate::formats::parquet::ParquetError> for EngineError {
-    #[inline]
-    fn from(err: crate::formats::parquet::ParquetError) -> Self {
-        crate::model::SourceError::from(err).into()
-    }
-}
-
 /// Configuration parameters for a vectorized [`PipelineGraph`] run.
 #[cfg(feature = "engine-vec")]
 #[derive(Clone)]
@@ -256,10 +235,7 @@ impl Default for EngineConfig {
 #[cfg(feature = "engine-vec")]
 #[inline]
 pub(crate) fn unwrap_dict_type(ty: &LogicalType) -> LogicalType {
-    match ty {
-        LogicalType::Dict { value_type, .. } => (**value_type).clone(),
-        other => other.clone(),
-    }
+    ty.unwrap_dict().clone()
 }
 
 #[cfg(feature = "engine-vec")]

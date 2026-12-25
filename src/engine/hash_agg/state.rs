@@ -9,6 +9,7 @@ use crate::model::columnar::hash::hash_col_row;
 use crate::model::columnar::{
     BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VectorBatch, decode_variant_framed,
+    frame_variant_into,
 };
 
 use super::super::EngineError;
@@ -28,21 +29,6 @@ use super::super::sort::{
 use super::super::unwrap_dict_type;
 
 pub(super) const SKETCH_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
-
-#[derive(Debug, Clone)]
-pub(super) enum AggValueState {
-    Count(i64),
-    SumAvgI128(i128, u64, bool, i8),
-    SumAvgF64(f64, u64, bool),
-    SumAvgVariant(i128, f64, u64, bool),
-    MinMaxInt(Option<i128>, bool),
-    MinMaxF64(Option<f64>, bool),
-    MinMaxBytes(Option<Vec<u8>>, bool, bool),
-    ApproxCountDistinct(UltraLogLog),
-    ApproxQuantile(KllSketch, f64),
-    ApproxQuantileRel(DdSketch, f64),
-    Grouping(i64),
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum AggStateKind {
@@ -86,25 +72,22 @@ pub(super) fn agg_state_kind(
                     "APPROX_QUANTILE_REL alpha must be in (0.0, 1.0)",
                 ));
             }
-            match unwrap_dict_type(&input_schema[col]) {
-                LogicalType::Int32
-                | LogicalType::Int64
-                | LogicalType::UInt64
-                | LogicalType::Float64
-                | LogicalType::Decimal { .. }
-                | LogicalType::Variant => Ok(AggStateKind::ApproxQuantileRel(
+            let base = unwrap_dict_type(&input_schema[col]);
+            if base.is_numeric() || base == LogicalType::Variant {
+                Ok(AggStateKind::ApproxQuantileRel(
                     q.to_bits(),
                     alpha.to_bits(),
-                )),
-                _ => Err(EngineError::TypeMismatch(
+                ))
+            } else {
+                Err(EngineError::TypeMismatch(
                     "APPROX_QUANTILE_REL requires a numeric column",
-                )),
+                ))
             }
         }
         AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_) => Err(
             EngineError::InvalidPlan("distinct aggregates must execute via aggregate_batches"),
         ),
-        AggOp::Grouping(_) => Ok(AggStateKind::Grouping),
+        AggOp::Grouping(_) | AggOp::GroupingOrdered { .. } => Ok(AggStateKind::Grouping),
         AggOp::Sum(c) | AggOp::Avg(c) => {
             let is_avg = matches!(op, AggOp::Avg(_));
             match unwrap_dict_type(&input_schema[c]) {
@@ -151,17 +134,24 @@ pub(super) fn agg_state_kind(
 }
 
 #[inline]
-pub(super) fn frame_variant_parts(metadata: &[u8], raw_value: &[u8], out: &mut Vec<u8>) {
-    let meta = if metadata.is_empty() {
-        &VARIANT_EMPTY_METADATA[..]
+pub(super) fn extract_numeric_f64(
+    col: &ColumnVector<'_>,
+    phys: usize,
+    dec_scale: Option<i8>,
+) -> Option<f64> {
+    if let Some(sc) = dec_scale {
+        extract_i128(col, phys).map(|x| decimal_to_f64(x, sc))
     } else {
-        metadata
-    };
-    out.clear();
-    out.reserve(4 + meta.len() + raw_value.len());
-    out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-    out.extend_from_slice(meta);
-    out.extend_from_slice(raw_value);
+        extract_f64(col, phys)
+    }
+}
+
+#[inline]
+pub(super) fn col_decimal_scale(col: &ColumnVector<'_>) -> Option<i8> {
+    match unwrap_dict_type(&col.logical_type) {
+        LogicalType::Decimal { scale, .. } => Some(scale),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -169,7 +159,7 @@ pub(super) fn extract_variant_framed(col: &ColumnVector<'_>, row: usize) -> Opti
     match &col.data {
         ColumnData::Variant(vc) => {
             let mut out = Vec::new();
-            frame_variant_parts(vc.meta_for_row(row), vc.raw_value(row), &mut out);
+            frame_variant_into(vc.meta_for_row(row), vc.raw_value(row), &mut out);
             Some(out)
         }
         ColumnData::Dictionary { keys, values } => extract_variant_framed(values, keys.get(row)),
@@ -197,8 +187,7 @@ pub(super) fn build_variant_column_from_framed(
         let Some(framed) = item else {
             bm.set_null(i);
             any_null = true;
-            vc.metadata.push_row_meta(i, &VARIANT_EMPTY_METADATA);
-            vc.values.push(VariantColumn::null_view());
+            vc.push_null_row();
             continue;
         };
         let (meta, raw) =
@@ -227,115 +216,6 @@ fn better_bytes(cand: &[u8], cur: &[u8], is_max: bool, is_variant: bool) -> bool
         cmp_framed_variant_minmax(cand, cur) == want
     } else {
         cand.cmp(cur) == want
-    }
-}
-
-impl AggValueState {
-    pub(super) fn empty(kind: AggStateKind) -> Self {
-        match kind {
-            AggStateKind::Count => Self::Count(0),
-            AggStateKind::SumAvgI128(a, scale) => Self::SumAvgI128(0, 0, a, scale),
-            AggStateKind::SumAvgF64(a) => Self::SumAvgF64(0.0, 0, a),
-            AggStateKind::SumAvgVariant(a) => Self::SumAvgVariant(0, 0.0, 0, a),
-            AggStateKind::MinMaxI64(m) | AggStateKind::MinMaxI128(m) => Self::MinMaxInt(None, m),
-            AggStateKind::MinMaxF64(m) => Self::MinMaxF64(None, m),
-            AggStateKind::MinMaxBytes(m, v) => Self::MinMaxBytes(None, m, v),
-            AggStateKind::ApproxCountDistinct => Self::ApproxCountDistinct(UltraLogLog::new()),
-            AggStateKind::ApproxQuantile(q_bits) => Self::ApproxQuantile(
-                KllSketch::new(KLL_DEFAULT_K, SKETCH_HASH_SEED),
-                f64::from_bits(q_bits),
-            ),
-            AggStateKind::ApproxQuantileRel(q_bits, a_bits) => Self::ApproxQuantileRel(
-                DdSketch::new(f64::from_bits(a_bits)),
-                f64::from_bits(q_bits),
-            ),
-            AggStateKind::Grouping => Self::Grouping(0),
-        }
-    }
-
-    pub(super) fn merge(&mut self, other: &Self) {
-        match (self, other) {
-            (Self::Count(a), Self::Count(b)) => *a += *b,
-            (Self::SumAvgI128(sa, ca, _, _), Self::SumAvgI128(sb, cb, _, _)) if *cb > 0 => {
-                *sa = sa.wrapping_add(*sb);
-                *ca += *cb;
-            }
-            (Self::SumAvgF64(sa, ca, _), Self::SumAvgF64(sb, cb, _)) if *cb > 0 => {
-                *sa += *sb;
-                *ca += *cb;
-            }
-            (Self::SumAvgVariant(ia, fa, ca, _), Self::SumAvgVariant(ib, fb, cb, _)) if *cb > 0 => {
-                *ia = ia.wrapping_add(*ib);
-                *fa += *fb;
-                *ca += *cb;
-            }
-            (Self::MinMaxInt(a, m), Self::MinMaxInt(Some(b), _)) => {
-                *a = Some(a.map_or(*b, |x| if *m { x.max(*b) } else { x.min(*b) }));
-            }
-            (Self::MinMaxF64(a, m), Self::MinMaxF64(Some(b), _)) => {
-                *a = Some(a.map_or(*b, |x| if *m { f64_max(x, *b) } else { f64_min(x, *b) }));
-            }
-            (Self::MinMaxBytes(a, m, v), Self::MinMaxBytes(Some(b), _, _))
-                if a.as_deref().is_none_or(|cur| better_bytes(b, cur, *m, *v)) =>
-            {
-                *a = Some(b.clone());
-            }
-            (Self::ApproxCountDistinct(a), Self::ApproxCountDistinct(b)) => a.merge(b),
-            (Self::ApproxQuantile(a, _), Self::ApproxQuantile(b, _)) => a.merge(b),
-            (Self::ApproxQuantileRel(a, _), Self::ApproxQuantileRel(b, _)) => a.merge(b),
-            _ => {}
-        }
-    }
-
-    pub(super) fn to_scalar(&self, out_ty: &LogicalType) -> ScalarValue {
-        match self {
-            Self::Count(c) | Self::Grouping(c) => ScalarValue::Int64(*c),
-            Self::ApproxCountDistinct(ull) => ScalarValue::Int64(ull.estimate_i64()),
-            Self::ApproxQuantile(kll, q) => kll.quantile(*q).unwrap_or(ScalarValue::Null),
-            Self::ApproxQuantileRel(dd, q) => dd
-                .quantile(*q)
-                .map_or(ScalarValue::Null, ScalarValue::Float64),
-            Self::SumAvgI128(_, 0, _, _)
-            | Self::SumAvgF64(_, 0, _)
-            | Self::SumAvgVariant(_, _, 0, _)
-            | Self::MinMaxInt(None, _)
-            | Self::MinMaxF64(None, _)
-            | Self::MinMaxBytes(None, _, _) => ScalarValue::Null,
-            Self::SumAvgI128(s, c, true, scale) => {
-                ScalarValue::Float64(decimal_to_f64(*s, *scale) / *c as f64)
-            }
-            Self::SumAvgI128(s, _, false, _) => ScalarValue::Int128(*s),
-            Self::SumAvgF64(s, c, is_avg) => {
-                ScalarValue::Float64(if *is_avg { *s / *c as f64 } else { *s })
-            }
-            Self::SumAvgVariant(i, f, c, is_avg) => {
-                let s = (*i as f64) + *f;
-                ScalarValue::Float64(if *is_avg { s / *c as f64 } else { s })
-            }
-            Self::MinMaxInt(Some(v), _) => match unwrap_dict_type(out_ty) {
-                LogicalType::Bool => ScalarValue::Bool(*v != 0),
-                LogicalType::Int32
-                | LogicalType::Date32
-                | LogicalType::Decimal {
-                    precision: 0..=9, ..
-                } => ScalarValue::Int32(*v as i32),
-                LogicalType::Int64
-                | LogicalType::Timestamp64 { .. }
-                | LogicalType::Decimal {
-                    precision: 10..=18, ..
-                } => ScalarValue::Int64(*v as i64),
-                LogicalType::UInt64 => ScalarValue::UInt64(*v as u64),
-                _ => ScalarValue::Int128(*v),
-            },
-            Self::MinMaxF64(Some(v), _) => ScalarValue::Float64(*v),
-            Self::MinMaxBytes(Some(b), _, true) => ScalarValue::Variant(b.clone()),
-            Self::MinMaxBytes(Some(b), _, false) if matches!(out_ty, LogicalType::Binary) => {
-                ScalarValue::Binary(b.clone())
-            }
-            Self::MinMaxBytes(Some(b), _, false) => {
-                ScalarValue::Utf8(alloc::string::String::from_utf8_lossy(b).into_owned())
-            }
-        }
     }
 }
 
@@ -391,19 +271,23 @@ pub(super) enum GroupAggCol {
     Grouping(Vec<i64>),
 }
 
-fn avg_col_from_iter(len: usize, items: impl Iterator<Item = (f64, u64)>) -> ColumnVector<'static> {
+fn collect_nullable_f64(
+    len: usize,
+    items: impl Iterator<Item = Option<f64>>,
+) -> ColumnVector<'static> {
     let (mut out, mut bm, mut any_null) = (
         Vec::with_capacity(len),
         ValidityBitmap::all_valid(len),
         false,
     );
-    for (i, (sum, c)) in items.enumerate() {
-        if c == 0 {
-            bm.set_null(i);
-            any_null = true;
-            out.push(0.0);
-        } else {
-            out.push(sum / c as f64);
+    for (i, item) in items.enumerate() {
+        match item {
+            Some(v) => out.push(v),
+            None => {
+                bm.set_null(i);
+                any_null = true;
+                out.push(0.0);
+            }
         }
     }
     ColumnVector::with_validity(
@@ -411,6 +295,76 @@ fn avg_col_from_iter(len: usize, items: impl Iterator<Item = (f64, u64)>) -> Col
         ColumnData::FlatF64(out),
         any_null.then_some(bm),
     )
+}
+
+pub(super) fn unpack_i64_col(
+    out_ty: LogicalType,
+    val: Vec<i64>,
+    bm: Option<ValidityBitmap>,
+) -> ColumnVector<'static> {
+    let data = match unwrap_dict_type(&out_ty) {
+        LogicalType::Bool => {
+            ColumnData::FlatBool(val.into_iter().map(|v| u8::from(v != 0)).collect())
+        }
+        LogicalType::Int32
+        | LogicalType::Date32
+        | LogicalType::Decimal {
+            precision: 0..=9, ..
+        } => ColumnData::FlatI32(val.into_iter().map(|v| v as i32).collect()),
+        _ => ColumnData::FlatI64(val),
+    };
+    ColumnVector::with_validity(out_ty, data, bm)
+}
+
+pub(super) fn unpack_i128_col(
+    out_ty: LogicalType,
+    val: Vec<i128>,
+    bm: Option<ValidityBitmap>,
+) -> ColumnVector<'static> {
+    let data = if matches!(unwrap_dict_type(&out_ty), LogicalType::UInt64) {
+        ColumnData::FlatU64(val.into_iter().map(|v| v as u64).collect())
+    } else {
+        ColumnData::FlatI128(val)
+    };
+    ColumnVector::with_validity(out_ty, data, bm)
+}
+
+fn encode_opt_blobs(
+    out_ty: LogicalType,
+    n: usize,
+    mut next_bytes: impl FnMut(usize, &mut Vec<u8>) -> bool,
+) -> ColumnVector<'static> {
+    let (mut views, mut buffers, mut bm, mut any_null, mut arena, mut tmp) = (
+        Vec::with_capacity(n),
+        BufferBackingList::Empty,
+        ValidityBitmap::all_valid(n),
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    for i in 0..n {
+        tmp.clear();
+        if next_bytes(i, &mut tmp) {
+            views.push(
+                append_arena_view(&tmp, &mut arena, &mut buffers, None)
+                    .expect("aggregate bytes arena exceeded u32::MAX"),
+            );
+        } else {
+            bm.set_null(i);
+            any_null = true;
+            views.push(StringView::EMPTY);
+        }
+    }
+    let _ = flush_arena_chunk(&mut arena, &mut buffers, None);
+    ColumnVector::with_validity(
+        out_ty,
+        ColumnData::StringView { views, buffers },
+        any_null.then_some(bm),
+    )
+}
+
+fn avg_col_from_iter(len: usize, items: impl Iterator<Item = (f64, u64)>) -> ColumnVector<'static> {
+    collect_nullable_f64(len, items.map(|(s, c)| (c != 0).then(|| s / c as f64)))
 }
 
 impl GroupAggCol {
@@ -504,29 +458,28 @@ impl GroupAggCol {
             scale: 0,
         };
         let u64_col = |v: Vec<u64>| ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(v));
-        fn encode_blobs(
-            n: usize,
-            mut fill: impl FnMut(usize, &mut Vec<u8>),
-        ) -> ColumnVector<'static> {
-            let (mut views, mut buffers, mut arena, mut tmp) = (
-                Vec::with_capacity(n),
-                BufferBackingList::Empty,
-                Vec::new(),
-                Vec::new(),
-            );
-            for i in 0..n {
-                tmp.clear();
-                fill(i, &mut tmp);
-                views.push(
-                    append_arena_view(&tmp, &mut arena, &mut buffers, None)
-                        .expect("sketch partial arena exceeded u32::MAX"),
-                );
-            }
-            let _ = flush_arena_chunk(&mut arena, &mut buffers, None);
-            ColumnVector::new(
-                LogicalType::Binary,
-                ColumnData::StringView { views, buffers },
-            )
+        macro_rules! push_mm {
+            ($ty:expr, $var:ident, $v:expr, $h:expr) => {
+                out.push(ColumnVector::with_validity(
+                    $ty,
+                    ColumnData::$var($v),
+                    ValidityBitmap::from_byte_flags(&$h, true),
+                ))
+            };
+        }
+        macro_rules! push_sum {
+            ($ty:expr, $var:ident, $s:expr, $c:expr) => {{
+                out.push(ColumnVector::new($ty, ColumnData::$var($s)));
+                out.push(u64_col($c));
+            }};
+        }
+        macro_rules! push_sketches {
+            ($v:expr) => {
+                out.push(encode_opt_blobs(LogicalType::Binary, $v.len(), |i, buf| {
+                    $v[i].encode(buf);
+                    true
+                }))
+            };
         }
         match self {
             Self::Count(v) | Self::Grouping(v) => out.push(ColumnVector::new(
@@ -534,63 +487,30 @@ impl GroupAggCol {
                 ColumnData::FlatI64(v),
             )),
             Self::SumI128(s, h) => {
-                out.push(ColumnVector::new(dec38, ColumnData::FlatI128(s)));
-                out.push(u64_col(h.into_iter().map(u64::from).collect()));
+                push_sum!(dec38, FlatI128, s, h.into_iter().map(u64::from).collect())
             }
-            Self::AvgI128(s, c, _) => {
-                out.push(ColumnVector::new(dec38, ColumnData::FlatI128(s)));
-                out.push(u64_col(c));
-            }
-            Self::SumF64(s, h) => {
-                out.push(ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(s),
-                ));
-                out.push(u64_col(h.into_iter().map(u64::from).collect()));
-            }
-            Self::AvgF64(s, c) => {
-                out.push(ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(s),
-                ));
-                out.push(u64_col(c));
-            }
+            Self::AvgI128(s, c, _) => push_sum!(dec38, FlatI128, s, c),
+            Self::SumF64(s, h) => push_sum!(
+                LogicalType::Float64,
+                FlatF64,
+                s,
+                h.into_iter().map(u64::from).collect()
+            ),
+            Self::AvgF64(s, c) => push_sum!(LogicalType::Float64, FlatF64, s, c),
             Self::SumAvgVariant(i, f, c, _) => {
                 out.push(ColumnVector::new(dec38, ColumnData::FlatI128(i)));
-                out.push(ColumnVector::new(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(f),
-                ));
-                out.push(u64_col(c));
+                push_sum!(LogicalType::Float64, FlatF64, f, c);
             }
-            Self::MinMaxI64(v, h, _) => out.push(ColumnVector::with_validity(
-                LogicalType::Int64,
-                ColumnData::FlatI64(v),
-                has_vec_to_bitmap(&h),
-            )),
-            Self::MinMaxI128(v, h, _) => out.push(ColumnVector::with_validity(
-                dec38,
-                ColumnData::FlatI128(v),
-                has_vec_to_bitmap(&h),
-            )),
-            Self::MinMaxF64(v, h, _) => out.push(ColumnVector::with_validity(
-                LogicalType::Float64,
-                ColumnData::FlatF64(v),
-                has_vec_to_bitmap(&h),
-            )),
+            Self::MinMaxI64(v, h, _) => push_mm!(LogicalType::Int64, FlatI64, v, h),
+            Self::MinMaxI128(v, h, _) => push_mm!(dec38, FlatI128, v, h),
+            Self::MinMaxF64(v, h, _) => push_mm!(LogicalType::Float64, FlatF64, v, h),
             Self::MinMaxBytes(v, _, true) => out.push(build_variant_column_from_framed(v)),
             Self::MinMaxBytes(v, _, false) => {
                 out.push(Self::MinMaxBytes(v, false, false).into_column(LogicalType::Binary));
             }
-            Self::ApproxCountDistinct(v) => {
-                out.push(encode_blobs(v.len(), |i, buf| v[i].encode(buf)));
-            }
-            Self::ApproxQuantile(v, _) => {
-                out.push(encode_blobs(v.len(), |i, buf| v[i].encode(buf)));
-            }
-            Self::ApproxQuantileRel(v, _, _) => {
-                out.push(encode_blobs(v.len(), |i, buf| v[i].encode(buf)));
-            }
+            Self::ApproxCountDistinct(v) => push_sketches!(v),
+            Self::ApproxQuantile(v, _) => push_sketches!(v),
+            Self::ApproxQuantileRel(v, _, _) => push_sketches!(v),
         }
     }
 
@@ -600,7 +520,7 @@ impl GroupAggCol {
                 ColumnVector::with_validity(
                     out_ty,
                     ColumnData::$var($val),
-                    has_vec_to_bitmap(&$has),
+                    ValidityBitmap::from_byte_flags(&$has, true),
                 )
             };
         }
@@ -634,50 +554,15 @@ impl GroupAggCol {
                 dst
             }
             Self::ApproxQuantileRel(v, q, _) => {
-                let n = v.len();
-                let (mut out, mut bm, mut any_null) =
-                    (Vec::with_capacity(n), ValidityBitmap::all_valid(n), false);
-                for (i, sk) in v.iter().enumerate() {
-                    match sk.quantile(q) {
-                        Some(val) => out.push(val),
-                        None => {
-                            bm.set_null(i);
-                            any_null = true;
-                            out.push(0.0);
-                        }
-                    }
-                }
-                ColumnVector::with_validity(
-                    LogicalType::Float64,
-                    ColumnData::FlatF64(out),
-                    any_null.then_some(bm),
-                )
+                collect_nullable_f64(v.len(), v.iter().map(|sk| sk.quantile(q)))
             }
             Self::SumI128(s, h) => flat_valid!(FlatI128, s, h),
             Self::MinMaxI128(s, h, _) => {
-                let bm = has_vec_to_bitmap(&h);
-                let data = if matches!(unwrap_dict_type(&out_ty), LogicalType::UInt64) {
-                    ColumnData::FlatU64(s.into_iter().map(|v| v as u64).collect())
-                } else {
-                    ColumnData::FlatI128(s)
-                };
-                ColumnVector::with_validity(out_ty, data, bm)
+                unpack_i128_col(out_ty, s, ValidityBitmap::from_byte_flags(&h, true))
             }
             Self::SumF64(s, h) | Self::MinMaxF64(s, h, _) => flat_valid!(FlatF64, s, h),
             Self::MinMaxI64(val, has, _) => {
-                let bm = has_vec_to_bitmap(&has);
-                let data = match unwrap_dict_type(&out_ty) {
-                    LogicalType::Bool => {
-                        ColumnData::FlatBool(val.into_iter().map(|v| u8::from(v != 0)).collect())
-                    }
-                    LogicalType::Int32
-                    | LogicalType::Date32
-                    | LogicalType::Decimal {
-                        precision: 0..=9, ..
-                    } => ColumnData::FlatI32(val.into_iter().map(|v| v as i32).collect()),
-                    _ => ColumnData::FlatI64(val),
-                };
-                ColumnVector::with_validity(out_ty, data, bm)
+                unpack_i64_col(out_ty, val, ValidityBitmap::from_byte_flags(&has, true))
             }
             Self::AvgI128(s, c, scale) => avg_col_from_iter(
                 s.len(),
@@ -688,76 +573,350 @@ impl GroupAggCol {
             Self::AvgF64(s, c) => {
                 avg_col_from_iter(s.len(), s.iter().zip(&c).map(|(&s, &c)| (s, c)))
             }
-            Self::SumAvgVariant(int_sum, f64_sum, cnt, true) => avg_col_from_iter(
+            Self::SumAvgVariant(int_sum, f64_sum, cnt, is_avg) => collect_nullable_f64(
                 cnt.len(),
                 int_sum
-                    .iter()
-                    .zip(&f64_sum)
-                    .zip(&cnt)
-                    .map(|((&i, &f), &c)| ((i as f64) + f, c)),
-            ),
-            Self::SumAvgVariant(int_sum, f64_sum, cnt, false) => {
-                let out: Vec<f64> = int_sum
                     .into_iter()
                     .zip(f64_sum)
-                    .map(|(i, f)| (i as f64) + f)
-                    .collect();
-                let bm = (!cnt.iter().all(|&c| c > 0)).then(|| {
-                    let mut bm = ValidityBitmap::with_capacity(cnt.len());
-                    for &c in &cnt {
-                        bm.push(c > 0);
-                    }
-                    bm
-                });
-                ColumnVector::with_validity(LogicalType::Float64, ColumnData::FlatF64(out), bm)
-            }
+                    .zip(cnt)
+                    .map(|((i, f), c)| {
+                        (c != 0).then(|| {
+                            let s = (i as f64) + f;
+                            if is_avg { s / c as f64 } else { s }
+                        })
+                    }),
+            ),
             Self::MinMaxBytes(v, _, true) => build_variant_column_from_framed(v),
-            Self::MinMaxBytes(v, _, false) => {
-                let n = v.len();
-                let (mut views, mut buffers, mut bm, mut any_null, mut arena) = (
-                    Vec::with_capacity(n),
-                    BufferBackingList::Empty,
-                    ValidityBitmap::all_valid(n),
-                    false,
-                    Vec::new(),
-                );
-                for (i, item) in v.into_iter().enumerate() {
-                    match item {
-                        None => {
-                            bm.set_null(i);
-                            any_null = true;
-                            views.push(StringView::EMPTY);
-                        }
-                        Some(b) => views.push(
-                            append_arena_view(&b, &mut arena, &mut buffers, None)
-                                .expect("bytes aggregate arena exceeded u32::MAX"),
-                        ),
+            Self::MinMaxBytes(v, _, false) => encode_opt_blobs(out_ty, v.len(), |i, buf| {
+                if let Some(b) = &v[i] {
+                    buf.extend_from_slice(b);
+                    true
+                } else {
+                    false
+                }
+            }),
+        }
+    }
+
+    pub(super) fn merge_slot0(&mut self, other: &Self) {
+        macro_rules! merge_mm0 {
+            ($a:expr, $ha:expr, $b:expr, $hb:expr, $op:expr) => {
+                if $hb[0] != 0 {
+                    $a[0] = if $ha[0] == 0 {
+                        $ha[0] = 1;
+                        $b[0]
+                    } else {
+                        ($op)($a[0], $b[0])
+                    };
+                }
+            };
+        }
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => a[0] += b[0],
+            (Self::SumI128(sa, ha), Self::SumI128(sb, hb)) if hb[0] != 0 => {
+                sa[0] = sa[0].wrapping_add(sb[0]);
+                ha[0] = 1;
+            }
+            (Self::AvgI128(sa, ca, _), Self::AvgI128(sb, cb, _)) if cb[0] > 0 => {
+                sa[0] = sa[0].wrapping_add(sb[0]);
+                ca[0] += cb[0];
+            }
+            (Self::SumF64(sa, ha), Self::SumF64(sb, hb)) if hb[0] != 0 => {
+                sa[0] += sb[0];
+                ha[0] = 1;
+            }
+            (Self::AvgF64(sa, ca), Self::AvgF64(sb, cb)) if cb[0] > 0 => {
+                sa[0] += sb[0];
+                ca[0] += cb[0];
+            }
+            (Self::SumAvgVariant(ia, fa, ca, _), Self::SumAvgVariant(ib, fb, cb, _))
+                if cb[0] > 0 =>
+            {
+                ia[0] = ia[0].wrapping_add(ib[0]);
+                fa[0] += fb[0];
+                ca[0] += cb[0];
+            }
+            (Self::MinMaxI64(a, ha, m), Self::MinMaxI64(b, hb, _)) => {
+                merge_mm0!(a, ha, b, hb, |x: i64, y| if *m {
+                    x.max(y)
+                } else {
+                    x.min(y)
+                });
+            }
+            (Self::MinMaxI128(a, ha, m), Self::MinMaxI128(b, hb, _)) => {
+                merge_mm0!(a, ha, b, hb, |x: i128, y| if *m {
+                    x.max(y)
+                } else {
+                    x.min(y)
+                });
+            }
+            (Self::MinMaxF64(a, ha, m), Self::MinMaxF64(b, hb, _)) => {
+                merge_mm0!(a, ha, b, hb, |x, y| if *m {
+                    f64_max(x, y)
+                } else {
+                    f64_min(x, y)
+                });
+            }
+            (Self::MinMaxBytes(a, m, v), Self::MinMaxBytes(b, _, _))
+                if let Some(cand) = b[0].as_deref()
+                    && a[0]
+                        .as_deref()
+                        .is_none_or(|cur| better_bytes(cand, cur, *m, *v)) =>
+            {
+                a[0] = Some(cand.to_vec());
+            }
+            (Self::ApproxCountDistinct(a), Self::ApproxCountDistinct(b)) => a[0].merge(&b[0]),
+            (Self::ApproxQuantile(a, _), Self::ApproxQuantile(b, _)) => a[0].merge(&b[0]),
+            (Self::ApproxQuantileRel(a, _, _), Self::ApproxQuantileRel(b, _, _)) => {
+                a[0].merge(&b[0])
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn update_op(
+        &mut self,
+        op: AggOp,
+        batch: &VectorBatch<'_>,
+        sel: Option<&[u32]>,
+        group_ids: &[u32],
+    ) {
+        let n = group_ids.len();
+        macro_rules! update_sum_avg {
+            ($col:expr, $sum:expr, $mark:expr, $is_cnt:expr, $add:expr, $extract:expr, $($flat_var:ident => $conv:expr),+) => {{
+                if sel.is_none() && $col.is_fast_all_valid() {
+                    match &$col.data {
+                        $(ColumnData::$flat_var(vals) => {
+                            for i in 0..n {
+                                let g = group_ids[i] as usize;
+                                $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
+                                if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
+                            }
+                            return;
+                        })+
+                        _ => {}
                     }
                 }
-                let _ = flush_arena_chunk(&mut arena, &mut buffers, None);
-                ColumnVector::with_validity(
-                    out_ty,
-                    ColumnData::StringView { views, buffers },
-                    any_null.then_some(bm),
+                for i in 0..n {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null($col, phys) && let Some(v) = ($extract)($col, phys) {
+                        let g = group_ids[i] as usize;
+                        $sum[g] = ($add)($sum[g], v);
+                        if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
+                    }
+                }
+            }};
+        }
+        macro_rules! update_mm {
+            ($col:expr, $val:expr, $has:expr, $is_max:expr, $extract:expr, $min_fn:expr, $max_fn:expr $(, $($flat_var:ident => $conv:expr),+)?) => {{
+                macro_rules! run_op {
+                    ($op_fn:expr) => {
+                        let op_fn = $op_fn;
+                        $(
+                            if sel.is_none() && $col.is_fast_all_valid() {
+                                match &$col.data {
+                                    $(ColumnData::$flat_var(vals) => {
+                                        for i in 0..n {
+                                            let g = group_ids[i] as usize;
+                                            let v = ($conv)(vals[i]);
+                                            $val[g] = if $has[g] == 0 { $has[g] = 1; v } else { op_fn($val[g], v) };
+                                        }
+                                        return;
+                                    })+
+                                    _ => {}
+                                }
+                            }
+                        )?
+                        for i in 0..n {
+                            let phys = sel.map_or(i, |s| s[i] as usize);
+                            if !col_row_is_null($col, phys) && let Some(v) = ($extract)($col, phys) {
+                                let g = group_ids[i] as usize;
+                                $val[g] = if $has[g] == 0 { $has[g] = 1; v } else { op_fn($val[g], v) };
+                            }
+                        }
+                    };
+                }
+                if *$is_max { run_op!($max_fn); } else { run_op!($min_fn); }
+            }};
+        }
+        match (op, self) {
+            (AggOp::CountStar, Self::Count(counts)) => {
+                for &gid in group_ids {
+                    counts[gid as usize] += 1;
+                }
+            }
+            (AggOp::Count(c_idx), Self::Count(counts)) => {
+                let col = &batch.columns[c_idx];
+                if col.is_fast_all_valid()
+                    && !matches!(
+                        col.data,
+                        ColumnData::Constant { .. }
+                            | ColumnData::Dictionary { .. }
+                            | ColumnData::Variant(_)
+                    )
+                {
+                    for &gid in group_ids {
+                        counts[gid as usize] += 1;
+                    }
+                } else {
+                    for i in 0..n {
+                        let phys = sel.map_or(i, |s| s[i] as usize);
+                        if !col_row_is_null(col, phys) {
+                            counts[group_ids[i] as usize] += 1;
+                        }
+                    }
+                }
+            }
+            (AggOp::Sum(c), Self::SumI128(sum, has)) => {
+                update_sum_avg!(&batch.columns[c], sum, has, false, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
+            }
+            (AggOp::Avg(c), Self::AvgI128(sum, cnt, _)) => {
+                update_sum_avg!(&batch.columns[c], sum, cnt, true, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
+            }
+            (AggOp::Sum(c), Self::SumF64(sum, has)) => {
+                update_sum_avg!(&batch.columns[c], sum, has, false, |a, b| a + b, extract_f64, FlatF64 => |x| x)
+            }
+            (AggOp::Avg(c), Self::AvgF64(sum, cnt)) => {
+                update_sum_avg!(&batch.columns[c], sum, cnt, true, |a, b| a + b, extract_f64, FlatF64 => |x| x)
+            }
+            (AggOp::Sum(c) | AggOp::Avg(c), Self::SumAvgVariant(int_sum, f64_sum, cnt, _)) => {
+                let col = &batch.columns[c];
+                for i in 0..n {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, phys)
+                        && let Some(num) = extract_variant_num(col, phys)
+                    {
+                        let g = group_ids[i] as usize;
+                        match num {
+                            VariantNum::Int(v) => {
+                                int_sum[g] = int_sum[g].wrapping_add(i128::from(v))
+                            }
+                            VariantNum::Float(v) => f64_sum[g] += v,
+                        }
+                        cnt[g] += 1;
+                    }
+                }
+            }
+            (AggOp::Min(c) | AggOp::Max(c), Self::MinMaxI64(val, has, is_max)) => {
+                update_mm!(
+                    &batch.columns[c],
+                    val,
+                    has,
+                    is_max,
+                    |col, p| extract_i64(col, p).or_else(|| extract_bool(col, p).map(i64::from)),
+                    i64::min,
+                    i64::max,
+                    FlatI64 => |x| x,
+                    FlatI32 => i64::from,
+                    FlatBool => i64::from
                 )
             }
+            (AggOp::Min(c) | AggOp::Max(c), Self::MinMaxI128(val, has, is_max)) => {
+                update_mm!(
+                    &batch.columns[c],
+                    val,
+                    has,
+                    is_max,
+                    extract_i128,
+                    i128::min,
+                    i128::max,
+                    FlatI128 => |x| x,
+                    FlatU64 => i128::from
+                )
+            }
+            (AggOp::Min(c) | AggOp::Max(c), Self::MinMaxF64(val, has, is_max)) => {
+                update_mm!(
+                    &batch.columns[c],
+                    val,
+                    has,
+                    is_max,
+                    extract_f64,
+                    f64_min,
+                    f64_max,
+                    FlatF64 => |x| x
+                )
+            }
+            (AggOp::Min(c) | AggOp::Max(c), Self::MinMaxBytes(vals, is_max, is_variant)) => {
+                update_minmax_bytes(
+                    &batch.columns[c],
+                    sel,
+                    group_ids,
+                    vals,
+                    *is_max,
+                    *is_variant,
+                )
+            }
+            (AggOp::ApproxCountDistinct(c_idx), Self::ApproxCountDistinct(dst)) => {
+                let col = &batch.columns[c_idx];
+                for i in 0..n {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, phys) {
+                        let h = hash_col_row(col, phys, SKETCH_HASH_SEED);
+                        dst[group_ids[i] as usize].insert_hash(h);
+                    }
+                }
+            }
+            (AggOp::ApproxQuantile { col: c_idx, .. }, Self::ApproxQuantile(dst, _)) => {
+                let col = &batch.columns[c_idx];
+                for i in 0..n {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, phys) {
+                        dst[group_ids[i] as usize].update(col.slice_row_typed_scalar(phys));
+                    }
+                }
+            }
+            (AggOp::ApproxQuantileRel { col: c_idx, .. }, Self::ApproxQuantileRel(dst, _, _)) => {
+                let col = &batch.columns[c_idx];
+                let dec_scale = col_decimal_scale(col);
+                for i in 0..n {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null(col, phys)
+                        && let Some(v) = extract_numeric_f64(col, phys, dec_scale)
+                    {
+                        dst[group_ids[i] as usize].update(v);
+                    }
+                }
+            }
+            (AggOp::Grouping(_) | AggOp::GroupingOrdered { .. }, Self::Grouping(_)) => {}
+            _ => {}
         }
     }
 }
 
-fn has_vec_to_bitmap(has: &[u8]) -> Option<ValidityBitmap> {
-    if has.iter().all(|&h| h != 0) {
-        return None;
+fn update_minmax_bytes(
+    col: &ColumnVector<'_>,
+    sel: Option<&[u32]>,
+    group_ids: &[u32],
+    dst: &mut [Option<Vec<u8>>],
+    is_max: bool,
+    is_variant: bool,
+) {
+    for (i, &gid) in group_ids.iter().enumerate() {
+        let p = sel.map_or(i, |s| s[i] as usize);
+        if col_row_is_null(col, p) {
+            continue;
+        }
+        let g = gid as usize;
+        if is_variant {
+            if let Some(v) = extract_variant_framed(col, p)
+                && dst[g]
+                    .as_deref()
+                    .is_none_or(|cur| better_bytes(&v, cur, is_max, true))
+            {
+                dst[g] = Some(v);
+            }
+        } else if let Some(b) = extract_bytes(col, p)
+            && dst[g]
+                .as_deref()
+                .is_none_or(|cur| better_bytes(b, cur, is_max, false))
+        {
+            dst[g] = Some(b.to_vec());
+        }
     }
-    let mut bm = ValidityBitmap::with_capacity(has.len());
-    for &h in has {
-        bm.push(h != 0);
-    }
-    Some(bm)
 }
 
 pub(super) struct GroupAggStates {
-    ops: Vec<AggOp>,
+    pub(super) ops: Vec<AggOp>,
     pub(super) cols: Vec<GroupAggCol>,
 }
 
@@ -844,60 +1003,41 @@ impl GroupAggStates {
                 c_pos += 1;
             }};
         }
+        macro_rules! merge_sketch {
+            ($ty:ident, $dst:expr) => {{
+                let col = &cols[c_pos];
+                for i in 0..n {
+                    let p = sel.map_or(i, |s| s[i] as usize);
+                    if let Some(b) = extract_bytes(col, p)
+                        && let Some(sk) = $ty::decode(b)
+                    {
+                        $dst[group_ids[i] as usize].merge(&sk);
+                    }
+                }
+                c_pos += 1;
+            }};
+        }
+        macro_rules! merge_i64_col {
+            ($dst:expr, |$a:ident, $b:ident| $op:expr) => {{
+                if let ColumnData::FlatI64(src) = &cols[c_pos].data {
+                    for i in 0..n {
+                        let ($a, $b) = (
+                            &mut $dst[group_ids[i] as usize],
+                            src[sel.map_or(i, |s| s[i] as usize)],
+                        );
+                        $op;
+                    }
+                }
+                c_pos += 1;
+            }};
+        }
         for agg_col in &mut self.cols {
             match agg_col {
-                GroupAggCol::Count(dst) => {
-                    if let ColumnData::FlatI64(src) = &cols[c_pos].data {
-                        for i in 0..n {
-                            dst[group_ids[i] as usize] += src[sel.map_or(i, |s| s[i] as usize)];
-                        }
-                    }
-                    c_pos += 1;
-                }
-                GroupAggCol::Grouping(dst) => {
-                    if let ColumnData::FlatI64(src) = &cols[c_pos].data {
-                        for i in 0..n {
-                            dst[group_ids[i] as usize] = src[sel.map_or(i, |s| s[i] as usize)];
-                        }
-                    }
-                    c_pos += 1;
-                }
-                GroupAggCol::ApproxCountDistinct(dst) => {
-                    let col = &cols[c_pos];
-                    for i in 0..n {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if let Some(b) = extract_bytes(col, p)
-                            && let Some(sk) = UltraLogLog::decode(b)
-                        {
-                            dst[group_ids[i] as usize].merge(&sk);
-                        }
-                    }
-                    c_pos += 1;
-                }
-                GroupAggCol::ApproxQuantile(dst, _) => {
-                    let col = &cols[c_pos];
-                    for i in 0..n {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if let Some(b) = extract_bytes(col, p)
-                            && let Some(sk) = KllSketch::decode(b)
-                        {
-                            dst[group_ids[i] as usize].merge(&sk);
-                        }
-                    }
-                    c_pos += 1;
-                }
-                GroupAggCol::ApproxQuantileRel(dst, _, _) => {
-                    let col = &cols[c_pos];
-                    for i in 0..n {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if let Some(b) = extract_bytes(col, p)
-                            && let Some(sk) = DdSketch::decode(b)
-                        {
-                            dst[group_ids[i] as usize].merge(&sk);
-                        }
-                    }
-                    c_pos += 1;
-                }
+                GroupAggCol::Count(dst) => merge_i64_col!(dst, |a, b| *a += b),
+                GroupAggCol::Grouping(dst) => merge_i64_col!(dst, |a, b| *a = b),
+                GroupAggCol::ApproxCountDistinct(dst) => merge_sketch!(UltraLogLog, dst),
+                GroupAggCol::ApproxQuantile(dst, _) => merge_sketch!(KllSketch, dst),
+                GroupAggCol::ApproxQuantileRel(dst, _, _) => merge_sketch!(DdSketch, dst),
                 GroupAggCol::SumI128(s, h) => {
                     merge_sum!(FlatI128, s, h, i128::wrapping_add, |m: &mut u8, _| *m = 1)
                 }
@@ -952,29 +1092,7 @@ impl GroupAggStates {
                     f64_min(a, b)
                 }),
                 GroupAggCol::MinMaxBytes(dst, is_max, is_var) => {
-                    let col = &cols[c_pos];
-                    for i in 0..n {
-                        let p = sel.map_or(i, |s| s[i] as usize);
-                        if col_row_is_null(col, p) {
-                            continue;
-                        }
-                        let g = group_ids[i] as usize;
-                        if *is_var {
-                            if let Some(v) = extract_variant_framed(col, p)
-                                && dst[g]
-                                    .as_deref()
-                                    .is_none_or(|cur| better_bytes(&v, cur, *is_max, true))
-                            {
-                                dst[g] = Some(v);
-                            }
-                        } else if let Some(b) = extract_bytes(col, p)
-                            && dst[g]
-                                .as_deref()
-                                .is_none_or(|cur| better_bytes(b, cur, *is_max, false))
-                        {
-                            dst[g] = Some(b.to_vec());
-                        }
-                    }
+                    update_minmax_bytes(&cols[c_pos], sel, group_ids, dst, *is_max, *is_var);
                     c_pos += 1;
                 }
             }
@@ -1008,239 +1126,8 @@ impl GroupAggStates {
             }
         }
 
-        macro_rules! update_sum_avg {
-            ($col:expr, $sum:expr, $mark:expr, $is_cnt:expr, $add:expr, $extract:expr, $($flat_var:ident => $conv:expr),+) => {{
-                if sel.is_none() && $col.is_fast_all_valid() {
-                    match &$col.data {
-                        $(ColumnData::$flat_var(vals) => {
-                            for i in 0..n {
-                                let g = group_ids[i] as usize;
-                                $sum[g] = ($add)($sum[g], ($conv)(vals[i]));
-                                if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
-                            }
-                            continue;
-                        })+
-                        _ => {}
-                    }
-                }
-                for i in 0..n {
-                    let phys = sel.map_or(i, |s| s[i] as usize);
-                    if !col_row_is_null($col, phys) && let Some(v) = ($extract)($col, phys) {
-                        let g = group_ids[i] as usize;
-                        $sum[g] = ($add)($sum[g], v);
-                        if $is_cnt { $mark[g] += 1; } else { $mark[g] = 1; }
-                    }
-                }
-            }};
-        }
-
-        macro_rules! update_mm {
-            ($col:expr, $val:expr, $has:expr, $is_max:expr, $extract:expr, $min_fn:expr, $max_fn:expr $(, $($flat_var:ident => $conv:expr),+)?) => {{
-                macro_rules! run_op {
-                    ($op:expr) => {
-                        let op_fn = $op;
-                        $(
-                            if sel.is_none() && $col.is_fast_all_valid() {
-                                match &$col.data {
-                                    $(ColumnData::$flat_var(vals) => {
-                                        for i in 0..n {
-                                            let g = group_ids[i] as usize;
-                                            let v = ($conv)(vals[i]);
-                                            $val[g] = if $has[g] == 0 { $has[g] = 1; v } else { op_fn($val[g], v) };
-                                        }
-                                        continue;
-                                    })+
-                                    _ => {}
-                                }
-                            }
-                        )?
-                        for i in 0..n {
-                            let phys = sel.map_or(i, |s| s[i] as usize);
-                            if !col_row_is_null($col, phys) && let Some(v) = ($extract)($col, phys) {
-                                let g = group_ids[i] as usize;
-                                $val[g] = if $has[g] == 0 { $has[g] = 1; v } else { op_fn($val[g], v) };
-                            }
-                        }
-                    };
-                }
-                if *$is_max { run_op!($max_fn); } else { run_op!($min_fn); }
-            }};
-        }
-
-        for (op, agg_col) in self.ops.iter().zip(self.cols.iter_mut()) {
-            match (*op, agg_col) {
-                (AggOp::CountStar, GroupAggCol::Count(counts)) => {
-                    for &gid in group_ids {
-                        counts[gid as usize] += 1;
-                    }
-                }
-                (AggOp::Count(c_idx), GroupAggCol::Count(counts)) => {
-                    let col = &batch.columns[c_idx];
-                    if col.is_fast_all_valid()
-                        && !matches!(
-                            col.data,
-                            ColumnData::Constant { .. }
-                                | ColumnData::Dictionary { .. }
-                                | ColumnData::Variant(_)
-                        )
-                    {
-                        for &gid in group_ids {
-                            counts[gid as usize] += 1;
-                        }
-                    } else {
-                        for i in 0..n {
-                            let phys = sel.map_or(i, |s| s[i] as usize);
-                            if !col_row_is_null(col, phys) {
-                                counts[group_ids[i] as usize] += 1;
-                            }
-                        }
-                    }
-                }
-                (AggOp::Sum(c), GroupAggCol::SumI128(sum, has)) => {
-                    update_sum_avg!(&batch.columns[c], sum, has, false, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
-                }
-                (AggOp::Avg(c), GroupAggCol::AvgI128(sum, cnt, _)) => {
-                    update_sum_avg!(&batch.columns[c], sum, cnt, true, i128::wrapping_add, extract_i128, FlatI128 => |x| x, FlatI64 => i128::from, FlatU64 => i128::from, FlatI32 => i128::from)
-                }
-                (AggOp::Sum(c), GroupAggCol::SumF64(sum, has)) => {
-                    update_sum_avg!(&batch.columns[c], sum, has, false, |a, b| a + b, extract_f64, FlatF64 => |x| x)
-                }
-                (AggOp::Avg(c), GroupAggCol::AvgF64(sum, cnt)) => {
-                    update_sum_avg!(&batch.columns[c], sum, cnt, true, |a, b| a + b, extract_f64, FlatF64 => |x| x)
-                }
-                (
-                    AggOp::Sum(c) | AggOp::Avg(c),
-                    GroupAggCol::SumAvgVariant(int_sum, f64_sum, cnt, _),
-                ) => {
-                    let col = &batch.columns[c];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(num) = extract_variant_num(col, phys)
-                        {
-                            let g = group_ids[i] as usize;
-                            match num {
-                                VariantNum::Int(v) => {
-                                    int_sum[g] = int_sum[g].wrapping_add(i128::from(v))
-                                }
-                                VariantNum::Float(v) => f64_sum[g] += v,
-                            }
-                            cnt[g] += 1;
-                        }
-                    }
-                }
-                (AggOp::Min(c) | AggOp::Max(c), GroupAggCol::MinMaxI64(val, has, is_max)) => {
-                    update_mm!(
-                        &batch.columns[c],
-                        val,
-                        has,
-                        is_max,
-                        |col, p| extract_i64(col, p).or_else(|| extract_bool(col, p).map(i64::from)),
-                        i64::min,
-                        i64::max,
-                        FlatI64 => |x| x,
-                        FlatI32 => i64::from,
-                        FlatBool => i64::from
-                    )
-                }
-                (AggOp::Min(c) | AggOp::Max(c), GroupAggCol::MinMaxI128(val, has, is_max)) => {
-                    update_mm!(
-                        &batch.columns[c],
-                        val,
-                        has,
-                        is_max,
-                        extract_i128,
-                        i128::min,
-                        i128::max,
-                        FlatI128 => |x| x,
-                        FlatU64 => i128::from
-                    )
-                }
-                (AggOp::Min(c) | AggOp::Max(c), GroupAggCol::MinMaxF64(val, has, is_max)) => {
-                    update_mm!(
-                        &batch.columns[c],
-                        val,
-                        has,
-                        is_max,
-                        extract_f64,
-                        f64_min,
-                        f64_max,
-                        FlatF64 => |x| x
-                    )
-                }
-                (
-                    AggOp::Min(c) | AggOp::Max(c),
-                    GroupAggCol::MinMaxBytes(vals, is_max, is_variant),
-                ) => {
-                    let col = &batch.columns[c];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if col_row_is_null(col, phys) {
-                            continue;
-                        }
-                        let g = group_ids[i] as usize;
-                        if *is_variant {
-                            if let Some(v) = extract_variant_framed(col, phys)
-                                && vals[g]
-                                    .as_deref()
-                                    .is_none_or(|cur| better_bytes(&v, cur, *is_max, true))
-                            {
-                                vals[g] = Some(v);
-                            }
-                        } else if let Some(b) = extract_bytes(col, phys)
-                            && vals[g]
-                                .as_deref()
-                                .is_none_or(|cur| better_bytes(b, cur, *is_max, false))
-                        {
-                            vals[g] = Some(b.to_vec());
-                        }
-                    }
-                }
-                (AggOp::ApproxCountDistinct(c_idx), GroupAggCol::ApproxCountDistinct(dst)) => {
-                    let col = &batch.columns[c_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys) {
-                            let h = hash_col_row(col, phys, SKETCH_HASH_SEED);
-                            dst[group_ids[i] as usize].insert_hash(h);
-                        }
-                    }
-                }
-                (AggOp::ApproxQuantile { col: c_idx, .. }, GroupAggCol::ApproxQuantile(dst, _)) => {
-                    let col = &batch.columns[c_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys) {
-                            dst[group_ids[i] as usize].update(col.slice_row_typed_scalar(phys));
-                        }
-                    }
-                }
-                (
-                    AggOp::ApproxQuantileRel { col: c_idx, .. },
-                    GroupAggCol::ApproxQuantileRel(dst, _, _),
-                ) => {
-                    let col = &batch.columns[c_idx];
-                    let dec_scale = match unwrap_dict_type(&col.logical_type) {
-                        LogicalType::Decimal { scale, .. } => Some(scale),
-                        _ => None,
-                    };
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys) {
-                            let v_opt = if let Some(sc) = dec_scale {
-                                extract_i128(col, phys).map(|x| decimal_to_f64(x, sc))
-                            } else {
-                                extract_f64(col, phys)
-                            };
-                            if let Some(v) = v_opt {
-                                dst[group_ids[i] as usize].update(v);
-                            }
-                        }
-                    }
-                }
-                (AggOp::Grouping(_), GroupAggCol::Grouping(_)) => {}
-                _ => {}
-            }
+        for (&op, agg_col) in self.ops.iter().zip(self.cols.iter_mut()) {
+            agg_col.update_op(op, batch, sel, group_ids);
         }
     }
 }

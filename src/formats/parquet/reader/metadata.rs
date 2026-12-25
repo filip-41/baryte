@@ -12,7 +12,7 @@ use super::super::ParquetError;
 use super::super::prune::{ColumnMeta, RowRange};
 use super::super::thrift::{
     ColumnChunk, ColumnIndex, ColumnMetaData, CompactReader, FileMetaData, OffsetIndex,
-    ParquetLogicalType, ParquetTimeUnit, PhysicalType, RepetitionType, SchemaElement,
+    PageLocation, ParquetLogicalType, ParquetTimeUnit, PhysicalType, RepetitionType, SchemaElement,
 };
 
 /// Single-read tail window size for footer parsing (64 KiB).
@@ -33,18 +33,26 @@ pub(super) struct MorselBytes<'a> {
     pub(super) spans: &'a [FetchedSpan],
 }
 
+fn checked_tail<'a>(
+    buf: &'a [u8],
+    rel: u64,
+    min_len: usize,
+    err: &'static str,
+) -> Result<&'a [u8], ParquetError> {
+    let start = usize::try_from(rel).map_err(|_| ParquetError::Corrupt(err))?;
+    let end = start
+        .checked_add(min_len)
+        .ok_or(ParquetError::Corrupt(err))?;
+    if end > buf.len() {
+        return Err(ParquetError::Corrupt(err));
+    }
+    Ok(&buf[start..])
+}
+
 impl<'a> MorselBytes<'a> {
     pub(super) fn slice_at(&self, offset: u64, min_len: usize) -> Result<&'a [u8], ParquetError> {
         if let Some(full) = self.full {
-            let start = usize::try_from(offset)
-                .map_err(|_| ParquetError::Corrupt("file offset overflow"))?;
-            let end = start
-                .checked_add(min_len)
-                .ok_or(ParquetError::Corrupt("file slice overflow"))?;
-            if end > full.len() {
-                return Err(ParquetError::Corrupt("page slice out of file bounds"));
-            }
-            return Ok(&full[start..]);
+            return checked_tail(full, offset, min_len, "page slice out of file bounds");
         }
         let idx = self
             .spans
@@ -52,21 +60,26 @@ impl<'a> MorselBytes<'a> {
             .checked_sub(1)
             .ok_or(ParquetError::Corrupt("offset not in fetched spans"))?;
         let span = &self.spans[idx];
-        let rel = usize::try_from(offset - span.start)
-            .map_err(|_| ParquetError::Corrupt("span relative offset overflow"))?;
-        let end = rel
-            .checked_add(min_len)
-            .ok_or(ParquetError::Corrupt("span slice overflow"))?;
-        if end > span.data.len() {
-            return Err(ParquetError::Corrupt("page exceeds fetched span"));
-        }
-        Ok(&span.data.as_slice()[rel..])
+        checked_tail(
+            span.data.as_slice(),
+            offset - span.start,
+            min_len,
+            "page exceeds fetched span",
+        )
     }
 
     pub(super) fn exact_at(&self, offset: u64, len: usize) -> Result<&'a [u8], ParquetError> {
-        let s = self.slice_at(offset, len)?;
-        Ok(&s[..len])
+        Ok(&self.slice_at(offset, len)?[..len])
     }
+}
+
+fn parse_footer_len(tail: &[u8], file_len: u64) -> Result<usize, ParquetError> {
+    let n = tail.len();
+    let len = u32::from_le_bytes(tail[n - 8..n - 4].try_into().unwrap()) as usize;
+    if len > MAX_FOOTER_BYTES || (len as u64) + 12 > file_len {
+        return Err(ParquetError::Corrupt("invalid Parquet footer length"));
+    }
+    Ok(len)
 }
 
 pub(super) fn read_footer(
@@ -80,139 +93,101 @@ pub(super) fn read_footer(
             "file shorter than 12-byte Parquet minimum",
         ));
     }
-
     if let Some(full) = reader.as_slice() {
         if &full[..4] != b"PAR1" || &full[full.len() - 4..] != b"PAR1" {
             return Err(ParquetError::Corrupt("missing PAR1 magic bytes"));
         }
-        let footer_len = u32::from_le_bytes([
-            full[full.len() - 8],
-            full[full.len() - 7],
-            full[full.len() - 6],
-            full[full.len() - 5],
-        ]) as usize;
-        if footer_len > MAX_FOOTER_BYTES || footer_len + 12 > full.len() {
-            return Err(ParquetError::Corrupt("invalid Parquet footer length"));
-        }
-        let footer_start = full.len() - 8 - footer_len;
-        return CompactReader::new(&full[footer_start..full.len() - 8])
+        let footer_len = parse_footer_len(full, file_len)?;
+        return CompactReader::new(&full[full.len() - 8 - footer_len..full.len() - 8])
             .read_file_metadata_projected(projection, need_stats);
     }
 
-    // Single 64 KiB tail read via ReadAt.
     let tail_len = file_len.min(FOOTER_TAIL_BYTES as u64) as usize;
     let tail_off = file_len - tail_len as u64;
-    let mut tail = Vec::new();
-    tail.try_reserve_exact(tail_len)
-        .map_err(|_| ParquetError::OutOfMemory)?;
-    tail.resize(tail_len, 0);
-    reader.read_exact_at(tail_off, &mut tail)?;
-
+    let tail = read_exact_vec(reader, tail_off, tail_len)?;
     if &tail[tail_len - 4..] != b"PAR1" {
         return Err(ParquetError::Corrupt("missing trailing PAR1 magic"));
     }
+    let mut head = [0u8; 4];
     if tail_off == 0 {
-        if &tail[..4] != b"PAR1" {
-            return Err(ParquetError::Corrupt("missing leading PAR1 magic"));
-        }
+        head.copy_from_slice(&tail[..4]);
     } else {
-        let mut head = [0u8; 4];
         reader.read_exact_at(0, &mut head)?;
-        if &head != b"PAR1" {
-            return Err(ParquetError::Corrupt("missing leading PAR1 magic"));
-        }
+    }
+    if &head != b"PAR1" {
+        return Err(ParquetError::Corrupt("missing leading PAR1 magic"));
     }
 
-    let footer_len = u32::from_le_bytes([
-        tail[tail_len - 8],
-        tail[tail_len - 7],
-        tail[tail_len - 6],
-        tail[tail_len - 5],
-    ]) as usize;
-    if footer_len > MAX_FOOTER_BYTES || (footer_len as u64) + 12 > file_len {
-        return Err(ParquetError::Corrupt("invalid Parquet footer length"));
-    }
-
+    let footer_len = parse_footer_len(&tail, file_len)?;
     if footer_len <= tail_len - 8 {
-        let start = tail_len - 8 - footer_len;
-        CompactReader::new(&tail[start..tail_len - 8])
+        CompactReader::new(&tail[tail_len - 8 - footer_len..tail_len - 8])
             .read_file_metadata_projected(projection, need_stats)
     } else {
-        // Footer larger than 65,528 bytes: issue one targeted ReadAt for the full footer.
-        let mut full_footer = Vec::new();
-        full_footer
-            .try_reserve_exact(footer_len)
-            .map_err(|_| ParquetError::OutOfMemory)?;
-        full_footer.resize(footer_len, 0);
-        let footer_off = file_len - 8 - footer_len as u64;
-        reader.read_exact_at(footer_off, &mut full_footer)?;
+        let full_footer = read_exact_vec(reader, file_len - 8 - footer_len as u64, footer_len)?;
         CompactReader::new(&full_footer).read_file_metadata_projected(projection, need_stats)
     }
+}
+
+fn make_decimal(
+    precision: i32,
+    scale: i32,
+    err: &'static str,
+) -> Result<(LogicalType, bool, bool), ParquetError> {
+    if !(1..=38).contains(&precision) || !(-128..=127).contains(&scale) {
+        return Err(ParquetError::Corrupt(err));
+    }
+    Ok((
+        LogicalType::Decimal {
+            precision: precision as u8,
+            scale: scale as i8,
+        },
+        false,
+        false,
+    ))
 }
 
 fn map_logical_type(
     el: &SchemaElement,
     phys: PhysicalType,
 ) -> Result<(LogicalType, bool, bool), ParquetError> {
+    let plain = |lt| Ok((lt, false, false));
     if let Some(lt) = el.logical_type {
         match lt {
             ParquetLogicalType::String | ParquetLogicalType::Json => {
-                return Ok((LogicalType::Utf8, false, false));
+                return plain(LogicalType::Utf8);
             }
-            ParquetLogicalType::Date => return Ok((LogicalType::Date32, false, false)),
+            ParquetLogicalType::Date => return plain(LogicalType::Date32),
+            ParquetLogicalType::Unknown => return plain(LogicalType::Null),
+            ParquetLogicalType::Uuid => return plain(LogicalType::Binary),
+            ParquetLogicalType::Decimal { scale, precision } => {
+                return make_decimal(precision, scale, "invalid Parquet Decimal precision/scale");
+            }
             ParquetLogicalType::Timestamp {
                 is_adjusted_to_utc,
                 unit,
             } => {
-                let u = match unit {
+                let unit = match unit {
                     ParquetTimeUnit::Millis => TimeUnit::Millisecond,
                     ParquetTimeUnit::Micros => TimeUnit::Microsecond,
                     ParquetTimeUnit::Nanos => TimeUnit::Nanosecond,
                 };
-                return Ok((
-                    LogicalType::Timestamp64 {
-                        unit: u,
-                        tz_id: u16::from(is_adjusted_to_utc),
-                    },
-                    false,
-                    false,
-                ));
-            }
-            ParquetLogicalType::Decimal { scale, precision } => {
-                if !(1..=38).contains(&precision) || !(-128..=127).contains(&scale) {
-                    return Err(ParquetError::Corrupt(
-                        "invalid Parquet Decimal precision/scale",
-                    ));
-                }
-                return Ok((
-                    LogicalType::Decimal {
-                        precision: precision as u8,
-                        scale: scale as i8,
-                    },
-                    false,
-                    false,
-                ));
+                return plain(LogicalType::Timestamp64 {
+                    unit,
+                    tz_id: u16::from(is_adjusted_to_utc),
+                });
             }
             ParquetLogicalType::Integer {
                 bit_width,
                 is_signed,
             } => {
-                if is_signed {
-                    return if bit_width <= 32 {
-                        Ok((LogicalType::Int32, false, false))
-                    } else {
-                        Ok((LogicalType::Int64, false, false))
-                    };
-                }
-                return match bit_width {
-                    8 | 16 => Ok((LogicalType::Int32, false, false)),
-                    32 => Ok((LogicalType::Int64, true, false)),
-                    64 => Ok((LogicalType::UInt64, false, true)),
+                return match (is_signed, bit_width) {
+                    (true, ..=32) | (false, 8 | 16) => plain(LogicalType::Int32),
+                    (true, _) => plain(LogicalType::Int64),
+                    (false, 32) => Ok((LogicalType::Int64, true, false)),
+                    (false, 64) => Ok((LogicalType::UInt64, false, true)),
                     _ => Err(ParquetError::Corrupt("invalid INTEGER bit_width")),
                 };
             }
-            ParquetLogicalType::Unknown => return Ok((LogicalType::Null, false, false)),
-            ParquetLogicalType::Uuid => return Ok((LogicalType::Binary, false, false)),
             ParquetLogicalType::Other => {}
         }
     }
@@ -220,59 +195,38 @@ fn map_logical_type(
     // Legacy ConvertedType fallback.
     if let Some(ct) = el.converted_type {
         match ct {
-            0 | 4 | 19 => return Ok((LogicalType::Utf8, false, false)), // UTF8 / ENUM / JSON
+            0 | 4 | 19 => return plain(LogicalType::Utf8),
             5 => {
-                let precision = el.precision.unwrap_or(18);
-                let scale = el.scale.unwrap_or(0);
-                if !(1..=38).contains(&precision) || !(-128..=127).contains(&scale) {
-                    return Err(ParquetError::Corrupt("invalid ConvertedType DECIMAL"));
-                }
-                return Ok((
-                    LogicalType::Decimal {
-                        precision: precision as u8,
-                        scale: scale as i8,
-                    },
-                    false,
-                    false,
-                ));
+                return make_decimal(
+                    el.precision.unwrap_or(18),
+                    el.scale.unwrap_or(0),
+                    "invalid ConvertedType DECIMAL",
+                );
             }
-            6 => return Ok((LogicalType::Date32, false, false)),
-            9 => {
-                return Ok((
-                    LogicalType::Timestamp64 {
-                        unit: TimeUnit::Millisecond,
-                        tz_id: 0,
-                    },
-                    false,
-                    false,
-                ));
+            6 => return plain(LogicalType::Date32),
+            9 | 10 => {
+                let unit = if ct == 9 {
+                    TimeUnit::Millisecond
+                } else {
+                    TimeUnit::Microsecond
+                };
+                return plain(LogicalType::Timestamp64 { unit, tz_id: 1 });
             }
-            10 => {
-                return Ok((
-                    LogicalType::Timestamp64 {
-                        unit: TimeUnit::Microsecond,
-                        tz_id: 0,
-                    },
-                    false,
-                    false,
-                ));
-            }
-            11 | 12 | 15 | 16 | 17 => return Ok((LogicalType::Int32, false, false)),
+            11 | 12 | 15 | 16 | 17 => return plain(LogicalType::Int32),
             13 => return Ok((LogicalType::Int64, true, false)),
             14 => return Ok((LogicalType::UInt64, false, true)),
-            18 => return Ok((LogicalType::Int64, false, false)),
+            18 => return plain(LogicalType::Int64),
             _ => {}
         }
     }
 
-    let lt = match phys {
+    plain(match phys {
         PhysicalType::Boolean => LogicalType::Bool,
         PhysicalType::Int32 => LogicalType::Int32,
         PhysicalType::Int64 | PhysicalType::Int96 => LogicalType::Int64,
         PhysicalType::Float | PhysicalType::Double => LogicalType::Float64,
         PhysicalType::ByteArray | PhysicalType::FixedLenByteArray => LogicalType::Binary,
-    };
-    Ok((lt, false, false))
+    })
 }
 
 pub(super) fn extract_flat_schema(
@@ -410,6 +364,41 @@ pub(super) fn column_chunk_bounds(meta: &ColumnMetaData) -> Result<(u64, u64), P
     Ok((start, end))
 }
 
+#[inline]
+pub(super) fn pos_u64(v: i64, msg: &'static str) -> Result<u64, ParquetError> {
+    u64::try_from(v).map_err(|_| ParquetError::Corrupt(msg))
+}
+
+pub(super) fn for_each_offset_page(
+    oi: &OffsetIndex,
+    rg_rows: u64,
+    row_ranges: &[RowRange],
+    require_zero_start: bool,
+    mut f: impl FnMut(&PageLocation, u64, u64) -> Result<(), ParquetError>,
+) -> Result<(), ParquetError> {
+    let locs = &oi.page_locations;
+    if require_zero_start && !locs.is_empty() && locs[0].first_row_index != 0 {
+        return Err(ParquetError::Corrupt(
+            "OffsetIndex first page must start at row 0",
+        ));
+    }
+    for (p, loc) in locs.iter().enumerate() {
+        let p_start = pos_u64(loc.first_row_index, "negative first_row_index")?;
+        let p_end = locs.get(p + 1).map_or(Ok(rg_rows), |n| {
+            pos_u64(n.first_row_index, "negative first_row_index")
+        })?;
+        if p_start > p_end || p_end > rg_rows {
+            return Err(ParquetError::Corrupt(
+                "OffsetIndex page row range out of bounds",
+            ));
+        }
+        if ranges_overlap(row_ranges, p_start, p_end) {
+            f(loc, p_start, p_end)?;
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn ranges_overlap(ranges: &[RowRange], start: u64, end: u64) -> bool {
     ranges.iter().any(|r| r.start < end && start < r.end)
 }
@@ -461,20 +450,23 @@ pub(super) fn fetch_coalesced_ranges(
         {
             return Err(ParquetError::OutOfMemory);
         }
-        let mut data = Vec::new();
-        if data.try_reserve_exact(len).is_err() {
-            if let Some(acct) = budget {
-                acct.release(len);
+        let res: Result<Vec<u8>, ParquetError> = (|| {
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|_| ParquetError::OutOfMemory)?;
+            data.resize(len, 0);
+            reader.read_exact_at(s, &mut data)?;
+            Ok(data)
+        })();
+        let data = match res {
+            Ok(d) => d,
+            Err(err) => {
+                if let Some(acct) = budget {
+                    acct.release(len);
+                }
+                return Err(err);
             }
-            return Err(ParquetError::OutOfMemory);
-        }
-        data.resize(len, 0);
-        if let Err(err) = reader.read_exact_at(s, &mut data) {
-            if let Some(acct) = budget {
-                acct.release(len);
-            }
-            return Err(err.into());
-        }
+        };
         let tracked = match budget {
             Some(acct) => TrackedBuf::with_budget(data, len, Arc::clone(acct)),
             None => TrackedBuf::new(data),

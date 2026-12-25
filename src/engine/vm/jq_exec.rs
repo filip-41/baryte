@@ -1,41 +1,52 @@
 //! Full resumable fork-stack jq 1.8.2 bytecode executor (`no_std + alloc`, zero `unsafe`).
-//!
-//! Features reusable [`JqSession`] across NDJSON rows, arena-linked value/call/environment stacks
-//! for O(1) fork snapshots, unforgeable internal `Break(u64)`, `DisarmedTry` semantics, per-frame
-//! reclamation, incremental memory budgets with full-root copying compaction, cooperative
-//! cancellation, semantic `.@fact` steps, `~lang{...}` embed hooks, and `0..=5` exit codes.
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::sync::Arc;
+use alloc::{vec, vec::Vec};
 use core::fmt;
 
+use crate::engine::EngineError;
 #[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::{RegexCache, RegexScratch};
+use crate::engine::budget::MemoryReservation;
 use crate::host::{CancelToken, Clock};
 use crate::ir::{
-    ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, FACT_ATTR, HALT_WITH_VALUE, JqBinOp, JqEmbedSpec,
-    JqExitCode, JqFormatKind, JqProgram, Op, STEP_OPT, THROW_STATIC,
+    ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, ErrorMode, FACT_ATTR, HALT_WITH_VALUE, JqBinOp,
+    JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, LogicMode, Op, STEP_OPT, THROW_STATIC,
 };
+use crate::model::NodeKind;
 
 use super::exec::{
-    DEFAULT_MAX_STEPS, IterStep, STACK_EMPTY, iter_handle_elem, lookup_field_bytes, unbox_primitive,
+    DEFAULT_MAX_STEPS, STACK_EMPTY, iter_handle_elem, lookup_field_bytes, mix_prov_bytes,
+    mix_prov_i64, promote_tree_object_shallow, promote_variant_object, tree_field_node,
+    unbox_primitive,
 };
-use super::jq_builtins::{
-    BuiltinEnv, BuiltinOutcome, array_elements, cmp_jq_checked, eval_delpaths, eval_fact_step,
-    eval_getpath, eval_jq_binop, eval_jq_format, eval_jq_index, eval_jq_neg, eval_jq_slice,
-    eval_native_builtin, eval_setpath, format_json_short, handle_to_json, is_truthy,
-    promote_container, type_name_of,
+use super::jq::{
+    BuiltinEnv, BuiltinOutcome, EvalLimits, MAX_BUILTIN_WORK, array_elements, cmp_jq_checked,
+    eval_binop_dialect, eval_delpaths, eval_fact_step, eval_getpath, eval_jq_binop, eval_jq_format,
+    eval_jq_index, eval_jq_slice, eval_native_builtin, eval_neg_dialect, eval_setpath,
+    format_json_short, is_truthy, promote_container, type_name_of,
 };
 use super::jq_math::handle_as_f64;
-use super::store::VmStore;
-use super::value::{BigIntVal, ValueHandle, ValueTag};
+use super::store::{VmStore, tree_object_len_and_dups};
+use super::value::{BigIntVal, ValueHandle as VH, ValueHandle, ValueTag as VT};
 
 const CANCEL_POLL_MASK: u64 = 255;
+const BUDGET_ALLOC_INTERVAL: u32 = 256;
 const MAX_ACC_HEAP: usize = 65_536;
+
+/// Result of stepping a resumable [`JqSession`] up to `max_yield` outputs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YieldStop {
+    /// Output buffer reached `max_yield`; VM cursor and fork stack remain suspended mid-row.
+    BatchFull,
+    /// All backtrack branches for the current row are exhausted.
+    RowDone,
+}
 
 /// Resource limits and exit-status configuration for [`eval_jq_program`].
 #[derive(Debug, Clone, Copy)]
@@ -67,11 +78,9 @@ impl Default for JqRunConfig {
     }
 }
 
-/// Callback interface enabling jq `~lang{...}` / `~lang#{...}#` embeds to invoke external query
-/// engines (`sql`, `jsonpath`, `xpath`, `css`, `peg`, nested `jq`) without upward layer imports.
+/// Callback interface enabling jq `~lang{...}` embeds to invoke external query engines.
 pub trait JqEmbedHook {
-    /// Evaluates embedded query `spec` against `input` (and optional `arg2` bindings), returning
-    /// 0..N output [`ValueHandle`]s interned into `store`.
+    /// Evaluates embedded query `spec` against `input` (and optional `arg2` bindings).
     fn eval_embed(
         &mut self,
         spec: &JqEmbedSpec,
@@ -165,15 +174,35 @@ impl fmt::Display for JqEvalError {
         write!(f, "jq: error: {}", self.message)
     }
 }
-
 impl core::error::Error for JqEvalError {}
+
+impl JqEvalError {
+    pub(crate) fn to_engine_error(&self) -> EngineError {
+        use JqEvalErrorKind as K;
+        match self.kind {
+            K::Cancelled => EngineError::Cancelled,
+            K::Memory => EngineError::OutOfMemory,
+            K::Budget | K::Depth | K::Halt(_) => {
+                EngineError::InvalidPlan("VM execution limit exceeded")
+            }
+            K::Runtime if self.message.contains("overflow") => EngineError::Overflow,
+            K::Runtime
+                if self.message.contains("division by zero")
+                    || self.message.contains("divisor is zero") =>
+            {
+                EngineError::DivisionByZero
+            }
+            K::Runtime => EngineError::TypeMismatch("VM runtime error"),
+        }
+    }
+}
 
 /// Complete result of evaluating a [`JqProgram`] on one input value.
 #[derive(Debug, Clone)]
 pub struct JqRunOutcome {
     /// All output values yielded before completion or error.
     pub outputs: Vec<ValueHandle>,
-    /// Classified jq exit code (`0..=5` or explicit `halt_error(n)`).
+    /// Classified jq exit code (`0..=5` or explicit `halt_error(n)` code).
     pub exit_code: i32,
     /// Terminal runtime error (if execution stopped with an uncaught error or resource limit).
     pub error: Option<JqEvalError>,
@@ -184,19 +213,15 @@ pub struct JqRunOutcome {
 }
 
 #[derive(Clone, Copy)]
-struct ClosureVal {
-    func_id: u32,
-    env_id: u32,
-}
-
+struct ClosureVal(u32, u32);
 #[derive(Clone)]
 struct EnvFrame {
     parent: u32,
-    locals: Vec<ValueHandle>,
+    locals: Vec<VH>,
+    local_provs: Vec<u32>,
     closures: Vec<ClosureVal>,
     acc_base: u32,
 }
-
 #[derive(Clone, Copy)]
 struct CallNode {
     prev: u32,
@@ -204,190 +229,83 @@ struct CallNode {
     saved_env: u32,
     depth: u32,
 }
-
 #[derive(Clone, Copy)]
 struct PathMark {
     start: u32,
     prev: u32,
-    cur_val: ValueHandle,
-    tainted: bool,
+    cur_val: VH,
+    cur_prov: u32,
 }
 
 #[derive(Clone)]
 enum ForkKind {
-    Comma {
-        pc: usize,
-        saved_val: ValueHandle,
-    },
-    Iter {
-        pc: usize,
-        container: ValueHandle,
-        next_idx: u32,
-        cursor: u32,
-    },
-    RangeInt {
-        pc: usize,
-        cur: i64,
-        to: i64,
-        by: i64,
-    },
-    RangeVal {
-        pc: usize,
-        cur: ValueHandle,
-        to: ValueHandle,
-        by: ValueHandle,
-        ascending: bool,
-    },
-    Try {
-        handler_pc: usize,
-        opt_suppress: bool,
-        destructure_alt: bool,
-        armed: bool,
-    },
-    TryDisarm {
-        try_fork_idx: usize,
-    },
-    Label {
-        label_id: u64,
-        break_pc: usize,
-    },
-    Inputs {
-        pc: usize,
-    },
-    EmbedStream {
-        pc: usize,
-        vals: Vec<ValueHandle>,
-        idx: usize,
-    },
+    Comma(usize, VH, u32),
+    Iter(usize, VH, u32, u32, u32),
+    RangeInt(usize, i64, i64, i64),
+    RangeVal(Box<(usize, VH, VH, VH, bool)>),
+    Try(usize, bool, bool, bool),
+    TryDisarm(usize),
+    Label(u64, usize),
+    Inputs(usize),
+    EmbedStream(Box<(usize, Vec<VH>, usize)>),
+}
+
+#[derive(Clone, Copy)]
+struct ForkSnap {
+    val: (u32, u32, u32),
+    call: (u32, u32),
+    env: (u32, u32, u32),
+    path: (u32, u32, u32),
+    paused: (u32, u32),
+    cls_len: u32,
+    path_cur: Option<(VH, u32)>,
 }
 
 #[derive(Clone)]
-struct JqFork {
-    kind: ForkKind,
+enum CowProgram<'a> {
+    Borrowed(&'a JqProgram),
+    Owned(Arc<JqProgram>),
+}
+impl CowProgram<'_> {
+    #[inline]
+    fn as_ref(&self) -> &JqProgram {
+        match self {
+            Self::Borrowed(p) => p,
+            Self::Owned(p) => p,
+        }
+    }
+}
+
+struct RowState {
+    pc: usize,
+    backtracking: bool,
     val_top: u32,
     val_depth: u32,
-    val_len: u32,
+    cur_env: u32,
     call_top: u32,
-    calls_len: u32,
-    env_id: u32,
-    envs_len: u32,
-    acc_heap_len: u32,
-    path_len: u32,
     path_mark_top: u32,
-    path_marks_len: u32,
-    path_cur_val: ValueHandle,
-    path_tainted: bool,
     paused_top: u32,
-    paused_nodes_len: u32,
-    closure_args_len: u32,
-}
-
-/// Reusable multi-row jq execution session pre-interning constants, `$ENV`, globals, compiled
-/// regex cache, and VM scratch stacks across NDJSON / batch rows.
-pub struct JqSession<'a> {
-    program: &'a JqProgram,
-    consts: Vec<ValueHandle>,
-    globals: Vec<ValueHandle>,
-    inited: bool,
-    val_vals: Vec<ValueHandle>,
-    val_prev: Vec<u32>,
+    closure_env_watermark: u32,
+    next_label_id: u64,
+    next_prov: u32,
+    steps: u64,
+    input_cursor: usize,
+    vals: Vec<(VH, u32, u32)>,
     envs: Vec<EnvFrame>,
     calls: Vec<CallNode>,
-    acc_heap: Vec<ValueHandle>,
-    forks: Vec<JqFork>,
-    path_tape: Vec<ValueHandle>,
+    acc_heap: Vec<(VH, u32)>,
+    forks: Vec<(ForkKind, ForkSnap)>,
+    path_tape: Vec<VH>,
     path_marks: Vec<PathMark>,
-    paused_nodes: Vec<(u32, ValueHandle, bool, u32)>,
+    paused_nodes: Vec<(u32, VH, u32, u32)>,
     closure_args: Vec<ClosureVal>,
-    uuid_counter: u64,
-    #[cfg(feature = "engine-peg")]
-    regex_cache: RegexCache,
-    #[cfg(feature = "engine-peg")]
-    regex_scratch: RegexScratch,
 }
 
-impl<'a> JqSession<'a> {
-    /// Creates a new reusable [`JqSession`] bound to compiled `program`.
-    #[must_use]
-    pub fn new(program: &'a JqProgram) -> Self {
+impl Default for RowState {
+    fn default() -> Self {
         Self {
-            program,
-            consts: Vec::new(),
-            globals: Vec::new(),
-            inited: false,
-            val_vals: Vec::with_capacity(64),
-            val_prev: Vec::with_capacity(64),
-            envs: Vec::with_capacity(8),
-            calls: Vec::with_capacity(16),
-            acc_heap: Vec::new(),
-            forks: Vec::with_capacity(32),
-            path_tape: Vec::new(),
-            path_marks: Vec::new(),
-            paused_nodes: Vec::new(),
-            closure_args: Vec::new(),
-            uuid_counter: 0,
-            #[cfg(feature = "engine-peg")]
-            regex_cache: RegexCache::default(),
-            #[cfg(feature = "engine-peg")]
-            regex_scratch: RegexScratch::new(),
-        }
-    }
-
-    /// Visits cached constant and global [`ValueHandle`] roots (for cross-row compaction).
-    pub fn visit_cached_roots(&mut self, mut visit: impl FnMut(&mut ValueHandle)) {
-        self.consts.iter_mut().for_each(&mut visit);
-        self.globals.iter_mut().for_each(&mut visit);
-    }
-
-    /// Evaluates one input value in this session, reusing cached constants, regex automata, and
-    /// VM stack capacities across rows.
-    pub fn eval_row(
-        &mut self,
-        mut input: ValueHandle,
-        store: &mut VmStore<'_>,
-        cfg: JqRunConfig,
-        hooks: &mut JqRuntimeHooks<'_>,
-    ) -> JqRunOutcome {
-        if !self.inited {
-            self.consts = self
-                .program
-                .consts
-                .iter()
-                .map(|c| store.from_scalar(c))
-                .collect();
-            self.globals
-                .resize(self.program.globals.len(), ValueHandle::NULL);
-        }
-        sync_globals(self.program, &mut self.globals, store, hooks, !self.inited);
-        self.inited = true;
-
-        self.val_vals.clear();
-        self.val_prev.clear();
-        self.envs.clear();
-        self.calls.clear();
-        self.acc_heap.clear();
-        self.forks.clear();
-        self.path_tape.clear();
-        self.path_marks.clear();
-        self.paused_nodes.clear();
-        self.closure_args.clear();
-
-        self.acc_heap
-            .resize(self.program.entry_accs as usize, ValueHandle::NULL);
-        self.envs.push(EnvFrame {
-            parent: STACK_EMPTY,
-            locals: vec![ValueHandle::NULL; self.program.entry_locals as usize],
-            closures: Vec::new(),
-            acc_base: 0,
-        });
-
-        let mut outputs = Vec::new();
-        let mut vm = JqVm {
-            session: self,
-            store,
-            cfg,
-            hooks,
-            input_cursor: 0,
+            pc: 0,
+            backtracking: false,
             val_top: STACK_EMPTY,
             val_depth: 0,
             cur_env: 0,
@@ -396,41 +314,223 @@ impl<'a> JqSession<'a> {
             paused_top: STACK_EMPTY,
             closure_env_watermark: 0,
             next_label_id: 0,
+            next_prov: 2,
             steps: 0,
-        };
-        let res = vm.run(&mut input, &mut outputs);
-        let steps = vm.steps;
+            input_cursor: 0,
+            vals: Vec::new(),
+            envs: Vec::new(),
+            calls: Vec::new(),
+            acc_heap: Vec::new(),
+            forks: Vec::new(),
+            path_tape: Vec::new(),
+            path_marks: Vec::new(),
+            paused_nodes: Vec::new(),
+            closure_args: Vec::new(),
+        }
+    }
+}
+
+/// Reusable multi-row resumable jq/sq/sql VM execution session.
+pub struct JqSession<'a> {
+    program: CowProgram<'a>,
+    consts: Vec<VH>,
+    globals: Vec<VH>,
+    inited: u8,
+    st: RowState,
+    uuid_counter: u64,
+    #[cfg(feature = "engine-peg")]
+    regex_cache: RegexCache,
+    #[cfg(feature = "engine-peg")]
+    regex_scratch: RegexScratch,
+}
+
+impl<'a> JqSession<'a> {
+    /// Creates a new reusable [`JqSession`] borrowing compiled `program`.
+    #[must_use]
+    pub fn new(program: &'a JqProgram) -> Self {
+        Self::with_program(CowProgram::Borrowed(program))
+    }
+
+    /// Creates a new reusable `'static` [`JqSession`] owning `program`.
+    #[must_use]
+    pub fn from_owned(program: Arc<JqProgram>) -> JqSession<'static> {
+        JqSession::with_program(CowProgram::Owned(program))
+    }
+
+    fn with_program(program: CowProgram<'a>) -> Self {
+        Self {
+            program,
+            consts: Vec::new(),
+            globals: Vec::new(),
+            inited: 0,
+            st: RowState::default(),
+            uuid_counter: 0,
+            #[cfg(feature = "engine-peg")]
+            regex_cache: RegexCache::default(),
+            #[cfg(feature = "engine-peg")]
+            regex_scratch: RegexScratch::new(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn init_consts(&mut self, store: &mut VmStore<'_>) {
+        if (self.inited & 1) == 0 {
+            let p = self.program.as_ref();
+            self.consts = p.consts.iter().map(|c| store.from_scalar(c)).collect();
+            self.globals.resize(p.globals.len(), VH::NULL);
+            self.inited |= 1;
+        }
+    }
+
+    pub(crate) fn clear_row_state(&mut self) {
+        let s = &mut self.st;
+        s.vals.clear();
+        s.envs.clear();
+        s.calls.clear();
+        s.acc_heap.clear();
+        s.forks.clear();
+        s.path_tape.clear();
+        s.path_marks.clear();
+        s.paused_nodes.clear();
+        s.closure_args.clear();
+        (s.pc, s.backtracking, s.val_top, s.val_depth, s.cur_env) = (0, false, STACK_EMPTY, 0, 0);
+        (s.call_top, s.path_mark_top, s.paused_top) = (STACK_EMPTY, STACK_EMPTY, STACK_EMPTY);
+        (
+            s.closure_env_watermark,
+            s.next_label_id,
+            s.next_prov,
+            s.steps,
+            s.input_cursor,
+        ) = (0, 0, 2, 0, 0);
+    }
+
+    pub(crate) fn reset_for_row(&mut self, store: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) {
+        self.init_consts(store);
+        let prog = self.program.clone();
+        let p = prog.as_ref();
+        if !p.globals.is_empty() {
+            sync_globals(p, &mut self.globals, store, hooks, (self.inited & 2) == 0);
+        }
+        self.inited |= 2;
+        self.clear_row_state();
+        self.st
+            .acc_heap
+            .resize(p.entry_accs as usize, (VH::NULL, 0));
+        self.st.envs.push(EnvFrame {
+            parent: STACK_EMPTY,
+            locals: vec![VH::NULL; p.entry_locals as usize],
+            local_provs: vec![0; p.entry_locals as usize],
+            closures: Vec::new(),
+            acc_base: 0,
+        });
+    }
+
+    #[inline]
+    pub(crate) fn has_live_forks(&self) -> bool {
+        !self.st.forks.is_empty()
+    }
+
+    /// Visits cached constant and global [`ValueHandle`] roots (for cross-row compaction).
+    pub fn visit_cached_roots(&mut self, mut visit: impl FnMut(&mut ValueHandle)) {
+        self.consts.iter_mut().for_each(&mut visit);
+        self.globals.iter_mut().for_each(&mut visit);
+    }
+
+    pub(crate) fn visit_all_roots(&mut self, mut visit: impl FnMut(&mut ValueHandle)) {
+        self.visit_cached_roots(&mut visit);
+        let s = &mut self.st;
+        s.vals.iter_mut().for_each(|(v, _, _)| visit(v));
+        s.acc_heap.iter_mut().for_each(|(v, _)| visit(v));
+        s.path_tape.iter_mut().for_each(&mut visit);
+        s.envs
+            .iter_mut()
+            .for_each(|e| e.locals.iter_mut().for_each(&mut visit));
+        s.path_marks.iter_mut().for_each(|m| visit(&mut m.cur_val));
+        s.paused_nodes.iter_mut().for_each(|(_, v, _, _)| visit(v));
+        for (kind, snap) in &mut s.forks {
+            if let Some((ref mut cv, _)) = snap.path_cur {
+                visit(cv);
+            }
+            match kind {
+                ForkKind::Comma(_, v, _) | ForkKind::Iter(_, v, _, _, _) => visit(v),
+                ForkKind::RangeVal(rv) => {
+                    visit(&mut rv.1);
+                    visit(&mut rv.2);
+                    visit(&mut rv.3);
+                }
+                ForkKind::EmbedStream(es) => es.1.iter_mut().for_each(&mut visit),
+                _ => {}
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_row(
+        &mut self,
+        row_input: &mut ValueHandle,
+        outputs: &mut Vec<ValueHandle>,
+        max_yield: usize,
+        store: &mut VmStore<'_>,
+        cfg: JqRunConfig,
+        hooks: &mut JqRuntimeHooks<'_>,
+        reservation: Option<&mut MemoryReservation>,
+        extra_gc_roots: &mut [ValueHandle],
+    ) -> Result<YieldStop, JqEvalError> {
+        let prog = self.program.clone();
+        JqVm {
+            prog: prog.as_ref(),
+            s: self,
+            store,
+            cfg,
+            hooks,
+        }
+        .step_yield(row_input, outputs, max_yield, reservation, extra_gc_roots)
+    }
+
+    /// Evaluates one input value in this session, reusing cached constants and stack capacities.
+    pub fn eval_row(
+        &mut self,
+        mut input: ValueHandle,
+        store: &mut VmStore<'_>,
+        cfg: JqRunConfig,
+        hooks: &mut JqRuntimeHooks<'_>,
+    ) -> JqRunOutcome {
+        self.reset_for_row(store, hooks);
+        let mut outputs = Vec::new();
+        let res = self.step_row(
+            &mut input,
+            &mut outputs,
+            usize::MAX,
+            store,
+            cfg,
+            hooks,
+            None,
+            &mut [],
+        );
+        let steps = self.st.steps;
         match res {
-            Ok(()) => {
-                let exit_code = if cfg.exit_status {
-                    match outputs.last() {
-                        None => JqExitCode::NoOutput.code(),
-                        Some(&last) if is_truthy(last, vm.store) => JqExitCode::Ok.code(),
-                        Some(_) => JqExitCode::FalseOrNull.code(),
-                    }
-                } else {
+            Ok(_) => JqRunOutcome {
+                exit_code: if !cfg.exit_status {
                     JqExitCode::Ok.code()
-                };
-                JqRunOutcome {
-                    outputs,
-                    exit_code,
-                    error: None,
-                    steps,
-                    halted: false,
-                }
-            }
-            Err(err) => {
-                let code = err.exit_code;
-                let halted = matches!(err.kind, JqEvalErrorKind::Halt(_));
-                let is_clean_halt = matches!(err.kind, JqEvalErrorKind::Halt(0));
-                JqRunOutcome {
-                    outputs,
-                    exit_code: code,
-                    error: if is_clean_halt { None } else { Some(err) },
-                    steps,
-                    halted,
-                }
-            }
+                } else if outputs.is_empty() {
+                    JqExitCode::NoOutput.code()
+                } else if is_truthy(*outputs.last().unwrap(), store) {
+                    JqExitCode::Ok.code()
+                } else {
+                    JqExitCode::FalseOrNull.code()
+                },
+                outputs,
+                error: None,
+                steps,
+                halted: false,
+            },
+            Err(err) => JqRunOutcome {
+                outputs,
+                exit_code: err.exit_code,
+                halted: matches!(err.kind, JqEvalErrorKind::Halt(_)),
+                error: (!matches!(err.kind, JqEvalErrorKind::Halt(0))).then_some(err),
+                steps,
+            },
         }
     }
 }
@@ -447,25 +547,25 @@ pub fn eval_jq_program<'a, 'src>(
 }
 
 fn sync_globals(
-    program: &JqProgram,
-    globals: &mut [ValueHandle],
+    prog: &JqProgram,
+    globals: &mut [VH],
     store: &mut VmStore<'_>,
     hooks: &JqRuntimeHooks<'_>,
     init: bool,
 ) {
-    for (idx, name) in program.globals.iter().enumerate() {
-        if let Some(&bound) = hooks.vars.get(name) {
-            globals[idx] = bound;
-        } else if init && let Some(Some((raw, content))) = program.global_inits.get(idx) {
-            globals[idx] = if *raw {
+    for (idx, name) in prog.globals.iter().enumerate() {
+        globals[idx] = if let Some(&b) = hooks.vars.get(name) {
+            b
+        } else if init && let Some(Some((raw, content))) = prog.global_inits.get(idx) {
+            if *raw {
                 store.alloc_owned_str(content.as_bytes())
             } else {
                 parse_module_data_json(content, store)
-            };
+            }
         } else {
             match name.as_str() {
                 "ENV" if init => {
-                    let entries = hooks
+                    let es = hooks
                         .env
                         .iter()
                         .map(|(k, v)| {
@@ -475,59 +575,51 @@ fn sync_globals(
                             )
                         })
                         .collect();
-                    globals[idx] = store.alloc_object(entries);
+                    store.alloc_object(es)
                 }
-                "DOCINDEX" => globals[idx] = ValueHandle::from_i64(hooks.doc_index),
-                "FILEINDEX" => globals[idx] = ValueHandle::from_i64(hooks.file_index),
-                "FILENAME" => {
-                    globals[idx] = hooks
-                        .input_filename
-                        .as_deref()
-                        .map_or(ValueHandle::NULL, |f| store.alloc_owned_str(f.as_bytes()));
-                }
-                _ => {}
+                "DOCINDEX" => VH::from_i64(hooks.doc_index),
+                "FILEINDEX" => VH::from_i64(hooks.file_index),
+                "FILENAME" => hooks
+                    .input_filename
+                    .as_deref()
+                    .map_or(VH::NULL, |f| store.alloc_owned_str(f.as_bytes())),
+                _ => continue,
             }
-        }
+        };
     }
 }
 
-/// Parses a JSON data module (`import "data" as $d;` returns an array of all JSON values in file).
-fn parse_module_data_json(content: &str, store: &mut VmStore<'_>) -> ValueHandle {
+fn parse_module_data_json(content: &str, store: &mut VmStore<'_>) -> VH {
     #[cfg(feature = "fmt-json")]
     {
-        let mut bytes = content.as_bytes();
-        bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-        let mut vals = Vec::new();
-        let mut pos = 0usize;
-        while pos < bytes.len() {
-            while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
-                pos += 1;
-            }
-            if pos >= bytes.len() {
+        let b = content
+            .as_bytes()
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(content.as_bytes());
+        let (mut vals, mut pos) = (Vec::new(), 0usize);
+        let opts = crate::formats::json::ParseOptions {
+            max_depth: super::store::MAX_JSON_DEPTH,
+            allow_bom: false,
+            allow_trailing: true,
+        };
+        while let Some(i) = b[pos..].iter().position(|c| !c.is_ascii_whitespace()) {
+            pos += i;
+            let mut sink = crate::model::TapeSink::new(&b[pos..]);
+            let Ok(n) = crate::formats::json::parse_with_options(&b[pos..], &mut sink, opts) else {
                 break;
-            }
-            let slice = &bytes[pos..];
-            let opts = crate::formats::json::ParseOptions {
-                max_depth: super::store::MAX_JSON_DEPTH,
-                allow_bom: false,
-                allow_trailing: true,
             };
-            let mut sink = crate::model::TapeSink::new(slice);
-            let Ok(consumed) = crate::formats::json::parse_with_options(slice, &mut sink, opts)
+            let Some(val) = sink
+                .finish(n)
+                .ok()
+                .and_then(|t| store.promote_tape_node_owned(&t, 0).ok())
             else {
                 break;
             };
-            let Ok(tape) = sink.finish(consumed) else {
-                break;
-            };
-            let Ok(val) = store.promote_tape_node_owned(&tape, 0) else {
-                break;
-            };
             vals.push(val);
-            if consumed == 0 {
+            if n == 0 {
                 break;
             }
-            pos += consumed as usize;
+            pos += n as usize;
         }
         store.alloc_array(vals)
     }
@@ -547,332 +639,310 @@ fn eval_err(kind: JqEvalErrorKind, msg: &str) -> JqEvalError {
     }
 }
 
-struct JqVm<'s, 'p, 'h, 'src> {
-    session: &'s mut JqSession<'p>,
+#[inline]
+fn in_range_i64(cur: i64, to: i64, by: i64) -> bool {
+    by != 0 && if by > 0 { cur < to } else { cur > to }
+}
+
+struct JqVm<'s, 'p, 'prog, 'h, 'src> {
+    prog: &'prog JqProgram,
+    s: &'s mut JqSession<'p>,
     store: &'s mut VmStore<'src>,
     cfg: JqRunConfig,
     hooks: &'s mut JqRuntimeHooks<'h>,
-    input_cursor: usize,
-    val_top: u32,
-    val_depth: u32,
-    cur_env: u32,
-    call_top: u32,
-    path_mark_top: u32,
-    paused_top: u32,
-    closure_env_watermark: u32,
-    next_label_id: u64,
-    steps: u64,
 }
 
-impl JqVm<'_, '_, '_, '_> {
+impl JqVm<'_, '_, '_, '_, '_> {
     #[inline]
-    fn push_call(&mut self, ret_pc: usize) -> Result<(), JqEvalError> {
-        let prev_depth = if self.call_top == STACK_EMPTY {
-            0
-        } else {
-            self.session.calls[self.call_top as usize].depth
-        };
-        if prev_depth as usize >= self.cfg.max_call_depth {
-            return Err(eval_err(
-                JqEvalErrorKind::Depth,
-                "call depth limit exceeded",
-            ));
-        }
-        let cid = self.session.calls.len() as u32;
-        self.session.calls.push(CallNode {
-            prev: self.call_top,
-            ret_pc,
-            saved_env: self.cur_env,
-            depth: prev_depth + 1,
-        });
-        self.call_top = cid;
-        Ok(())
+    fn key_str(&self, imm: u32) -> &str {
+        self.prog
+            .key_consts
+            .get(imm as usize)
+            .map_or("", String::as_str)
+    }
+    #[inline]
+    fn short(&self, h: VH) -> String {
+        format_json_short(h, self.store)
+    }
+    #[inline]
+    fn pop2(&mut self) -> (VH, VH) {
+        (self.pop_val(), self.pop_val())
+    }
+    #[inline]
+    fn path_active(&self) -> bool {
+        self.s.st.path_mark_top != STACK_EMPTY
     }
 
     #[inline]
-    fn push_env_frame(
-        &mut self,
-        parent: u32,
-        num_locals: u16,
-        num_accs: u16,
-        closures: Vec<ClosureVal>,
-    ) -> Result<u32, JqEvalError> {
-        let acc_base = self.session.acc_heap.len() as u32;
-        if num_accs > 0 {
-            let new_len = (acc_base as usize).saturating_add(num_accs as usize);
-            if new_len > MAX_ACC_HEAP {
-                return Err(eval_err(
-                    JqEvalErrorKind::Memory,
-                    "accumulator heap limit exceeded",
-                ));
-            }
-            self.session.acc_heap.resize(new_len, ValueHandle::NULL);
-        }
-        let id = self.session.envs.len() as u32;
-        self.session.envs.push(EnvFrame {
-            parent,
-            locals: vec![ValueHandle::NULL; num_locals as usize],
-            closures,
-            acc_base,
-        });
-        Ok(id)
+    fn next_prov(&mut self) -> u32 {
+        let p = self.s.st.next_prov;
+        self.s.st.next_prov = p.wrapping_add(1).max(2);
+        p
     }
 
     #[inline]
-    fn push_val(&mut self, v: ValueHandle) -> Result<(), JqEvalError> {
-        if self.val_depth as usize >= self.cfg.max_stack_depth {
+    fn push_val_prov(&mut self, v: VH, prov: u32) -> Result<(), JqEvalError> {
+        let s = &mut self.s.st;
+        if s.val_depth as usize >= self.cfg.max_stack_depth {
             return Err(eval_err(
                 JqEvalErrorKind::Depth,
                 "VM stack depth limit exceeded",
             ));
         }
-        let idx = self.session.val_vals.len() as u32;
-        self.session.val_vals.push(v);
-        self.session.val_prev.push(self.val_top);
-        self.val_top = idx;
-        self.val_depth += 1;
+        let idx = s.vals.len() as u32;
+        s.vals.push((v, s.val_top, prov));
+        (s.val_top, s.val_depth) = (idx, s.val_depth + 1);
         Ok(())
     }
 
     #[inline]
-    fn pop_val(&mut self) -> ValueHandle {
-        if self.val_top == STACK_EMPTY {
-            return ValueHandle::NULL;
-        }
-        let idx = self.val_top;
-        let v = self.session.val_vals[idx as usize];
-        self.val_top = self.session.val_prev[idx as usize];
-        self.val_depth = self.val_depth.saturating_sub(1);
-        let pin = self.session.forks.last().map_or(0, |f| f.val_len);
-        if idx as usize + 1 == self.session.val_vals.len() && idx >= pin {
-            self.session.val_vals.pop();
-            self.session.val_prev.pop();
-        }
-        v
+    fn push_val(&mut self, v: VH) -> Result<(), JqEvalError> {
+        let p = self.next_prov();
+        self.push_val_prov(v, p)
     }
 
     #[inline]
-    fn peek_val(&self, below: usize) -> ValueHandle {
-        let mut cur = self.val_top;
+    fn pop_val_prov(&mut self) -> (VH, u32) {
+        let s = &mut self.s.st;
+        let idx = s.val_top;
+        if idx == STACK_EMPTY {
+            return (VH::NULL, 0);
+        }
+        let (v, prev, prov) = s.vals[idx as usize];
+        (s.val_top, s.val_depth) = (prev, s.val_depth.saturating_sub(1));
+        if idx as usize + 1 == s.vals.len() && idx >= s.forks.last().map_or(0, |f| f.1.val.2) {
+            s.vals.pop();
+        }
+        (v, prov)
+    }
+
+    #[inline]
+    fn pop_val(&mut self) -> VH {
+        self.pop_val_prov().0
+    }
+
+    #[inline]
+    fn peek_val_prov(&self, below: usize) -> (VH, u32) {
+        let mut cur = self.s.st.val_top;
         for _ in 0..below {
             if cur == STACK_EMPTY {
-                return ValueHandle::NULL;
+                return (VH::NULL, 0);
             }
-            cur = self.session.val_prev[cur as usize];
+            cur = self.s.st.vals[cur as usize].1;
         }
         if cur == STACK_EMPTY {
-            ValueHandle::NULL
+            (VH::NULL, 0)
         } else {
-            self.session.val_vals[cur as usize]
+            let (v, _, p) = self.s.st.vals[cur as usize];
+            (v, p)
         }
     }
 
     #[inline]
-    fn push_fork(&mut self, kind: ForkKind) -> Result<usize, JqEvalError> {
-        if self.session.forks.len() >= self.cfg.max_fork_depth {
+    fn push_fork(&mut self, kind: ForkKind) -> Result<(), JqEvalError> {
+        let s = &mut self.s.st;
+        if s.forks.len() >= self.cfg.max_fork_depth {
             return Err(eval_err(
                 JqEvalErrorKind::Depth,
                 "VM fork depth limit exceeded",
             ));
         }
-        let idx = self.session.forks.len();
-        let (path_cur_val, path_tainted) = if self.path_mark_top != STACK_EMPTY {
-            let m = self.session.path_marks[self.path_mark_top as usize];
-            (m.cur_val, m.tainted)
-        } else {
-            (ValueHandle::NULL, false)
-        };
-        self.session.forks.push(JqFork {
-            kind,
-            val_top: self.val_top,
-            val_depth: self.val_depth,
-            val_len: self.session.val_vals.len() as u32,
-            call_top: self.call_top,
-            calls_len: self.session.calls.len() as u32,
-            env_id: self.cur_env,
-            envs_len: self.session.envs.len() as u32,
-            acc_heap_len: self.session.acc_heap.len() as u32,
-            path_len: self.session.path_tape.len() as u32,
-            path_mark_top: self.path_mark_top,
-            path_marks_len: self.session.path_marks.len() as u32,
-            path_cur_val,
-            path_tainted,
-            paused_top: self.paused_top,
-            paused_nodes_len: self.session.paused_nodes.len() as u32,
-            closure_args_len: self.session.closure_args.len() as u32,
+        let path_cur = (s.path_mark_top != STACK_EMPTY).then(|| {
+            let m = s.path_marks[s.path_mark_top as usize];
+            (m.cur_val, m.cur_prov)
         });
-        Ok(idx)
+        s.forks.push((
+            kind,
+            ForkSnap {
+                val: (s.val_top, s.val_depth, s.vals.len() as u32),
+                call: (s.call_top, s.calls.len() as u32),
+                env: (s.cur_env, s.envs.len() as u32, s.acc_heap.len() as u32),
+                path: (
+                    s.path_tape.len() as u32,
+                    s.path_mark_top,
+                    s.path_marks.len() as u32,
+                ),
+                paused: (s.paused_top, s.paused_nodes.len() as u32),
+                cls_len: s.closure_args.len() as u32,
+                path_cur,
+            },
+        ));
+        Ok(())
     }
 
     #[inline]
-    fn restore_fork_state(&mut self, f: &JqFork) {
-        self.session.val_vals.truncate(f.val_len as usize);
-        self.session.val_prev.truncate(f.val_len as usize);
-        self.val_top = f.val_top;
-        self.val_depth = f.val_depth;
-        self.call_top = f.call_top;
-        self.cur_env = f.env_id;
-        self.session.path_tape.truncate(f.path_len as usize);
-        self.session.path_marks.truncate(f.path_marks_len as usize);
-        self.path_mark_top = f.path_mark_top;
-        if self.path_mark_top != STACK_EMPTY {
-            let m = &mut self.session.path_marks[self.path_mark_top as usize];
-            m.cur_val = f.path_cur_val;
-            m.tainted = f.path_tainted;
+    fn restore_snap(s: &mut RowState, f: ForkSnap) {
+        s.vals.truncate(f.val.2 as usize);
+        (s.val_top, s.val_depth, s.call_top, s.cur_env) = (f.val.0, f.val.1, f.call.0, f.env.0);
+        s.closure_args.truncate(f.cls_len as usize);
+        s.path_tape.truncate(f.path.0 as usize);
+        s.path_marks.truncate(f.path.2 as usize);
+        s.path_mark_top = f.path.1;
+        if let Some((cv, cp)) = f.path_cur {
+            let m = &mut s.path_marks[f.path.1 as usize];
+            (m.cur_val, m.cur_prov) = (cv, cp);
         }
-        self.session
-            .paused_nodes
-            .truncate(f.paused_nodes_len as usize);
-        self.paused_top = f.paused_top;
-        self.session
-            .closure_args
-            .truncate(f.closure_args_len as usize);
+        s.paused_nodes.truncate(f.paused.1 as usize);
+        s.paused_top = f.paused.0;
     }
 
     #[inline]
     fn env_up(&self, hops: usize) -> u32 {
-        let mut id = self.cur_env;
+        let mut id = self.s.st.cur_env;
         for _ in 0..hops {
-            let Some(ef) = self.session.envs.get(id as usize) else {
-                break;
-            };
-            if ef.parent == STACK_EMPTY {
-                break;
+            match self.s.st.envs.get(id as usize) {
+                Some(ef) if ef.parent != STACK_EMPTY => id = ef.parent,
+                _ => break,
             }
-            id = ef.parent;
         }
         id
     }
 
     #[inline]
-    fn set_local(&mut self, slot: u16, val: ValueHandle) {
-        let env = &mut self.session.envs[self.cur_env as usize];
-        let idx = slot as usize;
-        if idx >= env.locals.len() {
-            env.locals.resize(idx + 1, ValueHandle::NULL);
+    fn set_local(&mut self, slot: u16, val: VH, prov: u32) {
+        let env = &mut self.s.st.envs[self.s.st.cur_env as usize];
+        if slot as usize >= env.locals.len() {
+            env.locals.resize(slot as usize + 1, VH::NULL);
+            env.local_provs.resize(slot as usize + 1, 0);
         }
-        env.locals[idx] = val;
+        env.locals[slot as usize] = val;
+        env.local_provs[slot as usize] = prov;
     }
 
     #[inline]
-    fn get_local(&self, env_id: u32, slot: u16) -> ValueHandle {
-        self.session
+    fn get_local_prov(&self, env_id: u32, slot: u16) -> (VH, u32) {
+        self.s
+            .st
             .envs
             .get(env_id as usize)
-            .and_then(|e| e.locals.get(slot as usize))
-            .copied()
-            .unwrap_or(ValueHandle::NULL)
+            .map_or((VH::NULL, 0), |e| {
+                (
+                    e.locals.get(slot as usize).copied().unwrap_or(VH::NULL),
+                    e.local_provs.get(slot as usize).copied().unwrap_or(0),
+                )
+            })
     }
 
-    #[inline]
-    fn acc_slot_abs(&self, reg_a: u16) -> usize {
-        self.session.envs[self.cur_env as usize].acc_base as usize + reg_a as usize
-    }
-
-    fn set_acc(&mut self, reg_a: u16, val: ValueHandle) -> Result<(), JqEvalError> {
-        let abs = self.acc_slot_abs(reg_a);
+    fn set_acc(&mut self, reg_a: u16, val: VH, prov: u32) -> Result<(), JqEvalError> {
+        let abs = self.s.st.envs[self.s.st.cur_env as usize].acc_base as usize + reg_a as usize;
         if abs >= MAX_ACC_HEAP {
             return Err(eval_err(
                 JqEvalErrorKind::Memory,
                 "accumulator heap limit exceeded",
             ));
         }
-        if abs >= self.session.acc_heap.len() {
-            self.session.acc_heap.resize(abs + 1, ValueHandle::NULL);
+        if abs >= self.s.st.acc_heap.len() {
+            self.s.st.acc_heap.resize(abs + 1, (VH::NULL, 0));
         }
-        self.session.acc_heap[abs] = val;
+        self.s.st.acc_heap[abs] = (val, prov);
         Ok(())
     }
 
     #[inline]
-    fn get_acc(&self, reg_a: u16) -> ValueHandle {
-        let abs = self.acc_slot_abs(reg_a);
-        self.session
+    fn get_acc_prov(&self, reg_a: u16) -> (VH, u32) {
+        let abs = self.s.st.envs[self.s.st.cur_env as usize].acc_base as usize + reg_a as usize;
+        self.s
+            .st
             .acc_heap
             .get(abs)
             .copied()
-            .unwrap_or(ValueHandle::NULL)
+            .unwrap_or((VH::NULL, 0))
     }
 
     #[inline]
-    fn taint_path(&mut self) {
-        if self.path_mark_top != STACK_EMPTY {
-            self.session.path_marks[self.path_mark_top as usize].tainted = true;
+    fn check_path_target(&self, target: VH, target_prov: u32) -> bool {
+        !self.path_active() || {
+            let m = self.s.st.path_marks[self.s.st.path_mark_top as usize];
+            same_path_val(target, target_prov, m.cur_val, m.cur_prov)
         }
     }
 
     #[inline]
-    fn check_path_target(&self, target: ValueHandle) -> bool {
-        if self.path_mark_top == STACK_EMPTY {
-            return true;
-        }
-        let m = self.session.path_marks[self.path_mark_top as usize];
-        !m.tainted && target == m.cur_val
-    }
-
-    #[inline]
-    fn record_path_step(&mut self, step: ValueHandle) -> Result<(), JqEvalError> {
-        if self.path_mark_top != STACK_EMPTY {
-            if self.session.path_tape.len() >= self.cfg.max_stack_depth {
+    fn record_path_step(
+        &mut self,
+        step: VH,
+        cur_val: VH,
+        cur_prov: u32,
+    ) -> Result<(), JqEvalError> {
+        if self.path_active() {
+            if self.s.st.path_tape.len() >= self.cfg.max_stack_depth {
                 return Err(eval_err(
                     JqEvalErrorKind::Depth,
                     "path tape depth limit exceeded",
                 ));
             }
-            self.session.path_tape.push(step);
+            let top = self.s.st.path_mark_top as usize;
+            self.s.st.path_tape.push(step);
+            self.s.st.path_marks[top].cur_val = cur_val;
+            self.s.st.path_marks[top].cur_prov = cur_prov;
+            self.store.allocs_since_check = self.store.allocs_since_check.saturating_add(1);
         }
         Ok(())
     }
 
-    #[inline]
-    fn rearm_disarmed(&mut self, disarmed_above: &[usize], cur_idx: usize) {
-        for &tidx in disarmed_above {
-            if tidx < cur_idx
-                && let Some(tf) = self.session.forks.get_mut(tidx)
-                && let ForkKind::Try { ref mut armed, .. } = tf.kind
-            {
-                *armed = true;
-            }
-        }
-    }
-
-    /// Raises a catchable jq value error (`ValueHandle`), matching jq 1.8.2 & Odin `stury`
-    /// semantics where `break $label` throws `{"__jq": label_id}` and unwinds to the topmost
-    /// armed `Try` or matching `Label`.
-    fn throw_value(&mut self, err_val: ValueHandle) -> Result<usize, JqEvalError> {
+    fn throw_value(&mut self, err_val: VH) -> Result<usize, JqEvalError> {
         let break_lid = extract_jq_label_id(err_val, self.store);
-        let mut disarmed_above: Vec<usize> = Vec::new();
-        while let Some(f) = self.session.forks.pop() {
-            let cur_idx = self.session.forks.len();
-            match f.kind {
-                ForkKind::TryDisarm { try_fork_idx } => disarmed_above.push(try_fork_idx),
-                ForkKind::Label { label_id, break_pc } if break_lid == Some(label_id) => {
-                    self.rearm_disarmed(&disarmed_above, cur_idx);
-                    self.restore_fork_state(&f);
-                    return Ok(break_pc);
+        let mut disarmed = Vec::new();
+        while let Some((kind, snap)) = self.s.st.forks.pop() {
+            let hit = match kind {
+                ForkKind::TryDisarm(ti) => {
+                    disarmed.push(ti);
+                    continue;
                 }
-                ForkKind::Try {
-                    handler_pc,
-                    opt_suppress,
-                    armed: true,
-                    ..
-                } => {
-                    self.rearm_disarmed(&disarmed_above, cur_idx);
-                    self.restore_fork_state(&f);
-                    if !opt_suppress {
+                ForkKind::Label(lid, break_pc) if break_lid == Some(lid) => Some((break_pc, None)),
+                ForkKind::Try(handler_pc, opt_suppress, _, true) => {
+                    Some((handler_pc, Some(opt_suppress)))
+                }
+                _ => None,
+            };
+            if let Some((npc, catch)) = hit {
+                let len = self.s.st.forks.len();
+                for ti in disarmed {
+                    if let Some((ForkKind::Try(_, _, _, a), _)) =
+                        (ti < len).then(|| self.s.st.forks.get_mut(ti)).flatten()
+                    {
+                        *a = true;
+                    }
+                }
+                Self::restore_snap(&mut self.s.st, snap);
+                if let Some(opt_sup) = catch {
+                    if !opt_sup {
                         let _ = self.pop_val();
                     }
                     self.push_val(err_val)?;
-                    return Ok(handler_pc);
                 }
-                _ => {}
+                return Ok(npc);
             }
         }
-        let msg = self
-            .store
-            .str_ref(&err_val)
-            .map_or_else(|| handle_to_json(err_val, self.store), String::from);
+        let msg = self.format_val_or_short(err_val);
         Err(eval_err(JqEvalErrorKind::Runtime, &msg))
+    }
+
+    fn format_val_or_short(&self, h: VH) -> String {
+        self.store.str_ref(&h).map_or_else(
+            || {
+                let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, None);
+                let mut out = String::new();
+                super::jq::write_handle_json_checked(
+                    h,
+                    self.store,
+                    &mut out,
+                    lim.str_limit(),
+                    lim.max_work,
+                    lim.cancel,
+                )
+                .map_or_else(|_| self.short(h), |()| out)
+            },
+            String::from,
+        )
+    }
+
+    #[inline]
+    fn throw_or_cancel(&mut self, msg: String) -> Result<usize, JqEvalError> {
+        if let Some(err) = classify_limit_error(&msg, self.hooks.cancel) {
+            return Err(err);
+        }
+        self.throw_msg(msg)
     }
 
     #[inline]
@@ -883,1172 +953,1145 @@ impl JqVm<'_, '_, '_, '_> {
 
     #[inline]
     fn live_mem_bytes(&self) -> usize {
-        self.store
-            .estimated_owned_bytes()
-            .saturating_add(self.session.envs.len().saturating_mul(64))
-            .saturating_add(self.session.val_vals.len().saturating_mul(20))
-            .saturating_add(self.session.forks.len().saturating_mul(112))
-            .saturating_add(self.session.acc_heap.len().saturating_mul(16))
+        let s = &self.s.st;
+        self.store.estimated_owned_bytes().saturating_add(
+            s.envs.len() * 64 + s.vals.len() * 24 + s.forks.len() * 64 + s.acc_heap.len() * 16,
+        )
     }
 
-    /// Runs copying compaction on `self.store`, visiting EVERY live root across the VM & session.
-    fn compact_store(&mut self, outputs: &mut [ValueHandle], row_input: &mut ValueHandle) {
-        let s = &mut *self.session;
-        let extra = &mut self.hooks.extra_inputs[self.input_cursor..];
+    fn compact_store(&mut self, outputs: &mut [VH], row_input: &mut VH, extra_gc: &mut [VH]) {
+        let s = &mut *self.s;
+        let extra = &mut self.hooks.extra_inputs[s.st.input_cursor..];
         self.store.compact_if_needed_with_visitor(true, |visit| {
             visit(row_input);
-            s.consts.iter_mut().for_each(&mut *visit);
-            s.globals.iter_mut().for_each(&mut *visit);
-            s.val_vals.iter_mut().for_each(&mut *visit);
-            for env in &mut s.envs {
-                env.locals.iter_mut().for_each(&mut *visit);
-            }
-            s.acc_heap.iter_mut().for_each(&mut *visit);
-            for f in &mut s.forks {
-                visit(&mut f.path_cur_val);
-                match &mut f.kind {
-                    ForkKind::Comma { saved_val, .. } => visit(saved_val),
-                    ForkKind::Iter { container, .. } => visit(container),
-                    ForkKind::RangeVal { cur, to, by, .. } => {
-                        visit(cur);
-                        visit(to);
-                        visit(by);
-                    }
-                    ForkKind::EmbedStream { vals, .. } => vals.iter_mut().for_each(&mut *visit),
-                    _ => {}
-                }
-            }
-            s.path_tape.iter_mut().for_each(&mut *visit);
-            for pm in &mut s.path_marks {
-                visit(&mut pm.cur_val);
-            }
-            for (_, cv, _, _) in &mut s.paused_nodes {
-                visit(cv);
-            }
+            s.visit_all_roots(&mut *visit);
             outputs.iter_mut().for_each(&mut *visit);
             extra.iter_mut().for_each(&mut *visit);
+            extra_gc.iter_mut().for_each(&mut *visit);
         });
     }
 
-    #[inline]
     fn enter_func(
         &mut self,
-        func_id: usize,
-        parent_env: u32,
+        fid: usize,
+        parent: u32,
         closures: Vec<ClosureVal>,
         ret_pc: Option<usize>,
     ) -> Result<usize, JqEvalError> {
-        let m = &self.session.program.funcs[func_id];
-        let (nl, na, entry_pc) = (m.num_locals, m.num_accs, m.entry_pc as usize);
-        let new_env = self.push_env_frame(parent_env, nl, na, closures)?;
+        let m = &self.prog.funcs[fid];
+        let s = &mut self.s.st;
+        let acc_base = s.acc_heap.len() as u32;
+        if m.num_accs > 0 {
+            let nl = (acc_base as usize).saturating_add(m.num_accs as usize);
+            if nl > MAX_ACC_HEAP {
+                return Err(eval_err(
+                    JqEvalErrorKind::Memory,
+                    "accumulator heap limit exceeded",
+                ));
+            }
+            s.acc_heap.resize(nl, (VH::NULL, 0));
+        }
+        let new_env = s.envs.len() as u32;
+        s.envs.push(EnvFrame {
+            parent,
+            locals: vec![VH::NULL; m.num_locals as usize],
+            local_provs: vec![0; m.num_locals as usize],
+            closures,
+            acc_base,
+        });
         if let Some(rpc) = ret_pc {
-            self.push_call(rpc)?;
-        }
-        self.cur_env = new_env;
-        Ok(entry_pc)
-    }
-
-    #[inline]
-    fn yield_iter_step(
-        &mut self,
-        iter_pc: usize,
-        container: ValueHandle,
-        next_idx: u32,
-        step: IterStep,
-    ) -> Result<(), JqEvalError> {
-        if step.more {
-            if next_idx == 1 {
-                self.store.mark_shared(container);
+            let pd = if s.call_top == STACK_EMPTY {
+                0
+            } else {
+                s.calls[s.call_top as usize].depth
+            };
+            if pd as usize >= self.cfg.max_call_depth {
+                return Err(eval_err(
+                    JqEvalErrorKind::Depth,
+                    "call depth limit exceeded",
+                ));
             }
-            self.push_fork(ForkKind::Iter {
-                pc: iter_pc,
-                container,
-                next_idx,
-                cursor: step.next_cursor,
-            })?;
+            let cid = s.calls.len() as u32;
+            s.calls.push(CallNode {
+                prev: s.call_top,
+                ret_pc: rpc,
+                saved_env: s.cur_env,
+                depth: pd + 1,
+            });
+            s.call_top = cid;
         }
-        if let Some(ps) = step.path_step {
-            self.record_path_step(ps)?;
-            if self.path_mark_top != STACK_EMPTY {
-                self.session.path_marks[self.path_mark_top as usize].cur_val = step.elem;
-            }
-        }
-        self.push_val(step.elem)
+        s.cur_env = new_env;
+        Ok(m.entry_pc as usize)
     }
 
-    #[inline]
-    fn yield_range_int(
+    fn check_mem(
         &mut self,
-        rng_pc: usize,
-        cur: i64,
-        to: i64,
-        by: i64,
-    ) -> Result<bool, JqEvalError> {
-        if by == 0 || (if by > 0 { cur >= to } else { cur <= to }) {
-            return Ok(false);
-        }
-        if let Some(next) = cur.checked_add(by)
-            && (if by > 0 { next < to } else { next > to })
-        {
-            self.push_fork(ForkKind::RangeInt {
-                pc: rng_pc,
-                cur: next,
-                to,
-                by,
-            })?;
-        }
-        self.push_val(ValueHandle::from_i64(cur))?;
-        Ok(true)
-    }
-
-    #[inline]
-    fn check_mem_budget(
-        &mut self,
-        outputs: &mut [ValueHandle],
-        row_input: &mut ValueHandle,
+        outputs: &mut [VH],
+        row_input: &mut VH,
+        mut res: Option<&mut MemoryReservation>,
+        extra_gc: &mut [VH],
     ) -> Result<(), JqEvalError> {
-        if self.cfg.max_mem_bytes > 0 && self.live_mem_bytes() > self.cfg.max_mem_bytes {
-            self.compact_store(outputs, row_input);
-            if self.live_mem_bytes() > self.cfg.max_mem_bytes {
+        let over = match res.as_deref_mut() {
+            Some(r) => self.store.sync_reservation(r).is_err(),
+            None => self.cfg.max_mem_bytes > 0 && self.live_mem_bytes() > self.cfg.max_mem_bytes,
+        };
+        if over {
+            self.compact_store(outputs, row_input, extra_gc);
+            let still = match res {
+                Some(r) => self.store.sync_reservation(r).is_err(),
+                None => self.live_mem_bytes() > self.cfg.max_mem_bytes,
+            };
+            if still {
                 return Err(eval_err(JqEvalErrorKind::Memory, "memory limit exceeded"));
             }
         }
         Ok(())
     }
 
-    fn check_limits(
-        &mut self,
-        outputs: &mut [ValueHandle],
-        row_input: &mut ValueHandle,
-    ) -> Result<(), JqEvalError> {
-        if self.steps >= self.cfg.max_steps {
-            return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
-        }
-        if (self.steps & CANCEL_POLL_MASK) == 0 {
-            if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
-                return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
+    fn backtrack_step(&mut self) -> Result<Option<(usize, bool)>, JqEvalError> {
+        if let Some((ForkKind::Iter(ipc, cont, cont_prov, nidx, cur), snap)) =
+            self.s.st.forks.last().map(|(k, s)| (k, *s))
+        {
+            let (ipc, cont, cont_prov, nidx, cur) = (*ipc, *cont, *cont_prov, *nidx, *cur);
+            Self::restore_snap(&mut self.s.st, snap);
+            if let Some(st) = iter_handle_elem(
+                self.store,
+                cont,
+                cont_prov,
+                nidx as usize,
+                cur,
+                self.path_active(),
+            ) {
+                if st.more {
+                    if let ForkKind::Iter(_, _, _, ni, cr) =
+                        &mut self.s.st.forks.last_mut().unwrap().0
+                    {
+                        (*ni, *cr) = (nidx + 1, st.next_cursor);
+                    }
+                } else {
+                    self.s.st.forks.pop();
+                }
+                if let Some(ps) = st.path_step {
+                    self.record_path_step(ps, st.elem, st.elem_prov)?;
+                }
+                self.push_val_prov(st.elem, st.elem_prov)?;
+                return Ok(Some((ipc + 1, false)));
             }
-            self.check_mem_budget(outputs, row_input)?;
-            if self.cfg.max_mem_bytes > 0
-                && self.store.scratch_bytes() >= self.store.compaction_threshold_bytes
-                && self.live_mem_bytes() > self.cfg.max_mem_bytes / 2
+            self.s.st.forks.pop();
+            return Ok(Some((0, true)));
+        }
+        if let Some((ForkKind::RangeInt(rpc, cur, to, by), snap)) =
+            self.s.st.forks.last().map(|(k, s)| (k, *s))
+        {
+            let (rpc, cur, to, by) = (*rpc, *cur, *to, *by);
+            Self::restore_snap(&mut self.s.st, snap);
+            if in_range_i64(cur, to, by) {
+                if let Some(nxt) = cur.checked_add(by).filter(|&n| in_range_i64(n, to, by)) {
+                    if let ForkKind::RangeInt(_, c, _, _) =
+                        &mut self.s.st.forks.last_mut().unwrap().0
+                    {
+                        *c = nxt;
+                    }
+                } else {
+                    self.s.st.forks.pop();
+                }
+                self.push_val(VH::from_i64(cur))?;
+                return Ok(Some((rpc + 1, false)));
+            }
+            self.s.st.forks.pop();
+            return Ok(Some((0, true)));
+        }
+        let Some((kind, snap)) = self.s.st.forks.pop() else {
+            return Ok(None);
+        };
+        match kind {
+            ForkKind::TryDisarm(ti) => {
+                if let Some((ForkKind::Try(_, _, _, a), _)) = self.s.st.forks.get_mut(ti) {
+                    *a = true;
+                }
+            }
+            ForkKind::Try(..) | ForkKind::Label(..) => {}
+            ForkKind::Comma(tpc, v, vp) => {
+                Self::restore_snap(&mut self.s.st, snap);
+                self.store.mark_shared(v);
+                self.push_val_prov(v, vp)?;
+                return Ok(Some((tpc, false)));
+            }
+            ForkKind::RangeVal(rv) => {
+                let (rpc, cur, to, by, asc) = *rv;
+                Self::restore_snap(&mut self.s.st, snap);
+                let work = core::cell::Cell::new(0usize);
+                let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                let add_res = eval_jq_binop(JqBinOp::Add, cur, by, self.store, lim);
+                self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                match add_res {
+                    Ok(nxt) if range_val_cond(nxt, to, asc, self.store) => {
+                        self.push_fork(ForkKind::RangeVal(Box::new((rpc, nxt, to, by, asc))))?;
+                        self.push_val(nxt)?;
+                        return Ok(Some((rpc + 1, false)));
+                    }
+                    Ok(_) => {}
+                    Err(msg) => return Ok(Some((self.throw_or_cancel(msg)?, false))),
+                }
+            }
+            ForkKind::Inputs(ipc) => {
+                Self::restore_snap(&mut self.s.st, snap);
+                if self.s.st.input_cursor < self.hooks.extra_inputs.len() {
+                    let v = self.hooks.extra_inputs[self.s.st.input_cursor];
+                    self.s.st.input_cursor += 1;
+                    if self.s.st.input_cursor < self.hooks.extra_inputs.len() {
+                        self.push_fork(ForkKind::Inputs(ipc))?;
+                    }
+                    self.push_val(v)?;
+                    return Ok(Some((ipc + 1, false)));
+                }
+            }
+            ForkKind::EmbedStream(mut es) => {
+                Self::restore_snap(&mut self.s.st, snap);
+                if es.2 < es.1.len() {
+                    let (epc, v) = (es.0, es.1[es.2]);
+                    es.2 += 1;
+                    if es.2 < es.1.len() {
+                        self.push_fork(ForkKind::EmbedStream(es))?;
+                    }
+                    self.push_val(v)?;
+                    return Ok(Some((epc + 1, false)));
+                }
+            }
+            ForkKind::Iter(..) | ForkKind::RangeInt(..) => unreachable!(),
+        }
+        Ok(Some((0, true)))
+    }
+
+    #[inline]
+    fn exec_field(
+        &mut self,
+        imm32: u32,
+        opt: bool,
+        missing: VH,
+    ) -> Result<Option<usize>, JqEvalError> {
+        let (target, target_prov) = self.pop_val_prov();
+        let kb = self
+            .prog
+            .key_consts
+            .get(imm32 as usize)
+            .map_or(&b""[..], String::as_bytes);
+        if !self.check_path_target(target, target_prov) {
+            let kh = self.store.alloc_owned_str(kb);
+            return Ok(Some(self.throw_msg(alloc::format!(
+                "Invalid path expression near attempt to access element {} of {}",
+                self.short(kh),
+                self.short(target)
+            ))?));
+        }
+        let val_opt = if let Some((tid, nidx)) = target.as_tree_node() {
+            match self
+                .store
+                .tape(tid)
+                .and_then(|t| t.nodes().get(nidx as usize)?.kind())
             {
-                self.compact_store(outputs, row_input);
+                Some(NodeKind::Object) => {
+                    let hit = tree_field_node(self.store.tape(tid).unwrap(), nidx, kb);
+                    Some(hit.map_or(missing, |vi| self.store.tree_node_to_handle(tid, vi)))
+                }
+                Some(NodeKind::Null) | None => Some(missing),
+                _ => None,
+            }
+        } else if target.tag() == VT::ArenaObj {
+            Some(
+                self.store
+                    .get_object_field(target.arena_slot().unwrap(), kb)
+                    .unwrap_or(missing),
+            )
+        } else {
+            let tu = unbox_primitive(target, self.store);
+            match type_name_of(tu, self.store) {
+                "null" => Some(missing),
+                "object" => Some(lookup_field_bytes(tu, kb, self.store).unwrap_or(missing)),
+                _ => None,
+            }
+        };
+        let Some(v) = val_opt else {
+            if opt {
+                return Ok(Some(usize::MAX));
+            }
+            let kh = self.store.alloc_owned_str(kb);
+            return Ok(Some(self.throw_msg(alloc::format!(
+                "Cannot index {} with string ({})",
+                type_name_of(target, self.store),
+                self.short(kh)
+            ))?));
+        };
+        let child_prov = mix_prov_bytes(target_prov, kb);
+        if self.path_active() {
+            let kh = self.store.alloc_owned_str(kb);
+            self.record_path_step(kh, v, child_prov)?;
+        }
+        self.push_val_prov(v, child_prov)?;
+        Ok(None)
+    }
+
+    fn exec_path_begin(&mut self, flags: u8, row_input: VH) -> Result<(), JqEvalError> {
+        let s = &mut self.s.st;
+        match flags {
+            1 if s.path_mark_top != STACK_EMPTY || s.paused_top != STACK_EMPTY => {
+                let (cv, cp) = if s.path_mark_top != STACK_EMPTY {
+                    let m = s.path_marks[s.path_mark_top as usize];
+                    (m.cur_val, m.cur_prov)
+                } else {
+                    (VH::NULL, 0)
+                };
+                let nid = s.paused_nodes.len() as u32;
+                s.paused_nodes.push((s.path_mark_top, cv, cp, s.paused_top));
+                (s.paused_top, s.path_mark_top) = (nid, STACK_EMPTY);
+            }
+            1 => {}
+            2 if s.paused_top != STACK_EMPTY => {
+                let (saved, cv, cp, prev) = s.paused_nodes[s.paused_top as usize];
+                (s.paused_top, s.path_mark_top) = (prev, saved);
+                if saved != STACK_EMPTY {
+                    let m = &mut s.path_marks[saved as usize];
+                    (m.cur_val, m.cur_prov) = (cv, cp);
+                }
+            }
+            2 => s.path_mark_top = STACK_EMPTY,
+            _ => {
+                if s.path_marks.len() >= self.cfg.max_stack_depth {
+                    return Err(eval_err(
+                        JqEvalErrorKind::Depth,
+                        "VM path mark depth limit exceeded",
+                    ));
+                }
+                let (root, root_prov) = if s.val_top == STACK_EMPTY {
+                    (row_input, 1)
+                } else {
+                    self.peek_val_prov(0)
+                };
+                let s = &mut self.s.st;
+                let idx = s.path_marks.len() as u32;
+                s.path_marks.push(PathMark {
+                    start: s.path_tape.len() as u32,
+                    prev: s.path_mark_top,
+                    cur_val: root,
+                    cur_prov: root_prov,
+                });
+                s.path_mark_top = idx;
+                self.store.allocs_since_check = self.store.allocs_since_check.saturating_add(1);
             }
         }
         Ok(())
     }
 
-    fn run(
+    fn exec_builtin(
         &mut self,
-        row_input: &mut ValueHandle,
-        outputs: &mut Vec<ValueHandle>,
-    ) -> Result<(), JqEvalError> {
-        let mut pc = 0usize;
-        let mut backtracking = false;
-
-        loop {
-            self.check_limits(outputs, row_input)?;
-            self.steps += 1;
-
-            if backtracking {
-                let Some(f) = self.session.forks.pop() else {
-                    return Ok(());
-                };
-                match f.kind {
-                    ForkKind::TryDisarm { try_fork_idx } => {
-                        if let Some(tf) = self.session.forks.get_mut(try_fork_idx)
-                            && let ForkKind::Try { ref mut armed, .. } = tf.kind
-                        {
-                            *armed = true;
-                        }
-                        continue;
-                    }
-                    ForkKind::Try { .. } | ForkKind::Label { .. } => continue,
-                    ForkKind::Comma {
-                        pc: target_pc,
-                        saved_val,
-                    } => {
-                        self.restore_fork_state(&f);
-                        self.store.mark_shared(saved_val);
-                        self.push_val(saved_val)?;
-                        pc = target_pc;
-                        backtracking = false;
-                        continue;
-                    }
-                    ForkKind::Iter {
-                        pc: iter_pc,
-                        container,
-                        next_idx,
-                        cursor,
-                    } => {
-                        self.restore_fork_state(&f);
-                        let rec_path = self.path_mark_top != STACK_EMPTY;
-                        if let Some(step) = iter_handle_elem(
-                            self.store,
-                            container,
-                            next_idx as usize,
-                            cursor,
-                            rec_path,
-                        ) {
-                            self.yield_iter_step(iter_pc, container, next_idx + 1, step)?;
-                            (pc, backtracking) = (iter_pc + 1, false);
-                        }
-                        continue;
-                    }
-                    ForkKind::RangeInt {
-                        pc: rng_pc,
-                        cur,
-                        to,
-                        by,
-                    } => {
-                        self.restore_fork_state(&f);
-                        if self.yield_range_int(rng_pc, cur, to, by)? {
-                            (pc, backtracking) = (rng_pc + 1, false);
-                        }
-                        continue;
-                    }
-                    ForkKind::RangeVal {
-                        pc: rng_pc,
-                        cur,
-                        to,
-                        by,
-                        ascending,
-                    } => {
-                        self.restore_fork_state(&f);
-                        match eval_jq_binop(JqBinOp::Add, cur, by, self.store, self.hooks.cancel) {
-                            Ok(next) => {
-                                if range_val_cond(next, to, ascending, self.store) {
-                                    self.push_fork(ForkKind::RangeVal {
-                                        pc: rng_pc,
-                                        cur: next,
-                                        to,
-                                        by,
-                                        ascending,
-                                    })?;
-                                    self.push_val(next)?;
-                                    pc = rng_pc + 1;
-                                    backtracking = false;
-                                }
-                            }
-                            Err(msg) => {
-                                pc = self.throw_msg(msg)?;
-                                backtracking = false;
-                            }
-                        }
-                        continue;
-                    }
-                    ForkKind::Inputs { pc: inp_pc } => {
-                        self.restore_fork_state(&f);
-                        if self.input_cursor < self.hooks.extra_inputs.len() {
-                            let next_v = self.hooks.extra_inputs[self.input_cursor];
-                            self.input_cursor += 1;
-                            if self.input_cursor < self.hooks.extra_inputs.len() {
-                                self.push_fork(ForkKind::Inputs { pc: inp_pc })?;
-                            }
-                            self.push_val(next_v)?;
-                            pc = inp_pc + 1;
-                            backtracking = false;
-                        }
-                        continue;
-                    }
-                    ForkKind::EmbedStream {
-                        pc: emb_pc,
-                        vals,
-                        idx,
-                    } => {
-                        let f_snap = JqFork {
-                            kind: ForkKind::Inputs { pc: 0 },
-                            ..f
-                        };
-                        self.restore_fork_state(&f_snap);
-                        if idx < vals.len() {
-                            let v = vals[idx];
-                            if idx + 1 < vals.len() {
-                                self.push_fork(ForkKind::EmbedStream {
-                                    pc: emb_pc,
-                                    vals,
-                                    idx: idx + 1,
-                                })?;
-                            }
-                            self.push_val(v)?;
-                            pc = emb_pc + 1;
-                            backtracking = false;
-                        }
-                        continue;
-                    }
+        pc: usize,
+        arity: usize,
+        imm32: u32,
+    ) -> Result<Option<(usize, bool)>, JqEvalError> {
+        const PATH_PRESERVE: &[&str] = &[
+            "arrays",
+            "booleans",
+            "iterables",
+            "nulls",
+            "numbers",
+            "objects",
+            "scalars",
+            "strings",
+            "values",
+            "debug",
+            "stderr",
+        ];
+        let bname = self
+            .prog
+            .key_consts
+            .get(imm32 as usize)
+            .map_or("", String::as_str);
+        if matches!(bname, "input" | "inputs") && arity == 0 {
+            let _ = self.pop_val();
+            return if self.s.st.input_cursor < self.hooks.extra_inputs.len() {
+                let v = self.hooks.extra_inputs[self.s.st.input_cursor];
+                self.s.st.input_cursor += 1;
+                if bname == "inputs" && self.s.st.input_cursor < self.hooks.extra_inputs.len() {
+                    self.push_fork(ForkKind::Inputs(pc))?;
                 }
-            }
-
-            let Some(&instr) = self.session.program.code.get(pc) else {
-                backtracking = true;
-                continue;
+                self.push_val(v)?;
+                Ok(None)
+            } else if bname == "input" {
+                Ok(Some((self.throw_msg(String::from("break"))?, false)))
+            } else {
+                Ok(Some((pc, true)))
             };
+        }
+        let (mut sa, mut ha) = ([VH::NULL; 4], Vec::new());
+        let args: &mut [VH] = if arity <= 4 {
+            &mut sa[..arity]
+        } else {
+            ha.resize(arity, VH::NULL);
+            &mut ha
+        };
+        for i in 0..arity {
+            args[if bname == "range" { arity - 1 - i } else { i }] = self.pop_val();
+        }
+        let (input, input_prov) = self.pop_val_prov();
+        if bname == "range" && (1..=3).contains(&arity) {
+            let (from_h, to_h, by_h) = match arity {
+                1 => (VH::from_i64(0), args[0], VH::from_i64(1)),
+                2 => (args[0], args[1], VH::from_i64(1)),
+                _ => (args[0], args[1], args[2]),
+            };
+            if let (Some(fi), Some(ti), Some(bi)) = (from_h.as_i64(), to_h.as_i64(), by_h.as_i64())
+            {
+                if !in_range_i64(fi, ti, bi) {
+                    return Ok(Some((pc, true)));
+                }
+                if let Some(nxt) = fi.checked_add(bi).filter(|&n| in_range_i64(n, ti, bi)) {
+                    self.push_fork(ForkKind::RangeInt(pc, nxt, ti, bi))?;
+                }
+                self.push_val(VH::from_i64(fi))?;
+                return Ok(None);
+            }
+            let ord = (!matches!(by_h.tag(), VT::Null | VT::Absent))
+                .then(|| {
+                    cmp_jq_checked(by_h, VH::from_i64(0), self.store, self.hooks.cancel)
+                        .unwrap_or(core::cmp::Ordering::Equal)
+                })
+                .filter(|&o| o != core::cmp::Ordering::Equal);
+            let Some(asc) = ord.map(|o| o == core::cmp::Ordering::Greater) else {
+                return Ok(Some((pc, true)));
+            };
+            if !range_val_cond(from_h, to_h, asc, self.store) {
+                return Ok(Some((pc, true)));
+            }
+            self.push_fork(ForkKind::RangeVal(Box::new((pc, from_h, to_h, by_h, asc))))?;
+            self.push_val(from_h)?;
+            return Ok(None);
+        }
+        let work = core::cell::Cell::new(0usize);
+        let limits = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+        let mut benv = BuiltinEnv {
+            now_secs: self.hooks.clock.map_or(0.0, |c| c.now_ns() as f64 / 1e9),
+            module_meta: &self.prog.module_meta,
+            modulemeta_hook: self.hooks.modulemeta_hook,
+            input_filename: self.hooks.input_filename.as_deref(),
+            input_line_number: self.hooks.input_line_number,
+            debug_out: &mut self.hooks.debug_out,
+            limits,
+            uuid_counter: &mut self.s.uuid_counter,
+            #[cfg(feature = "engine-peg")]
+            regex_cache: &mut self.s.regex_cache,
+            #[cfg(feature = "engine-peg")]
+            regex_scratch: &mut self.s.regex_scratch,
+        };
+        let res = eval_native_builtin(bname, input, args, self.store, &mut benv);
+        self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+        match res {
+            Ok(BuiltinOutcome::Value(v)) => {
+                if PATH_PRESERVE.contains(&bname) {
+                    self.push_val_prov(v, input_prov)?;
+                } else {
+                    self.push_val(v)?;
+                }
+                Ok(None)
+            }
+            Ok(BuiltinOutcome::Backtrack) => Ok(Some((pc, true))),
+            Err(msg) => Ok(Some((self.throw_or_cancel(msg)?, false))),
+        }
+    }
 
-            macro_rules! try_or_throw {
-                ($res:expr) => {
-                    match $res {
-                        Ok(v) => v,
-                        Err(msg) => {
-                            pc = self.throw_msg(msg)?;
+    fn step_yield(
+        &mut self,
+        row_input: &mut VH,
+        outputs: &mut Vec<VH>,
+        max_yield: usize,
+        mut resv: Option<&mut MemoryReservation>,
+        extra_gc: &mut [VH],
+    ) -> Result<YieldStop, JqEvalError> {
+        let dcfg = self.prog.dialect.config();
+        let missing = if dcfg.err_mode == ErrorMode::ErrorOnAbsent {
+            VH::ABSENT
+        } else {
+            VH::NULL
+        };
+        self.store.num_mode = dcfg.num_mode;
+        let (mut pc, mut bt) = (self.s.st.pc, self.s.st.backtracking);
+
+        macro_rules! check_mem {
+            () => {
+                if resv.is_some()
+                    || (self.cfg.max_mem_bytes > 0
+                        && self.store.estimated_owned_bytes() > self.cfg.max_mem_bytes)
+                {
+                    self.check_mem(outputs, row_input, resv.as_deref_mut(), extra_gc)?;
+                }
+            };
+        }
+        macro_rules! push {
+            ($v:expr) => {{
+                let v = $v;
+                self.push_val(v)?;
+            }};
+        }
+        macro_rules! push_mem {
+            ($v:expr) => {{
+                push!($v);
+                check_mem!();
+            }};
+        }
+        macro_rules! throw {
+            ($msg:expr) => {{
+                pc = self.throw_msg($msg)?;
+                continue;
+            }};
+        }
+        macro_rules! try_throw {
+            ($r:expr) => {
+                match $r {
+                    Ok(v) => v,
+                    Err(m) => throw!(m),
+                }
+            };
+        }
+        macro_rules! try_opt {
+            ($r:expr, $o:expr) => {
+                match $r {
+                    Ok(v) => v,
+                    Err(m) => {
+                        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                            return Err(err);
+                        }
+                        if $o {
+                            bt = true;
                             continue;
                         }
+                        throw!(m)
                     }
-                };
+                }
+            };
+        }
+        macro_rules! chk_path { ($t:expr, $p:expr, $($arg:tt)+) => { if !self.check_path_target($t, $p) { throw!(alloc::format!($($arg)+)); } }; }
+
+        loop {
+            if self.s.st.steps >= self.cfg.max_steps {
+                return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
             }
+            if self.store.allocs_since_check >= BUDGET_ALLOC_INTERVAL {
+                self.store.allocs_since_check = 0;
+                if let Some(r) = resv.as_deref_mut() {
+                    self.check_mem(outputs, row_input, Some(r), extra_gc)?;
+                }
+            }
+            if (self.s.st.steps & CANCEL_POLL_MASK) == 0 {
+                if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+                    return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
+                }
+                self.check_mem(outputs, row_input, resv.as_deref_mut(), extra_gc)?;
+                if self.cfg.max_mem_bytes > 0
+                    && self.store.scratch_bytes() >= self.store.compaction_threshold_bytes
+                    && self.live_mem_bytes() > self.cfg.max_mem_bytes / 2
+                {
+                    self.compact_store(outputs, row_input, extra_gc);
+                }
+            }
+            self.s.st.steps += 1;
+
+            if bt {
+                match self.backtrack_step()? {
+                    None => {
+                        (self.s.st.pc, self.s.st.backtracking) = (pc, true);
+                        return Ok(YieldStop::RowDone);
+                    }
+                    Some((npc, nbt)) => (pc, bt) = (npc, nbt),
+                }
+                continue;
+            }
+            let Some(&instr) = self.prog.code.get(pc) else {
+                bt = true;
+                continue;
+            };
+            let opt = (instr.flags & STEP_OPT) != 0;
 
             match instr.op {
                 Op::PushConst | Op::LoadInput | Op::Dup | Op::Pick => {
-                    let v = match instr.op {
-                        Op::PushConst => self
-                            .session
-                            .consts
-                            .get(instr.imm32 as usize)
-                            .copied()
-                            .unwrap_or(ValueHandle::NULL),
-                        Op::LoadInput => *row_input,
-                        Op::Dup => self.peek_val(0),
-                        _ => self.peek_val(instr.reg_a as usize),
+                    let (v, p) = match instr.op {
+                        Op::PushConst => (
+                            self.s
+                                .consts
+                                .get(instr.imm32 as usize)
+                                .copied()
+                                .unwrap_or(VH::NULL),
+                            self.next_prov(),
+                        ),
+                        Op::LoadInput => (*row_input, 1),
+                        Op::Dup => self.peek_val_prov(0),
+                        _ => self.peek_val_prov(instr.reg_a as usize),
                     };
                     self.store.mark_shared(v);
-                    self.push_val(v)?;
+                    self.push_val_prov(v, p)?;
                 }
                 Op::PushBigInt => {
-                    let s = self
-                        .session
-                        .program
-                        .key_consts
-                        .get(instr.imm32 as usize)
-                        .map(String::as_str)
-                        .unwrap_or("0");
-                    let bi = try_or_throw!(
-                        BigIntVal::parse_decimal_ascii(s)
+                    let bi = try_throw!(
+                        BigIntVal::parse_decimal_ascii(self.key_str(instr.imm32))
                             .ok_or_else(|| String::from("BigInt literal exceeds precision limit"))
                     );
-                    let h = self.store.alloc_bigint(bi);
-                    self.push_val(h)?;
+                    push!(self.store.alloc_bigint(bi));
                 }
                 Op::Pop => {
                     let _ = self.pop_val();
                 }
                 Op::Swap => {
-                    let (a, b) = (self.pop_val(), self.pop_val());
-                    self.push_val(a)?;
-                    self.push_val(b)?;
+                    let (a, ap) = self.pop_val_prov();
+                    let (b, bp) = self.pop_val_prov();
+                    self.push_val_prov(a, ap)?;
+                    self.push_val_prov(b, bp)?;
                 }
                 Op::Empty => {
-                    backtracking = true;
+                    bt = true;
                     continue;
                 }
-                Op::Jump | Op::JumpIfFalse | Op::JumpIfTrue | Op::Select => {
-                    let take = match instr.op {
-                        Op::Jump => true,
-                        Op::JumpIfFalse => {
-                            let c = self.pop_val();
-                            !is_truthy(c, self.store)
+                Op::Jump => {
+                    pc = instr.imm32 as usize;
+                    continue;
+                }
+                Op::JumpIfFalse | Op::JumpIfTrue | Op::Select => {
+                    let c = self.pop_val();
+                    let ok = try_throw!(eval_bool_dialect(c, dcfg.logic, self.store, false))
+                        .as_bool()
+                        .unwrap_or(false);
+                    if instr.op == Op::Select {
+                        if !ok {
+                            bt = true;
+                            continue;
                         }
-                        Op::JumpIfTrue => {
-                            let c = self.pop_val();
-                            is_truthy(c, self.store)
-                        }
-                        _ => {
-                            let c = self.pop_val();
-                            if !is_truthy(c, self.store) {
-                                backtracking = true;
-                                continue;
-                            }
-                            false
-                        }
-                    };
-                    if take {
+                    } else if ok == (instr.op == Op::JumpIfTrue) {
                         pc = instr.imm32 as usize;
                         continue;
                     }
                 }
                 Op::Comma => {
-                    let top = self.pop_val();
+                    let (top, tp) = self.pop_val_prov();
                     self.store.mark_shared(top);
-                    self.push_fork(ForkKind::Comma {
-                        pc: instr.imm32 as usize,
-                        saved_val: top,
-                    })?;
-                    self.push_val(top)?;
+                    self.push_fork(ForkKind::Comma(instr.imm32 as usize, top, tp))?;
+                    self.push_val_prov(top, tp)?;
                 }
                 Op::Ret => {
                     let v = self.pop_val();
                     self.store.mark_shared(v);
                     outputs.push(v);
-                    backtracking = true;
+                    bt = true;
+                    if outputs.len() >= max_yield {
+                        (self.s.st.pc, self.s.st.backtracking) = (pc, true);
+                        return Ok(YieldStop::BatchFull);
+                    }
                     continue;
                 }
-                Op::TryBegin => {
-                    self.push_fork(ForkKind::Try {
-                        handler_pc: instr.imm32 as usize,
-                        opt_suppress: (instr.flags & STEP_OPT) != 0,
-                        destructure_alt: (instr.flags & 2) != 0,
-                        armed: true,
-                    })?;
-                }
+                Op::TryBegin => self.push_fork(ForkKind::Try(
+                    instr.imm32 as usize,
+                    opt,
+                    (instr.flags & 2) != 0,
+                    true,
+                ))?,
                 Op::TryEnd => {
-                    // `flags == 2` disarms the innermost `?//` destructure-alt Try; otherwise normal Try.
-                    let want_alt = instr.flags == 2;
-                    if let Some(tidx) = self.session.forks.iter().rposition(|f| {
-                        matches!(
-                            f.kind,
-                            ForkKind::Try {
-                                armed: true,
-                                destructure_alt,
-                                ..
-                            } if destructure_alt == want_alt
-                        )
-                    }) {
-                        if let ForkKind::Try { ref mut armed, .. } = self.session.forks[tidx].kind {
-                            *armed = false;
+                    let want = instr.flags == 2;
+                    if let Some(ti) = self.s.st.forks.iter().rposition(
+                        |(k, _)| matches!(k, ForkKind::Try(_, _, alt, true) if *alt == want),
+                    ) {
+                        if let ForkKind::Try(_, _, _, ref mut a) = self.s.st.forks[ti].0 {
+                            *a = false;
                         }
-                        self.push_fork(ForkKind::TryDisarm { try_fork_idx: tidx })?;
+                        self.push_fork(ForkKind::TryDisarm(ti))?;
                     }
                 }
                 Op::Label => {
-                    let lid = self.next_label_id;
-                    self.next_label_id += 1;
-                    self.set_local(instr.reg_a, ValueHandle::from_u64(lid));
-                    self.push_fork(ForkKind::Label {
-                        label_id: lid,
-                        break_pc: instr.imm32 as usize,
-                    })?;
+                    let lid = self.s.st.next_label_id;
+                    self.s.st.next_label_id += 1;
+                    self.set_local(instr.reg_a, VH::from_u64(lid), 0);
+                    self.push_fork(ForkKind::Label(lid, instr.imm32 as usize))?;
                 }
                 Op::Break => {
-                    let env_id = self.env_up(instr.imm32 as usize);
-                    let lid = self.get_local(env_id, instr.reg_a).as_u64().unwrap_or(0);
+                    let lid = self
+                        .get_local_prov(self.env_up(instr.imm32 as usize), instr.reg_a)
+                        .0
+                        .as_u64()
+                        .unwrap_or(0);
                     let k = self.store.alloc_owned_str(b"__jq");
-                    let err_obj = self
-                        .store
-                        .alloc_object(vec![(k, ValueHandle::from_i64(lid as i64))]);
-                    pc = self.throw_value(err_obj)?;
+                    let obj = self.store.alloc_object(vec![(k, VH::from_i64(lid as i64))]);
+                    pc = self.throw_value(obj)?;
                     continue;
                 }
                 Op::Throw => {
-                    let err_val = if (instr.flags & THROW_STATIC) != 0 {
-                        let s = self
-                            .session
-                            .program
+                    let ev = if (instr.flags & THROW_STATIC) != 0 {
+                        let m = self
+                            .prog
                             .key_consts
                             .get(instr.imm32 as usize)
-                            .map(String::as_bytes)
-                            .unwrap_or(b"error");
-                        self.store.alloc_owned_str(s)
+                            .map_or(&b"error"[..], String::as_bytes);
+                        self.store.alloc_owned_str(m)
                     } else {
                         self.pop_val()
                     };
-                    pc = self.throw_value(err_val)?;
+                    pc = self.throw_value(ev)?;
                     continue;
                 }
                 Op::Halt => {
-                    if (instr.flags & HALT_WITH_VALUE) != 0 {
-                        let code_h = self.pop_val();
-                        let val_h = self.pop_val();
-                        let code = handle_as_f64(code_h, self.store).unwrap_or(5.0) as i32;
-                        let msg = self
-                            .store
-                            .str_ref(&val_h)
-                            .map_or_else(|| handle_to_json(val_h, self.store), String::from);
-                        return Err(JqEvalError {
-                            kind: JqEvalErrorKind::Halt(code),
-                            message: msg,
-                            exit_code: code,
-                        });
-                    }
+                    let (code, message) = if (instr.flags & HALT_WITH_VALUE) != 0 {
+                        let (ch, vh) = self.pop2();
+                        (
+                            handle_as_f64(ch, self.store).unwrap_or(5.0) as i32,
+                            self.format_val_or_short(vh),
+                        )
+                    } else {
+                        (0, String::new())
+                    };
                     return Err(JqEvalError {
-                        kind: JqEvalErrorKind::Halt(0),
-                        message: String::new(),
-                        exit_code: 0,
+                        kind: JqEvalErrorKind::Halt(code),
+                        message,
+                        exit_code: code,
                     });
                 }
                 Op::BinOp | Op::Add | Op::Gt => {
-                    self.taint_path();
-                    let (rhs, lhs) = (self.pop_val(), self.pop_val());
+                    let (rhs, lhs) = self.pop2();
                     let op = match instr.op {
                         Op::Add => JqBinOp::Add,
                         Op::Gt => JqBinOp::Gt,
                         _ => JqBinOp::from_u8(instr.flags).unwrap_or(JqBinOp::Add),
                     };
-                    let v =
-                        try_or_throw!(eval_jq_binop(op, lhs, rhs, self.store, self.hooks.cancel));
-                    self.push_val(v)?;
-                    self.check_mem_budget(outputs, row_input)?;
+                    if dcfg.logic == LogicMode::Jq2vl
+                        && let Some(fast) = try_fast_jq_binop(op, lhs, rhs)
+                    {
+                        push!(fast);
+                        pc += 1;
+                        continue;
+                    }
+                    let work = core::cell::Cell::new(0usize);
+                    let lim =
+                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let res = eval_binop_dialect(op, lhs, rhs, dcfg, self.store, lim);
+                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    let val = match res {
+                        Ok(v) => v,
+                        Err(m) => {
+                            pc = self.throw_or_cancel(m)?;
+                            continue;
+                        }
+                    };
+                    push_mem!(val);
                 }
-                Op::Neg => {
-                    self.taint_path();
+                Op::Neg | Op::Not => {
                     let x = self.pop_val();
-                    let v = try_or_throw!(eval_jq_neg(x, self.store));
-                    self.push_val(v)?;
-                }
-                Op::Not => {
-                    self.taint_path();
-                    let x = self.pop_val();
-                    self.push_val(ValueHandle::from_bool(!is_truthy(x, self.store)))?;
+                    push!(try_throw!(if instr.op == Op::Neg {
+                        eval_neg_dialect(x, dcfg, self.store)
+                    } else {
+                        eval_bool_dialect(x, dcfg.logic, self.store, true)
+                    }));
                 }
                 Op::Field => {
-                    // Zero-alloc fast path: lookup `key_consts[imm32]` bytes directly!
-                    let target = self.pop_val();
-                    let kb = self
-                        .session
-                        .program
-                        .key_consts
-                        .get(instr.imm32 as usize)
-                        .map(String::as_bytes)
-                        .unwrap_or(b"");
-                    if !self.check_path_target(target) {
-                        let kh = self.store.alloc_owned_str(kb);
-                        let msg = alloc::format!(
-                            "Invalid path expression near attempt to access element {} of {}",
-                            format_json_short(kh, self.store),
-                            format_json_short(target, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
+                    if let Some(npc) = self.exec_field(instr.imm32, opt, missing)? {
+                        if npc == usize::MAX {
+                            bt = true;
+                        } else {
+                            pc = npc;
+                        }
                         continue;
                     }
-                    let tu = unbox_primitive(target, self.store);
-                    let v = if matches!(tu.tag(), ValueTag::Null | ValueTag::Absent) {
-                        ValueHandle::NULL
-                    } else if type_name_of(tu, self.store) == "object" {
-                        lookup_field_bytes(tu, kb, self.store).unwrap_or(ValueHandle::NULL)
-                    } else {
-                        let kh = self.store.alloc_owned_str(kb);
-                        let msg = alloc::format!(
-                            "Cannot index {} with string ({})",
-                            type_name_of(tu, self.store),
-                            format_json_short(kh, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
-                    };
-                    if self.path_mark_top != STACK_EMPTY {
-                        let kh = self.store.alloc_owned_str(kb);
-                        self.record_path_step(kh)?;
-                        self.session.path_marks[self.path_mark_top as usize].cur_val = v;
-                    }
-                    self.push_val(v)?;
                 }
                 Op::Index => {
-                    let (key, target) = (self.pop_val(), self.pop_val());
-                    let opt = (instr.flags & STEP_OPT) != 0;
-                    if !self.check_path_target(target) {
-                        let msg = alloc::format!(
-                            "Invalid path expression near attempt to access element {} of {}",
-                            format_json_short(key, self.store),
-                            format_json_short(target, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
-                    }
-                    match eval_jq_index(target, key, self.store) {
-                        Ok(v) => {
-                            self.record_path_step(key)?;
-                            if self.path_mark_top != STACK_EMPTY {
-                                self.session.path_marks[self.path_mark_top as usize].cur_val = v;
-                            }
-                            self.push_val(v)?;
-                        }
-                        Err(_) if opt => {
-                            backtracking = true;
-                            continue;
-                        }
-                        Err(msg) => {
-                            pc = self.throw_msg(msg)?;
-                            continue;
-                        }
-                    }
+                    let (key, _) = self.pop_val_prov();
+                    let (tgt, tgt_prov) = self.pop_val_prov();
+                    chk_path!(
+                        tgt,
+                        tgt_prov,
+                        "Invalid path expression near attempt to access element {} of {}",
+                        self.short(key),
+                        self.short(tgt)
+                    );
+                    let work = core::cell::Cell::new(0usize);
+                    let lim =
+                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let idx_res = eval_jq_index(tgt, key, missing, self.store, lim);
+                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    let v = try_opt!(idx_res, opt);
+                    let child_prov = step_prov(tgt_prov, tgt, key, self.store)
+                        .unwrap_or_else(|| self.next_prov());
+                    self.record_path_step(key, v, child_prov)?;
+                    self.push_val_prov(v, child_prov)?;
                 }
                 Op::Slice => {
-                    let (end, start, target) = (self.pop_val(), self.pop_val(), self.pop_val());
-                    let opt = (instr.flags & STEP_OPT) != 0;
-                    if !self.check_path_target(target) {
-                        let msg = alloc::format!(
-                            "Invalid path expression near attempt to access element {{\"start\":{},\"end\":{}}} of {}",
-                            format_json_short(start, self.store),
-                            format_json_short(end, self.store),
-                            format_json_short(target, self.store)
+                    let (end, start) = self.pop2();
+                    let (tgt, tgt_prov) = self.pop_val_prov();
+                    chk_path!(
+                        tgt,
+                        tgt_prov,
+                        "Invalid path expression near attempt to access element {{\"start\":{},\"end\":{}}} of {}",
+                        self.short(start),
+                        self.short(end),
+                        self.short(tgt)
+                    );
+                    let v = try_opt!(eval_jq_slice(tgt, start, end, self.store), opt);
+                    let child_prov = self.next_prov();
+                    if self.path_active() {
+                        let (ks, ke) = (
+                            self.store.alloc_owned_str(b"start"),
+                            self.store.alloc_owned_str(b"end"),
                         );
-                        pc = self.throw_msg(msg)?;
-                        continue;
+                        let so = self.store.alloc_object(vec![(ks, start), (ke, end)]);
+                        self.record_path_step(so, v, child_prov)?;
                     }
-                    match eval_jq_slice(target, start, end, self.store) {
-                        Ok(v) => {
-                            if self.path_mark_top != STACK_EMPTY {
-                                let ks = self.store.alloc_owned_str(b"start");
-                                let ke = self.store.alloc_owned_str(b"end");
-                                let step_obj =
-                                    self.store.alloc_object(vec![(ks, start), (ke, end)]);
-                                self.record_path_step(step_obj)?;
-                                self.session.path_marks[self.path_mark_top as usize].cur_val = v;
-                            }
-                            self.push_val(v)?;
-                        }
-                        Err(_) if opt => {
-                            backtracking = true;
-                            continue;
-                        }
-                        Err(msg) => {
-                            pc = self.throw_msg(msg)?;
-                            continue;
-                        }
-                    }
+                    self.push_val_prov(v, child_prov)?;
                 }
                 Op::Iter | Op::JqIter => {
-                    let top = self.pop_val();
-                    let opt = (instr.flags & STEP_OPT) != 0 || instr.op == Op::Iter;
-                    if !self.check_path_target(top) {
-                        let msg = alloc::format!(
-                            "Invalid path expression near attempt to iterate through {}",
-                            format_json_short(top, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
-                    }
-                    if !matches!(type_name_of(top, self.store), "array" | "object") {
-                        if opt {
-                            backtracking = true;
-                            continue;
+                    let (top, top_prov) = self.pop_val_prov();
+                    chk_path!(
+                        top,
+                        top_prov,
+                        "Invalid path expression near attempt to iterate through {}",
+                        self.short(top)
+                    );
+                    let iter_target = if let Some((tid, nidx)) = top.as_tree_node()
+                        && self
+                            .store
+                            .tape(tid)
+                            .and_then(|t| tree_object_len_and_dups(t, nidx as usize))
+                            .is_some_and(|(_, dups)| dups)
+                    {
+                        promote_tree_object_shallow(self.store, tid, nidx)
+                            .map_or(top, VH::from_arena_object)
+                    } else {
+                        top
+                    };
+                    if let Some(st) = iter_handle_elem(
+                        self.store,
+                        iter_target,
+                        top_prov,
+                        0,
+                        0,
+                        self.path_active(),
+                    ) {
+                        if st.more {
+                            self.store.mark_shared(iter_target);
+                            self.push_fork(ForkKind::Iter(
+                                pc,
+                                iter_target,
+                                top_prov,
+                                1,
+                                st.next_cursor,
+                            ))?;
                         }
-                        let msg = alloc::format!(
+                        if let Some(ps) = st.path_step {
+                            self.record_path_step(ps, st.elem, st.elem_prov)?;
+                        }
+                        self.push_val_prov(st.elem, st.elem_prov)?;
+                    } else if matches!(type_name_of(top, self.store), "array" | "object")
+                        || opt
+                        || instr.op == Op::Iter
+                    {
+                        bt = true;
+                        continue;
+                    } else {
+                        throw!(alloc::format!(
                             "Cannot iterate over {} ({})",
                             type_name_of(top, self.store),
-                            format_json_short(top, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
+                            self.short(top)
+                        ));
                     }
-                    let rec_path = self.path_mark_top != STACK_EMPTY;
-                    let Some(step) = iter_handle_elem(self.store, top, 0, 0, rec_path) else {
-                        backtracking = true;
-                        continue;
-                    };
-                    self.yield_iter_step(pc, top, 1, step)?;
                 }
                 Op::FactStep => {
-                    let is_attr = (instr.flags & FACT_ATTR) != 0;
-                    let opt = (instr.flags & STEP_OPT) != 0;
-                    let (target, name_str) = if instr.imm32 == u32::MAX {
-                        let (key_h, tgt) = (self.pop_val(), self.pop_val());
-                        let Some(s) = self.store.str_ref(&key_h) else {
-                            if opt {
-                                backtracking = true;
-                                continue;
-                            }
-                            pc = self
-                                .throw_msg(String::from("fact/attribute name must be a string"))?;
-                            continue;
-                        };
-                        (tgt, String::from(s))
+                    let (tgt, name) = if instr.imm32 == u32::MAX {
+                        let (kh, t) = self.pop2();
+                        (
+                            t,
+                            try_opt!(
+                                self.store.str_ref(&kh).map(String::from).ok_or_else(|| {
+                                    String::from("fact/attribute name must be a string")
+                                }),
+                                opt
+                            ),
+                        )
                     } else {
-                        let tgt = self.pop_val();
-                        let s = self
-                            .session
-                            .program
-                            .key_consts
-                            .get(instr.imm32 as usize)
-                            .cloned()
-                            .unwrap_or_default();
-                        (tgt, s)
+                        (self.pop_val(), String::from(self.key_str(instr.imm32)))
                     };
-                    match eval_fact_step(target, &name_str, is_attr, self.store) {
-                        Ok(v) => self.push_val(v)?,
-                        Err(_) if opt => {
-                            backtracking = true;
-                            continue;
-                        }
-                        Err(msg) => {
-                            pc = self.throw_msg(msg)?;
-                            continue;
-                        }
-                    }
+                    push!(try_opt!(
+                        eval_fact_step(tgt, &name, (instr.flags & FACT_ATTR) != 0, self.store),
+                        opt
+                    ));
                 }
                 Op::SetField => {
-                    self.taint_path();
-                    let (new_val, raw_obj) = (self.pop_val(), self.pop_val());
+                    let (nv, raw) = self.pop2();
+                    let omit = dcfg.err_mode == ErrorMode::ErrorOnAbsent && nv.tag() == VT::Absent;
                     let kb = self
-                        .session
-                        .program
+                        .prog
                         .key_consts
                         .get(instr.imm32 as usize)
-                        .map(String::as_bytes)
-                        .unwrap_or(b"");
-                    let kh = self.store.alloc_owned_str(kb);
-                    let path_arr = self.store.alloc_array(vec![kh]);
-                    let updated =
-                        try_or_throw!(eval_setpath(raw_obj, path_arr, new_val, self.store));
-                    self.push_val(updated)?;
+                        .map_or(&b""[..], String::as_bytes);
+                    push!(try_throw!(eval_set_field(raw, kb, nv, omit, self.store)));
                 }
-                Op::CheckPath => self.taint_path(),
-                Op::PathBegin => {
-                    if instr.flags == 1 {
-                        let (cv, tnt) = if self.path_mark_top != STACK_EMPTY {
-                            let m = self.session.path_marks[self.path_mark_top as usize];
-                            (m.cur_val, m.tainted)
-                        } else {
-                            (ValueHandle::NULL, false)
-                        };
-                        let nid = self.session.paused_nodes.len() as u32;
-                        self.session.paused_nodes.push((
-                            self.path_mark_top,
-                            cv,
-                            tnt,
-                            self.paused_top,
-                        ));
-                        self.paused_top = nid;
-                        self.path_mark_top = STACK_EMPTY;
-                    } else if instr.flags == 2 {
-                        if self.paused_top != STACK_EMPTY {
-                            let (saved, cv, tnt, prev) =
-                                self.session.paused_nodes[self.paused_top as usize];
-                            self.paused_top = prev;
-                            self.path_mark_top = saved;
-                            if saved != STACK_EMPTY {
-                                let m = &mut self.session.path_marks[saved as usize];
-                                m.cur_val = cv;
-                                m.tainted = tnt;
-                            }
-                        } else {
-                            self.path_mark_top = STACK_EMPTY;
-                        }
-                    } else {
-                        let root_val = self.peek_val(0);
-                        let idx = self.session.path_marks.len() as u32;
-                        self.session.path_marks.push(PathMark {
-                            start: self.session.path_tape.len() as u32,
-                            prev: self.path_mark_top,
-                            cur_val: root_val,
-                            tainted: false,
-                        });
-                        self.path_mark_top = idx;
-                    }
-                }
+                Op::CheckPath => {}
+                Op::PathBegin => self.exec_path_begin(instr.flags, *row_input)?,
                 Op::PathEnd => {
-                    let res = self.pop_val();
-                    let popped = self.path_mark_top;
-                    let mark = if popped != STACK_EMPTY {
-                        self.session.path_marks[popped as usize]
+                    let (res, res_prov) = self.pop_val_prov();
+                    let mark = if self.path_active() {
+                        self.s.st.path_marks[self.s.st.path_mark_top as usize]
                     } else {
                         PathMark {
                             start: 0,
                             prev: STACK_EMPTY,
                             cur_val: res,
-                            tainted: false,
+                            cur_prov: res_prov,
                         }
                     };
-                    self.path_mark_top = mark.prev;
-                    let path_pin = self.session.forks.last().map_or(0, |f| f.path_len as usize);
-                    if mark.tainted || res != mark.cur_val {
-                        self.session
-                            .path_tape
-                            .truncate((mark.start as usize).max(path_pin));
-                        let msg = alloc::format!(
+                    self.s.st.path_mark_top = mark.prev;
+                    let pin = self.s.st.forks.last().map_or(0, |f| f.1.path.0 as usize);
+                    if !same_path_val(res, res_prov, mark.cur_val, mark.cur_prov) {
+                        self.s.st.path_tape.truncate((mark.start as usize).max(pin));
+                        throw!(alloc::format!(
                             "Invalid path expression with result {}",
-                            format_json_short(res, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
+                            self.short(res)
+                        ));
                     }
-                    let elems = self.session.path_tape[mark.start as usize..].to_vec();
-                    self.session
-                        .path_tape
-                        .truncate((mark.start as usize).max(path_pin));
-                    let arr = self.store.alloc_array(elems);
-                    self.push_val(arr)?;
+                    let elems = self.s.st.path_tape[mark.start as usize..].to_vec();
+                    self.s.st.path_tape.truncate((mark.start as usize).max(pin));
+                    push!(self.store.alloc_array(elems));
                 }
                 Op::GetPath => {
-                    let (path_h, target) = (self.pop_val(), self.pop_val());
-                    if self.path_mark_top != STACK_EMPTY {
-                        if !self.check_path_target(target) {
-                            let msg = alloc::format!(
-                                "Invalid path expression with result {}",
-                                format_json_short(target, self.store)
-                            );
-                            pc = self.throw_msg(msg)?;
+                    let (ph, _) = self.pop_val_prov();
+                    let (tgt, tgt_prov) = self.pop_val_prov();
+                    if self.path_active() {
+                        chk_path!(
+                            tgt,
+                            tgt_prov,
+                            "Invalid path expression with result {}",
+                            self.short(tgt)
+                        );
+                    }
+                    let pp = try_throw!(promote_container(ph, self.store));
+                    let steps = array_elements(pp, self.store).unwrap_or_default();
+                    let work = core::cell::Cell::new(0usize);
+                    let lim =
+                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let gp_res = eval_getpath(tgt, pp, self.store, lim);
+                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    let v = match gp_res {
+                        Ok(v) => v,
+                        Err(m) => {
+                            pc = self.throw_or_cancel(m)?;
                             continue;
                         }
-                        let pp = try_or_throw!(promote_container(path_h, self.store));
-                        if let Some(steps) = array_elements(pp, self.store) {
-                            for st in steps {
-                                self.record_path_step(st)?;
-                            }
+                    };
+                    let mut cur_p = tgt_prov;
+                    let mut cur_v = tgt;
+                    for st in steps {
+                        cur_p = step_prov(cur_p, cur_v, st, self.store)
+                            .unwrap_or_else(|| self.next_prov());
+                        if self.path_active() {
+                            self.record_path_step(st, v, cur_p)?;
                         }
+                        cur_v = v;
                     }
-                    let v = try_or_throw!(eval_getpath(target, path_h, self.store));
-                    if self.path_mark_top != STACK_EMPTY {
-                        self.session.path_marks[self.path_mark_top as usize].cur_val = v;
+                    if self.path_active() {
+                        let m = &mut self.s.st.path_marks[self.s.st.path_mark_top as usize];
+                        m.cur_val = v;
+                        m.cur_prov = cur_p;
                     }
-                    self.push_val(v)?;
+                    self.push_val_prov(v, cur_p)?;
                 }
-                Op::SetPath => {
-                    self.taint_path();
-                    let (val, path_h, target) = (self.pop_val(), self.pop_val(), self.pop_val());
-                    let v = try_or_throw!(eval_setpath(target, path_h, val, self.store));
-                    self.push_val(v)?;
-                    self.check_mem_budget(outputs, row_input)?;
+                Op::SetPath | Op::DelPaths => {
+                    push_mem!(if instr.op == Op::SetPath {
+                        let ((val, ph), tgt) = (self.pop2(), self.pop_val());
+                        try_throw!(eval_setpath(tgt, ph, val, self.store))
+                    } else {
+                        let (ph, tgt) = self.pop2();
+                        try_throw!(eval_delpaths(tgt, ph, self.store))
+                    });
                 }
-                Op::DelPaths => {
-                    self.taint_path();
-                    let (paths_h, target) = (self.pop_val(), self.pop_val());
-                    let v = try_or_throw!(eval_delpaths(target, paths_h, self.store));
-                    self.push_val(v)?;
-                    self.check_mem_budget(outputs, row_input)?;
-                }
-                Op::AccInit => {
-                    let v = self.pop_val();
-                    self.set_acc(instr.reg_a, v)?;
-                }
-                Op::AccStep => {
-                    let v = self.pop_val();
-                    self.set_acc(instr.reg_a, v)?;
-                    if (instr.flags & ACC_STEP_BACKTRACK) != 0 {
-                        backtracking = true;
+                Op::AccInit | Op::AccStep => {
+                    let (v, p) = self.pop_val_prov();
+                    self.set_acc(instr.reg_a, v, p)?;
+                    if instr.op == Op::AccStep && (instr.flags & ACC_STEP_BACKTRACK) != 0 {
+                        bt = true;
                         continue;
                     }
                 }
                 Op::AccLoad => {
-                    let v = self.get_acc(instr.reg_a);
+                    let (v, p) = self.get_acc_prov(instr.reg_a);
                     if instr.flags == 1 {
-                        self.set_acc(instr.reg_a, ValueHandle::NULL)?;
-                    } else if instr.flags == 0 {
+                        self.set_acc(instr.reg_a, VH::NULL, 0)?;
+                    } else {
                         self.store.mark_shared(v);
                     }
-                    self.push_val(v)?;
+                    self.push_val_prov(v, p)?;
                 }
                 Op::ArrayPush => {
-                    self.taint_path();
-                    let elem = self.pop_val();
-                    let arr_h = self.get_acc(instr.reg_a);
-                    let new_arr = if let Some(slot) = arr_h.arena_slot() {
-                        self.store.array_push(slot, elem)
+                    let (elem, (arr_h, arr_p)) = (self.pop_val(), self.get_acc_prov(instr.reg_a));
+                    let (next, np) = if let Some(s) = arr_h.arena_slot() {
+                        (self.store.array_push(s, elem), arr_p)
                     } else {
-                        self.store.alloc_array(vec![elem])
+                        (self.store.alloc_array(vec![elem]), self.next_prov())
                     };
-                    self.set_acc(instr.reg_a, new_arr)?;
-                    self.check_mem_budget(outputs, row_input)?;
-                    backtracking = true;
+                    self.set_acc(instr.reg_a, next, np)?;
+                    check_mem!();
+                    bt = true;
                     continue;
                 }
                 Op::ObjInit => {
-                    self.taint_path();
-                    let obj = self.store.alloc_object(Vec::new());
-                    self.push_val(obj)?;
+                    push!(self.store.alloc_object(Vec::new()));
                 }
                 Op::ObjInsert => {
-                    self.taint_path();
-                    let (val, key, obj) = (self.pop_val(), self.pop_val(), self.pop_val());
-                    let key_u = unbox_primitive(key, self.store);
-                    if !matches!(key_u.tag(), ValueTag::StrInline | ValueTag::StrSpan) {
-                        let msg = alloc::format!(
+                    let (val, key) = self.pop2();
+                    let (obj_idx, (obj, obj_p)) = (self.s.st.val_top, self.pop_val_prov());
+                    let ku = unbox_primitive(key, self.store);
+                    if !matches!(ku.tag(), VT::StrInline | VT::StrSpan) {
+                        throw!(alloc::format!(
                             "Cannot use {} ({}) as object key",
-                            type_name_of(key_u, self.store),
-                            format_json_short(key_u, self.store)
-                        );
-                        pc = self.throw_msg(msg)?;
-                        continue;
+                            type_name_of(ku, self.store),
+                            self.short(ku)
+                        ));
                     }
-                    if !self.session.forks.is_empty() {
-                        self.store.mark_shared(obj);
+                    if dcfg.err_mode == ErrorMode::ErrorOnAbsent && val.tag() == VT::Absent {
+                        self.push_val_prov(obj, obj_p)?;
+                    } else {
+                        if self.s.st.forks.last().is_some_and(|f| obj_idx < f.1.val.2) {
+                            self.store.mark_shared(obj);
+                        }
+                        let nv = self
+                            .store
+                            .set_object_field(obj.arena_slot().unwrap(), ku, val);
+                        self.push_val_prov(nv, obj_p)?;
+                        check_mem!();
                     }
-                    let slot = obj.arena_slot().unwrap();
-                    let updated = self.store.set_object_field(slot, key_u, val);
-                    self.push_val(updated)?;
-                    self.check_mem_budget(outputs, row_input)?;
                 }
                 Op::LoadLocal | Op::LoadUpLocal | Op::LoadGlobal => {
-                    let (v, check_taint) = match instr.op {
-                        Op::LoadLocal => {
-                            (self.get_local(self.cur_env, instr.reg_a), instr.flags != 0)
-                        }
+                    let (v, p) = match instr.op {
+                        Op::LoadLocal => self.get_local_prov(self.s.st.cur_env, instr.reg_a),
                         Op::LoadUpLocal => {
-                            let eid = self.env_up(instr.imm32 as usize);
-                            (self.get_local(eid, instr.reg_a), instr.flags != 0)
+                            self.get_local_prov(self.env_up(instr.imm32 as usize), instr.reg_a)
                         }
                         _ => (
-                            self.session
+                            self.s
                                 .globals
                                 .get(instr.imm32 as usize)
                                 .copied()
-                                .unwrap_or(ValueHandle::NULL),
-                            true,
+                                .unwrap_or(VH::NULL),
+                            self.next_prov(),
                         ),
                     };
                     self.store.mark_shared(v);
-                    if check_taint && self.path_mark_top != STACK_EMPTY {
-                        let m = &mut self.session.path_marks[self.path_mark_top as usize];
-                        m.tainted = v != m.cur_val;
-                    }
-                    self.push_val(v)?;
+                    self.push_val_prov(v, p)?;
                 }
                 Op::StoreLocal => {
-                    let v = self.pop_val();
-                    self.set_local(instr.reg_a, v);
+                    let (v, p) = self.pop_val_prov();
+                    self.set_local(instr.reg_a, v, p);
                 }
                 Op::MakeClosure => {
-                    self.closure_env_watermark = self
-                        .closure_env_watermark
-                        .max(self.session.envs.len() as u32);
-                    self.session.closure_args.push(ClosureVal {
-                        func_id: instr.imm32,
-                        env_id: self.cur_env,
-                    });
+                    let s = &mut self.s.st;
+                    s.closure_env_watermark = s.closure_env_watermark.max(s.envs.len() as u32);
+                    s.closure_args.push(ClosureVal(instr.imm32, s.cur_env));
                 }
                 Op::CallDef | Op::TailCallDef => {
-                    let arg_start = self
-                        .session
+                    let start = self
+                        .s
+                        .st
                         .closure_args
                         .len()
                         .saturating_sub(instr.reg_a as usize);
-                    let closures: Vec<ClosureVal> =
-                        self.session.closure_args.drain(arg_start..).collect();
+                    let cls = self.s.st.closure_args.drain(start..).collect();
                     let parent = self.env_up(instr.flags as usize);
-                    let ret_pc = (instr.op == Op::CallDef).then_some(pc + 1);
-                    pc = self.enter_func(instr.imm32 as usize, parent, closures, ret_pc)?;
+                    pc = self.enter_func(
+                        instr.imm32 as usize,
+                        parent,
+                        cls,
+                        (instr.op == Op::CallDef).then_some(pc + 1),
+                    )?;
                     continue;
                 }
                 Op::CallClosure => {
-                    let eid = self.env_up(instr.imm32 as usize);
-                    let cl = self.session.envs[eid as usize].closures[instr.reg_a as usize];
-                    pc =
-                        self.enter_func(cl.func_id as usize, cl.env_id, Vec::new(), Some(pc + 1))?;
+                    let cl = self.s.st.envs[self.env_up(instr.imm32 as usize) as usize].closures
+                        [instr.reg_a as usize];
+                    pc = self.enter_func(cl.0 as usize, cl.1, Vec::new(), Some(pc + 1))?;
                     continue;
                 }
                 Op::FuncRet => {
-                    if self.call_top == STACK_EMPTY {
-                        backtracking = true;
+                    let s = &mut self.s.st;
+                    if s.call_top == STACK_EMPTY {
+                        bt = true;
                         continue;
                     }
-                    let old_call_id = self.call_top;
-                    let old_env_id = self.cur_env;
-                    let old_acc_base = self.session.envs[old_env_id as usize].acc_base;
-                    let node = self.session.calls[old_call_id as usize];
-                    self.call_top = node.prev;
-                    self.cur_env = node.saved_env;
-                    pc = node.ret_pc;
-
-                    // Reclaim unpinned call, env, and acc_heap frames when no live fork/closure holds them.
-                    let (pin_calls, pin_envs, pin_acc) = self
-                        .session
+                    let (oc, oe) = (s.call_top, s.cur_env);
+                    let oab = s.envs[oe as usize].acc_base;
+                    let node = s.calls[oc as usize];
+                    (s.call_top, s.cur_env, pc) = (node.prev, node.saved_env, node.ret_pc);
+                    let (pc_p, pe_p, pa_p) = s
                         .forks
                         .last()
-                        .map_or((0, 0, 0), |f| (f.calls_len, f.envs_len, f.acc_heap_len));
-                    if old_call_id + 1 == self.session.calls.len() as u32
-                        && old_call_id >= pin_calls
-                    {
-                        self.session.calls.pop();
+                        .map_or((0, 0, 0), |f| (f.1.call.1, f.1.env.1, f.1.env.2));
+                    if oc + 1 == s.calls.len() as u32 && oc >= pc_p {
+                        s.calls.pop();
                     }
-                    if old_env_id + 1 == self.session.envs.len() as u32
-                        && old_env_id >= pin_envs
-                        && old_env_id >= self.closure_env_watermark
-                        && old_env_id > self.cur_env
+                    if oe + 1 == s.envs.len() as u32
+                        && oe >= pe_p
+                        && oe >= s.closure_env_watermark
+                        && oe > s.cur_env
                     {
-                        self.session.envs.pop();
-                        let new_acc_len = old_acc_base.max(pin_acc) as usize;
-                        if new_acc_len < self.session.acc_heap.len() {
-                            self.session.acc_heap.truncate(new_acc_len);
-                        }
+                        s.envs.pop();
+                        s.acc_heap.truncate(oab.max(pa_p) as usize);
                     }
                     continue;
                 }
                 Op::Format => {
-                    self.taint_path();
                     let v = self.pop_val();
-                    let fk = JqFormatKind::from_u32(instr.imm32).unwrap_or(JqFormatKind::Text);
-                    let out = try_or_throw!(eval_jq_format(fk, v, self.store));
-                    self.push_val(out)?;
-                    self.check_mem_budget(outputs, row_input)?;
+                    let work = core::cell::Cell::new(0usize);
+                    let lim =
+                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let res = eval_jq_format(
+                        JqFormatKind::from_u32(instr.imm32).unwrap_or(JqFormatKind::Text),
+                        v,
+                        self.store,
+                        lim,
+                    );
+                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    match res {
+                        Ok(out_h) => push_mem!(out_h),
+                        Err(m) => {
+                            pc = self.throw_or_cancel(m)?;
+                            continue;
+                        }
+                    }
                 }
                 Op::CallBuiltin => {
-                    let arity = instr.reg_a as usize;
-                    let bname = self
-                        .session
-                        .program
-                        .key_consts
-                        .get(instr.imm32 as usize)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    if !matches!(
-                        bname,
-                        "arrays"
-                            | "booleans"
-                            | "iterables"
-                            | "nulls"
-                            | "numbers"
-                            | "objects"
-                            | "scalars"
-                            | "strings"
-                            | "values"
-                            | "debug"
-                            | "stderr"
-                            | "input"
-                            | "inputs"
-                    ) {
-                        self.taint_path();
-                    }
-                    if bname == "input" && arity == 0 {
-                        let _ = self.pop_val();
-                        if self.input_cursor < self.hooks.extra_inputs.len() {
-                            let v = self.hooks.extra_inputs[self.input_cursor];
-                            self.input_cursor += 1;
-                            self.push_val(v)?;
-                            pc += 1;
-                            continue;
-                        }
-                        pc = self.throw_msg(String::from("break"))?;
+                    if let Some((npc, nbt)) =
+                        self.exec_builtin(pc, instr.reg_a as usize, instr.imm32)?
+                    {
+                        (pc, bt) = (npc, nbt);
                         continue;
                     }
-                    if bname == "inputs" && arity == 0 {
-                        let _ = self.pop_val();
-                        if self.input_cursor < self.hooks.extra_inputs.len() {
-                            let v = self.hooks.extra_inputs[self.input_cursor];
-                            self.input_cursor += 1;
-                            if self.input_cursor < self.hooks.extra_inputs.len() {
-                                self.push_fork(ForkKind::Inputs { pc })?;
-                            }
-                            self.push_val(v)?;
-                            pc += 1;
-                            continue;
-                        }
-                        backtracking = true;
-                        continue;
-                    }
-                    // Stack-allocated args for `arity <= 4` (0 heap allocs on hot builtins!).
-                    let mut stack_args = [ValueHandle::NULL; 4];
-                    let mut heap_args: Vec<ValueHandle> = Vec::new();
-                    let args_slice: &mut [ValueHandle] = if arity <= 4 {
-                        &mut stack_args[..arity]
-                    } else {
-                        heap_args.resize(arity, ValueHandle::NULL);
-                        &mut heap_args[..]
-                    };
-                    if bname == "range" {
-                        for i in (0..arity).rev() {
-                            args_slice[i] = self.pop_val();
-                        }
-                    } else {
-                        for slot in args_slice.iter_mut() {
-                            *slot = self.pop_val();
-                        }
-                    }
-                    let input = self.pop_val();
-                    if bname == "range" && (1..=3).contains(&arity) {
-                        let (from_h, to_h, by_h) = match arity {
-                            1 => (
-                                ValueHandle::from_i64(0),
-                                args_slice[0],
-                                ValueHandle::from_i64(1),
-                            ),
-                            2 => (args_slice[0], args_slice[1], ValueHandle::from_i64(1)),
-                            _ => (args_slice[0], args_slice[1], args_slice[2]),
-                        };
-                        if let (Some(fi), Some(ti), Some(bi)) =
-                            (from_h.as_i64(), to_h.as_i64(), by_h.as_i64())
-                        {
-                            if self.yield_range_int(pc, fi, ti, bi)? {
-                                pc += 1;
-                            } else {
-                                backtracking = true;
-                            }
-                            continue;
-                        }
-                        if matches!(by_h.tag(), ValueTag::Null | ValueTag::Absent) {
-                            backtracking = true;
-                            continue;
-                        }
-                        let ascending = match cmp_jq_checked(
-                            by_h,
-                            ValueHandle::from_i64(0),
-                            self.store,
-                            self.hooks.cancel,
-                        )
-                        .unwrap_or(core::cmp::Ordering::Equal)
-                        {
-                            core::cmp::Ordering::Greater => true,
-                            core::cmp::Ordering::Less => false,
-                            core::cmp::Ordering::Equal => {
-                                backtracking = true;
-                                continue;
-                            }
-                        };
-                        if !range_val_cond(from_h, to_h, ascending, self.store) {
-                            backtracking = true;
-                            continue;
-                        }
-                        self.push_fork(ForkKind::RangeVal {
-                            pc,
-                            cur: from_h,
-                            to: to_h,
-                            by: by_h,
-                            ascending,
-                        })?;
-                        self.push_val(from_h)?;
-                        pc += 1;
-                        continue;
-                    }
-                    let now_secs = self
-                        .hooks
-                        .clock
-                        .map_or(0.0, |c| (c.now_ns() as f64) / 1_000_000_000.0);
-                    let mut benv = BuiltinEnv {
-                        now_secs,
-                        module_meta: &self.session.program.module_meta,
-                        modulemeta_hook: self.hooks.modulemeta_hook,
-                        input_filename: self.hooks.input_filename.as_deref(),
-                        input_line_number: self.hooks.input_line_number,
-                        debug_out: &mut self.hooks.debug_out,
-                        cancel: self.hooks.cancel,
-                        uuid_counter: &mut self.session.uuid_counter,
-                        #[cfg(feature = "engine-peg")]
-                        regex_cache: &mut self.session.regex_cache,
-                        #[cfg(feature = "engine-peg")]
-                        regex_scratch: &mut self.session.regex_scratch,
-                    };
-                    match eval_native_builtin(bname, input, args_slice, self.store, &mut benv) {
-                        Ok(BuiltinOutcome::Value(v)) => {
-                            self.push_val(v)?;
-                            self.check_mem_budget(outputs, row_input)?;
-                        }
-                        Ok(BuiltinOutcome::Backtrack) => {
-                            backtracking = true;
-                            continue;
-                        }
-                        Err(msg) => {
-                            pc = self.throw_msg(msg)?;
-                            continue;
-                        }
-                    }
+                    check_mem!();
                 }
                 Op::Embed => {
-                    self.taint_path();
-                    let arg2 = if (instr.flags & EMBED_HAS_ARG2) != 0 {
-                        Some(self.pop_val())
-                    } else {
-                        None
-                    };
+                    let arg2 = ((instr.flags & EMBED_HAS_ARG2) != 0).then(|| self.pop_val());
                     let input = self.pop_val();
-                    let Some(spec) = self.session.program.embeds.get(instr.imm32 as usize) else {
-                        pc = self.throw_msg(String::from("invalid embed slot"))?;
-                        continue;
+                    let Some(spec) = self.prog.embeds.get(instr.imm32 as usize) else {
+                        throw!(String::from("invalid embed slot"));
                     };
                     let Some(hook) = self.hooks.embed_hook.as_deref_mut() else {
-                        pc = self.throw_msg(alloc::format!(
+                        throw!(alloc::format!(
                             "~{}{{...}} requires an EmbedRegistry/hook",
                             spec.lang
-                        ))?;
-                        continue;
+                        ));
                     };
-                    let vals = try_or_throw!(hook.eval_embed(spec, input, arg2, self.store));
+                    let vals = match hook.eval_embed(spec, input, arg2, self.store) {
+                        Ok(v) => v,
+                        Err(m) => {
+                            pc = self.throw_or_cancel(m)?;
+                            continue;
+                        }
+                    };
                     if vals.is_empty() {
-                        backtracking = true;
+                        bt = true;
                         continue;
                     }
                     let first = vals[0];
                     if vals.len() > 1 {
-                        self.push_fork(ForkKind::EmbedStream { pc, vals, idx: 1 })?;
+                        self.push_fork(ForkKind::EmbedStream(Box::new((pc, vals, 1))))?;
                     }
-                    self.push_val(first)?;
-                    self.check_mem_budget(outputs, row_input)?;
+                    push_mem!(first);
                 }
             }
             pc += 1;
@@ -2056,21 +2099,203 @@ impl JqVm<'_, '_, '_, '_> {
     }
 }
 
-fn extract_jq_label_id(val: ValueHandle, store: &VmStore<'_>) -> Option<u64> {
-    let slot = val.arena_slot()?;
-    let super::value::ArenaSlotKind::Object(obj) = &store.arena.slot(slot)?.kind else {
-        return None;
+#[inline]
+fn same_path_val(v: VH, prov: u32, cur_val: VH, cur_prov: u32) -> bool {
+    v == cur_val && (prov == cur_prov || matches!(v.tag(), VT::Null | VT::Bool))
+}
+
+#[inline]
+fn step_prov(base: u32, tgt: VH, key: VH, store: &mut VmStore<'_>) -> Option<u32> {
+    let key = unbox_primitive(key, store);
+    if let Some(s) = store.str_ref(&key) {
+        return Some(mix_prov_bytes(base, s.as_bytes()));
+    }
+    if let Some(f) = handle_as_f64(key, store) {
+        if f.is_nan() {
+            return None;
+        }
+        let mut idx = libm::floor(f) as i64;
+        if idx < 0 {
+            let len = if let Some((tid, nidx)) = tgt.as_tree_node() {
+                store
+                    .tape(tid)
+                    .and_then(|t| t.container_len(nidx))
+                    .map(|n| n as usize)
+            } else if let Some(slot) = tgt.arena_slot() {
+                match store.arena.slot(slot).map(|s| &s.kind) {
+                    Some(super::value::ArenaSlotKind::Array(v)) => Some(v.len()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(l) = len {
+                let adj = idx + l as i64;
+                if adj >= 0 && (adj as usize) < l {
+                    idx = adj;
+                }
+            }
+        }
+        return Some(mix_prov_i64(base, idx));
+    }
+    None
+}
+
+#[inline]
+fn classify_limit_error(msg: &str, cancel: Option<&dyn CancelToken>) -> Option<JqEvalError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) || msg == "cancelled" {
+        return Some(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
+    }
+    if msg.contains("exceeds memory limit") || msg.contains("memory limit exceeded") {
+        return Some(eval_err(JqEvalErrorKind::Memory, msg));
+    }
+    if msg.contains("work budget exceeded") || msg.contains("step budget exceeded") {
+        return Some(eval_err(JqEvalErrorKind::Budget, msg));
+    }
+    None
+}
+
+#[inline]
+fn make_limits<'a>(
+    cfg: JqRunConfig,
+    steps: u64,
+    cancel: Option<&'a dyn CancelToken>,
+    work_used: Option<&'a core::cell::Cell<usize>>,
+) -> EvalLimits<'a> {
+    EvalLimits {
+        max_mem_bytes: cfg.max_mem_bytes,
+        max_work: cfg
+            .max_steps
+            .saturating_sub(steps)
+            .min(MAX_BUILTIN_WORK as u64) as usize,
+        cancel,
+        work_used,
+    }
+}
+
+#[inline]
+fn try_fast_jq_binop(op: JqBinOp, lhs: VH, rhs: VH) -> Option<VH> {
+    use JqBinOp as B;
+    macro_rules! cmp_arms {
+        ($a:expr, $b:expr) => {
+            match op {
+                B::Lt => return Some(VH::from_bool($a < $b)),
+                B::Le => return Some(VH::from_bool($a <= $b)),
+                B::Gt => return Some(VH::from_bool($a > $b)),
+                B::Ge => return Some(VH::from_bool($a >= $b)),
+                B::Eq => return Some(VH::from_bool($a == $b)),
+                B::Ne => return Some(VH::from_bool($a != $b)),
+                _ => {}
+            }
+        };
+    }
+    if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
+        cmp_arms!(a, b);
+        return match op {
+            B::Add => a.checked_add(b),
+            B::Sub => a.checked_sub(b),
+            B::Mul => a.checked_mul(b),
+            _ => None,
+        }
+        .map(VH::from_i64);
+    }
+    let to_f = |h: VH| match h.tag() {
+        VT::Float => h.as_f64(),
+        VT::Int => h
+            .as_i64()
+            .filter(|n| n.unsigned_abs() <= (1u64 << 53))
+            .map(|n| n as f64),
+        _ => None,
     };
-    if obj.entries.len() != 1 || store.str_bytes(&obj.entries[0].0) != b"__jq" {
+    let (fa, fb) = (to_f(lhs)?, to_f(rhs)?);
+    if fa.is_nan() || fb.is_nan() {
         return None;
     }
-    let n = handle_as_f64(obj.entries[0].1, store)?;
+    cmp_arms!(fa, fb);
+    Some(VH::from_f64(match op {
+        B::Add => fa + fb,
+        B::Sub => fa - fb,
+        B::Mul => fa * fb,
+        _ => return None,
+    }))
+}
+
+#[inline]
+fn eval_bool_dialect(
+    val: VH,
+    logic: LogicMode,
+    store: &mut VmStore<'_>,
+    invert: bool,
+) -> Result<VH, String> {
+    if logic == LogicMode::Jq2vl {
+        return Ok(VH::from_bool(is_truthy(val, store) ^ invert));
+    }
+    let u = unbox_primitive(val, store);
+    match u.tag() {
+        VT::Bool => Ok(VH::from_bool(u.as_bool().unwrap_or(false) ^ invert)),
+        VT::Null | VT::Absent => Ok(if !invert {
+            VH::from_bool(false)
+        } else if logic == LogicMode::Sq4vl {
+            VH::from_bool(true)
+        } else {
+            VH::NULL
+        }),
+        _ => Err(String::from(if invert {
+            "not operand must be Bool or nullish"
+        } else {
+            "VM condition must be Bool or nullish"
+        })),
+    }
+}
+
+fn eval_set_field(
+    raw: VH,
+    kb: &[u8],
+    nv: VH,
+    omit: bool,
+    store: &mut VmStore<'_>,
+) -> Result<VH, String> {
+    let obj = unbox_primitive(raw, store);
+    let slot = match obj.tag() {
+        VT::ArenaObj => obj.arena_slot().unwrap(),
+        VT::VariantRef => promote_variant_object(obj, store)
+            .ok_or_else(|| String::from("cannot set field on non-object"))?,
+        VT::TreeNode => {
+            let (tid, nidx) = obj.as_tree_node().unwrap();
+            promote_tree_object_shallow(store, tid, nidx)
+                .ok_or_else(|| String::from("cannot set field on non-object"))?
+        }
+        VT::Null | VT::Absent => {
+            return Ok(if omit {
+                store.alloc_object(Vec::new())
+            } else {
+                let k = store.alloc_owned_str(kb);
+                store.alloc_object(vec![(k, nv)])
+            });
+        }
+        _ => return Err(String::from("cannot set field on non-object")),
+    };
+    Ok(if omit {
+        store.remove_object_field_bytes(slot, kb)
+    } else {
+        store.set_object_field_bytes(slot, kb, nv)
+    })
+}
+
+fn extract_jq_label_id(val: VH, store: &VmStore<'_>) -> Option<u64> {
+    let super::value::ArenaSlotKind::Object(o) = &store.arena.slot(val.arena_slot()?)?.kind else {
+        return None;
+    };
+    if o.entries.len() != 1 || store.str_bytes(&o.entries[0].0) != b"__jq" {
+        return None;
+    }
+    let n = handle_as_f64(o.entries[0].1, store)?;
     (n >= 0.0 && n.is_finite()).then_some(n as u64)
 }
 
-fn range_val_cond(cur: ValueHandle, to: ValueHandle, ascending: bool, store: &VmStore<'_>) -> bool {
+fn range_val_cond(cur: VH, to: VH, asc: bool, store: &VmStore<'_>) -> bool {
     if let (Some(cf), Some(tf)) = (handle_as_f64(cur, store), handle_as_f64(to, store)) {
-        return if ascending {
+        return if asc {
             cf.partial_cmp(&tf)
                 .is_none_or(|o| o == core::cmp::Ordering::Less)
         } else {
@@ -2078,7 +2303,7 @@ fn range_val_cond(cur: ValueHandle, to: ValueHandle, ascending: bool, store: &Vm
         };
     }
     let ord = cmp_jq_checked(cur, to, store, None).unwrap_or(core::cmp::Ordering::Equal);
-    if ascending {
+    if asc {
         ord == core::cmp::Ordering::Less
     } else {
         ord == core::cmp::Ordering::Greater
@@ -2087,6 +2312,7 @@ fn range_val_cond(cur: ValueHandle, to: ValueHandle, ascending: bool, store: &Vm
 
 #[cfg(test)]
 mod tests {
+    use super::super::jq::handle_to_json;
     use super::*;
     use crate::ir::{EvalDialect, Instr};
     use crate::model::columnar::ScalarValue;
@@ -2109,7 +2335,6 @@ mod tests {
 
     #[test]
     fn cow_shared_propagation_and_100k_reduce_linear() {
-        // 1. `[[1]] | (.[0] + [2]), .[0]` -> `[1,2]`, `[1]` (COW shared propagation!)
         let prog1 = JqProgram::new(
             vec![
                 Instr::new(Op::LoadInput, 0),
@@ -2134,20 +2359,16 @@ mod tests {
         let inner = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         let outer = store.alloc_array(vec![inner]);
         let (o1, r1) = run_prog(&prog1, outer, &mut store, JqRunConfig::default());
-        assert!(r1.error.is_none());
-        assert_eq!(o1, vec!["[1,2]", "[1]"]);
+        assert!(r1.error.is_none() && o1 == vec!["[1,2]", "[1]"]);
 
-        // 2. `[{"a":1}] | (.[0] + {"b":2}), .[0]` -> `{"a":1,"b":2}`, `{"a":1}`
         let mut p2 = prog1.clone();
         p2.consts[1] = ScalarValue::Struct(vec![("b".into(), ScalarValue::Int64(2))]);
         let k_a = store.alloc_owned_str(b"a");
         let obj = store.alloc_object(vec![(k_a, ValueHandle::from_i64(1))]);
         let outer_obj = store.alloc_array(vec![obj]);
         let (o2, r2) = run_prog(&p2, outer_obj, &mut store, JqRunConfig::default());
-        assert!(r2.error.is_none());
-        assert_eq!(o2, vec![r#"{"a":1,"b":2}"#, r#"{"a":1}"#]);
+        assert!(r2.error.is_none() && o2 == vec![r#"{"a":1,"b":2}"#, r#"{"a":1}"#]);
 
-        // 3. `[[1]] | ., (.[0] + [2])` -> `[[1]]`, `[1,2]`
         let prog3 = JqProgram::new(
             vec![
                 Instr::new(Op::LoadInput, 0),
@@ -2166,10 +2387,8 @@ mod tests {
         let inner3 = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         let outer3 = store.alloc_array(vec![inner3]);
         let (o3, r3) = run_prog(&prog3, outer3, &mut store, JqRunConfig::default());
-        assert!(r3.error.is_none());
-        assert_eq!(o3, vec!["[[1]]", "[1,2]"]);
+        assert!(r3.error.is_none() && o3 == vec!["[[1]]", "[1,2]"]);
 
-        // 4. 100k appends across 7 buckets using `array_extend` / `set_object_field`: O(N) & < 4 MiB.
         let mut store2 = VmStore::new(b"");
         let keys: Vec<ValueHandle> = (0..7)
             .map(|i| store2.alloc_owned_str(alloc::format!("{i}").as_bytes()))
@@ -2185,11 +2404,7 @@ mod tests {
             let next = store2.array_extend(cur.arena_slot().unwrap(), &[ValueHandle::from_i64(i)]);
             map = store2.set_object_field(map.arena_slot().unwrap(), k, next);
         }
-        assert!(
-            store2.estimated_owned_bytes() < 4 * 1024 * 1024,
-            "100k bucket appends used {} bytes (expected <4 MiB)",
-            store2.estimated_owned_bytes()
-        );
+        assert!(store2.estimated_owned_bytes() < 4 * 1024 * 1024);
         let lens: Vec<usize> = keys
             .iter()
             .map(|&k| {
@@ -2228,8 +2443,7 @@ mod tests {
             &mut store,
             JqRunConfig::default(),
         );
-        assert!(rb.error.is_none() && !rb.halted);
-        assert_eq!(ob, vec![r#"{"__jq":0}"#]);
+        assert!(rb.error.is_none() && !rb.halted && ob == vec![r#"{"__jq":0}"#]);
 
         let prog_halt = JqProgram::new(
             vec![
@@ -2253,7 +2467,6 @@ mod tests {
 
     #[test]
     fn try_end_flags_2_disarms_destructure_alt_try() {
-        // Program: TryBegin(alt, handler=5) -> TryEnd(flags=2) -> Throw("boom") -> Ret -> handler: PushConst(99) -> Ret
         let prog = JqProgram::new(
             vec![
                 Instr::with_flags(Op::TryBegin, 2, 0, 4),
@@ -2276,16 +2489,12 @@ mod tests {
             JqRunConfig::default(),
             &mut hooks,
         );
-        // Because `TryEnd(flags=2)` disarmed the destructure-alt Try, "boom" escapes uncaught!
-        assert!(out.outputs.is_empty());
-        assert_eq!(out.error.unwrap().message, "boom");
+        assert!(out.outputs.is_empty() && out.error.unwrap().message == "boom");
     }
 
     #[test]
     fn memory_and_dag_bombs_and_delpaths_slice_nested() {
         let mut store = VmStore::new(b"");
-
-        // 1. Exponential array doubling hits `JqEvalErrorKind::Memory` cleanly via live_bytes.
         let mut prog_oom = JqProgram::new(
             vec![
                 Instr::new(Op::PushConst, 0),
@@ -2323,7 +2532,6 @@ mod tests {
             Some(&JqEvalErrorKind::Memory)
         );
 
-        // 2. DAG flatten bomb hits budget cleanly without hanging.
         let mut dag = store.alloc_array(vec![ValueHandle::from_i64(1)]);
         for _ in 0..30 {
             dag = store.alloc_array(vec![dag, dag]);
@@ -2339,10 +2547,13 @@ mod tests {
             vec![String::from("_flatten")],
             EvalDialect::Jq2vl,
         );
-        let (_, r_flat) = run_prog(&prog_flat, dag, &mut store, JqRunConfig::default());
-        assert!(r_flat.error.is_some());
+        assert!(
+            run_prog(&prog_flat, dag, &mut store, JqRunConfig::default())
+                .1
+                .error
+                .is_some()
+        );
 
-        // 3. BigInt limb cap prevents hang on repeated squaring.
         let mut bi = BigIntVal::parse_decimal_ascii("1000000000000000000000").unwrap();
         let mut hit_cap = false;
         for _ in 0..25 {
@@ -2356,12 +2567,15 @@ mod tests {
         }
         assert!(hit_cap);
 
-        // 4. Nested path inside slice rejected in `eval_delpaths`.
-        let a1 = store.alloc_array(vec![ValueHandle::from_i64(1)]);
-        let a2 = store.alloc_array(vec![ValueHandle::from_i64(2)]);
+        let (a1, a2) = (
+            store.alloc_array(vec![ValueHandle::from_i64(1)]),
+            store.alloc_array(vec![ValueHandle::from_i64(2)]),
+        );
         let tgt = store.alloc_array(vec![a1, a2]);
-        let ks = store.alloc_owned_str(b"start");
-        let ke = store.alloc_owned_str(b"end");
+        let (ks, ke) = (
+            store.alloc_owned_str(b"start"),
+            store.alloc_owned_str(b"end"),
+        );
         let slice = store.alloc_object(vec![
             (ks, ValueHandle::from_i64(0)),
             (ke, ValueHandle::from_i64(2)),
@@ -2377,8 +2591,6 @@ mod tests {
     #[test]
     fn path_taint_time_regex_and_session_reuse() {
         let mut store = VmStore::new(b"");
-
-        // 1. Path taint on identity-returning value ops.
         for (bname, input) in [
             ("ascii_downcase", store.alloc_owned_str(b"a")),
             ("floor", ValueHandle::from_i64(1)),
@@ -2395,11 +2607,13 @@ mod tests {
                 vec![String::from(bname)],
                 EvalDialect::Jq2vl,
             );
-            let (_, r) = run_prog(&prog, input, &mut store, JqRunConfig::default());
-            assert!(r.error.is_some(), "path({bname}) must error");
+            assert!(
+                run_prog(&prog, input, &mut store, JqRunConfig::default())
+                    .1
+                    .error
+                    .is_some()
+            );
         }
-
-        // 2. Time fixes: extreme `strftime("%s")` no panic, `strptime("%T")` & `fromrfc3339` validation.
         let fmt_s = store.alloc_owned_str(b"%s");
         assert!(
             super::super::jq_time::eval_strftime(
@@ -2410,8 +2624,10 @@ mod tests {
             )
             .is_ok()
         );
-        let bad_t = store.alloc_owned_str(b"25:00:00");
-        let fmt_t = store.alloc_owned_str(b"%T");
+        let (bad_t, fmt_t) = (
+            store.alloc_owned_str(b"25:00:00"),
+            store.alloc_owned_str(b"%T"),
+        );
         assert!(super::super::jq_time::eval_strptime(bad_t, fmt_t, &mut store).is_err());
         let bad_feb = store.alloc_owned_str(b"2024-02-31T00:00:00Z");
         assert!(super::super::jq_time::eval_fromrfc3339(bad_feb, &mut store).is_err());
@@ -2421,7 +2637,6 @@ mod tests {
             ValueHandle::from_i64(1_709_164_800)
         );
 
-        // 3. Regex fixes + `JqSession` regex cache reuse across rows.
         #[cfg(feature = "engine-peg")]
         {
             let make_match_prog = |pat: &str, flags: &str, is_test: bool| {
@@ -2462,7 +2677,6 @@ mod tests {
                     vec![exp]
                 );
             }
-
             let prog = make_match_prog("^foo[0-9]+$", "", true);
             let mut session = JqSession::new(&prog);
             let mut hooks = JqRuntimeHooks::default();
@@ -2474,11 +2688,16 @@ mod tests {
             ] {
                 let h = store.alloc_owned_str(row.as_bytes());
                 let res = session.eval_row(h, &mut store, JqRunConfig::default(), &mut hooks);
-                assert!(res.error.is_none() && !res.halted);
-                assert_eq!(handle_to_json(res.outputs[0], &store), exp);
+                assert!(
+                    res.error.is_none()
+                        && !res.halted
+                        && handle_to_json(res.outputs[0], &store) == exp
+                );
             }
-            assert_eq!(session.regex_cache.misses(), 1);
-            assert_eq!(session.regex_cache.hits(), 3);
+            assert_eq!(
+                (session.regex_cache.misses(), session.regex_cache.hits()),
+                (1, 3)
+            );
         }
     }
 
@@ -2489,7 +2708,6 @@ mod tests {
         use crate::model::columnar::{
             BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView, VectorBatch,
         };
-
         let mut batch = VectorBatch {
             columns: vec![ColumnVector::new(
                 LogicalType::Binary,
@@ -2507,8 +2725,8 @@ mod tests {
         };
         let pred = Expr::Binary {
             op: BinaryOp::Eq,
-            lhs: alloc::boxed::Box::new(Expr::Col(0)),
-            rhs: alloc::boxed::Box::new(Expr::Lit(ScalarValue::Utf8(String::from("abc")))),
+            lhs: Box::new(Expr::Col(0)),
+            rhs: Box::new(Expr::Lit(ScalarValue::Utf8(String::from("abc")))),
         };
         let mut scratch = Vec::new();
         apply_filter(&mut batch, &pred, EvalDialect::Jq2vl, &mut scratch).unwrap();

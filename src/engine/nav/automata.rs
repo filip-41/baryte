@@ -18,14 +18,18 @@ pub(crate) const MAX_INTERVAL_STEPS: usize = 32;
 pub(crate) const MAX_BITPAR_STEPS: usize = 64;
 
 /// 1. Interval-Frontier ASTA: pure descendant chain using `k` `u32` registers and 0 heap.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_interval_descendant_chain<F>(
     idx: &TapeIndex<'_, '_>,
     root_start: u32,
     root_end: u32,
     k: usize,
+    steps: &mut usize,
+    max_steps: usize,
     mut matches_step: F,
     out: &mut Vec<u32>,
-) where
+) -> Result<(), NavError>
+where
     F: FnMut(usize, u32) -> bool,
 {
     debug_assert!((1..=MAX_INTERVAL_STEPS).contains(&k));
@@ -39,6 +43,10 @@ pub(crate) fn eval_interval_descendant_chain<F>(
         .take(end)
         .skip((root_start as usize).min(end))
     {
+        *steps += 1;
+        if *steps > max_steps {
+            return Err(NavError::StepLimitExceeded);
+        }
         if node.role() == Some(NodeRole::Key) || node.kind() == Some(NodeKind::Attr) {
             continue;
         }
@@ -53,23 +61,28 @@ pub(crate) fn eval_interval_descendant_chain<F>(
             }
         }
     }
+    Ok(())
 }
 
 /// 2. Bit-Parallel ASTA: mixed `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bit_parallel_chain<F>(
     idx: &TapeIndex<'_, '_>,
     root: u32,
     axes: &[NavAxis],
+    steps: &mut usize,
+    max_steps: usize,
     mut matches_step: F,
     out: &mut Vec<u32>,
-) where
+) -> Result<(), NavError>
+where
     F: FnMut(usize, u32) -> bool,
 {
     let k = axes.len();
     debug_assert!((1..=MAX_BITPAR_STEPS).contains(&k));
     let nodes = idx.tape().nodes();
     if (root as usize) >= nodes.len() {
-        return;
+        return Ok(());
     }
     let root_end = idx.node_end(root) as usize;
     let mut is_desc = 0u64;
@@ -82,6 +95,10 @@ pub(crate) fn eval_bit_parallel_chain<F>(
     let (mut child_m, mut desc_m) = (if (is_desc & 1) == 0 { 1u64 } else { 0 }, is_desc & 1);
     let mut i = idx.first_content(root) as usize;
     while i < root_end {
+        *steps += 1;
+        if *steps > max_steps {
+            return Err(NavError::StepLimitExceeded);
+        }
         while let Some(&(end, pc, pd)) = stack.last() {
             if i >= end {
                 child_m = pc;
@@ -131,6 +148,7 @@ pub(crate) fn eval_bit_parallel_chain<F>(
             i += 1;
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]

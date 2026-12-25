@@ -28,15 +28,9 @@ impl ValidityBitmap {
     /// Creates a bitmap of length `len` with every row marked valid (`1`).
     #[must_use]
     pub fn all_valid(len: usize) -> Self {
-        let n_words = len.div_ceil(64);
-        let mut words = vec![u64::MAX; n_words];
-        let rem = len & 63;
-        if rem != 0
-            && let Some(last) = words.last_mut()
-        {
-            *last = (1u64 << rem) - 1;
-        }
-        Self { words, len }
+        let mut bm = Self::with_capacity(len);
+        bm.clear_and_resize(len, true);
+        bm
     }
 
     /// Creates a bitmap of length `len` with every row marked null (`0`).
@@ -85,11 +79,15 @@ impl ValidityBitmap {
         self.len == 0
     }
 
-    /// Returns the underlying LSB-ordered 64-bit words.
-    #[inline]
-    #[must_use]
-    pub fn words(&self) -> &[u64] {
-        &self.words
+    crate::model::ref_getters! {
+        /// Returns the underlying LSB-ordered 64-bit words.
+        fn words -> &[u64] = |s| &s.words;
+        /// Counts the total number of valid (`1`) rows in this bitmap.
+        fn count_valid -> usize = |s| s.words.iter().map(|w| w.count_ones() as usize).sum();
+        /// Counts the total number of null (`0`) rows in this bitmap.
+        fn count_nulls -> usize = |s| s.len - s.count_valid();
+        /// Returns `true` if every row in `0..self.len()` is valid.
+        fn all_are_valid -> bool = |s| s.count_valid() == s.len;
     }
 
     /// Returns `true` if row `idx` is valid (`1`), or `false` if null (`0`).
@@ -158,27 +156,6 @@ impl ValidityBitmap {
         self.len += 1;
     }
 
-    /// Counts the total number of valid (`1`) rows in this bitmap.
-    #[inline]
-    #[must_use]
-    pub fn count_valid(&self) -> usize {
-        self.words.iter().map(|w| w.count_ones() as usize).sum()
-    }
-
-    /// Counts the total number of null (`0`) rows in this bitmap.
-    #[inline]
-    #[must_use]
-    pub fn count_nulls(&self) -> usize {
-        self.len - self.count_valid()
-    }
-
-    /// Returns `true` if every row in `0..self.len()` is valid.
-    #[inline]
-    #[must_use]
-    pub fn all_are_valid(&self) -> bool {
-        self.count_valid() == self.len
-    }
-
     /// Resets the bitmap length to `0` while retaining allocated word capacity.
     #[inline]
     pub fn clear(&mut self) {
@@ -200,6 +177,23 @@ impl ValidityBitmap {
             *last = (1u64 << rem) - 1;
         }
         self.len = len;
+    }
+
+    /// Builds a validity bitmap from a byte slice (`valid_when_nonzero` chooses `x != 0` vs `x == 0`),
+    /// returning `None` when every row is valid.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_byte_flags(flags: &[u8], valid_when_nonzero: bool) -> Option<Self> {
+        let is_ok = |b: u8| (b != 0) == valid_when_nonzero;
+        if flags.iter().all(|&b| is_ok(b)) {
+            return None;
+        }
+        let mut bm = Self::with_capacity(flags.len());
+        for &b in flags {
+            bm.push(is_ok(b));
+        }
+        Some(bm)
     }
 
     /// Produces a new bitmap containing the validity bits at the row indices in `sel`.

@@ -21,421 +21,261 @@ pub struct SymId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExprId(pub u32);
 
-/// Scalar built-in function identifier evaluated directly by the shared `engine::stdlib`
-/// dispatch table across SQL, `jq`, and `sq`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u16)]
-pub enum BuiltinId {
-    // -- Strings --
-    /// Character length for UTF-8 strings or byte length for binary columns (`Int64`).
-    StrLen = 0,
-    /// Unicode lowercase conversion for UTF-8 strings (`Utf8`).
-    Lower = 1,
-    /// Unicode uppercase conversion for UTF-8 strings (`Utf8`).
-    Upper = 2,
-    /// Numeric absolute value preserving input numeric type.
-    Abs = 3,
-    /// First non-null, non-absent argument per row.
-    Coalesce = 4,
-    /// Byte length of UTF-8 or binary value (`Int64`).
-    OctetLen = 5,
-    /// Trim whitespace or specified characters from both ends (`Utf8`).
-    Trim = 6,
-    /// Trim whitespace or specified characters from the left (`Utf8`).
-    LTrim = 7,
-    /// Trim whitespace or specified characters from the right (`Utf8`).
-    RTrim = 8,
-    /// Substring extraction (`substr(s, start[, len])`, dialect 1-based/0-based) (`Utf8`).
-    Substr = 9,
-    /// Replace all occurrences of a substring (`replace(s, from, to)`) (`Utf8`).
-    Replace = 10,
-    /// Split string by delimiter and return 1-based part (`split_part(s, delim, idx)`) (`Utf8`).
-    SplitPart = 11,
-    /// Split string by delimiter into a list of strings (`string_split(s, delim)`) (`List(Utf8)`).
-    StringSplit = 12,
-    /// Concatenate arguments skipping nulls (`concat(a, b, ...)`) (`Utf8`).
-    Concat = 13,
-    /// Concatenate non-null arguments with separator (`concat_ws(sep, a, b, ...)`) (`Utf8`).
-    ConcatWs = 14,
-    /// 1-based character position of needle in haystack (`instr`/`strpos`, `0` if absent) (`Int64`).
-    Instr = 15,
-    /// Prefix test (`starts_with(s, prefix)`) (`Bool`).
-    StartsWith = 16,
-    /// Suffix test (`ends_with(s, suffix)`) (`Bool`).
-    EndsWith = 17,
-    /// Substring membership test (`contains(s, needle)`) (`Bool`).
-    Contains = 18,
-    /// Leftmost `n` characters (`left(s, n)`) (`Utf8`).
-    Left = 19,
-    /// Rightmost `n` characters (`right(s, n)`) (`Utf8`).
-    Right = 20,
-    /// Left-pad string to width (`lpad(s, width[, pad])`) (`Utf8`).
-    LPad = 21,
-    /// Right-pad string to width (`rpad(s, width[, pad])`) (`Utf8`).
-    RPad = 22,
-    /// Reverse Unicode scalar values (`reverse(s)`) (`Utf8`).
-    Reverse = 23,
-    /// Repeat string `n` times (`repeat(s, n)`) (`Utf8`).
-    Repeat = 24,
-    /// SQL `LIKE` pattern match (`like(s, pat[, escape])`) (`Bool`).
-    Like = 25,
-    /// Case-insensitive SQL `ILIKE` pattern match (`ilike(s, pat[, escape])`) (`Bool`).
-    ILike = 26,
-    /// SQL `SIMILAR TO` pattern match (`similar_to(s, pat[, escape])`) (`Bool`).
-    SimilarTo = 27,
-
-    // -- Math (`libm`) --
-    /// Ceiling (`Float64`).
-    Ceil = 28,
-    /// Floor (`Float64`).
-    Floor = 29,
-    /// Round half away from zero (`round(x[, digits])`) (`Float64`).
-    Round = 30,
-    /// Truncate toward zero (`trunc(x[, digits])`) (`Float64`).
-    Trunc = 31,
-    /// Square root (`Float64`).
-    Sqrt = 32,
-    /// Cube root (`Float64`).
-    Cbrt = 33,
-    /// Exponentiation (`pow(x, y)`) (`Float64`).
-    Pow = 34,
-    /// Natural exponential `e^x` (`Float64`).
-    Exp = 35,
-    /// Base-2 exponential `2^x` (`Float64`).
-    Exp2 = 36,
-    /// Natural logarithm (`Float64`).
-    Ln = 37,
-    /// Base-10 logarithm (`Float64`).
-    Log10 = 38,
-    /// Base-2 logarithm (`Float64`).
-    Log2 = 39,
-    /// Sine (`Float64`).
-    Sin = 40,
-    /// Cosine (`Float64`).
-    Cos = 41,
-    /// Tangent (`Float64`).
-    Tan = 42,
-    /// Arcsine (`Float64`).
-    Asin = 43,
-    /// Arccosine (`Float64`).
-    Acos = 44,
-    /// Arctangent (`Float64`).
-    Atan = 45,
-    /// Two-argument arctangent (`atan2(y, x)`) (`Float64`).
-    Atan2 = 46,
-    /// Hyperbolic sine (`Float64`).
-    Sinh = 47,
-    /// Hyperbolic cosine (`Float64`).
-    Cosh = 48,
-    /// Hyperbolic tangent (`Float64`).
-    Tanh = 49,
-    /// Euclidean hypotenuse `sqrt(x^2 + y^2)` (`Float64`).
-    Hypot = 50,
-    /// Sign of number (`-1`, `0`, `1`) (`Int64` or `Float64`).
-    Sign = 51,
-    /// Floating-point/integer modulo (`mod(x, y)`).
-    Mod = 52,
-    /// Mathematical constant pi (`Float64`).
-    Pi = 53,
-    /// NaN predicate (`isnan(x)`) (`Bool`).
-    IsNan = 54,
-    /// Infinity predicate (`isinfinite(x)`) (`Bool`).
-    IsInfinite = 55,
-    /// Error function (`erf(x)`) (`Float64`).
-    Erf = 56,
-    /// Complementary error function (`erfc(x)`) (`Float64`).
-    Erfc = 57,
-    /// Log-gamma function (`lgamma(x)`) (`Float64`).
-    Lgamma = 58,
-    /// Bessel function of the first kind order 0 (`j0(x)`) (`Float64`).
-    J0 = 59,
-    /// Bessel function of the first kind order 1 (`j1(x)`) (`Float64`).
-    J1 = 60,
-    /// Bessel function of the first kind order `n` (`jn(n, x)`) (`Float64`).
-    Jn = 61,
-    /// Bessel function of the second kind order 0 (`y0(x)`) (`Float64`).
-    Y0 = 62,
-    /// Bessel function of the second kind order 1 (`y1(x)`) (`Float64`).
-    Y1 = 63,
-    /// Bessel function of the second kind order `n` (`yn(n, x)`) (`Float64`).
-    Yn = 64,
-
-    // -- UTC Civil Date/Time --
-    /// Parse ISO-8601 `YYYY-MM-DD` into [`LogicalType::Date32`].
-    ParseDate = 65,
-    /// Parse ISO-8601 timestamp into UTC microsecond [`LogicalType::Timestamp64`].
-    ParseTimestamp = 66,
-    /// Format a `Date32` or `Timestamp64` using glibc-consistent `strftime` specifiers (`Utf8`).
-    Strftime = 67,
-    /// Parse a string into UTC microsecond `Timestamp64` using `strptime` specifiers.
-    Strptime = 68,
-    /// Extract a date/time field (`extract(part, ts)`) (`Int64` or `Float64` for `epoch`).
-    Extract = 69,
-    /// Truncate a `Date32` or `Timestamp64` to unit (`date_trunc(part, ts)`).
-    DateTrunc = 70,
-    /// Add an interval or `(unit, count)` to a `Date32`/`Timestamp64` (`date_add`).
-    DateAdd = 71,
-    /// Signed difference in `unit` between two dates/timestamps (`date_diff(unit, start, end)`) (`Int64`).
-    DateDiff = 72,
-    /// Convert Unix epoch seconds (`f64`/`i64`) to UTC microsecond `Timestamp64`.
-    ToTimestamp = 73,
-    /// Construct a `Date32` from `(year, month, day)`.
-    MakeDate = 74,
-    /// Construct a UTC microsecond `Timestamp64` from `(year, month, day, hour, minute, second)`.
-    MakeTimestamp = 75,
-    /// Add a [`FrameInterval`] to a date or timestamp.
-    IntervalAdd = 76,
-    /// Subtract a [`FrameInterval`] from a date or timestamp.
-    IntervalSub = 77,
-
-    // -- Encodings & Digests --
-    /// Hex-encode bytes/UTF-8 to lowercase hex (`Utf8`).
-    ToHex = 78,
-    /// Decode hex string to bytes (`Binary`).
-    FromHex = 79,
-    /// Standard Base64 encode (`Utf8`).
-    Base64Encode = 80,
-    /// Standard Base64 decode (`Binary`).
-    Base64Decode = 81,
-    /// URL-safe Base64 encode (`Utf8`).
-    Base64UrlEncode = 82,
-    /// URL-safe Base64 decode (`Binary`).
-    Base64UrlDecode = 83,
-    /// RFC 3986 percent-encoding (`Utf8`).
-    UrlEncode = 84,
-    /// RFC 3986 percent-decoding (`Utf8`).
-    UrlDecode = 85,
-    /// HTML entity escaping (`&`, `<`, `>`, `"`, `'`) (`Utf8`).
-    HtmlEscape = 86,
-    /// SHA-256 lowercase hex digest (`Utf8`).
-    Sha256 = 87,
-    /// MD5 lowercase hex digest (`Utf8`).
-    Md5 = 88,
-    /// FNV-1a 64-bit hash (`UInt64`).
-    Fnv1a64 = 89,
-
-    // -- Conditional / Type / Stats --
-    /// Return `NULL` when `a == b`, otherwise `a` (`nullif(a, b)`).
-    NullIf = 90,
-    /// Return `b` when `a` is null/absent, otherwise `a` (`ifnull(a, b)`).
-    IfNull = 91,
-    /// SQL/engine runtime type name string (`typeof(x)`) (`Utf8`).
-    TypeOf = 92,
-    /// Greatest non-null value across arguments (`greatest(a, b, ...)`).
-    Greatest = 93,
-    /// Least non-null value across arguments (`least(a, b, ...)`).
-    Least = 94,
-    /// Strict null-propagating string concatenation (`a || b || ...`) (`Utf8`).
-    ConcatStrict = 95,
-}
-
-impl BuiltinId {
-    /// Total number of registered built-in functions.
-    pub const COUNT: usize = 96;
-
-    /// Resolves a case-insensitive function name (including standard SQL aliases) to a [`BuiltinId`].
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        let mut buf = [0u8; 32];
-        if name.len() > buf.len() {
-            return None;
+macro_rules! define_builtins {
+    (
+        $(
+            $(#[doc = $doc:literal])+
+            $var:ident = $id:literal => $ret:tt : [$($alias:literal),* $(,)?]
+        ),* $(,)?
+    ) => {
+        /// Scalar built-in function identifier evaluated directly by the shared `engine::stdlib`
+        /// dispatch table across SQL, `jq`, and `sq`.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u16)]
+        pub enum BuiltinId {
+            $(
+                $(#[doc = $doc])+
+                $var = $id,
+            )*
         }
-        for (i, b) in name.bytes().enumerate() {
-            buf[i] = b.to_ascii_lowercase();
-        }
-        let lower = core::str::from_utf8(&buf[..name.len()]).ok()?;
-        Some(match lower {
-            "length" | "char_length" | "character_length" | "strlen" => Self::StrLen,
-            "octet_length" | "byte_length" => Self::OctetLen,
-            "lower" | "lcase" => Self::Lower,
-            "upper" | "ucase" => Self::Upper,
-            "trim" | "btrim" => Self::Trim,
-            "ltrim" => Self::LTrim,
-            "rtrim" => Self::RTrim,
-            "substr" | "substring" => Self::Substr,
-            "replace" => Self::Replace,
-            "split_part" => Self::SplitPart,
-            "string_split" | "str_split" => Self::StringSplit,
-            "concat" => Self::Concat,
-            "concat_ws" => Self::ConcatWs,
-            "instr" | "strpos" => Self::Instr,
-            "starts_with" | "prefix" => Self::StartsWith,
-            "ends_with" | "suffix" => Self::EndsWith,
-            "contains" => Self::Contains,
-            "left" => Self::Left,
-            "right" => Self::Right,
-            "lpad" => Self::LPad,
-            "rpad" => Self::RPad,
-            "reverse" => Self::Reverse,
-            "repeat" => Self::Repeat,
-            "like" => Self::Like,
-            "ilike" => Self::ILike,
-            "similar_to" => Self::SimilarTo,
-            "abs" => Self::Abs,
-            "ceil" | "ceiling" => Self::Ceil,
-            "floor" => Self::Floor,
-            "round" => Self::Round,
-            "trunc" | "truncate" => Self::Trunc,
-            "sqrt" => Self::Sqrt,
-            "cbrt" => Self::Cbrt,
-            "pow" | "power" => Self::Pow,
-            "exp" => Self::Exp,
-            "exp2" => Self::Exp2,
-            "ln" => Self::Ln,
-            "log10" | "log" => Self::Log10,
-            "log2" => Self::Log2,
-            "sin" => Self::Sin,
-            "cos" => Self::Cos,
-            "tan" => Self::Tan,
-            "asin" => Self::Asin,
-            "acos" => Self::Acos,
-            "atan" => Self::Atan,
-            "atan2" => Self::Atan2,
-            "sinh" => Self::Sinh,
-            "cosh" => Self::Cosh,
-            "tanh" => Self::Tanh,
-            "hypot" => Self::Hypot,
-            "sign" => Self::Sign,
-            "mod" => Self::Mod,
-            "pi" => Self::Pi,
-            "isnan" => Self::IsNan,
-            "isinfinite" | "isinf" => Self::IsInfinite,
-            "erf" => Self::Erf,
-            "erfc" => Self::Erfc,
-            "lgamma" => Self::Lgamma,
-            "j0" => Self::J0,
-            "j1" => Self::J1,
-            "jn" => Self::Jn,
-            "y0" => Self::Y0,
-            "y1" => Self::Y1,
-            "yn" => Self::Yn,
-            "parse_date" | "date" => Self::ParseDate,
-            "parse_timestamp" | "timestamp" => Self::ParseTimestamp,
-            "strftime" => Self::Strftime,
-            "strptime" => Self::Strptime,
-            "extract" | "date_part" => Self::Extract,
-            "date_trunc" => Self::DateTrunc,
-            "date_add" => Self::DateAdd,
-            "date_diff" | "datediff" => Self::DateDiff,
-            "to_timestamp" => Self::ToTimestamp,
-            "make_date" => Self::MakeDate,
-            "make_timestamp" => Self::MakeTimestamp,
-            "to_hex" | "hex" => Self::ToHex,
-            "from_hex" | "unhex" => Self::FromHex,
-            "base64_encode" | "base64" | "to_base64" => Self::Base64Encode,
-            "base64_decode" | "from_base64" => Self::Base64Decode,
-            "base64url_encode" => Self::Base64UrlEncode,
-            "base64url_decode" => Self::Base64UrlDecode,
-            "url_encode" => Self::UrlEncode,
-            "url_decode" => Self::UrlDecode,
-            "html_escape" => Self::HtmlEscape,
-            "sha256" => Self::Sha256,
-            "md5" => Self::Md5,
-            "fnv1a64" => Self::Fnv1a64,
-            "coalesce" => Self::Coalesce,
-            "nullif" => Self::NullIf,
-            "ifnull" | "nvl" => Self::IfNull,
-            "typeof" => Self::TypeOf,
-            "greatest" => Self::Greatest,
-            "least" => Self::Least,
-            _ => return None,
-        })
-    }
 
-    /// Returns the fixed output [`LogicalType`] when independent of input argument types.
-    #[must_use]
-    pub fn fixed_return_type(self) -> Option<LogicalType> {
-        use crate::model::columnar::TimeUnit;
-        Some(match self {
-            Self::StrLen | Self::OctetLen | Self::Instr | Self::DateDiff => LogicalType::Int64,
-            Self::Lower
-            | Self::Upper
-            | Self::Trim
-            | Self::LTrim
-            | Self::RTrim
-            | Self::Substr
-            | Self::Replace
-            | Self::SplitPart
-            | Self::Concat
-            | Self::ConcatWs
-            | Self::ConcatStrict
-            | Self::Left
-            | Self::Right
-            | Self::LPad
-            | Self::RPad
-            | Self::Reverse
-            | Self::Repeat
-            | Self::Strftime
-            | Self::ToHex
-            | Self::Base64Encode
-            | Self::Base64UrlEncode
-            | Self::UrlEncode
-            | Self::UrlDecode
-            | Self::HtmlEscape
-            | Self::Sha256
-            | Self::Md5
-            | Self::TypeOf => LogicalType::Utf8,
-            Self::StringSplit => LogicalType::List(Box::new(LogicalType::Utf8)),
-            Self::StartsWith
-            | Self::EndsWith
-            | Self::Contains
-            | Self::Like
-            | Self::ILike
-            | Self::SimilarTo
-            | Self::IsNan
-            | Self::IsInfinite => LogicalType::Bool,
-            Self::ParseDate | Self::MakeDate => LogicalType::Date32,
-            Self::ParseTimestamp | Self::Strptime | Self::ToTimestamp | Self::MakeTimestamp => {
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Microsecond,
-                    tz_id: 0,
+        impl BuiltinId {
+            /// Total number of registered built-in functions.
+            pub const COUNT: usize = 0usize $(+ { let _ = Self::$var; 1 })*;
+
+            /// Resolves a case-insensitive function name (including standard SQL aliases) to a [`BuiltinId`].
+            #[must_use]
+            pub fn from_name(name: &str) -> Option<Self> {
+                let mut buf = [0u8; 32];
+                if name.len() > buf.len() {
+                    return None;
+                }
+                for (i, b) in name.bytes().enumerate() {
+                    buf[i] = b.to_ascii_lowercase();
+                }
+                let lower = core::str::from_utf8(&buf[..name.len()]).ok()?;
+                match lower {
+                    $($( $alias => Some(Self::$var), )*)*
+                    _ => None,
                 }
             }
-            Self::FromHex | Self::Base64Decode | Self::Base64UrlDecode => LogicalType::Binary,
-            Self::Fnv1a64 => LogicalType::UInt64,
-            Self::Ceil
-            | Self::Floor
-            | Self::Round
-            | Self::Trunc
-            | Self::Sqrt
-            | Self::Cbrt
-            | Self::Pow
-            | Self::Exp
-            | Self::Exp2
-            | Self::Ln
-            | Self::Log10
-            | Self::Log2
-            | Self::Sin
-            | Self::Cos
-            | Self::Tan
-            | Self::Asin
-            | Self::Acos
-            | Self::Atan
-            | Self::Atan2
-            | Self::Sinh
-            | Self::Cosh
-            | Self::Tanh
-            | Self::Hypot
-            | Self::Pi
-            | Self::Erf
-            | Self::Erfc
-            | Self::Lgamma
-            | Self::J0
-            | Self::J1
-            | Self::Jn
-            | Self::Y0
-            | Self::Y1
-            | Self::Yn => LogicalType::Float64,
-            _ => return None,
-        })
-    }
 
-    /// Returns `true` if repeated calls with identical arguments always yield identical results.
-    #[inline]
-    #[must_use]
-    pub const fn is_deterministic(self) -> bool {
-        true
-    }
+            /// Returns the fixed output [`LogicalType`] when independent of input argument types.
+            #[must_use]
+            pub fn fixed_return_type(self) -> Option<LogicalType> {
+                use crate::model::columnar::TimeUnit;
+                match self {
+                    $(Self::$var => define_builtins!(@ret $ret),)*
+                }
+            }
+
+            /// Returns `true` if repeated calls with identical arguments always yield identical results.
+            #[inline]
+            #[must_use]
+            pub const fn is_deterministic(self) -> bool {
+                true
+            }
+        }
+    };
+    (@ret None) => { None };
+    (@ret ListUtf8) => { Some(LogicalType::List(Box::new(LogicalType::Utf8))) };
+    (@ret TsUs) => { Some(LogicalType::Timestamp64 { unit: TimeUnit::Microsecond, tz_id: 0 }) };
+    (@ret $ty:ident) => { Some(LogicalType::$ty) };
+}
+
+define_builtins! {
+    /// Character length for UTF-8 strings or byte length for binary columns (`Int64`).
+    StrLen = 0 => Int64 : ["length", "char_length", "character_length", "strlen"],
+    /// Unicode lowercase conversion for UTF-8 strings (`Utf8`).
+    Lower = 1 => Utf8 : ["lower", "lcase"],
+    /// Unicode uppercase conversion for UTF-8 strings (`Utf8`).
+    Upper = 2 => Utf8 : ["upper", "ucase"],
+    /// Numeric absolute value preserving input numeric type.
+    Abs = 3 => None : ["abs"],
+    /// First non-null, non-absent argument per row.
+    Coalesce = 4 => None : ["coalesce"],
+    /// Byte length of UTF-8 or binary value (`Int64`).
+    OctetLen = 5 => Int64 : ["octet_length", "byte_length"],
+    /// Trim whitespace or specified characters from both ends (`Utf8`).
+    Trim = 6 => Utf8 : ["trim", "btrim"],
+    /// Trim whitespace or specified characters from the left (`Utf8`).
+    LTrim = 7 => Utf8 : ["ltrim"],
+    /// Trim whitespace or specified characters from the right (`Utf8`).
+    RTrim = 8 => Utf8 : ["rtrim"],
+    /// Substring extraction (`substr(s, start[, len])`, dialect 1-based/0-based) (`Utf8`).
+    Substr = 9 => Utf8 : ["substr", "substring"],
+    /// Replace all occurrences of a substring (`replace(s, from, to)`) (`Utf8`).
+    Replace = 10 => Utf8 : ["replace"],
+    /// Split string by delimiter and return 1-based part (`split_part(s, delim, idx)`) (`Utf8`).
+    SplitPart = 11 => Utf8 : ["split_part"],
+    /// Split string by delimiter into a list of strings (`string_split(s, delim)`) (`List(Utf8)`).
+    StringSplit = 12 => ListUtf8 : ["string_split", "str_split"],
+    /// Concatenate arguments skipping nulls (`concat(a, b, ...)`) (`Utf8`).
+    Concat = 13 => Utf8 : ["concat"],
+    /// Concatenate non-null arguments with separator (`concat_ws(sep, a, b, ...)`) (`Utf8`).
+    ConcatWs = 14 => Utf8 : ["concat_ws"],
+    /// 1-based character position of needle in haystack (`instr`/`strpos`, `0` if absent) (`Int64`).
+    Instr = 15 => Int64 : ["instr", "strpos"],
+    /// Prefix test (`starts_with(s, prefix)`) (`Bool`).
+    StartsWith = 16 => Bool : ["starts_with", "prefix"],
+    /// Suffix test (`ends_with(s, suffix)`) (`Bool`).
+    EndsWith = 17 => Bool : ["ends_with", "suffix"],
+    /// Substring membership test (`contains(s, needle)`) (`Bool`).
+    Contains = 18 => Bool : ["contains"],
+    /// Leftmost `n` characters (`left(s, n)`) (`Utf8`).
+    Left = 19 => Utf8 : ["left"],
+    /// Rightmost `n` characters (`right(s, n)`) (`Utf8`).
+    Right = 20 => Utf8 : ["right"],
+    /// Left-pad string to width (`lpad(s, width[, pad])`) (`Utf8`).
+    LPad = 21 => Utf8 : ["lpad"],
+    /// Right-pad string to width (`rpad(s, width[, pad])`) (`Utf8`).
+    RPad = 22 => Utf8 : ["rpad"],
+    /// Reverse Unicode scalar values (`reverse(s)`) (`Utf8`).
+    Reverse = 23 => Utf8 : ["reverse"],
+    /// Repeat string `n` times (`repeat(s, n)`) (`Utf8`).
+    Repeat = 24 => Utf8 : ["repeat"],
+    /// SQL `LIKE` pattern match (`like(s, pat[, escape])`) (`Bool`).
+    Like = 25 => Bool : ["like"],
+    /// Case-insensitive SQL `ILIKE` pattern match (`ilike(s, pat[, escape])`) (`Bool`).
+    ILike = 26 => Bool : ["ilike"],
+    /// SQL `SIMILAR TO` pattern match (`similar_to(s, pat[, escape])`) (`Bool`).
+    SimilarTo = 27 => Bool : ["similar_to"],
+    /// Ceiling (`Float64`).
+    Ceil = 28 => Float64 : ["ceil", "ceiling"],
+    /// Floor (`Float64`).
+    Floor = 29 => Float64 : ["floor"],
+    /// Round half away from zero (`round(x[, digits])`) (`Float64`).
+    Round = 30 => Float64 : ["round"],
+    /// Truncate toward zero (`trunc(x[, digits])`) (`Float64`).
+    Trunc = 31 => Float64 : ["trunc", "truncate"],
+    /// Square root (`Float64`).
+    Sqrt = 32 => Float64 : ["sqrt"],
+    /// Cube root (`Float64`).
+    Cbrt = 33 => Float64 : ["cbrt"],
+    /// Exponentiation (`pow(x, y)`) (`Float64`).
+    Pow = 34 => Float64 : ["pow", "power"],
+    /// Natural exponential `e^x` (`Float64`).
+    Exp = 35 => Float64 : ["exp"],
+    /// Base-2 exponential `2^x` (`Float64`).
+    Exp2 = 36 => Float64 : ["exp2"],
+    /// Natural logarithm (`Float64`).
+    Ln = 37 => Float64 : ["ln"],
+    /// Base-10 logarithm (`Float64`).
+    Log10 = 38 => Float64 : ["log10", "log"],
+    /// Base-2 logarithm (`Float64`).
+    Log2 = 39 => Float64 : ["log2"],
+    /// Sine (`Float64`).
+    Sin = 40 => Float64 : ["sin"],
+    /// Cosine (`Float64`).
+    Cos = 41 => Float64 : ["cos"],
+    /// Tangent (`Float64`).
+    Tan = 42 => Float64 : ["tan"],
+    /// Arcsine (`Float64`).
+    Asin = 43 => Float64 : ["asin"],
+    /// Arccosine (`Float64`).
+    Acos = 44 => Float64 : ["acos"],
+    /// Arctangent (`Float64`).
+    Atan = 45 => Float64 : ["atan"],
+    /// Two-argument arctangent (`atan2(y, x)`) (`Float64`).
+    Atan2 = 46 => Float64 : ["atan2"],
+    /// Hyperbolic sine (`Float64`).
+    Sinh = 47 => Float64 : ["sinh"],
+    /// Hyperbolic cosine (`Float64`).
+    Cosh = 48 => Float64 : ["cosh"],
+    /// Hyperbolic tangent (`Float64`).
+    Tanh = 49 => Float64 : ["tanh"],
+    /// Euclidean hypotenuse `sqrt(x^2 + y^2)` (`Float64`).
+    Hypot = 50 => Float64 : ["hypot"],
+    /// Sign of number (`-1`, `0`, `1`) (`Int64` or `Float64`).
+    Sign = 51 => None : ["sign"],
+    /// Floating-point/integer modulo (`mod(x, y)`).
+    Mod = 52 => None : ["mod"],
+    /// Mathematical constant pi (`Float64`).
+    Pi = 53 => Float64 : ["pi"],
+    /// NaN predicate (`isnan(x)`) (`Bool`).
+    IsNan = 54 => Bool : ["isnan"],
+    /// Infinity predicate (`isinfinite(x)`) (`Bool`).
+    IsInfinite = 55 => Bool : ["isinfinite", "isinf"],
+    /// Error function (`erf(x)`) (`Float64`).
+    Erf = 56 => Float64 : ["erf"],
+    /// Complementary error function (`erfc(x)`) (`Float64`).
+    Erfc = 57 => Float64 : ["erfc"],
+    /// Log-gamma function (`lgamma(x)`) (`Float64`).
+    Lgamma = 58 => Float64 : ["lgamma"],
+    /// Bessel function of the first kind order 0 (`j0(x)`) (`Float64`).
+    J0 = 59 => Float64 : ["j0"],
+    /// Bessel function of the first kind order 1 (`j1(x)`) (`Float64`).
+    J1 = 60 => Float64 : ["j1"],
+    /// Bessel function of the first kind order `n` (`jn(n, x)`) (`Float64`).
+    Jn = 61 => Float64 : ["jn"],
+    /// Bessel function of the second kind order 0 (`y0(x)`) (`Float64`).
+    Y0 = 62 => Float64 : ["y0"],
+    /// Bessel function of the second kind order 1 (`y1(x)`) (`Float64`).
+    Y1 = 63 => Float64 : ["y1"],
+    /// Bessel function of the second kind order `n` (`yn(n, x)`) (`Float64`).
+    Yn = 64 => Float64 : ["yn"],
+    /// Parse ISO-8601 `YYYY-MM-DD` into [`LogicalType::Date32`].
+    ParseDate = 65 => Date32 : ["parse_date", "date"],
+    /// Parse ISO-8601 timestamp into UTC microsecond [`LogicalType::Timestamp64`].
+    ParseTimestamp = 66 => TsUs : ["parse_timestamp", "timestamp"],
+    /// Format a `Date32` or `Timestamp64` using glibc-consistent `strftime` specifiers (`Utf8`).
+    Strftime = 67 => Utf8 : ["strftime"],
+    /// Parse a string into UTC microsecond `Timestamp64` using `strptime` specifiers.
+    Strptime = 68 => TsUs : ["strptime"],
+    /// Extract a date/time field (`extract(part, ts)`) (`Int64` or `Float64` for `epoch`).
+    Extract = 69 => None : ["extract", "date_part"],
+    /// Truncate a `Date32` or `Timestamp64` to unit (`date_trunc(part, ts)`).
+    DateTrunc = 70 => None : ["date_trunc"],
+    /// Add an interval or `(unit, count)` to a `Date32`/`Timestamp64` (`date_add`).
+    DateAdd = 71 => None : ["date_add"],
+    /// Signed difference in `unit` between two dates/timestamps (`date_diff(unit, start, end)`) (`Int64`).
+    DateDiff = 72 => Int64 : ["date_diff", "datediff"],
+    /// Convert Unix epoch seconds (`f64`/`i64`) to UTC microsecond `Timestamp64`.
+    ToTimestamp = 73 => TsUs : ["to_timestamp"],
+    /// Construct a `Date32` from `(year, month, day)`.
+    MakeDate = 74 => Date32 : ["make_date"],
+    /// Construct a UTC microsecond `Timestamp64` from `(year, month, day, hour, minute, second)`.
+    MakeTimestamp = 75 => TsUs : ["make_timestamp"],
+    /// Add a [`FrameInterval`] to a date or timestamp.
+    IntervalAdd = 76 => None : [],
+    /// Subtract a [`FrameInterval`] from a date or timestamp.
+    IntervalSub = 77 => None : [],
+    /// Hex-encode bytes/UTF-8 to lowercase hex (`Utf8`).
+    ToHex = 78 => Utf8 : ["to_hex", "hex"],
+    /// Decode hex string to bytes (`Binary`).
+    FromHex = 79 => Binary : ["from_hex", "unhex"],
+    /// Standard Base64 encode (`Utf8`).
+    Base64Encode = 80 => Utf8 : ["base64_encode", "base64", "to_base64"],
+    /// Standard Base64 decode (`Binary`).
+    Base64Decode = 81 => Binary : ["base64_decode", "from_base64"],
+    /// URL-safe Base64 encode (`Utf8`).
+    Base64UrlEncode = 82 => Utf8 : ["base64url_encode"],
+    /// URL-safe Base64 decode (`Binary`).
+    Base64UrlDecode = 83 => Binary : ["base64url_decode"],
+    /// RFC 3986 percent-encoding (`Utf8`).
+    UrlEncode = 84 => Utf8 : ["url_encode"],
+    /// RFC 3986 percent-decoding (`Utf8`).
+    UrlDecode = 85 => Utf8 : ["url_decode"],
+    /// HTML entity escaping (`&`, `<`, `>`, `"`, `'`) (`Utf8`).
+    HtmlEscape = 86 => Utf8 : ["html_escape"],
+    /// SHA-256 lowercase hex digest (`Utf8`).
+    Sha256 = 87 => Utf8 : ["sha256"],
+    /// MD5 lowercase hex digest (`Utf8`).
+    Md5 = 88 => Utf8 : ["md5"],
+    /// FNV-1a 64-bit hash (`UInt64`).
+    Fnv1a64 = 89 => UInt64 : ["fnv1a64"],
+    /// Return `NULL` when `a == b`, otherwise `a` (`nullif(a, b)`).
+    NullIf = 90 => None : ["nullif"],
+    /// Return `b` when `a` is null/absent, otherwise `a` (`ifnull(a, b)`).
+    IfNull = 91 => None : ["ifnull", "nvl"],
+    /// SQL/engine runtime type name string (`typeof(x)`) (`Utf8`).
+    TypeOf = 92 => Utf8 : ["typeof"],
+    /// Greatest non-null value across arguments (`greatest(a, b, ...)`).
+    Greatest = 93 => None : ["greatest"],
+    /// Least non-null value across arguments (`least(a, b, ...)`).
+    Least = 94 => None : ["least"],
+    /// Strict null-propagating string concatenation (`a || b || ...`) (`Utf8`).
+    ConcatStrict = 95 => Utf8 : [],
 }
 
 /// Binary operator for arithmetic, comparison, and boolean logic.
@@ -612,6 +452,18 @@ pub struct ExprArena {
 }
 
 impl ExprArena {
+    fn push_pool<T>(vec: &mut Vec<T>, item: T, name: &'static str) -> u32 {
+        let idx = u32::try_from(vec.len()).expect(name);
+        vec.push(item);
+        idx
+    }
+
+    fn extend_pool<T: Copy>(vec: &mut Vec<T>, items: &[T], name: &'static str) -> (u32, u32) {
+        let start = u32::try_from(vec.len()).expect(name);
+        vec.extend_from_slice(items);
+        (start, items.len() as u32)
+    }
+
     /// Creates an empty [`ExprArena`].
     #[must_use]
     pub const fn new() -> Self {
@@ -627,20 +479,13 @@ impl ExprArena {
             subqueries: Vec::new(),
         }
     }
-    /// Returns the number of expression nodes in this arena.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.nodes.len()
-    }
-    /// Returns `true` if this arena contains zero expression nodes.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty()
-    }
-    /// Returns all expression nodes stored in this arena.
-    #[must_use]
-    pub fn nodes(&self) -> &[ExprNode] {
-        &self.nodes
+    crate::model::ref_getters! {
+        /// Returns the number of expression nodes in this arena.
+        fn len -> usize = |s| s.nodes.len();
+        /// Returns `true` if this arena contains zero expression nodes.
+        fn is_empty -> bool = |s| s.nodes.is_empty();
+        /// Returns all expression nodes stored in this arena.
+        fn nodes -> &[ExprNode] = |s| &s.nodes;
     }
     /// Replaces the [`ExprNode`] stored at `id` in place.
     pub fn set_node(&mut self, id: ExprId, node: ExprNode) {
@@ -650,12 +495,10 @@ impl ExprArena {
     }
     /// Interns `name`, returning an existing [`SymId`] or inserting a new one.
     pub fn intern_sym(&mut self, name: &str) -> SymId {
-        if let Some(pos) = self.syms.iter().position(|s| s == name) {
-            return SymId(pos as u32);
-        }
-        let id = SymId(u32::try_from(self.syms.len()).expect("ExprArena symbols overflow"));
-        self.syms.push(String::from(name));
-        id
+        SymId(self.syms.iter().position(|s| s == name).map_or_else(
+            || Self::push_pool(&mut self.syms, String::from(name), "syms"),
+            |p| p as u32,
+        ))
     }
     /// Resolves an interned [`SymId`] back to its string slice.
     #[must_use]
@@ -664,9 +507,7 @@ impl ExprArena {
     }
     /// Appends a raw [`ExprNode`] to the arena and returns its [`ExprId`].
     pub fn add_expr(&mut self, node: ExprNode) -> ExprId {
-        let id = ExprId(u32::try_from(self.nodes.len()).expect("ExprArena nodes overflow"));
-        self.nodes.push(node);
-        id
+        ExprId(Self::push_pool(&mut self.nodes, node, "ExprArena nodes"))
     }
     /// Returns the [`ExprNode`] at `id`.
     #[must_use]
@@ -718,8 +559,7 @@ impl ExprArena {
     }
     /// Inserts a scalar literal node.
     pub fn lit_expr(&mut self, value: ScalarValue) -> ExprId {
-        let idx = u32::try_from(self.lits.len()).expect("ExprArena literals overflow");
-        self.lits.push(value);
+        let idx = Self::push_pool(&mut self.lits, value, "ExprArena literals");
         self.add_expr(ExprNode::Lit(idx))
     }
     /// Inserts a binary operation node.
@@ -743,20 +583,17 @@ impl ExprArena {
     }
     /// Inserts an `IN (...)` list membership node.
     pub fn in_list(&mut self, arg: ExprId, items: &[ExprId]) -> ExprId {
-        let start = u32::try_from(self.arg_pool.len()).expect("ExprArena arg_pool overflow");
-        self.arg_pool.extend_from_slice(items);
-        self.add_expr(ExprNode::InList(arg, start, items.len() as u32))
+        let (s, n) = Self::extend_pool(&mut self.arg_pool, items, "ExprArena arg_pool");
+        self.add_expr(ExprNode::InList(arg, s, n))
     }
     /// Inserts an explicit cast node.
     pub fn cast(&mut self, arg: ExprId, to: LogicalType) -> ExprId {
-        let ti = u32::try_from(self.types.len()).expect("ExprArena types overflow");
-        self.types.push(to);
+        let ti = Self::push_pool(&mut self.types, to, "ExprArena types");
         self.add_expr(ExprNode::Cast(arg, ti))
     }
     /// Inserts a `TRY_CAST(arg AS to)` node (`TryCatch(Cast(arg, to), Lit(Null))`).
     pub fn try_cast(&mut self, arg: ExprId, to: LogicalType) -> ExprId {
-        let c = self.cast(arg, to);
-        let null = self.lit_expr(ScalarValue::Null);
+        let (c, null) = (self.cast(arg, to), self.lit_expr(ScalarValue::Null));
         self.add_expr(ExprNode::TryCatch(c, null))
     }
     /// Inserts a scoped `TryCatch(body, fallback)` node.
@@ -765,15 +602,13 @@ impl ExprArena {
     }
     /// Inserts a built-in function call node.
     pub fn call(&mut self, builtin: BuiltinId, args: &[ExprId]) -> ExprId {
-        let start = u32::try_from(self.arg_pool.len()).expect("ExprArena arg_pool overflow");
-        self.arg_pool.extend_from_slice(args);
-        self.add_expr(ExprNode::Call(builtin, start, args.len() as u32))
+        let (s, n) = Self::extend_pool(&mut self.arg_pool, args, "ExprArena arg_pool");
+        self.add_expr(ExprNode::Call(builtin, s, n))
     }
     /// Inserts a [`ExprNode::PathGet`] field traversal node from interned [`SymId`]s.
     pub fn path_get(&mut self, base: ExprId, path: &[SymId]) -> ExprId {
-        let start = u32::try_from(self.sym_pool.len()).expect("ExprArena sym_pool overflow");
-        self.sym_pool.extend_from_slice(path);
-        self.add_expr(ExprNode::PathGet(base, start, path.len() as u32))
+        let (s, n) = Self::extend_pool(&mut self.sym_pool, path, "ExprArena sym_pool");
+        self.add_expr(ExprNode::PathGet(base, s, n))
     }
     /// Inserts a searched `CASE WHEN ... THEN ... ELSE ... END` node.
     pub fn case_expr(
@@ -781,10 +616,9 @@ impl ExprArena {
         when_then: &[(ExprId, ExprId)],
         else_expr: Option<ExprId>,
     ) -> ExprId {
-        let start = u32::try_from(self.arg_pool.len()).expect("ExprArena arg_pool overflow");
+        let start = u32::try_from(self.arg_pool.len()).expect("ExprArena arg_pool");
         for &(c, v) in when_then {
-            self.arg_pool.push(c);
-            self.arg_pool.push(v);
+            self.arg_pool.extend_from_slice(&[c, v]);
         }
         self.add_expr(ExprNode::Case(start, when_then.len() as u32, else_expr))
     }
@@ -794,19 +628,15 @@ impl ExprArena {
     }
     /// Inserts a [`FrameInterval`] literal node.
     pub fn interval_expr(&mut self, interval: FrameInterval) -> ExprId {
-        let idx = u32::try_from(self.intervals.len()).expect("ExprArena intervals overflow");
-        self.intervals.push(interval);
+        let idx = Self::push_pool(&mut self.intervals, interval, "ExprArena intervals");
         self.add_expr(ExprNode::Interval(idx))
     }
     /// Inserts a `$param` parameter reference node.
     pub fn param_expr(&mut self, name: &str) -> ExprId {
-        let idx = if let Some(pos) = self.params.iter().position(|p| p == name) {
-            pos as u32
-        } else {
-            let idx = u32::try_from(self.params.len()).expect("ExprArena params overflow");
-            self.params.push(String::from(name));
-            idx
-        };
+        let idx = self.params.iter().position(|p| p == name).map_or_else(
+            || Self::push_pool(&mut self.params, String::from(name), "params"),
+            |p| p as u32,
+        );
         self.add_expr(ExprNode::Param(idx))
     }
     /// Inserts a correlated outer-scope column reference node.
@@ -815,8 +645,7 @@ impl ExprArena {
     }
     /// Inserts a logical subquery expression node.
     pub fn subquery_expr(&mut self, sub: SubqueryExpr) -> ExprId {
-        let idx = u32::try_from(self.subqueries.len()).expect("ExprArena subqueries overflow");
-        self.subqueries.push(sub);
+        let idx = Self::push_pool(&mut self.subqueries, sub, "ExprArena subqueries");
         self.add_expr(ExprNode::Subquery(idx))
     }
     /// Visits every [`ExprId`] in the subtree rooted at `root` in preorder.
@@ -857,8 +686,37 @@ impl ExprArena {
                     self.visit_expr(e, f);
                 }
             }
+            ExprNode::Subquery(idx) => {
+                if let Some(sub) = self.subquery(idx) {
+                    match sub.kind {
+                        SubqueryKind::In { expr, .. } | SubqueryKind::Quantified { expr, .. } => {
+                            self.visit_expr(expr, f);
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
+    }
+
+    fn rewrite_slice(
+        &mut self,
+        s: u32,
+        n: u32,
+        f: &mut impl FnMut(&mut Self, ExprId, ExprNode) -> Option<ExprId>,
+    ) -> (bool, Vec<ExprId>) {
+        let orig = self.args(s, n).to_vec();
+        let mut ch = false;
+        let next = orig
+            .into_iter()
+            .map(|x| {
+                let nx = self.rewrite_expr(x, f);
+                ch |= nx != x;
+                nx
+            })
+            .collect();
+        (ch, next)
     }
 
     /// Rewrites an expression subtree bottom-up, invoking `f` on every node first.
@@ -874,7 +732,7 @@ impl ExprArena {
         match node {
             ExprNode::Binary(op, l, r) => {
                 let (nl, nr) = (self.rewrite_expr(l, f), self.rewrite_expr(r, f));
-                if nl == l && nr == r {
+                if (nl, nr) == (l, r) {
                     id
                 } else {
                     self.binary(op, nl, nr)
@@ -890,7 +748,7 @@ impl ExprArena {
                     self.rewrite_expr(l, f),
                     self.rewrite_expr(h, f),
                 );
-                if na == a && nl == l && nh == h {
+                if (na, nl, nh) == (a, l, h) {
                     id
                 } else {
                     self.between(na, nl, nh, li, hi)
@@ -898,17 +756,12 @@ impl ExprArena {
             }
             ExprNode::InList(a, s, n) => {
                 let na = self.rewrite_expr(a, f);
-                let orig = self.args(s, n).to_vec();
-                let mut ch = na != a;
-                let next: Vec<ExprId> = orig
-                    .into_iter()
-                    .map(|x| {
-                        let nx = self.rewrite_expr(x, f);
-                        ch |= nx != x;
-                        nx
-                    })
-                    .collect();
-                if ch { self.in_list(na, &next) } else { id }
+                let (ch, next) = self.rewrite_slice(s, n, f);
+                if ch || na != a {
+                    self.in_list(na, &next)
+                } else {
+                    id
+                }
             }
             ExprNode::Cast(a, ti) => {
                 let na = self.rewrite_expr(a, f);
@@ -920,23 +773,14 @@ impl ExprArena {
             }
             ExprNode::TryCatch(b, fb) => {
                 let (nb, nf) = (self.rewrite_expr(b, f), self.rewrite_expr(fb, f));
-                if nb == b && nf == fb {
+                if (nb, nf) == (b, fb) {
                     id
                 } else {
                     self.try_catch(nb, nf)
                 }
             }
             ExprNode::Call(bi, s, n) => {
-                let orig = self.args(s, n).to_vec();
-                let mut ch = false;
-                let next: Vec<ExprId> = orig
-                    .into_iter()
-                    .map(|x| {
-                        let nx = self.rewrite_expr(x, f);
-                        ch |= nx != x;
-                        nx
-                    })
-                    .collect();
+                let (ch, next) = self.rewrite_slice(s, n, f);
                 if ch { self.call(bi, &next) } else { id }
             }
             ExprNode::PathGet(b, s, n) => {
@@ -948,27 +792,45 @@ impl ExprArena {
                 }
             }
             ExprNode::Case(s, n, el) => {
-                let raw = self.args(s, n * 2).to_vec();
-                let mut ch = false;
-                let mut pairs = Vec::with_capacity(n as usize);
-                for c in raw.chunks_exact(2) {
-                    let (nc, nv) = (self.rewrite_expr(c[0], f), self.rewrite_expr(c[1], f));
-                    ch |= nc != c[0] || nv != c[1];
-                    pairs.push((nc, nv));
-                }
+                let (mut ch, next) = self.rewrite_slice(s, n * 2, f);
                 let nel = el.map(|e| {
                     let ne = self.rewrite_expr(e, f);
                     ch |= ne != e;
                     ne
                 });
-                if ch { self.case_expr(&pairs, nel) } else { id }
+                if ch {
+                    let pairs: Vec<_> = next.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                    self.case_expr(&pairs, nel)
+                } else {
+                    id
+                }
             }
             ExprNode::IsDistinctFrom(l, r, neg) => {
                 let (nl, nr) = (self.rewrite_expr(l, f), self.rewrite_expr(r, f));
-                if nl == l && nr == r {
+                if (nl, nr) == (l, r) {
                     id
                 } else {
                     self.is_distinct_from(nl, nr, neg)
+                }
+            }
+            ExprNode::Subquery(idx) => {
+                let Some(sub) = self.subquery(idx).cloned() else {
+                    return id;
+                };
+                let next_kind = match sub.kind {
+                    SubqueryKind::In { expr, negated } => {
+                        let ne = self.rewrite_expr(expr, f);
+                        (ne != expr).then_some(SubqueryKind::In { expr: ne, negated })
+                    }
+                    SubqueryKind::Quantified { op, expr, all } => {
+                        let ne = self.rewrite_expr(expr, f);
+                        (ne != expr).then_some(SubqueryKind::Quantified { op, expr: ne, all })
+                    }
+                    _ => None,
+                };
+                match next_kind {
+                    Some(kind) => self.subquery_expr(SubqueryExpr { kind, ..sub }),
+                    None => id,
                 }
             }
             _ => id,
@@ -985,12 +847,20 @@ impl ExprArena {
         let Some(node) = src.node(root) else {
             return self.lit_expr(ScalarValue::Null);
         };
+        let imp_args = |this: &mut Self, s: u32, n: u32, map_col: &mut _| -> Vec<ExprId> {
+            src.args(s, n)
+                .iter()
+                .map(|&id| this.import_subtree(src, id, map_col))
+                .collect()
+        };
         match node {
             ExprNode::Col(c) => self.col(map_col(c)),
             ExprNode::Lit(i) => self.lit_expr(src.lit(i).cloned().unwrap_or(ScalarValue::Null)),
             ExprNode::Binary(op, l, r) => {
-                let nl = self.import_subtree(src, l, map_col);
-                let nr = self.import_subtree(src, r, map_col);
+                let (nl, nr) = (
+                    self.import_subtree(src, l, map_col),
+                    self.import_subtree(src, r, map_col),
+                );
                 self.binary(op, nl, nr)
             }
             ExprNode::Unary(op, a) => {
@@ -998,36 +868,36 @@ impl ExprArena {
                 self.unary(op, na)
             }
             ExprNode::Between(a, l, h, li, hi) => {
-                let na = self.import_subtree(src, a, map_col);
-                let nl = self.import_subtree(src, l, map_col);
-                let nh = self.import_subtree(src, h, map_col);
+                let (na, nl, nh) = (
+                    self.import_subtree(src, a, map_col),
+                    self.import_subtree(src, l, map_col),
+                    self.import_subtree(src, h, map_col),
+                );
                 self.between(na, nl, nh, li, hi)
             }
             ExprNode::InList(a, s, n) => {
-                let na = self.import_subtree(src, a, map_col);
-                let items: Vec<ExprId> = src
-                    .args(s, n)
-                    .iter()
-                    .map(|&id| self.import_subtree(src, id, map_col))
-                    .collect();
+                let (na, items) = (
+                    self.import_subtree(src, a, map_col),
+                    imp_args(self, s, n, map_col),
+                );
                 self.in_list(na, &items)
             }
             ExprNode::Cast(a, ti) => {
                 let na = self.import_subtree(src, a, map_col);
-                let ty = src.logical_type(ti).cloned().unwrap_or(LogicalType::Null);
-                self.cast(na, ty)
+                self.cast(
+                    na,
+                    src.logical_type(ti).cloned().unwrap_or(LogicalType::Null),
+                )
             }
             ExprNode::TryCatch(b, f) => {
-                let nb = self.import_subtree(src, b, map_col);
-                let nf = self.import_subtree(src, f, map_col);
+                let (nb, nf) = (
+                    self.import_subtree(src, b, map_col),
+                    self.import_subtree(src, f, map_col),
+                );
                 self.try_catch(nb, nf)
             }
             ExprNode::Call(bi, s, n) => {
-                let args: Vec<ExprId> = src
-                    .args(s, n)
-                    .iter()
-                    .map(|&id| self.import_subtree(src, id, map_col))
-                    .collect();
+                let args = imp_args(self, s, n, map_col);
                 self.call(bi, &args)
             }
             ExprNode::PathGet(b, s, n) => {
@@ -1040,29 +910,24 @@ impl ExprArena {
                 self.path_get(nb, &syms)
             }
             ExprNode::Case(s, n, el) => {
-                let raw = src.args(s, n * 2);
-                let mut pairs = Vec::with_capacity(n as usize);
-                for ch in raw.chunks_exact(2) {
-                    let nc = self.import_subtree(src, ch[0], map_col);
-                    let nv = self.import_subtree(src, ch[1], map_col);
-                    pairs.push((nc, nv));
-                }
+                let flat = imp_args(self, s, n * 2, map_col);
+                let pairs: Vec<_> = flat.chunks_exact(2).map(|c| (c[0], c[1])).collect();
                 let nel = el.map(|e| self.import_subtree(src, e, map_col));
                 self.case_expr(&pairs, nel)
             }
             ExprNode::IsDistinctFrom(l, r, neg) => {
-                let nl = self.import_subtree(src, l, map_col);
-                let nr = self.import_subtree(src, r, map_col);
+                let (nl, nr) = (
+                    self.import_subtree(src, l, map_col),
+                    self.import_subtree(src, r, map_col),
+                );
                 self.is_distinct_from(nl, nr, neg)
             }
             ExprNode::Interval(i) => self.interval_expr(src.interval(i).unwrap_or_default()),
             ExprNode::Param(i) => self.param_expr(src.param_name(i).unwrap_or("")),
             ExprNode::OuterCol(d, c) => self.outer_col(d, c),
-            ExprNode::Subquery(i) => {
-                if let Some(sub) = src.subquery(i).cloned() {
+            ExprNode::Subquery(i) => match src.subquery(i).cloned() {
+                Some(sub) => {
                     let kind = match sub.kind {
-                        SubqueryKind::Scalar => SubqueryKind::Scalar,
-                        SubqueryKind::Exists { negated } => SubqueryKind::Exists { negated },
                         SubqueryKind::In { expr, negated } => SubqueryKind::In {
                             expr: self.import_subtree(src, expr, map_col),
                             negated,
@@ -1072,16 +937,12 @@ impl ExprArena {
                             expr: self.import_subtree(src, expr, map_col),
                             all,
                         },
+                        other => other,
                     };
-                    self.subquery_expr(SubqueryExpr {
-                        kind,
-                        plan_id: sub.plan_id,
-                        outer_cols: sub.outer_cols,
-                    })
-                } else {
-                    self.lit_expr(ScalarValue::Null)
+                    self.subquery_expr(SubqueryExpr { kind, ..sub })
                 }
-            }
+                None => self.lit_expr(ScalarValue::Null),
+            },
         }
     }
     /// Lowers a boxed [`Expr`] tree into flat [`ExprNode`] entries in this arena.
@@ -1109,26 +970,20 @@ impl ExprArena {
                     self.lower_expr(lo),
                     self.lower_expr(hi),
                 );
-                self.add_expr(ExprNode::Between(a, l, h, *lo_inclusive, *hi_inclusive))
+                self.between(a, l, h, *lo_inclusive, *hi_inclusive)
             }
             Expr::InList { arg, list } => {
                 let a = self.lower_expr(arg);
                 let ids: Vec<ExprId> = list.iter().map(|i| self.lower_expr(i)).collect();
-                let start = u32::try_from(self.arg_pool.len()).expect("arg_pool overflow");
-                self.arg_pool.extend_from_slice(&ids);
-                self.add_expr(ExprNode::InList(a, start, ids.len() as u32))
+                self.in_list(a, &ids)
             }
             Expr::Cast { arg, to } => {
-                let (a, ti) = (
-                    self.lower_expr(arg),
-                    u32::try_from(self.types.len()).expect("types overflow"),
-                );
-                self.types.push(to.clone());
-                self.add_expr(ExprNode::Cast(a, ti))
+                let a = self.lower_expr(arg);
+                self.cast(a, to.clone())
             }
             Expr::TryCatch { body, fallback } => {
                 let (b, f) = (self.lower_expr(body), self.lower_expr(fallback));
-                self.add_expr(ExprNode::TryCatch(b, f))
+                self.try_catch(b, f)
             }
         }
     }
@@ -1196,6 +1051,19 @@ pub enum Expr {
     },
 }
 
+macro_rules! expr_builders {
+    ($( $(#[$m:meta])* fn $name:ident($($arg:ident: $ty:ty),+) -> $body:expr; )*) => {
+        $(
+            $(#[$m])*
+            #[inline]
+            #[must_use]
+            pub fn $name($($arg: $ty),+) -> Self {
+                $body
+            }
+        )*
+    };
+}
+
 impl Expr {
     /// Creates a column reference expression.
     #[inline]
@@ -1203,76 +1071,27 @@ impl Expr {
     pub const fn col(index: usize) -> Self {
         Self::Col(index)
     }
-
     /// Creates a scalar literal expression.
     #[inline]
     #[must_use]
     pub const fn lit(value: ScalarValue) -> Self {
         Self::Lit(value)
     }
-
-    /// Creates a binary expression.
-    #[inline]
-    #[must_use]
-    pub fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Self {
-        Self::Binary {
-            op,
-            lhs: Box::new(lhs),
-            rhs: Box::new(rhs),
-        }
-    }
-
-    /// Creates a unary expression.
-    #[inline]
-    #[must_use]
-    pub fn unary(op: UnaryOp, arg: Expr) -> Self {
-        Self::Unary {
-            op,
-            arg: Box::new(arg),
-        }
-    }
-
-    /// Creates a range `BETWEEN` expression.
-    #[inline]
-    #[must_use]
-    pub fn between(arg: Expr, lo: Expr, hi: Expr, lo_inclusive: bool, hi_inclusive: bool) -> Self {
-        Self::Between {
-            arg: Box::new(arg),
-            lo: Box::new(lo),
-            hi: Box::new(hi),
-            lo_inclusive,
-            hi_inclusive,
-        }
-    }
-
-    /// Creates a membership `IN` list expression.
-    #[inline]
-    #[must_use]
-    pub fn in_list(arg: Expr, list: Vec<Expr>) -> Self {
-        Self::InList {
-            arg: Box::new(arg),
-            list,
-        }
-    }
-
-    /// Creates a type cast expression.
-    #[inline]
-    #[must_use]
-    pub fn cast(arg: Expr, to: LogicalType) -> Self {
-        Self::Cast {
-            arg: Box::new(arg),
-            to,
-        }
-    }
-
-    /// Creates a scoped `try body catch fallback` expression.
-    #[inline]
-    #[must_use]
-    pub fn try_catch(body: Expr, fallback: Expr) -> Self {
-        Self::TryCatch {
-            body: Box::new(body),
-            fallback: Box::new(fallback),
-        }
+    expr_builders! {
+        /// Creates a binary expression.
+        fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Self::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
+        /// Creates a unary expression.
+        fn unary(op: UnaryOp, arg: Expr) -> Self::Unary { op, arg: Box::new(arg) };
+        /// Creates a range `BETWEEN` expression.
+        fn between(arg: Expr, lo: Expr, hi: Expr, lo_inclusive: bool, hi_inclusive: bool) -> Self::Between {
+            arg: Box::new(arg), lo: Box::new(lo), hi: Box::new(hi), lo_inclusive, hi_inclusive
+        };
+        /// Creates a membership `IN` list expression.
+        fn in_list(arg: Expr, list: Vec<Expr>) -> Self::InList { arg: Box::new(arg), list };
+        /// Creates a type cast expression.
+        fn cast(arg: Expr, to: LogicalType) -> Self::Cast { arg: Box::new(arg), to };
+        /// Creates a scoped `try body catch fallback` expression.
+        fn try_catch(body: Expr, fallback: Expr) -> Self::TryCatch { body: Box::new(body), fallback: Box::new(fallback) };
     }
 }
 
@@ -1360,17 +1179,13 @@ fn collect_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// Returns `true` if `scalar` can be handled natively by SQL 3VL [`ScanPredicate`] evaluation
 /// against a column of `logical_type` without cross-family coercion.
 fn predicate_scalar_compatible(logical_type: &LogicalType, scalar: &ScalarValue) -> bool {
-    let base = match logical_type {
-        LogicalType::Dict { value_type, .. } => value_type.as_ref(),
-        other => other,
-    };
     if scalar.is_absent() {
         return false;
     }
     if scalar.is_null() {
         return true;
     }
-    match base {
+    match logical_type.unwrap_dict() {
         LogicalType::Bool => matches!(scalar, ScalarValue::Bool(_)),
         LogicalType::Int32
         | LogicalType::Date32

@@ -10,6 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{Executor, SyncLock};
@@ -17,7 +18,8 @@ use crate::ir::{CmpMode, JoinKind, JoinSpec, SortKey};
 use crate::model::columnar::hash::hash_numeric_i64;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilter, DynamicFilterConfig,
-    LogicalType, ScalarValue, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, VectorBatch,
+    LogicalType, Sbbf256, ScalarValue, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, ValidityBitmap,
+    VariantRef, VectorBatch,
 };
 
 use super::super::EngineError;
@@ -103,13 +105,31 @@ impl PerfectArrayTable {
         span <= PERFECT_ARRAY_MAX_SPAN && (span <= 65_536 || span <= (total_rows as u64) * 4)
     }
 
+    fn from_unique(
+        min_key: i64,
+        range_len: usize,
+        distinct: usize,
+        present: Vec<u64>,
+        row_ids: Vec<RowId>,
+    ) -> Self {
+        let layout = if distinct == range_len {
+            PerfectLayout::DenseFull { row_ids }
+        } else {
+            PerfectLayout::UniqueSparse { present, row_ids }
+        };
+        Self {
+            min_key,
+            range_len,
+            layout,
+        }
+    }
+
     pub(crate) fn build(keys_and_rows: &[(i64, RowId)], min_key: i64, max_key: i64) -> Self {
         let range_len = ((max_key as i128 - min_key as i128) as usize) + 1;
         let min_u = min_key as u64;
         let mut present = vec![0u64; range_len.div_ceil(64)];
         let mut unique_ids = vec![RowId(0); range_len];
-        let mut has_dups = false;
-        let mut distinct = 0usize;
+        let (mut has_dups, mut distinct) = (false, 0usize);
         for &(k, rid) in keys_and_rows {
             let idx = (k as u64).wrapping_sub(min_u) as usize;
             let bit = 1u64 << (idx & 63);
@@ -121,44 +141,31 @@ impl PerfectArrayTable {
             unique_ids[idx] = rid;
             distinct += 1;
         }
-
-        let layout = if !has_dups {
-            if distinct == range_len {
-                PerfectLayout::DenseFull {
-                    row_ids: unique_ids,
-                }
-            } else {
-                PerfectLayout::UniqueSparse {
-                    present,
-                    row_ids: unique_ids,
-                }
-            }
-        } else {
-            drop((present, unique_ids));
-            let mut counts = vec![0u32; range_len];
-            for &(k, _) in keys_and_rows {
-                counts[(k as u64).wrapping_sub(min_u) as usize] += 1;
-            }
-            let mut offsets = vec![0u32; range_len + 1];
-            let mut acc = 0u32;
-            for i in 0..range_len {
-                offsets[i] = acc;
-                acc += counts[i];
-            }
-            offsets[range_len] = acc;
-            let mut cursors = offsets[..range_len].to_vec();
-            let mut row_ids = vec![RowId(0); keys_and_rows.len()];
-            for &(k, rid) in keys_and_rows {
-                let idx = (k as u64).wrapping_sub(min_u) as usize;
-                row_ids[cursors[idx] as usize] = rid;
-                cursors[idx] += 1;
-            }
-            PerfectLayout::Multi { offsets, row_ids }
-        };
+        if !has_dups {
+            return Self::from_unique(min_key, range_len, distinct, present, unique_ids);
+        }
+        drop((present, unique_ids));
+        let mut counts = vec![0u32; range_len];
+        for &(k, _) in keys_and_rows {
+            counts[(k as u64).wrapping_sub(min_u) as usize] += 1;
+        }
+        let (mut offsets, mut acc) = (vec![0u32; range_len + 1], 0u32);
+        for i in 0..range_len {
+            offsets[i] = acc;
+            acc += counts[i];
+        }
+        offsets[range_len] = acc;
+        let mut cursors = offsets[..range_len].to_vec();
+        let mut row_ids = vec![RowId(0); keys_and_rows.len()];
+        for &(k, rid) in keys_and_rows {
+            let idx = (k as u64).wrapping_sub(min_u) as usize;
+            row_ids[cursors[idx] as usize] = rid;
+            cursors[idx] += 1;
+        }
         Self {
             min_key,
             range_len,
-            layout,
+            layout: PerfectLayout::Multi { offsets, row_ids },
         }
     }
 
@@ -172,40 +179,22 @@ impl PerfectArrayTable {
     ) -> Self {
         let range_len = ((max_key as i128 - min_key as i128) as usize) + 1;
         let min_u = min_key as u64;
-        let n_rows = store.len();
-        let num_stripes = exec.parallelism().clamp(1, 32);
         let words_total = range_len.div_ceil(64);
-        let words_per_stripe = words_total.div_ceil(num_stripes).max(1);
+        let words_per_stripe = words_total.div_ceil(exec.parallelism().clamp(1, 32)).max(1);
         let actual_stripes = words_total.div_ceil(words_per_stripe);
         let stripe_div = words_per_stripe * 64;
 
-        let workers = exec.parallelism().min(n_rows / 4_096).max(1);
-        let chunk_len = n_rows.div_ceil(workers);
-        type KeyRidBand = Vec<Vec<(i64, RowId)>>;
-        let band_slots: Vec<SyncLock<KeyRidBand>> =
-            (0..workers).map(|_| SyncLock::new(Vec::new())).collect();
-        exec.run_parallel(workers, &|wid, _| {
-            let start = wid.saturating_mul(chunk_len);
-            if start >= n_rows {
-                return;
-            }
-            let end = (start + chunk_len).min(n_rows);
+        let worker_bands = parallel_range_chunks(store.len(), exec, |start, end| {
             let mut local: Vec<Vec<(i64, RowId)>> = (0..actual_stripes)
                 .map(|_| Vec::with_capacity((end - start) / actual_stripes + 16))
                 .collect();
             store.scan_i64_col_range(key_col, start, end, |rid, opt_k| {
                 if let Some(k) = opt_k {
-                    let s = ((k as u64).wrapping_sub(min_u) as usize) / stripe_div;
-                    local[s].push((k, rid));
+                    local[((k as u64).wrapping_sub(min_u) as usize) / stripe_div].push((k, rid));
                 }
             });
-            band_slots[wid].with(|dst| *dst = local);
+            local
         });
-        let worker_bands: Vec<Vec<Vec<(i64, RowId)>>> = band_slots
-            .into_iter()
-            .map(SyncLock::into_inner)
-            .filter(|v| !v.is_empty())
-            .collect();
 
         type StripeOut = (Vec<u64>, Vec<RowId>, usize, bool);
         let stripe_slots: Vec<SyncLock<Option<StripeOut>>> =
@@ -213,16 +202,18 @@ impl PerfectArrayTable {
         exec.run_parallel(
             actual_stripes.min(exec.parallelism()).max(1),
             &|wid, active| {
-                let mut s = wid;
-                while s < actual_stripes {
-                    let w_start = s * words_per_stripe;
-                    let w_end = ((s + 1) * words_per_stripe).min(words_total);
-                    let elem_start = w_start * 64;
-                    let elem_end = (w_end * 64).min(range_len);
-                    let mut present = vec![0u64; w_end - w_start];
-                    let mut row_ids = vec![RowId(0); elem_end - elem_start];
-                    let mut has_dups = false;
-                    let mut distinct = 0usize;
+                for s in (wid..actual_stripes).step_by(active) {
+                    let (w_start, w_end) = (
+                        s * words_per_stripe,
+                        ((s + 1) * words_per_stripe).min(words_total),
+                    );
+                    let (elem_start, elem_end) = (w_start * 64, (w_end * 64).min(range_len));
+                    let (mut present, mut row_ids, mut has_dups, mut distinct) = (
+                        vec![0u64; w_end - w_start],
+                        vec![RowId(0); elem_end - elem_start],
+                        false,
+                        0usize,
+                    );
                     'outer: for wb in &worker_bands {
                         for &(k, rid) in &wb[s] {
                             let local_idx = ((k as u64).wrapping_sub(min_u) as usize) - elem_start;
@@ -237,21 +228,15 @@ impl PerfectArrayTable {
                         }
                     }
                     stripe_slots[s].with(|dst| *dst = Some((present, row_ids, distinct, has_dups)));
-                    s += active;
                 }
             },
         );
 
-        let mut any_dup = false;
-        let mut total_distinct = 0usize;
-        let mut parts = Vec::with_capacity(actual_stripes);
-        for slot in stripe_slots {
-            let item = slot.into_inner().expect("stripe populated");
-            any_dup |= item.3;
-            total_distinct += item.2;
-            parts.push(item);
-        }
-        if any_dup {
+        let parts: Vec<StripeOut> = stripe_slots
+            .into_iter()
+            .map(|s| s.into_inner().expect("stripe populated"))
+            .collect();
+        if parts.iter().any(|p| p.3) {
             drop(parts);
             let mut flat = Vec::with_capacity(total_non_null);
             for wb in worker_bands {
@@ -261,25 +246,20 @@ impl PerfectArrayTable {
             }
             return Self::build(&flat, min_key, max_key);
         }
+        let total_distinct: usize = parts.iter().map(|p| p.2).sum();
         let mut row_ids = Vec::with_capacity(range_len);
-        let layout = if total_distinct == range_len {
-            for (_, r, _, _) in parts {
-                row_ids.extend_from_slice(&r);
-            }
-            PerfectLayout::DenseFull { row_ids }
+        let mut present = if total_distinct == range_len {
+            Vec::new()
         } else {
-            let mut present = Vec::with_capacity(words_total);
-            for (p, r, _, _) in parts {
-                present.extend_from_slice(&p);
-                row_ids.extend_from_slice(&r);
-            }
-            PerfectLayout::UniqueSparse { present, row_ids }
+            Vec::with_capacity(words_total)
         };
-        Self {
-            min_key,
-            range_len,
-            layout,
+        for (p, r, _, _) in parts {
+            if total_distinct != range_len {
+                present.extend_from_slice(&p);
+            }
+            row_ids.extend_from_slice(&r);
         }
+        Self::from_unique(min_key, range_len, total_distinct, present, row_ids)
     }
 
     #[inline(always)]
@@ -319,17 +299,431 @@ impl PerfectArrayTable {
 const RADIX_PARTS: usize = 64;
 const RADIX_BITS: u32 = 6;
 const RADIX_SHIFT: u32 = 64 - RADIX_BITS;
+const INLINE_PAYLOAD_MAX_SCHEMA_BYTES: usize = 24;
 
-/// Payload storage inside [`UnchainedTable`]: either bare [`RowId`]s or co-located
-/// `(i64, RowId)` pairs so Stage-2 key verification and `RowId` lookup share one cache line.
+fn parallel_range_chunks<T: Send>(
+    n_rows: usize,
+    exec: &dyn Executor,
+    f: impl Fn(usize, usize) -> T + Sync,
+) -> Vec<T> {
+    let workers = exec.parallelism().min(n_rows / 4_096).max(1);
+    let chunk_len = n_rows.div_ceil(workers);
+    let slots: Vec<SyncLock<Option<T>>> = (0..workers).map(|_| SyncLock::new(None)).collect();
+    exec.run_parallel(workers, &|wid, _| {
+        let start = wid.saturating_mul(chunk_len);
+        if start < n_rows {
+            let val = f(start, (start + chunk_len).min(n_rows));
+            slots[wid].with(|dst| *dst = Some(val));
+        }
+    });
+    slots.into_iter().filter_map(SyncLock::into_inner).collect()
+}
+
+/// Precomputed build-side key statistics accumulated incrementally during `BuildWorker::consume_*`
+/// to avoid a redundant Pass #1 over build batches.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BuildKeyStats {
+    pub(crate) total_rows: usize,
+    pub(crate) non_null_keys: usize,
+    pub(crate) null_keys: usize,
+    pub(crate) min_key: i64,
+    pub(crate) max_key: i64,
+    pub(crate) all_cols_non_null_flat: bool,
+}
+
+impl BuildKeyStats {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            total_rows: 0,
+            non_null_keys: 0,
+            null_keys: 0,
+            min_key: i64::MAX,
+            max_key: i64::MIN,
+            all_cols_non_null_flat: true,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.total_rows += other.total_rows;
+        self.non_null_keys += other.non_null_keys;
+        self.null_keys += other.null_keys;
+        if other.non_null_keys > 0 {
+            self.min_key = self.min_key.min(other.min_key);
+            self.max_key = self.max_key.max(other.max_key);
+        }
+        self.all_cols_non_null_flat &= other.all_cols_non_null_flat;
+    }
+
+    /// Updates incremental stats from one build batch for single integral key column `key_col`.
+    pub(crate) fn record_batch(&mut self, batch: &VectorBatch<'_>, key_col: Option<usize>) {
+        let n = batch.len();
+        if n == 0 {
+            return;
+        }
+        self.total_rows += n;
+        self.all_cols_non_null_flat &= batch.columns.iter().all(|c| {
+            c.is_fast_all_valid()
+                && c.absent().is_none()
+                && matches!(
+                    (&c.logical_type, &c.data),
+                    (LogicalType::Bool, ColumnData::FlatBool(_))
+                        | (
+                            LogicalType::Int32
+                                | LogicalType::Date32
+                                | LogicalType::Decimal {
+                                    precision: 0..=9,
+                                    ..
+                                },
+                            ColumnData::FlatI32(_)
+                        )
+                        | (
+                            LogicalType::Int64
+                                | LogicalType::Timestamp64 { .. }
+                                | LogicalType::Decimal {
+                                    precision: 10..=18,
+                                    ..
+                                },
+                            ColumnData::FlatI64(_)
+                        )
+                        | (LogicalType::UInt64, ColumnData::FlatU64(_))
+                        | (LogicalType::Float64, ColumnData::FlatF64(_))
+                        | (
+                            LogicalType::Decimal {
+                                precision: 19..,
+                                ..
+                            },
+                            ColumnData::FlatI128(_)
+                        )
+                )
+        });
+        let Some(kc) = key_col else { return };
+        let (col, sel) = (&batch.columns[kc], batch.sel.as_deref());
+        if sel.is_none() && col.is_fast_all_valid() {
+            let mut scan = |iter: &mut dyn Iterator<Item = i64>| {
+                for k in iter {
+                    self.min_key = self.min_key.min(k);
+                    self.max_key = self.max_key.max(k);
+                }
+                self.non_null_keys += batch.raw_len;
+            };
+            match &col.data {
+                ColumnData::FlatI64(v) => {
+                    scan(&mut v[..batch.raw_len].iter().copied());
+                    return;
+                }
+                ColumnData::FlatI32(v) => {
+                    scan(&mut v[..batch.raw_len].iter().map(|&k| i64::from(k)));
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for i in 0..n {
+            let phys = sel.map_or(i, |s| s[i] as usize);
+            if col_row_is_null(col, phys) {
+                self.null_keys += 1;
+            } else if let Some(k) = extract_col_i64(col, phys) {
+                self.min_key = self.min_key.min(k);
+                self.max_key = self.max_key.max(k);
+                self.non_null_keys += 1;
+            }
+        }
+    }
+}
+
+/// Column encoding inside an inline fixed-width [`UnchainedTable`] payload entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineColKind {
+    KeyI32,
+    KeyI64,
+    Bool { off: u8 },
+    I32 { off: u8 },
+    I64 { off: u8 },
+    U64 { off: u8 },
+    F64 { off: u8 },
+    I128 { off: u8 },
+}
+
+/// Compact fixed-width build schema layout for inline [`UnchainedTable`] storage (skipping
+/// [`RowBlockStore`] completely).
+#[derive(Debug, Clone)]
+pub(crate) struct InlinePayloadLayout {
+    pub(crate) schema: Vec<LogicalType>,
+    pub(crate) cols: Vec<InlineColKind>,
+    pub(crate) key_col: usize,
+    pub(crate) payload_bytes: usize,
+    /// When the build schema has exactly one non-key 8-byte column at offset 0 (such as
+    /// `(i64, f64)`), stores its column index for zero-packing direct `u64` copy.
+    pub(crate) single_u64_payload_col: Option<usize>,
+}
+
+impl InlinePayloadLayout {
+    pub(crate) fn try_from_schema(schema: &[LogicalType], key_col: usize) -> Option<Self> {
+        let key_width = match schema.get(key_col)? {
+            LogicalType::Int32 => 4usize,
+            LogicalType::Int64 => 8usize,
+            _ => return None,
+        };
+        let (mut cols, mut off, mut non_key_count, mut last_non_key) =
+            (Vec::with_capacity(schema.len()), 0usize, 0usize, None);
+        for (c, ty) in schema.iter().enumerate() {
+            if c == key_col {
+                cols.push(if key_width == 4 {
+                    InlineColKind::KeyI32
+                } else {
+                    InlineColKind::KeyI64
+                });
+                continue;
+            }
+            non_key_count += 1;
+            last_non_key = Some(c);
+            let o = off as u8;
+            let (kind, w) = match ty {
+                LogicalType::Bool => (InlineColKind::Bool { off: o }, 1usize),
+                LogicalType::Int32
+                | LogicalType::Date32
+                | LogicalType::Decimal {
+                    precision: 0..=9, ..
+                } => (InlineColKind::I32 { off: o }, 4),
+                LogicalType::Int64
+                | LogicalType::Timestamp64 { .. }
+                | LogicalType::Decimal {
+                    precision: 10..=18, ..
+                } => (InlineColKind::I64 { off: o }, 8),
+                LogicalType::UInt64 => (InlineColKind::U64 { off: o }, 8),
+                LogicalType::Float64 => (InlineColKind::F64 { off: o }, 8),
+                LogicalType::Decimal { .. } => (InlineColKind::I128 { off: o }, 16),
+                _ => return None,
+            };
+            off += w;
+            if key_width + off > INLINE_PAYLOAD_MAX_SCHEMA_BYTES {
+                return None;
+            }
+            cols.push(kind);
+        }
+        Some(Self {
+            schema: schema.to_vec(),
+            cols,
+            key_col,
+            payload_bytes: off,
+            single_u64_payload_col: if non_key_count == 1 && off == 8 {
+                last_non_key
+            } else {
+                None
+            },
+        })
+    }
+
+    #[inline]
+    pub(crate) fn matches_batches(&self, batches: &[&VectorBatch<'_>]) -> bool {
+        batches.iter().all(|b| {
+            b.columns.len() >= self.cols.len()
+                && self.cols.iter().enumerate().all(|(c, &kind)| {
+                    let col = &b.columns[c];
+                    col.is_fast_all_valid()
+                        && col.absent().is_none()
+                        && matches!(
+                            (kind, &col.data),
+                            (
+                                InlineColKind::KeyI32 | InlineColKind::I32 { .. },
+                                ColumnData::FlatI32(_)
+                            ) | (
+                                InlineColKind::KeyI64 | InlineColKind::I64 { .. },
+                                ColumnData::FlatI64(_)
+                            ) | (InlineColKind::Bool { .. }, ColumnData::FlatBool(_))
+                                | (InlineColKind::U64 { .. }, ColumnData::FlatU64(_))
+                                | (InlineColKind::F64 { .. }, ColumnData::FlatF64(_))
+                                | (InlineColKind::I128 { .. }, ColumnData::FlatI128(_))
+                        )
+                })
+        })
+    }
+
+    #[inline]
+    fn pack_row_bytes(&self, batch: &VectorBatch<'_>, phys: usize, dst: &mut [u8]) {
+        macro_rules! put {
+            ($c:expr, $off:expr, $var:ident, $w:expr) => {{
+                let ColumnData::$var(v) = &batch.columns[$c].data else {
+                    unreachable!()
+                };
+                let o = usize::from($off);
+                dst[o..o + $w].copy_from_slice(&v[phys].to_le_bytes());
+            }};
+        }
+        for (c, &kind) in self.cols.iter().enumerate() {
+            match kind {
+                InlineColKind::KeyI32 | InlineColKind::KeyI64 => {}
+                InlineColKind::Bool { off } => {
+                    let ColumnData::FlatBool(v) = &batch.columns[c].data else {
+                        unreachable!()
+                    };
+                    dst[usize::from(off)] = v[phys];
+                }
+                InlineColKind::I32 { off } => put!(c, off, FlatI32, 4),
+                InlineColKind::I64 { off } => put!(c, off, FlatI64, 8),
+                InlineColKind::U64 { off } => put!(c, off, FlatU64, 8),
+                InlineColKind::F64 { off } => put!(c, off, FlatF64, 8),
+                InlineColKind::I128 { off } => put!(c, off, FlatI128, 16),
+            }
+        }
+    }
+
+    #[inline]
+    fn wrap_col(
+        &self,
+        c: usize,
+        data: ColumnData<'static>,
+        validity: Option<&ValidityBitmap>,
+    ) -> ColumnVector<'static> {
+        ColumnVector::with_validity(self.schema[c].clone(), data, validity.cloned())
+    }
+
+    /// Materializes `(k, u64)` entries directly into right-side [`ColumnVector`]s.
+    pub(crate) fn materialize_pack8(
+        &self,
+        entries: &[(i64, u64)],
+        validity: Option<&ValidityBitmap>,
+    ) -> Vec<ColumnVector<'static>> {
+        if let Some(pcol) = self.single_u64_payload_col
+            && self.cols.len() == 2
+        {
+            let key_col = self.wrap_col(
+                self.key_col,
+                match self.cols[self.key_col] {
+                    InlineColKind::KeyI64 => {
+                        ColumnData::FlatI64(entries.iter().map(|&(k, _)| k).collect())
+                    }
+                    InlineColKind::KeyI32 => {
+                        ColumnData::FlatI32(entries.iter().map(|&(k, _)| k as i32).collect())
+                    }
+                    _ => unreachable!(),
+                },
+                validity,
+            );
+            let pay_col = self.wrap_col(
+                pcol,
+                match self.cols[pcol] {
+                    InlineColKind::F64 { .. } => ColumnData::FlatF64(
+                        entries.iter().map(|&(_, p)| f64::from_bits(p)).collect(),
+                    ),
+                    InlineColKind::I64 { .. } => {
+                        ColumnData::FlatI64(entries.iter().map(|&(_, p)| p as i64).collect())
+                    }
+                    InlineColKind::U64 { .. } => {
+                        ColumnData::FlatU64(entries.iter().map(|&(_, p)| p).collect())
+                    }
+                    _ => unreachable!(),
+                },
+                validity,
+            );
+            return if self.key_col == 0 {
+                vec![key_col, pay_col]
+            } else {
+                vec![pay_col, key_col]
+            };
+        }
+        self.materialize_cols(
+            entries.len(),
+            validity,
+            |i| entries[i].0,
+            |i, dst| {
+                dst[..8].copy_from_slice(&entries[i].1.to_le_bytes());
+            },
+        )
+    }
+
+    pub(crate) fn materialize_pack24(
+        &self,
+        entries: &[(i64, [u8; 24])],
+        validity: Option<&ValidityBitmap>,
+    ) -> Vec<ColumnVector<'static>> {
+        self.materialize_cols(
+            entries.len(),
+            validity,
+            |i| entries[i].0,
+            |i, dst| {
+                *dst = entries[i].1;
+            },
+        )
+    }
+
+    fn materialize_cols(
+        &self,
+        n: usize,
+        validity: Option<&ValidityBitmap>,
+        key_at: impl Fn(usize) -> i64,
+        load_bytes: impl Fn(usize, &mut [u8; 24]),
+    ) -> Vec<ColumnVector<'static>> {
+        macro_rules! unpack_le {
+            ($off:expr, $ty:ty, $w:expr, $var:ident) => {{
+                let (o, mut v, mut buf) = (usize::from($off), Vec::with_capacity(n), [0u8; 24]);
+                for i in 0..n {
+                    load_bytes(i, &mut buf);
+                    v.push(<$ty>::from_le_bytes(buf[o..o + $w].try_into().unwrap()));
+                }
+                ColumnData::$var(v)
+            }};
+        }
+        self.cols
+            .iter()
+            .enumerate()
+            .map(|(c, &kind)| {
+                let data = match kind {
+                    InlineColKind::KeyI32 => {
+                        ColumnData::FlatI32((0..n).map(|i| key_at(i) as i32).collect())
+                    }
+                    InlineColKind::KeyI64 => ColumnData::FlatI64((0..n).map(&key_at).collect()),
+                    InlineColKind::Bool { off } => {
+                        let (o, mut v, mut buf) =
+                            (usize::from(off), Vec::with_capacity(n), [0u8; 24]);
+                        for i in 0..n {
+                            load_bytes(i, &mut buf);
+                            v.push(buf[o]);
+                        }
+                        ColumnData::FlatBool(v)
+                    }
+                    InlineColKind::I32 { off } => unpack_le!(off, i32, 4, FlatI32),
+                    InlineColKind::I64 { off } => unpack_le!(off, i64, 8, FlatI64),
+                    InlineColKind::U64 { off } => unpack_le!(off, u64, 8, FlatU64),
+                    InlineColKind::F64 { off } => unpack_le!(off, f64, 8, FlatF64),
+                    InlineColKind::I128 { off } => unpack_le!(off, i128, 16, FlatI128),
+                };
+                self.wrap_col(c, data, validity)
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RadixEntry<P: Copy + Send + Sync> {
+    hash: u64,
+    key: i64,
+    val: P,
+}
+
+type RadixBuckets<P> = Vec<Vec<RadixEntry<P>>>;
+type RadixBuildOut<P, F> = (u32, Vec<u64>, Vec<(i64, P)>, Option<F>);
+
+/// Payload storage inside [`UnchainedTable`]: bare [`RowId`]s, `(i64, RowId)` pairs, or
+/// self-contained inline fixed-width tuples eliminating [`RowBlockStore`] lookups completely.
 #[derive(Debug)]
 pub(crate) enum UnchainedPayload {
     RowIds(Vec<RowId>),
     InlineI64(Vec<(i64, RowId)>),
+    InlinePack8 {
+        entries: Vec<(i64, u64)>,
+        layout: InlinePayloadLayout,
+    },
+    InlinePack24 {
+        entries: Vec<(i64, [u8; 24])>,
+        layout: InlinePayloadLayout,
+    },
 }
 
 /// Compact unchained adjacency hash table with 64-bit directory entries
-/// `(end_pos_u48 << 16) | bloom_tag_u16` indexing contiguous [`RowId`] or `(i64, RowId)` slices.
+/// `(end_pos_u48 << 16) | bloom_tag_u16` indexing contiguous payload slices.
 #[derive(Debug)]
 pub(crate) struct UnchainedTable {
     pub(crate) slot_shift: u32,
@@ -337,47 +731,81 @@ pub(crate) struct UnchainedTable {
     pub(crate) payload: UnchainedPayload,
 }
 
-impl UnchainedTable {
-    pub(crate) fn build(entries: &[(u64, RowId)], inline_keys: Option<&[i64]>) -> Self {
-        let n = entries.len();
-        let num_slots = n.next_power_of_two().max(64);
-        let slot_shift = 64 - num_slots.trailing_zeros();
+type UninitSliceSlot<'a, T> = SyncLock<Option<&'a mut [MaybeUninit<T>]>>;
 
-        let mut counts = vec![0u32; num_slots];
-        let mut tags = vec![0u16; num_slots];
-        for &(h, _) in entries {
+fn split_radix_uninit<'a, T>(
+    mut rem: &'a mut [MaybeUninit<T>],
+    counts: &[usize],
+) -> Vec<UninitSliceSlot<'a, T>> {
+    let mut out = Vec::with_capacity(counts.len());
+    for &c in counts {
+        let (h, t) = rem.split_at_mut(c);
+        out.push(SyncLock::new(Some(h)));
+        rem = t;
+    }
+    out
+}
+
+impl UnchainedTable {
+    fn build_seq_dir(n: usize, hashes: impl Iterator<Item = u64>) -> (u32, Vec<u64>, Vec<u32>) {
+        let num_slots = n.saturating_mul(2).next_power_of_two().max(RADIX_PARTS);
+        let slot_shift = 64 - num_slots.trailing_zeros();
+        let (mut counts, mut tags) = (vec![0u32; num_slots], vec![0u16; num_slots]);
+        for h in hashes {
             let slot = (h >> slot_shift) as usize;
             counts[slot] += 1;
             tags[slot] |= bloom_tag(h);
         }
-
-        let mut dir = vec![0u64; num_slots + 1];
-        let mut offsets = vec![0u32; num_slots];
-        let mut acc = 0u32;
+        let (mut dir, mut offsets, mut acc) =
+            (vec![0u64; num_slots + 1], vec![0u32; num_slots], 0u32);
         for s in 0..num_slots {
             offsets[s] = acc;
             acc += counts[s];
             dir[s + 1] = ((acc as u64) << 16) | u64::from(tags[s]);
         }
+        (slot_shift, dir, offsets)
+    }
 
+    #[inline(always)]
+    fn scatter_seq<T>(
+        n: usize,
+        slot_shift: u32,
+        mut offsets: Vec<u32>,
+        items: impl Iterator<Item = (u64, T)>,
+    ) -> Vec<T> {
+        let mut out: Vec<T> = Vec::with_capacity(n);
+        let spare = &mut out.spare_capacity_mut()[..n];
+        for (h, val) in items {
+            let slot = (h >> slot_shift) as usize;
+            let dst = offsets[slot] as usize;
+            offsets[slot] += 1;
+            spare[dst].write(val);
+        }
+        // SAFETY: Every index in `0..n` was written once across disjoint `offsets` ranges.
+        unsafe { out.set_len(n) };
+        out
+    }
+
+    pub(crate) fn build(entries: &[(u64, RowId)], inline_keys: Option<&[i64]>) -> Self {
+        let n = entries.len();
+        let (slot_shift, dir, offsets) = Self::build_seq_dir(n, entries.iter().map(|&(h, _)| h));
         let payload = if let Some(src_k) = inline_keys {
-            let mut pairs = vec![(0i64, RowId(0)); n];
-            for (idx, &(h, rid)) in entries.iter().enumerate() {
-                let slot = (h >> slot_shift) as usize;
-                let dst = offsets[slot] as usize;
-                offsets[slot] += 1;
-                pairs[dst] = (src_k[idx], rid);
-            }
-            UnchainedPayload::InlineI64(pairs)
+            UnchainedPayload::InlineI64(Self::scatter_seq(
+                n,
+                slot_shift,
+                offsets,
+                entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(h, rid))| (h, (src_k[i], rid))),
+            ))
         } else {
-            let mut row_ids = vec![RowId(0); n];
-            for &(h, rid) in entries {
-                let slot = (h >> slot_shift) as usize;
-                let dst = offsets[slot] as usize;
-                offsets[slot] += 1;
-                row_ids[dst] = rid;
-            }
-            UnchainedPayload::RowIds(row_ids)
+            UnchainedPayload::RowIds(Self::scatter_seq(
+                n,
+                slot_shift,
+                offsets,
+                entries.iter().copied(),
+            ))
         };
         Self {
             slot_shift,
@@ -386,59 +814,76 @@ impl UnchainedTable {
         }
     }
 
-    /// Lock-free parallel build from 64-way radix-partitioned per-worker buckets.
-    pub(crate) fn build_from_radix_64(
-        worker_hashes: &[Vec<Vec<u64>>],
-        worker_rids: &[Vec<Vec<RowId>>],
-        worker_keys: Option<&[Vec<Vec<i64>>]>,
+    fn build_seq_entries<P: Copy + Send + Sync>(
+        items: &[RadixEntry<P>],
+    ) -> (u32, Vec<u64>, Vec<(i64, P)>) {
+        let (slot_shift, dir, offsets) =
+            Self::build_seq_dir(items.len(), items.iter().map(|it| it.hash));
+        let out = Self::scatter_seq(
+            items.len(),
+            slot_shift,
+            offsets,
+            items.iter().map(|&it| (it.hash, (it.key, it.val))),
+        );
+        (slot_shift, dir, out)
+    }
+
+    /// Lock-free parallel build from packed 64-way radix-partitioned per-worker buckets (1 `Vec`
+    /// per partition per worker), using `~0.48` load factor, parallel `MaybeUninit` initialization
+    /// of `dir` and payload, and optional fused parallel [`Sbbf256`] population.
+    fn build_from_packed_radix_64<P: Copy + Send + Sync>(
+        worker_parts: &[RadixBuckets<P>],
         total_rows: usize,
+        want_sbbf: bool,
         exec: &dyn Executor,
-    ) -> Self {
-        let num_slots = total_rows.next_power_of_two().max(RADIX_PARTS);
+    ) -> RadixBuildOut<P, Sbbf256> {
+        let num_slots = total_rows
+            .saturating_mul(2)
+            .next_power_of_two()
+            .max(RADIX_PARTS);
         let slot_shift = 64 - num_slots.trailing_zeros();
         let slots_per_part = num_slots >> RADIX_BITS;
 
-        let mut part_counts = [0usize; RADIX_PARTS];
-        let mut part_bases = [0u32; RADIX_PARTS];
-        let mut acc_rows = 0u32;
+        let (mut part_counts, mut part_bases, mut acc_rows) =
+            ([0usize; RADIX_PARTS], [0u32; RADIX_PARTS], 0u32);
         for p in 0..RADIX_PARTS {
-            let c: usize = worker_hashes.iter().map(|w| w[p].len()).sum();
+            let c: usize = worker_parts.iter().map(|w| w[p].len()).sum();
             part_counts[p] = c;
             part_bases[p] = acc_rows;
             acc_rows += c as u32;
         }
-        debug_assert_eq!(acc_rows as usize, total_rows);
+        assert_eq!(acc_rows as usize, total_rows);
 
-        let mut dir = vec![0u64; num_slots + 1];
-        let dir_slices: Vec<SyncLock<Option<&mut [u64]>>> = dir[1..]
+        let mut dir: Vec<u64> = Vec::with_capacity(num_slots + 1);
+        let dir_spare = &mut dir.spare_capacity_mut()[..num_slots + 1];
+        dir_spare[0].write(0);
+        let dir_slices: Vec<UninitSliceSlot<'_, u64>> = dir_spare[1..]
             .chunks_exact_mut(slots_per_part)
             .map(|s| SyncLock::new(Some(s)))
             .collect();
 
-        fn split_radix_slices<'a, T>(
-            mut rem: &'a mut [T],
-            counts: &[usize],
-        ) -> Vec<SyncLock<Option<&'a mut [T]>>> {
-            let mut out = Vec::with_capacity(counts.len());
-            for &c in counts {
-                let (h, t) = rem.split_at_mut(c);
-                out.push(SyncLock::new(Some(h)));
-                rem = t;
-            }
-            out
-        }
+        let mut out: Vec<(i64, P)> = Vec::with_capacity(total_rows);
+        let out_slices =
+            split_radix_uninit(&mut out.spare_capacity_mut()[..total_rows], &part_counts);
+
+        let (sbbf_num_blocks, sbbf_shift) = Sbbf256::layout_for_ndv(total_rows);
+        let fuse_sbbf = want_sbbf && total_rows > 0 && sbbf_num_blocks >= RADIX_PARTS;
+        let blocks_per_part = sbbf_num_blocks >> RADIX_BITS;
+        let mut sbbf_blocks: Vec<[u32; 8]> = if fuse_sbbf {
+            Vec::with_capacity(sbbf_num_blocks)
+        } else {
+            Vec::new()
+        };
+        let sbbf_slices: Option<Vec<UninitSliceSlot<'_, [u32; 8]>>> = fuse_sbbf.then(|| {
+            sbbf_blocks.spare_capacity_mut()[..sbbf_num_blocks]
+                .chunks_exact_mut(blocks_per_part)
+                .map(|s| SyncLock::new(Some(s)))
+                .collect()
+        });
 
         let next_part = AtomicUsize::new(0);
+        let done_parts = AtomicUsize::new(0);
         let workers = exec.parallelism().clamp(1, RADIX_PARTS);
-        let mut pairs = worker_keys.map(|_| vec![(0i64, RowId(0)); total_rows]);
-        let mut row_ids = worker_keys.is_none().then(|| vec![RowId(0); total_rows]);
-        let pair_slices = pairs
-            .as_mut()
-            .map(|ps| split_radix_slices(ps.as_mut_slice(), &part_counts));
-        let rid_slices = row_ids
-            .as_mut()
-            .map(|rs| split_radix_slices(rs.as_mut_slice(), &part_counts));
-
         exec.run_parallel(workers, &|_, _| {
             let (mut counts, mut offsets, mut tags) = (
                 vec![0u32; slots_per_part],
@@ -451,59 +896,80 @@ impl UnchainedTable {
                     break;
                 }
                 let my_dir = dir_slices[p].with(Option::take).expect("claimed once");
+                let my_out = out_slices[p].with(Option::take).expect("claimed once");
                 let slot_base = p * slots_per_part;
                 counts.fill(0);
                 tags.fill(0);
-                for wh in worker_hashes {
-                    for &h in &wh[p] {
-                        let ls = ((h >> slot_shift) as usize) - slot_base;
-                        counts[ls] += 1;
-                        tags[ls] |= bloom_tag(h);
-                    }
+
+                macro_rules! count_part {
+                    ($on_hash:expr) => {
+                        for wp in worker_parts {
+                            for &it in &wp[p] {
+                                let ls = ((it.hash >> slot_shift) as usize) - slot_base;
+                                counts[ls] += 1;
+                                tags[ls] |= bloom_tag(it.hash);
+                                ($on_hash)(it.hash);
+                            }
+                        }
+                    };
                 }
+                if let Some(s_slices) = &sbbf_slices {
+                    let my_sbbf = s_slices[p].with(Option::take).expect("claimed once");
+                    for b in my_sbbf.iter_mut() {
+                        b.write([0u32; 8]);
+                    }
+                    let block_base = p * blocks_per_part;
+                    count_part!(|h| {
+                        let (bi, mask) = Sbbf256::block_index_and_mask(sbbf_shift, block_base, h);
+                        // SAFETY: Every slot in `my_sbbf` was initialized to `[0u32; 8]` above.
+                        let blk = unsafe { my_sbbf[bi].assume_init_mut() };
+                        for i in 0..8 {
+                            blk[i] |= mask[i];
+                        }
+                    });
+                } else {
+                    count_part!(|_| {});
+                }
+
                 let global_base = part_bases[p];
                 let mut local_acc = 0u32;
                 for i in 0..slots_per_part {
                     offsets[i] = local_acc;
                     local_acc += counts[i];
-                    my_dir[i] = (((global_base + local_acc) as u64) << 16) | u64::from(tags[i]);
+                    my_dir[i]
+                        .write((((global_base + local_acc) as u64) << 16) | u64::from(tags[i]));
                 }
-                if let (Some(ps), Some(wk)) = (&pair_slices, worker_keys) {
-                    let my_pairs = ps[p].with(Option::take).expect("claimed once");
-                    for w in 0..worker_hashes.len() {
-                        let (hs, rids, ks) = (&worker_hashes[w][p], &worker_rids[w][p], &wk[w][p]);
-                        for idx in 0..hs.len() {
-                            let ls = ((hs[idx] >> slot_shift) as usize) - slot_base;
-                            let dst = offsets[ls] as usize;
-                            offsets[ls] += 1;
-                            my_pairs[dst] = (ks[idx], rids[idx]);
-                        }
-                    }
-                } else if let Some(rs) = &rid_slices {
-                    let my_rids = rs[p].with(Option::take).expect("claimed once");
-                    for w in 0..worker_hashes.len() {
-                        let (hs, rids) = (&worker_hashes[w][p], &worker_rids[w][p]);
-                        for idx in 0..hs.len() {
-                            let ls = ((hs[idx] >> slot_shift) as usize) - slot_base;
-                            let dst = offsets[ls] as usize;
-                            offsets[ls] += 1;
-                            my_rids[dst] = rids[idx];
-                        }
+                assert_eq!(local_acc as usize, part_counts[p]);
+
+                for wp in worker_parts {
+                    for &it in &wp[p] {
+                        let ls = ((it.hash >> slot_shift) as usize) - slot_base;
+                        let dst = offsets[ls] as usize;
+                        offsets[ls] += 1;
+                        my_out[dst].write((it.key, it.val));
                     }
                 }
+                done_parts.fetch_add(1, AtomicOrdering::Release);
             }
         });
-        let payload = match (pairs, row_ids) {
-            (Some(p), _) => UnchainedPayload::InlineI64(p),
-            (_, Some(r)) => UnchainedPayload::RowIds(r),
-            _ => unreachable!(),
-        };
 
-        Self {
+        drop((dir_slices, out_slices, sbbf_slices));
+        assert_eq!(done_parts.load(AtomicOrdering::Acquire), RADIX_PARTS);
+        // SAFETY: Every partition `0..RADIX_PARTS` completed and initialized every element of its
+        // disjoint `dir`, `out`, and (when `fuse_sbbf`) `sbbf_blocks` slices.
+        unsafe {
+            dir.set_len(num_slots + 1);
+            out.set_len(total_rows);
+            if fuse_sbbf {
+                sbbf_blocks.set_len(sbbf_num_blocks);
+            }
+        }
+        (
             slot_shift,
             dir,
-            payload,
-        }
+            out,
+            fuse_sbbf.then(|| Sbbf256::from_blocks(sbbf_blocks)),
+        )
     }
 
     #[inline(always)]
@@ -522,6 +988,12 @@ impl UnchainedTable {
         let p_bytes = match &self.payload {
             UnchainedPayload::RowIds(v) => v.len() * 4,
             UnchainedPayload::InlineI64(v) => v.len() * core::mem::size_of::<(i64, RowId)>(),
+            UnchainedPayload::InlinePack8 { entries, .. } => {
+                entries.len() * core::mem::size_of::<(i64, u64)>()
+            }
+            UnchainedPayload::InlinePack24 { entries, .. } => {
+                entries.len() * core::mem::size_of::<(i64, [u8; 24])>()
+            }
         };
         self.dir.len() * 8 + p_bytes
     }
@@ -559,6 +1031,27 @@ const _: () = {
     assert_send_sync::<JoinHashTable>();
 };
 
+#[inline]
+const fn join_df_config(spec: &JoinSpec) -> DynamicFilterConfig {
+    DynamicFilterConfig {
+        high_penalty_pushdown: spec.dynamic_filter.high_penalty_pushdown,
+        probe_build_ratio: 4.0,
+        deduplicated: true,
+        tight_ram: false,
+    }
+}
+
+#[inline]
+fn alloc_matched_bits(n_rows: usize, track_matches: bool) -> Vec<AtomicU64> {
+    if track_matches {
+        (0..n_rows.div_ceil(64))
+            .map(|_| AtomicU64::new(0))
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
 fn build_dynamic_filter_for_keys(
     store: &RowBlockStore,
     spec: &JoinSpec,
@@ -569,12 +1062,7 @@ fn build_dynamic_filter_for_keys(
     exec: Option<&dyn Executor>,
 ) -> DynamicFilter {
     let probe_col = spec.left_keys[0];
-    let cfg = DynamicFilterConfig {
-        high_penalty_pushdown: spec.dynamic_filter.high_penalty_pushdown,
-        probe_build_ratio: 4.0,
-        deduplicated: true,
-        tight_ram: false,
-    };
+    let cfg = join_df_config(spec);
     if indexed.is_empty() {
         return DynamicFilter::always_false(probe_col, seed);
     }
@@ -665,6 +1153,40 @@ fn exact_f64_to_i64(f: f64) -> Option<i64> {
     Some(if sign { -(mag as i64) } else { mag as i64 })
 }
 
+#[inline]
+fn exact_decimal_to_i64(unscaled: i128, scale: i8) -> Option<i64> {
+    if unscaled == 0 {
+        return Some(0);
+    }
+    if scale == 0 {
+        i64::try_from(unscaled).ok()
+    } else if scale > 0 {
+        let p = 10i128.checked_pow(scale as u32)?;
+        (unscaled % p == 0)
+            .then(|| i64::try_from(unscaled / p).ok())
+            .flatten()
+    } else {
+        let p = 10i128.checked_pow((-i32::from(scale)) as u32)?;
+        unscaled.checked_mul(p).and_then(|v| i64::try_from(v).ok())
+    }
+}
+
+#[inline]
+fn exact_variant_to_i64(vref: VariantRef<'_>, build_is_date32: bool) -> Option<i64> {
+    if build_is_date32 {
+        return match vref {
+            VariantRef::Date32(d) => Some(i64::from(d)),
+            _ => None,
+        };
+    }
+    match vref {
+        VariantRef::Float64(f) => exact_f64_to_i64(f),
+        other => other
+            .as_decimal()
+            .and_then(|(v, s)| exact_decimal_to_i64(v, s)),
+    }
+}
+
 /// Extracts an exact `i64` probe key compatible with a single-key `Int32`/`Int64` (or `Date32`)
 /// build column, returning `None` when the value cannot match any build key of that family.
 #[inline]
@@ -676,6 +1198,9 @@ fn exact_probe_i64_for_build(
     while let ColumnData::Dictionary { keys, values } = &col.data {
         phys = keys.get(phys);
         col = values;
+    }
+    if col.logical_type == LogicalType::Variant {
+        return exact_variant_to_i64(col.variant_ref_at(phys)?, build_is_date32);
     }
     if build_is_date32 {
         return (col.logical_type == LogicalType::Date32)
@@ -692,36 +1217,333 @@ fn exact_probe_i64_for_build(
             } => i64::try_from(*v).ok(),
             _ => None,
         },
-        LogicalType::Float64 => match &col.data {
-            ColumnData::FlatF64(v) => exact_f64_to_i64(v[phys]),
-            ColumnData::Constant {
-                value: ScalarValue::Float64(v),
-                ..
-            } => exact_f64_to_i64(*v),
-            _ => None,
-        },
+        LogicalType::Float64 => {
+            super::super::eval_ops::extract_col_f64(col, phys).and_then(exact_f64_to_i64)
+        }
         LogicalType::Decimal { scale, .. } => {
             let unscaled = extract_col_i128(col, phys)?;
-            if unscaled == 0 {
-                return Some(0);
-            }
-            if scale == 0 {
-                i64::try_from(unscaled).ok()
-            } else if scale > 0 {
-                let p = 10i128.checked_pow(scale as u32)?;
-                (unscaled % p == 0)
-                    .then(|| i64::try_from(unscaled / p).ok())
-                    .flatten()
-            } else {
-                let p = 10i128.checked_pow((-i32::from(scale)) as u32)?;
-                unscaled.checked_mul(p).and_then(|v| i64::try_from(v).ok())
-            }
+            exact_decimal_to_i64(unscaled, scale)
         }
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn finalize_unchained_radix<P: Copy + Send + Sync>(
+    worker_parts: &[RadixBuckets<P>],
+    total_non_null: usize,
+    bounds: (i64, i64),
+    spec: &JoinSpec,
+    seed: u64,
+    build_dynamic_filter: bool,
+    df_cfg: DynamicFilterConfig,
+    exec: &dyn Executor,
+) -> RadixBuildOut<P, DynamicFilter> {
+    let span = if total_non_null > 0 {
+        ((bounds.1 as i128) - (bounds.0 as i128)) as u64
+    } else {
+        0
+    };
+    let want_fused_sbbf = build_dynamic_filter
+        && total_non_null > 2_048
+        && span >= TIER1_MAX_DENSE_SPAN
+        && DynamicFilter::prefers_sbbf256(total_non_null, df_cfg);
+    let (slot_shift, dir, out, fused_sbbf) = UnchainedTable::build_from_packed_radix_64(
+        worker_parts,
+        total_non_null,
+        want_fused_sbbf,
+        exec,
+    );
+    let probe_col = spec.left_keys[0];
+    let df_opt = build_dynamic_filter.then(|| {
+        if total_non_null == 0 {
+            return DynamicFilter::always_false(probe_col, seed);
+        }
+        if span < TIER1_MAX_DENSE_SPAN || total_non_null <= 2_048 {
+            let mut keys = Vec::with_capacity(total_non_null);
+            for wp in worker_parts {
+                for p in wp {
+                    keys.extend(p.iter().map(|it| it.key));
+                }
+            }
+            return DynamicFilter::build_from_i64(probe_col, keys, seed, df_cfg, Some(exec));
+        }
+        if let Some(sbbf) = fused_sbbf {
+            let tier4 = total_non_null > crate::model::columnar::TIER3_MAX_KEYS
+                || !df_cfg.deduplicated
+                || df_cfg.tight_ram;
+            return DynamicFilter::from_sbbf256_i64(
+                probe_col,
+                sbbf,
+                total_non_null,
+                bounds,
+                seed,
+                tier4,
+            );
+        }
+        let worker_hashes: Vec<Vec<Vec<u64>>> = worker_parts
+            .iter()
+            .map(|wp| {
+                wp.iter()
+                    .map(|p| p.iter().map(|it| it.hash).collect())
+                    .collect()
+            })
+            .collect();
+        DynamicFilter::build_from_i64_radix_shards(
+            probe_col,
+            &worker_hashes,
+            total_non_null,
+            bounds,
+            seed,
+            df_cfg,
+            Some(exec),
+        )
+    });
+    (slot_shift, dir, out, df_opt)
+}
+
+#[inline(always)]
+fn batch_flat_key_i64(b: &VectorBatch<'_>, kc: usize, phys: usize) -> i64 {
+    match &b.columns[kc].data {
+        ColumnData::FlatI64(ks) => ks[phys],
+        ColumnData::FlatI32(ks) => i64::from(ks[phys]),
+        _ => unreachable!(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_inline_radix_or_seq<P: Copy + Send + Sync>(
+    batches: &[&VectorBatch<'_>],
+    total_rows: usize,
+    bounds: (i64, i64),
+    spec: &JoinSpec,
+    seed: u64,
+    build_dynamic_filter: bool,
+    df_cfg: DynamicFilterConfig,
+    exec: Option<&dyn Executor>,
+    scatter_batch: impl Fn(&VectorBatch<'_>, &mut dyn FnMut(RadixEntry<P>)) + Sync,
+) -> RadixBuildOut<P, DynamicFilter> {
+    if let Some(ex) = exec
+        && ex.parallelism() > 1
+        && total_rows >= 16_384
+    {
+        let workers = ex.parallelism().min(batches.len()).max(1);
+        let next_b = AtomicUsize::new(0);
+        let per = (total_rows / workers) / RADIX_PARTS + 32;
+        let slots: Vec<SyncLock<Option<RadixBuckets<P>>>> =
+            (0..workers).map(|_| SyncLock::new(None)).collect();
+        ex.run_parallel(workers, &|wid, _| {
+            let mut parts: RadixBuckets<P> =
+                (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
+            loop {
+                let bi = next_b.fetch_add(1, AtomicOrdering::Relaxed);
+                if bi >= batches.len() {
+                    break;
+                }
+                let b = batches[bi];
+                if !b.is_empty() {
+                    scatter_batch(b, &mut |it| {
+                        parts[(it.hash >> RADIX_SHIFT) as usize].push(it);
+                    });
+                }
+            }
+            slots[wid].with(|dst| *dst = Some(parts));
+        });
+        let worker_parts: Vec<RadixBuckets<P>> =
+            slots.into_iter().filter_map(SyncLock::into_inner).collect();
+        return finalize_unchained_radix(
+            &worker_parts,
+            total_rows,
+            bounds,
+            spec,
+            seed,
+            build_dynamic_filter,
+            df_cfg,
+            ex,
+        );
+    }
+    let mut items = Vec::with_capacity(total_rows);
+    for &b in batches {
+        if !b.is_empty() {
+            scatter_batch(b, &mut |it| items.push(it));
+        }
+    }
+    let df_opt = build_dynamic_filter.then(|| {
+        if total_rows == 0 {
+            DynamicFilter::always_false(spec.left_keys[0], seed)
+        } else {
+            let keys: Vec<i64> = items.iter().map(|it| it.key).collect();
+            DynamicFilter::build_from_i64(spec.left_keys[0], keys, seed, df_cfg, exec)
+        }
+    });
+    let (slot_shift, dir, out) = UnchainedTable::build_seq_entries(&items);
+    (slot_shift, dir, out, df_opt)
+}
+
 impl JoinHashTable {
+    /// Returns `Some(layout)` when this build can skip [`RowBlockStore`] completely and store
+    /// fixed-width payload tuples directly inside [`UnchainedTable`].
+    pub(crate) fn can_build_inline_from_batches(
+        flat_schema: &[LogicalType],
+        spec: &JoinSpec,
+        stats: &BuildKeyStats,
+    ) -> Option<InlinePayloadLayout> {
+        if !matches!(
+            spec.kind,
+            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti
+        ) || spec.has_residual()
+            || spec.right_keys.len() != 1
+            || spec.key_null_eq(0)
+            || !stats.all_cols_non_null_flat
+            || stats.null_keys > 0
+            || (stats.non_null_keys > 0
+                && PerfectArrayTable::can_use(stats.min_key, stats.max_key, stats.non_null_keys))
+        {
+            return None;
+        }
+        InlinePayloadLayout::try_from_schema(flat_schema, spec.right_keys[0])
+    }
+
+    fn new_simple(
+        seed: u64,
+        primary: PrimaryIndex,
+        total_build_rows: usize,
+        null_key_rows: Vec<RowId>,
+        has_any_null_build_key: bool,
+        matched_bits: Vec<AtomicU64>,
+    ) -> Self {
+        Self {
+            seed,
+            primary,
+            build_key_is_date32: false,
+            ht_proj: Vec::new(),
+            total_build_rows,
+            global_build_non_empty: total_build_rows > 0,
+            null_key_rows,
+            has_any_null_build_key,
+            matched_bits,
+        }
+    }
+
+    /// Builds an inline fixed-width [`JoinHashTable`] (and optional [`DynamicFilter`]) directly
+    /// from build batches, skipping [`RowBlockStore`] construction completely.
+    pub(crate) fn build_inline_from_batches(
+        batches: &[&VectorBatch<'_>],
+        layout: InlinePayloadLayout,
+        stats: &BuildKeyStats,
+        spec: &JoinSpec,
+        seed: u64,
+        build_dynamic_filter: bool,
+        exec: Option<&dyn Executor>,
+    ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
+        let (total_rows, df_cfg, kc, bounds) = (
+            stats.total_rows,
+            join_df_config(spec),
+            layout.key_col,
+            (stats.min_key, stats.max_key),
+        );
+        macro_rules! run_inline {
+            ($var:ident, $scatter:expr) => {{
+                let (slot_shift, dir, entries, df_opt) = build_inline_radix_or_seq(
+                    batches,
+                    total_rows,
+                    bounds,
+                    spec,
+                    seed,
+                    build_dynamic_filter,
+                    df_cfg,
+                    exec,
+                    $scatter,
+                );
+                (
+                    UnchainedTable {
+                        slot_shift,
+                        dir,
+                        payload: UnchainedPayload::$var { entries, layout },
+                    },
+                    df_opt,
+                )
+            }};
+        }
+
+        let (ut, df_opt) = if layout.payload_bytes <= 8 {
+            let pcol_opt = layout.single_u64_payload_col;
+            run_inline!(InlinePack8, |b, emit| {
+                let sel = b.sel.as_deref();
+                if let Some(pcol) = pcol_opt
+                    && sel.is_none()
+                {
+                    let n = b.raw_len;
+                    macro_rules! fast_pair {
+                        ($ks:expr, $ps:expr, $conv:expr) => {{
+                            for r in 0..n {
+                                let k = $ks[r];
+                                emit(RadixEntry {
+                                    hash: hash_numeric_i64(k, seed),
+                                    key: k,
+                                    val: ($conv)($ps[r]),
+                                });
+                            }
+                            return;
+                        }};
+                    }
+                    match (&b.columns[kc].data, &b.columns[pcol].data) {
+                        (ColumnData::FlatI64(ks), ColumnData::FlatF64(ps)) => {
+                            fast_pair!(ks, ps, f64::to_bits)
+                        }
+                        (ColumnData::FlatI64(ks), ColumnData::FlatI64(ps)) => {
+                            fast_pair!(ks, ps, |x: i64| x as u64)
+                        }
+                        (ColumnData::FlatI64(ks), ColumnData::FlatU64(ps)) => {
+                            fast_pair!(ks, ps, |x: u64| x)
+                        }
+                        _ => {}
+                    }
+                }
+                for i in 0..b.len() {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    let k = batch_flat_key_i64(b, kc, phys);
+                    let mut buf = [0u8; 8];
+                    if layout.payload_bytes > 0 {
+                        layout.pack_row_bytes(b, phys, &mut buf);
+                    }
+                    emit(RadixEntry {
+                        hash: hash_numeric_i64(k, seed),
+                        key: k,
+                        val: u64::from_le_bytes(buf),
+                    });
+                }
+            })
+        } else {
+            run_inline!(InlinePack24, |b, emit| {
+                let sel = b.sel.as_deref();
+                for i in 0..b.len() {
+                    let phys = sel.map_or(i, |s| s[i] as usize);
+                    let k = batch_flat_key_i64(b, kc, phys);
+                    let mut buf = [0u8; 24];
+                    layout.pack_row_bytes(b, phys, &mut buf);
+                    emit(RadixEntry {
+                        hash: hash_numeric_i64(k, seed),
+                        key: k,
+                        val: buf,
+                    });
+                }
+            })
+        };
+
+        Ok((
+            Self::new_simple(
+                seed,
+                PrimaryIndex::Unchained(ut),
+                total_rows,
+                Vec::new(),
+                false,
+                Vec::new(),
+            ),
+            df_opt,
+        ))
+    }
+
     /// Builds [`JoinHashTable`] over all rows currently stored in `store`.
     pub(crate) fn build(
         store: &RowBlockStore,
@@ -729,6 +1551,19 @@ impl JoinHashTable {
         seed: u64,
         build_dynamic_filter: bool,
         exec: Option<&dyn Executor>,
+    ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
+        Self::build_with_stats(store, spec, seed, build_dynamic_filter, exec, None)
+    }
+
+    /// Builds [`JoinHashTable`] over `store`, optionally reusing precomputed [`BuildKeyStats`] to
+    /// skip Pass #1 min/max/null scanning.
+    pub(crate) fn build_with_stats(
+        store: &RowBlockStore,
+        spec: &JoinSpec,
+        seed: u64,
+        build_dynamic_filter: bool,
+        exec: Option<&dyn Executor>,
+        precomputed_stats: Option<&BuildKeyStats>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
         let n_rows = store.len();
         let n_keys = spec.right_keys.len();
@@ -763,6 +1598,7 @@ impl JoinHashTable {
                 build_dynamic_filter,
                 track_matches,
                 ex,
+                precomputed_stats,
             );
         }
 
@@ -885,13 +1721,7 @@ impl JoinHashTable {
             }
         }
 
-        let matched_bits = if track_matches {
-            (0..n_rows.div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let matched_bits = alloc_matched_bits(n_rows, track_matches);
 
         Ok((
             Self {
@@ -916,54 +1746,50 @@ impl JoinHashTable {
         build_dynamic_filter: bool,
         track_matches: bool,
         ex: &dyn Executor,
+        precomputed_stats: Option<&BuildKeyStats>,
     ) -> Result<(Self, Option<DynamicFilter>), EngineError> {
         let n_rows = store.len();
         let rc0 = spec.right_keys[0];
-        let workers = ex.parallelism().min(n_rows / 4_096).max(1);
-        let chunk_len = n_rows.div_ceil(workers);
 
-        // Quick parallel min/max/null pre-scan to pick `PerfectArray` vs `Unchained`.
-        type ScanStat = (i64, i64, usize, Vec<RowId>);
-        let stat_slots: Vec<SyncLock<Option<ScanStat>>> =
-            (0..workers).map(|_| SyncLock::new(None)).collect();
-        ex.run_parallel(workers, &|wid, _| {
-            let start = wid.saturating_mul(chunk_len);
-            if start >= n_rows {
-                return;
-            }
-            let end = (start + chunk_len).min(n_rows);
-            let (mut mn, mut mx, mut cnt) = (i64::MAX, i64::MIN, 0usize);
-            let mut nulls = Vec::new();
-            store.scan_i64_col_range(rc0, start, end, |rid, opt_k| match opt_k {
-                Some(k) => {
-                    mn = mn.min(k);
-                    mx = mx.max(k);
-                    cnt += 1;
+        let (min_i64, max_i64, total_non_null, null_key_rows, has_any_null_build_key) =
+            if let Some(st) = precomputed_stats
+                && (st.null_keys == 0 || spec.kind != JoinKind::Mark)
+            {
+                (
+                    st.min_key,
+                    st.max_key,
+                    st.non_null_keys,
+                    Vec::new(),
+                    st.null_keys > 0,
+                )
+            } else {
+                let stats = parallel_range_chunks(n_rows, ex, |start, end| {
+                    let (mut mn, mut mx, mut cnt, mut nulls) =
+                        (i64::MAX, i64::MIN, 0usize, Vec::new());
+                    store.scan_i64_col_range(rc0, start, end, |rid, opt_k| match opt_k {
+                        Some(k) => {
+                            mn = mn.min(k);
+                            mx = mx.max(k);
+                            cnt += 1;
+                        }
+                        None => nulls.push(rid),
+                    });
+                    (mn, mx, cnt, nulls)
+                });
+                let (mut mn_all, mut mx_all, mut non_null, mut nulls_all) =
+                    (i64::MAX, i64::MIN, 0usize, Vec::new());
+                for (mn, mx, cnt, nulls) in stats {
+                    if cnt > 0 {
+                        mn_all = mn_all.min(mn);
+                        mx_all = mx_all.max(mx);
+                        non_null += cnt;
+                    }
+                    nulls_all.extend(nulls);
                 }
-                None => nulls.push(rid),
-            });
-            stat_slots[wid].with(|dst| *dst = Some((mn, mx, cnt, nulls)));
-        });
-
-        let (mut min_i64, mut max_i64, mut total_non_null) = (i64::MAX, i64::MIN, 0usize);
-        let mut null_key_rows = Vec::new();
-        for slot in stat_slots {
-            if let Some((mn, mx, cnt, nulls)) = slot.into_inner() {
-                if cnt > 0 {
-                    min_i64 = min_i64.min(mn);
-                    max_i64 = max_i64.max(mx);
-                    total_non_null += cnt;
-                }
-                null_key_rows.extend(nulls);
-            }
-        }
-        let has_any_null_build_key = !null_key_rows.is_empty();
-        let df_cfg = DynamicFilterConfig {
-            high_penalty_pushdown: spec.dynamic_filter.high_penalty_pushdown,
-            probe_build_ratio: 4.0,
-            deduplicated: true,
-            tight_ram: false,
-        };
+                let has_null = !nulls_all.is_empty();
+                (mn_all, mx_all, non_null, nulls_all, has_null)
+            };
+        let df_cfg = join_df_config(spec);
 
         let (primary, df_opt) = if PerfectArrayTable::can_use(min_i64, max_i64, total_non_null) {
             let perf = PerfectArrayTable::build_from_store_parallel(
@@ -988,99 +1814,52 @@ impl JoinHashTable {
             });
             (PrimaryIndex::Perfect(perf), df_opt)
         } else {
-            type RadixSlot = (Vec<Vec<u64>>, Vec<Vec<RowId>>, Vec<Vec<i64>>);
-            let radix_slots: Vec<SyncLock<Option<RadixSlot>>> =
-                (0..workers).map(|_| SyncLock::new(None)).collect();
-            ex.run_parallel(workers, &|wid, _| {
-                let start = wid.saturating_mul(chunk_len);
-                if start >= n_rows {
-                    return;
-                }
-                let end = (start + chunk_len).min(n_rows);
+            let worker_parts = parallel_range_chunks(n_rows, ex, |start, end| {
                 let per = (end - start) / RADIX_PARTS + 16;
-                let mut wh: Vec<Vec<u64>> =
-                    (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
-                let mut wr: Vec<Vec<RowId>> =
-                    (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
-                let mut wk: Vec<Vec<i64>> =
+                let mut parts: RadixBuckets<RowId> =
                     (0..RADIX_PARTS).map(|_| Vec::with_capacity(per)).collect();
                 store.scan_i64_col_range(rc0, start, end, |rid, opt_k| {
                     if let Some(k) = opt_k {
                         let h = hash_numeric_i64(k, seed);
-                        let p = (h >> RADIX_SHIFT) as usize;
-                        wh[p].push(h);
-                        wr[p].push(rid);
-                        wk[p].push(k);
+                        parts[(h >> RADIX_SHIFT) as usize].push(RadixEntry {
+                            hash: h,
+                            key: k,
+                            val: rid,
+                        });
                     }
                 });
-                radix_slots[wid].with(|dst| *dst = Some((wh, wr, wk)));
+                parts
             });
-            let (mut worker_hashes, mut worker_rids, mut worker_keys) = (
-                Vec::with_capacity(workers),
-                Vec::with_capacity(workers),
-                Vec::with_capacity(workers),
-            );
-            for slot in radix_slots {
-                if let Some((wh, wr, wk)) = slot.into_inner() {
-                    worker_hashes.push(wh);
-                    worker_rids.push(wr);
-                    worker_keys.push(wk);
-                }
-            }
-            let df_opt = build_dynamic_filter.then(|| {
-                if total_non_null == 0 {
-                    DynamicFilter::always_false(spec.left_keys[0], seed)
-                } else if ((max_i64 as i128 - min_i64 as i128) as u64) < TIER1_MAX_DENSE_SPAN
-                    || total_non_null <= 2_048
-                {
-                    let mut keys = Vec::with_capacity(total_non_null);
-                    for wk in &worker_keys {
-                        for p in wk {
-                            keys.extend_from_slice(p);
-                        }
-                    }
-                    DynamicFilter::build_from_i64(spec.left_keys[0], keys, seed, df_cfg, Some(ex))
-                } else {
-                    DynamicFilter::build_from_i64_radix_shards(
-                        spec.left_keys[0],
-                        &worker_hashes,
-                        total_non_null,
-                        (min_i64, max_i64),
-                        seed,
-                        df_cfg,
-                        Some(ex),
-                    )
-                }
-            });
-            let ut = UnchainedTable::build_from_radix_64(
-                &worker_hashes,
-                &worker_rids,
-                Some(&worker_keys),
+            let (slot_shift, dir, pairs, df_opt) = finalize_unchained_radix(
+                &worker_parts,
                 total_non_null,
+                (min_i64, max_i64),
+                spec,
+                seed,
+                build_dynamic_filter,
+                df_cfg,
                 ex,
             );
-            (PrimaryIndex::Unchained(ut), df_opt)
+            (
+                PrimaryIndex::Unchained(UnchainedTable {
+                    slot_shift,
+                    dir,
+                    payload: UnchainedPayload::InlineI64(pairs),
+                }),
+                df_opt,
+            )
         };
 
-        let matched_bits = if track_matches {
-            (0..n_rows.div_ceil(64))
-                .map(|_| AtomicU64::new(0))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let matched_bits = alloc_matched_bits(n_rows, track_matches);
         Ok((
-            Self {
+            Self::new_simple(
                 seed,
                 primary,
-                build_key_is_date32: false,
-                ht_proj: Vec::new(),
-                total_build_rows: n_rows,
-                global_build_non_empty: n_rows > 0,
+                n_rows,
                 null_key_rows,
                 has_any_null_build_key,
                 matched_bits,
-            },
+            ),
             df_opt,
         ))
     }
@@ -1130,6 +1909,57 @@ impl JoinHashTable {
             .sum::<usize>()
             + self.null_key_rows.len() * 4
             + self.matched_bits.len() * 8
+    }
+
+    /// Returns `true` when right-side columns are stored inline inside [`UnchainedTable`] rather
+    /// than in [`RowBlockStore`].
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_inline_payload(&self) -> bool {
+        matches!(
+            self.primary,
+            PrimaryIndex::Unchained(UnchainedTable {
+                payload: UnchainedPayload::InlinePack8 { .. }
+                    | UnchainedPayload::InlinePack24 { .. },
+                ..
+            })
+        )
+    }
+
+    /// Gathers optional right-side build rows directly from inline [`UnchainedTable`] storage
+    /// (used by the general/non-fast probe fallback when [`RowBlockStore`] was skipped).
+    pub(crate) fn gather_inline_optional_cols(
+        &self,
+        right_rows: &[Option<RowId>],
+    ) -> Vec<ColumnVector<'static>> {
+        let PrimaryIndex::Unchained(ut) = &self.primary else {
+            unreachable!("gather_inline_optional_cols called on non-inline table");
+        };
+        let n = right_rows.len();
+        let mut bm: Option<ValidityBitmap> = None;
+        for (i, r) in right_rows.iter().enumerate() {
+            if r.is_none() {
+                bm.get_or_insert_with(|| ValidityBitmap::all_valid(n))
+                    .set_null(i);
+            }
+        }
+        match &ut.payload {
+            UnchainedPayload::InlinePack8 { entries, layout } => {
+                let gathered: Vec<_> = right_rows
+                    .iter()
+                    .map(|r| r.map_or((0, 0), |rid| entries[rid.0 as usize]))
+                    .collect();
+                layout.materialize_pack8(&gathered, bm.as_ref())
+            }
+            UnchainedPayload::InlinePack24 { entries, layout } => {
+                let gathered: Vec<_> = right_rows
+                    .iter()
+                    .map(|r| r.map_or((0, [0u8; 24]), |rid| entries[rid.0 as usize]))
+                    .collect();
+                layout.materialize_pack24(&gathered, bm.as_ref())
+            }
+            _ => unreachable!("gather_inline_optional_cols called on RowId payload"),
+        }
     }
 
     /// Looks up all matching build [`RowId`]s in `htFull` for physical row `phys` of `probe_batch`.
@@ -1192,6 +2022,12 @@ impl JoinHashTable {
                             }
                         }
                     }
+                    UnchainedPayload::InlinePack8 { entries, .. } => {
+                        self.probe_inline_slice(entries, s, e, probe_batch, phys, spec, out_rids);
+                    }
+                    UnchainedPayload::InlinePack24 { entries, .. } => {
+                        self.probe_inline_slice(entries, s, e, probe_batch, phys, spec, out_rids);
+                    }
                     UnchainedPayload::RowIds(rids) => {
                         for &rid in &rids[s..e] {
                             if store.eq_row_vs_batch_mapped(
@@ -1212,60 +2048,54 @@ impl JoinHashTable {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[inline]
-    fn probe_proj_3vl(
+    fn probe_inline_slice<P>(
         &self,
-        proj: &ProjIndex,
-        store: &RowBlockStore,
+        entries: &[(i64, P)],
+        s: usize,
+        e: usize,
         probe_batch: &VectorBatch<'_>,
         phys: usize,
         spec: &JoinSpec,
-    ) -> bool {
-        let ph = hash_batch_key_cols(probe_batch, phys, &proj.left_key_cols, self.seed);
-        proj.table
-            .probe_range(ph)
-            .is_some_and(|(s, e)| match &proj.table.payload {
-                UnchainedPayload::RowIds(rids) => rids[s..e]
-                    .iter()
-                    .any(|&rid| row_may_match_3vl(store, rid, probe_batch, phys, spec)),
-                UnchainedPayload::InlineI64(pairs) => pairs[s..e]
-                    .iter()
-                    .any(|&(_, rid)| row_may_match_3vl(store, rid, probe_batch, phys, spec)),
-            })
-    }
-
-    #[inline]
-    fn collect_proj_3vl(
-        &self,
-        proj: &ProjIndex,
-        store: &RowBlockStore,
-        probe_batch: &VectorBatch<'_>,
-        phys: usize,
-        spec: &JoinSpec,
-        out: &mut Vec<RowId>,
+        out_rids: &mut Vec<RowId>,
     ) {
-        let ph = hash_batch_key_cols(probe_batch, phys, &proj.left_key_cols, self.seed);
-        if let Some((s, e)) = proj.table.probe_range(ph) {
-            match &proj.table.payload {
-                UnchainedPayload::RowIds(rids) => {
-                    for &rid in &rids[s..e] {
-                        if row_may_match_3vl(store, rid, probe_batch, phys, spec) {
-                            out.push(rid);
-                        }
-                    }
-                }
-                UnchainedPayload::InlineI64(pairs) => {
-                    for &(_, rid) in &pairs[s..e] {
-                        if row_may_match_3vl(store, rid, probe_batch, phys, spec) {
-                            out.push(rid);
-                        }
-                    }
+        let col = &probe_batch.columns[spec.left_keys[0]];
+        if !col_row_is_null(col, phys)
+            && let Some(pk) = exact_probe_i64_for_build(col, phys, self.build_key_is_date32)
+        {
+            for (idx, &(k, _)) in entries[s..e].iter().enumerate() {
+                if k == pk {
+                    out_rids.push(RowId((s + idx) as u32));
                 }
             }
         }
     }
 
-    fn any_cand_residual_not_false(
+    #[inline]
+    fn visit_proj_3vl(
+        &self,
+        proj: &ProjIndex,
+        store: &RowBlockStore,
+        probe_batch: &VectorBatch<'_>,
+        phys: usize,
+        spec: &JoinSpec,
+        mut on_match: impl FnMut(RowId) -> bool,
+    ) -> bool {
+        let ph = hash_batch_key_cols(probe_batch, phys, &proj.left_key_cols, self.seed);
+        let Some((s, e)) = proj.table.probe_range(ph) else {
+            return false;
+        };
+        let mut check =
+            |rid: RowId| row_may_match_3vl(store, rid, probe_batch, phys, spec) && on_match(rid);
+        match &proj.table.payload {
+            UnchainedPayload::RowIds(rids) => rids[s..e].iter().any(|&rid| check(rid)),
+            UnchainedPayload::InlineI64(pairs) => pairs[s..e].iter().any(|&(_, rid)| check(rid)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn any_cand_residual_not_false(
         store: &RowBlockStore,
         probe_batch: &VectorBatch<'_>,
         phys: usize,
@@ -1310,8 +2140,14 @@ impl JoinHashTable {
         if !self.global_build_non_empty {
             return Ok(false);
         }
-        let n_keys = spec.left_keys.len();
-        let has_res = spec.has_residual();
+        let (n_keys, has_res) = (spec.left_keys.len(), spec.has_residual());
+        let check_all = || {
+            if !has_res {
+                return Ok(true);
+            }
+            let all: Vec<RowId> = (0..self.total_build_rows as u32).map(RowId).collect();
+            Self::any_cand_residual_not_false(store, probe_batch, phys, &all, spec, budget)
+        };
         if n_keys == 1 {
             if spec.key_null_eq(0) {
                 return Ok(false);
@@ -1320,28 +2156,18 @@ impl JoinHashTable {
             if !p_null && !self.has_any_null_build_key {
                 return Ok(false);
             }
-            if !has_res {
-                return Ok(true);
-            }
-            if p_null {
-                let all: Vec<RowId> = (0..self.total_build_rows as u32).map(RowId).collect();
-                return Self::any_cand_residual_not_false(
+            return if p_null {
+                check_all()
+            } else {
+                Self::any_cand_residual_not_false(
                     store,
                     probe_batch,
                     phys,
-                    &all,
+                    &self.null_key_rows,
                     spec,
                     budget,
-                );
-            }
-            return Self::any_cand_residual_not_false(
-                store,
-                probe_batch,
-                phys,
-                &self.null_key_rows,
-                spec,
-                budget,
-            );
+                )
+            };
         }
 
         let (mut probe_non_null_mask, mut probe_has_null, mut any_null_eq) = (0u32, false, false);
@@ -1357,17 +2183,23 @@ impl JoinHashTable {
         if !probe_has_null && !self.has_any_null_build_key {
             return Ok(false);
         }
+        if probe_non_null_mask == 0 && !any_null_eq {
+            return check_all();
+        }
 
-        // Full build scan fallback for wide keys (`> 16`), or all-NULL probe with `null_eq`.
-        if n_keys > 16 || (probe_non_null_mask == 0 && any_null_eq) {
-            let mut cands = Vec::new();
+        let mut cands = Vec::new();
+        let mut hit = |rid: RowId| -> bool {
+            if !has_res {
+                return true;
+            }
+            cands.push(rid);
+            false
+        };
+        if n_keys > 16 || probe_non_null_mask == 0 {
             for r in 0..self.total_build_rows {
                 let rid = RowId(r as u32);
-                if row_may_match_3vl(store, rid, probe_batch, phys, spec) {
-                    if !has_res {
-                        return Ok(true);
-                    }
-                    cands.push(rid);
+                if row_may_match_3vl(store, rid, probe_batch, phys, spec) && hit(rid) {
+                    return Ok(true);
                 }
             }
             return Self::any_cand_residual_not_false(
@@ -1379,88 +2211,42 @@ impl JoinHashTable {
                 budget,
             );
         }
-        if probe_non_null_mask == 0 {
-            if !has_res {
-                return Ok(true);
-            }
-            let all: Vec<RowId> = (0..self.total_build_rows as u32).map(RowId).collect();
-            return Self::any_cand_residual_not_false(store, probe_batch, phys, &all, spec, budget);
-        }
 
-        if !has_res {
-            if probe_has_null {
-                let exact = self
-                    .ht_proj
-                    .iter()
-                    .find(|p| p.key_mask == probe_non_null_mask);
-                if let Some(proj) = exact {
-                    if self.probe_proj_3vl(proj, store, probe_batch, phys, spec) {
-                        return Ok(true);
-                    }
-                } else {
-                    let single_mask = 1u32 << probe_non_null_mask.trailing_zeros();
-                    if self
-                        .ht_proj
-                        .iter()
-                        .find(|p| p.key_mask == single_mask)
-                        .is_some_and(|p| self.probe_proj_3vl(p, store, probe_batch, phys, spec))
-                    {
-                        return Ok(true);
-                    }
-                    if self
-                        .null_key_rows
-                        .iter()
-                        .any(|&rid| row_may_match_3vl(store, rid, probe_batch, phys, spec))
-                    {
-                        return Ok(true);
-                    }
-                }
-            }
-            if self.has_any_null_build_key {
-                for proj in &self.ht_proj {
-                    if (proj.key_mask & probe_non_null_mask) == proj.key_mask
-                        && self.probe_proj_3vl(proj, store, probe_batch, phys, spec)
-                    {
-                        return Ok(true);
-                    }
-                }
-                return Ok(self
-                    .null_key_rows
-                    .iter()
-                    .any(|&rid| row_may_match_3vl(store, rid, probe_batch, phys, spec)));
-            }
-            return Ok(false);
-        }
-
-        let mut cands = Vec::new();
+        let mut scan_null_rows = false;
         if probe_has_null {
-            let exact = self
+            let target_mask = if self
                 .ht_proj
                 .iter()
-                .find(|p| p.key_mask == probe_non_null_mask);
-            if let Some(proj) = exact {
-                self.collect_proj_3vl(proj, store, probe_batch, phys, spec, &mut cands);
+                .any(|p| p.key_mask == probe_non_null_mask)
+            {
+                probe_non_null_mask
             } else {
-                let single_mask = 1u32 << probe_non_null_mask.trailing_zeros();
-                if let Some(proj) = self.ht_proj.iter().find(|p| p.key_mask == single_mask) {
-                    self.collect_proj_3vl(proj, store, probe_batch, phys, spec, &mut cands);
-                }
-                for &rid in &self.null_key_rows {
-                    if row_may_match_3vl(store, rid, probe_batch, phys, spec) {
-                        cands.push(rid);
-                    }
-                }
+                scan_null_rows = true;
+                1u32 << probe_non_null_mask.trailing_zeros()
+            };
+            if self
+                .ht_proj
+                .iter()
+                .find(|p| p.key_mask == target_mask)
+                .is_some_and(|p| self.visit_proj_3vl(p, store, probe_batch, phys, spec, &mut hit))
+            {
+                return Ok(true);
             }
         }
         if self.has_any_null_build_key {
             for proj in &self.ht_proj {
-                if (proj.key_mask & probe_non_null_mask) == proj.key_mask {
-                    self.collect_proj_3vl(proj, store, probe_batch, phys, spec, &mut cands);
+                if (proj.key_mask & probe_non_null_mask) == proj.key_mask
+                    && self.visit_proj_3vl(proj, store, probe_batch, phys, spec, &mut hit)
+                {
+                    return Ok(true);
                 }
             }
+            scan_null_rows = true;
+        }
+        if scan_null_rows {
             for &rid in &self.null_key_rows {
-                if row_may_match_3vl(store, rid, probe_batch, phys, spec) {
-                    cands.push(rid);
+                if row_may_match_3vl(store, rid, probe_batch, phys, spec) && hit(rid) {
+                    return Ok(true);
                 }
             }
         }

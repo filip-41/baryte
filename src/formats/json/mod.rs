@@ -54,6 +54,7 @@ mod parser;
 mod scan;
 mod skip;
 mod source;
+pub mod stream;
 mod tier;
 
 pub use crate::model::columnar::{
@@ -81,6 +82,17 @@ pub use source::{
     NdjsonMorsel, NdjsonReadAtMorsel, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource,
     NdjsonWorkerState,
 };
+pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
+
+crate::model::columnar::impl_format_morsel_source!(
+    NdjsonSource<'src>, 'src, NdjsonMorsel, NdjsonWorkerState,
+    |s, m, st, o, c| NdjsonSource::next_batch(s, m, st, o, c).map_err(Into::into);
+    lt = 'src
+);
+crate::model::columnar::impl_format_morsel_source!(
+    NdjsonReadAtSource, 'static, NdjsonReadAtMorsel, NdjsonWorkerState,
+    |s, m, st, o, c| NdjsonReadAtSource::next_batch(s, m, st, o, c)
+);
 
 #[cfg(test)]
 mod tests {

@@ -15,17 +15,20 @@ use crate::model::columnar::{
 };
 
 use super::super::EngineError;
-use super::super::budget::{BudgetPool, logical_type_row_width};
+use super::super::budget::{
+    BudgetPool, MemoryReservation, estimate_batch_untracked_bytes, logical_type_row_width,
+};
 use super::super::eval_ops::hash_batch_key_cols;
-use super::super::pipeline::{BatchSink, BatchSpool};
+use super::super::pipeline::BatchSink;
 use super::super::radix_partition::{RadixBucket, RadixPartitionStore};
-use super::super::row_store::{RowBlockStore, RowLayout};
+use super::super::row_store::{MultiplexedSpillAppender, RowBlockStore, RowLayout};
 use super::super::sort::col_row_is_null;
+use super::super::spill::{SpillBatchReader, SpillSegment};
 use super::super::unwrap_dict_type;
 use super::probe::{
     JoinBuildArtifact, LeftDelimDedup, append_null_cols, build_mark_column, build_null_left_batch,
     collect_unmatched_build_batches, filter_residual_candidates, gather_to_owned_batch,
-    materialize_join_chunk, probe_batch_into_chunks,
+    materialize_join_chunk, probe_and_drain_to_sink,
 };
 use super::table::JoinHashTable;
 
@@ -52,7 +55,7 @@ pub struct JoinStats {
 }
 
 #[inline]
-fn estimate_build_artifact_bytes(rows: usize, build_row_width: usize) -> usize {
+pub(super) fn estimate_build_artifact_bytes(rows: usize, build_row_width: usize) -> usize {
     if rows == 0 {
         return 0;
     }
@@ -75,10 +78,135 @@ struct SpillCtx<'a> {
     cancel: &'a dyn CancelToken,
 }
 
+#[inline]
+fn push_seq(
+    sink: &mut dyn BatchSink,
+    seq: &mut u64,
+    mut batch: OwnedBatch,
+) -> Result<(), EngineError> {
+    batch.batch_seq = *seq;
+    *seq += 1;
+    sink.push_batch(batch)
+}
+
+fn repartition_bucket(
+    bucket: RadixBucket,
+    schema: &[LogicalType],
+    keys: &[usize],
+    seed: u64,
+    ctx: &SpillCtx<'_>,
+) -> Result<(Vec<RadixBucket>, usize), EngineError> {
+    let mut store = RadixPartitionStore::new(
+        schema,
+        SPILL_PARTITIONS,
+        ctx.budget.register_default_reservation(),
+    );
+    bucket.drain_batches_into(schema, ctx.budget_acct, |b| {
+        store.push_batch_by_keys(&b, keys, seed, Some(ctx.spilled_counter))
+    })?;
+    let max_sub = store
+        .buckets()
+        .iter()
+        .map(RadixBucket::total_rows)
+        .max()
+        .unwrap_or(0);
+    store.flush_in_memory_to_spill(Some(ctx.spilled_counter))?;
+    let (buckets, res) = store.into_parts();
+    drop(res);
+    Ok((buckets, max_sub))
+}
 struct HorizState {
     matched_bits: Vec<u64>,
     mark_null_bits: Vec<u64>,
     single_counts: Vec<u8>,
+}
+
+/// Streaming probe spool backing multi-pass horizontal skew rounds without materializing all
+/// spilled segments into RAM at once.
+struct ProbeSpool {
+    in_memory: Vec<OwnedBatch>,
+    in_memory_bytes: usize,
+    in_memory_tracked_bytes: usize,
+    spilled: Vec<SpillSegment>,
+    appender: MultiplexedSpillAppender,
+    reservation: MemoryReservation,
+}
+
+impl ProbeSpool {
+    fn new(reservation: MemoryReservation) -> Self {
+        Self {
+            in_memory: Vec::new(),
+            in_memory_bytes: 0,
+            in_memory_tracked_bytes: 0,
+            spilled: Vec::new(),
+            appender: MultiplexedSpillAppender::new(),
+            reservation,
+        }
+    }
+
+    fn push(
+        &mut self,
+        batch: OwnedBatch,
+        spilled_counter: Option<&AtomicU64>,
+    ) -> Result<(), EngineError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.in_memory_bytes = self
+            .in_memory_bytes
+            .saturating_add(estimate_batch_untracked_bytes(&batch));
+        self.in_memory_tracked_bytes = self
+            .in_memory_tracked_bytes
+            .saturating_add(batch.tracked_buffer_bytes());
+        self.in_memory.push(batch);
+        let over = self.reservation.set_usage(self.in_memory_bytes).is_err();
+        let total_held = self
+            .in_memory_bytes
+            .saturating_add(self.in_memory_tracked_bytes);
+        let should_flush = over
+            || ((self.reservation.should_spill()
+                || (self.reservation.pool().is_under_pressure()
+                    && total_held >= self.reservation.floor()))
+                && total_held > 0);
+        if should_flush {
+            if let Some(spill_io) = self.reservation.pool().spill_io().cloned() {
+                let seg =
+                    self.appender
+                        .append_batches(&self.in_memory, &spill_io, spilled_counter)?;
+                if seg.len > 0 {
+                    self.spilled.push(seg);
+                }
+                self.in_memory.clear();
+                self.in_memory_bytes = 0;
+                self.in_memory_tracked_bytes = 0;
+                self.reservation.set_usage(0)?;
+            } else if over {
+                return Err(EngineError::OutOfMemory);
+            }
+        }
+        Ok(())
+    }
+
+    fn for_each_batch(
+        &self,
+        budget_acct: Option<&Arc<dyn BudgetAccount>>,
+        mut on_batch: impl FnMut(&OwnedBatch) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        for seg in &self.spilled {
+            let mut reader = SpillBatchReader::from_segment(seg)?.with_budget(budget_acct.cloned());
+            while let Some(b) = reader.next_batch()? {
+                if !b.is_empty() {
+                    on_batch(&b)?;
+                }
+            }
+        }
+        for b in &self.in_memory {
+            if !b.is_empty() {
+                on_batch(b)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Executes a budgeted Grace `ProbeAndSpill` hash join over `left_batches` (probe) and
@@ -242,17 +370,15 @@ pub(crate) fn execute_grace_probe_and_spill(
             for chunk in res_idx.chunks(BATCH_SIZE) {
                 let sub = gather_to_owned_batch(pb, chunk);
                 if let Some(art) = &resident_artifact {
-                    probe_batch_into_chunks(
+                    probe_and_drain_to_sink(
                         art,
                         &sub,
                         &mut gate,
                         &mut seq,
                         budget_acct.as_ref(),
                         &mut out_q,
+                        sink,
                     )?;
-                    while let Some(ob) = out_q.pop_front() {
-                        sink.push_batch(ob)?;
-                    }
                 } else {
                     emit_probe_against_empty_build(
                         &sub,
@@ -324,7 +450,7 @@ fn emit_probe_against_empty_build(
     if n == 0 {
         return Ok(());
     }
-    let mut out = match spec.kind {
+    let out = match spec.kind {
         JoinKind::Anti => probe.clone(),
         JoinKind::Left | JoinKind::Full | JoinKind::Single => {
             let mut o = probe.clone();
@@ -355,9 +481,7 @@ fn emit_probe_against_empty_build(
         }
         _ => return Ok(()),
     };
-    out.batch_seq = *seq;
-    *seq += 1;
-    sink.push_batch(out)
+    push_seq(sink, seq, out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -431,11 +555,7 @@ fn process_spilled_partition(
             if ctx.cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            probe_batch_into_chunks(&art, &pb, &mut gate, seq, ctx.budget_acct, &mut out_q)?;
-            while let Some(ob) = out_q.pop_front() {
-                sink.push_batch(ob)?;
-            }
-            Ok(())
+            probe_and_drain_to_sink(&art, &pb, &mut gate, seq, ctx.budget_acct, &mut out_q, sink)
         })?;
         for ub in collect_unmatched_build_batches(&art, ctx.left_schema, seq, ctx.budget_acct)? {
             sink.push_batch(ub)?;
@@ -445,49 +565,25 @@ fn process_spilled_partition(
 
     // Partition exceeds `safe_cap`: sub-partition to classify uniform vs `>= 80%` heavy-hitter skew.
     let sub_seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15u64.wrapping_mul(u64::from(depth) + 1));
-    let mut sub_build = RadixPartitionStore::new(
+    let (sub_b_buckets, max_sub) = repartition_bucket(
+        b_bucket,
         ctx.right_schema,
-        SPILL_PARTITIONS,
-        ctx.budget.register_default_reservation(),
-    );
-    b_bucket.drain_batches_into(ctx.right_schema, ctx.budget_acct, |bb| {
-        sub_build.push_batch_by_keys(
-            &bb,
-            &ctx.spec.right_keys,
-            sub_seed,
-            Some(ctx.spilled_counter),
-        )
-    })?;
-    let max_sub = sub_build
-        .buckets()
-        .iter()
-        .map(RadixBucket::total_rows)
-        .max()
-        .unwrap_or(0);
+        &ctx.spec.right_keys,
+        sub_seed,
+        ctx,
+    )?;
     let is_skewed =
         max_sub.saturating_mul(SKEW_THRESHOLD_DEN) >= b_rows.saturating_mul(SKEW_THRESHOLD_NUM);
-    sub_build.flush_in_memory_to_spill(Some(ctx.spilled_counter))?;
-    let (sub_b_buckets, b_res) = sub_build.into_parts();
-    drop(b_res);
 
     if !is_skewed && depth < 2 {
         stats.recursive_repartitions += 1;
-        let mut sub_probe = RadixPartitionStore::new(
+        let (sub_p_buckets, _) = repartition_bucket(
+            p_bucket,
             ctx.left_schema,
-            SPILL_PARTITIONS,
-            ctx.budget.register_default_reservation(),
-        );
-        p_bucket.drain_batches_into(ctx.left_schema, ctx.budget_acct, |pb| {
-            sub_probe.push_batch_by_keys(
-                &pb,
-                &ctx.spec.left_keys,
-                sub_seed,
-                Some(ctx.spilled_counter),
-            )
-        })?;
-        sub_probe.flush_in_memory_to_spill(Some(ctx.spilled_counter))?;
-        let (sub_p_buckets, p_res) = sub_probe.into_parts();
-        drop(p_res);
+            &ctx.spec.left_keys,
+            sub_seed,
+            ctx,
+        )?;
         for (sb, sp) in sub_b_buckets.into_iter().zip(sub_p_buckets) {
             let sb_opt = (sb.total_rows() > 0).then_some(sb);
             if sb_opt.is_some() || sp.total_rows() > 0 {
@@ -500,10 +596,7 @@ fn process_spilled_partition(
     // `>= 80%` Heavy-Hitter Skew (or max depth): horizontal chunk-sliced rounds.
     stats.horizontal_skew_rounds += 1;
     let kind = ctx.spec.kind;
-    let mut probe_spool = BatchSpool::new(
-        ctx.left_schema.to_vec(),
-        ctx.budget.register_default_reservation(),
-    );
+    let mut probe_spool = ProbeSpool::new(ctx.budget.register_default_reservation());
     let mut total_probe_rows = 0usize;
     let mut left_delim_once =
         (kind == JoinKind::LeftDelim).then(|| LeftDelimDedup::new(ctx.left_schema, seed));
@@ -615,7 +708,7 @@ fn process_spilled_partition(
         JoinKind::Left | JoinKind::Full | JoinKind::Anti | JoinKind::Mark | JoinKind::Single
     ) {
         let mut base = 0usize;
-        for pb in &probe_spool.materialize_batches()? {
+        probe_spool.for_each_batch(ctx.budget_acct, |pb| {
             let n = pb.len();
             if kind == JoinKind::Mark {
                 let marks: Vec<Option<bool>> = (0..n)
@@ -633,9 +726,7 @@ fn process_spilled_partition(
                     .collect();
                 let mut out = pb.clone();
                 out.columns.push(build_mark_column(&marks));
-                out.batch_seq = *seq;
-                *seq += 1;
-                sink.push_batch(out)?;
+                push_seq(sink, seq, out)?;
             } else {
                 let unm: Vec<u32> = (0..n)
                     .filter(|&i| {
@@ -649,13 +740,12 @@ fn process_spilled_partition(
                     if kind != JoinKind::Anti {
                         append_null_cols(&mut out, ctx.right_schema);
                     }
-                    out.batch_seq = *seq;
-                    *seq += 1;
-                    sink.push_batch(out)?;
+                    push_seq(sink, seq, out)?;
                 }
             }
             base += n;
-        }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -664,7 +754,7 @@ fn process_spilled_partition(
 fn run_horizontal_chunk(
     ctx: &SpillCtx<'_>,
     store: RowBlockStore,
-    probe_spool: &BatchSpool,
+    probe_spool: &ProbeSpool,
     hs: &mut HorizState,
     seed: u64,
     seq: &mut u64,
@@ -684,6 +774,7 @@ fn run_horizontal_chunk(
         spec: ctx.spec.clone(),
         build_schema: ctx.right_schema.to_vec(),
         dynamic_filter: None,
+        df_pushed_to_scan: false,
         left_delim: None,
         _pinned_res: ctx.budget.reserve_pinned(pin_bytes)?,
     };
@@ -696,12 +787,30 @@ fn run_horizontal_chunk(
     );
     let mut base = 0usize;
 
-    for pb in &probe_spool.materialize_batches()? {
+    probe_spool.for_each_batch(ctx.budget_acct, |pb| {
         if ctx.cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
         out_l.clear();
         out_r.clear();
+        macro_rules! flush_pair_buf {
+            () => {
+                if !out_l.is_empty() {
+                    let b = materialize_join_chunk(
+                        pb,
+                        &out_l,
+                        &art.store,
+                        &out_r,
+                        *seq,
+                        ctx.budget_acct,
+                    )?;
+                    *seq += 1;
+                    sink.push_batch(b)?;
+                    out_l.clear();
+                    out_r.clear();
+                }
+            };
+        }
         for i in 0..pb.len() {
             let g = base + i;
             art.table
@@ -751,18 +860,7 @@ fn run_horizontal_chunk(
                     out_l.push(i as u32);
                     out_r.push(Some(cand_rids[0]));
                     if out_l.len() >= BATCH_SIZE {
-                        let b = materialize_join_chunk(
-                            pb,
-                            &out_l,
-                            &art.store,
-                            &out_r,
-                            *seq,
-                            ctx.budget_acct,
-                        )?;
-                        *seq += 1;
-                        sink.push_batch(b)?;
-                        out_l.clear();
-                        out_r.clear();
+                        flush_pair_buf!();
                     }
                 }
                 _ => {
@@ -776,18 +874,7 @@ fn run_horizontal_chunk(
                         out_l.push(i as u32);
                         out_r.push(Some(rid));
                         if out_l.len() >= BATCH_SIZE {
-                            let b = materialize_join_chunk(
-                                pb,
-                                &out_l,
-                                &art.store,
-                                &out_r,
-                                *seq,
-                                ctx.budget_acct,
-                            )?;
-                            *seq += 1;
-                            sink.push_batch(b)?;
-                            out_l.clear();
-                            out_r.clear();
+                            flush_pair_buf!();
                         }
                     }
                 }
@@ -796,22 +883,15 @@ fn run_horizontal_chunk(
         if !out_l.is_empty() {
             if kind == JoinKind::Semi {
                 for chunk in out_l.chunks(BATCH_SIZE) {
-                    let mut b = gather_to_owned_batch(pb, chunk);
-                    b.batch_seq = *seq;
-                    *seq += 1;
-                    sink.push_batch(b)?;
+                    push_seq(sink, seq, gather_to_owned_batch(pb, chunk))?;
                 }
             } else {
-                for (l_ch, r_ch) in out_l.chunks(BATCH_SIZE).zip(out_r.chunks(BATCH_SIZE)) {
-                    let b =
-                        materialize_join_chunk(pb, l_ch, &art.store, r_ch, *seq, ctx.budget_acct)?;
-                    *seq += 1;
-                    sink.push_batch(b)?;
-                }
+                flush_pair_buf!();
             }
         }
         base += pb.len();
-    }
+        Ok(())
+    })?;
     for ub in collect_unmatched_build_batches(&art, ctx.left_schema, seq, ctx.budget_acct)? {
         sink.push_batch(ub)?;
     }

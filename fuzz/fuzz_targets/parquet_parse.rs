@@ -8,7 +8,7 @@ use stury::formats::parquet::{ParquetReadOptions, ParquetSource, read_parquet_ba
 use stury::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
 use stury::model::columnar::{
     BATCH_SIZE, BudgetAccount, CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
-    VectorBatch,
+    VectorBatch, eval_column_predicate,
 };
 
 const MAX_FUZZ_INPUT: usize = 65_536;
@@ -97,11 +97,23 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
                 4 => CmpOp::Gt,
                 _ => CmpOp::Ge,
             };
+            let raw_n = i32::from((mode >> 5) as i8);
             let val = match ty {
-                LogicalType::Int32 | LogicalType::Date32 => ScalarValue::Int32(0),
-                LogicalType::Int64 | LogicalType::Timestamp64 { .. } => ScalarValue::Int64(0),
-                LogicalType::Decimal { .. } => ScalarValue::Int128(0),
-                LogicalType::Float64 => ScalarValue::Float64(0.0),
+                LogicalType::Int32 => ScalarValue::Int32(raw_n),
+                LogicalType::Date32 => ScalarValue::Date32(raw_n),
+                LogicalType::Int64 => ScalarValue::Int64(i64::from(raw_n)),
+                LogicalType::UInt64 => ScalarValue::UInt64(raw_n.unsigned_abs() as u64),
+                LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
+                    ticks: i64::from(raw_n) * 1_000,
+                    unit: *unit,
+                    tz_id: *tz_id,
+                },
+                LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
+                    value: i128::from(raw_n) * 25,
+                    precision: *precision,
+                    scale: *scale,
+                },
+                LogicalType::Float64 => ScalarValue::Float64(f64::from(raw_n) * 0.5),
                 LogicalType::Bool => ScalarValue::Bool((mode & 0x40) != 0),
                 LogicalType::Utf8 => ScalarValue::Utf8(String::from("a")),
                 LogicalType::Binary => ScalarValue::Binary(vec![b'a']),
@@ -115,30 +127,61 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
     }
 }
 
-fn drain_source(source: &ParquetSource) -> Result<usize, stury::formats::parquet::ParquetError> {
+fn canonical_scalar(s: &ScalarValue) -> String {
+    match s {
+        ScalarValue::Float64(f) if f.is_nan() => String::from("Float64(NaN)"),
+        ScalarValue::Float64(f) if *f == 0.0 => String::from("Float64(0.0)"),
+        _ => format!("{s:?}"),
+    }
+}
+
+fn drain_rows(
+    source: &ParquetSource,
+    in_memory_pred: Option<&ScanPredicate>,
+) -> Result<Vec<Vec<String>>, stury::formats::parquet::ParquetError> {
     let mut state = source.new_worker_state();
     let schema = source.logical_schema();
     let mut batch = VectorBatch::new_with_schema(&schema, BATCH_SIZE);
-    let mut total_rows = 0usize;
+    let mut rows = Vec::new();
+    let mut sel_scratch = Vec::new();
 
     while let Some(mut morsel) = source.claim_morsel() {
         while source.next_batch(&mut morsel, &mut state, &mut batch)? {
             let n = batch.len();
             assert!(n <= BATCH_SIZE, "batch length {n} > BATCH_SIZE");
-            if n > 0 {
-                let first = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
-                let last = batch.sel.as_ref().map_or(n - 1, |s| s[n - 1] as usize);
-                for c in &batch.columns {
-                    let _ = c.slice_row_scalar(first);
-                    if last != first {
-                        let _ = c.slice_row_scalar(last);
-                    }
+            if let Some(pred) = in_memory_pred {
+                eval_column_predicate(
+                    &batch.columns[pred.col],
+                    &pred.op,
+                    batch.sel.as_deref(),
+                    batch.raw_len,
+                    &mut sel_scratch,
+                );
+                for &phys in &sel_scratch {
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|c| canonical_scalar(&c.slice_row_typed_scalar(phys as usize)))
+                            .collect(),
+                    );
+                }
+            } else {
+                for i in 0..n {
+                    let phys = batch.sel.as_ref().map_or(i, |s| s[i] as usize);
+                    rows.push(
+                        batch
+                            .columns
+                            .iter()
+                            .map(|c| canonical_scalar(&c.slice_row_typed_scalar(phys)))
+                            .collect(),
+                    );
                 }
             }
-            total_rows = total_rows.saturating_add(n);
         }
     }
-    Ok(total_rows)
+    rows.sort();
+    Ok(rows)
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -163,7 +206,7 @@ fuzz_target!(|data: &[u8]| {
     // 1. Unfiltered bounded scan with strict TrackingBudget + max_page_bytes.
     let budget = Arc::new(TrackingBudget::new(FUZZ_BUDGET_BYTES));
     let mut logical_schema: Vec<LogicalType> = Vec::new();
-    let mut unfiltered_rows: Option<usize> = None;
+    let mut unfiltered_rows: Option<Vec<Vec<String>>> = None;
     {
         let opts = ParquetReadOptions {
             projection: None,
@@ -175,7 +218,7 @@ fuzz_target!(|data: &[u8]| {
         };
         if let Ok(source) = ParquetSource::with_options(Arc::clone(&reader), opts) {
             logical_schema = source.logical_schema();
-            if let Ok(rows) = drain_source(&source) {
+            if let Ok(rows) = drain_rows(&source, None) {
                 unfiltered_rows = Some(rows);
             }
         }
@@ -186,9 +229,8 @@ fuzz_target!(|data: &[u8]| {
         "unfiltered ParquetSource leaked budget bytes"
     );
 
-    // 2. When the bounded scan succeeded, also verify `read_parquet_batches` (safe since pages
-    // already decoded within 64 KiB) and slice-vs-non-slice parity.
-    if let Some(expected_rows) = unfiltered_rows {
+    // 2. When the bounded scan succeeded, verify `read_parquet_batches` parity.
+    if let Some(ref exp_all) = unfiltered_rows {
         let batches = read_parquet_batches(
             Arc::clone(&reader),
             None,
@@ -199,28 +241,29 @@ fuzz_target!(|data: &[u8]| {
         .expect("read_parquet_batches failed after bounded ParquetSource succeeded");
         let got_rows: usize = batches.iter().map(VectorBatch::len).sum();
         assert_eq!(
-            got_rows, expected_rows,
+            got_rows,
+            exp_all.len(),
             "read_parquet_batches row count mismatch"
         );
         drop(batches);
     }
 
-    // 3. Filtered scan with pushed ScanPredicate on column 0 when ncols > 0.
+    // 3. Exact filtered-vs-unfiltered row parity with pushed ScanPredicate on column 0.
     if !logical_schema.is_empty() {
         let pred = make_col0_predicate(mode, &logical_schema[0]);
         let budget_f = Arc::new(TrackingBudget::new(FUZZ_BUDGET_BYTES));
-        let mut filtered_rows: Option<usize> = None;
+        let mut filtered_rows: Option<Vec<Vec<String>>> = None;
         {
             let opts = ParquetReadOptions {
                 projection: None,
-                predicates: vec![pred],
+                predicates: vec![pred.clone()],
                 budget: Some(Arc::clone(&budget_f) as Arc<dyn BudgetAccount>),
                 max_page_bytes: FUZZ_MAX_PAGE_BYTES,
                 target_parallelism: 2,
                 dynamic_filter: None,
             };
             if let Ok(source) = ParquetSource::with_options(Arc::clone(&reader), opts)
-                && let Ok(rows) = drain_source(&source)
+                && let Ok(rows) = drain_rows(&source, None)
             {
                 filtered_rows = Some(rows);
             }
@@ -230,11 +273,27 @@ fuzz_target!(|data: &[u8]| {
             0,
             "filtered ParquetSource leaked budget bytes"
         );
-        if let (Some(u), Some(f)) = (unfiltered_rows, filtered_rows) {
-            assert!(
-                f <= u,
-                "filtered Parquet rows ({f}) exceeded unfiltered rows ({u})"
-            );
+
+        // Re-scan unfiltered and evaluate `pred` in-memory to assert EXACT row-for-row parity!
+        if let Some(got_filtered) = filtered_rows
+            && unfiltered_rows.is_some()
+        {
+            let opts_ref = ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: None,
+                max_page_bytes: FUZZ_MAX_PAGE_BYTES,
+                target_parallelism: 1,
+                dynamic_filter: None,
+            };
+            if let Ok(src_ref) = ParquetSource::with_options(Arc::clone(&reader), opts_ref)
+                && let Ok(exp_filtered) = drain_rows(&src_ref, Some(&pred))
+            {
+                assert_eq!(
+                    got_filtered, exp_filtered,
+                    "Parquet pushed predicate exact row parity mismatch for {pred:?}"
+                );
+            }
         }
     }
 });

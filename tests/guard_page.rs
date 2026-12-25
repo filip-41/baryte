@@ -332,3 +332,108 @@ fn guard_page_json_all_lengths_and_shapes() {
         }
     });
 }
+
+#[test]
+fn guard_page_utf8_simd_all_tiers_and_lengths() {
+    use stury::kern::utf8::{validate_utf8, validate_utf8_with_tier};
+
+    let region = GuardedRegion::new(2);
+    let tiers = supported_tiers();
+
+    // Sweeps lengths 0..=300 for pure ASCII, multi-byte UTF-8, and trailing invalid bytes
+    // right-aligned against `PROT_NONE` end page and left-aligned against `PROT_NONE` start page.
+    let mut buf = Vec::with_capacity(512);
+    for len in 0..=300 {
+        buf.clear();
+        for i in 0..len {
+            buf.push(b'a' + ((i % 26) as u8));
+        }
+        region.run_right_and_left(&buf, |s| {
+            assert!(validate_utf8(s));
+            for &tier in &tiers {
+                assert!(validate_utf8_with_tier(s, tier), "ascii len={len} {tier:?}");
+            }
+        });
+    }
+
+    let utf8_cases: &[&[u8]] = &[
+        b"",
+        b"x",
+        "café".as_bytes(),
+        "日本語🦀🚀🎉".as_bytes(),
+        // > 160 B multi-byte UTF-8 spanning multiple 64 B SIMD blocks + tail.
+        "café naïve résumé 日本語 🦀🚀🎉 αβγδεζηθικλμνξοπρστυφχψω — Москва 東京 서울 — 0123456789 café 世界 🦀🔥✨ tail_é".as_bytes(),
+        // Invalid sequences right at page boundaries (overlong, lone continuation, surrogate, truncated 4-byte).
+        &[0x80],
+        &[0xC0, 0xAF],
+        &[0xE0, 0x80, 0xAF],
+        &[0xED, 0xA0, 0x80],
+        &[0xF0, 0x9F, 0xA6],
+        &[0xF4, 0x90, 0x80, 0x80],
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\xF0\x9F",
+        b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\xED\xA0\x80",
+    ];
+    for &case in utf8_cases {
+        region.run_right_and_left(case, |s| {
+            let port = validate_utf8_with_tier(s, IsaTier::Portable);
+            assert_eq!(validate_utf8(s), port);
+            for &tier in &tiers {
+                assert_eq!(
+                    validate_utf8_with_tier(s, tier),
+                    port,
+                    "utf8 tier mismatch for len={} {tier:?}",
+                    s.len()
+                );
+            }
+        });
+    }
+}
+
+#[cfg(feature = "fmt-csv")]
+#[test]
+fn guard_page_csv_simd_block_boundaries() {
+    use stury::formats::csv::{CsvOptions, read_csv_batches};
+
+    let region = GuardedRegion::new(2);
+    let exec = InlineExecutor;
+    let opts = CsvOptions {
+        delimiter: Some(b','),
+        quote: b'"',
+        has_header: Some(true),
+        reject_errors: true,
+        chunk_size: 256,
+    };
+
+    // Sweep field lengths 0..=260 across 64 B SIMD `scan_csv_block` boundaries right at `PROT_NONE`.
+    let mut buf = Vec::with_capacity(512);
+    for pad in 0..=260 {
+        buf.clear();
+        buf.extend_from_slice(b"k,v\n1,\"");
+        for i in 0..pad {
+            buf.push(b'a' + ((i % 26) as u8));
+        }
+        buf.extend_from_slice(b"\"\n");
+        region.run_right_and_left(&buf, |s| {
+            let (_, batches) =
+                read_csv_batches(s, opts.clone(), None, Vec::new(), &exec, &NeverCancel).unwrap();
+            let rows: usize = batches.iter().map(|b| b.len()).sum();
+            assert_eq!(rows, 1, "csv pad={pad}");
+        });
+    }
+
+    // Exercise escaped quotes `""`, CRLF, multi-line quoted fields, and malformed trailing quotes
+    // right-aligned against `PROT_NONE` end page and left-aligned against `PROT_NONE` start page.
+    let csv_cases: &[&[u8]] = &[
+        b"a,b,c\n1,2,3\n",
+        b"a,b,c\r\n1,\"hello,\"\"world\"\"\",3\r\n4,\"multi\nline\",6\r\n",
+        b"a,b\n1,2\n3,4\n5,6\n7,8\n9,10\n11,12\n13,14\n15,16\n17,18\n19,20\n21,22\n23,24",
+        b"a,b\n\"unterminated quote right at guard page",
+        b"a,b\n1,\"x\"bad\n",
+        b"a,b\n1,2,3,4\n",
+    ];
+    for &case in csv_cases {
+        region.run_right_and_left(case, |s| {
+            let _ = read_csv_batches(s, opts.clone(), None, Vec::new(), &exec, &NeverCancel);
+        });
+    }
+}

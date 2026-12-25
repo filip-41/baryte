@@ -2164,3 +2164,156 @@ fn xml_apply_batch_minimal_edits_and_atomic_rollback() {
         + 20;
     assert!(res.edits.iter().all(|e| e.start >= banner_end));
 }
+
+#[test]
+fn xml_space_preserve_raw_move_comments_and_attr_toggles() {
+    // 1. parse_raw_xml_element threads preserve_space on insert(Raw) & replace_raw.
+    let mut s1 =
+        EditSession::parse(b"<root xml:space=\"preserve\"><a/></root>", FormatId::Xml).unwrap();
+    s1.insert(
+        EditTarget::Path(&[EditStep::Key("root")]),
+        Position::Last,
+        InsertSpec::Raw("<b>   </b>".into()),
+    )
+    .unwrap();
+    let r1 = s1.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&r1.bytes).unwrap(),
+        "<root xml:space=\"preserve\"><a/><b>   </b></root>"
+    );
+
+    let mut s2 =
+        EditSession::parse(b"<root xml:space=\"preserve\"><a/></root>", FormatId::Xml).unwrap();
+    s2.replace_raw(
+        EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("a")]),
+        "<b>   </b>",
+    )
+    .unwrap();
+    let r2 = s2.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&r2.bytes).unwrap(),
+        "<root xml:space=\"preserve\"><b>   </b></root>"
+    );
+
+    // 2. move_xml_element strips non-comment whitespace trivia into xml:space="preserve".
+    let mut sm = EditSession::parse(
+        b"<root>\n  <src>\n    <!-- note -->\n    <item/> <!-- inline -->\n  </src>\n  <dst xml:space=\"preserve\"><keep/></dst>\n</root>\n",
+        FormatId::Xml,
+    )
+    .unwrap();
+    sm.move_node(
+        EditTarget::Path(&[
+            EditStep::Key("root"),
+            EditStep::Key("src"),
+            EditStep::Key("item"),
+        ]),
+        EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("dst")]),
+        Position::Last,
+    )
+    .unwrap();
+    let rm = sm.commit(verify_opts()).unwrap();
+    let mtxt = core::str::from_utf8(&rm.bytes).unwrap();
+    assert!(
+        mtxt.contains("<dst xml:space=\"preserve\"><keep/><!-- note --><item xml:space=\"default\"/><!-- inline --></dst>"),
+        "{mtxt}"
+    );
+
+    // 3. Comments inside xml:space="preserve" do not inject whitespace trivia.
+    let mut sc = EditSession::parse(b"<p xml:space=\"preserve\"><a/></p>", FormatId::Xml).unwrap();
+    sc.set_fact(
+        EditTarget::Path(&[EditStep::Key("p"), EditStep::Key("a")]),
+        FactEdit::HeadComment("h".into()),
+    )
+    .unwrap();
+    sc.set_fact(
+        EditTarget::Path(&[EditStep::Key("p"), EditStep::Key("a")]),
+        FactEdit::InlineComment("i".into()),
+    )
+    .unwrap();
+    sc.set_fact(
+        EditTarget::Path(&[EditStep::Key("p")]),
+        FactEdit::FooterComment("f".into()),
+    )
+    .unwrap();
+    let rc = sc.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&rc.bytes).unwrap(),
+        "<p xml:space=\"preserve\"><!-- h --><a/><!-- i --><!-- f --></p>"
+    );
+
+    // 4. Dynamic xml:space attribute toggle promotes/demotes whitespace trivia <-> XML_TEXT.
+    let mut st =
+        EditSession::parse(b"<root>\n  <a>\n    <b/>\n  </a>\n</root>\n", FormatId::Xml).unwrap();
+    st.set_fact(
+        EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("a")]),
+        FactEdit::XmlAttr {
+            name: "xml:space".into(),
+            value: "preserve".into(),
+        },
+    )
+    .unwrap();
+    let rt1 = st.commit(verify_opts()).unwrap();
+    assert!(
+        core::str::from_utf8(&rt1.bytes)
+            .unwrap()
+            .contains("<a xml:space=\"preserve\">")
+    );
+
+    st.delete_fact(
+        EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("a")]),
+        FactSelector::XmlAttr("xml:space".into()),
+    )
+    .unwrap();
+    let rt2 = st.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&rt2.bytes).unwrap(),
+        "<root>\n  <a>\n    <b/>\n  </a>\n</root>\n"
+    );
+}
+
+#[test]
+fn xml_decl_directive_token_excludes_trailing_trivia_and_roundtrips_dirty() {
+    use stury::model::cst::TokenKind;
+
+    for src in [
+        "<?xml version=\"1.0\"?>\n<a/>",
+        "<?xml version=\"1.0\"?> <!-- c -->\n<a/>",
+    ] {
+        let tree = parse_xml_cst(SourceBuf::from_utf8(src.as_bytes().to_vec()).unwrap()).unwrap();
+        let directive_tid = tree
+            .first_token(tree.root())
+            .expect("XML declaration DIRECTIVE token");
+        assert_eq!(
+            tree.token(directive_tid).unwrap().kind,
+            TokenKind::DIRECTIVE.0
+        );
+        assert_eq!(
+            tree.token_bytes(directive_tid),
+            b"<?xml version=\"1.0\"?>",
+            "DIRECTIVE token must exclude trailing trivia for `{src}`"
+        );
+        assert!(
+            !tree.trailing_trivia(directive_tid).is_empty(),
+            "trailing newline/comment trivia must be attached separately for `{src}`"
+        );
+        assert_eq!(tree.render(), src.as_bytes());
+
+        // Dirtying the document must not duplicate trailing newline/comment bytes after <?xml ...?>.
+        let mut sess = EditSession::parse(src.as_bytes(), FormatId::Xml).unwrap();
+        sess.set_fact(
+            EditTarget::Path(&[EditStep::Key("a")]),
+            FactEdit::XmlAttr {
+                name: "x".into(),
+                value: "1".into(),
+            },
+        )
+        .unwrap();
+        let committed = sess.commit(verify_opts()).unwrap();
+        let expected = src.replace("<a/>", "<a x=\"1\"/>");
+        assert_eq!(
+            core::str::from_utf8(&committed.bytes).unwrap(),
+            expected,
+            "dirty round-trip must not duplicate XML decl trailing trivia"
+        );
+    }
+}

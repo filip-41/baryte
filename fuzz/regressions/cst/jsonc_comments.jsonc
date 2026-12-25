@@ -1,0 +1,6 @@
+{
+  // head comment
+  "a": 1,
+  "arr": [10, 20, 30,], /* trailing comma */
+  "obj": { "k": "v" }
+}

@@ -73,6 +73,65 @@ impl From<ParquetError> for crate::model::SourceError {
     }
 }
 
+/// [`crate::model::columnar::MorselSource`] adapter wrapping [`ParquetSource`] with cached schema.
+pub struct ParquetMorselSource {
+    inner: ParquetSource,
+    schema: alloc::vec::Vec<crate::model::columnar::LogicalType>,
+}
+
+impl ParquetMorselSource {
+    /// Wraps a constructed [`ParquetSource`] and caches its projected logical schema.
+    #[must_use]
+    pub fn new(inner: ParquetSource) -> Self {
+        let schema = inner.logical_schema();
+        Self { inner, schema }
+    }
+
+    /// Returns a reference to the underlying [`ParquetSource`].
+    #[inline]
+    #[must_use]
+    pub const fn inner(&self) -> &ParquetSource {
+        &self.inner
+    }
+}
+
+impl crate::model::columnar::MorselSource<'static> for ParquetMorselSource {
+    type Morsel = ParquetMorsel;
+    type WorkerState = ParquetWorkerState;
+
+    #[inline]
+    fn schema(&self) -> &[crate::model::columnar::LogicalType] {
+        &self.schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.inner.num_morsels().max(1)
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        self.inner.claim_morsel()
+    }
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        self.inner.new_worker_state()
+    }
+    #[inline]
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut crate::model::columnar::VectorBatch<'static>,
+        cancel: &dyn crate::host::CancelToken,
+    ) -> Result<bool, crate::model::SourceError> {
+        if cancel.is_cancelled() {
+            return Err(ParquetError::Cancelled.into());
+        }
+        self.inner
+            .next_batch(morsel, state, out)
+            .map_err(Into::into)
+    }
+}
+
 impl From<IoError> for ParquetError {
     #[inline]
     fn from(err: IoError) -> Self {

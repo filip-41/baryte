@@ -45,18 +45,11 @@ pub struct OutlierRows<'src> {
 }
 
 impl<'src> OutlierRows<'src> {
-    /// Returns the number of outlier row entries.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns `true` if no outlier rows are stored.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    crate::model::ref_getters! {
+        /// Returns the number of outlier row entries.
+        fn len -> usize = |s| s.entries.len();
+        /// Returns `true` if no outlier rows are stored.
+        fn is_empty -> bool = |s| s.entries.is_empty();
     }
 
     /// Records a raw outlier [`StringView`] for physical `row` (keeping `entries` sorted).
@@ -82,17 +75,9 @@ impl<'src> OutlierRows<'src> {
 
     /// Appends another [`OutlierRows`] shifted by `row_offset`.
     pub fn append_shifted(&mut self, other: Self, row_offset: u32) {
-        let base = self.buffers.len() as u32;
-        for buf in other.buffers.as_slice() {
-            let _ = self.buffers.push(buf.clone());
-        }
+        let base = StringView::merge_buffer_lists(&mut self.buffers, &other.buffers);
         for (r, sv) in other.entries {
-            let mapped = if base == 0 || sv.is_inline() {
-                sv
-            } else {
-                sv.with_loc(sv.buf_idx().unwrap_or(0) + base, sv.offset().unwrap_or(0))
-            };
-            self.push_row(row_offset + r, mapped);
+            self.push_row(row_offset + r, sv.shift_buf_idx(base));
         }
     }
 
@@ -201,6 +186,26 @@ const _: () = {
 };
 
 impl<'src> VectorBatch<'src> {
+    /// Constructs a dense batch (`sel == None`, no outliers) from `columns`, `raw_len`, and `batch_seq`.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) const fn dense(
+        columns: Vec<ColumnVector<'src>>,
+        raw_len: usize,
+        batch_seq: u64,
+    ) -> Self {
+        Self {
+            columns,
+            sel: None,
+            raw_len,
+            batch_seq,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }
+    }
+
     /// Allocates an empty batch with columns matching `schema` and reserved per-column `capacity`.
     #[must_use]
     pub fn new_with_schema(schema: &[LogicalType], capacity: usize) -> Self {
@@ -245,13 +250,20 @@ impl<'src> VectorBatch<'src> {
         self.outlier_rows = None;
     }
 
-    /// Returns `true` if any row in this batch is marked as an outlier.
+    crate::model::ref_getters! {
+        /// Returns `true` if any row in this batch is marked as an outlier.
+        fn has_outliers -> bool = |s| s.outlier_mask.as_ref().is_some_and(|bm| bm.count_valid() > 0);
+        /// Returns the number of active rows (`sel.len()` if a selection vector is active).
+        fn len -> usize = |s| s.sel.as_ref().map_or(s.raw_len, Vec::len);
+        /// Returns `true` if there are zero active rows.
+        fn is_empty -> bool = |s| s.len() == 0;
+    }
+
+    /// Returns the unfiltered physical row count.
     #[inline]
     #[must_use]
-    pub fn has_outliers(&self) -> bool {
-        self.outlier_mask
-            .as_ref()
-            .is_some_and(|bm| bm.count_valid() > 0)
+    pub const fn raw_len(&self) -> usize {
+        self.raw_len
     }
 
     /// Returns `true` if physical row `row` is marked as an outlier.
@@ -301,27 +313,6 @@ impl<'src> VectorBatch<'src> {
     #[must_use]
     pub fn outlier_raw_bytes(&self, row: u32) -> Option<&[u8]> {
         self.outlier_rows.as_ref()?.raw_bytes(row)
-    }
-
-    /// Returns the number of active rows (`sel.len()` if a selection vector is active).
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.sel.as_ref().map_or(self.raw_len, Vec::len)
-    }
-
-    /// Returns the unfiltered physical row count.
-    #[inline]
-    #[must_use]
-    pub const fn raw_len(&self) -> usize {
-        self.raw_len
-    }
-
-    /// Returns `true` if there are zero active rows.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 
     /// Attaches a selection vector of physical row indices into `0..self.raw_len`.
@@ -390,7 +381,7 @@ impl<'src> VectorBatch<'src> {
     }
 
     /// Returns total bytes held in budget-tracked owned buffers across all columns and outliers.
-    #[cfg(feature = "engine-vec")]
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn tracked_buffer_bytes(&self) -> usize {
         let cols: usize = self
@@ -412,10 +403,11 @@ impl<'src> VectorBatch<'src> {
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<OwnedBatch> {
-        let mut columns = Vec::with_capacity(self.columns.len());
-        for col in self.columns {
-            columns.push(col.into_owned_with_budget(budget)?);
-        }
+        let columns = self
+            .columns
+            .into_iter()
+            .map(|c| c.into_owned_with_budget(budget))
+            .collect::<Option<Vec<_>>>()?;
         let outlier_rows = match self.outlier_rows {
             Some(o) => Some(o.into_owned_with_budget(budget)?),
             None => None,

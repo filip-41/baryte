@@ -20,10 +20,10 @@
 use std::sync::Arc;
 
 use stury::engine::{
-    BatchSliceSource, BudgetPool, CsvMorselSource, EngineConfig, EngineError, HashJoinBuildSink,
-    HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact, JoinTableKind,
-    ParquetMorselSource, PipelineGraph, PipelineStage, Sink, aggregate_batches, eval_window,
-    hash_join_batches, sort_batches, sort_merge_join_batches,
+    BatchSliceSource, BudgetPool, EngineConfig, EngineError, HashJoinBuildSink, HashJoinProbeOp,
+    HashJoinRightEmitSource, JoinBuildArtifact, JoinTableKind, LimitSink, PipelineGraph,
+    PipelineStage, Sink, aggregate_batches, eval_window, hash_join_batches, sort_batches,
+    sort_merge_join_batches,
 };
 use stury::formats::csv::{CsvOptions, CsvSchema, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
@@ -944,7 +944,7 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
             dynamic_filter: Some(Arc::clone(&dyn_slot)),
             ..Default::default()
         };
-        let pq_src = ParquetMorselSource::new(
+        let pq_src = stury::formats::parquet::ParquetMorselSource::new(
             ParquetSource::with_options(Arc::clone(&reader), pq_opts).unwrap(),
         );
 
@@ -977,19 +977,17 @@ fn dynamic_filter_parquet_and_csv_pushdown_and_pipeline_dag_parity() {
             .unwrap();
 
         // Run CSV probe with `with_dynamic_filter(dyn_slot)` raw-slice pushdown!
-        let csv_src = CsvMorselSource::new(
-            CsvSource::new(
-                &csv_bytes,
-                csv_schema.clone(),
-                CsvOptions::default(),
-                Some(&[0, 1]),
-                vec![],
-                &exec,
-                &NeverCancel,
-            )
-            .unwrap()
-            .with_dynamic_filter(Arc::clone(&dyn_slot)),
-        );
+        let csv_src = CsvSource::new(
+            &csv_bytes,
+            csv_schema.clone(),
+            CsvOptions::default(),
+            Some(&[0, 1]),
+            vec![],
+            &exec,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_dynamic_filter(Arc::clone(&dyn_slot));
         let (csv_out, _) = probe_graph
             .execute(&csv_src, &exec, &NeverCancel, &clock)
             .unwrap();
@@ -2770,4 +2768,656 @@ fn decimal_zero_extreme_scale_and_repeated_nan_dedup_edge_cases() {
         collect_rows(&semi_out),
         vec![vec![ScalarValue::Date32(5000)]]
     );
+}
+
+#[test]
+fn variant_join_typed_perfect_array_exact_in_list_and_utf8() {
+    use stury::model::columnar::{
+        BufferBacking, BufferBackingList, VARIANT_EMPTY_METADATA, VariantColumn, VariantMeta,
+        variant_enc,
+    };
+
+    let make_variant_col = |vals: &[ScalarValue]| -> ColumnVector<'static> {
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(vals.len());
+        let mut bm = ValidityBitmap::all_valid(vals.len());
+        let mut any_null = false;
+        let mut tmp = Vec::new();
+        for (i, sc) in vals.iter().enumerate() {
+            if sc.is_null() {
+                bm.set_null(i);
+                any_null = true;
+                views.push(VariantColumn::null_view());
+                continue;
+            }
+            tmp.clear();
+            variant_enc::encode_scalar(&mut tmp, sc);
+            if let Some(inline) = StringView::try_new_inline(&tmp) {
+                views.push(inline);
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(&tmp);
+                views.push(StringView::new_outline(&tmp, 0, off));
+            }
+        }
+        let mut bufs = BufferBackingList::new();
+        if !arena.is_empty() {
+            let _ = bufs.push(BufferBacking::from_vec(arena));
+        }
+        let vc = VariantColumn::from_meta_parts(
+            VariantMeta::Shared(Arc::from(VARIANT_EMPTY_METADATA.as_slice())),
+            views,
+            bufs,
+        );
+        ColumnVector::with_validity(
+            LogicalType::Variant,
+            ColumnData::Variant(Box::new(vc)),
+            any_null.then_some(bm),
+        )
+    };
+    let one_col = |col: ColumnVector<'static>| -> OwnedBatch {
+        let raw_len = col.len();
+        VectorBatch {
+            columns: vec![col],
+            sel: None,
+            raw_len,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }
+    };
+    let pool = BudgetPool::new(16 * 1024 * 1024, None);
+    let df_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
+        DynamicFilterPushdown {
+            enabled: true,
+            high_penalty_pushdown: false,
+        },
+    );
+
+    // 1. Variant probe JOIN dense Int64 build (PerfectArray + ExactDenseBitset DF).
+    let v_probe_dense = one_col(make_variant_col(&[
+        ScalarValue::Int64(1),
+        ScalarValue::Float64(2.0),
+        ScalarValue::Decimal128 {
+            value: 300,
+            precision: 10,
+            scale: 2,
+        },
+        ScalarValue::Float64(2.5),
+        ScalarValue::Utf8("1".into()),
+        ScalarValue::Null,
+    ]));
+    let i64_build_dense = one_col(ColumnVector::new(
+        LogicalType::Int64,
+        ColumnData::FlatI64(vec![1, 2, 3, 4, 5]),
+    ));
+    let art_dense = JoinBuildArtifact::build_from_batches(
+        std::slice::from_ref(&i64_build_dense),
+        &[LogicalType::Int64],
+        &df_spec,
+        11,
+        &pool,
+        None,
+    )
+    .unwrap();
+    assert_eq!(art_dense.table_kind(), JoinTableKind::PerfectArray);
+    let (out_dense, _) = hash_join_batches(
+        &[v_probe_dense],
+        &[LogicalType::Variant],
+        &[i64_build_dense],
+        &[LogicalType::Int64],
+        &df_spec,
+        &pool,
+        11,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut matched_dense: Vec<i64> = collect_rows(&out_dense)
+        .into_iter()
+        .map(|r| match r[1] {
+            ScalarValue::Int64(v) => v,
+            ref other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    matched_dense.sort_unstable();
+    assert_eq!(matched_dense, vec![1, 2, 3]);
+
+    // 2. Variant probe JOIN sparse Int64 build (Unchained + <= 150 ExactInList DF).
+    let v_probe_sparse = one_col(make_variant_col(&[
+        ScalarValue::Int64(10_000),
+        ScalarValue::Float64(50_000.0),
+        ScalarValue::Decimal128 {
+            value: 9_000_000,
+            precision: 12,
+            scale: 2,
+        },
+        ScalarValue::Float64(10_000.5),
+    ]));
+    let i64_build_sparse = one_col(ColumnVector::new(
+        LogicalType::Int64,
+        ColumnData::FlatI64(vec![10_000, 50_000, 90_000]),
+    ));
+    let (out_sparse, _) = hash_join_batches(
+        &[v_probe_sparse],
+        &[LogicalType::Variant],
+        &[i64_build_sparse],
+        &[LogicalType::Int64],
+        &df_spec,
+        &pool,
+        13,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut matched_sparse: Vec<i64> = collect_rows(&out_sparse)
+        .into_iter()
+        .map(|r| match r[1] {
+            ScalarValue::Int64(v) => v,
+            ref other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    matched_sparse.sort_unstable();
+    assert_eq!(matched_sparse, vec![10_000, 50_000, 90_000]);
+
+    // 3. Int64 probe JOIN Variant build (<= 150 ExactInList DF with Variant scalars).
+    let i64_probe = one_col(ColumnVector::new(
+        LogicalType::Int64,
+        ColumnData::FlatI64(vec![10, 20, 30, 40]),
+    ));
+    let v_build_num = one_col(make_variant_col(&[
+        ScalarValue::Int64(10),
+        ScalarValue::Float64(20.0),
+        ScalarValue::Decimal128 {
+            value: 3000,
+            precision: 10,
+            scale: 2,
+        },
+        ScalarValue::Utf8("not-a-number".into()),
+    ]));
+    let (out_i64_v, _) = hash_join_batches(
+        &[i64_probe],
+        &[LogicalType::Int64],
+        &[v_build_num],
+        &[LogicalType::Variant],
+        &df_spec,
+        &pool,
+        17,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut matched_i64_v: Vec<i64> = collect_rows(&out_i64_v)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            ref other => panic!("expected Int64, got {other:?}"),
+        })
+        .collect();
+    matched_i64_v.sort_unstable();
+    assert_eq!(matched_i64_v, vec![10, 20, 30]);
+
+    // 4. Utf8 probe JOIN Variant build (<= 150 ExactInList DF `may_match_bytes`).
+    let mut s_views = Vec::new();
+    let mut s_arena = Vec::new();
+    for s in [
+        "alpha",
+        "gamma",
+        "beta_long_string_value",
+        "missing_long_string",
+    ] {
+        let b = s.as_bytes();
+        if let Some(sv) = StringView::try_new_inline(b) {
+            s_views.push(sv);
+        } else {
+            let off = s_arena.len() as u32;
+            s_arena.extend_from_slice(b);
+            s_views.push(StringView::new_outline(b, 0, off));
+        }
+    }
+    let mut s_bufs = BufferBackingList::new();
+    let _ = s_bufs.push(BufferBacking::from_vec(s_arena));
+    let utf8_probe = one_col(ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: s_views,
+            buffers: s_bufs,
+        },
+    ));
+    let v_build_str = one_col(make_variant_col(&[
+        ScalarValue::Utf8("alpha".into()),
+        ScalarValue::Utf8("beta_long_string_value".into()),
+        ScalarValue::Int64(42),
+    ]));
+    let (out_str_v, _) = hash_join_batches(
+        &[utf8_probe],
+        &[LogicalType::Utf8],
+        &[v_build_str],
+        &[LogicalType::Variant],
+        &df_spec,
+        &pool,
+        19,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut matched_str: Vec<String> = collect_rows(&out_str_v)
+        .into_iter()
+        .map(|r| match &r[0] {
+            ScalarValue::Utf8(s) => s.clone(),
+            other => panic!("expected Utf8, got {other:?}"),
+        })
+        .collect();
+    matched_str.sort();
+    assert_eq!(
+        matched_str,
+        vec![
+            String::from("alpha"),
+            String::from("beta_long_string_value")
+        ]
+    );
+}
+
+#[test]
+fn inline_unchained_sparse_i64_f64_joins_and_pipeline_df_pushdown() {
+    let exec = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+    let pool = BudgetPool::new(64 * 1024 * 1024, None);
+
+    // Sparse keys spanning > PERFECT_ARRAY_MAX_SPAN so `UnchainedTable` inline `(i64, f64)` path
+    // is chosen (skipping `RowBlockStore`), including duplicate build keys.
+    let make_i64_f64 = |rows: &[(i64, f64)]| -> OwnedBatch {
+        let mut ks = Vec::with_capacity(rows.len());
+        let mut vs = Vec::with_capacity(rows.len());
+        for &(k, v) in rows {
+            ks.push(k);
+            vs.push(v);
+        }
+        VectorBatch {
+            columns: vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ks)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vs)),
+            ],
+            sel: None,
+            raw_len: rows.len(),
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }
+    };
+
+    let build_rows: Vec<(i64, f64)> = (0..20_000i64)
+        .map(|i| (i * 1_000_003, (i as f64) * 0.5))
+        .chain(std::iter::once((0i64, 999.25))) // duplicate key 0
+        .collect();
+    let probe_rows: Vec<(i64, f64)> = (0..5_000i64)
+        .map(|i| {
+            let k = if i % 5 == 0 {
+                (i / 5) * 1_000_003
+            } else {
+                i * 1_000_003 + 7
+            };
+            (k, i as f64)
+        })
+        .collect();
+    let schema = vec![LogicalType::Int64, LogicalType::Float64];
+    let build_batches: Vec<OwnedBatch> = build_rows
+        .chunks(BATCH_SIZE)
+        .enumerate()
+        .map(|(seq, c)| {
+            let mut b = make_i64_f64(c);
+            b.batch_seq = seq as u64;
+            b
+        })
+        .collect();
+    let probe_batches: Vec<OwnedBatch> = probe_rows
+        .chunks(BATCH_SIZE)
+        .enumerate()
+        .map(|(seq, c)| {
+            let mut b = make_i64_f64(c);
+            b.batch_seq = seq as u64;
+            b
+        })
+        .collect();
+
+    // Inner: 1000 matching probe rows (key 0 matches twice -> 1001 rows).
+    let inner_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_dynamic_filter(
+        DynamicFilterPushdown {
+            enabled: true,
+            high_penalty_pushdown: false,
+        },
+    );
+    let (inner_out, _) = hash_join_batches(
+        &probe_batches,
+        &schema,
+        &build_batches,
+        &schema,
+        &inner_spec,
+        &pool,
+        42,
+        &exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    let inner_rows = collect_rows(&inner_out);
+    assert_eq!(inner_rows.len(), 1001);
+    for r in &inner_rows {
+        assert_eq!(r[0], r[2]);
+    }
+
+    // Left: 5000 probe rows + 1 extra row from duplicate key 0 -> 5001 rows.
+    let (left_out, _) = hash_join_batches(
+        &probe_batches,
+        &schema,
+        &build_batches,
+        &schema,
+        &JoinSpec::new(JoinKind::Left, vec![0], vec![0]),
+        &pool,
+        42,
+        &exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(collect_rows(&left_out).len(), 5001);
+
+    // Semi: 1000 rows; Anti: 4000 rows.
+    let (semi_out, _) = hash_join_batches(
+        &probe_batches,
+        &schema,
+        &build_batches,
+        &schema,
+        &JoinSpec::new(JoinKind::Semi, vec![0], vec![0]),
+        &pool,
+        42,
+        &exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(collect_rows(&semi_out).len(), 1000);
+
+    let (anti_out, _) = hash_join_batches(
+        &probe_batches,
+        &schema,
+        &build_batches,
+        &schema,
+        &JoinSpec::new(JoinKind::Anti, vec![0], vec![0]),
+        &pool,
+        42,
+        &exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(collect_rows(&anti_out).len(), 4000);
+
+    // PipelineGraph with HashJoinBuildSink + DynamicFilterSlot + HashJoinProbeOp matches exact inner rows.
+    let slot = Arc::new(DynamicFilterSlot::new());
+    let build_src = BatchSliceSource::new(schema.clone(), &build_batches);
+    let build_sink =
+        Arc::new(HashJoinBuildSink::new(inner_spec).with_dynamic_filter_slot(Arc::clone(&slot)));
+    let mut bg = PipelineGraph::empty(EngineConfig::default());
+    let s0 = bg.add_source_stage(
+        0,
+        vec![],
+        PipelineStage::new().with_pipeline_sink(build_sink),
+    );
+    let (_, arts, _) = bg
+        .execute_dag(&[&build_src], &exec, &NeverCancel, &clock)
+        .unwrap();
+    let art = arts.custom::<JoinBuildArtifact>(s0).unwrap();
+    assert_eq!(art.build_rows(), build_rows.len());
+    assert_eq!(art.table_kind(), JoinTableKind::Unchained);
+    assert_eq!(
+        art.dynamic_filter().unwrap().tier(),
+        DynamicFilterTier::Tier2Sbbf256
+    );
+    let probe_src = BatchSliceSource::new(schema, &probe_batches);
+    let art_op = Arc::clone(&art);
+    let pg = PipelineGraph::new().with_operator_factory(Arc::new(move || {
+        Box::new(HashJoinProbeOp::new(Arc::clone(&art_op)))
+    }));
+    let (pipe_out, _) = pg.execute(&probe_src, &exec, &NeverCancel, &clock).unwrap();
+    assert_eq!(collect_rows(&pipe_out).len(), 1001);
+}
+
+#[test]
+fn parallel_hash_join_probe_op_with_limit_sink_preserves_batch_seq_and_order() {
+    let schema = vec![LogicalType::Int64, LogicalType::Int64];
+    let pool = BudgetPool::new(usize::MAX, None);
+    let exec = ThreadPoolExecutor::new(4);
+    let clock = MonotonicClock::new();
+
+    // Build side matches keys 1..=63 (key 0 is intentionally unmatched so batch_seq = 0 emits 0
+    // rows while batch_seq = 1..64 each emit 5 rows, directly exercising LimitSink cutoff_seq).
+    let build_rows: Vec<(Option<i64>, i64)> = (1..64i64).map(|k| (Some(k), k * 1000)).collect();
+    let build_batch = make_i64_pair_batch(&build_rows);
+    let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
+    let art = Arc::new(
+        JoinBuildArtifact::build_from_batches(
+            std::slice::from_ref(&build_batch),
+            &schema,
+            &spec,
+            42,
+            &pool,
+            Some(&exec),
+        )
+        .unwrap(),
+    );
+
+    let probe_batches: Vec<OwnedBatch> = (0..64u64)
+        .map(|seq| {
+            let rows: Vec<(Option<i64>, i64)> = (0..5i64)
+                .map(|r| (Some(seq as i64), (seq as i64) * 100 + r))
+                .collect();
+            let mut b = make_i64_pair_batch(&rows);
+            b.batch_seq = seq;
+            b
+        })
+        .collect();
+
+    let expected_limit15: Vec<Vec<ScalarValue>> = (1..=3i64)
+        .flat_map(|seq| {
+            (0..5i64).map(move |r| {
+                vec![
+                    ScalarValue::Int64(seq),
+                    ScalarValue::Int64(seq * 100 + r),
+                    ScalarValue::Int64(seq),
+                    ScalarValue::Int64(seq * 1000),
+                ]
+            })
+        })
+        .collect();
+
+    for _ in 0..8 {
+        let probe_src = BatchSliceSource::new(schema.clone(), &probe_batches);
+        let art_op = Arc::clone(&art);
+        let pg = PipelineGraph::new()
+            .with_operator_factory(Arc::new(move || {
+                Box::new(HashJoinProbeOp::new(Arc::clone(&art_op)))
+            }))
+            .with_pipeline_sink(Arc::new(LimitSink::new(15)));
+        let (out, _) = pg.execute(&probe_src, &exec, &NeverCancel, &clock).unwrap();
+        assert_eq!(collect_rows(&out), expected_limit15);
+    }
+
+    // Verify multi-chunk per-batch expansion assigns monotonic batch_sub_seq and preserves exact
+    // deterministic order under parallel Collect and LimitSink.
+    let dup_build_rows: Vec<(Option<i64>, i64)> = (0..4i64)
+        .flat_map(|k| (0..1200i64).map(move |m| (Some(k), k * 10_000 + m)))
+        .collect();
+    let dup_build_batch = make_i64_pair_batch(&dup_build_rows);
+    let dup_art = Arc::new(
+        JoinBuildArtifact::build_from_batches(
+            std::slice::from_ref(&dup_build_batch),
+            &schema,
+            &spec,
+            7,
+            &pool,
+            Some(&exec),
+        )
+        .unwrap(),
+    );
+    let dup_probes: Vec<OwnedBatch> = (0..4u64)
+        .map(|seq| {
+            // 3 probe rows * 1200 matching build rows = 3600 rows > BATCH_SIZE -> multiple sub_seqs.
+            let rows = vec![
+                (Some(seq as i64), (seq as i64) * 10),
+                (Some(seq as i64), (seq as i64) * 10 + 1),
+                (Some(seq as i64), (seq as i64) * 10 + 2),
+            ];
+            let mut b = make_i64_pair_batch(&rows);
+            b.batch_seq = seq;
+            b
+        })
+        .collect();
+
+    let dup_src = BatchSliceSource::new(schema.clone(), &dup_probes);
+    let dup_op = Arc::clone(&dup_art);
+    let (all_out, _) = PipelineGraph::new()
+        .with_operator_factory(Arc::new(move || {
+            Box::new(HashJoinProbeOp::new(Arc::clone(&dup_op)))
+        }))
+        .with_sink(Sink::Collect)
+        .execute(&dup_src, &exec, &NeverCancel, &clock)
+        .unwrap();
+    assert_eq!(collect_rows(&all_out).len(), 4 * 3600);
+    // Chunks must be strictly ordered by (batch_seq, batch_sub_seq) and cover multi-chunk sub_seqs.
+    assert!(all_out.iter().any(|b| b.batch_sub_seq > 0));
+    for w in all_out.windows(2) {
+        assert!(
+            w[0].seq() < w[1].seq(),
+            "expected strictly increasing BatchSeq: {:?} vs {:?}",
+            w[0].seq(),
+            w[1].seq()
+        );
+    }
+
+    let dup_lim_src = BatchSliceSource::new(schema, &dup_probes);
+    let dup_op2 = Arc::clone(&dup_art);
+    let (lim_out, _) = PipelineGraph::new()
+        .with_operator_factory(Arc::new(move || {
+            Box::new(HashJoinProbeOp::new(Arc::clone(&dup_op2)))
+        }))
+        .with_pipeline_sink(Arc::new(LimitSink::new(5000)))
+        .execute(&dup_lim_src, &exec, &NeverCancel, &clock)
+        .unwrap();
+    let expected_first_5000: Vec<Vec<ScalarValue>> =
+        collect_rows(&all_out).into_iter().take(5000).collect();
+    assert_eq!(collect_rows(&lim_out), expected_first_5000);
+}
+
+#[test]
+fn decimal_flat_i128_parallel_row_store_and_inline_hash_join_parity() {
+    use stury::host::ThreadPoolExecutor;
+
+    let dec10_2 = LogicalType::Decimal {
+        precision: 10,
+        scale: 2,
+    };
+    let build_schema = vec![LogicalType::Int64, dec10_2.clone()];
+    let probe_schema = vec![LogicalType::Int64];
+
+    // 1. Parallel RowBlockStore build with >= 8_192 rows and Decimal(10, 2) backed by FlatI128.
+    let n = 8_200usize;
+    let build_dense = VectorBatch {
+        columns: vec![
+            ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64((0..n as i64).collect()),
+            ),
+            ColumnVector::new(
+                dec10_2.clone(),
+                ColumnData::FlatI128((0..n as i128).map(|i| i * 100 + 25).collect()),
+            ),
+        ],
+        sel: None,
+        raw_len: n,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let probe_dense = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![0, 4096, 8199]),
+        )],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let pool = BudgetPool::new(usize::MAX, None);
+    let exec = ThreadPoolExecutor::new(2);
+    let spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]);
+    let (out, _) = hash_join_batches(
+        &[probe_dense],
+        &probe_schema,
+        &[build_dense],
+        &build_schema,
+        &spec,
+        &pool,
+        17,
+        &exec,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut rows = collect_rows(&out);
+    rows.sort_by_key(|r| match r[0] {
+        ScalarValue::Int64(k) => k,
+        _ => -1,
+    });
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0][0], ScalarValue::Int64(0));
+    assert_eq!(rows[1][0], ScalarValue::Int64(4096));
+    assert_eq!(rows[2][0], ScalarValue::Int64(8199));
+
+    // 2. Sparse Int64 keys with Decimal(10, 2) in FlatI128 must not hit inline-layout mismatch.
+    let build_sparse = VectorBatch {
+        columns: vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 2_000_000])),
+            ColumnVector::new(dec10_2, ColumnData::FlatI128(vec![1234, 5678])),
+        ],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let probe_sparse = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![0, 2_000_000]),
+        )],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let (sparse_out, _) = hash_join_batches(
+        &[probe_sparse],
+        &probe_schema,
+        &[build_sparse],
+        &build_schema,
+        &spec,
+        &pool,
+        19,
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut srows = collect_rows(&sparse_out);
+    srows.sort_by_key(|r| match r[0] {
+        ScalarValue::Int64(k) => k,
+        _ => -1,
+    });
+    assert_eq!(srows.len(), 2);
+    assert_eq!(srows[0][0], ScalarValue::Int64(0));
+    assert_eq!(srows[1][0], ScalarValue::Int64(2_000_000));
 }

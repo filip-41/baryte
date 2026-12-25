@@ -8,9 +8,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
 
 use crate::model::columnar::{ColumnData, ColumnVector, LogicalType};
 
-use super::{
-    EvalContext, check_args_valid, eval_bytes_rows, mark_null, row_bytes, row_i64, row_str,
-};
+use super::{EvalContext, eval_bytes_rows, eval_flat_rows, req_bytes, req_str, row_bytes, row_i64};
 use crate::engine::EngineError;
 use crate::engine::filter::{ErrorPolicy, EvalErrorCode};
 
@@ -26,7 +24,8 @@ pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-pub(crate) fn hex_nib(b: u8) -> Option<u8> {
+#[inline]
+const fn hex_nib(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -98,6 +97,26 @@ pub(crate) fn html_escape_str(s: &str, apos: &str) -> String {
     out
 }
 
+fn eval_bytes_fn(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+    ty: LogicalType,
+    mut f: impl FnMut(&[u8]) -> Result<Vec<u8>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    eval_bytes_rows(a, c, p, ty, |r| f(req_bytes(&a[0], r)?))
+}
+
+fn eval_str_fn(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+    ty: LogicalType,
+    mut f: impl FnMut(&str) -> Result<Vec<u8>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    eval_bytes_rows(a, c, p, ty, |r| f(req_str(&a[0], r)?))
+}
+
 pub(super) fn eval_to_hex(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
@@ -114,107 +133,61 @@ pub(super) fn eval_to_hex(
     })
 }
 
-pub(super) fn eval_from_hex(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Binary, |r| {
-        hex_decode_bytes(
-            row_str(&a[0], r)
-                .ok_or(EvalErrorCode::TypeMismatch)?
-                .as_bytes(),
-        )
-        .map_err(|_| EvalErrorCode::InvalidCast)
-    })
+builtin_fns! {
+    pub(super) eval_bytes_fn;
+    eval_base64_encode => (LogicalType::Utf8, |b| Ok(STANDARD.encode(b).into_bytes())),
+    eval_base64url_encode => (LogicalType::Utf8, |b| Ok(URL_SAFE_NO_PAD.encode(b).into_bytes())),
+    eval_url_encode => (LogicalType::Utf8, |b| Ok(url_encode_bytes(b))),
+    eval_sha256 => (LogicalType::Utf8, |b| Ok(bytes_to_hex(&sha256_bytes(b)).into_bytes())),
+    eval_md5 => (LogicalType::Utf8, |b| Ok(bytes_to_hex(&md5_bytes(b)).into_bytes())),
 }
 
-pub(super) fn eval_base64_encode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(STANDARD
-            .encode(row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?)
-            .into_bytes())
-    })
-}
-pub(super) fn eval_base64_decode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Binary, |r| {
-        STANDARD
-            .decode(row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?)
-            .map_err(|_| EvalErrorCode::InvalidCast)
-    })
-}
-pub(super) fn eval_base64url_encode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(URL_SAFE_NO_PAD
-            .encode(row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?)
-            .into_bytes())
-    })
-}
-pub(super) fn eval_base64url_decode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Binary, |r| {
-        let s = row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
+builtin_fns! {
+    pub(super) eval_str_fn;
+    eval_from_hex => (LogicalType::Binary, |s| hex_decode_bytes(s.as_bytes()).map_err(|_| EvalErrorCode::InvalidCast)),
+    eval_base64_decode => (LogicalType::Binary, |s| STANDARD.decode(s).map_err(|_| EvalErrorCode::InvalidCast)),
+    eval_base64url_decode => (LogicalType::Binary, |s| {
         URL_SAFE_NO_PAD
             .decode(s)
             .or_else(|_| URL_SAFE.decode(s))
             .map_err(|_| EvalErrorCode::InvalidCast)
-    })
+    }),
+    eval_url_decode => (LogicalType::Utf8, |s| url_decode_bytes(s.as_bytes()).ok_or(EvalErrorCode::InvalidCast)),
+    eval_html_escape => (LogicalType::Utf8, |s| Ok(html_escape_str(s, "&#x27;").into_bytes())),
 }
 
-pub(super) fn eval_url_encode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(url_encode_bytes(
-            row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        ))
-    })
+/// Shared Merkle-Damgard 64-byte block padding and compression driver for SHA-256 and MD5.
+fn md_pad_and_compress(data: &[u8], be_len: bool, mut compress: impl FnMut(&[u8; 64])) {
+    let mut chunks = data.chunks_exact(64);
+    for ch in &mut chunks {
+        compress(ch.try_into().unwrap());
+    }
+    let (rem, mut tail) = (chunks.remainder(), [0u8; 128]);
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 56 { 64 } else { 128 };
+    let bits = (data.len() as u64).wrapping_mul(8);
+    let len_bytes = if be_len {
+        bits.to_be_bytes()
+    } else {
+        bits.to_le_bytes()
+    };
+    tail[total - 8..total].copy_from_slice(&len_bytes);
+    compress(tail[..64].try_into().unwrap());
+    if total == 128 {
+        compress(tail[64..128].try_into().unwrap());
+    }
 }
 
-pub(super) fn eval_url_decode(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        url_decode_bytes(
-            row_str(&a[0], r)
-                .ok_or(EvalErrorCode::TypeMismatch)?
-                .as_bytes(),
-        )
-        .ok_or(EvalErrorCode::InvalidCast)
-    })
-}
-
-pub(super) fn eval_html_escape(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(html_escape_str(
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            "&#x27;",
-        )
-        .into_bytes())
-    })
+fn words_to_bytes<const N: usize, const B: usize>(
+    h: &[u32; N],
+    to_bytes: fn(u32) -> [u8; 4],
+) -> [u8; B] {
+    let mut out = [0u8; B];
+    for (i, &w) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&to_bytes(w));
+    }
+    out
 }
 
 /// Computes the 64-bit FNV-1a hash of `data`.
@@ -308,7 +281,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         0x1f83_d9ab,
         0x5be0_cd19,
     ];
-    let compress = |h: &mut [u32; 8], blk: &[u8; 64]| {
+    md_pad_and_compress(data, true, |blk| {
         let mut w = [0u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
@@ -321,7 +294,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
         for i in 0..64 {
             let t1 = hh
                 .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
@@ -330,46 +303,23 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
                 .wrapping_add(w[i]);
             let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
                 .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
         }
         for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *dst = dst.wrapping_add(add);
         }
-    };
-    let mut chunks = data.chunks_exact(64);
-    for ch in &mut chunks {
-        compress(&mut h, ch.try_into().unwrap());
-    }
-    let (rem, mut tail) = (chunks.remainder(), [0u8; 128]);
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 56 { 64 } else { 128 };
-    tail[total - 8..total].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    compress(&mut h, tail[..64].try_into().unwrap());
-    if total == 128 {
-        compress(&mut h, tail[64..128].try_into().unwrap());
-    }
-    let mut out = [0u8; 32];
-    for (i, w) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
-    }
-    out
+    });
+    words_to_bytes(&h, u32::to_be_bytes)
 }
 
 /// Computes the RFC 1321 MD5 digest of `data` in pure `no_std`.
 #[must_use]
 pub fn md5_bytes(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
-        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
-        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    const S: [[u32; 4]; 4] = [
+        [7, 12, 17, 22],
+        [5, 9, 14, 20],
+        [4, 11, 16, 23],
+        [6, 10, 15, 21],
     ];
     const K: [u32; 64] = [
         0xd76a_a478,
@@ -438,12 +388,12 @@ pub fn md5_bytes(data: &[u8]) -> [u8; 16] {
         0xeb86_d391,
     ];
     let mut h = [0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    let compress = |h: &mut [u32; 4], blk: &[u8; 64]| {
+    md_pad_and_compress(data, false, |blk| {
         let mut m = [0u32; 16];
         for i in 0..16 {
             m[i] = u32::from_le_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
         }
-        let [mut a, mut b, mut c, mut d] = *h;
+        let [mut a, mut b, mut c, mut d] = h;
         for i in 0..64 {
             let (f, g) = match i {
                 0..=15 => ((b & c) | ((!b) & d), i),
@@ -452,81 +402,21 @@ pub fn md5_bytes(data: &[u8]) -> [u8; 16] {
                 _ => (c ^ (b | (!d)), (7 * i) % 16),
             };
             let t = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
-            a = d;
-            d = c;
-            c = b;
-            b = b.wrapping_add(t.rotate_left(S[i]));
+            (a, d, c, b) = (d, c, b, b.wrapping_add(t.rotate_left(S[i / 16][i % 4])));
         }
         for (dst, add) in h.iter_mut().zip([a, b, c, d]) {
             *dst = dst.wrapping_add(add);
         }
-    };
-    let mut chunks = data.chunks_exact(64);
-    for ch in &mut chunks {
-        compress(&mut h, ch.try_into().unwrap());
-    }
-    let (rem, mut tail) = (chunks.remainder(), [0u8; 128]);
-    tail[..rem.len()].copy_from_slice(rem);
-    tail[rem.len()] = 0x80;
-    let total = if rem.len() < 56 { 64 } else { 128 };
-    tail[total - 8..total].copy_from_slice(&(data.len() as u64).wrapping_mul(8).to_le_bytes());
-    compress(&mut h, tail[..64].try_into().unwrap());
-    if total == 128 {
-        compress(&mut h, tail[64..128].try_into().unwrap());
-    }
-    let mut out = [0u8; 16];
-    for (i, w) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
-    }
-    out
+    });
+    words_to_bytes(&h, u32::to_le_bytes)
 }
 
-pub(super) fn eval_sha256(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(bytes_to_hex(&sha256_bytes(
-            row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        ))
-        .into_bytes())
-    })
-}
-pub(super) fn eval_md5(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(bytes_to_hex(&md5_bytes(
-            row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        ))
-        .into_bytes())
-    })
-}
 pub(super) fn eval_fnv1a64(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let (len, mut out, mut val_bm, mut abs_bm) =
-        (c.row_count, Vec::with_capacity(c.row_count), None, None);
-    for r in 0..len {
-        if !check_args_valid(a, c, r, p, &mut val_bm, &mut abs_bm)? {
-            out.push(0);
-        } else if let Some(b) = row_bytes(&a[0], r) {
-            out.push(fnv1a64_bytes(b));
-        } else {
-            p.record(r, EvalErrorCode::TypeMismatch)?;
-            mark_null(&mut val_bm, len, r);
-            out.push(0);
-        }
-    }
-    Ok(ColumnVector::with_validity_and_absent(
-        LogicalType::UInt64,
-        ColumnData::FlatU64(out),
-        val_bm,
-        abs_bm,
-    ))
+    eval_flat_rows(a, c, p, LogicalType::UInt64, ColumnData::FlatU64, |r| {
+        req_bytes(&a[0], r).map(fnv1a64_bytes)
+    })
 }

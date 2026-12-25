@@ -1,0 +1,1 @@
+div.c:has(span):nth-child(odd)

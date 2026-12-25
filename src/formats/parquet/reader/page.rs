@@ -20,6 +20,19 @@ use super::super::thrift::{CompressionCodec, Encoding, PageHeader, PageType, Phy
 use super::cursor::{DataPageDesc, DictPredicateFilter, DictionaryState};
 use super::metadata::MorselBytes;
 
+pub(super) struct PageReadCtx<'a, 'v> {
+    pub(super) view: &'a MorselBytes<'v>,
+    pub(super) scratch: &'a mut Vec<u8>,
+    pub(super) decompressor: &'a mut BlockDecompressor,
+    pub(super) budget: &'a Option<Arc<dyn BudgetAccount>>,
+    pub(super) max_page_bytes: usize,
+}
+
+#[inline]
+fn pos_usize(v: i32, msg: &'static str) -> Result<usize, ParquetError> {
+    usize::try_from(v).map_err(|_| ParquetError::Corrupt(msg))
+}
+
 #[derive(Debug)]
 pub(super) enum PageStorage {
     Scratch(Vec<u8>),
@@ -114,14 +127,18 @@ pub(super) struct ActivePage {
     pub(super) values: ActivePageValues,
 }
 
-fn decompress_page(
-    decompressor: &mut BlockDecompressor,
+fn load_page_buf(
+    ctx: &mut PageReadCtx<'_, '_>,
     codec: CompressionCodec,
     src: &[u8],
-    expected: usize,
-    out: &mut Vec<u8>,
-    max_bytes: usize,
-) -> Result<(), ParquetError> {
+    uncomp_len: usize,
+    needs_shared: bool,
+) -> Result<Vec<u8>, ParquetError> {
+    let mut buf = if needs_shared {
+        Vec::new()
+    } else {
+        core::mem::take(ctx.scratch)
+    };
     let io_codec = match codec {
         CompressionCodec::Uncompressed => Codec::Uncompressed,
         CompressionCodec::Snappy => Codec::Snappy,
@@ -136,43 +153,8 @@ fn decompress_page(
             ));
         }
     };
-    decompressor
-        .decompress_block(io_codec, src, expected, out, max_bytes)
-        .map_err(Into::into)
-}
-
-fn load_page_buf(
-    decompressor: &mut BlockDecompressor,
-    codec: CompressionCodec,
-    src: &[u8],
-    uncomp_len: usize,
-    needs_shared: bool,
-    decompress_scratch: &mut Vec<u8>,
-    max_page_bytes: usize,
-) -> Result<Vec<u8>, ParquetError> {
-    let mut buf = if needs_shared {
-        Vec::new()
-    } else {
-        core::mem::take(decompress_scratch)
-    };
-    if codec != CompressionCodec::Uncompressed {
-        decompress_page(
-            decompressor,
-            codec,
-            src,
-            uncomp_len,
-            &mut buf,
-            max_page_bytes,
-        )?;
-    } else {
-        if src.len() != uncomp_len {
-            return Err(ParquetError::Corrupt("uncompressed page size mismatch"));
-        }
-        buf.clear();
-        buf.try_reserve(uncomp_len)
-            .map_err(|_| ParquetError::OutOfMemory)?;
-        buf.extend_from_slice(src);
-    }
+    ctx.decompressor
+        .decompress_block(io_codec, src, uncomp_len, &mut buf, ctx.max_page_bytes)?;
     Ok(buf)
 }
 
@@ -262,44 +244,40 @@ fn wrap_tracked(
     }
 }
 
-pub(super) fn page_num_rows(hdr: &PageHeader) -> Result<usize, ParquetError> {
-    let raw = match hdr.page_type {
+fn data_page_info(hdr: &PageHeader) -> Result<(usize, Encoding), ParquetError> {
+    let (raw, enc) = match hdr.page_type {
         PageType::DataPage => {
-            hdr.data_page_header
+            let h1 = hdr
+                .data_page_header
                 .as_ref()
-                .ok_or(ParquetError::Corrupt("missing DataPageHeader"))?
-                .num_values
+                .ok_or(ParquetError::Corrupt("missing DataPageHeader"))?;
+            (h1.num_values, h1.encoding)
         }
         PageType::DataPageV2 => {
             let h2 = hdr
                 .data_page_header_v2
                 .as_ref()
                 .ok_or(ParquetError::Corrupt("missing DataPageHeaderV2"))?;
-            if h2.num_rows > 0 {
-                h2.num_rows
-            } else {
-                h2.num_values
-            }
+            (
+                if h2.num_rows > 0 {
+                    h2.num_rows
+                } else {
+                    h2.num_values
+                },
+                h2.encoding,
+            )
         }
         _ => return Err(ParquetError::Corrupt("expected data page header")),
     };
-    usize::try_from(raw).map_err(|_| ParquetError::Corrupt("negative page num_values"))
+    Ok((pos_usize(raw, "negative page num_values")?, enc))
+}
+
+pub(super) fn page_num_rows(hdr: &PageHeader) -> Result<usize, ParquetError> {
+    Ok(data_page_info(hdr)?.0)
 }
 
 pub(super) fn page_encoding(hdr: &PageHeader) -> Result<Encoding, ParquetError> {
-    match hdr.page_type {
-        PageType::DataPage => hdr
-            .data_page_header
-            .as_ref()
-            .map(|h| h.encoding)
-            .ok_or(ParquetError::Corrupt("missing DataPageHeader")),
-        PageType::DataPageV2 => hdr
-            .data_page_header_v2
-            .as_ref()
-            .map(|h| h.encoding)
-            .ok_or(ParquetError::Corrupt("missing DataPageHeaderV2")),
-        _ => Err(ParquetError::Corrupt("expected data page header")),
-    }
+    Ok(data_page_info(hdr)?.1)
 }
 
 fn require_flba_len(meta: &ColumnMeta, max_len: Option<usize>) -> Result<usize, ParquetError> {
@@ -327,25 +305,29 @@ fn validate_plain_dict_count(
     if num_values > max_page_bytes {
         return Err(ParquetError::OutOfMemory);
     }
-    let min_bytes = match meta.physical_type {
-        PhysicalType::Boolean => num_values.div_ceil(8),
-        PhysicalType::Int96 => return Err(ParquetError::Unsupported("INT96 unsupported")),
-        pt => {
-            let elem = match pt {
-                PhysicalType::Int32 | PhysicalType::Float | PhysicalType::ByteArray => 4,
-                PhysicalType::Int64 | PhysicalType::Double => 8,
-                PhysicalType::FixedLenByteArray => require_flba_len(
-                    meta,
-                    matches!(meta.logical_type, LogicalType::Decimal { .. }).then_some(16),
-                )?,
-                _ => unreachable!(),
+    let elem = match meta.physical_type {
+        PhysicalType::Boolean => {
+            return if num_values.div_ceil(8) <= payload_len {
+                Ok(())
+            } else {
+                Err(ParquetError::Corrupt(
+                    "dictionary num_values exceeds payload",
+                ))
             };
-            num_values
-                .checked_mul(elem)
-                .ok_or(ParquetError::Corrupt("dictionary num_values overflow"))?
         }
+        PhysicalType::Int96 => return Err(ParquetError::Unsupported("INT96 unsupported")),
+        PhysicalType::Int32 | PhysicalType::Float | PhysicalType::ByteArray => 4,
+        PhysicalType::Int64 | PhysicalType::Double => 8,
+        PhysicalType::FixedLenByteArray => require_flba_len(
+            meta,
+            matches!(meta.logical_type, LogicalType::Decimal { .. }).then_some(16),
+        )?,
     };
-    if min_bytes > payload_len {
+    if num_values
+        .checked_mul(elem)
+        .ok_or(ParquetError::Corrupt("dictionary num_values overflow"))?
+        > payload_len
+    {
         return Err(ParquetError::Corrupt(
             "dictionary num_values exceeds payload",
         ));
@@ -353,7 +335,6 @@ fn validate_plain_dict_count(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn decode_dictionary_page(
     meta: &ColumnMeta,
     codec: CompressionCodec,
@@ -361,10 +342,7 @@ pub(super) fn decode_dictionary_page(
     compressed_payload: &[u8],
     col_preds: &[&ScanPredicate],
     col_dyn_filters: &[&DynamicFilter],
-    decompress_scratch: &mut Vec<u8>,
-    decompressor: &mut BlockDecompressor,
-    budget: &Option<Arc<dyn BudgetAccount>>,
-    max_page_bytes: usize,
+    ctx: &mut PageReadCtx<'_, '_>,
 ) -> Result<DictionaryState, ParquetError> {
     let dh = hdr
         .dictionary_page_header
@@ -373,14 +351,15 @@ pub(super) fn decode_dictionary_page(
     if !matches!(dh.encoding, Encoding::Plain | Encoding::PlainDictionary) {
         return Err(ParquetError::Unsupported("unsupported dictionary encoding"));
     }
-    let num_values = usize::try_from(dh.num_values)
-        .map_err(|_| ParquetError::Corrupt("negative dictionary num_values"))?;
-    let uncomp_len = usize::try_from(hdr.uncompressed_page_size)
-        .map_err(|_| ParquetError::Corrupt("negative dictionary uncompressed size"))?;
-    if uncomp_len > max_page_bytes {
+    let num_values = pos_usize(dh.num_values, "negative dictionary num_values")?;
+    let uncomp_len = pos_usize(
+        hdr.uncompressed_page_size,
+        "negative dictionary uncompressed size",
+    )?;
+    if uncomp_len > ctx.max_page_bytes {
         return Err(ParquetError::OutOfMemory);
     }
-    validate_plain_dict_count(meta, num_values, uncomp_len, max_page_bytes)?;
+    validate_plain_dict_count(meta, num_values, uncomp_len, ctx.max_page_bytes)?;
 
     let needs_owned = matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary);
     let (dict_owned, backing_arc) = if !needs_owned && codec == CompressionCodec::Uncompressed {
@@ -389,17 +368,9 @@ pub(super) fn decode_dictionary_page(
         }
         (None, None)
     } else {
-        let buf = load_page_buf(
-            decompressor,
-            codec,
-            compressed_payload,
-            uncomp_len,
-            needs_owned,
-            decompress_scratch,
-            max_page_bytes,
-        )?;
+        let buf = load_page_buf(ctx, codec, compressed_payload, uncomp_len, needs_owned)?;
         if needs_owned {
-            (None, Some(wrap_tracked(buf, budget)?))
+            (None, Some(wrap_tracked(buf, ctx.budget)?))
         } else {
             (Some(buf), None)
         }
@@ -424,7 +395,7 @@ pub(super) fn decode_dictionary_page(
         &mut dict_vec,
     )?;
     if let Some(owned) = dict_owned {
-        *decompress_scratch = owned;
+        *ctx.scratch = owned;
     }
 
     if let Some(ref arc) = backing_arc
@@ -504,51 +475,42 @@ fn build_dict_filter(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn open_data_page(
     meta: &ColumnMeta,
     codec: CompressionCodec,
     desc: &DataPageDesc,
-    view: &MorselBytes<'_>,
-    decompress_scratch: &mut Vec<u8>,
-    decompressor: &mut BlockDecompressor,
-    budget: &Option<Arc<dyn BudgetAccount>>,
-    max_page_bytes: usize,
+    ctx: &mut PageReadCtx<'_, '_>,
 ) -> Result<ActivePage, ParquetError> {
-    let comp_len = usize::try_from(desc.header.compressed_page_size)
-        .map_err(|_| ParquetError::Corrupt("negative compressed_page_size"))?;
-    let uncomp_len = usize::try_from(desc.header.uncompressed_page_size)
-        .map_err(|_| ParquetError::Corrupt("negative uncompressed_page_size"))?;
-    if uncomp_len > max_page_bytes {
+    let comp_len = pos_usize(
+        desc.header.compressed_page_size,
+        "negative compressed_page_size",
+    )?;
+    let uncomp_len = pos_usize(
+        desc.header.uncompressed_page_size,
+        "negative uncompressed_page_size",
+    )?;
+    if uncomp_len > ctx.max_page_bytes {
         return Err(ParquetError::OutOfMemory);
     }
-    let raw_payload = view.exact_at(desc.payload_offset, comp_len)?;
-    let num_rows = page_num_rows(&desc.header)?;
-    if num_rows > max_page_bytes {
+    let raw_payload = ctx.view.exact_at(desc.payload_offset, comp_len)?;
+    let (num_rows, page_enc) = data_page_info(&desc.header)?;
+    if num_rows > ctx.max_page_bytes {
         return Err(ParquetError::OutOfMemory);
     }
     let needs_shared = matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary)
         && !matches!(
-            page_encoding(&desc.header)?,
+            page_enc,
             Encoding::RleDictionary | Encoding::PlainDictionary
         );
 
-    let (raw_buf, v2_def, v1_def, values_start, encoding, is_v2) = match desc.header.page_type {
+    let (raw_buf, v2_def, v1_def, values_start, encoding) = match desc.header.page_type {
         PageType::DataPage => {
             let h1 = desc
                 .header
                 .data_page_header
                 .as_ref()
                 .ok_or(ParquetError::Corrupt("missing DataPageHeader"))?;
-            let uncomp = load_page_buf(
-                decompressor,
-                codec,
-                raw_payload,
-                uncomp_len,
-                needs_shared,
-                decompress_scratch,
-                max_page_bytes,
-            )?;
+            let uncomp = load_page_buf(ctx, codec, raw_payload, uncomp_len, needs_shared)?;
             let (mut pos, mut v1_def) = (0usize, None);
             if meta.max_def_level == 1 {
                 if h1.definition_level_encoding != Encoding::Rle {
@@ -560,7 +522,7 @@ pub(super) fn open_data_page(
                     .ok_or(ParquetError::Corrupt("V1 def levels exceed page"))?;
                 (v1_def, pos) = (Some((4, def_end)), def_end);
             }
-            (uncomp, None, v1_def, pos, h1.encoding, false)
+            (uncomp, None, v1_def, pos, h1.encoding)
         }
         PageType::DataPageV2 => {
             let h2 = desc
@@ -568,12 +530,15 @@ pub(super) fn open_data_page(
                 .data_page_header_v2
                 .as_ref()
                 .ok_or(ParquetError::Corrupt("missing DataPageHeaderV2"))?;
-            let num_nulls = usize::try_from(h2.num_nulls)
-                .map_err(|_| ParquetError::Corrupt("negative V2 num_nulls"))?;
-            let rep_len = usize::try_from(h2.repetition_levels_byte_length)
-                .map_err(|_| ParquetError::Corrupt("negative V2 rep levels len"))?;
-            let def_len = usize::try_from(h2.definition_levels_byte_length)
-                .map_err(|_| ParquetError::Corrupt("negative V2 def levels len"))?;
+            let num_nulls = pos_usize(h2.num_nulls, "negative V2 num_nulls")?;
+            let rep_len = pos_usize(
+                h2.repetition_levels_byte_length,
+                "negative V2 rep levels len",
+            )?;
+            let def_len = pos_usize(
+                h2.definition_levels_byte_length,
+                "negative V2 def levels len",
+            )?;
             let levels_len = rep_len
                 .checked_add(def_len)
                 .filter(|&l| l <= raw_payload.len() && l <= uncomp_len && num_nulls <= num_rows)
@@ -585,25 +550,28 @@ pub(super) fn open_data_page(
             }
             let v2_def = (meta.max_def_level > 0 && def_len > 0)
                 .then_some(&raw_payload[rep_len..levels_len]);
-            let val_buf = load_page_buf(
-                decompressor,
-                if h2.is_compressed {
+            let val_buf = if uncomp_len == levels_len && raw_payload.len() == levels_len {
+                Vec::new()
+            } else {
+                let eff_codec = if h2.is_compressed {
                     codec
                 } else {
                     CompressionCodec::Uncompressed
-                },
-                &raw_payload[levels_len..],
-                uncomp_len - levels_len,
-                needs_shared,
-                decompress_scratch,
-                max_page_bytes,
-            )?;
-            (val_buf, v2_def, None, 0, h2.encoding, true)
+                };
+                load_page_buf(
+                    ctx,
+                    eff_codec,
+                    &raw_payload[levels_len..],
+                    uncomp_len - levels_len,
+                    needs_shared,
+                )?
+            };
+            (val_buf, v2_def, None, 0, h2.encoding)
         }
         _ => return Err(ParquetError::Corrupt("expected DATA_PAGE or DATA_PAGE_V2")),
     };
     let page_buf = if needs_shared {
-        PageStorage::Shared(wrap_tracked(raw_buf, budget)?)
+        PageStorage::Shared(wrap_tracked(raw_buf, ctx.budget)?)
     } else {
         PageStorage::Scratch(raw_buf)
     };
@@ -640,15 +608,18 @@ pub(super) fn open_data_page(
             }
         }
         Encoding::Rle if meta.physical_type == PhysicalType::Boolean => {
-            let (vs, ve) = if is_v2 {
-                (values_start, page_buf.len())
+            let (vs, ve) = if values_slice.is_empty() {
+                (values_start, values_start)
             } else {
-                let len = parse_u32_len_prefix(values_slice, "truncated V1 RLE boolean length")?;
-                let end = values_start
-                    .checked_add(4 + len)
+                let len = parse_u32_len_prefix(values_slice, "truncated RLE boolean length")?;
+                let start = values_start
+                    .checked_add(4)
+                    .ok_or(ParquetError::Corrupt("RLE boolean offset overflow"))?;
+                let end = start
+                    .checked_add(len)
                     .filter(|&e| e <= page_buf.len())
                     .ok_or(ParquetError::Corrupt("RLE boolean exceeds page"))?;
-                (values_start + 4, end)
+                (start, end)
             };
             ActivePageValues::RleBool {
                 values_start: vs,
@@ -666,7 +637,7 @@ pub(super) fn open_data_page(
             if !values_slice.is_empty() {
                 let mut dec = DeltaBinaryPackedDecoder::new(values_slice)?;
                 let count = dec.remaining_values();
-                if count.saturating_mul(8) > max_page_bytes {
+                if count.saturating_mul(8) > ctx.max_page_bytes {
                     return Err(ParquetError::OutOfMemory);
                 }
                 decoded
@@ -680,7 +651,7 @@ pub(super) fn open_data_page(
             ActivePageValues::DeltaLengthByteArray(DeltaLengthByteArrayState::new(
                 page_buf.as_slice(),
                 values_start,
-                max_page_bytes,
+                ctx.max_page_bytes,
                 meta.logical_type == LogicalType::Utf8,
             )?)
         }
@@ -757,43 +728,44 @@ pub(super) fn read_page_validity(
     Ok(valid)
 }
 
-fn ensure_rle_decoded(
-    rle_slice: &[u8],
-    bit_width: u8,
-    total_non_null_hint: usize,
-    state: &mut SavedRleState,
-) -> Result<(), ParquetError> {
-    if state.initialized {
-        return Ok(());
-    }
-    let mut dec = RleDecoder::new(rle_slice, bit_width)?;
-    state.buf.clear();
-    state
-        .buf
-        .try_reserve_exact(total_non_null_hint)
-        .map_err(|_| ParquetError::OutOfMemory)?;
-    state.buf.resize(total_non_null_hint, 0);
-    dec.read_u32(&mut state.buf)?;
-    (state.buf_pos, state.initialized, state.validated_dict_len) = (0, true, None);
-    Ok(())
-}
-
-pub(super) fn ensure_rle_dict_decoded(
-    rle_slice: &[u8],
-    bit_width: u8,
-    total_non_null_hint: usize,
-    dict_len: usize,
-    state: &mut SavedRleState,
-) -> Result<(), ParquetError> {
-    ensure_rle_decoded(rle_slice, bit_width, total_non_null_hint, state)?;
-    if state.validated_dict_len != Some(dict_len) {
-        let max_code = state.buf.iter().copied().fold(0u32, u32::max);
-        if !state.buf.is_empty() && (max_code as usize) >= dict_len {
-            return Err(ParquetError::Corrupt("dictionary index out of bounds"));
+impl SavedRleState {
+    fn take(
+        &mut self,
+        rle_slice: &[u8],
+        bit_width: u8,
+        hint: usize,
+        dict_len: Option<usize>,
+        count: usize,
+        err_msg: &'static str,
+    ) -> Result<&[u32], ParquetError> {
+        if !self.initialized {
+            let mut dec = RleDecoder::new(rle_slice, bit_width)?;
+            self.buf.clear();
+            self.buf
+                .try_reserve_exact(hint)
+                .map_err(|_| ParquetError::OutOfMemory)?;
+            self.buf.resize(hint, 0);
+            dec.read_u32(&mut self.buf)?;
+            (self.buf_pos, self.initialized, self.validated_dict_len) = (0, true, None);
         }
-        state.validated_dict_len = Some(dict_len);
+        if let Some(dl) = dict_len
+            && self.validated_dict_len != Some(dl)
+        {
+            if !self.buf.is_empty()
+                && (self.buf.iter().copied().fold(0u32, u32::max) as usize) >= dl
+            {
+                return Err(ParquetError::Corrupt("dictionary index out of bounds"));
+            }
+            self.validated_dict_len = Some(dl);
+        }
+        let start = self.buf_pos;
+        let end = start
+            .checked_add(count)
+            .filter(|&e| e <= self.buf.len())
+            .ok_or(ParquetError::Corrupt(err_msg))?;
+        self.buf_pos = end;
+        Ok(&self.buf[start..end])
     }
-    Ok(())
 }
 
 #[inline]
@@ -806,27 +778,37 @@ fn remaining_non_null_hint(ap: &ActivePage, already_counted: usize) -> usize {
     }
 }
 
-impl SavedRleState {
-    fn take(
+impl ActivePage {
+    pub(super) fn take_rle_dict_codes(
         &mut self,
-        rle_slice: &[u8],
-        bit_width: u8,
+        dict_len: usize,
         hint: usize,
-        dict_len: Option<usize>,
         count: usize,
         err_msg: &'static str,
     ) -> Result<&[u32], ParquetError> {
-        match dict_len {
-            Some(dl) => ensure_rle_dict_decoded(rle_slice, bit_width, hint, dl, self)?,
-            None => ensure_rle_decoded(rle_slice, bit_width, hint, self)?,
+        let page_bytes = self.page_buf.as_slice();
+        let ActivePageValues::RleDict {
+            bit_width,
+            rle_offset,
+            run_state,
+            all_null_page,
+        } = &mut self.values
+        else {
+            return Err(ParquetError::Corrupt("expected RleDict active page"));
+        };
+        if *all_null_page {
+            return Err(ParquetError::Corrupt(
+                "non-null in empty RLE_DICTIONARY page",
+            ));
         }
-        let start = self.buf_pos;
-        let end = start
-            .checked_add(count)
-            .filter(|&e| e <= self.buf.len())
-            .ok_or(ParquetError::Corrupt(err_msg))?;
-        self.buf_pos = end;
-        Ok(&self.buf[start..end])
+        run_state.take(
+            &page_bytes[*rle_offset..],
+            *bit_width,
+            hint,
+            Some(dict_len),
+            count,
+            err_msg,
+        )
     }
 }
 
@@ -839,29 +821,8 @@ pub(super) fn read_rle_dict_codes(
         return Ok(());
     }
     let hint = remaining_non_null_hint(ap, out.len());
-    let page_bytes = ap.page_buf.as_slice();
-    let ActivePageValues::RleDict {
-        bit_width,
-        rle_offset,
-        run_state,
-        all_null_page,
-    } = &mut ap.values
-    else {
-        return Err(ParquetError::Corrupt("expected RleDict active page"));
-    };
-    if *all_null_page {
-        return Err(ParquetError::Corrupt(
-            "non-null in empty RLE_DICTIONARY page",
-        ));
-    }
-    let slice = run_state.take(
-        &page_bytes[*rle_offset..],
-        *bit_width,
-        hint,
-        Some(dict_len),
-        out.len(),
-        "RLE_DICTIONARY codes exhausted",
-    )?;
+    let slice =
+        ap.take_rle_dict_codes(dict_len, hint, out.len(), "RLE_DICTIONARY codes exhausted")?;
     out.copy_from_slice(slice);
     Ok(())
 }
@@ -886,11 +847,19 @@ pub(super) fn skip_rows_in_page(
             (total, valid)
         }
     };
+    if matches!(ap.values, ActivePageValues::RleDict { .. }) {
+        if non_null > 0 {
+            let dl = dict_len.ok_or(ParquetError::Corrupt("RLE_DICTIONARY without dictionary"))?;
+            let _ =
+                ap.take_rle_dict_codes(dl, total_before, non_null, "RLE_DICTIONARY skip OOB")?;
+        }
+        ap.rows_remaining -= n;
+        return Ok(());
+    }
     let page_bytes = ap.page_buf.as_slice();
     match &mut ap.values {
         ActivePageValues::Plain {
             values_start,
-            byte_pos,
             bit_pos,
             ..
         } if meta.physical_type == PhysicalType::Boolean => {
@@ -914,25 +883,6 @@ pub(super) fn skip_rows_in_page(
                 PhysicalType::Boolean => unreachable!(),
             }
             *byte_pos += dec.byte_pos();
-        }
-        ActivePageValues::RleDict {
-            bit_width,
-            rle_offset,
-            run_state,
-            all_null_page,
-        } if non_null > 0 => {
-            if *all_null_page {
-                return Err(ParquetError::Corrupt("skip non-null in all-null dict page"));
-            }
-            let dl = dict_len.ok_or(ParquetError::Corrupt("RLE_DICTIONARY without dictionary"))?;
-            let _ = run_state.take(
-                &page_bytes[*rle_offset..],
-                *bit_width,
-                total_before,
-                Some(dl),
-                non_null,
-                "RLE_DICTIONARY skip OOB",
-            )?;
         }
         ActivePageValues::RleBool {
             values_start,
@@ -973,42 +923,89 @@ fn decode_plain_non_null(
     if n == 0 {
         return Ok(());
     }
+    let flba_len = |max_len| {
+        (meta.physical_type == PhysicalType::FixedLenByteArray)
+            .then(|| require_flba_len(meta, max_len))
+            .transpose()
+    };
     match (&mut out_col.data, meta.physical_type) {
         (ColumnData::FlatBool(v), _) => dec.read_bools(n, v)?,
-        (ColumnData::FlatI32(v), PhysicalType::Int32) => dec.read_i32(n, v)?,
-        (ColumnData::FlatI32(v), PhysicalType::FixedLenByteArray) => {
-            dec.read_fixed_decimal_i32(n, require_flba_len(meta, Some(16))?, v)?
+        (ColumnData::FlatI32(v), PhysicalType::Int32) => {
+            dec.read_fixed(n, v, "PLAIN i32 length overflow", i32::from_le_bytes)?
         }
-        (ColumnData::FlatI64(v), PhysicalType::Int64) => dec.read_i64(n, v)?,
-        (ColumnData::FlatU64(v), PhysicalType::Int64) => dec.read_u64(n, v)?,
+        (ColumnData::FlatI32(v), PhysicalType::Int64) => dec.read_i64_as_i32(n, v)?,
+        (ColumnData::FlatI32(v), PhysicalType::FixedLenByteArray | PhysicalType::ByteArray) => dec
+            .read_decimal(n, flba_len(Some(16))?, v, "decimal overflows i32", |x| {
+                i32::try_from(x).ok()
+            })?,
+        (ColumnData::FlatI64(v), PhysicalType::Int64) => {
+            dec.read_fixed(n, v, "PLAIN i64 length overflow", i64::from_le_bytes)?
+        }
+        (ColumnData::FlatU64(v), PhysicalType::Int64) => {
+            dec.read_fixed(n, v, "PLAIN u64 length overflow", u64::from_le_bytes)?
+        }
         (ColumnData::FlatI64(v), PhysicalType::Int32) if meta.is_uint32 => {
-            dec.read_u32_as_i64(n, v)?
+            dec.read_fixed(n, v, "PLAIN u32 length overflow", |c| {
+                i64::from(u32::from_le_bytes(c))
+            })?
         }
-        (ColumnData::FlatI64(v), PhysicalType::FixedLenByteArray) => {
-            dec.read_fixed_decimal_i64(n, require_flba_len(meta, Some(16))?, v)?
+        (ColumnData::FlatI64(v), PhysicalType::FixedLenByteArray | PhysicalType::ByteArray) => dec
+            .read_decimal(n, flba_len(Some(16))?, v, "decimal overflows i64", |x| {
+                i64::try_from(x).ok()
+            })?,
+        (ColumnData::FlatI128(v), PhysicalType::FixedLenByteArray | PhysicalType::ByteArray) => {
+            dec.read_decimal(n, flba_len(Some(16))?, v, "decimal overflow", Some)?
         }
-        (ColumnData::FlatI128(v), _) => {
-            dec.read_fixed_decimal_i128(n, require_flba_len(meta, Some(16))?, v)?
+        (ColumnData::FlatF64(v), PhysicalType::Float) => {
+            dec.read_fixed(n, v, "PLAIN f32 length overflow", |c| {
+                f64::from(f32::from_le_bytes(c))
+            })?
         }
-        (ColumnData::FlatF64(v), PhysicalType::Float) => dec.read_f32_as_f64(n, v)?,
-        (ColumnData::FlatF64(v), PhysicalType::Double) => dec.read_f64(n, v)?,
-        (ColumnData::StringView { views, .. }, PhysicalType::ByteArray) => {
-            let _ = dec.read_byte_array_views(n, base_offset, buf_idx, check_utf8, views)?;
+        (ColumnData::FlatF64(v), PhysicalType::Double) => {
+            dec.read_fixed(n, v, "PLAIN f64 length overflow", f64::from_le_bytes)?
         }
-        (ColumnData::StringView { views, .. }, PhysicalType::FixedLenByteArray) => {
-            let _ = dec.read_fixed_len_views(
-                n,
-                require_flba_len(meta, None)?,
-                base_offset,
-                buf_idx,
-                check_utf8,
-                views,
-            )?;
-        }
+        (
+            ColumnData::StringView { views, .. },
+            PhysicalType::ByteArray | PhysicalType::FixedLenByteArray,
+        ) => dec.read_views(n, flba_len(None)?, base_offset, buf_idx, check_utf8, views)?,
         (ColumnData::Constant { len, .. }, _) => *len += n,
         _ => return Err(ParquetError::Corrupt("physical/logical type mismatch")),
     }
     Ok(())
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn gather_slice<T: Copy>(
+    dst: &mut Vec<T>,
+    src: &[T],
+    codes: &[u32],
+    validity: Option<&ValidityBitmap>,
+    raw_len: usize,
+    sel: Option<&[u32]>,
+    zero: T,
+    map: impl Fn(T) -> T,
+) {
+    dst.reserve(sel.map_or(raw_len, <[u32]>::len));
+    match (sel, validity) {
+        (None, None) => dst.extend(codes[..raw_len].iter().map(|&c| map(src[c as usize]))),
+        (None, Some(bm)) => dst.extend((0..raw_len).map(|r| {
+            if bm.is_valid(r) {
+                map(src[codes[r] as usize])
+            } else {
+                zero
+            }
+        })),
+        (Some(ix), None) => dst.extend(ix.iter().map(|&r| map(src[codes[r as usize] as usize]))),
+        (Some(ix), Some(bm)) => dst.extend(ix.iter().map(|&r| {
+            let i = r as usize;
+            if bm.is_valid(i) {
+                map(src[codes[i] as usize])
+            } else {
+                zero
+            }
+        })),
+    }
 }
 
 pub(super) fn gather_from_dict(
@@ -1027,87 +1024,44 @@ pub(super) fn gather_from_dict(
         let mut bm = ValidityBitmap::with_capacity(count);
         match sel {
             None => (0..raw_len).for_each(|r| bm.push(bm_in.is_valid(r))),
-            Some(indices) => indices
-                .iter()
-                .for_each(|&r| bm.push(bm_in.is_valid(r as usize))),
+            Some(ix) => ix.iter().for_each(|&r| bm.push(bm_in.is_valid(r as usize))),
         }
         out_col.set_arrow_validity((!bm.all_are_valid()).then_some(bm));
     }
 
-    macro_rules! gather_typed {
-        ($dst:expr, $src:expr, $zero:expr, $map:expr) => {{
-            $dst.reserve(count);
-            match (sel, validity) {
-                (None, None) => {
-                    for &c in &codes[..raw_len] {
-                        $dst.push($map($src[c as usize]));
-                    }
-                }
-                (None, Some(bm)) => {
-                    for r in 0..raw_len {
-                        $dst.push(if bm.is_valid(r) {
-                            $map($src[codes[r] as usize])
-                        } else {
-                            $zero
-                        });
-                    }
-                }
-                (Some(ix), None) => {
-                    for &r in ix {
-                        $dst.push($map($src[codes[r as usize] as usize]));
-                    }
-                }
-                (Some(ix), Some(bm)) => {
-                    for &r in ix {
-                        let i = r as usize;
-                        $dst.push(if bm.is_valid(i) {
-                            $map($src[codes[i] as usize])
-                        } else {
-                            $zero
-                        });
-                    }
-                }
-            }
-        }};
-    }
-
-    match (&mut out_col.data, &dict.values.data) {
-        (ColumnData::FlatI32(d), ColumnData::FlatI32(s)) => gather_typed!(d, s, 0, |v| v),
-        (ColumnData::FlatI64(d), ColumnData::FlatI64(s)) => gather_typed!(d, s, 0, |v| v),
-        (ColumnData::FlatU64(d), ColumnData::FlatU64(s)) => gather_typed!(d, s, 0, |v| v),
-        (ColumnData::FlatI128(d), ColumnData::FlatI128(s)) => gather_typed!(d, s, 0, |v| v),
-        (ColumnData::FlatF64(d), ColumnData::FlatF64(s)) => gather_typed!(d, s, 0.0, |v| v),
-        (ColumnData::FlatBool(d), ColumnData::FlatBool(s)) => gather_typed!(d, s, 0, |v| v),
-        (
-            ColumnData::StringView {
-                views: d,
-                buffers: d_bufs,
-            },
-            ColumnData::StringView {
-                views: s,
-                buffers: s_bufs,
-            },
-        ) => {
-            let dict_buf_idx = match s_bufs.as_slice().first() {
-                Some(BufferBacking::Owned { buf, .. }) => d_bufs.ensure_tracked(buf),
-                Some(b) => d_bufs.push(b.clone()),
-                None => 0,
-            };
-            if dict_buf_idx == 0 {
-                gather_typed!(d, s, StringView::EMPTY, |sv: StringView| sv);
-            } else {
-                gather_typed!(d, s, StringView::EMPTY, |sv: StringView| {
-                    if sv.is_inline() {
-                        sv
+    macro_rules! gather_flat {
+        ($($var:ident => $zero:expr),*) => {
+            match (&mut out_col.data, &dict.values.data) {
+                $((ColumnData::$var(d), ColumnData::$var(s)) => {
+                    gather_slice(d, s, codes, validity, raw_len, sel, $zero, |v| v);
+                })*
+                (
+                    ColumnData::StringView { views: d, buffers: d_bufs },
+                    ColumnData::StringView { views: s, buffers: s_bufs },
+                ) => {
+                    let dict_buf_idx = match s_bufs.as_slice().first() {
+                        Some(BufferBacking::Owned { buf, .. }) => d_bufs.ensure_tracked(buf),
+                        Some(b) => d_bufs.push(b.clone()),
+                        None => 0,
+                    };
+                    if dict_buf_idx == 0 {
+                        gather_slice(d, s, codes, validity, raw_len, sel, StringView::EMPTY, |sv| sv);
                     } else {
-                        sv.with_loc(dict_buf_idx, sv.offset().unwrap_or(0))
+                        gather_slice(d, s, codes, validity, raw_len, sel, StringView::EMPTY, |sv| {
+                            if sv.is_inline() {
+                                sv
+                            } else {
+                                sv.with_loc(dict_buf_idx, sv.offset().unwrap_or(0))
+                            }
+                        });
                     }
-                });
+                }
+                (ColumnData::Constant { len, .. }, _) => *len += count,
+                _ => return Err(ParquetError::Corrupt("dictionary column type mismatch")),
             }
-        }
-        (ColumnData::Constant { len, .. }, _) => *len += count,
-        _ => return Err(ParquetError::Corrupt("dictionary column type mismatch")),
+        };
     }
+    gather_flat!(FlatI32 => 0, FlatI64 => 0, FlatU64 => 0, FlatI128 => 0, FlatF64 => 0.0, FlatBool => 0);
     Ok(())
 }
 
@@ -1144,114 +1098,104 @@ pub(super) fn decode_page_values_chunk(
     let start_len = out_col.len();
     let hint = remaining_non_null_hint(ap, valid_count);
 
-    match &mut ap.values {
-        ActivePageValues::Plain {
-            values_start,
-            byte_pos,
-            bit_pos,
-            needs_utf8_check,
-        } => {
-            let buf_idx = if valid_count > 0
-                && let ColumnData::StringView { buffers, .. } = &mut out_col.data
-            {
-                ap.page_buf
-                    .shared_buf_idx(buffers, "StringView page missing Shared backing")?
-            } else {
-                0
-            };
-            let page_bytes = ap.page_buf.as_slice();
-            if meta.physical_type == PhysicalType::Boolean {
-                let mut dec = PlainDecoder::new(&page_bytes[*values_start..]);
-                dec.skip_bools(*bit_pos)?;
-                decode_plain_non_null(meta, &mut dec, valid_count, 0, 0, false, out_col)?;
-                *bit_pos += valid_count;
-            } else {
-                let base_off = *values_start + *byte_pos;
-                let mut dec = PlainDecoder::new(&page_bytes[base_off..]);
-                decode_plain_non_null(
-                    meta,
-                    &mut dec,
-                    valid_count,
-                    base_off,
-                    buf_idx,
-                    *needs_utf8_check,
-                    out_col,
-                )?;
-                *byte_pos += dec.byte_pos();
-            }
-        }
-        ActivePageValues::RleDict {
-            bit_width,
-            rle_offset,
-            run_state,
-            all_null_page,
-        } => {
-            let dict = dict.ok_or(ParquetError::Corrupt("RLE_DICTIONARY without dictionary"))?;
-            if valid_count > 0 {
-                if *all_null_page {
-                    return Err(ParquetError::Corrupt(
-                        "non-null in empty RLE_DICTIONARY page",
-                    ));
-                }
-                let slice = run_state.take(
-                    &ap.page_buf.as_slice()[*rle_offset..],
-                    *bit_width,
-                    hint,
-                    Some(dict.values.len()),
-                    valid_count,
-                    "RLE_DICTIONARY codes exhausted",
-                )?;
-                gather_from_dict(dict, slice, None, valid_count, None, out_col)?;
-            }
-        }
-        ActivePageValues::RleBool {
-            values_start,
-            values_end,
-            run_state,
-        } if valid_count > 0 => {
-            let slice = run_state.take(
-                &ap.page_buf.as_slice()[*values_start..*values_end],
-                1,
+    if matches!(ap.values, ActivePageValues::RleDict { .. }) {
+        let dict = dict.ok_or(ParquetError::Corrupt("RLE_DICTIONARY without dictionary"))?;
+        if valid_count > 0 {
+            let slice = ap.take_rle_dict_codes(
+                dict.values.len(),
                 hint,
-                None,
                 valid_count,
-                "RLE boolean values exhausted",
+                "RLE_DICTIONARY codes exhausted",
             )?;
-            if let ColumnData::FlatBool(dst) = &mut out_col.data {
-                dst.reserve(valid_count);
-                dst.extend(slice.iter().map(|&v| u8::from(v != 0)));
-            }
+            gather_from_dict(dict, slice, None, valid_count, None, out_col)?;
         }
-        ActivePageValues::RleBool { .. } => {}
-        ActivePageValues::DeltaBinaryPacked { decoded, idx } => {
-            let end = *idx + valid_count;
-            let slice = decoded
-                .get(*idx..end)
-                .ok_or(ParquetError::Corrupt("DELTA_BINARY_PACKED exhausted"))?;
-            *idx = end;
-            match &mut out_col.data {
-                ColumnData::FlatI32(dst) => dst.extend(slice.iter().map(|&v| v as i32)),
-                ColumnData::FlatI64(dst) if meta.is_uint32 => {
-                    dst.extend(slice.iter().map(|&v| i64::from(v as u32)))
+    } else {
+        match &mut ap.values {
+            ActivePageValues::Plain {
+                values_start,
+                byte_pos,
+                bit_pos,
+                needs_utf8_check,
+            } => {
+                let buf_idx = if valid_count > 0
+                    && let ColumnData::StringView { buffers, .. } = &mut out_col.data
+                {
+                    ap.page_buf
+                        .shared_buf_idx(buffers, "StringView page missing Shared backing")?
+                } else {
+                    0
+                };
+                let page_bytes = ap.page_buf.as_slice();
+                if meta.physical_type == PhysicalType::Boolean {
+                    let mut dec = PlainDecoder::new(&page_bytes[*values_start..]);
+                    dec.skip_bools(*bit_pos)?;
+                    decode_plain_non_null(meta, &mut dec, valid_count, 0, 0, false, out_col)?;
+                    *bit_pos += valid_count;
+                } else {
+                    let base_off = *values_start + *byte_pos;
+                    let mut dec = PlainDecoder::new(&page_bytes[base_off..]);
+                    decode_plain_non_null(
+                        meta,
+                        &mut dec,
+                        valid_count,
+                        base_off,
+                        buf_idx,
+                        *needs_utf8_check,
+                        out_col,
+                    )?;
+                    *byte_pos += dec.byte_pos();
                 }
-                ColumnData::FlatI64(dst) => dst.extend_from_slice(slice),
-                ColumnData::FlatU64(dst) => dst.extend(slice.iter().map(|&v| v as u64)),
-                _ => return Err(ParquetError::Corrupt("bad vector for DELTA_BINARY_PACKED")),
             }
-        }
-        ActivePageValues::DeltaLengthByteArray(st) => {
-            let ColumnData::StringView { views, buffers } = &mut out_col.data else {
-                return Err(ParquetError::Corrupt(
-                    "bad vector for DELTA_LENGTH_BYTE_ARRAY",
-                ));
-            };
-            let buf_idx = if valid_count > 0 {
-                ap.page_buf
-                    .shared_buf_idx(buffers, "DELTA_LENGTH page missing Shared backing")?
-            } else {
-                0
-            };
-            let _ = st.read_views(valid_count, ap.page_buf.as_slice(), buf_idx, views)?;
+            ActivePageValues::RleDict { .. } => unreachable!(),
+            ActivePageValues::RleBool {
+                values_start,
+                values_end,
+                run_state,
+            } if valid_count > 0 => {
+                let slice = run_state.take(
+                    &ap.page_buf.as_slice()[*values_start..*values_end],
+                    1,
+                    hint,
+                    None,
+                    valid_count,
+                    "RLE boolean values exhausted",
+                )?;
+                if let ColumnData::FlatBool(dst) = &mut out_col.data {
+                    dst.reserve(valid_count);
+                    dst.extend(slice.iter().map(|&v| u8::from(v != 0)));
+                }
+            }
+            ActivePageValues::RleBool { .. } => {}
+            ActivePageValues::DeltaBinaryPacked { decoded, idx } => {
+                let end = *idx + valid_count;
+                let slice = decoded
+                    .get(*idx..end)
+                    .ok_or(ParquetError::Corrupt("DELTA_BINARY_PACKED exhausted"))?;
+                *idx = end;
+                match &mut out_col.data {
+                    ColumnData::FlatI32(dst) => dst.extend(slice.iter().map(|&v| v as i32)),
+                    ColumnData::FlatI64(dst) if meta.is_uint32 => {
+                        dst.extend(slice.iter().map(|&v| i64::from(v as u32)))
+                    }
+                    ColumnData::FlatI64(dst) => dst.extend_from_slice(slice),
+                    ColumnData::FlatU64(dst) => dst.extend(slice.iter().map(|&v| v as u64)),
+                    _ => return Err(ParquetError::Corrupt("bad vector for DELTA_BINARY_PACKED")),
+                }
+            }
+            ActivePageValues::DeltaLengthByteArray(st) => {
+                let ColumnData::StringView { views, buffers } = &mut out_col.data else {
+                    return Err(ParquetError::Corrupt(
+                        "bad vector for DELTA_LENGTH_BYTE_ARRAY",
+                    ));
+                };
+                let buf_idx = if valid_count > 0 {
+                    ap.page_buf
+                        .shared_buf_idx(buffers, "DELTA_LENGTH page missing Shared backing")?
+                } else {
+                    0
+                };
+                st.read_views(valid_count, ap.page_buf.as_slice(), buf_idx, views)?;
+            }
         }
     }
 

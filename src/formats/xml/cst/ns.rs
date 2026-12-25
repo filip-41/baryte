@@ -3,28 +3,96 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeMap;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
 
 use super::layout::XmlElement;
 use super::{
     MAX_XML_DEPTH, attr_name_bytes, attr_raw_value_bytes, decode_xml_attr, element_attrs,
     element_tag_name, is_valid_ncname, is_valid_qname,
 };
-use crate::model::cst::layout::EditError;
+use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{CstTree, NodeId};
-use crate::model::cst::{CstLimitError, SyntaxKind};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK};
 use crate::model::facts::{NamespaceTable, XML_NAMESPACE_URI};
 
 pub(crate) const XML_URI: &[u8] = XML_NAMESPACE_URI;
 pub(crate) const XMLNS_URI: &[u8] = b"http://www.w3.org/2000/xmlns/";
+
+/// Interns an optional namespace URI into `facts`, returning its compact `node_ns` u8 id.
+#[inline]
+pub(crate) fn intern_ns_uri(facts: &mut crate::model::facts::TreeFacts, uri: Option<&[u8]>) -> u8 {
+    uri.map_or(crate::model::node_ns::NONE, |u| {
+        facts.namespaces_mut().intern_uri(u).compact_u8()
+    })
+}
+
+/// Finalizes XML namespace scopes and finishes a [`TapeSink`] + optional [`TreeFacts`].
+pub(crate) fn finalize_xml_tape<'a>(
+    mut sink: crate::model::TapeSink<'a>,
+    regs: <crate::model::TapeSink<'a> as crate::model::DemandSink>::Regs,
+    mut facts: crate::model::facts::TreeFacts,
+    mut pending_scopes: Vec<(u32, u32, Vec<crate::model::facts::NsBinding>)>,
+    end_off: u64,
+) -> Result<
+    (
+        crate::model::TreeTape<'a>,
+        Option<crate::model::facts::TreeFacts>,
+    ),
+    EE,
+> {
+    use crate::model::DemandSink as _;
+    sink.finish_regs(regs);
+    if !pending_scopes.is_empty() {
+        pending_scopes.sort_by_key(|(node, _, _)| *node);
+        for (node, end, bindings) in pending_scopes {
+            facts.push_namespace_scope(
+                node,
+                end,
+                crate::model::facts::NsScope::NO_PARENT,
+                &bindings,
+            );
+        }
+        facts.namespaces_mut().recompute_parents();
+    }
+    if let Some(scopes) = facts.share_ns_scopes() {
+        sink.set_ns_scopes(scopes);
+    }
+    let tape = sink
+        .finish(end_off)
+        .map_err(|_| EE::Limit(CstLimitError::NodeLimitExceeded))?;
+    facts.finalize();
+    Ok((tape, (!facts.is_empty()).then_some(facts)))
+}
+
+const ATTR_LINEAR_THRESHOLD: usize = 16;
 
 #[derive(Debug, Clone, Default)]
 struct NsFrame {
     depth: usize,
     default_ns: Option<Option<Vec<u8>>>,
     bindings: Vec<(Vec<u8>, Vec<u8>)>,
+    bindings_map: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
+}
+
+impl NsFrame {
+    fn insert_binding(&mut self, prefix: Vec<u8>, uri: Vec<u8>) {
+        if let Some(map) = self.bindings_map.as_mut() {
+            map.insert(prefix, uri);
+        } else if self.bindings.len() >= ATTR_LINEAR_THRESHOLD {
+            let mut map = BTreeMap::new();
+            for (p, u) in self.bindings.drain(..) {
+                map.insert(p, u);
+            }
+            map.insert(prefix, uri);
+            self.bindings_map = Some(map);
+        } else {
+            self.bindings.push((prefix, uri));
+        }
+    }
 }
 
 /// Lexical XML 1.0 namespace scope stack; elements without `xmlns` declarations push nothing.
@@ -42,21 +110,38 @@ impl NsScopeStack {
             frames: Vec::new(),
         }
     }
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+    #[inline]
+    pub(crate) fn enter_plain(&mut self) {
+        self.cur_depth += 1;
+    }
 
     pub(crate) fn from_effective(scope: &EffectiveNsScope) -> Self {
         if scope.default_ns.is_none() && scope.prefixes.is_empty() {
             return Self::new();
         }
+        let (bindings, bindings_map) = if scope.prefixes.len() > ATTR_LINEAR_THRESHOLD {
+            (Vec::new(), Some(scope.prefixes.clone()))
+        } else {
+            (
+                scope
+                    .prefixes
+                    .iter()
+                    .map(|(p, u)| (p.clone(), u.clone()))
+                    .collect(),
+                None,
+            )
+        };
         Self {
             cur_depth: 0,
             frames: vec![NsFrame {
                 depth: 0,
                 default_ns: scope.default_ns.clone().map(Some),
-                bindings: scope
-                    .prefixes
-                    .iter()
-                    .map(|(p, u)| (p.clone(), u.clone()))
-                    .collect(),
+                bindings,
+                bindings_map,
             }],
         }
     }
@@ -66,11 +151,21 @@ impl NsScopeStack {
         if prefix == b"xml" {
             return Some(XML_URI);
         }
-        self.frames
-            .iter()
-            .rev()
-            .flat_map(|f| f.bindings.iter().rev())
-            .find_map(|(p, u)| (p.as_slice() == prefix).then_some(u.as_slice()))
+        for f in self.frames.iter().rev() {
+            if let Some(map) = &f.bindings_map {
+                if let Some(u) = map.get(prefix) {
+                    return Some(u.as_slice());
+                }
+            } else if let Some((_, u)) = f
+                .bindings
+                .iter()
+                .rev()
+                .find(|(p, _)| p.as_slice() == prefix)
+            {
+                return Some(u.as_slice());
+            }
+        }
+        None
     }
 
     #[inline]
@@ -84,19 +179,19 @@ impl NsScopeStack {
 
     pub(crate) fn push_and_validate_tag(
         &mut self,
-        tag_name: &[u8],
+        tag: &[u8],
         attrs: &[(&[u8], &[u8])],
-    ) -> Result<(), EditError> {
-        self.push_and_validate_tag_inner(tag_name, attrs, true)
+    ) -> Result<(), EE> {
+        self.push_and_validate_tag_inner(tag, attrs, true)
     }
 
     #[inline]
     pub(crate) fn push_and_validate_tag_parsed(
         &mut self,
-        tag_name: &[u8],
+        tag: &[u8],
         attrs: &[(&[u8], &[u8])],
-    ) -> Result<(), EditError> {
-        self.push_and_validate_tag_inner(tag_name, attrs, false)
+    ) -> Result<(), EE> {
+        self.push_and_validate_tag_inner(tag, attrs, false)
     }
 
     fn push_and_validate_tag_inner(
@@ -104,21 +199,26 @@ impl NsScopeStack {
         tag_name: &[u8],
         attrs: &[(&[u8], &[u8])],
         validate_qnames: bool,
-    ) -> Result<(), EditError> {
+    ) -> Result<(), EE> {
         self.cur_depth += 1;
         if attrs.is_empty() {
-            if let Err(e) = self.validate_tag_name_only(tag_name, validate_qnames) {
-                self.cur_depth -= 1;
-                return Err(e);
-            }
-            return Ok(());
+            return self
+                .validate_tag_name_only(tag_name, validate_qnames)
+                .inspect_err(|_| {
+                    self.cur_depth -= 1;
+                });
         }
-
-        let (mut frame, mut non_xmlns_count) = (None::<NsFrame>, 0usize);
+        let (mut frame, mut non_xmlns) = (None::<NsFrame>, 0usize);
+        let mut seen_raw = (attrs.len() > ATTR_LINEAR_THRESHOLD).then(BTreeSet::new);
         for (i, &(name, val)) in attrs.iter().enumerate() {
-            if attrs[..i].iter().any(|&(prev, _)| prev == name) {
+            let dup = if let Some(seen) = seen_raw.as_mut() {
+                !seen.insert(name)
+            } else {
+                attrs[..i].iter().any(|&(prev, _)| prev == name)
+            };
+            if dup {
                 self.cur_depth -= 1;
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
             if name.starts_with(b"xmlns") {
                 if let Some(decl_prefix) = NamespaceTable::xmlns_prefix(name) {
@@ -130,47 +230,43 @@ impl NsScopeStack {
                         depth: self.cur_depth,
                         default_ns: None,
                         bindings: Vec::new(),
+                        bindings_map: None,
                     });
                     if decl_prefix.is_empty() {
                         f.default_ns = Some((!val.is_empty()).then(|| val.to_vec()));
                     } else if decl_prefix != b"xml" {
-                        f.bindings.push((decl_prefix.to_vec(), val.to_vec()));
+                        f.insert_binding(decl_prefix.to_vec(), val.to_vec());
                     }
                     continue;
                 } else if name.starts_with(b"xmlns:") {
                     self.cur_depth -= 1;
-                    return Err(EditError::SyntaxError);
+                    return Err(EE::SyntaxError);
                 }
             }
-            non_xmlns_count += 1;
+            non_xmlns += 1;
         }
         let pushed = frame.is_some();
         if let Some(f) = frame {
             self.frames.push(f);
         }
-        let check = self.validate_tag_names(tag_name, attrs, non_xmlns_count, validate_qnames);
-        if check.is_err() {
-            if pushed {
-                self.frames.pop();
-            }
-            self.cur_depth -= 1;
-        }
-        check
+        self.validate_tag_names(tag_name, attrs, non_xmlns, validate_qnames)
+            .inspect_err(|_| {
+                if pushed {
+                    self.frames.pop();
+                }
+                self.cur_depth -= 1;
+            })
     }
 
     #[inline]
-    fn validate_tag_name_only(
-        &self,
-        tag_name: &[u8],
-        validate_qnames: bool,
-    ) -> Result<(), EditError> {
+    fn validate_tag_name_only(&self, tag_name: &[u8], validate_qnames: bool) -> Result<(), EE> {
         if validate_qnames && !core::str::from_utf8(tag_name).is_ok_and(is_valid_qname) {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         if tag_name.contains(&b':') {
             let (e_pfx, _) = NamespaceTable::split_qname(tag_name);
             if !e_pfx.is_empty() && (e_pfx == b"xmlns" || self.resolve_prefix(e_pfx).is_none()) {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
         }
         Ok(())
@@ -180,14 +276,14 @@ impl NsScopeStack {
         &self,
         tag_name: &[u8],
         attrs: &[(&[u8], &[u8])],
-        non_xmlns_count: usize,
+        non_xmlns: usize,
         validate_qnames: bool,
-    ) -> Result<(), EditError> {
+    ) -> Result<(), EE> {
         self.validate_tag_name_only(tag_name, validate_qnames)?;
-        if non_xmlns_count == 0 {
+        if non_xmlns == 0 {
             return Ok(());
         }
-        if non_xmlns_count == 1 {
+        if non_xmlns == 1 {
             for &(name, _) in attrs {
                 if !(name.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(name).is_some()) {
                     return self.validate_tag_name_only(name, validate_qnames);
@@ -195,44 +291,40 @@ impl NsScopeStack {
             }
             return Ok(());
         }
-        let mut stack_exp: [(Option<&[u8]>, &[u8]); 8] = [(None, b""); 8];
-        let mut stack_len = 0usize;
-        let mut heap_exp = if non_xmlns_count > 8 {
-            Vec::with_capacity(non_xmlns_count)
-        } else {
-            Vec::new()
-        };
-
+        let (mut seen_stack, mut seen_len, mut seen_set) = (
+            [(None::<&[u8]>, b"".as_slice()); ATTR_LINEAR_THRESHOLD],
+            0usize,
+            (non_xmlns > ATTR_LINEAR_THRESHOLD).then(BTreeSet::new),
+        );
         for &(name, _) in attrs {
             if name.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(name).is_some() {
                 continue;
             }
             if validate_qnames && !core::str::from_utf8(name).is_ok_and(is_valid_qname) {
-                return Err(EditError::SyntaxError);
+                return Err(EE::SyntaxError);
             }
-            let (uri, a_local) = if name.contains(&b':') {
-                let (a_pfx, a_local) = NamespaceTable::split_qname(name);
-                if a_pfx == b"xmlns" {
-                    return Err(EditError::SyntaxError);
+            let pair = if name.contains(&b':') {
+                let (pfx, local) = NamespaceTable::split_qname(name);
+                if pfx == b"xmlns" {
+                    return Err(EE::SyntaxError);
                 }
                 (
-                    Some(self.resolve_prefix(a_pfx).ok_or(EditError::SyntaxError)?),
-                    a_local,
+                    Some(self.resolve_prefix(pfx).ok_or(EE::SyntaxError)?),
+                    local,
                 )
             } else {
                 (None, name)
             };
-            if non_xmlns_count <= 8 {
-                if stack_exp[..stack_len].contains(&(uri, a_local)) {
-                    return Err(EditError::SyntaxError);
+            if let Some(seen) = seen_set.as_mut() {
+                if !seen.insert(pair) {
+                    return Err(EE::SyntaxError);
                 }
-                stack_exp[stack_len] = (uri, a_local);
-                stack_len += 1;
             } else {
-                if heap_exp.contains(&(uri, a_local)) {
-                    return Err(EditError::SyntaxError);
+                if seen_stack[..seen_len].contains(&pair) {
+                    return Err(EE::SyntaxError);
                 }
-                heap_exp.push((uri, a_local));
+                seen_stack[seen_len] = pair;
+                seen_len += 1;
             }
         }
         Ok(())
@@ -251,27 +343,27 @@ impl NsScopeStack {
     }
 }
 
-pub(crate) fn validate_ns_decl_bytes(prefix: &[u8], uri: &[u8]) -> Result<(), EditError> {
+pub(crate) fn validate_ns_decl_bytes(prefix: &[u8], uri: &[u8]) -> Result<(), EE> {
     if !core::str::from_utf8(uri)
-        .map_err(|_| EditError::SyntaxError)?
+        .map_err(|_| EE::SyntaxError)?
         .chars()
         .all(super::is_xml_char)
     {
-        return Err(EditError::UnspellableValue);
+        return Err(EE::UnspellableValue);
     }
     let reserved = uri == XML_URI || uri == XMLNS_URI;
     if prefix.is_empty() {
-        return (!reserved).then_some(()).ok_or(EditError::SyntaxError);
+        return (!reserved).then_some(()).ok_or(EE::SyntaxError);
     }
     if !core::str::from_utf8(prefix).is_ok_and(is_valid_ncname) || prefix == b"xmlns" {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
     let ok = if prefix == b"xml" {
         uri == XML_URI
     } else {
         !reserved && !uri.is_empty()
     };
-    ok.then_some(()).ok_or(EditError::SyntaxError)
+    ok.then_some(()).ok_or(EE::SyntaxError)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -289,19 +381,18 @@ impl EffectiveNsScope {
         }
     }
 
-    fn apply_element_decls(&mut self, tree: &CstTree, elem: NodeId) -> Result<(), EditError> {
+    fn apply_element_decls(&mut self, tree: &CstTree, elem: NodeId) -> Result<(), EE> {
         for attr in element_attrs(tree, elem) {
-            let Some(decl_pfx) = attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix)
+            let Some(pfx) = attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix)
             else {
                 continue;
             };
-            let decoded =
-                decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?)?
-                    .into_owned();
-            if decl_pfx.is_empty() {
-                self.default_ns = (!decoded.is_empty()).then_some(decoded);
-            } else if decl_pfx != b"xml" {
-                self.prefixes.insert(decl_pfx.to_vec(), decoded);
+            let dec = decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
+                .into_owned();
+            if pfx.is_empty() {
+                self.default_ns = (!dec.is_empty()).then_some(dec);
+            } else if pfx != b"xml" {
+                self.prefixes.insert(pfx.to_vec(), dec);
             }
         }
         Ok(())
@@ -312,15 +403,17 @@ pub(crate) fn effective_scope_at(
     tree: &CstTree,
     elem: NodeId,
     include_self: bool,
-) -> Result<EffectiveNsScope, EditError> {
-    let mut chain = Vec::new();
-    let mut cur = if include_self {
-        elem
-    } else {
-        tree.parent_of(elem)
-    };
+) -> Result<EffectiveNsScope, EE> {
+    let (mut chain, mut cur) = (
+        Vec::new(),
+        if include_self {
+            elem
+        } else {
+            tree.parent_of(elem)
+        },
+    );
     while !cur.is_none() {
-        if tree.is_kind(cur, SyntaxKind::XML_ELEMENT) {
+        if tree.is_kind(cur, SK::XML_ELEMENT) {
             chain.push(cur);
         }
         cur = tree.parent_of(cur);
@@ -336,18 +429,17 @@ pub(crate) fn expand_element_with_parent_scope(
     tree: &CstTree,
     elem: NodeId,
     parent_scope: &EffectiveNsScope,
-) -> Result<(Option<Vec<u8>>, Vec<u8>), EditError> {
+) -> Result<(Option<Vec<u8>>, Vec<u8>), EE> {
     let (pfx, local) =
-        NamespaceTable::split_qname(element_tag_name(tree, elem).ok_or(EditError::InvalidTarget)?);
+        NamespaceTable::split_qname(element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?);
     for attr in element_attrs(tree, elem) {
         if attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix) == Some(pfx) {
-            let decoded =
-                decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?)?
-                    .into_owned();
+            let dec = decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
+                .into_owned();
             let uri = if pfx.is_empty() {
-                (!decoded.is_empty()).then_some(decoded)
+                (!dec.is_empty()).then_some(dec)
             } else {
-                Some(decoded)
+                Some(dec)
             };
             return Ok((uri, local.to_vec()));
         }
@@ -363,26 +455,21 @@ pub(crate) fn expand_element_with_parent_scope(
 pub(crate) fn expand_element_in_tree(
     tree: &CstTree,
     elem: NodeId,
-) -> Result<(Option<Vec<u8>>, Vec<u8>), EditError> {
-    let parent_scope = effective_scope_at(tree, elem, false)?;
-    expand_element_with_parent_scope(tree, elem, &parent_scope)
+) -> Result<(Option<Vec<u8>>, Vec<u8>), EE> {
+    expand_element_with_parent_scope(tree, elem, &effective_scope_at(tree, elem, false)?)
 }
 
 pub(crate) type OwnedAttrList = Vec<(Vec<u8>, Vec<u8>)>;
 
-pub(crate) fn extract_element_attrs(
-    tree: &CstTree,
-    elem: NodeId,
-) -> Result<OwnedAttrList, EditError> {
+pub(crate) fn extract_element_attrs(tree: &CstTree, elem: NodeId) -> Result<OwnedAttrList, EE> {
     element_attrs(tree, elem)
         .into_iter()
         .map(|attr| {
             let an = attr_name_bytes(tree, attr)
-                .ok_or(EditError::InvalidTarget)?
+                .ok_or(EE::InvalidTarget)?
                 .to_vec();
-            let av =
-                decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?)?
-                    .into_owned();
+            let av = decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EE::InvalidTarget)?)?
+                .into_owned();
             Ok((an, av))
         })
         .collect()
@@ -392,7 +479,7 @@ pub(crate) fn validate_tag_with_attrs(
     ancestor_scope: &EffectiveNsScope,
     tag_name: &[u8],
     attrs: &[(Vec<u8>, Vec<u8>)],
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     let refs: Vec<(&[u8], &[u8])> = attrs
         .iter()
         .map(|(n, v)| (n.as_slice(), v.as_slice()))
@@ -405,7 +492,7 @@ pub(crate) fn validate_subtree_namespaces(
     root: NodeId,
     ancestor_scope: &EffectiveNsScope,
     base_depth: usize,
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     validate_subtree_namespaces_override(tree, root, ancestor_scope, base_depth, None)
 }
 
@@ -415,18 +502,20 @@ pub(crate) fn validate_subtree_namespaces_override(
     ancestor_scope: &EffectiveNsScope,
     base_depth: usize,
     root_override: Option<(&[u8], Option<&[u8]>)>,
-) -> Result<(), EditError> {
-    let mut ns = NsScopeStack::from_effective(ancestor_scope);
-    let mut stack = vec![Some((root, base_depth))];
+) -> Result<(), EE> {
+    let (mut ns, mut stack) = (
+        NsScopeStack::from_effective(ancestor_scope),
+        vec![Some((root, base_depth))],
+    );
     while let Some(item) = stack.pop() {
         let Some((elem, depth)) = item else {
             ns.pop();
             continue;
         };
         if depth > MAX_XML_DEPTH {
-            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
         }
-        let tag_name = element_tag_name(tree, elem).ok_or(EditError::InvalidTarget)?;
+        let tag_name = element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?;
         let mut attrs = extract_element_attrs(tree, elem)?;
         if elem == root
             && let Some((ov_name, ov_val)) = root_override
@@ -464,9 +553,9 @@ pub(crate) struct SubtreeNsNeeds {
 pub(crate) fn snapshot_subtree_ns_needs(
     tree: &CstTree,
     elem: NodeId,
-) -> Result<SubtreeNsNeeds, EditError> {
+) -> Result<SubtreeNsNeeds, EE> {
     let src_anc = effective_scope_at(tree, elem, false)?;
-    let (mut needs, mut local_prefixes, mut local_default_depth) =
+    let (mut needs, mut local_prefixes, mut local_def_depth) =
         (SubtreeNsNeeds::default(), Vec::<Vec<u8>>::new(), 0usize);
     let mut stack: Vec<Result<NodeId, (usize, bool)>> = vec![Ok(elem)];
 
@@ -474,27 +563,24 @@ pub(crate) fn snapshot_subtree_ns_needs(
         let cur = match act {
             Err((prev_len, had_def)) => {
                 local_prefixes.truncate(prev_len);
-                local_default_depth -= usize::from(had_def);
+                local_def_depth -= usize::from(had_def);
                 continue;
             }
             Ok(id) => id,
         };
-        let (prev_pfx_len, mut declared_default) = (local_prefixes.len(), false);
+        let (prev_len, mut declared_def) = (local_prefixes.len(), false);
         let attrs = element_attrs(tree, cur);
         for &attr in &attrs {
-            if let Some(decl_pfx) =
-                attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix)
-            {
-                if decl_pfx.is_empty() {
-                    declared_default = true;
-                } else if decl_pfx != b"xml" {
-                    local_prefixes.push(decl_pfx.to_vec());
+            if let Some(dp) = attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix) {
+                if dp.is_empty() {
+                    declared_def = true;
+                } else if dp != b"xml" {
+                    local_prefixes.push(dp.to_vec());
                 }
             }
         }
-        local_default_depth += usize::from(declared_default);
-
-        let mut require_pfx = |pfx: &[u8]| {
+        local_def_depth += usize::from(declared_def);
+        let mut require = |pfx: &[u8]| {
             if !pfx.is_empty()
                 && pfx != b"xml"
                 && !local_prefixes.iter().any(|p| p.as_slice() == pfx)
@@ -506,25 +592,23 @@ pub(crate) fn snapshot_subtree_ns_needs(
                     .or_insert_with(|| uri.clone());
             }
         };
-        let (e_pfx, _) = NamespaceTable::split_qname(
-            element_tag_name(tree, cur).ok_or(EditError::InvalidTarget)?,
-        );
+        let (e_pfx, _) =
+            NamespaceTable::split_qname(element_tag_name(tree, cur).ok_or(EE::InvalidTarget)?);
         if e_pfx.is_empty() {
-            if local_default_depth == 0 {
+            if local_def_depth == 0 {
                 needs.inherited_default = Some(src_anc.default_ns.clone());
             }
         } else {
-            require_pfx(e_pfx);
+            require(e_pfx);
         }
         for &attr in &attrs {
             if let Some(name) = attr_name_bytes(tree, attr)
                 && NamespaceTable::xmlns_prefix(name).is_none()
             {
-                require_pfx(NamespaceTable::split_qname(name).0);
+                require(NamespaceTable::split_qname(name).0);
             }
         }
-
-        stack.push(Err((prev_pfx_len, declared_default)));
+        stack.push(Err((prev_len, declared_def)));
         let mark = stack.len();
         stack.extend(XmlElement::child_elements(tree, cur).map(|(_, c)| Ok(c)));
         stack[mark..].reverse();
@@ -537,20 +621,17 @@ pub(crate) fn compute_ns_fixup_decls(
     dst_scope: &EffectiveNsScope,
 ) -> OwnedAttrList {
     let mut fixups = Vec::new();
-    if let Some(expected_default) = &needs.inherited_default
-        && &dst_scope.default_ns != expected_default
+    if let Some(exp) = &needs.inherited_default
+        && &dst_scope.default_ns != exp
     {
-        fixups.push((
-            b"xmlns".to_vec(),
-            expected_default.clone().unwrap_or_default(),
-        ));
+        fixups.push((b"xmlns".to_vec(), exp.clone().unwrap_or_default()));
     }
-    for (prefix, expected_uri) in &needs.required_prefixes {
-        if dst_scope.prefixes.get(prefix) != Some(expected_uri) {
-            let mut attr_name = Vec::with_capacity(6 + prefix.len());
-            attr_name.extend_from_slice(b"xmlns:");
-            attr_name.extend_from_slice(prefix);
-            fixups.push((attr_name, expected_uri.clone()));
+    for (prefix, exp_uri) in &needs.required_prefixes {
+        if dst_scope.prefixes.get(prefix) != Some(exp_uri) {
+            let mut name = Vec::with_capacity(6 + prefix.len());
+            name.extend_from_slice(b"xmlns:");
+            name.extend_from_slice(prefix);
+            fixups.push((name, exp_uri.clone()));
         }
     }
     fixups

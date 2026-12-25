@@ -21,11 +21,10 @@ use stury::engine::vm::{
     ArenaSlotKind, BigIntVal, ForkFrame, ValueHandle, ValueTag, VectorVmOperator, VmStore,
 };
 use stury::engine::{
-    BatchSliceSource, BudgetPool, CoalesceBatches, EngineError, EvalErrorCode, NdjsonMorselSource,
-    NdjsonReadAtMorselSource, PipelineGraph, PushOperator, Sink, StageCancel, TopKCollector,
-    VmPushOp, aggregate_batches, apply_filter, apply_filter_arena, apply_project,
-    apply_project_arena, eval_expr, eval_expr_arena, eval_expr_capturing, project_schema_arena,
-    sort_batches,
+    BatchSliceSource, BudgetPool, CoalesceBatches, EngineError, EvalErrorCode, PipelineGraph,
+    PushOperator, Sink, StageCancel, TopKCollector, VmPushOp, aggregate_batches, apply_filter,
+    apply_filter_arena, apply_project, apply_project_arena, eval_expr, eval_expr_arena,
+    eval_expr_capturing, project_schema_arena, sort_batches,
 };
 use stury::formats::json::{
     Framing, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource, ParseOptions,
@@ -1599,11 +1598,9 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
         chunk_size: 512,
         ..NdjsonScanOptions::default()
     };
-    let src_mem = NdjsonMorselSource::new(NdjsonSource::new(bytes, p_pipe.clone(), opts).unwrap());
+    let src_mem = NdjsonSource::new(bytes, p_pipe.clone(), opts).unwrap();
     let reader_p: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
-    let src_ra = NdjsonReadAtMorselSource::new(
-        NdjsonReadAtSource::new(reader_p, p_pipe, opts, None).unwrap(),
-    );
+    let src_ra = NdjsonReadAtSource::new(reader_p, p_pipe, opts, None).unwrap();
     let pipe = PipelineGraph::new()
         .with_filter(Expr::binary(
             BinaryOp::Lt,
@@ -1811,34 +1808,18 @@ fn ir_plan_graph_dag_construction() {
         },
         vec![LogicalType::Int64, LogicalType::Utf8],
     );
-    let coal = g.add_node(
-        EvalDialect::Sq,
-        PlanOp::Coalesce {
-            input: flt,
-            target_batch_size: BATCH_SIZE,
-        },
-        vec![LogicalType::Int64, LogicalType::Utf8],
-    );
     let topk = g.add_node(
         EvalDialect::Sq,
         PlanOp::TopK {
-            input: coal,
+            input: flt,
             keys: vec![SortKey::desc(0)],
             limit: 10,
         },
         vec![LogicalType::Int64, LogicalType::Utf8],
     );
-    let sink = g.add_node(
-        EvalDialect::Sq,
-        PlanOp::Sink {
-            input: topk,
-            maintain_order: true,
-        },
-        vec![LogicalType::Int64, LogicalType::Utf8],
-    );
-    assert_eq!(g.len(), 5);
-    assert_eq!(g.root(), Some(sink));
-    assert_eq!(g.node(coal).unwrap().dialect, EvalDialect::Sq);
+    assert_eq!(g.len(), 3);
+    assert_eq!(g.root(), Some(topk));
+    assert_eq!(g.node(topk).unwrap().dialect, EvalDialect::Sq);
 }
 
 // ============================================================================

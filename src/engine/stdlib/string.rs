@@ -2,8 +2,11 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
+
+use regex_automata::nfa::thompson::{self, pikevm::PikeVM};
+use regex_automata::util::syntax;
+use regex_automata::{Anchored, Input};
 
 use crate::model::columnar::{
     BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView,
@@ -11,7 +14,7 @@ use crate::model::columnar::{
 
 use super::{
     EvalContext, RowState, check_args_valid, eval_bool_rows, eval_bytes_rows, eval_i64_rows,
-    mark_null, row_bytes, row_i64, row_state, row_str, scalar_to_string,
+    mark_null, req_bytes, req_i64, req_str, row_state, row_str, scalar_to_string,
 };
 use crate::engine::EngineError;
 use crate::engine::filter::{ErrorPolicy, EvalErrorCode};
@@ -19,15 +22,16 @@ use crate::engine::row_store::{append_arena_view, flush_arena_chunk};
 
 const MAX_STRING_GROWTH_BYTES: usize = 4 * 1024 * 1024;
 
-pub(super) fn eval_str_len(
+fn eval_len_mode(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
+    byte_len: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let is_bin = matches!(a[0].logical_type, LogicalType::Binary);
+    let as_bytes = byte_len || matches!(a[0].logical_type, LogicalType::Binary);
     eval_i64_rows(a, c, p, LogicalType::Int64, |r| {
-        let b = row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
-        Ok(if is_bin {
+        let b = req_bytes(&a[0], r)?;
+        Ok(if as_bytes {
             b.len()
         } else {
             core::str::from_utf8(b).map_or(b.len(), |s| s.chars().count())
@@ -35,57 +39,24 @@ pub(super) fn eval_str_len(
     })
 }
 
-pub(super) fn eval_octet_len(
+fn eval_str_unary(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
+    mut f: impl FnMut(&str) -> String,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    eval_i64_rows(a, c, p, LogicalType::Int64, |r| {
-        Ok(row_bytes(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .len() as i64)
+    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
+        Ok(f(req_str(&a[0], r)?).into_bytes())
     })
 }
 
-pub(super) fn eval_lower(
+fn eval_str_binary_pred(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
+    mut f: impl FnMut(&str, &str) -> bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .to_lowercase()
-            .into_bytes())
-    })
-}
-
-pub(super) fn eval_upper(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .to_uppercase()
-            .into_bytes())
-    })
-}
-
-pub(super) fn eval_reverse(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .chars()
-            .rev()
-            .collect::<String>()
-            .into_bytes())
-    })
+    eval_bool_rows(a, c, p, |r| Ok(f(req_str(&a[0], r)?, req_str(&a[1], r)?)))
 }
 
 fn eval_trim_mode(
@@ -96,47 +67,55 @@ fn eval_trim_mode(
     r_side: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let s = row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
+        let s = req_str(&a[0], r)?;
         let out = if a.len() == 2 {
-            let cs = row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?;
-            match (l, r_side) {
-                (true, true) => s.trim_matches(|ch| cs.contains(ch)),
-                (true, false) => s.trim_start_matches(|ch| cs.contains(ch)),
-                (false, true) => s.trim_end_matches(|ch| cs.contains(ch)),
-                _ => s,
-            }
+            let cs = req_str(&a[1], r)?;
+            let pred = |ch| cs.contains(ch);
+            let s = if l { s.trim_start_matches(pred) } else { s };
+            if r_side { s.trim_end_matches(pred) } else { s }
         } else {
-            match (l, r_side) {
-                (true, true) => s.trim(),
-                (true, false) => s.trim_start(),
-                (false, true) => s.trim_end(),
-                _ => s,
-            }
+            let s = if l { s.trim_start() } else { s };
+            if r_side { s.trim_end() } else { s }
         };
         Ok(out.as_bytes().to_vec())
     })
 }
 
-pub(super) fn eval_trim(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_trim_mode(a, c, p, true, true)
+builtin_fns! {
+    pub(super) eval_len_mode;
+    eval_str_len => (false), eval_octet_len => (true),
 }
-pub(super) fn eval_ltrim(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_trim_mode(a, c, p, true, false)
+builtin_fns! {
+    pub(super) eval_str_unary;
+    eval_lower => (str::to_lowercase),
+    eval_upper => (str::to_uppercase),
+    eval_reverse => (|s: &str| s.chars().rev().collect()),
 }
-pub(super) fn eval_rtrim(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_trim_mode(a, c, p, false, true)
+builtin_fns! {
+    pub(super) eval_str_binary_pred;
+    eval_starts_with => (|s: &str, t: &str| s.starts_with(t)),
+    eval_ends_with => (|s: &str, t: &str| s.ends_with(t)),
+    eval_contains => (|s: &str, t: &str| s.contains(t)),
+}
+builtin_fns! {
+    pub(super) eval_trim_mode;
+    eval_trim => (true, true), eval_ltrim => (true, false), eval_rtrim => (false, true),
+}
+builtin_fns! {
+    pub(super) eval_left_right;
+    eval_left => (true), eval_right => (false),
+}
+builtin_fns! {
+    pub(super) eval_pad;
+    eval_lpad => (true), eval_rpad => (false),
+}
+builtin_fns! {
+    pub(super) eval_concat_inner;
+    eval_concat => (false), eval_concat_ws => (true),
+}
+builtin_fns! {
+    pub(super) eval_like_mode;
+    eval_like => (false), eval_ilike => (true),
 }
 
 pub(super) fn eval_substr(
@@ -146,41 +125,51 @@ pub(super) fn eval_substr(
 ) -> Result<ColumnVector<'static>, EngineError> {
     let one_based = c.dialect.config().index_base == 1;
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, raw_start) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_i64(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
-        let clen = s.chars().count() as i64;
-        let signed_start = if one_based {
-            if raw_start > 0 {
-                raw_start.saturating_sub(1)
-            } else if raw_start < 0 {
-                clen.saturating_add(raw_start)
-            } else {
-                -1
-            }
-        } else if raw_start < 0 {
-            clen.saturating_add(raw_start)
+        let (s, raw_start) = (req_str(&a[0], r)?, req_i64(&a[1], r)?);
+        let clen = s.chars().count();
+        let signed_start = if raw_start < 0 {
+            (clen as i64).saturating_add(raw_start)
+        } else if one_based {
+            raw_start.saturating_sub(1)
         } else {
             raw_start
         };
-        let start = signed_start.max(0);
+        let start = usize::try_from(signed_start.max(0))
+            .unwrap_or(usize::MAX)
+            .min(clen);
         let take = if a.len() == 3 {
-            let n = row_i64(&a[2], r).ok_or(EvalErrorCode::TypeMismatch)?;
-            if signed_start < 0 {
-                n.saturating_add(signed_start).max(0)
+            let n = req_i64(&a[2], r)?;
+            let adj = if signed_start < 0 {
+                n.saturating_add(signed_start)
             } else {
-                n.max(0)
+                n
             }
+            .max(0);
+            usize::try_from(adj).unwrap_or(usize::MAX).min(clen)
         } else {
             clen
         };
         Ok(s.chars()
-            .skip(start as usize)
-            .take(take as usize)
+            .skip(start)
+            .take(take)
             .collect::<String>()
             .into_bytes())
     })
+}
+
+fn eval_bytes_oom(
+    a: &[ColumnVector<'_>],
+    c: &EvalContext<'_>,
+    p: &mut ErrorPolicy<'_>,
+    mut f: impl FnMut(usize, &mut bool) -> Result<Vec<u8>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let mut oom = false;
+    let res = eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| f(r, &mut oom))?;
+    if oom {
+        Err(EngineError::OutOfMemory)
+    } else {
+        Ok(res)
+    }
 }
 
 pub(super) fn eval_replace(
@@ -188,17 +177,35 @@ pub(super) fn eval_replace(
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, from, to) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[2], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
-        Ok(if from.is_empty() {
-            s.as_bytes().to_vec()
-        } else {
-            s.replace(from, to).into_bytes()
-        })
+    eval_bytes_oom(a, c, p, |r, oom| {
+        let (s, from, to) = (req_str(&a[0], r)?, req_str(&a[1], r)?, req_str(&a[2], r)?);
+        if from.is_empty() {
+            return Ok(s.as_bytes().to_vec());
+        }
+        let limit = MAX_STRING_GROWTH_BYTES.max(s.len());
+        let (mut out, mut last) = (Vec::with_capacity(s.len().min(limit)), 0usize);
+        for (idx, _) in s.match_indices(from) {
+            let chunk = &s.as_bytes()[last..idx];
+            if out
+                .len()
+                .saturating_add(chunk.len())
+                .saturating_add(to.len())
+                > limit
+            {
+                *oom = true;
+                return Ok(Vec::new());
+            }
+            out.extend_from_slice(chunk);
+            out.extend_from_slice(to.as_bytes());
+            last = idx + from.len();
+        }
+        let tail = &s.as_bytes()[last..];
+        if out.len().saturating_add(tail.len()) > limit {
+            *oom = true;
+            return Ok(Vec::new());
+        }
+        out.extend_from_slice(tail);
+        Ok(out)
     })
 }
 
@@ -208,24 +215,21 @@ pub(super) fn eval_split_part(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, d, idx) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_i64(&a[2], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
+        let (s, d, idx) = (req_str(&a[0], r)?, req_str(&a[1], r)?, req_i64(&a[2], r)?);
         let part = if idx == 0 {
             ""
         } else if d.is_empty() {
             if idx == 1 || idx == -1 { s } else { "" }
         } else if idx > 0 {
-            s.split(d).nth((idx - 1) as usize).unwrap_or("")
+            usize::try_from(idx - 1)
+                .ok()
+                .and_then(|n| s.split(d).nth(n))
+                .unwrap_or("")
         } else {
             let parts: Vec<&str> = s.split(d).collect();
-            let neg = idx.unsigned_abs() as usize;
-            if neg <= parts.len() {
-                parts[parts.len() - neg]
-            } else {
-                ""
+            match usize::try_from(idx.unsigned_abs()) {
+                Ok(neg) if neg <= parts.len() => parts[parts.len() - neg],
+                _ => "",
             }
         };
         Ok(part.as_bytes().to_vec())
@@ -258,24 +262,19 @@ pub(super) fn eval_string_split(
             offsets.push(views.len() as u32);
             continue;
         };
-        if delim.is_empty() {
-            for ch in s.chars() {
-                let mut b = [0u8; 4];
-                views.push(append_arena_view(
-                    ch.encode_utf8(&mut b).as_bytes(),
-                    &mut owned,
-                    &mut buffers,
-                    None,
-                )?);
-            }
-        } else {
-            for part in s.split(delim) {
-                views.push(append_arena_view(
-                    part.as_bytes(),
-                    &mut owned,
-                    &mut buffers,
-                    None,
-                )?);
+        {
+            let mut push_part = |b: &[u8]| -> Result<(), EngineError> {
+                views.push(append_arena_view(b, &mut owned, &mut buffers, None)?);
+                Ok(())
+            };
+            if delim.is_empty() {
+                for ch in s.chars() {
+                    push_part(ch.encode_utf8(&mut [0u8; 4]).as_bytes())?;
+                }
+            } else {
+                for part in s.split(delim) {
+                    push_part(part.as_bytes())?;
+                }
             }
         }
         offsets.push(views.len() as u32);
@@ -299,6 +298,15 @@ pub(super) fn eval_string_split(
     ))
 }
 
+#[inline]
+fn push_col_str(buf: &mut String, col: &ColumnVector<'_>, row: usize) {
+    if let Some(s) = row_str(col, row) {
+        buf.push_str(s);
+    } else {
+        buf.push_str(&scalar_to_string(&col.slice_row_typed_scalar(row)));
+    }
+}
+
 fn eval_concat_inner(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
@@ -314,49 +322,44 @@ fn eval_concat_inner(
         String::new(),
     );
     for row in 0..len {
+        let mut errored = false;
         let sep = if with_sep {
             if let Some(code) = ctx.arg_errors.first().and_then(|m| m.code_at(row)) {
                 policy.record(row, code)?;
-                mark_null(&mut val_bm, len, row);
-                views.push(StringView::EMPTY);
-                continue;
-            }
-            if row_state(&args[0], row) != RowState::Valid {
-                mark_null(&mut val_bm, len, row);
-                views.push(StringView::EMPTY);
-                continue;
-            }
-            let Some(s) = row_str(&args[0], row) else {
+                errored = true;
+                None
+            } else if row_state(&args[0], row) != RowState::Valid {
+                errored = true;
+                None
+            } else if let Some(s) = row_str(&args[0], row) {
+                Some(s)
+            } else {
                 policy.record(row, EvalErrorCode::TypeMismatch)?;
-                mark_null(&mut val_bm, len, row);
-                views.push(StringView::EMPTY);
-                continue;
-            };
-            Some(s)
+                errored = true;
+                None
+            }
         } else {
             None
         };
-        buf.clear();
-        let (mut first, mut errored) = (true, false);
-        for (ai, col) in args.iter().enumerate().skip(usize::from(with_sep)) {
-            if let Some(code) = ctx.arg_errors.get(ai).and_then(|m| m.code_at(row)) {
-                policy.record(row, code)?;
-                errored = true;
-                break;
-            }
-            if row_state(col, row) != RowState::Valid {
-                continue;
-            }
-            if let Some(sp) = sep
-                && !first
-            {
-                buf.push_str(sp);
-            }
-            first = false;
-            if let Some(s) = row_str(col, row) {
-                buf.push_str(s);
-            } else {
-                buf.push_str(&scalar_to_string(&col.slice_row_typed_scalar(row)));
+        if !errored {
+            buf.clear();
+            let mut first = true;
+            for (ai, col) in args.iter().enumerate().skip(usize::from(with_sep)) {
+                if let Some(code) = ctx.arg_errors.get(ai).and_then(|m| m.code_at(row)) {
+                    policy.record(row, code)?;
+                    errored = true;
+                    break;
+                }
+                if row_state(col, row) != RowState::Valid {
+                    continue;
+                }
+                if let Some(sp) = sep
+                    && !first
+                {
+                    buf.push_str(sp);
+                }
+                first = false;
+                push_col_str(&mut buf, col, row);
             }
         }
         if errored {
@@ -382,21 +385,6 @@ fn eval_concat_inner(
     ))
 }
 
-pub(super) fn eval_concat(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_concat_inner(a, c, p, false)
-}
-pub(super) fn eval_concat_ws(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_concat_inner(a, c, p, true)
-}
-
 pub(super) fn eval_concat_strict(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
@@ -405,11 +393,7 @@ pub(super) fn eval_concat_strict(
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
         let mut buf = String::new();
         for col in a {
-            if let Some(s) = row_str(col, r) {
-                buf.push_str(s);
-            } else {
-                buf.push_str(&scalar_to_string(&col.slice_row_typed_scalar(r)));
-            }
+            push_col_str(&mut buf, col, r);
         }
         Ok(buf.into_bytes())
     })
@@ -421,47 +405,10 @@ pub(super) fn eval_instr(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_i64_rows(a, c, p, LogicalType::Int64, |r| {
-        let (hay, needle) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
+        let (hay, needle) = (req_str(&a[0], r)?, req_str(&a[1], r)?);
         Ok(hay
             .find(needle)
             .map_or(0, |b| (hay[..b].chars().count() + 1) as i64))
-    })
-}
-
-pub(super) fn eval_starts_with(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bool_rows(a, c, p, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .starts_with(row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?))
-    })
-}
-pub(super) fn eval_ends_with(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bool_rows(a, c, p, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .ends_with(row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?))
-    })
-}
-pub(super) fn eval_contains(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_bool_rows(a, c, p, |r| {
-        Ok(row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .contains(row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?))
     })
 }
 
@@ -472,16 +419,13 @@ fn eval_left_right(
     is_left: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, n) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_i64(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
+        let (s, n) = (req_str(&a[0], r)?, req_i64(&a[1], r)?);
         let chars: Vec<char> = s.chars().collect();
         let clen = chars.len() as i64;
         let cnt = if n >= 0 {
             n.min(clen) as usize
         } else {
-            (clen + n).max(0) as usize
+            clen.saturating_add(n).max(0) as usize
         };
         let sub: String = if is_left {
             chars[..cnt].iter().collect()
@@ -492,21 +436,6 @@ fn eval_left_right(
     })
 }
 
-pub(super) fn eval_left(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_left_right(a, c, p, true)
-}
-pub(super) fn eval_right(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_left_right(a, c, p, false)
-}
-
 fn eval_pad(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
@@ -514,16 +443,13 @@ fn eval_pad(
     is_left: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, wi) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_i64(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
+        let (s, wi) = (req_str(&a[0], r)?, req_i64(&a[1], r)?);
         let pad = if a.len() == 3 {
-            row_str(&a[2], r).ok_or(EvalErrorCode::TypeMismatch)?
+            req_str(&a[2], r)?
         } else {
             " "
         };
-        let w = (wi.max(0) as usize).min(MAX_STRING_GROWTH_BYTES / 4);
+        let w = wi.clamp(0, (MAX_STRING_GROWTH_BYTES / 4) as i64) as usize;
         let chars: Vec<char> = s.chars().collect();
         let res = if w <= chars.len() {
             chars[..w].iter().collect()
@@ -547,51 +473,88 @@ fn eval_pad(
     })
 }
 
-pub(super) fn eval_lpad(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_pad(a, c, p, true)
-}
-pub(super) fn eval_rpad(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_pad(a, c, p, false)
-}
-
 pub(super) fn eval_repeat(
     a: &[ColumnVector<'_>],
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let mut oom = false;
-    let res = eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let (s, n) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_i64(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
+    eval_bytes_oom(a, c, p, |r, oom| {
+        let (s, n) = (req_str(&a[0], r)?, req_i64(&a[1], r)?);
         if n <= 0 || s.is_empty() {
             return Ok(Vec::new());
         }
-        let cnt = n as usize;
-        if s.len().saturating_mul(cnt) > MAX_STRING_GROWTH_BYTES {
-            oom = true;
+        if (n as u64) > ((MAX_STRING_GROWTH_BYTES / s.len()) as u64) {
+            *oom = true;
             return Ok(Vec::new());
         }
-        Ok(s.repeat(cnt).into_bytes())
-    })?;
-    if oom {
-        return Err(EngineError::OutOfMemory);
+        Ok(s.repeat(n as usize).into_bytes())
+    })
+}
+
+#[inline]
+fn match_like_slice<T: Copy + Eq>(
+    text: &[T],
+    pat: &[T],
+    pct: T,
+    under: T,
+    esc: Option<T>,
+    eq: impl Fn(T, T) -> bool,
+) -> bool {
+    let is_esc_pct = |pi: usize| esc.is_some_and(|e| eq(pct, e)) && pi + 1 < pat.len();
+    let (mut ti, mut pi, mut star_pi, mut star_ti) = (0usize, 0usize, None, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() {
+            let p = pat[pi];
+            if esc.is_some_and(|e| eq(p, e)) && pi + 1 < pat.len() {
+                if eq(text[ti], pat[pi + 1]) {
+                    ti += 1;
+                    pi += 2;
+                    continue;
+                }
+            } else if p == pct {
+                while pi < pat.len() && pat[pi] == pct && !is_esc_pct(pi) {
+                    pi += 1;
+                }
+                (star_pi, star_ti) = (Some(pi), ti);
+                continue;
+            } else if p == under || eq(text[ti], p) {
+                ti += 1;
+                pi += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            (ti, pi) = (star_ti, sp);
+        } else {
+            return false;
+        }
     }
-    Ok(res)
+    while pi < pat.len() && pat[pi] == pct && !is_esc_pct(pi) {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 /// Linear O(n + m) SQL `LIKE` / `ILIKE` matcher supporting `%`, `_`, and optional `ESCAPE` char.
 #[must_use]
 pub fn match_like(text: &str, pattern: &str, escape: Option<char>, case_insensitive: bool) -> bool {
+    if text.is_ascii() && pattern.is_ascii() && escape.is_none_or(|c| c.is_ascii()) {
+        return match_like_slice(
+            text.as_bytes(),
+            pattern.as_bytes(),
+            b'%',
+            b'_',
+            escape.map(|c| c as u8),
+            |a, b| {
+                if case_insensitive {
+                    a.eq_ignore_ascii_case(&b)
+                } else {
+                    a == b
+                }
+            },
+        );
+    }
     let norm = |s: &str| -> Vec<char> {
         if case_insensitive {
             s.chars().flat_map(char::to_lowercase).collect()
@@ -599,7 +562,7 @@ pub fn match_like(text: &str, pattern: &str, escape: Option<char>, case_insensit
             s.chars().collect()
         }
     };
-    let (t, raw_p) = (norm(text), norm(pattern));
+    let (t, p) = (norm(text), norm(pattern));
     let esc = escape.map(|c| {
         if case_insensitive {
             c.to_lowercase().next().unwrap_or(c)
@@ -607,66 +570,16 @@ pub fn match_like(text: &str, pattern: &str, escape: Option<char>, case_insensit
             c
         }
     });
-    #[derive(Clone, Copy)]
-    enum Tok {
-        AnySeq,
-        AnyOne,
-        Lit(char),
-    }
-    let (mut toks, mut i) = (Vec::with_capacity(raw_p.len()), 0);
-    while i < raw_p.len() {
-        let ch = raw_p[i];
-        if esc == Some(ch) && i + 1 < raw_p.len() {
-            toks.push(Tok::Lit(raw_p[i + 1]));
-            i += 2;
-        } else if ch == '%' {
-            if !matches!(toks.last(), Some(Tok::AnySeq)) {
-                toks.push(Tok::AnySeq);
-            }
-            i += 1;
-        } else if ch == '_' {
-            toks.push(Tok::AnyOne);
-            i += 1;
-        } else {
-            toks.push(Tok::Lit(ch));
-            i += 1;
-        }
-    }
-    let (mut ti, mut pi, mut star_pi, mut star_ti) = (0, 0, None, 0);
-    while ti < t.len() {
-        if pi < toks.len() {
-            match toks[pi] {
-                Tok::AnySeq => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
-                    continue;
-                }
-                Tok::AnyOne => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                Tok::Lit(c) if c == t[ti] => {
-                    ti += 1;
-                    pi += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            star_ti += 1;
-            ti = star_ti;
-            pi = sp + 1;
-        } else {
-            return false;
-        }
-    }
-    while pi < toks.len() && matches!(toks[pi], Tok::AnySeq) {
-        pi += 1;
-    }
-    pi == toks.len()
+    match_like_slice(&t, &p, '%', '_', esc, |a, b| a == b)
+}
+
+#[inline]
+fn opt_escape(a: &[ColumnVector<'_>], r: usize) -> Result<Option<char>, EvalErrorCode> {
+    Ok(if a.len() == 3 {
+        req_str(&a[2], r)?.chars().next()
+    } else {
+        None
+    })
 }
 
 fn eval_like_mode(
@@ -676,304 +589,147 @@ fn eval_like_mode(
     ci: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bool_rows(a, c, p, |r| {
-        let (s, pat) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
-        let esc = if a.len() == 3 {
-            row_str(&a[2], r)
-                .ok_or(EvalErrorCode::TypeMismatch)?
-                .chars()
-                .next()
-        } else {
-            None
-        };
-        Ok(match_like(s, pat, esc, ci))
+        Ok(match_like(
+            req_str(&a[0], r)?,
+            req_str(&a[1], r)?,
+            opt_escape(a, r)?,
+            ci,
+        ))
     })
 }
 
-pub(super) fn eval_like(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_like_mode(a, c, p, false)
-}
-pub(super) fn eval_ilike(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_like_mode(a, c, p, true)
+fn push_escaped(out: &mut String, c: char, specials: &str) {
+    if specials.contains(c) {
+        out.push('\\');
+    }
+    out.push(c);
 }
 
-/// SQL `SIMILAR TO` full-string Thompson NFA matcher supporting `%`, `_`, `|`, `*`, `+`, `?`,
+const REGEX_LIT_SPECIALS: &str = r"\.+*?()|[]{}^$";
+const REGEX_CC_SPECIALS: &str = r"\[]-^&~";
+
+/// Translates a SQL `SIMILAR TO` pattern to an anchored `regex-automata` pattern.
+fn similar_to_to_regex(pattern: &str, esc: Option<char>) -> Option<String> {
+    let mut out = String::with_capacity(pattern.len() + 10);
+    out.push_str(r"\A(?:");
+    let mut chars = pattern.chars().peekable();
+    let (mut depth, mut can_quant) = (0usize, false);
+    while let Some(ch) = chars.next() {
+        if esc == Some(ch) {
+            push_escaped(&mut out, chars.next().unwrap_or(ch), REGEX_LIT_SPECIALS);
+            can_quant = true;
+            continue;
+        }
+        can_quant = match ch {
+            '%' => {
+                out.push_str("(?:.*)");
+                true
+            }
+            '_' => {
+                out.push('.');
+                true
+            }
+            '(' => {
+                if depth >= 32 {
+                    return None;
+                }
+                depth += 1;
+                out.push_str("(?:");
+                false
+            }
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                out.push(')');
+                true
+            }
+            '|' => {
+                out.push('|');
+                false
+            }
+            '*' | '+' | '?' if can_quant => {
+                out.push(ch);
+                false
+            }
+            '[' => {
+                let negated = chars.next_if_eq(&'^').is_some();
+                let (mut body, mut closed, mut has_item) = (String::new(), false, false);
+                while let Some(c) = chars.next() {
+                    if c == ']' {
+                        closed = true;
+                        break;
+                    }
+                    let lo = if esc == Some(c) { chars.next()? } else { c };
+                    if chars.peek() == Some(&'-') {
+                        let mut look = chars.clone();
+                        look.next();
+                        if !matches!(look.peek(), None | Some(&']')) {
+                            chars.next();
+                            let c2 = chars.next()?;
+                            let hi = if esc == Some(c2) { chars.next()? } else { c2 };
+                            if lo <= hi {
+                                push_escaped(&mut body, lo, REGEX_CC_SPECIALS);
+                                body.push('-');
+                                push_escaped(&mut body, hi, REGEX_CC_SPECIALS);
+                                has_item = true;
+                            }
+                            continue;
+                        }
+                    }
+                    push_escaped(&mut body, lo, REGEX_CC_SPECIALS);
+                    has_item = true;
+                }
+                if !closed {
+                    return None;
+                }
+                if has_item {
+                    out.push('[');
+                    if negated {
+                        out.push('^');
+                    }
+                    out.push_str(&body);
+                    out.push(']');
+                } else {
+                    out.push_str(if negated { "." } else { r"[^\s\S]" });
+                }
+                true
+            }
+            c => {
+                push_escaped(&mut out, c, REGEX_LIT_SPECIALS);
+                true
+            }
+        };
+    }
+    (depth == 0).then(|| {
+        out.push_str(r")\z");
+        out
+    })
+}
+
+fn compile_similar_to(pattern: &str, esc: Option<char>) -> Option<PikeVM> {
+    let re_src = similar_to_to_regex(pattern, esc)?;
+    PikeVM::builder()
+        .syntax(
+            syntax::Config::new()
+                .dot_matches_new_line(true)
+                .nest_limit(32),
+        )
+        .thompson(thompson::Config::new().nfa_size_limit(Some(256 * 1024)))
+        .build(&re_src)
+        .ok()
+}
+
+/// SQL `SIMILAR TO` full-string linear-time matcher supporting `%`, `_`, `|`, `*`, `+`, `?`,
 /// grouping `(...)`, character classes `[...]`, and optional `ESCAPE`.
 #[must_use]
 pub fn match_similar_to(text: &str, pattern: &str, escape: Option<char>) -> bool {
-    let (chars, pat): (Vec<char>, Vec<char>) = (text.chars().collect(), pattern.chars().collect());
-    build_nfa(&pat, escape).is_ok_and(|nfa| run_nfa(&nfa, &chars))
-}
-
-#[derive(Clone)]
-enum StepKind {
-    Match,
-    Eps(usize),
-    Split(usize, usize),
-    Any(usize),
-    Lit(char, usize),
-    Class {
-        negated: bool,
-        ranges: Vec<(char, char)>,
-        next: usize,
-    },
-}
-struct CleanNfa {
-    states: Vec<StepKind>,
-    start: usize,
-}
-
-fn build_nfa(pat: &[char], esc: Option<char>) -> Result<CleanNfa, ()> {
-    struct B<'a> {
-        pat: &'a [char],
-        esc: Option<char>,
-        pos: usize,
-        st: Vec<StepKind>,
-    }
-    impl B<'_> {
-        fn add(&mut self, k: StepKind) -> Result<usize, ()> {
-            if self.st.len() >= 2048 {
-                return Err(());
-            }
-            let id = self.st.len();
-            self.st.push(k);
-            Ok(id)
-        }
-        fn patch(&mut self, ids: &[usize], to: usize) {
-            for &id in ids {
-                match &mut self.st[id] {
-                    StepKind::Eps(n)
-                    | StepKind::Any(n)
-                    | StepKind::Lit(_, n)
-                    | StepKind::Class { next: n, .. }
-                        if *n == usize::MAX =>
-                    {
-                        *n = to
-                    }
-                    StepKind::Split(a, b) => {
-                        if *a == usize::MAX {
-                            *a = to;
-                        }
-                        if *b == usize::MAX {
-                            *b = to;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        fn alt(&mut self, d: usize) -> Result<(usize, Vec<usize>), ()> {
-            if d > 32 {
-                return Err(());
-            }
-            let (mut s0, mut e0) = self.seq(d)?;
-            while self.pos < self.pat.len() && self.pat[self.pos] == '|' {
-                self.pos += 1;
-                let (s1, e1) = self.seq(d)?;
-                s0 = self.add(StepKind::Split(s0, s1))?;
-                e0.extend(e1);
-            }
-            Ok((s0, e0))
-        }
-        fn seq(&mut self, d: usize) -> Result<(usize, Vec<usize>), ()> {
-            let mut cur: Option<(usize, Vec<usize>)> = None;
-            while self.pos < self.pat.len() && !matches!(self.pat[self.pos], '|' | ')') {
-                let (s, e) = self.quant(d)?;
-                cur = Some(match cur {
-                    None => (s, e),
-                    Some((cs, ce)) => {
-                        self.patch(&ce, s);
-                        (cs, e)
-                    }
-                });
-            }
-            match cur {
-                Some(pair) => Ok(pair),
-                None => {
-                    let ep = self.add(StepKind::Eps(usize::MAX))?;
-                    Ok((ep, vec![ep]))
-                }
-            }
-        }
-        fn quant(&mut self, d: usize) -> Result<(usize, Vec<usize>), ()> {
-            let (s, e) = self.atom(d)?;
-            match self.pat.get(self.pos).copied() {
-                Some('*') => {
-                    self.pos += 1;
-                    let sp = self.add(StepKind::Split(s, usize::MAX))?;
-                    self.patch(&e, sp);
-                    Ok((sp, vec![sp]))
-                }
-                Some('+') => {
-                    self.pos += 1;
-                    let sp = self.add(StepKind::Split(s, usize::MAX))?;
-                    self.patch(&e, sp);
-                    Ok((s, vec![sp]))
-                }
-                Some('?') => {
-                    self.pos += 1;
-                    let sp = self.add(StepKind::Split(s, usize::MAX))?;
-                    let mut ex = e;
-                    ex.push(sp);
-                    Ok((sp, ex))
-                }
-                _ => Ok((s, e)),
-            }
-        }
-        fn next_class_char(&mut self) -> Result<char, ()> {
-            let ch = *self.pat.get(self.pos).ok_or(())?;
-            self.pos += 1;
-            if self.esc == Some(ch) {
-                let lit = *self.pat.get(self.pos).ok_or(())?;
-                self.pos += 1;
-                Ok(lit)
-            } else {
-                Ok(ch)
-            }
-        }
-        fn atom(&mut self, d: usize) -> Result<(usize, Vec<usize>), ()> {
-            let ch = self.pat[self.pos];
-            self.pos += 1;
-            if self.esc == Some(ch) && self.pos < self.pat.len() {
-                let id = self.add(StepKind::Lit(self.pat[self.pos], usize::MAX))?;
-                self.pos += 1;
-                return Ok((id, vec![id]));
-            }
-            match ch {
-                '%' => {
-                    let any = self.add(StepKind::Any(usize::MAX))?;
-                    let sp = self.add(StepKind::Split(any, usize::MAX))?;
-                    self.patch(&[any], sp);
-                    Ok((sp, vec![sp]))
-                }
-                '_' => {
-                    let id = self.add(StepKind::Any(usize::MAX))?;
-                    Ok((id, vec![id]))
-                }
-                '(' => {
-                    let r = self.alt(d + 1)?;
-                    if self.pat.get(self.pos) != Some(&')') {
-                        return Err(());
-                    }
-                    self.pos += 1;
-                    Ok(r)
-                }
-                '[' => {
-                    let negated = self.pat.get(self.pos) == Some(&'^');
-                    if negated {
-                        self.pos += 1;
-                    }
-                    let mut ranges = Vec::new();
-                    while self.pos < self.pat.len() && self.pat[self.pos] != ']' {
-                        let a = self.next_class_char()?;
-                        if self.pos + 1 < self.pat.len()
-                            && self.pat[self.pos] == '-'
-                            && self.pat[self.pos + 1] != ']'
-                        {
-                            self.pos += 1;
-                            let b = self.next_class_char()?;
-                            ranges.push((a, b));
-                        } else {
-                            ranges.push((a, a));
-                        }
-                    }
-                    if self.pat.get(self.pos) != Some(&']') {
-                        return Err(());
-                    }
-                    self.pos += 1;
-                    let id = self.add(StepKind::Class {
-                        negated,
-                        ranges,
-                        next: usize::MAX,
-                    })?;
-                    Ok((id, vec![id]))
-                }
-                c => {
-                    let id = self.add(StepKind::Lit(c, usize::MAX))?;
-                    Ok((id, vec![id]))
-                }
-            }
-        }
-    }
-    let mut b = B {
-        pat,
-        esc,
-        pos: 0,
-        st: Vec::new(),
+    let Some(vm) = compile_similar_to(pattern, escape) else {
+        return false;
     };
-    let (start, exits) = b.alt(0)?;
-    if b.pos != b.pat.len() {
-        return Err(());
-    }
-    let m = b.add(StepKind::Match)?;
-    b.patch(&exits, m);
-    Ok(CleanNfa {
-        states: b.st,
-        start,
-    })
-}
-
-fn run_nfa(nfa: &CleanNfa, chars: &[char]) -> bool {
-    let n = nfa.states.len();
-    let (mut cur, mut next, mut stack) = (vec![false; n], vec![false; n], Vec::new());
-    let add_eps = |st: usize, set: &mut [bool], stack: &mut Vec<usize>| {
-        if st < n && !set[st] {
-            set[st] = true;
-            stack.push(st);
-        }
-        while let Some(s) = stack.pop() {
-            match nfa.states[s] {
-                StepKind::Eps(t) if t < n && !set[t] => {
-                    set[t] = true;
-                    stack.push(t);
-                }
-                StepKind::Split(a, b) => {
-                    for t in [a, b] {
-                        if t < n && !set[t] {
-                            set[t] = true;
-                            stack.push(t);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    };
-    add_eps(nfa.start, &mut cur, &mut stack);
-    for &ch in chars {
-        next.fill(false);
-        for (i, &active) in cur.iter().enumerate() {
-            if !active {
-                continue;
-            }
-            match &nfa.states[i] {
-                StepKind::Any(t) => add_eps(*t, &mut next, &mut stack),
-                StepKind::Lit(c, t) if *c == ch => add_eps(*t, &mut next, &mut stack),
-                StepKind::Class {
-                    negated,
-                    ranges,
-                    next: t,
-                } if ranges.iter().any(|&(a, b)| ch >= a && ch <= b) != *negated => {
-                    add_eps(*t, &mut next, &mut stack)
-                }
-                _ => {}
-            }
-        }
-        core::mem::swap(&mut cur, &mut next);
-    }
-    cur.iter()
-        .enumerate()
-        .any(|(i, &a)| a && matches!(nfa.states[i], StepKind::Match))
+    let mut cache = vm.create_cache();
+    vm.is_match(
+        &mut cache,
+        Input::new(text.as_bytes()).anchored(Anchored::Yes),
+    )
 }
 
 pub(super) fn eval_similar_to(
@@ -981,45 +737,156 @@ pub(super) fn eval_similar_to(
     c: &EvalContext<'_>,
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let const_pat = match &a[1].data {
-        ColumnData::Constant {
-            value: crate::model::columnar::ScalarValue::Utf8(s),
-            ..
-        } => Some(s.as_str()),
-        _ => None,
-    };
-    let const_esc = match a.get(2).map(|col| &col.data) {
+    fn const_utf8<'a>(col: &'a ColumnVector<'_>) -> Option<&'a str> {
+        match &col.data {
+            ColumnData::Constant {
+                value: crate::model::columnar::ScalarValue::Utf8(s),
+                ..
+            } => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    let const_esc = match a.get(2) {
         None => Some(None),
-        Some(ColumnData::Constant {
-            value: crate::model::columnar::ScalarValue::Utf8(s),
-            ..
-        }) => Some(s.chars().next()),
-        _ => None,
+        Some(col) => const_utf8(col).map(|s| s.chars().next()),
     };
-    if let (Some(pat), Some(esc)) = (const_pat, const_esc) {
-        let pat_chars: Vec<char> = pat.chars().collect();
-        let compiled = build_nfa(&pat_chars, esc).ok();
+    if let (Some(pat), Some(esc)) = (const_utf8(&a[1]), const_esc) {
+        let mut compiled = compile_similar_to(pat, esc).map(|vm| {
+            let cache = vm.create_cache();
+            (vm, cache)
+        });
         return eval_bool_rows(a, c, p, |r| {
-            let s = row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
-            Ok(compiled.as_ref().is_some_and(|nfa| {
-                let chars: Vec<char> = s.chars().collect();
-                run_nfa(nfa, &chars)
+            let s = req_str(&a[0], r)?;
+            Ok(compiled.as_mut().is_some_and(|(vm, cache)| {
+                vm.is_match(cache, Input::new(s.as_bytes()).anchored(Anchored::Yes))
             }))
         });
     }
     eval_bool_rows(a, c, p, |r| {
-        let (s, pat) = (
-            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
-            row_str(&a[1], r).ok_or(EvalErrorCode::TypeMismatch)?,
-        );
-        let esc = if a.len() == 3 {
-            row_str(&a[2], r)
-                .ok_or(EvalErrorCode::TypeMismatch)?
-                .chars()
-                .next()
-        } else {
-            None
-        };
-        Ok(match_similar_to(s, pat, esc))
+        Ok(match_similar_to(
+            req_str(&a[0], r)?,
+            req_str(&a[1], r)?,
+            opt_escape(a, r)?,
+        ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::EvalDialect;
+    use crate::model::columnar::ScalarValue;
+
+    #[test]
+    fn replace_growth_bomb_returns_oom_without_huge_alloc() {
+        let a_big = "a".repeat(100_000);
+        let b_big = "b".repeat(100_000);
+        let args = [
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Constant {
+                    value: ScalarValue::Utf8(a_big),
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Constant {
+                    value: ScalarValue::Utf8(String::from("a")),
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Constant {
+                    value: ScalarValue::Utf8(b_big),
+                    len: 1,
+                },
+            ),
+        ];
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 1,
+            arg_errors: &[],
+            intervals: &[],
+        };
+        let mut pol = ErrorPolicy::FailFast;
+        assert!(matches!(
+            eval_replace(&args, &ctx, &mut pol),
+            Err(EngineError::OutOfMemory)
+        ));
+    }
+
+    #[test]
+    fn match_like_escape_percent_trailing_wildcards() {
+        for ci in [false, true] {
+            assert!(!match_like("x", "x%%", Some('%'), ci));
+            assert!(match_like("x%", "x%%", Some('%'), ci));
+            assert!(match_like("x", "x%", Some('%'), ci));
+            assert!(!match_like("x", "x%%%", Some('%'), ci));
+            assert!(match_like("x%", "x%%%", Some('%'), ci));
+            assert!(match_like("x%abc", "x%%%", Some('%'), ci));
+            assert!(!match_like("é", "é%%", Some('%'), ci));
+            assert!(match_like("é%", "é%%", Some('%'), ci));
+            assert!(match_like("é", "é%", Some('%'), ci));
+        }
+    }
+
+    #[test]
+    fn string_builtins_large_i64_indices_and_repeat_cap() {
+        let mk_str = |s: &str| {
+            ColumnVector::new(
+                LogicalType::Utf8,
+                ColumnData::Constant {
+                    value: ScalarValue::Utf8(String::from(s)),
+                    len: 1,
+                },
+            )
+        };
+        let mk_i64 = |v: i64| {
+            ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::Constant {
+                    value: ScalarValue::Int64(v),
+                    len: 1,
+                },
+            )
+        };
+        let ctx = EvalContext {
+            dialect: EvalDialect::Sql3vl,
+            row_count: 1,
+            arg_errors: &[],
+            intervals: &[],
+        };
+        let mut pol = ErrorPolicy::FailFast;
+
+        let big = (1i64 << 32) + 1;
+        assert!(matches!(
+            eval_repeat(&[mk_str("a"), mk_i64(big)], &ctx, &mut pol),
+            Err(EngineError::OutOfMemory)
+        ));
+
+        let sub = eval_substr(&[mk_str("abc"), mk_i64(big), mk_i64(2)], &ctx, &mut pol).unwrap();
+        assert_eq!(row_str(&sub, 0), Some(""));
+
+        let sub_take = eval_substr(
+            &[mk_str("abc"), mk_i64(1), mk_i64(1i64 << 32)],
+            &ctx,
+            &mut pol,
+        )
+        .unwrap();
+        assert_eq!(row_str(&sub_take, 0), Some("abc"));
+
+        let sp_pos =
+            eval_split_part(&[mk_str("a,b,c"), mk_str(","), mk_i64(big)], &ctx, &mut pol).unwrap();
+        assert_eq!(row_str(&sp_pos, 0), Some(""));
+
+        let sp_neg = eval_split_part(
+            &[mk_str("a,b,c"), mk_str(","), mk_i64(-big)],
+            &ctx,
+            &mut pol,
+        )
+        .unwrap();
+        assert_eq!(row_str(&sp_neg, 0), Some(""));
+    }
 }

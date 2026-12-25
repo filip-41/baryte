@@ -456,13 +456,6 @@ impl BigIntVal {
         }
     }
 
-    /// Returns `true` when this arbitrary-precision integer is zero.
-    #[inline]
-    #[must_use]
-    pub fn is_zero(&self) -> bool {
-        self.limbs.is_empty()
-    }
-
     /// Exact unary negation.
     #[must_use]
     pub fn negate(&self) -> Self {
@@ -470,12 +463,6 @@ impl BigIntVal {
             neg: !self.neg && !self.limbs.is_empty(),
             limbs: self.limbs.clone(),
         }
-    }
-
-    /// Exact arbitrary-precision signed subtraction (`self - other`).
-    #[must_use]
-    pub fn sub_exact(&self, other: &Self) -> Self {
-        self.add_exact(&other.negate())
     }
 
     /// Exact arbitrary-precision signed addition, enforcing `MAX_BIGINT_LIMBS`.

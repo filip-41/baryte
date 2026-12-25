@@ -8,8 +8,8 @@ mod edit;
 mod facts;
 mod format;
 mod layout;
-mod ns;
-mod parse;
+pub(crate) mod ns;
+pub(crate) mod parse;
 mod project;
 
 use alloc::borrow::Cow;
@@ -116,10 +116,9 @@ pub(crate) fn decode_xml_ref(bytes: &[u8]) -> Result<(char, usize), EditError> {
         b"apos" => '\'',
         b"quot" => '"',
         _ if body.starts_with(b"#") => {
-            let (digits, radix) = match body.strip_prefix(b"#x") {
-                Some(d) => (d, 16u32),
-                None => (&body[1..], 10u32),
-            };
+            let (digits, radix) = body
+                .strip_prefix(b"#x")
+                .map_or((&body[1..], 10u32), |d| (d, 16u32));
             if digits.is_empty() {
                 return Err(EditError::SyntaxError);
             }
@@ -144,7 +143,11 @@ pub(crate) fn decode_xml_ref(bytes: &[u8]) -> Result<(char, usize), EditError> {
     Ok((ch, semi + 1))
 }
 
-fn decode_xml_into(raw: &[u8], is_attr: bool, out: &mut Vec<u8>) -> Result<(), EditError> {
+pub(crate) fn decode_xml_into(
+    raw: &[u8],
+    is_attr: bool,
+    out: &mut Vec<u8>,
+) -> Result<(), EditError> {
     let (mut i, mut tmp) = (0, [0u8; 4]);
     while i < raw.len() {
         match raw[i] {
@@ -217,11 +220,7 @@ fn escape_xml_chars(s: &str, quote: Option<u8>, out: &mut Vec<u8>) -> Result<(),
             '\t' if quote.is_some() => Some(b"&#9;"),
             _ => None,
         };
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
-        } else {
-            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-        }
+        out.extend_from_slice(esc.unwrap_or_else(|| ch.encode_utf8(&mut buf).as_bytes()));
     }
     Ok(())
 }
@@ -262,33 +261,27 @@ fn tag_ident_token(tree: &CstTree, tag: NodeId) -> Option<TokenId> {
             .filter(|&t| tree.is_tok_kind(t, TokenKind::IDENT))
     })
 }
-
 pub(crate) fn element_open_name_token(tree: &CstTree, elem: NodeId) -> Option<TokenId> {
     tag_ident_token(tree, XmlElement::tag_node(tree, elem)?)
 }
-
 pub(crate) fn element_tag_name(tree: &CstTree, elem: NodeId) -> Option<&[u8]> {
     Some(tree.token_bytes(element_open_name_token(tree, elem)?))
 }
-
 pub(crate) fn element_close_tag(tree: &CstTree, elem: NodeId) -> Option<NodeId> {
     tree.children_of(elem).iter().rev().find_map(|c| {
         c.as_node()
             .filter(|&n| tree.is_kind(n, SyntaxKind::XML_CLOSE_TAG))
     })
 }
-
 pub(crate) fn element_close_name_token(tree: &CstTree, elem: NodeId) -> Option<TokenId> {
     tag_ident_token(tree, element_close_tag(tree, elem)?)
 }
-
 pub(crate) fn attr_name_bytes(tree: &CstTree, attr: NodeId) -> Option<&[u8]> {
     tree.is_kind(attr, SyntaxKind::XML_ATTR)
         .then(|| tree.first_token(attr))
         .flatten()
         .map(|t| tree.token_bytes(t))
 }
-
 pub(crate) fn attr_value_token(tree: &CstTree, attr: NodeId) -> Option<TokenId> {
     tree.is_kind(attr, SyntaxKind::XML_ATTR)
         .then(|| {
@@ -297,26 +290,22 @@ pub(crate) fn attr_value_token(tree: &CstTree, attr: NodeId) -> Option<TokenId> 
         })
         .flatten()
 }
-
 pub(crate) fn attr_raw_value_bytes(tree: &CstTree, attr: NodeId) -> Option<&[u8]> {
     let raw = tree.token_bytes(attr_value_token(tree, attr)?);
     (raw.len() >= 2 && matches!(raw[0], b'"' | b'\'') && raw[0] == raw[raw.len() - 1])
         .then(|| &raw[1..raw.len() - 1])
 }
-
 pub(crate) fn element_attrs(tree: &CstTree, elem: NodeId) -> Vec<NodeId> {
-    let Some(tag) = XmlElement::tag_node(tree, elem) else {
-        return Vec::new();
-    };
-    tree.children_of(tag)
-        .iter()
-        .filter_map(|c| {
-            c.as_node()
-                .filter(|&n| tree.is_kind(n, SyntaxKind::XML_ATTR))
-        })
-        .collect()
+    XmlElement::tag_node(tree, elem).map_or_else(Vec::new, |tag| {
+        tree.children_of(tag)
+            .iter()
+            .filter_map(|c| {
+                c.as_node()
+                    .filter(|&n| tree.is_kind(n, SyntaxKind::XML_ATTR))
+            })
+            .collect()
+    })
 }
-
 pub(crate) fn same_name_siblings(
     tree: &CstTree,
     elem: NodeId,
@@ -331,18 +320,14 @@ pub(crate) fn same_name_siblings(
         .collect();
     Some((parent, list))
 }
-
 pub(crate) fn element_depth(tree: &CstTree, mut elem: NodeId) -> usize {
     let mut depth = 0usize;
     while !elem.is_none() {
-        if tree.is_kind(elem, SyntaxKind::XML_ELEMENT) {
-            depth += 1;
-        }
+        depth += usize::from(tree.is_kind(elem, SyntaxKind::XML_ELEMENT));
         elem = tree.parent_of(elem);
     }
     depth
 }
-
 pub(crate) fn subtree_height(tree: &CstTree, elem: NodeId) -> usize {
     let (mut max_h, mut stack) = (0usize, vec![(elem, 1usize)]);
     while let Some((nid, h)) = stack.pop() {
@@ -351,7 +336,6 @@ pub(crate) fn subtree_height(tree: &CstTree, elem: NodeId) -> usize {
     }
     max_h
 }
-
 pub(crate) fn detect_indent_step(tree: &CstTree, elem: NodeId) -> Vec<u8> {
     detect_indent_step_in(
         tree,
@@ -360,22 +344,19 @@ pub(crate) fn detect_indent_step(tree: &CstTree, elem: NodeId) -> Vec<u8> {
         leading_indent_bytes,
     )
 }
-
 pub(crate) fn detect_child_indent(tree: &CstTree, elem: NodeId) -> Vec<u8> {
-    if let Some((_, first_child)) = XmlElement::child_elements(tree, elem).next() {
-        let ind = leading_indent_bytes(tree, first_child);
+    if let Some((_, first)) = XmlElement::child_elements(tree, elem).next() {
+        let ind = leading_indent_bytes(tree, first);
         if !ind.is_empty() {
             return ind;
         }
     }
-    if let Some(ci) = detect_indent(tree, elem) {
-        return ci;
-    }
-    let mut base = leading_indent_bytes(tree, elem);
-    base.extend_from_slice(&detect_indent_step(tree, elem));
-    base
+    detect_indent(tree, elem).unwrap_or_else(|| {
+        let mut base = leading_indent_bytes(tree, elem);
+        base.extend_from_slice(&detect_indent_step(tree, elem));
+        base
+    })
 }
-
 pub(crate) fn split_pi_token(raw: &[u8]) -> Option<(&[u8], &[u8])> {
     let inner = raw.strip_prefix(b"<?")?.strip_suffix(b"?>")?;
     let t_end = inner
@@ -389,15 +370,11 @@ pub(crate) fn split_pi_token(raw: &[u8]) -> Option<(&[u8], &[u8])> {
         .unwrap_or(rest.len());
     Some((&inner[..t_end], &rest[d_start..]))
 }
-
 pub(crate) fn resolve_element_node(tree: &CstTree, cid: ChildId) -> Result<NodeId, EditError> {
-    let nid = match (
-        cid.as_node(),
-        cid.as_token().and_then(|t| tree.find_token_parent(t)),
-    ) {
-        (Some(n), _) | (None, Some(n)) => n,
-        _ => return Err(EditError::InvalidTarget),
-    };
+    let nid = cid
+        .as_node()
+        .or_else(|| cid.as_token().and_then(|t| tree.find_token_parent(t)))
+        .ok_or(EditError::InvalidTarget)?;
     match tree.kind_of(nid).ok_or(EditError::InvalidTarget)? {
         SyntaxKind::XML_ELEMENT => Ok(nid),
         SyntaxKind::XML_OPEN_TAG | SyntaxKind::XML_EMPTY_TAG | SyntaxKind::XML_CLOSE_TAG => {

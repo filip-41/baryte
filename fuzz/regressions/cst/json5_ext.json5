@@ -1,0 +1,6 @@
+{
+  unquoted: 0x10,
+  single: 'hello',
+  list: [1, 2, 3,],
+  inf: Infinity,
+}

@@ -10,7 +10,7 @@ use crate::engine::stdlib::{
     parse_digits_i64, parse_strptime_tm,
 };
 
-use super::jq_builtins::{array_elements, err_val};
+use super::jq::{array_elements, err_val};
 use super::jq_math::handle_as_f64;
 use super::store::VmStore;
 use super::value::ValueHandle;

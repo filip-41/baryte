@@ -24,24 +24,10 @@ fn extract_lane<const BW: usize, const LANE: usize>(src: &[u8]) -> u32 {
     let mask = (1u32 << BW) - 1;
     let block_bytes = BW * 4;
     if byte_idx + 8 <= block_bytes {
-        let w = u64::from_le_bytes([
-            src[byte_idx],
-            src[byte_idx + 1],
-            src[byte_idx + 2],
-            src[byte_idx + 3],
-            src[byte_idx + 4],
-            src[byte_idx + 5],
-            src[byte_idx + 6],
-            src[byte_idx + 7],
-        ]);
+        let w = u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap());
         ((w >> bit_off) as u32) & mask
     } else if byte_idx + 4 <= block_bytes && bit_off + BW <= 32 {
-        let w = u32::from_le_bytes([
-            src[byte_idx],
-            src[byte_idx + 1],
-            src[byte_idx + 2],
-            src[byte_idx + 3],
-        ]);
+        let w = u32::from_le_bytes(src[byte_idx..byte_idx + 4].try_into().unwrap());
         (w >> bit_off) & mask
     } else {
         let mut tmp = [0u8; 8];
@@ -70,6 +56,22 @@ fn unpack32_const<const BW: usize>(src: &[u8], out: &mut [u32; 32]) {
     );
 }
 
+macro_rules! dispatch_unpack32 {
+    ($bw:expr, $src:expr, $out:expr; $($w:literal),+ $(,)?) => {
+        match $bw {
+            0 => *$out = [0; 32],
+            $($w => unpack32_const::<$w>($src, $out),)+
+            32 => {
+                let (chunks, _) = $src.as_chunks::<4>();
+                for (dst, &chunk) in $out.iter_mut().zip(chunks) {
+                    *dst = u32::from_le_bytes(chunk);
+                }
+            }
+            _ => unreachable!("bit_width > 32"),
+        }
+    };
+}
+
 /// Unpacks 32 LSB-packed `bit_width`-bit unsigned integers (`bit_width <= 32`) from `src` into
 /// `out`.
 ///
@@ -79,47 +81,11 @@ fn unpack32_const<const BW: usize>(src: &[u8], out: &mut [u32; 32]) {
 pub(crate) fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
     debug_assert!(bit_width <= 32);
     debug_assert!(src.len() >= (bit_width as usize) * 4);
-    match bit_width {
-        0 => *out = [0; 32],
-        1 => unpack32_const::<1>(src, out),
-        2 => unpack32_const::<2>(src, out),
-        3 => unpack32_const::<3>(src, out),
-        4 => unpack32_const::<4>(src, out),
-        5 => unpack32_const::<5>(src, out),
-        6 => unpack32_const::<6>(src, out),
-        7 => unpack32_const::<7>(src, out),
-        8 => unpack32_const::<8>(src, out),
-        9 => unpack32_const::<9>(src, out),
-        10 => unpack32_const::<10>(src, out),
-        11 => unpack32_const::<11>(src, out),
-        12 => unpack32_const::<12>(src, out),
-        13 => unpack32_const::<13>(src, out),
-        14 => unpack32_const::<14>(src, out),
-        15 => unpack32_const::<15>(src, out),
-        16 => unpack32_const::<16>(src, out),
-        17 => unpack32_const::<17>(src, out),
-        18 => unpack32_const::<18>(src, out),
-        19 => unpack32_const::<19>(src, out),
-        20 => unpack32_const::<20>(src, out),
-        21 => unpack32_const::<21>(src, out),
-        22 => unpack32_const::<22>(src, out),
-        23 => unpack32_const::<23>(src, out),
-        24 => unpack32_const::<24>(src, out),
-        25 => unpack32_const::<25>(src, out),
-        26 => unpack32_const::<26>(src, out),
-        27 => unpack32_const::<27>(src, out),
-        28 => unpack32_const::<28>(src, out),
-        29 => unpack32_const::<29>(src, out),
-        30 => unpack32_const::<30>(src, out),
-        31 => unpack32_const::<31>(src, out),
-        32 => {
-            let (chunks, _) = src.as_chunks::<4>();
-            for (dst, &chunk) in out.iter_mut().zip(chunks) {
-                *dst = u32::from_le_bytes(chunk);
-            }
-        }
-        _ => unreachable!("bit_width > 32"),
-    }
+    dispatch_unpack32!(
+        bit_width, src, out;
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+    );
 }
 
 /// Unpacks 32 `bit_width`-bit unsigned integers (`bit_width <= 64`) into `out`.
@@ -206,6 +172,24 @@ impl<'a> RleDecoder<'a> {
         })
     }
 
+    #[inline]
+    const fn set_repeat(&mut self, value: u32, rem: usize) {
+        self.run = if rem == 0 {
+            RleRun::Empty
+        } else {
+            RleRun::Repeat { value, rem }
+        };
+    }
+
+    #[inline]
+    const fn set_bitpacked(&mut self, rem_groups: usize) {
+        self.run = if rem_groups == 0 {
+            RleRun::Empty
+        } else {
+            RleRun::BitPacked { rem_groups }
+        };
+    }
+
     fn load_next_run(&mut self) -> Result<(), ParquetError> {
         let header = read_uleb128_u64(self.data, &mut self.pos)?;
         let header_u32 =
@@ -229,11 +213,7 @@ impl<'a> RleDecoder<'a> {
             if self.bit_width < 32 {
                 value &= (1u32 << self.bit_width) - 1;
             }
-            self.run = if count == 0 {
-                RleRun::Empty
-            } else {
-                RleRun::Repeat { value, rem: count }
-            };
+            self.set_repeat(value, count);
         } else {
             let groups = (header_u32 >> 1) as usize;
             let needed = groups
@@ -246,53 +226,39 @@ impl<'a> RleDecoder<'a> {
             {
                 return Err(ParquetError::Corrupt("truncated RLE bit-packed run"));
             }
-            self.run = if groups == 0 {
-                RleRun::Empty
-            } else {
-                RleRun::BitPacked { rem_groups: groups }
-            };
+            self.set_bitpacked(groups);
         }
         Ok(())
     }
 
     fn refill_bitpacked_buf(&mut self, rem_groups: usize) {
         let bw = usize::from(self.bit_width);
-        if rem_groups >= 4 {
+        let (take_groups, bytes) = if rem_groups >= 4 {
             let bytes = bw * 4;
             unpack32_u32(
                 &self.data[self.pos..self.pos + bytes],
                 self.bit_width,
                 &mut self.buf,
             );
-            self.pos += bytes;
-            self.buf_pos = 0;
-            self.buf_len = 32;
-            let left = rem_groups - 4;
-            self.run = if left == 0 {
-                RleRun::Empty
-            } else {
-                RleRun::BitPacked { rem_groups: left }
-            };
+            (4, bytes)
         } else {
             // 1..=3 trailing groups (8, 16, or 24 values): pad into a 128 B stack buffer.
             let bytes = rem_groups * bw;
             let mut pad = [0u8; 128];
             pad[..bytes].copy_from_slice(&self.data[self.pos..self.pos + bytes]);
             unpack32_u32(&pad[..bw * 4], self.bit_width, &mut self.buf);
-            self.pos += bytes;
-            self.buf_pos = 0;
-            self.buf_len = rem_groups * 8;
-            self.run = RleRun::Empty;
-        }
+            (rem_groups, bytes)
+        };
+        self.pos += bytes;
+        self.buf_pos = 0;
+        self.buf_len = take_groups * 8;
+        self.set_bitpacked(rem_groups - take_groups);
     }
 
     /// If a single RLE repeat run covers all `n` requested values, consumes `n` and returns
     /// `Some(value)` so callers can take the `Constant` / all-valid / all-null fast path.
     pub(crate) fn try_take_constant(&mut self, n: usize) -> Result<Option<u32>, ParquetError> {
-        if n == 0 {
-            return Ok(Some(0));
-        }
-        if self.bit_width == 0 {
+        if n == 0 || self.bit_width == 0 {
             return Ok(Some(0));
         }
         if self.buf_pos < self.buf_len {
@@ -307,14 +273,7 @@ impl<'a> RleDecoder<'a> {
         if let RleRun::Repeat { value, rem } = self.run
             && rem >= n
         {
-            self.run = if rem == n {
-                RleRun::Empty
-            } else {
-                RleRun::Repeat {
-                    value,
-                    rem: rem - n,
-                }
-            };
+            self.set_repeat(value, rem - n);
             return Ok(Some(value));
         }
         Ok(None)
@@ -343,14 +302,7 @@ impl<'a> RleDecoder<'a> {
                     let take = rem.min(total - out_idx);
                     dst[out_idx..out_idx + take].fill(value);
                     out_idx += take;
-                    self.run = if rem == take {
-                        RleRun::Empty
-                    } else {
-                        RleRun::Repeat {
-                            value,
-                            rem: rem - take,
-                        }
-                    };
+                    self.set_repeat(value, rem - take);
                 }
                 RleRun::BitPacked { rem_groups } => {
                     let need = total - out_idx;
@@ -369,12 +321,7 @@ impl<'a> RleDecoder<'a> {
                             self.pos += bw * 4;
                             out_idx += 32;
                         }
-                        let left = rem_groups - full_32 * 4;
-                        self.run = if left == 0 {
-                            RleRun::Empty
-                        } else {
-                            RleRun::BitPacked { rem_groups: left }
-                        };
+                        self.set_bitpacked(rem_groups - full_32 * 4);
                     } else {
                         self.refill_bitpacked_buf(rem_groups);
                     }
@@ -397,6 +344,30 @@ pub(crate) fn decode_be_decimal_i128(bytes: &[u8]) -> Result<i128, ParquetError>
     let mut buf = [sign_byte; 16];
     buf[16 - bytes.len()..].copy_from_slice(bytes);
     Ok(i128::from_be_bytes(buf))
+}
+
+#[inline(always)]
+fn push_string_view(
+    bytes: &[u8],
+    start_in_buf: usize,
+    buf_idx: u32,
+    check_utf8: bool,
+    utf8_err: &'static str,
+    out: &mut Vec<StringView>,
+) -> Result<(), ParquetError> {
+    if check_utf8 && !crate::kern::utf8::validate_utf8(bytes) {
+        return Err(ParquetError::Corrupt(utf8_err));
+    }
+    if let Some(inline) = StringView::try_new_inline(bytes) {
+        out.push(inline);
+    } else {
+        let off_u32 = u32::try_from(start_in_buf)
+            .map_err(|_| ParquetError::Corrupt("StringView offset exceeds u32"))?;
+        let sv = StringView::try_new_outline(bytes, buf_idx, off_u32)
+            .ok_or(ParquetError::Corrupt("StringView exceeds i32::MAX limit"))?;
+        out.push(sv);
+    }
+    Ok(())
 }
 
 /// Cursor over a Parquet `PLAIN`-encoded value stream.
@@ -437,66 +408,59 @@ impl<'a> PlainDecoder<'a> {
         Ok(slice)
     }
 
+    #[inline]
+    fn take_u32_le(&mut self) -> Result<usize, ParquetError> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()) as usize)
+    }
+
+    fn advance_bool_bits(
+        &mut self,
+        n: usize,
+        err: &'static str,
+    ) -> Result<(usize, usize), ParquetError> {
+        let start = self.bit_pos;
+        let end = start.checked_add(n).ok_or(ParquetError::Corrupt(err))?;
+        if end.div_ceil(8) > self.data.len() {
+            return Err(ParquetError::Corrupt(err));
+        }
+        self.bit_pos = end;
+        Ok((start, end))
+    }
+
     pub(crate) fn read_bools(&mut self, n: usize, out: &mut Vec<u8>) -> Result<(), ParquetError> {
-        let end_bit = self
-            .bit_pos
-            .checked_add(n)
-            .ok_or(ParquetError::Corrupt("PLAIN boolean bit overflow"))?;
-        if end_bit.div_ceil(8) > self.data.len() {
-            return Err(ParquetError::Corrupt("truncated PLAIN boolean values"));
-        }
+        let (start, end) = self.advance_bool_bits(n, "truncated PLAIN boolean values")?;
         out.reserve(n);
-        for b in self.bit_pos..end_bit {
-            out.push((self.data[b >> 3] >> (b & 7)) & 1);
-        }
-        self.bit_pos = end_bit;
+        out.extend((start..end).map(|b| (self.data[b >> 3] >> (b & 7)) & 1));
         Ok(())
     }
 
     pub(crate) fn skip_bools(&mut self, n: usize) -> Result<(), ParquetError> {
-        let end_bit = self
-            .bit_pos
-            .checked_add(n)
-            .ok_or(ParquetError::Corrupt("PLAIN boolean skip overflow"))?;
-        if end_bit.div_ceil(8) > self.data.len() {
-            return Err(ParquetError::Corrupt("truncated PLAIN boolean skip"));
-        }
-        self.bit_pos = end_bit;
+        let _ = self.advance_bool_bits(n, "truncated PLAIN boolean skip")?;
         Ok(())
     }
 
-    pub(crate) fn read_i32(&mut self, n: usize, out: &mut Vec<i32>) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(4)
-                .ok_or(ParquetError::Corrupt("PLAIN i32 length overflow"))?,
-        )?;
-        out.reserve(n);
-        let (chunks, _) = bytes.as_chunks::<4>();
-        for &chunk in chunks {
-            out.push(i32::from_le_bytes(chunk));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_u32_as_i64(
+    #[inline(always)]
+    pub(crate) fn read_fixed<const W: usize, T>(
         &mut self,
         n: usize,
-        out: &mut Vec<i64>,
+        out: &mut Vec<T>,
+        err: &'static str,
+        f: impl Fn([u8; W]) -> T,
     ) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(4)
-                .ok_or(ParquetError::Corrupt("PLAIN u32 length overflow"))?,
-        )?;
+        let bytes = self.take(n.checked_mul(W).ok_or(ParquetError::Corrupt(err))?)?;
         out.reserve(n);
-        let (chunks, _) = bytes.as_chunks::<4>();
+        let (chunks, _) = bytes.as_chunks::<W>();
         for &chunk in chunks {
-            let v = u32::from_le_bytes(chunk);
-            out.push(i64::from(v));
+            out.push(f(chunk));
         }
         Ok(())
     }
 
-    pub(crate) fn read_i64(&mut self, n: usize, out: &mut Vec<i64>) -> Result<(), ParquetError> {
+    pub(crate) fn read_i64_as_i32(
+        &mut self,
+        n: usize,
+        out: &mut Vec<i32>,
+    ) -> Result<(), ParquetError> {
         let bytes = self.take(
             n.checked_mul(8)
                 .ok_or(ParquetError::Corrupt("PLAIN i64 length overflow"))?,
@@ -504,107 +468,38 @@ impl<'a> PlainDecoder<'a> {
         out.reserve(n);
         let (chunks, _) = bytes.as_chunks::<8>();
         for &chunk in chunks {
-            out.push(i64::from_le_bytes(chunk));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_u64(&mut self, n: usize, out: &mut Vec<u64>) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(8)
-                .ok_or(ParquetError::Corrupt("PLAIN u64 length overflow"))?,
-        )?;
-        out.reserve(n);
-        let (chunks, _) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            out.push(u64::from_le_bytes(chunk));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_f32_as_f64(
-        &mut self,
-        n: usize,
-        out: &mut Vec<f64>,
-    ) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(4)
-                .ok_or(ParquetError::Corrupt("PLAIN f32 length overflow"))?,
-        )?;
-        out.reserve(n);
-        let (chunks, _) = bytes.as_chunks::<4>();
-        for &chunk in chunks {
-            out.push(f64::from(f32::from_le_bytes(chunk)));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_f64(&mut self, n: usize, out: &mut Vec<f64>) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(8)
-                .ok_or(ParquetError::Corrupt("PLAIN f64 length overflow"))?,
-        )?;
-        out.reserve(n);
-        let (chunks, _) = bytes.as_chunks::<8>();
-        for &chunk in chunks {
-            out.push(f64::from_le_bytes(chunk));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_fixed_decimal_i32(
-        &mut self,
-        n: usize,
-        type_len: usize,
-        out: &mut Vec<i32>,
-    ) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(type_len)
-                .ok_or(ParquetError::Corrupt("PLAIN decimal length overflow"))?,
-        )?;
-        out.reserve(n);
-        for chunk in bytes.chunks_exact(type_len) {
-            let v = decode_be_decimal_i128(chunk)?;
-            let narrow =
-                i32::try_from(v).map_err(|_| ParquetError::Corrupt("decimal overflows i32"))?;
+            let narrow = i32::try_from(i64::from_le_bytes(chunk))
+                .map_err(|_| ParquetError::Corrupt("decimal overflows i32"))?;
             out.push(narrow);
         }
         Ok(())
     }
 
-    pub(crate) fn read_fixed_decimal_i64(
+    #[inline(always)]
+    pub(crate) fn read_decimal<T>(
         &mut self,
         n: usize,
-        type_len: usize,
-        out: &mut Vec<i64>,
+        fixed_len: Option<usize>,
+        out: &mut Vec<T>,
+        err: &'static str,
+        conv: impl Fn(i128) -> Option<T>,
     ) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(type_len)
-                .ok_or(ParquetError::Corrupt("PLAIN decimal length overflow"))?,
-        )?;
         out.reserve(n);
-        for chunk in bytes.chunks_exact(type_len) {
-            let v = decode_be_decimal_i128(chunk)?;
-            let narrow =
-                i64::try_from(v).map_err(|_| ParquetError::Corrupt("decimal overflows i64"))?;
-            out.push(narrow);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn read_fixed_decimal_i128(
-        &mut self,
-        n: usize,
-        type_len: usize,
-        out: &mut Vec<i128>,
-    ) -> Result<(), ParquetError> {
-        let bytes = self.take(
-            n.checked_mul(type_len)
-                .ok_or(ParquetError::Corrupt("PLAIN decimal length overflow"))?,
-        )?;
-        out.reserve(n);
-        for chunk in bytes.chunks_exact(type_len) {
-            out.push(decode_be_decimal_i128(chunk)?);
+        if let Some(tl) = fixed_len {
+            let bytes = self.take(
+                n.checked_mul(tl)
+                    .ok_or(ParquetError::Corrupt("PLAIN decimal length overflow"))?,
+            )?;
+            for chunk in bytes.chunks_exact(tl) {
+                let v = decode_be_decimal_i128(chunk)?;
+                out.push(conv(v).ok_or(ParquetError::Corrupt(err))?);
+            }
+        } else {
+            for _ in 0..n {
+                let len = self.take_u32_le()?;
+                let v = decode_be_decimal_i128(self.take(len)?)?;
+                out.push(conv(v).ok_or(ParquetError::Corrupt(err))?);
+            }
         }
         Ok(())
     }
@@ -617,91 +512,44 @@ impl<'a> PlainDecoder<'a> {
         Ok(())
     }
 
-    /// Reads `n` `PLAIN` `BYTE_ARRAY` values into `out` as zero-copy [`StringView`]s referencing
-    /// `buf_idx` at `base_offset + self.pos`. Returns `true` if any out-of-line view was emitted.
-    /// When `check_utf8` is `true`, validates every value with SIMD [`crate::kern::utf8::validate_utf8`].
-    pub(crate) fn read_byte_array_views(
+    /// Reads `n` `PLAIN` `BYTE_ARRAY` (`fixed_len == None`) or `FIXED_LEN_BYTE_ARRAY`
+    /// (`fixed_len == Some(len)`) values as zero-copy [`StringView`]s referencing `buf_idx`.
+    #[inline(always)]
+    pub(crate) fn read_views(
         &mut self,
         n: usize,
+        fixed_len: Option<usize>,
         base_offset: usize,
         buf_idx: u32,
         check_utf8: bool,
         out: &mut Vec<StringView>,
-    ) -> Result<bool, ParquetError> {
+    ) -> Result<(), ParquetError> {
+        let utf8_err = if fixed_len.is_some() {
+            "invalid UTF-8 in Parquet FIXED_LEN_BYTE_ARRAY column"
+        } else {
+            "invalid UTF-8 in Parquet BYTE_ARRAY column"
+        };
         out.reserve(n);
-        let mut used_buf = false;
         for _ in 0..n {
-            let len_bytes = self.take(4)?;
-            let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
-                as usize;
+            let len = match fixed_len {
+                Some(l) => l,
+                None => self.take_u32_le()?,
+            };
             let start_in_buf = base_offset
                 .checked_add(self.pos)
                 .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
             let bytes = self.take(len)?;
-            if check_utf8 && !crate::kern::utf8::validate_utf8(bytes) {
-                return Err(ParquetError::Corrupt(
-                    "invalid UTF-8 in Parquet BYTE_ARRAY column",
-                ));
-            }
-            if let Some(inline) = StringView::try_new_inline(bytes) {
-                out.push(inline);
-            } else {
-                let off_u32 = u32::try_from(start_in_buf)
-                    .map_err(|_| ParquetError::Corrupt("StringView offset exceeds u32"))?;
-                let sv = StringView::try_new_outline(bytes, buf_idx, off_u32)
-                    .ok_or(ParquetError::Corrupt("StringView exceeds i32::MAX limit"))?;
-                out.push(sv);
-                used_buf = true;
-            }
-        }
-        Ok(used_buf)
-    }
-
-    pub(crate) fn skip_byte_arrays(&mut self, n: usize) -> Result<(), ParquetError> {
-        for _ in 0..n {
-            let len_bytes = self.take(4)?;
-            let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])
-                as usize;
-            let _ = self.take(len)?;
+            push_string_view(bytes, start_in_buf, buf_idx, check_utf8, utf8_err, out)?;
         }
         Ok(())
     }
 
-    pub(crate) fn read_fixed_len_views(
-        &mut self,
-        n: usize,
-        type_len: usize,
-        base_offset: usize,
-        buf_idx: u32,
-        check_utf8: bool,
-        out: &mut Vec<StringView>,
-    ) -> Result<bool, ParquetError> {
-        out.reserve(n);
-        let mut used_buf = false;
+    pub(crate) fn skip_byte_arrays(&mut self, n: usize) -> Result<(), ParquetError> {
         for _ in 0..n {
-            let start_in_buf = base_offset
-                .checked_add(self.pos)
-                .ok_or(ParquetError::Corrupt(
-                    "FIXED_LEN_BYTE_ARRAY offset overflow",
-                ))?;
-            let bytes = self.take(type_len)?;
-            if check_utf8 && !crate::kern::utf8::validate_utf8(bytes) {
-                return Err(ParquetError::Corrupt(
-                    "invalid UTF-8 in Parquet FIXED_LEN_BYTE_ARRAY column",
-                ));
-            }
-            if let Some(inline) = StringView::try_new_inline(bytes) {
-                out.push(inline);
-            } else {
-                let off_u32 = u32::try_from(start_in_buf)
-                    .map_err(|_| ParquetError::Corrupt("StringView offset exceeds u32"))?;
-                let sv = StringView::try_new_outline(bytes, buf_idx, off_u32)
-                    .ok_or(ParquetError::Corrupt("StringView exceeds i32::MAX limit"))?;
-                out.push(sv);
-                used_buf = true;
-            }
+            let len = self.take_u32_le()?;
+            let _ = self.take(len)?;
         }
-        Ok(used_buf)
+        Ok(())
     }
 }
 
@@ -753,33 +601,17 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
                 "DELTA_BINARY_PACKED values_per_miniblock must be multiple of 32",
             ));
         }
-        if total_values == 0 {
-            return Ok(Self {
-                data,
-                pos,
-                miniblocks_per_block,
-                values_per_miniblock,
-                remaining_values: 0,
-                first_emitted: true,
-                cur_value: first_value,
-                min_delta: 0,
-                bit_widths: Vec::new(),
-                cur_miniblock: miniblocks_per_block,
-                miniblock_rem: 0,
-                delta_buf: [0; 32],
-                delta_pos: 0,
-                delta_len: 0,
-            });
-        }
-        if miniblocks_per_block > data.len() {
-            return Err(ParquetError::Corrupt(
-                "DELTA_BINARY_PACKED miniblock count exceeds input",
-            ));
-        }
         let mut bit_widths = Vec::new();
-        bit_widths
-            .try_reserve_exact(miniblocks_per_block)
-            .map_err(|_| ParquetError::OutOfMemory)?;
+        if total_values > 1 {
+            if miniblocks_per_block > data.len() {
+                return Err(ParquetError::Corrupt(
+                    "DELTA_BINARY_PACKED miniblock count exceeds input",
+                ));
+            }
+            bit_widths
+                .try_reserve_exact(miniblocks_per_block)
+                .map_err(|_| ParquetError::OutOfMemory)?;
+        }
 
         Ok(Self {
             data,
@@ -787,16 +619,27 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
             miniblocks_per_block,
             values_per_miniblock,
             remaining_values: total_values,
-            first_emitted: false,
+            first_emitted: total_values == 0,
             cur_value: first_value,
             min_delta: 0,
             bit_widths,
-            cur_miniblock: miniblocks_per_block, // forces first block header read
+            cur_miniblock: miniblocks_per_block,
             miniblock_rem: 0,
             delta_buf: [0; 32],
             delta_pos: 0,
             delta_len: 0,
         })
+    }
+
+    #[inline]
+    fn take(&mut self, n: usize, err: &'static str) -> Result<&'a [u8], ParquetError> {
+        let end = self.pos.checked_add(n).ok_or(ParquetError::Corrupt(err))?;
+        let slice = self
+            .data
+            .get(self.pos..end)
+            .ok_or(ParquetError::Corrupt(err))?;
+        self.pos = end;
+        Ok(slice)
     }
 
     /// Returns total encoded values remaining in this stream.
@@ -814,16 +657,10 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
 
     fn start_next_block(&mut self) -> Result<(), ParquetError> {
         self.min_delta = read_zigzag_i64(self.data, &mut self.pos)?;
-        let end = self
-            .pos
-            .checked_add(self.miniblocks_per_block)
-            .ok_or(ParquetError::Corrupt(
-                "DELTA_BINARY_PACKED bit_widths overflow",
-            ))?;
-        let bw_slice = self.data.get(self.pos..end).ok_or(ParquetError::Corrupt(
+        let bw_slice = self.take(
+            self.miniblocks_per_block,
             "truncated DELTA_BINARY_PACKED bit_widths",
-        ))?;
-        self.pos = end;
+        )?;
         self.bit_widths.clear();
         self.bit_widths.extend_from_slice(bw_slice);
         self.cur_miniblock = 0;
@@ -845,18 +682,12 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
                 "DELTA_BINARY_PACKED bit width exceeds 64",
             ));
         }
-        let bytes = usize::from(bw) * 4;
-        let end = self
-            .pos
-            .checked_add(bytes)
-            .ok_or(ParquetError::Corrupt("DELTA_BINARY_PACKED slice overflow"))?;
-        let slice = self.data.get(self.pos..end).ok_or(ParquetError::Corrupt(
+        let slice = self.take(
+            usize::from(bw) * 4,
             "truncated DELTA_BINARY_PACKED miniblock",
-        ))?;
-        self.pos = end;
+        )?;
         unpack32_u64(slice, bw, &mut self.delta_buf);
-        self.delta_pos = 0;
-        self.delta_len = 32;
+        (self.delta_pos, self.delta_len) = (0, 32);
         self.miniblock_rem -= 32;
         if self.miniblock_rem == 0 {
             self.cur_miniblock += 1;
@@ -874,19 +705,10 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
                     "DELTA_BINARY_PACKED invalid padding bw",
                 ));
             }
-            let pad_bytes = (self.miniblock_rem / 32) * usize::from(bw) * 4;
-            let end = self
-                .pos
-                .checked_add(pad_bytes)
-                .ok_or(ParquetError::Corrupt(
-                    "DELTA_BINARY_PACKED padding overflow",
-                ))?;
-            if end > self.data.len() {
-                return Err(ParquetError::Corrupt(
-                    "truncated DELTA_BINARY_PACKED padding",
-                ));
-            }
-            self.pos = end;
+            let _ = self.take(
+                (self.miniblock_rem / 32) * usize::from(bw) * 4,
+                "truncated DELTA_BINARY_PACKED padding",
+            )?;
             self.miniblock_rem = 0;
             self.cur_miniblock += 1;
         }
@@ -982,16 +804,12 @@ impl DeltaLengthByteArrayState {
             lengths.push(len_u32);
         }
         let byte_offset = values_start + len_dec.consumed_bytes();
-        let Some(data_end) = byte_offset.checked_add(total_bytes) else {
-            return Err(ParquetError::Corrupt(
+        let data_end = byte_offset
+            .checked_add(total_bytes)
+            .filter(|&e| e <= page_buf.len())
+            .ok_or(ParquetError::Corrupt(
                 "DELTA_LENGTH_BYTE_ARRAY bytes truncated",
-            ));
-        };
-        if data_end > page_buf.len() {
-            return Err(ParquetError::Corrupt(
-                "DELTA_LENGTH_BYTE_ARRAY bytes truncated",
-            ));
-        }
+            ))?;
         // Pure-ASCII contiguous payloads guarantee every sub-slice is valid UTF-8 without per-cell
         // validation; non-ASCII UTF-8 pages validate each value individually to catch split chars.
         let needs_utf8_check = check_utf8 && !page_buf[byte_offset..data_end].is_ascii();
@@ -1009,36 +827,27 @@ impl DeltaLengthByteArrayState {
         page_buf: &[u8],
         buf_idx: u32,
         out: &mut Vec<StringView>,
-    ) -> Result<bool, ParquetError> {
+    ) -> Result<(), ParquetError> {
         if self.idx + n > self.lengths.len() {
             return Err(ParquetError::Corrupt("DELTA_LENGTH_BYTE_ARRAY exhausted"));
         }
         out.reserve(n);
-        let mut used_buf = false;
         for _ in 0..n {
             let len = self.lengths[self.idx] as usize;
             self.idx += 1;
             let start = self.byte_offset;
             let end = start + len;
             self.byte_offset = end;
-            let slice = &page_buf[start..end];
-            if self.needs_utf8_check && !crate::kern::utf8::validate_utf8(slice) {
-                return Err(ParquetError::Corrupt(
-                    "invalid UTF-8 in Parquet DELTA_LENGTH_BYTE_ARRAY column",
-                ));
-            }
-            if let Some(inline) = StringView::try_new_inline(slice) {
-                out.push(inline);
-            } else {
-                let off_u32 = u32::try_from(start)
-                    .map_err(|_| ParquetError::Corrupt("StringView offset exceeds u32"))?;
-                let sv = StringView::try_new_outline(slice, buf_idx, off_u32)
-                    .ok_or(ParquetError::Corrupt("StringView exceeds i32::MAX"))?;
-                out.push(sv);
-                used_buf = true;
-            }
+            push_string_view(
+                &page_buf[start..end],
+                start,
+                buf_idx,
+                self.needs_utf8_check,
+                "invalid UTF-8 in Parquet DELTA_LENGTH_BYTE_ARRAY column",
+                out,
+            )?;
         }
-        Ok(used_buf)
+        Ok(())
     }
 
     pub(crate) fn skip(&mut self, n: usize) -> Result<(), ParquetError> {

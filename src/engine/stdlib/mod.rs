@@ -1,6 +1,19 @@
 //! Single shared `no_std + alloc` scalar standard library serving SQL, `jq`, and `sq`
 //! through a flat function-pointer dispatch table ([`STDLIB_TABLE`]).
 
+/// Generates uniform [`BuiltinFn`] wrappers forwarding `(args, ctx, policy)` to a helper.
+macro_rules! builtin_fns {
+    ($vis:vis $helper:path; $($name:ident => ($($arg:expr),* $(,)?)),* $(,)?) => {
+        $($vis fn $name(
+            a: &[ColumnVector<'_>],
+            c: &EvalContext<'_>,
+            p: &mut ErrorPolicy<'_>,
+        ) -> Result<ColumnVector<'static>, EngineError> {
+            $helper(a, c, p, $($arg),*)
+        })*
+    };
+}
+
 mod datetime;
 mod encoding;
 mod math;
@@ -20,10 +33,9 @@ use crate::model::columnar::{
 };
 
 use super::EngineError;
-use super::eval_ops::{cmp_scalars, extract_col_f64, extract_col_i64, scalar_logical_type};
+use super::eval_ops::{cmp_scalars, extract_col_f64, extract_col_i64};
 use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode};
 use super::row_store::{append_arena_view, flush_arena_chunk};
-use super::unwrap_dict_type;
 
 pub(crate) use datetime::{
     CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, format_strftime_tm,
@@ -41,7 +53,7 @@ pub use string::{match_like, match_similar_to};
 
 #[cfg(feature = "ops-query")]
 pub(crate) fn scalar_type_of(v: &ScalarValue) -> LogicalType {
-    scalar_logical_type(v)
+    v.logical_type()
 }
 
 /// Transient evaluation context passed to every batch built-in kernel.
@@ -203,6 +215,19 @@ pub fn dispatch_builtin(
     (entry.eval)(args, ctx, policy)
 }
 
+#[inline]
+pub(super) const fn is_signed_int(ty: &LogicalType) -> bool {
+    matches!(ty, LogicalType::Int32 | LogicalType::Int64)
+}
+
+#[inline]
+const fn is_num_int(ty: &LogicalType) -> bool {
+    matches!(
+        ty,
+        LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
+    )
+}
+
 /// Infers the output [`LogicalType`] of a [`BuiltinId`] call from its argument types.
 pub fn infer_builtin_type(
     builtin: BuiltinId,
@@ -218,19 +243,18 @@ pub fn infer_builtin_type(
         return Ok(fixed);
     }
     Ok(match builtin {
-        BuiltinId::Abs | BuiltinId::NullIf => unwrap_dict_type(&arg_types[0]),
-        BuiltinId::Sign => match unwrap_dict_type(&arg_types[0]) {
-            LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => LogicalType::Int64,
-            _ => LogicalType::Float64,
-        },
+        BuiltinId::Abs | BuiltinId::NullIf => arg_types[0].unwrap_dict().clone(),
+        BuiltinId::Sign => {
+            if is_num_int(arg_types[0].unwrap_dict()) {
+                LogicalType::Int64
+            } else {
+                LogicalType::Float64
+            }
+        }
         BuiltinId::Mod => {
-            if matches!(
-                unwrap_dict_type(&arg_types[0]),
-                LogicalType::Int32 | LogicalType::Int64
-            ) && matches!(
-                unwrap_dict_type(&arg_types[1]),
-                LogicalType::Int32 | LogicalType::Int64
-            ) {
+            if is_signed_int(arg_types[0].unwrap_dict())
+                && is_signed_int(arg_types[1].unwrap_dict())
+            {
                 LogicalType::Int64
             } else {
                 LogicalType::Float64
@@ -261,7 +285,7 @@ pub fn infer_builtin_type(
                 BuiltinId::DateAdd if arg_types.len() == 3 => 2,
                 _ => 0,
             };
-            let is_date = unwrap_dict_type(&arg_types[idx]) == LogicalType::Date32;
+            let is_date = arg_types[idx].unwrap_dict() == &LogicalType::Date32;
             let has_subday = matches!(builtin, BuiltinId::IntervalAdd | BuiltinId::IntervalSub)
                 && arg_ids
                     .get(1)
@@ -284,34 +308,27 @@ pub fn infer_builtin_type(
 }
 
 pub(crate) fn common_type(types: &[LogicalType]) -> LogicalType {
+    use LogicalType as T;
     let mut acc: Option<LogicalType> = None;
     for raw in types {
-        let ty = unwrap_dict_type(raw);
-        if matches!(ty, LogicalType::Null) {
+        let ty = raw.unwrap_dict();
+        if matches!(ty, T::Null) {
             continue;
         }
-        acc = match acc {
-            None => Some(ty),
-            Some(prev) if prev == ty => Some(prev),
-            Some(LogicalType::Int32) if ty == LogicalType::Int64 => Some(LogicalType::Int64),
-            Some(LogicalType::Int64) if ty == LogicalType::Int32 => Some(LogicalType::Int64),
-            Some(LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64)
-                if ty == LogicalType::Float64 =>
+        acc = Some(match acc {
+            None => ty.clone(),
+            Some(prev) if &prev == ty => prev,
+            Some(T::Int32) if *ty == T::Int64 => T::Int64,
+            Some(T::Int64) if *ty == T::Int32 => T::Int64,
+            Some(ref p)
+                if (*p == T::Float64 && is_num_int(ty)) || (is_num_int(p) && *ty == T::Float64) =>
             {
-                Some(LogicalType::Float64)
+                T::Float64
             }
-            Some(LogicalType::Float64)
-                if matches!(
-                    ty,
-                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64
-                ) =>
-            {
-                Some(LogicalType::Float64)
-            }
-            Some(_) => return LogicalType::Variant,
-        };
+            Some(_) => return T::Variant,
+        });
     }
-    acc.unwrap_or(LogicalType::Null)
+    acc.unwrap_or(T::Null)
 }
 
 #[inline]
@@ -425,10 +442,16 @@ pub(crate) fn row_f64(col: &ColumnVector<'_>, row: usize) -> Option<f64> {
 }
 
 #[inline]
+fn f64_to_i64_checked(f: f64) -> Option<i64> {
+    // `i64::MAX as f64` rounds up to 2^63 (9_223_372_036_854_775_808.0), so strict `<` excludes it.
+    (f.is_finite() && f >= (i64::MIN as f64) && f < 9_223_372_036_854_775_808.0).then_some(f as i64)
+}
+
+#[inline]
 pub(crate) fn row_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64> {
     extract_col_i64(col, row).or_else(|| match &col.data {
         ColumnData::FlatU64(v) => i64::try_from(v[row]).ok(),
-        ColumnData::FlatF64(v) => Some(v[row] as i64),
+        ColumnData::FlatF64(v) => f64_to_i64_checked(v[row]),
         ColumnData::Constant {
             value: ScalarValue::UInt64(u),
             ..
@@ -436,9 +459,46 @@ pub(crate) fn row_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64> {
         ColumnData::Constant {
             value: ScalarValue::Float64(f),
             ..
-        } => Some(*f as i64),
+        } => f64_to_i64_checked(*f),
+        ColumnData::Dictionary { keys, values } => row_i64(values, keys.get(row)),
         _ => None,
     })
+}
+
+macro_rules! req_row {
+    ($name:ident, $f:ident, $lt:lifetime, $ret:ty) => {
+        #[inline]
+        pub(super) fn $name<$lt>(
+            col: &$lt ColumnVector<'_>,
+            row: usize,
+        ) -> Result<$ret, EvalErrorCode> {
+            $f(col, row).ok_or(EvalErrorCode::TypeMismatch)
+        }
+    };
+    ($name:ident, $f:ident, $ret:ty) => {
+        #[inline]
+        pub(super) fn $name(col: &ColumnVector<'_>, row: usize) -> Result<$ret, EvalErrorCode> {
+            $f(col, row).ok_or(EvalErrorCode::TypeMismatch)
+        }
+    };
+}
+req_row!(req_str, row_str, 'a, &'a str);
+req_row!(req_bytes, row_bytes, 'a, &'a [u8]);
+req_row!(req_i64, row_i64, i64);
+req_row!(req_f64, row_f64, f64);
+
+#[inline]
+pub(crate) fn scalar_to_f64(s: &ScalarValue) -> Option<f64> {
+    match *s {
+        ScalarValue::Float64(x) => Some(x),
+        ScalarValue::Int64(x) => Some(x as f64),
+        ScalarValue::Int32(x) => Some(f64::from(x)),
+        ScalarValue::UInt64(x) => Some(x as f64),
+        ScalarValue::Decimal128 { value, scale, .. } => {
+            Some(super::eval_ops::decimal_to_f64(value, scale))
+        }
+        _ => None,
+    }
 }
 
 /// Shared row-kernel builder for `Utf8` or `Binary` columns.
@@ -483,6 +543,55 @@ pub(crate) fn eval_bytes_rows(
     ))
 }
 
+/// Shared generic row-kernel builder for flat primitive columns where `Ok(None)` yields NULL.
+pub(crate) fn eval_flat_opt_rows<T: Default>(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+    ty: LogicalType,
+    wrap: fn(Vec<T>) -> ColumnData<'static>,
+    mut f: impl FnMut(usize) -> Result<Option<T>, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    let len = ctx.row_count;
+    let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
+    for row in 0..len {
+        if !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
+            out.push(T::default());
+            continue;
+        }
+        match f(row) {
+            Ok(Some(v)) => out.push(v),
+            Ok(None) => {
+                mark_null(&mut val_bm, len, row);
+                out.push(T::default());
+            }
+            Err(code) => {
+                policy.record(row, code)?;
+                mark_null(&mut val_bm, len, row);
+                out.push(T::default());
+            }
+        }
+    }
+    Ok(ColumnVector::with_validity_and_absent(
+        ty,
+        wrap(out),
+        val_bm,
+        abs_bm,
+    ))
+}
+
+/// Shared generic row-kernel builder for flat primitive columns.
+pub(crate) fn eval_flat_rows<T: Default>(
+    args: &[ColumnVector<'_>],
+    ctx: &EvalContext<'_>,
+    policy: &mut ErrorPolicy<'_>,
+    ty: LogicalType,
+    wrap: fn(Vec<T>) -> ColumnData<'static>,
+    mut f: impl FnMut(usize) -> Result<T, EvalErrorCode>,
+) -> Result<ColumnVector<'static>, EngineError> {
+    eval_flat_opt_rows(args, ctx, policy, ty, wrap, |row| f(row).map(Some))
+}
+
 /// Shared row-kernel builder for `FlatBool` columns.
 pub(crate) fn eval_bool_rows(
     args: &[ColumnVector<'_>],
@@ -490,244 +599,127 @@ pub(crate) fn eval_bool_rows(
     policy: &mut ErrorPolicy<'_>,
     mut f: impl FnMut(usize) -> Result<bool, EvalErrorCode>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let len = ctx.row_count;
-    let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
-    for row in 0..len {
-        if !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            out.push(0);
-            continue;
-        }
-        match f(row) {
-            Ok(v) => out.push(u8::from(v)),
-            Err(code) => {
-                policy.record(row, code)?;
-                mark_null(&mut val_bm, len, row);
-                out.push(0);
-            }
-        }
-    }
-    Ok(ColumnVector::with_validity_and_absent(
+    eval_flat_rows(
+        args,
+        ctx,
+        policy,
         LogicalType::Bool,
-        ColumnData::FlatBool(out),
-        val_bm,
-        abs_bm,
-    ))
+        ColumnData::FlatBool,
+        |r| f(r).map(u8::from),
+    )
 }
 
-/// Shared row-kernel builder for `FlatI64` (`Int64` or `Timestamp64`) columns.
-pub(crate) fn eval_i64_rows(
-    args: &[ColumnVector<'_>],
-    ctx: &EvalContext<'_>,
-    policy: &mut ErrorPolicy<'_>,
-    ty: LogicalType,
-    mut f: impl FnMut(usize) -> Result<i64, EvalErrorCode>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    let len = ctx.row_count;
-    let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
-    for row in 0..len {
-        if !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            out.push(0);
-            continue;
-        }
-        match f(row) {
-            Ok(v) => out.push(v),
-            Err(code) => {
-                policy.record(row, code)?;
-                mark_null(&mut val_bm, len, row);
-                out.push(0);
-            }
-        }
-    }
-    Ok(ColumnVector::with_validity_and_absent(
-        ty,
-        ColumnData::FlatI64(out),
-        val_bm,
-        abs_bm,
-    ))
+macro_rules! flat_typed_rows {
+    ($($name:ident, $elem:ty, $var:ident);* $(;)?) => {
+        $(pub(crate) fn $name(
+            a: &[ColumnVector<'_>],
+            c: &EvalContext<'_>,
+            p: &mut ErrorPolicy<'_>,
+            ty: LogicalType,
+            f: impl FnMut(usize) -> Result<$elem, EvalErrorCode>,
+        ) -> Result<ColumnVector<'static>, EngineError> {
+            eval_flat_rows(a, c, p, ty, ColumnData::$var, f)
+        })*
+    };
 }
-
-/// Shared row-kernel builder for `FlatI32` (`Int32` or `Date32`) columns.
-pub(crate) fn eval_i32_rows(
-    args: &[ColumnVector<'_>],
-    ctx: &EvalContext<'_>,
-    policy: &mut ErrorPolicy<'_>,
-    ty: LogicalType,
-    mut f: impl FnMut(usize) -> Result<i32, EvalErrorCode>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    let len = ctx.row_count;
-    let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
-    for row in 0..len {
-        if !check_args_valid(args, ctx, row, policy, &mut val_bm, &mut abs_bm)? {
-            out.push(0);
-            continue;
-        }
-        match f(row) {
-            Ok(v) => out.push(v),
-            Err(code) => {
-                policy.record(row, code)?;
-                mark_null(&mut val_bm, len, row);
-                out.push(0);
-            }
-        }
-    }
-    Ok(ColumnVector::with_validity_and_absent(
-        ty,
-        ColumnData::FlatI32(out),
-        val_bm,
-        abs_bm,
-    ))
-}
+flat_typed_rows!(eval_i64_rows, i64, FlatI64; eval_i32_rows, i32, FlatI32;);
 
 /// Converts a slice of owned [`ScalarValue`]s into a dense typed [`ColumnVector<'static>`].
 pub(crate) fn scalars_to_column(
     target_ty: LogicalType,
     scalars: &[ScalarValue],
 ) -> Result<ColumnVector<'static>, EngineError> {
+    use LogicalType as T;
+    use ScalarValue as S;
     let len = scalars.len();
     let (mut val_bm, mut abs_bm) = (None, None);
     for (i, s) in scalars.iter().enumerate() {
         match s {
-            ScalarValue::Null => mark_null(&mut val_bm, len, i),
-            ScalarValue::Absent => {
+            S::Null => mark_null(&mut val_bm, len, i),
+            S::Absent => {
                 mark_null(&mut val_bm, len, i);
                 mark_absent(&mut abs_bm, len, i);
             }
             _ => {}
         }
     }
-    match target_ty {
-        LogicalType::Null => Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::Null,
+    macro_rules! flat {
+        ($var:ident, |$s:ident| $e:expr) => {
+            ColumnData::$var(scalars.iter().map(|$s| $e).collect())
+        };
+    }
+    let (out_ty, data) = match target_ty {
+        T::Null => (
+            T::Null,
             ColumnData::Constant {
-                value: ScalarValue::Null,
+                value: S::Null,
                 len,
             },
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Bool => Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::Bool,
-            ColumnData::FlatBool(
-                scalars
-                    .iter()
-                    .map(|s| u8::from(matches!(s, ScalarValue::Bool(true))))
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Int32 | LogicalType::Date32 => Ok(ColumnVector::with_validity_and_absent(
-            target_ty,
-            ColumnData::FlatI32(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => x,
-                        ScalarValue::Int64(x) => x as i32,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Int64 => Ok(ColumnVector::with_validity_and_absent(
-            target_ty,
-            ColumnData::FlatI64(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. } => x,
-                        ScalarValue::Int32(x) | ScalarValue::Date32(x) => i64::from(x),
-                        ScalarValue::UInt64(x) => x as i64,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Timestamp64 { unit, .. } => Ok(ColumnVector::with_validity_and_absent(
-            target_ty,
-            ColumnData::FlatI64(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::Timestamp64 {
-                            ticks,
-                            unit: src_unit,
-                            ..
-                        } => convert_ts_ticks(ticks, src_unit, unit),
-                        ScalarValue::Date32(d) => date32_to_ticks(d, unit),
-                        ScalarValue::Int64(x) => x,
-                        ScalarValue::Int32(x) => i64::from(x),
-                        ScalarValue::UInt64(x) => x as i64,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::UInt64 => Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::UInt64,
-            ColumnData::FlatU64(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::UInt64(x) => x,
-                        ScalarValue::Int64(x) => x as u64,
-                        ScalarValue::Int32(x) => x as u64,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Float64 => Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::Float64,
-            ColumnData::FlatF64(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::Float64(x) => x,
-                        ScalarValue::Int64(x) => x as f64,
-                        ScalarValue::Int32(x) => f64::from(x),
-                        ScalarValue::UInt64(x) => x as f64,
-                        ScalarValue::Decimal128 { value, scale, .. } => {
-                            super::eval_ops::decimal_to_f64(value, scale)
-                        }
-                        _ => 0.0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Decimal { precision, scale } => Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::Decimal { precision, scale },
-            ColumnData::FlatI128(
-                scalars
-                    .iter()
-                    .map(|s| match *s {
-                        ScalarValue::Decimal128 {
-                            value,
-                            scale: src_scale,
-                            ..
-                        } => rescale_decimal_i128(value, src_scale, scale),
-                        ScalarValue::Int128(value) => rescale_decimal_i128(value, 0, scale),
-                        ScalarValue::Int64(x) => rescale_decimal_i128(i128::from(x), 0, scale),
-                        ScalarValue::Int32(x) => rescale_decimal_i128(i128::from(x), 0, scale),
-                        ScalarValue::UInt64(x) => rescale_decimal_i128(i128::from(x), 0, scale),
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            val_bm,
-            abs_bm,
-        )),
-        LogicalType::Utf8 | LogicalType::Binary => {
+        ),
+        T::Bool => (
+            T::Bool,
+            flat!(FlatBool, |s| u8::from(matches!(s, S::Bool(true)))),
+        ),
+        ty @ (T::Int32 | T::Date32) => (
+            ty,
+            flat!(FlatI32, |s| match *s {
+                S::Int32(x) | S::Date32(x) => x,
+                S::Int64(x) => x as i32,
+                _ => 0,
+            }),
+        ),
+        T::Int64 => (
+            T::Int64,
+            flat!(FlatI64, |s| match *s {
+                S::Int64(x) | S::Timestamp64 { ticks: x, .. } => x,
+                S::Int32(x) | S::Date32(x) => i64::from(x),
+                S::UInt64(x) => x as i64,
+                _ => 0,
+            }),
+        ),
+        ty @ T::Timestamp64 { unit, .. } => (
+            ty,
+            flat!(FlatI64, |s| match *s {
+                S::Timestamp64 {
+                    ticks, unit: su, ..
+                } => convert_ts_ticks(ticks, su, unit),
+                S::Date32(d) => date32_to_ticks(d, unit),
+                S::Int64(x) => x,
+                S::Int32(x) => i64::from(x),
+                S::UInt64(x) => x as i64,
+                _ => 0,
+            }),
+        ),
+        T::UInt64 => (
+            T::UInt64,
+            flat!(FlatU64, |s| match *s {
+                S::UInt64(x) => x,
+                S::Int64(x) => x as u64,
+                S::Int32(x) => x as u64,
+                _ => 0,
+            }),
+        ),
+        T::Float64 => (
+            T::Float64,
+            flat!(FlatF64, |s| scalar_to_f64(s).unwrap_or(0.0)),
+        ),
+        ty @ T::Decimal { scale, .. } => (
+            ty,
+            flat!(FlatI128, |s| {
+                let (v, ss) = match *s {
+                    S::Decimal128 {
+                        value, scale: ss, ..
+                    } => (value, ss),
+                    S::Int128(v) => (v, 0),
+                    S::Int64(x) => (i128::from(x), 0),
+                    S::Int32(x) => (i128::from(x), 0),
+                    S::UInt64(x) => (i128::from(x), 0),
+                    _ => return 0,
+                };
+                rescale_decimal_i128(v, ss, scale)
+            }),
+        ),
+        ty @ (T::Utf8 | T::Binary) => {
             let (mut views, mut owned, mut buffers) = (
                 Vec::with_capacity(len),
                 Vec::new(),
@@ -735,54 +727,49 @@ pub(crate) fn scalars_to_column(
             );
             for s in scalars {
                 let b: &[u8] = match s {
-                    ScalarValue::Utf8(st) => st.as_bytes(),
-                    ScalarValue::Binary(b) => b.as_slice(),
+                    S::Utf8(st) => st.as_bytes(),
+                    S::Binary(b) => b.as_slice(),
                     _ => b"",
                 };
                 views.push(append_arena_view(b, &mut owned, &mut buffers, None)?);
             }
             flush_arena_chunk(&mut owned, &mut buffers, None)?;
-            Ok(ColumnVector::with_validity_and_absent(
-                target_ty,
+            (
+                ty,
                 ColumnData::StringView {
                     views,
                     buffers: buffers.into_owned(),
                 },
-                val_bm,
-                abs_bm,
-            ))
+            )
         }
-        LogicalType::List(elem_ty) => {
-            let mut offsets = Vec::with_capacity(len + 1);
+        T::List(elem_ty) => {
+            let (mut offsets, mut flat) = (Vec::with_capacity(len + 1), Vec::new());
             offsets.push(0u32);
-            let mut flat = Vec::new();
             for s in scalars {
-                if let ScalarValue::List(xs) = s {
+                if let S::List(xs) = s {
                     flat.extend(xs.iter().cloned());
                 }
                 offsets.push(flat.len() as u32);
             }
             let values = scalars_to_column((*elem_ty).clone(), &flat)?;
-            Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::List(elem_ty),
+            (
+                T::List(elem_ty),
                 ColumnData::List {
                     offsets,
                     values: Box::new(values),
                 },
-                val_bm,
-                abs_bm,
-            ))
+            )
         }
-        _ => {
-            let vc = crate::model::columnar::variant_column_from_scalars(scalars);
-            Ok(ColumnVector::with_validity_and_absent(
-                LogicalType::Variant,
-                ColumnData::Variant(Box::new(vc)),
-                val_bm,
-                abs_bm,
-            ))
-        }
-    }
+        _ => (
+            T::Variant,
+            ColumnData::Variant(Box::new(
+                crate::model::columnar::variant_column_from_scalars(scalars),
+            )),
+        ),
+    };
+    Ok(ColumnVector::with_validity_and_absent(
+        out_ty, data, val_bm, abs_bm,
+    ))
 }
 
 #[inline]
@@ -813,39 +800,59 @@ const fn convert_ts_ticks(ticks: i64, src: TimeUnit, dst: TimeUnit) -> i64 {
 #[inline]
 fn rescale_decimal_i128(val: i128, src_scale: i8, dst_scale: i8) -> i128 {
     let diff = i32::from(dst_scale) - i32::from(src_scale);
-    if diff == 0 {
+    if diff == 0 || val == 0 {
         val
     } else if diff > 0 {
+        let sat = if val < 0 { i128::MIN } else { i128::MAX };
         10i128
             .checked_pow(diff as u32)
-            .map_or(i128::MAX, |f| val.saturating_mul(f))
+            .map_or(sat, |f| val.saturating_mul(f))
     } else {
         10i128.checked_pow((-diff) as u32).map_or(0, |f| val / f)
     }
 }
 
-fn eval_coalesce_vec(
+fn eval_variadic_fold(
     args: &[ColumnVector<'_>],
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
+    short_circuit: bool,
+    mut combine: impl FnMut(ScalarValue, ScalarValue) -> ScalarValue,
 ) -> Result<ColumnVector<'static>, EngineError> {
     let types: Vec<LogicalType> = args.iter().map(|c| c.logical_type.clone()).collect();
     let mut out = Vec::with_capacity(ctx.row_count);
     for row in 0..ctx.row_count {
-        let mut chosen = ScalarValue::Null;
+        let (mut acc, mut errored) = (None, false);
         for (ai, col) in args.iter().enumerate() {
             if let Some(code) = ctx.arg_errors.get(ai).and_then(|m| m.code_at(row)) {
                 policy.record(row, code)?;
+                errored = true;
                 break;
             }
-            if row_state(col, row) == RowState::Valid {
-                chosen = col.slice_row_typed_scalar(row);
+            if row_state(col, row) != RowState::Valid {
+                continue;
+            }
+            let val = col.slice_row_typed_scalar(row);
+            acc = Some(match acc {
+                None => val,
+                Some(cur) => combine(cur, val),
+            });
+            if short_circuit {
                 break;
             }
         }
-        out.push(chosen);
+        out.push(if errored {
+            ScalarValue::Null
+        } else {
+            acc.unwrap_or(ScalarValue::Null)
+        });
     }
     scalars_to_column(common_type(&types), &out)
+}
+
+builtin_fns! {
+    eval_variadic_fold;
+    eval_coalesce_vec => (true, |cur, _| cur),
 }
 
 fn eval_nullif(
@@ -856,12 +863,7 @@ fn eval_nullif(
     let key = SortKey::asc(0);
     let mut out = Vec::with_capacity(ctx.row_count);
     for row in 0..ctx.row_count {
-        if let Some(code) = ctx
-            .arg_errors
-            .first()
-            .and_then(|m| m.code_at(row))
-            .or_else(|| ctx.arg_errors.get(1).and_then(|m| m.code_at(row)))
-        {
+        if let Some(code) = (0..2).find_map(|i| ctx.arg_errors.get(i)?.code_at(row)) {
             policy.record(row, code)?;
             out.push(ScalarValue::Null);
             continue;
@@ -870,10 +872,8 @@ fn eval_nullif(
             args[0].slice_row_typed_scalar(row),
             args[1].slice_row_typed_scalar(row),
         );
-        let has_nan = ctx.dialect == EvalDialect::Sql3vl
-            && (matches!(a, ScalarValue::Float64(f) if f.is_nan())
-                || matches!(b, ScalarValue::Float64(f) if f.is_nan()));
-        let eq = !has_nan
+        let is_nan = |v: &ScalarValue| matches!(*v, ScalarValue::Float64(f) if f.is_nan());
+        let eq = !(ctx.dialect == EvalDialect::Sql3vl && (is_nan(&a) || is_nan(&b)))
             && !a.is_null_or_absent()
             && !b.is_null_or_absent()
             && cmp_scalars(&a, &b, &key, ctx.dialect.cmp_mode()) == core::cmp::Ordering::Equal;
@@ -883,7 +883,7 @@ fn eval_nullif(
             a
         });
     }
-    scalars_to_column(unwrap_dict_type(&args[0].logical_type), &out)
+    scalars_to_column(args[0].logical_type.unwrap_dict().clone(), &out)
 }
 
 fn eval_typeof(
@@ -891,13 +891,8 @@ fn eval_typeof(
     ctx: &EvalContext<'_>,
     policy: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let len = ctx.row_count;
-    let (mut views, mut owned, mut buffers, mut val_bm) = (
-        Vec::with_capacity(len),
-        Vec::new(),
-        BufferBackingList::Empty,
-        None,
-    );
+    use ScalarValue as S;
+    let (len, mut views, mut val_bm) = (ctx.row_count, Vec::with_capacity(ctx.row_count), None);
     for row in 0..len {
         if let Some(code) = ctx.arg_errors.first().and_then(|m| m.code_at(row)) {
             policy.record(row, code)?;
@@ -906,36 +901,30 @@ fn eval_typeof(
             continue;
         }
         let label = match args[0].slice_row_typed_scalar(row) {
-            ScalarValue::Null => "NULL",
-            ScalarValue::Absent => "ABSENT",
-            ScalarValue::Bool(_) => "BOOLEAN",
-            ScalarValue::Int32(_) => "INTEGER",
-            ScalarValue::Int64(_) => "BIGINT",
-            ScalarValue::UInt64(_) => "UBIGINT",
-            ScalarValue::Int128(_) => "HUGEINT",
-            ScalarValue::Decimal128 { .. } => "DECIMAL",
-            ScalarValue::Float64(_) => "DOUBLE",
-            ScalarValue::Date32(_) => "DATE",
-            ScalarValue::Timestamp64 { .. } => "TIMESTAMP",
-            ScalarValue::Utf8(_) => "VARCHAR",
-            ScalarValue::Binary(_) => "BLOB",
-            ScalarValue::Variant(_) => "VARIANT",
-            ScalarValue::List(_) => "LIST",
-            ScalarValue::Struct(_) => "STRUCT",
+            S::Null => "NULL",
+            S::Absent => "ABSENT",
+            S::Bool(_) => "BOOLEAN",
+            S::Int32(_) => "INTEGER",
+            S::Int64(_) => "BIGINT",
+            S::UInt64(_) => "UBIGINT",
+            S::Int128(_) => "HUGEINT",
+            S::Decimal128 { .. } => "DECIMAL",
+            S::Float64(_) => "DOUBLE",
+            S::Date32(_) => "DATE",
+            S::Timestamp64 { .. } => "TIMESTAMP",
+            S::Utf8(_) => "VARCHAR",
+            S::Binary(_) => "BLOB",
+            S::Variant(_) => "VARIANT",
+            S::List(_) => "LIST",
+            S::Struct(_) => "STRUCT",
         };
-        views.push(append_arena_view(
-            label.as_bytes(),
-            &mut owned,
-            &mut buffers,
-            None,
-        )?);
+        views.push(StringView::new_inline(label.as_bytes()));
     }
-    flush_arena_chunk(&mut owned, &mut buffers, None)?;
     Ok(ColumnVector::with_validity(
         LogicalType::Utf8,
         ColumnData::StringView {
             views,
-            buffers: buffers.into_owned(),
+            buffers: BufferBackingList::Empty,
         },
         val_bm,
     ))
@@ -947,64 +936,32 @@ fn eval_extremum(
     policy: &mut ErrorPolicy<'_>,
     want_max: bool,
 ) -> Result<ColumnVector<'static>, EngineError> {
-    let types: Vec<LogicalType> = args.iter().map(|c| c.logical_type.clone()).collect();
-    let (key, cmp_mode) = (
+    let (key, cmp_mode, target) = (
         SortKey::asc(0),
         if ctx.dialect == EvalDialect::Jq2vl {
             CmpMode::JqTotalOrder
         } else {
             CmpMode::Sql3vl
         },
-    );
-    let mut out = Vec::with_capacity(ctx.row_count);
-    for row in 0..ctx.row_count {
-        let (mut best, mut errored) = (None, false);
-        for (ai, col) in args.iter().enumerate() {
-            if let Some(code) = ctx.arg_errors.get(ai).and_then(|m| m.code_at(row)) {
-                policy.record(row, code)?;
-                errored = true;
-                break;
-            }
-            if row_state(col, row) != RowState::Valid {
-                continue;
-            }
-            let val = col.slice_row_typed_scalar(row);
-            best = Some(match best {
-                None => val,
-                Some(cur) => {
-                    let ord = cmp_scalars(&val, &cur, &key, cmp_mode);
-                    if (want_max && ord == core::cmp::Ordering::Greater)
-                        || (!want_max && ord == core::cmp::Ordering::Less)
-                    {
-                        val
-                    } else {
-                        cur
-                    }
-                }
-            });
-        }
-        out.push(if errored {
-            ScalarValue::Null
+        if want_max {
+            core::cmp::Ordering::Greater
         } else {
-            best.unwrap_or(ScalarValue::Null)
-        });
-    }
-    scalars_to_column(common_type(&types), &out)
+            core::cmp::Ordering::Less
+        },
+    );
+    eval_variadic_fold(args, ctx, policy, false, |cur, val| {
+        if cmp_scalars(&val, &cur, &key, cmp_mode) == target {
+            val
+        } else {
+            cur
+        }
+    })
 }
 
-fn eval_greatest(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_extremum(a, c, p, true)
-}
-fn eval_least(
-    a: &[ColumnVector<'_>],
-    c: &EvalContext<'_>,
-    p: &mut ErrorPolicy<'_>,
-) -> Result<ColumnVector<'static>, EngineError> {
-    eval_extremum(a, c, p, false)
+builtin_fns! {
+    eval_extremum;
+    eval_greatest => (true),
+    eval_least => (false),
 }
 
 /// Evaluates a single constant-argument built-in call for compile-time constant folding.
@@ -1026,7 +983,7 @@ pub fn fold_const_builtin(
                 _ => (None, None),
             };
             ColumnVector::with_validity_and_absent(
-                scalar_logical_type(s),
+                s.logical_type(),
                 ColumnData::Constant {
                     value: s.clone(),
                     len: 1,
@@ -1050,53 +1007,160 @@ pub fn fold_const_builtin(
 }
 
 pub(crate) fn scalar_to_string(v: &ScalarValue) -> String {
+    use ScalarValue as S;
     match v {
-        ScalarValue::Null | ScalarValue::Absent => String::new(),
-        ScalarValue::Bool(b) => String::from(if *b { "true" } else { "false" }),
-        ScalarValue::Int32(x) => alloc::format!("{x}"),
-        ScalarValue::Int64(x) => alloc::format!("{x}"),
-        ScalarValue::UInt64(x) => alloc::format!("{x}"),
-        ScalarValue::Int128(x) => alloc::format!("{x}"),
-        ScalarValue::Float64(x) => alloc::format!("{x}"),
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            if *scale <= 0 {
-                alloc::format!("{value}")
+        S::Null | S::Absent => String::new(),
+        S::Bool(b) => String::from(if *b { "true" } else { "false" }),
+        S::Int32(x) => alloc::format!("{x}"),
+        S::Int64(x) => alloc::format!("{x}"),
+        S::UInt64(x) => alloc::format!("{x}"),
+        S::Int128(x) => alloc::format!("{x}"),
+        S::Float64(x) => alloc::format!("{x}"),
+        S::Decimal128 { value, scale, .. } if *scale == 0 => alloc::format!("{value}"),
+        S::Decimal128 { value, scale, .. } if *scale < 0 => {
+            if *value == 0 {
+                String::from("0")
             } else {
-                let s = *scale as u32;
-                let udiv = 10i128.checked_pow(s).unwrap_or(1) as u128;
-                let abs = value.unsigned_abs();
-                alloc::format!(
-                    "{}{}.{:0w$}",
-                    if *value < 0 { "-" } else { "" },
-                    abs / udiv,
-                    abs % udiv,
-                    w = s as usize
-                )
+                alloc::format!("{value}{}", "0".repeat((-i32::from(*scale)) as usize))
             }
         }
-        ScalarValue::Date32(d) => {
-            let (y, m, day) = civil_from_days(*d);
-            alloc::format!("{y:04}-{m:02}-{day:02}")
+        S::Decimal128 { value, scale, .. } => {
+            let (s, sign, digits) = (
+                *scale as usize,
+                if *value < 0 { "-" } else { "" },
+                alloc::format!("{}", value.unsigned_abs()),
+            );
+            if digits.len() <= s {
+                alloc::format!("{sign}0.{}{digits}", "0".repeat(s - digits.len()))
+            } else {
+                let (hi, lo) = digits.split_at(digits.len() - s);
+                alloc::format!("{sign}{hi}.{lo}")
+            }
         }
-        ScalarValue::Timestamp64 { ticks, unit, .. } => {
+        S::Date32(d) => {
+            let (y, m, day) = civil_from_days(*d);
+            let mut out = String::with_capacity(11);
+            datetime::write_year4(&mut out, y);
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("-{m:02}-{day:02}"));
+            out
+        }
+        S::Timestamp64 { ticks, unit, .. } => {
             datetime::format_iso_timestamp_us(datetime::ticks_to_us(*ticks, *unit))
         }
-        ScalarValue::Utf8(s) => s.clone(),
-        ScalarValue::Binary(b) => encoding::bytes_to_hex(b),
-        ScalarValue::Variant(v) => alloc::format!("<variant:{}B>", v.len()),
-        ScalarValue::List(xs) => alloc::format!(
+        S::Utf8(s) => s.clone(),
+        S::Binary(b) => encoding::bytes_to_hex(b),
+        S::Variant(v) => alloc::format!("<variant:{}B>", v.len()),
+        S::List(xs) => alloc::format!(
             "[{}]",
             xs.iter()
                 .map(scalar_to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        ScalarValue::Struct(fs) => alloc::format!(
+        S::Struct(fs) => alloc::format!(
             "{{{}}}",
             fs.iter()
                 .map(|(k, v)| alloc::format!("{k}: {}", scalar_to_string(v)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::DictKeys;
+
+    #[test]
+    fn row_i64_rejects_non_finite_and_handles_dict_f64_u64() {
+        let f64_col = ColumnVector::new(
+            LogicalType::Float64,
+            ColumnData::FlatF64(alloc::vec![
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                1e30,
+                42.0
+            ]),
+        );
+        assert_eq!(row_i64(&f64_col, 0), None);
+        assert_eq!(row_i64(&f64_col, 1), None);
+        assert_eq!(row_i64(&f64_col, 2), None);
+        assert_eq!(row_i64(&f64_col, 3), None);
+        assert_eq!(row_i64(&f64_col, 4), Some(42));
+
+        let const_nan = ColumnVector::new(
+            LogicalType::Float64,
+            ColumnData::Constant {
+                value: ScalarValue::Float64(f64::NAN),
+                len: 1,
+            },
+        );
+        assert_eq!(row_i64(&const_nan, 0), None);
+
+        let dict_f64 = ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 8,
+                value_type: Box::new(LogicalType::Float64),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(alloc::vec![0, 1], 2),
+                values: alloc::sync::Arc::new(ColumnVector::new(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(alloc::vec![7.0, f64::NAN]),
+                )),
+            },
+        );
+        assert_eq!(row_i64(&dict_f64, 0), Some(7));
+        assert_eq!(row_i64(&dict_f64, 1), None);
+
+        let dict_u64 = ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 8,
+                value_type: Box::new(LogicalType::UInt64),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(alloc::vec![0, 1], 2),
+                values: alloc::sync::Arc::new(ColumnVector::new(
+                    LogicalType::UInt64,
+                    ColumnData::FlatU64(alloc::vec![99, u64::MAX]),
+                )),
+            },
+        );
+        assert_eq!(row_i64(&dict_u64, 0), Some(99));
+        assert_eq!(row_i64(&dict_u64, 1), None);
+    }
+
+    #[test]
+    fn rescale_decimal_and_scalar_to_string_edge_cases() {
+        assert_eq!(rescale_decimal_i128(-5, 0, 50), i128::MIN);
+        assert_eq!(rescale_decimal_i128(0, 0, 50), 0);
+        assert_eq!(rescale_decimal_i128(5, 0, 50), i128::MAX);
+
+        assert_eq!(
+            scalar_to_string(&ScalarValue::Decimal128 {
+                value: 5,
+                precision: 10,
+                scale: -2,
+            }),
+            "500"
+        );
+        assert_eq!(
+            scalar_to_string(&ScalarValue::Decimal128 {
+                value: -5,
+                precision: 10,
+                scale: -2,
+            }),
+            "-500"
+        );
+        assert_eq!(
+            scalar_to_string(&ScalarValue::Decimal128 {
+                value: 123,
+                precision: 38,
+                scale: 40,
+            }),
+            "0.0000000000000000000000000000000000000123"
+        );
     }
 }

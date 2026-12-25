@@ -1,6 +1,10 @@
 //! Dialect-neutral bytecode IR for cut-bounded `~peg` grammars and shared Grok fragment expansion.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(
+    not(all(feature = "engine-peg", feature = "lang-peg")),
+    allow(dead_code)
+)]
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -9,13 +13,13 @@ use core::fmt;
 use crate::model::columnar::{LogicalType, TimeUnit};
 
 /// Sentinel `field_idx` for unnamed coercion captures.
-pub const UNNAMED_FIELD: u16 = u16::MAX;
+pub(crate) const UNNAMED_FIELD: u16 = u16::MAX;
 /// Maximum memoized nonterminals supported by the fixed 256 KiB Packrat ring window.
-pub const MAX_MEMO_SLOTS: usize = 8;
+pub(crate) const MAX_MEMO_SLOTS: usize = 8;
 /// Default maximum Grok fragment expansion depth.
-pub const DEFAULT_GROK_MAX_DEPTH: usize = 16;
+pub(crate) const DEFAULT_GROK_MAX_DEPTH: usize = 16;
 /// Default maximum expanded Grok regex pattern length in bytes.
-pub const DEFAULT_GROK_MAX_OUTPUT_BYTES: usize = 32 * 1024;
+pub(crate) const DEFAULT_GROK_MAX_OUTPUT_BYTES: usize = 32 * 1024;
 
 /// Typed capture coercion attached to a `~peg` capture or Grok `%{FRAG:name:type}` field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -43,7 +47,7 @@ pub enum CoerceKind {
 impl CoerceKind {
     /// Parses a coercion type name from `~peg` or Grok syntax.
     #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
         Some(match name {
             "int" | "i64" => Self::Int,
             "float" | "f64" => Self::Float,
@@ -57,7 +61,7 @@ impl CoerceKind {
     }
     /// Reconstructs a [`CoerceKind`] from its `u8` wire discriminant.
     #[must_use]
-    pub const fn from_u8(v: u8) -> Option<Self> {
+    pub(crate) const fn from_u8(v: u8) -> Option<Self> {
         Some(match v {
             0 => Self::None,
             1 => Self::Int,
@@ -99,23 +103,23 @@ pub struct FirstSet {
 
 impl FirstSet {
     /// Empty non-nullable `FIRST` set.
-    pub const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         bits: [0; 4],
         nullable: false,
     };
     /// Empty nullable `FIRST` set (accepts zero bytes).
-    pub const NULLABLE: Self = Self {
+    pub(crate) const NULLABLE: Self = Self {
         bits: [0; 4],
         nullable: true,
     };
     /// `FIRST` set matching any valid UTF-8 leading byte (`0x00..=0x7F` and `0xC2..=0xF4`).
-    pub const ANY_UTF8: Self = Self {
+    pub(crate) const ANY_UTF8: Self = Self {
         bits: [!0, !0, 0, ((1u64 << 53) - 1) << 2],
         nullable: false,
     };
     /// Constructs a singleton `FIRST` set containing only byte `b`.
     #[must_use]
-    pub const fn from_byte(b: u8) -> Self {
+    pub(crate) const fn from_byte(b: u8) -> Self {
         let mut bits = [0u64; 4];
         bits[(b >> 6) as usize] = 1u64 << (b & 63);
         Self {
@@ -124,28 +128,28 @@ impl FirstSet {
         }
     }
     /// Inserts byte `b` into this `FIRST` set.
-    pub fn insert(&mut self, b: u8) {
+    pub(crate) fn insert(&mut self, b: u8) {
         self.bits[(b >> 6) as usize] |= 1u64 << (b & 63);
     }
     /// Unions the leading byte bits of `o` into `self`.
-    pub fn union_bits(&mut self, o: Self) {
+    pub(crate) fn union_bits(&mut self, o: Self) {
         for (a, b) in self.bits.iter_mut().zip(o.bits) {
             *a |= b;
         }
     }
     /// Returns `true` iff `self` and `o` share no leading byte.
     #[must_use]
-    pub fn is_disjoint(self, o: Self) -> bool {
+    pub(crate) fn is_disjoint(self, o: Self) -> bool {
         self.bits.iter().zip(o.bits).all(|(a, b)| a & b == 0)
     }
     /// Returns `true` if `self` contains no bytes at all.
     #[must_use]
-    pub fn is_empty_bits(self) -> bool {
+    pub(crate) fn is_empty_bits(self) -> bool {
         self.bits == [0; 4]
     }
     /// If `self` contains exactly one byte, returns `Some(byte)`.
     #[must_use]
-    pub fn single_byte(self) -> Option<u8> {
+    pub(crate) fn single_byte(self) -> Option<u8> {
         let n: u32 = self.bits.iter().map(|w| w.count_ones()).sum();
         let (i, &w) = self.bits.iter().enumerate().find(|(_, w)| **w != 0)?;
         (n == 1).then_some((i as u32 * 64 + w.trailing_zeros()) as u8)
@@ -168,18 +172,18 @@ pub struct CharClass {
 impl CharClass {
     /// Returns `true` if this class matches only ASCII bytes (`0..=127`).
     #[must_use]
-    pub fn is_ascii_only(&self) -> bool {
+    pub(crate) fn is_ascii_only(&self) -> bool {
         !self.negated && self.ranges.is_empty()
     }
     /// Returns `true` if ASCII byte `b` (`< 128`) matches this character class.
     #[inline(always)]
     #[must_use]
-    pub const fn matches_ascii(&self, b: u8) -> bool {
+    pub(crate) const fn matches_ascii(&self, b: u8) -> bool {
         ((self.ascii[(b >> 6) as usize] & (1u64 << (b & 63))) != 0) != self.negated
     }
     /// Returns `true` if Unicode scalar `c` matches this character class.
     #[must_use]
-    pub fn matches_char(&self, c: char) -> bool {
+    pub(crate) fn matches_char(&self, c: char) -> bool {
         if (c as u32) < 128 {
             return self.matches_ascii(c as u8);
         }
@@ -187,7 +191,7 @@ impl CharClass {
     }
     /// Computes the leading-byte [`FirstSet`] for this character class.
     #[must_use]
-    pub fn first_set(&self) -> FirstSet {
+    pub(crate) fn first_set(&self) -> FirstSet {
         let mut fs = FirstSet::EMPTY;
         if self.negated {
             (fs.bits[0], fs.bits[1]) = (!self.ascii[0], !self.ascii[1]);
@@ -360,7 +364,7 @@ pub struct PegProgram {
 impl PegProgram {
     /// Looks up a compiled rule index by name.
     #[must_use]
-    pub fn find_rule(&self, name: &str) -> Option<u16> {
+    pub(crate) fn find_rule(&self, name: &str) -> Option<u16> {
         self.rules
             .iter()
             .position(|r| r.name == name)
@@ -368,7 +372,7 @@ impl PegProgram {
     }
     /// Returns the literal byte slice for `Literal(off, len)`.
     #[must_use]
-    pub fn literal_bytes(&self, off: u32, len: u32) -> &[u8] {
+    pub(crate) fn literal_bytes(&self, off: u32, len: u32) -> &[u8] {
         &self.bytes[off as usize..(off + len) as usize]
     }
     /// Returns the columnar output [`LogicalType`] schema derived from [`Self::fields`].
@@ -435,7 +439,7 @@ pub struct ExpandedGrok {
 
 /// Looks up one of the standard built-in Grok fragment definitions by name.
 #[must_use]
-pub fn builtin_grok_fragment(name: &str) -> Option<&'static str> {
+pub(crate) fn builtin_grok_fragment(name: &str) -> Option<&'static str> {
     Some(match name {
         "INT" => r"(?:[+-]?(?:[0-9]+))",
         "POSINT" => r"\b(?:[1-9][0-9]*)\b",
@@ -507,7 +511,7 @@ pub(crate) fn split_grok_body(body: &str) -> Option<(&str, Option<&str>, Option<
 }
 
 /// Expands Grok `%{FRAG[:name[:type]]}` directives with cycle detection, depth cap, and byte cap.
-pub fn expand_grok_pattern<'a, F: Fn(&str) -> Option<&'a str>>(
+pub(crate) fn expand_grok_pattern<'a, F: Fn(&str) -> Option<&'a str>>(
     pattern: &str,
     lookup: &'a F,
     max_depth: usize,

@@ -471,33 +471,16 @@ impl<'a> Parser<'a> {
         let (op, value, case) = if self.peek() == Some(b']') {
             (AttrOp::Exists, String::new(), AttrCase::HtmlAuto)
         } else {
-            let op = match (self.peek(), self.bytes.get(self.pos + 1).copied()) {
-                (Some(b'='), _) => {
-                    self.pos += 1;
-                    AttrOp::Eq
-                }
-                (Some(b'~'), Some(b'=')) => {
-                    self.pos += 2;
-                    AttrOp::Includes
-                }
-                (Some(b'|'), Some(b'=')) => {
-                    self.pos += 2;
-                    AttrOp::DashMatch
-                }
-                (Some(b'^'), Some(b'=')) => {
-                    self.pos += 2;
-                    AttrOp::Prefix
-                }
-                (Some(b'$'), Some(b'=')) => {
-                    self.pos += 2;
-                    AttrOp::Suffix
-                }
-                (Some(b'*'), Some(b'=')) => {
-                    self.pos += 2;
-                    AttrOp::Substring
-                }
+            let (op, step) = match (self.peek(), self.bytes.get(self.pos + 1).copied()) {
+                (Some(b'='), _) => (AttrOp::Eq, 1),
+                (Some(b'~'), Some(b'=')) => (AttrOp::Includes, 2),
+                (Some(b'|'), Some(b'=')) => (AttrOp::DashMatch, 2),
+                (Some(b'^'), Some(b'=')) => (AttrOp::Prefix, 2),
+                (Some(b'$'), Some(b'=')) => (AttrOp::Suffix, 2),
+                (Some(b'*'), Some(b'=')) => (AttrOp::Substring, 2),
                 _ => return Err(self.syn("expected attribute operator or ']'")),
             };
+            self.pos += step;
             self.skip_ws();
             let val = if matches!(self.peek(), Some(b'"' | b'\'')) {
                 self.parse_str()?
@@ -657,42 +640,32 @@ impl<'a> Parser<'a> {
         Ok((self.pos > d0).then_some(num))
     }
 
+    fn eat_sign(&mut self) -> Option<i32> {
+        let s = match self.peek()? {
+            b'+' => 1,
+            b'-' => -1,
+            _ => return None,
+        };
+        self.pos += 1;
+        Some(s)
+    }
+
     fn parse_an_plus_b(&mut self) -> Result<(i32, i32), CompileError> {
         self.skip_ws();
-        if self.peek_word_ci(b"odd") {
-            self.pos += 3;
-            return Ok((2, 1));
-        }
-        if self.peek_word_ci(b"even") {
-            self.pos += 4;
-            return Ok((2, 0));
-        }
-        let sign = match self.peek() {
-            Some(b'+') => {
-                self.pos += 1;
-                1
+        for (kw, ab) in [(b"odd".as_slice(), (2, 1)), (b"even", (2, 0))] {
+            if self.peek_word_ci(kw) {
+                self.pos += kw.len();
+                return Ok(ab);
             }
-            Some(b'-') => {
-                self.pos += 1;
-                -1
-            }
-            _ => 1,
-        };
+        }
+        let sign = self.eat_sign().unwrap_or(1);
         let num = self.parse_uint_i32()?;
         if matches!(self.peek(), Some(b'n' | b'N')) {
             self.pos += 1;
             let a = sign * num.unwrap_or(1);
             self.skip_ws();
-            let b_sign = match self.peek() {
-                Some(b'+') => {
-                    self.pos += 1;
-                    1
-                }
-                Some(b'-') => {
-                    self.pos += 1;
-                    -1
-                }
-                _ => return Ok((a, 0)),
+            let Some(b_sign) = self.eat_sign() else {
+                return Ok((a, 0));
             };
             self.skip_ws();
             let b = self

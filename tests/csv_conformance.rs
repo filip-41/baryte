@@ -283,13 +283,17 @@ fn find_duckdb() -> Option<PathBuf> {
     if brew.is_file() {
         return Some(brew);
     }
-    let out = Command::new("which").arg("duckdb").output().ok()?;
-    if out.status.success() {
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if !s.is_empty() {
-            return Some(PathBuf::from(s));
-        }
+    let ok = Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if ok {
+        return Some(PathBuf::from("duckdb"));
     }
+    assert!(
+        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
+        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
+    );
     None
 }
 
@@ -612,6 +616,8 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
         }
     }
     assert_eq!(counted, 5_000);
+    drop(src_inline);
+    drop(file_reader);
 
     // Exact differential test against DuckDB CLI if available.
     if let Some(duckdb) = find_duckdb() {
@@ -1371,4 +1377,204 @@ fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings_and_raw_prefil
     assert!(!expected.is_empty());
     assert_eq!(slice_rows, expected);
     assert_eq!(ra_rows, expected);
+}
+
+#[test]
+fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stury::formats::csv::CsvError;
+    use stury::model::columnar::BudgetAccount;
+
+    struct VecReadAt(Vec<u8>);
+    impl ReadAt for VecReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let start = offset as usize;
+            let end = start + buf.len();
+            if end > self.0.len() {
+                return Err(IoError::UnexpectedEof);
+            }
+            buf.copy_from_slice(&self.0[start..end]);
+            Ok(())
+        }
+    }
+
+    struct TightBudget {
+        limit: usize,
+        used: AtomicUsize,
+    }
+    impl BudgetAccount for TightBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            let mut cur = self.used.load(Ordering::Acquire);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > self.limit {
+                    return false;
+                }
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+
+    // 1. >32 KiB Row 0 header & delimiter classification (CSV + TSV, slice + ReadAt).
+    for delim in [b',', b'\t'] {
+        let sep = delim as char;
+        let mut data = String::new();
+        for i in 0..4000usize {
+            if i > 0 {
+                data.push(sep);
+            }
+            data.push_str(&format!("col_{i:06}"));
+        }
+        data.push('\n');
+        for i in 0..4000usize {
+            if i > 0 {
+                data.push(sep);
+            }
+            data.push_str(&format!("{i}"));
+        }
+        data.push('\n');
+        assert!(data.find('\n').unwrap() > 32 * 1024);
+
+        let s_slice = sniff_csv(data.as_bytes(), &CsvOptions::default()).unwrap();
+        let s_ra = sniff_csv_read_at(&VecReadAt(data.as_bytes().to_vec()), &CsvOptions::default())
+            .unwrap();
+        for s in [&s_slice, &s_ra] {
+            assert_eq!(s.delimiter, delim);
+            assert!(s.has_header);
+            assert_eq!(s.columns.len(), 4000);
+            assert_eq!(s.columns[0].name, "col_000000");
+            assert_eq!(s.columns[0].logical_type, LogicalType::Int64);
+        }
+    }
+
+    // 2. `\r` before delim keeps sniffer and scanner consistent (`123\r` -> Utf8, no TypeParseError).
+    let cr_delim = b"a,b\n123\r,ok\n456,ok\n";
+    let (cr_schema, cr_batches) = read_csv_batches(
+        cr_delim,
+        CsvOptions::default(),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(cr_schema.columns[0].logical_type, LogicalType::Utf8);
+    assert_eq!(collect_rows(&cr_batches).len(), 2);
+
+    // 3. Strict mode (`reject_errors: true`) rejects malformed quotes in Row 0.
+    assert!(matches!(
+        sniff_csv(b"\"id\"garbage,val\n1,2\n", &CsvOptions::default()),
+        Err(CsvError::MalformedQuote { .. })
+    ));
+    assert!(matches!(
+        sniff_csv(b"a\"b,val\n1,2\n", &CsvOptions::default()),
+        Err(CsvError::MalformedQuote { .. })
+    ));
+
+    // 4. CsvReadAtSource releases previous slab/window before acquiring next under tight BudgetAccount.
+    let mut multi = String::from("id,payload\n");
+    for i in 0..40usize {
+        multi.push_str(&format!("{i},long_outline_string_payload_value_{i:04}\n"));
+    }
+    let multi_bytes = multi.into_bytes();
+    let multi_schema = sniff_csv(&multi_bytes, &CsvOptions::default()).unwrap();
+    let eff_chunk = 128usize;
+
+    // Speculative mode with tight budget = 1 * eff_chunk + small headroom (no 2x slab overlap).
+    let budget_spec = Arc::new(TightBudget {
+        limit: eff_chunk + 64,
+        used: AtomicUsize::new(0),
+    });
+    let src_spec = CsvReadAtSource::new(
+        Arc::new(VecReadAt(multi_bytes)),
+        multi_schema,
+        CsvOptions {
+            chunk_size: eff_chunk,
+            ..CsvOptions::default()
+        },
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_budget(Arc::clone(&budget_spec) as Arc<dyn BudgetAccount>);
+    let mut ws = src_spec.new_worker_state();
+    let mut batch = src_spec.new_batch();
+    let mut spec_rows = 0usize;
+    while let Some(mut m) = src_spec.claim_morsel() {
+        while src_spec
+            .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+            .unwrap()
+        {
+            spec_rows += batch.len();
+        }
+    }
+    assert_eq!(spec_rows, 40);
+
+    // StreamingSingle mode (>=256 KiB data with 1 worker) under tight budget (1 window + headroom).
+    let mut big = String::from("id,payload\n");
+    let big_rows = 7000usize;
+    for i in 0..big_rows {
+        big.push_str(&format!("{i},long_streaming_single_payload_row_{i:06}\n"));
+    }
+    let big_bytes = big.into_bytes();
+    assert!(big_bytes.len() > 256 * 1024);
+    let big_schema = sniff_csv(&big_bytes, &CsvOptions::default()).unwrap();
+    let stream_chunk = 256 * 1024usize;
+    let budget_stream = Arc::new(TightBudget {
+        limit: stream_chunk + 4096,
+        used: AtomicUsize::new(0),
+    });
+    let src_stream = CsvReadAtSource::new(
+        Arc::new(VecReadAt(big_bytes)),
+        big_schema,
+        CsvOptions {
+            chunk_size: stream_chunk,
+            ..CsvOptions::default()
+        },
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_budget(Arc::clone(&budget_stream) as Arc<dyn BudgetAccount>);
+    let mut sws = src_stream.new_worker_state();
+    let mut sbatch = src_stream.new_batch();
+    let mut stream_rows = 0usize;
+    while let Some(mut m) = src_stream.claim_morsel() {
+        while src_stream
+            .next_batch(&mut m, &mut sws, &mut sbatch, &NeverCancel)
+            .unwrap()
+        {
+            stream_rows += sbatch.len();
+        }
+    }
+    assert_eq!(stream_rows, big_rows);
+
+    // 5. sniff_csv_read_at handles >=32 KiB of leading blank lines with exact parity.
+    let mut blank_prefixed = vec![b'\n'; 33_000];
+    blank_prefixed.extend_from_slice(b"a,b\n1,2\n3,4\n");
+    let bs_slice = sniff_csv(&blank_prefixed, &CsvOptions::default()).unwrap();
+    let bs_ra =
+        sniff_csv_read_at(&VecReadAt(blank_prefixed.clone()), &CsvOptions::default()).unwrap();
+    assert_eq!(bs_ra.columns.len(), 2);
+    assert_eq!(bs_ra.data_start, bs_slice.data_start);
+    assert_eq!(bs_ra.columns[0].name, "a");
+    assert_eq!(bs_ra.columns[0].logical_type, LogicalType::Int64);
 }

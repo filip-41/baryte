@@ -115,9 +115,7 @@ pub fn hash_join_batches_into_sink(
         .map(logical_type_row_width)
         .fold(0usize, usize::saturating_add)
         .max(8);
-    let est_build_bytes = build_rows
-        .saturating_mul(right_row_w + 24)
-        .saturating_add(build_rows.next_power_of_two().max(64) * 8);
+    let est_build_bytes = spill::estimate_build_artifact_bytes(build_rows, right_row_w);
 
     // Switch to Grace `ProbeAndSpill` when build side would exceed 60% of budget AND spill I/O
     // is configured (supports all join kinds except multi-key or residual Mark which require
@@ -159,17 +157,15 @@ pub fn hash_join_batches_into_sink(
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        probe::probe_batch_into_chunks(
+        probe::probe_and_drain_to_sink(
             &artifact,
             pb,
             &mut gate,
             &mut seq,
             budget_acct.as_ref(),
             &mut out_q,
+            sink,
         )?;
-        while let Some(ob) = out_q.pop_front() {
-            sink.push_batch(ob)?;
-        }
     }
 
     for ub in probe::collect_unmatched_build_batches(

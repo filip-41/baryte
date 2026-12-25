@@ -1,0 +1,692 @@
+//! Dialect-aware binary, unary, comparison, and exact-equality value operations.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::{vec, vec::Vec};
+use core::cmp::Ordering;
+
+use crate::engine::eval_ops::decimal_to_f64;
+use crate::host::CancelToken;
+use crate::ir::{DialectConfig, ErrorMode, JqBinOp as B, LogicMode, NumMode};
+use crate::model::NodeKind as NK;
+use crate::model::columnar::{VariantRef, decode_variant_framed};
+
+use super::super::exec::{
+    cmp_values_jq, cmp_values_jq_with_work, cmp_values_strict, try_add_numbers, unbox_primitive,
+};
+use super::super::jq_math::handle_as_f64;
+use super::super::store::{MAX_JSON_DEPTH, VmStore, decode_tree_scalar_inline, tape_key_bytes};
+use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
+use super::builtins::eval_split_handles;
+use super::paths::tree_container_len;
+use super::{
+    EvalLimits, MAX_BUILTIN_WORK, arena_kind, array_elements, array_elements_shared, err_bin,
+    err_val, object_entries_shared, promote_container,
+};
+
+#[inline]
+pub(crate) fn cmp_jq_checked(
+    a: VH,
+    b: VH,
+    store: &VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<Ordering, String> {
+    cmp_values_jq(a, b, store, MAX_JSON_DEPTH, false, MAX_BUILTIN_WORK, cancel)
+        .map(|o| o.unwrap_or(Ordering::Equal))
+        .map_err(String::from)
+}
+
+#[inline]
+pub(super) fn jq_equal_checked(
+    a: VH,
+    b: VH,
+    store: &VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<bool, String> {
+    cmp_values_jq(a, b, store, MAX_JSON_DEPTH, true, MAX_BUILTIN_WORK, cancel)
+        .map(|o| o == Some(Ordering::Equal))
+        .map_err(String::from)
+}
+
+#[inline]
+pub(crate) fn jq_equal_with_work(
+    a: VH,
+    b: VH,
+    store: &VmStore<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+) -> Result<bool, String> {
+    if let Some(cell) = limits.work_used {
+        let mut total = cell.get();
+        let res = cmp_values_jq_with_work(
+            a,
+            b,
+            store,
+            MAX_JSON_DEPTH,
+            true,
+            &mut total,
+            limits.max_work,
+            limits.cancel,
+        );
+        cell.set(total);
+        *work = total;
+        res.map(|o| o == Some(Ordering::Equal))
+            .map_err(String::from)
+    } else {
+        cmp_values_jq_with_work(
+            a,
+            b,
+            store,
+            MAX_JSON_DEPTH,
+            true,
+            work,
+            limits.max_work,
+            limits.cancel,
+        )
+        .map(|o| o == Some(Ordering::Equal))
+        .map_err(String::from)
+    }
+}
+
+/// Exact jq `==` equality (`NaN != NaN`, `-0.0 == 0`, `bytes != string`).
+pub fn jq_equal(a: VH, b: VH, store: &VmStore<'_>) -> bool {
+    jq_equal_checked(a, b, store, None).unwrap_or(false)
+}
+
+#[inline]
+fn ord_matches(op: B, ord: Ordering) -> bool {
+    match op {
+        B::Lt => ord == Ordering::Less,
+        B::Le => ord != Ordering::Greater,
+        B::Gt => ord == Ordering::Greater,
+        _ => ord != Ordering::Less,
+    }
+}
+
+fn to_exact_bigint(h: VH, store: &VmStore<'_>) -> Option<BigIntVal> {
+    match h.tag() {
+        VT::Int => Some(BigIntVal::from_i128(i128::from(h.as_i64()?))),
+        VT::UInt => Some(BigIntVal::from_i128(i128::from(h.as_u64()?))),
+        VT::ArenaBigInt => match arena_kind(h, store)? {
+            ASK::BigInt(bi) => Some(bi.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[inline]
+fn bi_handle(bi: BigIntVal, store: &mut VmStore<'_>) -> VH {
+    bi.to_i64()
+        .map_or_else(|| store.alloc_bigint(bi), VH::from_i64)
+}
+
+#[inline]
+fn i64_rem_safe(a: i64, b: i64) -> i64 {
+    if a == i64::MIN && b == -1 { 0 } else { a % b }
+}
+
+/// Evaluates binary operators with full [`DialectConfig`] semantics (`Jq2vl`, `Sq`, `Sql3vl`).
+pub(crate) fn eval_binop_dialect(
+    op: B,
+    lhs: VH,
+    rhs: VH,
+    dcfg: DialectConfig,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    if dcfg.logic == LogicMode::Jq2vl {
+        return eval_jq_binop(op, lhs, rhs, store, limits);
+    }
+    let cancel = limits.cancel;
+    let (lhs, rhs) = (unbox_primitive(lhs, store), unbox_primitive(rhs, store));
+    let (lt, rt, sq) = (
+        lhs.tag(),
+        rhs.tag(),
+        dcfg.err_mode == ErrorMode::ErrorOnAbsent,
+    );
+    let (any_abs, any_null) = (
+        lt == VT::Absent || rt == VT::Absent,
+        lt == VT::Null || rt == VT::Null,
+    );
+    match op {
+        B::Eq | B::Ne => {
+            if !sq && (any_abs || any_null) {
+                return Ok(VH::NULL);
+            }
+            let eq = if any_abs {
+                lt == VT::Absent && rt == VT::Absent
+            } else if any_null {
+                lt == VT::Null && rt == VT::Null
+            } else {
+                jq_equal_checked(lhs, rhs, store, cancel)?
+            };
+            Ok(VH::from_bool((op == B::Eq) == eq))
+        }
+        B::Lt | B::Le | B::Gt | B::Ge => {
+            if any_abs {
+                return if sq {
+                    Err(String::from("absent operand in ordering comparison"))
+                } else {
+                    Ok(VH::NULL)
+                };
+            }
+            if any_null {
+                return Ok(if dcfg.logic == LogicMode::Sql3vl {
+                    VH::NULL
+                } else {
+                    VH::from_bool(false)
+                });
+            }
+            let ord = cmp_values_strict(lhs, rhs, store).map_err(String::from)?;
+            Ok(VH::from_bool(ord.is_some_and(|o| ord_matches(op, o))))
+        }
+        _ => {
+            if any_abs {
+                return if sq {
+                    Err(String::from("absent operand in arithmetic"))
+                } else {
+                    Ok(VH::NULL)
+                };
+            }
+            if any_null {
+                return Ok(VH::NULL);
+            }
+            if op == B::Add {
+                return try_add_numbers(lhs, rhs, store, false)
+                    .map_err(|_| String::from("integer arithmetic overflow"))?
+                    .ok_or_else(|| String::from("incompatible operands for strict Add"));
+            }
+            let div0 = || {
+                if dcfg.num_mode == NumMode::SqSafeDiv {
+                    Ok(VH::NULL)
+                } else {
+                    Err(String::from("division by zero"))
+                }
+            };
+            if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
+                return match op {
+                    B::Sub => a
+                        .checked_sub(b)
+                        .map(VH::from_i64)
+                        .ok_or_else(|| String::from("integer arithmetic overflow")),
+                    B::Mul => a
+                        .checked_mul(b)
+                        .map(VH::from_i64)
+                        .ok_or_else(|| String::from("integer arithmetic overflow")),
+                    B::Mod | B::Div if b == 0 => div0(),
+                    B::Mod => Ok(VH::from_i64(i64_rem_safe(a, b))),
+                    B::Div => Ok(VH::from_f64(a as f64 / b as f64)),
+                    _ => unreachable!(),
+                };
+            }
+            let (Some(fa), Some(fb)) = (handle_as_f64(lhs, store), handle_as_f64(rhs, store))
+            else {
+                return Err(String::from("incompatible operands for strict arithmetic"));
+            };
+            match op {
+                B::Sub => Ok(VH::from_f64(fa - fb)),
+                B::Mul => Ok(VH::from_f64(fa * fb)),
+                B::Div | B::Mod if fb == 0.0 => div0(),
+                B::Div => Ok(VH::from_f64(fa / fb)),
+                B::Mod => Ok(VH::from_f64(fa % fb)),
+                _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// Evaluates unary negation with full [`DialectConfig`] semantics.
+pub(crate) fn eval_neg_dialect(
+    v: VH,
+    dcfg: DialectConfig,
+    store: &mut VmStore<'_>,
+) -> Result<VH, String> {
+    let v = unbox_primitive(v, store);
+    let jq = dcfg.logic == LogicMode::Jq2vl;
+    match v.tag() {
+        VT::Absent if !jq => {
+            if dcfg.err_mode == ErrorMode::ErrorOnAbsent {
+                Err(String::from("absent operand in negation"))
+            } else {
+                Ok(VH::NULL)
+            }
+        }
+        VT::Null if !jq => Ok(VH::NULL),
+        VT::Int => {
+            let n = v.as_i64().unwrap();
+            match n.checked_neg() {
+                Some(x) => Ok(VH::from_i64(x)),
+                None if jq => Ok(store.alloc_bigint(BigIntVal::from_i128(-i128::from(n)))),
+                None => Err(String::from("integer arithmetic overflow")),
+            }
+        }
+        VT::UInt if jq => Ok(bi_handle(
+            BigIntVal::from_i128(-i128::from(v.as_u64().unwrap())),
+            store,
+        )),
+        VT::Float => Ok(VH::from_f64(-v.as_f64().unwrap())),
+        VT::ArenaBigInt if jq => Ok(bi_handle(
+            to_exact_bigint(v, store).unwrap().negate(),
+            store,
+        )),
+        _ => Err(err_val(v, store, "cannot be negated")),
+    }
+}
+
+/// Evaluates all jq binary operators (`+ - * / % == != < <= > >=`).
+pub(crate) fn eval_jq_binop(
+    op: B,
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    let (lhs, rhs) = (unbox_primitive(lhs, store), unbox_primitive(rhs, store));
+    match op {
+        B::Eq | B::Ne => Ok(VH::from_bool(
+            (op == B::Eq) == jq_equal_checked(lhs, rhs, store, limits.cancel)?,
+        )),
+        B::Lt | B::Le | B::Gt | B::Ge => Ok(VH::from_bool(ord_matches(
+            op,
+            cmp_jq_checked(lhs, rhs, store, limits.cancel)?,
+        ))),
+        B::Add => eval_jq_add(lhs, rhs, store, limits),
+        B::Sub => eval_jq_sub(lhs, rhs, store, limits),
+        B::Mul => eval_jq_mul(lhs, rhs, store, limits),
+        B::Div => eval_jq_div(lhs, rhs, store, limits),
+        B::Mod => eval_jq_mod(lhs, rhs, store),
+    }
+}
+
+pub(super) fn eval_jq_add(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    if matches!(lhs.tag(), VT::Null | VT::Absent) {
+        return Ok(if rhs.tag() == VT::Absent {
+            VH::NULL
+        } else {
+            rhs
+        });
+    }
+    if matches!(rhs.tag(), VT::Null | VT::Absent) {
+        return Ok(lhs);
+    }
+    if let Some(num) = try_add_numbers(lhs, rhs, store, true)
+        .map_err(|_| String::from("BigInt exceeds maximum precision limit"))?
+    {
+        return Ok(num);
+    }
+    let str_lim = limits.str_limit();
+    macro_rules! check_str_lim {
+        ($n:expr, $msg:expr) => {
+            if $n > str_lim {
+                return Err(String::from($msg));
+            }
+        };
+    }
+    if matches!(lhs.tag(), VT::StrInline | VT::StrSpan)
+        && matches!(rhs.tag(), VT::StrInline | VT::StrSpan)
+    {
+        check_str_lim!(
+            store
+                .str_bytes(&lhs)
+                .len()
+                .saturating_add(store.str_bytes(&rhs).len()),
+            "string concatenation exceeds memory limit"
+        );
+        return Ok(store.concat_str_handles(lhs, rhs));
+    }
+    if matches!(lhs.tag(), VT::BytesInline | VT::BytesSpan)
+        && matches!(rhs.tag(), VT::BytesInline | VT::BytesSpan)
+    {
+        let (a, b) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
+        check_str_lim!(
+            a.len().saturating_add(b.len()),
+            "bytes concatenation exceeds memory limit"
+        );
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        return Ok(store.alloc_owned_bytes(&out));
+    }
+    let (lp, rp) = (
+        promote_container(lhs, store)?,
+        promote_container(rhs, store)?,
+    );
+    if lp.tag() == VT::ArenaArr && rp.tag() == VT::ArenaArr {
+        let b = array_elements_shared(rp, store).unwrap_or_default();
+        if let Some(lslot) = lp.arena_slot() {
+            return Ok(store.array_extend(lslot, &b));
+        }
+    }
+    if lp.tag() == VT::ArenaObj && rp.tag() == VT::ArenaObj {
+        let r_entries = object_entries_shared(rp, store).unwrap_or_default();
+        let mut obj_h = lp;
+        for (k, v) in r_entries {
+            obj_h = store.set_object_field(obj_h.arena_slot().unwrap(), k, v);
+        }
+        return Ok(obj_h);
+    }
+    Err(err_bin(lhs, rhs, store, "cannot be added"))
+}
+
+fn try_num_sub_or_mul(
+    is_mul: bool,
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+) -> Result<Option<VH>, String> {
+    if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
+        let r = if is_mul {
+            a.checked_mul(b)
+        } else {
+            a.checked_sub(b)
+        };
+        let ov = || {
+            if is_mul {
+                i128::from(a) * i128::from(b)
+            } else {
+                i128::from(a) - i128::from(b)
+            }
+        };
+        return Ok(Some(r.map_or_else(
+            || store.alloc_bigint(BigIntVal::from_i128(ov())),
+            VH::from_i64,
+        )));
+    }
+    if let (Some(ba), Some(bb)) = (to_exact_bigint(lhs, store), to_exact_bigint(rhs, store)) {
+        let res = if is_mul {
+            ba.try_mul_exact(&bb)
+        } else {
+            ba.try_sub_exact(&bb)
+        }
+        .map_err(String::from)?;
+        return Ok(Some(bi_handle(res, store)));
+    }
+    if let (Some(fa), Some(fb)) = (handle_as_f64(lhs, store), handle_as_f64(rhs, store)) {
+        return Ok(Some(VH::from_f64(if is_mul { fa * fb } else { fa - fb })));
+    }
+    Ok(None)
+}
+
+fn shallow_jq_hash(h: VH, store: &VmStore<'_>) -> u64 {
+    use crate::model::columnar::hash::{hash_bytes, mix64};
+    let hash_num =
+        |f: f64| mix64((if f == 0.0 { 0.0f64 } else { f }).to_bits() ^ 0x3333_3333_3333_3333);
+    match h.tag() {
+        VT::Null | VT::Absent => 0,
+        VT::Bool => 1 + u64::from(h.as_bool().unwrap_or(false)),
+        VT::Int | VT::UInt | VT::Float | VT::Decimal64 | VT::ArenaDecimal128 | VT::ArenaBigInt => {
+            hash_num(handle_as_f64(h, store).unwrap_or(0.0))
+        }
+        VT::StrInline | VT::StrSpan => hash_bytes(store.str_bytes(&h), 0x4444_4444),
+        VT::BytesInline | VT::BytesSpan => hash_bytes(store.str_bytes(&h), 0x5555_5555),
+        VT::ArenaArr => match arena_kind(h, store) {
+            Some(ASK::Array(v)) => mix64(v.len() as u64 ^ 0x7777_7777),
+            _ => 0x7777_7777,
+        },
+        VT::ArenaObj => match arena_kind(h, store) {
+            Some(ASK::Object(o)) => mix64(o.entries.len() as u64 ^ 0x8888_8888),
+            _ => 0x8888_8888,
+        },
+        VT::TreeNode => {
+            let Some((tid, nidx)) = h.as_tree_node() else {
+                return 0;
+            };
+            let Some(tape) = store.tape(tid) else {
+                return 0;
+            };
+            let Some(&node) = tape.nodes().get(nidx as usize) else {
+                return 0;
+            };
+            match node.kind() {
+                Some(NK::Null) | None => 0,
+                Some(NK::False) => 1,
+                Some(NK::True) => 2,
+                Some(NK::Int | NK::Uint | NK::Float | NK::Number | NK::Decimal64) => {
+                    if let Some(sh) = decode_tree_scalar_inline(tape, node) {
+                        hash_num(handle_as_f64(sh, store).unwrap_or(0.0))
+                    } else {
+                        let f = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(b"0"))
+                            .ok()
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.0);
+                        hash_num(f)
+                    }
+                }
+                Some(NK::Bytes) => hash_bytes(tape.raw_bytes(node).unwrap_or(&[]), 0x5555_5555),
+                Some(NK::Array) => {
+                    mix64(tape.container_len(nidx).unwrap_or(0) as u64 ^ 0x7777_7777)
+                }
+                Some(NK::Object) => {
+                    mix64(tree_container_len(tape, nidx as usize).unwrap_or(0) as u64 ^ 0x8888_8888)
+                }
+                Some(NK::Date32 | NK::Timestamp64) => 0x9999_9999,
+                _ => {
+                    let mut tmp = Vec::new();
+                    hash_bytes(tape_key_bytes(tape, node, &mut tmp), 0x4444_4444)
+                }
+            }
+        }
+        VT::VariantRef => {
+            let Some(vref) = decode_variant_framed(store.str_bytes(&h))
+                .and_then(|(m, v)| VariantRef::decode(m, v))
+            else {
+                return 0;
+            };
+            if let Some(sh) = VmStore::decode_inline_variant_prim(vref) {
+                return shallow_jq_hash(sh, store);
+            }
+            match vref {
+                VariantRef::Decimal16 { value, scale } => hash_num(decimal_to_f64(value, scale)),
+                VariantRef::Str(s) => hash_bytes(s, 0x4444_4444),
+                VariantRef::Binary(b) => hash_bytes(b, 0x5555_5555),
+                VariantRef::Array(a) => mix64(a.len() as u64 ^ 0x7777_7777),
+                VariantRef::Object(o) => mix64(o.len() as u64 ^ 0x8888_8888),
+                _ => 0x9999_9999,
+            }
+        }
+        _ => 0x9999_9999,
+    }
+}
+
+fn eval_jq_sub(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    if let Some(num) = try_num_sub_or_mul(false, lhs, rhs, store)? {
+        return Ok(num);
+    }
+    let (lp, rp) = (
+        promote_container(lhs, store)?,
+        promote_container(rhs, store)?,
+    );
+    if lp.tag() != VT::ArenaArr || rp.tag() != VT::ArenaArr {
+        return Err(err_bin(lhs, rhs, store, "cannot be subtracted"));
+    }
+    let (a, b) = (
+        array_elements_shared(lp, store).unwrap_or_default(),
+        array_elements(rp, store).unwrap_or_default(),
+    );
+    let use_hash = a.len().saturating_mul(b.len()) > 4096;
+    let mut buckets: BTreeMap<u64, Vec<VH>> = BTreeMap::new();
+    if use_hash {
+        b.iter().for_each(|&y| {
+            buckets
+                .entry(shallow_jq_hash(y, store))
+                .or_default()
+                .push(y)
+        });
+    }
+    let (mut out, mut work) = (Vec::with_capacity(a.len()), 0usize);
+    'outer: for x in a {
+        let cands = if use_hash {
+            buckets
+                .get(&shallow_jq_hash(x, store))
+                .map_or(&[][..], Vec::as_slice)
+        } else {
+            &b
+        };
+        for &y in cands {
+            limits.check_work(&mut work, "array subtraction work budget exceeded")?;
+            if jq_equal_with_work(x, y, store, &mut work, limits)? {
+                continue 'outer;
+            }
+        }
+        out.push(x);
+    }
+    Ok(store.alloc_array(out))
+}
+
+fn eval_jq_mul(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    if let Some(num) = try_num_sub_or_mul(true, lhs, rhs, store)? {
+        return Ok(num);
+    }
+    let str_rep = if matches!(lhs.tag(), VT::StrInline | VT::StrSpan) {
+        handle_as_f64(rhs, store).map(|n| (lhs, n))
+    } else if matches!(rhs.tag(), VT::StrInline | VT::StrSpan) {
+        handle_as_f64(lhs, store).map(|n| (rhs, n))
+    } else {
+        None
+    };
+    if let Some((sh, n)) = str_rep {
+        if n.is_nan() || n < 0.0 {
+            return Ok(VH::NULL);
+        }
+        let bytes = store.str_bytes(&sh);
+        if bytes.is_empty() || n < 1.0 {
+            return Ok(store.alloc_owned_str(b""));
+        }
+        let str_lim = limits.str_limit();
+        let count = (n.is_finite() && n <= str_lim as f64)
+            .then_some(libm::trunc(n) as usize)
+            .filter(|&c| bytes.len().checked_mul(c).is_some_and(|t| t <= str_lim))
+            .ok_or_else(|| String::from("Repeat string result too long"))?;
+        let out = bytes.repeat(count);
+        return Ok(store.alloc_owned_str(&out));
+    }
+    let (lp, rp) = (
+        promote_container(lhs, store)?,
+        promote_container(rhs, store)?,
+    );
+    if lp.tag() == VT::ArenaObj && rp.tag() == VT::ArenaObj {
+        return deep_merge_objects_iter(lp, rp, store, limits);
+    }
+    Err(err_bin(lhs, rhs, store, "cannot be multiplied"))
+}
+
+fn deep_merge_objects_iter(
+    root_l: VH,
+    root_r: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    let pend_of = |rhs: VH, st: &mut VmStore<'_>| {
+        object_entries_shared(rhs, st)
+            .unwrap_or_default()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+    };
+    let (mut stack, mut work) = (vec![(root_l, pend_of(root_r, store), None::<VH>)], 0usize);
+    loop {
+        limits.check_work(&mut work, "Object merge work budget exceeded")?;
+        if let Some((kh, rv)) = stack.last_mut().unwrap().1.pop() {
+            let cur_obj = stack.last().unwrap().0;
+            let kb = store.str_bytes(&kh).to_vec();
+            if let Some(ev) = store.get_object_field(cur_obj.arena_slot().unwrap(), &kb) {
+                let (ep, rvp) = (promote_container(ev, store)?, promote_container(rv, store)?);
+                if ep.tag() == VT::ArenaObj && rvp.tag() == VT::ArenaObj {
+                    if stack.len() > MAX_JSON_DEPTH {
+                        return Err(String::from("Object merge too deep"));
+                    }
+                    let pend = pend_of(rvp, store);
+                    stack.push((ep, pend, Some(kh)));
+                    continue;
+                }
+            }
+            stack.last_mut().unwrap().0 =
+                store.set_object_field(cur_obj.arena_slot().unwrap(), kh, rv);
+        } else {
+            let (done, _, pkey) = stack.pop().unwrap();
+            let Some(parent) = stack.last_mut() else {
+                return Ok(done);
+            };
+            parent.0 = store.set_object_field(parent.0.arena_slot().unwrap(), pkey.unwrap(), done);
+        }
+    }
+}
+
+fn eval_jq_div(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    if let (Some(fa), Some(fb)) = (handle_as_f64(lhs, store), handle_as_f64(rhs, store)) {
+        if fb == 0.0 {
+            return Err(err_bin(
+                lhs,
+                rhs,
+                store,
+                "cannot be divided because the divisor is zero",
+            ));
+        }
+        return Ok(VH::from_f64(fa / fb));
+    }
+    if matches!(lhs.tag(), VT::StrInline | VT::StrSpan)
+        && matches!(rhs.tag(), VT::StrInline | VT::StrSpan)
+    {
+        return eval_split_handles(lhs, rhs, store, limits);
+    }
+    Err(err_bin(lhs, rhs, store, "cannot be divided"))
+}
+
+fn eval_jq_mod(lhs: VH, rhs: VH, store: &mut VmStore<'_>) -> Result<VH, String> {
+    let div0 = || {
+        err_bin(
+            lhs,
+            rhs,
+            store,
+            "cannot be divided (remainder) because the divisor is zero",
+        )
+    };
+    if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
+        return if b == 0 {
+            Err(div0())
+        } else {
+            Ok(VH::from_i64(i64_rem_safe(a, b)))
+        };
+    }
+    if let (Some(ba), Some(bb)) = (to_exact_bigint(lhs, store), to_exact_bigint(rhs, store)) {
+        return Ok(bi_handle(
+            ba.try_rem_exact(&bb)
+                .map_err(String::from)?
+                .ok_or_else(div0)?,
+            store,
+        ));
+    }
+    if let (Some(fa), Some(fb)) = (handle_as_f64(lhs, store), handle_as_f64(rhs, store)) {
+        if fa.is_nan() || fb.is_nan() {
+            return Ok(VH::from_f64(f64::NAN));
+        }
+        let (ai, bi) = (libm::trunc(fa) as i64, libm::trunc(fb) as i64);
+        return if bi == 0 {
+            Err(div0())
+        } else {
+            Ok(VH::from_i64(i64_rem_safe(ai, bi)))
+        };
+    }
+    Err(err_bin(lhs, rhs, store, "cannot be divided (remainder)"))
+}

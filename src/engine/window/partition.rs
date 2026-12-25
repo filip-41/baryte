@@ -55,8 +55,8 @@ impl WindowPartitionCollector {
 }
 
 /// Inline-then-open-addressed grouper for one radix bucket.
-pub(super) struct BucketGroupIndex {
-    pub(super) groups: Vec<(u64, Vec<u32>)>,
+struct BucketGroupIndex {
+    groups: Vec<(u64, Vec<u32>)>,
     index_table: Vec<u32>,
     index_mask: usize,
     seed: u64,
@@ -64,7 +64,7 @@ pub(super) struct BucketGroupIndex {
 
 impl BucketGroupIndex {
     #[inline]
-    pub(super) fn new(seed: u64) -> Self {
+    fn new(seed: u64) -> Self {
         Self {
             groups: Vec::new(),
             index_table: Vec::new(),
@@ -137,27 +137,16 @@ impl BucketGroupIndex {
     }
 
     #[inline]
-    pub(super) fn push_i64(&mut self, k_bits: u64, row: u32) {
+    fn push_i64(&mut self, k_bits: u64, row: u32) {
         let h = hash_i64(k_bits as i64, self.seed);
         self.push_with(k_bits, h, true, row, |gk, _| gk == k_bits);
     }
 
     #[inline]
-    pub(super) fn push_general(
-        &mut self,
-        batch: &OwnedBatch,
-        partition_by: &[usize],
-        h: u64,
-        row: u32,
-    ) {
+    fn push_general(&mut self, batch: &OwnedBatch, partition_by: &[usize], h: u64, row: u32) {
         self.push_with(h, h, false, row, |gh, grows| {
             gh == h && partition_rows_equal(batch, grows[0] as usize, row as usize, partition_by)
         });
-    }
-
-    #[inline]
-    pub(super) fn into_groups(self) -> Vec<(u64, Vec<u32>)> {
-        self.groups
     }
 }
 
@@ -187,10 +176,9 @@ fn eval_materialized_bucket(
             grouper.push_general(&bucket_batch, &spec.partition_by, h, r as u32);
         }
     }
-    let groups = grouper.into_groups();
-    let single_group = groups.len() == 1;
+    let single_group = grouper.groups.len() == 1;
     let mut bucket_batches = Vec::new();
-    for (_, mut rows) in groups {
+    for (_, mut rows) in grouper.groups {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }

@@ -5,7 +5,7 @@ use core::cmp::Ordering;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 
-use super::BufferBacking;
+use super::{BufferBacking, BufferBackingList};
 
 /// Maximum byte length of a single backing buffer chunk (`1 GiB`, `< i32::MAX`).
 pub const MAX_BUFFER_CHUNK_BYTES: usize = 1 << 30;
@@ -269,6 +269,53 @@ impl StringView {
             self.tail[8..12].copy_from_slice(&offset.to_le_bytes());
         }
         self
+    }
+
+    /// Returns a copy with `buf_idx` shifted by `delta` if out-of-line (no-op if inline or `delta == 0`).
+    #[inline(always)]
+    #[must_use]
+    pub(crate) fn shift_buf_idx(self, delta: u32) -> Self {
+        if delta == 0 || self.is_inline() {
+            self
+        } else {
+            self.with_loc(
+                self.buf_idx().unwrap_or(0) + delta,
+                self.offset().unwrap_or(0),
+            )
+        }
+    }
+
+    /// Appends `src_bufs` into `dst_bufs` and returns the base buffer-index offset for remapping views.
+    #[inline]
+    pub(crate) fn merge_buffer_lists<'src>(
+        dst_bufs: &mut BufferBackingList<'src>,
+        src_bufs: &BufferBackingList<'src>,
+    ) -> u32 {
+        let base = dst_bufs.len() as u32;
+        for buf in src_bufs.as_slice() {
+            let _ = dst_bufs.push(buf.clone());
+        }
+        base
+    }
+
+    /// Appends `src_views` (backed by `src_bufs`) onto `dst_views` / `dst_bufs`, shifting out-of-line
+    /// buffer indices.
+    #[inline]
+    pub(crate) fn append_shifted_views<'src>(
+        dst_views: &mut Vec<Self>,
+        dst_bufs: &mut BufferBackingList<'src>,
+        src_views: &[Self],
+        src_bufs: &BufferBackingList<'src>,
+    ) {
+        let base = Self::merge_buffer_lists(dst_bufs, src_bufs);
+        if base == 0 {
+            dst_views.extend_from_slice(src_views);
+        } else {
+            dst_views.reserve(src_views.len());
+            for &sv in src_views {
+                dst_views.push(sv.shift_buf_idx(base));
+            }
+        }
     }
 
     /// Returns the raw 12-byte tail array.

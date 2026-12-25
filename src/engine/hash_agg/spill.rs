@@ -103,15 +103,7 @@ fn merge_partial_run_group(
             kb.columns.extend(prev.into_partial_columns());
             kb.columns
         };
-        on_batch(VectorBatch {
-            columns,
-            sel: None,
-            raw_len: n,
-            batch_seq: 0,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        })
+        on_batch(VectorBatch::dense(columns, n, 0))
     };
 
     while !rheap.heap.is_empty() {

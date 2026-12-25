@@ -25,6 +25,15 @@ pub enum DictKeys {
     U32(Vec<u32>),
 }
 
+macro_rules! for_dict_keys {
+    ($self:expr, $v:ident => $body:expr) => {
+        match $self {
+            DictKeys::U16($v) => $body,
+            DictKeys::U32($v) => $body,
+        }
+    };
+}
+
 impl DictKeys {
     /// Builds [`DictKeys`] from owned `u32` codes, choosing `U16` when `dict_len <= u16::MAX`.
     #[inline]
@@ -37,56 +46,36 @@ impl DictKeys {
         }
     }
 
-    /// Returns the number of rows indexed by these keys.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        match self {
-            Self::U16(v) => v.len(),
-            Self::U32(v) => v.len(),
-        }
-    }
-
-    /// Returns `true` if `self.len() == 0`.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    /// Returns the physical key bit width (`16` or `32`).
-    #[inline]
-    #[must_use]
-    pub const fn key_bits(&self) -> u8 {
-        match self {
-            Self::U16(_) => 16,
-            Self::U32(_) => 32,
-        }
+    crate::model::ref_getters! {
+        /// Returns the number of rows indexed by these keys.
+        fn len -> usize = |s| for_dict_keys!(s, v => v.len());
+        /// Returns `true` if `self.len() == 0`.
+        fn is_empty -> bool = |s| s.len() == 0;
+        /// Returns the physical key bit width (`16` or `32`).
+        fn key_bits -> u8 = |s| match s { Self::U16(_) => 16, Self::U32(_) => 32 };
+        /// Estimates heap bytes occupied by this key vector.
+        fn estimated_bytes -> usize = |s| s.len().saturating_mul(usize::from(s.key_bits() / 8));
     }
 
     /// Returns the dictionary entry index for row `row`.
     #[inline(always)]
     #[must_use]
     pub fn get(&self, row: usize) -> usize {
-        match self {
-            Self::U16(v) => v[row] as usize,
-            Self::U32(v) => v[row] as usize,
-        }
+        for_dict_keys!(self, v => v[row] as usize)
     }
 
     /// Appends one dictionary code, widening `U16` to `U32` if `code > u16::MAX`.
     #[inline]
     pub fn push(&mut self, code: u32) {
         match self {
-            Self::U16(v) => {
-                if let Ok(c) = u16::try_from(code) {
-                    v.push(c);
-                } else {
+            Self::U16(v) => match u16::try_from(code) {
+                Ok(c) => v.push(c),
+                Err(_) => {
                     let mut wide: Vec<u32> = v.iter().map(|&x| u32::from(x)).collect();
                     wide.push(code);
                     *self = Self::U32(wide);
                 }
-            }
+            },
             Self::U32(v) => v.push(code),
         }
     }
@@ -94,29 +83,13 @@ impl DictKeys {
     /// Clears all keys while preserving allocated capacity.
     #[inline]
     pub fn clear(&mut self) {
-        match self {
-            Self::U16(v) => v.clear(),
-            Self::U32(v) => v.clear(),
-        }
+        for_dict_keys!(self, v => v.clear());
     }
 
     /// Compacts keys to retain only the row indices listed in `sel`.
     #[inline]
     pub fn compact_by_sel(&mut self, sel: &[u32]) {
-        match self {
-            Self::U16(v) => compact_vec_by_sel(v, sel),
-            Self::U32(v) => compact_vec_by_sel(v, sel),
-        }
-    }
-
-    /// Estimates heap bytes occupied by this key vector.
-    #[inline]
-    #[must_use]
-    pub fn estimated_bytes(&self) -> usize {
-        match self {
-            Self::U16(v) => v.len().saturating_mul(2),
-            Self::U32(v) => v.len().saturating_mul(4),
-        }
+        for_dict_keys!(self, v => compact_vec_by_sel(v, sel));
     }
 
     /// Appends `other` keys into `self`, widening `U16` to `U32` if `other` is `U32`.
@@ -203,6 +176,15 @@ macro_rules! for_flat_data {
             ColumnData::FlatF64($v) => $body,
             ColumnData::FlatBool($v) => $body,
             _ => $rest,
+        }
+    };
+}
+
+macro_rules! map_flat_owned {
+    ($data:expr, $($var:ident),+ ; $other:pat => $rest:expr) => {
+        match $data {
+            $(ColumnData::$var(v) => ColumnData::$var(v),)+
+            $other => $rest,
         }
     };
 }
@@ -316,51 +298,44 @@ fn lift_dict_validity_and_absent(
     mut validity: Option<ValidityBitmap>,
     mut absent: Option<Box<ValidityBitmap>>,
 ) -> (Option<ValidityBitmap>, Option<Box<ValidityBitmap>>) {
-    let val_is_const_null = matches!(
+    let const_null = matches!(
         &values.data,
         ColumnData::Constant {
             value: ScalarValue::Null,
             ..
         }
     );
-    let val_is_const_absent = matches!(
+    let const_abs = matches!(
         &values.data,
         ColumnData::Constant {
             value: ScalarValue::Absent,
             ..
         }
     );
-    let inner_has_val = values.validity.is_some() || val_is_const_null || val_is_const_absent;
-    let inner_has_abs = values.absent.is_some() || val_is_const_absent;
-    if !inner_has_val && !inner_has_abs {
+    let inner_val = values.validity.is_some() || const_null || const_abs;
+    let inner_abs = values.absent.is_some() || const_abs;
+    if !inner_val && !inner_abs {
         return (validity, absent);
     }
     let len = keys.len();
-    if inner_has_abs {
+    if inner_abs {
         let ab = absent.get_or_insert_with(|| Box::new(ValidityBitmap::all_null(len)));
         pad_bitmap(ab, len, false);
         for dst in 0..len {
             if validity
                 .as_ref()
-                .is_some_and(|bm| dst < bm.len() && !bm.is_valid(dst))
+                .is_none_or(|bm| dst >= bm.len() || bm.is_valid(dst))
+                && (const_abs || values.is_absent(keys.get(dst)))
             {
-                continue;
-            }
-            let k = keys.get(dst);
-            if val_is_const_absent || values.is_absent(k) {
                 ab.set_valid(dst);
             }
         }
     }
-    if inner_has_val {
+    if inner_val {
         let bm = validity.get_or_insert_with(|| ValidityBitmap::all_valid(len));
         pad_bitmap(bm, len, true);
         for dst in 0..len {
-            if !bm.is_valid(dst) {
-                continue;
-            }
-            let k = keys.get(dst);
-            if val_is_const_null || val_is_const_absent || !values.is_valid(k) {
+            if bm.is_valid(dst) && (const_null || const_abs || !values.is_valid(keys.get(dst))) {
                 bm.set_null(dst);
             }
         }
@@ -423,21 +398,22 @@ pub(crate) fn compact_views_and_buffers<'src>(
         }
         m
     });
-    let mut live_bytes = 0usize;
-    for (idx, sv) in views.iter().enumerate() {
-        let is_active = active.as_ref().map_or(idx < raw_len, |m| m[idx]);
-        if is_active && validity.is_none_or(|bm| bm.is_valid(idx)) && !sv.is_inline() {
-            live_bytes = live_bytes.saturating_add(sv.len());
-        }
-    }
+    let is_live = |idx: usize| {
+        active.as_ref().map_or(idx < raw_len, |m| m[idx])
+            && validity.is_none_or(|bm| bm.is_valid(idx))
+    };
+    let live_bytes: usize = views
+        .iter()
+        .enumerate()
+        .filter(|&(i, sv)| is_live(i) && !sv.is_inline())
+        .map(|(_, sv)| sv.len())
+        .fold(0usize, usize::saturating_add);
     if live_bytes.saturating_mul(4) >= backing_bytes {
         return false;
     }
     if live_bytes == 0 {
-        for sv in views.iter_mut() {
-            if !sv.is_inline() {
-                *sv = default_view;
-            }
+        for sv in views.iter_mut().filter(|sv| !sv.is_inline()) {
+            *sv = default_view;
         }
         buffers.clear();
         return true;
@@ -450,36 +426,38 @@ pub(crate) fn compact_views_and_buffers<'src>(
             .cloned()
     });
     let eff_budget = budget.or(inherited.as_ref().and_then(|o| o.as_ref()));
-    let mut remaining_reserved = 0usize;
+    let mut rem = 0usize;
     if let Some(acct) = eff_budget {
         if !acct.try_reserve(live_bytes) {
             return false;
         }
-        remaining_reserved = live_bytes;
+        rem = live_bytes;
     }
     let old_slice = buffers.as_slice();
-    let mut new_bufs = BufferBackingList::Empty;
-    let mut cur_buf = Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES));
-    let flush = |cur_buf: &mut Vec<u8>,
-                 new_bufs: &mut BufferBackingList<'src>,
-                 remaining_reserved: &mut usize| {
-        if cur_buf.is_empty() {
+    let (mut new_bufs, mut cur_buf) = (
+        BufferBackingList::Empty,
+        Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES)),
+    );
+    let flush = |cur: &mut Vec<u8>, bufs: &mut BufferBackingList<'src>, rem: &mut usize| {
+        if cur.is_empty() {
             return;
         }
-        let flushed = core::mem::take(cur_buf);
-        if let Some(acct) = eff_budget {
+        let flushed = core::mem::take(cur);
+        let bk = if let Some(acct) = eff_budget {
             let len = flushed.len();
-            *remaining_reserved = remaining_reserved.saturating_sub(len);
-            let _ = new_bufs.push(BufferBacking::from_tracked(Arc::new(
-                TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
-            )));
+            *rem = rem.saturating_sub(len);
+            BufferBacking::from_tracked(Arc::new(TrackedBuf::with_budget(
+                flushed,
+                len,
+                Arc::clone(acct),
+            )))
         } else {
-            let _ = new_bufs.push(BufferBacking::from_vec(flushed));
-        }
+            BufferBacking::from_vec(flushed)
+        };
+        let _ = bufs.push(bk);
     };
     for (idx, sv) in views.iter_mut().enumerate() {
-        let is_active = active.as_ref().map_or(idx < raw_len, |m| m[idx]);
-        if !(is_active && validity.is_none_or(|bm| bm.is_valid(idx))) {
+        if !is_live(idx) {
             *sv = default_view;
             continue;
         }
@@ -488,18 +466,18 @@ pub(crate) fn compact_views_and_buffers<'src>(
         }
         let bytes = sv.as_bytes(old_slice);
         if !cur_buf.is_empty() && cur_buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES {
-            flush(&mut cur_buf, &mut new_bufs, &mut remaining_reserved);
+            flush(&mut cur_buf, &mut new_bufs, &mut rem);
         }
-        let buf_idx = u32::try_from(new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
-        let offset = u32::try_from(cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
+        let bidx = u32::try_from(new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
+        let off = u32::try_from(cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
         cur_buf.extend_from_slice(bytes);
-        *sv = sv.with_loc(buf_idx, offset);
+        *sv = sv.with_loc(bidx, off);
     }
-    flush(&mut cur_buf, &mut new_bufs, &mut remaining_reserved);
+    flush(&mut cur_buf, &mut new_bufs, &mut rem);
     if let Some(acct) = eff_budget
-        && remaining_reserved > 0
+        && rem > 0
     {
-        acct.release(remaining_reserved);
+        acct.release(rem);
     }
     *buffers = new_bufs;
     true
@@ -546,10 +524,9 @@ impl<'src> ColumnVector<'src> {
     #[must_use]
     pub fn wrap_dictionary(keys: Vec<u32>, base: &ColumnVector<'src>) -> Self {
         match &base.data {
-            ColumnData::Dictionary {
-                keys: inner_keys,
-                values: inner_values,
-            } => Self::compose_dictionary(&keys, inner_keys, Arc::clone(inner_values), base),
+            ColumnData::Dictionary { keys: ik, values } => {
+                Self::compose_dictionary(&keys, ik, Arc::clone(values), base)
+            }
             _ => Self::wrap_dictionary_arc(keys, Arc::new(base.clone())),
         }
     }
@@ -558,10 +535,9 @@ impl<'src> ColumnVector<'src> {
     #[must_use]
     pub fn wrap_dictionary_arc(keys: Vec<u32>, base: Arc<ColumnVector<'src>>) -> Self {
         match &base.data {
-            ColumnData::Dictionary {
-                keys: inner_keys,
-                values: inner_values,
-            } => Self::compose_dictionary(&keys, inner_keys, Arc::clone(inner_values), &base),
+            ColumnData::Dictionary { keys: ik, values } => {
+                Self::compose_dictionary(&keys, ik, Arc::clone(values), &base)
+            }
             _ => {
                 let dkeys = DictKeys::from_u32_vec(keys, base.len());
                 let lt = LogicalType::Dict {
@@ -610,14 +586,10 @@ impl<'src> ColumnVector<'src> {
             }
         }
         let dkeys = DictKeys::from_u32_vec(composed, inner_values.len());
-        let val_ty = match &inner_values.logical_type {
-            LogicalType::Dict { value_type, .. } => (**value_type).clone(),
-            other => other.clone(),
-        };
         Self::with_validity_and_absent(
             LogicalType::Dict {
                 key_bits: dkeys.key_bits(),
-                value_type: Box::new(val_ty),
+                value_type: Box::new(inner_values.logical_type.unwrap_dict().clone()),
             },
             ColumnData::Dictionary {
                 keys: dkeys,
@@ -637,20 +609,18 @@ impl<'src> ColumnVector<'src> {
                 len: 0,
             },
             LogicalType::Bool => ColumnData::FlatBool(Vec::with_capacity(capacity)),
-            LogicalType::Int32 | LogicalType::Date32 => {
-                ColumnData::FlatI32(Vec::with_capacity(capacity))
-            }
-            LogicalType::Int64 | LogicalType::Timestamp64 { .. } => {
-                ColumnData::FlatI64(Vec::with_capacity(capacity))
-            }
+            LogicalType::Int32
+            | LogicalType::Date32
+            | LogicalType::Decimal {
+                precision: 0..=9, ..
+            } => ColumnData::FlatI32(Vec::with_capacity(capacity)),
+            LogicalType::Int64
+            | LogicalType::Timestamp64 { .. }
+            | LogicalType::Decimal {
+                precision: 10..=18, ..
+            } => ColumnData::FlatI64(Vec::with_capacity(capacity)),
             LogicalType::UInt64 => ColumnData::FlatU64(Vec::with_capacity(capacity)),
             LogicalType::Float64 => ColumnData::FlatF64(Vec::with_capacity(capacity)),
-            LogicalType::Decimal { precision, .. } if *precision <= 9 => {
-                ColumnData::FlatI32(Vec::with_capacity(capacity))
-            }
-            LogicalType::Decimal { precision, .. } if *precision <= 18 => {
-                ColumnData::FlatI64(Vec::with_capacity(capacity))
-            }
             LogicalType::Decimal { .. } => ColumnData::FlatI128(Vec::with_capacity(capacity)),
             LogicalType::Utf8 | LogicalType::Binary => ColumnData::StringView {
                 views: Vec::with_capacity(capacity),
@@ -720,26 +690,22 @@ impl<'src> ColumnVector<'src> {
     #[inline(always)]
     #[must_use]
     pub fn is_valid(&self, row: usize) -> bool {
-        if let ColumnData::Constant { value, .. } = &self.data
-            && value.is_null_or_absent()
-        {
-            return false;
-        }
-        self.validity.as_ref().is_none_or(|bm| bm.is_valid(row))
+        !matches!(&self.data, ColumnData::Constant { value, .. } if value.is_null_or_absent())
+            && self.validity.as_ref().is_none_or(|bm| bm.is_valid(row))
     }
 
     /// Returns `true` if physical row `row` is explicitly `absent` (distinct from `null`).
     #[inline(always)]
     #[must_use]
     pub fn is_absent(&self, row: usize) -> bool {
-        if let ColumnData::Constant {
-            value: ScalarValue::Absent,
-            ..
-        } = &self.data
-        {
-            return true;
-        }
-        self.absent
+        matches!(
+            &self.data,
+            ColumnData::Constant {
+                value: ScalarValue::Absent,
+                ..
+            }
+        ) || self
+            .absent
             .as_deref()
             .is_some_and(|bm| row < bm.len() && bm.is_valid(row))
     }
@@ -749,6 +715,46 @@ impl<'src> ColumnVector<'src> {
     #[must_use]
     pub fn is_null(&self, row: usize) -> bool {
         !self.is_valid(row) && !self.is_absent(row)
+    }
+
+    /// Returns `true` when this column uses flat fixed-width primitive storage (`Flat*`).
+    #[allow(dead_code)]
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn is_flat_fixed(&self) -> bool {
+        matches!(
+            self.data,
+            ColumnData::FlatI32(_)
+                | ColumnData::FlatI64(_)
+                | ColumnData::FlatU64(_)
+                | ColumnData::FlatI128(_)
+                | ColumnData::FlatF64(_)
+                | ColumnData::FlatBool(_)
+        )
+    }
+
+    /// Decodes a [`super::VariantRef`] at physical `row` across `Variant`, `Dictionary`, and
+    /// `Constant(Variant)` columns.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn variant_ref_at(&self, mut row: usize) -> Option<super::VariantRef<'_>> {
+        let mut cur = self;
+        while let ColumnData::Dictionary { keys, values } = &cur.data {
+            row = keys.get(row);
+            cur = values;
+        }
+        match &cur.data {
+            ColumnData::Variant(vc) => vc.value_ref(row),
+            ColumnData::Constant {
+                value: sv @ ScalarValue::Variant(_),
+                ..
+            } => {
+                let (m, raw) = sv.variant_parts()?;
+                super::VariantRef::decode(m, raw)
+            }
+            _ => None,
+        }
     }
 
     /// Splits simultaneous mutable borrows of `self.data` and the inline Arrow validity bitmap.
@@ -782,49 +788,49 @@ impl<'src> ColumnVector<'src> {
         self.absent = None;
     }
 
-    /// Marks physical row `row` as valid, clearing any null or absent bit.
     #[inline]
-    pub fn set_valid(&mut self, row: usize) {
+    fn set_row_flags(&mut self, row: usize, valid: bool, absent: bool) {
         let target = self.data.len().max(row + 1);
-        if let Some(bm) = &mut self.validity {
+        if valid {
+            if let Some(bm) = &mut self.validity {
+                pad_bitmap(bm, target, true);
+                bm.set_valid(row);
+            }
+        } else {
+            let bm = self
+                .validity
+                .get_or_insert_with(|| ValidityBitmap::all_valid(target));
             pad_bitmap(bm, target, true);
-            bm.set_valid(row);
+            bm.set_null(row);
         }
-        if let Some(ab) = &mut self.absent {
+        if absent {
+            let ab = self
+                .absent
+                .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(target)));
+            pad_bitmap(ab, target, false);
+            ab.set_valid(row);
+        } else if let Some(ab) = &mut self.absent {
             pad_bitmap(ab, target, false);
             ab.set_null(row);
         }
+    }
+
+    /// Marks physical row `row` as valid, clearing any null or absent bit.
+    #[inline]
+    pub fn set_valid(&mut self, row: usize) {
+        self.set_row_flags(row, true, false);
     }
 
     /// Marks physical row `row` as explicit `null` (invalid and not absent).
     #[inline]
     pub fn set_null(&mut self, row: usize) {
-        let target = self.data.len().max(row + 1);
-        let bm = self
-            .validity
-            .get_or_insert_with(|| ValidityBitmap::all_valid(target));
-        pad_bitmap(bm, target, true);
-        bm.set_null(row);
-        if let Some(ab) = &mut self.absent {
-            pad_bitmap(ab, target, false);
-            ab.set_null(row);
-        }
+        self.set_row_flags(row, false, false);
     }
 
     /// Marks physical row `row` as `absent` (invalid in `validity` and `1` in `absent`).
     #[inline]
     pub fn set_absent(&mut self, row: usize) {
-        let target = self.data.len().max(row + 1);
-        let bm = self
-            .validity
-            .get_or_insert_with(|| ValidityBitmap::all_valid(target));
-        pad_bitmap(bm, target, true);
-        bm.set_null(row);
-        let ab = self
-            .absent
-            .get_or_insert_with(|| Box::new(ValidityBitmap::all_null(target)));
-        pad_bitmap(ab, target, false);
-        ab.set_valid(row);
+        self.set_row_flags(row, false, true);
     }
 
     /// Extends bitmaps (if allocated) by one valid row; zero-cost when both bitmaps are `None`.
@@ -857,9 +863,7 @@ impl<'src> ColumnVector<'src> {
                 ColumnData::Constant { len, .. } => *len = 0,
                 ColumnData::Variant(v) => v.clear_for_reuse(),
                 ColumnData::Struct { fields, len } => {
-                    for (_, f) in fields.iter_mut() {
-                        f.clear_for_reuse();
-                    }
+                    fields.iter_mut().for_each(|(_, f)| f.clear_for_reuse());
                     *len = 0;
                 }
                 ColumnData::List { offsets, values } => {
@@ -883,9 +887,7 @@ impl<'src> ColumnVector<'src> {
                 ColumnData::Constant { len, .. } => *len = sel.len(),
                 ColumnData::Variant(v) => v.compact_by_sel(sel),
                 ColumnData::Struct { fields, len } => {
-                    for (_, f) in fields.iter_mut() {
-                        f.compact_by_sel(sel);
-                    }
+                    fields.iter_mut().for_each(|(_, f)| f.compact_by_sel(sel));
                     *len = sel.len();
                 }
                 ColumnData::List { offsets, values } => {
@@ -894,8 +896,7 @@ impl<'src> ColumnVector<'src> {
                     new_offsets.push(0u32);
                     for &r in sel {
                         let ri = r as usize;
-                        let (s, e) = (offsets[ri], offsets[ri + 1]);
-                        elem_sel.extend(s..e);
+                        elem_sel.extend(offsets[ri]..offsets[ri + 1]);
                         new_offsets.push(elem_sel.len() as u32);
                     }
                     values.compact_by_sel(&elem_sel);
@@ -942,23 +943,13 @@ impl<'src> ColumnVector<'src> {
                 VariantColumn::null_view(),
                 budget,
             ),
-            ColumnData::Dictionary { values, .. } => {
-                // Only compact a dictionary's own buffers when uniquely owned; shared Arc tables
-                // stay zero-copy across batches.
-                if let Some(v) = Arc::get_mut(values) {
-                    let vlen = v.len();
-                    v.compact_dead_buffers_with_budget(None, vlen, budget)
-                } else {
-                    false
-                }
-            }
-            ColumnData::Struct { fields, .. } => {
-                let mut any = false;
-                for (_, f) in fields.iter_mut() {
-                    any |= f.compact_dead_buffers_with_budget(sel, raw_len, budget);
-                }
-                any
-            }
+            ColumnData::Dictionary { values, .. } => Arc::get_mut(values).is_some_and(|v| {
+                let vlen = v.len();
+                v.compact_dead_buffers_with_budget(None, vlen, budget)
+            }),
+            ColumnData::Struct { fields, .. } => fields.iter_mut().fold(false, |any, (_, f)| {
+                any | f.compact_dead_buffers_with_budget(sel, raw_len, budget)
+            }),
             ColumnData::List { values, .. } => {
                 let vlen = values.len();
                 values.compact_dead_buffers_with_budget(None, vlen, budget)
@@ -974,46 +965,38 @@ impl<'src> ColumnVector<'src> {
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<ColumnVector<'static>> {
-        let data = match self.data {
-            ColumnData::FlatI32(v) => ColumnData::FlatI32(v),
-            ColumnData::FlatI64(v) => ColumnData::FlatI64(v),
-            ColumnData::FlatU64(v) => ColumnData::FlatU64(v),
-            ColumnData::FlatI128(v) => ColumnData::FlatI128(v),
-            ColumnData::FlatF64(v) => ColumnData::FlatF64(v),
-            ColumnData::FlatBool(v) => ColumnData::FlatBool(v),
-            ColumnData::StringView { views, buffers } => ColumnData::StringView {
-                views,
-                buffers: buffers.into_owned_with_budget(budget)?,
-            },
-            ColumnData::Dictionary { keys, values } => {
-                let owned_vals = match Arc::try_unwrap(values) {
-                    Ok(v) => Arc::new(v.into_owned_with_budget(budget)?),
-                    Err(arc) => Arc::new((*arc).clone().into_owned_with_budget(budget)?),
-                };
-                ColumnData::Dictionary {
-                    keys,
-                    values: owned_vals,
+        let data = map_flat_owned!(
+            self.data, FlatI32, FlatI64, FlatU64, FlatI128, FlatF64, FlatBool;
+            other => match other {
+                ColumnData::StringView { views, buffers } => ColumnData::StringView {
+                    views,
+                    buffers: buffers.into_owned_with_budget(budget)?,
+                },
+                ColumnData::Dictionary { keys, values } => {
+                    let inner = Arc::try_unwrap(values).unwrap_or_else(|arc| (*arc).clone());
+                    ColumnData::Dictionary {
+                        keys,
+                        values: Arc::new(inner.into_owned_with_budget(budget)?),
+                    }
                 }
-            }
-            ColumnData::Constant { value, len } => ColumnData::Constant { value, len },
-            ColumnData::Variant(vc) => {
-                ColumnData::Variant(Box::new((*vc).into_owned_with_budget(budget)?))
-            }
-            ColumnData::Struct { fields, len } => {
-                let mut out_fields = Vec::with_capacity(fields.len());
-                for (name, fcol) in fields {
-                    out_fields.push((name, fcol.into_owned_with_budget(budget)?));
+                ColumnData::Constant { value, len } => ColumnData::Constant { value, len },
+                ColumnData::Variant(vc) => {
+                    ColumnData::Variant(Box::new((*vc).into_owned_with_budget(budget)?))
                 }
-                ColumnData::Struct {
-                    fields: out_fields,
+                ColumnData::Struct { fields, len } => ColumnData::Struct {
+                    fields: fields
+                        .into_iter()
+                        .map(|(n, f)| Some((n, f.into_owned_with_budget(budget)?)))
+                        .collect::<Option<Vec<_>>>()?,
                     len,
-                }
+                },
+                ColumnData::List { offsets, values } => ColumnData::List {
+                    offsets,
+                    values: Box::new((*values).into_owned_with_budget(budget)?),
+                },
+                _ => unreachable!(),
             }
-            ColumnData::List { offsets, values } => ColumnData::List {
-                offsets,
-                values: Box::new((*values).into_owned_with_budget(budget)?),
-            },
-        };
+        );
         Some(ColumnVector {
             logical_type: self.logical_type,
             data,
@@ -1058,15 +1041,14 @@ impl<'src> ColumnVector<'src> {
                 }
             }
         );
-        let val_bytes = self.validity.as_ref().map_or(0, |bm| bm.words().len() * 8);
-        let abs_bytes = self.absent.as_deref().map_or(0, |bm| bm.words().len() * 8);
+        let bm_bytes = |bm: Option<&ValidityBitmap>| bm.map_or(0, |b| b.words().len() * 8);
         data_bytes
-            .saturating_add(val_bytes)
-            .saturating_add(abs_bytes)
+            .saturating_add(bm_bytes(self.validity.as_ref()))
+            .saturating_add(bm_bytes(self.absent.as_deref()))
     }
 
     /// Returns total bytes held in budget-tracked owned buffers attached to this column.
-    #[cfg(feature = "engine-vec")]
+    #[allow(dead_code)]
     #[must_use]
     pub(crate) fn tracked_buffer_bytes(&self) -> usize {
         match &self.data {

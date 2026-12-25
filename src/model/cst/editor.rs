@@ -8,9 +8,10 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use crate::model::columnar::hash::hash_bytes;
+use crate::model::cst::layout::EditError;
 use crate::model::cst::source::OffsetMap;
 use crate::model::cst::tree::{
-    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags as NF, token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
 
@@ -110,10 +111,16 @@ enum QueuedOp {
 }
 
 /// Queues CST edits, applies copy-on-write child slices on [`commit`](Self::commit), and
-/// propagates [`node_flags::SUBTREE_DIRTY`] bottom-up in a single pass.
+/// propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in a single pass.
 pub struct BatchEditor<'a> {
     tree: &'a mut CstTree,
     ops: Vec<QueuedOp>,
+}
+
+macro_rules! editor_methods {
+    ($($(#[$m:meta])* $vis:vis fn $name:ident(&mut $s:ident $(, $a:ident : $t:ty)*) $(-> $r:ty)? = $body:expr;)*) => {$(
+        $(#[$m])* $vis fn $name(&mut $s $(, $a: $t)*) $(-> $r)? { $body }
+    )*};
 }
 
 impl<'a> BatchEditor<'a> {
@@ -132,114 +139,51 @@ impl<'a> BatchEditor<'a> {
     pub fn tree(&self) -> &CstTree {
         self.tree
     }
-    /// Allocates a detached synthetic branch node in the underlying tree.
-    #[inline]
-    pub fn alloc_synth_node(
-        &mut self,
-        kind: SyntaxKind,
-        flags: u16,
-        meta: u32,
-        children: &[ChildId],
-    ) -> Result<NodeId, CstLimitError> {
-        self.tree.alloc_synth_node(kind, flags, meta, children)
-    }
-    /// Allocates a detached synthetic leaf token in the underlying tree.
-    #[inline]
-    pub fn alloc_synth_token(
-        &mut self,
-        kind: TokenKind,
-        flags: u8,
-        bytes: &[u8],
-        leading: &[TriviaPiece],
-        trailing: &[TriviaPiece],
-    ) -> Result<TokenId, CstLimitError> {
-        self.tree
-            .alloc_synth_token(kind, flags, bytes, leading, trailing)
-    }
-    /// Interns synthetic trivia bytes into the underlying tree's arena.
-    #[inline]
-    pub fn make_synth_trivia(
-        &mut self,
-        kind: TriviaKind,
-        bytes: &[u8],
-    ) -> Result<TriviaPiece, CstLimitError> {
-        self.tree.make_synth_trivia(kind, bytes)
-    }
-    pub(crate) fn nl(&mut self, nl: &[u8]) -> Result<TriviaPiece, CstLimitError> {
-        self.make_synth_trivia(TriviaKind::Newline, nl)
-    }
-    pub(crate) fn sp(&mut self) -> Result<TriviaPiece, CstLimitError> {
-        self.make_synth_trivia(TriviaKind::Space, b" ")
-    }
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-    pub(crate) fn synth_punct(
-        &mut self,
-        b: &[u8],
-        l: &[TriviaPiece],
-        t: &[TriviaPiece],
-    ) -> Result<ChildId, CstLimitError> {
-        ChildId::token(self.alloc_synth_token(TokenKind::PUNCT, 0, b, l, t)?)
-    }
-    pub(crate) fn set_lead(&mut self, o: NodeId, t: TokenId, l: Vec<TriviaPiece>) {
-        self.replace_trivia_in(o, t, Some(l), None);
-    }
-    pub(crate) fn set_trail(&mut self, o: NodeId, t: TokenId, r: Vec<TriviaPiece>) {
-        self.replace_trivia_in(o, t, None, Some(r));
-    }
-    pub(crate) fn remove_child(&mut self, p: NodeId, i: usize) {
-        self.splice_children(p, i..i + 1, Vec::new());
-    }
-    pub(crate) fn insert_child(&mut self, p: NodeId, i: usize, c: ChildId) {
-        self.splice_children(p, i..i, vec![c]);
-    }
-    pub(crate) fn push_child(&mut self, p: NodeId, c: ChildId) {
-        let end = self.tree.children_of(p).len();
-        self.splice_children(p, end..end, vec![c]);
-    }
-    /// Queues replacing `token`'s lexeme with an explicit owning branch hint.
-    pub fn replace_token_bytes_in(
-        &mut self,
-        owner: NodeId,
-        token: TokenId,
-        bytes: impl Into<Vec<u8>>,
-    ) {
-        self.ops
-            .push(QueuedOp::TokenBytes(owner, token, bytes.into()));
-    }
-    /// Queues replacing leading and/or trailing trivia on `token` with an owning branch hint.
-    pub fn replace_trivia_in(
-        &mut self,
-        owner: NodeId,
-        token: TokenId,
-        leading: Option<Vec<TriviaPiece>>,
-        trailing: Option<Vec<TriviaPiece>>,
-    ) {
-        self.ops
-            .push(QueuedOp::Trivia(owner, token, leading, trailing));
-    }
-    /// Queues a copy-on-write child slice splice on `parent`.
-    pub fn splice_children(
-        &mut self,
-        parent: NodeId,
-        range: Range<usize>,
-        replacement: Vec<ChildId>,
-    ) {
-        self.ops.push(QueuedOp::Splice(parent, range, replacement));
-    }
-    /// Queues replacing a single child at `child_index` under `parent`.
-    pub fn replace_subtree(&mut self, parent: NodeId, child_index: usize, new_child: ChildId) {
-        self.splice_children(parent, child_index..child_index + 1, vec![new_child]);
-    }
-    /// Queues updating [`CstNode::meta`](crate::model::cst::CstNode::meta) on `node`.
-    pub fn set_node_meta(&mut self, node: NodeId, meta: u32) {
-        self.ops.push(QueuedOp::NodeMeta(node, meta));
-    }
-    /// Queues updating kind and flags on `node`.
-    pub fn set_node_kind_flags(&mut self, node: NodeId, kind: SyntaxKind, flags: u16) {
-        self.ops.push(QueuedOp::NodeKindFlags(node, kind, flags));
+    pub(crate) fn run<R>(
+        tree: &'a mut CstTree,
+        f: impl FnOnce(&mut BatchEditor<'_>) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        let mut ed = Self::new(tree);
+        let r = f(&mut ed)?;
+        ed.commit()?;
+        Ok(r)
     }
 
-    /// Applies all queued edits and propagates [`node_flags::SUBTREE_DIRTY`] bottom-up in one pass.
+    editor_methods!(
+        /// Allocates a detached synthetic branch node in the underlying tree.
+        #[inline] pub fn alloc_synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, children: &[ChildId]) -> Result<NodeId, CstLimitError> = self.tree.alloc_synth_node(kind, flags, meta, children);
+        /// Allocates a detached synthetic leaf token in the underlying tree.
+        #[inline] pub fn alloc_synth_token(&mut self, kind: TokenKind, flags: u8, bytes: &[u8], leading: &[TriviaPiece], trailing: &[TriviaPiece]) -> Result<TokenId, CstLimitError> = self.tree.alloc_synth_token(kind, flags, bytes, leading, trailing);
+        /// Interns synthetic trivia bytes into the underlying tree's arena.
+        #[inline] pub fn make_synth_trivia(&mut self, kind: TriviaKind, bytes: &[u8]) -> Result<TriviaPiece, CstLimitError> = self.tree.make_synth_trivia(kind, bytes);
+        pub(crate) fn nl(&mut self, nl: &[u8]) -> Result<TriviaPiece, CstLimitError> = self.make_synth_trivia(TriviaKind::Newline, nl);
+        pub(crate) fn sp(&mut self) -> Result<TriviaPiece, CstLimitError> = self.make_synth_trivia(TriviaKind::Space, b" ");
+        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+        pub(crate) fn synth_punct(&mut self, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = self.synth_tok(TokenKind::PUNCT, 0, b, l, t);
+        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+        pub(crate) fn synth_tok(&mut self, kind: TokenKind, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, CstLimitError> = ChildId::token(self.alloc_synth_token(kind, flags, b, l, t)?);
+        #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+        pub(crate) fn synth_node(&mut self, kind: SyntaxKind, flags: u16, meta: u32, kids: &[ChildId]) -> Result<ChildId, CstLimitError> = ChildId::node(self.alloc_synth_node(kind, flags, meta, kids)?);
+        pub(crate) fn set_lead(&mut self, o: NodeId, t: TokenId, l: Vec<TriviaPiece>) = self.replace_trivia_in(o, t, Some(l), None);
+        pub(crate) fn set_trail(&mut self, o: NodeId, t: TokenId, r: Vec<TriviaPiece>) = self.replace_trivia_in(o, t, None, Some(r));
+        pub(crate) fn remove_child(&mut self, p: NodeId, i: usize) = self.splice_children(p, i..i + 1, Vec::new());
+        pub(crate) fn insert_child(&mut self, p: NodeId, i: usize, c: ChildId) = self.splice_children(p, i..i, vec![c]);
+        pub(crate) fn push_child(&mut self, p: NodeId, c: ChildId) = { let end = self.tree.children_of(p).len(); self.splice_children(p, end..end, vec![c]); };
+        /// Queues replacing `token`'s lexeme with an explicit owning branch hint.
+        pub fn replace_token_bytes_in(&mut self, owner: NodeId, token: TokenId, bytes: impl Into<Vec<u8>>) = self.ops.push(QueuedOp::TokenBytes(owner, token, bytes.into()));
+        /// Queues replacing leading and/or trailing trivia on `token` with an owning branch hint.
+        pub fn replace_trivia_in(&mut self, owner: NodeId, token: TokenId, leading: Option<Vec<TriviaPiece>>, trailing: Option<Vec<TriviaPiece>>) = self.ops.push(QueuedOp::Trivia(owner, token, leading, trailing));
+        /// Queues a copy-on-write child slice splice on `parent`.
+        pub fn splice_children(&mut self, parent: NodeId, range: Range<usize>, replacement: Vec<ChildId>) = self.ops.push(QueuedOp::Splice(parent, range, replacement));
+        /// Queues replacing a single child at `child_index` under `parent`.
+        pub fn replace_subtree(&mut self, parent: NodeId, child_index: usize, new_child: ChildId) = self.splice_children(parent, child_index..child_index + 1, vec![new_child]);
+        /// Queues updating [`CstNode::meta`](crate::model::cst::CstNode::meta) on `node`.
+        pub fn set_node_meta(&mut self, node: NodeId, meta: u32) = self.ops.push(QueuedOp::NodeMeta(node, meta));
+        /// Queues updating kind and flags on `node`.
+        pub fn set_node_kind_flags(&mut self, node: NodeId, kind: SyntaxKind, flags: u16) = self.ops.push(QueuedOp::NodeKindFlags(node, kind, flags));
+    );
+
+    /// Applies all queued edits and propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in one pass.
     pub fn commit(&mut self) -> Result<CommitStats, CstLimitError> {
         let ops = core::mem::take(&mut self.ops);
         if ops.is_empty() {
@@ -247,8 +191,7 @@ impl<'a> BatchEditor<'a> {
         }
         let mut stats = CommitStats {
             applied_ops: ops.len(),
-            dirty_nodes: 0,
-            dirty_tokens: 0,
+            ..Default::default()
         };
         let (mut dirty_roots, mut err) = (Vec::new(), None);
         for op in ops {
@@ -257,34 +200,29 @@ impl<'a> BatchEditor<'a> {
                     self.record_origin_hi_chain(owner);
                     self.tree.synth.push(&bytes).map(|span| {
                         if let Some(tok) = self.tree.tokens.get_mut(tid.0 as usize) {
-                            tok.span = span;
-                            tok.flags |= token_flags::DIRTY;
+                            (tok.span, tok.flags) = (span, tok.flags | TF::DIRTY);
                             stats.dirty_tokens += 1;
                             dirty_roots.push(owner);
                         }
                     })
                 }
-                QueuedOp::Trivia(owner, tid, lead, trail) => {
-                    if self.tree.token(tid).is_some() {
-                        self.record_origin_hi_chain(owner);
-                        let l = lead.unwrap_or_else(|| self.tree.leading_trivia(tid).to_vec());
-                        let r = trail.unwrap_or_else(|| self.tree.trailing_trivia(tid).to_vec());
-                        let hc = l.iter().chain(&r).any(|p| p.kind().is_comment());
-                        self.tree.push_trivia_slice(&l, &r).map(|(ts, ll, rl)| {
-                            if let Some(tok) = self.tree.tokens.get_mut(tid.0 as usize) {
-                                (tok.trivia_start, tok.leading_len, tok.trailing_len) =
-                                    (ts, ll, rl);
-                                tok.flags = (tok.flags & !token_flags::HAS_COMMENT)
-                                    | token_flags::DIRTY
-                                    | if hc { token_flags::HAS_COMMENT } else { 0 };
-                                stats.dirty_tokens += 1;
-                                dirty_roots.push(owner);
-                            }
-                        })
-                    } else {
-                        Ok(())
-                    }
+                QueuedOp::Trivia(owner, tid, lead, trail) if self.tree.token(tid).is_some() => {
+                    self.record_origin_hi_chain(owner);
+                    let l = lead.unwrap_or_else(|| self.tree.leading_trivia(tid).to_vec());
+                    let r = trail.unwrap_or_else(|| self.tree.trailing_trivia(tid).to_vec());
+                    let hc = l.iter().chain(&r).any(|p| p.kind().is_comment());
+                    self.tree.push_trivia_slice(&l, &r).map(|(ts, ll, rl)| {
+                        if let Some(tok) = self.tree.tokens.get_mut(tid.0 as usize) {
+                            (tok.trivia_start, tok.leading_len, tok.trailing_len) = (ts, ll, rl);
+                            tok.flags = (tok.flags & !TF::HAS_COMMENT)
+                                | TF::DIRTY
+                                | if hc { TF::HAS_COMMENT } else { 0 };
+                            stats.dirty_tokens += 1;
+                            dirty_roots.push(owner);
+                        }
+                    })
                 }
+                QueuedOp::Trivia(..) => Ok(()),
                 QueuedOp::Splice(parent, range, repl) => {
                     self.record_origin_hi_chain(parent);
                     self.apply_splice(parent, range, &repl).map(|()| {
@@ -302,9 +240,7 @@ impl<'a> BatchEditor<'a> {
                     self.record_origin_hi_chain(node);
                     if let Some(n) = self.tree.nodes.get_mut(node.0 as usize) {
                         n.kind = kind.0;
-                        n.flags = (flags & !node_flags::SYNTHETIC)
-                            | (n.flags & node_flags::SYNTHETIC)
-                            | node_flags::DIRTY;
+                        n.flags = (flags & !NF::SYNTHETIC) | (n.flags & NF::SYNTHETIC) | NF::DIRTY;
                         stats.dirty_nodes += 1;
                         dirty_roots.push(node);
                     }
@@ -317,24 +253,15 @@ impl<'a> BatchEditor<'a> {
             }
         }
         self.propagate_dirty(dirty_roots);
-        if let Some(e) = err {
-            return Err(e);
-        }
-        Ok(stats)
+        err.map_or(Ok(stats), Err)
     }
 
-    /// Captures exact epoch-0 `origin_hi` for `start` and its unrecorded non-synthetic ancestors
-    /// BEFORE any mutation alters their tokens or child slices, preserving minimal-diff descent
-    /// inside dirty parents with zero overhead on clean untouched subtrees.
     fn record_origin_hi_chain(&mut self, mut cur: NodeId) {
-        while !cur.is_none() {
-            if self.tree.dirty_origin_hi.contains_key(&cur) {
-                break;
-            }
+        while !cur.is_none() && !self.tree.dirty_origin_hi.contains_key(&cur) {
             let Some(n) = self.tree.node(cur).copied() else {
                 break;
             };
-            if n.has_flag(node_flags::SYNTHETIC) {
+            if n.has_flag(NF::SYNTHETIC) {
                 break;
             }
             let hi = if cur == self.tree.root {
@@ -353,18 +280,19 @@ impl<'a> BatchEditor<'a> {
     }
 
     fn propagate_dirty(&mut self, dirty_roots: Vec<NodeId>) {
+        let has_idx = self.tree.has_any_container_indices();
         for mut cur in dirty_roots {
             while !cur.is_none() {
-                if self.tree.has_any_container_indices() {
+                if has_idx {
                     self.tree.invalidate_container_index(cur);
                 }
                 let Some(n) = self.tree.nodes.get_mut(cur.0 as usize) else {
                     break;
                 };
-                let already = (n.flags & node_flags::SUBTREE_DIRTY) != 0;
-                n.flags |= node_flags::SUBTREE_DIRTY;
+                let already = (n.flags & NF::SUBTREE_DIRTY) != 0;
+                n.flags |= NF::SUBTREE_DIRTY;
                 cur = NodeId(n.parent);
-                if already && !self.tree.has_any_container_indices() {
+                if already && !has_idx {
                     break;
                 }
             }
@@ -381,20 +309,20 @@ impl<'a> BatchEditor<'a> {
             return Ok(());
         };
         let overlay = self.tree.dirty_children.entry(parent).or_insert_with(|| {
-            let old_lo = p.child_start as usize;
-            let old_len = p.child_len as usize;
+            let s = p.child_start as usize;
             self.tree
                 .children
-                .get(old_lo..old_lo + old_len)
+                .get(s..s + p.child_len as usize)
                 .unwrap_or(&[])
                 .to_vec()
         });
         let old_len = overlay.len();
-        let r_start = range.start.min(old_len);
-        let r_end = range.end.min(old_len).max(r_start);
-        let new_len = old_len - (r_end - r_start) + replacement.len();
-        let new_len_u32 = u32::try_from(new_len).map_err(|_| CstLimitError::ChildLimitExceeded)?;
-
+        let (r_start, r_end) = (
+            range.start.min(old_len),
+            range.end.min(old_len).max(range.start.min(old_len)),
+        );
+        let new_len_u32 = u32::try_from(old_len - (r_end - r_start) + replacement.len())
+            .map_err(|_| CstLimitError::ChildLimitExceeded)?;
         if r_end - r_start == replacement.len() {
             overlay[r_start..r_end].copy_from_slice(replacement);
         } else if r_start == old_len {
@@ -410,8 +338,7 @@ impl<'a> BatchEditor<'a> {
             }
         }
         if let Some(pm) = self.tree.nodes.get_mut(parent.0 as usize) {
-            pm.child_len = new_len_u32;
-            pm.flags |= node_flags::DIRTY;
+            (pm.child_len, pm.flags) = (new_len_u32, pm.flags | NF::DIRTY);
         }
         self.tree.invalidate_container_index(parent);
         Ok(())
@@ -426,13 +353,19 @@ struct EditFrame {
     pending: Vec<u8>,
 }
 
+impl EditFrame {
+    fn flush_to(&mut self, src: &[u8], end: usize, edits: &mut Vec<TextEdit>) {
+        let repl = core::mem::take(&mut self.pending);
+        push_edit(src, self.cursor, end, repl, edits);
+    }
+}
+
 impl CstTree {
     /// Returns `true` when zero nodes or tokens have been dirtied (Tier 1 O(1) fast path).
     #[inline]
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        const DIRTY_MASK: u16 =
-            node_flags::DIRTY | node_flags::SUBTREE_DIRTY | node_flags::SYNTHETIC;
+        const DIRTY_MASK: u16 = NF::DIRTY | NF::SUBTREE_DIRTY | NF::SYNTHETIC;
         self.node(self.root)
             .is_some_and(|r| (r.flags & DIRTY_MASK) == 0)
     }
@@ -480,12 +413,7 @@ impl CstTree {
         while let Some(frame) = stack.last_mut() {
             let children = self.children_of(frame.nid);
             if frame.child_idx >= children.len() {
-                let (start, end, repl) = (
-                    frame.cursor,
-                    frame.node_hi,
-                    core::mem::take(&mut frame.pending),
-                );
-                push_edit(src, start, end, repl, &mut edits);
+                frame.flush_to(src, frame.node_hi, &mut edits);
                 stack.pop();
                 continue;
             }
@@ -504,15 +432,13 @@ impl CstTree {
                 && r.start >= frame.cursor
                 && r.end <= frame.node_hi
             {
-                let (start, repl) = (frame.cursor, core::mem::take(&mut frame.pending));
-                push_edit(src, start, r.start, repl, &mut edits);
+                frame.flush_to(src, r.start, &mut edits);
                 frame.cursor = r.end;
             } else if let Some(cid) = child.as_node()
                 && let Some((c_lo, c_hi)) =
                     self.descendable_range(frame.nid, idx, cid, frame.cursor, frame.node_hi)
             {
-                let (start, repl) = (frame.cursor, core::mem::take(&mut frame.pending));
-                push_edit(src, start, c_lo, repl, &mut edits);
+                frame.flush_to(src, c_lo, &mut edits);
                 frame.cursor = c_hi;
                 stack.push(EditFrame {
                     nid: cid,
@@ -548,7 +474,7 @@ impl CstTree {
     ) -> Option<(usize, usize)> {
         let (p, c) = (self.node(parent)?, self.node(child_nid)?);
         let c_lo = c.origin_lo as usize;
-        if c.has_flag(node_flags::SYNTHETIC) || c_lo < cursor || c_lo > parent_hi {
+        if c.has_flag(NF::SYNTHETIC) || c_lo < cursor || c_lo > parent_hi {
             return None;
         }
         if let Some(&hi) = self.dirty_origin_hi.get(&child_nid) {
@@ -557,7 +483,7 @@ impl CstTree {
                 return Some((c_lo, end));
             }
         }
-        if !p.has_flag(node_flags::DIRTY) {
+        if !p.has_flag(NF::DIRTY) {
             let kids = self.children_of(parent);
             if child_idx + 1 == kids.len() {
                 return Some((c_lo, parent_hi));
@@ -565,7 +491,7 @@ impl CstTree {
             let next = kids[child_idx + 1];
             let next_lo = if let Some(nn) = next.as_node() {
                 let node = self.node(nn)?;
-                (!node.has_flag(node_flags::SYNTHETIC) && self.first_token(nn).is_some())
+                (!node.has_flag(NF::SYNTHETIC) && self.first_token(nn).is_some())
                     .then_some(node.origin_lo as usize)
             } else {
                 next.as_token()
@@ -574,7 +500,7 @@ impl CstTree {
             }?;
             return (next_lo >= c_lo && next_lo <= parent_hi).then_some((c_lo, next_lo));
         }
-        if !c.has_flag(node_flags::DIRTY) {
+        if !c.has_flag(NF::DIRTY) {
             let end = self
                 .clean_token_origin_range(self.last_token(child_nid)?)?
                 .end;
@@ -593,15 +519,13 @@ fn push_edit(
     edits: &mut Vec<TextEdit>,
 ) {
     if let Some(orig) = src.get(start..end) {
+        let is_cont = |b: Option<&u8>| b.is_some_and(|&x| (x & 0xC0) == 0x80);
         let mut pfx = orig
             .iter()
-            .zip(replacement.iter())
+            .zip(&replacement)
             .take_while(|(a, b)| a == b)
             .count();
-        while pfx > 0
-            && (orig.get(pfx).is_some_and(|&b| (b & 0xC0) == 0x80)
-                || replacement.get(pfx).is_some_and(|&b| (b & 0xC0) == 0x80))
-        {
+        while pfx > 0 && (is_cont(orig.get(pfx)) || is_cont(replacement.get(pfx))) {
             pfx -= 1;
         }
         if pfx > 0 {
@@ -616,8 +540,8 @@ fn push_edit(
             .take_while(|(a, b)| a == b)
             .count();
         while sfx > 0
-            && (((orig[orig.len() - sfx]) & 0xC0) == 0x80
-                || ((replacement[replacement.len() - sfx]) & 0xC0) == 0x80)
+            && (is_cont(orig.get(orig.len() - sfx))
+                || is_cont(replacement.get(replacement.len() - sfx)))
         {
             sfx -= 1;
         }
@@ -638,9 +562,9 @@ fn push_edit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::FormatId;
     use crate::model::cst::source::{SourceBuf, SourceEncoding, SpanRef};
     use crate::model::cst::tree::CstBuilder;
+    use crate::model::cst::{FormatId, node_flags};
 
     fn build_two_member_json() -> (CstTree, NodeId, TokenId) {
         let raw = b"{\"a\": 1, \"b\": 2}".to_vec();

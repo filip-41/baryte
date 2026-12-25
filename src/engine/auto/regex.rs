@@ -7,7 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::{self, Write as _};
+use core::fmt;
 
 use regex_automata::dfa::{Automaton, dense, onepass};
 use regex_automata::hybrid;
@@ -674,25 +674,26 @@ impl Default for RegexCache {
     }
 }
 
+fn parse_iregexp_inner(pattern: &str, enforce_quant_cap: bool) -> Result<String, RegexError> {
+    crate::engine::iregexp_syntax::parse_iregexp(pattern, enforce_quant_cap).map_err(|e| match e {
+        crate::engine::iregexp_syntax::IRegexpSyntaxError::Invalid(pos, msg) => {
+            RegexError::InvalidIRegexp(pos, msg)
+        }
+        crate::engine::iregexp_syntax::IRegexpSyntaxError::QuantLimit => {
+            RegexError::CompileLimit(String::from("quantifier exceeds expansion cap"))
+        }
+    })
+}
+
 /// Validates `pattern` against RFC 9485 I-Regexp ABNF and translates it to `regex-automata` syntax.
 pub fn validate_and_translate_iregexp(pattern: &str) -> Result<String, RegexError> {
-    let mut p = IRegexpParser {
-        src: pattern,
-        pos: 0,
-        depth: 0,
-        out: String::with_capacity(pattern.len() + 16),
-    };
-    p.parse_regexp()?;
-    if p.pos != p.src.len() {
-        return Err(p.err("trailing char"));
-    }
-    Ok(p.out)
+    parse_iregexp_inner(pattern, true)
 }
 
 /// Returns `true` iff `pattern` conforms strictly to RFC 9485 I-Regexp.
 #[must_use]
 pub fn is_valid_iregexp(pattern: &str) -> bool {
-    validate_and_translate_iregexp(pattern).is_ok()
+    parse_iregexp_inner(pattern, false).is_ok()
 }
 
 /// Validates an RFC 9485 I-Regexp and compiles it onto a Unicode-enabled [`CompiledRegex`].
@@ -707,265 +708,6 @@ pub fn compile_iregexp(pattern: &str) -> Result<CompiledRegex, RegexError> {
         },
         true,
     )
-}
-
-struct IRegexpParser<'a> {
-    src: &'a str,
-    pos: usize,
-    depth: usize,
-    out: String,
-}
-
-impl IRegexpParser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.src[self.pos..].chars().next()
-    }
-    fn next_ch(&mut self) -> Option<char> {
-        let c = self.peek()?;
-        self.pos += c.len_utf8();
-        Some(c)
-    }
-    fn err(&self, m: &'static str) -> RegexError {
-        RegexError::InvalidIRegexp(self.pos, m)
-    }
-    fn esc(&mut self, c: char) {
-        self.out.push('\\');
-        self.out.push(c);
-    }
-
-    fn parse_regexp(&mut self) -> Result<(), RegexError> {
-        self.parse_branch()?;
-        while self.peek() == Some('|') {
-            self.next_ch();
-            self.out.push('|');
-            self.parse_branch()?;
-        }
-        Ok(())
-    }
-
-    fn parse_branch(&mut self) -> Result<(), RegexError> {
-        while self.peek().is_some_and(|c| c != '|' && c != ')') {
-            self.parse_atom()?;
-            match self.peek() {
-                Some(q @ ('*' | '+' | '?')) => {
-                    self.next_ch();
-                    self.out.push(q);
-                }
-                Some('{') => {
-                    self.next_ch();
-                    let lo = self.parse_uint()?;
-                    match self.next_ch() {
-                        Some('}') => {
-                            let _ = write!(self.out, "{{{lo}}}");
-                        }
-                        Some(',') if self.peek() == Some('}') => {
-                            self.next_ch();
-                            let _ = write!(self.out, "{{{lo},}}");
-                        }
-                        Some(',') => {
-                            let hi = self.parse_uint()?;
-                            if self.next_ch() != Some('}') || hi < lo {
-                                return Err(self.err("invalid range"));
-                            }
-                            let _ = write!(self.out, "{{{lo},{hi}}}");
-                        }
-                        _ => return Err(self.err("invalid range")),
-                    }
-                }
-                _ => continue,
-            }
-            if self.peek() == Some('?') {
-                return Err(self.err("lazy quantifier forbidden"));
-            }
-        }
-        Ok(())
-    }
-
-    fn parse_uint(&mut self) -> Result<u32, RegexError> {
-        let (s, mut v) = (self.pos, 0u32);
-        while let Some(c) = self.peek().filter(char::is_ascii_digit) {
-            self.next_ch();
-            v = v
-                .checked_mul(10)
-                .and_then(|x| x.checked_add(c as u32 - '0' as u32))
-                .filter(|&x| x <= 4096)
-                .ok_or_else(|| self.err("quantifier overflow"))?;
-        }
-        (self.pos > s)
-            .then_some(v)
-            .ok_or_else(|| self.err("expected uint"))
-    }
-
-    fn parse_atom(&mut self) -> Result<(), RegexError> {
-        match self.peek() {
-            Some('.') => {
-                self.next_ch();
-                self.out.push_str(r"[^\r\n]");
-                Ok(())
-            }
-            Some('(') => {
-                if self.depth >= 64 {
-                    return Err(self.err("depth exceeded"));
-                }
-                self.next_ch();
-                if self.peek() == Some('?') {
-                    return Err(self.err("(?...) forbidden"));
-                }
-                self.depth += 1;
-                self.out.push_str("(?:");
-                self.parse_regexp()?;
-                self.depth -= 1;
-                if self.next_ch() != Some(')') {
-                    return Err(self.err("unclosed '('"));
-                }
-                self.out.push(')');
-                Ok(())
-            }
-            Some('[') => self.parse_char_class(),
-            Some('\\') => self.parse_escape(),
-            Some(c @ ('^' | '$')) => {
-                self.next_ch();
-                self.esc(c);
-                Ok(())
-            }
-            Some('?' | '*' | '+' | '{' | '}' | ')' | '|' | ']') | None => {
-                Err(self.err("unexpected metachar"))
-            }
-            Some(c) => {
-                self.next_ch();
-                self.out.push(c);
-                Ok(())
-            }
-        }
-    }
-
-    fn parse_cc_char(&mut self) -> Result<char, RegexError> {
-        match self.peek() {
-            Some('\\') => self.parse_single_char_esc(),
-            Some('[' | ']' | '-') | None => Err(self.err("invalid char in class")),
-            Some(c) => {
-                self.next_ch();
-                Ok(c)
-            }
-        }
-    }
-
-    fn emit_cc_char(&mut self, c: char) {
-        match c {
-            '\n' => self.out.push_str(r"\n"),
-            '\r' => self.out.push_str(r"\r"),
-            '\t' => self.out.push_str(r"\t"),
-            '\\' | '[' | ']' | '-' | '^' | '&' | '~' => self.esc(c),
-            _ => self.out.push(c),
-        }
-    }
-
-    fn parse_char_class(&mut self) -> Result<(), RegexError> {
-        self.next_ch();
-        self.out.push('[');
-        if self.peek() == Some('^') {
-            self.next_ch();
-            self.out.push('^');
-        }
-        let mut n = 0usize;
-        if self.peek() == Some('-') {
-            self.next_ch();
-            self.esc('-');
-            n += 1;
-        }
-        while let Some(c) = self.peek() {
-            match c {
-                ']' if n > 0 => {
-                    self.next_ch();
-                    self.out.push(']');
-                    return Ok(());
-                }
-                ']' => return Err(self.err("empty class")),
-                '-' => {
-                    self.next_ch();
-                    if self.peek() == Some(']') {
-                        self.esc('-');
-                        self.next_ch();
-                        self.out.push(']');
-                        return Ok(());
-                    }
-                    return Err(self.err("invalid '-'"));
-                }
-                '[' => return Err(self.err("unescaped '['")),
-                '\\' if matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P')) => {
-                    self.parse_escape()?;
-                    n += 1;
-                }
-                _ => {
-                    let lo = self.parse_cc_char()?;
-                    self.emit_cc_char(lo);
-                    if self.peek() == Some('-') {
-                        if self.src[self.pos + 1..].starts_with(']') {
-                            self.next_ch();
-                            self.esc('-');
-                            self.next_ch();
-                            self.out.push(']');
-                            return Ok(());
-                        }
-                        self.next_ch();
-                        if self.peek() == Some('\\')
-                            && matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P'))
-                        {
-                            return Err(self.err("category escape in range"));
-                        }
-                        let hi = self.parse_cc_char()?;
-                        if lo > hi {
-                            return Err(self.err("reversed char range"));
-                        }
-                        self.out.push('-');
-                        self.emit_cc_char(hi);
-                    }
-                    n += 1;
-                }
-            }
-        }
-        Err(self.err("unclosed '['"))
-    }
-
-    fn parse_single_char_esc(&mut self) -> Result<char, RegexError> {
-        self.next_ch();
-        match self.next_ch() {
-            Some('n') => Ok('\n'),
-            Some('r') => Ok('\r'),
-            Some('t') => Ok('\t'),
-            Some(c) if r"\|.-^?*+{}()[]".contains(c) => Ok(c),
-            _ => Err(self.err("invalid escape")),
-        }
-    }
-
-    fn parse_escape(&mut self) -> Result<(), RegexError> {
-        const CATS: &str = "L Lu Ll Lt Lm Lo M Mn Mc Me N Nd Nl No P Pc Pd Ps Pe Pi Pf Po Z Zs Zl Zp S Sm Sc Sk So C Cc Cf Co Cn";
-        if matches!(self.src[self.pos + 1..].chars().next(), Some('p' | 'P')) {
-            self.next_ch();
-            let p = self.next_ch().unwrap();
-            if self.next_ch() != Some('{') {
-                return Err(self.err("expected '{'"));
-            }
-            let s = self.pos;
-            while self.peek().is_some_and(|c| c != '}') {
-                self.next_ch();
-            }
-            let cat = &self.src[s..self.pos];
-            if self.next_ch() != Some('}') || !CATS.split(' ').any(|x| x == cat) {
-                return Err(self.err("invalid Unicode category"));
-            }
-            let _ = write!(self.out, "\\{p}{{{cat}}}");
-            return Ok(());
-        }
-        let c = self.parse_single_char_esc()?;
-        match c {
-            '\n' => self.out.push_str(r"\n"),
-            '\r' => self.out.push_str(r"\r"),
-            '\t' => self.out.push_str(r"\t"),
-            _ => self.esc(c),
-        }
-        Ok(())
-    }
 }
 
 /// Registry of built-in and caller-supplied Grok pattern fragments (`%{FRAG:name:type}`).

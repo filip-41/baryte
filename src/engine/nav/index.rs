@@ -17,22 +17,22 @@ use crate::model::facts::{
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
 /// High-bit tag identifying a virtual XML namespace handle (`0x8000_0000 | vns_id`).
-pub const VNS_TAG: u32 = 0x8000_0000;
+pub(crate) const VNS_TAG: u32 = 0x8000_0000;
 
 /// Sentinel parent index for the root node (`0`).
-pub const NO_PARENT: u32 = u32::MAX;
+pub(crate) const NO_PARENT: u32 = u32::MAX;
 
 /// Materialized virtual XPath 1.0 `namespace::` node synthesized lazily from [`TreeTape::ns_scopes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VirtualNs {
+pub(crate) struct VirtualNs {
     /// Preorder tape index of the owning [`NodeKind::Element`].
-    pub owner_elem: u32,
+    pub(crate) owner_elem: u32,
     /// Zero-based deterministic ordinal within `owner_elem`'s in-scope namespaces.
-    pub ordinal: u16,
+    pub(crate) ordinal: u16,
     /// Interned namespace prefix (`PrefixId::DEFAULT` = `""`, `PrefixId::XML` = `"xml"`).
-    pub prefix: PrefixId,
+    pub(crate) prefix: PrefixId,
     /// Interned namespace URI (`NamespaceId::XML` for implicit `xml` binding).
-    pub uri: NamespaceId,
+    pub(crate) uri: NamespaceId,
 }
 
 /// Returns `true` when `handle` refers to a virtual XML namespace node (`0x8000_0000 | id`).
@@ -44,7 +44,7 @@ pub const fn is_vns(handle: u32) -> bool {
 
 /// Compact L1-resident bitset (`0.125 B/node`) for O(1) tape-node membership and deduplication.
 #[derive(Debug, Clone)]
-pub struct TapeBitSet {
+pub(crate) struct TapeBitSet {
     words: Vec<u64>,
 }
 
@@ -107,14 +107,8 @@ pub trait ElementView {
     fn tag_qname(&self) -> &[u8];
     /// Tag local name without namespace prefix.
     fn local_name(&self) -> &[u8];
-    /// Compact 8-bit namespace identifier (`node_ns::NONE`, `node_ns::HTML`, etc.).
-    fn ns_id(&self) -> u8;
     /// Resolved namespace URI bytes (`b""` when unnamespaced).
     fn ns_uri(&self) -> &[u8];
-    /// Precomputed 16-bit local-name hash (`0` if unhashed).
-    fn name_hash16(&self) -> u16;
-    /// Returns `true` when this element belongs to the HTML namespace.
-    fn is_html_ns(&self) -> bool;
     /// Returns `true` if this element has no child elements and no non-whitespace text children.
     fn is_empty_element(&self) -> bool;
     /// Looks up the decoded value of an unprefixed attribute by name.
@@ -149,29 +143,8 @@ impl<'a, 'src> ElementView for TapeElementView<'a, 'src> {
         NamespaceTable::split_qname(self.tag_qname()).1
     }
     #[inline]
-    fn ns_id(&self) -> u8 {
-        self.tape
-            .nodes()
-            .get(self.elem_idx as usize)
-            .map_or(0, |n| n.ns_id())
-    }
-    #[inline]
     fn ns_uri(&self) -> &[u8] {
         elem_ns_uri(self.tape, self.elem_idx)
-    }
-    #[inline]
-    fn name_hash16(&self) -> u16 {
-        self.tape
-            .nodes()
-            .get(self.elem_idx as usize)
-            .map_or(0, |n| n.name_hash16())
-    }
-    #[inline]
-    fn is_html_ns(&self) -> bool {
-        self.tape
-            .nodes()
-            .get(self.elem_idx as usize)
-            .is_some_and(|n| n.is_html_ns())
     }
 
     fn is_empty_element(&self) -> bool {
@@ -274,7 +247,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Exclusive end tape index for node `idx`.
     #[inline(always)]
     #[must_use]
-    pub fn node_end(&self, idx: u32) -> u32 {
+    pub(crate) fn node_end(&self, idx: u32) -> u32 {
         let nodes = self.tape.nodes();
         let Some(&n) = nodes.get(idx as usize) else {
             return nodes.len() as u32;
@@ -298,7 +271,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     }
 
     /// Lazily builds and returns the `4 B/node` parent array (`NO_PARENT` for root `0`).
-    pub fn parents(&self) -> &[u32] {
+    pub(crate) fn parents(&self) -> &[u32] {
         self.parent.get_or_init(|| build_parent_table(self.tape))
     }
 
@@ -306,7 +279,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// namespaces), or `None` for the document root `0`.
     #[inline]
     #[must_use]
-    pub fn parent_of(&self, handle: u32) -> Option<u32> {
+    pub(crate) fn parent_of(&self, handle: u32) -> Option<u32> {
         if is_vns(handle) {
             return self.get_vns(handle).map(|v| v.owner_elem);
         }
@@ -317,7 +290,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Returns `true` when `idx` is an `Attr` node.
     #[inline(always)]
     #[must_use]
-    pub fn is_attr(&self, idx: u32) -> bool {
+    pub(crate) fn is_attr(&self, idx: u32) -> bool {
         !is_vns(idx)
             && self
                 .tape
@@ -329,7 +302,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Returns the owning element of an attribute or virtual namespace handle, or `None`.
     #[inline]
     #[must_use]
-    pub fn attr_or_vns_owner(&self, handle: u32) -> Option<u32> {
+    pub(crate) fn attr_or_vns_owner(&self, handle: u32) -> Option<u32> {
         if is_vns(handle) {
             self.get_vns(handle).map(|v| v.owner_elem)
         } else if self.is_attr(handle) {
@@ -385,7 +358,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     }
 
     /// Enumerates all preceding siblings of `idx` in document order in O(k) from `first_content(parent)`.
-    pub fn collect_preceding_siblings_doc_order(&self, idx: u32, out: &mut Vec<u32>) {
+    pub(crate) fn collect_preceding_siblings_doc_order(&self, idx: u32, out: &mut Vec<u32>) {
         if is_vns(idx) || idx == 0 || self.is_attr(idx) {
             return;
         }
@@ -410,7 +383,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     }
 
     /// Lazily materializes all in-scope virtual namespace handles for `elem_idx`.
-    pub fn namespaces_of(&self, elem_idx: u32, out: &mut Vec<u32>) {
+    pub(crate) fn namespaces_of(&self, elem_idx: u32, out: &mut Vec<u32>) {
         if is_vns(elem_idx)
             || self
                 .tape
@@ -450,7 +423,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Looks up a materialized [`VirtualNs`] by handle.
     #[inline]
     #[must_use]
-    pub fn get_vns(&self, handle: u32) -> Option<VirtualNs> {
+    pub(crate) fn get_vns(&self, handle: u32) -> Option<VirtualNs> {
         is_vns(handle)
             .then(|| {
                 self.vns
@@ -462,15 +435,9 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
             .flatten()
     }
 
-    /// Snapshots all materialized virtual namespaces for caller inspection.
-    #[must_use]
-    pub fn snapshot_vns(&self) -> Vec<VirtualNs> {
-        self.vns.borrow().entries.clone()
-    }
-
     /// Returns the prefix bytes of a virtual namespace handle.
     #[must_use]
-    pub fn vns_prefix_bytes(&self, handle: u32) -> Option<&'a [u8]> {
+    pub(crate) fn vns_prefix_bytes(&self, handle: u32) -> Option<&'a [u8]> {
         match self.get_vns(handle)?.prefix {
             PrefixId::DEFAULT => Some(b""),
             PrefixId::XML => Some(b"xml"),
@@ -480,7 +447,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
 
     /// Returns the URI bytes of a virtual namespace handle.
     #[must_use]
-    pub fn vns_uri_bytes(&self, handle: u32) -> Option<&'a [u8]> {
+    pub(crate) fn vns_uri_bytes(&self, handle: u32) -> Option<&'a [u8]> {
         match self.get_vns(handle)?.uri {
             NamespaceId::EMPTY => Some(b""),
             NamespaceId::XML => Some(XML_NAMESPACE_URI),
@@ -504,7 +471,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     }
 
     /// Deduplicates and sorts `handles` into strict W3C document order.
-    pub fn sort_dedup_doc_order(&self, handles: &mut Vec<u32>) {
+    pub(crate) fn sort_dedup_doc_order(&self, handles: &mut Vec<u32>) {
         if handles.len() > 1 {
             handles.sort_unstable_by_key(|&h| self.doc_order_key(h));
             handles.dedup();
@@ -514,7 +481,7 @@ impl<'a, 'src> TapeIndex<'a, 'src> {
     /// Returns the element view for `elem_idx`.
     #[inline]
     #[must_use]
-    pub const fn element_view(&self, elem_idx: u32) -> TapeElementView<'a, 'src> {
+    pub(crate) const fn element_view(&self, elem_idx: u32) -> TapeElementView<'a, 'src> {
         TapeElementView::new(self.tape, elem_idx)
     }
 
@@ -580,7 +547,7 @@ fn build_parent_table(tape: &TreeTape<'_>) -> Vec<u32> {
 /// Returns raw QName bytes of `Element` at `elem_idx`.
 #[inline]
 #[must_use]
-pub fn elem_tag_qname<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
+pub(crate) fn elem_tag_qname<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
     tape.nodes()
         .get(elem_idx as usize + 1)
         .and_then(|&n| tape.raw_bytes(n))
@@ -590,7 +557,7 @@ pub fn elem_tag_qname<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
 /// Returns resolved namespace URI bytes of `Element` at `elem_idx` (`b""` when unnamespaced).
 #[inline]
 #[must_use]
-pub fn elem_ns_uri<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
+pub(crate) fn elem_ns_uri<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
     let (pfx, _) = NamespaceTable::split_qname(elem_tag_qname(tape, elem_idx));
     if pfx == b"xml" {
         return XML_NAMESPACE_URI;
@@ -612,7 +579,7 @@ pub fn elem_ns_uri<'a>(tape: &'a TreeTape<'_>, elem_idx: u32) -> &'a [u8] {
 /// Returns resolved namespace URI bytes of `Attr` at `attr_idx` (`b""` when unprefixed).
 #[inline]
 #[must_use]
-pub fn attr_ns_uri<'a>(tape: &'a TreeTape<'_>, owner_elem: u32, attr_idx: u32) -> &'a [u8] {
+pub(crate) fn attr_ns_uri<'a>(tape: &'a TreeTape<'_>, owner_elem: u32, attr_idx: u32) -> &'a [u8] {
     let qname = tape
         .nodes()
         .get(attr_idx.saturating_sub(1) as usize)
@@ -634,7 +601,7 @@ pub fn attr_ns_uri<'a>(tape: &'a TreeTape<'_>, owner_elem: u32, attr_idx: u32) -
 }
 
 /// Appends all descendant [`NodeKind::Text`] payloads under `container_idx` in document order.
-pub fn collect_descendant_text(tape: &TreeTape<'_>, container_idx: u32, out: &mut String) {
+pub(crate) fn collect_descendant_text(tape: &TreeTape<'_>, container_idx: u32, out: &mut String) {
     let nodes = tape.nodes();
     let i = container_idx as usize;
     let Some(&n) = nodes.get(i) else {
@@ -662,7 +629,7 @@ pub fn collect_descendant_text(tape: &TreeTape<'_>, container_idx: u32, out: &mu
 /// Decodes a [`NodeKind::String`] node into a `Cow<str>` (zero-copy when unescaped UTF-8).
 #[inline]
 #[must_use]
-pub fn decode_node_str<'a>(tape: &'a TreeTape<'_>, node: Node) -> Cow<'a, str> {
+pub(crate) fn decode_node_str<'a>(tape: &'a TreeTape<'_>, node: Node) -> Cow<'a, str> {
     if (node.flags() & node_flags::NEEDS_DECODE) == 0
         && let Some(raw) = tape.raw_bytes(node)
         && let Ok(s) = core::str::from_utf8(raw)
@@ -674,7 +641,7 @@ pub fn decode_node_str<'a>(tape: &'a TreeTape<'_>, node: Node) -> Cow<'a, str> {
 
 /// Decodes a [`NodeKind::String`] node into an owned `String`.
 #[must_use]
-pub fn decode_string_lossy(tape: &TreeTape<'_>, node: Node) -> String {
+pub(crate) fn decode_string_lossy(tape: &TreeTape<'_>, node: Node) -> String {
     let mut buf = Vec::new();
     if matches!(tape.decode_string(node, &mut buf), Some(Ok(()))) {
         String::from_utf8(buf)
@@ -687,7 +654,7 @@ pub fn decode_string_lossy(tape: &TreeTape<'_>, node: Node) -> String {
 }
 
 /// Formats an RFC 9535 §2.7 normalized path key segment (`['key']`) and appends to `out`.
-pub fn push_normalized_key(out: &mut String, key: &str) {
+pub(crate) fn push_normalized_key(out: &mut String, key: &str) {
     out.push_str("['");
     for ch in key.chars() {
         match ch {

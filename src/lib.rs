@@ -36,13 +36,14 @@
 //! ```
 
 #![cfg_attr(not(feature = "std"), no_std)]
+#![deny(missing_docs)]
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 
-#[cfg(any(feature = "engine-vec", feature = "engine-nav"))]
+#[cfg(any(feature = "engine-vec", feature = "engine-nav", feature = "engine-peg"))]
 pub mod engine;
 pub mod formats;
 pub mod host;

@@ -54,8 +54,37 @@ fn range_has_quotes(
     q_counts[r_lo..=r_hi].iter().any(|&c| c > 0)
 }
 
-#[inline]
-pub(super) fn find_unquoted_nl_in_slice(
+#[cfg(target_arch = "x86_64")]
+macro_rules! csv_x86_dispatch {
+    ($tier:expr, $avx2:ident, $sse:ident, $($arg:expr),* $(,)?) => {
+        match $tier.get() {
+            crate::kern::IsaTier::X86V3 | crate::kern::IsaTier::X86V4 => {
+                // SAFETY: `ClampedTier` verifies AVX2+ support on this CPU.
+                return unsafe { $avx2($($arg),*) };
+            }
+            crate::kern::IsaTier::X86V2 => {
+                // SAFETY: `ClampedTier` verifies SSE4.2 support on this CPU.
+                return unsafe { $sse($($arg),*) };
+            }
+            _ => {}
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! def_csv_x86_wrappers {
+    ($avx2:ident, $sse:ident, ($($p:ident : $t:ty),* $(,)?) -> $ret:ty => $body:expr) => {
+        #[inline(never)]
+        #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+        unsafe fn $avx2($($p: $t),*) -> $ret { $body }
+        #[inline(never)]
+        #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+        unsafe fn $sse($($p: $t),*) -> $ret { $body }
+    };
+}
+
+#[inline(always)]
+fn find_unquoted_nl_in_slice_core(
     buf: &[u8],
     delim: u8,
     quote: u8,
@@ -87,6 +116,38 @@ pub(super) fn find_unquoted_nl_in_slice(
         blk += 64;
     }
     None
+}
+
+#[cfg(target_arch = "x86_64")]
+def_csv_x86_wrappers!(
+    find_unquoted_nl_in_slice_avx2,
+    find_unquoted_nl_in_slice_sse,
+    (buf: &[u8], delim: u8, quote: u8, tier: ClampedTier, prev: &mut u64, saw: &mut bool) -> Option<usize>
+    => find_unquoted_nl_in_slice_core(buf, delim, quote, tier, prev, saw)
+);
+
+#[inline]
+pub(super) fn find_unquoted_nl_in_slice(
+    buf: &[u8],
+    delim: u8,
+    quote: u8,
+    tier: ClampedTier,
+    prev_in_quote: &mut u64,
+    saw_quote: &mut bool,
+) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    csv_x86_dispatch!(
+        tier,
+        find_unquoted_nl_in_slice_avx2,
+        find_unquoted_nl_in_slice_sse,
+        buf,
+        delim,
+        quote,
+        tier,
+        prev_in_quote,
+        saw_quote
+    );
+    find_unquoted_nl_in_slice_core(buf, delim, quote, tier, prev_in_quote, saw_quote)
 }
 
 pub(super) fn find_next_unquoted_nl_end(
@@ -476,6 +537,28 @@ impl CsvScanPlan {
         end: usize,
         spans: &mut [FieldSpan],
     ) -> Result<(usize, usize, usize), CsvError> {
+        #[cfg(target_arch = "x86_64")]
+        csv_x86_dispatch!(
+            self.tier,
+            scan_batch_quote_free_avx2,
+            scan_batch_quote_free_sse,
+            self,
+            src,
+            cursor,
+            end,
+            spans
+        );
+        self.scan_batch_quote_free_core(src, cursor, end, spans)
+    }
+
+    #[inline(always)]
+    fn scan_batch_quote_free_core(
+        &self,
+        src: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        spans: &mut [FieldSpan],
+    ) -> Result<(usize, usize, usize), CsvError> {
         let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
         let reject_errors = self.opts.reject_errors;
         let batch_start = *cursor;
@@ -536,6 +619,28 @@ impl CsvScanPlan {
     /// Quote-aware SIMD path using 64-byte `prefix_xor_u64` for RFC 4180 quoted fields, embedded
     /// newlines, and doubled quotes (`""`).
     pub(super) fn scan_batch_quoted(
+        &self,
+        src: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        spans: &mut [FieldSpan],
+    ) -> Result<(usize, usize, usize), CsvError> {
+        #[cfg(target_arch = "x86_64")]
+        csv_x86_dispatch!(
+            self.tier,
+            scan_batch_quoted_avx2,
+            scan_batch_quoted_sse,
+            self,
+            src,
+            cursor,
+            end,
+            spans
+        );
+        self.scan_batch_quoted_core(src, cursor, end, spans)
+    }
+
+    #[inline(always)]
+    fn scan_batch_quoted_core(
         &self,
         src: &[u8],
         cursor: &mut usize,
@@ -659,3 +764,19 @@ impl CsvScanPlan {
         Ok((row, batch_start, end))
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+def_csv_x86_wrappers!(
+    scan_batch_quote_free_avx2,
+    scan_batch_quote_free_sse,
+    (plan: &CsvScanPlan, src: &[u8], cursor: &mut usize, end: usize, spans: &mut [FieldSpan]) -> Result<(usize, usize, usize), CsvError>
+    => plan.scan_batch_quote_free_core(src, cursor, end, spans)
+);
+
+#[cfg(target_arch = "x86_64")]
+def_csv_x86_wrappers!(
+    scan_batch_quoted_avx2,
+    scan_batch_quoted_sse,
+    (plan: &CsvScanPlan, src: &[u8], cursor: &mut usize, end: usize, spans: &mut [FieldSpan]) -> Result<(usize, usize, usize), CsvError>
+    => plan.scan_batch_quoted_core(src, cursor, end, spans)
+);

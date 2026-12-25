@@ -10,7 +10,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::nav::{
-    NavArithOp, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NodeTest, XPathFunc,
+    AttrCase, AttrOp, NavArithOp, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NodeTest,
+    XPathFunc,
 };
 use crate::lang::{CompileError, CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH};
 use crate::model::facts::XML_NAMESPACE_URI;
@@ -139,98 +140,35 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
         }
         let off = i;
         let next = bytes.get(i + 1).copied();
-        let tok =
-            match (b, next) {
-                (b'/', Some(b'/')) => {
-                    i += 2;
-                    Tok::SlashSlash
-                }
-                (b'/', _) => {
-                    i += 1;
-                    Tok::Slash
-                }
-                (b'.', Some(b'.')) => {
-                    i += 2;
-                    Tok::DotDot
-                }
-                (b'.', Some(d)) if d.is_ascii_digit() => {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    Tok::Num(src[off..i].parse().map_err(|_| {
-                        CompileError::new(off, CompileErrorKind::Syntax, "bad number")
-                    })?)
-                }
-                (b'.', _) => {
-                    i += 1;
-                    Tok::Dot
-                }
-                (b':', Some(b':')) => {
-                    i += 2;
-                    Tok::ColonColon
-                }
-                (b'!', Some(b'=')) => {
-                    i += 2;
-                    Tok::Ne
-                }
-                (b'<', Some(b'=')) => {
-                    i += 2;
-                    Tok::Le
-                }
-                (b'>', Some(b'=')) => {
-                    i += 2;
-                    Tok::Ge
-                }
-                (b'@', _) => {
-                    i += 1;
-                    Tok::At
-                }
-                (b'|', _) => {
-                    i += 1;
-                    Tok::Pipe
-                }
-                (b'(', _) => {
-                    i += 1;
-                    Tok::LParen
-                }
-                (b')', _) => {
-                    i += 1;
-                    Tok::RParen
-                }
-                (b'[', _) => {
-                    i += 1;
-                    Tok::LBracket
-                }
-                (b']', _) => {
-                    i += 1;
-                    Tok::RBracket
-                }
-                (b',', _) => {
-                    i += 1;
-                    Tok::Comma
-                }
-                (b'+', _) => {
-                    i += 1;
-                    Tok::Plus
-                }
-                (b'-', _) => {
-                    i += 1;
-                    Tok::Minus
-                }
-                (b'=', _) => {
-                    i += 1;
-                    Tok::Eq
-                }
-                (b'<', _) => {
-                    i += 1;
-                    Tok::Lt
-                }
-                (b'>', _) => {
-                    i += 1;
-                    Tok::Gt
-                }
-                (b'*', _) => {
+        let tok = if let Some((t, len)) = match (b, next) {
+            (b'/', Some(b'/')) => Some((Tok::SlashSlash, 2)),
+            (b'.', Some(b'.')) => Some((Tok::DotDot, 2)),
+            (b':', Some(b':')) => Some((Tok::ColonColon, 2)),
+            (b'!', Some(b'=')) => Some((Tok::Ne, 2)),
+            (b'<', Some(b'=')) => Some((Tok::Le, 2)),
+            (b'>', Some(b'=')) => Some((Tok::Ge, 2)),
+            (b'/', _) => Some((Tok::Slash, 1)),
+            (b'@', _) => Some((Tok::At, 1)),
+            (b'|', _) => Some((Tok::Pipe, 1)),
+            (b'(', _) => Some((Tok::LParen, 1)),
+            (b')', _) => Some((Tok::RParen, 1)),
+            (b'[', _) => Some((Tok::LBracket, 1)),
+            (b']', _) => Some((Tok::RBracket, 1)),
+            (b',', _) => Some((Tok::Comma, 1)),
+            (b'+', _) => Some((Tok::Plus, 1)),
+            (b'-', _) => Some((Tok::Minus, 1)),
+            (b'=', _) => Some((Tok::Eq, 1)),
+            (b'<', _) => Some((Tok::Lt, 1)),
+            (b'>', _) => Some((Tok::Gt, 1)),
+            (b'.', Some(d)) if d.is_ascii_digit() => None,
+            (b'.', _) => Some((Tok::Dot, 1)),
+            _ => None,
+        } {
+            i += len;
+            t
+        } else {
+            match b {
+                b'*' => {
                     i += 1;
                     if forces_name(&out) {
                         Tok::Name(String::from("*"))
@@ -238,7 +176,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
                         Tok::Star
                     }
                 }
-                (b'\'' | b'"', _) => {
+                b'\'' | b'"' => {
                     i += 1;
                     let s0 = i;
                     while i < bytes.len() && bytes[i] != b {
@@ -255,7 +193,7 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
                     i += 1;
                     Tok::Str(s)
                 }
-                (b'0'..=b'9', _) => {
+                b'.' | b'0'..=b'9' => {
                     while i < bytes.len() && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
@@ -325,7 +263,8 @@ fn tokenize(src: &str) -> Result<Vec<(Tok, usize)>, CompileError> {
                         Tok::Name(String::from(word))
                     }
                 }
-            };
+            }
+        };
         out.push((tok, off));
     }
     Ok(out)
@@ -412,7 +351,7 @@ impl<'a> Parser<'a> {
             lhs = match op {
                 Tok::Or => NavPred::Or(Box::new(lhs), Box::new(rhs)),
                 Tok::And => NavPred::And(Box::new(lhs), Box::new(rhs)),
-                Tok::Eq => NavPred::CmpXPath(NavCmpOp::Eq, Box::new(lhs), Box::new(rhs)),
+                Tok::Eq => lower_xpath_eq(lhs, rhs),
                 Tok::Ne => NavPred::CmpXPath(NavCmpOp::Ne, Box::new(lhs), Box::new(rhs)),
                 Tok::Lt => NavPred::CmpXPath(NavCmpOp::Lt, Box::new(lhs), Box::new(rhs)),
                 Tok::Le => NavPred::CmpXPath(NavCmpOp::Le, Box::new(lhs), Box::new(rhs)),
@@ -628,12 +567,22 @@ impl<'a> Parser<'a> {
             preds.push(self.parse_expr()?);
             self.expect(Tok::RBracket, "expected ']'")?;
         }
+        let push_step = |ops: &mut Vec<NavOp>, ax: NavAxis, t: NodeTest, p: Vec<NavPred>| {
+            ops.push(if p.is_empty() {
+                NavOp::Step { axis: ax, test: t }
+            } else {
+                NavOp::StepFiltered {
+                    axis: ax,
+                    test: t,
+                    preds: p,
+                }
+            });
+        };
         if after_ss {
-            if axis == NavAxis::Child && preds.is_empty() {
-                ops.push(NavOp::Step {
-                    axis: NavAxis::Descendant,
-                    test,
-                });
+            if axis == NavAxis::Child
+                && (preds.is_empty() || preds.iter().all(is_position_independent))
+            {
+                push_step(ops, NavAxis::Descendant, test, preds);
                 return Ok(());
             }
             ops.push(NavOp::Step {
@@ -641,11 +590,7 @@ impl<'a> Parser<'a> {
                 test: NodeTest::Node,
             });
         }
-        ops.push(if preds.is_empty() {
-            NavOp::Step { axis, test }
-        } else {
-            NavOp::StepFiltered { axis, test, preds }
-        });
+        push_step(ops, axis, test, preds);
         Ok(())
     }
 
@@ -701,6 +646,97 @@ impl<'a> Parser<'a> {
             _ => NodeTest::element(ns_uri, false, local, false),
         })
     }
+}
+
+fn single_attr_test(pred: &NavPred) -> Option<crate::ir::nav::NameTest> {
+    let NavPred::Query { plan, .. } = pred else {
+        return None;
+    };
+    if let [
+        NavOp::Step {
+            axis: NavAxis::Attribute,
+            test: NodeTest::Attr(nt),
+        },
+    ] = plan.ops.as_slice()
+        && nt.local.is_some()
+    {
+        return Some(nt.clone());
+    }
+    None
+}
+
+/// Lowers `@attr = "lit"` / `"lit" = @attr` to a zero-alloc [`NavPred::AttrMatch`].
+fn lower_xpath_eq(lhs: NavPred, rhs: NavPred) -> NavPred {
+    if let Some((name, value)) = single_attr_test(&lhs)
+        .and_then(|n| match &rhs {
+            NavPred::String(v) => Some((n, v.clone())),
+            _ => None,
+        })
+        .or_else(|| match &lhs {
+            NavPred::String(v) => single_attr_test(&rhs).map(|n| (n, v.clone())),
+            _ => None,
+        })
+    {
+        return NavPred::AttrMatch {
+            name,
+            op: AttrOp::Eq,
+            value,
+            case: AttrCase::Sensitive,
+        };
+    }
+    NavPred::CmpXPath(NavCmpOp::Eq, Box::new(lhs), Box::new(rhs))
+}
+
+fn uses_context_pos_or_last(pred: &NavPred) -> bool {
+    match pred {
+        NavPred::XPathFunc(XPathFunc::Position | XPathFunc::Last, _) => true,
+        NavPred::XPathFunc(_, args) => args.iter().any(uses_context_pos_or_last),
+        NavPred::Not(e) | NavPred::Neg(e) => uses_context_pos_or_last(e),
+        NavPred::And(a, b)
+        | NavPred::Or(a, b)
+        | NavPred::Arith(_, a, b)
+        | NavPred::CmpXPath(_, a, b) => uses_context_pos_or_last(a) || uses_context_pos_or_last(b),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `pred` cannot depend on `position()`/`last()` or numeric positional truth,
+/// making `//child::test[pred]` semantically identical to `descendant::test[pred]`.
+fn is_position_independent(pred: &NavPred) -> bool {
+    let non_numeric_top = match pred {
+        NavPred::Bool(_)
+        | NavPred::String(_)
+        | NavPred::Not(_)
+        | NavPred::And(..)
+        | NavPred::Or(..)
+        | NavPred::CmpXPath(..)
+        | NavPred::AttrMatch { .. }
+        | NavPred::Query { .. }
+        | NavPred::RelativeHas { .. } => true,
+        NavPred::XPathFunc(f, _) => matches!(
+            f,
+            XPathFunc::True
+                | XPathFunc::False
+                | XPathFunc::Boolean
+                | XPathFunc::Not
+                | XPathFunc::Lang
+                | XPathFunc::Id
+                | XPathFunc::LocalName
+                | XPathFunc::NamespaceUri
+                | XPathFunc::Name
+                | XPathFunc::String
+                | XPathFunc::Concat
+                | XPathFunc::StartsWith
+                | XPathFunc::Contains
+                | XPathFunc::SubstringBefore
+                | XPathFunc::SubstringAfter
+                | XPathFunc::Substring
+                | XPathFunc::NormalizeSpace
+                | XPathFunc::Translate
+        ),
+        _ => false,
+    };
+    non_numeric_top && !uses_context_pos_or_last(pred)
 }
 
 fn binop_prec(tok: &Tok) -> Option<u8> {
@@ -796,4 +832,48 @@ fn resolve_func(name: &str, off: usize) -> Result<(XPathFunc, usize, Option<usiz
             )
         })
         .ok_or_else(|| CompileError::new(off, CompileErrorKind::Semantic, "unknown XPath function"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xpath_folds_position_independent_descendant_and_lowers_attr_eq() {
+        let plan = compile(r#"//section[@tier="gold"]//item[@status="error"]/title"#).unwrap();
+        assert!(!plan.ops.iter().any(|op| matches!(
+            op,
+            NavOp::Step {
+                axis: NavAxis::DescendantOrSelf,
+                test: NodeTest::Node
+            }
+        )));
+        assert!(matches!(
+            &plan.ops[1],
+            NavOp::StepFiltered {
+                axis: NavAxis::Descendant,
+                preds,
+                ..
+            } if matches!(
+                preds.as_slice(),
+                [NavPred::AttrMatch { op: AttrOp::Eq, value, case: AttrCase::Sensitive, .. }]
+                if value == "gold"
+            )
+        ));
+
+        // Position-dependent predicates must keep DescendantOrSelf + Child semantics.
+        for q in ["//item[1]", "//item[position() = 1]", "//item[last()]"] {
+            let p = compile(q).unwrap();
+            assert!(
+                matches!(
+                    p.ops.get(1),
+                    Some(NavOp::Step {
+                        axis: NavAxis::DescendantOrSelf,
+                        test: NodeTest::Node
+                    })
+                ),
+                "expected DescendantOrSelf for {q}"
+            );
+        }
+    }
 }

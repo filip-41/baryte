@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod exec;
-mod jq_builtins;
+mod jq;
 mod jq_exec;
 mod jq_math;
 mod jq_time;
@@ -13,7 +13,6 @@ mod store;
 mod value;
 
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,23 +20,22 @@ use alloc::vec::Vec;
 use crate::engine::EngineError;
 use crate::engine::budget::MemoryReservation;
 use crate::host::CancelToken;
-use crate::ir::{EvalDialect, Instr, JqProgram};
+use crate::ir::JqProgram;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, BufferBacking, BufferBackingList, ColumnData, ColumnVector,
     LogicalType, MAX_VARIANT_DEPTH, OutlierRows, ScalarValue, StringView, TimeUnit,
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMetadata, VariantMetadataBuilder,
     VectorBatch, decode_variant_framed, pack_variant_view, variant_enc,
 };
-use crate::model::{NodeKind, TreeTape};
 
-pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY, StepResult, VmFrame, VmState};
-pub use jq_builtins::{
-    handle_to_json, handle_to_scalar, is_truthy, jq_equal, parse_json_strict_to_handle,
-    type_name_of,
+pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY};
+pub use jq::{
+    handle_to_json, handle_to_scalar, handle_to_scalar_checked, is_truthy, jq_equal,
+    parse_json_strict_to_handle, type_name_of, write_handle_json_checked,
 };
 pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
-    JqSession, ModuleMetaHook, eval_jq_program,
+    JqSession, ModuleMetaHook, YieldStop, eval_jq_program,
 };
 pub use store::VmStore;
 pub use value::{
@@ -55,22 +53,17 @@ struct CurBatch<'src> {
     outlier_rows: Option<OutlierRows<'src>>,
 }
 
-/// Resumable `VectorBatch <-> JqVm` operator with mid-row [`BATCH_SIZE`] suspension, zero-clone
-/// `Arc<ColumnVector>` `Dictionary` pass-through, pinned output typing, and [`MemoryReservation`] /
-/// [`BudgetAccount`] hooks.
+/// Resumable `VectorBatch <-> JqVm` operator driven by the unified [`JqSession`] with mid-row
+/// [`BATCH_SIZE`] suspension, zero-clone `Arc<ColumnVector>` `Dictionary` pass-through, pinned
+/// output typing, and [`MemoryReservation`] / [`BudgetAccount`] hooks.
 pub struct VectorVmOperator<'src> {
-    code: Vec<Instr>,
-    consts: Vec<ValueHandle>,
-    key_consts: Vec<String>,
-    dialect: EvalDialect,
+    session: JqSession<'static>,
     output_type: Option<LogicalType>,
     emitted_output_type: Option<LogicalType>,
     passthrough_cols: Vec<usize>,
     output_budget: Option<Arc<dyn BudgetAccount>>,
     /// Persistent VM store.
     pub store: VmStore<'src>,
-    /// Fork-safe SoA VM execution state.
-    pub state: VmState,
     /// Per-step bytecode execution limit (defaults to [`DEFAULT_MAX_STEPS`]).
     pub max_steps: u64,
     cur: CurBatch<'src>,
@@ -87,21 +80,15 @@ impl<'src> VectorVmOperator<'src> {
     /// Constructs a [`VectorVmOperator`] from a compiled [`JqProgram`] and [`VmStore`].
     #[must_use]
     pub fn from_program(program: &JqProgram, mut store: VmStore<'src>) -> Self {
+        let mut session = JqSession::from_owned(Arc::new(program.clone()));
+        session.init_consts(&mut store);
         Self {
-            code: program.code.clone(),
-            consts: program
-                .consts
-                .iter()
-                .map(|c| store.from_scalar(c))
-                .collect(),
-            key_consts: program.key_consts.clone(),
-            dialect: program.dialect,
+            session,
             output_type: program.output_type.clone(),
             emitted_output_type: None,
             passthrough_cols: program.passthrough_cols.clone(),
             output_budget: None,
             store,
-            state: VmState::new(),
             max_steps: DEFAULT_MAX_STEPS,
             cur: CurBatch::default(),
             cur_inputs: Vec::new(),
@@ -150,11 +137,11 @@ impl<'src> VectorVmOperator<'src> {
         };
         self.cur_inputs = active_inputs;
         (self.cur_row, self.suspended_mid_row) = (0, false);
-        self.state.clear_all();
+        self.session.clear_row_state();
     }
 
     /// Emits the next output [`VectorBatch`] capped at [`BATCH_SIZE`] rows using `reservation` and
-    /// cooperative `cancel` polling inside the VM loop.
+    /// cooperative `cancel` polling inside the unified VM loop.
     pub fn get_output_with_cancel(
         &mut self,
         mut budget: Option<&mut MemoryReservation>,
@@ -172,6 +159,15 @@ impl<'src> VectorVmOperator<'src> {
             Vec::with_capacity(BATCH_SIZE),
             Vec::with_capacity(BATCH_SIZE),
         );
+        let cfg = JqRunConfig {
+            max_steps: self.max_steps,
+            max_mem_bytes: 0,
+            ..JqRunConfig::default()
+        };
+        let mut hooks = JqRuntimeHooks {
+            cancel,
+            ..JqRuntimeHooks::default()
+        };
         while self.cur_row < n_in && yielded.len() < BATCH_SIZE {
             let mut row_in = self.cur_inputs[self.cur_row];
             let phys = self
@@ -180,37 +176,45 @@ impl<'src> VectorVmOperator<'src> {
                 .as_ref()
                 .map_or(self.cur_row as u32, |s| s[self.cur_row]);
             if !self.suspended_mid_row {
-                self.state.reset_for_row();
+                self.session.reset_for_row(&mut self.store, &hooks);
             }
-            let step = exec::run_vm_with_budget(
-                &mut self.store,
-                &self.code,
-                &mut self.consts,
-                &self.key_consts,
-                &mut self.state,
-                self.dialect,
-                self.max_steps,
-                0,
-                self.suspended_mid_row,
+            let before = yielded.len();
+            let stop = match self.session.step_row(
                 &mut row_in,
-                budget.as_deref_mut(),
-                cancel,
                 &mut yielded,
+                BATCH_SIZE,
+                &mut self.store,
+                cfg,
+                &mut hooks,
+                budget.as_deref_mut(),
                 &mut self.cur_inputs[self.cur_row + 1..],
-            )?;
-            self.cur_inputs[self.cur_row] = row_in;
-            match step {
-                StepResult::Yield(v) => {
-                    yielded.push(v);
-                    parent_rows.push(phys);
-                    self.suspended_mid_row = true;
-                    if yielded.len() == BATCH_SIZE {
-                        self.mid_row_suspensions += u64::from(!self.state.forks.is_empty());
-                        break;
-                    }
+            ) {
+                Ok(s) => s,
+                Err(err) if matches!(err.kind, JqEvalErrorKind::Halt(0)) => {
+                    self.cur_inputs[self.cur_row] = row_in;
+                    parent_rows.resize(yielded.len(), phys);
+                    self.cur_row = n_in;
+                    self.suspended_mid_row = false;
+                    break;
                 }
-                StepResult::RowDone => {
-                    (self.cur_row, self.suspended_mid_row) = (self.cur_row + 1, false)
+                Err(err) => return Err(err.to_engine_error()),
+            };
+            self.cur_inputs[self.cur_row] = row_in;
+            if yielded.len() > before {
+                parent_rows.resize(yielded.len(), phys);
+            }
+            match stop {
+                YieldStop::BatchFull => {
+                    if self.session.has_live_forks() {
+                        self.suspended_mid_row = true;
+                        self.mid_row_suspensions += 1;
+                    } else {
+                        (self.cur_row, self.suspended_mid_row) = (self.cur_row + 1, false);
+                    }
+                    break;
+                }
+                YieldStop::RowDone => {
+                    (self.cur_row, self.suspended_mid_row) = (self.cur_row + 1, false);
                 }
             }
         }
@@ -218,12 +222,11 @@ impl<'src> VectorVmOperator<'src> {
             && self.store.sync_reservation(b).is_err()
         {
             self.store.compact_if_needed_with_visitor(true, |visit| {
-                self.state.visit_gc_roots(&mut *visit);
+                self.session.visit_all_roots(&mut *visit);
                 yielded.iter_mut().for_each(&mut *visit);
                 self.cur_inputs[self.cur_row..]
                     .iter_mut()
                     .for_each(&mut *visit);
-                self.consts.iter_mut().for_each(&mut *visit);
             });
             self.store.sync_reservation(b)?;
         }
@@ -319,13 +322,13 @@ impl<'src> VectorVmOperator<'src> {
         self.cur = CurBatch::default();
         self.cur_inputs.clear();
         (self.cur_row, self.suspended_mid_row) = (0, false);
-        self.state.clear_all();
+        self.session.clear_row_state();
         if self.store.scratch_bytes() > 0
             || !self.store.arena.is_empty()
             || self.store.buffers.len() > 1
         {
             self.store.compact_if_needed_with_visitor(true, |visit| {
-                self.consts.iter_mut().for_each(&mut *visit);
+                self.session.visit_cached_roots(&mut *visit);
             });
         }
     }
@@ -338,8 +341,7 @@ impl<'src> VectorVmOperator<'src> {
         let store = self
             .store
             .detach_and_rebind_with_visitor(next_chunk, |visit| {
-                self.state.visit_gc_roots(&mut *visit);
-                self.consts.iter_mut().for_each(&mut *visit);
+                self.session.visit_all_roots(&mut *visit);
                 if has_pending {
                     self.cur_inputs[self.cur_row..]
                         .iter_mut()
@@ -371,16 +373,12 @@ impl<'src> VectorVmOperator<'src> {
             CurBatch::default()
         };
         VectorVmOperator {
-            code: self.code,
-            consts: self.consts,
-            key_consts: self.key_consts,
-            dialect: self.dialect,
+            session: self.session,
             output_type: self.output_type,
             emitted_output_type: self.emitted_output_type,
             passthrough_cols: self.passthrough_cols,
             output_budget: self.output_budget,
             store,
-            state: self.state,
             max_steps: self.max_steps,
             cur,
             cur_inputs: self.cur_inputs,
@@ -392,9 +390,9 @@ impl<'src> VectorVmOperator<'src> {
     }
 }
 
-fn collect_tree_keys(
-    tape: &TreeTape<'_>,
-    idx: usize,
+fn collect_node_keys(
+    node: jq::NodeRef<'_>,
+    store: &VmStore<'_>,
     mb: &mut VariantMetadataBuilder,
     depth: usize,
 ) -> Result<(), EngineError> {
@@ -403,107 +401,42 @@ fn collect_tree_keys(
             "variant nesting depth limit exceeded",
         ));
     }
-    let nodes = tape.nodes();
-    let Some(&node) = nodes.get(idx) else {
-        return Ok(());
-    };
-    let (end, mut cur, mut tmp) = (
-        idx.saturating_add(node.n() as usize).min(nodes.len()),
-        idx + 1,
-        Vec::new(),
-    );
-    match node.kind() {
-        Some(NodeKind::Array) => {
-            while cur < end {
-                collect_tree_keys(tape, cur, mb, depth + 1)?;
-                cur = store::tape_next_sibling(nodes, cur);
+    if let jq::NodeRef::Handle(h) = node {
+        if let Some((tid, _)) = h.as_tree_node()
+            && store.tape(tid).is_none()
+        {
+            return Err(EngineError::InvalidPlan(
+                "unwired TreeNode handle cannot be encoded as Variant",
+            ));
+        }
+        if h.tag() == ValueTag::VariantRef {
+            if let Some((m, _)) = decode_variant_framed(store.str_bytes(&h))
+                && m != VARIANT_EMPTY_METADATA
+                && let Some(pm) = VariantMetadata::parse(m)
+            {
+                (0..pm.len() as u32)
+                    .filter_map(|i| pm.get_key(i))
+                    .for_each(|k| {
+                        let _ = mb.intern(k);
+                    });
+            }
+            return Ok(());
+        }
+    }
+    let mut tmp = Vec::new();
+    match jq::unpack_node(node, store) {
+        jq::UnpackedNode::Array(kids) => {
+            for k in kids {
+                collect_node_keys(k, store, mb, depth + 1)?;
             }
         }
-        Some(NodeKind::Object) => {
-            while cur + 1 < end {
-                let _ = mb.intern(store::tape_key_bytes(tape, nodes[cur], &mut tmp));
-                collect_tree_keys(tape, cur + 1, mb, depth + 1)?;
-                cur = store::tape_next_sibling(nodes, cur + 1);
+        jq::UnpackedNode::Object(pairs) => {
+            for (k, v) in pairs {
+                let _ = mb.intern(k.as_bytes(store, &mut tmp));
+                collect_node_keys(v, store, mb, depth + 1)?;
             }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-fn encode_variant_fields(out: &mut Vec<u8>, mut fields: Vec<(u32, Vec<u8>)>) {
-    fields.sort_unstable_by_key(|&(id, _)| id);
-    let refs: Vec<(u32, &[u8])> = fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
-    variant_enc::encode_object(out, &refs);
-}
-
-fn encode_variant_elems(out: &mut Vec<u8>, enc: &[Vec<u8>]) {
-    let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
-    variant_enc::encode_array(out, &refs);
-}
-
-fn encode_tree_node_variant(
-    tape: &TreeTape<'_>,
-    idx: usize,
-    store: &VmStore<'_>,
-    meta: Option<&VariantMetadata<'_>>,
-    out: &mut Vec<u8>,
-    depth: usize,
-) -> Result<(), EngineError> {
-    if depth >= MAX_VARIANT_DEPTH {
-        return Err(EngineError::InvalidPlan(
-            "variant nesting depth limit exceeded",
-        ));
-    }
-    let nodes = tape.nodes();
-    let Some(&node) = nodes.get(idx) else {
-        variant_enc::encode_null(out);
-        return Ok(());
-    };
-    if let Some(h) = store::decode_tree_scalar_inline(tape, node) {
-        return encode_handle_variant(h, store, meta, out, depth);
-    }
-    let (end, mut cur, mut tmp) = (
-        idx.saturating_add(node.n() as usize).min(nodes.len()),
-        idx + 1,
-        Vec::new(),
-    );
-    match node.kind() {
-        Some(NodeKind::Array) => {
-            let mut enc = Vec::new();
-            while cur < end {
-                let mut buf = Vec::new();
-                encode_tree_node_variant(tape, cur, store, meta, &mut buf, depth + 1)?;
-                enc.push(buf);
-                cur = store::tape_next_sibling(nodes, cur);
-            }
-            encode_variant_elems(out, &enc);
-        }
-        Some(NodeKind::Object) => {
-            let mut fields = Vec::new();
-            while cur + 1 < end {
-                let fid = meta
-                    .and_then(|m| m.find_key(store::tape_key_bytes(tape, nodes[cur], &mut tmp)))
-                    .unwrap_or(0);
-                let mut vbuf = Vec::new();
-                encode_tree_node_variant(tape, cur + 1, store, meta, &mut vbuf, depth + 1)?;
-                fields.push((fid, vbuf));
-                cur = store::tape_next_sibling(nodes, cur + 1);
-            }
-            encode_variant_fields(out, fields);
-        }
-        Some(NodeKind::Number) => {
-            let s = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[])).unwrap_or("0");
-            if let Ok(iv) = s.parse::<i128>() {
-                variant_enc::encode_decimal16(out, iv, 0);
-            } else {
-                variant_enc::encode_f64(out, s.parse::<f64>().unwrap_or(0.0));
-            }
-        }
-        Some(NodeKind::Bytes) => {
-            variant_enc::encode_binary(out, tape.raw_bytes(node).unwrap_or(&[]))
-        }
-        _ => variant_enc::encode_str(out, store::tape_key_bytes(tape, node, &mut tmp)),
     }
     Ok(())
 }
@@ -514,93 +447,125 @@ pub(super) fn collect_object_keys(
     mb: &mut VariantMetadataBuilder,
     depth: usize,
 ) -> Result<(), EngineError> {
-    if depth >= MAX_VARIANT_DEPTH {
-        return Err(EngineError::InvalidPlan(
-            "variant nesting depth limit exceeded",
-        ));
-    }
-    if let Some((tid, nidx)) = h.as_tree_node() {
-        let tape = store.tape(tid).ok_or(EngineError::InvalidPlan(
-            "unwired TreeNode handle cannot be encoded as Variant",
-        ))?;
-        collect_tree_keys(tape, nidx as usize, mb, depth)?;
-    } else if h.tag() == ValueTag::VariantRef {
-        if let Some((m, _)) = decode_variant_framed(store.str_bytes(&h))
-            && m != VARIANT_EMPTY_METADATA
-            && let Some(pm) = VariantMetadata::parse(m)
-        {
-            (0..pm.len() as u32)
-                .filter_map(|i| pm.get_key(i))
-                .for_each(|k| {
-                    let _ = mb.intern(k);
-                });
-        }
-    } else if let Some(slot) = h.arena_slot().and_then(|s| store.arena.slot(s)) {
-        match &slot.kind {
-            ArenaSlotKind::Array(es) => {
-                for &e in es {
-                    collect_object_keys(e, store, mb, depth + 1)?;
-                }
-            }
-            ArenaSlotKind::Object(o) => {
-                for &(k, v) in &o.entries {
-                    let _ = mb.intern(store.str_bytes(&k));
-                    collect_object_keys(v, store, mb, depth + 1)?;
-                }
-            }
-            ArenaSlotKind::Decimal128 { .. } | ArenaSlotKind::BigInt(_) => {}
-        }
-    }
-    Ok(())
+    collect_node_keys(jq::NodeRef::Handle(h), store, mb, depth)
 }
 
-fn encode_variant_ref_with_meta(
-    vref: crate::model::columnar::VariantRef<'_>,
+fn encode_node_variant(
+    node: jq::NodeRef<'_>,
     store: &VmStore<'_>,
-    meta: &VariantMetadata<'_>,
+    meta: Option<&VariantMetadata<'_>>,
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), EngineError> {
-    use crate::model::columnar::VariantRef;
     if depth >= MAX_VARIANT_DEPTH {
         return Err(EngineError::InvalidPlan(
             "variant nesting depth limit exceeded",
         ));
     }
-    if let Some(h) = VmStore::decode_inline_variant_prim(vref) {
-        return encode_handle_variant(h, store, Some(meta), out, depth);
-    }
-    match vref {
-        VariantRef::Decimal16 { value, scale } => variant_enc::encode_decimal16(out, value, scale),
-        VariantRef::Str(s) => variant_enc::encode_str(out, s),
-        VariantRef::Binary(b) => variant_enc::encode_binary(out, b),
-        VariantRef::Array(arr) => {
-            let mut enc = Vec::with_capacity(arr.len());
-            for i in 0..arr.len() {
-                let mut buf = Vec::new();
-                encode_variant_ref_with_meta(
-                    arr.get(i).unwrap_or(VariantRef::Null),
-                    store,
-                    meta,
-                    &mut buf,
-                    depth + 1,
-                )?;
-                enc.push(buf);
-            }
-            encode_variant_elems(out, &enc);
+    if let jq::NodeRef::Handle(h) = node {
+        if let Some((tid, _)) = h.as_tree_node()
+            && store.tape(tid).is_none()
+        {
+            return Err(EngineError::InvalidPlan(
+                "unwired TreeNode handle cannot be encoded as Variant",
+            ));
         }
-        VariantRef::Object(obj) => {
-            let mut fields = Vec::with_capacity(obj.len());
-            for i in 0..obj.len() {
-                if let Some((k, v)) = obj.get_at(i) {
-                    let mut vbuf = Vec::new();
-                    encode_variant_ref_with_meta(v, store, meta, &mut vbuf, depth + 1)?;
-                    fields.push((meta.find_key(k).unwrap_or(0), vbuf));
+        if h.tag() == ValueTag::VariantRef
+            && let Some((sm, raw)) = decode_variant_framed(store.str_bytes(&h))
+            && !raw.is_empty()
+            && (sm == VARIANT_EMPTY_METADATA || meta.is_none())
+        {
+            out.extend_from_slice(raw);
+            return Ok(());
+        }
+    }
+    let mut tmp = Vec::new();
+    match jq::unpack_node(node, store) {
+        jq::UnpackedNode::Scalar(h) => match h.tag() {
+            ValueTag::Null | ValueTag::Absent => variant_enc::encode_null(out),
+            ValueTag::Bool => variant_enc::encode_bool(out, h.as_bool().unwrap_or(false)),
+            ValueTag::Int => variant_enc::encode_i64(out, h.as_i64().unwrap_or(0)),
+            ValueTag::UInt => {
+                let v = h.as_u64().unwrap_or(0);
+                if let Ok(iv) = i64::try_from(v) {
+                    variant_enc::encode_i64(out, iv);
+                } else {
+                    variant_enc::encode_decimal16(out, i128::from(v), 0);
                 }
             }
-            encode_variant_fields(out, fields);
+            ValueTag::Float => variant_enc::encode_f64(out, h.as_f64().unwrap_or(0.0)),
+            ValueTag::Date32 => variant_enc::encode_date32(out, h.as_date32().unwrap_or(0)),
+            ValueTag::Timestamp64 => {
+                let (t, tz, u) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+                if !variant_enc::encode_timestamp64(out, t, tz, u) {
+                    return Err(EngineError::Overflow);
+                }
+            }
+            ValueTag::Decimal64 => {
+                let (v, p, s) = h.as_decimal64().unwrap_or((0, 18, 0));
+                variant_enc::encode_decimal(out, i128::from(v), p, s);
+            }
+            ValueTag::StrInline | ValueTag::StrSpan => {
+                variant_enc::encode_str(out, store.str_bytes(&h))
+            }
+            ValueTag::BytesInline | ValueTag::BytesSpan => {
+                variant_enc::encode_binary(out, store.str_bytes(&h))
+            }
+            _ => match h
+                .arena_slot()
+                .and_then(|s| store.arena.slot(s))
+                .map(|s| &s.kind)
+            {
+                Some(&ArenaSlotKind::Decimal128 {
+                    value,
+                    precision,
+                    scale,
+                }) => variant_enc::encode_decimal(out, value, precision, scale),
+                Some(ArenaSlotKind::BigInt(bi)) => variant_enc::encode_decimal16(
+                    out,
+                    bi.to_i128().ok_or(EngineError::Overflow)?,
+                    0,
+                ),
+                _ => variant_enc::encode_null(out),
+            },
+        },
+        jq::UnpackedNode::Decimal16(v, s) => variant_enc::encode_decimal16(out, v, s),
+        jq::UnpackedNode::TreeNum(s, has_fe) => {
+            if !has_fe && let Ok(iv) = s.parse::<i64>() {
+                variant_enc::encode_i64(out, iv);
+            } else if !has_fe && let Ok(iv) = s.parse::<i128>() {
+                variant_enc::encode_decimal16(out, iv, 0);
+            } else {
+                variant_enc::encode_f64(out, s.parse::<f64>().unwrap_or(0.0));
+            }
         }
-        _ => variant_enc::encode_null(out),
+        jq::UnpackedNode::Str(k) => variant_enc::encode_str(out, k.as_bytes(store, &mut tmp)),
+        jq::UnpackedNode::Bytes(b) => variant_enc::encode_binary(out, b),
+        jq::UnpackedNode::Array(kids) => {
+            let mut enc = Vec::with_capacity(kids.len());
+            for c in kids {
+                let mut buf = Vec::new();
+                encode_node_variant(c, store, meta, &mut buf, depth + 1)?;
+                enc.push(buf);
+            }
+            let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
+            variant_enc::encode_array(out, &refs);
+        }
+        jq::UnpackedNode::Object(pairs) => {
+            let mut fields = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                let fid = meta
+                    .and_then(|m| m.find_key(k.as_bytes(store, &mut tmp)))
+                    .unwrap_or(0);
+                let mut vbuf = Vec::new();
+                encode_node_variant(v, store, meta, &mut vbuf, depth + 1)?;
+                fields.push((fid, vbuf));
+            }
+            fields.sort_unstable_by_key(|&(id, _)| id);
+            let refs: Vec<(u32, &[u8])> =
+                fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+            variant_enc::encode_object(out, &refs);
+        }
     }
     Ok(())
 }
@@ -612,103 +577,7 @@ pub(super) fn encode_handle_variant(
     out: &mut Vec<u8>,
     depth: usize,
 ) -> Result<(), EngineError> {
-    if depth >= MAX_VARIANT_DEPTH {
-        return Err(EngineError::InvalidPlan(
-            "variant nesting depth limit exceeded",
-        ));
-    }
-    match h.tag() {
-        ValueTag::Null | ValueTag::Absent => variant_enc::encode_null(out),
-        ValueTag::TreeNode => {
-            let (tid, nidx) = h.as_tree_node().unwrap();
-            let tape = store.tape(tid).ok_or(EngineError::InvalidPlan(
-                "unwired TreeNode handle cannot be encoded as Variant",
-            ))?;
-            encode_tree_node_variant(tape, nidx as usize, store, meta, out, depth)?;
-        }
-        ValueTag::Bool => variant_enc::encode_bool(out, h.as_bool().unwrap_or(false)),
-        ValueTag::Int => variant_enc::encode_i64(out, h.as_i64().unwrap_or(0)),
-        ValueTag::UInt => {
-            let v = h.as_u64().unwrap_or(0);
-            if let Ok(iv) = i64::try_from(v) {
-                variant_enc::encode_i64(out, iv);
-            } else {
-                variant_enc::encode_decimal16(out, i128::from(v), 0);
-            }
-        }
-        ValueTag::Float => variant_enc::encode_f64(out, h.as_f64().unwrap_or(0.0)),
-        ValueTag::Date32 => variant_enc::encode_date32(out, h.as_date32().unwrap_or(0)),
-        ValueTag::Timestamp64 => {
-            let (t, tz, u) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            if !variant_enc::encode_timestamp64(out, t, tz, u) {
-                return Err(EngineError::Overflow);
-            }
-        }
-        ValueTag::Decimal64 => {
-            let (v, p, s) = h.as_decimal64().unwrap_or((0, 18, 0));
-            variant_enc::encode_decimal(out, i128::from(v), p, s);
-        }
-        ValueTag::StrInline | ValueTag::StrSpan => {
-            variant_enc::encode_str(out, store.str_bytes(&h))
-        }
-        ValueTag::BytesInline | ValueTag::BytesSpan => {
-            variant_enc::encode_binary(out, store.str_bytes(&h))
-        }
-        ValueTag::VariantRef => match decode_variant_framed(store.str_bytes(&h)) {
-            Some((sm, raw)) if !raw.is_empty() => {
-                if sm != VARIANT_EMPTY_METADATA
-                    && let Some(dm) = meta
-                    && let Some(vref) = crate::model::columnar::VariantRef::decode(sm, raw)
-                {
-                    encode_variant_ref_with_meta(vref, store, dm, out, depth)?;
-                } else {
-                    out.extend_from_slice(raw);
-                }
-            }
-            _ => variant_enc::encode_null(out),
-        },
-        _ => match h
-            .arena_slot()
-            .and_then(|s| store.arena.slot(s))
-            .map(|s| &s.kind)
-        {
-            Some(&ArenaSlotKind::Decimal128 {
-                value,
-                precision,
-                scale,
-            }) => variant_enc::encode_decimal(out, value, precision, scale),
-            Some(ArenaSlotKind::BigInt(bi)) => {
-                variant_enc::encode_decimal16(out, bi.to_i128().ok_or(EngineError::Overflow)?, 0)
-            }
-            Some(ArenaSlotKind::Array(elems)) => {
-                let enc: Vec<Vec<u8>> = elems
-                    .iter()
-                    .map(|&e| {
-                        let mut buf = Vec::new();
-                        encode_handle_variant(e, store, meta, &mut buf, depth + 1).map(|()| buf)
-                    })
-                    .collect::<Result<_, _>>()?;
-                encode_variant_elems(out, &enc);
-            }
-            Some(ArenaSlotKind::Object(obj)) => {
-                let fields: Vec<(u32, Vec<u8>)> = obj
-                    .entries
-                    .iter()
-                    .map(|&(k, v)| {
-                        let fid = meta
-                            .and_then(|m| m.find_key(store.str_bytes(&k)))
-                            .unwrap_or(0);
-                        let mut vbuf = Vec::new();
-                        encode_handle_variant(v, store, meta, &mut vbuf, depth + 1)
-                            .map(|()| (fid, vbuf))
-                    })
-                    .collect::<Result<_, _>>()?;
-                encode_variant_fields(out, fields);
-            }
-            None => variant_enc::encode_null(out),
-        },
-    }
-    Ok(())
+    encode_node_variant(jq::NodeRef::Handle(h), store, meta, out, depth)
 }
 
 fn materialize_zero_copy_views<'src>(
@@ -1024,7 +893,7 @@ fn materialize_vm_output<'src>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::Op;
+    use crate::ir::{EvalDialect, Instr, Op};
 
     #[test]
     fn miri_vm_mid_row_suspension_and_dict_passthrough() {
@@ -1204,31 +1073,18 @@ mod tests {
         let mut st_gt = VmStore::new(b"");
         let a1 = st_gt.alloc_array(vec![ValueHandle::from_i64(1), ValueHandle::from_i64(2)]);
         let a2 = st_gt.alloc_array(vec![ValueHandle::from_i64(1), ValueHandle::from_i64(3)]);
-        let mut vm_state = VmState::new();
-        vm_state.reset_for_row();
-        vm_state.push_val(a2).unwrap();
-        vm_state.push_val(a1).unwrap();
-        let mut consts = vec![ValueHandle::from_i64(0)];
-        let code_gt = [Instr::new(Op::Gt, 0), Instr::new(Op::Ret, 0)];
-        let mut row_in = ValueHandle::NULL;
-        let step = exec::run_vm_with_budget(
-            &mut st_gt,
-            &code_gt,
-            &mut consts,
-            &[],
-            &mut vm_state,
-            EvalDialect::Jq2vl,
-            DEFAULT_MAX_STEPS,
-            0,
-            false,
-            &mut row_in,
-            None,
-            None,
-            &mut [],
-            &mut [],
-        )
-        .unwrap();
-        assert_eq!(step, StepResult::Yield(ValueHandle::from_bool(true)));
+        assert_eq!(
+            jq::eval_binop_dialect(
+                crate::ir::JqBinOp::Gt,
+                a2,
+                a1,
+                EvalDialect::Jq2vl.config(),
+                &mut st_gt,
+                jq::EvalLimits::UNBOUNDED,
+            )
+            .unwrap(),
+            ValueHandle::from_bool(true)
+        );
 
         let b_tree = VectorBatch {
             columns: vec![ColumnVector::new(

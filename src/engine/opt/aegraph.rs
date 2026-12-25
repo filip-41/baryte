@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 
 use crate::engine::stdlib::fold_const_builtin;
 use crate::ir::{
-    BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, PlanArena, PlanId,
-    PlanOp, SymId, UnaryOp,
+    BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode, PlanArena, PlanId, SymId,
+    UnaryOp,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
 
@@ -29,69 +29,17 @@ pub fn optimize_exprs_aegraph(plan: &mut PlanArena) -> usize {
         let Some(node) = plan.node(id).cloned() else {
             continue;
         };
-        let d = node.dialect;
-        match node.op {
-            PlanOp::Filter { input, predicate } => {
-                let mut g = ScopedAegraph::new(d);
-                let np = g.optimize_expr(plan.exprs_mut(), predicate);
-                total += g.rewrites;
-                if np != predicate
-                    && let Some(n) = plan.node_mut(id)
-                {
-                    n.op = PlanOp::Filter {
-                        input,
-                        predicate: np,
-                    };
-                }
-            }
-            PlanOp::Project { input, exprs } => {
-                let mut g = ScopedAegraph::new(d);
-                let next: Vec<_> = exprs
-                    .iter()
-                    .map(|&e| g.optimize_expr(plan.exprs_mut(), e))
-                    .collect();
-                total += g.rewrites;
-                if next != exprs
-                    && let Some(n) = plan.node_mut(id)
-                {
-                    n.op = PlanOp::Project { input, exprs: next };
-                }
-            }
-            PlanOp::Values { rows } => {
-                let mut g = ScopedAegraph::new(d);
-                let next: Vec<Vec<_>> = rows
-                    .iter()
-                    .map(|r| {
-                        r.iter()
-                            .map(|&e| g.optimize_expr(plan.exprs_mut(), e))
-                            .collect()
-                    })
-                    .collect();
-                total += g.rewrites;
-                if next != rows
-                    && let Some(n) = plan.node_mut(id)
-                {
-                    n.op = PlanOp::Values { rows: next };
-                }
-            }
-            PlanOp::HashJoin {
-                left,
-                right,
-                mut spec,
-            } => {
-                if let Some((ref mut ra, ref mut rid)) = spec.residual {
-                    let mut g = ScopedAegraph::new(spec.dialect);
-                    let nr = g.optimize_expr(ra, *rid);
-                    total += g.rewrites;
-                    if nr != *rid {
-                        *rid = nr;
-                        if let Some(n) = plan.node_mut(id) {
-                            n.op = PlanOp::HashJoin { left, right, spec };
-                        }
-                    }
-                }
-            }
-            _ => {}
+        let mut op = node.op;
+        let mut g = ScopedAegraph::new(node.dialect);
+        let mut changed = false;
+        op.rewrite_exprs(plan.exprs_mut(), &mut |arena, e| {
+            let ne = g.optimize_expr(arena, e);
+            changed |= ne != e;
+            ne
+        });
+        total += g.rewrites;
+        if changed && let Some(n) = plan.node_mut(id) {
+            n.op = op;
         }
     }
     total
@@ -504,6 +452,19 @@ impl ScopedAegraph {
             return (self.dialect == EvalDialect::Sql3vl).then_some(ScalarValue::Null);
         }
         use BinaryOp::*;
+        macro_rules! fold_cmp {
+            ($a:expr, $b:expr) => {
+                match op {
+                    Eq => Some(ScalarValue::Bool($a == $b)),
+                    Ne => Some(ScalarValue::Bool($a != $b)),
+                    Lt => Some(ScalarValue::Bool($a < $b)),
+                    Le => Some(ScalarValue::Bool($a <= $b)),
+                    Gt => Some(ScalarValue::Bool($a > $b)),
+                    Ge => Some(ScalarValue::Bool($a >= $b)),
+                    _ => None,
+                }
+            };
+        }
         match (lv, rv) {
             (ScalarValue::Int64(a), ScalarValue::Int64(b)) => match op {
                 Add => a.checked_add(*b).map(ScalarValue::Int64),
@@ -511,13 +472,7 @@ impl ScopedAegraph {
                 Mul => a.checked_mul(*b).map(ScalarValue::Int64),
                 Div if *b != 0 => a.checked_div(*b).map(ScalarValue::Int64),
                 Mod if *b != 0 => a.checked_rem(*b).map(ScalarValue::Int64),
-                Eq => Some(ScalarValue::Bool(a == b)),
-                Ne => Some(ScalarValue::Bool(a != b)),
-                Lt => Some(ScalarValue::Bool(a < b)),
-                Le => Some(ScalarValue::Bool(a <= b)),
-                Gt => Some(ScalarValue::Bool(a > b)),
-                Ge => Some(ScalarValue::Bool(a >= b)),
-                _ => None,
+                _ => fold_cmp!(a, b),
             },
             (ScalarValue::Float64(a), ScalarValue::Float64(b)) if !a.is_nan() && !b.is_nan() => {
                 match op {
@@ -525,13 +480,7 @@ impl ScopedAegraph {
                     Sub => Some(ScalarValue::Float64(a - b)),
                     Mul => Some(ScalarValue::Float64(a * b)),
                     Div if *b != 0.0 => Some(ScalarValue::Float64(a / b)),
-                    Eq => Some(ScalarValue::Bool(a == b)),
-                    Ne => Some(ScalarValue::Bool(a != b)),
-                    Lt => Some(ScalarValue::Bool(a < b)),
-                    Le => Some(ScalarValue::Bool(a <= b)),
-                    Gt => Some(ScalarValue::Bool(a > b)),
-                    Ge => Some(ScalarValue::Bool(a >= b)),
-                    _ => None,
+                    _ => fold_cmp!(a, b),
                 }
             }
             _ => None,

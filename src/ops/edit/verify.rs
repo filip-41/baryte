@@ -3,8 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::model::cst::FormatId;
 use crate::model::cst::editor::apply_edits;
@@ -12,7 +11,7 @@ use crate::model::cst::helpers::{canonical_decimal, next_tape_sibling};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::CstTree;
-use crate::model::{NodeKind, NodeRole, TreeTape};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 use crate::ops::edit::{CommitResult, driver_for_format};
 
 /// Verifies post-commit round-trip, clean idempotence, byte-preserving edits, and exact semantic
@@ -38,9 +37,8 @@ pub fn verify_commit(
     let src_driver = driver_for_format(tree.format()).map_err(|_| EditError::InvalidResult)?;
     eff_driver.validate_bytes(&result.bytes)?;
 
-    let src = SourceBuf::from_utf8(result.bytes.clone()).map_err(|_| EditError::InvalidResult)?;
     let reparsed = eff_driver
-        .parse(src)
+        .parse(SourceBuf::from_utf8(result.bytes.clone()).map_err(|_| EditError::InvalidResult)?)
         .map_err(|_| EditError::InvalidResult)?;
     if reparsed.render() != result.bytes
         || !reparsed.is_clean()
@@ -54,16 +52,16 @@ pub fn verify_commit(
     let (edited_tape, _, _) = src_driver
         .project_tape(tree)
         .map_err(|_| EditError::InvalidResult)?;
-    let is_json_target = matches!(
+    let is_json = matches!(
         effective_format,
         FormatId::Json | FormatId::Jsonc | FormatId::Json5
     );
     #[cfg(feature = "fmt-xml")]
-    if cross_spec && tree.format() == FormatId::Xml && is_json_target {
-        let expected_json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
+    if cross_spec && tree.format() == FormatId::Xml && is_json {
+        let json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
             .map_err(|_| EditError::InvalidResult)?;
         let exp_tree = eff_driver
-            .parse(SourceBuf::from_utf8(expected_json).map_err(|_| EditError::InvalidResult)?)
+            .parse(SourceBuf::from_utf8(json).map_err(|_| EditError::InvalidResult)?)
             .map_err(|_| EditError::InvalidResult)?;
         let (exp_tape, _, _) = eff_driver
             .project_tape(&exp_tree)
@@ -72,7 +70,7 @@ pub fn verify_commit(
             .then_some(())
             .ok_or(EditError::InvalidResult);
     }
-    tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json_target)
+    tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json)
         .then_some(())
         .ok_or(EditError::InvalidResult)
 }
@@ -103,10 +101,8 @@ fn tapes_semantically_equal_mode(
             return false;
         }
         match (ka, kb) {
-            (NodeKind::Null, NodeKind::Null)
-            | (NodeKind::True, NodeKind::True)
-            | (NodeKind::False, NodeKind::False) => {}
-            (NodeKind::String, NodeKind::String) => {
+            (NK::Null, NK::Null) | (NK::True, NK::True) | (NK::False, NK::False) => {}
+            (NK::String, NK::String) => {
                 if !matches!(a.decode_string(na, &mut buf_a), Some(Ok(())))
                     || !matches!(b.decode_string(nb, &mut buf_b), Some(Ok(())))
                     || buf_a != buf_b
@@ -114,7 +110,7 @@ fn tapes_semantically_equal_mode(
                     return false;
                 }
             }
-            (NodeKind::Number, NodeKind::Number) => {
+            (NK::Number, NK::Number) => {
                 let Some((ra, rb)) = a.raw_bytes(na).zip(b.raw_bytes(nb)) else {
                     return false;
                 };
@@ -124,17 +120,17 @@ fn tapes_semantically_equal_mode(
                     return false;
                 }
             }
-            (NodeKind::Float, NodeKind::Float) => {
+            (NK::Float, NK::Float) => {
                 let (fa, fb) = (f64::from_bits(na.lo()), f64::from_bits(nb.lo()));
                 if !(fa == fb || (fa.is_nan() && fb.is_nan())) {
                     return false;
                 }
             }
-            (NodeKind::Attr, NodeKind::Attr)
-            | (NodeKind::Text, NodeKind::Text)
-            | (NodeKind::Comment, NodeKind::Comment)
-            | (NodeKind::Pi, NodeKind::Pi)
-            | (NodeKind::Doctype, NodeKind::Doctype) => {
+            (NK::Attr, NK::Attr)
+            | (NK::Text, NK::Text)
+            | (NK::Comment, NK::Comment)
+            | (NK::Pi, NK::Pi)
+            | (NK::Doctype, NK::Doctype) => {
                 if a.raw_bytes(na)
                     .zip(b.raw_bytes(nb))
                     .is_none_or(|(ra, rb)| ra != rb)
@@ -142,10 +138,10 @@ fn tapes_semantically_equal_mode(
                     return false;
                 }
             }
-            (NodeKind::Document, NodeKind::Document)
-            | (NodeKind::Element, NodeKind::Element)
-            | (NodeKind::Array, NodeKind::Array)
-            | (NodeKind::Object, NodeKind::Object) => {
+            (NK::Document, NK::Document)
+            | (NK::Element, NK::Element)
+            | (NK::Array, NK::Array)
+            | (NK::Object, NK::Object) => {
                 let Some((la, lb)) = a.container_len(ia as u32).zip(b.container_len(ib as u32))
                 else {
                     return false;
@@ -153,15 +149,15 @@ fn tapes_semantically_equal_mode(
                 if la != lb {
                     return false;
                 }
-                let (mut ca, mut cb) = if ka == NodeKind::Element {
+                let (mut ca, mut cb) = if ka == NK::Element {
                     stack.push((ia + 1, ib + 1));
                     (ia + 2, ib + 2)
                 } else {
                     (ia + 1, ib + 1)
                 };
                 for _ in 0..la {
-                    let a_key = a.nodes().get(ca).and_then(|n| n.role()) == Some(NodeRole::Key);
-                    let b_key = b.nodes().get(cb).and_then(|n| n.role()) == Some(NodeRole::Key);
+                    let a_key = a.nodes().get(ca).and_then(|n| n.role()) == Some(NR::Key);
+                    let b_key = b.nodes().get(cb).and_then(|n| n.role()) == Some(NR::Key);
                     if a_key != b_key {
                         return false;
                     }
@@ -173,21 +169,20 @@ fn tapes_semantically_equal_mode(
                     (ca, cb) = (next_tape_sibling(a, ca), next_tape_sibling(b, cb));
                 }
             }
-            (
-                NodeKind::Number | NodeKind::True | NodeKind::False | NodeKind::Null,
-                NodeKind::String,
-            ) if allow_key_coercion && na.role() == Some(NodeRole::Key) => {
+            (NK::Number | NK::True | NK::False | NK::Null, NK::String)
+                if allow_key_coercion && na.role() == Some(NR::Key) =>
+            {
                 if !matches!(b.decode_string(nb, &mut buf_b), Some(Ok(()))) {
                     return false;
                 }
-                let expected: Option<&[u8]> = match ka {
-                    NodeKind::Number => a.raw_bytes(na),
-                    NodeKind::True => Some(b"true"),
-                    NodeKind::False => Some(b"false"),
-                    NodeKind::Null => Some(b"null"),
+                let exp: Option<&[u8]> = match ka {
+                    NK::Number => a.raw_bytes(na),
+                    NK::True => Some(b"true"),
+                    NK::False => Some(b"false"),
+                    NK::Null => Some(b"null"),
                     _ => None,
                 };
-                if expected != Some(buf_b.as_slice()) {
+                if exp != Some(buf_b.as_slice()) {
                     return false;
                 }
             }

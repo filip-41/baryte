@@ -468,7 +468,7 @@ fn hash_scalar_depth(val: &super::ScalarValue, seed: u64, depth: usize) -> u64 {
     }
     match val {
         super::ScalarValue::Null | super::ScalarValue::Absent => hash_null_key(seed),
-        super::ScalarValue::Bool(b) => mix64(u64::from(*b) ^ seed ^ HASH_TAG_BOOL),
+        super::ScalarValue::Bool(b) => hash_bool(*b, seed),
         super::ScalarValue::Int32(v) | super::ScalarValue::Date32(v) => {
             hash_numeric_i64(i64::from(*v), seed)
         }
@@ -543,7 +543,7 @@ fn hash_col_row_depth(col: &super::ColumnVector<'_>, row: usize, seed: u64, dept
         super::ColumnData::FlatU64(v) => hash_numeric_u64(v[row], seed),
         super::ColumnData::FlatI128(v) => hash_numeric_decimal128(v[row], scale.unwrap_or(0), seed),
         super::ColumnData::FlatF64(v) => hash_numeric_f64(v[row], seed),
-        super::ColumnData::FlatBool(v) => mix64(u64::from(v[row] != 0) ^ seed ^ HASH_TAG_BOOL),
+        super::ColumnData::FlatBool(v) => hash_bool(v[row] != 0, seed),
         super::ColumnData::StringView { views, buffers } => {
             hash_string_view(views[row], buffers.as_slice(), seed)
         }

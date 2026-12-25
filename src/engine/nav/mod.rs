@@ -1,4 +1,4 @@
-//! Unified preorder-tape tree navigation engine (`no_std + alloc`, zero external dependencies).
+//! Unified preorder-tape tree navigation engine (`no_std + alloc`, zero global state).
 //!
 //! Executes dialect-neutral [`crate::ir::nav::NavPlan`]s compiled by JSONPath (RFC 9535),
 //! XPath 1.0, and CSS Selectors Level 4 directly over immutable [`TreeTape`]s with:
@@ -8,7 +8,7 @@
 //! - Four linear-guaranteed evaluators: Interval-Frontier ASTA, Bit-Parallel ASTA,
 //!   Reverse-Preorder Sibling-Folding Stack Automaton (`:has()` / twig), and Grust Staircase
 //!   Pruning.
-//! - Bounded Thompson NFA for RFC 9485 I-Regexp with exact Unicode General Category lookup.
+//! - Linear-time RFC 9485 I-Regexp validation and matching backed by `regex-automata`.
 
 #![forbid(unsafe_code)]
 
@@ -17,7 +17,6 @@ mod eval;
 mod index;
 mod iregexp;
 mod pred;
-mod unicat;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -26,9 +25,7 @@ use core::fmt;
 use crate::ir::nav::{DisplaySuffix, NavPlan};
 use crate::model::TreeTape;
 
-pub use index::{
-    ElementView, NO_PARENT, TapeBitSet, TapeElementView, TapeIndex, VNS_TAG, VirtualNs, is_vns,
-};
+pub use index::{ElementView, TapeElementView, TapeIndex, is_vns};
 pub use iregexp::{IRegexp, is_valid_iregexp};
 
 /// Default per-evaluation step limit protecting against adversarial queries and fuzz inputs.
@@ -124,8 +121,6 @@ pub struct NavResult {
     pub normalized_paths: Vec<String>,
     /// Optional CSS `pup`-style display suffix carried from the compiled [`NavPlan`].
     pub display_suffix: DisplaySuffix,
-    /// Snapshot of virtual XML namespace bindings referenced by any `VNS_TAG`-tagged handles.
-    pub virtual_namespaces: Vec<VirtualNs>,
 }
 
 /// Evaluates `plan` against an immutable [`TreeTape`] with the given [`NavOptions`].

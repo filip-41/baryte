@@ -25,9 +25,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use stury::engine::{CsvMorselSource, EngineConfig, ParquetMorselSource, PipelineGraph, Sink};
+use stury::engine::{EngineConfig, PipelineGraph, Sink};
 use stury::formats::csv::{CsvOptions, CsvSource, sniff_csv};
-use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
+use stury::formats::parquet::{ParquetMorselSource, ParquetReadOptions, ParquetSource};
 use stury::host::{
     Executor, FileReadAt, InlineExecutor, MonotonicClock, NeverCancel, ReadAt, ThreadPoolExecutor,
 };
@@ -42,9 +42,17 @@ fn duckdb_bin() -> Option<PathBuf> {
     if brew.exists() {
         return Some(brew.to_path_buf());
     }
-    if Command::new("duckdb").arg("--version").output().is_ok() {
+    if Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
         return Some(PathBuf::from("duckdb"));
     }
+    assert!(
+        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
+        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
+    );
     None
 }
 
@@ -219,9 +227,10 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         grouping_sets: Vec::new(),
     };
 
-    let pipe = PipelineGraph::new()
-        .with_optional_filter(residual)
-        .with_sink(Sink::HashAggregate(agg_spec));
+    let mut pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(agg_spec));
+    if let Some(f) = residual {
+        pipe = pipe.with_filter(f);
+    }
 
     let clock = MonotonicClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
@@ -279,18 +288,16 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
             chunk_size: 32 * 1024,
             ..CsvOptions::default()
         };
-        let src = CsvMorselSource::new(
-            CsvSource::new(
-                &csv_bytes,
-                csv_schema.clone(),
-                opts,
-                None,
-                pushed.clone(),
-                exec,
-                &NeverCancel,
-            )
-            .unwrap(),
-        );
+        let src = CsvSource::new(
+            &csv_bytes,
+            csv_schema.clone(),
+            opts,
+            None,
+            pushed.clone(),
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
         let (batches, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
         let rows = collect_rows(&batches);
         check_result(&rows, label);
@@ -429,18 +436,16 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
             chunk_size: 32 * 1024,
             ..CsvOptions::default()
         };
-        let src = CsvMorselSource::new(
-            CsvSource::new(
-                &csv_bytes,
-                csv_schema.clone(),
-                opts,
-                None,
-                Vec::new(),
-                exec,
-                &NeverCancel,
-            )
-            .unwrap(),
-        );
+        let src = CsvSource::new(
+            &csv_bytes,
+            csv_schema.clone(),
+            opts,
+            None,
+            Vec::new(),
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
         let (batches, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
         verify(&batches, label);
     }
@@ -583,18 +588,16 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
                 chunk_size: 128 * 1024,
                 ..CsvOptions::default()
             };
-            let src = CsvMorselSource::new(
-                CsvSource::new(
-                    &csv_bytes,
-                    csv_schema.clone(),
-                    opts,
-                    None,
-                    Vec::new(),
-                    exec,
-                    &NeverCancel,
-                )
-                .unwrap(),
-            );
+            let src = CsvSource::new(
+                &csv_bytes,
+                csv_schema.clone(),
+                opts,
+                None,
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .unwrap();
             pipe_int
                 .execute(&src, exec, &NeverCancel, &clock)
                 .unwrap()
@@ -634,18 +637,16 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
                 chunk_size: 128 * 1024,
                 ..CsvOptions::default()
             };
-            let src = CsvMorselSource::new(
-                CsvSource::new(
-                    &csv_bytes,
-                    csv_schema.clone(),
-                    opts,
-                    None,
-                    Vec::new(),
-                    exec,
-                    &NeverCancel,
-                )
-                .unwrap(),
-            );
+            let src = CsvSource::new(
+                &csv_bytes,
+                csv_schema.clone(),
+                opts,
+                None,
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .unwrap();
             pipe_str
                 .execute(&src, exec, &NeverCancel, &clock)
                 .unwrap()
@@ -757,18 +758,16 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
         ("q4-rows-csv-4t", true, &pool4 as &dyn Executor),
     ] {
         let batches = if is_csv {
-            let src = CsvMorselSource::new(
-                CsvSource::new(
-                    &csv_bytes,
-                    csv_schema.clone(),
-                    CsvOptions::default(),
-                    None,
-                    Vec::new(),
-                    exec,
-                    &NeverCancel,
-                )
-                .unwrap(),
-            );
+            let src = CsvSource::new(
+                &csv_bytes,
+                csv_schema.clone(),
+                CsvOptions::default(),
+                None,
+                Vec::new(),
+                exec,
+                &NeverCancel,
+            )
+            .unwrap();
             pipe_rows
                 .execute(&src, exec, &NeverCancel, &clock)
                 .unwrap()
@@ -1058,9 +1057,10 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
         SortKey::asc(0),
     ];
 
-    let pipe = PipelineGraph::new()
-        .with_optional_filter(residual)
-        .with_sink(Sink::TopK { keys, limit: 25 });
+    let mut pipe = PipelineGraph::new().with_sink(Sink::TopK { keys, limit: 25 });
+    if let Some(f) = residual {
+        pipe = pipe.with_filter(f);
+    }
 
     let clock = MonotonicClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
@@ -1463,7 +1463,6 @@ fn build_pure_rust_indexed_parquet(n_pages: usize, rows_per_page: usize) -> Vec<
 
 #[test]
 fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
-    use stury::engine::CsvReadAtMorselSource;
     use stury::formats::csv::{CsvReadAtSource, sniff_csv_read_at};
     use stury::host::OwnedReadAt;
 
@@ -1526,9 +1525,10 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
         ],
         grouping_sets: Vec::new(),
     };
-    let pipe = PipelineGraph::new()
-        .with_optional_filter(residual)
-        .with_sink(Sink::HashAggregate(agg));
+    let mut pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(agg));
+    if let Some(f) = residual {
+        pipe = pipe.with_filter(f);
+    }
 
     let raw = csv.into_bytes();
     let opts = CsvOptions {
@@ -1551,8 +1551,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
             &NeverCancel,
         )
         .unwrap();
-        let ms = CsvReadAtMorselSource::new(src);
-        let (out, _) = pipe.execute(&ms, exec, &NeverCancel, &clock).unwrap();
+        let (out, _) = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
         collect_rows(&out)
     };
 

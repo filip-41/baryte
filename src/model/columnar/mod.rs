@@ -5,58 +5,131 @@
 //! LSB-ordered [`ValidityBitmap`]s, format-agnostic [`ScanPredicate`] evaluation and statistics
 //! pruning, and seeded hashing/sortable encodings.
 
+#[cfg(feature = "__columnar")]
 mod batch;
+#[cfg(feature = "__columnar")]
 mod bitmap;
+#[cfg(feature = "__columnar")]
 mod dynamic_filter;
+#[cfg(feature = "__columnar")]
 pub mod hash;
+
+#[cfg(not(feature = "__columnar"))]
+/// Minimal seeded 64-bit hashing helpers available without `__columnar`.
+pub mod hash {
+    /// Full-avalanche 64-bit bijective bit mixer (SplitMix64 finalizer).
+    #[inline]
+    #[must_use]
+    pub const fn mix64(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn runtime_hash_seed(salt: u64) -> u64 {
+        #[cfg(feature = "std")]
+        {
+            mix64(crate::host::os_seed() ^ salt)
+        }
+        #[cfg(not(feature = "std"))]
+        {
+            mix64(0x9e37_79b9_7f4a_7c15 ^ salt)
+        }
+    }
+
+    /// Seeded 64-bit byte-slice hash.
+    #[inline]
+    #[must_use]
+    pub fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
+        let mut h = seed ^ (bytes.len() as u64).wrapping_mul(0xa076_1d64_78bd_642f);
+        for &b in bytes {
+            h = mix64(h ^ u64::from(b));
+        }
+        mix64(h)
+    }
+}
+#[cfg(feature = "__columnar")]
+mod morsel;
+#[cfg(feature = "__columnar")]
 pub(crate) mod parse_num;
+#[cfg(feature = "__columnar")]
 mod predicate;
+#[cfg(feature = "__columnar")]
 mod project_sink;
+#[cfg(feature = "__columnar")]
 mod string_view;
+#[cfg(feature = "__columnar")]
+#[allow(rustdoc::broken_intra_doc_links)]
 mod variant;
+#[cfg(feature = "__columnar")]
 mod vector;
 
+#[cfg(feature = "__columnar")]
 use alloc::boxed::Box;
+#[cfg(feature = "__columnar")]
 use alloc::string::String;
+#[cfg(feature = "__columnar")]
 use alloc::sync::Arc;
+#[cfg(feature = "__columnar")]
 use alloc::vec::Vec;
+#[cfg(feature = "__columnar")]
 use core::fmt;
+#[cfg(feature = "__columnar")]
 use core::ops::Range;
 
+#[cfg(feature = "__columnar")]
 pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
+#[cfg(feature = "__columnar")]
 pub use bitmap::ValidityBitmap;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
 pub(crate) use dynamic_filter::ln_f64;
+#[cfg(feature = "__columnar")]
 pub use dynamic_filter::{
     DynamicFilter, DynamicFilterConfig, DynamicFilterTier, SELECTIVITY_WINDOW, Sbbf256,
     SelectivityGate, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS, TIER3_MAX_KEYS,
     apply_dynamic_filters_to_batch, eval_between_is_tautology, intersect_dict_bitset,
 };
+#[cfg(feature = "__columnar")]
 pub use hash::{
     MERSENNE_P, cmp_i64_f64, cmp_u64_f64, hash_numeric_decimal128, hash_numeric_f64,
     hash_numeric_i64, hash_numeric_u64, mersenne_residue_decimal128, mersenne_residue_f64,
     mersenne_residue_i64, mersenne_residue_u64,
 };
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use morsel::impl_format_morsel_source;
+#[cfg(feature = "__columnar")]
+pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
+#[cfg(feature = "__columnar")]
 pub use predicate::{
     CmpOp, ColumnPredicate, DynamicFilterSlot, PredicateOp, ScanPredicate, eval_column_predicate,
     eval_stats_may_match,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
 pub(crate) use predicate::{cmp_decimal_vs_f64, cmp_decimal128_exact};
+#[cfg(feature = "__columnar")]
 pub use project_sink::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
 };
+#[cfg(feature = "__columnar")]
 pub use string_view::{BufIdxRemap, MAX_BUFFER_CHUNK_BYTES, StringView};
-pub(crate) use variant::decode_variant_framed;
-#[cfg(feature = "engine-vec")]
-pub(crate) use variant::{
-    MAX_VARIANT_DEPTH, append_or_promote, pack_variant_view, variant_column_from_scalars,
-};
+#[cfg(feature = "__columnar")]
+#[doc(hidden)]
+pub use variant::encode_variant_metadata;
+#[cfg(feature = "__columnar")]
+#[allow(unused_imports)]
+pub(crate) use variant::*;
+#[cfg(feature = "__columnar")]
 pub use variant::{
     NumericDriftMode, VARIANT_EMPTY_METADATA, VariantArrayRef, VariantColumn, VariantMeta,
     VariantMetadata, VariantMetadataBuilder, VariantObjectRef, VariantRef, VariantSubtreeEncoder,
-    encode_variant_metadata, merge_and_promote, variant_enc,
+    merge_and_promote, variant_enc,
 };
+#[cfg(feature = "__columnar")]
 pub use vector::{ColumnData, ColumnVector, DictKeys};
 
 /// Default row capacity for vectorized morsel batches.
@@ -79,12 +152,14 @@ pub trait BudgetAccount: Send + Sync {
 ///
 /// Stores a `Vec<u8>` directly (avoiding hidden `into_boxed_slice` reallocation copies) and
 /// invokes [`BudgetAccount::release`] with the exact `reserved` byte count when dropped.
+#[cfg(feature = "__columnar")]
 pub struct TrackedBuf {
     data: Vec<u8>,
     reserved: usize,
     acct: Option<Arc<dyn BudgetAccount>>,
 }
 
+#[cfg(feature = "__columnar")]
 impl fmt::Debug for TrackedBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackedBuf")
@@ -95,6 +170,7 @@ impl fmt::Debug for TrackedBuf {
     }
 }
 
+#[cfg(feature = "__columnar")]
 impl TrackedBuf {
     /// Wraps `data` in an untracked [`TrackedBuf`] (`reserved == 0`).
     #[inline]
@@ -124,42 +200,21 @@ impl TrackedBuf {
         }
     }
 
-    /// Returns the underlying byte slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.data
-    }
-
-    /// Returns the byte length of the buffer.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    /// Returns `true` if the buffer has length `0`.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.data.is_empty()
-    }
-
-    /// Returns the byte count that will be released to the attached [`BudgetAccount`] on drop.
-    #[inline]
-    #[must_use]
-    pub const fn reserved_bytes(&self) -> usize {
-        self.reserved
-    }
-
-    /// Returns the attached [`BudgetAccount`], if any.
-    #[inline]
-    #[must_use]
-    pub fn budget_account(&self) -> Option<&Arc<dyn BudgetAccount>> {
-        self.acct.as_ref()
+    crate::model::ref_getters! {
+        /// Returns the underlying byte slice.
+        fn as_slice -> &[u8] = |s| &s.data;
+        /// Returns the byte length of the buffer.
+        fn len -> usize = |s| s.data.len();
+        /// Returns `true` if the buffer has length `0`.
+        fn is_empty -> bool = |s| s.data.is_empty();
+        /// Returns the byte count released to the attached [`BudgetAccount`] on drop.
+        fn reserved_bytes -> usize = |s| s.reserved;
+        /// Returns the attached [`BudgetAccount`], if any.
+        fn budget_account -> Option<&Arc<dyn BudgetAccount>> = |s| s.acct.as_ref();
     }
 }
 
+#[cfg(feature = "__columnar")]
 impl Drop for TrackedBuf {
     fn drop(&mut self) {
         if let Some(acct) = &self.acct {
@@ -169,6 +224,7 @@ impl Drop for TrackedBuf {
 }
 
 /// Zero-copy borrowed or shared budget-tracked backing buffer for [`StringView`] columns.
+#[cfg(feature = "__columnar")]
 #[derive(Debug, Clone)]
 pub enum BufferBacking<'src> {
     /// Borrowed slice pointing directly into an immutable input buffer.
@@ -184,11 +240,14 @@ pub enum BufferBacking<'src> {
     },
 }
 
+#[cfg(feature = "__columnar")]
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<BufferBacking<'static>>();
+    assert_send_sync::<BufferBackingList<'static>>();
 };
 
+#[cfg(feature = "__columnar")]
 impl<'src> BufferBacking<'src> {
     /// Creates an owned backing buffer from a `Vec<u8>`.
     #[inline]
@@ -214,14 +273,18 @@ impl<'src> BufferBacking<'src> {
         }
     }
 
-    /// Returns the visible byte slice for this buffer.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Borrowed(s) => s,
+    crate::model::ref_getters! {
+        /// Returns the visible byte slice for this buffer.
+        fn as_slice -> &[u8] = |s| match s {
+            Self::Borrowed(b) => b,
             Self::Owned { buf, offset, len } => &buf.as_slice()[*offset..*offset + *len],
-        }
+        };
+        /// Returns the attached [`BudgetAccount`] for an owned tracked buffer, or `None` for
+        /// borrowed or untracked buffers.
+        fn budget_account -> Option<&Arc<dyn BudgetAccount>> = |s| match s {
+            Self::Borrowed(_) => None,
+            Self::Owned { buf, .. } => buf.budget_account(),
+        };
     }
 
     /// Returns the byte length of this buffer view.
@@ -262,17 +325,6 @@ impl<'src> BufferBacking<'src> {
                 offset: *offset + range.start,
                 len: range.end - range.start,
             },
-        }
-    }
-
-    /// Returns the attached [`BudgetAccount`] for an owned tracked buffer, or `None` for borrowed
-    /// or untracked buffers.
-    #[inline]
-    #[must_use]
-    pub fn budget_account(&self) -> Option<&Arc<dyn BudgetAccount>> {
-        match self {
-            Self::Borrowed(_) => None,
-            Self::Owned { buf, .. } => buf.budget_account(),
         }
     }
 
@@ -321,14 +373,12 @@ impl<'src> BufferBacking<'src> {
     /// transfer with zero copies.
     #[must_use]
     pub fn into_owned(self) -> BufferBacking<'static> {
-        match self {
-            Self::Borrowed(s) => BufferBacking::from_vec(s.to_vec()),
-            Self::Owned { buf, offset, len } => BufferBacking::Owned { buf, offset, len },
-        }
+        self.into_owned_with_budget(None).unwrap()
     }
 }
 
 /// Compact per-column backing-buffer list avoiding heap allocation for the 0- and 1-buffer cases.
+#[cfg(feature = "__columnar")]
 #[derive(Debug, Clone, Default)]
 pub enum BufferBackingList<'src> {
     /// Zero backing buffers (all values inline or empty).
@@ -340,11 +390,7 @@ pub enum BufferBackingList<'src> {
     Many(Vec<BufferBacking<'src>>),
 }
 
-const _: () = {
-    const fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<BufferBackingList<'static>>();
-};
-
+#[cfg(feature = "__columnar")]
 impl<'src> BufferBackingList<'src> {
     /// Creates an empty backing-buffer list.
     #[inline]
@@ -353,29 +399,17 @@ impl<'src> BufferBackingList<'src> {
         Self::Empty
     }
 
-    /// Returns the stored backing buffers as a contiguous slice.
-    #[inline]
-    #[must_use]
-    pub fn as_slice(&self) -> &[BufferBacking<'src>] {
-        match self {
+    crate::model::ref_getters! {
+        /// Returns the stored backing buffers as a contiguous slice.
+        fn as_slice -> &[BufferBacking<'src>] = |s| match s {
             Self::Empty => &[],
             Self::One(b) => core::slice::from_ref(b),
             Self::Many(v) => v.as_slice(),
-        }
-    }
-
-    /// Returns the number of backing buffers.
-    #[inline]
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    /// Returns `true` when zero backing buffers are held.
-    #[inline]
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        };
+        /// Returns the number of backing buffers.
+        fn len -> usize = |s| s.as_slice().len();
+        /// Returns `true` when zero backing buffers are held.
+        fn is_empty -> bool = |s| s.len() == 0;
     }
 
     /// Appends `buf` and returns its Arrow-compatible `u32` buffer index.
@@ -475,7 +509,7 @@ impl<'src> BufferBackingList<'src> {
         self.owned_bytes(false)
     }
 
-    #[cfg(feature = "engine-vec")]
+    #[allow(dead_code)]
     #[inline]
     #[must_use]
     pub(crate) fn tracked_bytes(&self) -> usize {
@@ -483,6 +517,7 @@ impl<'src> BufferBackingList<'src> {
     }
 }
 
+#[cfg(feature = "__columnar")]
 impl<'src> core::ops::Deref for BufferBackingList<'src> {
     type Target = [BufferBacking<'src>];
 
@@ -492,6 +527,7 @@ impl<'src> core::ops::Deref for BufferBackingList<'src> {
     }
 }
 
+#[cfg(feature = "__columnar")]
 impl<'src> From<Vec<BufferBacking<'src>>> for BufferBackingList<'src> {
     #[inline]
     fn from(mut v: Vec<BufferBacking<'src>>) -> Self {
@@ -504,6 +540,7 @@ impl<'src> From<Vec<BufferBacking<'src>>> for BufferBackingList<'src> {
 }
 
 /// Resolution unit for [`LogicalType::Timestamp64`].
+#[cfg(feature = "__columnar")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum TimeUnit {
@@ -517,21 +554,50 @@ pub enum TimeUnit {
     Nanosecond = 3,
 }
 
-/// Converts `(ticks, unit)` into exact signed 128-bit nanoseconds since the Unix epoch without
-/// overflow for any `i64` tick count.
-#[inline(always)]
-#[must_use]
-pub(crate) const fn timestamp_to_nanos(ticks: i64, unit: TimeUnit) -> i128 {
-    let t = ticks as i128;
-    match unit {
-        TimeUnit::Second => t * 1_000_000_000,
-        TimeUnit::Millisecond => t * 1_000_000,
-        TimeUnit::Microsecond => t * 1_000,
-        TimeUnit::Nanosecond => t,
+#[cfg(feature = "__columnar")]
+impl TimeUnit {
+    /// Number of ticks per second for this resolution unit.
+    #[inline(always)]
+    #[must_use]
+    pub(crate) const fn ticks_per_sec(self) -> i128 {
+        match self {
+            Self::Second => 1,
+            Self::Millisecond => 1_000,
+            Self::Microsecond => 1_000_000,
+            Self::Nanosecond => 1_000_000_000,
+        }
+    }
+
+    /// Converts `ticks` from `self` resolution to `dst` resolution with checked overflow.
+    #[allow(dead_code)]
+    #[inline]
+    #[must_use]
+    pub(crate) fn convert_ticks(self, ticks: i64, dst: Self) -> Option<i64> {
+        if self == dst {
+            return Some(ticks);
+        }
+        let (st, dt) = (self.ticks_per_sec(), dst.ticks_per_sec());
+        let t = i128::from(ticks);
+        let scaled = if dt > st {
+            t.checked_mul(dt / st)?
+        } else {
+            t.div_euclid(st / dt)
+        };
+        i64::try_from(scaled).ok()
     }
 }
 
+/// Converts `(ticks, unit)` into exact signed 128-bit nanoseconds since the Unix epoch without
+/// overflow for any `i64` tick count.
+#[cfg(feature = "__columnar")]
+#[inline(always)]
+#[must_use]
+pub(crate) const fn timestamp_to_nanos(ticks: i64, unit: TimeUnit) -> i128 {
+    (ticks as i128) * (1_000_000_000 / unit.ticks_per_sec())
+}
+
 /// Logical type metadata attached to every [`ColumnVector`].
+#[cfg(feature = "__columnar")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum LogicalType {
@@ -582,7 +648,33 @@ pub enum LogicalType {
     List(Box<LogicalType>),
 }
 
+#[cfg(feature = "__columnar")]
+impl LogicalType {
+    /// Strips any wrapping [`LogicalType::Dict`] layers, returning the underlying value type.
+    #[inline]
+    #[must_use]
+    pub fn unwrap_dict(&self) -> &Self {
+        let mut cur = self;
+        while let Self::Dict { value_type, .. } = cur {
+            cur = value_type;
+        }
+        cur
+    }
+
+    /// Returns `true` for numeric types (`Int32`, `Int64`, `UInt64`, `Float64`, `Decimal`),
+    /// unwrapping any dictionary encoding.
+    #[inline]
+    #[must_use]
+    pub fn is_numeric(&self) -> bool {
+        matches!(
+            self.unwrap_dict(),
+            Self::Int32 | Self::Int64 | Self::UInt64 | Self::Float64 | Self::Decimal { .. }
+        )
+    }
+}
+
 /// Owned compact scalar value for constants, predicates, statistics, and row materialization.
+#[cfg(feature = "__columnar")]
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ScalarValue {
@@ -635,57 +727,91 @@ pub enum ScalarValue {
     List(Vec<ScalarValue>),
 }
 
+#[cfg(feature = "__columnar")]
 impl ScalarValue {
     /// Constructs a self-contained [`ScalarValue::Variant`] carrying Parquet VARIANT v1
     /// `metadata` and `value` bytes in length-prefixed framing (`[meta_len: u32 LE][meta][val]`).
     #[must_use]
     pub fn variant(metadata: &[u8], value: &[u8]) -> Self {
-        let meta = if metadata.is_empty() {
-            &VARIANT_EMPTY_METADATA[..]
-        } else {
-            metadata
-        };
-        let mut out = Vec::with_capacity(4 + meta.len() + value.len());
-        out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
-        out.extend_from_slice(meta);
-        out.extend_from_slice(value);
+        let mut out = Vec::new();
+        frame_variant_into(metadata, value, &mut out);
         Self::Variant(out)
     }
 
-    /// Returns `(metadata, value)` slices if this scalar is a validly framed
-    /// [`ScalarValue::Variant`], or `None` otherwise.
+    crate::model::ref_getters! {
+        /// Returns `(metadata, value)` slices if this scalar is a validly framed `Variant`.
+        fn variant_parts -> Option<(&[u8], &[u8])> = |s| match s { Self::Variant(b) => decode_variant_framed(b), _ => None };
+        /// Returns `true` if this scalar is [`ScalarValue::Null`].
+        fn is_null -> bool = |s| matches!(s, Self::Null);
+        /// Returns `true` if this scalar is [`ScalarValue::Absent`].
+        fn is_absent -> bool = |s| matches!(s, Self::Absent);
+        /// Returns `true` if this scalar is [`ScalarValue::Null`] or [`ScalarValue::Absent`].
+        fn is_null_or_absent -> bool = |s| matches!(s, Self::Null | Self::Absent);
+    }
+
+    /// Maps this scalar value to its corresponding [`LogicalType`].
     #[inline]
     #[must_use]
-    pub fn variant_parts(&self) -> Option<(&[u8], &[u8])> {
+    pub fn logical_type(&self) -> LogicalType {
         match self {
-            Self::Variant(bytes) => decode_variant_framed(bytes),
-            _ => None,
+            Self::Null | Self::Absent => LogicalType::Null,
+            Self::Bool(_) => LogicalType::Bool,
+            Self::Int32(_) => LogicalType::Int32,
+            Self::Date32(_) => LogicalType::Date32,
+            Self::Int64(_) => LogicalType::Int64,
+            Self::UInt64(_) => LogicalType::UInt64,
+            Self::Timestamp64 { unit, tz_id, .. } => LogicalType::Timestamp64 {
+                unit: *unit,
+                tz_id: *tz_id,
+            },
+            Self::Int128(_) => LogicalType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            Self::Decimal128 {
+                precision, scale, ..
+            } => LogicalType::Decimal {
+                precision: *precision,
+                scale: *scale,
+            },
+            Self::Float64(_) => LogicalType::Float64,
+            Self::Utf8(_) => LogicalType::Utf8,
+            Self::Binary(_) => LogicalType::Binary,
+            Self::Variant(_) => LogicalType::Variant,
+            Self::List(items) => {
+                let elem_ty = items
+                    .iter()
+                    .find(|x| !x.is_null_or_absent())
+                    .map_or(LogicalType::Null, Self::logical_type);
+                LogicalType::List(Box::new(elem_ty))
+            }
+            Self::Struct(fields) => LogicalType::Struct(
+                fields
+                    .iter()
+                    .map(|(n, fv)| (n.clone(), fv.logical_type()))
+                    .collect(),
+            ),
         }
-    }
-
-    /// Returns `true` if this scalar is [`ScalarValue::Null`].
-    #[inline]
-    #[must_use]
-    pub const fn is_null(&self) -> bool {
-        matches!(self, Self::Null)
-    }
-
-    /// Returns `true` if this scalar is [`ScalarValue::Absent`].
-    #[inline]
-    #[must_use]
-    pub const fn is_absent(&self) -> bool {
-        matches!(self, Self::Absent)
-    }
-
-    /// Returns `true` if this scalar is [`ScalarValue::Null`] or [`ScalarValue::Absent`].
-    #[inline]
-    #[must_use]
-    pub const fn is_null_or_absent(&self) -> bool {
-        matches!(self, Self::Null | Self::Absent)
     }
 }
 
-#[cfg(test)]
+/// Writes length-prefixed Parquet VARIANT v1 framing (`[meta_len: u32 LE][meta][val]`) into `out`.
+#[cfg(feature = "__columnar")]
+#[inline]
+pub(crate) fn frame_variant_into(metadata: &[u8], value: &[u8], out: &mut Vec<u8>) {
+    let meta = if metadata.is_empty() {
+        &VARIANT_EMPTY_METADATA[..]
+    } else {
+        metadata
+    };
+    out.clear();
+    out.reserve(4 + meta.len() + value.len());
+    out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+    out.extend_from_slice(meta);
+    out.extend_from_slice(value);
+}
+
+#[cfg(all(test, feature = "__columnar"))]
 mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering};

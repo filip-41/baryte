@@ -208,7 +208,7 @@ pub(super) fn parse_core_with_gaps<S: DemandSink, T: ParserTier>(
 ) -> Result<u64, ParseError> {
     let mut stacks = ParseStacks::new();
     let regs = sink.init_regs();
-    let (regs, res) = parse_core_body::<S, T>(
+    let (regs, res) = parse_core_body::<S, T, false>(
         gap_slice,
         rec_lo,
         rec_hi,
@@ -232,13 +232,89 @@ pub(super) fn parse_core<S: DemandSink, T: ParserTier>(
     parse_core_with_gaps::<S, T>(src, 0, src.len(), &mut gaps, sink, opts)
 }
 
-const NDJSON_RECORD_AHEAD: usize = 256;
+/// Fused colon + post-colon whitespace fast path for `":"` and `": "`, returning `None` when
+/// slow whitespace or error handling is required.
+#[inline(always)]
+unsafe fn colon_fast(np: *const u8, end: *const u8) -> Option<*const u8> {
+    // SAFETY: Caller guarantees `np <= end`.
+    unsafe {
+        if end.offset_from(np) > 2 && *np == b':' {
+            let b1 = *np.add(1);
+            if b1 > b' ' {
+                return Some(np.add(1));
+            }
+            if b1 == b' ' && *np.add(2) > b' ' {
+                return Some(np.add(2));
+            }
+        }
+        None
+    }
+}
 
-/// Single-tier chunk-level NDJSON validator: keeps `MemberGaps` warm across lines in `range`,
-/// frames lines with tier-native `memchr_delim`, and passes up to `NDJSON_RECORD_AHEAD` bytes of
-/// lookahead into out-of-line `parse_entry_with_gaps` so SIMD string/gap probes avoid `<16 B`
-/// tails on line endings. Falls back to strict single-line parsing on any malformed or multi-line
-/// record for exact error kinds and offsets.
+/// Whitespace skip for single-line NDJSON fast validation: accepts `' '`, `'\t'`, `'\r'`, and
+/// returns `None` immediately on `'\n'` so multi-line JSON records fall back to strict framing.
+#[inline(always)]
+unsafe fn skip_ws_no_nl(mut p: *const u8, end: *const u8) -> Option<*const u8> {
+    // SAFETY: Caller guarantees `p <= end`.
+    unsafe {
+        if p < end {
+            let c = *p;
+            if c > b' ' {
+                return Some(p);
+            }
+            if c == b' ' && end.offset_from(p) > 1 && *p.add(1) > b' ' {
+                return Some(p.add(1));
+            }
+        }
+        while p < end {
+            let c = *p;
+            if c == b' ' || c == b'\t' || c == b'\r' {
+                p = p.add(1);
+            } else if c == b'\n' {
+                return None;
+            } else {
+                return Some(p);
+            }
+        }
+        Some(p)
+    }
+}
+
+/// Cold slow-colon path when `NO_NL` is enabled: rejects `'\n'` around `':'`.
+#[cold]
+#[inline(never)]
+unsafe fn expect_colon_no_nl(
+    np: *const u8,
+    base: *const u8,
+    end: *const u8,
+) -> Result<*const u8, ParseError> {
+    // SAFETY: Caller guarantees `base <= np <= end`.
+    unsafe {
+        let Some(cp) = skip_ws_no_nl(np, end) else {
+            return Err(ParseError::new(
+                np.offset_from(base) as usize,
+                ParseErrorKind::UnexpectedByte,
+            ));
+        };
+        if cp >= end || *cp != b':' {
+            return Err(ParseError::new(
+                cp.offset_from(base) as usize,
+                ParseErrorKind::UnexpectedByte,
+            ));
+        }
+        skip_ws_no_nl(cp.add(1), end).ok_or_else(|| {
+            ParseError::new(
+                cp.add(1).offset_from(base) as usize,
+                ParseErrorKind::UnexpectedByte,
+            )
+        })
+    }
+}
+
+/// Single-tier chunk-level NDJSON validator: hoists `ParseStacks` once per chunk, keeps
+/// `MemberGaps` warm across lines in `range`, and parses directly without a full-chunk
+/// `memchr_delim(b'\n')` pre-scan (enforcing `NO_NL = true` so multi-line records never pass).
+/// Falls back to `memchr_delim` + strict single-line re-parse only on trailing whitespace or error.
 #[inline(always)]
 pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
     src: &[u8],
@@ -251,12 +327,10 @@ pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
 ) -> (u64, Option<ParseError>) {
     let (chunk_lo, chunk_hi) = (range.start, range.end);
     let mut sink = ValidateSink;
-    let src_len = src.len();
-    debug_assert!(chunk_lo <= chunk_hi && chunk_hi <= src_len);
+    let mut stacks = ParseStacks::new();
+    debug_assert!(chunk_lo <= chunk_hi && chunk_hi <= src.len());
     let base = src.as_ptr();
-    let mut pos = chunk_lo;
-    let mut emitted = 0u64;
-    let mut seen_iters = 0u64;
+    let (mut pos, mut emitted, mut seen_iters) = (chunk_lo, 0u64, 0u64);
     let fast_opts = ParseOptions {
         max_depth: opts.max_depth,
         allow_bom: false,
@@ -268,7 +342,7 @@ pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
         allow_trailing: false,
     };
 
-    while pos < chunk_hi {
+    'lines: while pos < chunk_hi {
         if (seen_iters & (CANCEL_CHECK_INTERVAL - 1)) == 0 && cancel.is_cancelled() {
             return (
                 emitted,
@@ -280,61 +354,98 @@ pub(super) unsafe fn validate_ndjson_chunk_impl<T: ParserTier>(
         }
         seen_iters += 1;
 
-        // SAFETY: `pos < chunk_hi <= src_len` and caller verified `T`'s ISA tier.
-        let (rec_end, next_pos) = unsafe {
-            match T::Kernel::memchr_delim(src.get_unchecked(pos..chunk_hi), b'\n') {
-                Some(rel) => {
-                    let nl = pos + rel;
-                    let re = if nl > pos && *base.add(nl - 1) == b'\r' {
-                        nl - 1
-                    } else {
-                        nl
-                    };
-                    (re, nl + 1)
-                }
-                None => (chunk_hi, chunk_hi),
+        // SAFETY: `pos < chunk_hi <= src.len()`.
+        let b0 = unsafe { *base.add(pos) };
+        if b0 <= b' ' {
+            if b0 == b'\n' {
+                pos += 1;
+                continue;
             }
-        };
+            let mut q = pos;
+            while q < chunk_hi {
+                // SAFETY: `q < chunk_hi <= src.len()`.
+                let c = unsafe { *base.add(q) };
+                if c == b'\n' {
+                    pos = q + 1;
+                    continue 'lines;
+                }
+                if c != b' ' && c != b'\t' && c != b'\r' {
+                    break;
+                }
+                q += 1;
+            }
+            if q == chunk_hi {
+                break;
+            }
+        }
 
         let line_start = pos;
-        pos = next_pos;
-        if line_start == rec_end {
-            continue;
-        }
-        // Fast skip for blank lines without scanning non-ws-prefixed lines (99.9% `{` / `[`).
-        // SAFETY: `line_start < rec_end <= src_len`.
-        if unsafe { *base.add(line_start) } <= b' '
-            && src[line_start..rec_end].iter().all(|&b| is_ws(b))
-        {
-            continue;
-        }
+        let (_, res) = parse_core_body::<ValidateSink, T, true>(
+            src,
+            line_start,
+            chunk_hi,
+            gaps,
+            &mut sink,
+            (),
+            &mut stacks,
+            fast_opts,
+        );
 
-        let walk_end = rec_end.saturating_add(NDJSON_RECORD_AHEAD).min(src_len);
-        // SAFETY: Caller verified `T`'s ISA tier. Out-of-line call avoids doubling register pressure
-        // inside the inner parse loop from the outer line-framing variables.
-        let res = unsafe {
-            T::parse_entry_with_gaps(src, line_start, walk_end, gaps, &mut sink, fast_opts)
-        };
-
-        let fast_ok = match res {
+        let (mut fast_end, mut fast_next) = (None, None);
+        match res {
             Ok(consumed) => {
                 let end_p = line_start + (consumed as usize);
-                end_p == rec_end
-                    || (end_p < rec_end && src[end_p..rec_end].iter().all(|&b| is_ws(b)))
+                if end_p < chunk_hi {
+                    // SAFETY: `end_p < chunk_hi <= src.len()`.
+                    let b = unsafe { *base.add(end_p) };
+                    if b == b'\n' {
+                        fast_next = Some(end_p + 1);
+                    } else if b == b'\r' && end_p + 1 < chunk_hi {
+                        // SAFETY: `end_p + 1 < chunk_hi <= src.len()`.
+                        if unsafe { *base.add(end_p + 1) } == b'\n' {
+                            fast_next = Some(end_p + 2);
+                        }
+                    }
+                } else if end_p == chunk_hi {
+                    fast_next = Some(chunk_hi);
+                }
+                fast_end = Some(end_p);
             }
-            Err(_) => false,
-        };
+            Err(_) => {
+                stacks.stack_ovf.clear();
+                stacks.m_stack_ovf.clear();
+            }
+        }
 
-        if !fast_ok {
-            // SAFETY: Caller verified `T`'s ISA tier.
-            let exact = unsafe {
-                T::parse_entry_with_gaps(src, line_start, rec_end, gaps, &mut sink, strict_opts)
+        if let Some(next_pos) = fast_next {
+            pos = next_pos;
+        } else {
+            // Cold fallback: trailing spaces/tabs before `\n`, or malformed / multi-line record.
+            // SAFETY: `line_start < chunk_hi <= src.len()` and caller verified `T`'s ISA tier.
+            let (rec_end, next_pos) = unsafe {
+                match T::Kernel::memchr_delim(src.get_unchecked(line_start..chunk_hi), b'\n') {
+                    Some(rel) => {
+                        let nl = line_start + rel;
+                        let re = nl - usize::from(nl > line_start && *base.add(nl - 1) == b'\r');
+                        (re, nl + 1)
+                    }
+                    None => (chunk_hi, chunk_hi),
+                }
             };
-            if let Err(mut e) = exact {
-                e.offset = e
-                    .offset
-                    .saturating_add((file_offset_base + line_start) as u64);
-                return (emitted, Some(e));
+            pos = next_pos;
+            let trailing_ws_ok = fast_end
+                .is_some_and(|ep| ep <= rec_end && src[ep..rec_end].iter().all(|&b| is_ws(b)));
+            if !trailing_ws_ok {
+                // SAFETY: Caller verified `T`'s ISA tier.
+                let exact = unsafe {
+                    T::parse_entry_with_gaps(src, line_start, rec_end, gaps, &mut sink, strict_opts)
+                };
+                if let Err(mut e) = exact {
+                    e.offset = e
+                        .offset
+                        .saturating_add((file_offset_base + line_start) as u64);
+                    return (emitted, Some(e));
+                }
             }
         }
 
@@ -826,7 +937,7 @@ unsafe fn skip_rest_of_containers<S: DemandSink, T: ParserTier>(
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn parse_core_body<S: DemandSink, T: ParserTier>(
+fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
     gap_slice: &[u8],
     rec_lo: usize,
     rec_hi: usize,
@@ -862,8 +973,19 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
     } else {
         0
     };
-    // SAFETY: `start_off <= src_len` and `T`'s ISA tier is verified by caller.
-    let mut p = unsafe { skip_ws::<T>(base.add(start_off), end) };
+    let mut p = if NO_NL {
+        // SAFETY: `start_off <= src_len`.
+        let Some(np) = (unsafe { skip_ws_no_nl(base.add(start_off), end) }) else {
+            return (
+                regs,
+                Err(ParseError::new(start_off, ParseErrorKind::UnexpectedByte)),
+            );
+        };
+        np
+    } else {
+        // SAFETY: `start_off <= src_len` and `T`'s ISA tier is verified by caller.
+        unsafe { skip_ws::<T>(base.add(start_off), end) }
+    };
     if p >= end {
         // SAFETY: `p` is within `base..=end`.
         return (
@@ -1035,6 +1157,31 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
         };
     }
 
+    // Whitespace skip respecting `NO_NL`: rejects `\n` in NDJSON fast mode without extra branches
+    // in standard JSON mode (`NO_NL == false`).
+    macro_rules! ws_indent {
+        ($ptr:expr, $delta:expr) => {
+            if NO_NL {
+                match skip_ws_no_nl($ptr, end) {
+                    Some(np) => np,
+                    None => {
+                        return (
+                            regs,
+                            Err(ParseError::new(
+                                $ptr.offset_from(base) as usize,
+                                ParseErrorKind::UnexpectedByte,
+                            )),
+                        );
+                    }
+                }
+            } else {
+                let (np, nind) = skip_ws_indent::<T, $delta>($ptr, end, ind);
+                ind = nind;
+                np
+            }
+        };
+    }
+
     // Scans `"key" <ws> : <ws>`, updates `MemberGaps`, and dispatches key `SinkAction`.
     macro_rules! parse_key_and_colon {
         ($val_lbl:lifetime, $gap_start:expr, $parent_m_expr:expr, $on_skip:block) => {
@@ -1056,11 +1203,20 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                 return (regs, Ok(key_end_off as u64));
             }
             let key_len = np.offset_from(key_start) as usize - 1;
-            p = match expect_colon::<T>(np, base, end) {
-                Ok(after_colon) => after_colon,
-                Err(e) => return (regs, Err(e)),
+            p = if let Some(vp) = colon_fast(np, end) {
+                vp
+            } else if NO_NL {
+                match expect_colon_no_nl(np, base, end) {
+                    Ok(vp) => vp,
+                    Err(e) => return (regs, Err(e)),
+                }
+            } else {
+                let after_colon = match expect_colon::<T>(np, base, end) {
+                    Ok(after_colon) => after_colon,
+                    Err(e) => return (regs, Err(e)),
+                };
+                skip_ws_after_colon::<T>(after_colon, end)
             };
-            p = skip_ws_after_colon::<T>(p, end);
             if m < GAP_TOTAL && !gaps.is_slot_dead(m) {
                 let pm = $parent_m_expr;
                 m = gaps.learn_or_retire(
@@ -1137,7 +1293,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                                 p = np2;
                                 continue;
                             }
-                            (p, ind) = skip_ws_indent::<T, INDENT_SAME>(np, end, ind);
+                            p = ws_indent!(np, INDENT_SAME);
                             continue 'val;
                         }
                         if dk_depth(dk) < INLINE_DEPTH
@@ -1173,8 +1329,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                             dk = pack_dk(out_dep, false);
                             if !last.is_null() {
                                 if *last == b'[' {
-                                    (p, ind) =
-                                        skip_ws_indent::<T, INDENT_OPEN>(last.add(1), end, ind);
+                                    p = ws_indent!(last.add(1), INDENT_OPEN);
                                     if p >= end {
                                         return (
                                             regs,
@@ -1269,7 +1424,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                     }
                     if *p != b'"' {
                         if *p <= b' ' {
-                            (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p, end, ind);
+                            p = ws_indent!(p, INDENT_OPEN);
                             if p >= end {
                                 return (
                                     regs,
@@ -1370,7 +1525,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                         });
                         p = p.add(1);
                     }
-                    (p, ind) = skip_ws_indent::<T, INDENT_OPEN>(p, end, ind);
+                    p = ws_indent!(p, INDENT_OPEN);
                     if p >= end {
                         return (
                             regs,
@@ -1555,7 +1710,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                 let gap_start = p;
                 let mut sep = *p;
                 if sep <= b' ' {
-                    (p, ind) = skip_ws_indent::<T, INDENT_CLOSE>(p, end, ind);
+                    p = ws_indent!(p, INDENT_CLOSE);
                     if p >= end {
                         return (
                             regs,
@@ -1568,7 +1723,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                 if sep == b',' {
                     p = p.add(1);
                     if !dk_is_obj(dk) {
-                        (p, ind) = skip_ws_indent::<T, INDENT_SAME>(p, end, ind);
+                        p = ws_indent!(p, INDENT_SAME);
                         continue 'val;
                     }
                     if p >= end {
@@ -1577,7 +1732,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                             Err(ParseError::new(src_len, ParseErrorKind::UnexpectedEof)),
                         );
                     }
-                    if !S::CAN_SKIP && m >= GAP_TOTAL && *p == b'"' {
+                    if !NO_NL && !S::CAN_SKIP && m >= GAP_TOTAL && *p == b'"' {
                         let (np, nm, nind, nr, exit) =
                             T::run_member_run::<S>(p, base, end, m, ind, sink, regs);
                         p = np;
@@ -1592,7 +1747,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                         }
                     }
                     if *p != b'"' {
-                        (p, ind) = skip_ws_indent::<T, INDENT_SAME>(p, end, ind);
+                        p = ws_indent!(p, INDENT_SAME);
                         if p >= end {
                             return (
                                 regs,
@@ -1618,33 +1773,48 @@ fn parse_core_body<S: DemandSink, T: ParserTier>(
                 if sep == expect_close {
                     let mut depth = dk_depth(dk);
                     if depth <= INLINE_DEPTH {
-                        // Emit first close inline (zero call overhead on shallow docs), then
-                        // hand off consecutive multi-close runs (`]]]]`) to `run_close_run`.
-                        let is_obj = is_obj_close(expect_close);
-                        let kind = if is_obj {
-                            NodeKind::Object
-                        } else {
-                            NodeKind::Array
-                        };
-                        let (r2, act) = sink.on_close(regs, p.offset_from(base) as u64, kind);
-                        regs = r2;
-                        depth -= 1;
-                        p = p.add(1);
-                        if is_obj {
-                            m = usize::from(stacks.m_stack.get_unchecked(depth).assume_init());
-                        }
-                        let close_ch = stacks.stack.get_unchecked(depth).assume_init();
-                        dk = dk_from_parent(depth, close_ch);
-                        if act != SinkAction::Continue {
-                            handle_done_act!(act, p, true, ParseErrorKind::UnexpectedByte);
-                        } else if depth > 0 && p < end && *p == close_ch {
-                            let (np, ndk, nm, nr, act2) =
-                                run_close_run::<S>(p, base, end, dk, m, stacks, sink, regs);
-                            regs = nr;
-                            p = np;
-                            dk = ndk;
-                            m = nm;
-                            handle_done_act!(act2, p, true, ParseErrorKind::UnexpectedByte);
+                        // Emit consecutive closes inline (`}`, `}}`, `}]`, `]]`, ...) so
+                        // `parse_core_body` avoids register spills on nested closes; only hand off
+                        // `>= 8`-byte `]]]]]]]]` SWAR runs to `run_close_run`.
+                        const ALL_CLOSE: u64 = 0x5D5D_5D5D_5D5D_5D5D;
+                        let mut close_ch = expect_close;
+                        loop {
+                            let is_obj = is_obj_close(close_ch);
+                            let kind = if is_obj {
+                                NodeKind::Object
+                            } else {
+                                NodeKind::Array
+                            };
+                            let (r2, act) = sink.on_close(regs, p.offset_from(base) as u64, kind);
+                            regs = r2;
+                            depth -= 1;
+                            p = p.add(1);
+                            if is_obj {
+                                m = usize::from(stacks.m_stack.get_unchecked(depth).assume_init());
+                            }
+                            close_ch = stacks.stack.get_unchecked(depth).assume_init();
+                            dk = dk_from_parent(depth, close_ch);
+                            if act != SinkAction::Continue {
+                                handle_done_act!(act, p, true, ParseErrorKind::UnexpectedByte);
+                                break;
+                            }
+                            if depth == 0 || p >= end || *p != close_ch {
+                                break;
+                            }
+                            if close_ch == b']'
+                                && depth >= 8
+                                && end.offset_from(p) >= 8
+                                && (p.cast::<u64>().read_unaligned() ^ ALL_CLOSE) == 0
+                            {
+                                let (np, ndk, nm, nr, act2) =
+                                    run_close_run::<S>(p, base, end, dk, m, stacks, sink, regs);
+                                regs = nr;
+                                p = np;
+                                dk = ndk;
+                                m = nm;
+                                handle_done_act!(act2, p, true, ParseErrorKind::UnexpectedByte);
+                                break;
+                            }
                         }
                     } else {
                         let (np, ndk, nm, nr, act) = run_close_overflow::<S>(

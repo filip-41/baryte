@@ -1,28 +1,249 @@
 //! Vectorized execution driver mapping every physical [`crate::ir::PlanOp`] onto
 //! [`crate::engine`] operators.
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::engine::stdlib::{scalar_to_string, scalars_to_column};
+use crate::engine::stdlib::{scalar_to_f64, scalar_to_string, scalars_to_column};
 use crate::engine::{
-    BudgetPool, EngineError, OperatorProfile, OrdScalar, QueryProfile, aggregate_batches,
-    apply_filter_arena, apply_project_arena, eval_expr_arena, eval_window, hash_join_batches,
-    sort_batches, sort_merge_join_batches, topk_batches,
+    ArtifactStore, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig, EngineError,
+    FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact,
+    LimitSink, OpFactory, OperatorProfile, OrdScalar, PipelineGraph, PipelineStage, ProjectOp,
+    PushOperator, QueryProfile, Sink, StageId, aggregate_batches, eval_expr_arena,
+    hash_join_batches,
 };
 use crate::host::{CancelToken, Clock, Executor};
 use crate::ir::{
-    AggOp, AggregateSpec, ExprArena, ExprId, ExprNode, PlanArena, PlanId, PlanOp, SetOpKind,
+    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, PlanArena,
+    PlanId, PlanOp, SetOpKind,
 };
-use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
+use crate::model::columnar::{
+    BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType, OwnedBatch,
+    ScalarValue,
+};
 
-use super::{QueryEngine, QueryError, QueryPlan, QueryResult, make_batch, rows_to_batch};
+use super::{
+    OwnedBatchMorselSource, QueryEngine, QueryError, QueryPlan, QueryResult,
+    format_explain_analyze_text, make_batch, rows_to_batch, single_col_batch,
+};
 
 const MAX_RECURSIVE_ITERS: usize = 10_000;
 
 type EvalOut = (Vec<String>, Vec<LogicalType>, Vec<OwnedBatch>);
+type ExecArtifactOpFactory = Arc<
+    dyn Fn(&ArtifactStore, &Arc<dyn BudgetAccount>) -> Result<Box<dyn PushOperator>, EngineError>
+        + Send
+        + Sync,
+>;
+
+#[inline]
+fn invalid_plan(msg: &'static str) -> QueryError {
+    QueryError::Engine(EngineError::InvalidPlan(msg))
+}
+
+#[inline]
+fn check_cancel(cancel: &dyn CancelToken) -> Result<(), QueryError> {
+    if cancel.is_cancelled() {
+        Err(QueryError::Engine(EngineError::Cancelled))
+    } else {
+        Ok(())
+    }
+}
+
+#[inline]
+fn col_name(names: &[String], idx: usize) -> String {
+    names
+        .get(idx)
+        .cloned()
+        .unwrap_or_else(|| alloc::format!("col_{idx}"))
+}
+
+#[inline]
+fn pick_names(preferred: &[String], fallback: &[String], expected_len: usize) -> Vec<String> {
+    if !preferred.is_empty() && preferred.len() == expected_len {
+        preferred.to_vec()
+    } else {
+        fallback.to_vec()
+    }
+}
+
+#[inline]
+fn project_schema(schema: &[LogicalType], cols: &[usize]) -> Vec<LogicalType> {
+    cols.iter()
+        .map(|&c| schema.get(c).cloned().unwrap_or(LogicalType::Variant))
+        .collect()
+}
+
+#[inline]
+fn join_artifact(
+    arts: &ArtifactStore,
+    build_sid: StageId,
+) -> Result<Arc<JoinBuildArtifact>, EngineError> {
+    arts.custom::<JoinBuildArtifact>(build_sid)
+        .ok_or(EngineError::InvalidPlan("missing join build artifact"))
+}
+
+enum OpenInput {
+    External(usize),
+    UpstreamBatches(Vec<StageId>),
+}
+
+enum OpenOp {
+    Plain(OpFactory),
+    Artifact(ExecArtifactOpFactory),
+}
+
+struct OpenStage {
+    input: OpenInput,
+    deps: Vec<StageId>,
+    dialect: EvalDialect,
+    filter: Option<(Arc<ExprArena>, ExprId)>,
+    project: Option<(Arc<ExprArena>, Vec<ExprId>)>,
+    ops: Vec<OpenOp>,
+    names: Vec<String>,
+    schema: Vec<LogicalType>,
+}
+
+impl OpenStage {
+    const fn new(
+        input: OpenInput,
+        deps: Vec<StageId>,
+        dialect: EvalDialect,
+        names: Vec<String>,
+        schema: Vec<LogicalType>,
+    ) -> Self {
+        Self {
+            input,
+            deps,
+            dialect,
+            filter: None,
+            project: None,
+            ops: Vec::new(),
+            names,
+            schema,
+        }
+    }
+}
+
+enum Lowered {
+    Stage {
+        id: StageId,
+        names: Vec<String>,
+        schema: Vec<LogicalType>,
+    },
+    Open(OpenStage),
+}
+
+impl Lowered {
+    fn into_open(self, dialect: EvalDialect) -> OpenStage {
+        match self {
+            Self::Open(st) => st,
+            Self::Stage { id, names, schema } => OpenStage::new(
+                OpenInput::UpstreamBatches(vec![id]),
+                Vec::new(),
+                dialect,
+                names,
+                schema,
+            ),
+        }
+    }
+
+    fn schema(&self) -> &[LogicalType] {
+        match self {
+            Self::Stage { schema, .. } => schema,
+            Self::Open(st) => &st.schema,
+        }
+    }
+}
+
+struct PendingDynFilter {
+    slot: Arc<DynamicFilterSlot>,
+    build_sid: StageId,
+    probe_col: usize,
+}
+
+struct DagBuilder {
+    graph: PipelineGraph,
+    sources: Vec<Box<dyn DynMorselSource<'static>>>,
+    exprs: Arc<ExprArena>,
+}
+
+impl DagBuilder {
+    fn new(config: EngineConfig, exprs: Arc<ExprArena>) -> Self {
+        Self {
+            graph: PipelineGraph::empty(config),
+            sources: Vec::new(),
+            exprs,
+        }
+    }
+
+    fn open_batches(
+        &mut self,
+        batches: Vec<OwnedBatch>,
+        dialect: EvalDialect,
+        names: Vec<String>,
+        schema: Vec<LogicalType>,
+    ) -> Lowered {
+        let src_idx = self.push_source(Box::new(OwnedBatchMorselSource::new(
+            Arc::from(batches),
+            schema.clone(),
+            None,
+        )));
+        Lowered::Open(OpenStage::new(
+            OpenInput::External(src_idx),
+            Vec::new(),
+            dialect,
+            names,
+            schema,
+        ))
+    }
+
+    fn push_source(&mut self, src: Box<dyn DynMorselSource<'static>>) -> usize {
+        self.sources.push(src);
+        self.sources.len() - 1
+    }
+
+    fn commit_open(&mut self, st: OpenStage, sink: Sink) -> StageId {
+        let mut ps = PipelineStage::new().with_dialect(st.dialect);
+        if let Some((fa, fid)) = st.filter {
+            ps = ps.with_filter_arena(fa, fid);
+        }
+        if let Some((pa, pids)) = st.project {
+            ps = ps.with_project_arena(pa, pids);
+        }
+        for op in st.ops {
+            ps = match op {
+                OpenOp::Plain(f) => ps.with_operator_factory(f),
+                OpenOp::Artifact(f) => ps.with_artifact_operator_factory(f),
+            };
+        }
+        if !st.schema.is_empty() {
+            ps = ps.with_output_schema(st.schema);
+        }
+        ps = ps.with_sink(sink);
+        match st.input {
+            OpenInput::External(src_idx) => self.graph.add_source_stage(src_idx, st.deps, ps),
+            OpenInput::UpstreamBatches(up_ids) => {
+                self.graph.add_stage_with_deps(up_ids, st.deps, ps)
+            }
+        }
+    }
+
+    fn commit_lowered(&mut self, lowered: Lowered) -> (StageId, Vec<String>, Vec<LogicalType>) {
+        match lowered {
+            Lowered::Stage { id, names, schema } => (id, names, schema),
+            Lowered::Open(st) => {
+                let (names, schema) = (st.names.clone(), st.schema.clone());
+                let id = self.commit_open(st, Sink::Collect);
+                (id, names, schema)
+            }
+        }
+    }
+}
 
 struct ExecState<'a> {
     engine: &'a QueryEngine,
@@ -30,10 +251,11 @@ struct ExecState<'a> {
     exec: &'a dyn Executor,
     cancel: &'a dyn CancelToken,
     clock: &'a dyn Clock,
-    budget: BudgetPool,
+    budget: Arc<BudgetPool>,
     delim_tables: BTreeMap<u32, (Vec<LogicalType>, Vec<OwnedBatch>)>,
     cte_tables: BTreeMap<String, (Vec<LogicalType>, Vec<OwnedBatch>)>,
     profile_ops: Vec<OperatorProfile>,
+    force_grace_join: bool,
 }
 
 pub(super) fn execute_plan(
@@ -50,13 +272,12 @@ pub(super) fn execute_plan(
         .options
         .engine
         .budget_pool
-        .as_deref()
-        .cloned()
+        .clone()
         .unwrap_or_else(|| {
-            BudgetPool::new(
+            Arc::new(BudgetPool::new(
                 engine.options.engine.memory_limit,
                 engine.options.engine.spill_io.clone(),
-            )
+            ))
         });
     let mut state = ExecState {
         engine,
@@ -68,15 +289,10 @@ pub(super) fn execute_plan(
         delim_tables: BTreeMap::new(),
         cte_tables: BTreeMap::new(),
         profile_ops: Vec::new(),
+        force_grace_join: false,
     };
-    let root = run_plan
-        .root()
-        .ok_or(QueryError::Engine(EngineError::InvalidPlan("empty plan")))?;
+    let root = run_plan.root().ok_or_else(|| invalid_plan("empty plan"))?;
     let (names, schema, batches) = state.eval_node(&run_plan, root)?;
-    let profile = QueryProfile {
-        ops: state.profile_ops,
-        total_ns: clock.now_ns().saturating_sub(t0),
-    };
     Ok(QueryResult {
         column_names: if names.is_empty() {
             plan.output_names.clone()
@@ -89,7 +305,10 @@ pub(super) fn execute_plan(
             schema
         },
         batches,
-        profile,
+        profile: QueryProfile {
+            ops: state.profile_ops,
+            total_ns: clock.now_ns().saturating_sub(t0),
+        },
     })
 }
 
@@ -101,13 +320,10 @@ fn substitute_params(
         let id = ExprId(i as u32);
         if let Some(ExprNode::Param(pidx)) = arena.node(id) {
             let name = String::from(arena.param_name(pidx).unwrap_or(""));
-            let val =
-                params
-                    .get(&name)
-                    .cloned()
-                    .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                        "missing query parameter binding",
-                    )))?;
+            let val = params
+                .get(&name)
+                .cloned()
+                .ok_or_else(|| invalid_plan("missing query parameter binding"))?;
             let lit_id = arena.lit_expr(val);
             if let Some(n) = arena.node(lit_id) {
                 arena.set_node(id, n);
@@ -129,8 +345,165 @@ fn infer_batch_schema(batches: &[OwnedBatch], fallback: &[LogicalType]) -> Vec<L
         .unwrap_or_else(|| fallback.to_vec())
 }
 
+fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
+    if !spec.grouping_sets.is_empty() {
+        return None;
+    }
+    let mut dist_col = None;
+    for agg in &spec.aggs {
+        match *agg {
+            AggOp::CountDistinct(c) | AggOp::SumDistinct(c) | AggOp::AvgDistinct(c) => {
+                if dist_col.is_some_and(|d| d != c) {
+                    return None;
+                }
+                dist_col = Some(c);
+            }
+            _ => {}
+        }
+    }
+    let d = dist_col?;
+    spec.aggs
+        .iter()
+        .all(|a| {
+            matches!(
+                *a,
+                AggOp::CountDistinct(c)
+                    | AggOp::SumDistinct(c)
+                    | AggOp::AvgDistinct(c)
+                    | AggOp::Min(c)
+                    | AggOp::Max(c)
+                    if c == d
+            )
+        })
+        .then_some(d)
+}
+
+fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> bool {
+    let Some(node) = plan.node(id) else {
+        return false;
+    };
+    match &node.op {
+        PlanOp::Scan { .. }
+        | PlanOp::Values { .. }
+        | PlanOp::Filter { .. }
+        | PlanOp::Project { .. }
+        | PlanOp::Sort { .. }
+        | PlanOp::TopK { .. }
+        | PlanOp::Window { .. }
+        | PlanOp::Limit { .. } => true,
+        PlanOp::HashAggregate { spec, .. } => {
+            !spec.aggs.iter().any(|a| {
+                matches!(
+                    a,
+                    AggOp::CountDistinct(_) | AggOp::SumDistinct(_) | AggOp::AvgDistinct(_)
+                )
+            }) || single_distinct_agg_col(spec).is_some()
+        }
+        PlanOp::Distinct { on_cols, .. } => on_cols.is_empty() && !node.output_schema.is_empty(),
+        PlanOp::HashJoin { spec, .. } => !force_grace_join && !spec.left_keys.is_empty(),
+        PlanOp::SetOp {
+            kind: SetOpKind::Union,
+            all: true,
+            left,
+            right,
+        } => {
+            let (Some(ln), Some(rn)) = (plan.node(*left), plan.node(*right)) else {
+                return false;
+            };
+            !ln.output_schema.is_empty()
+                && ln.output_schema == rn.output_schema
+                && (node.output_schema.is_empty() || ln.output_schema == node.output_schema)
+        }
+        _ => false,
+    }
+}
+
+fn can_push_df(
+    plan: &PlanArena,
+    left: PlanId,
+    spec: &crate::ir::JoinSpec,
+    force_grace_join: bool,
+) -> bool {
+    spec.dynamic_filter.enabled
+        && matches!(spec.kind, JoinKind::Inner | JoinKind::Semi)
+        && !spec.key_null_eq(0)
+        && find_df_scan_col(plan, left, spec.left_keys[0], force_grace_join)
+            == Some(spec.left_keys[0])
+}
+
+fn find_df_scan_col(
+    plan: &PlanArena,
+    id: PlanId,
+    probe_col: usize,
+    force_grace_join: bool,
+) -> Option<usize> {
+    let node = plan.node(id)?;
+    match &node.op {
+        PlanOp::Scan { .. } => (probe_col < node.output_schema.len()).then_some(probe_col),
+        PlanOp::Filter { input, .. } => find_df_scan_col(plan, *input, probe_col, force_grace_join),
+        PlanOp::Project { input, exprs } => {
+            let eid = *exprs.get(probe_col)?;
+            let ExprNode::Col(ColId(c)) = plan.exprs().node(eid)? else {
+                return None;
+            };
+            find_df_scan_col(plan, *input, c as usize, force_grace_join)
+        }
+        PlanOp::HashJoin { left, spec, .. } if !force_grace_join && !spec.left_keys.is_empty() => {
+            if can_push_df(plan, *left, spec, force_grace_join)
+                || plan
+                    .node(*left)
+                    .is_none_or(|ln| probe_col >= ln.output_schema.len())
+            {
+                return None;
+            }
+            find_df_scan_col(plan, *left, probe_col, force_grace_join)
+        }
+        _ => None,
+    }
+}
+
+fn subtree_has_hash_join(plan: &PlanArena, id: PlanId) -> bool {
+    let Some(node) = plan.node(id) else {
+        return false;
+    };
+    if matches!(node.op, PlanOp::HashJoin { .. }) {
+        return true;
+    }
+    let mut found = false;
+    node.op
+        .for_each_child(|c| found |= subtree_has_hash_join(plan, c));
+    found
+}
+
+fn is_embed_passthrough_project(
+    plan: &PlanArena,
+    input: PlanId,
+    exprs: &[ExprId],
+    output_names: &[String],
+) -> bool {
+    exprs.len() == 1
+        && matches!(plan.exprs().node(exprs[0]), Some(ExprNode::Col(ColId(0))))
+        && output_names.len() == 1
+        && output_names[0] == "value"
+        && matches!(plan.node(input).map(|n| &n.op), Some(PlanOp::Embed { .. }))
+}
+
+fn is_count_star_only(spec: &AggregateSpec) -> bool {
+    spec.group_by.is_empty()
+        && spec.grouping_sets.is_empty()
+        && !spec.aggs.is_empty()
+        && spec.aggs.iter().all(|a| matches!(a, AggOp::CountStar))
+}
+
 impl ExecState<'_> {
-    fn record_op(&mut self, name: &'static str, rows_in: u64, out: &[OwnedBatch], t0: u64) {
+    fn record_op_with_spill(
+        &mut self,
+        name: &'static str,
+        rows_in: u64,
+        out: &[OwnedBatch],
+        t0: u64,
+        spilled_bytes: u64,
+    ) {
         self.profile_ops.push(OperatorProfile {
             name,
             rows_in,
@@ -138,22 +511,130 @@ impl ExecState<'_> {
             batches: out.len() as u64,
             time_ns: self.clock.now_ns().saturating_sub(t0),
             peak_mem_bytes: self.budget.peak(),
-            spilled_bytes: 0,
+            spilled_bytes,
         });
     }
 
+    fn record_op(&mut self, name: &'static str, rows_in: u64, out: &[OwnedBatch], t0: u64) {
+        self.record_op_with_spill(name, rows_in, out, t0, 0);
+    }
+
     fn eval_node(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
-        if self.cancel.is_cancelled() {
-            return Err(QueryError::Engine(EngineError::Cancelled));
+        check_cancel(self.cancel)?;
+        if can_lower_to_dag(plan, id, self.force_grace_join) {
+            match self.eval_dag_subtree(plan, id) {
+                Ok(res) => return Ok(res),
+                Err(QueryError::Engine(EngineError::OutOfMemory))
+                    if !self.force_grace_join
+                        && self.budget.spill_io().is_some()
+                        && subtree_has_hash_join(plan, id) =>
+                {
+                    let prev = self.force_grace_join;
+                    self.force_grace_join = true;
+                    let res = self.eval_node(plan, id);
+                    self.force_grace_join = prev;
+                    return res;
+                }
+                Err(e) => return Err(e),
+            }
         }
+        self.eval_node_recursive(plan, id)
+    }
+
+    fn eval_dag_subtree(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
+        let cfg = EngineConfig {
+            budget_pool: Some(Arc::clone(&self.budget)),
+            ..self.engine.options.engine.clone()
+        };
+        let mut dag = DagBuilder::new(cfg, Arc::new(plan.exprs().clone()));
+        let lowered = self.lower_dag_node(plan, id, &mut dag, None, false)?;
+        let (out_sid, names, expected_schema) = dag.commit_lowered(lowered);
+        let graph = dag.graph.with_output_stage(out_sid);
+        let src_refs: Vec<&dyn DynMorselSource<'static>> =
+            dag.sources.iter().map(Box::as_ref).collect();
+        let mut collect = if self.budget.spill_io().is_none() {
+            CollectBatchSink::with_reservation(self.budget.register_reservation(0))
+        } else {
+            CollectBatchSink::new()
+        };
+        let (_, prof) = graph.execute_dag_into_sink(
+            &src_refs,
+            self.exec,
+            self.cancel,
+            self.clock,
+            &mut collect,
+        )?;
+        self.profile_ops.extend(prof.ops);
+        let batches = collect.into_batches();
+        Ok((
+            names,
+            infer_batch_schema(&batches, &expected_schema),
+            batches,
+        ))
+    }
+
+    fn lower_open(
+        &mut self,
+        plan: &PlanArena,
+        child: PlanId,
+        dag: &mut DagBuilder,
+        dialect: EvalDialect,
+        zero_col: bool,
+    ) -> Result<OpenStage, QueryError> {
+        let st = self
+            .lower_dag_node(plan, child, dag, None, zero_col)?
+            .into_open(dialect);
+        if st.dialect == dialect {
+            return Ok(st);
+        }
+        let (id, names, schema) = dag.commit_lowered(Lowered::Open(st));
+        Ok(Lowered::Stage { id, names, schema }.into_open(dialect))
+    }
+
+    fn lower_dag_node(
+        &mut self,
+        plan: &PlanArena,
+        id: PlanId,
+        dag: &mut DagBuilder,
+        pending_df: Option<PendingDynFilter>,
+        zero_col_scan: bool,
+    ) -> Result<Lowered, QueryError> {
+        check_cancel(self.cancel)?;
         let node = plan
             .node(id)
-            .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                "PlanId out of bounds",
-            )))?;
-        let (dialect, cmp_mode, t0) = (node.dialect, node.dialect.cmp_mode(), self.clock.now_ns());
+            .ok_or_else(|| invalid_plan("PlanId out of bounds"))?;
+        let dialect = node.dialect;
+
+        if !can_lower_to_dag(plan, id, self.force_grace_join) {
+            let (names, schema, batches) = self.eval_node_recursive(plan, id)?;
+            return Ok(dag.open_batches(batches, dialect, names, schema));
+        }
 
         match &node.op {
+            PlanOp::Values { rows } => {
+                let dummy = make_batch(Vec::new(), 1);
+                let mut eval_rows = Vec::with_capacity(rows.len());
+                for r in rows {
+                    check_cancel(self.cancel)?;
+                    let vals = r
+                        .iter()
+                        .map(|&eid| {
+                            Ok::<_, EngineError>(
+                                eval_expr_arena(&dummy, plan.exprs(), eid, dialect)?
+                                    .slice_row_typed_scalar(0),
+                            )
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    eval_rows.push(vals);
+                }
+                let batches = rows_to_batch(&node.output_schema, &eval_rows)?;
+                Ok(dag.open_batches(
+                    batches,
+                    dialect,
+                    node.output_names.clone(),
+                    node.output_schema.clone(),
+                ))
+            }
             PlanOp::Scan {
                 source,
                 projection,
@@ -162,216 +643,373 @@ impl ExecState<'_> {
                 let src = self
                     .engine
                     .resolve_source(source)
-                    .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                        "scan source not registered",
-                    )))?;
-                let out = src.scan(
-                    projection.as_deref(),
+                    .ok_or_else(|| invalid_plan("scan source not registered"))?;
+                let eff_proj: Option<&[usize]> =
+                    if zero_col_scan && pushed_predicates.is_empty() && pending_df.is_none() {
+                        Some(&[])
+                    } else {
+                        projection.as_deref()
+                    };
+                let (df_slot, deps) = match pending_df {
+                    Some(pdf) if pdf.probe_col < node.output_schema.len() => {
+                        (Some(pdf.slot), vec![pdf.build_sid])
+                    }
+                    _ => (None, Vec::new()),
+                };
+                let budget_acct: Arc<dyn BudgetAccount> =
+                    Arc::clone(&self.budget) as Arc<dyn BudgetAccount>;
+                let morsel_src = src.open_source(
+                    eff_proj,
                     pushed_predicates,
+                    df_slot,
+                    Some(budget_acct),
                     self.exec,
                     self.cancel,
                 )?;
-                self.record_op("Scan", 0, &out, t0);
-                Ok((node.output_names.clone(), node.output_schema.clone(), out))
-            }
-            PlanOp::Values { rows } => {
-                let dummy = make_batch(Vec::new(), 1);
-                let mut col_vals = vec![Vec::with_capacity(rows.len()); node.output_schema.len()];
-                for r in rows {
-                    if self.cancel.is_cancelled() {
-                        return Err(QueryError::Engine(EngineError::Cancelled));
-                    }
-                    for (ci, &eid) in r.iter().enumerate() {
-                        col_vals[ci].push(
-                            eval_expr_arena(&dummy, plan.exprs(), eid, dialect)?
-                                .slice_row_typed_scalar(0),
-                        );
-                    }
-                }
-                let cols: Vec<_> = col_vals
-                    .iter()
-                    .enumerate()
-                    .map(|(ci, vals)| {
-                        scalars_to_column(
-                            node.output_schema
-                                .get(ci)
-                                .cloned()
-                                .unwrap_or(LogicalType::Variant),
-                            vals,
-                        )
-                    })
-                    .collect::<Result<_, _>>()?;
-                let out = if rows.is_empty() {
+                let schema = if eff_proj == Some(&[]) {
                     Vec::new()
                 } else {
-                    vec![make_batch(cols, rows.len())]
+                    node.output_schema.clone()
                 };
-                self.record_op("Values", 0, &out, t0);
-                Ok((node.output_names.clone(), node.output_schema.clone(), out))
+                let src_idx = dag.push_source(morsel_src);
+                Ok(Lowered::Open(OpenStage::new(
+                    OpenInput::External(src_idx),
+                    deps,
+                    dialect,
+                    node.output_names.clone(),
+                    schema,
+                )))
             }
             PlanOp::Filter { input, predicate } => {
-                let (names, schema, batches) = self.eval_node(plan, *input)?;
-                let (rin, mut out, mut scratch) = (
-                    count_rows(&batches),
-                    Vec::with_capacity(batches.len()),
-                    Vec::new(),
-                );
-                for mut b in batches {
-                    if self.cancel.is_cancelled() {
-                        return Err(QueryError::Engine(EngineError::Cancelled));
-                    }
-                    apply_filter_arena(&mut b, plan.exprs(), *predicate, dialect, &mut scratch)?;
-                    if !b.is_empty() {
-                        if b.sel.is_some() {
-                            b.compact();
-                        }
-                        out.push(b);
-                    }
+                let mut st = self
+                    .lower_dag_node(plan, *input, dag, pending_df, false)?
+                    .into_open(dialect);
+                if st.filter.is_none()
+                    && st.project.is_none()
+                    && st.ops.is_empty()
+                    && st.dialect == dialect
+                {
+                    st.filter = Some((Arc::clone(&dag.exprs), *predicate));
+                } else {
+                    let (arena, pred) = (Arc::clone(&dag.exprs), *predicate);
+                    st.ops.push(OpenOp::Plain(Arc::new(move || {
+                        Box::new(FilterOp::from_arena((*arena).clone(), pred, dialect))
+                    })));
                 }
-                self.record_op("Filter", rin, &out, t0);
-                Ok((names, schema, out))
+                st.names = pick_names(&node.output_names, &st.names, st.schema.len());
+                Ok(Lowered::Open(st))
             }
             PlanOp::Project { input, exprs } => {
-                let (in_names, in_schema, batches) = self.eval_node(plan, *input)?;
-                // Pass through dynamic columns/names from `SELECT * FROM ~lang[:mode]{...}` where
-                // bind-time schema was the single placeholder `value`.
-                if exprs.len() == 1
-                    && matches!(
-                        plan.exprs().node(exprs[0]),
-                        Some(ExprNode::Col(crate::ir::ColId(0)))
-                    )
-                    && node.output_names.len() == 1
-                    && node.output_names[0] == "value"
-                    && matches!(plan.node(*input).map(|n| &n.op), Some(PlanOp::Embed { .. }))
+                if is_embed_passthrough_project(plan, *input, exprs, &node.output_names) {
+                    return self.lower_dag_node(plan, *input, dag, None, false);
+                }
+                let child_df = pending_df.and_then(|mut pdf| {
+                    let eid = *exprs.get(pdf.probe_col)?;
+                    if let Some(ExprNode::Col(ColId(c))) = plan.exprs().node(eid) {
+                        pdf.probe_col = c as usize;
+                        Some(pdf)
+                    } else {
+                        None
+                    }
+                });
+                let mut st = self
+                    .lower_dag_node(plan, *input, dag, child_df, false)?
+                    .into_open(dialect);
+                if st.project.is_none() && st.ops.is_empty() && st.dialect == dialect {
+                    st.project = Some((Arc::clone(&dag.exprs), exprs.clone()));
+                } else {
+                    let (arena, ex) = (Arc::clone(&dag.exprs), exprs.clone());
+                    st.ops.push(OpenOp::Plain(Arc::new(move || {
+                        Box::new(ProjectOp::from_arena((*arena).clone(), ex.clone(), dialect))
+                    })));
+                }
+                st.names = node.output_names.clone();
+                st.schema = node.output_schema.clone();
+                Ok(Lowered::Open(st))
+            }
+            PlanOp::HashAggregate { input, spec } if single_distinct_agg_col(spec).is_some() => {
+                let d_col = single_distinct_agg_col(spec).unwrap();
+                let st = self.lower_open(plan, *input, dag, dialect, false)?;
+                let mut gb1 = spec.group_by.clone();
+                gb1.push(d_col);
+                let dedup_schema = project_schema(&st.schema, &gb1);
+                let s1_id =
+                    dag.commit_open(st, Sink::HashAggregate(AggregateSpec::new(gb1, Vec::new())));
+                let g_len = spec.group_by.len();
+                let aggs2 = spec
+                    .aggs
+                    .iter()
+                    .map(|a| match *a {
+                        AggOp::CountDistinct(_) => AggOp::Count(g_len),
+                        AggOp::SumDistinct(_) => AggOp::Sum(g_len),
+                        AggOp::AvgDistinct(_) => AggOp::Avg(g_len),
+                        AggOp::Min(_) => AggOp::Min(g_len),
+                        AggOp::Max(_) => AggOp::Max(g_len),
+                        other => other,
+                    })
+                    .collect();
+                let s2_open = Lowered::Stage {
+                    id: s1_id,
+                    names: Vec::new(),
+                    schema: dedup_schema,
+                }
+                .into_open(dialect);
+                let id = dag.commit_open(
+                    s2_open,
+                    Sink::HashAggregate(AggregateSpec::new((0..g_len).collect(), aggs2)),
+                );
+                Ok(Lowered::Stage {
+                    id,
+                    names: node.output_names.clone(),
+                    schema: node.output_schema.clone(),
+                })
+            }
+            PlanOp::HashAggregate { input, .. }
+            | PlanOp::Distinct { input, .. }
+            | PlanOp::Sort { input, .. }
+            | PlanOp::TopK { input, .. }
+            | PlanOp::Window { input, .. }
+            | PlanOp::Limit { input, .. } => {
+                let mut zero_col = false;
+                if let PlanOp::HashAggregate { spec, .. } = &node.op
+                    && is_count_star_only(spec)
+                    && let Some(PlanOp::Scan {
+                        source,
+                        pushed_predicates,
+                        ..
+                    }) = plan.node(*input).map(|n| &n.op)
+                    && pushed_predicates.is_empty()
                 {
-                    self.record_op("Project", count_rows(&batches), &batches, t0);
-                    return Ok((in_names, in_schema, batches));
-                }
-                let (rin, mut out) = (count_rows(&batches), Vec::with_capacity(batches.len()));
-                for b in &batches {
-                    if self.cancel.is_cancelled() {
-                        return Err(QueryError::Engine(EngineError::Cancelled));
+                    if let Some(cnt) = self
+                        .engine
+                        .resolve_source(source)
+                        .and_then(|s| s.exact_row_count())
+                        .and_then(|c| i64::try_from(c).ok())
+                    {
+                        let cols = (0..spec.aggs.len())
+                            .map(|_| {
+                                ColumnVector::new(
+                                    LogicalType::Int64,
+                                    ColumnData::FlatI64(vec![cnt]),
+                                )
+                            })
+                            .collect();
+                        return Ok(dag.open_batches(
+                            vec![make_batch(cols, 1)],
+                            dialect,
+                            node.output_names.clone(),
+                            node.output_schema.clone(),
+                        ));
                     }
-                    let p = apply_project_arena(b, plan.exprs(), exprs, dialect)?;
-                    if !p.is_empty() {
-                        out.push(p);
-                    }
+                    zero_col = true;
                 }
-                self.record_op("Project", rin, &out, t0);
+                let st = self.lower_open(plan, *input, dag, dialect, zero_col)?;
+                let (names, schema) = if matches!(
+                    node.op,
+                    PlanOp::HashAggregate { .. } | PlanOp::Window { .. }
+                ) {
+                    (node.output_names.clone(), node.output_schema.clone())
+                } else {
+                    (
+                        pick_names(&node.output_names, &st.names, st.schema.len()),
+                        st.schema.clone(),
+                    )
+                };
+                let sink = match &node.op {
+                    PlanOp::HashAggregate { spec, .. } => Sink::HashAggregate(spec.clone()),
+                    PlanOp::Distinct { .. } => Sink::HashAggregate(AggregateSpec::new(
+                        (0..st.schema.len()).collect(),
+                        Vec::new(),
+                    )),
+                    PlanOp::Sort { keys, .. } => Sink::Sort(keys.clone()),
+                    PlanOp::TopK { keys, limit, .. } => Sink::TopK {
+                        keys: keys.clone(),
+                        limit: *limit,
+                    },
+                    PlanOp::Window { spec, .. } => Sink::Window(spec.clone()),
+                    PlanOp::Limit { limit, offset, .. } => {
+                        Sink::Custom(Arc::new(LimitSink::with_offset(*limit, *offset)))
+                    }
+                    _ => unreachable!(),
+                };
+                let id = dag.commit_open(st, sink);
+                Ok(Lowered::Stage { id, names, schema })
+            }
+            PlanOp::HashJoin { left, right, spec } => {
+                let df_slot = can_push_df(plan, *left, spec, self.force_grace_join)
+                    .then(|| Arc::new(DynamicFilterSlot::new()));
+                let r_st = self.lower_open(plan, *right, dag, dialect, false)?;
+                let mut build_sink = HashJoinBuildSink::new(spec.clone());
+                if let Some(slot) = &df_slot {
+                    build_sink = build_sink.with_dynamic_filter_slot(Arc::clone(slot));
+                }
+                let build_sid = dag.commit_open(r_st, Sink::Custom(Arc::new(build_sink)));
+
+                let left_df = if let Some(slot) = df_slot {
+                    Some(PendingDynFilter {
+                        slot,
+                        build_sid,
+                        probe_col: spec.left_keys[0],
+                    })
+                } else {
+                    pending_df.filter(|pdf| {
+                        plan.node(*left)
+                            .is_some_and(|ln| pdf.probe_col < ln.output_schema.len())
+                    })
+                };
+                let l_low = self.lower_dag_node(plan, *left, dag, left_df, false)?;
+                let left_schema = l_low.schema().to_vec();
+                let mut probe_st = l_low.into_open(dialect);
+                if !probe_st.deps.contains(&build_sid) {
+                    probe_st.deps.push(build_sid);
+                }
+                probe_st
+                    .ops
+                    .push(OpenOp::Artifact(Arc::new(move |arts, bud| {
+                        Ok(Box::new(
+                            HashJoinProbeOp::new(join_artifact(arts, build_sid)?)
+                                .with_budget(Arc::clone(bud)),
+                        ))
+                    })));
+                probe_st.names = node.output_names.clone();
+                probe_st.schema = node.output_schema.clone();
+
+                if matches!(spec.kind, JoinKind::Right | JoinKind::Full) {
+                    let probe_sid = dag.commit_open(probe_st, Sink::Collect);
+                    let right_emit_sid = dag.graph.add_artifact_source_stage(
+                        vec![build_sid, probe_sid],
+                        Arc::new(move |arts, bud| {
+                            Ok(Box::new(
+                                HashJoinRightEmitSource::new(
+                                    join_artifact(arts, build_sid)?,
+                                    left_schema.clone(),
+                                )
+                                .with_budget(Arc::clone(bud)),
+                            ))
+                        }),
+                        PipelineStage::new()
+                            .with_dialect(dialect)
+                            .with_output_schema(node.output_schema.clone()),
+                    );
+                    Ok(Lowered::Open(OpenStage::new(
+                        OpenInput::UpstreamBatches(vec![probe_sid, right_emit_sid]),
+                        Vec::new(),
+                        dialect,
+                        node.output_names.clone(),
+                        node.output_schema.clone(),
+                    )))
+                } else {
+                    Ok(Lowered::Open(probe_st))
+                }
+            }
+            PlanOp::SetOp {
+                kind: SetOpKind::Union,
+                all: true,
+                left,
+                right,
+            } => {
+                let l_low = self.lower_dag_node(plan, *left, dag, None, false)?;
+                let (l_sid, l_names, l_schema) = dag.commit_lowered(l_low);
+                let r_low = self.lower_dag_node(plan, *right, dag, None, false)?;
+                let (r_sid, _, _) = dag.commit_lowered(r_low);
+                Ok(Lowered::Open(OpenStage::new(
+                    OpenInput::UpstreamBatches(vec![l_sid, r_sid]),
+                    Vec::new(),
+                    dialect,
+                    if node.output_names.is_empty() {
+                        l_names
+                    } else {
+                        node.output_names.clone()
+                    },
+                    if node.output_schema.len() == l_schema.len() {
+                        node.output_schema.clone()
+                    } else {
+                        l_schema
+                    },
+                )))
+            }
+            _ => unreachable!("can_lower_to_dag guarded"),
+        }
+    }
+
+    #[inline]
+    fn seed(&self) -> u64 {
+        self.engine.options.engine.hash_seed
+    }
+
+    fn run_aggregate(
+        &self,
+        batches: &[OwnedBatch],
+        schema: &[LogicalType],
+        spec: &AggregateSpec,
+    ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+        aggregate_batches(
+            batches,
+            schema,
+            spec,
+            &self.budget,
+            self.seed(),
+            self.exec,
+            self.cancel,
+        )
+    }
+
+    fn run_hash_join(
+        &self,
+        lb: &[OwnedBatch],
+        ls: &[LogicalType],
+        rb: &[OwnedBatch],
+        rs: &[LogicalType],
+        spec: &crate::ir::JoinSpec,
+    ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+        let (out, stats) = hash_join_batches(
+            lb,
+            ls,
+            rb,
+            rs,
+            spec,
+            &self.budget,
+            self.seed(),
+            self.exec,
+            self.cancel,
+        )?;
+        Ok((out, stats.spilled_bytes))
+    }
+
+    fn eval_node_recursive(&mut self, plan: &PlanArena, id: PlanId) -> Result<EvalOut, QueryError> {
+        check_cancel(self.cancel)?;
+        let node = plan
+            .node(id)
+            .ok_or_else(|| invalid_plan("PlanId out of bounds"))?;
+        let t0 = self.clock.now_ns();
+        macro_rules! finish_op {
+            ($name:literal, $rin:expr, $out:expr, $sp:expr) => {{
+                self.record_op_with_spill($name, $rin, &$out, t0, $sp);
                 Ok((
                     node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
-                    out,
+                    infer_batch_schema(&$out, &node.output_schema),
+                    $out,
                 ))
-            }
-            PlanOp::Distinct { input, on_cols } => {
-                let (names, schema, batches) = self.eval_node(plan, *input)?;
-                let out = dedup_batches(&schema, &batches, on_cols, self.cancel)?;
-                self.record_op("Distinct", count_rows(&batches), &out, t0);
-                Ok((names, schema, out))
-            }
-            PlanOp::Coalesce { input, .. } | PlanOp::Sink { input, .. } => {
-                self.eval_node(plan, *input)
-            }
+            }};
+        }
+
+        match &node.op {
             PlanOp::HashAggregate { input, spec } => {
                 let (_, in_schema, batches) = self.eval_node(plan, *input)?;
-                let (out, _) = aggregate_batches(
-                    &batches,
-                    &in_schema,
-                    spec,
-                    &self.budget,
-                    self.engine.options.engine.hash_seed,
-                    self.exec,
-                    self.cancel,
-                )?;
-                self.record_op("HashAggregate", count_rows(&batches), &out, t0);
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
-                    out,
-                ))
-            }
-            PlanOp::Window { input, spec } => {
-                let (_, _, batches) = self.eval_node(plan, *input)?;
-                let out = eval_window(&batches, spec, cmp_mode, self.exec, self.cancel)?;
-                self.record_op("Window", count_rows(&batches), &out, t0);
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
-                    out,
-                ))
-            }
-            PlanOp::Sort { input, keys } => {
-                let (names, schema, batches) = self.eval_node(plan, *input)?;
-                let out = sort_batches(&batches, keys, cmp_mode, self.exec, self.cancel)?;
-                self.record_op("Sort", count_rows(&batches), &out, t0);
-                Ok((names, schema, out))
-            }
-            PlanOp::TopK { input, keys, limit } => {
-                let (names, schema, batches) = self.eval_node(plan, *input)?;
-                let out = topk_batches(&batches, keys, *limit, cmp_mode)?;
-                self.record_op("TopK", count_rows(&batches), &out, t0);
-                Ok((names, schema, out))
-            }
-            PlanOp::Limit {
-                input,
-                limit,
-                offset,
-            } => {
-                let (names, schema, batches) = self.eval_node(plan, *input)?;
-                let rin = count_rows(&batches);
-                let out = slice_batches_limit(batches, *limit, *offset, self.cancel)?;
-                self.record_op("Limit", rin, &out, t0);
-                Ok((names, schema, out))
+                let (out, spilled) = self.run_aggregate(&batches, &in_schema, spec)?;
+                finish_op!("HashAggregate", count_rows(&batches), out, spilled)
             }
             PlanOp::HashJoin { left, right, spec } => {
                 let (_, l_schema, l_batches) = self.eval_node(plan, *left)?;
                 let (_, r_schema, r_batches) = self.eval_node(plan, *right)?;
-                let out = exec_hash_join_any_keys(
-                    &l_batches,
-                    &l_schema,
-                    &r_batches,
-                    &r_schema,
-                    spec,
-                    &self.budget,
-                    self.engine.options.engine.hash_seed,
-                    self.exec,
-                    self.cancel,
-                )?;
-                self.record_op(
+                let (out, spilled) = self
+                    .exec_hash_join_any_keys(&l_batches, &l_schema, &r_batches, &r_schema, spec)?;
+                finish_op!(
                     "HashJoin",
                     count_rows(&l_batches) + count_rows(&r_batches),
-                    &out,
-                    t0,
-                );
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
                     out,
-                ))
-            }
-            PlanOp::SortMergeJoin { left, right, spec } => {
-                let (_, l_schema, l_batches) = self.eval_node(plan, *left)?;
-                let (_, r_schema, r_batches) = self.eval_node(plan, *right)?;
-                let out = sort_merge_join_batches(
-                    &l_batches,
-                    &l_schema,
-                    &r_batches,
-                    &r_schema,
-                    spec,
-                    self.cancel,
-                )?;
-                self.record_op(
-                    "SortMergeJoin",
-                    count_rows(&l_batches) + count_rows(&r_batches),
-                    &out,
-                    t0,
-                );
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
-                    out,
-                ))
+                    spilled
+                )
             }
             PlanOp::DelimJoin {
                 left,
@@ -382,75 +1020,40 @@ impl ExecState<'_> {
                 agg_null_defaults,
             } => {
                 let (_, l_schema, l_batches) = self.eval_node(plan, *left)?;
-                let d_schema: Vec<_> = delim_cols
-                    .iter()
-                    .map(|&c| l_schema.get(c).cloned().unwrap_or(LogicalType::Variant))
-                    .collect();
-                let d_batches =
-                    extract_distinct_cols(&l_batches, &l_schema, delim_cols, self.cancel)?;
+                let d_schema = project_schema(&l_schema, delim_cols);
+                let d_batches = if delim_cols.is_empty() || l_batches.is_empty() {
+                    Vec::new()
+                } else {
+                    self.run_aggregate(
+                        &l_batches,
+                        &l_schema,
+                        &AggregateSpec::new(delim_cols.clone(), Vec::new()),
+                    )?
+                    .0
+                };
                 self.delim_tables.insert(*delim_id, (d_schema, d_batches));
                 let r_res = self.eval_node(plan, *right);
                 self.delim_tables.remove(delim_id);
                 let (_, r_schema, r_batches) = r_res?;
-                let mut out = exec_hash_join_any_keys(
-                    &l_batches,
-                    &l_schema,
-                    &r_batches,
-                    &r_schema,
-                    spec,
-                    &self.budget,
-                    self.engine.options.engine.hash_seed,
-                    self.exec,
-                    self.cancel,
-                )?;
+                let (mut out, spilled) = self
+                    .exec_hash_join_any_keys(&l_batches, &l_schema, &r_batches, &r_schema, spec)?;
                 if !agg_null_defaults.is_empty() {
-                    apply_null_defaults(&mut out, agg_null_defaults)?;
+                    let match_col = node
+                        .output_names
+                        .get(l_schema.len()..)
+                        .and_then(|rn| rn.iter().rposition(|n| n == "_delim_match"))
+                        .map(|p| l_schema.len() + p);
+                    apply_null_defaults(&mut out, agg_null_defaults, match_col)?;
                 }
-                self.record_op("DelimJoin", count_rows(&l_batches), &out, t0);
-                Ok((
-                    node.output_names.clone(),
-                    infer_batch_schema(&out, &node.output_schema),
-                    out,
-                ))
+                finish_op!("DelimJoin", count_rows(&l_batches), out, spilled)
             }
             PlanOp::DelimGet { delim_id, .. } => {
-                let (schema, batches) =
-                    self.delim_tables
-                        .get(delim_id)
-                        .cloned()
-                        .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                            "DelimGet referenced unbound delim_id",
-                        )))?;
+                let (schema, batches) = self
+                    .delim_tables
+                    .get(delim_id)
+                    .cloned()
+                    .ok_or_else(|| invalid_plan("DelimGet referenced unbound delim_id"))?;
                 Ok((node.output_names.clone(), schema, batches))
-            }
-            PlanOp::SetOp {
-                kind,
-                left,
-                right,
-                all,
-            } => {
-                let (names, l_schema, l_batches) = self.eval_node(plan, *left)?;
-                let (_, _, r_batches) = self.eval_node(plan, *right)?;
-                let unified_schema = if node.output_schema.len() == l_schema.len() {
-                    &node.output_schema
-                } else {
-                    &l_schema
-                };
-                let out = exec_set_op(
-                    *kind,
-                    *all,
-                    unified_schema,
-                    &l_batches,
-                    &r_batches,
-                    self.cancel,
-                )?;
-                self.record_op(
-                    "SetOp",
-                    count_rows(&l_batches) + count_rows(&r_batches),
-                    &out,
-                    t0,
-                );
-                Ok((names, unified_schema.clone(), out))
             }
             PlanOp::Unnest {
                 input,
@@ -459,14 +1062,13 @@ impl ExecState<'_> {
                 outer,
             } => {
                 let (_, in_schema, batches) = self.eval_node(plan, *input)?;
-                let out = exec_unnest(
+                let out = self.exec_unnest(
                     &batches,
                     &in_schema,
                     &node.output_schema,
                     *col,
                     *with_ordinality,
                     *outer,
-                    self.cancel,
                 )?;
                 self.record_op("Unnest", count_rows(&batches), &out, t0);
                 Ok((node.output_names.clone(), node.output_schema.clone(), out))
@@ -494,16 +1096,18 @@ impl ExecState<'_> {
                     using_key,
                 )?;
                 self.record_op("RecursiveCte", 0, &out, t0);
-                Ok((names, rec_schema, out))
+                Ok((
+                    pick_names(&node.output_names, &names, rec_schema.len()),
+                    rec_schema,
+                    out,
+                ))
             }
             PlanOp::CteRef { name } => {
                 let (schema, batches) = self
                     .cte_tables
                     .get(&name.to_ascii_lowercase())
                     .cloned()
-                    .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                        "unbound recursive CTE reference",
-                    )))?;
+                    .ok_or_else(|| invalid_plan("unbound recursive CTE reference"))?;
                 Ok((node.output_names.clone(), schema, batches))
             }
             PlanOp::Pivot {
@@ -515,21 +1119,11 @@ impl ExecState<'_> {
                 ..
             } => {
                 let (in_names, in_schema, batches) = self.eval_node(plan, *input)?;
-                let (on, os, out) = exec_dynamic_pivot(
-                    &batches,
-                    &in_names,
-                    &in_schema,
-                    *on_col,
-                    in_values,
-                    group_by,
-                    aggs,
-                    &self.budget,
-                    self.engine.options.engine.hash_seed,
-                    self.exec,
-                    self.cancel,
+                let (on, os, out) = self.exec_dynamic_pivot(
+                    &batches, &in_names, &in_schema, *on_col, in_values, group_by, aggs,
                 )?;
                 self.record_op("Pivot", count_rows(&batches), &out, t0);
-                Ok((on, os, out))
+                Ok((pick_names(&node.output_names, &on, os.len()), os, out))
             }
             PlanOp::Unpivot {
                 input,
@@ -540,7 +1134,7 @@ impl ExecState<'_> {
                 include_nulls,
             } => {
                 let (in_names, in_schema, batches) = self.eval_node(plan, *input)?;
-                let (on, os, out) = exec_unpivot(
+                let (on, os, out) = self.exec_unpivot(
                     &batches,
                     &in_names,
                     &in_schema,
@@ -550,30 +1144,21 @@ impl ExecState<'_> {
                     name_col,
                     value_col,
                     *include_nulls,
-                    self.cancel,
                 )?;
                 self.record_op("Unpivot", count_rows(&batches), &out, t0);
-                Ok((on, os, out))
+                Ok((pick_names(&node.output_names, &on, os.len()), os, out))
             }
             PlanOp::Describe { input } => {
-                let in_node =
-                    plan.node(*input)
-                        .ok_or(QueryError::Engine(EngineError::InvalidPlan(
-                            "missing DESCRIBE input",
-                        )))?;
-                let rows: Vec<Vec<ScalarValue>> = in_node
+                let in_node = plan
+                    .node(*input)
+                    .ok_or_else(|| invalid_plan("missing DESCRIBE input"))?;
+                let rows: Vec<_> = in_node
                     .output_schema
                     .iter()
                     .enumerate()
                     .map(|(i, ty)| {
                         vec![
-                            ScalarValue::Utf8(
-                                in_node
-                                    .output_names
-                                    .get(i)
-                                    .cloned()
-                                    .unwrap_or_else(|| alloc::format!("col_{i}")),
-                            ),
+                            ScalarValue::Utf8(col_name(&in_node.output_names, i)),
                             ScalarValue::Utf8(format_logical_type(ty)),
                             ScalarValue::Utf8(String::from("YES")),
                         ]
@@ -587,17 +1172,9 @@ impl ExecState<'_> {
             }
             PlanOp::Summarize { input } => {
                 let (in_names, in_schema, batches) = self.eval_node(plan, *input)?;
-                Ok((
-                    node.output_names.clone(),
-                    node.output_schema.clone(),
-                    exec_summarize(
-                        &in_names,
-                        &in_schema,
-                        &batches,
-                        &node.output_schema,
-                        self.cancel,
-                    )?,
-                ))
+                let out =
+                    self.exec_summarize(&in_names, &in_schema, &batches, &node.output_schema)?;
+                Ok((node.output_names.clone(), node.output_schema.clone(), out))
             }
             PlanOp::Explain { input, analyze } => {
                 let text = if *analyze {
@@ -607,18 +1184,14 @@ impl ExecState<'_> {
                         ops: self.profile_ops.clone(),
                         total_ns: self.clock.now_ns().saturating_sub(t_sub),
                     };
-                    alloc::format!(
-                        "== Optimized Physical Plan ==\n{}\n== Execution Profile ==\n{}",
-                        crate::engine::opt::format_plan_tree(plan),
-                        prof.format_explain_analyze()
-                    )
+                    format_explain_analyze_text(plan, &prof)
                 } else {
                     self.plan_ref.format_explain()
                 };
                 Ok((
                     node.output_names.clone(),
                     node.output_schema.clone(),
-                    rows_to_batch(&node.output_schema, &[vec![ScalarValue::Utf8(text)]])?,
+                    single_col_batch(LogicalType::Utf8, &[ScalarValue::Utf8(text)])?,
                 ))
             }
             PlanOp::Embed { input, lang, body } => {
@@ -630,10 +1203,10 @@ impl ExecState<'_> {
                     }
                     None => (Vec::new(), Vec::new()),
                 };
-                let (names, batches) = {
-                    #[cfg(feature = "lang-jq")]
-                    let handled_jq = if base_lang == "jq" && !self.engine.embeds.is_custom("jq") {
-                        Some(super::jq_wire::eval_jq_embed_batches(
+                #[cfg(feature = "lang-jq")]
+                let handled_jq = (base_lang == "jq" && !self.engine.embeds.is_custom("jq"))
+                    .then(|| {
+                        super::jq_wire::eval_jq_embed_batches(
                             body,
                             &in_names,
                             &in_batches,
@@ -641,26 +1214,26 @@ impl ExecState<'_> {
                             &self.engine.embeds,
                             Some(self.clock),
                             Some(self.cancel),
-                        )?)
-                    } else {
-                        None
-                    };
-                    #[cfg(not(feature = "lang-jq"))]
-                    let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
-                        let _ = &in_names;
-                        None
-                    };
-
-                    if let Some(res) = handled_jq {
-                        res
-                    } else {
-                        let provider = self.engine.embeds.get(&base_lang).ok_or_else(|| {
+                        )
+                    })
+                    .transpose()?;
+                #[cfg(not(feature = "lang-jq"))]
+                let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
+                    let _ = &in_names;
+                    None
+                };
+                let (names, batches) = match handled_jq {
+                    Some(res) => res,
+                    None => self
+                        .engine
+                        .embeds
+                        .get(&base_lang)
+                        .ok_or_else(|| {
                             QueryError::Embed(alloc::format!(
                                 "no embed provider registered for '~{base_lang}{{...}}'"
                             ))
-                        })?;
-                        provider.eval_embed(&base_lang, body, &in_batches)?
-                    }
+                        })?
+                        .eval_embed(&base_lang, body, &in_batches)?,
                 };
                 let (out_names, out_batches) = apply_sql_embed_mode(mode, names, batches)?;
                 Ok((
@@ -669,9 +1242,9 @@ impl ExecState<'_> {
                     out_batches,
                 ))
             }
-            PlanOp::DependentJoin { .. } => Err(QueryError::Engine(EngineError::InvalidPlan(
+            PlanOp::DependentJoin { .. } => Err(invalid_plan(
                 "DependentJoin must be decorrelated before execution",
-            ))),
+            )),
             PlanOp::JqVm { input, program, .. } => {
                 let (in_names, _, in_batches) = self.eval_node(plan, *input)?;
                 let (names, out) = super::jq_wire::eval_jq_program_on_batches(
@@ -685,6 +1258,18 @@ impl ExecState<'_> {
                     false,
                 )?;
                 Ok((names, vec![LogicalType::Variant], out))
+            }
+            PlanOp::Scan { .. }
+            | PlanOp::Values { .. }
+            | PlanOp::Filter { .. }
+            | PlanOp::Project { .. }
+            | PlanOp::Distinct { .. }
+            | PlanOp::Sort { .. }
+            | PlanOp::TopK { .. }
+            | PlanOp::Window { .. }
+            | PlanOp::Limit { .. }
+            | PlanOp::SetOp { .. } => {
+                Err(invalid_plan("operator must be lowered to PipelineGraph"))
             }
         }
     }
@@ -701,59 +1286,458 @@ impl ExecState<'_> {
         using_key: &[usize],
     ) -> Result<Vec<OwnedBatch>, QueryError> {
         let key_name = name.to_ascii_lowercase();
-        let anchor_rows = batches_to_rows(&anchor_batches);
+        let mut res = self.budget.register_pinned_reservation();
+        let (mut retained, mut work_bytes) = (0usize, 0usize);
         let mut state_map: BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>> = BTreeMap::new();
         let mut seen: BTreeSet<Vec<OrdScalar>> = BTreeSet::new();
-        let mut all_rows: Vec<Vec<ScalarValue>> = Vec::new();
-        let mut working: Vec<Vec<ScalarValue>> = Vec::new();
+        let (mut all_rows, mut working): (Vec<Vec<ScalarValue>>, Vec<Vec<ScalarValue>>) =
+            (Vec::new(), Vec::new());
+        let row_floor = core::mem::size_of::<Vec<ScalarValue>>().saturating_add(
+            schema
+                .len()
+                .saturating_mul(core::mem::size_of::<ScalarValue>()),
+        );
 
-        let mut ingest = |rows: Vec<Vec<ScalarValue>>, work: &mut Vec<Vec<ScalarValue>>| {
-            work.clear();
-            for r in rows {
+        let mut next_batches = Some(anchor_batches);
+        for iter in 0..=MAX_RECURSIVE_ITERS {
+            let batches = match next_batches.take() {
+                Some(b) => b,
+                None => {
+                    check_cancel(self.cancel)?;
+                    if working.is_empty() {
+                        break;
+                    }
+                    if iter == MAX_RECURSIVE_ITERS {
+                        return Err(invalid_plan("recursive CTE exceeded maximum iterations"));
+                    }
+                    let wb = rows_to_batch(schema, &working)?;
+                    let prev = self
+                        .cte_tables
+                        .insert(key_name.clone(), (schema.to_vec(), wb));
+                    let step_res = self.eval_node(plan, step);
+                    if let Some(old) = prev {
+                        self.cte_tables.insert(key_name.clone(), old);
+                    } else {
+                        self.cte_tables.remove(&key_name);
+                    }
+                    step_res?.2
+                }
+            };
+            let est = (count_rows(&batches) as usize).saturating_mul(row_floor);
+            res.set_usage(retained.saturating_add(work_bytes).saturating_add(est))?;
+            let rows = batches_to_rows(&batches);
+            drop(batches);
+            working.clear();
+            work_bytes = 0;
+            for (idx, r) in rows.into_iter().enumerate() {
+                if (idx & 1023) == 0 {
+                    check_cancel(self.cancel)?;
+                }
+                let rb = estimate_row_bytes(&r);
                 if !using_key.is_empty() {
                     let k: Vec<OrdScalar> =
                         using_key.iter().map(|&c| OrdScalar(r[c].clone())).collect();
-                    let changed = state_map
+                    if state_map
                         .get(&k)
-                        .is_none_or(|prev| ord_row(prev) != ord_row(&r));
-                    if changed {
-                        state_map.insert(k, r.clone());
-                        work.push(r);
+                        .is_none_or(|prev| ord_row(prev) != ord_row(&r))
+                    {
+                        let kb = core::mem::size_of::<Vec<OrdScalar>>().saturating_add(
+                            k.iter().map(|o| estimate_scalar_bytes(&o.0)).sum::<usize>(),
+                        );
+                        if let Some(old) = state_map.insert(k, r.clone()) {
+                            retained = retained
+                                .saturating_sub(estimate_row_bytes(&old))
+                                .saturating_add(rb);
+                        } else {
+                            retained = retained
+                                .saturating_add(kb)
+                                .saturating_add(rb)
+                                .saturating_add(64);
+                        }
+                        work_bytes = work_bytes.saturating_add(rb);
+                        working.push(r);
                     }
                 } else if union_all || seen.insert(ord_row(&r)) {
-                    work.push(r.clone());
+                    let (mult, ovh) = if union_all { (1, 0) } else { (2, 64) };
+                    retained = retained
+                        .saturating_add(rb.saturating_mul(mult))
+                        .saturating_add(ovh);
+                    work_bytes = work_bytes.saturating_add(rb);
+                    working.push(r.clone());
                     all_rows.push(r);
                 }
+                res.set_usage(retained.saturating_add(work_bytes))?;
             }
-        };
-        ingest(anchor_rows, &mut working);
-
-        for _ in 0..MAX_RECURSIVE_ITERS {
-            if self.cancel.is_cancelled() {
-                return Err(QueryError::Engine(EngineError::Cancelled));
-            }
-            if working.is_empty() {
-                break;
-            }
-            let wb = rows_to_batch(schema, &working)?;
-            self.cte_tables
-                .insert(key_name.clone(), (schema.to_vec(), wb));
-            let res = self.eval_node(plan, step);
-            self.cte_tables.remove(&key_name);
-            ingest(batches_to_rows(&res?.2), &mut working);
-        }
-        if !working.is_empty() {
-            return Err(QueryError::Engine(EngineError::InvalidPlan(
-                "recursive CTE exceeded maximum iterations",
-            )));
+            res.set_usage(retained.saturating_add(work_bytes))?;
         }
         let final_rows = if using_key.is_empty() {
             all_rows
         } else {
             state_map.into_values().collect()
         };
-        Ok(rows_to_batch(schema, &final_rows)?)
+        let out = rows_to_batch(schema, &final_rows)?;
+        drop(res);
+        Ok(out)
     }
+
+    fn exec_hash_join_any_keys(
+        &self,
+        l_batches: &[OwnedBatch],
+        l_schema: &[LogicalType],
+        r_batches: &[OwnedBatch],
+        r_schema: &[LogicalType],
+        spec: &crate::ir::JoinSpec,
+    ) -> Result<(Vec<OwnedBatch>, u64), EngineError> {
+        if !spec.left_keys.is_empty() {
+            return self.run_hash_join(l_batches, l_schema, r_batches, r_schema, spec);
+        }
+        // Cross/theta join: attach synthetic constant `0i64` join key to both sides, run hash join,
+        // and strip the synthetic columns from output.
+        let (l_len, r_len) = (l_schema.len(), r_schema.len());
+        let append_zero = |batches: &[OwnedBatch]| -> Vec<OwnedBatch> {
+            batches
+                .iter()
+                .map(|b| {
+                    let mut nb = b.clone();
+                    nb.columns.push(ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::Constant {
+                            value: ScalarValue::Int64(0),
+                            len: nb.raw_len,
+                        },
+                    ));
+                    nb
+                })
+                .collect()
+        };
+        let (lb2, rb2) = (append_zero(l_batches), append_zero(r_batches));
+        let (mut ls2, mut rs2) = (l_schema.to_vec(), r_schema.to_vec());
+        ls2.push(LogicalType::Int64);
+        rs2.push(LogicalType::Int64);
+        let mut spec2 = spec.clone();
+        (spec2.left_keys, spec2.right_keys, spec2.null_eq) =
+            (vec![l_len], vec![r_len], vec![false]);
+        if let Some((ref mut ra, ref mut rid)) = spec2.residual {
+            *rid = ra.rewrite_expr(*rid, &mut |a, _, n| match n {
+                ExprNode::Col(ColId(c)) if (c as usize) >= l_len => Some(a.col(ColId(c + 1))),
+                _ => None,
+            });
+        }
+        let (mut out, spilled) = self.run_hash_join(&lb2, &ls2, &rb2, &rs2, &spec2)?;
+        for b in &mut out {
+            if !matches!(spec.kind, JoinKind::Semi | JoinKind::Anti | JoinKind::Mark) {
+                b.columns.remove(l_len + 1 + r_len);
+            }
+            b.columns.remove(l_len);
+        }
+        Ok((out, spilled))
+    }
+
+    fn exec_unnest(
+        &self,
+        batches: &[OwnedBatch],
+        in_schema: &[LogicalType],
+        out_schema: &[LogicalType],
+        col: usize,
+        with_ordinality: bool,
+        outer: bool,
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        let standalone =
+            out_schema.len() == 1 + usize::from(with_ordinality) && in_schema.len() == 1;
+        let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
+        let mut out = BudgetedRows::new(&self.budget);
+        for (ridx, row) in input.rows.iter().enumerate() {
+            if (ridx & 1023) == 0 && self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let items = match row.get(col) {
+                Some(ScalarValue::List(xs)) => xs.as_slice(),
+                _ => &[],
+            };
+            let mut emit =
+                |item: ScalarValue, ord: Option<ScalarValue>| -> Result<(), EngineError> {
+                    let mut r = if standalone {
+                        vec![item]
+                    } else {
+                        let mut c = row.clone();
+                        c.push(item);
+                        c
+                    };
+                    if let Some(o) = ord {
+                        r.push(o);
+                    }
+                    out.push(r)
+                };
+            if items.is_empty() && outer {
+                emit(
+                    ScalarValue::Null,
+                    with_ordinality.then_some(ScalarValue::Null),
+                )?;
+            } else {
+                for (idx, item) in items.iter().enumerate() {
+                    emit(
+                        item.clone(),
+                        with_ordinality.then_some(ScalarValue::Int64((idx + 1) as i64)),
+                    )?;
+                }
+            }
+        }
+        out.into_batches(out_schema)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_dynamic_pivot(
+        &self,
+        batches: &[OwnedBatch],
+        in_names: &[String],
+        in_schema: &[LogicalType],
+        on_col: usize,
+        in_values: &[ScalarValue],
+        group_by: &[usize],
+        aggs: &[(AggOp, String)],
+    ) -> Result<EvalOut, EngineError> {
+        let pivot_vals: Vec<ScalarValue> = if in_values.is_empty() {
+            BudgetedRows::from_batches(batches, &self.budget, self.cancel)?
+                .rows
+                .into_iter()
+                .filter_map(|r| r.get(on_col).filter(|v| !v.is_null_or_absent()).cloned())
+                .map(OrdScalar)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(|o| o.0)
+                .collect()
+        } else {
+            in_values.to_vec()
+        };
+        let mut stage1_gb = group_by.to_vec();
+        stage1_gb.push(on_col);
+        let spec = AggregateSpec::new(stage1_gb, aggs.iter().map(|(op, _)| *op).collect());
+        let (agg_batches, _) = self.run_aggregate(batches, in_schema, &spec)?;
+        let g_len = group_by.len();
+        let mut out_names: Vec<_> = group_by.iter().map(|&g| col_name(in_names, g)).collect();
+        let mut out_schema = project_schema(in_schema, group_by);
+        let agg_out = crate::engine::aggregate_output_schema(in_schema, &spec)?;
+        for pv in &pivot_vals {
+            let pstr = scalar_to_string(pv);
+            for (ai, (_, alias)) in aggs.iter().enumerate() {
+                out_names.push(if aggs.len() == 1 {
+                    pstr.clone()
+                } else {
+                    alloc::format!("{pstr}_{alias}")
+                });
+                out_schema.push(
+                    agg_out
+                        .get(g_len + 1 + ai)
+                        .cloned()
+                        .unwrap_or(LogicalType::Float64),
+                );
+            }
+        }
+        let pivot_idx: BTreeMap<OrdScalar, usize> = pivot_vals
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, pv)| (OrdScalar(pv.clone()), i))
+            .collect();
+        let mut grouped: BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>> = BTreeMap::new();
+        let agg_defaults: Vec<ScalarValue> = aggs
+            .iter()
+            .map(|(op, _)| match op {
+                AggOp::CountStar
+                | AggOp::Count(_)
+                | AggOp::CountDistinct(_)
+                | AggOp::ApproxCountDistinct(_) => ScalarValue::Int64(0),
+                _ => ScalarValue::Null,
+            })
+            .collect();
+        let agg_rows = BudgetedRows::from_batches(&agg_batches, &self.budget, self.cancel)?;
+        let mut grouped_res = self.budget.register_pinned_reservation();
+        let mut grouped_bytes = 0usize;
+        let base_row_bytes = out_schema
+            .len()
+            .checked_mul(core::mem::size_of::<ScalarValue>())
+            .and_then(|b| b.checked_add(g_len.saturating_mul(core::mem::size_of::<ScalarValue>())))
+            .and_then(|b| b.checked_add(128))
+            .ok_or(EngineError::OutOfMemory)?;
+        for (ridx, r) in agg_rows.rows.into_iter().enumerate() {
+            if (ridx & 255) == 0 && self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let entry = match grouped.entry(ord_row(&r[..g_len])) {
+                alloc::collections::btree_map::Entry::Occupied(o) => o.into_mut(),
+                alloc::collections::btree_map::Entry::Vacant(v) => {
+                    grouped_bytes = grouped_bytes
+                        .checked_add(base_row_bytes)
+                        .and_then(|b| b.checked_add(estimate_row_bytes(&r[..g_len])))
+                        .ok_or(EngineError::OutOfMemory)?;
+                    grouped_res.set_usage(grouped_bytes)?;
+                    let mut row = Vec::with_capacity(out_schema.len());
+                    row.extend_from_slice(&r[..g_len]);
+                    for _ in 0..pivot_vals.len() {
+                        row.extend(agg_defaults.iter().cloned());
+                    }
+                    v.insert(row)
+                }
+            };
+            if let Some(&pidx) = pivot_idx.get(&OrdScalar(r[g_len].clone())) {
+                for ai in 0..aggs.len() {
+                    let val = r[g_len + 1 + ai].clone();
+                    let vbytes = estimate_row_bytes(core::slice::from_ref(&val));
+                    if vbytes > core::mem::size_of::<ScalarValue>() {
+                        grouped_bytes = grouped_bytes.saturating_add(vbytes);
+                        grouped_res.set_usage(grouped_bytes)?;
+                    }
+                    entry[g_len + pidx * aggs.len() + ai] = val;
+                }
+            }
+        }
+        let final_rows: Vec<_> = grouped.into_values().collect();
+        Ok((
+            out_names,
+            out_schema.clone(),
+            rows_to_batch(&out_schema, &final_rows)?,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_unpivot(
+        &self,
+        batches: &[OwnedBatch],
+        in_names: &[String],
+        in_schema: &[LogicalType],
+        node_output_schema: &[LogicalType],
+        value_cols: &[usize],
+        value_col_names: &[String],
+        name_col: &str,
+        value_col: &str,
+        include_nulls: bool,
+    ) -> Result<EvalOut, EngineError> {
+        let keep: Vec<usize> = (0..in_schema.len())
+            .filter(|i| !value_cols.contains(i))
+            .collect();
+        let mut out_names: Vec<_> = keep.iter().map(|&i| col_name(in_names, i)).collect();
+        out_names.extend([String::from(name_col), String::from(value_col)]);
+        let mut out_schema = project_schema(in_schema, &keep);
+        out_schema.push(LogicalType::Utf8);
+        out_schema.push(
+            node_output_schema
+                .last()
+                .cloned()
+                .or_else(|| value_cols.first().and_then(|&c| in_schema.get(c)).cloned())
+                .unwrap_or(LogicalType::Variant),
+        );
+        let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
+        let mut out = BudgetedRows::new(&self.budget);
+        for (ridx, r) in input.rows.iter().enumerate() {
+            if (ridx & 1023) == 0 && self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            for (vi, &vc) in value_cols.iter().enumerate() {
+                if !include_nulls && r[vc].is_null_or_absent() {
+                    continue;
+                }
+                let mut nr: Vec<_> = keep.iter().map(|&k| r[k].clone()).collect();
+                nr.extend([
+                    ScalarValue::Utf8(value_col_names[vi].clone()),
+                    r[vc].clone(),
+                ]);
+                out.push(nr)?;
+            }
+        }
+        Ok((
+            out_names,
+            out_schema.clone(),
+            out.into_batches(&out_schema)?,
+        ))
+    }
+
+    fn exec_summarize(
+        &self,
+        in_names: &[String],
+        in_schema: &[LogicalType],
+        batches: &[OwnedBatch],
+        out_schema: &[LogicalType],
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
+        let (rows, total) = (&input.rows, input.rows.len());
+        let mut out = Vec::with_capacity(in_schema.len());
+        for (ci, ty) in in_schema.iter().enumerate() {
+            if self.cancel.is_cancelled() {
+                return Err(EngineError::Cancelled);
+            }
+            let (mut distinct, mut min_v, mut max_v, mut sum_f, mut num_cnt, mut non_null) = (
+                BTreeSet::new(),
+                None::<OrdScalar>,
+                None::<OrdScalar>,
+                0.0f64,
+                0u64,
+                0usize,
+            );
+            for r in rows {
+                let v = &r[ci];
+                if v.is_null_or_absent() {
+                    continue;
+                }
+                non_null += 1;
+                let ov = OrdScalar(v.clone());
+                distinct.insert(ov.clone());
+                min_v = Some(min_v.map_or_else(|| ov.clone(), |c| c.min(ov.clone())));
+                max_v = Some(match max_v {
+                    Some(c) => c.max(ov),
+                    None => ov,
+                });
+                if let Some(f) = scalar_to_f64(v) {
+                    sum_f += f;
+                    num_cnt += 1;
+                }
+            }
+            let null_pct = if total == 0 {
+                0.0
+            } else {
+                ((total - non_null) as f64 * 100.0) / (total as f64)
+            };
+            let avg = if num_cnt > 0 {
+                ScalarValue::Utf8(alloc::format!("{:.4}", sum_f / num_cnt as f64))
+            } else {
+                ScalarValue::Null
+            };
+            let opt_str = |m: Option<OrdScalar>| {
+                m.map_or(ScalarValue::Null, |x| {
+                    ScalarValue::Utf8(scalar_to_string(&x.0))
+                })
+            };
+            out.push(vec![
+                ScalarValue::Utf8(col_name(in_names, ci)),
+                ScalarValue::Utf8(format_logical_type(ty)),
+                opt_str(min_v),
+                opt_str(max_v),
+                ScalarValue::Int64(distinct.len() as i64),
+                avg,
+                ScalarValue::Int64(total as i64),
+                ScalarValue::Float64(null_pct),
+            ]);
+        }
+        rows_to_batch(out_schema, &out)
+    }
+}
+
+fn estimate_scalar_bytes(v: &ScalarValue) -> usize {
+    core::mem::size_of::<ScalarValue>()
+        + match v {
+            ScalarValue::Utf8(s) => s.len(),
+            ScalarValue::Binary(b) => b.len(),
+            ScalarValue::List(xs) => xs.iter().map(estimate_scalar_bytes).sum(),
+            ScalarValue::Struct(fs) => fs
+                .iter()
+                .map(|(k, v)| k.len() + estimate_scalar_bytes(v))
+                .sum(),
+            _ => 0,
+        }
+}
+
+fn estimate_row_bytes(row: &[ScalarValue]) -> usize {
+    core::mem::size_of::<Vec<ScalarValue>>()
+        .saturating_add(row.iter().map(estimate_scalar_bytes).sum::<usize>())
 }
 
 #[inline]
@@ -761,17 +1745,20 @@ fn ord_row(r: &[ScalarValue]) -> Vec<OrdScalar> {
     r.iter().cloned().map(OrdScalar).collect()
 }
 
+#[inline]
+fn batch_row_scalars(b: &OwnedBatch, r: usize) -> Vec<ScalarValue> {
+    let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+    b.columns
+        .iter()
+        .map(|c| c.slice_row_typed_scalar(phys))
+        .collect()
+}
+
 pub(super) fn batches_to_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
     let mut out = Vec::new();
     for b in batches {
         for r in 0..b.len() {
-            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-            out.push(
-                b.columns
-                    .iter()
-                    .map(|c| c.slice_row_typed_scalar(phys))
-                    .collect(),
-            );
+            out.push(batch_row_scalars(b, r));
         }
     }
     out
@@ -784,12 +1771,13 @@ fn apply_sql_embed_mode(
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     use crate::ir::EmbedMode;
     match mode {
-        None => Ok((names, batches)),
         Some(EmbedMode::Text) => {
             let mut store = crate::engine::vm::VmStore::new(b"");
             let text = super::jq_wire::format_rows_as_text(&batches_to_rows(&batches), &mut store);
-            let col = scalars_to_column(LogicalType::Utf8, &[ScalarValue::Utf8(text)])?;
-            Ok((vec![String::from("text")], vec![make_batch(vec![col], 1)]))
+            Ok((
+                vec![String::from("text")],
+                single_col_batch(LogicalType::Utf8, &[ScalarValue::Utf8(text)])?,
+            ))
         }
         Some(EmbedMode::Scalar) if names.len() > 1 => {
             let vals: Vec<ScalarValue> = batches_to_rows(&batches)
@@ -798,39 +1786,22 @@ fn apply_sql_embed_mode(
                     ScalarValue::Struct(
                         row.into_iter()
                             .enumerate()
-                            .map(|(i, v)| {
-                                (
-                                    names
-                                        .get(i)
-                                        .cloned()
-                                        .unwrap_or_else(|| alloc::format!("col_{i}"))
-                                        .into_boxed_str(),
-                                    v,
-                                )
-                            })
+                            .map(|(i, v)| (col_name(&names, i).into_boxed_str(), v))
                             .collect(),
                     )
                 })
                 .collect();
-            let out = if vals.is_empty() {
-                Vec::new()
-            } else {
-                vec![make_batch(
-                    vec![scalars_to_column(LogicalType::Variant, &vals)?],
-                    vals.len(),
-                )]
-            };
-            Ok((vec![String::from("value")], out))
+            Ok((
+                vec![String::from("value")],
+                single_col_batch(LogicalType::Variant, &vals)?,
+            ))
         }
         Some(EmbedMode::Table) if names.len() == 1 => {
             let mut store = crate::engine::vm::VmStore::new(b"");
             let items: Vec<ScalarValue> = batches_to_rows(&batches)
                 .into_iter()
                 .filter_map(|mut r| r.pop())
-                .map(|v| {
-                    let h = store.from_scalar(&v);
-                    crate::engine::vm::handle_to_scalar(h, &store)
-                })
+                .map(|v| crate::engine::vm::handle_to_scalar(store.from_scalar(&v), &store))
                 .flat_map(|v| match v {
                     ScalarValue::List(xs)
                         if xs.iter().all(|x| matches!(x, ScalarValue::Struct(_))) =>
@@ -866,190 +1837,21 @@ fn apply_sql_embed_mode(
             )?;
             Ok((out_names, out_batches))
         }
-        Some(EmbedMode::Scalar | EmbedMode::Table) => Ok((names, batches)),
+        _ => Ok((names, batches)),
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_hash_join_any_keys(
-    l_batches: &[OwnedBatch],
-    l_schema: &[LogicalType],
-    r_batches: &[OwnedBatch],
-    r_schema: &[LogicalType],
-    spec: &crate::ir::JoinSpec,
-    budget: &BudgetPool,
-    seed: u64,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    if !spec.left_keys.is_empty() {
-        return Ok(hash_join_batches(
-            l_batches, l_schema, r_batches, r_schema, spec, budget, seed, exec, cancel,
-        )?
-        .0);
-    }
-    // Cross / theta join with empty equi-keys: attach a synthetic constant `0i64` join key to both
-    // sides, run the full vectorized hash join (supporting all 8 JoinKinds + 3VL Mark + Single +
-    // residual), and strip the synthetic key columns from the output.
-    let (l_len, r_len) = (l_schema.len(), r_schema.len());
-    let append_zero = |batches: &[OwnedBatch]| -> Vec<OwnedBatch> {
-        batches
-            .iter()
-            .map(|b| {
-                let mut nb = b.clone();
-                nb.columns.push(crate::model::columnar::ColumnVector::new(
-                    LogicalType::Int64,
-                    crate::model::columnar::ColumnData::Constant {
-                        value: ScalarValue::Int64(0),
-                        len: nb.raw_len,
-                    },
-                ));
-                nb
-            })
-            .collect()
-    };
-    let (lb2, rb2) = (append_zero(l_batches), append_zero(r_batches));
-    let (mut ls2, mut rs2) = (l_schema.to_vec(), r_schema.to_vec());
-    ls2.push(LogicalType::Int64);
-    rs2.push(LogicalType::Int64);
-    let mut spec2 = spec.clone();
-    spec2.left_keys = vec![l_len];
-    spec2.right_keys = vec![r_len];
-    spec2.null_eq = vec![false];
-    if let Some((ref mut ra, ref mut rid)) = spec2.residual {
-        *rid = ra.rewrite_expr(*rid, &mut |a, _, n| match n {
-            ExprNode::Col(crate::ir::ColId(c)) if (c as usize) >= l_len => {
-                Some(a.col(crate::ir::ColId(c + 1)))
-            }
-            _ => None,
-        });
-    }
-    let (mut out, _) =
-        hash_join_batches(&lb2, &ls2, &rb2, &rs2, &spec2, budget, seed, exec, cancel)?;
-    for b in &mut out {
-        match spec.kind {
-            crate::ir::JoinKind::Semi | crate::ir::JoinKind::Anti => {
-                b.columns.remove(l_len);
-            }
-            crate::ir::JoinKind::Mark => {
-                b.columns.remove(l_len);
-            }
-            _ => {
-                b.columns.remove(l_len + 1 + r_len);
-                b.columns.remove(l_len);
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn slice_batches_limit(
-    batches: Vec<OwnedBatch>,
-    limit: Option<usize>,
-    offset: usize,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let mut rem_off = offset;
-    let mut rem_lim = limit;
-    let mut out = Vec::new();
-    for mut b in batches {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        if rem_lim == Some(0) {
-            break;
-        }
-        let blen = b.len();
-        if blen == 0 {
-            continue;
-        }
-        if rem_off >= blen {
-            rem_off -= blen;
-            continue;
-        }
-        let start = rem_off;
-        rem_off = 0;
-        let avail = blen - start;
-        let take = rem_lim.map_or(avail, |rem| rem.min(avail));
-        if take == 0 {
-            break;
-        }
-        if start == 0 && take == blen {
-            out.push(b);
-        } else {
-            let sel: Vec<u32> = match &b.sel {
-                Some(existing) => existing[start..start + take].to_vec(),
-                None => (start as u32..(start + take) as u32).collect(),
-            };
-            b.apply_selection(sel);
-            b.compact();
-            out.push(b);
-        }
-        if let Some(ref mut rem) = rem_lim {
-            *rem -= take;
-        }
-    }
-    Ok(out)
-}
-
-fn dedup_batches(
-    schema: &[LogicalType],
-    batches: &[OwnedBatch],
-    on_cols: &[usize],
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let (mut seen, mut kept) = (BTreeSet::new(), Vec::new());
-    for (idx, row) in batches_to_rows(batches).into_iter().enumerate() {
-        if (idx & 1023) == 0 && cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let key = if on_cols.is_empty() {
-            ord_row(&row)
-        } else {
-            on_cols.iter().map(|&c| OrdScalar(row[c].clone())).collect()
-        };
-        if seen.insert(key) {
-            kept.push(row);
-        }
-    }
-    rows_to_batch(schema, &kept)
-}
-
-fn extract_distinct_cols(
-    batches: &[OwnedBatch],
-    schema: &[LogicalType],
-    cols: &[usize],
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let sub_schema: Vec<_> = cols
-        .iter()
-        .map(|&c| schema.get(c).cloned().unwrap_or(LogicalType::Variant))
-        .collect();
-    let (mut seen, mut kept) = (BTreeSet::new(), Vec::new());
-    for b in batches {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        for r in 0..b.len() {
-            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
-            let row: Vec<_> = cols
-                .iter()
-                .map(|&c| b.columns[c].slice_row_typed_scalar(phys))
-                .collect();
-            if seen.insert(ord_row(&row)) {
-                kept.push(row);
-            }
-        }
-    }
-    rows_to_batch(&sub_schema, &kept)
 }
 
 fn apply_null_defaults(
     batches: &mut [OwnedBatch],
     defaults: &[(usize, ScalarValue)],
+    match_col: Option<usize>,
 ) -> Result<(), EngineError> {
     for b in batches {
+        if b.sel.is_some() {
+            b.compact();
+        }
         let len = b.len();
+        let ind = match_col.and_then(|mc| b.columns.get(mc).cloned());
         for &(ci, ref def_val) in defaults {
             let Some(col) = b.columns.get(ci) else {
                 continue;
@@ -1057,7 +1859,10 @@ fn apply_null_defaults(
             let (mut vals, mut any) = (Vec::with_capacity(len), false);
             for r in 0..len {
                 let s = col.slice_row_typed_scalar(r);
-                if s.is_null_or_absent() {
+                let unmatched = ind
+                    .as_ref()
+                    .is_none_or(|m| m.slice_row_typed_scalar(r).is_null_or_absent());
+                if unmatched && s.is_null_or_absent() {
                     any = true;
                     vals.push(def_val.clone());
                 } else {
@@ -1072,369 +1877,49 @@ fn apply_null_defaults(
     Ok(())
 }
 
-fn exec_set_op(
-    kind: SetOpKind,
-    all: bool,
-    schema: &[LogicalType],
-    left: &[OwnedBatch],
-    right: &[OwnedBatch],
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    if cancel.is_cancelled() {
-        return Err(EngineError::Cancelled);
+struct BudgetedRows {
+    rows: Vec<Vec<ScalarValue>>,
+    bytes: usize,
+    res: crate::engine::MemoryReservation,
+}
+
+impl BudgetedRows {
+    fn new(budget: &BudgetPool) -> Self {
+        Self {
+            rows: Vec::new(),
+            bytes: 0,
+            res: budget.register_pinned_reservation(),
+        }
     }
-    let (l_rows, r_rows) = (batches_to_rows(left), batches_to_rows(right));
-    let out = if kind == SetOpKind::Union {
-        if all {
-            let mut c = l_rows;
-            c.extend(r_rows);
-            c
-        } else {
-            let (mut seen, mut res) = (BTreeSet::new(), Vec::new());
-            for (idx, r) in l_rows.into_iter().chain(r_rows).enumerate() {
-                if (idx & 1023) == 0 && cancel.is_cancelled() {
+    fn push(&mut self, row: Vec<ScalarValue>) -> Result<(), EngineError> {
+        self.bytes = self.bytes.saturating_add(estimate_row_bytes(&row));
+        self.res.set_usage(self.bytes)?;
+        self.rows.push(row);
+        Ok(())
+    }
+    fn from_batches(
+        batches: &[OwnedBatch],
+        budget: &BudgetPool,
+        cancel: &dyn CancelToken,
+    ) -> Result<Self, EngineError> {
+        let mut out = Self::new(budget);
+        for b in batches {
+            for r in 0..b.len() {
+                if (out.rows.len() & 1023) == 0 && cancel.is_cancelled() {
                     return Err(EngineError::Cancelled);
                 }
-                if seen.insert(ord_row(&r)) {
-                    res.push(r);
-                }
-            }
-            res
-        }
-    } else {
-        let mut r_counts: BTreeMap<Vec<OrdScalar>, usize> = BTreeMap::new();
-        for (idx, r) in r_rows.into_iter().enumerate() {
-            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            *r_counts.entry(ord_row(&r)).or_insert(0) += 1;
-        }
-        let (mut seen, mut res) = (BTreeSet::new(), Vec::new());
-        for (idx, r) in l_rows.into_iter().enumerate() {
-            if (idx & 1023) == 0 && cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let k = ord_row(&r);
-            let in_right = if let Some(cnt) = r_counts.get_mut(&k)
-                && *cnt > 0
-            {
-                if all {
-                    *cnt -= 1;
-                }
-                true
-            } else {
-                false
-            };
-            let take = if kind == SetOpKind::Intersect {
-                in_right
-            } else {
-                !in_right
-            };
-            if take && (all || seen.insert(k)) {
-                res.push(r);
+                out.push(batch_row_scalars(b, r))?;
             }
         }
-        res
-    };
-    rows_to_batch(schema, &out)
-}
-
-fn exec_unnest(
-    batches: &[OwnedBatch],
-    in_schema: &[LogicalType],
-    out_schema: &[LogicalType],
-    col: usize,
-    with_ordinality: bool,
-    outer: bool,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let standalone = out_schema.len() == 1 + usize::from(with_ordinality) && in_schema.len() == 1;
-    let mut out = Vec::new();
-    for (ridx, row) in batches_to_rows(batches).into_iter().enumerate() {
-        if (ridx & 1023) == 0 && cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let items = match row.get(col) {
-            Some(ScalarValue::List(xs)) => xs.clone(),
-            _ => Vec::new(),
-        };
-        if items.is_empty() && outer {
-            let mut r = if standalone {
-                vec![ScalarValue::Null]
-            } else {
-                let mut c = row;
-                c.push(ScalarValue::Null);
-                c
-            };
-            if with_ordinality {
-                r.push(ScalarValue::Null);
-            }
-            out.push(r);
-            continue;
-        }
-        for (idx, item) in items.into_iter().enumerate() {
-            let mut r = if standalone {
-                vec![item]
-            } else {
-                let mut c = row.clone();
-                c.push(item);
-                c
-            };
-            if with_ordinality {
-                r.push(ScalarValue::Int64((idx + 1) as i64));
-            }
-            out.push(r);
-        }
+        Ok(out)
     }
-    rows_to_batch(out_schema, &out)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_dynamic_pivot(
-    batches: &[OwnedBatch],
-    in_names: &[String],
-    in_schema: &[LogicalType],
-    on_col: usize,
-    in_values: &[ScalarValue],
-    group_by: &[usize],
-    aggs: &[(AggOp, String)],
-    budget: &BudgetPool,
-    seed: u64,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<EvalOut, EngineError> {
-    let pivot_vals: Vec<ScalarValue> = if in_values.is_empty() {
-        let mut set = BTreeSet::new();
-        for r in batches_to_rows(batches) {
-            if let Some(v) = r.get(on_col)
-                && !v.is_null_or_absent()
-            {
-                set.insert(OrdScalar(v.clone()));
-            }
-        }
-        set.into_iter().map(|o| o.0).collect()
-    } else {
-        in_values.to_vec()
-    };
-    let mut stage1_gb = group_by.to_vec();
-    stage1_gb.push(on_col);
-    let spec = AggregateSpec::new(stage1_gb, aggs.iter().map(|(op, _)| *op).collect());
-    let (agg_batches, _) =
-        aggregate_batches(batches, in_schema, &spec, budget, seed, exec, cancel)?;
-    let g_len = group_by.len();
-    let mut out_names: Vec<_> = group_by
-        .iter()
-        .map(|&g| {
-            in_names
-                .get(g)
-                .cloned()
-                .unwrap_or_else(|| alloc::format!("col_{g}"))
-        })
-        .collect();
-    let mut out_schema: Vec<_> = group_by
-        .iter()
-        .map(|&g| in_schema.get(g).cloned().unwrap_or(LogicalType::Variant))
-        .collect();
-    let agg_out = crate::engine::aggregate_output_schema(in_schema, &spec)?;
-    for pv in &pivot_vals {
-        for (ai, (_, alias)) in aggs.iter().enumerate() {
-            out_names.push(if aggs.len() == 1 {
-                scalar_to_string(pv)
-            } else {
-                alloc::format!("{}_{alias}", scalar_to_string(pv))
-            });
-            out_schema.push(
-                agg_out
-                    .get(g_len + 1 + ai)
-                    .cloned()
-                    .unwrap_or(LogicalType::Float64),
-            );
-        }
+    fn into_batches(self, schema: &[LogicalType]) -> Result<Vec<OwnedBatch>, EngineError> {
+        rows_to_batch(schema, &self.rows)
     }
-    let mut grouped: BTreeMap<Vec<OrdScalar>, Vec<ScalarValue>> = BTreeMap::new();
-    let agg_defaults: Vec<ScalarValue> = aggs
-        .iter()
-        .map(|(op, _)| match op {
-            AggOp::CountStar
-            | AggOp::Count(_)
-            | AggOp::CountDistinct(_)
-            | AggOp::ApproxCountDistinct(_) => ScalarValue::Int64(0),
-            _ => ScalarValue::Null,
-        })
-        .collect();
-    for r in batches_to_rows(&agg_batches) {
-        let entry = grouped.entry(ord_row(&r[..g_len])).or_insert_with(|| {
-            let mut row = Vec::with_capacity(out_schema.len());
-            row.extend_from_slice(&r[..g_len]);
-            for _ in 0..pivot_vals.len() {
-                row.extend(agg_defaults.iter().cloned());
-            }
-            row
-        });
-        let on_v = OrdScalar(r[g_len].clone());
-        if let Some(pidx) = pivot_vals
-            .iter()
-            .position(|pv| OrdScalar(pv.clone()) == on_v)
-        {
-            for ai in 0..aggs.len() {
-                entry[g_len + pidx * aggs.len() + ai] = r[g_len + 1 + ai].clone();
-            }
-        }
-    }
-    let final_rows: Vec<_> = grouped.into_values().collect();
-    Ok((
-        out_names,
-        out_schema.clone(),
-        rows_to_batch(&out_schema, &final_rows)?,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exec_unpivot(
-    batches: &[OwnedBatch],
-    in_names: &[String],
-    in_schema: &[LogicalType],
-    node_output_schema: &[LogicalType],
-    value_cols: &[usize],
-    value_col_names: &[String],
-    name_col: &str,
-    value_col: &str,
-    include_nulls: bool,
-    cancel: &dyn CancelToken,
-) -> Result<EvalOut, EngineError> {
-    let keep: Vec<usize> = (0..in_schema.len())
-        .filter(|i| !value_cols.contains(i))
-        .collect();
-    let mut out_names: Vec<_> = keep
-        .iter()
-        .map(|&i| {
-            in_names
-                .get(i)
-                .cloned()
-                .unwrap_or_else(|| alloc::format!("col_{i}"))
-        })
-        .collect();
-    out_names.extend([String::from(name_col), String::from(value_col)]);
-    let mut out_schema: Vec<_> = keep.iter().map(|&i| in_schema[i].clone()).collect();
-    out_schema.push(LogicalType::Utf8);
-    out_schema.push(
-        node_output_schema
-            .last()
-            .cloned()
-            .or_else(|| value_cols.first().and_then(|&c| in_schema.get(c)).cloned())
-            .unwrap_or(LogicalType::Variant),
-    );
-    let mut out_rows = Vec::new();
-    for (ridx, r) in batches_to_rows(batches).into_iter().enumerate() {
-        if (ridx & 1023) == 0 && cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        for (vi, &vc) in value_cols.iter().enumerate() {
-            if !include_nulls && r[vc].is_null_or_absent() {
-                continue;
-            }
-            let mut nr: Vec<_> = keep.iter().map(|&k| r[k].clone()).collect();
-            nr.extend([
-                ScalarValue::Utf8(value_col_names[vi].clone()),
-                r[vc].clone(),
-            ]);
-            out_rows.push(nr);
-        }
-    }
-    Ok((
-        out_names,
-        out_schema.clone(),
-        rows_to_batch(&out_schema, &out_rows)?,
-    ))
-}
-
-fn exec_summarize(
-    in_names: &[String],
-    in_schema: &[LogicalType],
-    batches: &[OwnedBatch],
-    out_schema: &[LogicalType],
-    cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
-    let rows = batches_to_rows(batches);
-    let total = rows.len();
-    let mut out = Vec::with_capacity(in_schema.len());
-    for (ci, ty) in in_schema.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return Err(EngineError::Cancelled);
-        }
-        let cname = in_names
-            .get(ci)
-            .cloned()
-            .unwrap_or_else(|| alloc::format!("col_{ci}"));
-        let (mut distinct, mut min_v, mut max_v, mut sum_f, mut num_cnt, mut non_null) = (
-            BTreeSet::new(),
-            None::<OrdScalar>,
-            None::<OrdScalar>,
-            0.0f64,
-            0u64,
-            0usize,
-        );
-        for r in &rows {
-            let v = &r[ci];
-            if v.is_null_or_absent() {
-                continue;
-            }
-            non_null += 1;
-            let ov = OrdScalar(v.clone());
-            distinct.insert(ov.clone());
-            min_v = Some(match min_v {
-                None => ov.clone(),
-                Some(c) => c.min(ov.clone()),
-            });
-            max_v = Some(match max_v {
-                None => ov,
-                Some(c) => c.max(ov),
-            });
-            let num = match *v {
-                ScalarValue::Int32(x) => Some(f64::from(x)),
-                ScalarValue::Int64(x) => Some(x as f64),
-                ScalarValue::UInt64(x) => Some(x as f64),
-                ScalarValue::Float64(x) => Some(x),
-                ScalarValue::Decimal128 { value, scale, .. } => {
-                    Some(value as f64 / libm::pow(10.0, f64::from(scale)))
-                }
-                _ => None,
-            };
-            if let Some(f) = num {
-                sum_f += f;
-                num_cnt += 1;
-            }
-        }
-        let null_pct = if total == 0 {
-            0.0
-        } else {
-            ((total - non_null) as f64 * 100.0) / (total as f64)
-        };
-        let avg = if num_cnt > 0 {
-            ScalarValue::Utf8(alloc::format!("{:.4}", sum_f / num_cnt as f64))
-        } else {
-            ScalarValue::Null
-        };
-        out.push(vec![
-            ScalarValue::Utf8(cname),
-            ScalarValue::Utf8(format_logical_type(ty)),
-            min_v.map_or(ScalarValue::Null, |m| {
-                ScalarValue::Utf8(scalar_to_string(&m.0))
-            }),
-            max_v.map_or(ScalarValue::Null, |m| {
-                ScalarValue::Utf8(scalar_to_string(&m.0))
-            }),
-            ScalarValue::Int64(distinct.len() as i64),
-            avg,
-            ScalarValue::Int64(total as i64),
-            ScalarValue::Float64(null_pct),
-        ]);
-    }
-    rows_to_batch(out_schema, &out)
 }
 
 fn format_logical_type(ty: &LogicalType) -> String {
-    match ty {
+    match ty.unwrap_dict() {
         LogicalType::Null => String::from("NULL"),
         LogicalType::Bool => String::from("BOOLEAN"),
         LogicalType::Int32 => String::from("INTEGER"),
@@ -1449,6 +1934,6 @@ fn format_logical_type(ty: &LogicalType) -> String {
         LogicalType::Variant => String::from("VARIANT"),
         LogicalType::List(inner) => alloc::format!("{}[]", format_logical_type(inner)),
         LogicalType::Struct(_) => String::from("STRUCT"),
-        LogicalType::Dict { value_type, .. } => format_logical_type(value_type),
+        LogicalType::Dict { .. } => unreachable!(),
     }
 }

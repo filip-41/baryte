@@ -3,34 +3,35 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{format, string::String, vec, vec::Vec};
 
 use super::scalar::{
-    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle, format_yaml_f64, format_yaml_i64,
+    QuotingPolicy, ScalarFmtCtx, YamlScalarStyle as YSS, for_each_block_line, format_yaml_f64,
     format_yaml_string_ctx, parse_block_scalar_header,
 };
 use super::{
-    YamlCstAdapter, is_block_container, is_flow_container, node_anchor_token, node_base_indent_col,
-    node_tag_token, pack_yaml_meta, root_value_node, scalar_payload_token,
+    YamlCstAdapter, block_indent_col, count_leading_spaces, flow_item_trivia, has_nl_byte,
+    is_block_container, is_flow_container, is_hws, is_nl, is_node_missing_nl, node_anchor_token,
+    node_base_indent_col, node_tag_token, pack_container_meta, root_value_node,
+    scalar_payload_token, spaces_trivia, synth_mapping_entry,
 };
-use crate::model::cst::driver::ValueSpec;
-use crate::model::cst::editor::BatchEditor;
+use crate::model::cst::driver::{InsertSpec as IS, ValueSpec as VS};
+use crate::model::cst::editor::BatchEditor as Ed;
 use crate::model::cst::helpers::{
     clone_subtree, clone_trivia, collect_subtree_tokens, detect_newline_with_ancestors,
-    ends_with_nl_byte, eol_len, has_nl, shift_interior_lines,
+    ends_with_nl_byte, format_int_with_radix, has_comment, has_nl, shift_interior_lines,
 };
-use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
+use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, IndentedBlock as IB};
 use crate::model::cst::tree::{
-    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece as Tp, node_flags as NF,
+    token_flags as TF,
 };
 use crate::model::cst::trivia::is_multiline_interior;
-use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 
 pub(super) const MAX_BUILD_DEPTH: usize = 256;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub(super) struct YamlBuildCtx {
     pub flow: bool,
     pub multiline_flow: bool,
@@ -46,7 +47,7 @@ impl YamlBuildCtx {
         nid: NodeId,
         flow: bool,
         indent_col: usize,
-        adapter: YamlCstAdapter,
+        a: YamlCstAdapter,
     ) -> Self {
         Self {
             flow,
@@ -54,146 +55,163 @@ impl YamlBuildCtx {
             indent_col,
             indent_step: YamlCstAdapter::detect_indent_step(tree, nid),
             nl: detect_newline_with_ancestors(tree, nid),
-            quoting: adapter.quoting_policy(),
+            quoting: a.quoting_policy(),
         }
     }
 
-    pub(super) fn for_container(tree: &CstTree, c: NodeId, adapter: YamlCstAdapter) -> Self {
+    pub(super) fn for_container(tree: &CstTree, c: NodeId, a: YamlCstAdapter) -> Self {
         let flow = is_flow_container(tree, c);
         let col = if flow {
             node_base_indent_col(tree, c)
         } else {
-            IndentedBlock::detect_indent_info(tree, c).indent_col as usize
+            block_indent_col(tree, c)
         };
-        Self::build(tree, c, flow, col, adapter)
+        Self::build(tree, c, flow, col, a)
     }
 
-    pub(super) fn for_value_slot(tree: &CstTree, parent: NodeId, adapter: YamlCstAdapter) -> Self {
+    pub(super) fn for_value_slot(tree: &CstTree, p: NodeId, a: YamlCstAdapter) -> Self {
         Self::build(
             tree,
-            parent,
-            tree.node_has_flag(parent, node_flags::FLOW),
-            node_base_indent_col(tree, parent),
-            adapter,
+            p,
+            tree.node_has_flag(p, NF::FLOW),
+            node_base_indent_col(tree, p),
+            a,
         )
     }
 
-    pub(super) fn child_block(&self) -> Self {
+    pub(super) fn child_block(self) -> Self {
         Self {
             flow: false,
             multiline_flow: false,
             indent_col: self.indent_col + self.indent_step,
-            ..*self
+            ..self
+        }
+    }
+
+    fn as_flow(self) -> Self {
+        Self {
+            flow: true,
+            multiline_flow: false,
+            ..self
+        }
+    }
+
+    fn scalar_ctx(self, flow: bool, block_indent: usize) -> ScalarFmtCtx<'static> {
+        ScalarFmtCtx {
+            flow,
+            policy: self.quoting,
+            block_indent,
+            indent_step: self.indent_step,
+            nl: self.nl,
         }
     }
 }
 
-pub(super) fn push_spaces_trivia(
-    ed: &mut BatchEditor<'_>,
-    cols: usize,
-    flow: bool,
-    out: &mut Vec<TriviaPiece>,
-) -> Result<(), EditError> {
-    if cols > 0 {
-        out.push(ed.make_synth_trivia(
-            if flow {
-                TriviaKind::Space
-            } else {
-                TriviaKind::Indent
-            },
-            &vec![b' '; cols],
-        )?);
-    }
-    Ok(())
-}
-
 pub(super) fn clone_node_decorations(
-    ed: &mut BatchEditor<'_>,
-    decorations: &[TokenId],
-    lead: &[TriviaPiece],
-    last_trail: &[TriviaPiece],
-) -> Result<(Vec<TriviaPiece>, Vec<ChildId>), EditError> {
-    if decorations.is_empty() {
+    ed: &mut Ed<'_>,
+    decs: &[TokenId],
+    lead: &[Tp],
+    last_trail: &[Tp],
+) -> Result<(Vec<Tp>, Vec<ChildId>), EE> {
+    if decs.is_empty() {
         return Ok((lead.to_vec(), Vec::new()));
     }
-    let mut kids = Vec::with_capacity(decorations.len() + 1);
-    for (i, &tid) in decorations.iter().enumerate() {
-        let tok = *ed.tree().token(tid).ok_or(EditError::InvalidTarget)?;
+    let mut kids = Vec::with_capacity(decs.len() + 1);
+    for (i, &tid) in decs.iter().enumerate() {
+        let tok = *ed.tree().token(tid).ok_or(EE::InvalidTarget)?;
         let bytes = ed.tree().token_bytes(tid).to_vec();
-        let tr = if i + 1 == decorations.len() {
+        let tr = if i + 1 == decs.len() {
             last_trail.to_vec()
         } else {
             vec![ed.sp()?]
         };
-        kids.push(ChildId::token(ed.alloc_synth_token(
+        kids.push(ed.synth_tok(
             tok.token_kind(),
             tok.flags,
             &bytes,
             if i == 0 { lead } else { &[] },
             &tr,
-        )?)?);
+        )?);
     }
     Ok((Vec::new(), kids))
 }
 
 pub(super) fn format_scalar_value(
-    value: &ValueSpec,
-    preferred: Option<YamlScalarStyle>,
+    value: &VS,
+    preferred: Option<YSS>,
     existing_bytes: Option<&[u8]>,
     ctx: ScalarFmtCtx<'_>,
-) -> Result<(TokenKind, u8, Vec<u8>), EditError> {
+) -> Result<(TK, u8, Vec<u8>), EE> {
     match value {
-        ValueSpec::Null => Ok((TokenKind::NULL, 0, b"null".to_vec())),
-        ValueSpec::Bool(b) => Ok((
-            TokenKind::BOOL,
+        VS::Null => Ok((TK::NULL, 0, b"null".to_vec())),
+        VS::Bool(b) => Ok((
+            TK::BOOL,
             0,
-            (if *b { b"true".as_slice() } else { b"false" }).to_vec(),
+            if *b { b"true".as_slice() } else { b"false" }.to_vec(),
         )),
-        ValueSpec::Int(v) => Ok((TokenKind::NUMBER, 0, format_yaml_i64(*v, existing_bytes))),
-        ValueSpec::Float(v) => Ok((TokenKind::NUMBER, 0, format_yaml_f64(*v))),
-        ValueSpec::String(s) => Ok(format_yaml_string_ctx(s, preferred, false, ctx)),
-        _ => Err(EditError::InvalidTarget),
+        VS::Int(v) => Ok((
+            TK::NUMBER,
+            0,
+            format_int_with_radix(*v, existing_bytes, false, true),
+        )),
+        VS::Float(v) => Ok((TK::NUMBER, 0, format_yaml_f64(*v))),
+        VS::String(s) => Ok(format_yaml_string_ctx(s, preferred, false, ctx)),
+        _ => Err(EE::InvalidTarget),
     }
 }
 
-pub(super) fn raw_block_scalar_content_indent(raw: &[u8], default_step: usize) -> usize {
+fn raw_block_scalar_content_indent(raw: &[u8], default_step: usize) -> usize {
     let Ok(hdr) = parse_block_scalar_header(raw) else {
         return default_step;
     };
     if let Some(m) = hdr.explicit_indent {
         return m;
     }
-    let (body, mut pos) = (&raw[hdr.body_start..], 0);
-    while pos < body.len() {
-        let rel = body[pos..]
-            .iter()
-            .position(|&b| matches!(b, b'\n' | b'\r'))
-            .unwrap_or(body.len() - pos);
-        let line = &body[pos..pos + rel];
-        let sp = line.iter().take_while(|&&b| b == b' ').count();
+    let mut found = default_step;
+    for_each_block_line(&raw[hdr.body_start..], |line| {
+        let sp = count_leading_spaces(line);
         if sp < line.len() {
-            return sp;
+            found = sp;
+            return false;
         }
-        pos += rel;
-        if pos < body.len() {
-            pos += eol_len(body, pos);
-        }
-    }
-    default_step
+        true
+    });
+    found
 }
 
 pub(super) fn is_block_scalar_node(tree: &CstTree, nid: NodeId) -> bool {
-    tree.is_kind(nid, SyntaxKind::SCALAR)
+    tree.is_kind(nid, SK::SCALAR)
         && scalar_payload_token(tree, nid)
-            .is_some_and(|(_, t)| tree.token_has_flag(t, token_flags::BLOCK_SCALAR))
+            .is_some_and(|(_, t)| tree.token_has_flag(t, TF::BLOCK_SCALAR))
 }
 
-fn clone_block_outer_trivia(
-    ed: &mut BatchEditor<'_>,
+pub(super) fn clone_and_patch_block_scalar(
+    ed: &mut Ed<'_>,
+    src_tree: Option<&CstTree>,
+    src_val: NodeId,
+    skip_tok: Option<TokenId>,
+    lead: &[Tp],
+    trail: &mut Vec<Tp>,
+) -> Result<NodeId, EE> {
+    let patched =
+        hoist_or_trim_block_scalar_trail(ed.tree(), src_tree.unwrap_or(ed.tree()), src_val, trail);
+    let c = clone_subtree(ed, src_tree, src_val, skip_tok, lead, trail)?;
+    if let Some(bytes) = patched
+        && let Some((_, bs_tid)) = scalar_payload_token(ed.tree(), c)
+    {
+        ed.replace_token_bytes_in(c, bs_tid, bytes);
+    }
+    Ok(c)
+}
+
+fn clone_block_from(
+    ed: &mut Ed<'_>,
     parsed: &CstTree,
     nid: NodeId,
+    src_col: isize,
+    dst_col: usize,
     nl: &[u8],
-) -> Result<(Vec<TriviaPiece>, Vec<TriviaPiece>), EditError> {
+) -> Result<NodeId, EE> {
     let lead = parsed
         .first_token(nid)
         .map(|t| clone_trivia(ed, parsed, parsed.leading_trivia(t)))
@@ -204,383 +222,290 @@ fn clone_block_outer_trivia(
         .map(|t| clone_trivia(ed, parsed, parsed.trailing_trivia(t)))
         .transpose()?
         .unwrap_or_default();
-    if !parsed
-        .last_token(nid)
-        .is_some_and(|t| ends_with_nl_byte(parsed.token_bytes(t)))
-        && !has_nl(&trail)
-    {
+    if is_node_missing_nl(parsed, nid, &trail) {
         trail.push(ed.nl(nl)?);
     }
-    Ok((lead, trail))
+    let c = clone_subtree(ed, Some(parsed), nid, None, &lead, &trail)?;
+    shift_yaml_subtree_indent(ed, c, dst_col as isize - src_col, dst_col + 1, true)?;
+    Ok(c)
 }
+
+type Specs<'v> = Result<&'v [VS], &'v [(String, VS)]>;
+type PendingVal<'v> = (&'v VS, YamlBuildCtx, usize, Vec<Tp>);
 
 pub(super) struct YamlValueBuilder<'a, 't> {
-    pub ed: &'a mut BatchEditor<'t>,
+    pub ed: &'a mut Ed<'t>,
     pub adapter: YamlCstAdapter,
-    pub ctx: YamlBuildCtx,
-    pub depth: usize,
 }
 
-enum SeqOrMap<'v> {
-    Seq(&'v [ValueSpec]),
-    Map(&'v [(alloc::string::String, ValueSpec)]),
-}
-
-impl<'v> SeqOrMap<'v> {
-    fn len(&self) -> usize {
-        match self {
-            Self::Seq(s) => s.len(),
-            Self::Map(m) => m.len(),
-        }
-    }
-
-    fn is_seq(&self) -> bool {
-        matches!(self, Self::Seq(_))
-    }
-
-    fn spec_at(&self, i: usize) -> (Option<&'v str>, &'v ValueSpec) {
-        match self {
-            Self::Seq(s) => (None, &s[i]),
-            Self::Map(m) => (Some(m[i].0.as_str()), &m[i].1),
-        }
-    }
-}
-
-enum BuildFrame<'v> {
+enum FrameMode {
     Flow {
-        items: SeqOrMap<'v>,
-        next_idx: usize,
-        children: Vec<ChildId>,
-        trail: Vec<TriviaPiece>,
-        item_ctx: YamlBuildCtx,
-        item_depth: usize,
-        cur_entry: Option<(NodeId, ChildId)>,
+        trail: Vec<Tp>,
+        cur_key: Option<NodeId>,
     },
     Block {
-        items: SeqOrMap<'v>,
-        next_idx: usize,
-        children: Vec<ChildId>,
-        ctx: YamlBuildCtx,
-        depth: usize,
-        cur_lead: Vec<TriviaPiece>,
-        cur_kn: Option<NodeId>,
-        cur_sep_tr: Vec<TriviaPiece>,
+        lead: Vec<Tp>,
+        kn: Option<NodeId>,
+        sep_tr: Vec<Tp>,
     },
 }
 
-struct BlockSep {
-    sep_tr: Vec<TriviaPiece>,
-    val_trail: Vec<TriviaPiece>,
-    val_ctx: YamlBuildCtx,
-    val_depth: usize,
-    parsed_raw: Option<CstTree>,
-}
-
-struct PendingVal<'v> {
-    spec: &'v ValueSpec,
+struct BuildFrame<'v> {
+    specs: Specs<'v>,
+    idx: usize,
+    children: Vec<ChildId>,
     ctx: YamlBuildCtx,
     depth: usize,
-    decorations: Vec<TokenId>,
-    lead: Vec<TriviaPiece>,
-    trail: Vec<TriviaPiece>,
+    mode: FrameMode,
 }
 
-impl<'v> PendingVal<'v> {
-    fn plain(
-        spec: &'v ValueSpec,
-        ctx: YamlBuildCtx,
-        depth: usize,
-        trail: Vec<TriviaPiece>,
-    ) -> Self {
-        Self {
-            spec,
-            ctx,
-            depth,
-            decorations: Vec::new(),
-            lead: Vec::new(),
-            trail,
-        }
+fn specs_len(s: Specs<'_>) -> usize {
+    match s {
+        Ok(a) => a.len(),
+        Err(m) => m.len(),
+    }
+}
+
+fn specs_at<'v>(s: Specs<'v>, i: usize) -> (Option<&'v str>, &'v VS) {
+    match s {
+        Ok(a) => (None, &a[i]),
+        Err(m) => (Some(m[i].0.as_str()), &m[i].1),
+    }
+}
+
+fn make_block_entry_or_item(
+    ed: &mut Ed<'_>,
+    kn: Option<NodeId>,
+    lead: &[Tp],
+    sep_tr: &[Tp],
+    vn: NodeId,
+) -> Result<ChildId, EE> {
+    if let Some(k) = kn {
+        Ok(ChildId::node(synth_mapping_entry(
+            ed,
+            SK::ENTRY,
+            0,
+            k,
+            &[],
+            sep_tr,
+            vn,
+        )?)?)
+    } else {
+        let dash = ed.synth_punct(b"-", lead, sep_tr)?;
+        Ok(ed.synth_node(SK::ITEM, 0, 0, &[dash, ChildId::node(vn)?])?)
     }
 }
 
 impl YamlValueBuilder<'_, '_> {
     pub(super) fn build_value(
         &mut self,
-        value: &ValueSpec,
-        decorations: Vec<TokenId>,
-        lead: Vec<TriviaPiece>,
-        trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        self.run_value_loop(PendingVal {
-            spec: value,
-            ctx: self.ctx.clone(),
-            depth: self.depth,
-            decorations,
-            lead,
-            trail,
-        })
-    }
-
-    fn flow_ctx(ctx: &YamlBuildCtx) -> YamlBuildCtx {
-        YamlBuildCtx {
-            flow: true,
-            multiline_flow: false,
-            ..ctx.clone()
-        }
-    }
-
-    fn flow_entry_prefix(
-        &mut self,
-        ctx: &YamlBuildCtx,
-        key: Option<&str>,
-    ) -> Result<Option<(NodeId, ChildId)>, EditError> {
-        let Some(k) = key else { return Ok(None) };
-        let kn = self.build_key_node_ctx(ctx, k, true, &[])?;
-        let sp = self.ed.sp()?;
-        Ok(Some((kn, self.ed.synth_punct(b":", &[], &[sp])?)))
-    }
-
-    fn finish_block_child(
-        &mut self,
-        kn: Option<NodeId>,
-        lead: &[TriviaPiece],
-        sep_tr: &[TriviaPiece],
-        val: NodeId,
-    ) -> Result<ChildId, EditError> {
-        let nid = if let Some(kn) = kn {
-            let colon = self.ed.synth_punct(b":", &[], sep_tr)?;
-            self.ed.alloc_synth_node(
-                SyntaxKind::ENTRY,
-                0,
-                0,
-                &[ChildId::node(kn)?, colon, ChildId::node(val)?],
-            )?
-        } else {
-            let dash = self.ed.synth_punct(b"-", lead, sep_tr)?;
-            self.ed
-                .alloc_synth_node(SyntaxKind::ITEM, 0, 0, &[dash, ChildId::node(val)?])?
-        };
-        Ok(ChildId::node(nid)?)
-    }
-
-    fn run_value_loop(&mut self, initial: PendingVal<'_>) -> Result<NodeId, EditError> {
+        init_ctx: YamlBuildCtx,
+        init_depth: usize,
+        init_value: &VS,
+        init_decs: Vec<TokenId>,
+        init_lead: Vec<Tp>,
+        init_trail: Vec<Tp>,
+    ) -> Result<NodeId, EE> {
         let mut frames: Vec<BuildFrame<'_>> = Vec::new();
-        let mut next_pending: Option<PendingVal<'_>> = Some(initial);
-        while let Some(cur) = next_pending.take() {
-            if cur.depth >= MAX_BUILD_DEPTH {
-                return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+        let (mut root_decs, mut root_lead) = (init_decs, init_lead);
+        let mut cur: Option<PendingVal<'_>> = Some((init_value, init_ctx, init_depth, init_trail));
+        while let Some((spec, ctx, depth, trail)) = cur.take() {
+            let (decs, lead) = (
+                core::mem::take(&mut root_decs),
+                core::mem::take(&mut root_lead),
+            );
+            if depth >= MAX_BUILD_DEPTH {
+                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
             }
-            let built: Option<NodeId> = match cur.spec {
-                ValueSpec::Raw(raw) => {
+            let built: Option<NodeId> = match spec {
+                VS::Raw(raw) => {
                     let parsed = self.adapter.validate_raw_value(raw)?;
-                    Some(self.build_parsed_raw_ctx(
-                        &cur.ctx,
-                        &parsed,
-                        cur.decorations,
-                        cur.lead,
-                        cur.trail,
-                    )?)
+                    Some(self.build_parsed_raw(ctx, &parsed, decs, lead, trail)?)
                 }
-                ValueSpec::Array(elems) => {
-                    self.start_container(SeqOrMap::Seq(elems), cur, &mut frames, &mut next_pending)?
+                VS::Array(_) | VS::Object(_) => {
+                    let specs = match spec {
+                        VS::Array(a) => Ok(a.as_slice()),
+                        VS::Object(m) => Err(m.as_slice()),
+                        _ => unreachable!(),
+                    };
+                    let is_flow = ctx.flow || specs_len(specs) == 0;
+                    let (open_lead, mut children) =
+                        self.attach_decorations(ctx, &decs, &lead, !is_flow)?;
+                    let mode = if is_flow {
+                        children.push(self.ed.synth_punct(
+                            if specs.is_ok() { b"[" } else { b"{" },
+                            &open_lead,
+                            &[],
+                        )?);
+                        FrameMode::Flow {
+                            trail,
+                            cur_key: None,
+                        }
+                    } else {
+                        FrameMode::Block {
+                            lead: Vec::new(),
+                            kn: None,
+                            sep_tr: Vec::new(),
+                        }
+                    };
+                    let mut frame = BuildFrame {
+                        specs,
+                        idx: 0,
+                        children,
+                        ctx: if is_flow { ctx.as_flow() } else { ctx },
+                        depth: depth + usize::from(is_flow),
+                        mode,
+                    };
+                    match self.step_frame(&mut frame)? {
+                        Ok(next) => {
+                            frames.push(frame);
+                            cur = Some(next);
+                            None
+                        }
+                        Err(done) => Some(done),
+                    }
                 }
-                ValueSpec::Object(members) => self.start_container(
-                    SeqOrMap::Map(members),
-                    cur,
-                    &mut frames,
-                    &mut next_pending,
-                )?,
                 _ => {
-                    let (k, f, b) = format_scalar_value(
-                        cur.spec,
-                        None,
-                        None,
-                        ScalarFmtCtx {
-                            flow: cur.ctx.flow,
-                            policy: cur.ctx.quoting,
-                            block_indent: cur.ctx.indent_col + cur.ctx.indent_step,
-                            indent_step: cur.ctx.indent_step,
-                            nl: cur.ctx.nl,
-                        },
-                    )?;
-                    let (tok_lead, mut kids) =
-                        self.attach_decorations_ctx(&cur.ctx, &cur.decorations, &cur.lead, false)?;
-                    kids.push(ChildId::token(
-                        self.ed.alloc_synth_token(k, f, &b, &tok_lead, &cur.trail)?,
-                    )?);
+                    let sctx = ctx.scalar_ctx(ctx.flow, ctx.indent_col + ctx.indent_step);
+                    let (k, f, b) = format_scalar_value(spec, None, None, sctx)?;
+                    let (tok_lead, mut kids) = self.attach_decorations(ctx, &decs, &lead, false)?;
+                    kids.push(self.ed.synth_tok(k, f, &b, &tok_lead, &trail)?);
                     Some(self.ed.alloc_synth_node(
-                        SyntaxKind::SCALAR,
-                        if cur.ctx.flow { node_flags::FLOW } else { 0 },
+                        SK::SCALAR,
+                        if ctx.flow { NF::FLOW } else { 0 },
                         0,
                         &kids,
                     )?)
                 }
             };
-            let Some(mut node_id) = built else {
-                continue;
-            };
+            let Some(mut nid) = built else { continue };
             loop {
                 let Some(mut frame) = frames.pop() else {
-                    return Ok(node_id);
+                    return Ok(nid);
                 };
-                match &mut frame {
-                    BuildFrame::Flow {
-                        items,
-                        next_idx,
-                        children,
-                        trail,
-                        item_ctx,
-                        item_depth,
-                        cur_entry,
-                    } => {
-                        let child_nid = if let Some((kn, colon)) = *cur_entry {
-                            self.ed.alloc_synth_node(
-                                SyntaxKind::ENTRY,
-                                node_flags::FLOW,
-                                0,
-                                &[ChildId::node(kn)?, colon, ChildId::node(node_id)?],
-                            )?
-                        } else {
-                            self.ed.alloc_synth_node(
-                                SyntaxKind::ITEM,
-                                node_flags::FLOW,
-                                0,
-                                &[ChildId::node(node_id)?],
-                            )?
-                        };
-                        let i = *next_idx;
-                        if i + 1 < items.len() {
-                            let sp = self.ed.sp()?;
-                            let cm = self.ed.synth_punct(b",", &[], &[sp])?;
-                            self.ed.push_child(child_nid, cm);
-                        }
-                        children.push(ChildId::node(child_nid)?);
-                        *next_idx = i + 1;
-                        if *next_idx < items.len() {
-                            let (key, spec) = items.spec_at(*next_idx);
-                            *cur_entry = self.flow_entry_prefix(item_ctx, key)?;
-                            next_pending = Some(PendingVal::plain(
-                                spec,
-                                item_ctx.clone(),
-                                *item_depth,
-                                Vec::new(),
-                            ));
-                            frames.push(frame);
-                            break;
-                        }
-                        let (close, kind) = if items.is_seq() {
-                            (b"]".as_slice(), SyntaxKind::SEQUENCE)
-                        } else {
-                            (b"}".as_slice(), SyntaxKind::MAPPING)
-                        };
-                        children.push(self.ed.synth_punct(close, &[], trail)?);
-                        node_id = self
-                            .ed
-                            .alloc_synth_node(kind, node_flags::FLOW, 0, children)?;
-                    }
-                    BuildFrame::Block {
-                        next_idx,
-                        children,
-                        cur_lead,
-                        cur_kn,
-                        cur_sep_tr,
-                        ..
-                    } => {
-                        let ch = self.finish_block_child(*cur_kn, cur_lead, cur_sep_tr, node_id)?;
-                        children.push(ch);
-                        *next_idx += 1;
-                        match self.advance_block(&mut frame)? {
-                            Ok(next) => {
-                                frames.push(frame);
-                                next_pending = Some(next);
-                                break;
+                let child = match &frame.mode {
+                    FrameMode::Flow { cur_key, .. } => {
+                        let mut ekids = match *cur_key {
+                            Some(kn) => {
+                                let sp = self.ed.sp()?;
+                                vec![
+                                    ChildId::node(kn)?,
+                                    self.ed.synth_punct(b":", &[], &[sp])?,
+                                    ChildId::node(nid)?,
+                                ]
                             }
-                            Err(done_nid) => node_id = done_nid,
+                            None => vec![ChildId::node(nid)?],
+                        };
+                        if frame.idx + 1 < specs_len(frame.specs) {
+                            let sp = self.ed.sp()?;
+                            ekids.push(self.ed.synth_punct(b",", &[], &[sp])?);
                         }
+                        let ek = if frame.specs.is_ok() {
+                            SK::ITEM
+                        } else {
+                            SK::ENTRY
+                        };
+                        self.ed.synth_node(ek, NF::FLOW, 0, &ekids)?
                     }
+                    FrameMode::Block { lead, kn, sep_tr } => {
+                        make_block_entry_or_item(self.ed, *kn, lead, sep_tr, nid)?
+                    }
+                };
+                frame.children.push(child);
+                frame.idx += 1;
+                match self.step_frame(&mut frame)? {
+                    Ok(next) => {
+                        frames.push(frame);
+                        cur = Some(next);
+                        break;
+                    }
+                    Err(done) => nid = done,
                 }
             }
         }
-        unreachable!("value loop exits via returning root node")
+        unreachable!()
     }
 
-    fn start_container<'v>(
+    fn step_frame<'v>(
         &mut self,
-        items: SeqOrMap<'v>,
-        cur: PendingVal<'v>,
-        frames: &mut Vec<BuildFrame<'v>>,
-        next_pending: &mut Option<PendingVal<'v>>,
-    ) -> Result<Option<NodeId>, EditError> {
-        if cur.ctx.flow || items.len() == 0 {
-            let (open_lead, mut children) =
-                self.attach_decorations_ctx(&cur.ctx, &cur.decorations, &cur.lead, false)?;
-            let (open, close, kind) = if items.is_seq() {
-                (b"[".as_slice(), b"]".as_slice(), SyntaxKind::SEQUENCE)
-            } else {
-                (b"{".as_slice(), b"}".as_slice(), SyntaxKind::MAPPING)
-            };
-            children.push(self.ed.synth_punct(open, &open_lead, &[])?);
-            if items.len() == 0 {
-                children.push(self.ed.synth_punct(close, &[], &cur.trail)?);
-                return Ok(Some(self.ed.alloc_synth_node(
+        frame: &mut BuildFrame<'v>,
+    ) -> Result<Result<PendingVal<'v>, NodeId>, EE> {
+        let (is_seq, len) = (frame.specs.is_ok(), specs_len(frame.specs));
+        let kind = if is_seq { SK::SEQUENCE } else { SK::MAPPING };
+        match &mut frame.mode {
+            FrameMode::Flow { trail, cur_key } => {
+                if frame.idx < len {
+                    let (key, spec) = specs_at(frame.specs, frame.idx);
+                    *cur_key = key
+                        .map(|k| self.build_key_node(frame.ctx, k, true, &[]))
+                        .transpose()?;
+                    return Ok(Ok((spec, frame.ctx, frame.depth, Vec::new())));
+                }
+                frame.children.push(self.ed.synth_punct(
+                    if is_seq { b"]" } else { b"}" },
+                    &[],
+                    trail,
+                )?);
+                Ok(Err(self.ed.alloc_synth_node(
                     kind,
-                    node_flags::FLOW,
+                    NF::FLOW,
                     0,
-                    &children,
-                )?));
+                    &frame.children,
+                )?))
             }
-            let (item_ctx, item_depth) = (Self::flow_ctx(&cur.ctx), cur.depth + 1);
-            let (key, spec) = items.spec_at(0);
-            let cur_entry = self.flow_entry_prefix(&cur.ctx, key)?;
-            frames.push(BuildFrame::Flow {
-                items,
-                next_idx: 0,
-                children,
-                trail: cur.trail,
-                item_ctx: item_ctx.clone(),
-                item_depth,
-                cur_entry,
-            });
-            *next_pending = Some(PendingVal::plain(spec, item_ctx, item_depth, Vec::new()));
-            return Ok(None);
-        }
-        let (_, children) =
-            self.attach_decorations_ctx(&cur.ctx, &cur.decorations, &cur.lead, true)?;
-        let mut frame = BuildFrame::Block {
-            items,
-            next_idx: 0,
-            children,
-            ctx: cur.ctx,
-            depth: cur.depth,
-            cur_lead: Vec::new(),
-            cur_kn: None,
-            cur_sep_tr: Vec::new(),
-        };
-        match self.advance_block(&mut frame)? {
-            Ok(next) => {
-                frames.push(frame);
-                *next_pending = Some(next);
-                Ok(None)
+            FrameMode::Block { lead, kn, sep_tr } => {
+                while frame.idx < len {
+                    let l = spaces_trivia(self.ed, frame.ctx.indent_col, false)?;
+                    let (key, spec) = specs_at(frame.specs, frame.idx);
+                    let k = key
+                        .map(|k| self.build_key_node(frame.ctx, k, false, &l))
+                        .transpose()?;
+                    let (st, val_trail, val_ctx, val_depth, parsed_raw) =
+                        self.prep_block_sep(frame.ctx, frame.depth, spec, Vec::new())?;
+                    if let Some(parsed) = parsed_raw {
+                        let vn = self.build_parsed_raw(
+                            val_ctx,
+                            &parsed,
+                            Vec::new(),
+                            Vec::new(),
+                            val_trail,
+                        )?;
+                        frame
+                            .children
+                            .push(make_block_entry_or_item(self.ed, k, &l, &st, vn)?);
+                        frame.idx += 1;
+                    } else {
+                        (*lead, *kn, *sep_tr) = (l, k, st);
+                        return Ok(Ok((spec, val_ctx, val_depth, val_trail)));
+                    }
+                }
+                let meta = pack_container_meta(kind, frame.ctx.indent_col, frame.ctx.indent_step);
+                Ok(Err(self.ed.alloc_synth_node(
+                    kind,
+                    0,
+                    meta,
+                    &frame.children,
+                )?))
             }
-            Err(done_nid) => Ok(Some(done_nid)),
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn prep_block_sep(
         &mut self,
-        ctx: &YamlBuildCtx,
+        ctx: YamlBuildCtx,
         depth: usize,
-        value: &ValueSpec,
-        mut inline_trail: Vec<TriviaPiece>,
-    ) -> Result<BlockSep, EditError> {
+        value: &VS,
+        mut inline_trail: Vec<Tp>,
+    ) -> Result<(Vec<Tp>, Vec<Tp>, YamlBuildCtx, usize, Option<CstTree>), EE> {
         let parsed_raw = match value {
-            ValueSpec::Raw(raw) => Some(self.adapter.validate_raw_value(raw)?),
+            VS::Raw(raw) => Some(self.adapter.validate_raw_value(raw)?),
             _ => None,
         };
         let nonempty_block = match value {
-            ValueSpec::Array(a) => !a.is_empty(),
-            ValueSpec::Object(o) => !o.is_empty(),
-            ValueSpec::Raw(_) => parsed_raw
+            VS::Array(a) => !a.is_empty(),
+            VS::Object(o) => !o.is_empty(),
+            VS::Raw(_) => parsed_raw
                 .as_ref()
                 .is_some_and(|p| root_value_node(p).is_some_and(|rv| is_block_container(p, rv))),
             _ => false,
@@ -591,141 +516,65 @@ impl YamlValueBuilder<'_, '_> {
         let (sep_tr, val_trail, val_ctx, val_depth) = if nonempty_block {
             (inline_trail, Vec::new(), ctx.child_block(), depth + 1)
         } else {
-            (vec![self.ed.sp()?], inline_trail, ctx.clone(), depth)
+            (vec![self.ed.sp()?], inline_trail, ctx, depth)
         };
-        Ok(BlockSep {
-            sep_tr,
-            val_trail,
-            val_ctx,
-            val_depth,
-            parsed_raw,
-        })
-    }
-
-    fn advance_block<'v>(
-        &mut self,
-        frame: &mut BuildFrame<'v>,
-    ) -> Result<Result<PendingVal<'v>, NodeId>, EditError> {
-        let BuildFrame::Block {
-            items,
-            next_idx,
-            children,
-            ctx,
-            depth,
-            cur_lead,
-            cur_kn,
-            cur_sep_tr,
-        } = frame
-        else {
-            unreachable!()
-        };
-        while *next_idx < items.len() {
-            let mut lead = Vec::new();
-            push_spaces_trivia(self.ed, ctx.indent_col, false, &mut lead)?;
-            let (key, spec) = items.spec_at(*next_idx);
-            let kn = key
-                .map(|k| self.build_key_node_ctx(ctx, k, false, &lead))
-                .transpose()?;
-            let sep = self.prep_block_sep(ctx, *depth, spec, Vec::new())?;
-            if let Some(parsed) = sep.parsed_raw {
-                let vn = self.build_parsed_raw_ctx(
-                    &sep.val_ctx,
-                    &parsed,
-                    Vec::new(),
-                    Vec::new(),
-                    sep.val_trail,
-                )?;
-                children.push(self.finish_block_child(kn, &lead, &sep.sep_tr, vn)?);
-                *next_idx += 1;
-            } else {
-                *cur_lead = lead;
-                *cur_kn = kn;
-                *cur_sep_tr = sep.sep_tr;
-                return Ok(Ok(PendingVal::plain(
-                    spec,
-                    sep.val_ctx,
-                    sep.val_depth,
-                    sep.val_trail,
-                )));
-            }
-        }
-        let (kind, step) = if items.is_seq() {
-            (
-                SyntaxKind::SEQUENCE,
-                ctx.indent_step.min(u16::MAX as usize) as u16,
-            )
-        } else {
-            (SyntaxKind::MAPPING, 0)
-        };
-        let meta = pack_yaml_meta(ctx.indent_col.min(u16::MAX as usize) as u16, step);
-        Ok(Err(self.ed.alloc_synth_node(kind, 0, meta, children)?))
+        Ok((sep_tr, val_trail, val_ctx, val_depth, parsed_raw))
     }
 
     pub(super) fn build_parsed_raw(
         &mut self,
+        ctx: YamlBuildCtx,
         parsed: &CstTree,
-        decorations: Vec<TokenId>,
-        lead: Vec<TriviaPiece>,
-        trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        let ctx = self.ctx.clone();
-        self.build_parsed_raw_ctx(&ctx, parsed, decorations, lead, trail)
-    }
-
-    fn build_parsed_raw_ctx(
-        &mut self,
-        ctx: &YamlBuildCtx,
-        parsed: &CstTree,
-        decorations: Vec<TokenId>,
-        lead: Vec<TriviaPiece>,
-        mut trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        let src_val = root_value_node(parsed).ok_or(EditError::SyntaxError)?;
+        decs: Vec<TokenId>,
+        lead: Vec<Tp>,
+        mut trail: Vec<Tp>,
+    ) -> Result<NodeId, EE> {
+        let src_val = root_value_node(parsed).ok_or(EE::SyntaxError)?;
         let (src_is_block, src_is_bs) = (
             is_block_container(parsed, src_val),
             is_block_scalar_node(parsed, src_val),
         );
         if ctx.flow && (src_is_block || src_is_bs) {
-            return Err(EditError::LayoutConflict);
+            return Err(EE::LayoutConflict);
         }
         let keep_decs = node_anchor_token(parsed, src_val).is_none()
             && node_tag_token(parsed, src_val).is_none();
         let (val_lead, mut prefix) = if keep_decs {
-            self.attach_decorations_ctx(ctx, &decorations, &lead, src_is_block)?
+            self.attach_decorations(ctx, &decs, &lead, src_is_block)?
         } else {
             (lead, Vec::new())
         };
 
         let cloned = if src_is_block {
-            let src_col = IndentedBlock::detect_indent_info(parsed, src_val).indent_col as isize;
-            let (ol, ot) = clone_block_outer_trivia(self.ed, parsed, src_val, ctx.nl)?;
-            let c = clone_subtree(self.ed, Some(parsed), src_val, None, &ol, &ot)?;
-            shift_yaml_subtree_indent(
-                self.ed,
-                c,
-                ctx.indent_col as isize - src_col,
-                ctx.indent_col + 1,
-                true,
-            )?;
-            c
+            let src_col = block_indent_col(parsed, src_val) as isize;
+            clone_block_from(self.ed, parsed, src_val, src_col, ctx.indent_col, ctx.nl)?
         } else if src_is_bs {
-            if parsed
-                .last_token(src_val)
-                .is_some_and(|t| ends_with_nl_byte(parsed.token_bytes(t)))
-                && trail
-                    .last()
-                    .is_some_and(|p| p.kind() == TriviaKind::Newline)
-            {
-                trail.pop();
-            }
-            let raw_ci = scalar_payload_token(parsed, src_val).map_or(ctx.indent_step, |(_, t)| {
-                raw_block_scalar_content_indent(parsed.token_bytes(t), ctx.indent_step)
-            });
-            let delta = (ctx.indent_col as isize)
-                .max((ctx.indent_col + ctx.indent_step) as isize - raw_ci as isize);
-            let c = clone_subtree(self.ed, Some(parsed), src_val, None, &val_lead, &trail)?;
+            let (explicit_indent, raw_ci) =
+                scalar_payload_token(parsed, src_val).map_or((None, ctx.indent_step), |(_, t)| {
+                    let bytes = parsed.token_bytes(t);
+                    (
+                        parse_block_scalar_header(bytes)
+                            .ok()
+                            .and_then(|h| h.explicit_indent),
+                        raw_block_scalar_content_indent(bytes, ctx.indent_step),
+                    )
+                });
+            let delta = if explicit_indent.is_some() {
+                ctx.indent_col as isize
+            } else {
+                (ctx.indent_col as isize)
+                    .max((ctx.indent_col + ctx.indent_step) as isize - raw_ci as isize)
+            };
+            let c = clone_and_patch_block_scalar(
+                self.ed,
+                Some(parsed),
+                src_val,
+                None,
+                &val_lead,
+                &mut trail,
+            )?;
             if delta != 0 {
-                IndentedBlock::shift_indent_delta(self.ed, c, delta, ctx.indent_col + 1, false)?;
+                IB::shift_indent_delta(self.ed, c, delta, ctx.indent_col + 1, false)?;
             }
             c
         } else {
@@ -749,14 +598,14 @@ impl YamlValueBuilder<'_, '_> {
         Ok(cloned)
     }
 
-    fn attach_decorations_ctx(
+    fn attach_decorations(
         &mut self,
-        ctx: &YamlBuildCtx,
-        decorations: &[TokenId],
-        lead: &[TriviaPiece],
+        ctx: YamlBuildCtx,
+        decs: &[TokenId],
+        lead: &[Tp],
         end_with_nl: bool,
-    ) -> Result<(Vec<TriviaPiece>, Vec<ChildId>), EditError> {
-        if decorations.is_empty() {
+    ) -> Result<(Vec<Tp>, Vec<ChildId>), EE> {
+        if decs.is_empty() {
             return Ok((lead.to_vec(), Vec::new()));
         }
         let sep = if end_with_nl {
@@ -764,129 +613,91 @@ impl YamlValueBuilder<'_, '_> {
         } else {
             self.ed.sp()?
         };
-        clone_node_decorations(self.ed, decorations, lead, &[sep])
+        clone_node_decorations(self.ed, decs, lead, &[sep])
     }
 
-    fn build_block_sep_and_val(
+    fn build_key_node(
         &mut self,
-        value: &ValueSpec,
-        inline_trail: Vec<TriviaPiece>,
-    ) -> Result<(Vec<TriviaPiece>, NodeId), EditError> {
-        let ctx = self.ctx.clone();
-        let sep = self.prep_block_sep(&ctx, self.depth, value, inline_trail)?;
-        let val_node = match sep.parsed_raw {
-            Some(parsed) => self.build_parsed_raw_ctx(
-                &sep.val_ctx,
-                &parsed,
-                Vec::new(),
-                Vec::new(),
-                sep.val_trail,
-            )?,
-            None => self.run_value_loop(PendingVal::plain(
-                value,
-                sep.val_ctx,
-                sep.val_depth,
-                sep.val_trail,
-            ))?,
-        };
-        Ok((sep.sep_tr, val_node))
-    }
-
-    fn build_key_node_ctx(
-        &mut self,
-        ctx: &YamlBuildCtx,
+        ctx: YamlBuildCtx,
         key: &str,
         flow: bool,
-        lead: &[TriviaPiece],
-    ) -> Result<NodeId, EditError> {
-        let (kk, kf, kb) = format_yaml_string_ctx(
-            key,
-            None,
-            true,
-            ScalarFmtCtx {
-                flow,
-                policy: ctx.quoting,
-                block_indent: ctx.indent_col,
-                indent_step: ctx.indent_step,
-                nl: ctx.nl,
-            },
-        );
-        let kt = self.ed.alloc_synth_token(kk, kf, &kb, lead, &[])?;
-        Ok(self.ed.alloc_synth_node(
-            SyntaxKind::SCALAR,
-            if flow { node_flags::FLOW } else { 0 },
-            0,
-            &[ChildId::token(kt)?],
-        )?)
-    }
-
-    pub(super) fn build_block_entry(
-        &mut self,
-        key: &str,
-        value: &ValueSpec,
-        lead: Vec<TriviaPiece>,
-        inline_trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        let ctx = self.ctx.clone();
-        let kn = self.build_key_node_ctx(&ctx, key, false, &lead)?;
-        let (col_tr, vn) = self.build_block_sep_and_val(value, inline_trail)?;
-        let colon = self.ed.synth_punct(b":", &[], &col_tr)?;
-        Ok(self.ed.alloc_synth_node(
-            SyntaxKind::ENTRY,
-            0,
-            0,
-            &[ChildId::node(kn)?, colon, ChildId::node(vn)?],
-        )?)
-    }
-
-    pub(super) fn build_block_item(
-        &mut self,
-        value: &ValueSpec,
-        lead: Vec<TriviaPiece>,
-        inline_trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        let (dash_tr, vn) = self.build_block_sep_and_val(value, inline_trail)?;
-        let dash = self.ed.synth_punct(b"-", &lead, &dash_tr)?;
+        lead: &[Tp],
+    ) -> Result<NodeId, EE> {
+        let (kk, kf, kb) =
+            format_yaml_string_ctx(key, None, true, ctx.scalar_ctx(flow, ctx.indent_col));
+        let kt = self.ed.synth_tok(kk, kf, &kb, lead, &[])?;
         Ok(self
             .ed
-            .alloc_synth_node(SyntaxKind::ITEM, 0, 0, &[dash, ChildId::node(vn)?])?)
+            .alloc_synth_node(SK::SCALAR, if flow { NF::FLOW } else { 0 }, 0, &[kt])?)
     }
 
-    pub(super) fn build_flow_entry(
+    pub(super) fn build_insert_entry(
         &mut self,
-        key: &str,
-        value: &ValueSpec,
-        lead: Vec<TriviaPiece>,
-        trail: Vec<TriviaPiece>,
-    ) -> Result<NodeId, EditError> {
-        let ctx = self.ctx.clone();
-        let kn = self.build_key_node_ctx(&ctx, key, true, &lead)?;
-        let sp = self.ed.sp()?;
-        let colon = self.ed.synth_punct(b":", &[], &[sp])?;
-        let vn = self.run_value_loop(PendingVal {
-            spec: value,
-            ctx: Self::flow_ctx(&ctx),
-            depth: self.depth + 1,
-            decorations: Vec::new(),
-            lead: Vec::new(),
-            trail,
-        })?;
-        Ok(self.ed.alloc_synth_node(
-            SyntaxKind::ENTRY,
-            node_flags::FLOW,
-            0,
-            &[ChildId::node(kn)?, colon, ChildId::node(vn)?],
-        )?)
+        ctx: YamlBuildCtx,
+        ckind: SK,
+        spec: IS,
+        lead: Vec<Tp>,
+        trail: Vec<Tp>,
+    ) -> Result<NodeId, EE> {
+        if let IS::Raw(raw) = spec {
+            return match ckind {
+                SK::MAPPING | SK::SEQUENCE => {
+                    import_raw_yaml_entry(self.ed, self.adapter, ctx, ckind == SK::MAPPING, &raw)
+                }
+                _ => Err(EE::InvalidTarget),
+            };
+        }
+        let (key_opt, value) = match (ckind, spec) {
+            (SK::MAPPING, IS::Member { key, value }) => (Some(key), value),
+            (SK::SEQUENCE, IS::Item(value)) => (None, value),
+            _ => return Err(EE::InvalidTarget),
+        };
+        if ctx.flow {
+            return if let Some(key) = key_opt {
+                let kn = self.build_key_node(ctx, &key, true, &lead)?;
+                let vn =
+                    self.build_value(ctx.as_flow(), 1, &value, Vec::new(), Vec::new(), trail)?;
+                let sp = self.ed.sp()?;
+                synth_mapping_entry(self.ed, SK::ENTRY, NF::FLOW, kn, &[], &[sp], vn)
+            } else {
+                let vn = self.build_value(ctx, 0, &value, Vec::new(), lead, trail)?;
+                Ok(self
+                    .ed
+                    .alloc_synth_node(SK::ITEM, NF::FLOW, 0, &[ChildId::node(vn)?])?)
+            };
+        }
+        let kn = key_opt
+            .as_deref()
+            .map(|k| self.build_key_node(ctx, k, false, &lead))
+            .transpose()?;
+        let (sep_tr, val_trail, val_ctx, val_depth, parsed_raw) =
+            self.prep_block_sep(ctx, 0, &value, trail)?;
+        let vn = match parsed_raw {
+            Some(parsed) => {
+                self.build_parsed_raw(val_ctx, &parsed, Vec::new(), Vec::new(), val_trail)?
+            }
+            None => self.build_value(
+                val_ctx,
+                val_depth,
+                &value,
+                Vec::new(),
+                Vec::new(),
+                val_trail,
+            )?,
+        };
+        make_block_entry_or_item(self.ed, kn, &lead, &sep_tr, vn)?
+            .as_node()
+            .ok_or(EE::InvalidTarget)
     }
 }
 
-pub(super) fn import_raw_yaml_entry(
-    ed: &mut BatchEditor<'_>,
+fn import_raw_yaml_entry(
+    ed: &mut Ed<'_>,
     adapter: YamlCstAdapter,
-    ctx: &YamlBuildCtx,
+    ctx: YamlBuildCtx,
     is_mapping: bool,
     raw: &str,
-) -> Result<NodeId, EditError> {
+) -> Result<NodeId, EE> {
     let wrapped = if ctx.flow {
         if is_mapping {
             format!("{{{raw}\n}}")
@@ -899,77 +710,111 @@ pub(super) fn import_raw_yaml_entry(
         format!("- {raw}\n")
     };
     let parsed = adapter.validate_raw_value(&wrapped)?;
-    let root = root_value_node(&parsed).ok_or(EditError::SyntaxError)?;
+    let root = root_value_node(&parsed).ok_or(EE::SyntaxError)?;
     let expected = if is_mapping {
-        SyntaxKind::MAPPING
+        SK::MAPPING
     } else {
-        SyntaxKind::SEQUENCE
+        SK::SEQUENCE
     };
-    if (!ctx.flow && !parsed.is_kind(root, expected))
-        || DelimitedFlow::item_indices(&parsed, root).len() != 1
+    if (!ctx.flow && !parsed.is_kind(root, expected)) || DF::item_indices(&parsed, root).len() != 1
     {
-        return Err(EditError::SyntaxError);
+        return Err(EE::SyntaxError);
     }
-    let idx = DelimitedFlow::first_item_index(&parsed, root).ok_or(EditError::SyntaxError)?;
-    let en = parsed.children_of(root)[idx]
-        .as_node()
-        .ok_or(EditError::SyntaxError)?;
+    let idx = DF::first_item_index(&parsed, root).ok_or(EE::SyntaxError)?;
+    let en = parsed.child_node(root, idx).ok_or(EE::SyntaxError)?;
     if ctx.flow {
-        let (mut lead, mut trail) = (Vec::new(), Vec::new());
-        if ctx.multiline_flow {
-            push_spaces_trivia(ed, ctx.indent_col + ctx.indent_step, true, &mut lead)?;
-            trail.push(ed.nl(ctx.nl)?);
-        }
+        let (lead, trail) = flow_item_trivia(
+            ed,
+            ctx.multiline_flow,
+            ctx.indent_col + ctx.indent_step,
+            ctx.nl,
+        )?;
         return clone_subtree(
             ed,
             Some(&parsed),
             en,
-            DelimitedFlow::item_comma_token(&parsed, en),
+            DF::item_comma_token(&parsed, en),
             &lead,
             &trail,
         );
     }
-    let src_col = IndentedBlock::detect_indent_info(&parsed, root).indent_col as isize;
-    let (lead, trail) = clone_block_outer_trivia(ed, &parsed, en, ctx.nl)?;
-    let cloned = clone_subtree(ed, Some(&parsed), en, None, &lead, &trail)?;
-    shift_yaml_subtree_indent(
-        ed,
-        cloned,
-        ctx.indent_col as isize - src_col,
-        ctx.indent_col + 1,
-        true,
-    )?;
-    Ok(cloned)
+    let src_col = block_indent_col(&parsed, root) as isize;
+    clone_block_from(ed, &parsed, en, src_col, ctx.indent_col, ctx.nl)
+}
+
+fn hoist_or_trim_block_scalar_trail(
+    trail_tree: &CstTree,
+    src_tree: &CstTree,
+    src_val: NodeId,
+    trail: &mut Vec<Tp>,
+) -> Option<Vec<u8>> {
+    let (_, tid) = scalar_payload_token(src_tree, src_val)?;
+    let raw = src_tree.token_bytes(tid);
+    if !ends_with_nl_byte(raw) {
+        return None;
+    }
+    if !has_comment(trail) {
+        if trail.last().is_some_and(|p| p.kind() == TrK::Newline) {
+            trail.pop();
+        }
+        return None;
+    }
+    let nl_pos = raw.iter().position(|&b| is_nl(b))?;
+    let first_nl = trail
+        .iter()
+        .position(|p| p.kind() == TrK::Newline)
+        .unwrap_or(trail.len());
+    if !raw[..nl_pos].contains(&b'#') && has_comment(&trail[..first_nl]) {
+        let mut inline_bytes = Vec::new();
+        for &p in &trail[..first_nl] {
+            inline_bytes.extend_from_slice(trail_tree.trivia_bytes(p));
+        }
+        let mut patched = Vec::with_capacity(raw.len() + inline_bytes.len() + 1);
+        patched.extend_from_slice(&raw[..nl_pos]);
+        if !inline_bytes.first().is_some_and(|&b| is_hws(b)) {
+            patched.push(b' ');
+        }
+        patched.extend_from_slice(&inline_bytes);
+        patched.extend_from_slice(&raw[nl_pos..]);
+        trail.drain(..(first_nl + 1).min(trail.len()));
+        return Some(patched);
+    }
+    let first_non_ws = trail
+        .iter()
+        .position(|p| !p.kind().is_horizontal_ws())
+        .unwrap_or(trail.len());
+    trail.drain(..first_non_ws);
+    None
 }
 
 pub(super) fn shift_yaml_subtree_indent(
-    ed: &mut BatchEditor<'_>,
+    ed: &mut Ed<'_>,
     subtree: NodeId,
     delta: isize,
     min_flow: usize,
     starts_at_line_start: bool,
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     if delta != 0 {
-        IndentedBlock::shift_indent_delta(ed, subtree, delta, min_flow, starts_at_line_start)?;
+        IB::shift_indent_delta(ed, subtree, delta, min_flow, starts_at_line_start)?;
         shift_multiline_scalars(ed, subtree, delta, min_flow)?;
     }
     Ok(())
 }
 
 pub(super) fn shift_multiline_scalars(
-    ed: &mut BatchEditor<'_>,
+    ed: &mut Ed<'_>,
     subtree: NodeId,
     delta: isize,
     min_col: usize,
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     if delta == 0 && min_col == 0 {
         return Ok(());
     }
     let mut updates = Vec::new();
     for (owner, tid) in collect_subtree_tokens(ed.tree(), subtree) {
-        if !ed.tree().token_has_flag(tid, token_flags::BLOCK_SCALAR) {
+        if !ed.tree().token_has_flag(tid, TF::BLOCK_SCALAR) {
             let raw = ed.tree().token_bytes(tid);
-            if (raw.contains(&b'\n') || raw.contains(&b'\r'))
+            if has_nl_byte(raw)
                 && let Some(shifted) = shift_interior_lines(raw, delta, Some(min_col))?
             {
                 updates.push((owner, tid, shifted));

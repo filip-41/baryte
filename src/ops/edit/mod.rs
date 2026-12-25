@@ -290,14 +290,33 @@ impl EditSession {
         )
     }
 
+    fn with_unshare_rollback<R>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<R, EditError>,
+    ) -> Result<R, EditError> {
+        let saved = self
+            .edit_anchors
+            .then(|| (self.tree.clone(), self.pending_unshared.len()));
+        let res = f(self);
+        if res.is_err()
+            && let Some((tree, len)) = saved
+        {
+            self.tree = tree;
+            self.pending_unshared.truncate(len);
+        }
+        res
+    }
+
     fn mutate_target<R>(
         &mut self,
         target: EditTarget<'_>,
         kind: MutationKind,
         op: impl FnOnce(&dyn CstEditDriver, &mut CstTree, ChildId) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
-        let cid = self.resolve_and_prepare(target, kind)?;
-        op(self.driver, &mut self.tree, cid)
+        self.with_unshare_rollback(|s| {
+            let cid = s.resolve_and_prepare(target, kind)?;
+            op(s.driver, &mut s.tree, cid)
+        })
     }
 
     /// Replaces the value at `target` with `value`, preserving surrounding whitespace and comments.
@@ -413,10 +432,12 @@ impl EditSession {
         dst_container: EditTarget<'_>,
         pos: Position,
     ) -> Result<(), EditError> {
-        let sc = self.resolve_and_prepare(src, MutationKind::DeleteEntry)?;
-        let dc = self.resolve_and_prepare(dst_container, MutationKind::ContainerMutate)?;
         let pol = self.comment_policy;
-        let outcome = self.driver.move_node(&mut self.tree, sc, dc, pos, pol)?;
+        let outcome = self.with_unshare_rollback(|s| {
+            let sc = s.resolve_and_prepare(src, MutationKind::DeleteEntry)?;
+            let dc = s.resolve_and_prepare(dst_container, MutationKind::ContainerMutate)?;
+            s.driver.move_node(&mut s.tree, sc, dc, pos, pol)
+        })?;
         self.record_delete_outcome(outcome, pol, true);
         Ok(())
     }
@@ -473,13 +494,13 @@ impl EditSession {
         let saved = (
             self.tree.clone(),
             self.pending_unshared.len(),
-            self.hoisted_detached.len(),
+            self.hoisted_detached.clone(),
         );
         let res = self.apply_batch_inner(ops);
         if res.is_err() {
-            (self.tree, ..) = (saved.0,);
+            self.tree = saved.0;
             self.pending_unshared.truncate(saved.1);
-            self.hoisted_detached.truncate(saved.2);
+            self.hoisted_detached = saved.2;
         }
         res
     }

@@ -1,12 +1,38 @@
 //! Dialect-neutral intermediate representation for vectorized queries, arena-indexed plan DAGs,
 //! and resumable `JqVm` bytecode.
 
+#[cfg(any(feature = "engine-peg", feature = "lang-peg"))]
 pub mod auto;
+#[cfg(any(
+    feature = "lang-jq",
+    feature = "lang-sql",
+    feature = "engine-vec",
+    feature = "ops-query"
+))]
 mod bytecode;
+#[cfg(any(
+    feature = "engine-vec",
+    feature = "lang-sql",
+    feature = "lang-jq",
+    feature = "ops-query"
+))]
 mod expr;
+#[cfg(any(feature = "engine-nav", feature = "lang-nav"))]
 pub mod nav;
+#[cfg(any(
+    feature = "engine-vec",
+    feature = "lang-sql",
+    feature = "lang-jq",
+    feature = "ops-query"
+))]
 mod plan;
 
+#[cfg(any(
+    feature = "lang-jq",
+    feature = "lang-sql",
+    feature = "engine-vec",
+    feature = "ops-query"
+))]
 pub use bytecode::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
     JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
@@ -14,10 +40,22 @@ pub use bytecode::{
 };
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
+#[cfg(any(
+    feature = "engine-vec",
+    feature = "lang-sql",
+    feature = "lang-jq",
+    feature = "ops-query"
+))]
 pub use expr::{
     BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, SubqueryExpr, SubqueryKind,
     SymId, UnaryOp, extract_scan_predicates, extract_scan_predicates_for,
 };
+#[cfg(any(
+    feature = "engine-vec",
+    feature = "lang-sql",
+    feature = "lang-jq",
+    feature = "ops-query"
+))]
 pub use plan::{
     AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,
     FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanNode, PlanOp,

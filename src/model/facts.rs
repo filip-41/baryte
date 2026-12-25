@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
@@ -174,16 +175,16 @@ impl NamespaceId {
     /// Packs this namespace ID into the 8-bit [`crate::model::node_ns`] slot (`255` = overflow).
     #[inline]
     #[must_use]
-    pub const fn compact_u8(self) -> u8 {
+    pub(crate) const fn compact_u8(self) -> u8 {
         if self.0 < 255 { self.0 as u8 } else { 255 }
     }
 }
 
 /// Canonical HTML / XHTML namespace URI.
-pub const HTML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/1999/xhtml";
+pub(crate) const HTML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/1999/xhtml";
 
 /// Canonical URI bound to the reserved `xml` prefix.
-pub const XML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
+pub(crate) const XML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
 
 /// Single prefix-to-URI namespace declaration inside an [`NsScope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,25 +280,8 @@ impl InternPool {
     }
 
     fn intern(&mut self, value: &[u8], base_id: u32) -> u32 {
-        if self.index.is_empty() {
-            for (i, &(lo, len)) in self.spans.iter().enumerate() {
-                if &self.bytes[lo as usize..lo as usize + len as usize] == value {
-                    return base_id + i as u32;
-                }
-            }
-        } else {
-            let mask = self.index.len() - 1;
-            let mut pos = (hash_bytes(value, self.seed) as usize) & mask;
-            loop {
-                let slot = self.index[pos];
-                if slot == INTERN_EMPTY {
-                    break;
-                }
-                if self.span_slice(slot as usize) == value {
-                    return base_id + slot;
-                }
-                pos = (pos + 1) & mask;
-            }
+        if let Some(id) = self.find(value, base_id) {
+            return id;
         }
         let lo = u32::try_from(self.bytes.len()).expect("namespace intern pool exceeds 4 GiB");
         let len = u32::try_from(value.len()).expect("namespace intern entry exceeds 4 GiB");
@@ -378,7 +362,7 @@ impl NamespaceTable {
 
     /// Creates an empty namespace table whose interning hash tables are keyed with `seed`.
     #[must_use]
-    pub const fn with_seed(seed: u64) -> Self {
+    pub(crate) const fn with_seed(seed: u64) -> Self {
         Self {
             prefixes: InternPool::with_seed(seed),
             uris: InternPool::with_seed(seed ^ URI_SEED_SALT),
@@ -400,7 +384,7 @@ impl NamespaceTable {
     }
 
     /// Interns a namespace prefix and returns its [`PrefixId`].
-    pub fn intern_prefix(&mut self, prefix: &[u8]) -> PrefixId {
+    pub(crate) fn intern_prefix(&mut self, prefix: &[u8]) -> PrefixId {
         match prefix {
             b"" => PrefixId::DEFAULT,
             b"xml" => PrefixId::XML,
@@ -410,7 +394,7 @@ impl NamespaceTable {
 
     /// Looks up a previously interned prefix without mutating the table.
     #[must_use]
-    pub fn find_prefix(&self, prefix: &[u8]) -> Option<PrefixId> {
+    pub(crate) fn find_prefix(&self, prefix: &[u8]) -> Option<PrefixId> {
         match prefix {
             b"" => Some(PrefixId::DEFAULT),
             b"xml" => Some(PrefixId::XML),
@@ -419,7 +403,7 @@ impl NamespaceTable {
     }
 
     /// Interns a namespace URI and returns its [`NamespaceId`].
-    pub fn intern_uri(&mut self, uri: &[u8]) -> NamespaceId {
+    pub(crate) fn intern_uri(&mut self, uri: &[u8]) -> NamespaceId {
         match uri {
             b"" => NamespaceId::EMPTY,
             u if u == HTML_NAMESPACE_URI => NamespaceId::HTML,
@@ -451,7 +435,13 @@ impl NamespaceTable {
     }
 
     /// Appends a preorder scope covering `[node, end)` and returns its scope index.
-    pub fn push_scope(&mut self, node: u32, end: u32, parent: u32, bindings: &[NsBinding]) -> u32 {
+    pub(crate) fn push_scope(
+        &mut self,
+        node: u32,
+        end: u32,
+        parent: u32,
+        bindings: &[NsBinding],
+    ) -> u32 {
         let bindings_lo = self.bindings.len() as u32;
         let len = bindings.len().min(u16::MAX as usize);
         self.bindings.extend_from_slice(&bindings[..len]);
@@ -467,7 +457,7 @@ impl NamespaceTable {
     }
 
     /// Recomputes [`NsScope::parent`] links for scopes sorted ascending by `node`.
-    pub fn recompute_parents(&mut self) {
+    pub(crate) fn recompute_parents(&mut self) {
         for k in 0..self.scopes.len() {
             let cur_node = self.scopes[k].node;
             let mut parent = if k > 0 {
@@ -525,7 +515,7 @@ impl NamespaceTable {
 
     /// Resolves `prefix_id` starting at `scope_id` in O(depth).
     #[must_use]
-    pub fn resolve_prefix(&self, scope_id: u32, prefix_id: PrefixId) -> Option<NamespaceId> {
+    pub(crate) fn resolve_prefix(&self, scope_id: u32, prefix_id: PrefixId) -> Option<NamespaceId> {
         match prefix_id {
             PrefixId::XML => Some(NamespaceId::XML),
             PrefixId::DEFAULT => self.resolve_default(scope_id),
@@ -536,7 +526,7 @@ impl NamespaceTable {
 
     /// Resolves the default namespace (`xmlns="..."`) starting at `scope_id` in O(depth).
     #[must_use]
-    pub fn resolve_default(&self, scope_id: u32) -> Option<NamespaceId> {
+    pub(crate) fn resolve_default(&self, scope_id: u32) -> Option<NamespaceId> {
         self.resolve_walk(scope_id, PrefixId::DEFAULT)
     }
 
@@ -558,7 +548,7 @@ impl NamespaceTable {
 
     /// Splits an XML qualified name (`prefix:local`) into `(prefix, local)`.
     #[must_use]
-    pub fn split_qname(name: &[u8]) -> (&[u8], &[u8]) {
+    pub(crate) fn split_qname(name: &[u8]) -> (&[u8], &[u8]) {
         name.iter()
             .position(|&b| b == b':')
             .map_or((b"", name), |p| (&name[..p], &name[p + 1..]))
@@ -566,7 +556,7 @@ impl NamespaceTable {
 
     /// Parses an `xmlns` or `xmlns:<prefix>` attribute name into its declared prefix.
     #[must_use]
-    pub fn xmlns_prefix(attr_name: &[u8]) -> Option<&[u8]> {
+    pub(crate) fn xmlns_prefix(attr_name: &[u8]) -> Option<&[u8]> {
         if attr_name == b"xmlns" {
             Some(b"")
         } else {
@@ -631,7 +621,7 @@ impl NsScopeTable {
     /// Wraps a finalized [`NamespaceTable`] as a read-only [`NsScopeTable`].
     #[inline]
     #[must_use]
-    pub const fn from_table(table: NamespaceTable) -> Self {
+    pub(crate) const fn from_table(table: NamespaceTable) -> Self {
         Self { table }
     }
 
@@ -652,9 +642,10 @@ impl NsScopeTable {
     }
 
     /// Returns the bindings declared directly on `elem_idx` (empty if `elem_idx` declares none).
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn declared_bindings(&self, elem_idx: u32) -> &[NsBinding] {
+    pub(crate) fn declared_bindings(&self, elem_idx: u32) -> &[NsBinding] {
         match self.table.scope_at(elem_idx) {
             Some(id)
                 if self
@@ -778,7 +769,7 @@ pub enum FactKind {
 impl FactKind {
     /// Corresponding [`FactMask`] bit for this fact.
     #[must_use]
-    pub const fn mask_bit(self) -> FactMask {
+    pub(crate) const fn mask_bit(self) -> FactMask {
         match self {
             Self::XmlDoctype(_) => FactMask::XML_DOCTYPE,
             Self::XmlCdata(_) => FactMask::XML_CDATA,
@@ -800,12 +791,49 @@ pub struct FactEntry {
     pub kind: FactKind,
 }
 
+#[derive(Debug, Clone, Eq)]
+enum FactsNamespaces {
+    Owned(NamespaceTable),
+    Shared(Arc<NsScopeTable>), // always non-empty
+}
+
+impl FactsNamespaces {
+    #[inline]
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Owned(ns) if ns.is_empty())
+    }
+    #[inline]
+    fn as_table(&self) -> &NamespaceTable {
+        match self {
+            Self::Owned(ns) => ns,
+            Self::Shared(arc) => &arc.table,
+        }
+    }
+    #[inline]
+    fn as_table_mut(&mut self) -> &mut NamespaceTable {
+        if let Self::Shared(arc) = self {
+            *self = Self::Owned(arc.table.clone());
+        }
+        match self {
+            Self::Owned(ns) => ns,
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+impl PartialEq for FactsNamespaces {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_table() == other.as_table()
+    }
+}
+
 /// Read-only semantic facts side-table paired optionally with [`crate::model::TreeTape`].
 #[derive(Debug, Clone, Eq)]
 pub struct TreeFacts {
     mask: FactMask,
     entries: Vec<FactEntry>,
-    namespaces: NamespaceTable,
+    namespaces: FactsNamespaces,
     arena: Vec<u8>,
     sorted: bool,
 }
@@ -851,11 +879,11 @@ impl TreeFacts {
 
     /// Creates an empty [`TreeFacts`] table whose namespace interning tables are keyed with `seed`.
     #[must_use]
-    pub const fn with_seed(seed: u64) -> Self {
+    pub(crate) const fn with_seed(seed: u64) -> Self {
         Self {
             mask: FactMask::NONE,
             entries: Vec::new(),
-            namespaces: NamespaceTable::with_seed(seed),
+            namespaces: FactsNamespaces::Owned(NamespaceTable::with_seed(seed)),
             arena: Vec::new(),
             sorted: true,
         }
@@ -878,15 +906,16 @@ impl TreeFacts {
         /// All recorded fact entries.
         fn entries -> &[FactEntry] = |s| &s.entries;
         /// Shared reference to the XML namespace table.
-        fn namespaces -> &NamespaceTable = |s| &s.namespaces;
+        fn namespaces -> &NamespaceTable = |s| s.namespaces.as_table();
         /// Owned byte arena for decoded attribute values and synthesized payloads.
         fn arena -> &[u8] = |s| &s.arena;
     );
 
     /// Returns facts present in `self` that `supported` cannot represent.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub const fn dropped_for(&self, supported: FactMask) -> FactMask {
+    pub(crate) const fn dropped_for(&self, supported: FactMask) -> FactMask {
         self.mask().difference(supported)
     }
 
@@ -894,12 +923,34 @@ impl TreeFacts {
     ///
     /// [`FactMask::XML_NAMESPACE`] is reported automatically once at least one scope is pushed.
     #[inline]
-    pub fn namespaces_mut(&mut self) -> &mut NamespaceTable {
-        &mut self.namespaces
+    pub(crate) fn namespaces_mut(&mut self) -> &mut NamespaceTable {
+        self.namespaces.as_table_mut()
+    }
+
+    /// Promotes the finalized namespace table into a shared `Arc<NsScopeTable>` without cloning,
+    /// returning `None` when no namespace scopes exist.
+    pub(crate) fn share_ns_scopes(&mut self) -> Option<Arc<NsScopeTable>> {
+        if self.namespaces.is_empty() {
+            return None;
+        }
+        match &mut self.namespaces {
+            FactsNamespaces::Shared(arc) => Some(Arc::clone(arc)),
+            slot @ FactsNamespaces::Owned(_) => {
+                let FactsNamespaces::Owned(table) = core::mem::replace(
+                    slot,
+                    FactsNamespaces::Owned(NamespaceTable::with_seed(DEFAULT_INTERN_SEED)),
+                ) else {
+                    unreachable!()
+                };
+                let arc = Arc::new(NsScopeTable::from_table(table));
+                *slot = FactsNamespaces::Shared(Arc::clone(&arc));
+                Some(arc)
+            }
+        }
     }
 
     /// Appends a preorder XML namespace scope and sets [`FactMask::XML_NAMESPACE`].
-    pub fn push_namespace_scope(
+    pub(crate) fn push_namespace_scope(
         &mut self,
         node: u32,
         end: u32,
@@ -907,7 +958,9 @@ impl TreeFacts {
         bindings: &[NsBinding],
     ) -> u32 {
         self.mask.insert(FactMask::XML_NAMESPACE);
-        self.namespaces.push_scope(node, end, parent, bindings)
+        self.namespaces
+            .as_table_mut()
+            .push_scope(node, end, parent, bindings)
     }
 
     /// Appends bytes into [`Self::arena`], returning `None` on `u32::MAX` overflow.
@@ -931,7 +984,7 @@ impl TreeFacts {
     }
 
     /// Stably sorts entries by [`FactEntry::node`] for O(log n) [`facts_for`](Self::facts_for).
-    pub fn finalize(&mut self) {
+    pub(crate) fn finalize(&mut self) {
         if !self.sorted {
             self.entries.sort_by_key(|e| e.node);
             self.sorted = true;

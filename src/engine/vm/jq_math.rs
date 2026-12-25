@@ -5,7 +5,7 @@
 use alloc::string::String;
 use alloc::vec;
 
-use super::jq_builtins::err_val;
+use super::jq::err_val;
 use super::store::VmStore;
 use super::value::{ArenaSlotKind, BigIntVal, ValueHandle, ValueTag};
 

@@ -2,8 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use alloc::collections::BTreeMap;
@@ -13,29 +12,65 @@ use crate::model::cst::driver::HoistedComment;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::cst::driver::Position;
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::layout::EditError;
+use crate::model::cst::layout::EditError as EE;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::cst::layout::QuoteStyle;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::cst::tree::node_flags;
-use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece};
-use crate::model::cst::trivia::{CommentPolicy, classify_item_leading};
+use crate::model::cst::tree::node_flags as NF;
+use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece};
+#[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
+use crate::model::cst::trivia::detect_indent;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::cst::trivia::{detect_indent, detect_newline_style_opt};
+use crate::model::cst::trivia::detect_newline_style_opt;
+use crate::model::cst::trivia::{CommentPolicy, classify_item_leading};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
-use crate::model::cst::{SyntaxKind, TokenKind};
+use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 use crate::model::hex_nibble;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::{NodeKind, NodeRole};
+use crate::model::{NodeKind as NK, NodeRole as NR};
 
-/// Byte length of the line break (`\r\n` -> 2, `\n`/`\r` -> 1) at `src[i]`.
-#[inline]
-pub(crate) fn eol_len(src: &[u8], i: usize) -> usize {
-    1 + usize::from(src[i] == b'\r' && src.get(i + 1) == Some(&b'\n'))
+macro_rules! crate_helpers {
+    ($($(#[$m:meta])* fn $name:ident($($a:ident : $t:ty),* $(,)?) $(-> $r:ty)? = $b:expr;)*) => {$(
+        $(#[$m])* pub(crate) fn $name($($a: $t),*) $(-> $r)? { $b }
+    )*};
 }
+
+crate_helpers!(
+    /// Byte length of the line break (`\r\n` -> 2, `\n`/`\r` -> 1) at `src[i]`.
+    #[inline] fn eol_len(src: &[u8], i: usize) -> usize = 1 + usize::from(src[i] == b'\r' && src.get(i + 1) == Some(&b'\n'));
+    /// Length of `pieces` with any trailing horizontal-whitespace trivia omitted.
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[inline] fn strip_trailing_hws_len(pieces: &[TriviaPiece]) -> usize = { let mut e = pieces.len(); while e > 0 && pieces[e - 1].kind().is_horizontal_ws() { e -= 1; } e };
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[inline] fn pop_trailing_hws(pieces: &mut Vec<TriviaPiece>) = pieces.truncate(strip_trailing_hws_len(pieces));
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn clone_trivia(ed: &mut BatchEditor<'_>, src: &CstTree, pieces: &[TriviaPiece]) -> Result<Vec<TriviaPiece>, EE> = pieces.iter().map(|&p| Ok(ed.make_synth_trivia(p.kind(), src.trivia_bytes(p))?)).collect();
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn clone_trivia_self(ed: &mut BatchEditor<'_>, pieces: &[TriviaPiece]) -> Result<Vec<TriviaPiece>, EE> = pieces.iter().map(|&p| { let b = ed.tree().trivia_bytes(p).to_vec(); Ok(ed.make_synth_trivia(p.kind(), &b)?) }).collect();
+    #[cfg(feature = "fmt-json")]
+    fn pre_comma_last_token(tree: &CstTree, entry_nid: NodeId, skip_tok: Option<TokenId>) -> Option<TokenId> = edge_non_skip_token(tree, entry_nid, skip_tok, true);
+    fn apply_hoisted_comment(ed: &mut BatchEditor<'_>, hoisted: Option<&HoistedComment>) = if let Some(h) = hoisted { let mut c = h.pieces.clone(); c.extend_from_slice(ed.tree().leading_trivia(h.token)); ed.set_lead(h.owner, h.token, c); };
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn detect_newline_with_ancestors(tree: &CstTree, cur: NodeId) -> &'static [u8] = { let mut c = cur; while !c.is_none() { if let Some(nl) = detect_newline_style_opt(tree, c) { return nl; } c = tree.parent_of(c); } b"\n" };
+    #[inline] fn next_tape_sibling(tape: &TreeTape<'_>, idx: usize) -> usize = match tape.nodes().get(idx) { Some(n) if n.is_container() => idx + n.n() as usize, _ => idx + 1 };
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[inline] fn has_nl(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind() == TrK::Newline);
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    #[inline] fn has_comment(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind().is_comment());
+    #[cfg(feature = "fmt-yaml")]
+    #[inline] fn ends_with_nl_byte(bytes: &[u8]) -> bool = matches!(bytes.last(), Some(b'\n' | b'\r'));
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn node_outer_trivia(tree: &CstTree, nid: NodeId) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) = (tree.first_token(nid).map(|t| tree.leading_trivia(t).to_vec()).unwrap_or_default(), tree.last_token(nid).map(|t| tree.trailing_trivia(t).to_vec()).unwrap_or_default());
+    #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
+    #[inline] fn make_indent_step(indent: usize, tab: bool) -> Vec<u8> = if tab { b"\t".to_vec() } else { vec![b' '; indent.max(1)] };
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+    #[inline] fn validate_comment_ctrl(body: &str) -> Result<(), EE> = if body.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) { Err(EE::UnspellableValue) } else { Ok(()) };
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+    #[inline] fn record_token_comments_to_facts(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, tape_idx: u32) = if tree.token(tid).is_some_and(|t| t.has_comment()) { record_token_comments_to_facts_cold(tree, facts, tid, tape_idx); };
+);
 
 /// Formats `value` preserving hex (and optionally octal) radix/case style from `existing`.
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
@@ -60,8 +95,7 @@ pub(crate) fn format_int_with_radix(
             .or_else(|| allow_upper_x.then(|| body.strip_prefix(b"0X")).flatten())
         {
             let pfx = if body.starts_with(b"0X") { "0X" } else { "0x" };
-            let upper = hex.iter().any(|b| matches!(b, b'A'..=b'F'));
-            return if upper {
+            return if hex.iter().any(|b| matches!(b, b'A'..=b'F')) {
                 alloc::format!("{pfx}{value:X}")
             } else {
                 alloc::format!("{pfx}{value:x}")
@@ -98,7 +132,7 @@ pub(crate) fn splice_reordered_slots(
     container: NodeId,
     slots: &[usize],
     reordered: &[NodeId],
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     let mut kids = ed.tree().children_of(container).to_vec();
     for (&slot, &nid) in slots.iter().zip(reordered) {
         kids[slot] = ChildId::node(nid)?;
@@ -108,45 +142,15 @@ pub(crate) fn splice_reordered_slots(
     Ok(())
 }
 
-/// Length of `pieces` with any trailing horizontal-whitespace trivia omitted.
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn strip_trailing_hws_len(pieces: &[TriviaPiece]) -> usize {
-    let mut end = pieces.len();
-    while end > 0 && pieces[end - 1].kind().is_horizontal_ws() {
-        end -= 1;
-    }
-    end
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn pop_trailing_hws(pieces: &mut Vec<TriviaPiece>) {
-    pieces.truncate(strip_trailing_hws_len(pieces));
-}
-
-#[cfg(feature = "fmt-xml")]
-pub(crate) fn clone_trivia_self(
-    ed: &mut BatchEditor<'_>,
-    pieces: &[TriviaPiece],
-) -> Result<Vec<TriviaPiece>, EditError> {
-    let mut out = Vec::with_capacity(pieces.len());
-    for &p in pieces {
-        let bytes = ed.tree().trivia_bytes(p).to_vec();
-        out.push(ed.make_synth_trivia(p.kind(), &bytes)?);
-    }
-    Ok(out)
-}
-
 /// Converts an unsigned base-`base` (`8` or `16`) ASCII digit slice into decimal ASCII bytes.
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
-pub(crate) fn radix_to_decimal(src: &[u8], base: u32, out: &mut Vec<u8>) -> Result<(), EditError> {
+pub(crate) fn radix_to_decimal(src: &[u8], base: u32, out: &mut Vec<u8>) -> Result<(), EE> {
     const LIMB_BASE: u64 = 1_000_000_000;
     let mut limbs = vec![0u32];
     for &b in src {
         let d = hex_nibble(b);
         if u32::from(d) >= base {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         let mut carry = u64::from(d);
         for limb in &mut limbs {
@@ -190,8 +194,8 @@ pub(crate) fn shift_interior_lines(
     raw: &[u8],
     delta: isize,
     clamp_min: Option<usize>,
-) -> Result<Option<Vec<u8>>, EditError> {
-    let find_eol = |s: &[u8]| -> Option<(usize, usize)> {
+) -> Result<Option<Vec<u8>>, EE> {
+    let find_eol = |s: &[u8]| {
         let rel = s.iter().position(|&b| matches!(b, b'\n' | b'\r'))?;
         Some((rel, rel + eol_len(s, rel)))
     };
@@ -203,16 +207,16 @@ pub(crate) fn shift_interior_lines(
     let (mut changed, mut pos) = (false, first_end);
     while pos < raw.len() {
         let (body_len, step) = find_eol(&raw[pos..]).unwrap_or((raw.len() - pos, raw.len() - pos));
-        let line = &raw[pos..pos + step];
-        let body = &line[..body_len];
+        let (line, body) = (&raw[pos..pos + step], &raw[pos..pos + body_len]);
         let lead_spaces = body.iter().take_while(|&&b| b == b' ').count();
         if lead_spaces == body.len() {
             out.extend_from_slice(line);
         } else {
             let shifted = match clamp_min {
                 Some(min_col) => (lead_spaces as isize + delta).max(min_col as isize) as usize,
-                None => usize::try_from(lead_spaces as isize + delta)
-                    .map_err(|_| EditError::LayoutConflict)?,
+                None => {
+                    usize::try_from(lead_spaces as isize + delta).map_err(|_| EE::LayoutConflict)?
+                }
             };
             changed |= shifted != lead_spaces;
             out.resize(out.len() + shifted, b' ');
@@ -265,14 +269,14 @@ pub(crate) fn canonical_decimal(raw: &[u8]) -> Option<(bool, Vec<u8>, i128)> {
 }
 
 /// Validates that `new_order` is a permutation of `0..len`.
-pub(crate) fn validate_permutation(len: usize, new_order: &[usize]) -> Result<(), EditError> {
+pub(crate) fn validate_permutation(len: usize, new_order: &[usize]) -> Result<(), EE> {
     if new_order.len() != len {
-        return Err(EditError::InvalidTarget);
+        return Err(EE::InvalidTarget);
     }
     let mut seen = vec![false; len];
     for &ord in new_order {
         if ord >= len || core::mem::replace(&mut seen[ord], true) {
-            return Err(EditError::InvalidTarget);
+            return Err(EE::InvalidTarget);
         }
     }
     Ok(())
@@ -286,17 +290,17 @@ pub(crate) fn resolve_position_in_slots(
     first_slot: usize,
     end_slot: usize,
     pos: Position,
-    resolve_anchor: impl FnOnce(&CstTree, ChildId) -> Result<usize, EditError>,
-) -> Result<usize, EditError> {
+    resolve_anchor: impl FnOnce(&CstTree, ChildId) -> Result<usize, EE>,
+) -> Result<usize, EE> {
     match pos {
         Position::First => Ok(first_slot),
         Position::Last => Ok(end_slot),
         Position::At(i) if i < slots.len() => Ok(slots[i]),
         Position::At(i) if i == slots.len() => Ok(end_slot),
-        Position::At(_) => Err(EditError::NotFound),
+        Position::At(_) => Err(EE::NotFound),
         Position::Before(a) | Position::After(a) => {
             if !tree.is_child_reachable_from_root(a) {
-                return Err(EditError::NotFound);
+                return Err(EE::NotFound);
             }
             Ok(resolve_anchor(tree, a)? + usize::from(matches!(pos, Position::After(_))))
         }
@@ -310,12 +314,12 @@ pub(crate) fn replace_single_token(
     owner: NodeId,
     slot: usize,
     tid: TokenId,
-    kind: TokenKind,
+    kind: TK,
     flags: u8,
     bytes: Vec<u8>,
     trailing_override: Option<Vec<TriviaPiece>>,
-) -> Result<(), EditError> {
-    let old = *ed.tree().token(tid).ok_or(EditError::InvalidTarget)?;
+) -> Result<(), EE> {
+    let old = *ed.tree().token(tid).ok_or(EE::InvalidTarget)?;
     if kind == old.token_kind() && flags == old.flags {
         ed.replace_token_bytes_in(owner, tid, bytes);
         if let Some(tr) = trailing_override {
@@ -324,22 +328,10 @@ pub(crate) fn replace_single_token(
     } else {
         let l = ed.tree().leading_trivia(tid).to_vec();
         let t = trailing_override.unwrap_or_else(|| ed.tree().trailing_trivia(tid).to_vec());
-        let repl = ed.alloc_synth_token(kind, flags, &bytes, &l, &t)?;
-        ed.replace_subtree(owner, slot, ChildId::token(repl)?);
+        let repl = ed.synth_tok(kind, flags, &bytes, &l, &t)?;
+        ed.replace_subtree(owner, slot, repl);
     }
     Ok(())
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn pre_comma_last_token(
-    tree: &CstTree,
-    entry_nid: NodeId,
-    skip_tok: Option<TokenId>,
-) -> Option<TokenId> {
-    if skip_tok.is_none() {
-        return tree.last_token(entry_nid);
-    }
-    edge_non_skip_token(tree, entry_nid, skip_tok, true)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -349,6 +341,13 @@ fn edge_non_skip_token(
     skip_tok: Option<TokenId>,
     from_right: bool,
 ) -> Option<TokenId> {
+    if skip_tok.is_none() {
+        return if from_right {
+            tree.last_token(root)
+        } else {
+            tree.first_token(root)
+        };
+    }
     let mut stack = vec![ChildId::node(root).ok()?];
     while let Some(cur) = stack.pop() {
         if let Some(tid) = cur.as_token() {
@@ -368,15 +367,30 @@ fn edge_non_skip_token(
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn clone_trivia(
+fn copy_or_override_trivia(
     ed: &mut BatchEditor<'_>,
-    src: &CstTree,
-    pieces: &[TriviaPiece],
-) -> Result<Vec<TriviaPiece>, EditError> {
-    pieces
-        .iter()
-        .map(|&p| Ok(ed.make_synth_trivia(p.kind(), src.trivia_bytes(p))?))
-        .collect()
+    external_src: Option<&CstTree>,
+    tid: TokenId,
+    trailing: bool,
+    override_with: Option<&[TriviaPiece]>,
+) -> Result<Vec<TriviaPiece>, EE> {
+    if let Some(ov) = override_with {
+        return Ok(ov.to_vec());
+    }
+    fn slice(t: &CstTree, tid: TokenId, trailing: bool) -> &[TriviaPiece] {
+        if trailing {
+            t.trailing_trivia(tid)
+        } else {
+            t.leading_trivia(tid)
+        }
+    }
+    match external_src {
+        Some(src) => clone_trivia(ed, src, slice(src, tid, trailing)),
+        None => {
+            let pieces = slice(ed.tree(), tid, trailing).to_vec();
+            clone_trivia_self(ed, &pieces)
+        }
+    }
 }
 
 /// Iteratively clones a CST subtree, replacing outer trivia and optionally omitting `skip_tok`.
@@ -388,81 +402,59 @@ pub(crate) fn clone_subtree(
     skip_tok: Option<TokenId>,
     outer_lead: &[TriviaPiece],
     outer_trail: &[TriviaPiece],
-) -> Result<NodeId, EditError> {
+) -> Result<NodeId, EE> {
     let (first_tok, last_tok) = {
         let s = external_src.unwrap_or_else(|| ed.tree());
         (
-            if skip_tok.is_none() {
-                s.first_token(root)
-            } else {
-                edge_non_skip_token(s, root, skip_tok, false)
-            },
-            pre_comma_last_token(s, root, skip_tok),
+            edge_non_skip_token(s, root, skip_tok, false),
+            edge_non_skip_token(s, root, skip_tok, true),
         )
     };
     let mut stack = vec![(root, 0usize, Vec::<ChildId>::new())];
     while let Some((src_nid, next, built)) = stack.last_mut() {
-        let child = external_src
+        if let Some(c) = external_src
             .unwrap_or_else(|| ed.tree())
             .children_of(*src_nid)
             .get(*next)
-            .copied();
-        if let Some(c) = child {
+            .copied()
+        {
             *next += 1;
             if let Some(tid) = c.as_token() {
                 if Some(tid) == skip_tok {
                     continue;
                 }
-                let (is_first, is_last) = (Some(tid) == first_tok, Some(tid) == last_tok);
-                let (kind, flags, bytes, lr, tr) = {
+                let (kind, flags, bytes) = {
                     let s = external_src.unwrap_or_else(|| ed.tree());
-                    let tok = s.token(tid).ok_or(EditError::InvalidTarget)?;
-                    let cp = |skip: bool, ps: &[TriviaPiece]| -> Vec<(TriviaKind, Vec<u8>)> {
-                        if skip {
-                            Vec::new()
-                        } else {
-                            ps.iter()
-                                .map(|&p| (p.kind(), s.trivia_bytes(p).to_vec()))
-                                .collect()
-                        }
-                    };
-                    (
-                        tok.token_kind(),
-                        tok.flags,
-                        s.token_bytes(tid).to_vec(),
-                        cp(is_first, s.leading_trivia(tid)),
-                        cp(is_last, s.trailing_trivia(tid)),
-                    )
+                    let tok = s.token(tid).ok_or(EE::InvalidTarget)?;
+                    (tok.token_kind(), tok.flags, s.token_bytes(tid).to_vec())
                 };
-                let lead = if is_first {
-                    outer_lead.to_vec()
-                } else {
-                    lr.iter()
-                        .map(|(k, b)| Ok(ed.make_synth_trivia(*k, b)?))
-                        .collect::<Result<Vec<_>, EditError>>()?
-                };
-                let trail = if is_last {
-                    outer_trail.to_vec()
-                } else {
-                    tr.iter()
-                        .map(|(k, b)| Ok(ed.make_synth_trivia(*k, b)?))
-                        .collect::<Result<Vec<_>, EditError>>()?
-                };
-                built.push(ChildId::token(
-                    ed.alloc_synth_token(kind, flags, &bytes, &lead, &trail)?,
-                )?);
+                let lead = copy_or_override_trivia(
+                    ed,
+                    external_src,
+                    tid,
+                    false,
+                    (Some(tid) == first_tok).then_some(outer_lead),
+                )?;
+                let trail = copy_or_override_trivia(
+                    ed,
+                    external_src,
+                    tid,
+                    true,
+                    (Some(tid) == last_tok).then_some(outer_trail),
+                )?;
+                built.push(ed.synth_tok(kind, flags, &bytes, &lead, &trail)?);
             } else if let Some(cnid) = c.as_node() {
                 stack.push((cnid, 0, Vec::new()));
             }
         } else {
-            let (done, _, done_kids) = stack.pop().ok_or(EditError::InvalidTarget)?;
+            let (done, _, done_kids) = stack.pop().ok_or(EE::InvalidTarget)?;
             let sn = *external_src
                 .unwrap_or_else(|| ed.tree())
                 .node(done)
-                .ok_or(EditError::InvalidTarget)?;
+                .ok_or(EE::InvalidTarget)?;
             let nid = ed.alloc_synth_node(
                 sn.syntax_kind(),
-                sn.flags & !(node_flags::DIRTY | node_flags::SUBTREE_DIRTY),
+                sn.flags & !(NF::DIRTY | NF::SUBTREE_DIRTY),
                 sn.meta,
                 &done_kids,
             )?;
@@ -473,7 +465,7 @@ pub(crate) fn clone_subtree(
             }
         }
     }
-    Err(EditError::InvalidTarget)
+    Err(EE::InvalidTarget)
 }
 
 pub(crate) fn compute_hoisted_comment(
@@ -499,35 +491,25 @@ pub(crate) fn compute_hoisted_comment(
     })
 }
 
-pub(crate) fn apply_hoisted_comment(ed: &mut BatchEditor<'_>, hoisted: Option<&HoistedComment>) {
-    if let Some(h) = hoisted {
-        let mut combined = h.pieces.clone();
-        combined.extend_from_slice(ed.tree().leading_trivia(h.token));
-        ed.set_lead(h.owner, h.token, combined);
-    }
-}
-
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 pub(crate) fn resolve_value_node(
     tree: &CstTree,
     cid: ChildId,
     entry_val: impl FnOnce(&CstTree, NodeId) -> Option<NodeId>,
-) -> Result<NodeId, EditError> {
-    let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
-    let kind = tree.kind_of(nid).ok_or(EditError::InvalidTarget)?;
+) -> Result<NodeId, EE> {
+    let nid = cid.as_node().ok_or(EE::InvalidTarget)?;
+    let kind = tree.kind_of(nid).ok_or(EE::InvalidTarget)?;
     if kind.is_entry_or_item() {
-        return entry_val(tree, nid).ok_or(EditError::InvalidTarget);
+        return entry_val(tree, nid).ok_or(EE::InvalidTarget);
     }
-    if !(kind.is_collection() || matches!(kind, SyntaxKind::SCALAR | SyntaxKind::YAML_ALIAS)) {
-        return Err(EditError::InvalidTarget);
+    if !(kind.is_collection() || matches!(kind, SK::SCALAR | SK::YAML_ALIAS)) {
+        return Err(EE::InvalidTarget);
     }
     let parent = tree.parent_of(nid);
-    if tree
-        .kind_of(parent)
-        .is_some_and(SyntaxKind::is_entry_or_item)
+    if tree.kind_of(parent).is_some_and(SK::is_entry_or_item)
         && entry_val(tree, parent) != Some(nid)
     {
-        return Err(EditError::InvalidTarget);
+        return Err(EE::InvalidTarget);
     }
     Ok(nid)
 }
@@ -536,34 +518,35 @@ pub(crate) fn resolve_value_node(
 pub(crate) fn resolve_entry_in_container(
     tree: &CstTree,
     cid: ChildId,
-) -> Result<(NodeId, usize, NodeId), EditError> {
+) -> Result<(NodeId, usize, NodeId), EE> {
     let entry_nid = if let Some(nid) = cid.as_node() {
-        let k = tree.kind_of(nid).ok_or(EditError::InvalidTarget)?;
-        if k.is_entry_or_item() {
+        if tree
+            .kind_of(nid)
+            .ok_or(EE::InvalidTarget)?
+            .is_entry_or_item()
+        {
             nid
         } else {
             let p = tree.parent_of(nid);
             tree.kind_of(p)
-                .is_some_and(SyntaxKind::is_entry_or_item)
+                .is_some_and(SK::is_entry_or_item)
                 .then_some(p)
-                .ok_or(EditError::InvalidTarget)?
+                .ok_or(EE::InvalidTarget)?
         }
     } else if let Some(tid) = cid.as_token() {
-        let mut cur = tree
-            .find_token_parent(tid)
-            .ok_or(EditError::InvalidTarget)?;
+        let mut cur = tree.find_token_parent(tid).ok_or(EE::InvalidTarget)?;
         loop {
-            let k = tree.kind_of(cur).ok_or(EditError::InvalidTarget)?;
+            let k = tree.kind_of(cur).ok_or(EE::InvalidTarget)?;
             if k.is_entry_or_item() {
                 break cur;
             }
             if k.is_collection() {
-                return Err(EditError::InvalidTarget);
+                return Err(EE::InvalidTarget);
             }
             cur = tree.parent_of(cur);
         }
     } else {
-        return Err(EditError::InvalidTarget);
+        return Err(EE::InvalidTarget);
     };
     let (container, idx) = node_parent_and_slot(tree, entry_nid)?;
     Ok((container, idx, entry_nid))
@@ -575,19 +558,19 @@ pub(crate) fn format_quoted_string(s: &str, quote: QuoteStyle, out: &mut Vec<u8>
     let q = quote.byte();
     out.push(q);
     for &b in s.as_bytes() {
-        let esc: Option<&[u8]> = match b {
-            b'"' if q == b'"' => Some(b"\\\""),
-            b'\'' if q == b'\'' => Some(b"\\'"),
-            b'\\' => Some(b"\\\\"),
-            0x08 => Some(b"\\b"),
-            0x0C => Some(b"\\f"),
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
-            b'\t' => Some(b"\\t"),
-            _ => None,
+        let esc = match b {
+            b'"' if q == b'"' => b'"',
+            b'\'' if q == b'\'' => b'\'',
+            b'\\' => b'\\',
+            0x08 => b'b',
+            0x0C => b'f',
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            _ => 0,
         };
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
+        if esc != 0 {
+            out.extend_from_slice(&[b'\\', esc]);
         } else if b < 0x20 || b == 0x7F {
             out.extend_from_slice(&[
                 b'\\',
@@ -604,35 +587,19 @@ pub(crate) fn format_quoted_string(s: &str, quote: QuoteStyle, out: &mut Vec<u8>
     out.push(q);
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn detect_newline_with_ancestors(tree: &CstTree, mut cur: NodeId) -> &'static [u8] {
-    while !cur.is_none() {
-        if let Some(nl) = detect_newline_style_opt(tree, cur) {
-            return nl;
-        }
-        cur = tree.parent_of(cur);
-    }
-    b"\n"
-}
-
 pub(crate) fn push_indent_trivia(
     ed: &mut BatchEditor<'_>,
     indent: &[u8],
     out: &mut Vec<TriviaPiece>,
-) -> Result<(), EditError> {
+) -> Result<(), EE> {
     let mut i = 0;
     while i < indent.len() {
-        let is_tab = indent[i] == b'\t';
-        let start = i;
+        let (is_tab, start) = (indent[i] == b'\t', i);
         while i < indent.len() && (indent[i] == b'\t') == is_tab {
             i += 1;
         }
         out.push(ed.make_synth_trivia(
-            if is_tab {
-                TriviaKind::Tab
-            } else {
-                TriviaKind::Space
-            },
+            if is_tab { TrK::Tab } else { TrK::Space },
             &indent[start..i],
         )?);
     }
@@ -666,63 +633,19 @@ pub(crate) fn find_next_token_in_doc(
     }
 }
 
-#[inline]
-pub(crate) fn next_tape_sibling(tape: &TreeTape<'_>, idx: usize) -> usize {
-    match tape.nodes().get(idx) {
-        Some(n) if n.is_container() => idx + n.n() as usize,
-        _ => idx + 1,
-    }
-}
-
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn has_nl(trivia: &[TriviaPiece]) -> bool {
-    trivia.iter().any(|p| p.kind() == TriviaKind::Newline)
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn has_comment(trivia: &[TriviaPiece]) -> bool {
-    trivia.iter().any(|p| p.kind().is_comment())
-}
-
-#[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn ends_with_nl_byte(bytes: &[u8]) -> bool {
-    matches!(bytes.last(), Some(b'\n' | b'\r'))
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn node_parent_and_slot(
-    tree: &CstTree,
-    nid: NodeId,
-) -> Result<(NodeId, usize), EditError> {
+pub(crate) fn node_parent_and_slot(tree: &CstTree, nid: NodeId) -> Result<(NodeId, usize), EE> {
     let parent = tree.parent_of(nid);
     if parent.is_none() {
-        return Err(EditError::InvalidTarget);
+        return Err(EE::InvalidTarget);
     }
     let cid = ChildId::node(nid)?;
     let slot = tree
         .children_of(parent)
         .iter()
         .position(|&c| c == cid)
-        .ok_or(EditError::NotFound)?;
+        .ok_or(EE::NotFound)?;
     Ok((parent, slot))
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn node_outer_trivia(
-    tree: &CstTree,
-    nid: NodeId,
-) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) {
-    (
-        tree.first_token(nid)
-            .map(|t| tree.leading_trivia(t).to_vec())
-            .unwrap_or_default(),
-        tree.last_token(nid)
-            .map(|t| tree.trailing_trivia(t).to_vec())
-            .unwrap_or_default(),
-    )
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -732,7 +655,7 @@ pub(crate) fn ensure_trailing_nl(
     tok: TokenId,
     nl: &[u8],
     strip_hws: bool,
-) -> Result<bool, EditError> {
+) -> Result<bool, EE> {
     if has_nl(ed.tree().trailing_trivia(tok)) {
         return Ok(false);
     }
@@ -743,16 +666,6 @@ pub(crate) fn ensure_trailing_nl(
     tr.push(ed.nl(nl)?);
     ed.set_trail(owner, tok, tr);
     Ok(true)
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
-#[inline]
-pub(crate) fn make_indent_step(indent: usize, tab: bool) -> Vec<u8> {
-    if tab {
-        b"\t".to_vec()
-    } else {
-        vec![b' '; indent.max(1)]
-    }
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
@@ -779,31 +692,6 @@ pub(crate) fn detect_indent_step_in(
         node = tree.parent_of(node);
     }
     b"  ".to_vec()
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
-#[inline]
-pub(crate) fn validate_comment_ctrl(body: &str) -> Result<(), EditError> {
-    if body
-        .bytes()
-        .any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n'))
-    {
-        return Err(EditError::UnspellableValue);
-    }
-    Ok(())
-}
-
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
-#[inline]
-pub(crate) fn record_token_comments_to_facts(
-    tree: &CstTree,
-    facts: &mut TreeFacts,
-    tid: TokenId,
-    tape_idx: u32,
-) {
-    if tree.token(tid).is_some_and(|t| t.has_comment()) {
-        record_token_comments_to_facts_cold(tree, facts, tid, tape_idx);
-    }
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
@@ -835,7 +723,7 @@ fn record_token_comments_to_facts_cold(
 
 /// Iteratively serializes any projected [`TreeTape`] (JSON, YAML, or XML) into strict JSON bytes.
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EditError> {
+pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EE> {
     let nodes = tape.nodes();
     let Some(&root) = nodes.first() else {
         return Ok(());
@@ -850,8 +738,7 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
     }
     fn push_list<'a>(stack: &mut Vec<Act<'a>>, items: Vec<Act<'a>>) {
         if items.len() == 1 {
-            stack.extend(items);
-            return;
+            return stack.extend(items);
         }
         stack.push(Act::Lit(b"]"));
         for (i, act) in items.into_iter().enumerate().rev() {
@@ -863,42 +750,50 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
         stack.push(Act::Lit(b"["));
     }
     let mut stack: Vec<Act<'_>> = Vec::with_capacity(32);
-    if matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
-        let root_elem = if root.kind() == Some(NodeKind::Element) {
+    if matches!(root.kind(), Some(NK::Document | NK::Element)) {
+        let root_elem = if root.kind() == Some(NK::Element) {
             0
         } else {
-            let (end, mut cur, mut found) = (root.n() as usize, 1usize, None);
-            while cur < end && cur < nodes.len() {
-                let n = nodes[cur];
-                if n.kind() == Some(NodeKind::Element) {
-                    found = Some(cur);
-                    break;
+            let (end, mut cur) = ((root.n() as usize).min(nodes.len()), 1usize);
+            loop {
+                let &n = nodes
+                    .get(cur)
+                    .filter(|_| cur < end)
+                    .ok_or(EE::InvalidTarget)?;
+                if n.kind() == Some(NK::Element) {
+                    break cur;
                 }
-                cur = if n.kind() == Some(NodeKind::String) && n.role() == Some(NodeRole::Key) {
+                cur = if n.kind() == Some(NK::String) && n.role() == Some(NR::Key) {
                     cur + 2
                 } else {
                     next_tape_sibling(tape, cur)
                 };
             }
-            found.ok_or(EditError::InvalidTarget)?
         };
         let name = tape
-            .raw_bytes(*nodes.get(root_elem + 1).ok_or(EditError::InvalidTarget)?)
-            .ok_or(EditError::InvalidTarget)?;
+            .raw_bytes(*nodes.get(root_elem + 1).ok_or(EE::InvalidTarget)?)
+            .ok_or(EE::InvalidTarget)?;
         out.push(b'{');
         stack.extend([Act::Lit(b"}"), Act::Elem(root_elem), Act::Key(name)]);
     } else {
         stack.push(Act::Val(0));
     }
-    let mut buf = Vec::new();
-    let quote = |bytes: &[u8], out: &mut Vec<u8>| -> Result<(), EditError> {
-        let s = core::str::from_utf8(bytes).map_err(|_| EditError::SyntaxError)?;
-        format_quoted_string(s, QuoteStyle::Double, out);
+    let (mut buf, kw_lit) = (Vec::new(), |k: NK| match k {
+        NK::True => b"true".as_slice(),
+        NK::False => b"false",
+        _ => b"null",
+    });
+    let quote = |bytes: &[u8], out: &mut Vec<u8>| -> Result<(), EE> {
+        format_quoted_string(
+            core::str::from_utf8(bytes).map_err(|_| EE::SyntaxError)?,
+            QuoteStyle::Double,
+            out,
+        );
         Ok(())
     };
-    let mut emit_decoded_str = |n, out: &mut Vec<u8>| -> Result<(), EditError> {
+    let mut emit_decoded_str = |n, out: &mut Vec<u8>| -> Result<(), EE> {
         if !matches!(tape.decode_string(n, &mut buf), Some(Ok(()))) {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         quote(&buf, out)
     };
@@ -916,16 +811,18 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
                     out.extend_from_slice(b", ");
                 }
                 let val_idx = if obj {
-                    let kn = *nodes.get(cur).ok_or(EditError::InvalidTarget)?;
+                    let kn = *nodes.get(cur).ok_or(EE::InvalidTarget)?;
                     match kn.kind() {
-                        Some(NodeKind::String) => emit_decoded_str(kn, out)?,
-                        Some(NodeKind::Number) => {
-                            quote(tape.raw_bytes(kn).ok_or(EditError::InvalidTarget)?, out)?
+                        Some(NK::String) => emit_decoded_str(kn, out)?,
+                        Some(NK::Number) => {
+                            quote(tape.raw_bytes(kn).ok_or(EE::InvalidTarget)?, out)?
                         }
-                        Some(NodeKind::True) => out.extend_from_slice(b"\"true\""),
-                        Some(NodeKind::False) => out.extend_from_slice(b"\"false\""),
-                        Some(NodeKind::Null) => out.extend_from_slice(b"\"null\""),
-                        _ => return Err(EditError::UnspellableValue),
+                        Some(k @ (NK::True | NK::False | NK::Null)) => {
+                            out.push(b'"');
+                            out.extend_from_slice(kw_lit(k));
+                            out.push(b'"');
+                        }
+                        _ => return Err(EE::UnspellableValue),
                     }
                     out.extend_from_slice(b": ");
                     cur + 1
@@ -941,37 +838,31 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
                 stack.push(Act::Val(val_idx));
             }
             Act::Val(idx) => {
-                let node = *nodes.get(idx).ok_or(EditError::InvalidTarget)?;
-                match node.kind().ok_or(EditError::InvalidTarget)? {
-                    NodeKind::Null => out.extend_from_slice(b"null"),
-                    NodeKind::True => out.extend_from_slice(b"true"),
-                    NodeKind::False => out.extend_from_slice(b"false"),
-                    NodeKind::Number => {
-                        out.extend_from_slice(tape.raw_bytes(node).ok_or(EditError::InvalidTarget)?)
+                let node = *nodes.get(idx).ok_or(EE::InvalidTarget)?;
+                match node.kind().ok_or(EE::InvalidTarget)? {
+                    k @ (NK::Null | NK::True | NK::False) => out.extend_from_slice(kw_lit(k)),
+                    NK::Number => {
+                        out.extend_from_slice(tape.raw_bytes(node).ok_or(EE::InvalidTarget)?)
                     }
-                    NodeKind::Float => {
+                    NK::Float => {
                         let f = f64::from_bits(node.lo());
                         if !f.is_finite() {
-                            return Err(EditError::UnspellableValue);
+                            return Err(EE::UnspellableValue);
                         }
                         out.extend_from_slice(alloc::format!("{f}").as_bytes());
                     }
-                    NodeKind::String => emit_decoded_str(node, out)?,
-                    k @ (NodeKind::Array | NodeKind::Object) => {
-                        let obj = k == NodeKind::Object;
-                        let rem = tape
-                            .container_len(idx as u32)
-                            .ok_or(EditError::InvalidTarget)?
-                            as usize;
+                    NK::String => emit_decoded_str(node, out)?,
+                    k @ (NK::Array | NK::Object) => {
+                        let obj = k == NK::Object;
+                        let rem = tape.container_len(idx as u32).ok_or(EE::InvalidTarget)? as usize;
                         out.push(if obj { b'{' } else { b'[' });
                         stack.push(Act::Seq(idx + 1, rem, obj, true));
                     }
-                    _ => return Err(EditError::UnspellableValue),
+                    _ => return Err(EE::UnspellableValue),
                 }
             }
             Act::Elem(elem_idx) => {
-                let end =
-                    elem_idx + nodes.get(elem_idx).ok_or(EditError::InvalidTarget)?.n() as usize;
+                let end = elem_idx + nodes.get(elem_idx).ok_or(EE::InvalidTarget)?.n() as usize;
                 let (mut groups, mut entries, mut text_runs) = (
                     BTreeMap::<&[u8], usize>::new(),
                     Vec::<Option<(&[u8], Vec<usize>)>>::new(),
@@ -981,23 +872,22 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
                 while cur < end {
                     let n = nodes[cur];
                     match n.kind() {
-                        Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => cur += 2,
-                        Some(NodeKind::Element) => {
+                        Some(NK::String) if n.role() == Some(NR::Key) => cur += 2,
+                        Some(NK::Element) => {
                             (has_child, in_text) = (true, false);
                             let cname = tape
-                                .raw_bytes(*nodes.get(cur + 1).ok_or(EditError::InvalidTarget)?)
-                                .ok_or(EditError::InvalidTarget)?;
-                            if let Some(&pos) = groups.get(cname) {
-                                if let Some((_, list)) = &mut entries[pos] {
-                                    list.push(cur);
-                                }
-                            } else {
-                                groups.insert(cname, entries.len());
-                                entries.push(Some((cname, vec![cur])));
+                                .raw_bytes(*nodes.get(cur + 1).ok_or(EE::InvalidTarget)?)
+                                .ok_or(EE::InvalidTarget)?;
+                            let pos = *groups.entry(cname).or_insert_with(|| {
+                                entries.push(Some((cname, Vec::new())));
+                                entries.len() - 1
+                            });
+                            if let Some((_, list)) = &mut entries[pos] {
+                                list.push(cur);
                             }
                             cur += n.n() as usize;
                         }
-                        Some(NodeKind::Text) => {
+                        Some(NK::Text) => {
                             if !in_text {
                                 if text_runs.is_empty() {
                                     entries.push(None);
@@ -1006,9 +896,7 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
                                 in_text = true;
                             }
                             if let Some(run) = text_runs.last_mut() {
-                                run.extend_from_slice(
-                                    tape.raw_bytes(n).ok_or(EditError::InvalidTarget)?,
-                                );
+                                run.extend_from_slice(tape.raw_bytes(n).ok_or(EE::InvalidTarget)?);
                             }
                             cur += 1;
                         }

@@ -279,7 +279,13 @@ fn regex_may_be_empty(pat: &str, depth: usize) -> bool {
             },
             b'^' | b'$' => (true, i + 1),
             b'[' => {
-                let mut j = i + 1 + usize::from(matches!(b.get(i + 1), Some(b'^' | b']')));
+                let mut j = i + 1;
+                if b.get(j) == Some(&b'^') {
+                    j += 1;
+                }
+                if b.get(j) == Some(&b']') {
+                    j += 1;
+                }
                 while j < b.len() && b[j] != b']' {
                     j = if b[j] == b'\\' {
                         skip_esc(pat, j)
@@ -298,7 +304,17 @@ fn regex_may_be_empty(pat: &str, depth: usize) -> bool {
                     }
                     match b[j] {
                         b']' if cls => cls = false,
-                        b'[' if !cls => cls = true,
+                        b'[' if !cls => {
+                            cls = true;
+                            j += 1;
+                            if b.get(j) == Some(&b'^') {
+                                j += 1;
+                            }
+                            if b.get(j) == Some(&b']') {
+                                j += 1;
+                            }
+                            continue;
+                        }
                         b'(' if !cls => d += 1,
                         b')' if !cls => d -= 1,
                         _ => {}
@@ -727,7 +743,9 @@ impl Emitter {
                 let ch = self.emit(PegInstr::Choice(0, 0), alt.offset)?;
                 self.emit_cut_alt(alt)?;
                 (ch, PegInstr::Commit(0))
-            } else if let Some(g) = guard {
+            } else if let Some(g) = guard
+                && !node_contains_cut(alt)
+            {
                 let tc = self.emit(g, alt.offset)?;
                 self.auto_cuts += 1;
                 self.emit_node(alt)?;
@@ -846,6 +864,18 @@ fn leading_class_id(alt: &AstNode) -> Option<u32> {
     }
 }
 
+fn node_contains_cut(n: &AstNode) -> bool {
+    match &n.kind {
+        AstKind::Cut => true,
+        AstKind::Choice(_) | AstKind::And(_) | AstKind::Not(_) => false,
+        _ => {
+            let mut hit = false;
+            for_each_child(n, &mut |c| hit |= node_contains_cut(c));
+            hit
+        }
+    }
+}
+
 fn can_cut_after_first(alt: &AstNode) -> bool {
     match &alt.kind {
         AstKind::Seq(t) => {
@@ -856,5 +886,32 @@ fn can_cut_after_first(alt: &AstNode) -> bool {
         }
         AstKind::Obj(inner) => can_cut_after_first(inner),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::peg::compile;
+
+    #[test]
+    fn regex_may_be_empty_handles_negated_leading_bracket() {
+        assert!(regex_may_be_empty("[^]]*", 0));
+        assert!(regex_may_be_empty("([^]]*)", 0));
+        assert!(!regex_may_be_empty("[^]]+", 0));
+        assert!(compile("entry <- /[^]]*/+").is_err());
+    }
+
+    #[test]
+    fn ll1_choice_does_not_elide_choice_frame_around_explicit_cut() {
+        let prog = compile("entry <- (('a' ^) / 'b') 'x' / 'a' 'y'").unwrap();
+        // The inner choice over `'a' ^` must retain a Choice frame rather than TestChar.
+        assert!(
+            prog.insts
+                .iter()
+                .filter(|i| matches!(i, PegInstr::Choice(..)))
+                .count()
+                >= 2
+        );
     }
 }

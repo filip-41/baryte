@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root xmlns:p="http://example.com/p" id="1">
+  <!-- comment -->
+  <item k="v">hello &amp; world</item>
+  <p:child><![CDATA[raw <text>]]></p:child>
+</root>

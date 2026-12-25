@@ -242,48 +242,24 @@ pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
     if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
     }
-    let y0 = bytes[0].wrapping_sub(b'0');
-    let y1 = bytes[1].wrapping_sub(b'0');
-    let y2 = bytes[2].wrapping_sub(b'0');
-    let y3 = bytes[3].wrapping_sub(b'0');
-    let m0 = bytes[5].wrapping_sub(b'0');
-    let m1 = bytes[6].wrapping_sub(b'0');
-    let d0 = bytes[8].wrapping_sub(b'0');
-    let d1 = bytes[9].wrapping_sub(b'0');
-    if y0 > 9 || y1 > 9 || y2 > 9 || y3 > 9 || m0 > 9 || m1 > 9 || d0 > 9 || d1 > 9 {
-        return None;
-    }
-
-    let year = i32::from(y0) * 1000 + i32::from(y1) * 100 + i32::from(y2) * 10 + i32::from(y3);
-    let month = u32::from(m0) * 10 + u32::from(m1);
-    let day = u32::from(d0) * 10 + u32::from(d1);
-
-    if !(1..=12).contains(&month) || day == 0 {
-        return None;
-    }
+    let year =
+        (parse_2_digits(bytes[0], bytes[1])? * 100 + parse_2_digits(bytes[2], bytes[3])?) as i32;
+    let month = parse_2_digits(bytes[5], bytes[6])?;
+    let day = parse_2_digits(bytes[8], bytes[9])?;
     let max_day = match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 => {
-            if (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0) {
-                29
-            } else {
-                28
-            }
-        }
+        2 => 28 + u32::from((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)),
         _ => return None,
     };
-    if day > max_day {
+    if day == 0 || day > max_day {
         return None;
     }
-
-    // Howard Hinnant's exact Gregorian `days_from_civil` (1970-01-01 == 0).
-    let y = if month <= 2 { year - 1 } else { year };
+    let y = year - i32::from(month <= 2);
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400) as u32;
     let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + (153 * mp + 2) / 5 + day - 1;
     Some(era * 146_097 + doe as i32 - 719_468)
 }
 
@@ -361,18 +337,10 @@ pub(crate) fn parse_timestamp64_iso8601(
         _ => return None,
     };
     let secs = i128::from(days) * 86_400 + i128::from(h * 3600 + m * 60 + s) - i128::from(tz_secs);
-    let ticks = match unit {
-        TimeUnit::Second => secs,
-        TimeUnit::Millisecond => secs
-            .checked_mul(1_000)?
-            .checked_add(i128::from(nanos / 1_000_000))?,
-        TimeUnit::Microsecond => secs
-            .checked_mul(1_000_000)?
-            .checked_add(i128::from(nanos / 1_000))?,
-        TimeUnit::Nanosecond => secs
-            .checked_mul(1_000_000_000)?
-            .checked_add(i128::from(nanos))?,
-    };
+    let tps = unit.ticks_per_sec();
+    let ticks = secs
+        .checked_mul(tps)?
+        .checked_add(i128::from(nanos) / (1_000_000_000 / tps))?;
     i64::try_from(ticks).ok()
 }
 
@@ -462,29 +430,44 @@ pub(crate) fn parse_decimal128_exact(bytes: &[u8], precision: u8, scale: i8) -> 
     if i != bytes.len() {
         return None;
     }
-    if mantissa == 0 {
-        return Some(0);
-    }
     let shift = exp10.checked_add(i32::from(scale))?;
-    if shift > 0 {
-        mantissa = mantissa.checked_mul(10u128.checked_pow(u32::try_from(shift).ok()?)?)?;
-    } else if shift < 0 {
-        for _ in 0..u32::try_from(shift.checked_neg()?).ok()? {
-            if mantissa % 10 != 0 {
-                return None;
-            }
-            mantissa /= 10;
-        }
-    }
-    if mantissa >= 10u128.pow(u32::from(precision)) {
+    scale_decimal128_exact(neg, mantissa, shift, precision)
+}
+
+/// Scales an unsigned base-10 `mantissa` by `10^shift` with exact division and `precision` check.
+#[inline]
+#[must_use]
+pub(crate) fn scale_decimal128_exact(
+    neg: bool,
+    mut mag: u128,
+    shift: i32,
+    precision: u8,
+) -> Option<i128> {
+    if !(1..=38).contains(&precision) {
         return None;
     }
-    let val = i128::try_from(mantissa).ok()?;
+    if mag == 0 {
+        return Some(0);
+    }
+    if shift > 0 {
+        mag = mag.checked_mul(10u128.checked_pow(u32::try_from(shift).ok()?)?)?;
+    } else if shift < 0 {
+        for _ in 0..u32::try_from(shift.checked_neg()?).ok()? {
+            if !mag.is_multiple_of(10) {
+                return None;
+            }
+            mag /= 10;
+        }
+    }
+    if mag >= 10u128.pow(u32::from(precision)) {
+        return None;
+    }
+    let val = i128::try_from(mag).ok()?;
     Some(if neg { -val } else { val })
 }
 
 /// Parses a CSV boolean literal (`true`/`false`, ASCII case-insensitive, or `1`/`0`).
-#[cfg(any(feature = "fmt-csv", feature = "engine-peg"))]
+#[allow(dead_code)]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
@@ -517,7 +500,7 @@ pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
 
 /// Parses strictly word-form boolean literals (`true`/`false`, ASCII case-insensitive) for schema
 /// sniffing so integer `0`/`1` columns are inferred as `Int64` rather than `Bool`.
-#[cfg(any(feature = "fmt-csv", feature = "engine-peg"))]
+#[allow(dead_code)]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool_word(bytes: &[u8]) -> Option<bool> {

@@ -1597,3 +1597,113 @@ fn jsonc_apply_batch_minimal_edits_rollback_and_wide_linear_scaling() {
             .all(|e| e.end <= k1498_pos || e.start >= k1498_pos + 13)
     );
 }
+
+#[test]
+fn jsonc_trailing_line_comment_insert_nl_and_batch_hoisted_rollback() {
+    use stury::ops::edit::BatchEditOp;
+
+    // 1. JSONC/JSON5 replace_raw & ValueSpec::Raw with trailing `//` comment before `,` or `}`.
+    for fmt in [FormatId::Jsonc, FormatId::Json5] {
+        let mut s = EditSession::parse(br#"{"a": 1, "b": 2}"#, fmt).unwrap();
+        s.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "42 // c")
+            .unwrap();
+        let out = s.commit(verify_opts()).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&out.bytes).unwrap(),
+            r#"{"a": 42 /* c */, "b": 2}"#
+        );
+
+        let mut s2 = EditSession::parse(b"{\n  \"a\": 1,\n  \"b\": 2\n}", fmt).unwrap();
+        s2.set(
+            EditTarget::Path(&[EditStep::Key("a")]),
+            ValueSpec::Raw("42\n// c".into()),
+        )
+        .unwrap();
+        let out2 = s2.commit(verify_opts()).unwrap();
+        assert!(
+            core::str::from_utf8(&out2.bytes)
+                .unwrap()
+                .contains("\"b\": 2")
+        );
+
+        // Single-line `// a */ b` cannot become `/* ... */` -> LayoutConflict.
+        let mut s3 = EditSession::parse(br#"{"a": 1, "b": 2}"#, fmt).unwrap();
+        assert_eq!(
+            s3.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "42 // a */ b"),
+            Err(EditError::LayoutConflict)
+        );
+
+        // Multiline `// a */ b` terminates safely with `\n` before `,`.
+        let mut s4 = EditSession::parse(b"{\n  \"a\": 1,\n  \"b\": 2\n}", fmt).unwrap();
+        s4.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "42 // a */ b")
+            .unwrap();
+        let out4 = s4.commit(verify_opts()).unwrap();
+        let txt4 = core::str::from_utf8(&out4.bytes).unwrap();
+        assert!(txt4.contains("42 // a */ b\n,"), "{txt4}");
+    }
+
+    // 2. JSON insert & move_node when previous item lacked trailing `\n` before `}`.
+    let mut s = EditSession::parse(b"{\n  \"a\": 1,\n  \"b\": 2}", FormatId::Jsonc).unwrap();
+    s.insert(
+        EditTarget::Path(&[]),
+        Position::Last,
+        InsertSpec::Member {
+            key: "c".into(),
+            value: ValueSpec::Int(3),
+        },
+    )
+    .unwrap();
+    let res = s.commit(verify_opts()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&res.bytes).unwrap(),
+        "{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}"
+    );
+
+    let mut sm = EditSession::parse(
+        b"{\n  \"src\": {\n    \"x\": 10,\n    \"y\": 20\n  },\n  \"dst\": {\n    \"a\": 1,\n    \"b\": 2}\n}\n",
+        FormatId::Jsonc,
+    )
+    .unwrap();
+    sm.move_node(
+        EditTarget::Path(&[EditStep::Key("src"), EditStep::Key("x")]),
+        EditTarget::Path(&[EditStep::Key("dst")]),
+        Position::Last,
+    )
+    .unwrap();
+    let mres = sm.commit(verify_opts()).unwrap();
+    let mtxt = core::str::from_utf8(&mres.bytes).unwrap();
+    assert!(mtxt.contains("\"b\": 2,\n    \"x\": 10\n"), "{mtxt}");
+
+    // 3. apply_batch rollback restores pre-existing hoisted_detached comments.
+    let mut sb = EditSession::parse(
+        b"{\n  // detached comment\n\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}\n",
+        FormatId::Jsonc,
+    )
+    .unwrap();
+    sb.set_comment_policy(CommentPolicy::PreserveDetached);
+    sb.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
+    assert_eq!(
+        sb.apply_batch(&[
+            BatchEditOp::Delete {
+                path: &[EditStep::Key("b")],
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("missing")],
+                value: ValueSpec::Int(1),
+            },
+        ]),
+        Err(EditError::NotFound)
+    );
+    let bres = sb
+        .commit(EditOptions {
+            verify: true,
+            comment_policy: CommentPolicy::DeleteAttached,
+            ..Default::default()
+        })
+        .unwrap();
+    let btxt = core::str::from_utf8(&bres.bytes).unwrap();
+    assert!(
+        !btxt.contains("detached comment"),
+        "rolled-back batch lost pre-existing hoisted_detached: {btxt}"
+    );
+}

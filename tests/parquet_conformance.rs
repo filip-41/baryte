@@ -33,9 +33,17 @@ fn duckdb_bin() -> Option<PathBuf> {
     if brew.exists() {
         return Some(brew.to_path_buf());
     }
-    if Command::new("duckdb").arg("--version").output().is_ok() {
+    if Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
         return Some(PathBuf::from("duckdb"));
     }
+    assert!(
+        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
+        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
+    );
     None
 }
 
@@ -2630,4 +2638,778 @@ fn dict_column_honors_dynamic_predicate_and_float_between_excludes_nan() {
         ScalarValue::Utf8("b".into())
     );
     assert!(!gen_src.next_batch(&mut gm, &mut gs, &mut go).unwrap());
+}
+
+fn build_decimal_stats_parquet(
+    phys_type: i32,
+    precision: i32,
+    scale: i32,
+    vals: &[i128],
+) -> Vec<u8> {
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let data_off = file.len() as i64;
+
+    let encode_val = |v: i128| -> Vec<u8> {
+        match phys_type {
+            1 => (v as i32).to_le_bytes().to_vec(),
+            2 => (v as i64).to_le_bytes().to_vec(),
+            7 => v.to_be_bytes().to_vec(),
+            _ => unreachable!(),
+        }
+    };
+    let mut payload = Vec::new();
+    for &v in vals {
+        payload.extend_from_slice(&encode_val(v));
+    }
+    let min_bytes = encode_val(*vals.iter().min().unwrap());
+    let max_bytes = encode_val(*vals.iter().max().unwrap());
+
+    let mut ph = ThriftWriter::new();
+    let mut pl = 0i16;
+    ph.field_i32(&mut pl, 1, 0); // DATA_PAGE
+    ph.field_i32(&mut pl, 2, payload.len() as i32);
+    ph.field_i32(&mut pl, 3, payload.len() as i32);
+    ph.field(&mut pl, 5, 12);
+    {
+        let mut inner = 0i16;
+        ph.field_i32(&mut inner, 1, vals.len() as i32);
+        ph.field_i32(&mut inner, 2, 0); // PLAIN
+        ph.field_i32(&mut inner, 3, 3);
+        ph.field_i32(&mut inner, 4, 3);
+        ph.stop();
+    }
+    ph.stop();
+    file.extend_from_slice(&ph.0);
+    file.extend_from_slice(&payload);
+    let total_bytes = file.len() as i64 - data_off;
+
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, phys_type);
+        if phys_type == 7 {
+            fm.field_i32(&mut sl, 2, 16); // type_length = 16
+        }
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"price");
+        fm.field_i32(&mut sl, 6, 5); // ConvertedType::DECIMAL = 5
+        fm.field_i32(&mut sl, 7, scale);
+        fm.field_i32(&mut sl, 8, precision);
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, vals.len() as i64);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, data_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, phys_type);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(5);
+                fm.0.extend_from_slice(b"price");
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, vals.len() as i64);
+                fm.field_i64(&mut ml, 6, total_bytes);
+                fm.field_i64(&mut ml, 7, total_bytes);
+                fm.field_i64(&mut ml, 9, data_off);
+                fm.field(&mut ml, 12, 12); // Statistics
+                {
+                    let mut stl = 0i16;
+                    fm.field_i64(&mut stl, 3, 0); // null_count = 0
+                    fm.field_bytes(&mut stl, 5, &max_bytes); // max_value
+                    fm.field_bytes(&mut stl, 6, &min_bytes); // min_value
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total_bytes);
+        fm.field_i64(&mut rgl, 3, vals.len() as i64);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&flen.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    file
+}
+
+#[test]
+fn decimal_stats_preserve_scale_for_pruning_and_between_tautology() {
+    // Values 10.00, 15.00, 20.00 encoded as unscaled [1000, 1500, 2000] with scale=2 across
+    // INT32 (precision=7), INT64 (precision=14), and FIXED_LEN_BYTE_ARRAY (precision=22).
+    for (phys, precision) in [(1i32, 7u8), (2i32, 14u8), (7i32, 22u8)] {
+        let bytes = build_decimal_stats_parquet(phys, i32::from(precision), 2, &[1000, 1500, 2000]);
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
+
+        // 1. `WHERE price = 15.00` must NOT be falsely pruned.
+        let eq_dec = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(
+                CmpOp::Eq,
+                ScalarValue::Decimal128 {
+                    value: 1500,
+                    precision,
+                    scale: 2,
+                },
+            ),
+        }];
+        let src_eq = ParquetSource::new(Arc::clone(&reader), None, eq_dec.clone(), None).unwrap();
+        assert_eq!(src_eq.stats().row_groups_pruned, 0);
+        let batches = read_parquet_batches(
+            Arc::clone(&reader),
+            None,
+            eq_dec,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(batches.iter().map(VectorBatch::len).sum::<usize>(), 1);
+        assert_eq!(
+            batches[0].columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 1500,
+                precision,
+                scale: 2,
+            }
+        );
+
+        // 2. `WHERE price = 15` (integer scalar) also matches 15.00 and must not be pruned.
+        let eq_int = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(15)),
+        }];
+        let batches_int = read_parquet_batches(
+            Arc::clone(&reader),
+            None,
+            eq_int,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(batches_int.iter().map(VectorBatch::len).sum::<usize>(), 1);
+
+        // 3. `WHERE price = 1500` MUST prune the row group ([10.00, 20.00] excludes 1500).
+        let eq_unscaled = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1500)),
+        }];
+        let src_pruned = ParquetSource::new(Arc::clone(&reader), None, eq_unscaled, None).unwrap();
+        assert_eq!(src_pruned.stats().row_groups_pruned, 1);
+
+        // 4. `WHERE price BETWEEN 100 AND 2000` must NOT be treated as a false tautology on
+        //    unscaled `[1000, 2000]`: true decimal range `[10.00, 20.00]` has 0 matching rows.
+        let between_bad = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Between {
+                lo: ScalarValue::Int64(100),
+                hi: ScalarValue::Int64(2000),
+                lo_inclusive: true,
+                hi_inclusive: true,
+            },
+        }];
+        let batches_btw = read_parquet_batches(
+            Arc::clone(&reader),
+            None,
+            between_bad,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(batches_btw.iter().map(VectorBatch::len).sum::<usize>(), 0);
+    }
+}
+
+#[test]
+fn malformed_offset_index_returns_corrupt_error() {
+    let build_crafted_oi = |page_header_rows: i32, rg_rows: i64, first_rows: &[i64]| -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        let data_off = file.len() as i64;
+        let mut locs = Vec::new();
+        for (p_idx, &fr) in first_rows.iter().enumerate() {
+            let p_off = file.len() as i64;
+            let mut payload = Vec::new();
+            for r in 0..page_header_rows {
+                payload.extend_from_slice(&((p_idx as i64) * 100 + i64::from(r)).to_le_bytes());
+            }
+            let mut ph = ThriftWriter::new();
+            let mut pl = 0i16;
+            ph.field_i32(&mut pl, 1, 0);
+            ph.field_i32(&mut pl, 2, payload.len() as i32);
+            ph.field_i32(&mut pl, 3, payload.len() as i32);
+            ph.field(&mut pl, 5, 12);
+            {
+                let mut inner = 0i16;
+                ph.field_i32(&mut inner, 1, page_header_rows);
+                ph.field_i32(&mut inner, 2, 0);
+                ph.field_i32(&mut inner, 3, 3);
+                ph.field_i32(&mut inner, 4, 3);
+                ph.stop();
+            }
+            ph.stop();
+            let sz = (ph.0.len() + payload.len()) as i32;
+            file.extend_from_slice(&ph.0);
+            file.extend_from_slice(&payload);
+            locs.push((p_off, sz, fr));
+        }
+        let total_bytes = file.len() as i64 - data_off;
+
+        let oi_off = file.len() as i64;
+        let mut oi = ThriftWriter::new();
+        let mut ol = 0i16;
+        oi.field(&mut ol, 1, 9);
+        oi.list_hdr(12, locs.len());
+        for &(off, sz, fr) in &locs {
+            let mut ll = 0i16;
+            oi.field_i64(&mut ll, 1, off);
+            oi.field_i32(&mut ll, 2, sz);
+            oi.field_i64(&mut ll, 3, fr);
+            oi.stop();
+        }
+        oi.stop();
+        let oi_len = oi.0.len() as i32;
+        file.extend_from_slice(&oi.0);
+
+        // Minimal matching ColumnIndex so load_page_indexes succeeds when predicates exist.
+        let ci_off = file.len() as i64;
+        let mut ci = ThriftWriter::new();
+        let mut cl = 0i16;
+        ci.field(&mut cl, 1, 9);
+        ci.list_hdr(2, locs.len());
+        for _ in &locs {
+            ci.0.push(2);
+        }
+        ci.field(&mut cl, 2, 9);
+        ci.list_hdr(8, locs.len());
+        for _ in &locs {
+            ci.uleb(8);
+            ci.0.extend_from_slice(&0i64.to_le_bytes());
+        }
+        ci.field(&mut cl, 3, 9);
+        ci.list_hdr(8, locs.len());
+        for _ in &locs {
+            ci.uleb(8);
+            ci.0.extend_from_slice(&10_000i64.to_le_bytes());
+        }
+        ci.field_i32(&mut cl, 4, 0);
+        ci.stop();
+        let ci_len = ci.0.len() as i32;
+        file.extend_from_slice(&ci.0);
+
+        let mut fm = ThriftWriter::new();
+        let mut fl = 0i16;
+        fm.field_i32(&mut fl, 1, 2);
+        fm.field(&mut fl, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, 2); // INT64
+            fm.field_i32(&mut sl, 3, 0);
+            fm.field_bytes(&mut sl, 4, b"id");
+            fm.stop();
+        }
+        fm.field_i64(&mut fl, 3, rg_rows);
+        fm.field(&mut fl, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, data_off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, 2);
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(0);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(2);
+                    fm.0.extend_from_slice(b"id");
+                    fm.field_i32(&mut ml, 4, 0);
+                    fm.field_i64(&mut ml, 5, rg_rows);
+                    fm.field_i64(&mut ml, 6, total_bytes);
+                    fm.field_i64(&mut ml, 7, total_bytes);
+                    fm.field_i64(&mut ml, 9, data_off);
+                    fm.stop();
+                }
+                fm.field_i64(&mut ccl, 4, oi_off);
+                fm.field_i32(&mut ccl, 5, oi_len);
+                fm.field_i64(&mut ccl, 6, ci_off);
+                fm.field_i32(&mut ccl, 7, ci_len);
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total_bytes);
+            fm.field_i64(&mut rgl, 3, rg_rows);
+            fm.stop();
+        }
+        fm.stop();
+        let flen = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    };
+
+    let pred = vec![ScanPredicate {
+        col: 0,
+        op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(0)),
+    }];
+
+    // Case 1: Non-monotonic first_row_index (`p_start > p_end`: page 0 starts at 6, page 1 at 2).
+    let bad_decreasing = build_crafted_oi(4, 8, &[6, 2]);
+    let res1 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(bad_decreasing)),
+        None,
+        pred.clone(),
+        &InlineExecutor,
+        &NeverCancel,
+    );
+    assert!(matches!(res1, Err(ParquetError::Corrupt(_))));
+
+    // Case 2: Out-of-bounds `p_end > rg_rows` (`first_row_index = [0, 99]`, `rg_rows = 8`).
+    let bad_oob = build_crafted_oi(4, 8, &[0, 99]);
+    let res2 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(bad_oob)),
+        None,
+        pred.clone(),
+        &InlineExecutor,
+        &NeverCancel,
+    );
+    assert!(matches!(res2, Err(ParquetError::Corrupt(_))));
+
+    // Case 3: PageHeader row count (4) disagrees with OffsetIndex span (`0..6` = 6 rows).
+    let bad_mismatch = build_crafted_oi(4, 8, &[0, 6]);
+    let res3 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(bad_mismatch)),
+        None,
+        pred.clone(),
+        &InlineExecutor,
+        &NeverCancel,
+    );
+    assert!(matches!(res3, Err(ParquetError::Corrupt(_))));
+
+    // Case 4: Corrupt OffsetIndex with page_locations[0].first_row_index > 0 (`[4]`, `rg_rows = 8`).
+    let bad_nonzero_start = build_crafted_oi(4, 8, &[4]);
+    let res4 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(bad_nonzero_start)),
+        None,
+        pred,
+        &InlineExecutor,
+        &NeverCancel,
+    );
+    assert!(matches!(res4, Err(ParquetError::Corrupt(_))));
+}
+
+#[test]
+fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
+    // Helper to write a single-column Parquet file with customizable schema element, codec,
+    // page header + payload, and optional column-chunk statistics.
+    #[allow(clippy::too_many_arguments)]
+    fn build_single_col_parquet(
+        phys_type: i32,
+        rep_type: i32,
+        converted_type: Option<i32>,
+        scale: Option<i32>,
+        precision: Option<i32>,
+        codec: i32,
+        page_header: &[u8],
+        page_payload: &[u8],
+        num_rows: i64,
+        stats_min_max: Option<(&[u8], &[u8])>,
+    ) -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        let data_off = file.len() as i64;
+        file.extend_from_slice(page_header);
+        file.extend_from_slice(page_payload);
+        let total_bytes = file.len() as i64 - data_off;
+
+        let mut fm = ThriftWriter::new();
+        let mut fl = 0i16;
+        fm.field_i32(&mut fl, 1, 2);
+        fm.field(&mut fl, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, phys_type);
+            fm.field_i32(&mut sl, 3, rep_type);
+            fm.field_bytes(&mut sl, 4, b"c");
+            if let Some(ct) = converted_type {
+                fm.field_i32(&mut sl, 6, ct);
+            }
+            if let Some(sc) = scale {
+                fm.field_i32(&mut sl, 7, sc);
+            }
+            if let Some(pr) = precision {
+                fm.field_i32(&mut sl, 8, pr);
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut fl, 3, num_rows);
+        fm.field(&mut fl, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, data_off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, phys_type);
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(0);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(1);
+                    fm.0.extend_from_slice(b"c");
+                    fm.field_i32(&mut ml, 4, codec);
+                    fm.field_i64(&mut ml, 5, num_rows);
+                    fm.field_i64(&mut ml, 6, total_bytes);
+                    fm.field_i64(&mut ml, 7, total_bytes);
+                    fm.field_i64(&mut ml, 9, data_off);
+                    if let Some((min_v, max_v)) = stats_min_max {
+                        fm.field(&mut ml, 12, 12);
+                        {
+                            let mut stl = 0i16;
+                            fm.field_i64(&mut stl, 3, 0);
+                            fm.field_bytes(&mut stl, 5, max_v);
+                            fm.field_bytes(&mut stl, 6, min_v);
+                            fm.stop();
+                        }
+                    }
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total_bytes);
+            fm.field_i64(&mut rgl, 3, num_rows);
+            fm.stop();
+        }
+        fm.stop();
+        let flen = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    fn make_v2_header(
+        size: i32,
+        num_values: i32,
+        num_nulls: i32,
+        encoding: i32,
+        def_len: i32,
+        is_compressed: bool,
+    ) -> Vec<u8> {
+        let mut ph = ThriftWriter::new();
+        let mut pl = 0i16;
+        ph.field_i32(&mut pl, 1, 3); // DATA_PAGE_V2
+        ph.field_i32(&mut pl, 2, size);
+        ph.field_i32(&mut pl, 3, size);
+        ph.field(&mut pl, 8, 12);
+        {
+            let mut h2 = 0i16;
+            ph.field_i32(&mut h2, 1, num_values);
+            ph.field_i32(&mut h2, 2, num_nulls);
+            ph.field_i32(&mut h2, 3, num_values);
+            ph.field_i32(&mut h2, 4, encoding);
+            ph.field_i32(&mut h2, 5, def_len);
+            ph.field_i32(&mut h2, 6, 0);
+            ph.field(&mut h2, 7, if is_compressed { 1 } else { 2 });
+            ph.stop();
+        }
+        ph.stop();
+        ph.0
+    }
+
+    fn make_v1_header(uncomp: i32, comp: i32, num_values: i32, encoding: i32) -> Vec<u8> {
+        let mut ph = ThriftWriter::new();
+        let mut pl = 0i16;
+        ph.field_i32(&mut pl, 1, 0); // DATA_PAGE
+        ph.field_i32(&mut pl, 2, uncomp);
+        ph.field_i32(&mut pl, 3, comp);
+        ph.field(&mut pl, 5, 12);
+        {
+            let mut h1 = 0i16;
+            ph.field_i32(&mut h1, 1, num_values);
+            ph.field_i32(&mut h1, 2, encoding);
+            ph.field_i32(&mut h1, 3, 3);
+            ph.field_i32(&mut h1, 4, 3);
+            ph.stop();
+        }
+        ph.stop();
+        ph.0
+    }
+
+    // 1. DataPageV2 BOOLEAN with Encoding::Rle (4-byte LE length prefix + 4 × true).
+    let bool_payload = [0x02u8, 0x00, 0x00, 0x00, 0x08, 0x01];
+    let v2_bool_hdr = make_v2_header(6, 4, 0, 3 /* RLE */, 0, false);
+    let f_bool = build_single_col_parquet(
+        0, // BOOLEAN
+        0, // REQUIRED
+        None,
+        None,
+        None,
+        0, // UNCOMPRESSED
+        &v2_bool_hdr,
+        &bool_payload,
+        4,
+        None,
+    );
+    let batches = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(f_bool.clone())),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&batches),
+        vec![
+            vec![ScalarValue::Bool(true)],
+            vec![ScalarValue::Bool(true)],
+            vec![ScalarValue::Bool(true)],
+            vec![ScalarValue::Bool(true)],
+        ]
+    );
+
+    // 2. OOB projection `Some(&[usize::MAX])` returns InvalidArgument cleanly (no panic/OOM).
+    let oob_res = ParquetSource::new(
+        Arc::new(OwnedReadAt::from_vec(f_bool)),
+        Some(&[usize::MAX]),
+        vec![],
+        None,
+    );
+    assert!(matches!(oob_res, Err(ParquetError::InvalidArgument(_))));
+
+    // 3. All-null compressed DataPageV2 with 0-byte value payload (ZSTD) + RLE BOOLEAN.
+    // Def levels: 4 × 0 (repeat run: header 0x08, value 0x00).
+    let all_null_def = [0x08u8, 0x00];
+    let v2_all_null_hdr = make_v2_header(2, 4, 4, 3 /* RLE */, 2, true);
+    let f_all_null = build_single_col_parquet(
+        0, // BOOLEAN
+        1, // OPTIONAL
+        None,
+        None,
+        None,
+        6, // ZSTD
+        &v2_all_null_hdr,
+        &all_null_def,
+        4,
+        None,
+    );
+    let an_batches = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(f_all_null)),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&an_batches),
+        vec![
+            vec![ScalarValue::Null],
+            vec![ScalarValue::Null],
+            vec![ScalarValue::Null],
+            vec![ScalarValue::Null],
+        ]
+    );
+
+    // 4. DECIMAL on Int64 (precision <= 9) and ByteArray (with Decimal128 stats pruning).
+    let mut i64_dec_payload = Vec::new();
+    i64_dec_payload.extend_from_slice(&12345i64.to_le_bytes());
+    i64_dec_payload.extend_from_slice(&(-6789i64).to_le_bytes());
+    let i64_dec_hdr = make_v1_header(16, 16, 2, 0 /* PLAIN */);
+    let f_i64_dec = build_single_col_parquet(
+        2,       // INT64
+        0,       // REQUIRED
+        Some(5), // DECIMAL
+        Some(2),
+        Some(7), // p <= 9 -> FlatI32
+        0,
+        &i64_dec_hdr,
+        &i64_dec_payload,
+        2,
+        None,
+    );
+    let d1 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(f_i64_dec)),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        d1[0].columns[0].logical_type,
+        LogicalType::Decimal {
+            precision: 7,
+            scale: 2,
+        }
+    );
+    assert_eq!(
+        collect_rows(&d1),
+        vec![
+            vec![ScalarValue::Int32(12345)],
+            vec![ScalarValue::Int32(-6789)],
+        ]
+    );
+
+    // ByteArray DECIMAL(20, 2): values 1000 (0x03E8) and 2000 (0x07D0) with BE stats.
+    let mut ba_payload = Vec::new();
+    for v in [&[0x03u8, 0xE8u8], &[0x07u8, 0xD0u8]] {
+        ba_payload.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        ba_payload.extend_from_slice(v);
+    }
+    let ba_hdr = make_v1_header(ba_payload.len() as i32, ba_payload.len() as i32, 2, 0);
+    let f_ba_dec = build_single_col_parquet(
+        6,       // BYTE_ARRAY
+        0,       // REQUIRED
+        Some(5), // DECIMAL
+        Some(2),
+        Some(20),
+        0,
+        &ba_hdr,
+        &ba_payload,
+        2,
+        Some((&[0x03u8, 0xE8u8], &[0x07u8, 0xD0u8])),
+    );
+    let ba_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(f_ba_dec));
+    let ba_batches = read_parquet_batches(
+        Arc::clone(&ba_reader),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        ba_batches[0].columns[0].logical_type,
+        LogicalType::Decimal {
+            precision: 20,
+            scale: 2,
+        }
+    );
+    assert_eq!(
+        collect_rows(&ba_batches),
+        vec![
+            vec![ScalarValue::Int128(1000)],
+            vec![ScalarValue::Int128(2000)],
+        ]
+    );
+    // Pruning against ByteArray Decimal128 stats: 50.00 (unscaled 5000) > max 20.00 -> pruned.
+    let pruned_src = ParquetSource::new(
+        ba_reader,
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Int64(50)),
+        }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(pruned_src.stats().row_groups_pruned, 1);
+
+    // 5. 1-value DELTA_BINARY_PACKED with miniblocks_per_block (8) > data.len() (5).
+    // Header: block_size=256 (0x80, 0x02), miniblocks=8 (0x08), total_values=1 (0x01), first=42 (zigzag 84 = 0x54).
+    let delta1_payload = [0x80u8, 0x02, 0x08, 0x01, 0x54];
+    let delta1_hdr = make_v2_header(5, 1, 0, 5 /* DELTA_BINARY_PACKED */, 0, false);
+    let f_delta1 = build_single_col_parquet(
+        1, // INT32
+        0,
+        None,
+        None,
+        None,
+        0,
+        &delta1_hdr,
+        &delta1_payload,
+        1,
+        None,
+    );
+    let d1_batches = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(f_delta1)),
+        None,
+        vec![],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&d1_batches),
+        vec![vec![ScalarValue::Int32(42)]]
+    );
+
+    // 6. Legacy ConvertedType::TIMESTAMP_MILLIS (9) and TIMESTAMP_MICROS (10) map to UTC (tz_id: 1).
+    for (ct, expected_unit) in [(9, TimeUnit::Millisecond), (10, TimeUnit::Microsecond)] {
+        let ts_payload = 1_700_000_000_000i64.to_le_bytes();
+        let ts_hdr = make_v1_header(8, 8, 1, 0);
+        let f_ts = build_single_col_parquet(
+            2, // INT64
+            0,
+            Some(ct),
+            None,
+            None,
+            0,
+            &ts_hdr,
+            &ts_payload,
+            1,
+            None,
+        );
+        let src =
+            ParquetSource::new(Arc::new(OwnedReadAt::from_vec(f_ts)), None, vec![], None).unwrap();
+        assert_eq!(
+            src.logical_schema()[0],
+            LogicalType::Timestamp64 {
+                unit: expected_unit,
+                tz_id: 1,
+            }
+        );
+    }
 }

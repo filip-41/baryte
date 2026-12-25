@@ -14,11 +14,13 @@ use crate::model::cst::driver::CstEditDriver;
 use crate::model::cst::helpers::{detect_indent_step_in, has_nl};
 use crate::model::cst::layout::{DelimitedFlow, EditError, QuoteStyle};
 use crate::model::cst::source::SourceBuf;
-use crate::model::cst::tree::{CstTree, NodeId, TokenId, TriviaPiece, token_flags};
+use crate::model::cst::tree::{
+    ChildId, CstToken, CstTree, NodeId, TokenId, TriviaPiece, token_flags as TF,
+};
 use crate::model::cst::trivia::{
     detect_indent, extract_line_indent, is_multiline_interior, leading_indent_bytes,
 };
-use crate::model::cst::{FormatId, SyntaxKind, TokenKind};
+use crate::model::cst::{FormatId, SyntaxKind as SK, TokenKind as TK};
 
 pub use format::convert_cst_to_strict_json;
 pub(crate) use parse::decode_json_string_or_ident;
@@ -33,6 +35,12 @@ pub enum JsonDialect {
     Jsonc,
     /// JSON5 superset with single-quoted strings, unquoted keys, hex integers, and extensions.
     Json5,
+}
+
+macro_rules! json_helpers {
+    ($($(#[$m:meta])* $vis:vis fn $name:ident($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$(
+        $(#[$m])* #[inline] $vis fn $name($($a: $t),*) -> $r { $b }
+    )*};
 }
 
 impl JsonDialect {
@@ -78,31 +86,15 @@ pub(crate) enum KeyStyle {
     Unquoted,
 }
 
-/// Returns the root value [`NodeId`] inside a JSON CST (`SyntaxKind::ROOT`'s value child).
-#[must_use]
-pub fn root_value_node(tree: &CstTree) -> Option<NodeId> {
-    let root = tree.root();
-    if tree.is_kind(root, SyntaxKind::ROOT) {
-        tree.children_of(root).iter().find_map(|c| c.as_node())
-    } else {
-        tree.node(root).map(|_| root)
-    }
-}
-
-#[must_use]
-pub(crate) fn member_key_token(tree: &CstTree, member: NodeId) -> Option<TokenId> {
-    let first = tree.children_of(member).first()?.as_token()?;
-    matches!(
-        tree.token_kind_of(first),
-        Some(TokenKind::STRING | TokenKind::IDENT)
-    )
-    .then_some(first)
-}
-
-#[must_use]
-pub(crate) fn entry_value_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> {
-    tree.children_of(entry).iter().find_map(|c| c.as_node())
-}
+json_helpers!(
+    /// Returns the root value [`NodeId`] inside a JSON CST (`SyntaxKind::ROOT`'s value child).
+    #[must_use] pub fn root_value_node(tree: &CstTree) -> Option<NodeId> = { let r = tree.root(); if tree.is_kind(r, SK::ROOT) { tree.children_of(r).iter().find_map(|c| c.as_node()) } else { tree.node(r).map(|_| r) } };
+    #[must_use] pub(crate) fn member_key_token(tree: &CstTree, member: NodeId) -> Option<TokenId> = tree.child_tok(member, 0).filter(|&t| matches!(tree.token_kind_of(t), Some(TK::STRING | TK::IDENT)));
+    #[must_use] pub(crate) fn entry_value_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> = tree.children_of(entry).iter().find_map(|c| c.as_node());
+    pub(crate) fn json_driver(dialect: JsonDialect) -> &'static dyn CstEditDriver = match dialect { JsonDialect::Json => &JSON_DRIVER, JsonDialect::Jsonc => &JSONC_DRIVER, JsonDialect::Json5 => &JSON5_DRIVER };
+    pub(super) fn token_key_style(tok: &CstToken) -> KeyStyle = if tok.token_kind() == TK::IDENT { KeyStyle::Unquoted } else if tok.has_flag(TF::SINGLE_QUOTED) { KeyStyle::Single } else { KeyStyle::Double };
+    fn leading_ws_bytes(tree: &CstTree, trivia: &[TriviaPiece]) -> Vec<u8> = trivia.iter().take_while(|p| p.kind().is_horizontal_ws()).flat_map(|&p| tree.trivia_bytes(p).iter().copied()).collect();
+);
 
 /// JSON / JSONC / JSON5 format adapter providing style detection, scalar/key formatting, and
 /// CST editing support.
@@ -114,15 +106,6 @@ pub struct JsonCstAdapter {
 const JSON_DRIVER: JsonCstAdapter = JsonCstAdapter::new(JsonDialect::Json);
 const JSONC_DRIVER: JsonCstAdapter = JsonCstAdapter::new(JsonDialect::Jsonc);
 const JSON5_DRIVER: JsonCstAdapter = JsonCstAdapter::new(JsonDialect::Json5);
-
-#[inline]
-pub(crate) fn json_driver(dialect: JsonDialect) -> &'static dyn CstEditDriver {
-    match dialect {
-        JsonDialect::Json => &JSON_DRIVER,
-        JsonDialect::Jsonc => &JSONC_DRIVER,
-        JsonDialect::Json5 => &JSON5_DRIVER,
-    }
-}
 
 impl JsonCstAdapter {
     /// Creates an adapter for `dialect`.
@@ -143,14 +126,16 @@ impl JsonCstAdapter {
         parse_json_cst(SourceBuf::from_utf8(raw.as_bytes().to_vec())?, self.dialect)
     }
 
+    json_helpers!(
+        #[must_use] pub(crate) fn detect_child_indent(tree: &CstTree, container: NodeId) -> Vec<u8> = detect_indent(tree, container).unwrap_or_else(|| { let mut b = container_base_indent(tree, container); b.extend_from_slice(&Self::detect_indent_step(tree, container)); b });
+        #[must_use] pub(crate) fn detect_indent_step(tree: &CstTree, node: NodeId) -> Vec<u8> = detect_indent_step_in(tree, node, |_, _| true, container_base_indent);
+    );
+
     #[must_use]
     pub(crate) fn detect_colon_space(tree: &CstTree, cur: NodeId) -> Vec<u8> {
         find_ancestor_ws(tree, cur, |t, c| {
-            let mn = c.as_node().filter(|&n| t.is_kind(n, SyntaxKind::MEMBER))?;
-            Some(leading_ws_bytes(
-                t,
-                t.trailing_trivia(t.children_of(mn).get(1)?.as_token()?),
-            ))
+            let mn = c.as_node().filter(|&n| t.is_kind(n, SK::MEMBER))?;
+            Some(leading_ws_bytes(t, t.trailing_trivia(t.child_tok(mn, 1)?)))
         })
         .unwrap_or_else(|| {
             if is_multiline_interior(tree, cur) {
@@ -185,14 +170,9 @@ impl JsonCstAdapter {
             .iter()
             .rev()
             .find_map(|c| {
-                let tok = tree.token(member_key_token(tree, c.as_node()?)?)?;
-                Some(if tok.token_kind() == TokenKind::IDENT {
-                    KeyStyle::Unquoted
-                } else if tok.has_flag(token_flags::SINGLE_QUOTED) {
-                    KeyStyle::Single
-                } else {
-                    KeyStyle::Double
-                })
+                Some(token_key_style(
+                    tree.token(member_key_token(tree, c.as_node()?)?)?,
+                ))
             })
             .unwrap_or(KeyStyle::Double)
     }
@@ -207,29 +187,13 @@ impl JsonCstAdapter {
             .rev()
             .find_map(|c| {
                 let tok = tree.token(tree.first_token(entry_value_node(tree, c.as_node()?)?)?)?;
-                (tok.token_kind() == TokenKind::STRING).then_some(
-                    if tok.has_flag(token_flags::SINGLE_QUOTED) {
-                        QuoteStyle::Single
-                    } else {
-                        QuoteStyle::Double
-                    },
-                )
+                (tok.token_kind() == TK::STRING).then_some(if tok.has_flag(TF::SINGLE_QUOTED) {
+                    QuoteStyle::Single
+                } else {
+                    QuoteStyle::Double
+                })
             })
             .unwrap_or(QuoteStyle::Double)
-    }
-
-    #[must_use]
-    pub(crate) fn detect_child_indent(tree: &CstTree, container: NodeId) -> Vec<u8> {
-        detect_indent(tree, container).unwrap_or_else(|| {
-            let mut base = container_base_indent(tree, container);
-            base.extend_from_slice(&Self::detect_indent_step(tree, container));
-            base
-        })
-    }
-
-    #[must_use]
-    pub(crate) fn detect_indent_step(tree: &CstTree, node: NodeId) -> Vec<u8> {
-        detect_indent_step_in(tree, node, |_, _| true, container_base_indent)
     }
 }
 
@@ -245,10 +209,7 @@ pub(super) fn container_base_indent(tree: &CstTree, container: NodeId) -> Vec<u8
         }
     }
     let parent = tree.parent_of(container);
-    if tree
-        .kind_of(parent)
-        .is_some_and(SyntaxKind::is_entry_or_item)
-    {
+    if tree.kind_of(parent).is_some_and(SK::is_entry_or_item) {
         return leading_indent_bytes(tree, parent);
     }
     Vec::new()
@@ -257,7 +218,7 @@ pub(super) fn container_base_indent(tree: &CstTree, container: NodeId) -> Vec<u8
 fn find_ancestor_ws(
     tree: &CstTree,
     mut cur: NodeId,
-    mut f: impl FnMut(&CstTree, crate::model::cst::tree::ChildId) -> Option<Vec<u8>>,
+    mut f: impl FnMut(&CstTree, ChildId) -> Option<Vec<u8>>,
 ) -> Option<Vec<u8>> {
     while !cur.is_none() {
         if let Some(ws) = tree.children_of(cur).iter().find_map(|&c| f(tree, c)) {
@@ -266,12 +227,4 @@ fn find_ancestor_ws(
         cur = tree.parent_of(cur);
     }
     None
-}
-
-fn leading_ws_bytes(tree: &CstTree, trivia: &[TriviaPiece]) -> Vec<u8> {
-    trivia
-        .iter()
-        .take_while(|p| p.kind().is_horizontal_ws())
-        .flat_map(|&p| tree.trivia_bytes(p).iter().copied())
-        .collect()
 }

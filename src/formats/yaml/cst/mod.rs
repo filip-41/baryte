@@ -12,17 +12,21 @@ mod parse;
 mod project;
 mod scalar;
 
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::model::cst::driver::CstEditDriver;
-use crate::model::cst::helpers::{has_comment, has_nl};
-use crate::model::cst::layout::{BlockIndentInfo, EditError, IndentedBlock};
+use crate::model::cst::editor::BatchEditor as Ed;
+use crate::model::cst::helpers::{ends_with_nl_byte, has_comment, has_nl, pop_trailing_hws};
+use crate::model::cst::layout::{
+    BlockIndentInfo, DelimitedFlow as DF, EditError as EE, IndentedBlock as IB,
+};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
-    CstToken, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstToken, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece as Tp,
+    node_flags as NF, token_flags as TF,
 };
 use crate::model::cst::trivia::{detect_indent, leading_indent_bytes};
-use crate::model::cst::{SyntaxKind, TokenKind};
+use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
 
 pub use format::convert_yaml_to_json;
 pub use parse::{parse_yaml_cst, parse_yaml_cst_with_depth};
@@ -71,54 +75,46 @@ impl YamlCstAdapter {
         self.quoting
     }
 
-    pub(crate) fn validate_raw_value(self, raw: &str) -> Result<CstTree, EditError> {
+    pub(crate) fn validate_raw_value(self, raw: &str) -> Result<CstTree, EE> {
         let tree = parse_yaml_cst(SourceBuf::from_utf8(raw.as_bytes().to_vec())?)?;
-        if document_nodes(&tree).len() != 1 {
-            return Err(EditError::SyntaxError);
-        }
-        Ok(tree)
+        (document_nodes(&tree).len() == 1)
+            .then_some(tree)
+            .ok_or(EE::SyntaxError)
     }
 
-    pub(crate) fn validate_anchor_name(name: &str) -> Result<(), EditError> {
-        if name.is_empty() || !name.bytes().all(is_anchor_byte) {
-            return Err(EditError::BadName);
-        }
-        Ok(())
+    pub(crate) fn validate_anchor_name(name: &str) -> Result<(), EE> {
+        (!name.is_empty() && name.bytes().all(is_anchor_byte))
+            .then_some(())
+            .ok_or(EE::BadName)
     }
 
-    pub(crate) fn validate_tag(tag: &str) -> Result<(), EditError> {
-        let rest = tag.strip_prefix('!').ok_or(EditError::BadName)?;
-        if let Some(inner) = rest.strip_prefix('<') {
-            let uri = inner.strip_suffix('>').ok_or(EditError::BadName)?;
-            if uri.is_empty()
-                || uri
-                    .bytes()
-                    .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'<' | b'>'))
-            {
-                return Err(EditError::BadName);
-            }
-            return Ok(());
-        }
-        if rest
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7F || is_flow_indicator(b))
-        {
-            return Err(EditError::BadName);
-        }
-        Ok(())
+    pub(crate) fn validate_tag(tag: &str) -> Result<(), EE> {
+        let rest = tag.strip_prefix('!').ok_or(EE::BadName)?;
+        let ok = if let Some(inner) = rest.strip_prefix('<') {
+            inner.strip_suffix('>').is_some_and(|u| {
+                !u.is_empty()
+                    && !u
+                        .bytes()
+                        .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'<' | b'>'))
+            })
+        } else {
+            !rest
+                .bytes()
+                .any(|b| b <= 0x20 || b == 0x7F || is_flow_indicator(b))
+        };
+        ok.then_some(()).ok_or(EE::BadName)
     }
 
     #[must_use]
     pub(crate) fn detect_indent_step(tree: &CstTree, mut node: NodeId) -> usize {
         while let Some(n) = tree.node(node) {
-            if !n.has_flag(node_flags::FLOW) && n.syntax_kind().is_collection() {
-                let own = IndentedBlock::detect_indent_info(tree, node).indent_col as usize;
+            if !n.has_flag(NF::FLOW) && n.syntax_kind().is_collection() {
+                let own = block_indent_col(tree, node);
                 for &c in tree.children_of(node) {
                     if let Some(val) = c.as_node().and_then(|e| entry_value_node(tree, e))
                         && is_block_container(tree, val)
                     {
-                        let child_col =
-                            IndentedBlock::detect_indent_info(tree, val).indent_col as usize;
+                        let child_col = block_indent_col(tree, val);
                         if child_col > own {
                             return child_col - own;
                         }
@@ -137,33 +133,192 @@ impl YamlCstAdapter {
 }
 
 #[inline]
+pub(crate) const fn is_nl(b: u8) -> bool {
+    matches!(b, b'\n' | b'\r')
+}
+#[inline]
+pub(crate) const fn is_hws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t')
+}
+#[inline]
+pub(crate) fn has_nl_byte(b: &[u8]) -> bool {
+    b.iter().any(|&c| is_nl(c))
+}
+#[inline]
+pub(crate) fn count_leading_spaces(b: &[u8]) -> usize {
+    b.iter().take_while(|&&c| c == b' ').count()
+}
 pub(crate) const fn pack_yaml_meta(indent_col: u16, seq_indent_offset: u16) -> u32 {
     BlockIndentInfo::pack(indent_col, seq_indent_offset)
 }
-
+pub(crate) fn pack_container_meta(kind: SK, col: usize, step: usize) -> u32 {
+    let s = if kind == SK::SEQUENCE { step } else { 0 };
+    pack_yaml_meta(
+        col.min(u16::MAX as usize) as u16,
+        s.min(u16::MAX as usize) as u16,
+    )
+}
+pub(crate) fn block_indent_col(tree: &CstTree, nid: NodeId) -> usize {
+    IB::detect_indent_info(tree, nid).indent_col as usize
+}
 #[inline]
 pub(crate) const fn is_anchor_byte(b: u8) -> bool {
-    b > 0x20 && b != 0x7F && !matches!(b, b',' | b'[' | b']' | b'{' | b'}')
+    b > 0x20 && b != 0x7F && !is_flow_indicator(b)
 }
-
 #[inline]
 pub(crate) const fn is_flow_indicator(b: u8) -> bool {
     matches!(b, b',' | b'[' | b']' | b'{' | b'}')
 }
+pub(crate) fn is_punct(tree: &CstTree, tid: TokenId, bytes: &[u8]) -> bool {
+    tree.is_tok_kind(tid, TK::PUNCT) && tree.token_bytes(tid) == bytes
+}
+pub(crate) fn child_slot(tree: &CstTree, parent: NodeId, nid: NodeId) -> Option<usize> {
+    tree.children_of(parent)
+        .iter()
+        .position(|&c| c == ChildId(nid.0))
+}
+pub(crate) fn entry_nodes(tree: &CstTree, nid: NodeId) -> Vec<NodeId> {
+    DF::item_indices(tree, nid)
+        .into_iter()
+        .filter_map(|i| tree.child_node(nid, i))
+        .collect()
+}
+pub(crate) fn anchor_bytes(tree: &CstTree, nid: NodeId) -> Option<&[u8]> {
+    let raw = tree.token_bytes(node_anchor_token(tree, nid)?);
+    Some(raw.strip_prefix(b"&").unwrap_or(raw))
+}
+pub(crate) fn alias_bytes(tree: &CstTree, nid: NodeId) -> Option<&[u8]> {
+    tree.token_bytes(tree.first_token(nid)?).strip_prefix(b"*")
+}
+pub(crate) fn token_style(tree: &CstTree, tid: TokenId) -> YamlScalarStyle {
+    let raw = tree.token_bytes(tid);
+    tree.token(tid)
+        .and_then(|t| detect_token_style(t, Some(raw)))
+        .unwrap_or(YamlScalarStyle::Plain)
+}
+pub(crate) fn parent_dash_token(tree: &CstTree, c: NodeId) -> Option<(NodeId, TokenId)> {
+    let p = tree.parent_of(c);
+    tree.is_kind(p, SK::ITEM)
+        .then(|| item_dash_token(tree, p).map(|d| (p, d)))
+        .flatten()
+}
+pub(crate) fn compact_next_entry(
+    tree: &CstTree,
+    c: NodeId,
+    items: &[usize],
+    idx: usize,
+) -> Option<NodeId> {
+    (is_compact_in_seq_item(tree, c) && items.first().copied() == Some(idx))
+        .then(|| items.get(1).and_then(|&i| tree.child_node(c, i)))
+        .flatten()
+}
+pub(crate) fn compact_old_first(
+    tree: &CstTree,
+    c: NodeId,
+    items: &[usize],
+    idx: usize,
+) -> Option<NodeId> {
+    (is_compact_in_seq_item(tree, c) && items.first().is_some_and(|&f| idx <= f))
+        .then(|| items.first().and_then(|&i| tree.child_node(c, i)))
+        .flatten()
+}
+pub(crate) fn is_node_missing_nl(tree: &CstTree, nid: NodeId, trail: &[Tp]) -> bool {
+    !tree
+        .last_token(nid)
+        .is_some_and(|t| ends_with_nl_byte(tree.token_bytes(t)))
+        && !has_nl(trail)
+}
+pub(crate) fn push_spaces_trivia(
+    ed: &mut Ed<'_>,
+    cols: usize,
+    flow: bool,
+    out: &mut Vec<Tp>,
+) -> Result<(), EE> {
+    if cols > 0 {
+        let k = if flow { TrK::Space } else { TrK::Indent };
+        out.push(ed.make_synth_trivia(k, &vec![b' '; cols])?);
+    }
+    Ok(())
+}
+pub(crate) fn spaces_trivia(ed: &mut Ed<'_>, cols: usize, flow: bool) -> Result<Vec<Tp>, EE> {
+    let mut out = Vec::new();
+    push_spaces_trivia(ed, cols, flow, &mut out)?;
+    Ok(out)
+}
+pub(crate) fn flow_item_trivia(
+    ed: &mut Ed<'_>,
+    ml: bool,
+    col: usize,
+    nl: &[u8],
+) -> Result<(Vec<Tp>, Vec<Tp>), EE> {
+    if ml {
+        Ok((spaces_trivia(ed, col, true)?, vec![ed.nl(nl)?]))
+    } else {
+        Ok((Vec::new(), Vec::new()))
+    }
+}
+pub(crate) fn prepend_lead(ed: &mut Ed<'_>, owner: NodeId, tok: TokenId, mut prefix: Vec<Tp>) {
+    if !prefix.is_empty() {
+        prefix.extend_from_slice(ed.tree().leading_trivia(tok));
+        ed.set_lead(owner, tok, prefix);
+    }
+}
+pub(crate) fn prepend_first_token_indent(
+    ed: &mut Ed<'_>,
+    nid: NodeId,
+    cols: usize,
+) -> Result<(), EE> {
+    if let Some((owner, ft)) = ed.tree().first_token_with_owner(nid) {
+        let pfx = spaces_trivia(ed, cols, false)?;
+        prepend_lead(ed, owner, ft, pfx);
+    }
+    Ok(())
+}
+pub(crate) fn ensure_sep_nl_with_inline(
+    ed: &mut Ed<'_>,
+    parent: NodeId,
+    extra: impl IntoIterator<Item = Tp>,
+    nl: &[u8],
+) -> Result<(), EE> {
+    if let Some(sep) = entry_sep_token(ed.tree(), parent) {
+        let mut tr = ed.tree().trailing_trivia(sep).to_vec();
+        pop_trailing_hws(&mut tr);
+        if !has_nl(&tr) {
+            tr.extend(extra);
+            tr.push(ed.nl(nl)?);
+            ed.set_trail(parent, sep, tr);
+        }
+    }
+    Ok(())
+}
+pub(crate) fn synth_mapping_entry(
+    ed: &mut Ed<'_>,
+    kind: SK,
+    flags: u16,
+    key: NodeId,
+    cl: &[Tp],
+    ct: &[Tp],
+    val: NodeId,
+) -> Result<NodeId, EE> {
+    let col = ed.synth_punct(b":", cl, ct)?;
+    Ok(ed.alloc_synth_node(
+        kind,
+        flags,
+        0,
+        &[ChildId::node(key)?, col, ChildId::node(val)?],
+    )?)
+}
 
-/// Returns all [`SyntaxKind::YAML_DOCUMENT`] child nodes inside a YAML stream CST.
+/// Returns all [`SK::YAML_DOCUMENT`] child nodes inside a YAML stream CST.
 #[must_use]
 pub fn document_nodes(tree: &CstTree) -> Vec<NodeId> {
     let root = tree.root();
-    if !tree.is_kind(root, SyntaxKind::ROOT) {
+    if !tree.is_kind(root, SK::ROOT) {
         return Vec::new();
     }
     tree.children_of(root)
         .iter()
-        .filter_map(|c| {
-            c.as_node()
-                .filter(|&n| tree.is_kind(n, SyntaxKind::YAML_DOCUMENT))
-        })
+        .filter_map(|c| c.as_node().filter(|&n| tree.is_kind(n, SK::YAML_DOCUMENT)))
         .collect()
 }
 
@@ -172,10 +327,7 @@ pub(crate) fn document_value_node(tree: &CstTree, doc: NodeId) -> Option<NodeId>
         let nid = c.as_node()?;
         matches!(
             tree.kind_of(nid)?,
-            SyntaxKind::MAPPING
-                | SyntaxKind::SEQUENCE
-                | SyntaxKind::SCALAR
-                | SyntaxKind::YAML_ALIAS
+            SK::MAPPING | SK::SEQUENCE | SK::SCALAR | SK::YAML_ALIAS
         )
         .then_some(nid)
     })
@@ -186,78 +338,66 @@ pub(crate) fn document_value_node(tree: &CstTree, doc: NodeId) -> Option<NodeId>
 pub fn root_value_node(tree: &CstTree) -> Option<NodeId> {
     let root = tree.root();
     match tree.kind_of(root)? {
-        SyntaxKind::ROOT => document_value_node(tree, document_nodes(tree).into_iter().next()?),
-        SyntaxKind::YAML_DOCUMENT => document_value_node(tree, root),
+        SK::ROOT => document_value_node(tree, document_nodes(tree).into_iter().next()?),
+        SK::YAML_DOCUMENT => document_value_node(tree, root),
         _ => Some(root),
     }
 }
 
-#[inline]
 pub(crate) fn is_flow_container(tree: &CstTree, nid: NodeId) -> bool {
     tree.node(nid)
-        .is_some_and(|n| n.syntax_kind().is_collection() && n.has_flag(node_flags::FLOW))
+        .is_some_and(|n| n.syntax_kind().is_collection() && n.has_flag(NF::FLOW))
 }
-
-#[inline]
 pub(crate) fn is_block_container(tree: &CstTree, nid: NodeId) -> bool {
     tree.node(nid)
-        .is_some_and(|n| n.syntax_kind().is_collection() && !n.has_flag(node_flags::FLOW))
+        .is_some_and(|n| n.syntax_kind().is_collection() && !n.has_flag(NF::FLOW))
 }
-
 pub(crate) fn is_delimited_flow_container(tree: &CstTree, nid: NodeId) -> bool {
     is_flow_container(tree, nid)
         && tree
             .last_child_token(nid)
             .is_some_and(|t| matches!(tree.token_bytes(t), b"}" | b"]"))
 }
-
-pub(crate) fn flow_open_punct_index(tree: &CstTree, container: NodeId) -> Option<usize> {
-    tree.children_of(container).iter().position(|c| {
+pub(crate) fn flow_open_punct_index(tree: &CstTree, c: NodeId) -> Option<usize> {
+    tree.children_of(c).iter().position(|c| {
         c.as_token()
             .is_some_and(|t| matches!(tree.token_bytes(t), b"{" | b"["))
     })
 }
-
 pub(crate) fn entry_key_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> {
-    matches!(
-        tree.kind_of(entry)?,
-        SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY
-    )
-    .then(|| tree.children_of(entry).iter().find_map(|c| c.as_node()))
-    .flatten()
+    matches!(tree.kind_of(entry)?, SK::ENTRY | SK::YAML_MERGE_KEY)
+        .then(|| tree.children_of(entry).iter().find_map(|c| c.as_node()))
+        .flatten()
 }
-
 pub(crate) fn entry_value_node(tree: &CstTree, entry: NodeId) -> Option<NodeId> {
     let mut nodes = tree.children_of(entry).iter().filter_map(|c| c.as_node());
     match tree.kind_of(entry)? {
-        SyntaxKind::ITEM => nodes.next(),
-        SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY => nodes.nth(1),
+        SK::ITEM => nodes.next(),
+        SK::ENTRY | SK::YAML_MERGE_KEY => nodes.nth(1),
         _ => None,
     }
 }
-
-fn find_child_token(tree: &CstTree, node: NodeId, kind: TokenKind) -> Option<TokenId> {
+fn find_child_token(tree: &CstTree, node: NodeId, kind: TK) -> Option<TokenId> {
     tree.children_of(node)
         .iter()
         .find_map(|c| c.as_token().filter(|&t| tree.is_tok_kind(t, kind)))
 }
-
 pub(crate) fn entry_colon_token(tree: &CstTree, entry: NodeId) -> Option<TokenId> {
-    tree.children_of(entry).iter().find_map(|c| {
-        c.as_token()
-            .filter(|&t| tree.is_tok_kind(t, TokenKind::PUNCT) && tree.token_bytes(t) == b":")
-    })
+    tree.children_of(entry)
+        .iter()
+        .find_map(|c| c.as_token().filter(|&t| is_punct(tree, t, b":")))
 }
-
 pub(crate) fn item_dash_token(tree: &CstTree, item: NodeId) -> Option<TokenId> {
-    tree.children_of(item)
-        .first()?
-        .as_token()
-        .filter(|&t| tree.is_tok_kind(t, TokenKind::PUNCT) && tree.token_bytes(t) == b"-")
+    tree.child_tok(item, 0).filter(|&t| is_punct(tree, t, b"-"))
 }
-
 pub(crate) fn entry_sep_token(tree: &CstTree, entry: NodeId) -> Option<TokenId> {
     entry_colon_token(tree, entry).or_else(|| item_dash_token(tree, entry))
+}
+pub(crate) fn node_anchor_token(tree: &CstTree, node: NodeId) -> Option<TokenId> {
+    find_child_token(tree, node, TK::ANCHOR)
+}
+pub(crate) fn node_tag_token(tree: &CstTree, node: NodeId) -> Option<TokenId> {
+    find_child_token(tree, node, TK::TAG)
 }
 
 pub(crate) fn key_ends_with_unspaced_prop(tree: &CstTree, key_nid: NodeId, allow_nl: bool) -> bool {
@@ -268,19 +408,12 @@ pub(crate) fn key_ends_with_unspaced_prop(tree: &CstTree, key_nid: NodeId, allow
         .is_some_and(|tid| {
             matches!(
                 tree.token_kind_of(tid),
-                Some(TokenKind::ANCHOR | TokenKind::TAG | TokenKind::ALIAS)
-            ) && !tree.trailing_trivia(tid).iter().any(|p| {
-                p.kind().is_horizontal_ws() || (allow_nl && p.kind() == TriviaKind::Newline)
-            })
+                Some(TK::ANCHOR | TK::TAG | TK::ALIAS)
+            ) && !tree
+                .trailing_trivia(tid)
+                .iter()
+                .any(|p| p.kind().is_horizontal_ws() || (allow_nl && p.kind() == TrK::Newline))
         })
-}
-
-pub(crate) fn node_anchor_token(tree: &CstTree, node: NodeId) -> Option<TokenId> {
-    find_child_token(tree, node, TokenKind::ANCHOR)
-}
-
-pub(crate) fn node_tag_token(tree: &CstTree, node: NodeId) -> Option<TokenId> {
-    find_child_token(tree, node, TokenKind::TAG)
 }
 
 pub(crate) fn scalar_payload_token(tree: &CstTree, scalar: NodeId) -> Option<(usize, TokenId)> {
@@ -289,17 +422,16 @@ pub(crate) fn scalar_payload_token(tree: &CstTree, scalar: NodeId) -> Option<(us
         .enumerate()
         .find_map(|(i, c)| {
             let tid = c.as_token()?;
-            (!matches!(tree.token_kind_of(tid)?, TokenKind::ANCHOR | TokenKind::TAG))
-                .then_some((i, tid))
+            (!matches!(tree.token_kind_of(tid)?, TK::ANCHOR | TK::TAG)).then_some((i, tid))
         })
 }
 
 pub(crate) fn style_from_flags(flags: u8, bytes: Option<&[u8]>) -> YamlScalarStyle {
-    if (flags & token_flags::SINGLE_QUOTED) != 0 {
+    if (flags & TF::SINGLE_QUOTED) != 0 {
         YamlScalarStyle::Single
-    } else if (flags & token_flags::DOUBLE_QUOTED) != 0 {
+    } else if (flags & TF::DOUBLE_QUOTED) != 0 {
         YamlScalarStyle::Double
-    } else if (flags & token_flags::BLOCK_SCALAR) != 0 {
+    } else if (flags & TF::BLOCK_SCALAR) != 0 {
         if bytes.is_some_and(|b| b.starts_with(b">")) {
             YamlScalarStyle::Folded
         } else {
@@ -311,12 +443,8 @@ pub(crate) fn style_from_flags(flags: u8, bytes: Option<&[u8]>) -> YamlScalarSty
 }
 
 pub(crate) fn detect_token_style(tok: &CstToken, bytes: Option<&[u8]>) -> Option<YamlScalarStyle> {
-    if tok.flags == 0 && tok.token_kind() == TokenKind::NULL && bytes.is_some_and(<[u8]>::is_empty)
-    {
-        None
-    } else {
-        Some(style_from_flags(tok.flags, bytes))
-    }
+    (!(tok.flags == 0 && tok.token_kind() == TK::NULL && bytes.is_some_and(<[u8]>::is_empty)))
+        .then(|| style_from_flags(tok.flags, bytes))
 }
 
 pub(crate) fn node_decorations(tree: &CstTree, node: NodeId) -> Vec<TokenId> {
@@ -324,16 +452,16 @@ pub(crate) fn node_decorations(tree: &CstTree, node: NodeId) -> Vec<TokenId> {
         .iter()
         .filter_map(|c| {
             let t = c.as_token()?;
-            matches!(tree.token_kind_of(t)?, TokenKind::ANCHOR | TokenKind::TAG).then_some(t)
+            matches!(tree.token_kind_of(t)?, TK::ANCHOR | TK::TAG).then_some(t)
         })
         .collect()
 }
 
-pub(crate) fn extract_same_line_comments(tree: &CstTree, tid: TokenId) -> Vec<TriviaPiece> {
+pub(crate) fn extract_same_line_comments(tree: &CstTree, tid: TokenId) -> Vec<Tp> {
     let tr = tree.trailing_trivia(tid);
     let np = tr
         .iter()
-        .position(|p| p.kind() == TriviaKind::Newline)
+        .position(|p| p.kind() == TrK::Newline)
         .unwrap_or(tr.len());
     if has_comment(&tr[..np]) {
         tr[..np].to_vec()
@@ -342,28 +470,20 @@ pub(crate) fn extract_same_line_comments(tree: &CstTree, tid: TokenId) -> Vec<Tr
     }
 }
 
-pub(crate) fn is_compact_in_seq_item(tree: &CstTree, container: NodeId) -> bool {
-    if !is_block_container(tree, container) {
-        return false;
-    }
-    let parent = tree.parent_of(container);
-    let Some(dash) = tree
-        .is_kind(parent, SyntaxKind::ITEM)
-        .then(|| item_dash_token(tree, parent))
-        .flatten()
-    else {
-        return false;
-    };
-    !has_nl(tree.trailing_trivia(dash))
-        && tree
-            .first_token(container)
-            .is_some_and(|ft| !has_nl(tree.leading_trivia(ft)))
+pub(crate) fn is_compact_in_seq_item(tree: &CstTree, c: NodeId) -> bool {
+    is_block_container(tree, c)
+        && parent_dash_token(tree, c).is_some_and(|(_, dash)| {
+            !has_nl(tree.trailing_trivia(dash))
+                && tree
+                    .first_token(c)
+                    .is_some_and(|ft| !has_nl(tree.leading_trivia(ft)))
+        })
 }
 
 pub(crate) fn node_base_indent_col(tree: &CstTree, mut node: NodeId) -> usize {
     while !node.is_none() {
         if is_block_container(tree, node) {
-            return IndentedBlock::detect_indent_info(tree, node).indent_col as usize;
+            return block_indent_col(tree, node);
         }
         let ind = leading_indent_bytes(tree, node);
         if !ind.is_empty() {
@@ -379,29 +499,26 @@ pub(crate) fn subtree_has_comments(
     root: NodeId,
     include_outer_leading: bool,
 ) -> bool {
-    let (first_tok, last_tok) = (tree.first_token(root), tree.last_token(root));
-    let mut stack = Vec::new();
-    let mut cur = Some(root);
-    while let Some(nid) = cur {
+    let (first_tok, last_tok, mut found) = (tree.first_token(root), tree.last_token(root), false);
+    anchors::walk_preorder(tree, vec![root], |nid| {
         for &c in tree.children_of(nid) {
-            if let Some(child_nid) = c.as_node() {
-                stack.push(child_nid);
-            } else if let Some(tid) = c.as_token()
+            if let Some(tid) = c.as_token()
                 && (((include_outer_leading || Some(tid) != first_tok)
                     && has_comment(tree.leading_trivia(tid)))
                     || (Some(tid) != last_tok && has_comment(tree.trailing_trivia(tid)))
-                    || (tree.token_has_flag(tid, token_flags::BLOCK_SCALAR)
-                        && decode_block_scalar(tree.token_bytes(tid), 0)
+                    || (tree.token_has_flag(tid, TF::BLOCK_SCALAR)
+                        && scalar::parse_block_scalar_header(tree.token_bytes(tid))
                             .ok()
-                            .and_then(|d| d.header_comment)
+                            .and_then(|h| h.header_comment)
                             .is_some()))
             {
-                return true;
+                found = true;
+                return false;
             }
         }
-        cur = stack.pop();
-    }
-    false
+        true
+    });
+    found
 }
 
 #[cfg(test)]

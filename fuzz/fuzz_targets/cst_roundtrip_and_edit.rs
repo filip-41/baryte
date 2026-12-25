@@ -13,8 +13,8 @@ use stury::model::cst::{
 };
 use stury::model::{NodeKind, TreeTape};
 use stury::ops::edit::{
-    EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector, InsertSpec,
-    Position, ValueSpec,
+    BatchEditOp, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
+    InsertSpec, Position, ValueSpec,
 };
 
 const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
@@ -186,7 +186,10 @@ fn make_value_spec(sel: u8) -> ValueSpec {
         3 => ValueSpec::Float(if (sel & 8) != 0 { 3.5 } else { -0.25 }),
         4 => ValueSpec::String(String::from("yes")),
         5 => ValueSpec::String(String::from("hello\nworld & <tag> \"q\" 's'")),
-        6 => ValueSpec::Array(vec![ValueSpec::Int(1), ValueSpec::String(String::from("x"))]),
+        6 => ValueSpec::Array(vec![
+            ValueSpec::Int(1),
+            ValueSpec::String(String::from("x")),
+        ]),
         _ => ValueSpec::Object(vec![
             (String::from("k1"), ValueSpec::Bool(true)),
             (String::from("k2"), ValueSpec::String(String::from("v"))),
@@ -402,11 +405,7 @@ fn apply_single_op(
         }
         6 => session.set_fact(target, make_fact_edit(fmt, b2)),
         7 => session.delete_fact(target, make_fact_selector(fmt, b2)),
-        8 => session.flow_to_block(
-            target,
-            if (b2 & 1) == 0 { 2 } else { 4 },
-            (b2 & 2) != 0,
-        ),
+        8 => session.flow_to_block(target, if (b2 & 1) == 0 { 2 } else { 4 }, (b2 & 2) != 0),
         9 => session.block_to_flow(target),
         10 => session.replace_raw(target, make_raw_fragment(fmt, b2)),
         11 => {
@@ -665,40 +664,82 @@ fuzz_target!(|data: &[u8]| {
             );
         }
         12 => {
-            // Chained two-step edit to exercise multi-epoch BatchEditor + render_edits merging.
-            let _ = apply_single_op(
-                &mut session,
-                fmt,
-                target,
-                dst_target,
-                FuzzOpParams {
-                    op: b2 & 3,
-                    b2,
-                    b3,
-                    anchor_cid,
-                },
-            );
-            let second_target = if !initial_prov.is_empty() && (b3 & 1) == 0 {
-                let p = initial_prov[(b3 as usize) % initial_prov.len()];
-                match session.resolve_provenance_for_edit(p) {
-                    Ok(cid) => EditTarget::Node(cid),
-                    Err(_) => EditTarget::Node(pick_node(b3)),
-                }
+            // `EditSession::apply_batch` multi-op fuzzing: mixed insert/set/delete/rename,
+            // descending delete dedup, and exact atomic rollback on error.
+            let pre_bytes = session.tree().render();
+            let pre_clean = session.tree().is_clean();
+
+            let p0: Vec<EditStep<'_>> = step_refs.clone();
+            let idx0 = [EditStep::Index(0)];
+            let idx1 = [EditStep::Index(1)];
+            let root_path: [EditStep<'_>; 0] = [];
+            let missing_path = [EditStep::Key("__missing_rollback_probe__")];
+
+            let mut batch_ops: Vec<BatchEditOp<'_>> = Vec::with_capacity(6);
+            // Op 1: Insert or Set on root / derived path.
+            if (b2 & 1) == 0 {
+                batch_ops.push(BatchEditOp::Insert {
+                    container: if (b2 & 2) == 0 { &root_path } else { &p0 },
+                    pos: make_position(b3, None),
+                    spec: match (b2 >> 2) & 3 {
+                        0 => InsertSpec::Member {
+                            key: String::from(make_key_name(b2)),
+                            value: make_value_spec(b3),
+                        },
+                        1 => InsertSpec::Item(make_value_spec(b3)),
+                        _ => InsertSpec::Raw(String::from(make_raw_fragment(fmt, b2))),
+                    },
+                });
             } else {
-                EditTarget::Node(pick_node(b3))
-            };
-            let _ = apply_single_op(
-                &mut session,
-                fmt,
-                second_target,
-                dst_target,
-                FuzzOpParams {
-                    op: (b3 >> 2) & 7,
-                    b2: b3,
-                    b3: b2,
-                    anchor_cid,
-                },
-            );
+                batch_ops.push(BatchEditOp::Set {
+                    path: &p0,
+                    value: make_value_spec(b2),
+                });
+            }
+            // Op 2 & 3: Exercise descending index-delete sorting & duplicate-index dedup.
+            if (b2 & 4) != 0 {
+                batch_ops.push(BatchEditOp::Delete { path: &idx0 });
+                batch_ops.push(BatchEditOp::Delete { path: &idx1 });
+                batch_ops.push(BatchEditOp::Delete { path: &idx0 });
+            } else if !p0.is_empty() {
+                match (b3 >> 2) & 3 {
+                    0 => batch_ops.push(BatchEditOp::Rename {
+                        path: &p0,
+                        new_key: make_key_name(b3),
+                    }),
+                    1 => batch_ops.push(BatchEditOp::ReplaceRaw {
+                        path: &p0,
+                        raw: make_raw_fragment(fmt, b3),
+                    }),
+                    2 => batch_ops.push(BatchEditOp::SetFact {
+                        path: &p0,
+                        fact: make_fact_edit(fmt, b3),
+                    }),
+                    _ => batch_ops.push(BatchEditOp::DeleteFact {
+                        path: &p0,
+                        selector: make_fact_selector(fmt, b3),
+                    }),
+                }
+            }
+            // Op 4: Occasionally append an invalid tail op to verify atomic rollback!
+            if (b3 & 0x40) != 0 {
+                batch_ops.push(BatchEditOp::Delete {
+                    path: &missing_path,
+                });
+            }
+
+            if session.apply_batch(&batch_ops).is_err() {
+                assert_eq!(
+                    session.tree().render(),
+                    pre_bytes,
+                    "Law 3: apply_batch failed mid-batch without atomic rollback for {fmt:?}"
+                );
+                assert_eq!(
+                    session.tree().is_clean(),
+                    pre_clean,
+                    "Law 3: apply_batch error left dirty clean-state for {fmt:?}"
+                );
+            }
         }
         13 => {
             // Cross-spec conversion commit (e.g., JSONC/JSON5/YAML/XML -> strict JSON).
@@ -733,10 +774,7 @@ fuzz_target!(|data: &[u8]| {
         let edits = session.tree().render_edits();
         let applied = apply_edits(&utf8_input, &edits);
         let edited_proj = session.project_tape().map(|(t, _, _)| t.nodes().to_vec());
-        let reparsed = parse_for_format(
-            SourceBuf::from_utf8(rendered.clone()).unwrap(),
-            eff_fmt,
-        );
+        let reparsed = parse_for_format(SourceBuf::from_utf8(rendered.clone()).unwrap(), eff_fmt);
         let reparsed_proj = reparsed.as_ref().map(|t| match eff_fmt {
             FormatId::Yaml => project_yaml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
             FormatId::Xml => project_xml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),

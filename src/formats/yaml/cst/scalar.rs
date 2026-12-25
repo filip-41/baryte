@@ -6,16 +6,32 @@
 use alloc::borrow::Cow;
 use alloc::vec::Vec;
 
-use super::is_flow_indicator;
-use crate::model::cst::TokenKind;
-use crate::model::cst::helpers::{
-    canonical_decimal, eol_len, format_int_with_radix, radix_to_decimal,
-};
-use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::token_flags;
+use super::{count_leading_spaces, has_nl_byte, is_flow_indicator, is_hws, is_nl};
+use crate::model::cst::TokenKind as TK;
+use crate::model::cst::helpers::{canonical_decimal, eol_len, radix_to_decimal};
+use crate::model::cst::layout::EditError as EE;
+use crate::model::cst::tree::token_flags as TF;
 use crate::model::hex_nibble;
 
 const MAX_RADIX_INT_DIGITS: usize = 128;
+
+const DQ_ESCAPES: &[(u8, char)] = &[
+    (b'0', '\0'),
+    (b'a', '\x07'),
+    (b'b', '\x08'),
+    (b't', '\t'),
+    (b'n', '\n'),
+    (b'v', '\x0B'),
+    (b'f', '\x0C'),
+    (b'r', '\r'),
+    (b'e', '\x1B'),
+    (b'"', '"'),
+    (b'\\', '\\'),
+    (b'N', '\u{0085}'),
+    (b'_', '\u{00A0}'),
+    (b'L', '\u{2028}'),
+    (b'P', '\u{2029}'),
+];
 
 /// YAML scalar spelling style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -115,30 +131,30 @@ pub(super) struct BlockScalarHeader {
 #[inline]
 #[must_use]
 pub(crate) fn decode_plain_scalar_cow(raw: &[u8]) -> Cow<'_, [u8]> {
-    if !raw.iter().any(|&b| b == b'\n' || b == b'\r') {
+    if !has_nl_byte(raw) {
         return Cow::Borrowed(raw);
     }
     let (mut out, mut i) = (Vec::with_capacity(raw.len()), 0);
     while i < raw.len() {
-        if matches!(raw[i], b'\n' | b'\r') {
+        if is_nl(raw[i]) {
             fold_break_at(raw, &mut i, &mut out, 0);
         } else {
             out.push(raw[i]);
             i += 1;
         }
     }
-    while matches!(out.last(), Some(b' ' | b'\t')) {
+    while out.last().is_some_and(|&b| is_hws(b)) {
         out.pop();
     }
     Cow::Owned(out)
 }
 
-pub(crate) fn decode_single_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EditError> {
+pub(crate) fn decode_single_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EE> {
     let inner = raw
         .strip_prefix(b"'")
         .and_then(|s| s.strip_suffix(b"'"))
-        .ok_or(EditError::SyntaxError)?;
-    if !inner.iter().any(|&b| matches!(b, b'\'' | b'\n' | b'\r')) {
+        .ok_or(EE::SyntaxError)?;
+    if !inner.iter().any(|&b| b == b'\'' || is_nl(b)) {
         return Ok(Cow::Borrowed(inner));
     }
     let (mut out, mut i) = (Vec::with_capacity(inner.len()), 0);
@@ -148,7 +164,7 @@ pub(crate) fn decode_single_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, Edit
                 out.push(b'\'');
                 i += 2;
             }
-            b'\'' => return Err(EditError::SyntaxError),
+            b'\'' => return Err(EE::SyntaxError),
             b'\n' | b'\r' => fold_break_at(inner, &mut i, &mut out, 0),
             b => {
                 out.push(b);
@@ -160,16 +176,16 @@ pub(crate) fn decode_single_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, Edit
 }
 
 /// Decodes a YAML 1.2 single-quoted scalar (`'...'`, unescaping `''` -> `'` and folding lines).
-pub fn decode_single_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+pub fn decode_single_quoted(raw: &[u8]) -> Result<Vec<u8>, EE> {
     decode_single_quoted_cow(raw).map(Cow::into_owned)
 }
 
-pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EditError> {
+pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EE> {
     let inner = raw
         .strip_prefix(b"\"")
         .and_then(|s| s.strip_suffix(b"\""))
-        .ok_or(EditError::SyntaxError)?;
-    if !inner.iter().any(|&b| matches!(b, b'\\' | b'\n' | b'\r')) {
+        .ok_or(EE::SyntaxError)?;
+    if !inner.iter().any(|&b| b == b'\\' || is_nl(b)) {
         return Ok(Cow::Borrowed(inner));
     }
     let (mut out, mut i, mut escaped_end, mut cbuf) =
@@ -178,51 +194,34 @@ pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, Edit
         match inner[i] {
             b'\\' => {
                 i += 1;
-                let esc = *inner.get(i).ok_or(EditError::SyntaxError)?;
+                let esc = *inner.get(i).ok_or(EE::SyntaxError)?;
                 i += 1;
-                match esc {
-                    b'0' | b'a' | b'b' | b't' | b'\t' | b'n' | b'v' | b'f' | b'r' | b'e' => out
-                        .push(match esc {
-                            b'0' => 0x00,
-                            b'a' => 0x07,
-                            b'b' => 0x08,
-                            b't' | b'\t' => 0x09,
-                            b'n' => 0x0A,
-                            b'v' => 0x0B,
-                            b'f' => 0x0C,
-                            b'r' => 0x0D,
-                            _ => 0x1B,
-                        }),
-                    b' ' | b'"' | b'/' | b'\\' => out.push(esc),
-                    b'N' | b'_' | b'L' | b'P' => {
-                        let ch = match esc {
-                            b'N' => '\u{0085}',
-                            b'_' => '\u{00A0}',
-                            b'L' => '\u{2028}',
-                            _ => '\u{2029}',
-                        };
-                        out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes());
-                    }
-                    b'x' | b'u' | b'U' => {
-                        let digits = match esc {
-                            b'x' => 2,
-                            b'u' => 4,
-                            _ => 8,
-                        };
-                        let ch = char::from_u32(parse_hex_exact(inner, i, digits)?)
-                            .ok_or(EditError::SyntaxError)?;
-                        out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes());
-                        i += digits;
-                    }
-                    b'\r' | b'\n' => {
-                        if esc == b'\r' && inner.get(i) == Some(&b'\n') {
-                            i += 1;
+                if let Some(&(_, ch)) = DQ_ESCAPES.iter().find(|&&(k, _)| k == esc) {
+                    out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes());
+                } else {
+                    match esc {
+                        b' ' | b'/' | b'\t' => out.push(esc),
+                        b'x' | b'u' | b'U' => {
+                            let digits = match esc {
+                                b'x' => 2,
+                                b'u' => 4,
+                                _ => 8,
+                            };
+                            let ch = char::from_u32(parse_hex_exact(inner, i, digits)?)
+                                .ok_or(EE::SyntaxError)?;
+                            out.extend_from_slice(ch.encode_utf8(&mut cbuf).as_bytes());
+                            i += digits;
                         }
-                        while i < inner.len() && matches!(inner[i], b' ' | b'\t') {
-                            i += 1;
+                        b'\r' | b'\n' => {
+                            if esc == b'\r' && inner.get(i) == Some(&b'\n') {
+                                i += 1;
+                            }
+                            while i < inner.len() && is_hws(inner[i]) {
+                                i += 1;
+                            }
                         }
+                        _ => return Err(EE::SyntaxError),
                     }
-                    _ => return Err(EditError::SyntaxError),
                 }
                 escaped_end = out.len();
             }
@@ -237,15 +236,15 @@ pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, Edit
 }
 
 /// Decodes a YAML 1.2 double-quoted scalar (`"..."`).
-pub fn decode_double_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+pub fn decode_double_quoted(raw: &[u8]) -> Result<Vec<u8>, EE> {
     decode_double_quoted_cow(raw).map(Cow::into_owned)
 }
 
-pub(super) fn parse_block_scalar_header(raw: &[u8]) -> Result<BlockScalarHeader, EditError> {
+pub(super) fn parse_block_scalar_header(raw: &[u8]) -> Result<BlockScalarHeader, EE> {
     let is_folded = match raw.first().copied() {
         Some(b'|') => false,
         Some(b'>') => true,
-        _ => return Err(EditError::SyntaxError),
+        _ => return Err(EE::SyntaxError),
     };
     let (mut i, mut explicit_indent, mut chomp) = (1usize, None, None);
     while i < raw.len() {
@@ -256,20 +255,20 @@ pub(super) fn parse_block_scalar_header(raw: &[u8]) -> Result<BlockScalarHeader,
             b'-' if chomp.is_none() => chomp = Some(Chomping::Strip),
             b'+' if chomp.is_none() => chomp = Some(Chomping::Keep),
             b' ' | b'\t' | b'\r' | b'\n' => break,
-            _ => return Err(EditError::SyntaxError),
+            _ => return Err(EE::SyntaxError),
         }
         i += 1;
     }
     let ws_start = i;
-    while i < raw.len() && matches!(raw[i], b' ' | b'\t') {
+    while i < raw.len() && is_hws(raw[i]) {
         i += 1;
     }
     let header_comment = if raw.get(i) == Some(&b'#') {
         if i == ws_start {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         let c_start = i;
-        while i < raw.len() && !matches!(raw[i], b'\r' | b'\n') {
+        while i < raw.len() && !is_nl(raw[i]) {
             i += 1;
         }
         Some((c_start, i))
@@ -278,8 +277,8 @@ pub(super) fn parse_block_scalar_header(raw: &[u8]) -> Result<BlockScalarHeader,
     };
     let body_start = match raw.get(i) {
         None => i,
-        Some(b'\r' | b'\n') => i + eol_len(raw, i),
-        _ => return Err(EditError::SyntaxError),
+        Some(&b) if is_nl(b) => i + eol_len(raw, i),
+        _ => return Err(EE::SyntaxError),
     };
     Ok(BlockScalarHeader {
         is_folded,
@@ -290,37 +289,37 @@ pub(super) fn parse_block_scalar_header(raw: &[u8]) -> Result<BlockScalarHeader,
     })
 }
 
-/// Decodes a YAML 1.2 literal (`|`) or folded (`>`) block scalar.
-pub fn decode_block_scalar(
-    raw: &[u8],
-    parent_indent: usize,
-) -> Result<DecodedBlockScalar, EditError> {
-    let hdr = parse_block_scalar_header(raw)?;
-    let body = &raw[hdr.body_start..];
-    if body.is_empty() {
-        return Ok(DecodedBlockScalar {
-            bytes: Vec::new(),
-            header_comment: hdr.header_comment,
-        });
-    }
-    let (mut lines, mut pos) = (Vec::new(), 0);
+pub(super) fn for_each_block_line<'a>(body: &'a [u8], mut f: impl FnMut(&'a [u8]) -> bool) {
+    let mut pos = 0;
     while pos < body.len() {
         let rel = body[pos..]
             .iter()
-            .position(|&b| matches!(b, b'\n' | b'\r'))
+            .position(|&b| is_nl(b))
             .unwrap_or(body.len() - pos);
-        lines.push(&body[pos..pos + rel]);
+        if !f(&body[pos..pos + rel]) {
+            break;
+        }
         pos += rel;
         if pos < body.len() {
             pos += eol_len(body, pos);
         }
     }
-    let lead_sp = |l: &[u8]| l.iter().take_while(|&&b| b == b' ').count();
+}
+
+/// Decodes a YAML 1.2 literal (`|`) or folded (`>`) block scalar.
+pub fn decode_block_scalar(raw: &[u8], parent_indent: usize) -> Result<DecodedBlockScalar, EE> {
+    let hdr = parse_block_scalar_header(raw)?;
+    let body = &raw[hdr.body_start..];
+    let mut lines = Vec::new();
+    for_each_block_line(body, |l| {
+        lines.push(l);
+        true
+    });
     let content_indent = hdr.explicit_indent.map_or_else(
         || {
             let mut max_empty = 0;
             for &l in &lines {
-                let sp = lead_sp(l);
+                let sp = count_leading_spaces(l);
                 if sp < l.len() {
                     return sp;
                 }
@@ -330,20 +329,18 @@ pub fn decode_block_scalar(
         },
         |m| parent_indent + m,
     );
+    let is_empty = |l: &[u8]| {
+        let sp = count_leading_spaces(l);
+        sp == l.len() && sp <= content_indent
+    };
     let mut last_content = lines.len();
-    while last_content > 0 {
-        let l = lines[last_content - 1];
-        let sp = lead_sp(l);
-        if sp == l.len() && sp <= content_indent {
-            last_content -= 1;
-        } else {
-            break;
-        }
+    while last_content > 0 && is_empty(lines[last_content - 1]) {
+        last_content -= 1;
     }
     let (trailing_empty, content_lines) = (lines.len() - last_content, &lines[..last_content]);
     let mut out = Vec::with_capacity(body.len());
     if content_lines.is_empty() {
-        if hdr.chomp == Chomping::Keep {
+        if !body.is_empty() && hdr.chomp == Chomping::Keep {
             out.resize(trailing_empty, b'\n');
         }
         return Ok(DecodedBlockScalar {
@@ -356,18 +353,17 @@ pub fn decode_block_scalar(
             if idx > 0 {
                 out.push(b'\n');
             }
-            out.extend_from_slice(&l[lead_sp(l).min(content_indent)..]);
+            out.extend_from_slice(&l[count_leading_spaces(l).min(content_indent)..]);
         }
     } else {
         let (mut prev_more, mut empty_run, mut had_any) = (false, 0usize, false);
         for &l in content_lines {
-            let sp = lead_sp(l);
-            if sp == l.len() && sp <= content_indent {
+            if is_empty(l) {
                 empty_run += 1;
                 continue;
             }
-            let stripped = &l[sp.min(content_indent)..];
-            let more = matches!(stripped.first(), Some(b' ' | b'\t'));
+            let stripped = &l[count_leading_spaces(l).min(content_indent)..];
+            let more = stripped.first().is_some_and(|&b| is_hws(b));
             if !had_any {
                 out.resize(out.len() + empty_run, b'\n');
             } else if prev_more || more || empty_run > 0 {
@@ -382,11 +378,12 @@ pub fn decode_block_scalar(
             (had_any, prev_more, empty_run) = (true, more, 0);
         }
     }
-    let last_had_nl = trailing_empty > 0 || matches!(body.last(), Some(b'\n' | b'\r'));
-    match hdr.chomp {
-        Chomping::Clip if last_had_nl => out.push(b'\n'),
-        Chomping::Keep if last_had_nl => out.resize(out.len() + 1 + trailing_empty, b'\n'),
-        _ => {}
+    if trailing_empty > 0 || body.last().is_some_and(|&b| is_nl(b)) {
+        match hdr.chomp {
+            Chomping::Clip => out.push(b'\n'),
+            Chomping::Keep => out.resize(out.len() + 1 + trailing_empty, b'\n'),
+            Chomping::Strip => {}
+        }
     }
     Ok(DecodedBlockScalar {
         bytes: out,
@@ -436,7 +433,8 @@ fn classify_core_num(s: &[u8]) -> Option<NumClass<'_>> {
     if body.is_empty() {
         return None;
     }
-    if body.iter().all(u8::is_ascii_digit) {
+    let is_digits = |b: &[u8]| b.iter().all(u8::is_ascii_digit);
+    if is_digits(body) {
         let canonical =
             !s.starts_with(b"+") && (body.len() == 1 || body[0] != b'0') && !(neg && body == b"0");
         return Some(NumClass::DecInt(neg, body, canonical));
@@ -451,23 +449,21 @@ fn classify_core_num(s: &[u8]) -> Option<NumClass<'_>> {
         (&mantissa[..p], Some(&mantissa[p + 1..]))
     });
     if (int_p.is_empty() && frac_p.is_none_or(<[u8]>::is_empty))
-        || !int_p.iter().all(u8::is_ascii_digit)
-        || frac_p.is_some_and(|f| !f.iter().all(u8::is_ascii_digit))
+        || !is_digits(int_p)
+        || frac_p.is_some_and(|f| !is_digits(f))
     {
         return None;
     }
-    let exp_p = if let Some(p) = e_pos {
-        let ep = &body[p + 1..];
-        let digits = ep
-            .strip_prefix(b"+")
-            .or_else(|| ep.strip_prefix(b"-"))
-            .unwrap_or(ep);
-        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-            return None;
+    let exp_p = match e_pos {
+        Some(p) => {
+            let ep = &body[p + 1..];
+            let d = ep
+                .strip_prefix(b"+")
+                .or_else(|| ep.strip_prefix(b"-"))
+                .unwrap_or(ep);
+            Some((!d.is_empty() && is_digits(d)).then_some(&body[p..])?)
         }
-        Some(&body[p..])
-    } else {
-        None
+        None => None,
     };
     let canonical = !s.starts_with(b"+")
         && !int_p.is_empty()
@@ -476,20 +472,24 @@ fn classify_core_num(s: &[u8]) -> Option<NumClass<'_>> {
     Some(NumClass::Float(neg, int_p, frac_p, exp_p, canonical))
 }
 
-fn format_dec_int(neg: bool, body: &[u8]) -> Vec<u8> {
-    let trimmed = trim_leading_zeros(body);
-    let mut out = Vec::with_capacity(trimmed.len() + usize::from(neg));
-    if neg && trimmed != b"0" {
-        out.push(b'-');
+fn int_class_bytes(nc: &NumClass<'_>) -> Option<(Vec<u8>, YamlNumStyle)> {
+    match *nc {
+        NumClass::DecInt(neg, body, _) => {
+            let trimmed = trim_leading_zeros(body);
+            let mut out = Vec::with_capacity(trimmed.len() + usize::from(neg));
+            if neg && trimmed != b"0" {
+                out.push(b'-');
+            }
+            out.extend_from_slice(trimmed);
+            Some((out, YamlNumStyle::Decimal))
+        }
+        NumClass::RadixInt(d, base, st) => {
+            let mut out = Vec::with_capacity(d.len() + 8);
+            let _ = radix_to_decimal(d, base, &mut out);
+            Some((out, st))
+        }
+        _ => None,
     }
-    out.extend_from_slice(trimmed);
-    out
-}
-
-fn format_radix_vec(digits: &[u8], base: u32) -> Vec<u8> {
-    let mut out = Vec::with_capacity(digits.len() + 8);
-    let _ = radix_to_decimal(digits, base, &mut out);
-    out
 }
 
 fn format_core_float(
@@ -521,83 +521,74 @@ pub(crate) fn resolve_yaml_scalar<'a>(
     decoded: Cow<'a, [u8]>,
     style: YamlScalarStyle,
     resolved_tag: Option<&str>,
-) -> Result<YamlScalarValue<'a>, EditError> {
-    if let Some(tag) = resolved_tag {
-        return match tag {
-            "!" | "!!str" | "tag:yaml.org,2002:str" => Ok(YamlScalarValue::String(decoded)),
-            "!!null" | "tag:yaml.org,2002:null" => (decoded.is_empty()
-                || matches!(decoded.as_ref(), b"~" | b"null" | b"Null" | b"NULL"))
-            .then_some(YamlScalarValue::Null)
-            .ok_or(EditError::SyntaxError),
-            "!!bool" | "tag:yaml.org,2002:bool" => match decoded.as_ref() {
-                b"true" | b"True" | b"TRUE" => Ok(YamlScalarValue::Bool(true)),
-                b"false" | b"False" | b"FALSE" => Ok(YamlScalarValue::Bool(false)),
-                _ => Err(EditError::SyntaxError),
-            },
-            "!!int" | "tag:yaml.org,2002:int" => match classify_core_num(&decoded) {
-                Some(NumClass::DecInt(neg, body, _)) => Ok(YamlScalarValue::Int(
-                    Cow::Owned(format_dec_int(neg, body)),
-                    YamlNumStyle::Decimal,
-                )),
-                Some(NumClass::RadixInt(d, base, st)) => Ok(YamlScalarValue::Int(
-                    Cow::Owned(format_radix_vec(d, base)),
-                    st,
-                )),
-                _ => Err(EditError::SyntaxError),
-            },
-            "!!float" | "tag:yaml.org,2002:float" => match classify_core_num(&decoded) {
-                Some(NumClass::NonFinite(f)) => Ok(YamlScalarValue::NonFinite(f)),
-                Some(NumClass::Float(neg, int_p, frac_p, exp_p, _)) => Ok(YamlScalarValue::Float(
-                    Cow::Owned(format_core_float(neg, int_p, frac_p, exp_p)),
-                )),
-                Some(NumClass::DecInt(neg, body, _)) => {
-                    let mut d = format_dec_int(neg, body);
-                    d.extend_from_slice(b".0");
-                    Ok(YamlScalarValue::Float(Cow::Owned(d)))
-                }
-                Some(NumClass::RadixInt(digits, base, _)) => {
-                    let mut d = format_radix_vec(digits, base);
-                    d.extend_from_slice(b".0");
-                    Ok(YamlScalarValue::Float(Cow::Owned(d)))
-                }
-                None => Err(EditError::SyntaxError),
-            },
-            _ => Ok(YamlScalarValue::String(decoded)),
-        };
+) -> Result<YamlScalarValue<'a>, EE> {
+    let Some(tag) = resolved_tag else {
+        return Ok(if style != YamlScalarStyle::Plain {
+            YamlScalarValue::String(decoded)
+        } else {
+            classify_core_plain(decoded)
+        });
+    };
+    match tag {
+        "!" | "!!str" | "tag:yaml.org,2002:str" => Ok(YamlScalarValue::String(decoded)),
+        "!!null" | "tag:yaml.org,2002:null" => (decoded.is_empty()
+            || matches!(classify_core_keyword(&decoded), Some(YamlScalarValue::Null)))
+        .then_some(YamlScalarValue::Null)
+        .ok_or(EE::SyntaxError),
+        "!!bool" | "tag:yaml.org,2002:bool" => match classify_core_keyword(&decoded) {
+            Some(v @ YamlScalarValue::Bool(_)) => Ok(v),
+            _ => Err(EE::SyntaxError),
+        },
+        "!!int" | "tag:yaml.org,2002:int" => classify_core_num(&decoded)
+            .and_then(|nc| int_class_bytes(&nc))
+            .map(|(b, st)| YamlScalarValue::Int(Cow::Owned(b), st))
+            .ok_or(EE::SyntaxError),
+        "!!float" | "tag:yaml.org,2002:float" => match classify_core_num(&decoded) {
+            Some(NumClass::NonFinite(f)) => Ok(YamlScalarValue::NonFinite(f)),
+            Some(NumClass::Float(neg, int_p, frac_p, exp_p, _)) => Ok(YamlScalarValue::Float(
+                Cow::Owned(format_core_float(neg, int_p, frac_p, exp_p)),
+            )),
+            Some(other) => {
+                let (mut d, _) = int_class_bytes(&other).ok_or(EE::SyntaxError)?;
+                d.extend_from_slice(b".0");
+                Ok(YamlScalarValue::Float(Cow::Owned(d)))
+            }
+            None => Err(EE::SyntaxError),
+        },
+        _ => Ok(YamlScalarValue::String(decoded)),
     }
-    if style != YamlScalarStyle::Plain {
-        return Ok(YamlScalarValue::String(decoded));
-    }
-    Ok(classify_core_plain(decoded))
 }
 
 #[inline]
-fn classify_core_keyword(s: &[u8]) -> Option<TokenKind> {
-    match *s.first()? {
-        b'~' if s.len() == 1 => Some(TokenKind::NULL),
-        b'n' | b'N' if matches!(s, b"null" | b"Null" | b"NULL") => Some(TokenKind::NULL),
-        b't' | b'T' if matches!(s, b"true" | b"True" | b"TRUE") => Some(TokenKind::BOOL),
-        b'f' | b'F' if matches!(s, b"false" | b"False" | b"FALSE") => Some(TokenKind::BOOL),
+fn classify_core_keyword(s: &[u8]) -> Option<YamlScalarValue<'static>> {
+    match s {
+        b"~" | b"null" | b"Null" | b"NULL" => Some(YamlScalarValue::Null),
+        b"true" | b"True" | b"TRUE" => Some(YamlScalarValue::Bool(true)),
+        b"false" | b"False" | b"FALSE" => Some(YamlScalarValue::Bool(false)),
         _ => None,
     }
 }
 
 #[inline]
 #[must_use]
-pub(crate) fn classify_plain_token_kind_fast(raw: &[u8]) -> TokenKind {
+pub(crate) fn classify_plain_token_kind_fast(raw: &[u8]) -> TK {
     let Some(&first) = raw.first() else {
-        return TokenKind::NULL;
+        return TK::NULL;
     };
-    if let Some(k) = classify_core_keyword(raw) {
-        return k;
+    if let Some(kw) = classify_core_keyword(raw) {
+        return if matches!(kw, YamlScalarValue::Null) {
+            TK::NULL
+        } else {
+            TK::BOOL
+        };
     }
     if matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.')
-        && !raw.iter().any(|&b| b == b'\n' || b == b'\r')
+        && !has_nl_byte(raw)
         && classify_core_num(raw).is_some()
     {
-        return TokenKind::NUMBER;
+        return TK::NUMBER;
     }
-    TokenKind::SCALAR
+    TK::SCALAR
 }
 
 #[inline]
@@ -606,29 +597,22 @@ fn classify_core_plain<'a>(decoded: Cow<'a, [u8]>) -> YamlScalarValue<'a> {
     let Some(&first) = s.first() else {
         return YamlScalarValue::Null;
     };
-    match first {
-        b'~' | b'n' | b'N' | b't' | b'T' | b'f' | b'F' => {
-            return match classify_core_keyword(s) {
-                Some(TokenKind::NULL) => YamlScalarValue::Null,
-                Some(TokenKind::BOOL) => YamlScalarValue::Bool(matches!(first, b't' | b'T')),
-                _ => YamlScalarValue::String(decoded),
-            };
-        }
-        b'0'..=b'9' | b'+' | b'-' | b'.' => {}
-        _ => return YamlScalarValue::String(decoded),
+    if let Some(kw) = classify_core_keyword(s) {
+        return kw;
+    }
+    if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
+        return YamlScalarValue::String(decoded);
     }
     match classify_core_num(s) {
         Some(NumClass::NonFinite(f)) => YamlScalarValue::NonFinite(f),
         Some(NumClass::DecInt(_, _, true)) => YamlScalarValue::Int(decoded, YamlNumStyle::Decimal),
-        Some(NumClass::DecInt(neg, body, false)) => {
-            YamlScalarValue::Int(Cow::Owned(format_dec_int(neg, body)), YamlNumStyle::Decimal)
-        }
-        Some(NumClass::RadixInt(d, base, st)) => {
-            YamlScalarValue::Int(Cow::Owned(format_radix_vec(d, base)), st)
-        }
         Some(NumClass::Float(_, _, _, _, true)) => YamlScalarValue::Float(decoded),
         Some(NumClass::Float(neg, int_p, frac_p, exp_p, false)) => {
             YamlScalarValue::Float(Cow::Owned(format_core_float(neg, int_p, frac_p, exp_p)))
+        }
+        Some(other) => {
+            let (b, st) = int_class_bytes(&other).unwrap();
+            YamlScalarValue::Int(Cow::Owned(b), st)
         }
         None => YamlScalarValue::String(decoded),
     }
@@ -660,14 +644,16 @@ fn canonical_float_key(raw: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -> bool {
     let b = s.as_bytes();
+    let sep_at = |idx: usize| {
+        b.get(idx)
+            .is_none_or(|&c| is_hws(c) || (flow && is_flow_indicator(c)))
+    };
     if b.is_empty()
         || (is_key && (b.len() > 1024 || b == b"<<"))
         || b" \t,[]{}#&*!|>'\"%@`".contains(&b[0])
         || matches!(b[b.len() - 1], b' ' | b'\t' | b':')
-        || (matches!(b[0], b'-' | b'?' | b':')
-            && (b.len() == 1 || matches!(b[1], b' ' | b'\t') || (flow && is_flow_indicator(b[1]))))
-        || ((b.starts_with(b"---") || b.starts_with(b"..."))
-            && (b.len() == 3 || matches!(b[3], b' ' | b'\t')))
+        || (matches!(b[0], b'-' | b'?' | b':') && sep_at(1))
+        || ((b.starts_with(b"---") || b.starts_with(b"...")) && b.get(3).is_none_or(|&c| is_hws(c)))
     {
         return true;
     }
@@ -675,50 +661,24 @@ pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -
         if c < 0x20
             || c == 0x7F
             || (flow && is_flow_indicator(c))
-            || (c == b':'
-                && (i + 1 == b.len()
-                    || matches!(b[i + 1], b' ' | b'\t')
-                    || (flow && is_flow_indicator(b[i + 1]))))
-            || (c == b'#' && i > 0 && matches!(b[i - 1], b' ' | b'\t'))
+            || (c == b':' && sep_at(i + 1))
+            || (c == b'#' && i > 0 && is_hws(b[i - 1]))
         {
             return true;
         }
     }
-    if s.chars().any(|ch| !is_yaml_printable_char(ch))
+    const Y11_TRAPS: &[&str] = &[
+        "y", "n", "yes", "no", "on", "off", "true", "false", "null", "=", "<<",
+    ];
+    s.chars().any(|ch| !is_yaml_printable_char(ch))
         || !matches!(
             classify_core_plain(Cow::Borrowed(b)),
             YamlScalarValue::String(_)
         )
-    {
-        return true;
-    }
-    policy == QuotingPolicy::Yaml11Safe && is_yaml11_trap(s)
-}
-
-fn is_yaml11_trap(s: &str) -> bool {
-    let b = s.as_bytes();
-    if b.len() <= 5 {
-        let mut low = [0u8; 5];
-        for (dst, &src) in low.iter_mut().zip(b) {
-            *dst = src.to_ascii_lowercase();
-        }
-        if matches!(
-            &low[..b.len()],
-            b"y" | b"n"
-                | b"yes"
-                | b"no"
-                | b"on"
-                | b"off"
-                | b"true"
-                | b"false"
-                | b"null"
-                | b"="
-                | b"<<"
-        ) {
-            return true;
-        }
-    }
-    looks_numeric_yaml11(b) || looks_iso_timestamp(b)
+        || (policy == QuotingPolicy::Yaml11Safe
+            && ((b.len() <= 5 && Y11_TRAPS.iter().any(|t| s.eq_ignore_ascii_case(t)))
+                || looks_numeric_yaml11(b)
+                || looks_iso_timestamp(b)))
 }
 
 fn looks_numeric_yaml11(b: &[u8]) -> bool {
@@ -735,11 +695,11 @@ fn looks_numeric_yaml11(b: &[u8]) -> bool {
     {
         return true;
     }
-    let scan_du = |mut p: usize| {
-        while p < body.len() && (body[p].is_ascii_digit() || body[p] == b'_') {
-            p += 1;
-        }
-        p
+    let scan_du = |p: usize| {
+        p + body[p..]
+            .iter()
+            .take_while(|&&c| c.is_ascii_digit() || c == b'_')
+            .count()
     };
     let mut i = scan_du(0);
     if (i > 0 && body[0] == b'_') || (i == 0 && body[0] != b'.') {
@@ -747,14 +707,14 @@ fn looks_numeric_yaml11(b: &[u8]) -> bool {
     }
     if body.get(i) == Some(&b':') {
         while body.get(i) == Some(&b':') {
-            let next = (i + 1..body.len().min(i + 3))
-                .take_while(|&p| body[p].is_ascii_digit())
-                .last()
-                .map_or(i + 1, |p| p + 1);
-            if next == i + 1 {
+            let n = body[i + 1..body.len().min(i + 3)]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .count();
+            if n == 0 {
                 return false;
             }
-            i = next;
+            i += 1 + n;
         }
         if body.get(i) == Some(&b'.') {
             i = scan_du(i + 1);
@@ -778,16 +738,17 @@ fn looks_numeric_yaml11(b: &[u8]) -> bool {
 }
 
 fn looks_iso_timestamp(b: &[u8]) -> bool {
-    if b.len() < 8 || b[4] != b'-' || !b[..4].iter().all(u8::is_ascii_digit) {
+    let digits = |s: &[u8]| s.iter().take_while(|c| c.is_ascii_digit()).count();
+    if b.len() < 8 || b[4] != b'-' || digits(&b[..4]) != 4 {
         return false;
     }
     let rest = &b[5..];
-    let m = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    let m = digits(rest);
     if !(1..=2).contains(&m) || rest.get(m) != Some(&b'-') {
         return false;
     }
     let d_part = &rest[m + 1..];
-    let d = d_part.iter().take_while(|c| c.is_ascii_digit()).count();
+    let d = digits(d_part);
     (1..=2).contains(&d) && (d == d_part.len() || matches!(d_part[d], b'T' | b't' | b' '))
 }
 
@@ -810,19 +771,15 @@ pub fn format_yaml_string(
     policy: QuotingPolicy,
     block_indent: usize,
     nl: &[u8],
-) -> (TokenKind, u8, Vec<u8>) {
-    format_yaml_string_ctx(
-        s,
-        preferred,
-        is_key,
-        ScalarFmtCtx {
-            flow,
-            policy,
-            block_indent,
-            indent_step: 2,
-            nl,
-        },
-    )
+) -> (TK, u8, Vec<u8>) {
+    let ctx = ScalarFmtCtx {
+        flow,
+        policy,
+        block_indent,
+        indent_step: 2,
+        nl,
+    };
+    format_yaml_string_ctx(s, preferred, is_key, ctx)
 }
 
 #[must_use]
@@ -831,10 +788,7 @@ pub(crate) fn format_yaml_string_ctx(
     preferred: Option<YamlScalarStyle>,
     is_key: bool,
     ctx: ScalarFmtCtx<'_>,
-) -> (TokenKind, u8, Vec<u8>) {
-    let has_ctrl_or_nl = s
-        .chars()
-        .any(|c| matches!(c, '\n' | '\r' | '\t') || !is_yaml_printable_char(c));
+) -> (TK, u8, Vec<u8>) {
     if !ctx.flow
         && !is_key
         && matches!(
@@ -846,31 +800,25 @@ pub(crate) fn format_yaml_string_ctx(
             .all(|c| matches!(c, '\n' | '\t') || is_yaml_printable_char(c))
         && let Some(blk) = format_literal_block_scalar(s, ctx.block_indent, ctx.indent_step, ctx.nl)
     {
-        return (TokenKind::SCALAR, token_flags::BLOCK_SCALAR, blk);
+        return (TK::SCALAR, TF::BLOCK_SCALAR, blk);
     }
-    if !has_ctrl_or_nl
+    let needs_q = needs_quoting(s, ctx.flow, is_key, ctx.policy);
+    let has_ctrl = s
+        .chars()
+        .any(|c| matches!(c, '\n' | '\r' | '\t') || !is_yaml_printable_char(c));
+    if !has_ctrl
         && (matches!(preferred, Some(YamlScalarStyle::Single))
             || (!matches!(preferred, Some(YamlScalarStyle::Double))
-                && needs_quoting(s, ctx.flow, is_key, ctx.policy)
+                && needs_q
                 && s.contains('"')
                 && !s.contains('\'')))
     {
-        return (
-            TokenKind::STRING,
-            token_flags::SINGLE_QUOTED,
-            format_single_quoted(s),
-        );
+        return (TK::STRING, TF::SINGLE_QUOTED, format_single_quoted(s));
     }
-    if !matches!(preferred, Some(YamlScalarStyle::Double))
-        && !needs_quoting(s, ctx.flow, is_key, ctx.policy)
-    {
-        return (TokenKind::SCALAR, 0, s.as_bytes().to_vec());
+    if !matches!(preferred, Some(YamlScalarStyle::Double)) && !needs_q {
+        return (TK::SCALAR, 0, s.as_bytes().to_vec());
     }
-    (
-        TokenKind::STRING,
-        token_flags::DOUBLE_QUOTED,
-        format_double_quoted(s),
-    )
+    (TK::STRING, TF::DOUBLE_QUOTED, format_double_quoted(s))
 }
 
 #[must_use]
@@ -894,36 +842,18 @@ pub(crate) fn format_double_quoted(s: &str) -> Vec<u8> {
     let (mut out, mut cbuf) = (Vec::with_capacity(s.len() + 2), [0u8; 4]);
     out.push(b'"');
     for ch in s.chars() {
-        let esc: Option<&[u8]> = match ch {
-            '"' => Some(b"\\\""),
-            '\\' => Some(b"\\\\"),
-            '\0' => Some(b"\\0"),
-            '\x07' => Some(b"\\a"),
-            '\x08' => Some(b"\\b"),
-            '\t' => Some(b"\\t"),
-            '\n' => Some(b"\\n"),
-            '\x0B' => Some(b"\\v"),
-            '\x0C' => Some(b"\\f"),
-            '\r' => Some(b"\\r"),
-            '\x1B' => Some(b"\\e"),
-            '\u{0085}' => Some(b"\\N"),
-            '\u{00A0}' => Some(b"\\_"),
-            '\u{2028}' => Some(b"\\L"),
-            '\u{2029}' => Some(b"\\P"),
-            _ => None,
-        };
-        if let Some(e) = esc {
-            out.extend_from_slice(e);
+        if let Some(&(esc, _)) = DQ_ESCAPES.iter().find(|&&(_, c)| c == ch) {
+            out.extend_from_slice(&[b'\\', esc]);
         } else if !is_yaml_printable_char(ch) {
             let cp = ch as u32;
-            let (pfx, digits): (&[u8], _) = if cp <= 0xFF {
-                (b"\\x", 2)
+            let (pfx, digits) = if cp <= 0xFF {
+                (b'x', 2)
             } else if cp <= 0xFFFF {
-                (b"\\u", 4)
+                (b'u', 4)
             } else {
-                (b"\\U", 8)
+                (b'U', 8)
             };
-            out.extend_from_slice(pfx);
+            out.extend_from_slice(&[b'\\', pfx]);
             for sh in (0..digits).rev() {
                 out.push(HEX[((cp >> (sh * 4)) & 0xF) as usize]);
             }
@@ -994,11 +924,11 @@ pub(crate) fn format_yaml_f64(v: f64) -> Vec<u8> {
         return b".nan".to_vec();
     }
     if v.is_infinite() {
-        return (if v.is_sign_negative() {
+        return if v.is_sign_negative() {
             b"-.inf".as_slice()
         } else {
             b".inf"
-        })
+        }
         .to_vec();
     }
     let mut s = alloc::format!("{v}");
@@ -1008,13 +938,8 @@ pub(crate) fn format_yaml_f64(v: f64) -> Vec<u8> {
     s.into_bytes()
 }
 
-#[must_use]
-pub(crate) fn format_yaml_i64(value: i64, existing: Option<&[u8]>) -> Vec<u8> {
-    format_int_with_radix(value, existing, false, true)
-}
-
 fn fold_break_at(raw: &[u8], i: &mut usize, out: &mut Vec<u8>, min_trim: usize) {
-    while out.len() > min_trim && matches!(out.last(), Some(b' ' | b'\t')) {
+    while out.len() > min_trim && out.last().is_some_and(|&b| is_hws(b)) {
         out.pop();
     }
     let mut breaks = 0usize;
@@ -1035,15 +960,12 @@ fn fold_break_at(raw: &[u8], i: &mut usize, out: &mut Vec<u8>, min_trim: usize) 
     }
 }
 
-fn parse_hex_exact(src: &[u8], start: usize, digits: usize) -> Result<u32, EditError> {
+fn parse_hex_exact(src: &[u8], start: usize, digits: usize) -> Result<u32, EE> {
     let mut acc = 0u32;
-    for &b in src
-        .get(start..start + digits)
-        .ok_or(EditError::SyntaxError)?
-    {
+    for &b in src.get(start..start + digits).ok_or(EE::SyntaxError)? {
         let nib = hex_nibble(b);
         if nib >= 16 {
-            return Err(EditError::SyntaxError);
+            return Err(EE::SyntaxError);
         }
         acc = (acc << 4) | u32::from(nib);
     }

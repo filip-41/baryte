@@ -8,8 +8,17 @@
 #![forbid(unsafe_code)]
 
 mod exec;
+#[cfg_attr(not(feature = "lang-jq"), allow(unused_imports, dead_code))]
 mod jq_wire;
-pub mod stream;
+
+/// Re-exported zero-DOM `--stream` and fused `fromstream` APIs for source compatibility.
+pub mod stream {
+    #[cfg(feature = "fmt-json")]
+    pub use crate::formats::json::stream::{fromstream_json_truncated, stream_json_zero_dom};
+    pub use crate::model::stream::{
+        FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
+    };
+}
 
 pub use crate::lang::is_format_tag;
 pub use jq_wire::{JqQueryResult, RegistryEmbedHook, validate_embed_tag};
@@ -17,27 +26,33 @@ pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep}
 #[cfg(feature = "fmt-json")]
 pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
 
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-#[cfg(any(feature = "fmt-csv", feature = "fmt-parquet", feature = "fmt-json"))]
-use crate::engine::PipelineGraph;
 use crate::engine::opt::{OptimizedPlan, OptimizerConfig, format_plan_tree, optimize_plan};
 use crate::engine::stdlib::scalars_to_column;
-use crate::engine::{EngineConfig, EngineError, QueryProfile};
+use crate::engine::{
+    DynMorselSource, EngineConfig, EngineError, MorselSource, PipelineGraph, QueryProfile,
+};
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::PlanArena;
 use crate::lang::sql::{
-    ColumnDef, CompiledSql, SqlCatalog, SqlError, SqlOptions, TableSchema, compile_sql_with_options,
+    CompiledSql, SqlCatalog, SqlError, SqlOptions, TableSchema, compile_sql_with_options,
 };
 use crate::model::columnar::{
-    LogicalType, OwnedBatch, ScalarValue, ScanPredicate, VectorBatch, eval_column_predicate,
+    BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType, OwnedBatch,
+    ScalarValue, ScanPredicate, SelectivityGate, VectorBatch, apply_dynamic_filters_to_batch,
+    eval_column_predicate,
 };
-use crate::model::{Node, NodeKind, TreeTape};
+#[cfg(feature = "fmt-json")]
+use crate::model::columnar::{CmpOp, PredicateOp};
+use crate::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
 
 /// Unified error returned by [`QueryEngine`] compilation or execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,14 +103,379 @@ pub trait TableSource: Send + Sync {
         None
     }
 
+    /// Optional exact, metadata-verified row count enabling O(1) unfiltered `COUNT(*)` without
+    /// scanning batches.
+    fn exact_row_count(&self) -> Option<u64> {
+        None
+    }
+
+    /// Opens a lock-free parallel [`DynMorselSource`] without eagerly materializing all batches
+    /// into RAM. Implement at least one of [`Self::open_source`] or [`Self::scan`].
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        let _ = budget;
+        let batches = self.scan(projection, predicates, exec, cancel)?;
+        let schema = projected_logical_schema(&self.table_schema(), projection)?;
+        Ok(wrap_filtered(
+            OwnedBatchMorselSource::new(Arc::from(batches), schema, None),
+            &[],
+            dynamic_filter,
+        ))
+    }
+
     /// Scans this source with optional zero-based column `projection` and pushed `predicates`.
+    /// Defaults to executing [`Self::open_source`] through [`PipelineGraph`].
     fn scan(
         &self,
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError>;
+    ) -> Result<Vec<OwnedBatch>, EngineError> {
+        let ms = self.open_source(projection, predicates, None, None, exec, cancel)?;
+        Ok(PipelineGraph::new()
+            .execute_dag(&[ms.as_ref()], exec, cancel, &NoopClock)?
+            .0)
+    }
+}
+
+fn projected_logical_schema(
+    table_schema: &TableSchema,
+    projection: Option<&[usize]>,
+) -> Result<Vec<LogicalType>, EngineError> {
+    match projection {
+        Some(proj) => proj
+            .iter()
+            .map(|&idx| {
+                table_schema
+                    .columns
+                    .get(idx)
+                    .map(|c| c.logical_type.clone())
+                    .ok_or(EngineError::ColumnOutOfBounds {
+                        index: idx,
+                        num_columns: table_schema.columns.len(),
+                    })
+            })
+            .collect(),
+        None => Ok(table_schema
+            .columns
+            .iter()
+            .map(|c| c.logical_type.clone())
+            .collect()),
+    }
+}
+
+#[derive(Default)]
+struct DynFilterWorkerState {
+    sel: Vec<u32>,
+    dyn_gen: u64,
+    dyn_pred: Option<Arc<ColumnPredicate>>,
+    dyn_filters: Option<Arc<[Arc<DynamicFilter>]>>,
+    dyn_gates: Vec<SelectivityGate>,
+}
+
+fn apply_preds_and_slot(
+    batch: &mut VectorBatch<'_>,
+    predicates: &[ScanPredicate],
+    dynamic_filter: Option<&DynamicFilterSlot>,
+    state: &mut DynFilterWorkerState,
+) -> bool {
+    if !predicates.is_empty() {
+        filter_batch_predicates(batch, predicates, &mut state.sel);
+        if batch.is_empty() {
+            return false;
+        }
+    }
+    let Some(slot) = dynamic_filter else {
+        return true;
+    };
+    if slot.is_always_false() {
+        batch.sel = Some(Vec::new());
+        return false;
+    }
+    let cur_gen = slot.generation();
+    if cur_gen != 0 {
+        if cur_gen != state.dyn_gen {
+            state.dyn_filters = slot.filters_snapshot();
+            state.dyn_pred = slot.snapshot();
+            state.dyn_gen = cur_gen;
+            state.dyn_gates.clear();
+        }
+        if let Some(filters) = &state.dyn_filters {
+            apply_dynamic_filters_to_batch(filters, batch, &mut state.sel, &mut state.dyn_gates);
+        } else if let Some(pred) = &state.dyn_pred {
+            filter_batch_predicates(batch, pred.predicates(), &mut state.sel);
+        }
+    }
+    !batch.is_empty()
+}
+
+pub(super) struct OwnedBatchMorselSource {
+    batches: Arc<[OwnedBatch]>,
+    schema: Vec<LogicalType>,
+    projection: Option<Vec<usize>>,
+    has_explicit_seq: bool,
+    next_idx: AtomicUsize,
+}
+
+impl OwnedBatchMorselSource {
+    pub(super) fn new(
+        batches: Arc<[OwnedBatch]>,
+        schema: Vec<LogicalType>,
+        projection: Option<Vec<usize>>,
+    ) -> Self {
+        let has_explicit_seq = batches
+            .iter()
+            .any(|b| b.batch_seq != 0 || b.batch_sub_seq != 0);
+        Self {
+            batches,
+            schema,
+            projection,
+            has_explicit_seq,
+            next_idx: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[inline]
+fn check_src_cancel(cancel: &dyn CancelToken, tag: &'static str) -> Result<(), SourceError> {
+    if cancel.is_cancelled() {
+        Err(SourceError::new(
+            tag,
+            SourceErrorKind::Cancelled,
+            "scan cancelled",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+impl MorselSource<'static> for OwnedBatchMorselSource {
+    type Morsel = Option<usize>;
+    type WorkerState = ();
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &self.schema
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.batches.len().max(1)
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
+        (idx < self.batches.len()).then_some(Some(idx))
+    }
+    #[inline]
+    fn new_worker_state(&self) {}
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        _: &mut (),
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        check_src_cancel(cancel, "batch")?;
+        let Some(idx) = morsel.take() else {
+            return Ok(false);
+        };
+        let src = &self.batches[idx];
+        if src.is_empty() {
+            return Ok(false);
+        }
+        *out = match &self.projection {
+            Some(proj) if proj.is_empty() => make_batch(Vec::new(), src.len()),
+            Some(proj) => {
+                let cols = proj
+                    .iter()
+                    .map(|&ci| {
+                        src.columns.get(ci).cloned().ok_or_else(|| {
+                            SourceError::new(
+                                "batch",
+                                SourceErrorKind::InvalidArgument,
+                                alloc::format!("column {ci} out of bounds"),
+                            )
+                        })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut nb = make_batch(cols, src.raw_len);
+                nb.sel = src.sel.clone();
+                nb.outlier_mask = src.outlier_mask.clone();
+                nb.outlier_rows = src.outlier_rows.clone();
+                nb
+            }
+            None => src.clone(),
+        };
+        if self.has_explicit_seq {
+            out.batch_seq = src.batch_seq;
+            out.batch_sub_seq = src.batch_sub_seq;
+        } else {
+            out.batch_seq = idx as u64;
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(feature = "fmt-parquet")]
+struct RowCountMorselSource {
+    row_count: u64,
+    next_chunk: core::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "fmt-parquet")]
+impl MorselSource<'static> for RowCountMorselSource {
+    type Morsel = Option<(usize, u64)>;
+    type WorkerState = ();
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        &[]
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        1
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
+        let bs = crate::model::columnar::BATCH_SIZE as u64;
+        let start = idx.checked_mul(bs)?;
+        (start < self.row_count).then(|| Some(((self.row_count - start).min(bs) as usize, idx)))
+    }
+    #[inline]
+    fn new_worker_state(&self) {}
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        _: &mut (),
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        check_src_cancel(cancel, "parquet")?;
+        let Some((rows, seq)) = morsel.take() else {
+            return Ok(false);
+        };
+        *out = make_batch(Vec::new(), rows);
+        out.batch_seq = seq;
+        Ok(true)
+    }
+}
+
+struct FilteringMorselSource<S> {
+    inner: S,
+    predicates: Vec<ScanPredicate>,
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+}
+
+fn wrap_filtered<S: MorselSource<'static> + 'static>(
+    src: S,
+    predicates: &[ScanPredicate],
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+) -> Box<dyn DynMorselSource<'static>> {
+    if predicates.is_empty() && dynamic_filter.is_none() {
+        Box::new(src)
+    } else {
+        Box::new(FilteringMorselSource {
+            inner: src,
+            predicates: predicates.to_vec(),
+            dynamic_filter,
+        })
+    }
+}
+
+impl<S: MorselSource<'static>> MorselSource<'static> for FilteringMorselSource<S> {
+    type Morsel = S::Morsel;
+    type WorkerState = (S::WorkerState, DynFilterWorkerState);
+
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        self.inner.schema()
+    }
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        self.inner.suggested_parallelism()
+    }
+    #[inline]
+    fn claim_morsel(&self) -> Option<Self::Morsel> {
+        if self
+            .dynamic_filter
+            .as_ref()
+            .is_some_and(|s| s.is_always_false())
+        {
+            return None;
+        }
+        self.inner.claim_morsel()
+    }
+    #[inline]
+    fn new_worker_state(&self) -> Self::WorkerState {
+        (
+            self.inner.new_worker_state(),
+            DynFilterWorkerState::default(),
+        )
+    }
+    fn next_batch(
+        &self,
+        morsel: &mut Self::Morsel,
+        state: &mut Self::WorkerState,
+        out: &mut VectorBatch<'static>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, SourceError> {
+        while self.inner.next_batch(morsel, &mut state.0, out, cancel)? {
+            if apply_preds_and_slot(
+                out,
+                &self.predicates,
+                self.dynamic_filter.as_deref(),
+                &mut state.1,
+            ) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
+fn estimate_line_row_count(reader: &dyn crate::host::ReadAt, data_start: usize) -> Option<usize> {
+    let total_len = reader.len();
+    let start = data_start as u64;
+    if total_len <= start {
+        return Some(0);
+    }
+    let data_bytes = total_len - start;
+    let sample_len = data_bytes.min(64 * 1024) as usize;
+    let mut owned_buf;
+    let sample: &[u8] = if let Some(slice) = reader.as_slice() {
+        let s = data_start.min(slice.len());
+        &slice[s..s.saturating_add(sample_len).min(slice.len())]
+    } else {
+        owned_buf = vec![0u8; sample_len];
+        reader.read_exact_at(start, &mut owned_buf).ok()?;
+        &owned_buf
+    };
+    let (mut lines, mut last_nl) = (0u64, 0usize);
+    for (i, &b) in sample.iter().enumerate() {
+        if b == b'\n' {
+            lines += 1;
+            last_nl = i;
+        }
+    }
+    if (sample.len() as u64) >= data_bytes {
+        lines += u64::from(!sample.is_empty() && !sample.ends_with(b"\n"));
+        return Some(usize::try_from(lines).unwrap_or(usize::MAX));
+    }
+    let avg_line_len = ((last_nl + 1) as u64)
+        .checked_div(lines)
+        .unwrap_or(sample.len() as u64)
+        .max(1);
+    Some(usize::try_from(data_bytes.div_ceil(avg_line_len).max(1)).unwrap_or(usize::MAX))
 }
 
 pub(super) fn make_batch(
@@ -111,6 +491,25 @@ pub(super) fn make_batch(
         outlier_mask: None,
         outlier_rows: None,
     }
+}
+
+pub(super) fn single_col_batch(
+    ty: LogicalType,
+    vals: &[ScalarValue],
+) -> Result<Vec<OwnedBatch>, EngineError> {
+    Ok(if vals.is_empty() {
+        Vec::new()
+    } else {
+        vec![make_batch(vec![scalars_to_column(ty, vals)?], vals.len())]
+    })
+}
+
+pub(super) fn format_explain_analyze_text(plan: &PlanArena, profile: &QueryProfile) -> String {
+    alloc::format!(
+        "== Optimized Physical Plan ==\n{}\n== Execution Profile ==\n{}",
+        format_plan_tree(plan),
+        profile.format_explain_analyze()
+    )
 }
 
 pub(super) fn rows_to_batch(
@@ -132,19 +531,12 @@ pub(super) fn rows_to_batch(
 }
 
 fn filter_batch_predicates(
-    b: &mut OwnedBatch,
+    b: &mut VectorBatch<'_>,
     predicates: &[ScanPredicate],
-    col_map: Option<&[usize]>,
     sel: &mut Vec<u32>,
 ) {
     for pred in predicates {
-        let idx = match col_map {
-            Some(proj) => proj.get(pred.col).copied(),
-            None => Some(pred.col),
-        };
-        if let Some(i) = idx
-            && let Some(col) = b.columns.get(i)
-        {
+        if let Some(col) = b.columns.get(pred.col) {
             eval_column_predicate(col, &pred.op, b.sel.as_deref(), b.raw_len, sel);
             b.apply_selection(sel.clone());
             if b.is_empty() {
@@ -158,14 +550,17 @@ fn filter_batch_predicates(
 #[derive(Debug, Clone)]
 pub struct BatchTableSource {
     schema: TableSchema,
-    batches: Vec<OwnedBatch>,
+    batches: Arc<[OwnedBatch]>,
 }
 
 impl BatchTableSource {
     /// Creates an in-memory [`BatchTableSource`] from `schema` and `batches`.
     #[must_use]
     pub fn new(schema: TableSchema, batches: Vec<OwnedBatch>) -> Self {
-        Self { schema, batches }
+        Self {
+            schema,
+            batches: Arc::from(batches),
+        }
     }
 
     /// Builds a [`BatchTableSource`] directly from column definitions and row-major `ScalarValue`s.
@@ -176,7 +571,7 @@ impl BatchTableSource {
             .map(|c| c.logical_type.clone())
             .collect();
         Ok(Self {
-            batches: rows_to_batch(&tys, rows)?,
+            batches: Arc::from(rows_to_batch(&tys, rows)?),
             schema,
         })
     }
@@ -194,36 +589,59 @@ impl BatchTableSource {
         for fields in objects {
             let mut row = vec![ScalarValue::Null; col_names.len()];
             for (key, val) in fields {
-                let vty = crate::engine::stdlib::scalar_type_of(&val);
+                let vty = val.logical_type();
                 let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
-                    if col_types[p] == LogicalType::Null {
-                        col_types[p] = vty;
-                    } else if vty != LogicalType::Null && col_types[p] != vty {
-                        col_types[p] = LogicalType::Variant;
+                    let cur = &mut col_types[p];
+                    if *cur == LogicalType::Null {
+                        *cur = vty;
+                    } else if vty != LogicalType::Null && *cur != vty {
+                        *cur = match (&*cur, &vty) {
+                            (LogicalType::Int32 | LogicalType::Int64, LogicalType::Float64)
+                            | (LogicalType::Float64, LogicalType::Int32 | LogicalType::Int64) => {
+                                LogicalType::Float64
+                            }
+                            (LogicalType::Int32, LogicalType::Int64)
+                            | (LogicalType::Int64, LogicalType::Int32) => LogicalType::Int64,
+                            _ => LogicalType::Variant,
+                        };
                     }
                     p
                 } else {
-                    let p = col_names.len();
                     col_names.push(key);
                     col_types.push(vty);
-                    for prev in &mut rows {
-                        prev.push(ScalarValue::Null);
-                    }
+                    rows.iter_mut().for_each(|r| r.push(ScalarValue::Null));
                     row.push(ScalarValue::Null);
-                    p
+                    col_names.len() - 1
                 };
                 row[cpos] = val;
             }
             rows.push(row);
         }
-        let schema = TableSchema {
-            columns: col_names
-                .into_iter()
-                .zip(col_types)
-                .map(|(n, ty)| ColumnDef::new(n, ty))
-                .collect(),
-        };
-        Self::from_rows(schema, &rows)
+        Self::from_rows(
+            TableSchema::from_pairs(col_names.into_iter().zip(col_types)),
+            &rows,
+        )
+    }
+
+    fn extract_tape_object_fields(
+        tape: &TreeTape<'_>,
+        obj_idx: usize,
+        key_buf: &mut Vec<u8>,
+    ) -> Vec<(String, ScalarValue)> {
+        let nodes = tape.nodes();
+        let mut fields = Vec::new();
+        let end = obj_idx + nodes[obj_idx].n() as usize;
+        let mut kidx = obj_idx + 1;
+        while kidx < end && kidx < nodes.len() {
+            let key = tape.decode_string_lossy(nodes[kidx], key_buf);
+            let vidx = tape.next_sibling(kidx);
+            if vidx >= end || vidx >= nodes.len() {
+                break;
+            }
+            fields.push((key, tape.to_scalar(vidx)));
+            kidx = tape.next_sibling(vidx);
+        }
+        fields
     }
 
     /// Tabularizes a [`TreeTape`] (root array of objects or single object) into a
@@ -242,244 +660,153 @@ impl BatchTableSource {
                     if nodes[idx].kind() == Some(NodeKind::Object) {
                         obj_roots.push(idx);
                     }
-                    idx = tape_next_sibling(nodes, idx);
+                    idx = tape.next_sibling(idx);
                 }
             }
             Some(NodeKind::Object) => obj_roots.push(0),
             _ => {
                 return Self::from_rows(
                     TableSchema::from_pairs([("value", LogicalType::Variant)]),
-                    &[vec![tape_node_to_scalar(tape, 0)]],
+                    &[vec![tape.to_scalar(0)]],
                 );
             }
         }
         let mut key_buf = Vec::new();
-        let objects: Vec<Vec<(String, ScalarValue)>> = obj_roots
+        let objects: Vec<_> = obj_roots
             .iter()
-            .map(|&obj_idx| {
-                let mut fields = Vec::new();
-                let end = obj_idx + nodes[obj_idx].n() as usize;
-                let mut kidx = obj_idx + 1;
-                while kidx < end && kidx < nodes.len() {
-                    let key = decode_tape_str(tape, nodes[kidx], &mut key_buf);
-                    let vidx = tape_next_sibling(nodes, kidx);
-                    if vidx >= end || vidx >= nodes.len() {
-                        break;
-                    }
-                    fields.push((key, tape_node_to_scalar(tape, vidx)));
-                    kidx = tape_next_sibling(nodes, vidx);
-                }
-                fields
-            })
+            .map(|&i| Self::extract_tape_object_fields(tape, i, &mut key_buf))
             .collect();
         Self::from_object_entries(objects)
     }
 }
 
-fn decode_tape_str(tape: &TreeTape<'_>, node: Node, buf: &mut Vec<u8>) -> String {
-    if matches!(tape.decode_string(node, buf), Some(Ok(()))) {
-        String::from_utf8_lossy(buf).into_owned()
-    } else {
-        tape.raw_bytes(node)
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default()
-    }
+#[cfg_attr(not(all(feature = "fmt-json", feature = "lang-jq")), allow(dead_code))]
+pub(super) fn tape_node_to_scalar(tape: &TreeTape<'_>, idx: usize) -> ScalarValue {
+    tape.to_scalar(idx)
 }
 
-fn tape_next_sibling(nodes: &[Node], idx: usize) -> usize {
-    match nodes[idx].kind() {
-        Some(NodeKind::Object | NodeKind::Array | NodeKind::Element) => {
-            idx + (nodes[idx].n() as usize).max(1)
+macro_rules! impl_table_source_meta {
+    ($schema_field:ident, $hint:expr) => {
+        fn table_schema(&self) -> TableSchema {
+            self.$schema_field.clone()
         }
-        _ => idx + 1,
-    }
-}
-
-fn tape_node_to_scalar(tape: &TreeTape<'_>, idx: usize) -> ScalarValue {
-    let nodes = tape.nodes();
-    let n = nodes[idx];
-    let mut buf = Vec::new();
-    match n.kind() {
-        Some(NodeKind::Null) => ScalarValue::Null,
-        Some(NodeKind::False) => ScalarValue::Bool(false),
-        Some(NodeKind::True) => ScalarValue::Bool(true),
-        Some(NodeKind::Int) => ScalarValue::Int64(n.lo() as i64),
-        Some(NodeKind::Uint) => ScalarValue::UInt64(n.lo()),
-        Some(NodeKind::Float) => ScalarValue::Float64(f64::from_bits(n.lo())),
-        Some(NodeKind::Number) => tape
-            .raw_bytes(n)
-            .and_then(|b| core::str::from_utf8(b).ok())
-            .and_then(|s| {
-                s.parse::<i64>()
-                    .ok()
-                    .map(ScalarValue::Int64)
-                    .or_else(|| s.parse::<f64>().ok().map(ScalarValue::Float64))
-            })
-            .unwrap_or(ScalarValue::Null),
-        Some(NodeKind::String) => ScalarValue::Utf8(decode_tape_str(tape, n, &mut buf)),
-        Some(NodeKind::Array) => {
-            let (end, mut items, mut ci) = (idx + n.n() as usize, Vec::new(), idx + 1);
-            while ci < end && ci < nodes.len() {
-                items.push(tape_node_to_scalar(tape, ci));
-                ci = tape_next_sibling(nodes, ci);
-            }
-            ScalarValue::List(items)
+        fn row_count_hint(&self) -> Option<usize> {
+            $hint(self)
         }
-        Some(NodeKind::Object) => {
-            let (end, mut fields, mut ki) = (idx + n.n() as usize, Vec::new(), idx + 1);
-            while ki < end && ki < nodes.len() {
-                let k = decode_tape_str(tape, nodes[ki], &mut buf).into_boxed_str();
-                let vi = tape_next_sibling(nodes, ki);
-                if vi >= end || vi >= nodes.len() {
-                    break;
-                }
-                fields.push((k, tape_node_to_scalar(tape, vi)));
-                ki = tape_next_sibling(nodes, vi);
-            }
-            ScalarValue::Struct(fields)
-        }
-        Some(NodeKind::Text) => ScalarValue::Utf8(
-            tape.raw_bytes(n)
-                .map(|b| String::from_utf8_lossy(b).into_owned())
-                .unwrap_or_default(),
-        ),
-        Some(NodeKind::Element) => {
-            let end = (idx + n.n() as usize).min(nodes.len());
-            let mut text = String::new();
-            for &child in &nodes[idx + 1..end] {
-                if child.kind() == Some(NodeKind::Text)
-                    && let Some(b) = tape.raw_bytes(child)
-                {
-                    text.push_str(&String::from_utf8_lossy(b));
-                }
-            }
-            ScalarValue::Utf8(text)
-        }
-        _ => ScalarValue::Null,
-    }
+    };
 }
 
 impl TableSource for BatchTableSource {
-    fn table_schema(&self) -> TableSchema {
-        self.schema.clone()
-    }
-    fn row_count_hint(&self) -> Option<usize> {
-        Some(self.batches.iter().map(VectorBatch::len).sum())
-    }
-    fn scan(
+    impl_table_source_meta!(schema, |s: &Self| Some(
+        s.batches.iter().map(VectorBatch::len).sum()
+    ));
+    fn open_source(
         &self,
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        _budget: Option<Arc<dyn BudgetAccount>>,
         _exec: &dyn Executor,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
-        let (mut out, mut sel) = (Vec::with_capacity(self.batches.len()), Vec::new());
-        for batch in &self.batches {
-            if cancel.is_cancelled() {
-                return Err(EngineError::Cancelled);
-            }
-            let mut b = batch.clone();
-            filter_batch_predicates(&mut b, predicates, projection, &mut sel);
-            if b.is_empty() {
-                continue;
-            }
-            if let Some(proj) = projection {
-                let mut cols = Vec::with_capacity(proj.len());
-                for &idx in proj {
-                    let mut c = b
-                        .columns
-                        .get(idx)
-                        .ok_or(EngineError::ColumnOutOfBounds {
-                            index: idx,
-                            num_columns: b.columns.len(),
-                        })?
-                        .clone();
-                    if let Some(s) = &b.sel {
-                        c.compact_by_sel(s);
-                    }
-                    cols.push(c);
-                }
-                b = make_batch(cols, b.len());
-            } else if b.sel.is_some() {
-                b.compact();
-            }
-            out.push(b);
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
         }
-        Ok(out)
+        let schema = projected_logical_schema(&self.schema, projection)?;
+        Ok(wrap_filtered(
+            OwnedBatchMorselSource::new(
+                Arc::clone(&self.batches),
+                schema,
+                projection.map(<[usize]>::to_vec),
+            ),
+            predicates,
+            dynamic_filter,
+        ))
     }
 }
 
-/// CSV [`TableSource`] backed by owned CSV bytes, executing parallel projection & filter pushdown
-/// through [`crate::engine::CsvMorselSource`] and [`PipelineGraph`].
+/// CSV [`TableSource`] backed by a [`crate::host::ReadAt`] reader.
 #[cfg(feature = "fmt-csv")]
 pub struct CsvTableSource {
-    bytes: Vec<u8>,
+    reader: Arc<dyn crate::host::ReadAt>,
     csv_schema: crate::formats::csv::CsvSchema,
     table_schema: TableSchema,
     opts: crate::formats::csv::CsvOptions,
+    estimated_rows: Option<usize>,
 }
 
 #[cfg(feature = "fmt-csv")]
 impl CsvTableSource {
-    /// Sniffs `bytes` and constructs a [`CsvTableSource`].
+    /// Sniffs owned CSV `bytes` and constructs a [`CsvTableSource`].
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
-        let opts = crate::formats::csv::CsvOptions::default();
-        let csv_schema = crate::formats::csv::sniff_csv(&bytes, &opts)?;
-        let table_schema = TableSchema {
-            columns: csv_schema
+        Self::from_read_at(Arc::new(crate::host::OwnedReadAt::from_vec(bytes)))
+    }
+    /// Sniffs `reader` with default [`crate::formats::csv::CsvOptions`].
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        Self::from_read_at_with_options(reader, crate::formats::csv::CsvOptions::default())
+    }
+    /// Sniffs `reader` with explicit `opts`.
+    pub fn from_read_at_with_options(
+        reader: Arc<dyn crate::host::ReadAt>,
+        opts: crate::formats::csv::CsvOptions,
+    ) -> Result<Self, EngineError> {
+        let csv_schema = crate::formats::csv::sniff_csv_read_at(reader.as_ref(), &opts)
+            .map_err(SourceError::from)?;
+        let estimated_rows = estimate_line_row_count(reader.as_ref(), csv_schema.data_start);
+        let table_schema = TableSchema::from_pairs(
+            csv_schema
                 .columns
                 .iter()
-                .map(|c| ColumnDef::new(c.name.clone(), c.logical_type.clone()))
-                .collect(),
-        };
+                .map(|c| (c.name.clone(), c.logical_type.clone())),
+        );
         Ok(Self {
-            bytes,
+            reader,
             csv_schema,
             table_schema,
             opts,
+            estimated_rows,
         })
     }
 }
 
 #[cfg(feature = "fmt-csv")]
 impl TableSource for CsvTableSource {
-    fn table_schema(&self) -> TableSchema {
-        self.table_schema.clone()
-    }
-    fn scan(
+    impl_table_source_meta!(table_schema, |s: &Self| s.estimated_rows);
+    fn open_source(
         &self,
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
-        let src = crate::formats::csv::CsvSource::new(
-            &self.bytes,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        let mut src = crate::formats::csv::CsvReadAtSource::new(
+            Arc::clone(&self.reader),
             self.csv_schema.clone(),
             self.opts.clone(),
             projection,
             predicates.to_vec(),
             exec,
             cancel,
-        )?;
-        Ok(PipelineGraph::new()
-            .execute(
-                &crate::engine::CsvMorselSource::new(src),
-                exec,
-                cancel,
-                &NoopClock,
-            )?
-            .0)
+        )
+        .map_err(SourceError::from)?;
+        if let Some(b) = budget {
+            src = src.with_budget(b);
+        }
+        if let Some(slot) = dynamic_filter {
+            src = src.with_dynamic_filter(slot);
+        }
+        Ok(Box::new(src))
     }
 }
 
-/// Parquet [`TableSource`] backed by a [`crate::host::ReadAt`] reader, pushing column projection
-/// and RowGroup/Page-Index predicates natively into [`crate::engine::ParquetMorselSource`].
+/// Parquet [`TableSource`] backed by a [`crate::host::ReadAt`] reader with zero-I/O `COUNT(*)`.
 #[cfg(feature = "fmt-parquet")]
 pub struct ParquetTableSource {
     reader: Arc<dyn crate::host::ReadAt>,
     table_schema: TableSchema,
-    row_count: usize,
+    row_count: u64,
 }
 
 #[cfg(feature = "fmt-parquet")]
@@ -491,149 +818,275 @@ impl ParquetTableSource {
             None,
             Vec::new(),
             None,
-        )?;
-        let table_schema = TableSchema {
-            columns: probe
+        )
+        .map_err(SourceError::from)?;
+        let table_schema = TableSchema::from_pairs(
+            probe
                 .file_schema()
                 .iter()
                 .zip(probe.logical_schema())
-                .map(|(m, ty)| ColumnDef::new(m.name.clone(), ty))
-                .collect(),
-        };
+                .map(|(m, ty)| (m.name.clone(), ty)),
+        );
         Ok(Self {
             reader,
             table_schema,
-            row_count: probe.num_rows() as usize,
+            row_count: probe.num_rows(),
         })
     }
 }
 
 #[cfg(feature = "fmt-parquet")]
 impl TableSource for ParquetTableSource {
-    fn table_schema(&self) -> TableSchema {
-        self.table_schema.clone()
-    }
-    fn row_count_hint(&self) -> Option<usize> {
+    impl_table_source_meta!(table_schema, |s: &Self| usize::try_from(s.row_count).ok());
+    fn exact_row_count(&self) -> Option<u64> {
         Some(self.row_count)
     }
-    fn scan(
+    fn open_source(
         &self,
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
-        let src = crate::formats::parquet::ParquetSource::new(
-            Arc::clone(&self.reader),
-            projection,
-            predicates.to_vec(),
-            None,
-        )?;
-        Ok(PipelineGraph::new()
-            .execute(
-                &crate::engine::ParquetMorselSource::new(src),
-                exec,
-                cancel,
-                &NoopClock,
-            )?
-            .0)
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        if projection == Some(&[]) && predicates.is_empty() && dynamic_filter.is_none() {
+            return Ok(Box::new(RowCountMorselSource {
+                row_count: self.row_count,
+                next_chunk: core::sync::atomic::AtomicU64::new(0),
+            }));
+        }
+        let opts = crate::formats::parquet::ParquetReadOptions {
+            projection: projection.map(<[usize]>::to_vec),
+            predicates: predicates.to_vec(),
+            budget,
+            target_parallelism: exec.parallelism().max(1),
+            dynamic_filter,
+            ..Default::default()
+        };
+        let src =
+            crate::formats::parquet::ParquetSource::with_options(Arc::clone(&self.reader), opts)
+                .map_err(SourceError::from)?;
+        Ok(Box::new(crate::formats::parquet::ParquetMorselSource::new(
+            src,
+        )))
     }
 }
 
-/// NDJSON [`TableSource`] backed by owned NDJSON bytes, executing through
-/// [`crate::engine::NdjsonMorselSource`].
+/// NDJSON [`TableSource`] backed by a [`crate::host::ReadAt`] reader (or owned bytes via
+/// [`Self::from_bytes`]), streaming through [`crate::formats::json::NdjsonReadAtSource`].
 #[cfg(feature = "fmt-json")]
 pub struct NdjsonTableSource {
-    bytes: Vec<u8>,
+    reader: Arc<dyn crate::host::ReadAt>,
     table_schema: TableSchema,
+    estimated_rows: Option<usize>,
 }
 
 #[cfg(feature = "fmt-json")]
 impl NdjsonTableSource {
-    /// Constructs an [`NdjsonTableSource`] with an explicit [`TableSchema`].
+    /// Constructs an [`NdjsonTableSource`] from owned bytes with an explicit [`TableSchema`].
     #[must_use]
     pub fn new(bytes: Vec<u8>, table_schema: TableSchema) -> Self {
-        Self {
-            bytes,
+        Self::from_read_at_with_schema(
+            Arc::new(crate::host::OwnedReadAt::from_vec(bytes)),
             table_schema,
+        )
+    }
+
+    /// Constructs an [`NdjsonTableSource`] from `reader` with an explicit [`TableSchema`].
+    #[must_use]
+    pub fn from_read_at_with_schema(
+        reader: Arc<dyn crate::host::ReadAt>,
+        table_schema: TableSchema,
+    ) -> Self {
+        let estimated_rows = estimate_line_row_count(reader.as_ref(), 0);
+        Self {
+            reader,
+            table_schema,
+            estimated_rows,
         }
     }
 
-    /// Infers a [`TableSchema`] from the first valid JSON object line in `bytes`.
+    /// Infers a [`TableSchema`] from up to 64 leading JSON object lines in `bytes`.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
-        let first = bytes
-            .split(|&b| b == b'\n')
-            .find(|l| !l.iter().all(u8::is_ascii_whitespace))
-            .unwrap_or(&[]);
-        if first.is_empty() {
-            return Ok(Self::new(bytes, TableSchema::default()));
+        Self::from_read_at(Arc::new(crate::host::OwnedReadAt::from_vec(bytes)))
+    }
+
+    /// Infers a [`TableSchema`] by sampling up to 64 non-empty JSON lines in `reader`.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        let lines = read_sample_lines(reader.as_ref(), 64)?;
+        let (mut objects, mut key_buf) = (Vec::with_capacity(lines.len()), Vec::new());
+        let mut override_schema = None;
+        for (idx, line) in lines.iter().enumerate() {
+            let tape = match crate::formats::json::build(line) {
+                Ok(t) => t,
+                Err(e) if idx == 0 => return Err(EngineError::Source(SourceError::from(e))),
+                Err(_) => break,
+            };
+            match tape.nodes().first().and_then(|n| n.kind()) {
+                Some(NodeKind::Object) => {
+                    objects.push(BatchTableSource::extract_tape_object_fields(
+                        &tape,
+                        0,
+                        &mut key_buf,
+                    ));
+                }
+                Some(_) if idx == 0 => {
+                    override_schema = Some(BatchTableSource::from_tree_tape(&tape)?.table_schema());
+                    break;
+                }
+                _ => {}
+            }
         }
-        let tape = crate::formats::json::build(first)
-            .map_err(|e| EngineError::Source(crate::model::SourceError::from(e)))?;
-        let sample = BatchTableSource::from_tree_tape(&tape)?;
-        Ok(Self::new(bytes, sample.table_schema()))
+        let schema = match override_schema {
+            Some(s) => s,
+            None if objects.is_empty() => TableSchema::default(),
+            None => BatchTableSource::from_object_entries(objects)?.table_schema(),
+        };
+        Ok(Self::from_read_at_with_schema(reader, schema))
     }
 }
 
 #[cfg(feature = "fmt-json")]
-impl TableSource for NdjsonTableSource {
-    fn table_schema(&self) -> TableSchema {
-        self.table_schema.clone()
+fn read_sample_lines(
+    reader: &dyn crate::host::ReadAt,
+    max_lines: usize,
+) -> Result<Vec<Vec<u8>>, EngineError> {
+    let collect_from = |bytes: &[u8], include_tail: bool| -> Vec<Vec<u8>> {
+        let slice = if include_tail {
+            bytes
+        } else if let Some(last_nl) = bytes.iter().rposition(|&b| b == b'\n') {
+            &bytes[..last_nl]
+        } else {
+            return Vec::new();
+        };
+        slice
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
+            .take(max_lines)
+            .map(<[u8]>::to_vec)
+            .collect()
+    };
+    if let Some(bytes) = reader.as_slice() {
+        return Ok(collect_from(bytes, true));
     }
-    fn scan(
+    let total = reader.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let mut cap = total.min(64 * 1024) as usize;
+    let mut buf = vec![0u8; cap];
+    reader.read_exact_at(0, &mut buf)?;
+    loop {
+        let at_end = (buf.len() as u64) >= total || buf.len() >= 16 * 1024 * 1024;
+        let lines = collect_from(&buf, at_end);
+        if !lines.is_empty() || at_end {
+            return Ok(lines);
+        }
+        let old = buf.len();
+        cap = cap
+            .saturating_mul(2)
+            .min(total.min(16 * 1024 * 1024) as usize);
+        buf.resize(cap, 0);
+        reader.read_exact_at(old as u64, &mut buf[old..])?;
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+fn derive_ndjson_prefilter_needles(predicates: &[ScanPredicate]) -> Option<Vec<&[u8]>> {
+    fn safe(v: &ScalarValue) -> Option<&[u8]> {
+        match v {
+            ScalarValue::Utf8(s)
+                if !s.is_empty() && !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') =>
+            {
+                Some(s.as_bytes())
+            }
+            _ => None,
+        }
+    }
+    let mut best: Option<Vec<&[u8]>> = None;
+    for p in predicates {
+        match &p.op {
+            PredicateOp::Cmp(CmpOp::Eq, v) => {
+                if let Some(bytes) = safe(v) {
+                    return Some(vec![bytes]);
+                }
+            }
+            PredicateOp::InList(vals) if !vals.is_empty() && vals.len() <= 16 => {
+                if let Some(ns) = vals.iter().map(safe).collect::<Option<Vec<_>>>()
+                    && best.as_ref().is_none_or(|b| ns.len() < b.len())
+                {
+                    best = Some(ns);
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+#[cfg(feature = "fmt-json")]
+impl TableSource for NdjsonTableSource {
+    impl_table_source_meta!(table_schema, |s: &Self| s.estimated_rows);
+    fn open_source(
         &self,
         projection: Option<&[usize]>,
         predicates: &[ScanPredicate],
-        exec: &dyn Executor,
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        _exec: &dyn Executor,
         cancel: &dyn CancelToken,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
         use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode, ProjectionPlan};
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        let _ = projected_logical_schema(&self.table_schema, projection)?;
         let cols: Vec<usize> = projection.map_or_else(
             || (0..self.table_schema.columns.len()).collect(),
-            |p| p.to_vec(),
+            <[usize]>::to_vec,
         );
-        let owned_paths: Vec<[&str; 1]> = cols
+        let paths: Vec<[&str; 1]> = cols
             .iter()
             .map(|&c| [self.table_schema.columns[c].name.as_str()])
             .collect();
-        let pairs: Vec<(&[&str], ColSpec)> = owned_paths
+        let pairs: Vec<(&[&str], ColSpec)> = paths
             .iter()
             .zip(&cols)
             .map(|(p, &c)| {
-                let s = match self.table_schema.columns[c].logical_type {
-                    LogicalType::Bool => ColSpec::Bool,
-                    LogicalType::Int32 | LogicalType::Int64 => ColSpec::Int64,
-                    LogicalType::Float64 => ColSpec::Float64,
-                    LogicalType::Utf8 => ColSpec::Utf8,
-                    _ => ColSpec::Dynamic,
-                };
-                (p.as_slice(), s)
+                (
+                    p.as_slice(),
+                    match self.table_schema.columns[c].logical_type {
+                        LogicalType::Bool => ColSpec::Bool,
+                        LogicalType::Int32 | LogicalType::Int64 => ColSpec::AdaptiveNumeric,
+                        LogicalType::Float64 => ColSpec::Float64,
+                        LogicalType::Utf8 => ColSpec::Utf8,
+                        _ => ColSpec::Dynamic,
+                    },
+                )
             })
             .collect();
         let plan = ProjectionPlan::compile(&pairs, Duplicates::Last, NumericDriftMode::Sql3vl)
             .map_err(|_| EngineError::InvalidPlan("failed to compile NDJSON projection plan"))?;
-        let src = crate::formats::json::NdjsonSource::new(
-            &self.bytes,
+        let needles = derive_ndjson_prefilter_needles(predicates);
+        let opts = crate::formats::json::NdjsonScanOptions {
+            prefilter: needles
+                .as_deref()
+                .map_or(crate::formats::json::PrefilterMode::Strict, |ns| {
+                    crate::formats::json::PrefilterMode::RelaxedSkip { needles: ns }
+                }),
+            ..Default::default()
+        };
+        let src = crate::formats::json::NdjsonReadAtSource::new(
+            Arc::clone(&self.reader),
             plan,
-            crate::formats::json::NdjsonScanOptions::default(),
+            opts,
+            budget,
         )?;
-        let (mut batches, _) = PipelineGraph::new().execute(
-            &crate::engine::NdjsonMorselSource::new(src),
-            exec,
-            cancel,
-            &NoopClock,
-        )?;
-        if !predicates.is_empty() {
-            let mut sel = Vec::new();
-            for b in &mut batches {
-                filter_batch_predicates(b, predicates, None, &mut sel);
-                if b.sel.is_some() {
-                    b.compact();
-                }
-            }
-            batches.retain(|b| !b.is_empty());
-        }
-        Ok(batches)
+        Ok(wrap_filtered(src, predicates, dynamic_filter))
     }
 }
 
@@ -685,9 +1138,14 @@ impl EmbedRegistry {
         reg.register_builtin("jq", Arc::new(jq_wire::JqEmbedProvider));
         #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
         reg.register_builtin("peg", Arc::new(jq_wire::PegEmbedProvider));
-        #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
+        #[cfg(all(
+            feature = "engine-nav",
+            feature = "lang-nav",
+            any(feature = "fmt-json", feature = "fmt-xml")
+        ))]
         {
             let nav: Arc<dyn EmbedProvider> = Arc::new(NavEmbedProvider);
+            #[cfg(feature = "fmt-json")]
             reg.register_builtin("jsonpath", Arc::clone(&nav));
             reg.register_builtin("xpath", Arc::clone(&nav));
             reg.register_builtin("css", nav);
@@ -718,10 +1176,18 @@ impl EmbedRegistry {
     }
 }
 
-#[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
+#[cfg(all(
+    feature = "engine-nav",
+    feature = "lang-nav",
+    any(feature = "fmt-json", feature = "fmt-xml")
+))]
 struct NavEmbedProvider;
 
-#[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
+#[cfg(all(
+    feature = "engine-nav",
+    feature = "lang-nav",
+    any(feature = "fmt-json", feature = "fmt-xml")
+))]
 impl EmbedProvider for NavEmbedProvider {
     fn eval_embed(
         &self,
@@ -729,6 +1195,7 @@ impl EmbedProvider for NavEmbedProvider {
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+        use crate::engine::nav::{NavOptions, NavValue, eval_plan};
         let lang_lc = lang.to_ascii_lowercase();
         let is_markup = matches!(lang_lc.as_str(), "xpath" | "css");
         let plan = match lang_lc.as_str() {
@@ -742,64 +1209,50 @@ impl EmbedProvider for NavEmbedProvider {
             }
         }
         .map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
-        let (mut results, opts) = (Vec::new(), crate::engine::nav::NavOptions::default());
+        let (mut results, opts) = (Vec::new(), NavOptions::default());
         let eval_tape =
             |tape: &TreeTape<'_>, out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
-                let res = crate::engine::nav::eval_plan(tape, &plan, &opts)
-                    .map_err(|e| QueryError::Embed(alloc::format!("{e:?}")))?;
-                match res.value {
-                    crate::engine::nav::NavValue::NodeSet(ns) => {
-                        for h in ns {
-                            if (h as usize) < tape.nodes().len() {
-                                out.push(tape_node_to_scalar(tape, h as usize));
-                            }
-                        }
-                    }
-                    crate::engine::nav::NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
-                    crate::engine::nav::NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
-                    crate::engine::nav::NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
+                match eval_plan(tape, &plan, &opts)
+                    .map_err(|e| QueryError::Embed(alloc::format!("{e:?}")))?
+                    .value
+                {
+                    NavValue::NodeSet(ns) => out.extend(
+                        ns.into_iter()
+                            .filter(|&h| (h as usize) < tape.nodes().len())
+                            .map(|h| tape.to_scalar(h as usize)),
+                    ),
+                    NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
+                    NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
+                    NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
                 }
                 Ok(())
             };
         let eval_doc = |bytes: &[u8], out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
             #[cfg(feature = "fmt-xml")]
-            if is_markup
-                && let Ok(src) = crate::model::cst::source::SourceBuf::from_utf8(bytes.to_vec())
-                && let Ok(tree) = crate::formats::xml::cst::parse_xml_cst(src)
-                && let Ok((tape, _, _)) = crate::formats::xml::cst::project_xml_tape(&tree)
-            {
+            if is_markup && let Ok((tape, _)) = crate::formats::xml::parse_xml_to_tape(bytes) {
                 return eval_tape(&tape, out);
             }
             let _ = is_markup;
-            let Ok(tape) = crate::formats::json::build(bytes) else {
-                return Ok(());
-            };
-            eval_tape(&tape, out)
+            #[cfg(feature = "fmt-json")]
+            if let Ok(tape) = crate::formats::json::build(bytes) {
+                return eval_tape(&tape, out);
+            }
+            let _ = (bytes, out, &eval_tape);
+            Ok(())
         };
         if input.is_empty() {
             eval_doc(if is_markup { b"<root/>" } else { b"{}" }, &mut results)?;
         } else {
-            for b in input {
-                if b.columns.is_empty() {
-                    continue;
-                }
-                for row in 0..b.len() {
-                    let phys = b.sel.as_ref().map_or(row, |s| s[row] as usize);
-                    if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
-                        eval_doc(s.as_bytes(), &mut results)?;
-                    }
+            for row in exec::batches_to_rows(input) {
+                if let Some(ScalarValue::Utf8(s)) = row.first() {
+                    eval_doc(s.as_bytes(), &mut results)?;
                 }
             }
         }
-        let out = if results.is_empty() {
-            Vec::new()
-        } else {
-            vec![make_batch(
-                vec![scalars_to_column(LogicalType::Variant, &results)?],
-                results.len(),
-            )]
-        };
-        Ok((vec![String::from("value")], out))
+        Ok((
+            vec![String::from("value")],
+            single_col_batch(LogicalType::Variant, &results)?,
+        ))
     }
 }
 
@@ -870,11 +1323,7 @@ impl QueryResult {
     /// Formats a clean `--explain-analyze` report combining the optimized plan and `QueryProfile`.
     #[must_use]
     pub fn format_explain_analyze(&self, plan: &QueryPlan) -> String {
-        alloc::format!(
-            "== Optimized Physical Plan ==\n{}\n== Execution Profile ==\n{}",
-            format_plan_tree(&plan.optimized.plan),
-            self.profile.format_explain_analyze()
-        )
+        format_explain_analyze_text(&plan.optimized.plan, &self.profile)
     }
 }
 
@@ -932,13 +1381,6 @@ impl QueryEngine {
     #[must_use]
     pub fn with_param(mut self, name: &str, value: ScalarValue) -> Self {
         self.params.insert(String::from(name), value);
-        self
-    }
-
-    /// Registers a custom [`EmbedProvider`] for `~lang{...}`.
-    #[must_use]
-    pub fn with_embed_provider(mut self, lang: &str, provider: Arc<dyn EmbedProvider>) -> Self {
-        self.embeds.register(lang, provider);
         self
     }
 
@@ -1012,16 +1454,12 @@ impl QueryEngine {
         id: &crate::ir::ScanSourceId,
     ) -> Option<&Arc<dyn TableSource>> {
         match id {
-            crate::ir::ScanSourceId::Input(_) => {
-                self.primary.as_ref().or_else(|| self.tables.get("input"))
+            crate::ir::ScanSourceId::Named(name)
+                if !crate::lang::sql::is_primary_placeholder(name) =>
+            {
+                self.tables.get(&name.to_ascii_lowercase())
             }
-            crate::ir::ScanSourceId::Named(name) => {
-                if crate::lang::sql::is_primary_placeholder(name) {
-                    self.primary.as_ref().or_else(|| self.tables.get("input"))
-                } else {
-                    self.tables.get(&name.to_ascii_lowercase())
-                }
-            }
+            _ => self.primary.as_ref().or_else(|| self.tables.get("input")),
         }
     }
 }

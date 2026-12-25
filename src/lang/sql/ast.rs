@@ -202,6 +202,13 @@ pub(super) struct SqlExpr {
     pub offset: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PatternKind {
+    Like,
+    ILike,
+    SimilarTo,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum ExprKind {
     Ident {
@@ -243,14 +250,8 @@ pub(super) enum ExprKind {
         query: Box<Stmt>,
         negated: bool,
     },
-    Like {
-        arg: Box<SqlExpr>,
-        pattern: Box<SqlExpr>,
-        escape: Option<Box<SqlExpr>>,
-        ilike: bool,
-        negated: bool,
-    },
-    SimilarTo {
+    PatternPred {
+        kind: PatternKind,
         arg: Box<SqlExpr>,
         pattern: Box<SqlExpr>,
         escape: Option<Box<SqlExpr>>,

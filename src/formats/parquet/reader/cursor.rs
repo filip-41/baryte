@@ -4,10 +4,8 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
-    BudgetAccount, ColumnData, ColumnVector, DictKeys, DynamicFilter, LogicalType, ScanPredicate,
-    ValidityBitmap,
+    ColumnData, ColumnVector, DictKeys, DynamicFilter, LogicalType, ScanPredicate, ValidityBitmap,
 };
 
 use super::super::ParquetError;
@@ -15,11 +13,11 @@ use super::super::prune::{ColumnMeta, RowRange};
 use super::super::thrift::{
     ColumnMetaData, CompactReader, CompressionCodec, Encoding, OffsetIndex, PageHeader, PageType,
 };
-use super::metadata::{MorselBytes, column_chunk_bounds, ranges_overlap};
+use super::metadata::{column_chunk_bounds, for_each_offset_page, pos_u64, ranges_overlap};
 use super::page::{
-    ActivePage, ActivePageValues, decode_dictionary_page, decode_page_values_chunk,
-    ensure_rle_dict_decoded, gather_from_dict, open_data_page, page_encoding, page_num_rows,
-    read_page_validity, read_rle_dict_codes, skip_rows_in_page,
+    ActivePage, ActivePageValues, PageReadCtx, decode_dictionary_page, decode_page_values_chunk,
+    gather_from_dict, open_data_page, page_encoding, page_num_rows, read_page_validity,
+    read_rle_dict_codes, skip_rows_in_page,
 };
 
 #[derive(Debug, Clone)]
@@ -56,6 +54,33 @@ pub(super) struct ColumnCursor {
     active: Option<ActivePage>,
 }
 
+fn emit_u16_dict(
+    out_col: &mut ColumnVector<'static>,
+    dict_values: &Arc<ColumnVector<'static>>,
+    keys_iter: impl ExactSizeIterator<Item = u16>,
+) {
+    match &mut out_col.data {
+        ColumnData::Dictionary {
+            keys: DictKeys::U16(keys),
+            values,
+        } => {
+            keys.clear();
+            keys.reserve(keys_iter.len());
+            keys.extend(keys_iter);
+            if !Arc::ptr_eq(values, dict_values) {
+                *values = Arc::clone(dict_values);
+            }
+        }
+        _ => {
+            out_col.data = ColumnData::Dictionary {
+                keys: DictKeys::U16(keys_iter.collect()),
+                values: Arc::clone(dict_values),
+            };
+        }
+    }
+    out_col.set_arrow_validity(None);
+}
+
 impl ColumnCursor {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
@@ -64,13 +89,9 @@ impl ColumnCursor {
         rg_rows: u64,
         offset_index: Option<&OffsetIndex>,
         row_ranges: &[RowRange],
-        view: &MorselBytes<'_>,
         col_preds: &[&ScanPredicate],
         col_dyn_filters: &[&DynamicFilter],
-        decompress_scratch: &mut Vec<u8>,
-        decompressor: &mut BlockDecompressor,
-        budget: &Option<Arc<dyn BudgetAccount>>,
-        max_page_bytes: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<Self, ParquetError> {
         if col_md.physical_type != meta.physical_type {
             return Err(ParquetError::Corrupt(
@@ -81,96 +102,73 @@ impl ColumnCursor {
         let max_needed_row = row_ranges.last().map_or(0, |r| r.end);
         let mut dict: Option<DictionaryState> = None;
         let mut pages: Vec<DataPageDesc> = Vec::new();
+        let decode_dict = |hdr: &PageHeader, payload_off: u64, ctx: &mut PageReadCtx<'_, '_>| {
+            let comp_len = usize::try_from(hdr.compressed_page_size)
+                .map_err(|_| ParquetError::Corrupt("negative dict page size"))?;
+            let payload = ctx.view.exact_at(payload_off, comp_len)?;
+            decode_dictionary_page(
+                &meta,
+                col_md.codec,
+                hdr,
+                payload,
+                col_preds,
+                col_dyn_filters,
+                ctx,
+            )
+        };
 
         if let Some(oi) = offset_index
             && !oi.page_locations.is_empty()
         {
-            let first_data_off = u64::try_from(oi.page_locations[0].offset)
-                .map_err(|_| ParquetError::Corrupt("negative first data page offset"))?;
+            let first_data_off = pos_u64(
+                oi.page_locations[0].offset,
+                "negative first data page offset",
+            )?;
             if chunk_start < first_data_off {
-                let raw = view.slice_at(chunk_start, 1)?;
-                let mut tr = CompactReader::new(raw);
+                let mut tr = CompactReader::new(ctx.view.slice_at(chunk_start, 1)?);
                 let hdr = tr.read_page_header()?;
                 if hdr.page_type == PageType::DictionaryPage {
-                    let payload_off = chunk_start + tr.position() as u64;
-                    let comp_len = usize::try_from(hdr.compressed_page_size)
-                        .map_err(|_| ParquetError::Corrupt("negative dict page size"))?;
-                    let payload = view.exact_at(payload_off, comp_len)?;
-                    dict = Some(decode_dictionary_page(
-                        &meta,
-                        col_md.codec,
-                        &hdr,
-                        payload,
-                        col_preds,
-                        col_dyn_filters,
-                        decompress_scratch,
-                        decompressor,
-                        budget,
-                        max_page_bytes,
-                    )?);
+                    dict = Some(decode_dict(&hdr, chunk_start + tr.position() as u64, ctx)?);
                 }
             }
-            let n_pages = oi.page_locations.len();
-            for p in 0..n_pages {
-                let p_start = u64::try_from(oi.page_locations[p].first_row_index)
-                    .map_err(|_| ParquetError::Corrupt("negative first_row_index"))?;
-                let p_end = if p + 1 < n_pages {
-                    u64::try_from(oi.page_locations[p + 1].first_row_index)
-                        .map_err(|_| ParquetError::Corrupt("negative first_row_index"))?
-                } else {
-                    rg_rows
-                };
-                if !ranges_overlap(row_ranges, p_start, p_end) {
-                    continue;
-                }
-                let off = u64::try_from(oi.page_locations[p].offset)
-                    .map_err(|_| ParquetError::Corrupt("negative page offset"))?;
-                let raw = view.slice_at(off, 1)?;
-                let mut tr = CompactReader::new(raw);
+            for_each_offset_page(oi, rg_rows, row_ranges, true, |loc, p_start, p_end| {
+                let off = pos_u64(loc.offset, "negative page offset")?;
+                let mut tr = CompactReader::new(ctx.view.slice_at(off, 1)?);
                 let hdr = tr.read_page_header()?;
-                let payload_offset = off + tr.position() as u64;
+                if page_num_rows(&hdr)? as u64 != p_end - p_start {
+                    return Err(ParquetError::Corrupt(
+                        "OffsetIndex page row count disagrees with PageHeader",
+                    ));
+                }
                 pages.push(DataPageDesc {
-                    payload_offset,
+                    payload_offset: off + tr.position() as u64,
                     header: hdr,
                     row_start: p_start,
                     row_end: p_end,
                 });
-            }
+                Ok(())
+            })?;
         } else {
             // Sequential header scan across column chunk (zero decompression of skipped pages).
-            let mut pos = chunk_start;
-            let mut row_cursor = 0u64;
+            let (mut pos, mut row_cursor) = (chunk_start, 0u64);
             while pos < chunk_end && row_cursor < max_needed_row {
-                let raw = view.slice_at(pos, 1)?;
-                let mut tr = CompactReader::new(raw);
+                let mut tr = CompactReader::new(ctx.view.slice_at(pos, 1)?);
                 let hdr = tr.read_page_header()?;
-                let hdr_len = tr.position() as u64;
-                let comp_len = u64::try_from(hdr.compressed_page_size)
-                    .map_err(|_| ParquetError::Corrupt("negative compressed_page_size"))?;
-                let payload_offset = pos + hdr_len;
+                let comp_len = pos_u64(
+                    i64::from(hdr.compressed_page_size),
+                    "negative compressed_page_size",
+                )?;
+                let payload_offset = pos + tr.position() as u64;
                 let next_pos = payload_offset
                     .checked_add(comp_len)
                     .ok_or(ParquetError::Corrupt("page offset overflow"))?;
                 match hdr.page_type {
                     PageType::DictionaryPage => {
-                        let payload = view.exact_at(payload_offset, comp_len as usize)?;
-                        dict = Some(decode_dictionary_page(
-                            &meta,
-                            col_md.codec,
-                            &hdr,
-                            payload,
-                            col_preds,
-                            col_dyn_filters,
-                            decompress_scratch,
-                            decompressor,
-                            budget,
-                            max_page_bytes,
-                        )?);
+                        dict = Some(decode_dict(&hdr, payload_offset, ctx)?);
                     }
                     PageType::DataPage | PageType::DataPageV2 => {
-                        let n_rows = page_num_rows(&hdr)? as u64;
                         let p_start = row_cursor;
-                        let p_end = row_cursor + n_rows;
+                        let p_end = row_cursor + page_num_rows(&hdr)? as u64;
                         row_cursor = p_end;
                         if ranges_overlap(row_ranges, p_start, p_end) {
                             pages.push(DataPageDesc {
@@ -205,20 +203,13 @@ impl ColumnCursor {
         }
     }
 
-    fn ensure_page_loaded(
-        &mut self,
-        view: &MorselBytes<'_>,
-        decompress_scratch: &mut Vec<u8>,
-        decompressor: &mut BlockDecompressor,
-        budget: &Option<Arc<dyn BudgetAccount>>,
-        max_page_bytes: usize,
-    ) -> Result<(), ParquetError> {
+    fn ensure_page_loaded(&mut self, ctx: &mut PageReadCtx<'_, '_>) -> Result<(), ParquetError> {
         if let Some(ap) = &self.active
             && ap.rows_remaining > 0
         {
             return Ok(());
         }
-        self.close_active_page(decompress_scratch);
+        self.close_active_page(ctx.scratch);
         let desc = self
             .pages
             .get(self.next_page_idx)
@@ -226,17 +217,7 @@ impl ColumnCursor {
             .clone();
         self.next_page_idx += 1;
         self.cur_row = desc.row_start;
-        let ap = open_data_page(
-            &self.meta,
-            self.codec,
-            &desc,
-            view,
-            decompress_scratch,
-            decompressor,
-            budget,
-            max_page_bytes,
-        )?;
-        self.active = Some(ap);
+        self.active = Some(open_data_page(&self.meta, self.codec, &desc, ctx)?);
         Ok(())
     }
 
@@ -244,24 +225,18 @@ impl ColumnCursor {
     pub(super) fn advance_to(
         &mut self,
         target_row: u64,
-        view: &MorselBytes<'_>,
-        decompress_scratch: &mut Vec<u8>,
-        decompressor: &mut BlockDecompressor,
-        budget: &Option<Arc<dyn BudgetAccount>>,
-        max_page_bytes: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<(), ParquetError> {
         if self.cur_row >= target_row {
             return Ok(());
         }
-        // Drop active page if target_row lies past its end.
         if let Some(ap) = &self.active {
             let active_end = self.cur_row + ap.rows_remaining as u64;
             if target_row >= active_end {
                 self.cur_row = active_end;
-                self.close_active_page(decompress_scratch);
+                self.close_active_page(ctx.scratch);
             }
         }
-        // Skip entire unopened pages whose row_end <= target_row without decompressing them.
         if self.active.is_none() {
             while let Some(p) = self.pages.get(self.next_page_idx) {
                 if p.row_end <= target_row {
@@ -274,21 +249,13 @@ impl ColumnCursor {
         }
         let dict_len = self.dict.as_ref().map(|d| d.values.len());
         while self.cur_row < target_row {
-            self.ensure_page_loaded(
-                view,
-                decompress_scratch,
-                decompressor,
-                budget,
-                max_page_bytes,
-            )?;
-            let skip_n = (target_row - self.cur_row)
-                .min(self.active.as_ref().unwrap().rows_remaining as u64)
-                as usize;
+            self.ensure_page_loaded(ctx)?;
             let ap = self.active.as_mut().unwrap();
+            let skip_n = (target_row - self.cur_row).min(ap.rows_remaining as u64) as usize;
             skip_rows_in_page(&self.meta, dict_len, ap, skip_n)?;
             self.cur_row += skip_n as u64;
             if ap.rows_remaining == 0 {
-                self.close_active_page(decompress_scratch);
+                self.close_active_page(ctx.scratch);
             }
         }
         Ok(())
@@ -299,16 +266,9 @@ impl ColumnCursor {
     pub(super) fn can_filter_dict_codes(
         &mut self,
         batch_rows: usize,
-        view: &MorselBytes<'_>,
-        decompress_scratch: &mut Vec<u8>,
-        decompressor: &mut BlockDecompressor,
-        budget: &Option<Arc<dyn BudgetAccount>>,
-        max_page_bytes: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<bool, ParquetError> {
-        let Some(dict) = &self.dict else {
-            return Ok(false);
-        };
-        if dict.filter.is_none() {
+        if self.dict.as_ref().and_then(|d| d.filter.as_ref()).is_none() {
             return Ok(false);
         }
         if let Some(ap) = &self.active
@@ -320,17 +280,15 @@ impl ColumnCursor {
             && let Some(next) = self.pages.get(self.next_page_idx)
         {
             let enc = page_encoding(&next.header)?;
-            let rows = (next.row_end - next.row_start) as usize;
-            let is_dict_enc = matches!(enc, Encoding::RleDictionary | Encoding::PlainDictionary);
-            if is_dict_enc && rows >= batch_rows {
-                self.ensure_page_loaded(
-                    view,
-                    decompress_scratch,
-                    decompressor,
-                    budget,
-                    max_page_bytes,
-                )?;
-                return Ok(true);
+            let rows = next.row_end.saturating_sub(next.row_start) as usize;
+            if matches!(enc, Encoding::RleDictionary | Encoding::PlainDictionary)
+                && rows >= batch_rows
+            {
+                self.ensure_page_loaded(ctx)?;
+                return Ok(self.active.as_ref().is_some_and(|ap| {
+                    ap.rows_remaining >= batch_rows
+                        && matches!(ap.values, ActivePageValues::RleDict { .. })
+                }));
             }
         }
         Ok(false)
@@ -363,6 +321,11 @@ impl ColumnCursor {
             .active
             .as_mut()
             .ok_or(ParquetError::Corrupt("missing active dict page"))?;
+        if ap.rows_remaining < batch_rows {
+            return Err(ParquetError::Corrupt(
+                "dictionary page has fewer remaining rows than requested batch",
+            ));
+        }
 
         let valid_count = read_page_validity(ap, batch_rows, validity_out)?;
         codes_out.clear();
@@ -450,37 +413,18 @@ impl ColumnCursor {
             && !dict.values.is_empty()
             && dict.values.len() <= 1024
         {
-            match &mut out_col.data {
-                ColumnData::Dictionary {
-                    keys: DictKeys::U16(keys),
-                    values,
-                } => {
-                    keys.clear();
-                    keys.reserve(count);
-                    match sel {
-                        None => keys.extend(codes[..raw_len].iter().map(|&c| c as u16)),
-                        Some(indices) => {
-                            keys.extend(indices.iter().map(|&r| codes[r as usize] as u16))
-                        }
-                    }
-                    if !Arc::ptr_eq(values, &dict.values) {
-                        *values = Arc::clone(&dict.values);
-                    }
-                }
-                _ => {
-                    let keys: Vec<u16> = match sel {
-                        None => codes[..raw_len].iter().map(|&c| c as u16).collect(),
-                        Some(indices) => {
-                            indices.iter().map(|&r| codes[r as usize] as u16).collect()
-                        }
-                    };
-                    out_col.data = ColumnData::Dictionary {
-                        keys: DictKeys::U16(keys),
-                        values: Arc::clone(&dict.values),
-                    };
-                }
+            match sel {
+                None => emit_u16_dict(
+                    out_col,
+                    &dict.values,
+                    codes[..raw_len].iter().map(|&c| c as u16),
+                ),
+                Some(ix) => emit_u16_dict(
+                    out_col,
+                    &dict.values,
+                    ix.iter().map(|&r| codes[r as usize] as u16),
+                ),
             }
-            out_col.set_arrow_validity(None);
             return Ok(());
         }
 
@@ -490,15 +434,10 @@ impl ColumnCursor {
         gather_from_dict(dict, codes, validity, raw_len, sel, out_col)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decode_rows(
         &mut self,
         total_rows: usize,
-        view: &MorselBytes<'_>,
-        decompress_scratch: &mut Vec<u8>,
-        decompressor: &mut BlockDecompressor,
-        budget: &Option<Arc<dyn BudgetAccount>>,
-        max_page_bytes: usize,
+        ctx: &mut PageReadCtx<'_, '_>,
         out_col: &mut ColumnVector<'static>,
     ) -> Result<(), ParquetError> {
         if total_rows > 0
@@ -508,13 +447,7 @@ impl ColumnCursor {
             )
             && self.dict.as_ref().is_some_and(|d| d.values.len() <= 1024)
         {
-            self.ensure_page_loaded(
-                view,
-                decompress_scratch,
-                decompressor,
-                budget,
-                max_page_bytes,
-            )?;
+            self.ensure_page_loaded(ctx)?;
             let can_emit_dict = self.active.as_ref().is_some_and(|ap| {
                 ap.def_bitmap.is_none()
                     && ap.rows_remaining >= total_rows
@@ -528,55 +461,19 @@ impl ColumnCursor {
             });
             if can_emit_dict {
                 let dict = self.dict.as_ref().unwrap();
-                let dict_len = dict.values.len();
                 let ap = self.active.as_mut().unwrap();
-                let ActivePageValues::RleDict {
-                    bit_width,
-                    rle_offset,
-                    run_state,
-                    ..
-                } = &mut ap.values
-                else {
-                    unreachable!()
-                };
-                let page_bytes = ap.page_buf.as_slice();
-                ensure_rle_dict_decoded(
-                    &page_bytes[*rle_offset..],
-                    *bit_width,
-                    ap.rows_remaining,
-                    dict_len,
-                    run_state,
+                let rem = ap.rows_remaining;
+                let slice = ap.take_rle_dict_codes(
+                    dict.values.len(),
+                    rem,
+                    total_rows,
+                    "RLE_DICTIONARY codes exhausted",
                 )?;
-                let end = run_state.buf_pos + total_rows;
-                let slice = run_state
-                    .buf
-                    .get(run_state.buf_pos..end)
-                    .ok_or(ParquetError::Corrupt("RLE_DICTIONARY codes exhausted"))?;
-                run_state.buf_pos = end;
-
-                match &mut out_col.data {
-                    ColumnData::Dictionary {
-                        keys: DictKeys::U16(keys),
-                        values,
-                    } => {
-                        keys.clear();
-                        keys.extend(slice.iter().map(|&c| c as u16));
-                        if !Arc::ptr_eq(values, &dict.values) {
-                            *values = Arc::clone(&dict.values);
-                        }
-                    }
-                    _ => {
-                        out_col.data = ColumnData::Dictionary {
-                            keys: DictKeys::U16(slice.iter().map(|&c| c as u16).collect()),
-                            values: Arc::clone(&dict.values),
-                        };
-                    }
-                }
-                out_col.set_arrow_validity(None);
+                emit_u16_dict(out_col, &dict.values, slice.iter().map(|&c| c as u16));
                 ap.rows_remaining -= total_rows;
                 self.cur_row += total_rows as u64;
                 if ap.rows_remaining == 0 {
-                    self.close_active_page(decompress_scratch);
+                    self.close_active_page(ctx.scratch);
                 }
                 return Ok(());
             }
@@ -586,21 +483,11 @@ impl ColumnCursor {
             *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), total_rows);
         }
 
-        let mut rem = total_rows;
-        let mut combined_bm: Option<ValidityBitmap> = None;
-        let mut rows_written = 0usize;
-
+        let (mut rem, mut combined_bm, mut rows_written) = (total_rows, None, 0usize);
         while rem > 0 {
-            self.ensure_page_loaded(
-                view,
-                decompress_scratch,
-                decompressor,
-                budget,
-                max_page_bytes,
-            )?;
-            let take = rem.min(self.active.as_ref().unwrap().rows_remaining);
+            self.ensure_page_loaded(ctx)?;
             let ap = self.active.as_mut().unwrap();
-
+            let take = rem.min(ap.rows_remaining);
             let mut page_bm = None;
             let valid_count = read_page_validity(ap, take, &mut page_bm)?;
 
@@ -609,21 +496,11 @@ impl ColumnCursor {
                 (None, None) => {}
                 (None, Some(pbm)) => {
                     let mut bm = ValidityBitmap::all_valid(rows_written);
-                    for i in 0..take {
-                        bm.push(pbm.is_valid(i));
-                    }
+                    (0..take).for_each(|i| bm.push(pbm.is_valid(i)));
                     combined_bm = Some(bm);
                 }
-                (Some(bm), None) => {
-                    for _ in 0..take {
-                        bm.push(true);
-                    }
-                }
-                (Some(bm), Some(pbm)) => {
-                    for i in 0..take {
-                        bm.push(pbm.is_valid(i));
-                    }
-                }
+                (Some(bm), None) => (0..take).for_each(|_| bm.push(true)),
+                (Some(bm), Some(pbm)) => (0..take).for_each(|i| bm.push(pbm.is_valid(i))),
             }
 
             decode_page_values_chunk(
@@ -641,7 +518,7 @@ impl ColumnCursor {
             rows_written += take;
             rem -= take;
             if ap.rows_remaining == 0 {
-                self.close_active_page(decompress_scratch);
+                self.close_active_page(ctx.scratch);
             }
         }
 

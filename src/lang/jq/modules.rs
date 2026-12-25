@@ -63,7 +63,8 @@ pub(crate) fn link_modules(
     }
     let mut active_stack = BTreeSet::new();
     let mut ns_counter = 0u32;
-    let base_dir = parent_dir(root_file);
+    let norm_root_file = normalize_host_path(root_file);
+    let base_dir = parent_dir(&norm_root_file);
     let _ = link_import_list(
         &root.imports,
         root_src,
@@ -313,6 +314,19 @@ fn extract_import_meta(meta: Option<&Expr>) -> (Option<String>, bool, bool) {
     (search, optional, raw)
 }
 
+fn normalize_host_path(path: &str) -> String {
+    if path.contains('\\') {
+        normalize_path(&path.replace('\\', "/"))
+    } else {
+        normalize_path(path)
+    }
+}
+
+fn has_drive_prefix(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 fn parent_dir(path: &str) -> &str {
     if path.starts_with('<') {
         return "";
@@ -336,9 +350,18 @@ fn join_path(base: &str, rel: &str) -> String {
 }
 
 fn normalize_path(path: &str) -> String {
-    let is_abs = path.starts_with('/');
+    let (prefix, rest) = if let Some(r) = path.strip_prefix('/') {
+        ("/", r)
+    } else if has_drive_prefix(path) {
+        let drive = &path[..2];
+        let r = path[2..].strip_prefix('/').unwrap_or(&path[2..]);
+        (drive, r)
+    } else {
+        ("", path)
+    };
+    let is_abs = !prefix.is_empty();
     let mut parts: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in rest.split('/') {
         match seg {
             "" | "." => {}
             ".." if parts.last().is_some_and(|&p| p != "..") => {
@@ -350,8 +373,14 @@ fn normalize_path(path: &str) -> String {
         }
     }
     let joined = parts.join("/");
-    if is_abs {
+    if prefix == "/" {
         alloc::format!("/{joined}")
+    } else if !prefix.is_empty() {
+        if joined.is_empty() {
+            alloc::format!("{prefix}/")
+        } else {
+            alloc::format!("{prefix}/{joined}")
+        }
     } else {
         joined
     }
@@ -359,11 +388,18 @@ fn normalize_path(path: &str) -> String {
 
 fn is_within_root(cand: &str, root: &str) -> bool {
     if root.is_empty() {
-        !cand.starts_with('/') && cand != ".." && !cand.starts_with("../")
+        !cand.starts_with('/')
+            && !has_drive_prefix(cand)
+            && cand != ".."
+            && !cand.starts_with("../")
     } else if root == "/" {
         cand.starts_with('/')
     } else {
-        cand == root || cand.strip_prefix(root).is_some_and(|r| r.starts_with('/'))
+        let r = root.trim_end_matches('/');
+        cand == r
+            || cand
+                .strip_prefix(r)
+                .is_some_and(|tail| tail.starts_with('/'))
     }
 }
 
@@ -375,10 +411,11 @@ fn build_search_dirs(
     file: &str,
     off: usize,
 ) -> Result<Vec<String>, JqError> {
+    let norm_cur = normalize_host_path(cur_dir);
     let norm_roots: Vec<String> = if !base_paths.is_empty() {
-        base_paths.iter().map(|&p| normalize_path(p)).collect()
+        base_paths.iter().map(|&p| normalize_host_path(p)).collect()
     } else {
-        alloc::vec![normalize_path(cur_dir)]
+        alloc::vec![norm_cur.clone()]
     };
     let mut dirs = Vec::new();
     if let Some(s) = opt_search {
@@ -395,8 +432,9 @@ fn build_search_dirs(
                 alloc::format!("module search path must be a relative path ({s})"),
             ));
         }
-        let check_roots: Vec<String> = if (s == "." || s.starts_with("./")) && !cur_dir.is_empty() {
-            alloc::vec![normalize_path(&join_path(cur_dir, s))]
+        let check_roots: Vec<String> = if (s == "." || s.starts_with("./")) && !norm_cur.is_empty()
+        {
+            alloc::vec![normalize_path(&join_path(&norm_cur, s))]
         } else {
             norm_roots
                 .iter()
@@ -416,9 +454,9 @@ fn build_search_dirs(
             dirs.push(cand);
         }
     }
-    dirs.extend(base_paths.iter().map(|&p| normalize_path(p)));
-    if dirs.is_empty() && !cur_dir.is_empty() {
-        dirs.push(normalize_path(cur_dir));
+    dirs.extend(norm_roots);
+    if dirs.is_empty() && !norm_cur.is_empty() {
+        dirs.push(norm_cur);
     }
     Ok(dirs)
 }
@@ -427,7 +465,11 @@ fn build_search_dirs(
 /// (`{...module_header, "deps": [...], "defs": [...]}`).
 pub fn inspect_module_meta(mod_name: &str, opts: &JqCompileOptions<'_>) -> Result<String, JqError> {
     validate_module_path(mod_name, mod_name, "<modulemeta>", 0)?;
-    let search_dirs: Vec<String> = opts.search_paths.iter().map(|&s| String::from(s)).collect();
+    let search_dirs: Vec<String> = opts
+        .search_paths
+        .iter()
+        .map(|&s| normalize_host_path(s))
+        .collect();
     let Some((resolved_path, content)) =
         find_module_file(mod_name, "jq", &search_dirs, opts.loader)
     else {
@@ -524,4 +566,34 @@ fn find_module_file(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::jq::compile_jq_with_options;
+
+    struct SingleLoader(&'static str, &'static str);
+    impl ModuleLoader for SingleLoader {
+        fn load(&self, path: &str) -> Option<String> {
+            (path == self.0).then(|| String::from(self.1))
+        }
+    }
+
+    #[test]
+    fn windows_host_paths_normalize_while_import_backslashes_rejected() {
+        let loader = SingleLoader("C:/Users/dev/mods/foo.jq", "def answer: 42;");
+        let opts = JqCompileOptions {
+            search_paths: &[r"C:\Users\dev\mods"],
+            loader: Some(&loader),
+            file_name: r"C:\Users\dev\app\main.jq",
+            ..JqCompileOptions::default()
+        };
+        assert!(compile_jq_with_options(r#"import "foo" as f; f::answer"#, &opts).is_ok());
+        assert!(compile_jq_with_options(r#"import "sub\\foo" as f; f::answer"#, &opts).is_err());
+        assert_eq!(normalize_host_path(r"C:\a\b\..\c"), "C:/a/c");
+        assert_eq!(normalize_host_path(r"C:\..\x"), "C:/x");
+        assert!(is_within_root("C:/Users/dev/mods/sub", "C:/Users/dev/mods"));
+        assert!(!is_within_root("C:/Users/other", "C:/Users/dev/mods"));
+    }
 }

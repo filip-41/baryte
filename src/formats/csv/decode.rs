@@ -194,6 +194,14 @@ struct ColParseCtx {
     chunk_valid_utf8: bool,
 }
 
+struct ColSrc<'out, 'a> {
+    src: &'a [u8],
+    borrow_src: Option<&'out [u8]>,
+    shared_arc: Option<&'a Arc<TrackedBuf>>,
+    base_buf: Option<BufferBacking<'out>>,
+    budget: Option<&'a Arc<dyn BudgetAccount>>,
+}
+
 impl CsvScanPlan {
     pub(super) fn new(
         schema: CsvSchema,
@@ -204,13 +212,11 @@ impl CsvScanPlan {
         let schema_ncols = schema.columns.len();
         let proj_cols: Vec<usize> = match projection {
             Some(cols) => {
-                for &c in cols {
-                    if c >= schema_ncols {
-                        return Err(CsvError::InvalidColumnIndex {
-                            index: c,
-                            num_columns: schema_ncols,
-                        });
-                    }
+                if let Some(&c) = cols.iter().find(|&&c| c >= schema_ncols) {
+                    return Err(CsvError::InvalidColumnIndex {
+                        index: c,
+                        num_columns: schema_ncols,
+                    });
                 }
                 cols.to_vec()
             }
@@ -221,19 +227,17 @@ impl CsvScanPlan {
             .map(|&c| schema.columns[c].logical_type.clone())
             .collect();
 
-        let mut schema_to_slot = vec![u32::MAX; schema_ncols];
-        let mut proj_to_slot = Vec::with_capacity(proj_cols.len());
-        let mut num_needed = 0usize;
+        let (mut schema_to_slot, mut proj_to_slot, mut num_needed) = (
+            vec![u32::MAX; schema_ncols],
+            Vec::with_capacity(proj_cols.len()),
+            0usize,
+        );
         for &sc in &proj_cols {
-            let slot = if schema_to_slot[sc] == u32::MAX {
-                let s = num_needed;
-                schema_to_slot[sc] = s as u32;
+            if schema_to_slot[sc] == u32::MAX {
+                schema_to_slot[sc] = num_needed as u32;
                 num_needed += 1;
-                s
-            } else {
-                schema_to_slot[sc] as usize
-            };
-            proj_to_slot.push(slot);
+            }
+            proj_to_slot.push(schema_to_slot[sc] as usize);
         }
 
         let mut pred_stages: Vec<(usize, Vec<PredicateOp>)> = Vec::new();
@@ -255,11 +259,10 @@ impl CsvScanPlan {
             .collect();
         let mut str_slots = Vec::new();
         for (p_idx, ty) in proj_types.iter().enumerate() {
-            if matches!(ty, LogicalType::Utf8 | LogicalType::Binary) {
-                let slot = proj_to_slot[p_idx];
-                if !str_slots.contains(&slot) {
-                    str_slots.push(slot);
-                }
+            if matches!(ty, LogicalType::Utf8 | LogicalType::Binary)
+                && !str_slots.contains(&proj_to_slot[p_idx])
+            {
+                str_slots.push(proj_to_slot[p_idx]);
             }
         }
         let has_str_cols = !str_slots.is_empty();
@@ -434,26 +437,42 @@ impl CsvScanPlan {
             let shared_arc = input.shared_arc();
             let base_buf = (self.has_str_cols && batch_window_ok)
                 .then(|| {
-                    if let Some(bsrc) = borrow_src {
-                        Some(BufferBacking::Borrowed(&bsrc[batch_start..batch_end]))
-                    } else {
-                        shared_arc.map(|arc| BufferBacking::Owned {
-                            buf: Arc::clone(arc),
-                            offset: batch_start,
-                            len: batch_end - batch_start,
+                    borrow_src
+                        .map(|bsrc| BufferBacking::Borrowed(&bsrc[batch_start..batch_end]))
+                        .or_else(|| {
+                            shared_arc.map(|arc| BufferBacking::Owned {
+                                buf: Arc::clone(arc),
+                                offset: batch_start,
+                                len: batch_end - batch_start,
+                            })
                         })
-                    }
                 })
                 .flatten();
-
-            let mk_ctx = |proj_idx, use_sel, out_rows| ColParseCtx {
-                proj_idx,
-                use_sel,
-                out_rows,
-                batch_start,
-                batch_window_ok,
-                chunk_valid_utf8,
+            let col_src = ColSrc {
+                src,
+                borrow_src,
+                shared_arc,
+                base_buf,
+                budget,
             };
+
+            macro_rules! parse_col {
+                ($proj_idx:expr, $use_sel:expr, $out_rows:expr) => {
+                    self.parse_column_rows(
+                        &col_src,
+                        ColParseCtx {
+                            proj_idx: $proj_idx,
+                            use_sel: $use_sel,
+                            out_rows: $out_rows,
+                            batch_start,
+                            batch_window_ok,
+                            chunk_valid_utf8,
+                        },
+                        state,
+                        out,
+                    )?
+                };
+            }
 
             let mut use_sel = use_initial_sel;
             let mut cur_rows = if use_sel {
@@ -464,31 +483,13 @@ impl CsvScanPlan {
 
             if self.pred_stages.is_empty() {
                 for proj_idx in 0..self.proj_cols.len() {
-                    self.parse_column_rows(
-                        src,
-                        borrow_src,
-                        shared_arc,
-                        base_buf.as_ref(),
-                        budget,
-                        mk_ctx(proj_idx, use_sel, cur_rows),
-                        state,
-                        out,
-                    )?;
+                    parse_col!(proj_idx, use_sel, cur_rows);
                 }
             } else {
                 let mut empty = false;
                 for stage_idx in 0..self.pred_stages.len() {
                     let (pcol, ops) = &self.pred_stages[stage_idx];
-                    self.parse_column_rows(
-                        src,
-                        borrow_src,
-                        shared_arc,
-                        base_buf.as_ref(),
-                        budget,
-                        mk_ctx(*pcol, use_sel, cur_rows),
-                        state,
-                        out,
-                    )?;
+                    parse_col!(*pcol, use_sel, cur_rows);
                     if !use_sel {
                         eval_stage_ops(
                             &out.columns[*pcol],
@@ -530,16 +531,7 @@ impl CsvScanPlan {
                     continue;
                 }
                 for &proj_idx in &self.non_pred_proj_cols {
-                    self.parse_column_rows(
-                        src,
-                        borrow_src,
-                        shared_arc,
-                        base_buf.as_ref(),
-                        budget,
-                        mk_ctx(proj_idx, true, cur_rows),
-                        state,
-                        out,
-                    )?;
+                    parse_col!(proj_idx, true, cur_rows);
                 }
             }
 
@@ -554,10 +546,11 @@ impl CsvScanPlan {
                 if state.dyn_gates.len() != dfs.len() {
                     state.dyn_gates.resize(dfs.len(), SelectivityGate::new());
                 }
+                let mut rejected = false;
                 for di in deferred_dyn_indices {
                     let df = &dfs[di];
                     if df.is_always_false() {
-                        out.sel = Some(Vec::new());
+                        rejected = true;
                         break;
                     }
                     if let Some(col) = out.columns.get(df.col()) {
@@ -569,13 +562,13 @@ impl CsvScanPlan {
                             Some(&mut state.dyn_gates[di]),
                         );
                         if state.sel_b.is_empty() {
-                            out.sel = Some(Vec::new());
+                            rejected = true;
                             break;
                         }
                         out.sel = Some(state.sel_b.clone());
                     }
                 }
-                if out.is_empty() {
+                if rejected {
                     continue;
                 }
                 out.compact();
@@ -652,65 +645,43 @@ impl CsvScanPlan {
                     has_sel.then_some(state.sel_a.as_slice()),
                     &mut state.sel_b,
                     |r| {
-                        let sp = spans[r * num_needed + slot];
-                        if (sp.flags & SPAN_MISSING) != 0 || sp.len == 0 {
+                        let f = span_bytes(src, spans[r * num_needed + slot], quote, unescape_tmp);
+                        if f.is_empty() {
                             return Some(None);
                         }
-                        let raw = &src[sp.start..sp.start + sp.len as usize];
-                        let f = if (sp.flags & SPAN_HAS_DOUBLED_QUOTE) != 0 {
-                            unescape_doubled_quote(raw, quote, unescape_tmp);
-                            unescape_tmp.as_slice()
-                        } else {
-                            raw
-                        };
                         let v = parse_i64_fast(f)?;
-                        if is_i32 && i32::try_from(v).is_err() {
-                            return None;
-                        }
-                        Some(Some(v))
+                        (!is_i32 || i32::try_from(v).is_ok()).then_some(Some(v))
                     },
                 )
             } else {
                 state.sel_b.clear();
                 let mut defer = false;
+                macro_rules! probe_rows {
+                    ($iter:expr) => {
+                        for r_u32 in $iter {
+                            let field = raw_prefilter_field(
+                                src,
+                                state.spans[r_u32 as usize * num_needed + slot],
+                                quote,
+                                &mut state.unescape_tmp,
+                            );
+                            match field
+                                .map_or(Some(false), |f| df.try_may_match_raw_csv_field(f, col_ty))
+                            {
+                                Some(true) => state.sel_b.push(r_u32),
+                                Some(false) => {}
+                                None => {
+                                    defer = true;
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                }
                 if has_sel {
-                    for &r_u32 in &state.sel_a {
-                        let field = raw_prefilter_field(
-                            src,
-                            state.spans[r_u32 as usize * num_needed + slot],
-                            quote,
-                            &mut state.unescape_tmp,
-                        );
-                        match field
-                            .map_or(Some(false), |f| df.try_may_match_raw_csv_field(f, col_ty))
-                        {
-                            Some(true) => state.sel_b.push(r_u32),
-                            Some(false) => {}
-                            None => {
-                                defer = true;
-                                break;
-                            }
-                        }
-                    }
+                    probe_rows!(state.sel_a.iter().copied());
                 } else {
-                    for r in 0..row_count {
-                        let field = raw_prefilter_field(
-                            src,
-                            state.spans[r * num_needed + slot],
-                            quote,
-                            &mut state.unescape_tmp,
-                        );
-                        match field
-                            .map_or(Some(false), |f| df.try_may_match_raw_csv_field(f, col_ty))
-                        {
-                            Some(true) => state.sel_b.push(r as u32),
-                            Some(false) => {}
-                            None => {
-                                defer = true;
-                                break;
-                            }
-                        }
-                    }
+                    probe_rows!(0..row_count as u32);
                 }
                 defer
             };
@@ -736,38 +707,38 @@ impl CsvScanPlan {
 
     fn eval_raw_prefilters(&self, src: &[u8], row_count: usize, state: &mut CsvWorkerState) {
         let (quote, num_needed) = (self.schema.quote, self.num_needed);
-        state.sel_a.clear();
-        let first = &self.raw_prefilters[0];
-        let first_slot = self.proj_to_slot[first.projected_col()];
-        for r in 0..row_count {
-            let field = raw_prefilter_field(
-                src,
-                state.spans[r * num_needed + first_slot],
-                quote,
-                &mut state.unescape_tmp,
-            );
-            if first.matches_raw(field) {
-                state.sel_a.push(r as u32);
-            }
-        }
-        for pf in &self.raw_prefilters[1..] {
-            if state.sel_a.is_empty() {
+        for (i, pf) in self.raw_prefilters.iter().enumerate() {
+            if i > 0 && state.sel_a.is_empty() {
                 return;
             }
             let slot = self.proj_to_slot[pf.projected_col()];
-            state.sel_b.clear();
-            for &r_u32 in &state.sel_a {
-                let field = raw_prefilter_field(
-                    src,
-                    state.spans[r_u32 as usize * num_needed + slot],
-                    quote,
-                    &mut state.unescape_tmp,
-                );
-                if pf.matches_raw(field) {
-                    state.sel_b.push(r_u32);
-                }
+            let dst = if i == 0 {
+                &mut state.sel_a
+            } else {
+                &mut state.sel_b
+            };
+            dst.clear();
+            macro_rules! filter_rows {
+                ($iter:expr, $out:expr) => {
+                    for r_u32 in $iter {
+                        let field = raw_prefilter_field(
+                            src,
+                            state.spans[r_u32 as usize * num_needed + slot],
+                            quote,
+                            &mut state.unescape_tmp,
+                        );
+                        if pf.matches_raw(field) {
+                            $out.push(r_u32);
+                        }
+                    }
+                };
             }
-            core::mem::swap(&mut state.sel_a, &mut state.sel_b);
+            if i == 0 {
+                filter_rows!(0..row_count as u32, state.sel_a);
+            } else {
+                filter_rows!(state.sel_a.iter().copied(), state.sel_b);
+                core::mem::swap(&mut state.sel_a, &mut state.sel_b);
+            }
         }
     }
 
@@ -791,18 +762,14 @@ impl CsvScanPlan {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn parse_column_rows<'out>(
         &self,
-        src: &[u8],
-        borrow_src: Option<&'out [u8]>,
-        shared_arc: Option<&Arc<TrackedBuf>>,
-        base_buf: Option<&BufferBacking<'out>>,
-        budget: Option<&Arc<dyn BudgetAccount>>,
+        col_src: &ColSrc<'out, '_>,
         ctx: ColParseCtx,
         state: &mut CsvWorkerState,
         out: &mut VectorBatch<'out>,
     ) -> Result<(), CsvError> {
+        let src = col_src.src;
         let proj_idx = ctx.proj_idx;
         let slot = self.proj_to_slot[proj_idx];
         let schema_col = self.proj_cols[proj_idx];
@@ -851,12 +818,11 @@ impl CsvScanPlan {
             LogicalType::Utf8 | LogicalType::Binary => {
                 let check_utf8 = matches!(logical_type, LogicalType::Utf8) && !ctx.chunk_valid_utf8;
                 let tier = self.tier.get();
-                let has_base_backing = borrow_src.is_some() || shared_arc.is_some();
+                let has_base_backing = col_src.borrow_src.is_some() || col_src.shared_arc.is_some();
                 state.col_unescape.clear();
                 let mut base_buf_idx: Option<u32> = None;
                 let mut owned_cells: Vec<(usize, u32, u32)> = Vec::new();
-                let mut extra_borrowed: Vec<(usize, &'out [u8])> = Vec::new();
-                let mut extra_shared: Vec<(usize, usize, usize)> = Vec::new();
+                let mut extra_spans: Vec<(usize, usize, usize)> = Vec::new();
                 {
                     let (data, validity) = col_vec.data_and_arrow_validity_mut();
                     let ColumnData::StringView {
@@ -905,7 +871,7 @@ impl CsvScanPlan {
                             dst.push(inline);
                         } else if !escaped && has_base_backing {
                             if ctx.batch_window_ok
-                                && let Some(bb) = base_buf
+                                && let Some(bb) = col_src.base_buf.as_ref()
                             {
                                 let bidx =
                                     *base_buf_idx.get_or_insert_with(|| buffers.push(bb.clone()));
@@ -916,14 +882,7 @@ impl CsvScanPlan {
                                 ));
                             } else {
                                 dst.push(StringView::EMPTY);
-                                if let Some(bsrc) = borrow_src {
-                                    extra_borrowed.push((
-                                        out_i,
-                                        &bsrc[span.start..span.start + span.len as usize],
-                                    ));
-                                } else {
-                                    extra_shared.push((out_i, span.start, span.len as usize));
-                                }
+                                extra_spans.push((out_i, span.start, span.len as usize));
                             }
                         } else {
                             let off = state.col_unescape.len();
@@ -938,7 +897,7 @@ impl CsvScanPlan {
                     }
                     if !state.col_unescape.is_empty() {
                         let owned = core::mem::take(&mut state.col_unescape);
-                        let bk = BufferBacking::from_vec_with_budget(owned, budget)
+                        let bk = BufferBacking::from_vec_with_budget(owned, col_src.budget)
                             .ok_or(CsvError::OutOfMemory)?;
                         let bidx = buffers.push(bk);
                         let slice = buffers.as_slice()[bidx as usize].as_slice();
@@ -950,23 +909,23 @@ impl CsvScanPlan {
                             );
                         }
                     }
-                    for (out_i, raw) in extra_borrowed {
-                        let bidx = buffers.push(BufferBacking::Borrowed(raw));
-                        dst[out_i] = StringView::new_outline(raw, bidx, 0);
-                    }
-                    if let Some(arc) = shared_arc {
-                        for (out_i, start, len) in extra_shared {
-                            let bidx = buffers.push(BufferBacking::Owned {
-                                buf: Arc::clone(arc),
-                                offset: start,
-                                len,
-                            });
-                            dst[out_i] = StringView::new_outline(
+                    for (out_i, start, len) in extra_spans {
+                        let (bk, slice) = if let Some(bsrc) = col_src.borrow_src {
+                            let s = &bsrc[start..start + len];
+                            (BufferBacking::Borrowed(s), s)
+                        } else {
+                            let arc = col_src.shared_arc.unwrap();
+                            (
+                                BufferBacking::Owned {
+                                    buf: Arc::clone(arc),
+                                    offset: start,
+                                    len,
+                                },
                                 &arc.as_slice()[start..start + len],
-                                bidx,
-                                0,
-                            );
-                        }
+                            )
+                        };
+                        let bidx = buffers.push(bk);
+                        dst[out_i] = StringView::new_outline(slice, bidx, 0);
                     }
                 }
             }
