@@ -445,6 +445,71 @@ fn process_concatenated<'src, V: StreamVisitor<'src>>(
     )
 }
 
+fn wave_chunking(
+    rem_len: usize,
+    opts: StreamOptions<'_>,
+    exec: &dyn Executor,
+    div_mult: usize,
+) -> (usize, usize) {
+    let (base, avail) = (opts.chunk_size.max(1), exec.parallelism().max(1));
+    let workers = if opts.max_workers == 0 {
+        avail
+    } else {
+        opts.max_workers.min(avail).max(1)
+    };
+    let chunk_size = if workers > 1 && base == DEFAULT_STREAM_CHUNK_SIZE {
+        rem_len
+            .div_ceil(workers.saturating_mul(div_mult).max(1))
+            .clamp(64 * 1024, base)
+    } else {
+        base
+    };
+    (workers, chunk_size)
+}
+
+fn run_wave<A>(
+    ctx: (
+        &[u8],
+        Framing,
+        usize,
+        usize,
+        &dyn Executor,
+        &dyn CancelToken,
+    ),
+    wave_start: usize,
+    spans_buf: &mut [(usize, usize)],
+    init: impl Fn() -> A + Sync,
+    run_one: impl Fn(usize, usize, usize, &mut MemberGaps, &mut usize, &mut A, &AtomicUsize) -> bool
+    + Sync,
+    finish: impl Fn(A) + Sync,
+) -> (usize, usize) {
+    let (src, framing, chunk_size, workers, exec, cancel) = ctx;
+    let (mut n, mut cut_pos) = (0usize, wave_start);
+    while cut_pos < src.len() && n < spans_buf.len() {
+        let cut_end = snap_chunk_end(src, cut_pos, chunk_size, framing);
+        spans_buf[n] = (cut_pos, cut_end);
+        n += 1;
+        cut_pos = cut_end;
+    }
+    let spans = &spans_buf[..n];
+    let (next_idx, stop_offset) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    exec.run_parallel(workers.min(n), &|_, _| {
+        let (mut gaps, mut prev_end, mut acc) = (MemberGaps::new(), wave_start, init());
+        while !cancel.is_cancelled() {
+            let rel = next_idx.fetch_add(1, Ordering::Relaxed);
+            if rel >= n || spans[rel].0 >= stop_offset.load(Ordering::Relaxed) {
+                break;
+            }
+            let (s, e) = spans[rel];
+            if !run_one(rel, s, e, &mut gaps, &mut prev_end, &mut acc, &stop_offset) {
+                break;
+            }
+        }
+        finish(acc);
+    });
+    (n, cut_pos)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_delimited_stream<A: Send, R, C>(
     src: &[u8],
@@ -461,32 +526,15 @@ where
     R: Fn(usize, usize, usize, Option<u64>, &mut MemberGaps, &mut usize) -> ChunkOutcome<A> + Sync,
     C: FnMut(A, Option<usize>),
 {
-    let base_chunk = opts.chunk_size.max(1);
-    let avail = executor.parallelism().max(1);
-    let workers = if opts.max_workers == 0 {
-        avail
-    } else {
-        opts.max_workers.min(avail).max(1)
-    };
-    let chunk_size = if workers > 1 && base_chunk == DEFAULT_STREAM_CHUNK_SIZE {
-        let div = if opts.limit.is_some() {
-            workers.saturating_mul(2)
-        } else {
-            workers
-        };
-        src.len()
-            .saturating_sub(start_off)
-            .div_ceil(div)
-            .clamp(64 * 1024, base_chunk)
-    } else {
-        base_chunk
-    };
-
+    let rem_len = src.len().saturating_sub(start_off);
+    let (workers, chunk_size) = wave_chunking(
+        rem_len,
+        opts,
+        executor,
+        1 + usize::from(opts.limit.is_some()),
+    );
     let (mut stats, mut covered_end) = (StreamStats::default(), start_off);
-    let mut apply = |chunk: ChunkOutcome<A>,
-                     stats: &mut StreamStats,
-                     covered: &mut usize|
-     -> Option<Result<StreamStats, ParseError>> {
+    let mut apply = |chunk: ChunkOutcome<A>, stats: &mut StreamStats, covered: &mut usize| {
         if let Some(lim) = opts.limit {
             let rem = lim.saturating_sub(stats.emitted);
             if chunk.emitted >= rem {
@@ -503,7 +551,7 @@ where
         chunk.trailing_error.map(Err)
     };
 
-    if workers == 1 || src.len().saturating_sub(start_off) <= chunk_size {
+    if workers == 1 || rem_len <= chunk_size {
         let (mut gaps, mut prev_end, mut pos, mut seq) =
             (MemberGaps::new(), start_off, start_off, 0usize);
         while pos < src.len() {
@@ -528,68 +576,46 @@ where
         return Ok(stats);
     }
 
-    let cpw = WAVE_CHUNKS_PER_WORKER;
-    let wave_cap = workers.saturating_mul(cpw).max(4);
+    let wave_cap = workers.saturating_mul(WAVE_CHUNKS_PER_WORKER).max(4);
     let (mut wave_start, mut wave_seq, mut wave_spans) =
-        (start_off, 0usize, Vec::with_capacity(wave_cap));
-
+        (start_off, 0usize, alloc::vec![(0usize, 0usize); wave_cap]);
     while wave_start < src.len() {
         if cancel.is_cancelled() {
             return Err(ParseError::new(covered_end, ParseErrorKind::Cancelled));
         }
         let rem_limit = opts.limit.map(|lim| lim.saturating_sub(stats.emitted));
-        wave_spans.clear();
-        let mut cut_pos = wave_start;
-        while cut_pos < src.len() && wave_spans.len() < wave_cap {
-            let cut_end = snap_chunk_end(src, cut_pos, chunk_size, framing);
-            wave_spans.push((cut_pos, cut_end));
-            cut_pos = cut_end;
-        }
-        let (next_start, num_chunks) = (cut_pos, wave_spans.len());
-        let (next_idx, stop_offset) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
-        let prefix = rem_limit.map(|_| SyncLock::new(PrefixTracker::new(num_chunks)));
-        let completed = SyncLock::new(Vec::with_capacity(num_chunks));
-        let spans = wave_spans.as_slice();
-
-        executor.run_parallel(workers.min(num_chunks), &|_, _| {
-            let (mut gaps, mut prev_end, mut local) =
-                (MemberGaps::new(), wave_start, Vec::with_capacity(cpw));
-            while !cancel.is_cancelled() {
-                let rel = next_idx.fetch_add(1, Ordering::Relaxed);
-                if rel >= num_chunks || spans[rel].0 >= stop_offset.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (c_start, c_end) = spans[rel];
-                let outcome = run_chunk(
-                    wave_seq + rel,
-                    c_start,
-                    c_end,
-                    rem_limit,
-                    &mut gaps,
-                    &mut prev_end,
-                );
+        let prefix = rem_limit.map(|_| SyncLock::new(PrefixTracker::new(wave_cap)));
+        let completed = SyncLock::new(Vec::with_capacity(wave_cap));
+        let (num_chunks, next_start) = run_wave(
+            (src, framing, chunk_size, workers, executor, cancel),
+            wave_start,
+            &mut wave_spans,
+            || Vec::with_capacity(WAVE_CHUNKS_PER_WORKER),
+            |rel, s, e, gaps, prev_end, local, stop| {
+                let outcome = run_chunk(wave_seq + rel, s, e, rem_limit, gaps, prev_end);
                 if let Some(err) = outcome.trailing_error {
-                    stop_offset.fetch_min(
-                        usize::try_from(err.offset).unwrap_or(c_end),
-                        Ordering::Relaxed,
-                    );
-                } else if let Some(rem_lim) = rem_limit {
-                    if outcome.emitted >= rem_lim {
-                        stop_offset.fetch_min(c_end, Ordering::Relaxed);
-                    } else if let Some(ref tracker) = prefix
-                        && let Some(cutoff) =
-                            tracker.with(|t| t.record(rel, outcome.emitted, c_end, rem_lim))
-                    {
-                        stop_offset.fetch_min(cutoff, Ordering::Relaxed);
+                    stop.fetch_min(usize::try_from(err.offset).unwrap_or(e), Ordering::Relaxed);
+                } else if let Some(lim) = rem_limit {
+                    let cut = if outcome.emitted >= lim {
+                        Some(e)
+                    } else {
+                        prefix
+                            .as_ref()
+                            .and_then(|t| t.with(|t| t.record(rel, outcome.emitted, e, lim)))
+                    };
+                    if let Some(c) = cut {
+                        stop.fetch_min(c, Ordering::Relaxed);
                     }
                 }
                 local.push(outcome);
-            }
-            if !local.is_empty() {
-                completed.with(|all| all.extend(local));
-            }
-        });
-
+                true
+            },
+            |local| {
+                if !local.is_empty() {
+                    completed.with(|all| all.extend(local));
+                }
+            },
+        );
         let mut chunks = completed.into_inner();
         if chunks.is_empty() {
             return Err(ParseError::new(covered_end, ParseErrorKind::Cancelled));
@@ -791,23 +817,9 @@ fn validate_ndjson_unbounded(
     executor: &dyn Executor,
     cancel: &dyn CancelToken,
 ) -> Result<StreamStats, ParseError> {
-    let base_chunk = opts.chunk_size.max(1);
-    let avail = executor.parallelism().max(1);
-    let workers = if opts.max_workers == 0 {
-        avail
-    } else {
-        opts.max_workers.min(avail).max(1)
-    };
-    let chunk_size = if workers > 1 && base_chunk == DEFAULT_STREAM_CHUNK_SIZE {
-        src.len()
-            .saturating_sub(start_off)
-            .div_ceil(workers.saturating_mul(WAVE_CHUNKS_PER_WORKER))
-            .clamp(64 * 1024, base_chunk)
-    } else {
-        base_chunk
-    };
-
-    if workers == 1 || src.len().saturating_sub(start_off) <= chunk_size {
+    let rem_len = src.len().saturating_sub(start_off);
+    let (workers, chunk_size) = wave_chunking(rem_len, opts, executor, WAVE_CHUNKS_PER_WORKER);
+    if workers == 1 || rem_len <= chunk_size {
         let (mut gaps, mut prev_end) = (MemberGaps::new(), start_off);
         let (emitted, err) = validate_ndjson_span(
             src,
@@ -835,87 +847,65 @@ fn validate_ndjson_unbounded(
         .clamp(4, MAX_SPANS);
     let (mut spans, mut wave_start, mut total_emitted) =
         ([(0usize, 0usize); MAX_SPANS], start_off, 0u64);
-
     while wave_start < src.len() {
         if cancel.is_cancelled() {
             return Err(ParseError::new(wave_start, ParseErrorKind::Cancelled));
         }
-        let (mut num_chunks, mut cut_pos) = (0usize, wave_start);
-        while cut_pos < src.len() && num_chunks < wave_cap {
-            let cut_end = snap_chunk_end(src, cut_pos, chunk_size, Framing::Ndjson);
-            spans[num_chunks] = (cut_pos, cut_end);
-            num_chunks += 1;
-            cut_pos = cut_end;
-        }
-
-        let active_spans = &spans[..num_chunks];
-        let (next_idx, stop_offset, completed_chunks, wave_emitted) = (
-            AtomicUsize::new(0),
-            AtomicUsize::new(usize::MAX),
-            AtomicUsize::new(0),
-            AtomicU64::new(0),
-        );
+        let (done, wave_emitted) = (AtomicUsize::new(0), AtomicU64::new(0));
         let earliest_err: SyncLock<Option<ParseError>> = SyncLock::new(None);
-
-        executor.run_parallel(workers.min(num_chunks), &|_, _| {
-            let (mut gaps, mut prev_end, mut local_emitted, mut local_done) =
-                (MemberGaps::new(), wave_start, 0u64, 0usize);
-            while !cancel.is_cancelled() {
-                let rel = next_idx.fetch_add(1, Ordering::Relaxed);
-                if rel >= num_chunks || active_spans[rel].0 >= stop_offset.load(Ordering::Relaxed) {
-                    break;
-                }
-                let (c_start, c_end) = active_spans[rel];
-                let (emitted, err) = validate_ndjson_span(
+        let (num_chunks, cut_pos) = run_wave(
+            (src, Framing::Ndjson, chunk_size, workers, executor, cancel),
+            wave_start,
+            &mut spans[..wave_cap],
+            || (0u64, 0usize),
+            |_, s, e, gaps, prev_end, (em_acc, dn_acc), stop| {
+                let (em, err) = validate_ndjson_span(
                     src,
-                    c_start,
-                    c_end,
-                    &mut gaps,
-                    &mut prev_end,
+                    s,
+                    e,
+                    gaps,
+                    prev_end,
                     tier,
                     record_opts,
                     None,
                     cancel,
                 );
-                if let Some(e) = err {
-                    stop_offset.fetch_min(
-                        usize::try_from(e.offset).unwrap_or(c_end),
-                        Ordering::Relaxed,
-                    );
+                if let Some(err) = err {
+                    stop.fetch_min(usize::try_from(err.offset).unwrap_or(e), Ordering::Relaxed);
                     earliest_err.with(|slot| {
-                        let replace = slot.is_none_or(|cur| {
-                            e.offset < cur.offset
-                                || (e.offset == cur.offset
+                        if slot.is_none_or(|cur| {
+                            err.offset < cur.offset
+                                || (err.offset == cur.offset
                                     && cur.kind == ParseErrorKind::Cancelled
-                                    && e.kind != ParseErrorKind::Cancelled)
-                        });
-                        if replace {
-                            *slot = Some(e);
+                                    && err.kind != ParseErrorKind::Cancelled)
+                        }) {
+                            *slot = Some(err);
                         }
                     });
-                    break;
+                    return false;
                 }
-                local_emitted += emitted;
-                local_done += 1;
-            }
-            if local_emitted > 0 {
-                wave_emitted.fetch_add(local_emitted, Ordering::Relaxed);
-            }
-            if local_done > 0 {
-                completed_chunks.fetch_add(local_done, Ordering::Relaxed);
-            }
-        });
-
+                *em_acc += em;
+                *dn_acc += 1;
+                true
+            },
+            |(em, dn)| {
+                if em > 0 {
+                    wave_emitted.fetch_add(em, Ordering::Relaxed);
+                }
+                if dn > 0 {
+                    done.fetch_add(dn, Ordering::Relaxed);
+                }
+            },
+        );
         if let Some(err) = earliest_err.into_inner() {
             return Err(err);
         }
-        if completed_chunks.load(Ordering::Relaxed) < num_chunks {
+        if done.load(Ordering::Relaxed) < num_chunks {
             return Err(ParseError::new(wave_start, ParseErrorKind::Cancelled));
         }
         total_emitted += wave_emitted.load(Ordering::Relaxed);
         wave_start = cut_pos;
     }
-
     Ok(StreamStats {
         emitted: total_emitted,
         skipped_prefilter: 0,

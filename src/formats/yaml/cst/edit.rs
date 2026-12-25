@@ -75,26 +75,24 @@ fn unshare_with(
     Ok(nid)
 }
 
+macro_rules! yaml_driver_delegates {
+    ($(fn $name:ident $(<$lt:lifetime>)? (&$s:ident $(, $a:ident : $t:ty)*) -> $r:ty = $b:expr;)*) => {$(
+        fn $name $(<$lt>)? (&$s $(, $a: $t)*) -> $r { $b }
+    )*};
+}
+
 impl CstEditDriver for YamlCstAdapter {
-    fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> {
-        parse_yaml_cst(src)
-    }
-
-    fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> {
-        core::str::from_utf8(bytes).map_err(|_| EE::InvalidResult)?;
-        Ok(())
-    }
-
-    fn project_tape<'t>(
-        &self,
-        tree: &'t CstTree,
-    ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-        project_yaml_tape(tree)
-    }
-
-    fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> {
-        root_value_node(tree)
-    }
+    yaml_driver_delegates!(
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_yaml_cst(src);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = core::str::from_utf8(bytes).map(|_| ()).map_err(|_| EE::InvalidResult);
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_yaml_tape(tree);
+        fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = root_value_node(tree);
+        fn prepare_mutation(&self, tree: &mut CstTree, target: ChildId, kind: MutationKind, allow_unshare: bool, unshared: &mut Vec<UnshareEvent>) -> Result<ChildId, EE> = prepare_mutation(tree, target, kind, allow_unshare, unshared);
+        fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> = self.set(tree, target, VS::Raw(String::from(raw)));
+        fn flow_to_block(&self, tree: &mut CstTree, target: ChildId, indent: usize, tab: bool) -> Result<(), EE> = { if tab { return Err(EE::LayoutConflict); } let nid = resolve_value_node(tree, target, entry_value_node)?; BatchEditor::run(tree, |ed| format_flow_to_block(ed, nid, indent.max(1))) };
+        fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EE> = { let nid = resolve_value_node(tree, target, entry_value_node)?; BatchEditor::run(tree, |ed| format_block_to_flow(ed, nid)) };
+        fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EE> = match root_value_node(tree) { Some(rv) if is_flow_container(tree, rv) => self.flow_to_block(tree, ChildId::node(rv)?, indent, tab), _ => Ok(()) };
+    );
 
     fn resolve_step(
         &self,
@@ -203,17 +201,6 @@ impl CstEditDriver for YamlCstAdapter {
         Ok(ChildId::node(nid)?)
     }
 
-    fn prepare_mutation(
-        &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        kind: MutationKind,
-        allow_unshare: bool,
-        unshared: &mut Vec<UnshareEvent>,
-    ) -> Result<ChildId, EE> {
-        prepare_mutation(tree, target, kind, allow_unshare, unshared)
-    }
-
     fn set(&self, tree: &mut CstTree, target: ChildId, value: VS) -> Result<(), EE> {
         let val_nid = resolve_value_node(tree, target, entry_value_node)?;
         let (parent, child_idx) = node_parent_and_slot(tree, val_nid)?;
@@ -295,12 +282,14 @@ impl CstEditDriver for YamlCstAdapter {
         let ctx = YamlBuildCtx::for_value_slot(tree, parent, *self);
 
         BatchEditor::run(tree, |ed| {
-            if !in_flow && empty_lead_needs_nl(ed.tree(), &lead) {
-                lead.push(ed.nl(ctx.nl)?);
-                if is_entry {
-                    push_spaces_trivia(ed, ctx.indent_col + ctx.indent_step, false, &mut lead)?;
-                }
-            }
+            ensure_empty_lead_nl(
+                ed,
+                &mut lead,
+                in_flow,
+                is_entry,
+                ctx.indent_col + ctx.indent_step,
+                ctx.nl,
+            )?;
             if (last_bs || next_needs_nl) && !has_nl(&trail) {
                 trail.push(ed.nl(ctx.nl)?);
             }
@@ -355,10 +344,6 @@ impl CstEditDriver for YamlCstAdapter {
             }
             Ok(())
         })
-    }
-
-    fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EE> {
-        self.set(tree, target, VS::Raw(String::from(raw)))
     }
 
     fn insert(
@@ -468,12 +453,7 @@ impl CstEditDriver for YamlCstAdapter {
                     if old_first.is_some() && is_raw {
                         promote_compact_first_entry(ed, c_nid, en)?;
                     }
-                    if let Some(p) = prev {
-                        ensure_node_ends_with_nl(ed, p, ctx.nl)?;
-                    }
-                    if let Some(of) = old_first {
-                        prepend_first_token_indent(ed, of, ctx.indent_col)?;
-                    }
+                    finish_block_insert(ed, prev, old_first, ctx.indent_col, ctx.nl)?;
                     ed.insert_child(c_nid, insert_idx, ChildId::node(en)?);
                     Ok(en)
                 })?
@@ -741,12 +721,7 @@ impl CstEditDriver for YamlCstAdapter {
                 if let Some(n) = src_next_compact {
                     promote_compact_first_entry(ed, src_c, n)?;
                 }
-                if let Some(p) = dst_prev {
-                    ensure_node_ends_with_nl(ed, p, dst_nl)?;
-                }
-                if let Some(of) = dst_old_first {
-                    prepend_first_token_indent(ed, of, dst_col.max(0) as usize)?;
-                }
+                finish_block_insert(ed, dst_prev, dst_old_first, dst_col.max(0) as usize, dst_nl)?;
                 Ok(cloned)
             })?
         } else {
@@ -816,34 +791,40 @@ impl CstEditDriver for YamlCstAdapter {
         }
         guard_yaml_root_bom(tree)
     }
+}
 
-    fn flow_to_block(
-        &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        indent: usize,
-        tab: bool,
-    ) -> Result<(), EE> {
-        if tab {
-            return Err(EE::LayoutConflict);
-        }
-        let nid = resolve_value_node(tree, target, entry_value_node)?;
-        BatchEditor::run(tree, |ed| format_flow_to_block(ed, nid, indent.max(1)))
+fn ensure_empty_lead_nl(
+    ed: &mut BatchEditor<'_>,
+    lead: &mut Vec<TriviaPiece>,
+    in_flow: bool,
+    is_entry: bool,
+    block_ind: usize,
+    nl: &[u8],
+) -> Result<bool, EE> {
+    if in_flow || !empty_lead_needs_nl(ed.tree(), lead) {
+        return Ok(false);
     }
+    lead.push(ed.nl(nl)?);
+    if is_entry {
+        push_spaces_trivia(ed, block_ind, false, lead)?;
+    }
+    Ok(true)
+}
 
-    fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EE> {
-        let nid = resolve_value_node(tree, target, entry_value_node)?;
-        BatchEditor::run(tree, |ed| format_block_to_flow(ed, nid))
+fn finish_block_insert(
+    ed: &mut BatchEditor<'_>,
+    prev: Option<NodeId>,
+    old_first: Option<NodeId>,
+    col: usize,
+    nl: &[u8],
+) -> Result<(), EE> {
+    if let Some(p) = prev {
+        ensure_node_ends_with_nl(ed, p, nl)?;
     }
-
-    fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EE> {
-        match root_value_node(tree) {
-            Some(rv) if is_flow_container(tree, rv) => {
-                self.flow_to_block(tree, ChildId::node(rv)?, indent, tab)
-            }
-            _ => Ok(()),
-        }
+    if let Some(of) = old_first {
+        prepend_first_token_indent(ed, of, col)?;
     }
+    Ok(())
 }
 
 fn trail_with_missing_nl(
@@ -949,12 +930,9 @@ impl YamlCstAdapter {
         BatchEditor::run(tree, |ed| {
             let (mut lead_ov, mut trail_ov) = (None, None);
             if was_empty {
-                if !in_flow && empty_lead_needs_nl(ed.tree(), ed.tree().leading_trivia(tid)) {
-                    let mut l = ed.tree().leading_trivia(tid).to_vec();
-                    l.push(ed.nl(nl)?);
-                    if ed.tree().kind_of(parent).is_some_and(SK::is_entry_or_item) {
-                        push_spaces_trivia(ed, block_ind, false, &mut l)?;
-                    }
+                let mut l = ed.tree().leading_trivia(tid).to_vec();
+                let is_entry = ed.tree().kind_of(parent).is_some_and(SK::is_entry_or_item);
+                if ensure_empty_lead_nl(ed, &mut l, in_flow, is_entry, block_ind, nl)? {
                     lead_ov = Some(l);
                 }
                 let (mut cur_tr, mut tr_changed) = (ed.tree().trailing_trivia(tid).to_vec(), false);

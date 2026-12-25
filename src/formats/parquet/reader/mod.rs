@@ -8,9 +8,9 @@ mod page;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::host::{CancelToken, Executor, ReadAt, SyncLock};
+use crate::host::{CancelToken, Executor, ReadAt};
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType,
@@ -1207,55 +1207,15 @@ pub fn read_parquet_batches(
         },
     )?;
 
-    let results = SyncLock::new(Vec::new());
-    let first_err = SyncLock::new(None);
-    let stop = AtomicBool::new(false);
-    let fail = |e: ParquetError| {
-        stop.store(true, Ordering::Release);
-        first_err.with(|slot| {
-            if slot.is_none() {
-                *slot = Some(e);
-            }
-        });
-    };
-
-    exec.run_parallel(exec.parallelism(), &|_, _| {
-        let (mut state, mut local, schema) = (
-            source.new_worker_state(),
-            Vec::new(),
-            source.logical_schema(),
-        );
-        let new_batch = || VectorBatch::new_with_schema(&schema, BATCH_SIZE);
-        let mut scratch = new_batch();
-
-        while !stop.load(Ordering::Acquire) {
-            let Some(mut morsel) = source.claim_morsel() else {
-                break;
-            };
-            loop {
-                if cancel.is_cancelled() {
-                    fail(ParquetError::Cancelled);
-                    break;
-                }
-                match source.next_batch(&mut morsel, &mut state, &mut scratch) {
-                    Ok(true) => local.push(core::mem::replace(&mut scratch, new_batch())),
-                    Ok(false) => break,
-                    Err(e) => {
-                        fail(e);
-                        break;
-                    }
-                }
-            }
-        }
-        if !local.is_empty() {
-            results.with(|all| all.extend(local));
-        }
-    });
-
-    if let Some(err) = first_err.into_inner() {
-        return Err(err);
-    }
-    let mut all = results.into_inner();
-    all.sort_unstable_by_key(|b| b.batch_seq);
-    Ok(all)
+    let schema = source.logical_schema();
+    <dyn crate::model::columnar::DynMorselSource<'static>>::drain_parallel(
+        &schema,
+        source.num_morsels(),
+        exec,
+        cancel,
+        || ParquetError::Cancelled,
+        || source.new_worker_state(),
+        || source.claim_morsel().map(|m| (0, m)),
+        |m, s, b| source.next_batch(m, s, b),
+    )
 }

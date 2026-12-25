@@ -498,16 +498,6 @@ impl NdjsonReadAtSource {
         })
     }
 
-    fn start_stream_opts(&self) -> StreamOptions<'static> {
-        StreamOptions {
-            parse: ParseOptions {
-                allow_bom: self.allow_bom,
-                ..self.common.record_opts
-            },
-            ..Default::default()
-        }
-    }
-
     fn load_snapped_chunk(
         &self,
         m: &NdjsonReadAtMorsel,
@@ -517,56 +507,20 @@ impl NdjsonReadAtSource {
         }
         let is_rs = self.common.framing == Framing::Rfc7464;
         let (delim, skip) = (if is_rs { RFC7464_RS } else { b'\n' }, usize::from(!is_rs));
-        let so = self.start_stream_opts();
+        let so = StreamOptions {
+            parse: ParseOptions {
+                allow_bom: self.allow_bom,
+                ..self.common.record_opts
+            },
+            ..Default::default()
+        };
         let tier = self.common.tier;
-
-        if let Some(full) = self.reader.as_slice() {
-            let (raw_s, raw_e) = (m.raw_start as usize, (m.raw_end as usize).min(full.len()));
-            let start = if raw_s == 0 {
-                let Some(s) = stream_start_offset(full, self.common.framing, so, &NeverCancel)?
-                else {
-                    return Ok(None);
-                };
-                s
-            } else {
-                let s0 = raw_s - skip;
-                let Some(p) =
-                    memchr_delim_with_tier(&full[s0..raw_e.saturating_sub(skip)], delim, tier)
-                else {
-                    return Ok(None);
-                };
-                s0 + p + skip
-            };
-            let from = raw_e.saturating_sub(skip);
-            let end = if raw_e >= full.len() {
-                full.len()
-            } else {
-                memchr_delim_with_tier(&full[from..], delim, tier)
-                    .map_or(full.len(), |r| from + r + skip)
-            };
-            if end <= start {
-                return Ok(None);
-            }
-            let slice = &full[start..end];
-            let mut guard = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?;
-            guard.ensure(slice.len())?;
-            guard
-                .buf
-                .try_reserve_exact(slice.len())
-                .map_err(|_| SourceError::new("json", SourceErrorKind::OutOfMemory, "OOM"))?;
-            guard.buf.extend_from_slice(slice);
-            return Ok(Some((guard.commit(), start as u64)));
-        }
-
         let read_base = m.raw_start.saturating_sub(skip as u64);
         let (lead, want, max_avail) = (
             (m.raw_start - read_base) as usize,
             usize::try_from(m.raw_end.saturating_sub(m.raw_start)).unwrap_or(usize::MAX),
             usize::try_from(self.file_len.saturating_sub(read_base)).unwrap_or(usize::MAX),
         );
-        let init_len = lead.saturating_add(want).min(max_avail);
-        let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
-        let mut guard = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
         let mut step = 65536usize;
         let mut grow = |g: &mut SlabGuard<'_>,
                         target: Option<usize>|
@@ -589,19 +543,33 @@ impl NdjsonReadAtSource {
                 .map_err(|e| SourceError::new("json", SourceErrorKind::Io(e), "ReadAt failed"))?;
             Ok(true)
         };
-        grow(&mut guard, Some(init_len))?;
+
+        let (slice_full, mut guard) = if let Some(full) = self.reader.as_slice() {
+            (
+                Some(&full[read_base as usize..]),
+                SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?,
+            )
+        } else {
+            let init_len = lead.saturating_add(want).min(max_avail);
+            let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
+            let mut g = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
+            grow(&mut g, Some(init_len))?;
+            (None, g)
+        };
 
         let start_in = if m.raw_start == 0 {
             loop {
-                match stream_start_offset(&guard.buf, self.common.framing, so, &NeverCancel)? {
+                let buf = slice_full.unwrap_or(&guard.buf);
+                match stream_start_offset(buf, self.common.framing, so, &NeverCancel)? {
                     Some(s) => break s,
-                    None if grow(&mut guard, None)? => {}
+                    None if slice_full.is_none() && grow(&mut guard, None)? => {}
                     None => return Ok(None),
                 }
             }
         } else {
-            let end = (if is_rs { lead + want } else { want }).min(guard.buf.len());
-            let Some(p) = memchr_delim_with_tier(&guard.buf[..end], delim, tier) else {
+            let buf = slice_full.unwrap_or(&guard.buf);
+            let end = (if is_rs { lead + want } else { want }).min(buf.len());
+            let Some(p) = memchr_delim_with_tier(&buf[..end], delim, tier) else {
                 return Ok(None);
             };
             p + skip
@@ -609,14 +577,15 @@ impl NdjsonReadAtSource {
 
         let mut from = (lead + want).saturating_sub(skip);
         let end_in = if m.raw_end >= self.file_len {
-            guard.buf.len()
+            slice_full.map_or(guard.buf.len(), <[u8]>::len)
         } else {
             loop {
-                if let Some(rel) = memchr_delim_with_tier(&guard.buf[from..], delim, tier) {
+                let buf = slice_full.unwrap_or(&guard.buf);
+                if let Some(rel) = memchr_delim_with_tier(&buf[from..], delim, tier) {
                     break from + rel + skip;
                 }
-                from = guard.buf.len();
-                if !grow(&mut guard, None)? {
+                from = buf.len();
+                if slice_full.is_some() || !grow(&mut guard, None)? {
                     break from;
                 }
             }
@@ -624,10 +593,20 @@ impl NdjsonReadAtSource {
         if end_in <= start_in {
             return Ok(None);
         }
-        if start_in > 0 {
-            guard.buf.copy_within(start_in..end_in, 0);
+        if let Some(full) = slice_full {
+            let s = &full[start_in..end_in];
+            guard.ensure(s.len())?;
+            guard
+                .buf
+                .try_reserve_exact(s.len())
+                .map_err(|_| SourceError::new("json", SourceErrorKind::OutOfMemory, "OOM"))?;
+            guard.buf.extend_from_slice(s);
+        } else {
+            if start_in > 0 {
+                guard.buf.copy_within(start_in..end_in, 0);
+            }
+            guard.buf.truncate(end_in - start_in);
         }
-        guard.buf.truncate(end_in - start_in);
         Ok(Some((guard.commit(), read_base + start_in as u64)))
     }
 

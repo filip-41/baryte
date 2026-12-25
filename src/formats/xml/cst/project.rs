@@ -56,7 +56,7 @@ pub fn project_xml_tape(
 #[derive(Clone, Copy)]
 enum PendingText {
     None,
-    ZeroCopy(NodeId, u32, u32, bool),
+    ZeroCopy(NodeId, u32, u32),
     Buffered(NodeId),
 }
 
@@ -322,7 +322,7 @@ impl<'a> XmlProjector<'a> {
                 self.text_buf.clear();
                 *pending = PendingText::Buffered(next_cnid);
             }
-            PendingText::ZeroCopy(cnid, off, len, _) => {
+            PendingText::ZeroCopy(cnid, off, len) => {
                 self.text_buf.clear();
                 self.text_buf.extend_from_slice(
                     &self.tree.source().as_bytes()[off as usize..off as usize + len as usize],
@@ -338,44 +338,45 @@ impl<'a> XmlProjector<'a> {
         pending: &mut PendingText,
         cdata: &mut Vec<FactSpan>,
     ) -> Result<(), EE> {
+        let ws_flag = |b: &[u8]| {
+            if b.iter().all(|&c| is_xml_ws(c)) {
+                TF::IS_WS_ONLY
+            } else {
+                0
+            }
+        };
         match core::mem::replace(pending, PendingText::None) {
             PendingText::None => Ok(()),
-            PendingText::ZeroCopy(cnid, off, len, is_ascii) => {
-                let slice =
-                    &self.tree.source().as_bytes()[off as usize..off as usize + len as usize];
-                let fl = if is_ascii { TF::PURE_ASCII } else { 0 }
-                    | if slice.iter().all(|&b| is_xml_ws(b)) {
-                        TF::IS_WS_ONLY
-                    } else {
-                        0
-                    };
-                self.prov.push(TapeProvenance::Direct(ChildId::node(cnid)?));
-                let res =
-                    self.sink
-                        .on_scalar(self.regs, u64::from(off), len, NK::Text, NR::Value, fl);
-                self.check(res)
+            PendingText::ZeroCopy(cnid, o, l) => {
+                let b = &self.tree.source().as_bytes()[o as usize..o as usize + l as usize];
+                self.emit_slice(
+                    ChildId::node(cnid)?,
+                    Some(u64::from(o)),
+                    b,
+                    NK::Text,
+                    NR::Value,
+                    ws_flag(b),
+                )?;
+                Ok(())
             }
-            PendingText::Buffered(first_cnid) => {
+            PendingText::Buffered(cnid) => {
                 let idx = self.prov.len() as u32;
                 for span in cdata.drain(..) {
                     self.facts.push(idx, FactKind::XmlCdata(span));
                 }
-                let fl = if self.text_buf.is_ascii() {
-                    TF::PURE_ASCII
-                } else {
-                    0
-                } | if self.text_buf.iter().all(|&b| is_xml_ws(b)) {
-                    TF::IS_WS_ONLY
-                } else {
-                    0
-                };
-                self.prov
-                    .push(TapeProvenance::Direct(ChildId::node(first_cnid)?));
-                let res =
-                    self.sink
-                        .on_scalar_bytes(self.regs, &self.text_buf, NK::Text, NR::Value, fl);
+                let buf = core::mem::take(&mut self.text_buf);
+                let res = self.emit_slice(
+                    ChildId::node(cnid)?,
+                    None,
+                    &buf,
+                    NK::Text,
+                    NR::Value,
+                    ws_flag(&buf),
+                );
+                self.text_buf = buf;
                 self.text_buf.clear();
-                self.check(res)
+                res?;
+                Ok(())
             }
         }
     }
@@ -553,12 +554,8 @@ impl<'a> XmlProjector<'a> {
                         && !raw.contains(&b'&')
                         && !raw.contains(&b'\r')
                     {
-                        frame.pending_text = PendingText::ZeroCopy(
-                            cnid,
-                            tok.span.offset(),
-                            raw.len() as u32,
-                            raw.is_ascii(),
-                        );
+                        frame.pending_text =
+                            PendingText::ZeroCopy(cnid, tok.span.offset(), raw.len() as u32);
                     } else {
                         self.promote_pending_text(&mut frame.pending_text, cnid);
                         decode_xml_text_into(raw, &mut self.text_buf)?;

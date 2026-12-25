@@ -173,20 +173,10 @@ impl CstEditDriver for JsonCstAdapter {
         policy: CommentPolicy,
     ) -> Result<DeleteOutcome, EE> {
         let (container, child_idx, entry_nid) = resolve_entry_in_container(tree, target)?;
-        let was_last_with_comma = DF::last_item_index(tree, container) == Some(child_idx)
-            && DF::item_comma_token(tree, entry_nid).is_some();
-        let prev_item = DF::prev_item_before(tree, container, child_idx);
         let deleted_first_token = tree.first_token(entry_nid);
         let hoisted = compute_hoisted_comment(tree, container, child_idx, entry_nid, policy);
         BatchEditor::run(tree, |ed| {
-            DF::delete_item(ed, container, child_idx, policy)?;
-            if was_last_with_comma
-                && !is_multiline_interior(ed.tree(), container)
-                && let Some(it) = prev_item
-            {
-                set_comma_ws(ed, it, false, &[])?;
-            }
-            Ok(())
+            delete_item_harmonized(ed, container, child_idx, entry_nid, policy)
         })?;
         Ok(DeleteOutcome {
             deleted_first_token,
@@ -307,10 +297,25 @@ fn resolve_flow_insert_index(
     })
 }
 
-fn lift_or_node(tree: &CstTree, cid: ChildId) -> Result<NodeId, EE> {
-    resolve_entry_in_container(tree, cid)
-        .map(|(_, _, e)| e)
-        .or_else(|_| cid.as_node().ok_or(EE::InvalidTarget))
+fn delete_item_harmonized(
+    ed: &mut BatchEditor<'_>,
+    container: NodeId,
+    child_idx: usize,
+    entry_nid: NodeId,
+    policy: CommentPolicy,
+) -> Result<(), EE> {
+    let t = ed.tree();
+    let clear_prev = !is_multiline_interior(t, container)
+        && DF::last_item_index(t, container) == Some(child_idx)
+        && DF::item_comma_token(t, entry_nid).is_some();
+    let prev = clear_prev
+        .then(|| DF::prev_item_before(t, container, child_idx))
+        .flatten();
+    DF::delete_item(ed, container, child_idx, policy)?;
+    if let Some(it) = prev {
+        set_comma_ws(ed, it, false, &[])?;
+    }
+    Ok(())
 }
 
 fn mutate_comment_fact(
@@ -320,28 +325,30 @@ fn mutate_comment_fact(
     body: Option<&str>,
 ) -> Result<(), EE> {
     match sel {
-        FS::HeadComment => {
-            let nid = lift_or_node(tree, cid)?;
-            let (owner, tok) = tree.first_token_with_owner(nid).ok_or(EE::InvalidTarget)?;
-            let (nl, ind) = (
-                detect_newline_with_ancestors(tree, owner),
-                leading_indent_bytes(tree, nid),
-            );
-            CommentEditor::mutate_head(
-                tree,
-                owner,
-                tok,
-                CommentStyle::C_STYLE,
-                &ind,
-                nl,
-                false,
-                body,
-            )
-        }
-        FS::InlineComment => {
-            let nid = lift_or_node(tree, cid)?;
-            let (owner, tok) = tree.last_token_with_owner(nid).ok_or(EE::InvalidTarget)?;
-            CommentEditor::mutate_inline(tree, owner, tok, CommentStyle::C_STYLE, body)
+        FS::HeadComment | FS::InlineComment => {
+            let nid = resolve_entry_in_container(tree, cid)
+                .map(|(_, _, e)| e)
+                .or_else(|_| cid.as_node().ok_or(EE::InvalidTarget))?;
+            if sel == FS::HeadComment {
+                let (o, tok) = tree.first_token_with_owner(nid).ok_or(EE::InvalidTarget)?;
+                let (nl, ind) = (
+                    detect_newline_with_ancestors(tree, o),
+                    leading_indent_bytes(tree, nid),
+                );
+                CommentEditor::mutate_head(
+                    tree,
+                    o,
+                    tok,
+                    CommentStyle::C_STYLE,
+                    &ind,
+                    nl,
+                    false,
+                    body,
+                )
+            } else {
+                let (o, tok) = tree.last_token_with_owner(nid).ok_or(EE::InvalidTarget)?;
+                CommentEditor::mutate_inline(tree, o, tok, CommentStyle::C_STYLE, body)
+            }
         }
         FS::FooterComment => {
             let c_nid = cid
@@ -452,13 +459,13 @@ fn harmonize_container_after_reorder(
     nl: &[u8],
     comma_ws: &[u8],
 ) -> Result<(), EE> {
-    let item_nids: Vec<NodeId> = DF::item_indices(tree, c_nid)
+    let items: Vec<NodeId> = DF::item_indices(tree, c_nid)
         .into_iter()
         .filter_map(|i| tree.child_node(c_nid, i))
         .collect();
     let (mut ed, mut dirty) = (BatchEditor::new(tree), false);
-    for (pos, &item) in item_nids.iter().enumerate() {
-        let is_last = pos + 1 == item_nids.len();
+    for (pos, &item) in items.iter().enumerate() {
+        let is_last = pos + 1 == items.len();
         if !multiline {
             dirty |= set_comma_ws(&mut ed, item, !is_last, comma_ws)?;
         } else if !is_last && let Some((lo, lt)) = ed.tree().last_token_with_owner(item) {
@@ -466,23 +473,24 @@ fn harmonize_container_after_reorder(
         }
     }
     if close_shared_line
-        && let Some(&last_item) = item_nids.last()
+        && let Some(&last_item) = items.last()
         && let Some(lt) = ed.tree().last_token(last_item)
         && has_nl(ed.tree().trailing_trivia(lt))
         && let Some(ct) = ed.tree().last_child_token(c_nid)
     {
-        let cl = ed.tree().leading_trivia(ct);
+        let t = ed.tree();
+        let cl = t.leading_trivia(ct);
         if !cl.is_empty() && cl.iter().all(|p| p.kind().is_horizontal_ws()) {
             let cur: Vec<u8> = cl
                 .iter()
-                .flat_map(|&p| ed.tree().trivia_bytes(p).iter().copied())
+                .flat_map(|&p| t.trivia_bytes(p).iter().copied())
                 .collect();
-            let own = leading_indent_bytes(ed.tree(), c_nid);
-            let p = ed.tree().parent_of(c_nid);
+            let own = leading_indent_bytes(t, c_nid);
+            let p = t.parent_of(c_nid);
             let base = if !own.is_empty() {
                 own
-            } else if ed.tree().kind_of(p).is_some_and(SK::is_entry_or_item) {
-                leading_indent_bytes(ed.tree(), p)
+            } else if t.kind_of(p).is_some_and(SK::is_entry_or_item) {
+                leading_indent_bytes(t, p)
             } else {
                 Vec::new()
             };
@@ -518,11 +526,8 @@ fn move_json_entry(
         return Ok(DeleteOutcome::default());
     }
 
-    let (src_ml, dst_ml) = (
-        is_multiline_interior(tree, src_c),
+    let (dst_ml, dst_nl, dst_ind, dst_comma_ws, allow_tr) = (
         is_multiline_interior(tree, dst_nid),
-    );
-    let (dst_nl, dst_ind, dst_comma_ws, allow_tr) = (
         detect_newline_with_ancestors(tree, dst_nid),
         JsonCstAdapter::detect_child_indent(tree, dst_nid),
         JsonCstAdapter::detect_comma_space(tree, dst_nid),
@@ -562,9 +567,6 @@ fn move_json_entry(
         return Err(EE::LayoutConflict);
     }
 
-    let src_was_last_with_comma =
-        DF::last_item_index(tree, src_c) == Some(src_idx) && skip_comma.is_some();
-    let src_prev = DF::prev_item_before(tree, src_c, src_idx);
     let dst_was_empty = DF::first_item_index(tree, dst_nid).is_none();
     let dst_prev = DF::prev_item_before(tree, dst_nid, insert_idx);
     let dst_prev_had_comma = dst_prev.is_some_and(|p| DF::item_comma_token(tree, p).is_some());
@@ -586,13 +588,7 @@ fn move_json_entry(
                 keep_trailing,
             )?;
         } else {
-            DF::delete_item(ed, src_c, src_idx, policy)?;
-            if src_was_last_with_comma
-                && !src_ml
-                && let Some(it) = src_prev
-            {
-                set_comma_ws(ed, it, false, &[])?;
-            }
+            delete_item_harmonized(ed, src_c, src_idx, entry_nid, policy)?;
             pad_single_line_footer_comment(ed, dst_nid, dst_was_empty, dst_ml)?;
             DF::insert_item(ed, dst_nid, insert_idx, cloned, allow_tr)?;
         }

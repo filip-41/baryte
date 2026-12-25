@@ -11,8 +11,8 @@ use crate::host::{CancelToken, Executor, IoError, ReadAt, SyncLock};
 use crate::io::SlabPool;
 use crate::kern::csv::scan_csv_quote_parity_clamped;
 use crate::model::columnar::{
-    BudgetAccount, DynamicFilterSlot, LogicalType, OwnedBatch, ScanPredicate, TrackedBuf,
-    VectorBatch,
+    BudgetAccount, DynMorselSource, DynamicFilterSlot, LogicalType, OwnedBatch, ScanPredicate,
+    TrackedBuf, VectorBatch,
 };
 
 pub use super::decode::CsvWorkerState;
@@ -50,6 +50,113 @@ const fn entry_to_state(in_quote: bool) -> u8 {
     }
 }
 
+struct CsvMorselCore {
+    plan: CsvScanPlan,
+    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+    next_chunk: AtomicUsize,
+}
+
+impl CsvMorselCore {
+    fn new(
+        schema: CsvSchema,
+        opts: CsvOptions,
+        projection: Option<&[usize]>,
+        predicates: Vec<ScanPredicate>,
+        cancel: &dyn CancelToken,
+    ) -> Result<Self, CsvError> {
+        if cancel.is_cancelled() {
+            return Err(CsvError::Cancelled);
+        }
+        Ok(Self {
+            plan: CsvScanPlan::new(schema, opts, projection, predicates)?,
+            dynamic_filter: None,
+            next_chunk: AtomicUsize::new(0),
+        })
+    }
+
+    #[inline]
+    fn next_idx(&self) -> usize {
+        self.next_chunk.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn ensure_utf8(&self, slice: &[u8], cur: &mut DecodeCursor) {
+        if !cur.loaded {
+            cur.valid_utf8 = self.plan.validate_chunk_utf8(&slice[cur.pos..cur.end]);
+            cur.loaded = true;
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn decode_batch<'a>(
+        &self,
+        input: ChunkInput<'a, '_>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+        cur: &mut DecodeCursor,
+        state: &mut CsvWorkerState,
+        out: &mut VectorBatch<'a>,
+        err_base: usize,
+    ) -> Result<bool, CsvError> {
+        let res = self.plan.decode_next_batch(
+            input,
+            budget,
+            self.dynamic_filter.as_ref(),
+            &mut cur.pos,
+            cur.end,
+            cur.has_quotes,
+            cur.valid_utf8,
+            cur.morsel_seq,
+            &mut cur.sub_batch,
+            state,
+            out,
+        );
+        if err_base == 0 {
+            res
+        } else {
+            res.map_err(|e| e.add_offset(err_base))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DecodeCursor {
+    chunk_idx: usize,
+    pos: usize,
+    end: usize,
+    has_quotes: bool,
+    loaded: bool,
+    valid_utf8: bool,
+    morsel_seq: u64,
+    sub_batch: u32,
+}
+
+impl DecodeCursor {
+    const fn new(chunk_idx: usize, pos: usize, end: usize, has_quotes: bool) -> Self {
+        Self {
+            chunk_idx,
+            pos,
+            end,
+            has_quotes,
+            loaded: false,
+            valid_utf8: false,
+            morsel_seq: (chunk_idx as u64) << 32,
+            sub_batch: 0,
+        }
+    }
+
+    #[inline]
+    fn set_window(&mut self, pos: usize, end: usize, has_quotes: bool, valid_utf8: bool) {
+        (
+            self.pos,
+            self.end,
+            self.has_quotes,
+            self.valid_utf8,
+            self.loaded,
+        ) = (pos, end, has_quotes, valid_utf8, true);
+    }
+}
+
 macro_rules! csv_source_common_methods {
     ($batch_ty:ty) => {
         /// Attaches a runtime [`DynamicFilterSlot`] polled on each decoded batch without relocking
@@ -57,7 +164,7 @@ macro_rules! csv_source_common_methods {
         #[inline]
         #[must_use]
         pub fn with_dynamic_filter(mut self, slot: Arc<DynamicFilterSlot>) -> Self {
-            self.dynamic_filter = Some(slot);
+            self.core.dynamic_filter = Some(slot);
             self
         }
 
@@ -66,7 +173,7 @@ macro_rules! csv_source_common_methods {
             mut self,
             prefilter: Arc<dyn CsvRawPrefilter>,
         ) -> Result<Self, CsvError> {
-            self.plan.push_raw_prefilter(prefilter)?;
+            self.core.plan.push_raw_prefilter(prefilter)?;
             Ok(self)
         }
 
@@ -76,7 +183,7 @@ macro_rules! csv_source_common_methods {
             prefilters: Vec<Arc<dyn CsvRawPrefilter>>,
         ) -> Result<Self, CsvError> {
             for pf in prefilters {
-                self.plan.push_raw_prefilter(pf)?;
+                self.core.plan.push_raw_prefilter(pf)?;
             }
             Ok(self)
         }
@@ -85,60 +192,49 @@ macro_rules! csv_source_common_methods {
         #[inline]
         #[must_use]
         pub fn schema(&self) -> &CsvSchema {
-            &self.plan.schema
+            &self.core.plan.schema
         }
 
         /// Returns the logical types of the projected output columns.
         #[inline]
         #[must_use]
         pub fn projected_types(&self) -> &[LogicalType] {
-            &self.plan.proj_types
+            &self.core.plan.proj_types
         }
 
         /// Allocates a reusable batch sized for `BATCH_SIZE` rows of this source's projected schema.
         #[must_use]
         pub fn new_batch(&self) -> $batch_ty {
-            self.plan.new_batch()
+            self.core.plan.new_batch()
         }
     };
 }
 
 /// One parallel work unit (chunk) claimed lock-free from a [`CsvSource`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CsvMorsel {
-    chunk_idx: usize,
-    cursor: usize,
-    end: usize,
-    has_quotes: bool,
-    utf8_checked: bool,
-    chunk_valid_utf8: bool,
-    morsel_seq: u64,
-    sub_batch: u32,
-}
+pub struct CsvMorsel(DecodeCursor);
 
 impl CsvMorsel {
     /// Returns the zero-based chunk index in input order.
     #[inline]
     #[must_use]
     pub const fn chunk_idx(&self) -> usize {
-        self.chunk_idx
+        self.0.chunk_idx
     }
 
     /// Returns `true` if any quote byte may appear inside this chunk.
     #[inline]
     #[must_use]
     pub const fn has_quotes(&self) -> bool {
-        self.has_quotes
+        self.0.has_quotes
     }
 }
 
 /// Parallel morsel-driven CSV/TSV scan source (`Send + Sync`) borrowing an in-memory slice.
 pub struct CsvSource<'src> {
     src: &'src [u8],
-    plan: CsvScanPlan,
+    core: CsvMorselCore,
     chunks: Vec<ChunkRange>,
-    next_chunk: AtomicUsize,
-    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
 }
 
 const _: () = {
@@ -157,28 +253,19 @@ impl<'src> CsvSource<'src> {
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Self, CsvError> {
-        if cancel.is_cancelled() {
-            return Err(CsvError::Cancelled);
-        }
-        let plan = CsvScanPlan::new(schema, opts, projection, predicates)?;
-        let data_start = plan.schema.data_start.min(src.len());
+        let core = CsvMorselCore::new(schema, opts, projection, predicates, cancel)?;
+        let p = &core.plan;
         let chunks = plan_slice_chunks(
             src,
-            data_start,
-            &plan.opts,
-            plan.schema.delimiter,
-            plan.schema.quote,
-            plan.tier,
+            p.schema.data_start.min(src.len()),
+            &p.opts,
+            p.schema.delimiter,
+            p.schema.quote,
+            p.tier,
             exec,
             cancel,
         )?;
-        Ok(Self {
-            src,
-            plan,
-            chunks,
-            next_chunk: AtomicUsize::new(0),
-            dynamic_filter: None,
-        })
+        Ok(Self { src, core, chunks })
     }
 
     csv_source_common_methods!(VectorBatch<'src>);
@@ -193,24 +280,20 @@ impl<'src> CsvSource<'src> {
     /// Allocates a reusable per-worker scratchpad sized for `BATCH_SIZE * num_needed` field spans.
     #[must_use]
     pub fn new_worker_state(&self) -> CsvWorkerState {
-        self.plan.new_worker_state()
+        self.core.plan.new_worker_state()
     }
 
     /// Lock-free claims the next [`CsvMorsel`], returning `None` once all chunks are claimed.
     #[inline]
     pub fn claim_morsel(&self) -> Option<CsvMorsel> {
-        let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let range = self.chunks.get(idx)?;
-        Some(CsvMorsel {
-            chunk_idx: idx,
-            cursor: range.start,
-            end: range.end,
-            has_quotes: range.has_quotes,
-            utf8_checked: false,
-            chunk_valid_utf8: false,
-            morsel_seq: (idx as u64) << 32,
-            sub_batch: 0,
-        })
+        let idx = self.core.next_idx();
+        let r = self.chunks.get(idx)?;
+        Some(CsvMorsel(DecodeCursor::new(
+            idx,
+            r.start,
+            r.end,
+            r.has_quotes,
+        )))
     }
 
     /// Fills `out` with up to `BATCH_SIZE` (2,048) dense rows from `morsel`.
@@ -220,24 +303,14 @@ impl<'src> CsvSource<'src> {
         state: &mut CsvWorkerState,
         out: &mut VectorBatch<'src>,
     ) -> Result<bool, CsvError> {
-        if !morsel.utf8_checked {
-            morsel.chunk_valid_utf8 = self
-                .plan
-                .validate_chunk_utf8(&self.src[morsel.cursor..morsel.end]);
-            morsel.utf8_checked = true;
-        }
-        self.plan.decode_next_batch(
+        self.core.ensure_utf8(self.src, &mut morsel.0);
+        self.core.decode_batch(
             ChunkInput::Borrowed(self.src),
             None,
-            self.dynamic_filter.as_ref(),
-            &mut morsel.cursor,
-            morsel.end,
-            morsel.has_quotes,
-            morsel.chunk_valid_utf8,
-            morsel.morsel_seq,
-            &mut morsel.sub_batch,
+            &mut morsel.0,
             state,
             out,
+            0,
         )
     }
 }
@@ -245,17 +318,10 @@ impl<'src> CsvSource<'src> {
 /// One parallel work unit claimed lock-free from a [`CsvReadAtSource`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CsvReadAtMorsel {
-    chunk_idx: usize,
+    cur: DecodeCursor,
     file_start: usize,
     file_end: usize,
     chunk_file_base: usize,
-    local_cursor: usize,
-    local_end: usize,
-    has_quotes: bool,
-    chunk_valid_utf8: bool,
-    loaded: bool,
-    morsel_seq: u64,
-    sub_batch: u32,
 }
 
 impl CsvReadAtMorsel {
@@ -269,17 +335,10 @@ impl CsvReadAtMorsel {
         has_quotes: bool,
     ) -> Self {
         Self {
-            chunk_idx,
+            cur: DecodeCursor::new(chunk_idx, local_cursor, local_end, has_quotes),
             file_start,
             file_end,
             chunk_file_base,
-            local_cursor,
-            local_end,
-            has_quotes,
-            chunk_valid_utf8: false,
-            loaded: false,
-            morsel_seq: (chunk_idx as u64) << 32,
-            sub_batch: 0,
         }
     }
 
@@ -291,7 +350,7 @@ impl CsvReadAtMorsel {
     #[inline]
     #[must_use]
     pub const fn chunk_idx(&self) -> usize {
-        self.chunk_idx
+        self.cur.chunk_idx
     }
 }
 
@@ -315,14 +374,18 @@ impl CsvReadAtWorkerState {
         }
     }
 
+    fn empty_owned(budget: &Option<Arc<dyn BudgetAccount>>) -> WorkerChunkSlab {
+        WorkerChunkSlab::Owned {
+            buf: Vec::new(),
+            slab_reserved: 0,
+            tail_budget: StreamBudgetGuard::new(budget.clone()),
+        }
+    }
+
     #[inline]
     fn ensure_owned_parts(&mut self) -> (&mut Vec<u8>, &mut usize, &mut StreamBudgetGuard) {
         if !matches!(self.chunk, WorkerChunkSlab::Owned { .. }) {
-            self.chunk = WorkerChunkSlab::Owned {
-                buf: Vec::new(),
-                slab_reserved: 0,
-                tail_budget: StreamBudgetGuard::new(self.slab_budget.clone()),
-            };
+            self.chunk = Self::empty_owned(&self.slab_budget);
         }
         match &mut self.chunk {
             WorkerChunkSlab::Owned {
@@ -408,11 +471,7 @@ impl SpeculativeChunksState {
     fn release_worker_slab(&self, state: &mut CsvReadAtWorkerState) {
         match &mut state.chunk {
             WorkerChunkSlab::Shared(_) => {
-                state.chunk = WorkerChunkSlab::Owned {
-                    buf: Vec::new(),
-                    slab_reserved: 0,
-                    tail_budget: StreamBudgetGuard::new(state.slab_budget.clone()),
-                };
+                state.chunk = CsvReadAtWorkerState::empty_owned(&state.slab_budget);
             }
             WorkerChunkSlab::Owned {
                 buf,
@@ -498,12 +557,10 @@ enum ReadAtMode {
 /// Bounded-RAM single-pass speculative parallel CSV/TSV scan source backed by [`ReadAt`].
 pub struct CsvReadAtSource {
     reader: Arc<dyn ReadAt>,
-    plan: CsvScanPlan,
+    core: CsvMorselCore,
     budget: Option<Arc<dyn BudgetAccount>>,
-    dynamic_filter: Option<Arc<DynamicFilterSlot>>,
     eff_chunk: usize,
     mode: ReadAtMode,
-    next_chunk: AtomicUsize,
 }
 
 const _: () = {
@@ -516,7 +573,7 @@ const _: () = {
 impl core::fmt::Debug for CsvReadAtSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CsvReadAtSource")
-            .field("schema", &self.plan.schema)
+            .field("schema", &self.core.plan.schema)
             .field("eff_chunk", &self.eff_chunk)
             .field("num_morsels", &self.num_morsels())
             .field("has_budget", &self.budget.is_some())
@@ -535,23 +592,21 @@ impl CsvReadAtSource {
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
     ) -> Result<Self, CsvError> {
-        if cancel.is_cancelled() {
-            return Err(CsvError::Cancelled);
-        }
-        let plan = CsvScanPlan::new(schema, opts, projection, predicates)?;
+        let core = CsvMorselCore::new(schema, opts, projection, predicates, cancel)?;
+        let p = &core.plan;
         let file_len =
             usize::try_from(reader.len()).map_err(|_| CsvError::Io(IoError::InvalidInput))?;
-        let data_start = plan.schema.data_start.min(file_len);
+        let data_start = p.schema.data_start.min(file_len);
         let data_len = file_len - data_start;
-        let req_chunk = plan.opts.chunk_size.max(64);
-        let (delim, quote, tier) = (plan.schema.delimiter, plan.schema.quote, plan.tier);
+        let req_chunk = p.opts.chunk_size.max(64);
+        let (delim, quote, tier) = (p.schema.delimiter, p.schema.quote, p.tier);
 
         let mut eff_chunk = req_chunk;
         let mode = if data_len == 0 {
             ReadAtMode::Slice(Vec::new())
         } else if let Some(slice) = reader.as_slice() {
             ReadAtMode::Slice(plan_slice_chunks(
-                slice, data_start, &plan.opts, delim, quote, tier, exec, cancel,
+                slice, data_start, &p.opts, delim, quote, tier, exec, cancel,
             )?)
         } else if (req_chunk >= PAR_CSV_MIN_BYTES && data_len < PAR_CSV_MIN_BYTES)
             || (req_chunk < PAR_CSV_MIN_BYTES && data_len <= req_chunk)
@@ -598,12 +653,10 @@ impl CsvReadAtSource {
 
         Ok(Self {
             reader,
-            plan,
+            core,
             budget: None,
-            dynamic_filter: None,
             eff_chunk,
             mode,
-            next_chunk: AtomicUsize::new(0),
         })
     }
 
@@ -639,12 +692,8 @@ impl CsvReadAtSource {
             _ => None,
         };
         CsvReadAtWorkerState {
-            inner: self.plan.new_worker_state(),
-            chunk: WorkerChunkSlab::Owned {
-                buf: Vec::new(),
-                slab_reserved: 0,
-                tail_budget: StreamBudgetGuard::new(self.budget.clone()),
-            },
+            inner: self.core.plan.new_worker_state(),
+            chunk: CsvReadAtWorkerState::empty_owned(&self.budget),
             slab_budget: self.budget.clone(),
             active_worker_slabs,
             holds_active_slab: false,
@@ -654,7 +703,7 @@ impl CsvReadAtSource {
     /// Lock-free claims the next [`CsvReadAtMorsel`], returning `None` once all chunks are claimed.
     #[inline]
     pub fn claim_morsel(&self) -> Option<CsvReadAtMorsel> {
-        let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
+        let idx = self.core.next_idx();
         match &self.mode {
             ReadAtMode::Slice(chunks) => {
                 let r = chunks.get(idx)?;
@@ -690,6 +739,35 @@ impl CsvReadAtSource {
             }
             _ => None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extend_tail(
+        &self,
+        file_end: usize,
+        read_from: usize,
+        exit_in_quote: bool,
+        strip_cap: usize,
+        lookahead: usize,
+        tail_budget: &mut StreamBudgetGuard,
+        chunk_buf: &mut Vec<u8>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, CsvError> {
+        let p = &self.core.plan;
+        extend_window_to_unquoted_nl_read_at(
+            self.reader.as_ref(),
+            file_end,
+            read_from,
+            p.schema.delimiter,
+            p.schema.quote,
+            exit_in_quote,
+            p.tier,
+            strip_cap,
+            lookahead,
+            tail_budget,
+            chunk_buf,
+            cancel,
+        )
     }
 
     fn ensure_worker_slab(
@@ -735,7 +813,8 @@ impl CsvReadAtSource {
         let (buf, _, _) = state.ensure_owned_parts();
         buf.resize(raw_len, 0);
         self.reader.read_exact_at(raw_start as u64, buf)?;
-        let q_cnt = scan_csv_quote_parity_clamped(buf, self.plan.schema.quote, self.plan.tier);
+        let q_cnt =
+            scan_csv_quote_parity_clamped(buf, self.core.plan.schema.quote, self.core.plan.tier);
         spec.chunk_states[c].store(parity_to_state(q_cnt), Ordering::Release);
         if let Some(dup) = spec.take_prefetched(c) {
             spec.slab_pool.release_raw(dup.slab, dup.reserved);
@@ -760,8 +839,8 @@ impl CsvReadAtSource {
                 .read_exact_at((raw_start + off) as u64, &mut strip[..n])?;
             q_cnt = q_cnt.wrapping_add(scan_csv_quote_parity_clamped(
                 &strip[..n],
-                self.plan.schema.quote,
-                self.plan.tier,
+                self.core.plan.schema.quote,
+                self.core.plan.tier,
             ));
             off += n;
         }
@@ -794,8 +873,8 @@ impl CsvReadAtSource {
                     }
                     let q_cnt = scan_csv_quote_parity_clamped(
                         &slab,
-                        self.plan.schema.quote,
-                        self.plan.tier,
+                        self.core.plan.schema.quote,
+                        self.core.plan.tier,
                     );
                     let p_st = parity_to_state(q_cnt);
                     let mut uncached = Some((slab, reserved));
@@ -845,44 +924,34 @@ impl CsvReadAtSource {
         actual_in_quote: bool,
         cancel: &dyn CancelToken,
     ) -> Result<bool, CsvError> {
-        let (c, raw_start, raw_end) = (morsel.chunk_idx, morsel.file_start, morsel.file_end);
-        let (delim, quote, tier) = (
-            self.plan.schema.delimiter,
-            self.plan.schema.quote,
-            self.plan.tier,
-        );
+        let (c, raw_start, raw_end) = (morsel.cur.chunk_idx, morsel.file_start, morsel.file_end);
+        let p = &self.core.plan;
         let (chunk_buf, _, tail_budget) = state.ensure_owned_parts();
 
         let local_start = if c == 0 {
             0usize
         } else {
-            let mut prev_in_q = if actual_in_quote { !0u64 } else { 0u64 };
-            let mut saw_q = false;
+            let (mut prev_in_q, mut saw_q) = (if actual_in_quote { !0u64 } else { 0u64 }, false);
             let Some(rel) = find_unquoted_nl_in_slice(
                 &chunk_buf[..raw_len],
-                delim,
-                quote,
-                tier,
+                p.schema.delimiter,
+                p.schema.quote,
+                p.tier,
                 &mut prev_in_q,
                 &mut saw_q,
             ) else {
-                (morsel.local_cursor, morsel.local_end, morsel.loaded) = (0, 0, true);
+                (morsel.cur.pos, morsel.cur.end, morsel.cur.loaded) = (0, 0, true);
                 return Ok(false);
             };
             rel
         };
 
-        let exit_in_quote = actual_in_quote ^ ((q_cnt & 1) != 0);
         let mut has_quotes = q_cnt > 0;
         if c + 1 < spec.num_chunks {
-            has_quotes |= extend_window_to_unquoted_nl_read_at(
-                self.reader.as_ref(),
+            has_quotes |= self.extend_tail(
                 spec.file_len,
                 raw_end,
-                delim,
-                quote,
-                exit_in_quote,
-                tier,
+                actual_in_quote ^ ((q_cnt & 1) != 0),
                 spec.strip_cap,
                 LOOKAHEAD_STRIP_BYTES,
                 tail_budget,
@@ -892,28 +961,19 @@ impl CsvReadAtSource {
         }
 
         let local_end = chunk_buf.len();
-        (
-            morsel.chunk_file_base,
-            morsel.local_cursor,
-            morsel.local_end,
-            morsel.has_quotes,
-            morsel.chunk_valid_utf8,
-            morsel.loaded,
-        ) = (
-            raw_start,
+        morsel.chunk_file_base = raw_start;
+        morsel.cur.set_window(
             local_start,
             local_end,
             has_quotes,
-            self.plan
-                .validate_chunk_utf8(&chunk_buf[local_start..local_end]),
-            true,
+            p.validate_chunk_utf8(&chunk_buf[local_start..local_end]),
         );
         Ok(local_start < local_end)
     }
 
     /// Loads an unloaded speculative morsel; returns `Ok(Some(true))` if speculative batch 0 was
     /// already produced into `out`, `Ok(Some(false))` if the chunk is empty, or `Ok(None)` to
-    /// proceed to `decode_morsel_batch`.
+    /// proceed to decoding.
     fn load_speculative_morsel(
         &self,
         spec: &SpeculativeChunksState,
@@ -923,7 +983,7 @@ impl CsvReadAtSource {
         cancel: &dyn CancelToken,
     ) -> Result<Option<bool>, CsvError> {
         out.clear_for_reuse();
-        let (c, raw_start, raw_end) = (morsel.chunk_idx, morsel.file_start, morsel.file_end);
+        let (c, raw_start, raw_end) = (morsel.cur.chunk_idx, morsel.file_start, morsel.file_end);
         let raw_len = raw_end - raw_start;
         let q_cnt = self.load_raw_chunk(spec, c, state, cancel)?;
 
@@ -941,51 +1001,45 @@ impl CsvReadAtSource {
             if let (Some(s), Some(safe_end)) = (spec_start, spec_safe_end)
                 && safe_end > s
             {
-                let raw_utf8_ok = self.plan.validate_chunk_utf8(&raw_slice[s..raw_len]);
-                let (mut spec_cursor, mut spec_sub) = (s, 0u32);
-                let spec_res = self.plan.decode_next_batch(
+                let raw_utf8_ok = self.core.plan.validate_chunk_utf8(&raw_slice[s..raw_len]);
+                let mut spec_cur = DecodeCursor {
+                    loaded: true,
+                    valid_utf8: raw_utf8_ok,
+                    ..DecodeCursor::new(c, s, safe_end, false)
+                };
+                let spec_res = self.core.decode_batch(
                     ChunkInput::Plain(raw_slice),
                     self.budget.as_ref(),
-                    self.dynamic_filter.as_ref(),
-                    &mut spec_cursor,
-                    safe_end,
-                    false,
-                    raw_utf8_ok,
-                    morsel.morsel_seq,
-                    &mut spec_sub,
+                    &mut spec_cur,
                     &mut state.inner,
                     out,
+                    raw_start,
                 );
-                let actual = self.resolve_entry_in_quote(spec, c, cancel)?;
-                if !actual {
-                    let got_batch = spec_res.map_err(|e| e.add_offset(raw_start))?;
+                if !self.resolve_entry_in_quote(spec, c, cancel)? {
+                    let got_batch = spec_res?;
                     let (mut has_quotes, mut tail_utf8_ok) = (false, true);
                     let (chunk_buf, _, tail_budget) = state.ensure_owned_parts();
                     if c + 1 < spec.num_chunks {
                         let tail_start = chunk_buf.len();
-                        has_quotes = extend_window_to_unquoted_nl_read_at(
-                            self.reader.as_ref(),
+                        has_quotes = self.extend_tail(
                             spec.file_len,
                             raw_end,
-                            self.plan.schema.delimiter,
-                            self.plan.schema.quote,
                             false,
-                            self.plan.tier,
                             spec.strip_cap,
                             LOOKAHEAD_STRIP_BYTES,
                             tail_budget,
                             chunk_buf,
                             cancel,
                         )?;
-                        tail_utf8_ok = self.plan.validate_chunk_utf8(&chunk_buf[tail_start..]);
+                        tail_utf8_ok = self.core.plan.validate_chunk_utf8(&chunk_buf[tail_start..]);
                     }
                     morsel.chunk_file_base = raw_start;
-                    morsel.local_cursor = spec_cursor;
-                    morsel.local_end = chunk_buf.len();
-                    morsel.has_quotes = has_quotes;
-                    morsel.chunk_valid_utf8 = raw_utf8_ok && tail_utf8_ok;
-                    morsel.sub_batch = spec_sub;
-                    morsel.loaded = true;
+                    morsel.cur = DecodeCursor {
+                        end: chunk_buf.len(),
+                        has_quotes,
+                        valid_utf8: raw_utf8_ok && tail_utf8_ok,
+                        ..spec_cur
+                    };
                     return Ok(got_batch.then_some(true));
                 }
                 out.clear_for_reuse();
@@ -1013,45 +1067,6 @@ impl CsvReadAtSource {
     }
 
     #[inline]
-    fn decode_morsel_batch(
-        &self,
-        input: ChunkInput<'static, '_>,
-        morsel: &mut CsvReadAtMorsel,
-        inner: &mut CsvWorkerState,
-        out: &mut OwnedBatch,
-        err_base: usize,
-    ) -> Result<bool, CsvError> {
-        let res = self.plan.decode_next_batch(
-            input,
-            self.budget.as_ref(),
-            self.dynamic_filter.as_ref(),
-            &mut morsel.local_cursor,
-            morsel.local_end,
-            morsel.has_quotes,
-            morsel.chunk_valid_utf8,
-            morsel.morsel_seq,
-            &mut morsel.sub_batch,
-            inner,
-            out,
-        );
-        if err_base == 0 {
-            res
-        } else {
-            res.map_err(|e| e.add_offset(err_base))
-        }
-    }
-
-    #[inline]
-    fn ensure_loaded_utf8(&self, slice: &[u8], morsel: &mut CsvReadAtMorsel) {
-        if !morsel.loaded {
-            morsel.chunk_valid_utf8 = self
-                .plan
-                .validate_chunk_utf8(&slice[morsel.local_cursor..morsel.local_end]);
-            morsel.loaded = true;
-        }
-    }
-
-    #[inline]
     fn decode_promotable(
         &self,
         morsel: &mut CsvReadAtMorsel,
@@ -1060,13 +1075,14 @@ impl CsvReadAtSource {
         reserve_base_len: bool,
     ) -> Result<(bool, bool), CsvError> {
         let mut promoted = false;
-        let got = self.decode_morsel_batch(
+        let got = self.core.decode_batch(
             ChunkInput::Promotable {
                 slab: &mut state.chunk,
                 reserve_base_len,
                 promoted: &mut promoted,
             },
-            morsel,
+            self.budget.as_ref(),
+            &mut morsel.cur,
             &mut state.inner,
             out,
             morsel.chunk_file_base,
@@ -1091,22 +1107,36 @@ impl CsvReadAtSource {
                     .reader
                     .as_slice()
                     .expect("Slice mode requires ReadAt::as_slice()");
-                self.ensure_loaded_utf8(slice, morsel);
-                self.decode_morsel_batch(ChunkInput::Plain(slice), morsel, &mut state.inner, out, 0)
+                self.core.ensure_utf8(slice, &mut morsel.cur);
+                self.core.decode_batch(
+                    ChunkInput::Plain(slice),
+                    self.budget.as_ref(),
+                    &mut morsel.cur,
+                    &mut state.inner,
+                    out,
+                    0,
+                )
             }
             ReadAtMode::SmallOwned {
                 buf, data_start, ..
             } => {
-                self.ensure_loaded_utf8(buf.as_slice(), morsel);
+                self.core.ensure_utf8(buf.as_slice(), &mut morsel.cur);
                 let input = if self.budget.is_none() {
                     ChunkInput::Shared(buf)
                 } else {
                     ChunkInput::Plain(buf.as_slice())
                 };
-                self.decode_morsel_batch(input, morsel, &mut state.inner, out, *data_start)
+                self.core.decode_batch(
+                    input,
+                    self.budget.as_ref(),
+                    &mut morsel.cur,
+                    &mut state.inner,
+                    out,
+                    *data_start,
+                )
             }
             ReadAtMode::Speculative(spec) => {
-                if !morsel.loaded
+                if !morsel.cur.loaded
                     && let Some(early) =
                         self.load_speculative_morsel(spec, morsel, state, out, cancel)?
                 {
@@ -1122,8 +1152,8 @@ impl CsvReadAtSource {
                 if cancel.is_cancelled() {
                     return Err(CsvError::Cancelled);
                 }
-                if morsel.loaded
-                    && morsel.local_cursor < morsel.local_end
+                if morsel.cur.loaded
+                    && morsel.cur.pos < morsel.cur.end
                     && self.decode_promotable(morsel, state, out, true)?.0
                 {
                     return Ok(true);
@@ -1149,20 +1179,16 @@ impl CsvReadAtSource {
                 self.reader.read_exact_at(win_start as u64, chunk_buf)?;
                 let q_cnt = scan_csv_quote_parity_clamped(
                     chunk_buf,
-                    self.plan.schema.quote,
-                    self.plan.tier,
+                    self.core.plan.schema.quote,
+                    self.core.plan.tier,
                 );
                 let mut has_quotes = q_cnt > 0;
                 let ends_clean_nl = (q_cnt & 1) == 0 && chunk_buf.last().copied() == Some(b'\n');
                 if win_start + base_len < morsel.file_end && !ends_clean_nl {
-                    has_quotes |= extend_window_to_unquoted_nl_read_at(
-                        self.reader.as_ref(),
+                    has_quotes |= self.extend_tail(
                         morsel.file_end,
                         win_start + base_len,
-                        self.plan.schema.delimiter,
-                        self.plan.schema.quote,
                         (q_cnt & 1) != 0,
-                        self.plan.tier,
                         LOOKAHEAD_STRIP_BYTES,
                         0,
                         tail_budget,
@@ -1171,13 +1197,13 @@ impl CsvReadAtSource {
                     )?;
                 }
                 let win_len = chunk_buf.len();
-                morsel.chunk_file_base = win_start;
-                morsel.file_start = win_start + win_len;
-                morsel.local_cursor = 0;
-                morsel.local_end = win_len;
-                morsel.has_quotes = has_quotes;
-                morsel.chunk_valid_utf8 = self.plan.validate_chunk_utf8(&chunk_buf[..win_len]);
-                morsel.loaded = true;
+                (morsel.chunk_file_base, morsel.file_start) = (win_start, win_start + win_len);
+                morsel.cur.set_window(
+                    0,
+                    win_len,
+                    has_quotes,
+                    self.core.plan.validate_chunk_utf8(&chunk_buf[..win_len]),
+                );
             },
         }
     }
@@ -1205,82 +1231,17 @@ pub fn read_csv_batches<'src>(
     Ok((schema, batches))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_parallel_csv_scan<M, S, B>(
-    num_morsels: usize,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-    new_state: impl Fn() -> S + Sync,
-    new_batch: impl Fn() -> B + Sync,
-    claim: impl Fn() -> Option<(usize, M)> + Sync,
-    next_batch: impl Fn(&mut M, &mut S, &mut B) -> Result<bool, CsvError> + Sync,
-    batch_seq: impl Fn(&B) -> u64,
-) -> Result<Vec<B>, CsvError>
-where
-    B: Send,
-{
-    if cancel.is_cancelled() {
-        return Err(CsvError::Cancelled);
-    }
-    if num_morsels == 0 {
-        return Ok(Vec::new());
-    }
-    let workers = exec.parallelism().min(num_morsels).max(1);
-    let collected: SyncLock<Vec<B>> = SyncLock::new(Vec::new());
-    let first_err: SyncLock<Option<(usize, CsvError)>> = SyncLock::new(None);
-
-    exec.run_parallel(workers, &|_wid, _active| {
-        let mut state = new_state();
-        let mut local_batches = Vec::new();
-        while let Some((chunk_idx, mut morsel)) = claim() {
-            loop {
-                if cancel.is_cancelled() {
-                    first_err.with(|slot| {
-                        slot.get_or_insert((chunk_idx, CsvError::Cancelled));
-                    });
-                    return;
-                }
-                let mut batch = new_batch();
-                match next_batch(&mut morsel, &mut state, &mut batch) {
-                    Ok(true) => local_batches.push(batch),
-                    Ok(false) => break,
-                    Err(err) => {
-                        first_err.with(|slot| match slot {
-                            Some((prev_idx, _)) if *prev_idx <= chunk_idx => {}
-                            _ => *slot = Some((chunk_idx, err)),
-                        });
-                        return;
-                    }
-                }
-            }
-        }
-        if !local_batches.is_empty() {
-            collected.with(|all| all.append(&mut local_batches));
-        }
-    });
-
-    if let Some((_, err)) = first_err.into_inner() {
-        return Err(err);
-    }
-    if cancel.is_cancelled() {
-        return Err(CsvError::Cancelled);
-    }
-    let mut batches = collected.into_inner();
-    batches.sort_unstable_by_key(batch_seq);
-    Ok(batches)
-}
-
 macro_rules! run_csv_source {
     ($source:expr, $exec:expr, $cancel:expr, |$m:ident, $s:ident, $b:ident| $next:expr) => {
-        run_parallel_csv_scan(
+        <dyn DynMorselSource<'static>>::drain_parallel(
+            $source.projected_types(),
             $source.num_morsels(),
             $exec,
             $cancel,
+            || CsvError::Cancelled,
             || $source.new_worker_state(),
-            || $source.new_batch(),
-            || $source.claim_morsel().map(|m| (m.chunk_idx, m)),
+            || $source.claim_morsel().map(|m| (m.chunk_idx(), m)),
             |$m, $s, $b| $next,
-            |b| b.batch_seq,
         )
     };
 }

@@ -62,16 +62,14 @@ impl InferredType {
             return self;
         }
         match self {
-            Self::Empty if parse_bool_word(cell).is_some() => Self::Bool,
-            Self::Empty if parse_i64_fast(cell).is_some() => Self::Int64,
-            Self::Empty if parse_f64_fast(cell).is_some_and(f64::is_finite) => Self::Float64,
-            Self::Empty if parse_date32_ymd(cell).is_some() => Self::Date32,
-            Self::Bool if parse_bool_word(cell).is_some() => Self::Bool,
-            Self::Int64 if parse_i64_fast(cell).is_some() => Self::Int64,
-            Self::Int64 | Self::Float64 if parse_f64_fast(cell).is_some_and(f64::is_finite) => {
+            Self::Empty | Self::Bool if parse_bool_word(cell).is_some() => Self::Bool,
+            Self::Empty | Self::Int64 if parse_i64_fast(cell).is_some() => Self::Int64,
+            Self::Empty | Self::Int64 | Self::Float64
+                if parse_f64_fast(cell).is_some_and(f64::is_finite) =>
+            {
                 Self::Float64
             }
-            Self::Date32 if parse_date32_ymd(cell).is_some() => Self::Date32,
+            Self::Empty | Self::Date32 if parse_date32_ymd(cell).is_some() => Self::Date32,
             _ => Self::Utf8,
         }
     }
@@ -349,7 +347,7 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
     if total_len == 0 {
         return sniff_csv_inner(&[], 0, 0, opts, true);
     }
-    let mut base_off: u64 = 0;
+    let mut base_off = 0u64;
     if total_len >= UTF8_BOM.len() as u64 {
         let mut bom = [0u8; 3];
         reader.read_exact_at(0, &mut bom)?;
@@ -358,72 +356,73 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
         }
     }
 
-    // Stream past leading blank lines (capped by MAX_SNIFF_ROW0_BYTES).
-    let blank_limit = total_len.min(base_off.saturating_add(MAX_SNIFF_ROW0_BYTES as u64));
     let mut buf = Vec::new();
-    let scratch_len = total_len
-        .saturating_sub(base_off)
-        .min(SNIFF_SAMPLE_BYTES as u64) as usize;
-    let mut scratch = vec![0u8; scratch_len];
-    while base_off < blank_limit {
-        let chunk_len = (blank_limit - base_off).min(scratch.len() as u64) as usize;
-        if chunk_len == 0 {
-            break;
-        }
-        reader.read_exact_at(base_off, &mut scratch[..chunk_len])?;
-        let skipped = skip_leading_blank_lines(&scratch[..chunk_len], 0);
-        if skipped < chunk_len {
-            if skipped + 1 == chunk_len
-                && scratch[skipped] == b'\r'
-                && base_off + (chunk_len as u64) < total_len
-            {
-                let mut next = [0u8; 1];
-                reader.read_exact_at(base_off + (chunk_len as u64), &mut next)?;
-                if next[0] == b'\n' {
-                    base_off += (chunk_len as u64) + 1;
-                    continue;
-                }
-            }
-            base_off += skipped as u64;
-            buf.extend_from_slice(&scratch[skipped..chunk_len]);
-            break;
-        }
-        base_off += skipped as u64;
-    }
-
-    let extend_buf = |buf: &mut Vec<u8>, target: usize| -> Result<(), CsvError> {
+    let extend_buf = |buf: &mut Vec<u8>, base: u64, target: usize| -> Result<(), CsvError> {
         if buf.len() < target {
             let old = buf.len();
             buf.resize(target, 0);
-            reader.read_exact_at(base_off + old as u64, &mut buf[old..])?;
+            reader.read_exact_at(base + old as u64, &mut buf[old..])?;
         }
         Ok(())
     };
-    let rem_total = usize::try_from(total_len.saturating_sub(base_off)).unwrap_or(usize::MAX);
-    extend_buf(&mut buf, rem_total.min(SNIFF_SAMPLE_BYTES))?;
-
-    if !buf.is_empty() && (buf.len() as u64) < total_len - base_off {
-        let mut in_quote = false;
-        let mut row0_end = find_row0_end_parity(&buf, &mut in_quote, opts.quote);
-        let max_row0_buf = rem_total.min(MAX_SNIFF_ROW0_BYTES);
-        let mut step = SNIFF_SAMPLE_BYTES;
-        while row0_end.is_none() && buf.len() < max_row0_buf {
-            let old_len = buf.len();
-            extend_buf(&mut buf, old_len + step.min(max_row0_buf - old_len))?;
-            row0_end = find_row0_end_parity(&buf[old_len..], &mut in_quote, opts.quote)
-                .map(|rel| old_len + rel);
-            step = step.saturating_mul(2).min(MAX_SNIFF_EXTEND_STEP);
+    let blank_limit = total_len.min(base_off.saturating_add(MAX_SNIFF_ROW0_BYTES as u64));
+    while base_off < blank_limit {
+        let n = (blank_limit - base_off).min(SNIFF_SAMPLE_BYTES as u64) as usize;
+        buf.resize(n, 0);
+        reader.read_exact_at(base_off, &mut buf)?;
+        let skipped = skip_leading_blank_lines(&buf, 0);
+        let cr_split =
+            skipped + 1 == n && buf[skipped] == b'\r' && base_off + (n as u64) < total_len && {
+                let mut next = [0u8; 1];
+                reader.read_exact_at(base_off + n as u64, &mut next)?;
+                next[0] == b'\n'
+            };
+        if skipped == n || cr_split {
+            base_off += n as u64 + u64::from(cr_split);
+            buf.clear();
+            continue;
         }
-        if let Some(r0_end) = row0_end {
-            let want = rem_total
-                .min(r0_end.saturating_add(SNIFF_SAMPLE_BYTES))
-                .min(MAX_SNIFF_ROW0_BYTES.saturating_add(SNIFF_SAMPLE_BYTES));
-            extend_buf(&mut buf, want)?;
+        base_off += skipped as u64;
+        if skipped > 0 {
+            buf.copy_within(skipped..n, 0);
+            buf.truncate(n - skipped);
         }
+        break;
     }
 
-    let is_eof = base_off + (buf.len() as u64) == total_len;
-    sniff_csv_inner(&buf, 0, base_off as usize, opts, is_eof)
+    let rem_total = usize::try_from(total_len.saturating_sub(base_off)).unwrap_or(usize::MAX);
+    extend_buf(&mut buf, base_off, rem_total.min(SNIFF_SAMPLE_BYTES))?;
+    if !buf.is_empty() && (buf.len() as u64) < total_len - base_off {
+        let (mut in_quote, max_row0, mut step) = (
+            false,
+            rem_total.min(MAX_SNIFF_ROW0_BYTES),
+            SNIFF_SAMPLE_BYTES,
+        );
+        let mut row0_end = find_row0_end_parity(&buf, &mut in_quote, opts.quote);
+        while row0_end.is_none() && buf.len() < max_row0 {
+            let old = buf.len();
+            extend_buf(&mut buf, base_off, old + step.min(max_row0 - old))?;
+            row0_end =
+                find_row0_end_parity(&buf[old..], &mut in_quote, opts.quote).map(|r| old + r);
+            step = step.saturating_mul(2).min(MAX_SNIFF_EXTEND_STEP);
+        }
+        if let Some(r0) = row0_end {
+            extend_buf(
+                &mut buf,
+                base_off,
+                rem_total
+                    .min(r0.saturating_add(SNIFF_SAMPLE_BYTES))
+                    .min(MAX_SNIFF_ROW0_BYTES + SNIFF_SAMPLE_BYTES),
+            )?;
+        }
+    }
+    sniff_csv_inner(
+        &buf,
+        0,
+        base_off as usize,
+        opts,
+        base_off + buf.len() as u64 == total_len,
+    )
 }
 
 fn sniff_csv_inner(

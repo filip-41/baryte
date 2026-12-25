@@ -27,9 +27,9 @@ use super::ns::{
 use super::parse::parse_xml_cst;
 use super::project::project_xml_tape;
 use super::{
-    MAX_XML_DEPTH, XmlCstAdapter, detect_child_indent, element_close_name_token, element_close_tag,
-    element_depth, element_open_name_token, element_tag_name, is_valid_qname, is_xml_char,
-    resolve_element_node, root_element, same_name_siblings, subtree_height, validate_xml_comment,
+    MAX_XML_DEPTH, XmlCstAdapter, element_close_name_token, element_close_tag, element_depth,
+    element_open_name_token, element_tag_name, is_valid_qname, is_xml_char, resolve_element_node,
+    root_element, same_name_siblings, subtree_height, validate_xml_comment,
 };
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
@@ -46,33 +46,26 @@ use crate::model::cst::helpers::{
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, IndexKeyKind, NodeId, TriviaKind as TrK};
-use crate::model::cst::trivia::{
-    CommentPolicy, classify_item_leading, is_multiline_interior, leading_indent_bytes,
-};
+use crate::model::cst::trivia::{CommentPolicy, classify_item_leading, leading_indent_bytes};
 use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{NamespaceTable, TreeFacts};
 
+macro_rules! xml_driver_delegates {
+    ($(fn $name:ident $(<$lt:lifetime>)? (&$s:ident $(, $a:ident : $t:ty)*) -> $r:ty = $b:expr;)*) => {$(
+        fn $name $(<$lt>)? (&$s $(, $a: $t)*) -> $r { $b }
+    )*};
+}
+
 impl CstEditDriver for XmlCstAdapter {
-    fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> {
-        parse_xml_cst(src)
-    }
-
-    fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> {
-        core::str::from_utf8(bytes).map_err(|_| EE::InvalidResult)?;
-        Ok(())
-    }
-
-    fn project_tape<'t>(
-        &self,
-        tree: &'t CstTree,
-    ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
-        project_xml_tape(tree)
-    }
-
-    fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> {
-        let root = tree.root();
-        tree.is_kind(root, SK::XML_DOCUMENT).then_some(root)
-    }
+    xml_driver_delegates!(
+        fn parse(&self, src: SourceBuf) -> Result<CstTree, EE> = parse_xml_cst(src);
+        fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EE> = core::str::from_utf8(bytes).map(|_| ()).map_err(|_| EE::InvalidResult);
+        fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EE> = project_xml_tape(tree);
+        fn root_value_node(&self, tree: &CstTree) -> Option<NodeId> = { let root = tree.root(); tree.is_kind(root, SK::XML_DOCUMENT).then_some(root) };
+        fn move_node(&self, tree: &mut CstTree, src: ChildId, dst_container: ChildId, pos: Position, policy: CommentPolicy) -> Result<DeleteOutcome, EE> = move_xml_element(tree, src, dst_container, pos, policy);
+        fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EE> = compact_element_flow(tree, resolve_element_node(tree, target)?);
+        fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EE> = match root_element(tree) { Some(re) => self.flow_to_block(tree, ChildId::node(re)?, indent, tab), None => Ok(()) };
+    );
 
     fn resolve_step(
         &self,
@@ -327,17 +320,6 @@ impl CstEditDriver for XmlCstAdapter {
         })
     }
 
-    fn move_node(
-        &self,
-        tree: &mut CstTree,
-        src: ChildId,
-        dst_container: ChildId,
-        pos: Position,
-        policy: CommentPolicy,
-    ) -> Result<DeleteOutcome, EE> {
-        move_xml_element(tree, src, dst_container, pos, policy)
-    }
-
     fn set_fact(&self, tree: &mut CstTree, target: ChildId, fact: FE) -> Result<(), EE> {
         match fact {
             FE::HeadComment(ref s) | FE::InlineComment(ref s) | FE::FooterComment(ref s) => {
@@ -382,17 +364,6 @@ impl CstEditDriver for XmlCstAdapter {
             detect_newline_with_ancestors(tree, elem),
         );
         reflow_element_block(tree, elem, &base, &step, nl)
-    }
-
-    fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EE> {
-        compact_element_flow(tree, resolve_element_node(tree, target)?)
-    }
-
-    fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EE> {
-        match root_element(tree) {
-            Some(re) => self.flow_to_block(tree, ChildId::node(re)?, indent, tab),
-            None => Ok(()),
-        }
     }
 }
 
@@ -517,6 +488,34 @@ fn resolve_xml_insert_index(tree: &CstTree, container: NodeId, pos: Position) ->
     })
 }
 
+#[allow(clippy::type_complexity)]
+fn prepare_repeated_ctx(
+    tree: &CstTree,
+    elem: NodeId,
+) -> Result<
+    (
+        NodeId,
+        Vec<(usize, NodeId)>,
+        String,
+        usize,
+        EffectiveNsScope,
+        XmlBuildCtx,
+    ),
+    EE,
+> {
+    let (parent, sibs) = same_name_siblings(tree, elem).ok_or(EE::RootShape)?;
+    let tag_name = String::from(
+        core::str::from_utf8(element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?)
+            .map_err(|_| EE::InvalidTarget)?,
+    );
+    let (depth, scope, ctx) = (
+        element_depth(tree, elem),
+        effective_scope_at(tree, parent, true)?,
+        XmlBuildCtx::for_children_of(tree, parent),
+    );
+    Ok((parent, sibs, tag_name, depth, scope, ctx))
+}
+
 fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(), EE> {
     if items.is_empty() {
         return Err(EE::EmptyMarkupArray);
@@ -524,16 +523,7 @@ fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(
     if items.iter().any(|v| matches!(v, VS::Array(_))) {
         return Err(EE::UnspellableValue);
     }
-    let (parent, sibs) = same_name_siblings(tree, elem).ok_or(EE::RootShape)?;
-    let tag_owned = String::from(
-        core::str::from_utf8(element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?)
-            .map_err(|_| EE::InvalidTarget)?,
-    );
-    let (depth, parent_scope, ctx) = (
-        element_depth(tree, elem),
-        effective_scope_at(tree, parent, true)?,
-        XmlBuildCtx::for_children_of(tree, parent),
-    );
+    let (parent, sibs, tag_owned, depth, parent_scope, ctx) = prepare_repeated_ctx(tree, elem)?;
     for item in items {
         validate_value_spec(item, &parent_scope, depth - 1, ctx.preserve_space)?;
     }
@@ -550,30 +540,21 @@ fn set_element_array(tree: &mut CstTree, elem: NodeId, items: &[VS]) -> Result<(
     BatchEditor::run(tree, |ed| {
         let mut built = Vec::with_capacity(items.len());
         for (i, item) in items.iter().enumerate() {
-            let lead = if i == 0 {
-                first_lead.clone()
-            } else if ctx.multiline {
-                let mut v = Vec::new();
-                push_indent_trivia(ed, &ctx.indent, &mut v)?;
-                v
-            } else {
-                Vec::new()
-            };
-            let trail = if i + 1 == items.len() {
-                last_trail.clone()
-            } else if ctx.multiline {
-                vec![ed.nl(ctx.nl)?]
-            } else {
-                Vec::new()
-            };
+            let (mut def_lead, mut def_trail) = child_outer_trivia(ed, &ctx)?;
+            if i == 0 {
+                def_lead = first_lead.clone();
+            }
+            if i + 1 == items.len() {
+                def_trail = last_trail.clone();
+            }
             built.push(ChildId::node(build_xml_element(
                 ed,
                 &tag_owned,
                 item,
                 &ctx,
                 &parent_scope,
-                &lead,
-                &trail,
+                &def_lead,
+                &def_trail,
                 depth - 1,
             )?)?);
         }
@@ -596,19 +577,11 @@ fn insert_repeated_item(
     if matches!(value, VS::Array(_)) {
         return Err(EE::UnspellableValue);
     }
-    let (parent, sibs) = same_name_siblings(tree, target_elem).ok_or(EE::RootShape)?;
+    let (parent, sibs, tag_name, depth, parent_scope, ctx) =
+        prepare_repeated_ctx(tree, target_elem)?;
     let (first_slot, last_slot) = (
         sibs.first().ok_or(EE::NotFound)?.0,
         sibs.last().ok_or(EE::NotFound)?.0,
-    );
-    let tag_name = String::from(
-        core::str::from_utf8(element_tag_name(tree, target_elem).ok_or(EE::InvalidTarget)?)
-            .map_err(|_| EE::InvalidTarget)?,
-    );
-    let (depth, parent_scope, ctx) = (
-        element_depth(tree, target_elem),
-        effective_scope_at(tree, parent, true)?,
-        XmlBuildCtx::for_children_of(tree, parent),
     );
     validate_value_spec(&value, &parent_scope, depth - 1, ctx.preserve_space)?;
     let sib_slots: Vec<usize> = sibs.iter().map(|&(i, _)| i).collect();
@@ -763,21 +736,8 @@ fn move_xml_element(
         tree.first_token(src_elem),
         compute_hoisted_comment(tree, src_parent, src_idx, src_elem, policy),
     );
-    let src_indent = leading_indent_bytes(tree, src_elem);
-    let dst_ml = !dst_preserve
-        && !has_text_or_cdata(tree, dst_elem)
-        && (is_multiline_interior(tree, dst_elem)
-            || XmlElement::is_self_closing(tree, dst_elem)
-            || is_multiline_interior(tree, tree.root()));
-    let (dst_nl, dst_indent) = (
-        detect_newline_with_ancestors(tree, dst_elem),
-        if dst_ml {
-            detect_child_indent(tree, dst_elem)
-        } else {
-            Vec::new()
-        },
-    );
-    let delta = dst_indent.len() as isize - src_indent.len() as isize;
+    let dst_ctx = XmlBuildCtx::for_elem_insert(tree, dst_elem, has_text_or_cdata(tree, dst_elem));
+    let delta = dst_ctx.indent.len() as isize - leading_indent_bytes(tree, src_elem).len() as isize;
     let (src_lead, src_trail) = node_outer_trivia(tree, src_elem);
     let split = classify_item_leading(&src_lead);
     let attached = if policy == CommentPolicy::PreserveDetached && split.has_detached_comment {
@@ -787,38 +747,32 @@ fn move_xml_element(
     };
     let attached_prefix = attached[..strip_trailing_hws_len(attached)].to_vec();
 
-    expand_if_self_closing(tree, dst_elem, dst_ml)?;
+    expand_if_self_closing(tree, dst_elem, dst_ctx.multiline)?;
     let moved_elem = BatchEditor::run(tree, |ed| {
-        let mut new_lead = if dst_preserve {
-            let cs: Vec<_> = attached_prefix
-                .iter()
-                .copied()
-                .filter(|p| p.kind().is_comment())
-                .collect();
-            clone_trivia_self(ed, &cs)?
-        } else {
-            clone_trivia_self(ed, &attached_prefix)?
-        };
-        if dst_ml {
-            push_indent_trivia(ed, &dst_indent, &mut new_lead)?;
+        let kept_lead: Vec<_> = attached_prefix
+            .iter()
+            .copied()
+            .filter(|p| !dst_preserve || p.kind().is_comment())
+            .collect();
+        let mut new_lead = clone_trivia_self(ed, &kept_lead)?;
+        if dst_ctx.multiline {
+            push_indent_trivia(ed, &dst_ctx.indent, &mut new_lead)?;
         }
         let (mut new_trail, mut has_nl_tr) = (Vec::new(), false);
         for &p in &src_trail {
-            if dst_preserve {
-                if p.kind().is_comment() {
-                    let b = ed.tree().trivia_bytes(p).to_vec();
-                    new_trail.push(ed.make_synth_trivia(p.kind(), &b)?);
-                }
-            } else if p.kind() == TrK::Newline {
+            if dst_preserve && !p.kind().is_comment() {
+                continue;
+            }
+            if !dst_preserve && p.kind() == TrK::Newline {
                 has_nl_tr = true;
-                new_trail.push(ed.nl(dst_nl)?);
+                new_trail.push(ed.nl(dst_ctx.nl)?);
             } else {
                 let b = ed.tree().trivia_bytes(p).to_vec();
                 new_trail.push(ed.make_synth_trivia(p.kind(), &b)?);
             }
         }
-        if dst_ml && !has_nl_tr {
-            new_trail.push(ed.nl(dst_nl)?);
+        if dst_ctx.multiline && !has_nl_tr {
+            new_trail.push(ed.nl(dst_ctx.nl)?);
         }
 
         let moved = clone_subtree(ed, None, src_elem, None, &new_lead, &new_trail)?;
@@ -828,18 +782,20 @@ fn move_xml_element(
         if !fixups.is_empty()
             && let Some(moved_tag) = XmlElement::tag_node(ed.tree(), moved)
         {
-            let mut specs = Vec::with_capacity(fixups.len());
-            for (n, v) in &fixups {
-                specs.push((
-                    n.as_slice(),
-                    core::str::from_utf8(v).map_err(|_| EE::SyntaxError)?,
-                ));
-            }
+            let specs: Vec<_> = fixups
+                .iter()
+                .map(|(n, v)| {
+                    Ok((
+                        n.as_slice(),
+                        core::str::from_utf8(v).map_err(|_| EE::SyntaxError)?,
+                    ))
+                })
+                .collect::<Result<_, EE>>()?;
             set_or_insert_attrs_on_tag(ed, moved_tag, &specs)?;
         }
         apply_hoisted_comment(ed, hoisted.as_ref());
-        ensure_open_tag_newline(ed, dst_elem, dst_ml, dst_nl)?;
-        ensure_prev_child_newline(ed, dst_elem, insert_idx, dst_ml, dst_nl)?;
+        ensure_open_tag_newline(ed, dst_elem, dst_ctx.multiline, dst_ctx.nl)?;
+        ensure_prev_child_newline(ed, dst_elem, insert_idx, dst_ctx.multiline, dst_ctx.nl)?;
         let moved_cid = ChildId::node(moved)?;
         if src_parent == dst_elem && insert_idx < src_idx {
             ed.remove_child(src_parent, src_idx);

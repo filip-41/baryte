@@ -4,10 +4,10 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::host::CancelToken;
+use crate::host::{CancelToken, Executor, SyncLock};
 use crate::model::{SourceError, SourceErrorKind};
 
-use super::{LogicalType, VectorBatch};
+use super::{BATCH_SIZE, LogicalType, VectorBatch};
 
 /// Lock-free parallel scan source feeding reusable worker-local [`VectorBatch`]es.
 ///
@@ -125,6 +125,78 @@ impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
             morsel: None,
             state: self.new_worker_state(),
         })
+    }
+}
+
+impl dyn DynMorselSource<'static> {
+    /// Drains any parallel morsel source into `batch_seq`-sorted [`VectorBatch`]es with
+    /// deterministic earliest-order error selection.
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn drain_parallel<'src, M, S, E: Send>(
+        schema: &[LogicalType],
+        max_workers: usize,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+        cancelled_err: impl Fn() -> E + Sync,
+        new_state: impl Fn() -> S + Sync,
+        claim: impl Fn() -> Option<(usize, M)> + Sync,
+        next_batch: impl Fn(&mut M, &mut S, &mut VectorBatch<'src>) -> Result<bool, E> + Sync,
+    ) -> Result<Vec<VectorBatch<'src>>, E> {
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        if max_workers == 0 {
+            return Ok(Vec::new());
+        }
+        let (collected, first_err, stop) = (
+            SyncLock::new(Vec::new()),
+            SyncLock::new(None::<(usize, E)>),
+            AtomicUsize::new(usize::MAX),
+        );
+        exec.run_parallel(exec.parallelism().min(max_workers).max(1), &|_, _| {
+            let (mut state, mut local) = (new_state(), Vec::new());
+            let mut scratch = VectorBatch::new_with_schema(schema, BATCH_SIZE);
+            while let Some((idx, mut morsel)) = claim() {
+                while idx < stop.load(Ordering::Acquire) {
+                    if cancel.is_cancelled() {
+                        stop.store(0, Ordering::Release);
+                        first_err.with(|s| _ = s.get_or_insert_with(|| (idx, cancelled_err())));
+                        return;
+                    }
+                    match next_batch(&mut morsel, &mut state, &mut scratch) {
+                        Ok(true) => {
+                            let next = VectorBatch::new_with_schema(schema, BATCH_SIZE);
+                            local.push(core::mem::replace(&mut scratch, next));
+                        }
+                        Ok(false) => break,
+                        Err(e) => {
+                            stop.fetch_min(idx, Ordering::AcqRel);
+                            first_err.with(|s| {
+                                if !matches!(s, Some((p, _)) if *p <= idx) {
+                                    *s = Some((idx, e));
+                                }
+                            });
+                            return;
+                        }
+                    }
+                }
+                if idx >= stop.load(Ordering::Acquire) {
+                    break;
+                }
+            }
+            if !local.is_empty() {
+                collected.with(|all| all.extend(local));
+            }
+        });
+        if let Some((_, err)) = first_err.into_inner() {
+            return Err(err);
+        }
+        if cancel.is_cancelled() {
+            return Err(cancelled_err());
+        }
+        let mut batches = collected.into_inner();
+        batches.sort_unstable_by_key(|b| b.batch_seq);
+        Ok(batches)
     }
 }
 

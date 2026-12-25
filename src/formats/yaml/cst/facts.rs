@@ -187,11 +187,11 @@ pub(super) fn mutate_yaml_comment(
             let compact_first = is_compact_in_seq_item(tree, parent)
                 && DF::first_item_index(tree, parent).and_then(|i| tree.child_node(parent, i))
                     == Some(nid);
-            let (nl, in_flow) = (
+            let (nl, in_flow, old_lead) = (
                 detect_newline_with_ancestors(tree, owner),
                 tree.node_has_flag(owner, NF::FLOW),
+                tree.leading_trivia(tok).to_vec(),
             );
-            let old_lead = tree.leading_trivia(tok).to_vec();
             let ind = if compact_first {
                 block_indent_col(tree, parent)
             } else if in_flow {
@@ -202,24 +202,10 @@ pub(super) fn mutate_yaml_comment(
             } else {
                 leading_indent_bytes(tree, nid).len()
             };
-
             BatchEditor::run(tree, |ed| {
                 let mut lead = old_lead[..classify_item_leading(&old_lead).detached_end].to_vec();
                 if let Some(text) = body {
                     if compact_first {
-                        let push_line = |ed: &mut BatchEditor<'_>,
-                                         line: &str,
-                                         out: &mut Vec<TriviaPiece>|
-                         -> Result<(), EE> {
-                            out.push(CE::make_piece(
-                                ed,
-                                CS::HASH_LINE,
-                                line.strip_suffix('\r').unwrap_or(line),
-                                false,
-                            )?);
-                            out.push(ed.nl(nl)?);
-                            Ok(())
-                        };
                         let mut lines = text.split('\n');
                         let has_dash = if let (Some((pi, dt)), Some(first)) =
                             (parent_dash_token(ed.tree(), parent), lines.next())
@@ -228,7 +214,15 @@ pub(super) fn mutate_yaml_comment(
                             if !dash_tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
                                 dash_tr.push(ed.sp()?);
                             }
-                            push_line(ed, first, &mut dash_tr)?;
+                            CE::push_comment_lines(
+                                ed,
+                                CS::HASH_LINE,
+                                first,
+                                &[],
+                                false,
+                                nl,
+                                &mut dash_tr,
+                            )?;
                             ed.set_trail(pi, dt, dash_tr);
                             true
                         } else {
@@ -239,9 +233,16 @@ pub(super) fn mutate_yaml_comment(
                             if has_dash || idx > 0 {
                                 push_spaces_trivia(ed, ind, false, &mut lead)?;
                             }
-                            push_line(ed, line, &mut lead)?;
+                            CE::push_comment_lines(
+                                ed,
+                                CS::HASH_LINE,
+                                line,
+                                &[],
+                                false,
+                                nl,
+                                &mut lead,
+                            )?;
                         }
-                        push_spaces_trivia(ed, ind, false, &mut lead)?;
                     } else {
                         if in_flow && !has_nl(&lead) {
                             lead.push(ed.nl(nl)?);
@@ -252,8 +253,8 @@ pub(super) fn mutate_yaml_comment(
                             ensure_doc_marker_sep(ed, parent, dm, true, nl)?;
                         }
                         push_comment_lines(ed, text, ind, in_flow, nl, &mut lead)?;
-                        push_spaces_trivia(ed, ind, in_flow, &mut lead)?;
                     }
+                    push_spaces_trivia(ed, ind, in_flow && !compact_first, &mut lead)?;
                 } else if !compact_first && (!in_flow || has_nl(&lead)) {
                     push_spaces_trivia(ed, ind, in_flow, &mut lead)?;
                 }
@@ -295,10 +296,10 @@ pub(super) fn mutate_yaml_comment(
             }
             let (owner, tok) = if let Some(vn) = val_opt.filter(|&vn| is_block_container(tree, vn))
             {
-                if let Some(&last_dec) = node_decorations(tree, vn).last()
-                    && has_nl(tree.trailing_trivia(last_dec))
+                if let Some(&d) = node_decorations(tree, vn).last()
+                    && has_nl(tree.trailing_trivia(d))
                 {
-                    (vn, last_dec)
+                    (vn, d)
                 } else if !is_compact_in_seq_item(tree, vn)
                     && let Some(sep) = entry_sep_token(tree, nid)
                     && has_nl(tree.trailing_trivia(sep))
@@ -327,8 +328,7 @@ pub(super) fn mutate_yaml_comment(
             BatchEditor::run(tree, |ed| {
                 let mut tr = Vec::new();
                 if let Some(text) = body {
-                    tr.push(ed.sp()?);
-                    tr.push(CE::make_piece(ed, CS::HASH_LINE, text, false)?);
+                    tr.extend([ed.sp()?, CE::make_piece(ed, CS::HASH_LINE, text, false)?]);
                 }
                 if sp.first_newline < old_tr.len() {
                     tr.extend_from_slice(&old_tr[sp.first_newline..]);
@@ -353,18 +353,19 @@ pub(super) fn mutate_yaml_comment(
                 let base_col = node_base_indent_col(tree, c_nid);
                 let c_col = base_col + YamlCstAdapter::detect_indent_step(tree, c_nid);
                 return BatchEditor::run(tree, |ed| {
-                    let kids = ed.tree().children_of(c_nid);
+                    let t = ed.tree();
+                    let kids = t.children_of(c_nid);
                     let prev_ends_nl = kids
                         .len()
                         .checked_sub(2)
                         .and_then(|i| {
                             kids[i]
                                 .as_token()
-                                .or_else(|| kids[i].as_node().and_then(|n| ed.tree().last_token(n)))
+                                .or_else(|| kids[i].as_node().and_then(|n| t.last_token(n)))
                         })
-                        .is_some_and(|pt| has_nl(ed.tree().trailing_trivia(pt)));
+                        .is_some_and(|pt| has_nl(t.trailing_trivia(pt)));
                     let mut lead = Vec::new();
-                    if body.is_some() || is_multiline_interior(ed.tree(), c_nid) {
+                    if body.is_some() || is_multiline_interior(t, c_nid) {
                         if !prev_ends_nl {
                             lead.push(ed.nl(nl)?);
                         }
@@ -542,21 +543,19 @@ pub(super) fn mutate_yaml_decoration(
                             .or_else(|| t.trailing_trivia(p).first())
                             .is_none_or(is_sep)
                     });
-                    let pt_empty = pt.is_none_or(|p| {
-                        t.leading_trivia(p).is_empty() && t.trailing_trivia(p).is_empty()
+                    let next_ok = pt.is_some_and(|p| {
+                        !t.leading_trivia(p).is_empty() || !t.trailing_trivia(p).is_empty()
+                    }) || child_slot(t, parent, val_nid).is_some_and(|ci| {
+                        find_next_token_in_doc(t, parent, ci).is_none_or(|(_, nt)| {
+                            t.leading_trivia(nt).first().map_or_else(
+                                || {
+                                    t.is_tok_kind(nt, TK::EOF)
+                                        || matches!(t.token_bytes(nt), b"," | b"}" | b"]")
+                                },
+                                is_sep,
+                            )
+                        })
                     });
-                    let next_ok = !pt_empty
-                        || child_slot(t, parent, val_nid).is_some_and(|ci| {
-                            find_next_token_in_doc(t, parent, ci).is_none_or(|(_, nt)| {
-                                t.leading_trivia(nt).first().map_or_else(
-                                    || {
-                                        t.is_tok_kind(nt, TK::EOF)
-                                            || matches!(t.token_bytes(nt), b"," | b"}" | b"]")
-                                    },
-                                    is_sep,
-                                )
-                            })
-                        });
                     if pt_ok && next_ok {
                         let mut tr = t.trailing_trivia(sep).to_vec();
                         pop_trailing_hws(&mut tr);

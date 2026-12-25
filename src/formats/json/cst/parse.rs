@@ -183,7 +183,6 @@ macro_rules! lex_helpers {
 
 lex_helpers!(
     fn decode_hex4(s: &[u8]) -> Option<u16> = (s.len() >= 4).then(|| decode_hex4_bytes(s[0], s[1], s[2], s[3])).flatten();
-    fn decode_hex_nibble(b: u8) -> Option<u8> = { let v = hex_nibble(b); (v < 16).then_some(v) };
     fn is_json5_line_sep(b: &[u8], i: usize) -> bool = matches!(b[i..], [0xE2, 0x80, 0xA8 | 0xA9, ..]);
     fn skip_while(b: &[u8], start: usize, pred: fn(&u8) -> bool) -> usize = { let mut i = start; while i < b.len() && pred(&b[i]) { i += 1; } i };
     fn is_ident_start_char(ch: char) -> bool = ch.is_ascii_alphabetic() || matches!(ch, '_' | '$') || (!ch.is_ascii() && ch.is_alphabetic());
@@ -366,9 +365,9 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
                     b'\r' | b'\n' => i += eol_len(b, i),
                     b'\'' | b'v' => i += 1,
                     b'0' if !b.get(i + 1).is_some_and(u8::is_ascii_digit) => i += 1,
-                    b'x' if b.get(i + 1..i + 3).is_some_and(|s| {
-                        decode_hex_nibble(s[0]).is_some() && decode_hex_nibble(s[1]).is_some()
-                    }) =>
+                    b'x' if b
+                        .get(i + 1..i + 3)
+                        .is_some_and(|s| (hex_nibble(s[0]) | hex_nibble(s[1])) < 16) =>
                     {
                         i += 3
                     }
@@ -729,12 +728,13 @@ fn decode_json5_string_inner(inner: &[u8]) -> Result<Vec<u8>, EE> {
                 i += 1;
             }
             b'x' => {
-                let (Some(hi), Some(lo)) = (
-                    inner.get(i + 1).copied().and_then(decode_hex_nibble),
-                    inner.get(i + 2).copied().and_then(decode_hex_nibble),
-                ) else {
+                let Some(&[h, l]) = inner.get(i + 1..i + 3) else {
                     return Err(EE::SyntaxError);
                 };
+                let (hi, lo) = (hex_nibble(h), hex_nibble(l));
+                if (hi | lo) >= 16 {
+                    return Err(EE::SyntaxError);
+                }
                 out.extend_from_slice(char::from((hi << 4) | lo).encode_utf8(&mut cbuf).as_bytes());
                 i += 3;
             }

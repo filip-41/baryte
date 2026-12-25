@@ -368,22 +368,24 @@ impl ContainerHashIndex {
     };
 
     /// Builds an open-addressed hash index for `count` children using `seed`.
+    #[inline]
     #[must_use]
-    pub fn build<'a, F>(count: usize, seed: u64, key_at: F) -> Self
-    where
-        F: FnMut(usize) -> Option<&'a [u8]>,
-    {
+    pub fn build<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
+        count: usize,
+        seed: u64,
+        key_at: F,
+    ) -> Self {
         Self::build_by(count, seed, key_at)
     }
 
     /// Builds an open-addressed hash index for `count` children from arbitrary byte-slice keys.
     #[must_use]
-    pub fn build_by<K, F>(count: usize, seed: u64, mut key_at: F) -> Self
-    where
-        K: AsRef<[u8]>,
-        F: FnMut(usize) -> Option<K>,
-    {
-        let cap = (count.saturating_mul(2)).next_power_of_two().max(16);
+    pub fn build_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
+        count: usize,
+        seed: u64,
+        mut key_at: F,
+    ) -> Self {
+        let cap = count.saturating_mul(2).next_power_of_two().max(16);
         let (mask, mut slots, mut len) = (cap - 1, vec![Self::EMPTY; cap], 0usize);
         for idx in 0..count {
             let Some(key) = key_at(idx) else { continue };
@@ -409,21 +411,23 @@ impl ContainerHashIndex {
     );
 
     /// Finds the first matching child index for `key`.
+    #[inline]
     #[must_use]
-    pub fn find<'a, F>(&self, key: &[u8], key_at: F) -> Option<usize>
-    where
-        F: FnMut(usize) -> Option<&'a [u8]>,
-    {
+    pub fn find<'a, F: FnMut(usize) -> Option<&'a [u8]>>(
+        &self,
+        key: &[u8],
+        key_at: F,
+    ) -> Option<usize> {
         self.find_by(key, key_at)
     }
 
     /// Finds the first matching child index for `key` using arbitrary byte-slice keys.
     #[must_use]
-    pub fn find_by<K, F>(&self, key: &[u8], mut key_at: F) -> Option<usize>
-    where
-        K: AsRef<[u8]>,
-        F: FnMut(usize) -> Option<K>,
-    {
+    pub fn find_by<K: AsRef<[u8]>, F: FnMut(usize) -> Option<K>>(
+        &self,
+        key: &[u8],
+        mut key_at: F,
+    ) -> Option<usize> {
         if self.slots.is_empty() {
             return None;
         }
@@ -717,32 +721,27 @@ impl CstTree {
     }
 
     /// Looks up a child index inside `container` by key bytes with lazy hash side-indexing.
-    pub fn find_child_indexed<F>(
+    #[inline]
+    pub fn find_child_indexed<F: for<'a> Fn(&'a CstTree, ChildId) -> Option<&'a [u8]>>(
         &mut self,
         container: NodeId,
         key_kind: IndexKeyKind,
         key: &[u8],
         key_of: F,
-    ) -> Option<usize>
-    where
-        F: for<'a> Fn(&'a CstTree, ChildId) -> Option<&'a [u8]>,
-    {
+    ) -> Option<usize> {
         self.find_child_indexed_cow(container, key_kind, key, |t, c| {
             key_of(t, c).map(Cow::Borrowed)
         })
     }
 
     /// Like [`Self::find_child_indexed`], allowing `key_of` to return borrowed or owned bytes.
-    pub fn find_child_indexed_cow<F>(
+    pub fn find_child_indexed_cow<F: for<'a> Fn(&'a CstTree, ChildId) -> Option<Cow<'a, [u8]>>>(
         &mut self,
         container: NodeId,
         key_kind: IndexKeyKind,
         key: &[u8],
         key_of: F,
-    ) -> Option<usize>
-    where
-        F: for<'a> Fn(&'a CstTree, ChildId) -> Option<Cow<'a, [u8]>>,
-    {
+    ) -> Option<usize> {
         let child_len = self.children_of(container).len();
         let entry = (child_len > CONTAINER_INDEX_THRESHOLD)
             .then(|| self.container_indices.remove(&(container, key_kind)))

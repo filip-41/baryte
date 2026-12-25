@@ -380,6 +380,16 @@ pub(crate) fn delete_attr_node(tree: &mut CstTree, attr_nid: NodeId) -> Result<(
     dispatch_attr_node(tree, attr_nid, None)
 }
 
+fn validate_elem_attrs_after(
+    tree: &CstTree,
+    elem: NodeId,
+    attrs: &[(Vec<u8>, Vec<u8>)],
+) -> Result<(), EE> {
+    let anc_scope = effective_scope_at(tree, elem, false)?;
+    let elem_tag = element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?;
+    validate_tag_with_attrs(&anc_scope, elem_tag, attrs).map_err(|_| EE::BadName)
+}
+
 pub(crate) fn rename_attr_node(
     tree: &mut CstTree,
     attr_nid: NodeId,
@@ -393,10 +403,6 @@ pub(crate) fn rename_attr_node(
     if NamespaceTable::xmlns_prefix(old_name.as_bytes()).is_some() {
         return Err(EE::InvalidTarget);
     }
-    let (anc_scope, elem_tag) = (
-        effective_scope_at(tree, elem, false)?,
-        element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?,
-    );
     let (mut attrs, mut attr_val) = (Vec::new(), Vec::new());
     for a in element_attrs(tree, elem) {
         let av =
@@ -409,7 +415,7 @@ pub(crate) fn rename_attr_node(
         };
         attrs.push((an, av));
     }
-    validate_tag_with_attrs(&anc_scope, elem_tag, &attrs).map_err(|_| EE::BadName)?;
+    validate_elem_attrs_after(tree, elem, &attrs)?;
 
     let name_tok = tree.first_token(attr_nid).ok_or(EE::InvalidTarget)?;
     let new_preserve = if new_name == "xml:space" {
@@ -442,10 +448,6 @@ pub(crate) fn set_xml_attr_fact(
     }
     let elem = resolve_element_node(tree, target)?;
     let tag_nid = XmlElement::tag_node(tree, elem).ok_or(EE::InvalidTarget)?;
-    let (anc_scope, elem_tag) = (
-        effective_scope_at(tree, elem, false)?,
-        element_tag_name(tree, elem).ok_or(EE::InvalidTarget)?,
-    );
     let mut attrs = extract_element_attrs(tree, elem)?;
     if let Some(slot) = attrs
         .iter_mut()
@@ -455,7 +457,7 @@ pub(crate) fn set_xml_attr_fact(
     } else {
         attrs.push((name.as_bytes().to_vec(), value.as_bytes().to_vec()));
     }
-    validate_tag_with_attrs(&anc_scope, elem_tag, &attrs).map_err(|_| EE::BadName)?;
+    validate_elem_attrs_after(tree, elem, &attrs)?;
 
     let new_preserve =
         (name == "xml:space").then(|| xml_space_for_val(tree, elem, value.as_bytes()));
@@ -562,7 +564,6 @@ pub(crate) fn set_xml_pi_fact(
             Ok(())
         });
     }
-
     let nl = detect_newline_with_ancestors(tree, container);
     if kind == SK::XML_DOCUMENT {
         let insert_idx = tree
@@ -575,18 +576,18 @@ pub(crate) fn set_xml_pi_fact(
             .unwrap_or(0);
         let bom_xfer = (insert_idx == 0)
             .then(|| {
-                let (owner, tok) = tree
+                let (o, tok) = tree
                     .child_node(container, 0)
                     .and_then(|n| tree.first_token_with_owner(n))?;
                 let lead = tree.leading_trivia(tok);
                 let bom = lead.first().copied().filter(|p| p.kind() == TrK::Other)?;
-                Some((owner, tok, bom, lead[1..].to_vec()))
+                Some((o, tok, bom, lead[1..].to_vec()))
             })
             .flatten();
         return BatchEditor::run(tree, |ed| {
             let mut lead = Vec::new();
-            if let Some((owner, tok, bom, rest)) = bom_xfer {
-                ed.set_lead(owner, tok, rest);
+            if let Some((o, tok, bom, rest)) = bom_xfer {
+                ed.set_lead(o, tok, rest);
                 lead.push(bom);
             }
             let trail = vec![ed.nl(nl)?];

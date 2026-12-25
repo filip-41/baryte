@@ -305,6 +305,13 @@ fn probe_slot(slots: &[u32], rk: &RK<'_>, seed: u64, mut eq: impl FnMut(usize) -
     idx
 }
 
+fn reset_hash_slots(slots: &mut Vec<u32>, len: usize) {
+    slots.clear();
+    if len > SMALL_MAP_DEDUP_THRESHOLD {
+        slots.resize(len.saturating_mul(2).next_power_of_two().max(32), u32::MAX);
+    }
+}
+
 fn dedup_entries(
     entries: &mut [MapEntry<'_>],
     policy: DuplicateKeyPolicy,
@@ -314,11 +321,8 @@ fn dedup_entries(
     if policy == DuplicateKeyPolicy::All {
         return Ok(());
     }
-    let use_hash = entries.len() > SMALL_MAP_DEDUP_THRESHOLD;
-    if use_hash {
-        slots.clear();
-        slots.resize((entries.len() * 2).next_power_of_two().max(32), u32::MAX);
-    }
+    reset_hash_slots(slots, entries.len());
+    let use_hash = !slots.is_empty();
     for i in 0..entries.len() {
         let Some(rk_i) = entries[i].1.as_ref() else {
             continue;
@@ -380,14 +384,7 @@ impl<'a> KeySet<'a> {
         self.keys.push(rk);
         if self.keys.len() > SMALL_MAP_DEDUP_THRESHOLD {
             if self.slots.len() < self.keys.len().saturating_mul(2) {
-                let cap = self
-                    .keys
-                    .len()
-                    .saturating_mul(2)
-                    .next_power_of_two()
-                    .max(32);
-                self.slots.clear();
-                self.slots.resize(cap, u32::MAX);
+                reset_hash_slots(&mut self.slots, self.keys.len());
                 for (i, k) in self.keys.iter().enumerate() {
                     let s = probe_slot(&self.slots, k, seed, |j| &self.keys[j] == k);
                     self.slots[s] = i as u32;
@@ -468,6 +465,13 @@ impl<'a> YamlProjector<'a> {
         (act == SinkAction::Continue)
             .then_some(())
             .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
+    }
+
+    #[inline]
+    fn emit_open(&mut self, nid: NodeId, lo: u64, kind: NK, ctx: ProvCtx) -> Result<(), EE> {
+        self.prov.push(self.make_prov(nid, ctx)?);
+        let open = self.sink.on_open(self.regs, lo, kind, NR::Value);
+        self.check_act(open)
     }
 
     #[inline]
@@ -737,9 +741,7 @@ impl<'a> YamlProjector<'a> {
                         SK::SEQUENCE => {
                             self.enter_depth()?;
                             let lo = self.record_container_header(nid, self.next_idx(), ctx)?;
-                            self.prov.push(self.make_prov(nid, ctx)?);
-                            let open = self.sink.on_open(self.regs, lo, NK::Array, NR::Value);
-                            self.check_act(open)?;
+                            self.emit_open(nid, lo, NK::Array, ctx)?;
                             stack.push(EmitTask::CloseContainer(nid, lo, NK::Array));
                             for &c in self.tree.children_of(nid).iter().rev() {
                                 if let Some(item) =
@@ -973,10 +975,7 @@ impl<'a> YamlProjector<'a> {
             scan_res?;
             let seed = self.hash_seed;
             dedup_entries(&mut direct, self.dup_policy, seed, &mut slots)?;
-
-            self.prov.push(self.make_prov(nid, ctx)?);
-            let open = self.sink.on_open(self.regs, lo, NK::Object, NR::Value);
-            self.check_act(open)?;
+            self.emit_open(nid, lo, NK::Object, ctx)?;
             stack.push(EmitTask::CloseContainer(nid, lo, NK::Object));
             if has_any_merge {
                 let mut direct_keys = KeySet::new();
