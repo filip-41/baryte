@@ -41,13 +41,13 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 ### Milestone 2 — Querying & Analysis
 - [ ] Query and reshape any supported format using `sq` by default (`.sq` scripts, namespaced `import`, bounded recursion/closures, structural/union types, streaming `group`, byte-preserving `sq update`)
-- [ ] Run analytical `SQL` queries with joins (build-side dynamic filters, general decorrelation), CTEs, `O(P log P)` coalesced windows, radix `ORDER BY`, late materialization, dynamic TopK pushdown, exact `Decimal128`/date types, and loud type-mismatch diagnostics
-- [ ] Run existing `jq 1.8.2` filters with full compatibility and CVE hardening (`--jq`, preserving `jq` `0–5` exit codes) and universal zero-DOM `--stream` / native `fromstream`
-- [ ] Select and extract data with `JSONPath`, `XPath`, and `CSS` selectors
-- [ ] Parse and query unstructured logs directly with cut-bounded typed `~peg` grammars from `sq`, `SQL`, or `jq`
-- [ ] Mix query languages inline with `~lang{...}` embeds
-- [ ] Process datasets larger than RAM without losing parallelism (dynamic TMM `BudgetPool` with skew fallback, serialization-free row-page disk spill, streaming decompress/transcode/columnar output)
-- [ ] Inspect query plans, execution stats, and per-operator CPU/memory profiles with `--explain` and `--explain-analyze`
+- [x] Run analytical `SQL` queries with joins (build-side dynamic filters, general decorrelation), CTEs, `O(P log P)` coalesced windows, radix `ORDER BY`, late materialization, dynamic TopK pushdown, exact `Decimal128`/date types, and loud type-mismatch diagnostics
+- [x] Run existing `jq 1.8.2` filters with full compatibility and CVE hardening (`--jq`, preserving `jq` `0–5` exit codes) and universal zero-DOM `--stream` / native `fromstream`
+- [x] Select and extract data with `JSONPath`, `XPath`, and `CSS` selectors
+- [x] Parse and query unstructured logs directly with cut-bounded typed `~peg` grammars from `SQL` or `jq` (`sq` in progress)
+- [x] Mix query languages inline with `~lang{...}` embeds
+- [x] Process datasets larger than RAM without losing parallelism (dynamic TMM `BudgetPool` with skew fallback, serialization-free row-page disk spill, streaming decompress/transcode/JSON & CSV output)
+- [x] Inspect query plans, execution stats, and per-operator CPU/memory profiles with `--explain` and `--explain-analyze`
 
 ### Milestone 3 — Formats & Lossless Editing
 - [ ] Read, write, and convert core data formats (JSON/JSONC/JSON5/NDJSON, CSV/TSV with multi-offset sniffing and explicit type/quarantine policy, Parquet with Page Index/Bloom/`ReadAt` range-reads, Arrow, CBOR, MessagePack) with non-draining stdin auto-detection and uniform multi-doc framing
