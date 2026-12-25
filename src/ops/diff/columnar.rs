@@ -1,4 +1,4 @@
-//! `O(N)` primary-key columnar diff over [`OwnedBatch`](crate::model::columnar::OwnedBatch)
+//! `O(N)` primary-key columnar diff over [`crate::model::columnar::OwnedBatch`]
 //! slices (`no_std + alloc`, `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]

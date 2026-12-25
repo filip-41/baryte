@@ -28,7 +28,10 @@ define_config_writer!(
     true,
     true,
     |w: &mut HclWriter, tape, facts, out| {
-        let dropped = present_facts(tape, facts) - FactMask::COMMENT.union(FactMask::STYLE);
+        let dropped = present_facts(tape, facts)
+            - FactMask::COMMENT
+                .union(FactMask::STYLE)
+                .union(FactMask::TEMPLATE_EXPR);
         if tape.nodes().first().and_then(|n| n.kind()) != Some(NK::Object) {
             return Err(WE::UnsupportedValue(
                 "HCL root document must be an object/body",

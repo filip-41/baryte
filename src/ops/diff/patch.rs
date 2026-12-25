@@ -1,5 +1,5 @@
-//! Atomic RFC 6902 / [`DiffOp`](crate::ops::diff::DiffOp) patch application for semantic values
-//! and lossless CST [`EditSession`](crate::ops::edit::EditSession)s (`no_std + alloc`,
+//! Atomic RFC 6902 / [`DiffOp`] patch application for semantic values
+//! and lossless CST [`crate::ops::edit::EditSession`]s (`no_std + alloc`,
 //! `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]

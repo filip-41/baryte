@@ -132,13 +132,13 @@ impl DiffValue {
     pub fn to_value_spec(&self) -> Result<ValueSpec, PatchError> {
         to_value_spec_depth(self, 0)
     }
-    /// Converts a [`ScalarValue`](crate::model::columnar::ScalarValue) into a [`DiffValue`].
+    /// Converts a [`crate::model::columnar::ScalarValue`] into a [`DiffValue`].
     #[cfg(feature = "__columnar")]
     #[must_use]
     pub fn from_scalar(val: &crate::model::columnar::ScalarValue) -> Self {
         from_scalar_depth(val, 0)
     }
-    /// Converts this [`DiffValue`] into a [`ScalarValue`](crate::model::columnar::ScalarValue).
+    /// Converts this [`DiffValue`] into a [`crate::model::columnar::ScalarValue`].
     #[cfg(feature = "__columnar")]
     #[must_use]
     pub fn to_scalar(&self) -> crate::model::columnar::ScalarValue {

@@ -247,7 +247,7 @@ impl TriviaKind {
     }
 
     const_getters!(
-        /// `true` for [`LineComment`](Self::LineComment) and [`BlockComment`](Self::BlockComment).
+        /// `true` for [`Self::LineComment`] and [`Self::BlockComment`].
         fn is_comment(self) -> bool = matches!(self, Self::LineComment | Self::BlockComment);
         /// `true` for horizontal whitespace (`Space`, `Tab`, `Indent`).
         fn is_horizontal_ws(self) -> bool = matches!(self, Self::Space | Self::Tab | Self::Indent);

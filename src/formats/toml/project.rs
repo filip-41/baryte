@@ -346,7 +346,7 @@ impl<'t, 'a> Projector<'t, 'a> {
             }
             TK_DATETIME if tok.has_flag(TF_TEMPORAL) => {
                 let dt = parse_toml_datetime(raw, self.spec)?;
-                self.p.facts.push(idx, FK::Style(FS::Plain));
+                self.p.facts.push(idx, FK::Style(FS::Temporal));
                 match dt.kind {
                     TomlDateTimeKind::LocalDate => {
                         self.p.emit_typed(

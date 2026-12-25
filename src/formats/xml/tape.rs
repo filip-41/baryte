@@ -28,8 +28,8 @@ use crate::model::{
 /// and optional [`TreeFacts`] without building a CST, enforcing [`MAX_XML_DEPTH`].
 ///
 /// Produces identical tape nodes, namespace scopes, semantic facts, and error verdicts as
-/// [`cst::parse_xml_cst`](super::cst::parse_xml_cst) followed by
-/// [`cst::project_xml_tape`](super::cst::project_xml_tape).
+/// [`super::cst::parse_xml_cst`] followed by
+/// [`super::cst::project_xml_tape`].
 pub fn parse_xml_to_tape(src: &[u8]) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
     parse_xml_to_tape_with_depth(src, MAX_XML_DEPTH)
 }
