@@ -255,6 +255,46 @@ pub struct EditSession {
     hoisted_detached: Vec<HoistedComment>,
 }
 
+macro_rules! delegate_edit_ops {
+    ($(
+        $(#[$meta:meta])*
+        pub fn $name:ident(&mut self, $target:ident: EditTarget<'_> $(, $arg:ident: $ty:ty)*) -> Result<$ret:ty, EditError>
+            => $kind:expr;
+    )*) => {
+        $(
+            $(#[$meta])*
+            pub fn $name(&mut self, $target: EditTarget<'_> $(, $arg: $ty)*) -> Result<$ret, EditError> {
+                self.mutate_target($target, $kind, |d, t, c| d.$name(t, c $(, $arg)*))
+            }
+        )*
+    };
+}
+
+macro_rules! dispatch_common_op {
+    ($self:ident, $op:expr, $e:ident, $tf:ident, $wrap:expr) => {
+        match $op {
+            $e::Set { $tf, value } => $self.set($wrap(*$tf), value.clone()),
+            $e::Insert {
+                container,
+                pos,
+                spec,
+            } => $self
+                .insert($wrap(*container), *pos, spec.clone())
+                .map(|_| ()),
+            $e::Delete { $tf } => $self.delete($wrap(*$tf)),
+            $e::Rename { $tf, new_key } => $self.rename($wrap(*$tf), new_key),
+            $e::Move {
+                src,
+                dst_container,
+                pos,
+            } => $self.move_node(*src, *dst_container, *pos),
+            $e::SetFact { $tf, fact } => $self.set_fact($wrap(*$tf), fact.clone()),
+            $e::DeleteFact { $tf, selector } => $self.delete_fact($wrap(*$tf), selector.clone()),
+            _ => unreachable!(),
+        }
+    };
+}
+
 impl EditSession {
     /// Parses UTF-8 bytes without BOM into an [`EditSession`].
     pub fn parse(src: &[u8], format: FormatId) -> Result<Self, EditError> {
@@ -394,11 +434,55 @@ impl EditSession {
         })
     }
 
-    /// Replaces the value at `target` with `value`, preserving surrounding whitespace and comments.
-    pub fn set(&mut self, target: EditTarget<'_>, value: ValueSpec) -> Result<(), EditError> {
-        self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
-            d.set(t, c, value)
-        })
+    fn with_batch_rollback(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<(), EditError>,
+    ) -> Result<(), EditError> {
+        let saved = (
+            self.tree.clone(),
+            self.pending_unshared.len(),
+            self.hoisted_detached.clone(),
+        );
+        let res = f(self);
+        if res.is_err() {
+            (self.tree, self.hoisted_detached) = (saved.0, saved.2);
+            self.pending_unshared.truncate(saved.1);
+        }
+        res
+    }
+
+    delegate_edit_ops! {
+        /// Replaces the value at `target` with `value`, preserving surrounding whitespace and comments.
+        pub fn set(&mut self, target: EditTarget<'_>, value: ValueSpec) -> Result<(), EditError>
+            => MutationKind::ValueReplace;
+        /// Inserts a new member or item into `container` at `pos`, inheriting style and spacing.
+        pub fn insert(&mut self, container: EditTarget<'_>, pos: Position, spec: InsertSpec) -> Result<NodeId, EditError>
+            => MutationKind::ContainerMutate;
+        /// Renames an object member key in place, inheriting its quote / unquoted identifier style.
+        pub fn rename(&mut self, target: EditTarget<'_>, new_key: &str) -> Result<(), EditError>
+            => MutationKind::RenameKey;
+        /// Replaces the value at `target` with a validated raw syntax fragment.
+        pub fn replace_raw(&mut self, target: EditTarget<'_>, raw: &str) -> Result<(), EditError>
+            => MutationKind::ValueReplace;
+        /// Reorders direct members/items of `container` according to the permutation `new_order`.
+        pub fn reorder(&mut self, container: EditTarget<'_>, new_order: &[usize]) -> Result<(), EditError>
+            => MutationKind::ContainerMutate;
+        /// Sets a comment or format metadata fact on `target`.
+        pub fn set_fact(&mut self, target: EditTarget<'_>, fact: FactEdit) -> Result<(), EditError>
+            => MutationKind::FactMutate {
+                is_yaml_anchor: matches!(fact, FactEdit::YamlAnchor(_)),
+            };
+        /// Removes comments or format metadata from the selected fact zone on `target`.
+        pub fn delete_fact(&mut self, target: EditTarget<'_>, selector: FactSelector) -> Result<(), EditError>
+            => MutationKind::FactMutate {
+                is_yaml_anchor: matches!(selector, FactSelector::YamlAnchor),
+            };
+        /// Formats a flow container subtree into pretty-printed multiline block layout.
+        pub fn flow_to_block(&mut self, target: EditTarget<'_>, indent: usize, tab: bool) -> Result<(), EditError>
+            => MutationKind::LayoutConvert;
+        /// Collapses a multiline container subtree into compact single-line flow layout.
+        pub fn block_to_flow(&mut self, target: EditTarget<'_>) -> Result<(), EditError>
+            => MutationKind::LayoutConvert;
     }
 
     /// Applies a [`ScalarEdit`] (`Logical` or `RawToken`) to the scalar at `target`.
@@ -411,18 +495,6 @@ impl EditSession {
             ScalarEdit::Logical(s) => self.set(target, ValueSpec::String(String::from(s))),
             ScalarEdit::RawToken(raw) => self.replace_raw(target, raw),
         }
-    }
-
-    /// Inserts a new member or item into `container` at `pos`, inheriting style and spacing.
-    pub fn insert(
-        &mut self,
-        container: EditTarget<'_>,
-        pos: Position,
-        spec: InsertSpec,
-    ) -> Result<NodeId, EditError> {
-        self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
-            d.insert(t, c, pos, spec)
-        })
     }
 
     /// Deletes the member or array item at `target` using the session's [`CommentPolicy`].
@@ -475,31 +547,6 @@ impl EditSession {
         }
     }
 
-    /// Renames an object member key in place, inheriting its quote / unquoted identifier style.
-    pub fn rename(&mut self, target: EditTarget<'_>, new_key: &str) -> Result<(), EditError> {
-        self.mutate_target(target, MutationKind::RenameKey, |d, t, c| {
-            d.rename(t, c, new_key)
-        })
-    }
-
-    /// Replaces the value at `target` with a validated raw syntax fragment.
-    pub fn replace_raw(&mut self, target: EditTarget<'_>, raw: &str) -> Result<(), EditError> {
-        self.mutate_target(target, MutationKind::ValueReplace, |d, t, c| {
-            d.replace_raw(t, c, raw)
-        })
-    }
-
-    /// Reorders direct members/items of `container` according to the permutation `new_order`.
-    pub fn reorder(
-        &mut self,
-        container: EditTarget<'_>,
-        new_order: &[usize],
-    ) -> Result<(), EditError> {
-        self.mutate_target(container, MutationKind::ContainerMutate, |d, t, c| {
-            d.reorder(t, c, new_order)
-        })
-    }
-
     /// Moves a member or item from `src` into `dst_container` at `pos`.
     pub fn move_node(
         &mut self,
@@ -515,45 +562,6 @@ impl EditSession {
         })?;
         self.record_delete_outcome(outcome, pol, true);
         Ok(())
-    }
-
-    /// Sets a comment or format metadata fact on `target`.
-    pub fn set_fact(&mut self, target: EditTarget<'_>, fact: FactEdit) -> Result<(), EditError> {
-        let kind = MutationKind::FactMutate {
-            is_yaml_anchor: matches!(fact, FactEdit::YamlAnchor(_)),
-        };
-        self.mutate_target(target, kind, |d, t, c| d.set_fact(t, c, fact))
-    }
-
-    /// Removes comments or format metadata from the selected fact zone on `target`.
-    pub fn delete_fact(
-        &mut self,
-        target: EditTarget<'_>,
-        selector: FactSelector,
-    ) -> Result<(), EditError> {
-        let kind = MutationKind::FactMutate {
-            is_yaml_anchor: matches!(selector, FactSelector::YamlAnchor),
-        };
-        self.mutate_target(target, kind, |d, t, c| d.delete_fact(t, c, selector))
-    }
-
-    /// Formats a flow container subtree into pretty-printed multiline block layout.
-    pub fn flow_to_block(
-        &mut self,
-        target: EditTarget<'_>,
-        indent: usize,
-        tab: bool,
-    ) -> Result<(), EditError> {
-        self.mutate_target(target, MutationKind::LayoutConvert, |d, t, c| {
-            d.flow_to_block(t, c, indent, tab)
-        })
-    }
-
-    /// Collapses a multiline container subtree into compact single-line flow layout.
-    pub fn block_to_flow(&mut self, target: EditTarget<'_>) -> Result<(), EditError> {
-        self.mutate_target(target, MutationKind::LayoutConvert, |d, t, c| {
-            d.block_to_flow(t, c)
-        })
     }
 
     /// Sets the value at `path`, inserting missing leaf object keys (and creating missing
@@ -608,60 +616,19 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(());
         }
-        let saved = (
-            self.tree.clone(),
-            self.pending_unshared.len(),
-            self.hoisted_detached.clone(),
-        );
-        let res = (|| -> Result<(), EditError> {
+        self.with_batch_rollback(|s| {
             for op in ops {
                 match op {
-                    TargetedEditOp::Set { target, value } => {
-                        self.set(*target, value.clone())?;
-                    }
                     TargetedEditOp::SetPath {
                         path,
                         value,
                         autovivify,
-                    } => {
-                        self.set_path(path, value.clone(), *autovivify)?;
-                    }
-                    TargetedEditOp::Insert {
-                        container,
-                        pos,
-                        spec,
-                    } => {
-                        let _ = self.insert(*container, *pos, spec.clone())?;
-                    }
-                    TargetedEditOp::Delete { target } => {
-                        self.delete(*target)?;
-                    }
-                    TargetedEditOp::Rename { target, new_key } => {
-                        self.rename(*target, new_key)?;
-                    }
-                    TargetedEditOp::Move {
-                        src,
-                        dst_container,
-                        pos,
-                    } => {
-                        self.move_node(*src, *dst_container, *pos)?;
-                    }
-                    TargetedEditOp::SetFact { target, fact } => {
-                        self.set_fact(*target, fact.clone())?;
-                    }
-                    TargetedEditOp::DeleteFact { target, selector } => {
-                        self.delete_fact(*target, selector.clone())?;
-                    }
+                    } => s.set_path(path, value.clone(), *autovivify)?,
+                    other => dispatch_common_op!(s, other, TargetedEditOp, target, |t| t)?,
                 }
             }
             Ok(())
-        })();
-        if res.is_err() {
-            self.tree = saved.0;
-            self.pending_unshared.truncate(saved.1);
-            self.hoisted_detached = saved.2;
-        }
-        res
+        })
     }
 
     /// Applies a batch of path mutations atomically in one coalesced pass.
@@ -674,18 +641,7 @@ impl EditSession {
         if ops.is_empty() {
             return Ok(());
         }
-        let saved = (
-            self.tree.clone(),
-            self.pending_unshared.len(),
-            self.hoisted_detached.clone(),
-        );
-        let res = self.apply_batch_inner(ops);
-        if res.is_err() {
-            self.tree = saved.0;
-            self.pending_unshared.truncate(saved.1);
-            self.hoisted_detached = saved.2;
-        }
-        res
+        self.with_batch_rollback(|s| s.apply_batch_inner(ops))
     }
 
     fn apply_batch_inner(&mut self, ops: &[BatchEditOp<'_>]) -> Result<(), EditError> {
@@ -764,34 +720,10 @@ impl EditSession {
                 }
             }
             match &ops[i] {
-                BatchEditOp::Set { path, value } => {
-                    self.set(EditTarget::Path(path), value.clone())?
-                }
                 BatchEditOp::ReplaceRaw { path, raw } => {
-                    self.replace_raw(EditTarget::Path(path), raw)?
+                    self.replace_raw(EditTarget::Path(path), raw)?;
                 }
-                BatchEditOp::Insert {
-                    container,
-                    pos,
-                    spec,
-                } => {
-                    let _ = self.insert(EditTarget::Path(container), *pos, spec.clone())?;
-                }
-                BatchEditOp::Delete { path } => self.delete(EditTarget::Path(path))?,
-                BatchEditOp::Rename { path, new_key } => {
-                    self.rename(EditTarget::Path(path), new_key)?
-                }
-                BatchEditOp::Move {
-                    src,
-                    dst_container,
-                    pos,
-                } => self.move_node(*src, *dst_container, *pos)?,
-                BatchEditOp::SetFact { path, fact } => {
-                    self.set_fact(EditTarget::Path(path), fact.clone())?
-                }
-                BatchEditOp::DeleteFact { path, selector } => {
-                    self.delete_fact(EditTarget::Path(path), selector.clone())?;
-                }
+                other => dispatch_common_op!(self, other, BatchEditOp, path, EditTarget::Path)?,
             }
             i += 1;
         }

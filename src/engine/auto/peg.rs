@@ -218,13 +218,30 @@ impl fmt::Display for PegError {
         match self {
             Self::Regex(e) => fmt::Display::fmt(e, f),
             Self::NoMatch(fail) => fmt::Display::fmt(fail, f),
-            Self::LimitExceeded(st) => write!(f, "PEG resource limit exceeded: {st:?}"),
+            Self::LimitExceeded(st) => {
+                let reason = match st {
+                    PegStatus::StepsLimit => "step budget",
+                    PegStatus::DepthLimit => "call-stack depth",
+                    PegStatus::CapturesLimit => "capture limit",
+                    PegStatus::NoMatch => "no match",
+                    PegStatus::InvalidRule => "unknown rule",
+                    PegStatus::Ok => "ok",
+                };
+                write!(f, "PEG resource limit exceeded ({reason})")
+            }
             Self::InvalidRule => f.write_str("unknown PEG rule"),
             Self::Tape(m) => write!(f, "PEG tape error: {m}"),
         }
     }
 }
-impl core::error::Error for PegError {}
+impl core::error::Error for PegError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Regex(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 impl From<RegexError> for PegError {
     fn from(e: RegexError) -> Self {
         Self::Regex(e)
@@ -2549,5 +2566,15 @@ mod tests {
             .unwrap();
         assert_eq!(res.end_pos, input.len());
         assert_eq!(res.tape.nodes()[0].kind(), Some(NodeKind::Array));
+    }
+
+    #[test]
+    fn peg_error_source_and_display() {
+        let re_err = PegError::Regex(RegexError::Syntax(String::from("bad")));
+        assert!(core::error::Error::source(&re_err).is_some());
+        let lim_err = PegError::LimitExceeded(PegStatus::StepsLimit);
+        assert!(core::error::Error::source(&lim_err).is_none());
+        let msg = alloc::format!("{lim_err}");
+        assert!(msg.contains("step budget"), "unexpected display: {msg}");
     }
 }

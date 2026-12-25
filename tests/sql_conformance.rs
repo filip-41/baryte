@@ -4696,3 +4696,26 @@ fn partitioned_top1_window_elimination_and_duckdb_parity() {
         assert_eq!(got, duck_rows[idx], "DuckDB mismatch on query #{idx}: {q}");
     }
 }
+
+#[test]
+fn query_error_source_and_clean_nav_embed_display() {
+    use std::error::Error as _;
+    use stury::engine::EngineError;
+    use stury::engine::nav::NavError;
+    use stury::ops::query::{QueryEngine, QueryError};
+
+    let sql_err = QueryEngine::new().compile_sql("SELECT FROM").unwrap_err();
+    assert!(matches!(sql_err, QueryError::Sql(_)));
+    assert!(sql_err.source().is_some());
+
+    let eng_err = QueryError::Engine(EngineError::Cancelled);
+    assert!(eng_err.source().is_some());
+
+    let nav_err = QueryError::Nav(NavError::StepLimitExceeded);
+    assert!(nav_err.source().is_some());
+    let disp = format!("{nav_err}");
+    assert!(
+        !disp.contains("StepLimitExceeded"),
+        "Display must not leak Debug variant name: {disp}"
+    );
+}

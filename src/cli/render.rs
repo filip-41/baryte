@@ -11,10 +11,14 @@ use stury::engine::nav::{NavResult, NavValue};
 use stury::engine::vm::{
     ValueHandle, ValueTag, VmStore, handle_to_scalar, write_handle_json_checked,
 };
+#[cfg(feature = "lang-sq")]
+use stury::engine::{BatchSink, EngineError};
 use stury::formats::json::write::JsonWriter;
 use stury::host::{ByteWrite, IoError, StdWrite};
 #[cfg(feature = "engine-nav")]
 use stury::ir::nav::DisplaySuffix;
+#[cfg(feature = "lang-sq")]
+use stury::model::columnar::{OwnedBatch, ScalarValue};
 use stury::model::format::FormatId;
 use stury::model::write::{FormatWriter, WriteError, WriteOptions};
 #[cfg(feature = "engine-nav")]
@@ -442,4 +446,82 @@ fn render_element_xml(tape: &TreeTape<'_>, idx: usize, scratch: &mut Vec<u8>) ->
     }
     let _ = write!(out, "</{tag}>");
     out
+}
+
+/// Emits evaluated `sq` [`ScalarValue`]s through [`JsonWriter`], skipping top-level `Absent`
+/// and tracking emission count and jq/sq truthiness for `-e`/`--exit-status`.
+#[cfg(feature = "lang-sq")]
+pub(crate) fn write_sq_values(
+    values: &[ScalarValue],
+    writer: &mut JsonWriter,
+    out: &mut OutWriter,
+    emitted: &mut u64,
+    last_truthy: &mut Option<bool>,
+) -> Result<(), WriteError> {
+    for v in values {
+        if matches!(v, ScalarValue::Absent) {
+            continue;
+        }
+        writer.write_scalar(v, out)?;
+        out.maybe_flush()?;
+        *emitted += 1;
+        *last_truthy = Some(!matches!(v, ScalarValue::Null | ScalarValue::Bool(false)));
+    }
+    Ok(())
+}
+
+/// Streaming [`BatchSink`] for single-column scalar `sq` relational queries (`yield <expr>`)
+/// emitting each non-`Absent` row value directly through [`JsonWriter`] in O(batch) RAM.
+#[cfg(feature = "lang-sq")]
+pub(crate) struct SqScalarBatchSink {
+    writer: JsonWriter,
+    out: OutWriter,
+    emitted: u64,
+    last_truthy: Option<bool>,
+}
+
+#[cfg(feature = "lang-sq")]
+impl SqScalarBatchSink {
+    pub(crate) fn new(writer: JsonWriter, out: OutWriter) -> Self {
+        Self {
+            writer,
+            out,
+            emitted: 0,
+            last_truthy: None,
+        }
+    }
+
+    pub(crate) const fn emitted(&self) -> u64 {
+        self.emitted
+    }
+
+    pub(crate) const fn last_truthy(&self) -> Option<bool> {
+        self.last_truthy
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+impl BatchSink for SqScalarBatchSink {
+    fn push_batch(&mut self, batch: OwnedBatch) -> Result<(), EngineError> {
+        let Some(col) = batch.columns.first() else {
+            return Ok(());
+        };
+        for r in 0..batch.len() {
+            let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
+            let sv = col.slice_row_typed_scalar(phys);
+            if matches!(sv, ScalarValue::Absent) {
+                continue;
+            }
+            self.writer.write_scalar(&sv, &mut self.out)?;
+            self.out.maybe_flush().map_err(WriteError::Io)?;
+            self.emitted += 1;
+            self.last_truthy = Some(!matches!(sv, ScalarValue::Null | ScalarValue::Bool(false)));
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), EngineError> {
+        self.out.flush_final().map_err(WriteError::Io)?;
+        Ok(())
+    }
 }

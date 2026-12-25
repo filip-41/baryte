@@ -7,7 +7,13 @@ license = "MIT"
 description = "Multi-format data engine, library, and CLI"
 repository = "https://github.com/filip-41/stury-rs"
 readme = "README.md"
-exclude = ["tests/fixtures/", "fuzz/", "lab/"]
+keywords = ["json", "parquet", "sql", "jq", "csv"]
+categories = ["parsing", "encoding", "database", "command-line-utilities", "no-std"]
+include = ["src/**", "examples/**", "Cargo.toml", "LICENSE", "README.md"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [[bin]]
 name = "stury"
@@ -27,7 +33,7 @@ required-features = ["std", "fmt-json"]
 [features]
 default = ["std", "cli", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
 std = []
-cli = ["std", "ops-query", "dep:lexopt"]
+cli = ["std", "ops-query", "fmt-json", "fmt-csv", "dep:lexopt"]
 cst = []
 __columnar = []
 io-gzip = ["dep:miniz_oxide", "dep:zlib-rs"]

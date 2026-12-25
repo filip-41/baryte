@@ -1,20 +1,35 @@
 #![no_main]
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_scalar,
     parse_json_strict_to_handle,
 };
-use stury::host::{InlineExecutor, NeverCancel, NoopClock};
+use stury::host::{InlineExecutor, NeverCancel, NoopClock, ThreadPoolExecutor};
 use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
 use stury::lang::sql::TableSchema;
-use stury::model::columnar::{LogicalType, ScalarValue};
+use stury::model::columnar::{LogicalType, ScalarValue, VARIANT_EMPTY_METADATA, variant_enc};
 use stury::ops::query::{
     BatchTableSource, FusedFromStream, JsonStreamConfig, QueryEngine, fromstream_json_truncated,
     stream_json_zero_dom,
 };
+
+fn shared_pool() -> &'static ThreadPoolExecutor {
+    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
+    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
+}
+
+fn make_variant(sc: &ScalarValue) -> ScalarValue {
+    let mut raw = Vec::new();
+    variant_enc::encode_scalar(&mut raw, sc);
+    let mut framed = Vec::with_capacity(4 + VARIANT_EMPTY_METADATA.len() + raw.len());
+    framed.extend_from_slice(&(VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes());
+    framed.extend_from_slice(&VARIANT_EMPTY_METADATA);
+    framed.extend_from_slice(&raw);
+    ScalarValue::Variant(framed)
+}
 
 fn canonical_scalar(v: &ScalarValue) -> String {
     match v {
@@ -54,6 +69,16 @@ fn canonical_scalar(v: &ScalarValue) -> String {
         }
         other => format!("{other:?}"),
     }
+}
+
+fn parse_ndjson_canonical(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
+        let mut store = VmStore::new(line);
+        let h = parse_json_strict_to_handle(line, &mut store).ok()?;
+        out.push(canonical_scalar(&handle_to_scalar(h, &store)));
+    }
+    Some(out)
 }
 
 fn check_stream_fromstream_parity(json_bytes: &[u8]) {
@@ -115,7 +140,8 @@ fuzz_target!(|data: &[u8]| {
     let _ = fromstream_json_truncated(json_bytes, 1, scfg);
     check_stream_fromstream_parity(json_bytes);
 
-    // 2. Fuzz jq lexer + parser + compiler + bounded-step VM evaluation + hybrid vs pure-VM parity.
+    // 2. Fuzz jq lexer + parser + compiler + bounded-step VM evaluation + hybrid vs pure-VM
+    //    parity (both `query_jq_table` and direct-JSON `query_jq_table_into_json`).
     if let Ok(filter) = core::str::from_utf8(filter_bytes) {
         let hybrid_opts = JqCompileOptions {
             max_depth: 64,
@@ -143,7 +169,8 @@ fuzz_target!(|data: &[u8]| {
             let _ = eval_jq_program(&compiled_hybrid.program, input, &mut store, cfg, &mut hooks);
 
             // When hybrid split activated, verify exact output parity against pure VM over a
-            // small typed table!
+            // mixed-type table containing NULLs and Variant values (both `query_jq_table` and
+            // `query_jq_table_into_json` on 2-thread `ThreadPoolExecutor`).
             if compiled_hybrid.hybrid.is_some()
                 && let Ok(compiled_pure) = compile_jq_with_options(filter, &pure_opts)
             {
@@ -152,6 +179,7 @@ fuzz_target!(|data: &[u8]| {
                     ("b", LogicalType::Utf8),
                     ("x", LogicalType::Float64),
                     ("ok", LogicalType::Bool),
+                    ("v", LogicalType::Variant),
                 ]);
                 let rows = vec![
                     vec![
@@ -159,31 +187,49 @@ fuzz_target!(|data: &[u8]| {
                         ScalarValue::Utf8("alpha".into()),
                         ScalarValue::Float64(1.5),
                         ScalarValue::Bool(true),
+                        make_variant(&ScalarValue::Int64(7)),
+                    ],
+                    vec![
+                        ScalarValue::Null,
+                        ScalarValue::Utf8("beta".into()),
+                        ScalarValue::Float64(-3.0),
+                        ScalarValue::Null,
+                        make_variant(&ScalarValue::Utf8("mix".into())),
                     ],
                     vec![
                         ScalarValue::Int64(2),
-                        ScalarValue::Utf8("beta".into()),
-                        ScalarValue::Float64(-3.0),
+                        ScalarValue::Null,
+                        ScalarValue::Null,
                         ScalarValue::Bool(false),
+                        ScalarValue::Null,
                     ],
                     vec![
                         ScalarValue::Int64(10),
-                        ScalarValue::Utf8("gamma".into()),
+                        ScalarValue::Utf8("gamma_123".into()),
                         ScalarValue::Float64(0.0),
                         ScalarValue::Bool(true),
+                        make_variant(&ScalarValue::Bool(false)),
+                    ],
+                    vec![
+                        ScalarValue::Int64(-5),
+                        ScalarValue::Utf8("alpha_beta".into()),
+                        ScalarValue::Float64(4.25),
+                        ScalarValue::Bool(false),
+                        make_variant(&ScalarValue::Float64(2.5)),
+                    ],
+                    vec![
+                        ScalarValue::Null,
+                        ScalarValue::Null,
+                        ScalarValue::Null,
+                        ScalarValue::Null,
+                        ScalarValue::Null,
                     ],
                 ];
                 let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
                 let eng = QueryEngine::new().with_primary(src);
                 let clock = NoopClock;
                 if let (Ok(rh), Ok(rp)) = (
-                    eng.query_jq_table(
-                        &compiled_hybrid,
-                        cfg,
-                        &InlineExecutor,
-                        &NeverCancel,
-                        &clock,
-                    ),
+                    eng.query_jq_table(&compiled_hybrid, cfg, shared_pool(), &NeverCancel, &clock),
                     eng.query_jq_table(&compiled_pure, cfg, &InlineExecutor, &NeverCancel, &clock),
                 ) && rh.error.is_none()
                     && rp.error.is_none()
@@ -194,6 +240,53 @@ fuzz_target!(|data: &[u8]| {
                         h_vals, p_vals,
                         "jq hybrid-split vs pure-VM parity mismatch for filter: {filter:?}"
                     );
+
+                    // Direct parallel JSON slab writer (`query_jq_table_into_json`) parity vs
+                    // pure VM JSON writer and `query_jq_table`.
+                    let mut hybrid_json = Vec::new();
+                    let mut pure_json = Vec::new();
+                    if let (Ok(oh), Ok(op)) = (
+                        eng.query_jq_table_into_json(
+                            &compiled_hybrid,
+                            cfg,
+                            shared_pool(),
+                            &NeverCancel,
+                            &clock,
+                            &mut hybrid_json,
+                        ),
+                        eng.query_jq_table_into_json(
+                            &compiled_pure,
+                            cfg,
+                            &InlineExecutor,
+                            &NeverCancel,
+                            &clock,
+                            &mut pure_json,
+                        ),
+                    ) && oh.error.is_none()
+                        && op.error.is_none()
+                    {
+                        assert_eq!(
+                            oh.emitted, op.emitted,
+                            "query_jq_table_into_json emitted count mismatch for {filter:?}"
+                        );
+                        assert_eq!(
+                            oh.last_truthy, op.last_truthy,
+                            "query_jq_table_into_json last_truthy mismatch for {filter:?}"
+                        );
+                        if let (Some(hj), Some(pj)) = (
+                            parse_ndjson_canonical(&hybrid_json),
+                            parse_ndjson_canonical(&pure_json),
+                        ) {
+                            assert_eq!(
+                                hj, pj,
+                                "query_jq_table_into_json hybrid vs pure JSON mismatch for {filter:?}"
+                            );
+                            assert_eq!(
+                                hj, p_vals,
+                                "query_jq_table_into_json vs query_jq_table mismatch for {filter:?}"
+                            );
+                        }
+                    }
                 }
             }
         }

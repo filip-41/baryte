@@ -2,10 +2,9 @@
 //! lookahead extension.
 
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU8, Ordering};
 
-use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor, ReadAt};
 use crate::kern::csv::{
     scan_csv_block_clamped, scan_csv_block_quote_free_clamped, scan_csv_quote_parity_clamped,
@@ -40,20 +39,140 @@ pub(super) struct ChunkRange {
     pub(super) has_quotes: bool,
 }
 
-#[inline]
-fn range_has_quotes(
-    start: usize,
-    end: usize,
-    data_start: usize,
-    eff_chunk: usize,
-    q_counts: &[u64],
-) -> bool {
-    if start >= end || q_counts.is_empty() {
-        return false;
+pub(super) const CHUNK_UNREAD: u8 = 0;
+pub(super) const CHUNK_PARITY_ZERO: u8 = 1;
+pub(super) const CHUNK_PARITY_EVEN_QUOTED: u8 = 2;
+pub(super) const CHUNK_PARITY_ODD: u8 = 3;
+
+pub(super) const ENTRY_UNKNOWN: u8 = 0;
+pub(super) const ENTRY_OUTSIDE: u8 = 1;
+pub(super) const ENTRY_INSIDE: u8 = 2;
+
+#[inline(always)]
+pub(super) const fn entry_to_state(in_quote: bool) -> u8 {
+    if in_quote {
+        ENTRY_INSIDE
+    } else {
+        ENTRY_OUTSIDE
     }
-    let r_lo = (start - data_start) / eff_chunk;
-    let r_hi = ((end - 1 - data_start) / eff_chunk).min(q_counts.len() - 1);
-    q_counts[r_lo..=r_hi].iter().any(|&c| c > 0)
+}
+
+/// Fast single-pass quote-state classifier for a raw slice chunk: uses `memchr` at peak L2
+/// bandwidth to prove quote-free chunks without popcount, falling back to SIMD parity counting
+/// from the first quote byte when any quote exists.
+#[inline]
+pub(super) fn scan_slice_quote_state(slice: &[u8], quote: u8, tier: ClampedTier) -> u8 {
+    let Some(first_q) = memchr::memchr(quote, slice) else {
+        return CHUNK_PARITY_ZERO;
+    };
+    let q_cnt = scan_csv_quote_parity_clamped(&slice[first_q..], quote, tier);
+    if (q_cnt & 1) == 0 {
+        CHUNK_PARITY_EVEN_QUOTED
+    } else {
+        CHUNK_PARITY_ODD
+    }
+}
+
+/// Sound single-pass speculative slice chunking state: eliminates full-file Pass-1 DRAM scans
+/// while guaranteeing exact cross-chunk quote parity before committing any speculative batch.
+pub(super) struct SliceSpecState {
+    pub(super) data_start: usize,
+    pub(super) eff_chunk: usize,
+    pub(super) num_chunks: usize,
+    pub(super) chunk_states: Vec<AtomicU8>,
+    pub(super) resolved_entry: Vec<AtomicU8>,
+}
+
+impl SliceSpecState {
+    #[inline]
+    pub(super) fn chunk_bounds(&self, c: usize, src_len: usize) -> (usize, usize) {
+        let start = self
+            .data_start
+            .saturating_add(c.saturating_mul(self.eff_chunk));
+        let end = start.saturating_add(self.eff_chunk).min(src_len);
+        (start, end)
+    }
+
+    #[inline]
+    pub(super) fn load_chunk_state(
+        &self,
+        src: &[u8],
+        c: usize,
+        quote: u8,
+        tier: ClampedTier,
+    ) -> u8 {
+        let st = self.chunk_states[c].load(Ordering::Acquire);
+        if st != CHUNK_UNREAD {
+            return st;
+        }
+        let (raw_start, raw_end) = self.chunk_bounds(c, src.len());
+        let computed = scan_slice_quote_state(&src[raw_start..raw_end], quote, tier);
+        self.chunk_states[c].store(computed, Ordering::Release);
+        computed
+    }
+
+    /// Finds the nearest earlier resolved chunk and propagates already-published parities.
+    /// Returns `(next_unresolved_idx, parity_at_next)` (if `next == c`, entry parity is resolved).
+    pub(super) fn propagate_known(&self, c: usize) -> (usize, bool) {
+        let known = self.resolved_entry[c].load(Ordering::Acquire);
+        if known != ENTRY_UNKNOWN {
+            return (c, known == ENTRY_INSIDE);
+        }
+        let mut base = c;
+        while base > 0 && self.resolved_entry[base].load(Ordering::Acquire) == ENTRY_UNKNOWN {
+            base -= 1;
+        }
+        let mut parity = self.resolved_entry[base].load(Ordering::Acquire) == ENTRY_INSIDE;
+        let mut k = base;
+        while k < c {
+            let st = self.chunk_states[k].load(Ordering::Acquire);
+            if st == CHUNK_UNREAD {
+                break;
+            }
+            parity ^= st == CHUNK_PARITY_ODD;
+            self.resolved_entry[k + 1].store(entry_to_state(parity), Ordering::Release);
+            k += 1;
+        }
+        (k, parity)
+    }
+
+    pub(super) fn resolve_entry_in_quote(
+        &self,
+        src: &[u8],
+        c: usize,
+        quote: u8,
+        tier: ClampedTier,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, CsvError> {
+        let (mut k, mut parity) = self.propagate_known(c);
+        while k < c {
+            if cancel.is_cancelled() {
+                return Err(CsvError::Cancelled);
+            }
+            let st = self.load_chunk_state(src, k, quote, tier);
+            parity ^= st == CHUNK_PARITY_ODD;
+            self.resolved_entry[k + 1].store(entry_to_state(parity), Ordering::Release);
+            k += 1;
+        }
+        Ok(parity)
+    }
+}
+
+pub(super) enum SlicePlan {
+    Empty,
+    Single(ChunkRange),
+    Speculative(SliceSpecState),
+}
+
+impl SlicePlan {
+    #[inline]
+    pub(super) fn num_morsels(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Speculative(s) => s.num_chunks,
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -150,27 +269,6 @@ pub(super) fn find_unquoted_nl_in_slice(
         saw_quote
     );
     find_unquoted_nl_in_slice_core(buf, delim, quote, tier, prev_in_quote, saw_quote)
-}
-
-pub(super) fn find_next_unquoted_nl_end(
-    src: &[u8],
-    start: usize,
-    delim: u8,
-    quote: u8,
-    init_in_quote: bool,
-    tier: ClampedTier,
-) -> usize {
-    let mut prev_in_quote = if init_in_quote { !0u64 } else { 0u64 };
-    let mut saw_quote = false;
-    find_unquoted_nl_in_slice(
-        &src[start..],
-        delim,
-        quote,
-        tier,
-        &mut prev_in_quote,
-        &mut saw_quote,
-    )
-    .map_or(src.len(), |rel| start + rel)
 }
 
 pub(super) struct StreamBudgetGuard {
@@ -326,137 +424,16 @@ const fn count_bits_sat3(bits: u64) -> u32 {
     (bits != 0) as u32 + (b1 != 0) as u32 + (b2 != 0) as u32
 }
 
-const SPEC_PROBE_MAX_BYTES: usize = 8 * 1024;
-const SPEC_VALIDATE_ROWS: usize = 8;
-
-/// Parses one strict RFC 4180 row starting at `pos` within `src[..limit]`, returning
-/// `Some((field_count, next_pos))` if the row terminates cleanly with `\n` (or EOF when
-/// `allow_eof` is true) and has valid quote framing; returns `None` on any quote error or truncation.
-#[inline]
-fn parse_strict_probe_row(
-    src: &[u8],
-    mut pos: usize,
-    limit: usize,
-    delim: u8,
-    quote: u8,
-    allow_eof: bool,
-) -> Option<(usize, usize)> {
-    if pos >= limit {
-        return None;
-    }
-    let mut fields = 0usize;
-    loop {
-        fields += 1;
-        if pos < limit && src[pos] == quote {
-            pos += 1;
-            let mut closed = false;
-            while pos < limit {
-                if src[pos] == quote {
-                    if pos + 1 < limit && src[pos + 1] == quote {
-                        pos += 2;
-                        continue;
-                    }
-                    pos += 1;
-                    closed = true;
-                    break;
-                }
-                pos += 1;
-            }
-            if !closed {
-                return None;
-            }
-            if pos < limit && src[pos] == b'\r' && pos + 1 < limit && src[pos + 1] == b'\n' {
-                pos += 1;
-            }
-            if pos < limit {
-                if src[pos] == delim {
-                    pos += 1;
-                    continue;
-                }
-                if src[pos] == b'\n' {
-                    return Some((fields, pos + 1));
-                }
-                // Trailing bytes after closing quote before delim/newline.
-                return None;
-            }
-            return allow_eof.then_some((fields, pos));
-        }
-        while pos < limit && src[pos] != delim && src[pos] != b'\n' {
-            if src[pos] == quote {
-                // Unescaped quote inside unquoted field.
-                return None;
-            }
-            pos += 1;
-        }
-        if pos < limit {
-            if src[pos] == delim {
-                pos += 1;
-                continue;
-            }
-            return Some((fields, pos + 1));
-        }
-        return allow_eof.then_some((fields, pos));
-    }
-}
-
-/// Speculatively snaps chunk boundary `raw_start` assuming `in_quote = false`, validating the
-/// next `K = 8` rows for strict RFC 4180 framing and exact column arity `expected_cols`.
-/// Returns `Some((next_bound, saw_quote))` if validated, or `None` to refute and fall back.
-fn speculate_chunk_boundary(
-    src: &[u8],
-    raw_start: usize,
-    expected_cols: usize,
-    delim: u8,
-    quote: u8,
-) -> Option<(usize, bool)> {
-    let probe_end = raw_start
-        .saturating_add(SPEC_PROBE_MAX_BYTES)
-        .min(src.len());
-    let rel_nl = memchr::memchr(b'\n', &src[raw_start..probe_end])?;
-    // If any quote precedes the first newline, `raw_start` may have landed inside a quoted field
-    // that closed before `\n` (or opened one crossing `\n`): refute immediately.
-    if memchr::memchr(quote, &src[raw_start..raw_start + rel_nl]).is_some() {
-        return None;
-    }
-    let cand = raw_start + rel_nl + 1;
-    if cand >= src.len() {
-        return Some((src.len(), false));
-    }
-    let val_limit = cand.saturating_add(SPEC_PROBE_MAX_BYTES * 2).min(src.len());
-    let at_eof = val_limit == src.len();
-    let mut pos = cand;
-    let mut rows_ok = 0usize;
-    while rows_ok < SPEC_VALIDATE_ROWS && pos < val_limit {
-        let (cols, next_pos) = parse_strict_probe_row(src, pos, val_limit, delim, quote, at_eof)?;
-        if cols != expected_cols {
-            return None;
-        }
-        rows_ok += 1;
-        pos = next_pos;
-    }
-    // Require full K=8 validated rows (or clean EOF with >= 2 rows) before accepting speculation.
-    if rows_ok == SPEC_VALIDATE_ROWS || (at_eof && pos == src.len() && rows_ok >= 2) {
-        let saw_q = memchr::memchr(quote, &src[cand..pos]).is_some();
-        Some((cand, saw_q))
-    } else {
-        None
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_slice_chunks(
     src: &[u8],
     data_start: usize,
     opts: &CsvOptions,
-    delim: u8,
     quote: u8,
-    tier: ClampedTier,
     exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<ChunkRange>, CsvError> {
+) -> SlicePlan {
     let data_len = src.len() - data_start;
     if data_len == 0 {
-        return Ok(Vec::new());
+        return SlicePlan::Empty;
     }
     let req_chunk = opts.chunk_size.max(64);
     let use_single_morsel = if req_chunk >= PAR_CSV_MIN_BYTES {
@@ -467,15 +444,15 @@ pub(super) fn plan_slice_chunks(
 
     if use_single_morsel {
         // Single-pass 1T: skip Pass-1 full-file quote-parity DRAM scan. Probe the first 4 KiB
-        // to pick the initial fast path; `scan_batch_quote_free_core` monitors `m.quote` per
-        // 64B block and seamlessly rewinds into `scan_batch_quoted_core` if any late quote appears.
+        // to pick the initial fast path; `scan_batch_spec_quote_free_core` monitors quotes per
+        // 128 KiB window and seamlessly rewinds into `scan_batch_quoted_core` if a quote appears.
         let head_probe = &src[data_start..src.len().min(data_start + 4096)];
         let has_quotes = memchr::memchr(quote, head_probe).is_some();
-        return Ok(vec![ChunkRange {
+        return SlicePlan::Single(ChunkRange {
             start: data_start,
             end: src.len(),
             has_quotes,
-        }]);
+        });
     }
 
     let eff_chunk = if req_chunk == DEFAULT_CHUNK_SIZE && data_len <= req_chunk {
@@ -486,128 +463,18 @@ pub(super) fn plan_slice_chunks(
     } else {
         req_chunk
     };
-    let num_raw = data_len.div_ceil(eff_chunk);
-
-    // Single-pass speculative chunking (`csveee`): probe `K = 8` rows at each chunk boundary
-    // assuming `in_quote = false`, avoiding the full-file Pass-1 DRAM scan when all boundaries
-    // validate cleanly. Any boundary refutation (inside quote, quote before newline, wrong arity,
-    // malformed framing, or single-column input) falls back cleanly to exact parity scanning.
-    if eff_chunk >= 64 * 1024
-        && let Some((expected_cols, row0_end)) = parse_strict_probe_row(
-            src,
-            data_start,
-            data_start.saturating_add(64 * 1024).min(src.len()),
-            delim,
-            quote,
-            src.len() - data_start <= 64 * 1024,
-        )
-        && expected_cols >= 2
-    {
-        let mut any_quote = memchr::memchr(quote, &src[data_start..row0_end]).is_some();
-        let mut snapped = Vec::with_capacity(num_raw);
-        let mut prev_start = data_start;
-        let mut all_valid = true;
-        for c in 1..num_raw {
-            if cancel.is_cancelled() {
-                return Err(CsvError::Cancelled);
-            }
-            let raw_start = data_start.saturating_add(c.saturating_mul(eff_chunk));
-            if raw_start < prev_start {
-                continue;
-            }
-            let Some((next_bound, saw_q)) =
-                speculate_chunk_boundary(src, raw_start, expected_cols, delim, quote)
-            else {
-                all_valid = false;
-                break;
-            };
-            any_quote |= saw_q;
-            if next_bound > prev_start {
-                snapped.push(ChunkRange {
-                    start: prev_start,
-                    end: next_bound,
-                    has_quotes: false,
-                });
-                prev_start = next_bound;
-            }
-        }
-        if all_valid {
-            if prev_start < src.len() {
-                snapped.push(ChunkRange {
-                    start: prev_start,
-                    end: src.len(),
-                    has_quotes: false,
-                });
-            }
-            if any_quote {
-                for ch in &mut snapped {
-                    ch.has_quotes = true;
-                }
-            }
-            return Ok(snapped);
-        }
-    }
-
-    exact_plan_slice_chunks(
-        src, data_start, eff_chunk, num_raw, delim, quote, tier, exec, cancel,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn exact_plan_slice_chunks(
-    src: &[u8],
-    data_start: usize,
-    eff_chunk: usize,
-    num_raw: usize,
-    delim: u8,
-    quote: u8,
-    tier: ClampedTier,
-    exec: &dyn Executor,
-    cancel: &dyn CancelToken,
-) -> Result<Vec<ChunkRange>, CsvError> {
-    let mut q_counts = vec![0u64; num_raw];
-    let disj = DisjointBuf::from_slice(&mut q_counts);
-    if parallel_chunks(exec, cancel, num_raw, 1, |c| {
-        let cs = data_start.saturating_add(c.saturating_mul(eff_chunk));
-        let ce = cs.saturating_add(eff_chunk).min(src.len());
-        // SAFETY: Every chunk index `c` in `0..num_raw` is exclusively owned by one call.
-        unsafe {
-            *disj.get_mut(c) = scan_csv_quote_parity_clamped(&src[cs..ce], quote, tier);
-        }
-    }) {
-        return Err(CsvError::Cancelled);
-    }
-
-    let mut snapped = Vec::with_capacity(num_raw);
-    let (mut prev_start, mut parity) = (data_start, false);
-    for (c, &cnt) in q_counts.iter().enumerate() {
-        if c > 0 {
-            let raw_start = data_start.saturating_add(c.saturating_mul(eff_chunk));
-            if raw_start >= prev_start {
-                let next_bound =
-                    find_next_unquoted_nl_end(src, raw_start, delim, quote, parity, tier);
-                if next_bound > prev_start {
-                    snapped.push(ChunkRange {
-                        start: prev_start,
-                        end: next_bound,
-                        has_quotes: range_has_quotes(
-                            prev_start, next_bound, data_start, eff_chunk, &q_counts,
-                        ),
-                    });
-                    prev_start = next_bound;
-                }
-            }
-        }
-        parity ^= (cnt & 1) != 0;
-    }
-    if prev_start < src.len() {
-        snapped.push(ChunkRange {
-            start: prev_start,
-            end: src.len(),
-            has_quotes: range_has_quotes(prev_start, src.len(), data_start, eff_chunk, &q_counts),
-        });
-    }
-    Ok(snapped)
+    let num_chunks = data_len.div_ceil(eff_chunk);
+    SlicePlan::Speculative(SliceSpecState {
+        data_start,
+        eff_chunk,
+        num_chunks,
+        chunk_states: (0..num_chunks)
+            .map(|_| AtomicU8::new(CHUNK_UNREAD))
+            .collect(),
+        resolved_entry: (0..num_chunks)
+            .map(|i| AtomicU8::new(if i == 0 { ENTRY_OUTSIDE } else { ENTRY_UNKNOWN }))
+            .collect(),
+    })
 }
 
 #[inline(always)]

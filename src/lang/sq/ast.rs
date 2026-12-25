@@ -3,10 +3,11 @@
 #![forbid(unsafe_code)]
 
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::ir::EmbedMode;
+pub use crate::ir::{EmbedMode, FrameBound, FrameExclude, FrameKind, JoinKind, WindowFrame};
 
 /// Byte span `(start, end)` in the source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,17 +262,6 @@ pub struct FactEntry {
     pub span: Span,
 }
 
-/// Relational join kind supported in `sq` `for` blocks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqJoinKind {
-    Inner,
-    Left,
-    Right,
-    Full,
-    Semi,
-    Anti,
-}
-
 /// Sort key clause in `order by`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrderKey {
@@ -294,7 +284,7 @@ pub enum ForClause {
         span: Span,
     },
     Join {
-        kind: SqJoinKind,
+        kind: JoinKind,
         pat: Pattern,
         source: Expr,
         on: Expr,
@@ -377,43 +367,6 @@ pub struct MatchExpr {
     pub span: Span,
 }
 
-/// Window frame unit (`rows`, `range`, `groups`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqFrameUnit {
-    Rows,
-    Range,
-    Groups,
-}
-
-/// Window frame boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum SqFrameBound {
-    UnboundedPreceding,
-    Preceding(i64),
-    CurrentRow,
-    Following(i64),
-    UnboundedFollowing,
-}
-
-/// Window frame exclusion mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum SqFrameExclude {
-    #[default]
-    NoOthers,
-    CurrentRow,
-    Group,
-    Ties,
-}
-
-/// Window frame clause inside `over (...)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SqWindowFrame {
-    pub unit: SqFrameUnit,
-    pub start: SqFrameBound,
-    pub end: SqFrameBound,
-    pub exclude: SqFrameExclude,
-}
-
 /// Declarative `over (...)` window expression.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowExpr {
@@ -422,7 +375,7 @@ pub struct WindowExpr {
     pub ignore_nulls: bool,
     pub partition_by: Vec<Expr>,
     pub order_by: Vec<OrderKey>,
-    pub frame: Option<SqWindowFrame>,
+    pub frame: Option<WindowFrame>,
     pub span: Span,
 }
 
@@ -635,4 +588,144 @@ pub enum CheckItem {
         items: Vec<CheckItem>,
         span: Span,
     },
+}
+
+// ---------------------------------------------------------------------------
+// Shared pattern-binding extraction helpers (used by both `check` and `lower_vm`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn collect_pat_vars(pat: &Pattern) -> BTreeSet<String> {
+    let mut out = Vec::new();
+    collect_pat_names(pat, &mut out);
+    out.into_iter().collect()
+}
+
+pub(crate) fn collect_pat_vars_into(pat: &Pattern, out: &mut BTreeSet<String>) {
+    let mut names = Vec::new();
+    collect_pat_names(pat, &mut names);
+    out.extend(names);
+}
+
+pub(crate) fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
+    let push = |out: &mut Vec<String>, n: &str| {
+        if !out.iter().any(|x| x == n) {
+            out.push(String::from(n));
+        }
+    };
+    match &pat.kind {
+        PatternKind::Bind(n) => push(out, n),
+        PatternKind::PatLit(pl) => {
+            for n in extract_pat_lit_binds(pl) {
+                push(out, &n);
+            }
+        }
+        PatternKind::Array { items, rest } => {
+            for it in items {
+                collect_pat_names(it, out);
+            }
+            if let Some(Some(r)) = rest {
+                push(out, r);
+            }
+        }
+        PatternKind::Object { fields, rest } => {
+            for (_, p) in fields {
+                collect_pat_names(p, out);
+            }
+            if let Some(Some(r)) = rest {
+                push(out, r);
+            }
+        }
+        PatternKind::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pat_names(first, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn extract_pat_lit_binds(pl: &PatternLit) -> Vec<String> {
+    match pl {
+        PatternLit::Regex {
+            source,
+            typed_captures,
+            ..
+        } => {
+            let mut out = extract_regex_named_groups(source);
+            for (n, _) in typed_captures {
+                if !out.contains(n) {
+                    out.push(n.clone());
+                }
+            }
+            out
+        }
+        PatternLit::Struct(inner) => {
+            let mut out = Vec::new();
+            collect_pat_names(inner, &mut out);
+            out
+        }
+        PatternLit::Peg { source, .. } => extract_peg_entry_fields(source),
+        PatternLit::Glob(_) => Vec::new(),
+    }
+}
+
+pub(crate) fn extract_regex_named_groups(pat: &str) -> Vec<String> {
+    let (b, mut out, mut i) = (pat.as_bytes(), Vec::new(), 0usize);
+    while i + 3 < b.len() {
+        if b[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        let s = if b.get(i..i + 3) == Some(b"(?<") && !matches!(b.get(i + 3), Some(b'=' | b'!')) {
+            i + 3
+        } else if b.get(i..i + 4) == Some(b"(?P<") {
+            i + 4
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(rel) = pat[s..].find('>') {
+            let n = &pat[s..s + rel];
+            if !n.is_empty() && !out.iter().any(|x| x == n) {
+                out.push(String::from(n));
+            }
+            i = s + rel + 1;
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn extract_peg_entry_fields(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(body) = src.lines().map(str::trim).find_map(|t| {
+        if t.is_empty() || t.starts_with('#') || t.starts_with("%skip") {
+            return None;
+        }
+        t.split_once("<-")
+            .or_else(|| t.split_once(":="))
+            .map(|(_, r)| r)
+    }) else {
+        return out;
+    };
+    let (b, mut i) = (body.as_bytes(), 0usize);
+    while i < b.len() {
+        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+            i += 1;
+        }
+        let j = i + b[i..].iter().take_while(|&&c| c == b' ').count();
+        let is_f =
+            (b.get(i) == Some(&b':') && b.get(i + 1) != Some(&b'=')) || b.get(j) == Some(&b'=');
+        let n = &body[s..i];
+        if is_f && !out.iter().any(|x| x == n) {
+            out.push(String::from(n));
+        }
+    }
+    out
 }

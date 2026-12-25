@@ -18,9 +18,11 @@ use crate::model::{NodeKind, TreeTape};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::{NodeRole, node_flags};
 
+#[cfg(all(feature = "__columnar", any(test, feature = "fmt-json")))]
+use crate::model::columnar::{ColumnData, ColumnVector};
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantRef, VectorBatch,
+    LogicalType, ScalarValue, TimeUnit, VariantArrayRef, VariantObjectRef, VariantRef, VectorBatch,
     decode_variant_framed,
 };
 
@@ -53,7 +55,14 @@ impl fmt::Display for WriteError {
     }
 }
 
-impl core::error::Error for WriteError {}
+impl core::error::Error for WriteError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
 impl From<IoError> for WriteError {
     #[inline]
@@ -447,7 +456,7 @@ pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut Stri
 /// Appends a scaled `i128` decimal value without heap allocation.
 #[inline]
 pub(crate) fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: &mut S) {
-    if scale == 0 {
+    if scale == 0 || (value == 0 && scale < 0) {
         write_i128_bytes(value, out);
         return;
     }
@@ -1050,12 +1059,69 @@ fn tape_key_bytes<'a>(
     kn: crate::model::Node,
     buf: &'a mut Vec<u8>,
 ) -> &'a [u8] {
-    if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-        tape.raw_bytes(kn).unwrap_or(&[])
-    } else {
-        buf.clear();
-        let _ = tape.decode_string(kn, buf);
-        buf.as_slice()
+    match kn.kind() {
+        Some(NodeKind::String | NodeKind::Number) => {
+            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+                tape.raw_bytes(kn).unwrap_or(&[])
+            } else {
+                buf.clear();
+                let _ = tape.decode_string(kn, buf);
+                buf.as_slice()
+            }
+        }
+        Some(NodeKind::Null) => b"null",
+        Some(NodeKind::True) => b"true",
+        Some(NodeKind::False) => b"false",
+        Some(NodeKind::Int) => {
+            buf.clear();
+            write_i64_bytes(kn.lo() as i64, buf);
+            buf.as_slice()
+        }
+        Some(NodeKind::Uint) => {
+            buf.clear();
+            write_u64_bytes(kn.lo(), buf);
+            buf.as_slice()
+        }
+        Some(NodeKind::Float) => {
+            buf.clear();
+            write_f64_json_bytes(f64::from_bits(kn.lo()), buf);
+            buf.as_slice()
+        }
+        Some(NodeKind::Date32) => {
+            buf.clear();
+            write_date32_bytes(kn.lo() as i32, buf);
+            buf.as_slice()
+        }
+        #[cfg(feature = "__columnar")]
+        Some(NodeKind::Timestamp64) => {
+            buf.clear();
+            let unit = match (kn.n() >> 16) & 3 {
+                0 => TimeUnit::Second,
+                1 => TimeUnit::Millisecond,
+                2 => TimeUnit::Microsecond,
+                _ => TimeUnit::Nanosecond,
+            };
+            write_timestamp64_bytes(kn.lo() as i64, unit, (kn.n() & 0xFFFF) as u16, buf);
+            buf.as_slice()
+        }
+        Some(NodeKind::Decimal64) => {
+            buf.clear();
+            write_decimal128_bytes(
+                i128::from(kn.lo() as i64),
+                ((kn.n() >> 8) & 0xFF) as i8,
+                buf,
+            );
+            buf.as_slice()
+        }
+        _ => {
+            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+                tape.raw_bytes(kn).unwrap_or(&[])
+            } else {
+                buf.clear();
+                let _ = tape.decode_string(kn, buf);
+                buf.as_slice()
+            }
+        }
     }
 }
 
@@ -1068,7 +1134,10 @@ fn tape_keys_eq(
     s1: &mut Vec<u8>,
     s2: &mut Vec<u8>,
 ) -> bool {
-    if ((a.flags() | b.flags()) & node_flags::NEEDS_DECODE) == 0 {
+    if a.kind() == Some(NodeKind::String)
+        && b.kind() == Some(NodeKind::String)
+        && ((a.flags() | b.flags()) & node_flags::NEEDS_DECODE) == 0
+    {
         tape.raw_bytes(a) == tape.raw_bytes(b)
     } else {
         tape_key_bytes(tape, a, s1) == tape_key_bytes(tape, b, s2)
@@ -1436,7 +1505,7 @@ pub(crate) fn write_tape_json(
                     sink.push_colored(C_OBJ, sink.comma())?;
                 }
                 sink.push_indent(depth)?;
-                emit_tape_str(tape, nodes[ki], C_FIELD, false, sink, scratch)?;
+                sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
                 sink.push_colored(C_OBJ, sink.colon())?;
             }
             TapeAct::Obj(mut ki, end, depth, mut first) => loop {
@@ -1460,7 +1529,7 @@ pub(crate) fn write_tape_json(
                 if strict {
                     emit_strict_key(tape, nodes[ki], sink, scratch)?;
                 } else {
-                    emit_tape_str(tape, nodes[ki], C_FIELD, false, sink, scratch)?;
+                    sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
                 }
                 sink.push_colored(C_OBJ, sink.colon())?;
                 let next_ki = tape.next_sibling(vi);
@@ -1698,8 +1767,93 @@ pub(crate) fn write_tape_json(
     Ok(())
 }
 
-/// Writes a Parquet VARIANT v1 [`VariantRef`] directly as JSON into `sink` without allocating
-/// intermediate [`ScalarValue`]s or recursing through `to_scalar()`.
+#[cfg(feature = "__columnar")]
+enum VariantFrame<'a> {
+    Array {
+        arr: VariantArrayRef<'a>,
+        idx: usize,
+        depth: usize,
+    },
+    Object {
+        obj: VariantObjectRef<'a>,
+        idx: usize,
+        depth: usize,
+        first: bool,
+    },
+    SortedObject {
+        pairs: Vec<(&'a [u8], VariantRef<'a>)>,
+        idx: usize,
+        depth: usize,
+    },
+}
+
+#[cfg(feature = "__columnar")]
+#[inline]
+fn emit_variant_scalar(vref: VariantRef<'_>, sink: &mut JsonSink<'_>) -> Result<bool, WriteError> {
+    match vref {
+        VariantRef::Null => sink.push_colored(C_NULL, b"null")?,
+        VariantRef::Bool(false) => sink.push_colored(C_FALSE, b"false")?,
+        VariantRef::Bool(true) => sink.push_colored(C_TRUE, b"true")?,
+        VariantRef::Int8(v) => sink.push_i64(i64::from(v))?,
+        VariantRef::Int16(v) => sink.push_i64(i64::from(v))?,
+        VariantRef::Int32(v) => sink.push_i64(i64::from(v))?,
+        VariantRef::Int64(v) => sink.push_i64(v)?,
+        VariantRef::Float64(f) => sink.push_f64(f)?,
+        VariantRef::Decimal4 { value, scale } => sink.push_decimal128(i128::from(value), scale)?,
+        VariantRef::Decimal8 { value, scale } => sink.push_decimal128(i128::from(value), scale)?,
+        VariantRef::Decimal16 { value, scale } => sink.push_decimal128(value, scale)?,
+        VariantRef::Date32(d) => sink.push_date32(d)?,
+        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
+            sink.push_timestamp64(ticks, unit, tz_id)?;
+        }
+        VariantRef::Str(b) => sink.push_json_str(b, C_STR)?,
+        VariantRef::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s))?,
+        VariantRef::Array(arr) if arr.is_empty() => sink.push_colored(C_ARR, b"[]")?,
+        VariantRef::Object(obj) if obj.is_empty() => sink.push_colored(C_OBJ, b"{}")?,
+        VariantRef::Array(_) | VariantRef::Object(_) => return Ok(false),
+    }
+    Ok(true)
+}
+
+#[cfg(feature = "__columnar")]
+fn open_variant_frame<'a>(
+    vref: VariantRef<'a>,
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+    stack: &mut Vec<VariantFrame<'a>>,
+) -> Result<(), WriteError> {
+    match vref {
+        VariantRef::Array(arr) => {
+            sink.push_colored(C_ARR, b"[")?;
+            stack.push(VariantFrame::Array { arr, idx: 0, depth });
+        }
+        VariantRef::Object(obj) => {
+            sink.push_colored(C_OBJ, b"{")?;
+            if sink.sort_keys {
+                let mut pairs: Vec<(&'a [u8], VariantRef<'a>)> =
+                    (0..obj.len()).filter_map(|i| obj.get_at(i)).collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                stack.push(VariantFrame::SortedObject {
+                    pairs,
+                    idx: 0,
+                    depth,
+                });
+            } else {
+                stack.push(VariantFrame::Object {
+                    obj,
+                    idx: 0,
+                    depth,
+                    first: true,
+                });
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+/// Writes a Parquet VARIANT v1 [`VariantRef`] iteratively as JSON into `sink` using an explicit
+/// heap work stack (zero OS-stack recursion) without allocating intermediate [`ScalarValue`]s.
 #[cfg(feature = "__columnar")]
 pub(crate) fn write_variant_ref_json(
     vref: VariantRef<'_>,
@@ -1711,81 +1865,119 @@ pub(crate) fn write_variant_ref_json(
             "JSON nesting depth limit exceeded",
         ));
     }
-    match vref {
-        VariantRef::Null => sink.push_colored(C_NULL, b"null"),
-        VariantRef::Bool(false) => sink.push_colored(C_FALSE, b"false"),
-        VariantRef::Bool(true) => sink.push_colored(C_TRUE, b"true"),
-        VariantRef::Int8(v) => sink.push_i64(i64::from(v)),
-        VariantRef::Int16(v) => sink.push_i64(i64::from(v)),
-        VariantRef::Int32(v) => sink.push_i64(i64::from(v)),
-        VariantRef::Int64(v) => sink.push_i64(v),
-        VariantRef::Float64(f) => sink.push_f64(f),
-        VariantRef::Decimal4 { value, scale } => sink.push_decimal128(i128::from(value), scale),
-        VariantRef::Decimal8 { value, scale } => sink.push_decimal128(i128::from(value), scale),
-        VariantRef::Decimal16 { value, scale } => sink.push_decimal128(value, scale),
-        VariantRef::Date32(d) => sink.push_date32(d),
-        VariantRef::Timestamp64 { ticks, tz_id, unit } => sink.push_timestamp64(ticks, unit, tz_id),
-        VariantRef::Str(b) => sink.push_json_str(b, C_STR),
-        VariantRef::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s)),
-        VariantRef::Array(arr) => {
-            if arr.is_empty() {
-                return sink.push_colored(C_ARR, b"[]");
-            }
-            sink.push_colored(C_ARR, b"[")?;
-            for i in 0..arr.len() {
-                if i > 0 {
-                    sink.push_colored(C_ARR, sink.comma())?;
+    if emit_variant_scalar(vref, sink)? {
+        return Ok(());
+    }
+    let mut stack: Vec<VariantFrame<'_>> = Vec::with_capacity(16);
+    open_variant_frame(vref, depth, sink, &mut stack)?;
+    let colon = sink.colon();
+    while let Some(frame) = stack.last_mut() {
+        let mut child: Option<(VariantRef<'_>, usize)> = None;
+        let mut close: Option<(usize, &'static [u8], usize)> = None;
+        match frame {
+            VariantFrame::Array { arr, idx, depth } => {
+                while *idx < arr.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    if i > 0 {
+                        sink.push_colored(C_ARR, sink.comma())?;
+                    }
+                    sink.push_indent(*depth + 1)?;
+                    match arr.get(i) {
+                        Some(elem) => {
+                            let cd = *depth + 1;
+                            if cd > MAX_JSON_WRITE_DEPTH {
+                                return Err(WriteError::UnsupportedValue(
+                                    "JSON nesting depth limit exceeded",
+                                ));
+                            }
+                            if !emit_variant_scalar(elem, sink)? {
+                                child = Some((elem, cd));
+                                break;
+                            }
+                        }
+                        None => sink.push_colored(C_NULL, b"null")?,
+                    }
                 }
-                sink.push_indent(depth + 1)?;
-                match arr.get(i) {
-                    Some(elem) => write_variant_ref_json(elem, depth + 1, sink)?,
-                    None => sink.push_colored(C_NULL, b"null")?,
+                if child.is_none() {
+                    close = Some((C_ARR, b"]", *depth));
                 }
             }
-            sink.push_indent(depth)?;
-            sink.push_colored(C_ARR, b"]")
-        }
-        VariantRef::Object(obj) => {
-            if obj.is_empty() {
-                return sink.push_colored(C_OBJ, b"{}");
-            }
-            let (colon, sort_keys) = (sink.colon(), sink.sort_keys);
-            sink.push_colored(C_OBJ, b"{")?;
-            let mut emit_kv =
-                |first: &mut bool, k: &[u8], v: VariantRef<'_>| -> Result<(), WriteError> {
+            VariantFrame::Object {
+                obj,
+                idx,
+                depth,
+                first,
+            } => {
+                while *idx < obj.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    let Some((k, v)) = obj.get_at(i) else {
+                        continue;
+                    };
                     if !*first {
                         sink.push_colored(C_OBJ, sink.comma())?;
                     }
                     *first = false;
-                    sink.push_indent(depth + 1)?;
+                    sink.push_indent(*depth + 1)?;
                     sink.push_json_str(k, C_FIELD)?;
                     sink.push_colored(C_OBJ, colon)?;
-                    write_variant_ref_json(v, depth + 1, sink)
-                };
-            let mut first = true;
-            if sort_keys {
-                let mut pairs: Vec<(&[u8], VariantRef<'_>)> =
-                    (0..obj.len()).filter_map(|i| obj.get_at(i)).collect();
-                pairs.sort_by(|a, b| a.0.cmp(b.0));
-                for (k, v) in pairs {
-                    emit_kv(&mut first, k, v)?;
-                }
-            } else {
-                for i in 0..obj.len() {
-                    if let Some((k, v)) = obj.get_at(i) {
-                        emit_kv(&mut first, k, v)?;
+                    let cd = *depth + 1;
+                    if cd > MAX_JSON_WRITE_DEPTH {
+                        return Err(WriteError::UnsupportedValue(
+                            "JSON nesting depth limit exceeded",
+                        ));
+                    }
+                    if !emit_variant_scalar(v, sink)? {
+                        child = Some((v, cd));
+                        break;
                     }
                 }
+                if child.is_none() {
+                    close = Some((C_OBJ, b"}", *depth));
+                }
             }
-            sink.push_indent(depth)?;
-            sink.push_colored(C_OBJ, b"}")
+            VariantFrame::SortedObject { pairs, idx, depth } => {
+                while *idx < pairs.len() {
+                    let i = *idx;
+                    *idx += 1;
+                    let (k, v) = pairs[i];
+                    if i > 0 {
+                        sink.push_colored(C_OBJ, sink.comma())?;
+                    }
+                    sink.push_indent(*depth + 1)?;
+                    sink.push_json_str(k, C_FIELD)?;
+                    sink.push_colored(C_OBJ, colon)?;
+                    let cd = *depth + 1;
+                    if cd > MAX_JSON_WRITE_DEPTH {
+                        return Err(WriteError::UnsupportedValue(
+                            "JSON nesting depth limit exceeded",
+                        ));
+                    }
+                    if !emit_variant_scalar(v, sink)? {
+                        child = Some((v, cd));
+                        break;
+                    }
+                }
+                if child.is_none() {
+                    close = Some((C_OBJ, b"}", *depth));
+                }
+            }
+        }
+        if let Some((cv, cd)) = child {
+            open_variant_frame(cv, cd, sink, &mut stack)?;
+        } else if let Some((slot, lit, d)) = close {
+            stack.pop();
+            sink.push_indent(d)?;
+            sink.push_colored(slot, lit)?;
         }
     }
+    Ok(())
 }
 
 /// Writes physical row `row` of `col` directly as JSON into `sink` without allocating a
 /// per-cell [`ScalarValue`].
-#[cfg(feature = "__columnar")]
+#[cfg(all(feature = "__columnar", any(test, feature = "fmt-json")))]
 pub(crate) fn write_col_row_json(
     col: &ColumnVector<'_>,
     row: usize,
@@ -2223,15 +2415,25 @@ mod tests {
         }
         for (val, sc, want) in [
             (0, 0, "0"),
+            (0, -1, "0"),
+            (0, -2, "0"),
+            (0, -128, "0"),
+            (0, 2, "0.00"),
             (12345, 2, "123.45"),
             (-5, 3, "-0.005"),
             (42, -3, "42000"),
+            (-42, -3, "-42000"),
             (i128::MIN, 0, "-170141183460469231731687303715884105728"),
         ] {
             s.clear();
             format_decimal128(val, sc, &mut s);
             assert_eq!(s, want);
         }
+
+        // WriteError::source exposes underlying IoError.
+        let io_err = WriteError::Io(IoError::BrokenPipe);
+        assert!(core::error::Error::source(&io_err).is_some());
+        assert!(core::error::Error::source(&WriteError::OutOfMemory).is_none());
 
         // SIMD string escape parity (ASCII, DEL 0x7F, controls, valid UTF-8, surrogate pairs, invalid UTF-8).
         let samples: &[&[u8]] = &[

@@ -19,6 +19,7 @@
     feature = "lang-sql",
     feature = "lang-peg",
     feature = "lang-jq",
+    feature = "lang-sq",
     feature = "ops-query"
 ))]
 
@@ -46,6 +47,7 @@ use stury::formats::yaml::cst::{parse_yaml_cst, project_yaml_tape};
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, OwnedReadAt};
 use stury::kern::IsaTier;
 use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
+use stury::lang::sq::SqCompileOptions;
 use stury::lang::sql::{SqlOptions, TableSchema};
 use stury::lang::{css, jsonpath, peg, xpath};
 use stury::model::columnar::{
@@ -55,7 +57,7 @@ use stury::model::columnar::{
 use stury::model::cst::{FormatId, SourceBuf, apply_edits};
 use stury::ops::edit::{BatchEditOp, EditOptions, EditSession, EditStep, ValueSpec};
 use stury::ops::query::{
-    BatchTableSource, FusedFromStream, JsonStreamConfig, QueryEngine, QueryOptions,
+    BatchTableSource, FusedFromStream, JsonStreamConfig, QueryEngine, QueryOptions, SqRunOptions,
     stream_json_zero_dom,
 };
 
@@ -683,6 +685,123 @@ fn replay_peg_regressions() {
                     assert!(!matched);
                 }
                 _ => panic!("PEG memo/matches disagreement on {}", path.display()),
+            }
+        }
+    }
+}
+
+#[test]
+fn replay_sq_regressions() {
+    let schema = TableSchema::from_pairs([
+        ("a", LogicalType::Int64),
+        ("b", LogicalType::Utf8),
+        ("x", LogicalType::Float64),
+        ("ok", LogicalType::Bool),
+    ]);
+    let rows = vec![
+        vec![
+            ScalarValue::Int64(1),
+            ScalarValue::Utf8("alpha".into()),
+            ScalarValue::Float64(1.5),
+            ScalarValue::Bool(true),
+        ],
+        vec![
+            ScalarValue::Int64(2),
+            ScalarValue::Utf8("beta".into()),
+            ScalarValue::Float64(-2.25),
+            ScalarValue::Bool(false),
+        ],
+        vec![
+            ScalarValue::Int64(5),
+            ScalarValue::Utf8("gamma".into()),
+            ScalarValue::Float64(0.0),
+            ScalarValue::Bool(true),
+        ],
+    ];
+    let src = Arc::new(BatchTableSource::from_rows(schema, &rows).unwrap());
+    let eng = QueryEngine::new().with_primary(src);
+    let run_opts = SqRunOptions {
+        compile: SqCompileOptions {
+            max_depth: 32,
+            ..SqCompileOptions::default()
+        },
+        max_steps: 4096,
+        max_call_depth: 32,
+        max_mem_bytes: 256 * 1024,
+        ..SqRunOptions::default()
+    };
+    let docs: &[(FormatId, &[u8])] = &[
+        (FormatId::Json, br#"{"a":1,"b":[2,3],"s":"hello"}"#),
+        (
+            FormatId::Jsonc,
+            b"{\n  // header\n  \"a\": 1,\n  \"b\": [2, 3],\n  \"s\": \"hello\"\n}\n",
+        ),
+        (FormatId::Yaml, b"# cfg\na: 1\nb:\n  - 2\n  - 3\ns: hello\n"),
+        (
+            FormatId::Xml,
+            b"<!-- cfg --><root><a>1</a><s>hello</s></root>",
+        ),
+    ];
+
+    for path in seed_files("sq") {
+        let src_text = fs::read_to_string(&path).unwrap();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+
+        if name == "relational_query.sq" {
+            let res = eng
+                .query_sq_with_options(&src_text, &run_opts)
+                .unwrap_or_else(|e| panic!("relational sq seed failed ({name}): {e}"));
+            assert!(
+                res.used_relational_plan,
+                "expected relational plan for {name}"
+            );
+            assert_eq!(res.values.len(), 2, "expected 2 rows for {name}");
+        } else if name.contains("check") {
+            let chk = eng
+                .check_sq_doc(&src_text, docs[0].1, FormatId::Json, &run_opts)
+                .unwrap_or_else(|e| panic!("check sq seed failed ({name}): {e}"));
+            assert_eq!(chk.error_count, 0, "unexpected check error on {name}");
+        } else if name.contains("update") || name.contains("edit") {
+            for &(fmt, doc) in &docs[..3] {
+                let res = eng
+                    .update_doc_sq(
+                        &src_text,
+                        doc,
+                        fmt,
+                        EditOptions {
+                            verify: true,
+                            ..EditOptions::default()
+                        },
+                        &run_opts,
+                    )
+                    .unwrap_or_else(|e| panic!("update sq seed failed ({name}, {fmt:?}): {e}"));
+                assert_eq!(
+                    apply_edits(doc, &res.edits),
+                    res.bytes,
+                    "TextEdit mismatch on {name} ({fmt:?})"
+                );
+            }
+        }
+
+        // Also exercise all 4 formats without panicking regardless of seed kind.
+        for &(fmt, doc) in docs {
+            let _ = eng.query_sq_doc(&src_text, doc, fmt, &run_opts);
+            let _ = eng.check_sq_doc(&src_text, doc, fmt, &run_opts);
+            if let Ok(res) = eng.update_doc_sq(
+                &src_text,
+                doc,
+                fmt,
+                EditOptions {
+                    verify: true,
+                    ..EditOptions::default()
+                },
+                &run_opts,
+            ) {
+                assert_eq!(
+                    apply_edits(doc, &res.edits),
+                    res.bytes,
+                    "TextEdit mismatch on {name} ({fmt:?})"
+                );
             }
         }
     }

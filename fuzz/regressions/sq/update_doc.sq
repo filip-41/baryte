@@ -1,0 +1,5 @@
+update {
+    set input.a = 42
+    set? input.missing = absent
+    append input.b = 99
+}

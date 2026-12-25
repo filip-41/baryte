@@ -15,10 +15,9 @@ use super::super::exec::{
     cmp_values_jq, cmp_values_jq_with_work, cmp_values_strict, try_add_numbers, unbox_primitive,
 };
 use super::super::jq_math::handle_as_f64;
-use super::super::store::{MAX_JSON_DEPTH, VmStore, decode_tree_scalar_inline, tape_key_bytes};
+use super::super::store::{MAX_JSON_DEPTH, VmStore};
 use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::builtins::eval_split_handles;
-use super::paths::tree_container_len;
 use super::{
     EvalLimits, MAX_BUILTIN_WORK, arena_kind, array_elements, array_elements_shared, err_bin,
     err_val, object_entries_shared, promote_container,
@@ -634,10 +633,10 @@ fn shallow_jq_hash(h: VH, store: &VmStore<'_>) -> u64 {
             let Some((tid, nidx)) = h.as_tree_node() else {
                 return 0;
             };
-            let Some(tape) = store.tape(tid) else {
+            let Some(tv) = store.tape_view(tid) else {
                 return 0;
             };
-            let Some(&node) = tape.nodes().get(nidx as usize) else {
+            let Some(&node) = tv.nodes.get(nidx as usize) else {
                 return 0;
             };
             match node.kind() {
@@ -645,27 +644,25 @@ fn shallow_jq_hash(h: VH, store: &VmStore<'_>) -> u64 {
                 Some(NK::False) => 1,
                 Some(NK::True) => 2,
                 Some(NK::Int | NK::Uint | NK::Float | NK::Number | NK::Decimal64) => {
-                    if let Some(sh) = decode_tree_scalar_inline(tape, node) {
+                    if let Some(sh) = tv.decode_scalar_inline(node) {
                         hash_num(handle_as_f64(sh, store).unwrap_or(0.0))
                     } else {
-                        let f = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(b"0"))
+                        let f = core::str::from_utf8(tv.raw_bytes(node).unwrap_or(b"0"))
                             .ok()
                             .and_then(|s| s.parse::<f64>().ok())
                             .unwrap_or(0.0);
                         hash_num(f)
                     }
                 }
-                Some(NK::Bytes) => hash_bytes(tape.raw_bytes(node).unwrap_or(&[]), 0x5555_5555),
-                Some(NK::Array) => {
-                    mix64(tape.container_len(nidx).unwrap_or(0) as u64 ^ 0x7777_7777)
-                }
+                Some(NK::Bytes) => hash_bytes(tv.raw_bytes(node).unwrap_or(&[]), 0x5555_5555),
+                Some(NK::Array) => mix64(tv.container_len(nidx).unwrap_or(0) as u64 ^ 0x7777_7777),
                 Some(NK::Object) => {
-                    mix64(tree_container_len(tape, nidx as usize).unwrap_or(0) as u64 ^ 0x8888_8888)
+                    mix64(tv.container_len_jq(nidx as usize).unwrap_or(0) as u64 ^ 0x8888_8888)
                 }
                 Some(NK::Date32 | NK::Timestamp64) => 0x9999_9999,
                 _ => {
                     let mut tmp = Vec::new();
-                    hash_bytes(tape_key_bytes(tape, node, &mut tmp), 0x4444_4444)
+                    hash_bytes(tv.key_bytes(node, &mut tmp), 0x4444_4444)
                 }
             }
         }

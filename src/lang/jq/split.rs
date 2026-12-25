@@ -571,7 +571,6 @@ fn flatten_pipe<'a>(root: &'a Expr, out: &mut Vec<&'a Expr>) {
     }
 }
 
-
 fn is_num_lit(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Num(NumLit::Int(_) | NumLit::Float(_)))
 }

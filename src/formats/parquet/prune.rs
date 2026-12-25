@@ -549,35 +549,26 @@ const fn sbbf_block_offset(bitset_offset: u64, num_blocks: u64, hash: u64) -> u6
     bitset_offset + block_idx * 32
 }
 
-/// Computes `(bitset_offset, num_blocks)` algebraically from `(bloom_filter_offset,
-/// bloom_filter_length)` with zero Thrift header I/O.
-///
-/// Because Parquet SBBF `numBytes` is a power of two `>= 32` and the Thrift `BloomFilterHeader` is
-/// `14..=19` bytes (`< 32`), `numBytes == 1 << floor(log2(L))` holds algebraically whenever
-/// `10 <= L - numBytes <= 32`.
-#[inline]
-fn resolve_sbbf_layout_algebraic(
+/// Parses and validates the Parquet Thrift `BloomFilterHeader` (confirming `BLOCK`, `XXHASH`,
+/// `UNCOMPRESSED`, power-of-two `numBytes >= 32`, and consistency with `bloom_length` when set),
+/// returning `(bitset_offset, num_blocks)`.
+fn resolve_sbbf_layout_from_header(
+    header_prefix: &[u8],
     bloom_offset: u64,
     bloom_length: Option<i32>,
 ) -> Option<(u64, u64)> {
-    let total = usize::try_from(bloom_length?).ok()?;
-    if total < 42 {
-        return None;
-    }
-    let num_bytes = 1usize << total.ilog2();
-    let header_len = total - num_bytes;
-    if !(10..=32).contains(&header_len) || num_bytes < 32 {
-        return None;
+    let mut r = CompactReader::new(header_prefix);
+    let hdr = r.read_bloom_filter_header().ok()??;
+    let header_len = r.position();
+    let num_bytes = usize::try_from(hdr.num_bytes).ok()?;
+    if let Some(raw_len) = bloom_length {
+        let total = usize::try_from(raw_len).ok()?;
+        if header_len.checked_add(num_bytes) != Some(total) {
+            return None;
+        }
     }
     let bitset_offset = bloom_offset.checked_add(header_len as u64)?;
     Some((bitset_offset, (num_bytes / 32) as u64))
-}
-
-fn resolve_sbbf_layout_from_header(header_prefix: &[u8], bloom_offset: u64) -> Option<(u64, u64)> {
-    let mut r = CompactReader::new(header_prefix);
-    let hdr = r.read_bloom_filter_header().ok()??;
-    let bitset_offset = bloom_offset.checked_add(r.position() as u64)?;
-    Some((bitset_offset, (hdr.num_bytes as u64) / 32))
 }
 
 /// Hashes a [`ScalarValue`] using the exact Apache Parquet physical byte representation for `col`.
@@ -827,13 +818,15 @@ pub(crate) fn column_bloom_may_match_slice(
         BloomProbePlan::Groups(g) => g,
     };
 
-    let layout =
-        resolve_sbbf_layout_algebraic(bloom_off, col_md.bloom_filter_length).or_else(|| {
-            let start = usize::try_from(bloom_off).ok()?;
-            let prefix = file_bytes.get(start..file_bytes.len().min(start + 64))?;
-            resolve_sbbf_layout_from_header(prefix, bloom_off)
-        });
-    let Some((bitset_off, num_blocks)) = layout else {
+    let Some(start) = usize::try_from(bloom_off).ok() else {
+        return true;
+    };
+    let Some(prefix) = file_bytes.get(start..start.saturating_add(64).min(file_bytes.len())) else {
+        return true;
+    };
+    let Some((bitset_off, num_blocks)) =
+        resolve_sbbf_layout_from_header(prefix, bloom_off, col_md.bloom_filter_length)
+    else {
         return true;
     };
     let Some(bitset_end) = bitset_off.checked_add(num_blocks.saturating_mul(32)) else {
@@ -862,8 +855,8 @@ pub(crate) fn column_bloom_may_match_slice(
     true
 }
 
-/// Evaluates a column chunk's Parquet SBBF over [`ReadAt`] using algebraic 32-byte single-block
-/// fetches (zero Thrift header I/O and zero full-bloom downloads when `bloom_filter_length` is set).
+/// Evaluates a column chunk's Parquet SBBF over [`ReadAt`] by validating the tiny Thrift
+/// `BloomFilterHeader` before probing individual 32-byte SBBF blocks (zero full-bloom downloads).
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn column_bloom_may_match_read_at(
     reader: &dyn ReadAt,
@@ -895,22 +888,21 @@ pub(crate) fn column_bloom_may_match_read_at(
         BloomProbePlan::Groups(g) => g,
     };
 
-    let layout =
-        if let Some(l) = resolve_sbbf_layout_algebraic(bloom_off, col_md.bloom_filter_length) {
-            Some(l)
-        } else {
-            let avail = reader.len().saturating_sub(bloom_off).min(64) as usize;
-            if avail < 10 {
-                return Ok(true);
-            }
-            let mut hdr_buf = [0u8; 64];
-            reader.read_exact_at(bloom_off, &mut hdr_buf[..avail])?;
-            resolve_sbbf_layout_from_header(&hdr_buf[..avail], bloom_off)
-        };
-    let Some((bitset_off, num_blocks)) = layout else {
+    let avail = reader.len().saturating_sub(bloom_off).min(64) as usize;
+    if avail < 10 {
+        return Ok(true);
+    }
+    let mut hdr_buf = [0u8; 64];
+    reader.read_exact_at(bloom_off, &mut hdr_buf[..avail])?;
+    let Some((bitset_off, num_blocks)) =
+        resolve_sbbf_layout_from_header(&hdr_buf[..avail], bloom_off, col_md.bloom_filter_length)
+    else {
         return Ok(true);
     };
-    if bitset_off.saturating_add(num_blocks.saturating_mul(32)) > reader.len() {
+    let Some(bitset_end) = bitset_off.checked_add(num_blocks.saturating_mul(32)) else {
+        return Ok(true);
+    };
+    if bitset_end > reader.len() {
         return Ok(true);
     }
 
@@ -1259,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn algebraic_sbbf_32b_single_block_read_at_skips_header_and_full_bloom() {
+    fn sbbf_validates_thrift_header_and_probes_single_32b_block() {
         use crate::host::IoError;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -1282,7 +1274,7 @@ mod tests {
             }
         }
 
-        // Build a 16 KiB (512 blocks) Parquet SBBF preceded by a 16-byte Thrift BloomFilterHeader.
+        // Build a 16 KiB (512 blocks) Parquet SBBF preceded by a 17-byte Thrift BloomFilterHeader.
         const NUM_BYTES: usize = 16 * 1024;
         const NUM_BLOCKS: u64 = (NUM_BYTES / 32) as u64;
         let mut bitset = vec![0u8; NUM_BYTES];
@@ -1302,20 +1294,20 @@ mod tests {
             insert_i64(&mut bitset, v);
         }
 
-        // Standard 16-byte Thrift Compact BloomFilterHeader:
+        // Standard 17-byte Thrift Compact BloomFilterHeader:
         // field 1 (i32 numBytes = 16384 -> zigzag 32768 = [0x80, 0x80, 0x02]),
         // field 2 (BLOCK), field 3 (XXHASH), field 4 (UNCOMPRESSED), stop.
-        let header: [u8; 16] = [
+        let header: [u8; 17] = [
             0x15, 0x80, 0x80, 0x02, // field 1: i32 = 16384
             0x1C, 0x1C, 0x00, 0x00, // field 2: union { 1: struct {} }
             0x1C, 0x1C, 0x00, 0x00, // field 3: union { 1: struct {} }
             0x1C, 0x1C, 0x00, 0x00, // field 4: union { 1: struct {} }
+            0x00, // struct stop byte
         ];
         let mut file = vec![0u8; 128]; // prefix padding
         let bloom_off = file.len() as i64;
         file.extend_from_slice(&header);
-        file.push(0x00); // struct stop byte -> 17-byte header
-        let header_len = (file.len() as i64 - bloom_off) as i32;
+        let header_len = header.len() as i32;
         file.extend_from_slice(&bitset);
         let bloom_len = header_len + NUM_BYTES as i32;
 
@@ -1331,21 +1323,21 @@ mod tests {
             bloom_filter_length: Some(bloom_len),
         };
         let reader = CountingReadAt {
-            data: file,
+            data: file.clone(),
             reads: AtomicUsize::new(0),
             bytes_read: AtomicUsize::new(0),
         };
 
-        // 1. Present key: single 32-byte algebraic fetch returns true (zero header I/O!).
+        // 1. Present key: validates tiny Thrift header + single 32B block (never full 16 KiB!).
         let p_hit = ScanPredicate {
             col: 0,
             op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1337)),
         };
         assert!(column_bloom_may_match_read_at(&reader, &col_md, &col, &[&p_hit], &[]).unwrap());
-        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
-        assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 32);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 64 + 32);
 
-        // 2. Absent key: single 32-byte algebraic fetch rejects cleanly!
+        // 2. Absent key: validates header + single 32B block and rejects cleanly.
         reader.reads.store(0, Ordering::Relaxed);
         reader.bytes_read.store(0, Ordering::Relaxed);
         let p_miss = ScanPredicate {
@@ -1353,10 +1345,10 @@ mod tests {
             op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(99_999_999)),
         };
         assert!(!column_bloom_may_match_read_at(&reader, &col_md, &col, &[&p_miss], &[]).unwrap());
-        assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
-        assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 32);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
+        assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 64 + 32);
 
-        // 3. Legacy fallback when `bloom_filter_length` is omitted: reads Thrift header + 32B block.
+        // 3. Legacy metadata omitting `bloom_filter_length`: validates header + 32B block.
         let mut legacy_md = col_md.clone();
         legacy_md.bloom_filter_length = None;
         reader.reads.store(0, Ordering::Relaxed);
@@ -1366,5 +1358,41 @@ mod tests {
         );
         assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
         assert_eq!(reader.bytes_read.load(Ordering::Relaxed), 64 + 32);
+
+        // 4. Unknown bloom header union tag (e.g. non-standard algorithm / hash / compression
+        //    with `bloom_filter_length` matching `17 + 16384`): MUST conservatively return `true`!
+        for bad_union_byte_idx in [5usize, 9, 13] {
+            let mut bad_file = file.clone();
+            // Change union field tag 1 (`0x1C`) to unknown field tag 2 (`0x2C`).
+            bad_file[bloom_off as usize + bad_union_byte_idx] = 0x2C;
+            assert!(
+                column_bloom_may_match_slice(&bad_file, &col_md, &col, &[&p_miss], &[]),
+                "slice must not prune on unknown bloom union tag at byte {bad_union_byte_idx}"
+            );
+            let bad_reader = CountingReadAt {
+                data: bad_file,
+                reads: AtomicUsize::new(0),
+                bytes_read: AtomicUsize::new(0),
+            };
+            assert!(
+                column_bloom_may_match_read_at(&bad_reader, &col_md, &col, &[&p_miss], &[])
+                    .unwrap(),
+                "read_at must not prune on unknown bloom union tag at byte {bad_union_byte_idx}"
+            );
+            assert_eq!(bad_reader.reads.load(Ordering::Relaxed), 1);
+            assert_eq!(bad_reader.bytes_read.load(Ordering::Relaxed), 64);
+        }
+
+        // 5. Mismatched `bloom_filter_length` (`header_len + num_bytes != bloom_filter_length`):
+        //    MUST conservatively return `true`.
+        let mut mismatch_md = col_md.clone();
+        mismatch_md.bloom_filter_length = Some(bloom_len + 4);
+        assert!(column_bloom_may_match_slice(
+            &file,
+            &mismatch_md,
+            &col,
+            &[&p_miss],
+            &[]
+        ));
     }
 }

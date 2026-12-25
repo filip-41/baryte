@@ -21,18 +21,22 @@ const fn shift_after(x: u64, prev: u64) -> u64 {
 }
 
 #[inline(always)]
-fn number_block_depth_low(low: usize, depth: usize, open: u64, close: u64) -> usize {
-    let closes = close.count_ones() as usize;
+fn number_block_depth_low(low: usize, depth: usize, open: u64, close: u64, closes: usize) -> usize {
     if depth >= low && depth - low >= closes {
         return low;
     }
     let mut cur_low = low;
     let mut level = depth as isize;
+    let mut o = open;
     let mut m = close;
     while m != 0 {
+        let bit = m & m.wrapping_neg();
+        while o != 0 && (o & o.wrapping_neg()) < bit {
+            level += 1;
+            o &= o - 1;
+        }
         level -= 1;
-        let opens_before = (open & (m ^ (m - 1))).count_ones() as isize;
-        let v = (level + opens_before).max(0) as usize;
+        let v = level.max(0) as usize;
         if v < cur_low {
             cur_low = v;
         }
@@ -207,17 +211,24 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
             if bad != 0 || comma == 0 {
                 break;
             }
-            let opens = open.count_ones() as usize;
-            let closes = close.count_ones() as usize;
-            if dep + opens > max_depth || number_block_depth_low(floor, dep, open, close) < floor {
-                break;
-            }
-            if zeroed < dep + opens {
-                fill_stack_array_closes(stack, zeroed, dep + opens);
-                zeroed = dep + opens;
-            }
             let block_start_dep = dep;
-            dep = dep + opens - closes;
+            let opens = if (open | close) != 0 {
+                let opens = open.count_ones() as usize;
+                let closes = close.count_ones() as usize;
+                if dep + opens > max_depth
+                    || number_block_depth_low(floor, dep, open, close, closes) < floor
+                {
+                    break;
+                }
+                if zeroed < dep + opens {
+                    fill_stack_array_closes(stack, zeroed, dep + opens);
+                    zeroed = dep + opens;
+                }
+                dep = dep + opens - closes;
+                opens
+            } else {
+                0
+            };
             let top = 63 - (open | comma | close).leading_zeros() as usize;
 
             if !S::IS_NOOP {
@@ -269,5 +280,57 @@ pub(super) unsafe fn run_number_blocks_impl<S: DemandSink, T: ParserTier>(
             q = q.add(64);
         }
         (last, regs, core::ptr::null(), NumBlockStop::None, dep)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ref_depth_low(low: usize, depth: usize, open: u64, close: u64) -> usize {
+        let mut cur_low = low;
+        let mut level = depth as isize;
+        for bit in 0..64 {
+            let mask = 1u64 << bit;
+            if (open & mask) != 0 {
+                level += 1;
+            } else if (close & mask) != 0 {
+                level -= 1;
+                let v = level.max(0) as usize;
+                if v < cur_low {
+                    cur_low = v;
+                }
+            }
+        }
+        cur_low
+    }
+
+    #[test]
+    fn sparse_popcount_and_depth_low_match_reference() {
+        let masks: &[u64] = &[
+            0,
+            1,
+            1 << 63,
+            (1 << 3) | (1 << 40),
+            (1 << 0) | (1 << 20) | (1 << 62),
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+            0x0F0F_00FF_0000_0101,
+        ];
+        for &o in masks {
+            for &c_raw in masks {
+                let c = c_raw & !o;
+                let closes = c.count_ones() as usize;
+                for low in [0usize, 1, 2, 4] {
+                    for depth in [0usize, 1, 2, 3, 5] {
+                        assert_eq!(
+                            number_block_depth_low(low, depth, o, c, closes),
+                            ref_depth_low(low, depth, o, c),
+                            "low={low} depth={depth} o={o:#x} c={c:#x}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

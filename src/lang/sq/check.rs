@@ -21,16 +21,6 @@ const MAX_REGEX_EXPANDED_BYTES: usize = 64 * 1024;
 const MAX_CUBE_KEYS: usize = 12;
 const ALL_SEQ: u32 = 1 << 31;
 
-/// Constructs a multi-field struct cleanly without vertical boilerplate.
-macro_rules! mk {
-    ($($p:ident)::+, $($f:ident $(: $v:expr)?),* $(,)?) => {
-        $($p)::+ { $($f $(: $v)?),* }
-    };
-    ($($p:ident)::+, $($f:ident $(: $v:expr)?);* $(;)?) => {
-        $($p)::+ { $($f $(: $v)?),* }
-    };
-}
-
 /// Static expression category (`Value` vs `Sequence`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Category {
@@ -78,16 +68,16 @@ pub(crate) struct BuiltinSig {
 
 // Per-line format: `min,max,mask,flags:name1 name2 ...` (mask 255 = ALL_SEQ; flags: 1=ret_seq, 2=facts).
 const BUILTIN_TABLE: &str = "\
-1,1,1,0:count sum avg mean min max first last collect any all count_distinct approx_count_distinct approx_median distinct dedup reverse from_members median variance stddev sample_variance sample_stddev iqr mad mode zscore minmax_scale fractions frequency summary cumsum cummin cummax deltas pct_change fill_forward fill_backward
+1,1,1,0:count sum avg mean min max first last collect any all count_distinct approx_count_distinct approx_median distinct dedup reverse from_members median variance stddev sample_variance sample_stddev iqr mad zscore minmax_scale fractions summary cumsum cummin cummax deltas pct_change fill_forward fill_backward
 2,2,1,0:percentile approx_quantile chunk histogram ewma moving_avg windows unnest
 3,3,1,0:approx_quantile_rel
 1,2,1,0:sort flatten str_join unsparsify
 2,2,3,0:union intersect except corr cov linreg
 1,64,255,1:zip
-1,1,0,0:lower upper clean_whitespace to_snake to_camel to_kebab to_pascal graphemes grapheme_length byte_length codepoint_length text raw to_string try_string to_int try_int to_float try_float to_number try_number to_bool try_bool to_bytes try_bytes to_date try_date to_time try_time to_datetime try_datetime abs floor ceil trunc sqrt log log10 log2 exp sin cos tan to_rfc3339 from_rfc3339 parse_duration format_duration md5 sha1 sha256 sha512 crc32 hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode url_encode url_decode html_escape parse_url parse_query_string parse_query parse_logfmt ip_valid ip_class ip_canonical keys values members type present entry_count is_empty prune_nulls prune infer_type plain
-1,2,0,0:trim ltrim rtrim round flatten_keys unflatten_keys
-2,3,0,0:split substr pad_left pad_right grapheme_slice parse try_parse regex_match regex_capture
-2,2,0,0:starts_with ends_with contains matches pow date_trunc date_part hmac_sha256 hmac_sha512 numfmt ip_in_cidr has nullif deep_merge merge_patch rename_keys decode try_decode encode
+1,1,0,0:lower upper clean_whitespace to_snake to_camel to_kebab to_pascal grapheme_length byte_length codepoint_length text raw to_string try_string to_int try_int to_float try_float to_number try_number to_bool try_bool to_date try_date to_datetime try_datetime abs floor ceil trunc sqrt log log10 log2 exp sin cos tan md5 sha1 sha256 sha512 crc32 fnv1a64 hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode url_encode url_decode html_escape parse_url parse_query_string parse_query parse_qs parse_logfmt ip_valid ip_class ip_canonical keys values members type present is_empty prune_nulls prune
+1,2,0,0:trim ltrim rtrim round
+2,3,0,0:split substr pad_left pad_right parse try_parse regex_match regex_capture
+2,2,0,0:starts_with ends_with contains matches pow date_part hmac_sha256 hmac_sha512 ip_in_cidr has nullif deep_merge merge_patch
 3,4,0,0:replace regex_replace regex_replace_all
 2,3,0,1:search
 3,3,0,0:clamp
@@ -96,6 +86,26 @@ const BUILTIN_TABLE: &str = "\
 2,4,1,0:melt
 1,1,0,2:facts
 2,2,0,2:fact attr copy_facts";
+
+/// Iterates every builtin name registered in [`BUILTIN_TABLE`].
+#[cfg(test)]
+pub(crate) fn all_builtin_names() -> impl Iterator<Item = &'static str> {
+    BUILTIN_TABLE
+        .lines()
+        .filter_map(|l| l.split_once(':').map(|(_, ns)| ns))
+        .flat_map(|ns| ns.split(' '))
+        .filter(|n| !n.is_empty())
+}
+
+/// Iterates every `std/*` module builtin name registered in [`STD_TABLE`].
+#[cfg(test)]
+pub(crate) fn all_std_builtin_names() -> impl Iterator<Item = &'static str> {
+    STD_TABLE
+        .lines()
+        .filter_map(|l| l.split_once(':').map(|(_, ns)| ns))
+        .flat_map(|ns| ns.split(' '))
+        .filter(|n| !n.is_empty())
+}
 
 /// Looks up a prelude or `std/*` builtin signature.
 pub(crate) fn lookup_builtin_sig(name: &str) -> Option<BuiltinSig> {
@@ -112,9 +122,9 @@ pub(crate) fn lookup_builtin_sig(name: &str) -> Option<BuiltinSig> {
 
 const STD_TABLE: &str = "\
 std/encode:hex_encode hex_decode base32_encode base32_decode base58_encode base58_decode base64_encode base64_decode base64url_encode base64url_decode uri_encode uri_decode url_encode url_decode html_escape
-std/crypto:sha1 sha256 sha512 md5 hmac_sha256 hmac_sha512 crc32 uuid_v7
-std/stats:approx_count_distinct approx_quantile approx_median approx_quantile_rel mean median percentile variance stddev sample_variance sample_stddev iqr mad mode corr cov linreg zscore minmax_scale fractions frequency histogram ewma summary
-std/net:parse_url parse_query_string parse_query parse_logfmt ip_valid ip_class ip_canonical ip_in_cidr";
+std/crypto:sha1 sha256 sha512 md5 hmac_sha256 hmac_sha512 crc32 fnv1a64 uuid_v7
+std/stats:approx_count_distinct approx_quantile approx_median approx_quantile_rel mean median percentile variance stddev sample_variance sample_stddev iqr mad corr cov linreg zscore minmax_scale fractions histogram ewma summary
+std/net:parse_url parse_query_string parse_query parse_qs parse_logfmt ip_valid ip_class ip_canonical ip_in_cidr";
 
 fn std_mod_fns(m: &str) -> Option<&'static str> {
     STD_TABLE
@@ -914,13 +924,13 @@ impl<'a> Checker<'a> {
                         let m = "join clauses are not permitted inside group blocks";
                         return Err(self.err(span.start, m));
                     };
-                    let lat = matches!(kind, SqJoinKind::Right | SqJoinKind::Full)
+                    let lat = matches!(kind, JoinKind::Right | JoinKind::Full)
                         && expr_references_any(source, set);
                     let m = "right_join and full_join do not support lateral right sources referencing outer loop bindings";
                     self.fail_if(lat, source.span.start, m)?;
                     let rel_ty = elem_ty(self.check_expr(source)?.1);
-                    let semi = matches!(kind, SqJoinKind::Semi | SqJoinKind::Anti);
-                    let outer = !semi && *kind != SqJoinKind::Inner;
+                    let semi = matches!(kind, JoinKind::Semi | JoinKind::Anti);
+                    let outer = !semi && *kind != JoinKind::Inner;
                     if semi {
                         self.scopes.push(BTreeMap::new());
                     } else {
@@ -1246,45 +1256,161 @@ impl<'a> Checker<'a> {
     }
 }
 
-fn collect_pat_vars(pat: &Pattern) -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    collect_pat_vars_into(pat, &mut set);
-    set
-}
-
-fn collect_pat_vars_into(pat: &Pattern, out: &mut BTreeSet<String>) {
-    match &pat.kind {
-        PatternKind::Bind(n) => _ = out.insert(n.clone()),
-        PatternKind::Array { items, rest } => {
-            items.iter().for_each(|it| collect_pat_vars_into(it, out));
-            if let Some(Some(r)) = rest {
-                out.insert(r.clone());
+fn visit_clauses(
+    clauses: &mut [ForClause],
+    sh: &mut BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    for cl in clauses {
+        match cl {
+            ForClause::Where { cond, .. } => visit(cond, sh, f),
+            ForClause::Let { pat, value, .. } => {
+                visit(value, sh, f);
+                collect_pat_vars_into(pat, sh);
+            }
+            ForClause::Join {
+                pat, source, on, ..
+            } => {
+                visit(source, sh, f);
+                collect_pat_vars_into(pat, sh);
+                visit(on, sh, f);
             }
         }
-        PatternKind::Object { fields, rest } => {
-            fields
-                .iter()
-                .for_each(|(_, p)| collect_pat_vars_into(p, out));
-            if let Some(Some(r)) = rest {
-                out.insert(r.clone());
-            }
-        }
-        PatternKind::PatLit(pl) => out.extend(extract_pat_lit_binds(pl)),
-        PatternKind::Or(alts) => {
-            if let Some(first) = alts.first() {
-                collect_pat_vars_into(first, out);
-            }
-        }
-        _ => {}
     }
 }
 
-fn extract_pat_lit_binds(pl: &PatternLit) -> Vec<String> {
-    match pl {
-        PatternLit::Regex { source, .. } => extract_regex_named_groups(source),
-        PatternLit::Struct(inner) => collect_pat_vars(inner).into_iter().collect(),
-        PatternLit::Peg { source, .. } => extract_peg_entry_fields(source),
-        PatternLit::Glob(_) => Vec::new(),
+fn visit_for(
+    fb: &mut ForBlock,
+    sh: &BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    visit(&mut fb.source, sh, f);
+    let mut sh2 = sh.clone();
+    collect_pat_vars_into(&fb.pat, &mut sh2);
+    if let Some(hw) = &mut fb.header_where {
+        visit(hw, &sh2, f);
+    }
+    visit_clauses(&mut fb.clauses, &mut sh2, f);
+    for ok in &mut fb.order_by {
+        visit(&mut ok.expr, &sh2, f);
+    }
+    if let Some(l) = &mut fb.limit {
+        visit(l, &sh2, f);
+    }
+    if let Some(o) = &mut fb.offset {
+        visit(o, &sh2, f);
+    }
+    match &mut fb.terminal {
+        ForTerminal::Yield(ye) => visit(ye, &sh2, f),
+        ForTerminal::For(inner) => visit_for(inner, &sh2, f),
+        ForTerminal::Group(gb) => visit_group(gb, &sh2, f),
+    }
+}
+
+fn visit_group(
+    gb: &mut GroupBlock,
+    sh: &BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    let mut pre = sh.clone();
+    if let Some((pat, src)) = &mut gb.source {
+        visit(src, sh, f);
+        collect_pat_vars_into(pat, &mut pre);
+    }
+    if let Some(ni) = &mut gb.nested_item {
+        visit(ni, &pre, f);
+    }
+    let keys = match &mut gb.by {
+        GroupByMode::Plain(ks)
+        | GroupByMode::Rollup(ks)
+        | GroupByMode::Cube(ks)
+        | GroupByMode::GroupingSets { keys: ks, .. } => ks,
+    };
+    let mut post = sh.clone();
+    for k in keys {
+        visit(&mut k.expr, &pre, f);
+        if let Some(a) = &k.alias {
+            post.insert(a.clone());
+        }
+    }
+    post.insert(gb.into_name.clone());
+    post.insert(String::from("grouping"));
+    if let Some(hw) = &mut gb.header_where {
+        visit(hw, &post, f);
+    }
+    visit_clauses(&mut gb.clauses, &mut post, f);
+    for ok in &mut gb.order_by {
+        visit(&mut ok.expr, &post, f);
+    }
+    if let Some(l) = &mut gb.limit {
+        visit(l, &post, f);
+    }
+    if let Some(o) = &mut gb.offset {
+        visit(o, &post, f);
+    }
+    visit(&mut gb.yield_expr, &post, f);
+}
+
+fn visit_lvalue(
+    lv: &mut LValue,
+    sh: &BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    f(&mut lv.root, sh);
+    for step in &mut lv.steps {
+        if let LValueStep::Index(ix) = step {
+            visit(ix, sh, f);
+        }
+    }
+}
+
+fn visit_update_items(
+    items: &mut [UpdateItem],
+    sh: &BTreeSet<String>,
+    f: &mut impl FnMut(&mut String, &BTreeSet<String>),
+) {
+    let mut cur = sh.clone();
+    for it in items {
+        match it {
+            UpdateItem::Let { pat, value, .. } => {
+                visit(value, &cur, f);
+                collect_pat_vars_into(pat, &mut cur);
+            }
+            UpdateItem::Where { cond, .. } => visit(cond, &cur, f),
+            UpdateItem::For {
+                pat,
+                source,
+                header_where,
+                items: body,
+                ..
+            } => {
+                visit(source, &cur, f);
+                let mut inner = cur.clone();
+                collect_pat_vars_into(pat, &mut inner);
+                if let Some(hw) = header_where {
+                    visit(hw, &inner, f);
+                }
+                visit_update_items(body, &inner, f);
+            }
+            UpdateItem::Set { target, value, .. }
+            | UpdateItem::Append { target, value, .. }
+            | UpdateItem::Prepend { target, value, .. }
+            | UpdateItem::Merge { target, value, .. } => {
+                visit_lvalue(target, &cur, f);
+                visit(value, &cur, f);
+            }
+            UpdateItem::Drop { target, .. } | UpdateItem::Rename { target, .. } => {
+                visit_lvalue(target, &cur, f);
+            }
+            UpdateItem::Insert { value, anchor, .. } => {
+                visit_lvalue(anchor, &cur, f);
+                visit(value, &cur, f);
+            }
+            UpdateItem::Move { target, anchor, .. } => {
+                visit_lvalue(target, &cur, f);
+                visit_lvalue(anchor, &cur, f);
+            }
+        }
     }
 }
 
@@ -1301,8 +1427,11 @@ fn visit(e: &mut Expr, sh: &BTreeSet<String>, f: &mut impl FnMut(&mut String, &B
         EK::Unary { expr: x, .. }
         | EK::ProjectAll(x)
         | EK::Field { base: x, .. }
-        | EK::FactStep { base: x, .. }
-        | EK::DocUpdate { target: x, .. } => v(x),
+        | EK::FactStep { base: x, .. } => v(x),
+        EK::DocUpdate { target, items } => {
+            visit(target, sh, f);
+            visit_update_items(items, sh, f);
+        }
         EK::Binary { lhs, rhs, .. } => {
             v(lhs);
             v(rhs);
@@ -1345,82 +1474,37 @@ fn visit(e: &mut Expr, sh: &BTreeSet<String>, f: &mut impl FnMut(&mut String, &B
             v(base);
             entries.iter_mut().for_each(|ent| v(&mut ent.value));
         }
-        EK::For(fb) => v(&mut fb.source),
-        EK::Group(gb) => gb.source.iter_mut().for_each(|(_, s)| v(s)),
-        EK::Match(m) => v(&mut m.subject),
+        EK::For(fb) => visit_for(fb, sh, f),
+        EK::Group(gb) => visit_group(gb, sh, f),
+        EK::Match(m) => {
+            visit(&mut m.subject, sh, f);
+            for arm in &mut m.arms {
+                let mut sh2 = sh.clone();
+                collect_pat_vars_into(&arm.pat, &mut sh2);
+                if let Some(g) = &mut arm.guard {
+                    visit(g, &sh2, f);
+                }
+                visit(&mut arm.body, &sh2, f);
+            }
+        }
         EK::Embed(em) => em.target.iter_mut().for_each(|t| v(t)),
-        EK::Window(w) => w.args.iter_mut().for_each(v),
+        EK::Window(w) => {
+            w.args.iter_mut().for_each(|a| visit(a, sh, f));
+            w.partition_by.iter_mut().for_each(|p| visit(p, sh, f));
+            w.order_by
+                .iter_mut()
+                .for_each(|ok| visit(&mut ok.expr, sh, f));
+        }
         EK::Lit(_) | EK::PatternLit(_) | EK::Lambda { .. } => {}
     }
 }
 
 fn expr_references_any(expr: &mut Expr, names: &BTreeSet<String>) -> bool {
     let mut found = false;
-    visit(expr, &BTreeSet::new(), &mut |n, _| {
-        found |= names.contains(n)
+    visit(expr, &BTreeSet::new(), &mut |n, cs| {
+        found |= !cs.contains(n) && names.contains(n);
     });
     found
-}
-
-pub(super) fn extract_regex_named_groups(pat: &str) -> Vec<String> {
-    let (b, mut out, mut i) = (pat.as_bytes(), Vec::new(), 0usize);
-    while i + 3 < b.len() {
-        if b[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        let s = if b.get(i..i + 3) == Some(b"(?<") && !matches!(b.get(i + 3), Some(b'=' | b'!')) {
-            i + 3
-        } else if b.get(i..i + 4) == Some(b"(?P<") {
-            i + 4
-        } else {
-            i += 1;
-            continue;
-        };
-        if let Some(rel) = pat[s..].find('>') {
-            let n = &pat[s..s + rel];
-            if !n.is_empty() && !out.iter().any(|x| x == n) {
-                out.push(String::from(n));
-            }
-            i = s + rel + 1;
-            continue;
-        }
-        i += 1;
-    }
-    out
-}
-
-pub(super) fn extract_peg_entry_fields(src: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let Some(body) = src.lines().map(str::trim).find_map(|t| {
-        if t.is_empty() || t.starts_with('#') || t.starts_with("%skip") {
-            return None;
-        }
-        t.split_once("<-")
-            .or_else(|| t.split_once(":="))
-            .map(|(_, r)| r)
-    }) else {
-        return out;
-    };
-    let (b, mut i) = (body.as_bytes(), 0usize);
-    while i < b.len() {
-        if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
-            i += 1;
-            continue;
-        }
-        let s = i;
-        while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-            i += 1;
-        }
-        let j = i + b[i..].iter().take_while(|&&c| c == b' ').count();
-        let is_f =
-            (b.get(i) == Some(&b':') && b.get(i + 1) != Some(&b'=')) || b.get(j) == Some(&b'=');
-        let n = &body[s..i];
-        if is_f && !out.iter().any(|x| x == n) {
-            out.push(String::from(n));
-        }
-    }
-    out
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {

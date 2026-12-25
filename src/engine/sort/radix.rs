@@ -53,10 +53,8 @@ macro_rules! dispatch_sortable_flat {
     };
 }
 
-/// Bit-skipping 8-bit LSD radix sort over `(key, row_idx)` pairs.
-///
-/// Computes the bitwise OR of `(k ^ first)` across all entries so any byte whose 8 bits are
-/// constant across the slice is skipped completely.
+/// Onesweep-style single-pass fused 8-byte histogram + bit-skipping LSD radix sort over
+/// `(key, row_idx)` pairs (`1 + d` passes instead of `1 + 2d`).
 pub(crate) fn radix_sort_pairs(pairs: &mut Vec<(u64, u32)>) {
     let n = pairs.len();
     if n <= 1 {
@@ -67,39 +65,49 @@ pub(crate) fn radix_sort_pairs(pairs: &mut Vec<(u64, u32)>) {
         return;
     }
 
-    let first = pairs[0].0;
-    let mut varying = 0u64;
-    for &(k, _) in pairs.iter().skip(1) {
-        varying |= k ^ first;
+    let mut counts = [[0usize; 256]; 8];
+    for &(k, _) in pairs.iter() {
+        counts[0][(k & 0xff) as usize] += 1;
+        counts[1][((k >> 8) & 0xff) as usize] += 1;
+        counts[2][((k >> 16) & 0xff) as usize] += 1;
+        counts[3][((k >> 24) & 0xff) as usize] += 1;
+        counts[4][((k >> 32) & 0xff) as usize] += 1;
+        counts[5][((k >> 40) & 0xff) as usize] += 1;
+        counts[6][((k >> 48) & 0xff) as usize] += 1;
+        counts[7][((k >> 56) & 0xff) as usize] += 1;
     }
-    if varying == 0 {
+
+    let first = pairs[0].0;
+    let mut active_mask = 0u8;
+    for (byte_idx, hist) in counts.iter().enumerate() {
+        let fb = ((first >> (byte_idx * 8)) & 0xff) as usize;
+        if hist[fb] != n {
+            active_mask |= 1u8 << byte_idx;
+        }
+    }
+    if active_mask == 0 {
         return;
     }
 
     let mut scratch = vec![(0u64, 0u32); n];
     let mut src_is_pairs = true;
 
-    for byte_idx in 0..8usize {
-        let shift = byte_idx * 8;
-        if ((varying >> shift) & 0xff) == 0 {
+    for (byte_idx, hist) in counts.iter().enumerate() {
+        if (active_mask & (1u8 << byte_idx)) == 0 {
             continue;
         }
+        let shift = byte_idx * 8;
         let (src, dst) = if src_is_pairs {
             (pairs.as_slice(), scratch.as_mut_slice())
         } else {
             (scratch.as_slice(), pairs.as_mut_slice())
         };
 
-        let mut counts = [0usize; 256];
-        for &(k, _) in src {
-            counts[((k >> shift) & 0xff) as usize] += 1;
-        }
-
         let mut offsets = [0usize; 256];
         let mut acc = 0usize;
         for b in 0..256 {
             offsets[b] = acc;
-            acc += counts[b];
+            acc += hist[b];
         }
 
         for &item in src {
@@ -113,7 +121,7 @@ pub(crate) fn radix_sort_pairs(pairs: &mut Vec<(u64, u32)>) {
     }
 
     if !src_is_pairs {
-        pairs.copy_from_slice(&scratch);
+        core::mem::swap(pairs, &mut scratch);
     }
 }
 
@@ -507,6 +515,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn onesweep_radix_sort_pairs_all_byte_counts() {
+        let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for mask in [
+            0u64,
+            0xFF,
+            0x00FF_00FF_0000,
+            0xFFFF_FF00,
+            0xFFFF_FFFF,
+            u64::MAX,
+        ] {
+            let mut pairs: Vec<(u64, u32)> = (0..500u32)
+                .map(|i| ((next() & mask) ^ 0x1234_0000_0000_0000, i))
+                .collect();
+            let mut expected = pairs.clone();
+            expected.sort_by_key(|&(k, _)| k);
+            radix_sort_pairs(&mut pairs);
+            assert_eq!(pairs, expected, "mismatch for mask={mask:#x}");
         }
     }
 }

@@ -718,62 +718,63 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
     out
 }
 
-/// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
-#[must_use]
-pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_block = [0u8; 64];
-    if key.len() > 64 {
-        k_block[..32].copy_from_slice(&sha256_bytes(key));
+fn hmac<const B: usize, const D: usize>(
+    key: &[u8],
+    data: &[u8],
+    hash: fn(&[u8]) -> [u8; D],
+) -> [u8; D] {
+    let mut k_block = [0u8; B];
+    if key.len() > B {
+        k_block[..D].copy_from_slice(&hash(key));
     } else {
         k_block[..key.len()].copy_from_slice(key);
     }
-    let mut inner = Vec::with_capacity(64 + data.len());
-    for &b in &k_block {
-        inner.push(b ^ 0x36);
-    }
+    let mut inner = Vec::with_capacity(B + data.len());
+    inner.extend(k_block.iter().map(|&b| b ^ 0x36));
     inner.extend_from_slice(data);
-    let inner_hash = sha256_bytes(&inner);
-    let mut outer = [0u8; 96];
-    for i in 0..64 {
-        outer[i] = k_block[i] ^ 0x5c;
+    let inner_hash = hash(&inner);
+    let mut outer = [0u8; 192];
+    for (dst, &b) in outer[..B].iter_mut().zip(&k_block) {
+        *dst = b ^ 0x5c;
     }
-    outer[64..96].copy_from_slice(&inner_hash);
-    sha256_bytes(&outer)
+    outer[B..B + D].copy_from_slice(&inner_hash);
+    hash(&outer[..B + D])
+}
+
+/// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
+#[must_use]
+pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+    hmac::<64, 32>(key, data, sha256_bytes)
 }
 
 /// Computes the RFC 2104 HMAC-SHA512 digest of `data` using `key`.
 #[must_use]
 pub fn hmac_sha512_bytes(key: &[u8], data: &[u8]) -> [u8; 64] {
-    let mut k_block = [0u8; 128];
-    if key.len() > 128 {
-        k_block[..64].copy_from_slice(&sha512_bytes(key));
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut inner = Vec::with_capacity(128 + data.len());
-    for &b in &k_block {
-        inner.push(b ^ 0x36);
-    }
-    inner.extend_from_slice(data);
-    let inner_hash = sha512_bytes(&inner);
-    let mut outer = [0u8; 192];
-    for i in 0..128 {
-        outer[i] = k_block[i] ^ 0x5c;
-    }
-    outer[128..192].copy_from_slice(&inner_hash);
-    sha512_bytes(&outer)
+    hmac::<128, 64>(key, data, sha512_bytes)
 }
+
+const CRC32_LUT: [u32; 256] = {
+    let mut t = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
+            j += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
 
 /// Computes the IEEE 802.3 CRC-32 checksum of `data`.
 #[must_use]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
-        }
+        crc = CRC32_LUT[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
     }
     !crc
 }

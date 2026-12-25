@@ -119,13 +119,38 @@ impl StringView {
     #[inline]
     #[must_use]
     pub fn try_new_inline(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() > INLINE_LIMIT {
+        let len = bytes.len();
+        if len > INLINE_LIMIT {
             return None;
         }
         let mut tail = [0u8; 12];
-        tail[..bytes.len()].copy_from_slice(bytes);
+        if len >= 8 {
+            tail[..8].copy_from_slice(&bytes[..8]);
+            let hi4 = u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]);
+            let shifted = (u64::from(hi4) >> ((12 - len) * 8)) as u32;
+            tail[8..12].copy_from_slice(&shifted.to_le_bytes());
+        } else if len >= 4 {
+            let lo = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let hi = u32::from_le_bytes([
+                bytes[len - 4],
+                bytes[len - 3],
+                bytes[len - 2],
+                bytes[len - 1],
+            ]);
+            let word = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
+            tail[..8].copy_from_slice(&word.to_le_bytes());
+        } else if len > 0 {
+            tail[0] = bytes[0];
+            tail[len >> 1] = bytes[len >> 1];
+            tail[len - 1] = bytes[len - 1];
+        }
         Some(Self {
-            len: bytes.len() as u32,
+            len: len as u32,
             tail,
         })
     }

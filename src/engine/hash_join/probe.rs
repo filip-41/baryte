@@ -487,12 +487,13 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
         [0u16; CHUNK],
         [0u64; CHUNK],
     );
-    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry) = (
+    let (mut cand_row, mut cand_key, mut cand_slot, mut cand_start, mut cand_entry, mut cand_idx) = (
         [0u32; CHUNK + 1],
         [0i64; CHUNK + 1],
         [0usize; CHUNK + 1],
         [0usize; CHUNK + 1],
         [0u64; CHUNK + 1],
+        [0u8; CHUNK + 1],
     );
     let mut all_1to1 = active_rows.is_none();
     let mut pos = 0usize;
@@ -507,6 +508,9 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
             chunk_key[j] = pk;
             chunk_slot[j] = slot;
             chunk_tag[j] = bloom_tag(h);
+            if let Some(p) = dir.get(slot) {
+                prefetch_read(p);
+            }
             if let Some(p) = dir.get(slot + 1) {
                 prefetch_read(p);
             }
@@ -568,30 +572,62 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
                 }
             }
             JoinKind::Anti => {
+                let mut n_cand = 0usize;
                 for j in 0..clen {
-                    chunk_entry[j] = dir[chunk_slot[j] + 1];
+                    let entry = dir[chunk_slot[j] + 1];
+                    chunk_entry[j] = entry;
+                    cand_idx[n_cand] = j as u8;
+                    n_cand += usize::from((!entry & u64::from(chunk_tag[j])) == 0);
                 }
-                for j in 0..clen {
-                    let entry = chunk_entry[j];
-                    let hit = (!entry & u64::from(chunk_tag[j])) == 0 && {
-                        let (s, e, pk) = (
-                            (dir[chunk_slot[j]] >> 16) as usize,
-                            (entry >> 16) as usize,
-                            chunk_key[j],
-                        );
-                        entries[s..e].iter().any(|&(k, _)| k == pk)
-                    };
-                    if !hit {
-                        out_l.push(chunk_row[j]);
+                for c in 0..n_cand {
+                    let j = cand_idx[c] as usize;
+                    let s = (dir[chunk_slot[j]] >> 16) as usize;
+                    cand_start[c] = s;
+                    if let Some(p) = entries.get(s) {
+                        prefetch_read(p);
                     }
+                }
+                let mut hit_mask = 0u64;
+                for c in 0..n_cand {
+                    let j = cand_idx[c] as usize;
+                    let (pk, s, e) = (chunk_key[j], cand_start[c], (chunk_entry[j] >> 16) as usize);
+                    if entries[s..e].iter().any(|&(k, _)| k == pk) {
+                        hit_mask |= 1u64 << j;
+                    }
+                }
+                let valid_mask = if clen == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << clen) - 1
+                };
+                let mut miss_mask = (!hit_mask) & valid_mask;
+                while miss_mask != 0 {
+                    let j = miss_mask.trailing_zeros() as usize;
+                    out_l.push(chunk_row[j]);
+                    miss_mask &= miss_mask - 1;
                 }
             }
             JoinKind::Left | JoinKind::Full => {
+                let mut bloom_mask = 0u64;
+                let mut n_cand = 0usize;
                 for j in 0..clen {
-                    chunk_entry[j] = dir[chunk_slot[j] + 1];
+                    let entry = dir[chunk_slot[j] + 1];
+                    chunk_entry[j] = entry;
+                    let hit = (!entry & u64::from(chunk_tag[j])) == 0;
+                    bloom_mask |= u64::from(hit) << j;
+                    cand_idx[n_cand] = j as u8;
+                    n_cand += usize::from(hit);
+                }
+                for &j_u8 in &cand_idx[..n_cand] {
+                    let j = j_u8 as usize;
+                    let s = (dir[chunk_slot[j]] >> 16) as usize;
+                    cand_start[j] = s;
+                    if let Some(p) = entries.get(s) {
+                        prefetch_read(p);
+                    }
                 }
                 for j in 0..clen {
-                    let (prow, entry, mut matched) = (chunk_row[j], chunk_entry[j], 0usize);
+                    let (prow, mut matched) = (chunk_row[j], 0usize);
                     macro_rules! maybe_flush_left {
                         () => {
                             if out_l.len() >= BATCH_SIZE {
@@ -603,12 +639,9 @@ fn probe_unchained_pairs_mlp<T: Copy, P: Copy>(
                             }
                         };
                     }
-                    if (!entry & u64::from(chunk_tag[j])) == 0 {
-                        let (s, e, pk) = (
-                            (dir[chunk_slot[j]] >> 16) as usize,
-                            (entry >> 16) as usize,
-                            chunk_key[j],
-                        );
+                    if ((bloom_mask >> j) & 1) != 0 {
+                        let (s, e, pk) =
+                            (cand_start[j], (chunk_entry[j] >> 16) as usize, chunk_key[j]);
                         for &(k, p) in &entries[s..e] {
                             if k == pk {
                                 matched += 1;

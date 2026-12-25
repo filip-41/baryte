@@ -108,6 +108,7 @@ fn cold_start_latency_gate() {
     let v_med = measure(&["--version"], None);
     let h_med = measure(&["--help"], None);
     let q_med = measure(&["--jq", "."], Some(b"1"));
+    let sq_med = measure(&["input"], Some(b"1"));
 
     let v_out = run_cli(&["--version"], None);
     assert!(stdout_str(&v_out).starts_with("stury "));
@@ -118,6 +119,9 @@ fn cold_start_latency_gate() {
 
     let q_out = run_cli(&["--jq", "."], Some(b"1"));
     assert_eq!(stdout_str(&q_out), "1\n");
+
+    let sq_out = run_cli(&["input"], Some(b"1"));
+    assert_eq!(stdout_str(&sq_out), "1\n");
 
     #[cfg(not(debug_assertions))]
     {
@@ -133,9 +137,13 @@ fn cold_start_latency_gate() {
             q_med < 2.5,
             "stury --jq '.' <<< '1' cold start median {q_med:.3} ms >= 2.5 ms"
         );
+        assert!(
+            sq_med < 2.5,
+            "stury 'input' <<< '1' cold start median {sq_med:.3} ms >= 2.5 ms"
+        );
     }
     #[cfg(debug_assertions)]
-    let _ = (v_med, h_med, q_med);
+    let _ = (v_med, h_med, q_med, sq_med);
 }
 
 #[test]
@@ -195,6 +203,7 @@ fn exit_codes_0_to_5_and_halt_error() {
 
     // Exit 3 (compile errors across languages + caret snippet on stderr)
     for (lang, bad_q) in [
+        ("--sq", "input |> count()"),
         ("--jq", "1 + * 2"),
         ("--sql", "SELECT FROM WHERE"),
         ("--jsonpath", "$[bad???]"),
@@ -514,10 +523,10 @@ fn jq_182_full_flag_matrix() {
 fn all_query_languages_and_cross_format_streaming() {
     let dir = TempDir::new("langs");
 
-    // Default `sq` gives clean actionable notice when built without `lang-sq`
-    let sq_out = run_cli(&["input"], Some(b"{}"));
-    assert_eq!(code_of(&sq_out), 2);
-    assert!(stderr_str(&sq_out).contains("--jq"));
+    // Default positional `sq` runs without an explicit language flag
+    let sq_out = run_cli(&["-c", "input"], Some(b"{\"ok\":true}"));
+    assert_eq!(code_of(&sq_out), 0, "stderr: {}", stderr_str(&sq_out));
+    assert_eq!(stdout_str(&sq_out), "{\"ok\":true}\n");
 
     // Multi-format SQL join (--with CSV x JSON) + --to csv / tsv / ndjson + --explain / --explain-analyze
     let users_csv = dir.write("users.csv", "id,name\n1,Alice\n2,Bob\n3,Carol\n");
@@ -1238,6 +1247,31 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert_eq!(code_of(&edit_eq), 0, "stderr={}", stderr_str(&edit_eq));
     assert_eq!(stdout_str(&edit_eq), "{\"a=b\":1}");
 
+    // `rename()` JSON-unescapes quoted new keys (e.g. `\"`, `\n`) without double-escaping.
+    let edit_rename_quote = run_cli(&["edit", "rename(.a; \"foo\\\"bar\")"], Some(b"{\"a\":1}"));
+    assert_eq!(
+        code_of(&edit_rename_quote),
+        0,
+        "stderr={}",
+        stderr_str(&edit_rename_quote)
+    );
+    assert_eq!(stdout_str(&edit_rename_quote), "{\"foo\\\"bar\":1}");
+
+    let edit_rename_nl = run_cli(
+        &["edit", "rename(.a; \"line1\\nline2\")"],
+        Some(b"{\"a\":1}"),
+    );
+    assert_eq!(
+        code_of(&edit_rename_nl),
+        0,
+        "stderr={}",
+        stderr_str(&edit_rename_nl)
+    );
+    assert_eq!(stdout_str(&edit_rename_nl), "{\"line1\\nline2\":1}");
+
+    let edit_rename_bad = run_cli(&["edit", "rename(.a; \"bad\\q\")"], Some(b"{\"a\":1}"));
+    assert_ne!(code_of(&edit_rename_bad), 0);
+
     let edit_num_obj = run_cli(
         &[
             "edit",
@@ -1363,4 +1397,468 @@ fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
     assert!(peg_err.contains("captures=["), "{peg_err}");
     assert!(peg_err.contains("== peg Analyze =="), "{peg_err}");
     assert!(peg_err.contains("matches=1"), "{peg_err}");
+}
+
+#[test]
+fn sq_cli_queries_formats_and_peg_embed() {
+    let dir = TempDir::new("sq_cli");
+
+    // Default positional `sq`, explicit `--sq`, `-n`, `-c`, `-r`, `-e`, `--arg`, `--argjson`
+    let bare = run_cli(&["input.a + 1"], Some(b"{\"a\":41}"));
+    assert_eq!(code_of(&bare), 0, "stderr: {}", stderr_str(&bare));
+    assert_eq!(stdout_str(&bare), "42\n");
+
+    let explicit = run_cli(
+        &[
+            "--sq",
+            "-r",
+            "--arg",
+            "suffix",
+            "!",
+            "--argjson",
+            "n",
+            "2",
+            "f\"{input.name}:{input.x + args.n}{args.suffix}\"",
+        ],
+        Some(br#"{"name":"ada","x":40}"#),
+    );
+    assert_eq!(code_of(&explicit), 0, "stderr: {}", stderr_str(&explicit));
+    assert_eq!(stdout_str(&explicit), "ada:42!\n");
+
+    assert_eq!(stdout_str(&run_cli(&["-n", "2 * 21"], None)), "42\n");
+    assert_eq!(code_of(&run_cli(&["-ne", "false"], None)), 1);
+    assert_eq!(code_of(&run_cli(&["-ne", "absent"], None)), 4);
+    assert_eq!(code_of(&run_cli(&["-ne", "true"], None)), 0);
+
+    // `-f script.sq` with relative `import` and `-L` module search path
+    let mod_dir = dir.path("sq_mods");
+    fs::create_dir_all(&mod_dir).unwrap();
+    fs::write(mod_dir.join("math.sq"), "def dbl(x) = x * 2;\n").unwrap();
+    let script = dir.write("calc.sq", "import \"math\" as m;\nm.dbl(input.v)\n");
+    let mod_res = run_cli(
+        &[
+            "-L",
+            mod_dir.to_str().unwrap(),
+            "-f",
+            script.to_str().unwrap(),
+        ],
+        Some(br#"{"v":21}"#),
+    );
+    assert_eq!(code_of(&mod_res), 0, "stderr: {}", stderr_str(&mod_res));
+    assert_eq!(stdout_str(&mod_res), "42\n");
+
+    // `--sq-shadowing-keywords enforce` rejects builtin shadow with exit 3
+    let sh_err = run_cli(
+        &[
+            "--sq",
+            "--sq-shadowing-keywords",
+            "enforce",
+            "-n",
+            "let lower = 1; lower",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sh_err), 3, "stderr: {}", stderr_str(&sh_err));
+
+    // NDJSON streaming per-record and `inputs` / `-s` aggregation
+    let nd = dir.write("recs.ndjson", "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n");
+    let nd_stream = run_cli(&["--sq", "input.a * 10", nd.to_str().unwrap()], None);
+    assert_eq!(code_of(&nd_stream), 0, "stderr: {}", stderr_str(&nd_stream));
+    assert_eq!(stdout_str(&nd_stream), "10\n20\n30\n");
+
+    let nd_slurp = run_cli(&["--sq", "-s", "count(inputs)", nd.to_str().unwrap()], None);
+    assert_eq!(code_of(&nd_slurp), 0, "stderr: {}", stderr_str(&nd_slurp));
+    assert_eq!(stdout_str(&nd_slurp), "3\n");
+
+    // CSV relational query (both scalar yield and object yield + `--to csv`) and `--with` join
+    let users = dir.write(
+        "users.csv",
+        "id,name,score\n1,Alice,95\n2,Bob,70\n3,Carol,88\n",
+    );
+    let csv_scalar = run_cli(
+        &[
+            "--sq",
+            "-r",
+            "for u in input { where u.score >= 80; order by u.id; yield u.name }",
+            users.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&csv_scalar),
+        0,
+        "stderr: {}",
+        stderr_str(&csv_scalar)
+    );
+    assert_eq!(stdout_str(&csv_scalar), "Alice\nCarol\n");
+
+    let csv_obj = run_cli(
+        &[
+            "--sq",
+            "--to",
+            "csv",
+            "for u in input { where u.score >= 80; order by u.score desc; yield { name: u.name, score: u.score } }",
+            users.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&csv_obj), 0, "stderr: {}", stderr_str(&csv_obj));
+    assert_eq!(stdout_str(&csv_obj), "name,score\nAlice,95\nCarol,88\n");
+
+    let with_users = format!("users={}", users.to_str().unwrap());
+    let with_q = run_cli(
+        &[
+            "--sq",
+            "-n",
+            "-c",
+            "--with",
+            &with_users,
+            "[sources.users[*].name]",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&with_q), 0, "stderr: {}", stderr_str(&with_q));
+    assert_eq!(stdout_str(&with_q), "[\"Alice\",\"Bob\",\"Carol\"]\n");
+
+    // YAML & XML documents with CST provenance (attributes & text)
+    let yaml_f = dir.write(
+        "services.yaml",
+        "services:\n  - name: api\n    replicas: 3\n  - name: worker\n    replicas: 1\n",
+    );
+    let yaml_q = run_cli(
+        &[
+            "--sq",
+            "-c",
+            "for s in input.services { where s.replicas > 1; yield { name: s.name, replicas: s.replicas } }",
+            yaml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&yaml_q), 0, "stderr: {}", stderr_str(&yaml_q));
+    assert_eq!(stdout_str(&yaml_q), "{\"name\":\"api\",\"replicas\":3}\n");
+
+    let xml_f = dir.write(
+        "cfg.xml",
+        r#"<root><db host="db1" port="5432"/><name>stury</name></root>"#,
+    );
+    let xml_q = run_cli(
+        &[
+            "--sq",
+            "-c",
+            "[input.root.db.&host, input.root.db.&port, text(input.root.name)]",
+            xml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xml_q), 0, "stderr: {}", stderr_str(&xml_q));
+    assert_eq!(stdout_str(&xml_q), "[\"db1\",\"5432\",\"stury\"]\n");
+
+    // `sq` `~peg` embed (`parse` and `search`)
+    let peg_sq = run_cli(
+        &[
+            "--sq",
+            "-nc",
+            "let kv = ~peg{ pair <- { k: [a-z]+, '=', v: [0-9]+ :int } }; [for m in search('host=1 port=8080', kv) { yield { k: m.value.k, v: m.value.v } }]",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&peg_sq), 0, "stderr: {}", stderr_str(&peg_sq));
+    assert_eq!(
+        stdout_str(&peg_sq),
+        "[{\"k\":\"host\",\"v\":1},{\"k\":\"port\",\"v\":8080}]\n"
+    );
+
+    // Parquet via `sq` when fixture or duckdb is available
+    let pq = parquet_fixture();
+    let pq_path = if !pq.as_os_str().is_empty() {
+        Some(pq)
+    } else if Path::new("/opt/homebrew/bin/duckdb").exists() {
+        let gen_p = dir.path("sq.parquet");
+        let ok = Command::new("/opt/homebrew/bin/duckdb")
+            .args([
+                "-c",
+                &format!(
+                    "COPY (SELECT 1 AS id, 'alice' AS name UNION ALL SELECT 2, 'bob') TO '{}' (FORMAT PARQUET)",
+                    gen_p.display()
+                ),
+            ])
+            .status()
+            .is_ok_and(|s| s.success());
+        ok.then_some(gen_p)
+    } else {
+        None
+    };
+    if let Some(pq_file) = pq_path {
+        let pq_sq = run_cli(
+            &[
+                "--sq",
+                "-c",
+                "for r in input { where r.id == 2; yield { name: r.name } }",
+                pq_file.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(code_of(&pq_sq), 0, "stderr: {}", stderr_str(&pq_sq));
+        assert_eq!(stdout_str(&pq_sq), "{\"name\":\"bob\"}\n");
+    }
+}
+
+#[test]
+fn sq_cli_explain_and_explain_analyze() {
+    let dir = TempDir::new("sq_explain");
+    let csv = dir.write("sales.csv", "id,amt\n1,10\n2,25\n3,5\n");
+
+    // Relational `PlanArena` lowering on CSV
+    let rel_ex = run_cli(
+        &[
+            "--sq",
+            "--explain",
+            "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }",
+            csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&rel_ex), 0, "stderr: {}", stderr_str(&rel_ex));
+    assert!(stdout_str(&rel_ex).is_empty());
+    let rel_err = stderr_str(&rel_ex);
+    assert!(rel_err.contains("== sq Route =="), "{rel_err}");
+    assert!(rel_err.contains("mode=relational-plan"), "{rel_err}");
+    assert!(rel_err.contains("== Logical Plan =="), "{rel_err}");
+    assert!(
+        rel_err.contains("== Optimized Physical Plan =="),
+        "{rel_err}"
+    );
+
+    let rel_ea = run_cli(
+        &[
+            "--sq",
+            "--explain-analyze",
+            "-c",
+            "for r in input { where r.amt >= 10; order by r.amt desc; yield { id: r.id, amt: r.amt } }",
+            csv.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&rel_ea), 0, "stderr: {}", stderr_str(&rel_ea));
+    assert_eq!(
+        stdout_str(&rel_ea),
+        "{\"id\":2,\"amt\":25}\n{\"id\":1,\"amt\":10}\n"
+    );
+    let rel_ea_err = stderr_str(&rel_ea);
+    assert!(rel_ea_err.contains("mode=relational-plan"), "{rel_ea_err}");
+    assert!(
+        rel_ea_err.contains("== Execution Profile =="),
+        "{rel_ea_err}"
+    );
+    assert!(rel_ea_err.contains("== sq Analyze =="), "{rel_ea_err}");
+    assert!(
+        rel_ea_err.contains("route=relational-plan outputs=2"),
+        "{rel_ea_err}"
+    );
+
+    // Unified `JqSession` VM path on JSON
+    let vm_ex = run_cli(&["--explain", "input.x + 1"], Some(br#"{"x":41}"#));
+    assert_eq!(code_of(&vm_ex), 0, "stderr: {}", stderr_str(&vm_ex));
+    assert!(stdout_str(&vm_ex).is_empty());
+    let vm_err = stderr_str(&vm_ex);
+    assert!(vm_err.contains("== sq Route =="), "{vm_err}");
+    assert!(vm_err.contains("mode=jq-vm"), "{vm_err}");
+    assert!(vm_err.contains("instructions="), "{vm_err}");
+
+    let vm_ea = run_cli(&["--explain-analyze", "input.x + 1"], Some(br#"{"x":41}"#));
+    assert_eq!(code_of(&vm_ea), 0, "stderr: {}", stderr_str(&vm_ea));
+    assert_eq!(stdout_str(&vm_ea), "42\n");
+    let vm_ea_err = stderr_str(&vm_ea);
+    assert!(vm_ea_err.contains("mode=jq-vm"), "{vm_ea_err}");
+    assert!(vm_ea_err.contains("== sq Analyze =="), "{vm_ea_err}");
+    assert!(
+        vm_ea_err.contains("route=jq-vm inputs=1 outputs=1"),
+        "{vm_ea_err}"
+    );
+}
+
+#[test]
+fn sq_cli_check_findings_and_lossless_doc_update() {
+    let dir = TempDir::new("sq_check_edit");
+
+    // `stury check --sq` with `assert` errors + `loc` provenance -> exit 1
+    let bad_json = dir.write(
+        "bad.json",
+        "{\n  \"name\": \"\",\n  \"services\": [\n    {\"name\": \"api\", \"replicas\": 0}\n  ]\n}\n",
+    );
+    let chk_fail = run_cli(
+        &[
+            "check",
+            "--sq",
+            "check { assert on input.name: input.name != '' else 'name empty'; for s in input.services { assert on s: s.replicas >= 1 else 'bad replicas' } }",
+            bad_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_fail), 1, "stderr: {}", stderr_str(&chk_fail));
+    let fail_err = stderr_str(&chk_fail);
+    assert!(fail_err.contains(": error: name empty"), "{fail_err}");
+    assert!(fail_err.contains(": error: bad replicas"), "{fail_err}");
+    assert!(fail_err.contains(":2:"), "{fail_err}");
+    assert!(fail_err.contains(bad_json.to_str().unwrap()), "{fail_err}");
+
+    // Standalone `stury 'check { ... }'` also works
+    let standalone_chk = run_cli(
+        &[
+            "check { assert input.name != '' else 'name empty' }",
+            bad_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&standalone_chk), 1);
+
+    // Warning-only findings exit 0
+    let chk_warn = run_cli(
+        &[
+            "check",
+            "--sq",
+            "check { warn on input.name: input.name != '' else 'just a warning' }",
+            bad_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_warn), 0, "stderr: {}", stderr_str(&chk_warn));
+    assert!(
+        stderr_str(&chk_warn).contains(": warning: just a warning"),
+        "{}",
+        stderr_str(&chk_warn)
+    );
+
+    // Passing check exits 0 with silent stderr
+    let chk_pass = run_cli(
+        &[
+            "check",
+            "--sq",
+            "check { assert 1 + 1 == 2 }",
+            bad_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&chk_pass), 0);
+    assert!(stderr_str(&chk_pass).is_empty());
+
+    // `stury check -f rules.sq` on NDJSON reports line-adjusted provenance
+    let rules_sq = dir.write(
+        "rules.sq",
+        "assert on input.v: input.v > 0 else 'non-positive'\n",
+    );
+    let nd = dir.write("vals.ndjson", "{\"v\":1}\n{\"v\":0}\n");
+    let nd_chk = run_cli(
+        &[
+            "check",
+            "-f",
+            rules_sq.to_str().unwrap(),
+            nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&nd_chk), 1, "stderr: {}", stderr_str(&nd_chk));
+    assert!(
+        stderr_str(&nd_chk).contains(":2:") && stderr_str(&nd_chk).contains("non-positive"),
+        "{}",
+        stderr_str(&nd_chk)
+    );
+
+    // Lossless CST `doc update` on JSONC (stdout, --check, and --in-place)
+    let jsonc_src =
+        "{\n  // keep header comment\n  \"port\": 8080,\n  \"host\": \"localhost\",\n}\n";
+    let jsonc_f = dir.write("app.jsonc", jsonc_src);
+
+    let jsonc_out = run_cli(
+        &[
+            "edit",
+            "--sq",
+            "update { set input.port = 9090 }",
+            jsonc_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jsonc_out), 0, "stderr: {}", stderr_str(&jsonc_out));
+    let jsonc_txt = stdout_str(&jsonc_out);
+    assert!(jsonc_txt.contains("// keep header comment"), "{jsonc_txt}");
+    assert!(jsonc_txt.contains("\"port\": 9090,"), "{jsonc_txt}");
+    assert_eq!(fs::read_to_string(&jsonc_f).unwrap(), jsonc_src);
+
+    // `--check` exits 1 when dirty, 0 when clean
+    assert_eq!(
+        code_of(&run_cli(
+            &[
+                "edit",
+                "--sq",
+                "--check",
+                "set input.port = 9090",
+                jsonc_f.to_str().unwrap(),
+            ],
+            None,
+        )),
+        1
+    );
+    assert_eq!(
+        code_of(&run_cli(
+            &[
+                "edit",
+                "--sq",
+                "--check",
+                "set input.port = 8080",
+                jsonc_f.to_str().unwrap(),
+            ],
+            None,
+        )),
+        0
+    );
+
+    // `--in-place` with unwrapped `sq` edit statement preserves comments & trailing comma
+    let jsonc_ip = run_cli(
+        &[
+            "edit",
+            "--sq",
+            "-i",
+            "set input.port = 9090",
+            jsonc_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jsonc_ip), 0, "stderr: {}", stderr_str(&jsonc_ip));
+    let jsonc_saved = fs::read_to_string(&jsonc_f).unwrap();
+    assert!(jsonc_saved.contains("// keep header comment"));
+    assert!(jsonc_saved.contains("\"port\": 9090,"));
+
+    // YAML lossless `update { ... }` preserving comments via default `stury` invocation
+    let yaml_src = "# service config\nname: api\nreplicas: 2\n";
+    let yaml_f = dir.write("svc.yaml", yaml_src);
+    let yaml_ip = run_cli(
+        &[
+            "--sq",
+            "-i",
+            "update { set input.replicas = 5 }",
+            yaml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&yaml_ip), 0, "stderr: {}", stderr_str(&yaml_ip));
+    let yaml_saved = fs::read_to_string(&yaml_f).unwrap();
+    assert!(yaml_saved.contains("# service config"), "{yaml_saved}");
+    assert!(yaml_saved.contains("replicas: 5"), "{yaml_saved}");
+
+    // XML lossless `input update { ... }` preserving comments & attributes
+    let xml_src = "<!-- cfg --><root><port>80</port></root>";
+    let xml_f = dir.write("srv.xml", xml_src);
+    let xml_ed = run_cli(
+        &[
+            "edit",
+            "--sq",
+            "input update { set input.root.port = '443' }",
+            xml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&xml_ed), 0, "stderr: {}", stderr_str(&xml_ed));
+    let xml_out = stdout_str(&xml_ed);
+    assert!(xml_out.contains("<!-- cfg -->"), "{xml_out}");
+    assert!(xml_out.contains("443"), "{xml_out}");
 }

@@ -11,31 +11,22 @@ use super::ast::*;
 use super::lex::{RawFStrPart, TokKind, Token, is_hard_keyword, tokenize};
 use super::{SqError, SqErrorKind, SqWrapMode};
 
-/// Constructs a multi-field AST struct/variant cleanly without vertical boilerplate.
-macro_rules! mk {
-    ($($p:ident)::+, $($f:ident $(: $v:expr)?),* $(,)?) => {
-        $($p)::+ { $($f $(: $v)?),* }
-    };
-    ($($p:ident)::+, $($f:ident $(: $v:expr)?);* $(;)?) => {
-        $($p)::+ { $($f $(: $v)?),* }
-    };
-}
-
 pub(crate) fn parse_program(
     src: &str,
     file: &str,
     max_depth: usize,
     wrap_mode: SqWrapMode,
 ) -> Result<Program, SqError> {
-    Parser::init(src, file, max_depth)?.parse_program_inner(wrap_mode)
+    Parser::init(src, file, 0, max_depth.max(8))?.parse_program_inner(wrap_mode)
 }
 
-pub(crate) fn parse_expr_fragment(
+fn parse_expr_fragment_at(
     src: &str,
     file: &str,
+    depth: usize,
     max_depth: usize,
 ) -> Result<Expr, SqError> {
-    let mut p = Parser::init(src, file, max_depth)?;
+    let mut p = Parser::init(src, file, depth, max_depth)?;
     let expr = p.parse_expr()?;
     p.skip_semis();
     p.fail_if(!p.is_eof(), "unexpected trailing tokens in expression")?;
@@ -54,9 +45,9 @@ struct Parser<'a> {
 type Clauses = (Vec<ForClause>, Vec<OrderKey>, Option<Expr>, Option<Expr>);
 
 impl<'a> Parser<'a> {
-    fn init(src: &'a str, file: &'a str, max_depth: usize) -> Result<Self, SqError> {
-        let tokens = tokenize(src, file, max_depth)?;
-        Ok(mk!(Self, src, file, tokens, pos: 0, depth: 0, max_depth: max_depth.max(8)))
+    fn init(src: &'a str, file: &'a str, depth: usize, max_depth: usize) -> Result<Self, SqError> {
+        let tokens = tokenize(src, file, max_depth.saturating_sub(depth))?;
+        Ok(mk!(Self, src, file, tokens, pos: 0, depth, max_depth))
     }
 
     fn peek(&self) -> &Token {
@@ -249,8 +240,17 @@ impl<'a> Parser<'a> {
     }
 
     fn sub_expr(&self, src: &str, offset: usize) -> Result<Expr, SqError> {
-        let rem = self.max_depth.saturating_sub(self.depth);
-        parse_expr_fragment(src, self.file, rem).map_err(|mut e| {
+        let next_depth = self.depth.saturating_add(4);
+        if next_depth >= self.max_depth {
+            return Err(SqError::at(
+                self.src,
+                self.file,
+                offset,
+                SqErrorKind::Depth,
+                "expression nesting depth limit exceeded",
+            ));
+        }
+        parse_expr_fragment_at(src, self.file, next_depth, self.max_depth).map_err(|mut e| {
             e.offset += offset;
             e
         })
@@ -976,14 +976,14 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn peek_join_kw(&self) -> Option<SqJoinKind> {
+    fn peek_join_kw(&self) -> Option<JoinKind> {
         match self.kw()? {
-            "join" => Some(SqJoinKind::Inner),
-            "left_join" => Some(SqJoinKind::Left),
-            "right_join" => Some(SqJoinKind::Right),
-            "full_join" => Some(SqJoinKind::Full),
-            "semi_join" => Some(SqJoinKind::Semi),
-            "anti_join" => Some(SqJoinKind::Anti),
+            "join" => Some(JoinKind::Inner),
+            "left_join" => Some(JoinKind::Left),
+            "right_join" => Some(JoinKind::Right),
+            "full_join" => Some(JoinKind::Full),
+            "semi_join" => Some(JoinKind::Semi),
+            "anti_join" => Some(JoinKind::Anti),
             _ => None,
         }
     }
@@ -1108,7 +1108,7 @@ impl<'a> Parser<'a> {
         ignore_nulls: bool,
         start: usize,
     ) -> Result<WindowExpr, SqError> {
-        use SqFrameExclude as E;
+        use FrameExclude as E;
         self.need(TokKind::LParen)?;
         let partition_by = if self.eat_pair("partition", "by") {
             self.comma_items(None, Self::parse_expr)?
@@ -1121,9 +1121,9 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
         let unit = match self.kw() {
-            Some("rows") => Some(SqFrameUnit::Rows),
-            Some("range") => Some(SqFrameUnit::Range),
-            Some("groups") => Some(SqFrameUnit::Groups),
+            Some("rows") => Some(FrameKind::Rows),
+            Some("range") => Some(FrameKind::Range),
+            Some("groups") => Some(FrameKind::Groups),
             _ => None,
         };
         let frame = if let Some(unit) = unit {
@@ -1133,7 +1133,7 @@ impl<'a> Parser<'a> {
                 self.exp_kw("and")?;
                 (s, self.parse_frame_bound()?)
             } else {
-                (self.parse_frame_bound()?, SqFrameBound::CurrentRow)
+                (self.parse_frame_bound()?, FrameBound::CurrentRow)
             };
             let exclude = if !self.eat_kw("exclude") || self.eat_pair("no", "others") {
                 E::NoOthers
@@ -1146,7 +1146,7 @@ impl<'a> Parser<'a> {
             } else {
                 return Err(self.err("expected frame exclude mode"));
             };
-            Some(mk!(SqWindowFrame, unit; start: fs; end: fe; exclude))
+            Some(WindowFrame::new(unit, fs, fe).with_exclude(exclude))
         } else {
             None
         };
@@ -1155,8 +1155,8 @@ impl<'a> Parser<'a> {
         Ok(mk!(WindowExpr, func; args; ignore_nulls; partition_by; order_by; frame; span))
     }
 
-    fn parse_frame_bound(&mut self) -> Result<SqFrameBound, SqError> {
-        use SqFrameBound as B;
+    fn parse_frame_bound(&mut self) -> Result<FrameBound, SqError> {
+        use FrameBound as B;
         if self.eat_pair("current", "row") {
             return Ok(B::CurrentRow);
         }

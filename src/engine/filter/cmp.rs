@@ -53,6 +53,82 @@ fn bool_col<'src>(out: Vec<u8>, val_bm: Option<ValidityBitmap>) -> ColumnVector<
     ColumnVector::with_validity(LogicalType::Bool, ColumnData::FlatBool(out), val_bm)
 }
 
+#[inline(always)]
+fn compact_sel(
+    sel_in: Option<&[u32]>,
+    raw_len: usize,
+    sel_out: &mut Vec<u32>,
+    mut pred: impl FnMut(usize) -> bool,
+) {
+    let max_out = sel_in.map_or(raw_len, <[u32]>::len);
+    if max_out == 0 {
+        return;
+    }
+    sel_out.reserve(max_out);
+    let dst = sel_out.as_mut_ptr();
+    let mut n = 0usize;
+    match sel_in {
+        None => {
+            let full_blocks = raw_len / 64;
+            for blk in 0..full_blocks {
+                let row_base = blk * 64;
+                let mut mask = [0u8; 64];
+                for (j, m) in mask.iter_mut().enumerate() {
+                    *m = u8::from(pred(row_base + j));
+                }
+                for (j, &m) in mask.iter().enumerate() {
+                    // SAFETY: `n < raw_len == max_out <= sel_out.capacity()`.
+                    unsafe {
+                        dst.add(n).write((row_base + j) as u32);
+                    }
+                    n += usize::from(m);
+                }
+            }
+            for r in full_blocks * 64..raw_len {
+                let keep = pred(r);
+                // SAFETY: `n <= r < raw_len == max_out <= sel_out.capacity()`.
+                unsafe {
+                    dst.add(n).write(r as u32);
+                }
+                n += usize::from(keep);
+            }
+        }
+        Some(sel) => {
+            for &r in sel {
+                let keep = pred(r as usize);
+                // SAFETY: `n < sel.len() == max_out <= sel_out.capacity()`.
+                unsafe {
+                    dst.add(n).write(r);
+                }
+                n += usize::from(keep);
+            }
+        }
+    }
+    // SAFETY: Every element in `0..n` was written above and `n <= max_out <= sel_out.capacity()`.
+    unsafe {
+        sel_out.set_len(n);
+    }
+}
+
+#[inline(always)]
+fn compact_ord_pair<T: Copy + PartialOrd>(
+    a: &[T],
+    b: &[T],
+    cmp: CmpOp,
+    sel_in: Option<&[u32]>,
+    raw_len: usize,
+    sel_out: &mut Vec<u32>,
+) {
+    match cmp {
+        CmpOp::Eq => compact_sel(sel_in, raw_len, sel_out, |i| a[i] == b[i]),
+        CmpOp::Ne => compact_sel(sel_in, raw_len, sel_out, |i| a[i] != b[i]),
+        CmpOp::Lt => compact_sel(sel_in, raw_len, sel_out, |i| a[i] < b[i]),
+        CmpOp::Le => compact_sel(sel_in, raw_len, sel_out, |i| a[i] <= b[i]),
+        CmpOp::Gt => compact_sel(sel_in, raw_len, sel_out, |i| a[i] > b[i]),
+        CmpOp::Ge => compact_sel(sel_in, raw_len, sel_out, |i| a[i] >= b[i]),
+    }
+}
+
 #[inline]
 pub(super) fn try_fast_col_col_cmp(
     batch: &VectorBatch<'_>,
@@ -71,38 +147,52 @@ pub(super) fn try_fast_col_col_cmp(
     let (raw_len, sel_in) = (batch.raw_len, batch.sel.as_deref());
     sel_out.clear();
 
-    macro_rules! scan_sel {
-        (|$i:ident| $pred:expr) => {{
-            match sel_in {
-                None => (0..raw_len).for_each(|$i| {
-                    if $pred {
-                        sel_out.push($i as u32);
-                    }
-                }),
-                Some(sel) => sel.iter().for_each(|&r| {
-                    let $i = r as usize;
-                    if $pred {
-                        sel_out.push(r);
-                    }
-                }),
+    match (&lc.data, &rc.data) {
+        (ColumnData::FlatI64(a), ColumnData::FlatI64(b)) => {
+            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            true
+        }
+        (ColumnData::FlatU64(a), ColumnData::FlatU64(b)) => {
+            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            true
+        }
+        (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) => {
+            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            true
+        }
+        (ColumnData::FlatF64(a), ColumnData::FlatF64(b)) => {
+            if dialect == EvalDialect::Jq2vl {
+                compact_sel(sel_in, raw_len, sel_out, |i| {
+                    eval_f64_cmp(a[i], b[i], cmp, dialect)
+                });
+            } else {
+                compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
             }
             true
-        }};
+        }
+        (ColumnData::FlatBool(a), ColumnData::FlatBool(b)) => {
+            compact_sel(sel_in, raw_len, sel_out, |i| {
+                cmp.matches((a[i] != 0).cmp(&(b[i] != 0)))
+            });
+            true
+        }
+        (
+            ColumnData::StringView {
+                views: a,
+                buffers: ba,
+            },
+            ColumnData::StringView {
+                views: b,
+                buffers: bb,
+            },
+        ) => {
+            compact_sel(sel_in, raw_len, sel_out, |i| {
+                cmp_sv(&a[i], &b[i], ba, bb, cmp)
+            });
+            true
+        }
+        _ => false,
     }
-    macro_rules! ord_arms {
-        ($($var:ident),+) => {
-            match (&lc.data, &rc.data) {
-                $((ColumnData::$var(a), ColumnData::$var(b)) => scan_sel!(|i| cmp.matches(a[i].cmp(&b[i]))),)+
-                (ColumnData::FlatF64(a), ColumnData::FlatF64(b)) => scan_sel!(|i| eval_f64_cmp(a[i], b[i], cmp, dialect)),
-                (ColumnData::FlatBool(a), ColumnData::FlatBool(b)) => scan_sel!(|i| cmp.matches((a[i] != 0).cmp(&(b[i] != 0)))),
-                (ColumnData::StringView { views: a, buffers: ba }, ColumnData::StringView { views: b, buffers: bb }) => {
-                    scan_sel!(|i| cmp_sv(&a[i], &b[i], ba, bb, cmp))
-                }
-                _ => false,
-            }
-        };
-    }
-    ord_arms!(FlatI64, FlatU64, FlatI32)
 }
 
 struct CmpCtx<'a, 'b> {

@@ -7,6 +7,16 @@
 
 #![forbid(unsafe_code)]
 
+/// Constructs a multi-field AST/struct variant cleanly without vertical boilerplate.
+macro_rules! mk {
+    ($($p:ident)::+, $($f:ident $(: $v:expr)?),* $(,)?) => {
+        $($p)::+ { $($f $(: $v)?),* }
+    };
+    ($($p:ident)::+, $($f:ident $(: $v:expr)?);* $(;)?) => {
+        $($p)::+ { $($f $(: $v)?),* }
+    };
+}
+
 pub(crate) mod ast;
 pub(crate) mod check;
 pub(crate) mod lex;
@@ -182,6 +192,19 @@ pub struct CompiledSq {
     /// `true` iff the program inspects or mutates semantic facts/attributes (`.@`, `.&`, `with`,
     /// `same`, `facts()`, `fact()`, `attr()`, `copy_facts()`). Plain `==`/`!=` NEVER sets this!
     pub uses_facts: bool,
+    /// `true` when the lowered relational [`Self::plan`] yields a single scalar expression
+    /// (`yield r.id`) rather than an object record (`yield { value: r.value }`).
+    pub is_scalar_yield: bool,
+}
+
+impl CompiledSq {
+    /// Returns `true` when the lowered relational plan yields a single bare scalar expression
+    /// rather than an object record.
+    #[inline]
+    #[must_use]
+    pub const fn is_scalar_yield(&self) -> bool {
+        self.is_scalar_yield
+    }
 }
 
 /// Compiles a `sq` source string using default [`SqCompileOptions`].
@@ -219,11 +242,15 @@ pub fn compile_sq_with_options(
         ast::ProgramBody::Check(_) | ast::ProgramBody::ShapeOnly => SqProgramMode::Check,
     };
 
-    let plan = if mode == SqProgramMode::Query && !eff_opts.table_schemas.is_empty() {
-        lower_plan::try_lower_to_plan(&checked.program, &eff_opts.table_schemas)
-    } else {
-        None
-    };
+    let (plan, is_scalar_yield) =
+        if mode == SqProgramMode::Query && !eff_opts.table_schemas.is_empty() {
+            match lower_plan::try_lower_to_plan(&checked.program, &eff_opts.table_schemas) {
+                Some((p, scalar)) => (Some(p), scalar),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
 
     let bytecode = lower_vm::try_lower_to_vm(
         &checked.program,
@@ -239,20 +266,10 @@ pub fn compile_sq_with_options(
         warnings: checked.warnings,
         imports: checked.imports,
         uses_facts: checked.uses_facts,
+        is_scalar_yield,
     })
 }
 
 pub(crate) fn line_col(src: &str, offset: usize) -> (usize, usize) {
-    let clamped = offset.min(src.len());
-    let mut line = 1usize;
-    let mut col = 1usize;
-    for &b in &src.as_bytes()[..clamped] {
-        if b == b'\n' {
-            line += 1;
-            col = 1;
-        } else {
-            col += 1;
-        }
-    }
-    (line, col)
+    crate::model::offset_to_line_col(src.as_bytes(), offset)
 }

@@ -196,43 +196,14 @@ pub fn handle_to_scalar_checked(
 
 /// Strict RFC 8259 JSON parser converting UTF-8 JSON bytes into a [`ValueHandle`].
 /// When `src` borrows from `store`'s active chunk, attaches the parsed [`crate::model::TreeTape`]
-/// zero-copy without eagerly promoting containers into [`crate::engine::vm::ValueArena`].
+/// zero-copy using the store's warm `MemberGaps` without eagerly promoting containers.
 pub fn parse_json_strict_to_handle(
     src: &[u8],
     store: &mut VmStore<'_>,
 ) -> Result<ValueHandle, String> {
     #[cfg(feature = "fmt-json")]
     {
-        let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
-        let opts = crate::formats::json::ParseOptions {
-            max_depth: MAX_JSON_DEPTH,
-            ..crate::formats::json::ParseOptions::default()
-        };
-        let fmt_err = |e: crate::model::ParseError| {
-            let (mut line, mut col) = (1usize, 1usize);
-            for &b in &bytes[..(e.offset as usize).min(bytes.len())] {
-                if b == b'\n' {
-                    (line, col) = (line + 1, 1);
-                } else {
-                    col += 1;
-                }
-            }
-            if matches!(e.kind, crate::model::ParseErrorKind::DepthExceeded) {
-                alloc::format!("line {line}, column {col}: Exceeds the depth limit")
-            } else {
-                alloc::format!("line {line}, column {col}: {:?}", e.kind)
-            }
-        };
-        if let Some(chunk_bytes) = store.chunk_subslice(bytes) {
-            let tape =
-                crate::formats::json::build_with_options(chunk_bytes, opts).map_err(fmt_err)?;
-            let tid = store.attach_owned_tape(tape);
-            return Ok(VH::from_tree_node(tid, 0));
-        }
-        let tape = crate::formats::json::build_with_options(bytes, opts).map_err(fmt_err)?;
-        store
-            .promote_tape_node_owned(&tape, 0)
-            .map_err(String::from)
+        store.parse_json_persistent_tape(src)
     }
     #[cfg(not(feature = "fmt-json"))]
     {

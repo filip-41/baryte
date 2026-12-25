@@ -32,14 +32,16 @@ use crate::model::columnar::{
 pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY};
 pub use jq::{
     handle_to_json, handle_to_scalar, handle_to_scalar_checked, is_truthy, jq_equal,
-    parse_json_strict_to_handle, type_name_of, write_handle_json_checked,
+    parse_json_strict_to_handle, type_name_of, write_handle_json_bytes_checked,
+    write_handle_json_checked, write_handle_json_into,
 };
+pub(crate) use jq::{write_f64_json_bytes, write_i64_fast, write_json_str_bytes, write_u64_fast};
 pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
     JqSession, ModuleMetaHook, YieldStop, eval_jq_program,
 };
 pub use sq_builtins::SqHostHook;
-pub use store::VmStore;
+pub use store::{VmConstWatermark, VmStore};
 pub use value::{
     ARENA_FLAG_OLD, ARENA_FLAG_SHARED, ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal,
     FactOverlay, ValueArena, ValueHandle, ValueTag,
@@ -405,7 +407,7 @@ fn collect_node_keys(
     }
     if let jq::NodeRef::Handle(h) = node {
         if let Some((tid, _)) = h.as_tree_node()
-            && store.tape(tid).is_none()
+            && store.tape_view(tid).is_none()
         {
             return Err(EngineError::InvalidPlan(
                 "unwired TreeNode handle cannot be encoded as Variant",
@@ -466,7 +468,7 @@ fn encode_node_variant(
     }
     if let jq::NodeRef::Handle(h) = node {
         if let Some((tid, _)) = h.as_tree_node()
-            && store.tape(tid).is_none()
+            && store.tape_view(tid).is_none()
         {
             return Err(EngineError::InvalidPlan(
                 "unwired TreeNode handle cannot be encoded as Variant",
@@ -632,7 +634,7 @@ fn materialize_vm_output<'src>(
 ) -> Result<ColumnVector<'src>, EngineError> {
     for h in vals.iter_mut() {
         if let Some((tid, _)) = h.as_tree_node() {
-            if store.tape(tid).is_none() {
+            if store.tape_view(tid).is_none() {
                 return Err(EngineError::InvalidPlan(
                     "unwired TreeNode handle cannot be encoded as Variant",
                 ));

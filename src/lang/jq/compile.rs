@@ -126,6 +126,7 @@ pub(crate) fn compile_program(
     while let Some(unit) = c.pending.pop() {
         c.compile_pending(unit)?;
     }
+    strip_unused_path_pauses(&mut c.code, &mut c.funcs);
     let mut prog = JqProgram::new(c.code, c.consts, c.key_consts, EvalDialect::Jq2vl);
     (prog.funcs, prog.globals, prog.global_inits, prog.embeds) =
         (c.funcs, c.globals, c.global_inits, c.embeds);
@@ -211,7 +212,7 @@ impl Compiler {
     }
     #[inline]
     fn emit_lit(&mut self, val: SV) {
-        emit!(self; CheckPath, Pop, c(val));
+        emit!(self; Pop, c(val));
     }
 
     #[inline]
@@ -412,7 +413,74 @@ impl Compiler {
             emit!(c; e(inner), r ArrayPush(acc), p(cpc), Pop, r AccLoad(acc));
             Ok(())
         })?;
-        self.op(Op::CheckPath);
+        Ok(())
+    }
+
+    fn compile_select(&mut self, cond: &Expr) -> Result<(), JqError> {
+        if let EK::And(a, b) = &cond.kind {
+            self.compile_select(a)?;
+            return self.compile_select(b);
+        }
+        if let EK::Field {
+            target,
+            name,
+            opt: false,
+        } = &cond.kind
+            && matches!(target.kind, EK::Identity)
+        {
+            let kid = self.intern_key(name);
+            self.op_f(Op::SelectField, 0xFF, 0, kid);
+            return Ok(());
+        }
+        if let EK::Binary {
+            op:
+                bop
+                @ (JqBinOp::Eq | JqBinOp::Ne | JqBinOp::Lt | JqBinOp::Le | JqBinOp::Gt | JqBinOp::Ge),
+            lhs,
+            rhs,
+        } = &cond.kind
+        {
+            if let EK::Field {
+                target,
+                name,
+                opt: false,
+            } = &lhs.kind
+                && matches!(target.kind, EK::Identity)
+                && let Some(lit) = pure_lit_const(rhs)
+            {
+                let cid = self.intern_const(lit);
+                if let Ok(reg_a) = u16::try_from(cid) {
+                    let kid = self.intern_key(name);
+                    self.op_f(Op::SelectField, *bop as u8, reg_a, kid);
+                    return Ok(());
+                }
+            }
+            if let EK::Field {
+                target,
+                name,
+                opt: false,
+            } = &rhs.kind
+                && matches!(target.kind, EK::Identity)
+                && let Some(lit) = pure_lit_const(lhs)
+            {
+                let cid = self.intern_const(lit);
+                if let Ok(reg_a) = u16::try_from(cid) {
+                    let flipped = match *bop {
+                        JqBinOp::Lt => JqBinOp::Gt,
+                        JqBinOp::Le => JqBinOp::Ge,
+                        JqBinOp::Gt => JqBinOp::Lt,
+                        JqBinOp::Ge => JqBinOp::Le,
+                        other => other,
+                    };
+                    let kid = self.intern_key(name);
+                    self.op_f(Op::SelectField, flipped as u8, reg_a, kid);
+                    return Ok(());
+                }
+            }
+        }
+        self.op(Op::Dup);
+        self.emit_paused(|c| c.compile_expr(cond, false))?;
+        self.op(Op::Select);
         Ok(())
     }
 
@@ -426,20 +494,19 @@ impl Compiler {
             EK::Num(NumLit::Float(f)) => self.emit_lit(SV::Float64(*f)),
             EK::Num(NumLit::BigInt(s)) => {
                 let k = self.intern_key(s);
-                emit!(self; CheckPath, Pop, i PushBigInt(k));
+                emit!(self; Pop, i PushBigInt(k));
             }
             EK::Str(s) => self.emit_lit(SV::Utf8(s.clone())),
             EK::Loc => {
                 let loc = self.loc_const(expr.offset);
                 self.emit_lit(loc);
             }
-            EK::Format(fmt) => emit!(self; CheckPath, i Format(*fmt as u32)),
+            EK::Format(fmt) => emit!(self; i Format(*fmt as u32)),
             EK::Var(name) => {
                 self.op(Op::Pop);
                 self.emit_load_var(name, expr.offset)?;
             }
             EK::Interp { format, parts } => {
-                self.op(Op::CheckPath);
                 if parts.is_empty() {
                     emit!(self; Pop, c(SV::Utf8(String::new())));
                 } else {
@@ -460,39 +527,102 @@ impl Compiler {
             }
             EK::Array(None) => self.emit_lit(SV::List(Vec::new())),
             EK::Array(Some(inner)) => self.compile_array_collect(inner)?,
-            EK::Object(entries) if entries.is_empty() => emit!(self; CheckPath, Pop, ObjInit),
+            EK::Object(entries) if entries.is_empty() => emit!(self; Pop, ObjInit),
             EK::Object(entries) => {
-                self.emit_paused(|c| {
-                    c.op(Op::ObjInit);
-                    for ent in entries {
-                        match (&ent.key, &ent.value) {
-                            (ObjKey::Ident(s), _) => c.emit_const(SV::Utf8(s.clone())),
-                            (ObjKey::Loc, _) => c.emit_const(SV::Utf8(String::from("__loc__"))),
-                            (ObjKey::Var(v), None) => c.emit_const(SV::Utf8(String::from(
-                                v.rsplit("::").next().unwrap_or(v),
-                            ))),
-                            (ObjKey::Var(v), Some(_)) => c.emit_load_var(v, expr.offset)?,
-                            (ObjKey::Expr(ke), _) => emit!(c; r Pick(1), e(ke)),
+                let static_keys = (entries.len() <= u16::MAX as usize)
+                    .then(|| {
+                        entries
+                            .iter()
+                            .map(|ent| match (&ent.key, &ent.value) {
+                                (ObjKey::Ident(s), _) => Some(s.as_str()),
+                                (ObjKey::Loc, _) => Some("__loc__"),
+                                (ObjKey::Var(v), None) => Some(v.rsplit("::").next().unwrap_or(v)),
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<&str>>>()
+                    })
+                    .flatten();
+                if let Some(keys) = static_keys {
+                    let base_kid = self.key_consts.len() as u32;
+                    let mut unique = true;
+                    for (i, &k) in keys.iter().enumerate() {
+                        if unique && keys[..i].contains(&k) {
+                            unique = false;
                         }
-                        match (&ent.key, &ent.value) {
-                            (_, Some(ve)) => emit!(c; r Pick(2), e(ve)),
-                            (ObjKey::Ident(s), None) => {
-                                let k = c.intern_key(s);
-                                emit!(c; r Pick(2), i Field(k));
-                            }
-                            (ObjKey::Loc, None) => {
-                                let loc = c.loc_const(expr.offset);
-                                c.emit_const(loc);
-                            }
-                            (ObjKey::Var(v), None) => c.emit_load_var(v, expr.offset)?,
-                            (ObjKey::Expr(_), None) => emit!(c; r Pick(2), r Pick(1), Index),
-                        }
-                        c.op(Op::ObjInsert);
+                        self.key_consts.push(String::from(k));
                     }
-                    emit!(c; Swap, Pop);
-                    Ok(())
-                })?;
-                self.op(Op::CheckPath);
+                    self.emit_paused(|c| {
+                        for (idx, ent) in entries.iter().enumerate() {
+                            match (&ent.key, &ent.value) {
+                                (_, Some(ve)) => {
+                                    if let Some(lit) = pure_lit_const(ve) {
+                                        c.emit_const(lit);
+                                    } else {
+                                        if idx == 0 {
+                                            c.op(Op::Dup);
+                                        } else {
+                                            c.op_r(Op::Pick, idx as u16);
+                                        }
+                                        c.compile_expr(ve, false)?;
+                                    }
+                                }
+                                (ObjKey::Ident(s), None) => {
+                                    let k = c.intern_key(s);
+                                    if idx == 0 {
+                                        c.op(Op::Dup);
+                                    } else {
+                                        c.op_r(Op::Pick, idx as u16);
+                                    }
+                                    c.op_i(Op::Field, k);
+                                }
+                                (ObjKey::Loc, None) => {
+                                    let loc = c.loc_const(expr.offset);
+                                    c.emit_const(loc);
+                                }
+                                (ObjKey::Var(v), None) => c.emit_load_var(v, expr.offset)?,
+                                (ObjKey::Expr(_), None) => unreachable!(),
+                            }
+                        }
+                        c.op_f(
+                            Op::MakeObject,
+                            u8::from(unique),
+                            entries.len() as u16,
+                            base_kid,
+                        );
+                        Ok(())
+                    })?;
+                } else {
+                    self.emit_paused(|c| {
+                        c.op(Op::ObjInit);
+                        for ent in entries {
+                            match (&ent.key, &ent.value) {
+                                (ObjKey::Ident(s), _) => c.emit_const(SV::Utf8(s.clone())),
+                                (ObjKey::Loc, _) => c.emit_const(SV::Utf8(String::from("__loc__"))),
+                                (ObjKey::Var(v), None) => c.emit_const(SV::Utf8(String::from(
+                                    v.rsplit("::").next().unwrap_or(v),
+                                ))),
+                                (ObjKey::Var(v), Some(_)) => c.emit_load_var(v, expr.offset)?,
+                                (ObjKey::Expr(ke), _) => emit!(c; r Pick(1), e(ke)),
+                            }
+                            match (&ent.key, &ent.value) {
+                                (_, Some(ve)) => emit!(c; r Pick(2), e(ve)),
+                                (ObjKey::Ident(s), None) => {
+                                    let k = c.intern_key(s);
+                                    emit!(c; r Pick(2), i Field(k));
+                                }
+                                (ObjKey::Loc, None) => {
+                                    let loc = c.loc_const(expr.offset);
+                                    c.emit_const(loc);
+                                }
+                                (ObjKey::Var(v), None) => c.emit_load_var(v, expr.offset)?,
+                                (ObjKey::Expr(_), None) => emit!(c; r Pick(2), r Pick(1), Index),
+                            }
+                            c.op(Op::ObjInsert);
+                        }
+                        emit!(c; Swap, Pop);
+                        Ok(())
+                    })?;
+                }
             }
             EK::Field { .. } => {
                 let (mut chain, mut cur) = (Vec::new(), expr);
@@ -598,9 +728,15 @@ impl Compiler {
             EK::And(a, b) => self.compile_short_circuit(a, b, true)?,
             EK::Or(a, b) => self.compile_short_circuit(a, b, false)?,
             EK::Binary { op, lhs, rhs } => {
-                emit!(self; CheckPath, Dup, e(rhs), Swap, e(lhs), Swap, f BinOp(*op as u8, 0, 0))
+                if let Some(rv) = pure_lit_const(rhs) {
+                    emit!(self; e(lhs), c(rv), f BinOp(*op as u8, 0, 0));
+                } else if let Some(lv) = pure_lit_const(lhs) {
+                    emit!(self; e(rhs), c(lv), Swap, f BinOp(*op as u8, 0, 0));
+                } else {
+                    emit!(self; Dup, e(rhs), Swap, e(lhs), Swap, f BinOp(*op as u8, 0, 0));
+                }
             }
-            EK::Neg(inner) => emit!(self; CheckPath, e(inner), Neg),
+            EK::Neg(inner) => emit!(self; e(inner), Neg),
             EK::Update { op, lhs, rhs } => self.compile_update(*op, lhs, rhs, expr.offset)?,
             EK::If { branches, else_br } => {
                 let mut ends = Vec::with_capacity(branches.len());
@@ -645,7 +781,7 @@ impl Compiler {
                 {
                     let code = (*bop as i64) | (i64::from(*iopt) << 8);
                     let is = self.alloc_local();
-                    emit!(self; CheckPath, Dup, r StoreLocal(is), c(SV::Int64(code)));
+                    emit!(self; Dup, r StoreLocal(is), c(SV::Int64(code)));
                     self.emit_key_spec(&path);
                     emit!(self; r LoadLocal(is), e(init));
                     self.emit_builtin("_reduce_field_op", 3);
@@ -740,7 +876,7 @@ impl Compiler {
                     && let Some(path) = extract_field_path(&args[0], None)
                     && let Some(k) = match_top_k_slice(stages[i + 1])
                 {
-                    emit!(self; CheckPath, c(SV::Int64(k)));
+                    emit!(self; c(SV::Int64(k)));
                     self.emit_key_spec(&path);
                     self.emit_builtin("_sort_field", 2);
                     i += 2;
@@ -752,7 +888,6 @@ impl Compiler {
                     && let Some(path) = extract_field_path(&args[0], None)
                     && matches!(&stages[i + 1].kind, EK::Call { name: n2, args: a2 } if n2 == "add" && a2.is_empty())
                 {
-                    self.op(Op::CheckPath);
                     self.emit_key_spec(&path);
                     self.emit_builtin("_map_field_add", 1);
                     i += 2;
@@ -955,6 +1090,9 @@ impl Compiler {
                       f AccStep(ACC_STEP_BACKTRACK, acc, 0), p(cpc), Pop, r AccLoad(acc));
             }
             UpdateOp::Modify => {
+                if let Some(steps) = extract_static_lens(lhs) {
+                    return self.emit_paused(|c| c.compile_modify_lens(&steps, rhs));
+                }
                 let (va, da) = (self.alloc_acc(), self.alloc_acc());
                 let (ps, ls, ns) = (self.alloc_local(), self.alloc_local(), self.alloc_local());
                 emit!(self; Dup, r AccInit(va), c(SV::List(Vec::new())), r AccInit(da));
@@ -1054,22 +1192,20 @@ impl Compiler {
         }
         match (name, arity) {
             ("empty", 0) => ret!(emit!(self; Pop, Empty)),
-            ("not", 0) => ret!(emit!(self; CheckPath, Not)),
+            ("not", 0) => ret!(self.op(Op::Not)),
             ("error", 0) => ret!(self.op(Op::Throw)),
             ("error", 1) => ret!(emit!(self; e(&args[0]), Throw)),
             ("halt", 0) => ret!(self.op(Op::Halt)),
             ("halt_error", 1) => ret!(emit!(self; Dup, e(&args[0]), f Halt(HALT_WITH_VALUE, 0, 0))),
             ("path", 1) => ret!(emit!(self; PathBegin, e(&args[0]), PathEnd)),
-            ("select", 1) => {
-                ret!(self.op(Op::Dup); self.emit_paused(|c| c.compile_expr(&args[0], false))?; self.op(Op::Select))
-            }
+            ("select", 1) => return self.compile_select(&args[0]),
             ("getpath", 1) => {
                 ret!(self.op(Op::Dup); self.emit_paused(|c| c.compile_expr(&args[0], false))?; self.op(Op::GetPath))
             }
-            ("delpaths", 1) => ret!(emit!(self; CheckPath, Dup, e(&args[0]), DelPaths)),
+            ("delpaths", 1) => ret!(emit!(self; Dup, e(&args[0]), DelPaths)),
             ("setpath", 2) => ret!(
                 let s = self.alloc_local();
-                emit!(self; CheckPath, Dup, r StoreLocal(s), r LoadLocal(s), e(&args[1]), r LoadLocal(s), e(&args[0]), Swap, SetPath)
+                emit!(self; Dup, r StoreLocal(s), r LoadLocal(s), e(&args[1]), r LoadLocal(s), e(&args[0]), Swap, SetPath)
             ),
             ("map", 1) => {
                 let ip = Expr::new(
@@ -1096,7 +1232,6 @@ impl Compiler {
                         _ => ("_minmax_field", Some(SV::Bool(name == "max_by"))),
                     };
                     let ar = 1 + u16::from(extra.is_some());
-                    self.op(Op::CheckPath);
                     if let Some(c) = extra {
                         self.emit_const(c);
                     }
@@ -1133,6 +1268,48 @@ impl Compiler {
         ))
     }
 
+    fn compile_modify_lens(&mut self, steps: &[StaticLensStep], rhs: &Expr) -> Result<(), JqError> {
+        let mut iter_pcs: Vec<Option<(usize, usize)>> = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step {
+                StaticLensStep::Field(name) => {
+                    let k = self.intern_key(name);
+                    self.op_f(Op::ModifyLens, 0, 0, k);
+                    iter_pcs.push(None);
+                }
+                StaticLensStep::Index(i) => {
+                    let cid = self.intern_const(SV::Int64(*i));
+                    self.op_f(Op::ModifyLens, 1, 0, cid);
+                    iter_pcs.push(None);
+                }
+                StaticLensStep::Iter => {
+                    let enter_pc = self.op_f(Op::ModifyLens, 2, 0, 0);
+                    let loop_pc = self.code.len();
+                    iter_pcs.push(Some((enter_pc, loop_pc)));
+                }
+            }
+        }
+        let arm_pc = self.op_f(Op::ModifyLens, 3, 0, 0);
+        self.compile_expr(rhs, false)?;
+        self.op_f(Op::ModifyLens, 4, 0, 0);
+        let skip_empty = self.op(Op::Jump);
+        self.patch(arm_pc);
+        self.op_f(Op::ModifyLens, 5, 0, 0);
+        self.patch(skip_empty);
+        for item in iter_pcs.into_iter().rev() {
+            match item {
+                Some((enter_pc, loop_pc)) => {
+                    self.op_f(Op::ModifyLens, 6, 0, loop_pc as u32);
+                    self.patch(enter_pc);
+                }
+                None => {
+                    self.op_f(Op::ModifyLens, 6, 0, 0);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn emit_call_def(
         &mut self,
         fid: u32,
@@ -1157,6 +1334,109 @@ impl Compiler {
             fid,
         );
         Ok(())
+    }
+}
+
+enum StaticLensStep {
+    Field(String),
+    Index(i64),
+    Iter,
+}
+
+fn push_static_lens(expr: &Expr, rev: &mut Vec<StaticLensStep>, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match &expr.kind {
+        EK::Identity => true,
+        EK::Field {
+            target,
+            name,
+            opt: false,
+        } => {
+            rev.push(StaticLensStep::Field(name.clone()));
+            push_static_lens(target, rev, depth + 1)
+        }
+        EK::Index {
+            target,
+            index,
+            opt: false,
+        } => {
+            if let EK::Num(NumLit::Int(i)) = index.kind {
+                rev.push(StaticLensStep::Index(i));
+                push_static_lens(target, rev, depth + 1)
+            } else {
+                false
+            }
+        }
+        EK::Iter { target, opt: false } => {
+            rev.push(StaticLensStep::Iter);
+            push_static_lens(target, rev, depth + 1)
+        }
+        EK::Pipe(a, b) => {
+            push_static_lens(b, rev, depth + 1) && push_static_lens(a, rev, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn extract_static_lens(expr: &Expr) -> Option<Vec<StaticLensStep>> {
+    let mut rev = Vec::new();
+    if !push_static_lens(expr, &mut rev, 0) || rev.is_empty() || rev.len() > 64 {
+        return None;
+    }
+    rev.reverse();
+    Some(rev)
+}
+
+fn strip_unused_path_pauses(code: &mut Vec<Instr>, funcs: &mut [JqFuncMeta]) {
+    if code.iter().any(|i| i.op == Op::PathBegin && i.flags == 0)
+        || !code.iter().any(|i| i.op == Op::PathBegin && i.flags != 0)
+    {
+        return;
+    }
+    let mut remap = Vec::with_capacity(code.len() + 1);
+    let mut new_pc = 0u32;
+    for ins in code.iter() {
+        remap.push(new_pc);
+        if !(ins.op == Op::PathBegin && ins.flags != 0) {
+            new_pc += 1;
+        }
+    }
+    remap.push(new_pc);
+    code.retain(|ins| !(ins.op == Op::PathBegin && ins.flags != 0));
+    for ins in code.iter_mut() {
+        let is_pc = matches!(
+            ins.op,
+            Op::Comma
+                | Op::Jump
+                | Op::JumpIfFalse
+                | Op::JumpIfTrue
+                | Op::JumpIfAbsent
+                | Op::TryBegin
+                | Op::Label
+        ) || (ins.op == Op::ModifyLens
+            && (matches!(ins.flags, 2 | 3) || (ins.flags == 6 && ins.imm32 != 0)));
+        if is_pc && let Some(&mapped) = remap.get(ins.imm32 as usize) {
+            ins.imm32 = mapped;
+        }
+    }
+    for f in funcs.iter_mut() {
+        if let Some(&mapped) = remap.get(f.entry_pc as usize) {
+            f.entry_pc = mapped;
+        }
+    }
+}
+
+#[inline]
+fn pure_lit_const(expr: &Expr) -> Option<SV> {
+    match &expr.kind {
+        EK::Null => Some(SV::Null),
+        EK::Bool(b) => Some(SV::Bool(*b)),
+        EK::Num(NumLit::Int(n)) => Some(SV::Int64(*n)),
+        EK::Num(NumLit::Float(f)) => Some(SV::Float64(*f)),
+        EK::Str(s) => Some(SV::Utf8(s.clone())),
+        _ => None,
     }
 }
 

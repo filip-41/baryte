@@ -62,6 +62,7 @@ pub use crate::model::columnar::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
 };
 pub use common::ParseOptions;
+pub(crate) use gaps::MemberGaps;
 pub use ndjson::{
     DEFAULT_STREAM_CHUNK_SIZE, Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamStats,
     StreamVisitor, process_stream, validate_stream,
@@ -74,6 +75,7 @@ pub use parallel::{
     build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk,
     validate_parallel_with_tier_chunk_and_wave,
 };
+pub(crate) use parser::parse_with_gaps;
 pub use parser::{
     build, build_with_options, parse, parse_with_options, validate, validate_with_options,
 };

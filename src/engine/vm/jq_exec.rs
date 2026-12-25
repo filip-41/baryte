@@ -22,8 +22,7 @@ use crate::model::NodeKind;
 
 use super::exec::{
     DEFAULT_MAX_STEPS, STACK_EMPTY, iter_handle_elem, lookup_field_bytes, mix_prov_bytes,
-    mix_prov_i64, promote_tree_object_shallow, promote_variant_object, tree_field_node,
-    unbox_primitive,
+    mix_prov_i64, promote_tree_object_shallow, promote_variant_object, unbox_primitive,
 };
 use super::jq::{
     BuiltinEnv, BuiltinOutcome, EvalLimits, MAX_BUILTIN_WORK, apply_with_facts, array_elements,
@@ -32,12 +31,16 @@ use super::jq::{
     eval_setpath, format_json_short, is_truthy, promote_container, type_name_of,
 };
 use super::jq_math::handle_as_f64;
-use super::store::{VmStore, tree_object_len_and_dups};
-use super::value::{BigIntVal, ValueHandle as VH, ValueHandle, ValueTag as VT};
+use super::store::{LINE_TAPE_ID, VmConstWatermark, VmStore};
+use super::value::{
+    ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueHandle, ValueTag as VT,
+};
 
-const CANCEL_POLL_MASK: u64 = 255;
 const BUDGET_ALLOC_INTERVAL: u32 = 256;
 const MAX_ACC_HEAP: usize = 65_536;
+const LENS_WRITTEN: u8 = 0;
+const LENS_DELETED: u8 = 1;
+const LENS_NOOP: u8 = 2;
 
 /// Result of stepping a resumable [`JqSession`] up to `max_yield` outputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -244,6 +247,7 @@ struct PathMark {
 enum ForkKind {
     Comma(usize, VH, u32),
     Iter(usize, VH, u32, u32, u32),
+    TreeArrIter(usize, u32, u32, u32),
     RangeInt(usize, i64, i64, i64),
     RangeVal(Box<(usize, VH, VH, VH, bool)>),
     Try(usize, bool, bool, bool),
@@ -251,6 +255,37 @@ enum ForkKind {
     Label(u64, usize),
     Inputs(usize),
     EmbedStream(Box<(usize, Vec<VH>, usize)>),
+    LensEmpty(usize),
+}
+
+enum LensIterSrc {
+    Tree { tid: u32, cur: u32, end: u32 },
+    Arena { slot: u32, idx: usize, len: usize },
+    Vec { elems: Vec<VH>, idx: usize },
+}
+
+enum LensFrame {
+    Field {
+        container: VH,
+        key_id: u32,
+        was_present: bool,
+        is_null: bool,
+    },
+    Index {
+        container: VH,
+        raw_idx: i64,
+        resolved_u: Option<usize>,
+        is_null: bool,
+    },
+    IterArr {
+        src: LensIterSrc,
+        out: Vec<VH>,
+    },
+    IterObj {
+        pairs: Vec<(VH, VH)>,
+        idx: usize,
+        out: Vec<(VH, VH)>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -261,6 +296,8 @@ struct ForkSnap {
     path: (u32, u32, u32),
     paused: (u32, u32),
     cls_len: u32,
+    lens_len: u32,
+    suppress_err_depth: u32,
     path_cur: Option<(VH, u32)>,
 }
 
@@ -293,6 +330,8 @@ struct RowState {
     next_prov: u32,
     steps: u64,
     input_cursor: usize,
+    suppress_err_depth: u32,
+    lens_status: u8,
     vals: Vec<(VH, u32, u32)>,
     envs: Vec<EnvFrame>,
     calls: Vec<CallNode>,
@@ -302,6 +341,7 @@ struct RowState {
     path_marks: Vec<PathMark>,
     paused_nodes: Vec<(u32, VH, u32, u32)>,
     closure_args: Vec<ClosureVal>,
+    lens_stack: Vec<LensFrame>,
 }
 
 impl Default for RowState {
@@ -320,6 +360,8 @@ impl Default for RowState {
             next_prov: 2,
             steps: 0,
             input_cursor: 0,
+            suppress_err_depth: 0,
+            lens_status: LENS_WRITTEN,
             vals: Vec::new(),
             envs: Vec::new(),
             calls: Vec::new(),
@@ -329,6 +371,7 @@ impl Default for RowState {
             path_marks: Vec::new(),
             paused_nodes: Vec::new(),
             closure_args: Vec::new(),
+            lens_stack: Vec::new(),
         }
     }
 }
@@ -337,7 +380,10 @@ impl Default for RowState {
 pub struct JqSession<'a> {
     program: CowProgram<'a>,
     consts: Vec<VH>,
+    key_handles: Vec<VH>,
     globals: Vec<VH>,
+    uses_globals: bool,
+    uses_path: bool,
     inited: u8,
     st: RowState,
     uuid_counter: u64,
@@ -372,7 +418,10 @@ impl<'a> JqSession<'a> {
         Self {
             program,
             consts: Vec::new(),
+            key_handles: Vec::new(),
             globals: Vec::new(),
+            uses_globals: false,
+            uses_path: false,
             inited: 0,
             st: RowState::default(),
             uuid_counter: 0,
@@ -388,15 +437,34 @@ impl<'a> JqSession<'a> {
         if (self.inited & 1) == 0 {
             let p = self.program.as_ref();
             self.consts = p.consts.iter().map(|c| store.from_scalar(c)).collect();
+            self.key_handles = p
+                .key_consts
+                .iter()
+                .map(|k| store.alloc_owned_str(k.as_bytes()))
+                .collect();
             self.globals.resize(p.globals.len(), VH::NULL);
+            self.uses_globals =
+                !p.globals.is_empty() && p.code.iter().any(|ins| ins.op == Op::LoadGlobal);
+            self.uses_path = p
+                .code
+                .iter()
+                .any(|ins| ins.op == Op::PathBegin && ins.flags == 0);
             self.inited |= 1;
         }
+    }
+
+    /// Interns program constants/keys into `store` once and returns a [`VmConstWatermark`] for
+    /// zero-alloc per-row NDJSON execution via [`VmStore::reset_row_keeping_consts`].
+    #[inline]
+    pub fn prepare(&mut self, store: &mut VmStore<'_>) -> VmConstWatermark {
+        self.init_consts(store);
+        store.const_watermark()
     }
 
     pub(crate) fn clear_row_state(&mut self) {
         let s = &mut self.st;
         s.vals.clear();
-        s.envs.clear();
+        s.envs.truncate(1);
         s.calls.clear();
         s.acc_heap.clear();
         s.forks.clear();
@@ -404,6 +472,7 @@ impl<'a> JqSession<'a> {
         s.path_marks.clear();
         s.paused_nodes.clear();
         s.closure_args.clear();
+        s.lens_stack.clear();
         (s.pc, s.backtracking, s.val_top, s.val_depth, s.cur_env) = (0, false, STACK_EMPTY, 0, 0);
         (s.call_top, s.path_mark_top, s.paused_top) = (STACK_EMPTY, STACK_EMPTY, STACK_EMPTY);
         (
@@ -412,28 +481,56 @@ impl<'a> JqSession<'a> {
             s.next_prov,
             s.steps,
             s.input_cursor,
-        ) = (0, 0, 2, 0, 0);
+            s.suppress_err_depth,
+            s.lens_status,
+        ) = (0, 0, 2, 0, 0, 0, LENS_WRITTEN);
     }
 
+    #[inline]
     pub(crate) fn reset_for_row(&mut self, store: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) {
         self.init_consts(store);
-        let prog = self.program.clone();
-        let p = prog.as_ref();
-        if !p.globals.is_empty() {
-            sync_globals(p, &mut self.globals, store, hooks, (self.inited & 2) == 0);
+        if self.uses_globals {
+            let prog = self.program.clone();
+            sync_globals(
+                prog.as_ref(),
+                &mut self.globals,
+                store,
+                hooks,
+                (self.inited & 2) == 0,
+            );
         }
         self.inited |= 2;
         self.clear_row_state();
-        self.st
-            .acc_heap
-            .resize(p.entry_accs as usize, (VH::NULL, 0));
-        self.st.envs.push(EnvFrame {
-            parent: STACK_EMPTY,
-            locals: vec![VH::NULL; p.entry_locals as usize],
-            local_provs: vec![0; p.entry_locals as usize],
-            closures: Vec::new(),
-            acc_base: 0,
-        });
+        let (entry_accs, entry_locals) = {
+            let p = self.program.as_ref();
+            (p.entry_accs as usize, p.entry_locals as usize)
+        };
+        if entry_accs > 0 {
+            self.st.acc_heap.resize(entry_accs, (VH::NULL, 0));
+        }
+        if let Some(root) = self.st.envs.first_mut() {
+            root.parent = STACK_EMPTY;
+            root.acc_base = 0;
+            if !root.closures.is_empty() {
+                root.closures.clear();
+            }
+            if root.locals.len() != entry_locals {
+                root.locals.resize(entry_locals, VH::NULL);
+                root.local_provs.resize(entry_locals, 0);
+            }
+            if entry_locals > 0 {
+                root.locals.fill(VH::NULL);
+                root.local_provs.fill(0);
+            }
+        } else {
+            self.st.envs.push(EnvFrame {
+                parent: STACK_EMPTY,
+                locals: vec![VH::NULL; entry_locals],
+                local_provs: vec![0; entry_locals],
+                closures: Vec::new(),
+                acc_base: 0,
+            });
+        }
     }
 
     #[inline]
@@ -444,6 +541,7 @@ impl<'a> JqSession<'a> {
     /// Visits cached constant and global [`ValueHandle`] roots (for cross-row compaction).
     pub fn visit_cached_roots(&mut self, mut visit: impl FnMut(&mut ValueHandle)) {
         self.consts.iter_mut().for_each(&mut visit);
+        self.key_handles.iter_mut().for_each(&mut visit);
         self.globals.iter_mut().for_each(&mut visit);
     }
 
@@ -458,6 +556,35 @@ impl<'a> JqSession<'a> {
             .for_each(|e| e.locals.iter_mut().for_each(&mut visit));
         s.path_marks.iter_mut().for_each(|m| visit(&mut m.cur_val));
         s.paused_nodes.iter_mut().for_each(|(_, v, _, _)| visit(v));
+        for lf in &mut s.lens_stack {
+            match lf {
+                LensFrame::Field { container, .. } | LensFrame::Index { container, .. } => {
+                    visit(container)
+                }
+                LensFrame::IterArr { src, out } => {
+                    out.iter_mut().for_each(&mut visit);
+                    match src {
+                        LensIterSrc::Arena { slot, .. } => {
+                            let mut h = VH::from_arena_array(*slot);
+                            visit(&mut h);
+                            if let Some(ns) = h.arena_slot() {
+                                *slot = ns;
+                            }
+                        }
+                        LensIterSrc::Vec { elems, .. } => {
+                            elems.iter_mut().for_each(&mut visit);
+                        }
+                        LensIterSrc::Tree { .. } => {}
+                    }
+                }
+                LensFrame::IterObj { pairs, out, .. } => {
+                    for (k, v) in pairs.iter_mut().chain(out.iter_mut()) {
+                        visit(k);
+                        visit(v);
+                    }
+                }
+            }
+        }
         for (kind, snap) in &mut s.forks {
             if let Some((ref mut cv, _)) = snap.path_cur {
                 visit(cv);
@@ -472,6 +599,34 @@ impl<'a> JqSession<'a> {
                 ForkKind::EmbedStream(es) => es.1.iter_mut().for_each(&mut visit),
                 _ => {}
             }
+        }
+    }
+
+    /// Evaluates one input value in this session, appending yielded handles directly into the
+    /// caller-reused `outputs` buffer (zero per-row `Vec` allocation).
+    pub fn eval_row_into(
+        &mut self,
+        mut input: ValueHandle,
+        store: &mut VmStore<'_>,
+        cfg: JqRunConfig,
+        hooks: &mut JqRuntimeHooks<'_>,
+        outputs: &mut Vec<ValueHandle>,
+    ) -> Result<(), JqEvalError> {
+        outputs.clear();
+        self.reset_for_row(store, hooks);
+        match self.step_row(
+            &mut input,
+            outputs,
+            usize::MAX,
+            store,
+            cfg,
+            hooks,
+            None,
+            &mut [],
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) if matches!(err.kind, JqEvalErrorKind::Halt(0)) => Ok(()),
+            Err(err) => Err(err),
         }
     }
 
@@ -684,14 +839,17 @@ impl JqVm<'_, '_, '_, '_, '_> {
         self.s.st.path_mark_top != STACK_EMPTY
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_prov(&mut self) -> u32 {
+        if !self.s.uses_path {
+            return 0;
+        }
         let p = self.s.st.next_prov;
         self.s.st.next_prov = p.wrapping_add(1).max(2);
         p
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_val_prov(&mut self, v: VH, prov: u32) -> Result<(), JqEvalError> {
         let s = &mut self.s.st;
         if s.val_depth as usize >= self.cfg.max_stack_depth {
@@ -706,13 +864,13 @@ impl JqVm<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn push_val(&mut self, v: VH) -> Result<(), JqEvalError> {
         let p = self.next_prov();
         self.push_val_prov(v, p)
     }
 
-    #[inline]
+    #[inline(always)]
     fn pop_val_prov(&mut self) -> (VH, u32) {
         let s = &mut self.s.st;
         let idx = s.val_top;
@@ -727,12 +885,12 @@ impl JqVm<'_, '_, '_, '_, '_> {
         (v, prov)
     }
 
-    #[inline]
+    #[inline(always)]
     fn pop_val(&mut self) -> VH {
         self.pop_val_prov().0
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek_val_prov(&self, below: usize) -> (VH, u32) {
         let mut cur = self.s.st.val_top;
         for _ in 0..below {
@@ -775,26 +933,42 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 ),
                 paused: (s.paused_top, s.paused_nodes.len() as u32),
                 cls_len: s.closure_args.len() as u32,
+                lens_len: s.lens_stack.len() as u32,
+                suppress_err_depth: s.suppress_err_depth,
                 path_cur,
             },
         ));
         Ok(())
     }
 
-    #[inline]
+    #[inline(always)]
     fn restore_snap(s: &mut RowState, f: ForkSnap) {
         s.vals.truncate(f.val.2 as usize);
         (s.val_top, s.val_depth, s.call_top, s.cur_env) = (f.val.0, f.val.1, f.call.0, f.env.0);
-        s.closure_args.truncate(f.cls_len as usize);
-        s.path_tape.truncate(f.path.0 as usize);
-        s.path_marks.truncate(f.path.2 as usize);
-        s.path_mark_top = f.path.1;
-        if let Some((cv, cp)) = f.path_cur {
-            let m = &mut s.path_marks[f.path.1 as usize];
-            (m.cur_val, m.cur_prov) = (cv, cp);
+        s.suppress_err_depth = f.suppress_err_depth;
+        if s.closure_args.len() > f.cls_len as usize {
+            s.closure_args.truncate(f.cls_len as usize);
         }
-        s.paused_nodes.truncate(f.paused.1 as usize);
-        s.paused_top = f.paused.0;
+        if s.lens_stack.len() > f.lens_len as usize {
+            s.lens_stack.truncate(f.lens_len as usize);
+        }
+        if s.path_mark_top != f.path.1
+            || s.path_tape.len() != f.path.0 as usize
+            || s.path_marks.len() != f.path.2 as usize
+            || f.path_cur.is_some()
+        {
+            s.path_tape.truncate(f.path.0 as usize);
+            s.path_marks.truncate(f.path.2 as usize);
+            s.path_mark_top = f.path.1;
+            if let Some((cv, cp)) = f.path_cur {
+                let m = &mut s.path_marks[f.path.1 as usize];
+                (m.cur_val, m.cur_prov) = (cv, cp);
+            }
+        }
+        if s.paused_top != f.paused.0 || s.paused_nodes.len() != f.paused.1 as usize {
+            s.paused_nodes.truncate(f.paused.1 as usize);
+            s.paused_top = f.paused.0;
+        }
     }
 
     #[inline]
@@ -891,6 +1065,18 @@ impl JqVm<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    #[inline]
+    fn rearm_tries(forks: &mut [(ForkKind, ForkSnap)], disarmed: &[usize]) {
+        let len = forks.len();
+        for &ti in disarmed {
+            if let Some((ForkKind::Try(_, _, _, a), _)) =
+                (ti < len).then(|| forks.get_mut(ti)).flatten()
+            {
+                *a = true;
+            }
+        }
+    }
+
     fn throw_value(&mut self, err_val: VH) -> Result<usize, JqEvalError> {
         let break_lid = extract_jq_label_id(err_val, self.store);
         let mut disarmed = Vec::new();
@@ -907,14 +1093,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 _ => None,
             };
             if let Some((npc, catch)) = hit {
-                let len = self.s.st.forks.len();
-                for ti in disarmed {
-                    if let Some((ForkKind::Try(_, _, _, a), _)) =
-                        (ti < len).then(|| self.s.st.forks.get_mut(ti)).flatten()
-                    {
-                        *a = true;
-                    }
-                }
+                Self::rearm_tries(&mut self.s.st.forks, &disarmed);
                 Self::restore_snap(&mut self.s.st, snap);
                 if let Some(opt_sup) = catch {
                     if !opt_sup {
@@ -948,16 +1127,69 @@ impl JqVm<'_, '_, '_, '_, '_> {
         )
     }
 
+    #[inline(always)]
+    fn is_error_suppressed(&self) -> bool {
+        if self.s.st.suppress_err_depth == 0 {
+            return false;
+        }
+        for (kind, _) in self.s.st.forks.iter().rev() {
+            if let &ForkKind::Try(_, opt_sup, alt, true) = kind {
+                return opt_sup || alt;
+            }
+        }
+        false
+    }
+
+    /// Zero-alloc unwind to the innermost armed silent `?`/`try` or `?//` handler.
+    #[inline]
+    fn throw_suppressed(&mut self) -> Result<usize, JqEvalError> {
+        let mut disarmed_inline = [0usize; 8];
+        let mut disarmed_len = 0usize;
+        let mut disarmed_ovf = Vec::new();
+        while let Some((kind, snap)) = self.s.st.forks.pop() {
+            match kind {
+                ForkKind::TryDisarm(ti) => {
+                    if disarmed_len < disarmed_inline.len() {
+                        disarmed_inline[disarmed_len] = ti;
+                        disarmed_len += 1;
+                    } else {
+                        disarmed_ovf.push(ti);
+                    }
+                }
+                ForkKind::Try(handler_pc, opt_sup, _, true) => {
+                    Self::rearm_tries(&mut self.s.st.forks, &disarmed_inline[..disarmed_len]);
+                    if !disarmed_ovf.is_empty() {
+                        Self::rearm_tries(&mut self.s.st.forks, &disarmed_ovf);
+                    }
+                    Self::restore_snap(&mut self.s.st, snap);
+                    if !opt_sup {
+                        let _ = self.pop_val();
+                    }
+                    self.push_val_prov(VH::NULL, 0)?;
+                    return Ok(handler_pc);
+                }
+                _ => {}
+            }
+        }
+        Err(eval_err(JqEvalErrorKind::Runtime, "runtime error"))
+    }
+
     #[inline]
     fn throw_or_cancel(&mut self, msg: String) -> Result<usize, JqEvalError> {
         if let Some(err) = classify_limit_error(&msg, self.hooks.cancel) {
             return Err(err);
+        }
+        if self.is_error_suppressed() {
+            return self.throw_suppressed();
         }
         self.throw_msg(msg)
     }
 
     #[inline]
     fn throw_msg(&mut self, msg: String) -> Result<usize, JqEvalError> {
+        if self.is_error_suppressed() {
+            return self.throw_suppressed();
+        }
         let h = self.store.alloc_owned_str(msg.as_bytes());
         self.throw_value(h)
     }
@@ -1059,7 +1291,115 @@ impl JqVm<'_, '_, '_, '_, '_> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn step_tree_elem(&mut self, tid: u32, cur: u32, end: u32) -> Option<(u32, VH)> {
+        let fast = self.store.tape_view(tid).and_then(|tv| {
+            let node = *tv.nodes.get(cur as usize).filter(|_| cur < end)?;
+            let nxt = cur.saturating_add(if node.is_container() {
+                node.n().max(1)
+            } else {
+                1
+            });
+            let h = if node.is_container() {
+                Some(VH::from_tree_node(tid, cur))
+            } else {
+                tv.decode_scalar_inline(node)
+            };
+            Some((nxt, h))
+        })?;
+        Some((
+            fast.0,
+            fast.1
+                .unwrap_or_else(|| self.store.tree_node_to_handle(tid, cur)),
+        ))
+    }
+
+    #[inline(always)]
+    fn lookup_obj_field_fast(
+        &mut self,
+        target: VH,
+        kb: &[u8],
+        missing: VH,
+        sq_mode: bool,
+    ) -> Option<VH> {
+        if let Some((tid, nidx)) = target.as_tree_node() {
+            let res = if let Some(tv) = self.store.tape_view(tid) {
+                match tv.nodes.get(nidx as usize).and_then(|n| n.kind()) {
+                    Some(NodeKind::Object) => match tv.field_node(nidx, kb) {
+                        None => return Some(missing),
+                        Some(vi) if sq_mode => return Some(VH::from_tree_node(tid, vi)),
+                        Some(vi) => {
+                            let vn = tv.nodes[vi as usize];
+                            if vn.is_container() {
+                                return Some(VH::from_tree_node(tid, vi));
+                            }
+                            if let Some(h) = tv.decode_scalar_inline(vn) {
+                                return Some(h);
+                            }
+                            Ok(vi)
+                        }
+                    },
+                    Some(NodeKind::Document | NodeKind::Element) => Err(true),
+                    Some(NodeKind::Null) | None => return Some(missing),
+                    _ => return None,
+                }
+            } else {
+                return Some(missing);
+            };
+            return match res {
+                Ok(vi) => Some(self.store.tree_node_to_handle(tid, vi)),
+                Err(_) => {
+                    let real_tid = if tid == LINE_TAPE_ID {
+                        self.store.materialize_line_tape().unwrap_or(tid)
+                    } else {
+                        tid
+                    };
+                    super::sq_builtins::tree_markup_field(real_tid, nidx, kb, missing, self.store)
+                }
+            };
+        }
+        if target.tag() == VT::ArenaObj {
+            return Some(
+                self.store
+                    .get_object_field(target.arena_slot().unwrap(), kb)
+                    .unwrap_or(missing),
+            );
+        }
+        let tu = unbox_primitive(target, self.store);
+        match type_name_of(tu, self.store) {
+            "null" | "absent" => Some(missing),
+            "object" => Some(lookup_field_bytes(tu, kb, self.store).unwrap_or(missing)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn array_slot_len(&self, slot: u32) -> usize {
+        match self.store.arena.slot(slot).map(|s| &s.kind) {
+            Some(ASK::Array(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
     fn backtrack_step(&mut self) -> Result<Option<(usize, bool)>, JqEvalError> {
+        if let Some(&(ForkKind::TreeArrIter(ipc, tid, cur, end), snap)) = self.s.st.forks.last() {
+            Self::restore_snap(&mut self.s.st, snap);
+            if let Some((nxt, elem)) = self.step_tree_elem(tid, cur, end) {
+                if nxt < end {
+                    if let ForkKind::TreeArrIter(_, _, ref mut c, _) =
+                        self.s.st.forks.last_mut().unwrap().0
+                    {
+                        *c = nxt;
+                    }
+                } else {
+                    self.s.st.forks.pop();
+                }
+                self.push_val_prov(elem, 0)?;
+                return Ok(Some((ipc + 1, false)));
+            }
+            self.s.st.forks.pop();
+            return Ok(Some((0, true)));
+        }
         if let Some((ForkKind::Iter(ipc, cont, cont_prov, nidx, cur), snap)) =
             self.s.st.forks.last().map(|(k, s)| (k, *s))
         {
@@ -1169,12 +1509,18 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     return Ok(Some((epc + 1, false)));
                 }
             }
-            ForkKind::Iter(..) | ForkKind::RangeInt(..) => unreachable!(),
+            ForkKind::LensEmpty(epc) => {
+                Self::restore_snap(&mut self.s.st, snap);
+                return Ok(Some((epc, false)));
+            }
+            ForkKind::Iter(..) | ForkKind::TreeArrIter(..) | ForkKind::RangeInt(..) => {
+                unreachable!()
+            }
         }
         Ok(Some((0, true)))
     }
 
-    #[inline]
+    #[inline(always)]
     fn exec_field(
         &mut self,
         imm32: u32,
@@ -1187,73 +1533,526 @@ impl JqVm<'_, '_, '_, '_, '_> {
             .key_consts
             .get(imm32 as usize)
             .map_or(&b""[..], String::as_bytes);
-        if !self.check_path_target(target, target_prov) {
-            let kh = self.store.alloc_owned_str(kb);
-            return Ok(Some(self.throw_msg(alloc::format!(
+        if self.path_active() && !self.check_path_target(target, target_prov) {
+            if self.is_error_suppressed() {
+                return Ok(Some(self.throw_suppressed()?));
+            }
+            let kh = self
+                .s
+                .key_handles
+                .get(imm32 as usize)
+                .copied()
+                .unwrap_or_else(|| self.store.alloc_owned_str(kb));
+            let msg = alloc::format!(
                 "Invalid path expression near attempt to access element {} of {}",
                 self.short(kh),
                 self.short(target)
-            ))?));
+            );
+            return Ok(Some(self.throw_msg(msg)?));
         }
         let sq_mode = self.prog.dialect == crate::ir::EvalDialect::Sq;
-        let val_opt = if let Some((tid, nidx)) = target.as_tree_node() {
-            match self
-                .store
-                .tape(tid)
-                .and_then(|t| t.nodes().get(nidx as usize)?.kind())
-            {
-                Some(NodeKind::Object) => {
-                    let hit = tree_field_node(self.store.tape(tid).unwrap(), nidx, kb);
-                    Some(hit.map_or(missing, |vi| {
-                        if sq_mode {
-                            VH::from_tree_node(tid, vi)
-                        } else {
-                            self.store.tree_node_to_handle(tid, vi)
-                        }
-                    }))
-                }
-                Some(NodeKind::Document | NodeKind::Element) => {
-                    super::sq_builtins::tree_markup_field(tid, nidx, kb, missing, self.store)
-                }
-                Some(NodeKind::Null) | None => Some(missing),
-                _ => None,
-            }
-        } else if target.tag() == VT::ArenaObj {
-            Some(
-                self.store
-                    .get_object_field(target.arena_slot().unwrap(), kb)
-                    .unwrap_or(missing),
-            )
-        } else {
-            let tu = unbox_primitive(target, self.store);
-            match type_name_of(tu, self.store) {
-                "null" | "absent" => Some(missing),
-                "object" => Some(lookup_field_bytes(tu, kb, self.store).unwrap_or(missing)),
-                _ => None,
-            }
-        };
+        let val_opt = self.lookup_obj_field_fast(target, kb, missing, sq_mode);
         let Some(v) = val_opt else {
             if opt {
                 if missing == VH::ABSENT {
-                    self.push_val(VH::ABSENT)?;
+                    self.push_val_prov(VH::ABSENT, 0)?;
                     return Ok(None);
                 }
                 return Ok(Some(usize::MAX));
             }
-            let kh = self.store.alloc_owned_str(kb);
+            if self.is_error_suppressed() {
+                return Ok(Some(self.throw_suppressed()?));
+            }
+            let kh = self.lens_key_handle(imm32, kb);
             return Ok(Some(self.throw_msg(alloc::format!(
                 "Cannot index {} with string ({})",
                 type_name_of(target, self.store),
                 self.short(kh)
             ))?));
         };
-        let child_prov = mix_prov_bytes(target_prov, kb);
-        if self.path_active() {
-            let kh = self.store.alloc_owned_str(kb);
-            self.record_path_step(kh, v, child_prov)?;
-        }
+        let child_prov = if self.s.uses_path {
+            let cp = mix_prov_bytes(target_prov, kb);
+            if self.path_active() {
+                let kh = self.lens_key_handle(imm32, kb);
+                self.record_path_step(kh, v, cp)?;
+            }
+            cp
+        } else {
+            0
+        };
         self.push_val_prov(v, child_prov)?;
         Ok(None)
+    }
+
+    #[inline]
+    fn lens_key_handle(&mut self, key_id: u32, kb: &[u8]) -> VH {
+        self.s
+            .key_handles
+            .get(key_id as usize)
+            .copied()
+            .unwrap_or_else(|| self.store.alloc_owned_str(kb))
+    }
+
+    #[inline]
+    fn lens_obj_slot(&mut self, container: VH) -> u32 {
+        match container.tag() {
+            VT::ArenaObj => container.arena_slot().unwrap(),
+            VT::TreeNode => {
+                let (tid, nidx) = container.as_tree_node().unwrap();
+                let real_tid = if tid == LINE_TAPE_ID {
+                    self.store.materialize_line_tape().unwrap_or(tid)
+                } else {
+                    tid
+                };
+                promote_tree_object_shallow(self.store, real_tid, nidx).unwrap()
+            }
+            _ => promote_variant_object(container, self.store).unwrap(),
+        }
+    }
+
+    fn exec_modify_lens(&mut self, flags: u8, imm32: u32) -> Result<Option<usize>, JqEvalError> {
+        macro_rules! throw_sup_or {
+            ($mk:expr) => {{
+                if self.is_error_suppressed() {
+                    return Ok(Some(self.throw_suppressed()?));
+                }
+                let msg = $mk;
+                return Ok(Some(self.throw_msg(msg)?));
+            }};
+        }
+        match flags {
+            // 0 = EnterField(key_id)
+            0 => {
+                let target = unbox_primitive(self.pop_val(), self.store);
+                let kb = self
+                    .prog
+                    .key_consts
+                    .get(imm32 as usize)
+                    .map_or(&b""[..], String::as_bytes);
+                let entry = match target.tag() {
+                    VT::Null | VT::Absent => Some((false, true, VH::NULL)),
+                    VT::ArenaObj => Some(
+                        match self
+                            .store
+                            .get_object_field(target.arena_slot().unwrap(), kb)
+                        {
+                            Some(v) => (true, false, v),
+                            None => (false, false, VH::NULL),
+                        },
+                    ),
+                    VT::TreeNode => {
+                        let (tid, nidx) = target.as_tree_node().unwrap();
+                        match self
+                            .store
+                            .tape_view(tid)
+                            .and_then(|tv| tv.nodes.get(nidx as usize)?.kind())
+                        {
+                            Some(NodeKind::Null) | None => Some((false, true, VH::NULL)),
+                            Some(NodeKind::Object) => {
+                                let hit = self
+                                    .store
+                                    .tape_view(tid)
+                                    .and_then(|tv| tv.field_node(nidx, kb));
+                                Some(match hit {
+                                    Some(vi) => {
+                                        (true, false, self.store.tree_node_to_handle(tid, vi))
+                                    }
+                                    None => (false, false, VH::NULL),
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    VT::VariantRef => match type_name_of(target, self.store) {
+                        "null" => Some((false, true, VH::NULL)),
+                        "object" => Some(match lookup_field_bytes(target, kb, self.store) {
+                            Some(v) => (true, false, v),
+                            None => (false, false, VH::NULL),
+                        }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((was_present, is_null, child)) = entry else {
+                    throw_sup_or!({
+                        let kh = self.lens_key_handle(imm32, kb);
+                        alloc::format!(
+                            "Cannot index {} with string ({})",
+                            type_name_of(target, self.store),
+                            self.short(kh)
+                        )
+                    });
+                };
+                self.s.st.lens_stack.push(LensFrame::Field {
+                    container: target,
+                    key_id: imm32,
+                    was_present,
+                    is_null,
+                });
+                self.push_val_prov(child, 0)?;
+                Ok(None)
+            }
+            // 1 = EnterIndex(const_id)
+            1 => {
+                let target = unbox_primitive(self.pop_val(), self.store);
+                let raw_idx = self
+                    .s
+                    .consts
+                    .get(imm32 as usize)
+                    .and_then(|h| h.as_i64())
+                    .unwrap_or(0);
+                let (container, is_null) = match type_name_of(target, self.store) {
+                    "null" | "absent" => (target, true),
+                    "array" => match promote_container(target, self.store) {
+                        Ok(p) => (p, false),
+                        Err(m) => return Ok(Some(self.throw_msg(m)?)),
+                    },
+                    ty => {
+                        throw_sup_or!(alloc::format!("Cannot index {ty} with number ({raw_idx})"))
+                    }
+                };
+                let (resolved_u, child) = if is_null {
+                    (None, VH::NULL)
+                } else {
+                    let slot = container.arena_slot().unwrap();
+                    let len = self.array_slot_len(slot);
+                    let adj = if raw_idx < 0 {
+                        raw_idx + len as i64
+                    } else {
+                        raw_idx
+                    };
+                    if adj >= 0 && (adj as usize) < len {
+                        let u = adj as usize;
+                        (
+                            Some(u),
+                            self.store.get_array_elem(slot, u).unwrap_or(VH::NULL),
+                        )
+                    } else {
+                        (None, VH::NULL)
+                    }
+                };
+                self.s.st.lens_stack.push(LensFrame::Index {
+                    container,
+                    raw_idx,
+                    resolved_u,
+                    is_null,
+                });
+                self.push_val_prov(child, 0)?;
+                Ok(None)
+            }
+            // 2 = EnterIter(done_pc)
+            2 => {
+                let target = unbox_primitive(self.pop_val(), self.store);
+                let ty = type_name_of(target, self.store);
+                match ty {
+                    "array" => {
+                        if let Some((tid, nidx)) = target.as_tree_node()
+                            && let Some((end, len)) = self.store.tape_view(tid).and_then(|tv| {
+                                let an = *tv.nodes.get(nidx as usize)?;
+                                Some((
+                                    nidx.saturating_add(an.n()).min(tv.nodes.len() as u32),
+                                    tv.container_len(nidx).unwrap_or(0) as usize,
+                                ))
+                            })
+                        {
+                            let Some((nxt, elem)) = self.step_tree_elem(tid, nidx + 1, end) else {
+                                let empty = self.store.alloc_array(Vec::new());
+                                self.s.st.lens_status = LENS_WRITTEN;
+                                self.push_val(empty)?;
+                                return Ok(Some(imm32 as usize));
+                            };
+                            self.s.st.lens_stack.push(LensFrame::IterArr {
+                                src: LensIterSrc::Tree { tid, cur: nxt, end },
+                                out: Vec::with_capacity(len),
+                            });
+                            self.push_val_prov(elem, 0)?;
+                            return Ok(None);
+                        }
+                        let (src, elem, cap) = if target.tag() == VT::ArenaArr {
+                            let slot = target.arena_slot().unwrap();
+                            self.store.mark_shared(target);
+                            let len = self.array_slot_len(slot);
+                            if len == 0 {
+                                let empty = self.store.alloc_array(Vec::new());
+                                self.s.st.lens_status = LENS_WRITTEN;
+                                self.push_val(empty)?;
+                                return Ok(Some(imm32 as usize));
+                            }
+                            let e = self.store.get_array_elem(slot, 0).unwrap_or(VH::NULL);
+                            (LensIterSrc::Arena { slot, idx: 1, len }, e, len)
+                        } else {
+                            let promoted = match promote_container(target, self.store) {
+                                Ok(p) => p,
+                                Err(m) => return Ok(Some(self.throw_msg(m)?)),
+                            };
+                            let elems = array_elements(promoted, self.store).unwrap_or_default();
+                            if elems.is_empty() {
+                                let empty = self.store.alloc_array(Vec::new());
+                                self.s.st.lens_status = LENS_WRITTEN;
+                                self.push_val(empty)?;
+                                return Ok(Some(imm32 as usize));
+                            }
+                            let (e, cap) = (elems[0], elems.len());
+                            (LensIterSrc::Vec { elems, idx: 1 }, e, cap)
+                        };
+                        self.s.st.lens_stack.push(LensFrame::IterArr {
+                            src,
+                            out: Vec::with_capacity(cap),
+                        });
+                        self.push_val_prov(elem, 0)?;
+                        Ok(None)
+                    }
+                    "object" => {
+                        let pairs: Vec<(VH, VH)> = if let Some((tid, nidx)) = target.as_tree_node()
+                        {
+                            let raw = self
+                                .store
+                                .tape_view(tid)
+                                .map(|tv| tv.object_pairs(nidx as usize))
+                                .unwrap_or_default();
+                            raw.into_iter()
+                                .map(|(ki, vi)| {
+                                    (
+                                        self.store.tree_node_to_handle(tid, ki),
+                                        self.store.tree_node_to_handle(tid, vi),
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            let promoted = match promote_container(target, self.store) {
+                                Ok(p) => p,
+                                Err(m) => return Ok(Some(self.throw_msg(m)?)),
+                            };
+                            let slot = promoted.arena_slot().unwrap();
+                            let shared = self.store.arena.is_shared(slot);
+                            let es = match self.store.arena.slot(slot).map(|s| &s.kind) {
+                                Some(ASK::Object(o)) => o.entries.clone(),
+                                _ => Vec::new(),
+                            };
+                            if shared {
+                                for &(_, v) in &es {
+                                    self.store.mark_shared(v);
+                                }
+                            }
+                            es
+                        };
+                        if pairs.is_empty() {
+                            let empty = self.store.alloc_object(Vec::new());
+                            self.s.st.lens_status = LENS_WRITTEN;
+                            self.push_val(empty)?;
+                            return Ok(Some(imm32 as usize));
+                        }
+                        let (first_v, cap) = (pairs[0].1, pairs.len());
+                        self.s.st.lens_stack.push(LensFrame::IterObj {
+                            pairs,
+                            idx: 0,
+                            out: Vec::with_capacity(cap),
+                        });
+                        self.push_val_prov(first_v, 0)?;
+                        Ok(None)
+                    }
+                    _ => throw_sup_or!(alloc::format!(
+                        "Cannot iterate over {ty} ({})",
+                        self.short(target)
+                    )),
+                }
+            }
+            // 3 = ArmLeaf(empty_pc)
+            3 => {
+                self.push_fork(ForkKind::LensEmpty(imm32 as usize))?;
+                Ok(None)
+            }
+            // 4 = CommitLeaf
+            4 => {
+                if let Some(pos) = self
+                    .s
+                    .st
+                    .forks
+                    .iter()
+                    .rposition(|(k, _)| matches!(k, ForkKind::LensEmpty(_)))
+                {
+                    self.s.st.forks.truncate(pos);
+                }
+                self.s.st.lens_status = LENS_WRITTEN;
+                Ok(None)
+            }
+            // 5 = EmptyLeaf
+            5 => {
+                let _ = self.pop_val();
+                self.s.st.lens_status = LENS_DELETED;
+                self.push_val_prov(VH::ABSENT, 0)?;
+                Ok(None)
+            }
+            // 6 = Exit(loop_pc)
+            _ => {
+                let child = self.pop_val();
+                let status = self.s.st.lens_status;
+                match self.s.st.lens_stack.last_mut() {
+                    Some(LensFrame::IterArr { src, out }) => {
+                        if status != LENS_DELETED {
+                            out.push(child);
+                        }
+                        let next_elem = match src {
+                            LensIterSrc::Tree { tid, cur, end } if *cur < *end => {
+                                let (tid, cv) = (*tid, *cur);
+                                let fast = self.store.tape_view(tid).map(|tv| {
+                                    let n = tv.nodes[cv as usize];
+                                    *cur = cv.saturating_add(if n.is_container() {
+                                        n.n().max(1)
+                                    } else {
+                                        1
+                                    });
+                                    if n.is_container() {
+                                        Some(VH::from_tree_node(tid, cv))
+                                    } else {
+                                        tv.decode_scalar_inline(n)
+                                    }
+                                });
+                                fast.map(|opt| {
+                                    opt.unwrap_or_else(|| self.store.tree_node_to_handle(tid, cv))
+                                })
+                            }
+                            LensIterSrc::Arena { slot, idx, len } if *idx < *len => {
+                                let i = *idx;
+                                *idx += 1;
+                                Some(self.store.get_array_elem(*slot, i).unwrap_or(VH::NULL))
+                            }
+                            LensIterSrc::Vec { elems, idx } if *idx < elems.len() => {
+                                let e = elems[*idx];
+                                *idx += 1;
+                                Some(e)
+                            }
+                            _ => None,
+                        };
+                        if let Some(ne) = next_elem {
+                            self.push_val_prov(ne, 0)?;
+                            return Ok(Some(imm32 as usize));
+                        }
+                        if let Some(LensFrame::IterArr { out, .. }) = self.s.st.lens_stack.pop() {
+                            let arr = self.store.alloc_array(out);
+                            self.s.st.lens_status = LENS_WRITTEN;
+                            self.push_val(arr)?;
+                        }
+                        Ok(None)
+                    }
+                    Some(LensFrame::IterObj { pairs, idx, out }) => {
+                        if status != LENS_DELETED {
+                            out.push((pairs[*idx].0, child));
+                        }
+                        *idx += 1;
+                        if *idx < pairs.len() {
+                            let nv = pairs[*idx].1;
+                            self.push_val_prov(nv, 0)?;
+                            return Ok(Some(imm32 as usize));
+                        }
+                        if let Some(LensFrame::IterObj { out, .. }) = self.s.st.lens_stack.pop() {
+                            let obj = self.store.alloc_object(out);
+                            self.s.st.lens_status = LENS_WRITTEN;
+                            self.push_val(obj)?;
+                        }
+                        Ok(None)
+                    }
+                    _ => {
+                        let Some(frame) = self.s.st.lens_stack.pop() else {
+                            return Ok(None);
+                        };
+                        match frame {
+                            LensFrame::Field {
+                                container,
+                                key_id,
+                                was_present,
+                                is_null,
+                            } => {
+                                if status == LENS_NOOP
+                                    || (status == LENS_DELETED && (is_null || !was_present))
+                                {
+                                    self.s.st.lens_status = LENS_NOOP;
+                                    self.push_val(container)?;
+                                    return Ok(None);
+                                }
+                                let kb = self
+                                    .prog
+                                    .key_consts
+                                    .get(key_id as usize)
+                                    .map_or(&b""[..], String::as_bytes);
+                                let out = if status == LENS_DELETED {
+                                    let slot = self.lens_obj_slot(container);
+                                    self.store.remove_object_field_bytes(slot, kb)
+                                } else {
+                                    let kh = self.lens_key_handle(key_id, kb);
+                                    if is_null {
+                                        self.store.alloc_object(vec![(kh, child)])
+                                    } else {
+                                        let slot = self.lens_obj_slot(container);
+                                        self.store.set_object_field(slot, kh, child)
+                                    }
+                                };
+                                self.s.st.lens_status = LENS_WRITTEN;
+                                self.push_val(out)?;
+                                Ok(None)
+                            }
+                            LensFrame::Index {
+                                container,
+                                raw_idx,
+                                resolved_u,
+                                is_null,
+                            } => {
+                                if status == LENS_NOOP
+                                    || (status == LENS_DELETED && (is_null || resolved_u.is_none()))
+                                {
+                                    self.s.st.lens_status = LENS_NOOP;
+                                    self.push_val(container)?;
+                                    return Ok(None);
+                                }
+                                let out = if status == LENS_DELETED {
+                                    self.store.array_remove(
+                                        container.arena_slot().unwrap(),
+                                        resolved_u.unwrap(),
+                                    )
+                                } else {
+                                    let len = if is_null {
+                                        0
+                                    } else {
+                                        self.array_slot_len(container.arena_slot().unwrap())
+                                    };
+                                    let adj = if raw_idx < 0 {
+                                        raw_idx + len as i64
+                                    } else {
+                                        raw_idx
+                                    };
+                                    if adj < 0 {
+                                        return Ok(Some(self.throw_msg(String::from(
+                                            "Out of bounds negative array index",
+                                        ))?));
+                                    }
+                                    if adj > 1_000_000 {
+                                        return Ok(Some(
+                                            self.throw_msg(String::from("Array index too large"))?,
+                                        ));
+                                    }
+                                    let u = adj as usize;
+                                    if is_null {
+                                        let mut v = vec![VH::NULL; u + 1];
+                                        v[u] = child;
+                                        self.store.alloc_array(v)
+                                    } else {
+                                        self.store.array_set(
+                                            container.arena_slot().unwrap(),
+                                            u,
+                                            child,
+                                        )
+                                    }
+                                };
+                                self.s.st.lens_status = LENS_WRITTEN;
+                                self.push_val(out)?;
+                                Ok(None)
+                            }
+                            LensFrame::IterArr { .. } | LensFrame::IterObj { .. } => unreachable!(),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn exec_path_begin(&mut self, flags: u8, row_input: VH) -> Result<(), JqEvalError> {
@@ -1523,39 +2322,63 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 }
             };
         }
-        macro_rules! chk_path { ($t:expr, $p:expr, $($arg:tt)+) => { if !self.check_path_target($t, $p) { throw!(alloc::format!($($arg)+)); } }; }
+        macro_rules! throw_lazy {
+            ($($arg:tt)+) => {{
+                pc = if self.is_error_suppressed() {
+                    self.throw_suppressed()?
+                } else {
+                    self.throw_msg(alloc::format!($($arg)+))?
+                };
+                continue;
+            }};
+        }
+        macro_rules! chk_path { ($t:expr, $p:expr, $($arg:tt)+) => { if self.path_active() && !self.check_path_target($t, $p) { throw_lazy!($($arg)+); } }; }
+
+        if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
+        }
+        let mut vm_steps = self.s.st.steps;
+        let mut next_poll = vm_steps.saturating_add(256).min(self.cfg.max_steps);
 
         loop {
-            if self.s.st.steps >= self.cfg.max_steps {
-                return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
-            }
-            if self.store.allocs_since_check >= BUDGET_ALLOC_INTERVAL {
-                self.store.allocs_since_check = 0;
-                if let Some(r) = resv.as_deref_mut() {
-                    self.check_mem(outputs, row_input, Some(r), extra_gc)?;
+            if vm_steps >= next_poll {
+                self.s.st.steps = vm_steps;
+                if vm_steps >= self.cfg.max_steps {
+                    return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
                 }
-            }
-            if (self.s.st.steps & CANCEL_POLL_MASK) == 0 {
                 if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
                     return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
                 }
-                self.check_mem(outputs, row_input, resv.as_deref_mut(), extra_gc)?;
+                if self.store.allocs_since_check >= BUDGET_ALLOC_INTERVAL {
+                    self.store.allocs_since_check = 0;
+                }
+                if resv.is_some()
+                    || (self.cfg.max_mem_bytes > 0
+                        && self.store.estimated_owned_bytes() > self.cfg.max_mem_bytes)
+                {
+                    self.check_mem(outputs, row_input, resv.as_deref_mut(), extra_gc)?;
+                }
                 if self.cfg.max_mem_bytes > 0
                     && self.store.scratch_bytes() >= self.store.compaction_threshold_bytes
                     && self.live_mem_bytes() > self.cfg.max_mem_bytes / 2
                 {
                     self.compact_store(outputs, row_input, extra_gc);
                 }
+                next_poll = vm_steps.saturating_add(256).min(self.cfg.max_steps);
             }
-            self.s.st.steps += 1;
+            vm_steps += 1;
 
             if bt {
+                self.s.st.steps = vm_steps;
                 match self.backtrack_step()? {
                     None => {
                         (self.s.st.pc, self.s.st.backtracking) = (pc, true);
                         return Ok(YieldStop::RowDone);
                     }
-                    Some((npc, nbt)) => (pc, bt) = (npc, nbt),
+                    Some((npc, nbt)) => {
+                        vm_steps = self.s.st.steps;
+                        (pc, bt) = (npc, nbt);
+                    }
                 }
                 continue;
             }
@@ -1634,17 +2457,20 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     outputs.push(v);
                     bt = true;
                     if outputs.len() >= max_yield {
+                        self.s.st.steps = vm_steps;
                         (self.s.st.pc, self.s.st.backtracking) = (pc, true);
                         return Ok(YieldStop::BatchFull);
                     }
                     continue;
                 }
-                Op::TryBegin => self.push_fork(ForkKind::Try(
-                    instr.imm32 as usize,
-                    opt,
-                    (instr.flags & 2) != 0,
-                    true,
-                ))?,
+                Op::TryBegin => {
+                    let alt = (instr.flags & 2) != 0;
+                    self.push_fork(ForkKind::Try(instr.imm32 as usize, opt, alt, true))?;
+                    if opt || alt {
+                        self.s.st.suppress_err_depth =
+                            self.s.st.suppress_err_depth.saturating_add(1);
+                    }
+                }
                 Op::TryEnd => {
                     let want = instr.flags == 2;
                     if let Some(ti) = self.s.st.forks.iter().rposition(
@@ -1718,10 +2544,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         continue;
                     }
                     let work = core::cell::Cell::new(0usize);
-                    let lim =
-                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let lim = make_limits(self.cfg, vm_steps, self.hooks.cancel, Some(&work));
                     let res = eval_binop_dialect(op, lhs, rhs, dcfg, self.store, lim);
-                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    vm_steps = vm_steps.saturating_add(work.get() as u64);
+                    self.s.st.steps = vm_steps;
                     let val = match res {
                         Ok(v) => v,
                         Err(m) => {
@@ -1760,18 +2586,40 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         self.short(tgt)
                     );
                     let work = core::cell::Cell::new(0usize);
-                    let lim =
-                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let lim = make_limits(self.cfg, vm_steps, self.hooks.cancel, Some(&work));
                     let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
                         && let Some((tid, nidx)) = tgt.as_tree_node()
-                        && let Some(idx_vh) =
-                            super::sq_builtins::tree_index_preserve(tid, nidx, key, self.store)
-                    {
+                        && let Some(idx_vh) = {
+                            let real_tid = if tid == LINE_TAPE_ID {
+                                self.store.materialize_line_tape().unwrap_or(tid)
+                            } else {
+                                tid
+                            };
+                            super::sq_builtins::tree_index_preserve(real_tid, nidx, key, self.store)
+                        } {
                         Ok(idx_vh)
+                    } else if (opt || self.is_error_suppressed())
+                        && !matches!(
+                            type_name_of(tgt, self.store),
+                            "null" | "absent" | "object" | "array"
+                        )
+                    {
+                        if opt {
+                            if missing == VH::ABSENT {
+                                self.push_val_prov(VH::ABSENT, 0)?;
+                                pc += 1;
+                                continue;
+                            }
+                            bt = true;
+                            continue;
+                        }
+                        pc = self.throw_suppressed()?;
+                        continue;
                     } else {
                         eval_jq_index(tgt, key, missing, self.store, lim)
                     };
-                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    vm_steps = vm_steps.saturating_add(work.get() as u64);
+                    self.s.st.steps = vm_steps;
                     let v = match idx_res {
                         Ok(v) => v,
                         Err(m) if opt && missing == VH::ABSENT => {
@@ -1782,9 +2630,16 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         }
                         Err(m) => try_opt!(Err(m), opt),
                     };
-                    let child_prov = step_prov(tgt_prov, tgt, key, self.store)
-                        .unwrap_or_else(|| self.next_prov());
-                    self.record_path_step(key, v, child_prov)?;
+                    let child_prov = if self.s.uses_path {
+                        let cp = step_prov(tgt_prov, tgt, key, self.store)
+                            .unwrap_or_else(|| self.next_prov());
+                        if self.path_active() {
+                            self.record_path_step(key, v, cp)?;
+                        }
+                        cp
+                    } else {
+                        0
+                    };
                     self.push_val_prov(v, child_prov)?;
                 }
                 Op::Slice => {
@@ -1827,17 +2682,37 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         "Invalid path expression near attempt to iterate through {}",
                         self.short(top)
                     );
-                    let iter_target = if let Some((tid, nidx)) = top.as_tree_node()
+                    if !self.s.uses_path
+                        && let Some((tid, nidx)) = top.as_tree_node()
+                        && let Some(end) = self.store.tape_view(tid).and_then(|tv| {
+                            let cn = *tv.nodes.get(nidx as usize)?;
+                            (cn.kind() == Some(NodeKind::Array))
+                                .then(|| nidx.saturating_add(cn.n()).min(tv.nodes.len() as u32))
+                        })
+                    {
+                        let Some((nxt, elem)) = self.step_tree_elem(tid, nidx + 1, end) else {
+                            bt = true;
+                            continue;
+                        };
+                        if nxt < end {
+                            self.push_fork(ForkKind::TreeArrIter(pc, tid, nxt, end))?;
+                        }
+                        self.push_val_prov(elem, 0)?;
+                        pc += 1;
+                        continue;
+                    }
+                    let top_mat = self.store.materialize_line_handle(top);
+                    let iter_target = if let Some((tid, nidx)) = top_mat.as_tree_node()
                         && self
                             .store
-                            .tape(tid)
-                            .and_then(|t| tree_object_len_and_dups(t, nidx as usize))
+                            .tape_view(tid)
+                            .and_then(|tv| tv.object_len_and_dups(nidx as usize))
                             .is_some_and(|(_, dups)| dups)
                     {
                         promote_tree_object_shallow(self.store, tid, nidx)
-                            .map_or(top, VH::from_arena_object)
+                            .map_or(top_mat, VH::from_arena_object)
                     } else {
-                        top
+                        top_mat
                     };
                     if let Some(st) = iter_handle_elem(
                         self.store,
@@ -1868,11 +2743,11 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         bt = true;
                         continue;
                     } else {
-                        throw!(alloc::format!(
+                        throw_lazy!(
                             "Cannot iterate over {} ({})",
                             type_name_of(top, self.store),
                             self.short(top)
-                        ));
+                        );
                     }
                 }
                 Op::FactStep => {
@@ -1912,7 +2787,14 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     push!(try_throw!(eval_set_field(raw, kb, nv, omit, self.store)));
                 }
                 Op::CheckPath => {}
-                Op::PathBegin => self.exec_path_begin(instr.flags, *row_input)?,
+                Op::PathBegin => {
+                    if instr.flags == 0
+                        || self.s.st.path_mark_top != STACK_EMPTY
+                        || self.s.st.paused_top != STACK_EMPTY
+                    {
+                        self.exec_path_begin(instr.flags, *row_input)?;
+                    }
+                }
                 Op::PathEnd => {
                     let (res, res_prov) = self.pop_val_prov();
                     let mark = if self.path_active() {
@@ -1952,10 +2834,10 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     let pp = try_throw!(promote_container(ph, self.store));
                     let steps = array_elements(pp, self.store).unwrap_or_default();
                     let work = core::cell::Cell::new(0usize);
-                    let lim =
-                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let lim = make_limits(self.cfg, vm_steps, self.hooks.cancel, Some(&work));
                     let gp_res = eval_getpath(tgt, pp, self.store, lim);
-                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    vm_steps = vm_steps.saturating_add(work.get() as u64);
+                    self.s.st.steps = vm_steps;
                     let v = match gp_res {
                         Ok(v) => v,
                         Err(m) => {
@@ -2029,11 +2911,11 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     let (obj_idx, (obj, obj_p)) = (self.s.st.val_top, self.pop_val_prov());
                     let ku = unbox_primitive(key, self.store);
                     if !matches!(ku.tag(), VT::StrInline | VT::StrSpan) {
-                        throw!(alloc::format!(
+                        throw_lazy!(
                             "Cannot use {} ({}) as object key",
                             type_name_of(ku, self.store),
                             self.short(ku)
-                        ));
+                        );
                     }
                     if dcfg.err_mode == ErrorMode::ErrorOnAbsent && val.tag() == VT::Absent {
                         self.push_val_prov(obj, obj_p)?;
@@ -2128,15 +3010,15 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 Op::Format => {
                     let v = self.pop_val();
                     let work = core::cell::Cell::new(0usize);
-                    let lim =
-                        make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                    let lim = make_limits(self.cfg, vm_steps, self.hooks.cancel, Some(&work));
                     let res = eval_jq_format(
                         JqFormatKind::from_u32(instr.imm32).unwrap_or(JqFormatKind::Text),
                         v,
                         self.store,
                         lim,
                     );
-                    self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                    vm_steps = vm_steps.saturating_add(work.get() as u64);
+                    self.s.st.steps = vm_steps;
                     match res {
                         Ok(out_h) => push_mem!(out_h),
                         Err(m) => {
@@ -2146,12 +3028,15 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     }
                 }
                 Op::CallBuiltin => {
+                    self.s.st.steps = vm_steps;
                     if let Some((npc, nbt)) =
                         self.exec_builtin(pc, instr.reg_a as usize, instr.imm32)?
                     {
+                        vm_steps = self.s.st.steps;
                         (pc, bt) = (npc, nbt);
                         continue;
                     }
+                    vm_steps = self.s.st.steps;
                     check_mem!();
                 }
                 Op::Embed => {
@@ -2245,6 +3130,111 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         self.push_val(v)?;
                     }
                 }
+                Op::MakeObject => {
+                    let n = instr.reg_a as usize;
+                    let base = instr.imm32 as usize;
+                    let unique = (instr.flags & 1) != 0;
+                    let omit_abs = dcfg.err_mode == ErrorMode::ErrorOnAbsent;
+                    let mut entries = Vec::with_capacity(n);
+                    // Pop `n` values in reverse, then pop the base input beneath them.
+                    let mut vals_buf = [VH::NULL; 8];
+                    let mut vals_heap = Vec::new();
+                    let vals_slice: &mut [VH] = if n <= vals_buf.len() {
+                        &mut vals_buf[..n]
+                    } else {
+                        vals_heap.resize(n, VH::NULL);
+                        &mut vals_heap
+                    };
+                    for i in (0..n).rev() {
+                        vals_slice[i] = self.pop_val();
+                    }
+                    let _ = self.pop_val(); // discard base input
+                    let khs = &self.s.key_handles[base..base + n];
+                    if unique && !omit_abs {
+                        for i in 0..n {
+                            entries.push((khs[i], vals_slice[i]));
+                        }
+                        push_mem!(self.store.alloc_object(entries));
+                    } else {
+                        let mut obj = self.store.alloc_object(entries);
+                        for i in 0..n {
+                            let v = vals_slice[i];
+                            if omit_abs && v.tag() == VT::Absent {
+                                continue;
+                            }
+                            obj = self
+                                .store
+                                .set_object_field(obj.arena_slot().unwrap(), khs[i], v);
+                        }
+                        push_mem!(obj);
+                    }
+                }
+                Op::ModifyLens => {
+                    if let Some(npc) = self.exec_modify_lens(instr.flags, instr.imm32)? {
+                        pc = npc;
+                        continue;
+                    }
+                    if instr.flags == 6 {
+                        check_mem!();
+                    }
+                }
+                Op::SelectField => {
+                    let target = self.peek_val_prov(0).0;
+                    let kb = self
+                        .prog
+                        .key_consts
+                        .get(instr.imm32 as usize)
+                        .map_or(&b""[..], String::as_bytes);
+                    let Some(fv) = self.lookup_obj_field_fast(target, kb, missing, false) else {
+                        if self.is_error_suppressed() {
+                            pc = self.throw_suppressed()?;
+                            continue;
+                        }
+                        let kh = self.lens_key_handle(instr.imm32, kb);
+                        let msg = alloc::format!(
+                            "Cannot index {} with string ({})",
+                            type_name_of(target, self.store),
+                            self.short(kh)
+                        );
+                        pc = self.throw_msg(msg)?;
+                        continue;
+                    };
+                    let keep = if instr.flags == 0xFF {
+                        is_truthy(fv, self.store)
+                    } else {
+                        let rhs = self
+                            .s
+                            .consts
+                            .get(instr.reg_a as usize)
+                            .copied()
+                            .unwrap_or(VH::NULL);
+                        let bop = JqBinOp::from_u8(instr.flags).unwrap_or(JqBinOp::Eq);
+                        if dcfg.logic == LogicMode::Jq2vl
+                            && let Some(res) = try_fast_jq_binop(bop, fv, rhs)
+                        {
+                            res.as_bool().unwrap_or(false)
+                        } else {
+                            let work = core::cell::Cell::new(0usize);
+                            let lim =
+                                make_limits(self.cfg, vm_steps, self.hooks.cancel, Some(&work));
+                            let res = eval_binop_dialect(bop, fv, rhs, dcfg, self.store, lim);
+                            vm_steps = vm_steps.saturating_add(work.get() as u64);
+                            self.s.st.steps = vm_steps;
+                            match res {
+                                Ok(v) => is_truthy(v, self.store),
+                                Err(m) => {
+                                    pc = self.throw_or_cancel(m)?;
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    if !keep {
+                        let _ = self.pop_val();
+                        bt = true;
+                        continue;
+                    }
+                }
             }
             pc += 1;
         }
@@ -2270,8 +3260,8 @@ fn step_prov(base: u32, tgt: VH, key: VH, store: &mut VmStore<'_>) -> Option<u32
         if idx < 0 {
             let len = if let Some((tid, nidx)) = tgt.as_tree_node() {
                 store
-                    .tape(tid)
-                    .and_then(|t| t.container_len(nidx))
+                    .tape_view(tid)
+                    .and_then(|tv| tv.container_len(nidx))
                     .map(|n| n as usize)
             } else if let Some(slot) = tgt.arena_slot() {
                 match store.arena.slot(slot).map(|s| &s.kind) {
@@ -2815,7 +3805,8 @@ mod tests {
                 ("^b", "m", anb, "false"),
                 ("a.b", "m", anb, "true"),
                 ("a.b", "s", anb, "false"),
-                (r"[a\H]", "", store.alloc_owned_str(b"z"), "true"),
+                (r"[a\H]", "", store.alloc_owned_str(b"z"), "false"),
+                (r"[a\H]", "", store.alloc_owned_str(b"H"), "true"),
                 ("[]a]", "", store.alloc_owned_str(b"]"), "true"),
             ] {
                 assert_eq!(

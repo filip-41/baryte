@@ -39,24 +39,56 @@ macro_rules! swar_scan {
     };
 }
 
+/// 8-byte SWAR JSON ASCII stop check (`< 0x20`, `>= 0x7F`, `q`, `'\\'`) for `q in 0x20..=0x3F`
+/// (covers both `'"'` and `'\''`). XORing `q ^ 0x20` (`< 0x20`) keeps `[0x00..=0x1F]` in
+/// `[0x00..=0x1F]`, maps `q -> 0x20`, and keeps all other clean bytes in `[0x21..=0x7E]`.
+#[inline(always)]
+const fn json_ascii_stop_fused_8(w: u64, q: u8) -> u64 {
+    let lt32_or_q = (w ^ splat64(q ^ 0x20)).wrapping_sub(0x2121_2121_2121_2121);
+    let bs = (w ^ 0x5C5C_5C5C_5C5C_5C5C).wrapping_sub(0x0101_0101_0101_0101);
+    let hi_or_del = w | w.wrapping_add(0x0101_0101_0101_0101);
+    (hi_or_del | lt32_or_q | bs) & 0x8080_8080_8080_8080
+}
+
+/// 8-byte SWAR JSON UTF-8 stop check (`< 0x20`, `0x7F`, `q`, `'\\'`; `>= 0x80` are clean) for
+/// `q in 0x20..=0x3F`. Every clean byte — including all `>= 0x80` high bytes — produces zero
+/// borrow into higher lanes, and `& !w & 0x8080...` masks out bit 7 on `>= 0x80` lanes.
+#[inline(always)]
+const fn json_utf8_stop_fused_8(w: u64, q: u8) -> u64 {
+    let is_ascii = !w & 0x8080_8080_8080_8080;
+    let lt32_or_q = (w ^ splat64(q ^ 0x20)).wrapping_sub(0x2121_2121_2121_2121);
+    let bs = (w ^ 0x5C5C_5C5C_5C5C_5C5C).wrapping_sub(0x0101_0101_0101_0101);
+    let del = (w ^ 0x7F7F_7F7F_7F7F_7F7F).wrapping_sub(0x0101_0101_0101_0101);
+    (lt32_or_q | bs | del) & is_ascii
+}
+
 // Clean bytes produce zero borrow/carry into higher lanes, so the lowest MSB is the exact match.
 swar_scan!(
     json_ascii_swar,
     q,
-    |w, q| (w & 0x8080_8080_8080_8080)
-        | (w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080)
-        | (w.wrapping_add(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080)
-        | has_zero(w ^ splat64(q))
-        | has_zero(w ^ splat64(b'\\')),
+    |w, q| if (q & 0xE0) == 0x20 {
+        json_ascii_stop_fused_8(w, q)
+    } else {
+        ((w | w.wrapping_add(0x0101_0101_0101_0101)
+            | w.wrapping_sub(0x2020_2020_2020_2020)
+            | (w ^ 0x5C5C_5C5C_5C5C_5C5C).wrapping_sub(0x0101_0101_0101_0101))
+            & 0x8080_8080_8080_8080)
+            | has_zero(w ^ splat64(q))
+    },
     |c, q| !(0x20..0x7F).contains(&c) || c == q || c == b'\\'
 );
 swar_scan!(
     json_utf8_swar,
     q,
-    |w, q| (w.wrapping_sub(0x2020_2020_2020_2020) & !w & 0x8080_8080_8080_8080)
-        | has_zero(w ^ splat64(0x7F))
-        | has_zero(w ^ splat64(q))
-        | has_zero(w ^ splat64(b'\\')),
+    |w, q| if (q & 0xE0) == 0x20 {
+        json_utf8_stop_fused_8(w, q)
+    } else {
+        let is_ascii = !w & 0x8080_8080_8080_8080;
+        let lt32 = w.wrapping_sub(0x2020_2020_2020_2020);
+        let bs = (w ^ 0x5C5C_5C5C_5C5C_5C5C).wrapping_sub(0x0101_0101_0101_0101);
+        let del = (w ^ 0x7F7F_7F7F_7F7F_7F7F).wrapping_sub(0x0101_0101_0101_0101);
+        ((lt32 | bs | del) & is_ascii) | has_zero(w ^ splat64(q))
+    },
     |c, q| c < 0x20 || c == 0x7F || c == q || c == b'\\'
 );
 swar_scan!(
@@ -326,6 +358,71 @@ pub(crate) fn find_csv_special(bytes: &[u8], delim: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn swar_json_escape_exhaustive_pairs_all_lanes() {
+        for q in [b'"', b'\'', b'`'] {
+            let is_ascii_stop = |b: u8| !(0x20..0x7F).contains(&b) || b == q || b == b'\\';
+            let is_utf8_stop = |b: u8| b < 0x20 || b == 0x7F || b == q || b == b'\\';
+
+            // Single-byte check at every lane 0..8.
+            for lane in 0..8usize {
+                for b in 0u8..=255 {
+                    let mut buf = [b'a'; 8];
+                    buf[lane] = b;
+                    let wa = if is_ascii_stop(b) { lane } else { 8 };
+                    let wu = if is_utf8_stop(b) { lane } else { 8 };
+                    assert_eq!(
+                        json_ascii_swar(&buf, q, 0),
+                        wa,
+                        "ascii q=0x{q:02x} lane={lane} b=0x{b:02x}"
+                    );
+                    assert_eq!(
+                        json_utf8_swar(&buf, q, 0),
+                        wu,
+                        "utf8 q=0x{q:02x} lane={lane} b=0x{b:02x}"
+                    );
+                }
+            }
+
+            // Exhaustive 65,536 adjacent `(prev, cur)` pairs across every lane pair `(lane, lane + 1)`.
+            for lane in 0..7usize {
+                for prev in 0u8..=255 {
+                    let prev_a = is_ascii_stop(prev);
+                    let prev_u = is_utf8_stop(prev);
+                    for cur in 0u8..=255 {
+                        let mut buf = [b'a'; 8];
+                        buf[lane] = prev;
+                        buf[lane + 1] = cur;
+                        let wa = if prev_a {
+                            lane
+                        } else if is_ascii_stop(cur) {
+                            lane + 1
+                        } else {
+                            8
+                        };
+                        let wu = if prev_u {
+                            lane
+                        } else if is_utf8_stop(cur) {
+                            lane + 1
+                        } else {
+                            8
+                        };
+                        assert_eq!(
+                            json_ascii_swar(&buf, q, 0),
+                            wa,
+                            "ascii q=0x{q:02x} lane={lane} prev=0x{prev:02x} cur=0x{cur:02x}"
+                        );
+                        assert_eq!(
+                            json_utf8_swar(&buf, q, 0),
+                            wu,
+                            "utf8 q=0x{q:02x} lane={lane} prev=0x{prev:02x} cur=0x{cur:02x}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn exhaustive_byte_and_position_sweep() {

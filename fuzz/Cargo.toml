@@ -100,5 +100,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "write_and_escape"
+path = "fuzz_targets/write_and_escape.rs"
+test = false
+doc = false
+bench = false
+
 [workspace]
 members = ["."]

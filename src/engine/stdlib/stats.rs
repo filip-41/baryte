@@ -98,37 +98,48 @@ pub fn mad(vals: &[f64]) -> Option<f64> {
     median(&devs)
 }
 
-/// Computes population covariance between equal-length slices `xs` and `ys`.
-#[must_use]
-pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<f64> {
+fn bivariate_moments(xs: &[f64], ys: &[f64]) -> Option<(f64, f64, f64, f64, f64)> {
     if xs.is_empty() || xs.len() != ys.len() {
         return None;
     }
     let (mx, my) = (mean(xs)?, mean(ys)?);
-    let s: f64 = xs.iter().zip(ys).map(|(&x, &y)| (x - mx) * (y - my)).sum();
-    Some(s / xs.len() as f64)
+    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
+    for (&x, &y) in xs.iter().zip(ys) {
+        let (dx, dy) = (x - mx, y - my);
+        sxy += dx * dy;
+        sxx += dx * dx;
+        syy += dy * dy;
+    }
+    Some((mx, my, sxy, sxx, syy))
+}
+
+fn minmax(vals: &[f64]) -> Option<(f64, f64)> {
+    let (&first, rest) = vals.split_first()?;
+    let (mut lo, mut hi) = (first, first);
+    for &x in rest {
+        if x.total_cmp(&lo) == Ordering::Less {
+            lo = x;
+        }
+        if x.total_cmp(&hi) == Ordering::Greater {
+            hi = x;
+        }
+    }
+    Some((lo, hi))
+}
+
+/// Computes population covariance between equal-length slices `xs` and `ys`.
+#[must_use]
+pub fn covariance(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    let (_, _, sxy, _, _) = bivariate_moments(xs, ys)?;
+    Some(sxy / xs.len() as f64)
 }
 
 /// Computes Pearson correlation coefficient between equal-length slices `xs` and `ys`.
 #[must_use]
 pub fn correlation(xs: &[f64], ys: &[f64]) -> Option<f64> {
-    if xs.is_empty() || xs.len() != ys.len() {
-        return None;
-    }
-    let (mx, my) = (mean(xs)?, mean(ys)?);
-    let (mut num, mut dx2, mut dy2) = (0.0, 0.0, 0.0);
-    for (&x, &y) in xs.iter().zip(ys) {
-        let (dx, dy) = (x - mx, y - my);
-        num += dx * dy;
-        dx2 += dx * dx;
-        dy2 += dy * dy;
-    }
-    let denom = libm::sqrt(dx2 * dy2);
-    if denom == 0.0 {
-        None
-    } else {
-        Some(num / denom)
-    }
+    let (_, _, sxy, sxx, syy) = bivariate_moments(xs, ys)?;
+    let denom = libm::sqrt(sxx * syy);
+    (denom != 0.0).then_some(sxy / denom)
 }
 
 /// Ordinary least-squares linear regression result (`y = slope * x + intercept`).
@@ -145,17 +156,10 @@ pub struct LinRegResult {
 /// Computes ordinary least-squares linear regression over equal-length `xs` and `ys`.
 #[must_use]
 pub fn linreg(xs: &[f64], ys: &[f64]) -> Option<LinRegResult> {
-    if xs.len() < 2 || xs.len() != ys.len() {
+    if xs.len() < 2 {
         return None;
     }
-    let (mx, my) = (mean(xs)?, mean(ys)?);
-    let (mut sxy, mut sxx, mut syy) = (0.0, 0.0, 0.0);
-    for (&x, &y) in xs.iter().zip(ys) {
-        let (dx, dy) = (x - mx, y - my);
-        sxy += dx * dy;
-        sxx += dx * dx;
-        syy += dy * dy;
-    }
+    let (mx, my, sxy, sxx, syy) = bivariate_moments(xs, ys)?;
     if sxx == 0.0 {
         return None;
     }
@@ -189,18 +193,9 @@ pub fn zscore(vals: &[f64]) -> Vec<Option<f64>> {
 /// Scales values to `[0.0, 1.0]` using `(x - min) / (max - min)`.
 #[must_use]
 pub fn minmax_scale(vals: &[f64]) -> Vec<f64> {
-    if vals.is_empty() {
+    let Some((lo, hi)) = minmax(vals) else {
         return Vec::new();
-    }
-    let (mut lo, mut hi) = (vals[0], vals[0]);
-    for &x in &vals[1..] {
-        if x.total_cmp(&lo) == Ordering::Less {
-            lo = x;
-        }
-        if x.total_cmp(&hi) == Ordering::Greater {
-            hi = x;
-        }
-    }
+    };
     let span = hi - lo;
     if span == 0.0 {
         vec![0.0; vals.len()]
@@ -234,18 +229,9 @@ pub struct HistBin {
 /// Computes a fixed-bin histogram over `vals` with `bins >= 1`.
 #[must_use]
 pub fn histogram(vals: &[f64], bins: usize) -> Vec<HistBin> {
-    if vals.is_empty() || bins == 0 {
+    let Some((lo, hi)) = (bins > 0).then(|| minmax(vals)).flatten() else {
         return Vec::new();
-    }
-    let (mut lo, mut hi) = (vals[0], vals[0]);
-    for &x in &vals[1..] {
-        if x < lo {
-            lo = x;
-        }
-        if x > hi {
-            hi = x;
-        }
-    }
+    };
     let width = if hi == lo {
         1.0
     } else {
@@ -342,34 +328,28 @@ pub fn cumsum(vals: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Cumulative running minimum of `vals`.
-#[must_use]
-pub fn cummin(vals: &[f64]) -> Vec<f64> {
+fn cum_by(vals: &[f64], take_new: fn(f64, f64) -> bool) -> Vec<f64> {
     let mut out = Vec::with_capacity(vals.len());
     for (i, &x) in vals.iter().enumerate() {
-        let cur = if i == 0 || x < out[i - 1] {
+        out.push(if i == 0 || take_new(x, out[i - 1]) {
             x
         } else {
             out[i - 1]
-        };
-        out.push(cur);
+        });
     }
     out
+}
+
+/// Cumulative running minimum of `vals`.
+#[must_use]
+pub fn cummin(vals: &[f64]) -> Vec<f64> {
+    cum_by(vals, |x, prev| x < prev)
 }
 
 /// Cumulative running maximum of `vals`.
 #[must_use]
 pub fn cummax(vals: &[f64]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(vals.len());
-    for (i, &x) in vals.iter().enumerate() {
-        let cur = if i == 0 || x > out[i - 1] {
-            x
-        } else {
-            out[i - 1]
-        };
-        out.push(cur);
-    }
-    out
+    cum_by(vals, |x, prev| x > prev)
 }
 
 /// First differences `vals[i] - vals[i - 1]`.

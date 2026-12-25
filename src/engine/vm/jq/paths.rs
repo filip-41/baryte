@@ -4,11 +4,11 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use crate::model::{NodeKind as NK, TreeTape};
+use crate::model::NodeKind as NK;
 
-use super::super::exec::{tree_field_lookup, unbox_primitive};
+use super::super::exec::unbox_primitive;
 use super::super::jq_math::handle_as_f64;
-use super::super::store::{MAX_JSON_DEPTH, VmStore, tape_next_sibling, tree_object_len_and_dups};
+use super::super::store::{MAX_JSON_DEPTH, TapeView, VmStore, tape_next_sibling};
 use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 use super::json_ser::format_json_short;
 use super::ops::jq_equal_with_work;
@@ -18,16 +18,6 @@ use super::{
 };
 
 const SLICE_INT_ERR: &str = "Array/string slice indices must be integers";
-
-#[inline]
-pub(super) fn tree_container_len(tape: &TreeTape<'_>, nidx: usize) -> Option<usize> {
-    let &node = tape.nodes().get(nidx)?;
-    match node.kind() {
-        Some(NK::Array) => tape.container_len(nidx as u32).map(|c| c as usize),
-        Some(NK::Object) => tree_object_len_and_dups(tape, nidx).map(|(len, _)| len),
-        _ => None,
-    }
-}
 
 #[inline]
 fn resolve_array_idx(f: f64, len: usize) -> Option<usize> {
@@ -44,13 +34,13 @@ fn resolve_array_idx(f: f64, len: usize) -> Option<usize> {
 
 fn tree_array_index(store: &mut VmStore<'_>, tid: u32, nidx: u32, f: f64) -> Option<VH> {
     let hit = {
-        let tape = store.tape(tid)?;
-        let nodes = tape.nodes();
+        let tv = store.tape_view(tid)?;
+        let nodes = tv.nodes;
         let node = *nodes.get(nidx as usize)?;
         if node.kind() != Some(NK::Array) {
             return None;
         }
-        let target = resolve_array_idx(f, tree_container_len(tape, nidx as usize)?)?;
+        let target = resolve_array_idx(f, tv.container_len_jq(nidx as usize)?)?;
         let end = (nidx as usize)
             .saturating_add(node.n() as usize)
             .min(nodes.len());
@@ -148,7 +138,8 @@ pub(crate) fn eval_jq_index(
         "object" if matches!(key.tag(), VT::StrInline | VT::StrSpan) => {
             let kb = store.str_bytes(&key).to_vec();
             if let Some((tid, nidx)) = target.as_tree_node() {
-                return Ok(tree_field_lookup(store, tid, nidx, &kb).unwrap_or(missing));
+                let hit = store.tape_view(tid).and_then(|tv| tv.field_node(nidx, &kb));
+                return Ok(hit.map_or(missing, |vi| store.tree_node_to_handle(tid, vi)));
             }
             let tp = promote_container(target, store)?;
             Ok(tp
@@ -243,7 +234,7 @@ pub(crate) fn eval_jq_slice(
     if type_name_of(target, store) == "array" {
         if let Some((tid, nidx)) = target.as_tree_node()
             && let Some(att) = store.clone_attached_tape(tid)
-            && let Some(len) = tree_container_len(att.as_tape(), nidx as usize)
+            && let Some(len) = TapeView::from_tape(att.as_tape()).container_len_jq(nidx as usize)
         {
             let (lo, hi) = extract_slice_bounds(start, end, len, store, ERR)?;
             let nodes = att.as_tape().nodes();

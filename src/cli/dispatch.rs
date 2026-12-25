@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
+#[cfg(any(feature = "lang-sq", all(feature = "cst", feature = "fmt-json")))]
+use std::path::Path;
 use std::sync::Arc;
 
 use stury::engine::WriterBatchSink;
@@ -16,9 +18,13 @@ use stury::model::TreeTape;
 use stury::model::columnar::ScalarValue;
 use stury::model::format::{CapFlags, FormatId};
 use stury::model::write::{FormatWriter, WriteError};
+#[cfg(feature = "lang-sq")]
+use stury::ops::query::QueryPlan;
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryError, QueryOptions, TableSource};
 
 use super::RunExit;
+#[cfg(feature = "lang-sq")]
+use super::args::SqShadowing;
 use super::args::{ArgBinding, CliOptions, OutputFormat, QueryLang};
 use super::diag::{CliError, EXIT_FALSE_OR_DIRTY, EXIT_NO_OUTPUT, EXIT_OK, EXIT_RUNTIME, line_col};
 use super::io::{
@@ -254,7 +260,7 @@ fn col_name(schema: &stury::lang::sql::TableSchema, ci: usize) -> String {
         .map_or_else(|| format!("col_{ci}"), |cd| cd.name.clone())
 }
 
-#[cfg(feature = "lang-jq")]
+#[cfg(any(feature = "lang-jq", feature = "lang-sq"))]
 fn scan_table_to_scalar_rows(
     tbl: &dyn TableSource,
     exec: &dyn Executor,
@@ -339,6 +345,7 @@ fn with_parsed_doc_tape<R>(
     }
 }
 
+#[cfg(feature = "fmt-csv")]
 fn make_csv_opts(opts: &CliOptions, fmt: FormatId) -> stury::formats::csv::CsvOptions {
     stury::formats::csv::CsvOptions {
         delimiter: opts.delimiter.or((fmt == FormatId::Tsv).then_some(b'\t')),
@@ -397,9 +404,7 @@ pub(crate) fn run_query(opts: &CliOptions) -> Result<RunExit, CliError> {
         return run_json_stream(opts);
     }
     match opts.lang {
-        QueryLang::Sq => Err(CliError::usage(
-            "stury: default 'sq' language is not enabled in this build; pass --jq, --sql, --jsonpath, --xpath, --css, or --peg",
-        )),
+        QueryLang::Sq => run_sq(opts),
         QueryLang::Jq => run_jq(opts),
         QueryLang::Sql => run_sql(opts),
         QueryLang::JsonPath | QueryLang::XPath | QueryLang::Css => run_nav(opts),
@@ -1364,7 +1369,7 @@ fn run_jq(_opts: &CliOptions) -> Result<RunExit, CliError> {
     ))
 }
 
-#[cfg(feature = "lang-jq")]
+#[cfg(any(feature = "lang-jq", feature = "lang-sq"))]
 fn collect_input_as_scalars(
     fpath: Option<&str>,
     opts: &CliOptions,
@@ -1486,31 +1491,69 @@ fn table_source_from_input(
     }
 }
 
-fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
-    let (sql, _) = resolve_filter(opts)?;
-    let mut engine = make_query_engine(opts);
-    let lazy_exec = LazyExecutor::new(opts.threads);
-
+fn apply_engine_params(
+    mut engine: QueryEngine,
+    opts: &CliOptions,
+) -> Result<QueryEngine, CliError> {
     for b in &opts.bindings {
         match b {
             ArgBinding::Str(k, v) => engine = engine.with_param(k, ScalarValue::Utf8(v.clone())),
             ArgBinding::Json(k, raw) => {
-                let tape = stury::formats::json::build(raw.as_bytes()).map_err(|e| {
-                    CliError::usage(format!("stury: --argjson {k}: invalid JSON ({e})"))
-                })?;
-                engine = engine.with_param(k, tape.to_scalar(0));
+                #[cfg(feature = "fmt-json")]
+                {
+                    let tape = stury::formats::json::build(raw.as_bytes()).map_err(|e| {
+                        CliError::usage(format!("stury: --argjson {k}: invalid JSON ({e})"))
+                    })?;
+                    engine = engine.with_param(k, tape.to_scalar(0));
+                }
+                #[cfg(not(feature = "fmt-json"))]
+                {
+                    let _ = raw;
+                    return Err(CliError::usage(format!(
+                        "stury: --argjson {k}: requires the 'fmt-json' feature"
+                    )));
+                }
             }
             ArgBinding::RawFile(k, path) => {
                 engine =
                     engine.with_param(k, ScalarValue::Utf8(read_text_file(path, opts.max_memory)?));
             }
             ArgBinding::SlurpFile(k, path) => {
-                let text = read_text_file(path, opts.max_memory)?;
-                let vals = parse_json_values_to_scalars(text.as_bytes(), path, true)?;
-                engine = engine.with_param(k, ScalarValue::List(vals));
+                #[cfg(feature = "fmt-json")]
+                {
+                    let text = read_text_file(path, opts.max_memory)?;
+                    let vals = parse_json_values_to_scalars(text.as_bytes(), path, true)?;
+                    engine = engine.with_param(k, ScalarValue::List(vals));
+                }
+                #[cfg(not(feature = "fmt-json"))]
+                {
+                    let _ = path;
+                    return Err(CliError::usage(format!(
+                        "stury: --slurpfile {k}: requires the 'fmt-json' feature"
+                    )));
+                }
             }
         }
     }
+    Ok(engine)
+}
+
+fn attach_with_tables(
+    mut engine: QueryEngine,
+    opts: &CliOptions,
+    lazy_exec: &LazyExecutor,
+) -> Result<QueryEngine, CliError> {
+    for w in &opts.with_tables {
+        let tbl = load_table_source(&w.path, w.format, opts, lazy_exec)?;
+        engine = engine.with_table(&w.name, tbl);
+    }
+    Ok(engine)
+}
+
+fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
+    let (sql, _) = resolve_filter(opts)?;
+    let lazy_exec = LazyExecutor::new(opts.threads);
+    let mut engine = apply_engine_params(make_query_engine(opts), opts)?;
 
     let mut primary_len: Option<u64> = None;
     if !opts.null_input {
@@ -1534,10 +1577,7 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
         }
     }
 
-    for w in &opts.with_tables {
-        let tbl = load_table_source(&w.path, w.format, opts, &lazy_exec)?;
-        engine = engine.with_table(&w.name, tbl);
-    }
+    engine = attach_with_tables(engine, opts, &lazy_exec)?;
 
     let plan = engine.compile_sql(&sql).map_err(|e| match e {
         QueryError::Sql(se) => {
@@ -1587,6 +1627,981 @@ fn run_sql(opts: &CliOptions) -> Result<RunExit, CliError> {
             EXIT_OK
         },
     ))
+}
+
+// ============================================================================
+// Stury Query (`sq`) Execution, Declarative `check`, and Lossless CST `edit`
+// ============================================================================
+
+#[cfg(feature = "lang-sq")]
+struct SqFsLoader;
+
+#[cfg(feature = "lang-sq")]
+impl stury::lang::ModuleLoader for SqFsLoader {
+    fn load(&self, path: &str) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+fn sq_search_paths(opts: &CliOptions) -> Vec<String> {
+    let mut paths = Vec::new();
+    if let Some(ref fp) = opts.filter_file
+        && fp != "-"
+        && let Some(parent) = Path::new(fp).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        paths.push(parent.to_string_lossy().into_owned());
+    }
+    paths.extend(resolve_library_paths(&opts.lib_paths));
+    paths
+}
+
+#[cfg(feature = "lang-sq")]
+const fn sq_shadowing_policy(s: SqShadowing) -> stury::lang::sq::ShadowingPolicy {
+    use stury::lang::sq::ShadowingPolicy;
+    match s {
+        SqShadowing::Warn => ShadowingPolicy::Warn,
+        SqShadowing::Disabled => ShadowingPolicy::Disabled,
+        SqShadowing::Enforce => ShadowingPolicy::Enforce,
+        SqShadowing::StrictEnforce => ShadowingPolicy::StrictEnforce,
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+fn make_sq_run_opts<'a>(
+    opts: &CliOptions,
+    file_name: &'a str,
+    search_refs: &'a [&'a str],
+    loader: &'a SqFsLoader,
+    clock: &'a MonotonicClock,
+) -> stury::ops::query::SqRunOptions<'a> {
+    let mut ro = stury::ops::query::SqRunOptions::default();
+    ro.compile.file_name = file_name;
+    ro.compile.search_paths = search_refs;
+    ro.compile.loader = Some(loader);
+    ro.compile.shadowing_policy = sq_shadowing_policy(opts.sq_shadowing);
+    if let Some(d) = opts.max_depth {
+        ro.compile.max_depth = d;
+    }
+    if let Some(s) = opts.max_steps {
+        ro.max_steps = s;
+    }
+    if let Some(m) = opts.max_memory {
+        ro.max_mem_bytes = m;
+    }
+    ro.clock = Some(clock);
+    ro.cancel = Some(&NeverCancel);
+    ro
+}
+
+#[cfg(feature = "lang-sq")]
+fn map_sq_err(err: QueryError, src: &str) -> Result<RunExit, CliError> {
+    match err {
+        QueryError::Sq(se) => {
+            let off = se.offset;
+            Err(CliError::compile(
+                format!("stury: sq error: {se}"),
+                Some(src),
+                Some(off),
+            ))
+        }
+        QueryError::Engine(EngineError::Io(IoError::BrokenPipe)) => Ok(RunExit::BrokenPipe),
+        other => Err(CliError::runtime(format!("stury: {other}"))),
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+fn emit_sq_warnings(file_label: &str, warnings: &[stury::lang::sq::SqWarning]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let mut stderr = io::stderr().lock();
+    for w in warnings {
+        let _ = writeln!(
+            stderr,
+            "stury: warning: {file_label}:{}:{}: {}",
+            w.line, w.col, w.message
+        );
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+fn build_sq_engine(opts: &CliOptions, lazy_exec: &LazyExecutor) -> Result<QueryEngine, CliError> {
+    let engine = apply_engine_params(make_query_engine(opts), opts)?;
+    attach_with_tables(engine, opts, lazy_exec)
+}
+
+#[cfg(feature = "lang-sq")]
+struct SqPrimaryTable {
+    table: Arc<dyn TableSource>,
+    len: Option<u64>,
+    fmt: FormatId,
+    from_stdin: bool,
+}
+
+#[cfg(feature = "lang-sq")]
+fn probe_sq_primary_table(opts: &CliOptions) -> Result<Option<SqPrimaryTable>, CliError> {
+    if opts.null_input || opts.raw_input || opts.slurp || opts.files.len() > 1 {
+        return Ok(None);
+    }
+    if let Some(first) = opts.files.first() {
+        let src = open_input(Some(first))?;
+        let len = src.byte_len();
+        let fmt = detect_source_format(&src, opts.from, Some(first));
+        let ok_ndjson = fmt == FormatId::Ndjson
+            && len.is_some_and(|l| opts.max_memory.is_none_or(|cap| l < (cap as u64) / 2));
+        if matches!(fmt, FormatId::Csv | FormatId::Tsv | FormatId::Parquet) || ok_ndjson {
+            match table_source_from_input(src, fmt, opts) {
+                Ok(table) => {
+                    return Ok(Some(SqPrimaryTable {
+                        table,
+                        len,
+                        fmt,
+                        from_stdin: false,
+                    }));
+                }
+                Err(_) if fmt == FormatId::Ndjson => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+    } else if !io::stdin().is_terminal()
+        && matches!(
+            opts.from,
+            Some(FormatId::Csv | FormatId::Tsv | FormatId::Parquet)
+        )
+    {
+        let bytes = open_input(None)?.read_all_bounded(opts.max_memory)?;
+        if !bytes.is_empty() {
+            let fmt = detect_format(opts.from, None, &bytes[..bytes.len().min(8192)]);
+            let owned = InputSource::Random {
+                len: bytes.len() as u64,
+                reader: Arc::new(stury::host::OwnedReadAt::from_vec(bytes)),
+                name: String::from("<stdin>"),
+            };
+            let len = owned.byte_len();
+            let table = table_source_from_input(owned, fmt, opts)?;
+            return Ok(Some(SqPrimaryTable {
+                table,
+                len,
+                fmt,
+                from_stdin: true,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(feature = "lang-sq")]
+fn explain_sq_vm_route(mode_label: &str, compiled: &stury::lang::sq::CompiledSq) {
+    let (insts, globs) = compiled
+        .bytecode
+        .as_ref()
+        .map_or((0, 0), |b| (b.code.len(), b.globals.len()));
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "== sq Route ==\nmode=jq-vm program_mode={mode_label} instructions={insts} globals={globs} uses_facts={} warnings={}",
+        compiled.uses_facts,
+        compiled.warnings.len()
+    );
+    if !compiled.imports.is_empty() {
+        let _ = writeln!(stderr, "imports=[{}]", compiled.imports.join(", "));
+    }
+}
+
+#[cfg(feature = "lang-sq")]
+fn run_sq(opts: &CliOptions) -> Result<RunExit, CliError> {
+    use stury::formats::json::write::JsonWriter;
+    use stury::lang::sq::SqProgramMode;
+
+    let (filter, file_label) = resolve_filter(opts)?;
+    let lazy_exec = LazyExecutor::new(opts.threads);
+    let mut engine = build_sq_engine(opts, &lazy_exec)?;
+    let primary_info = probe_sq_primary_table(opts)?;
+    if let Some(ref pt) = primary_info {
+        engine = engine.with_primary(Arc::clone(&pt.table));
+    }
+
+    let search_paths = sq_search_paths(opts);
+    let search_refs: Vec<&str> = search_paths.iter().map(String::as_str).collect();
+    let loader = SqFsLoader;
+    let clock = MonotonicClock::new();
+    let run_opts = make_sq_run_opts(opts, &file_label, &search_refs, &loader, &clock);
+
+    let compiled = match engine.compile_sq_with_options(&filter, &run_opts.compile) {
+        Ok(c) => c,
+        Err(e) => return map_sq_err(e, &filter),
+    };
+    emit_sq_warnings(&file_label, &compiled.warnings);
+
+    match compiled.mode {
+        #[cfg(feature = "cst")]
+        SqProgramMode::Check => {
+            return run_sq_check_body(opts, &filter, &engine, &run_opts, &compiled);
+        }
+        #[cfg(feature = "cst")]
+        SqProgramMode::Update => {
+            return run_sq_edit_body(opts, &filter, &engine, &run_opts, &compiled);
+        }
+        #[cfg(not(feature = "cst"))]
+        SqProgramMode::Check | SqProgramMode::Update => {
+            return Err(CliError::usage(
+                "stury: sq check/update requires the 'cst' feature",
+            ));
+        }
+        SqProgramMode::Query => {}
+    }
+
+    let t0 = std::time::Instant::now();
+
+    // Fast path: vectorized relational `PlanArena` -> `optimize_plan` -> streaming sink.
+    if let Some(plan) = compiled.plan.clone()
+        && let Some(ref pt) = primary_info
+    {
+        let primary_len = pt.len;
+        let root = plan.root().and_then(|rid| plan.node(rid));
+        let output_names = root.map(|n| n.output_names.clone()).unwrap_or_default();
+        let output_schema = root.map(|n| n.output_schema.clone()).unwrap_or_default();
+        let optimized = stury::engine::opt::optimize_plan(
+            plan.clone(),
+            &stury::engine::opt::OptimizerConfig::default(),
+        )
+        .map_err(|e| CliError::runtime(format!("stury: {e}")))?;
+        let qp = QueryPlan {
+            logical_plan: plan,
+            optimized,
+            output_names: output_names.clone(),
+            output_schema: output_schema.clone(),
+            param_names: Vec::new(),
+        };
+
+        if opts.explain || opts.explain_analyze {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "== sq Route ==\nmode=relational-plan program_mode=Query uses_facts={} warnings={}",
+                compiled.uses_facts,
+                compiled.warnings.len()
+            );
+            if opts.explain && !opts.explain_analyze {
+                let _ = writeln!(stderr, "{}", qp.format_explain());
+                return Ok(RunExit::Code(EXIT_OK));
+            }
+        }
+
+        let (out_fmt, wopts) = build_write_options(opts);
+        let is_scalar = output_names.len() == 1
+            && output_names[0] == "value"
+            && !matches!(out_fmt, FormatId::Csv | FormatId::Tsv);
+        let exec = lazy_exec.select(primary_len);
+
+        let (stream_res, emitted, last_truthy) = if is_scalar {
+            let jw = JsonWriter::new(out_fmt, wopts)
+                .map_err(|e| CliError::usage(format!("stury: {e}")))?;
+            let mut sink =
+                super::render::SqScalarBatchSink::new(jw, OutWriter::new(opts.unbuffered));
+            let res = match engine.execute_into_sink(&qp, exec, &NeverCancel, &clock, &mut sink) {
+                Ok(r) => r,
+                Err(e) => return map_sq_err(e, &filter),
+            };
+            (res, sink.emitted(), sink.last_truthy())
+        } else {
+            let writer = make_batch_writer(out_fmt, wopts)
+                .map_err(|e| CliError::usage(format!("stury: {e}")))?;
+            let mut sink = WriterBatchSink::new(
+                writer,
+                OutWriter::new(opts.unbuffered),
+                output_names,
+                output_schema,
+            );
+            let res = match engine.execute_into_sink(&qp, exec, &NeverCancel, &clock, &mut sink) {
+                Ok(r) => r,
+                Err(e) => return map_sq_err(e, &filter),
+            };
+            let rows = sink.rows_written();
+            (res, rows, (rows > 0).then_some(true))
+        };
+
+        if opts.explain_analyze {
+            let mut stderr = io::stderr().lock();
+            let _ = writeln!(stderr, "{}", stream_res.format_explain_analyze(&qp));
+            let _ = writeln!(
+                stderr,
+                "== sq Analyze ==\nroute=relational-plan outputs={emitted} wall_ms={:.3}",
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        return Ok(RunExit::Code(if !opts.exit_status {
+            EXIT_OK
+        } else {
+            match last_truthy {
+                None if emitted == 0 => EXIT_NO_OUTPUT,
+                Some(false) => EXIT_FALSE_OR_DIRTY,
+                _ => EXIT_OK,
+            }
+        }));
+    }
+
+    // Unified `JqSession` VM path (`EvalDialect::Sq`).
+    if opts.explain || opts.explain_analyze {
+        explain_sq_vm_route("Query", &compiled);
+        if opts.explain && !opts.explain_analyze {
+            return Ok(RunExit::Code(EXIT_OK));
+        }
+    }
+
+    struct SqEmit<'a> {
+        filter: &'a str,
+        engine: &'a QueryEngine,
+        lazy_exec: &'a LazyExecutor,
+        writer: JsonWriter,
+        out: OutWriter,
+        docs_seen: u64,
+        total_emitted: u64,
+        last_truthy: Option<bool>,
+    }
+
+    impl SqEmit<'_> {
+        fn emit_res(
+            &mut self,
+            res: Result<stury::ops::query::SqQueryResult, QueryError>,
+        ) -> Result<Option<RunExit>, CliError> {
+            let r = match res {
+                Ok(r) => r,
+                Err(e) => return map_sq_err(e, self.filter).map(Some),
+            };
+            match super::render::write_sq_values(
+                &r.values,
+                &mut self.writer,
+                &mut self.out,
+                &mut self.total_emitted,
+                &mut self.last_truthy,
+            ) {
+                Ok(()) => Ok(None),
+                Err(e) => map_write_err(e).map(Some),
+            }
+        }
+
+        fn eval_value(
+            &mut self,
+            val: ScalarValue,
+            ro: &stury::ops::query::SqRunOptions<'_>,
+        ) -> Result<Option<RunExit>, CliError> {
+            self.docs_seen += 1;
+            let r = self.engine.query_sq_value(self.filter, val, ro);
+            self.emit_res(r)
+        }
+
+        fn eval_table(
+            &mut self,
+            tbl: &dyn TableSource,
+            label: &str,
+            ro: &stury::ops::query::SqRunOptions<'_>,
+        ) -> Result<Option<RunExit>, CliError> {
+            let mut rows = Vec::new();
+            scan_table_to_scalar_rows(tbl, self.lazy_exec.select(None), label, &mut rows)?;
+            for row in rows {
+                if let Some(exit) = self.eval_value(row, ro)? {
+                    return Ok(Some(exit));
+                }
+            }
+            Ok(None)
+        }
+
+        fn eval_doc(
+            &mut self,
+            bytes: &[u8],
+            fmt: FormatId,
+            ro: &stury::ops::query::SqRunOptions<'_>,
+        ) -> Result<Option<RunExit>, CliError> {
+            self.docs_seen += 1;
+            #[cfg(feature = "cst")]
+            let r = self.engine.query_sq_doc(self.filter, bytes, fmt, ro);
+            #[cfg(not(feature = "cst"))]
+            let r = {
+                let _ = fmt;
+                stury::formats::json::build(bytes)
+                    .map_err(|e| QueryError::SqRuntime(format!("{e:?}")))
+                    .and_then(|t| self.engine.query_sq_value(self.filter, t.to_scalar(0), ro))
+            };
+            self.emit_res(r)
+        }
+    }
+
+    let (out_fmt, wopts) = build_write_options(opts);
+    let writer =
+        JsonWriter::new(out_fmt, wopts).map_err(|e| CliError::usage(format!("stury: {e}")))?;
+    let mut state = SqEmit {
+        filter: &filter,
+        engine: &engine,
+        lazy_exec: &lazy_exec,
+        writer,
+        out: OutWriter::new(opts.unbuffered),
+        docs_seen: 0,
+        total_emitted: 0,
+        last_truthy: None,
+    };
+
+    let uses_inputs = compiled
+        .bytecode
+        .as_ref()
+        .is_some_and(|b| b.key_consts.iter().any(|k| k == "__sq_inputs"));
+
+    if opts.null_input && !uses_inputs {
+        if let Some(exit) = state.eval_value(ScalarValue::Null, &run_opts)? {
+            return Ok(exit);
+        }
+    } else if opts.raw_input && opts.slurp {
+        let mut all_text = String::new();
+        for fpath in input_files(opts) {
+            let bytes = open_input(fpath)?.read_all_bounded(opts.max_memory)?;
+            all_text.push_str(&String::from_utf8_lossy(&bytes));
+        }
+        if let Some(exit) = state.eval_value(ScalarValue::Utf8(all_text), &run_opts)? {
+            return Ok(exit);
+        }
+    } else if opts.raw_input {
+        let mut lines = Vec::new();
+        for fpath in input_files(opts) {
+            let src = open_input(fpath)?;
+            let fname = src.name().to_owned();
+            let mut reader = into_byte_read(src);
+            if let Some(exit) =
+                for_each_input_line(&mut *reader, &fname, false, opts.max_memory, |_, bytes| {
+                    let s = ScalarValue::Utf8(String::from_utf8_lossy(bytes).into_owned());
+                    if uses_inputs {
+                        lines.push(s);
+                        Ok(None)
+                    } else {
+                        state.eval_value(s, &run_opts)
+                    }
+                })?
+            {
+                return Ok(exit);
+            }
+        }
+        if uses_inputs {
+            state.docs_seen = lines.len() as u64;
+            let mut ro = run_opts.clone();
+            ro.extra_inputs = lines.clone();
+            let r = engine.query_sq_value(&filter, ScalarValue::List(lines), &ro);
+            if let Some(exit) = state.emit_res(r)? {
+                return Ok(exit);
+            }
+        }
+    } else if opts.slurp || uses_inputs {
+        let mut all_vals = Vec::new();
+        if let Some(ref pt) = primary_info
+            && (pt.from_stdin
+                || matches!(pt.fmt, FormatId::Csv | FormatId::Tsv | FormatId::Parquet))
+        {
+            scan_table_to_scalar_rows(
+                pt.table.as_ref(),
+                lazy_exec.select(None),
+                "<input>",
+                &mut all_vals,
+            )?;
+        } else {
+            for fpath in input_files(opts) {
+                collect_input_as_scalars(fpath, opts, &lazy_exec, &mut all_vals)?;
+            }
+        }
+        state.docs_seen = all_vals.len() as u64;
+        let mut ro = run_opts.clone();
+        ro.extra_inputs = all_vals.clone();
+        let r = engine.query_sq_value(&filter, ScalarValue::List(all_vals), &ro);
+        if let Some(exit) = state.emit_res(r)? {
+            return Ok(exit);
+        }
+    } else if let Some(ref pt) = primary_info
+        && pt.from_stdin
+        && matches!(pt.fmt, FormatId::Csv | FormatId::Tsv | FormatId::Parquet)
+    {
+        if let Some(exit) = state.eval_table(pt.table.as_ref(), "<stdin>", &run_opts)? {
+            return Ok(exit);
+        }
+    } else {
+        for (fi, fpath) in input_files(opts).into_iter().enumerate() {
+            if fi == 0
+                && let Some(ref pt) = primary_info
+                && !pt.from_stdin
+                && matches!(pt.fmt, FormatId::Csv | FormatId::Tsv | FormatId::Parquet)
+            {
+                if let Some(exit) =
+                    state.eval_table(pt.table.as_ref(), fpath.unwrap_or("<stdin>"), &run_opts)?
+                {
+                    return Ok(exit);
+                }
+                continue;
+            }
+
+            let src = open_input(fpath)?;
+            let fname = src.name().to_owned();
+            let fmt = detect_source_format(&src, opts.from, fpath);
+            let mut doc_opts = run_opts.clone();
+            doc_opts.compile.file_name = &fname;
+
+            match fmt {
+                FormatId::Csv | FormatId::Tsv | FormatId::Parquet => {
+                    let tbl = table_source_from_input(src, fmt, opts)?;
+                    if let Some(exit) = state.eval_table(tbl.as_ref(), &fname, &doc_opts)? {
+                        return Ok(exit);
+                    }
+                }
+                FormatId::Ndjson => {
+                    let mut reader = into_byte_read(src);
+                    if let Some(exit) = for_each_input_line(
+                        &mut *reader,
+                        &fname,
+                        true,
+                        opts.max_memory,
+                        |_, bytes| state.eval_doc(bytes, FormatId::Json, &doc_opts),
+                    )? {
+                        return Ok(exit);
+                    }
+                }
+                FormatId::Rfc7464 => {
+                    let bytes = src.read_all_bounded(opts.max_memory)?;
+                    for seg in bytes
+                        .split(|&b| b == 0x1E)
+                        .skip(1)
+                        .filter(|s| !s.iter().all(u8::is_ascii_whitespace))
+                    {
+                        state.docs_seen += 1;
+                        #[cfg(feature = "cst")]
+                        let r = engine.query_sq_doc(&filter, seg, FormatId::Json, &doc_opts);
+                        #[cfg(not(feature = "cst"))]
+                        let r = stury::formats::json::build(seg)
+                            .map_err(|e| QueryError::SqRuntime(format!("{e:?}")))
+                            .and_then(|t| {
+                                engine.query_sq_value(&filter, t.to_scalar(0), &doc_opts)
+                            });
+                        match r {
+                            Ok(_) => {
+                                if let Some(exit) = state.emit_res(r)? {
+                                    return Ok(exit);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = writeln!(
+                                    io::stderr().lock(),
+                                    "stury: {fname}: skipping corrupt RFC 7464 record: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+                #[cfg(feature = "fmt-json")]
+                FormatId::Json => {
+                    let raw = src.read_all_bounded(opts.max_memory)?;
+                    let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+                    if body.iter().all(u8::is_ascii_whitespace) {
+                        continue;
+                    }
+                    let popts = json_parse_opts(opts.max_depth, true);
+                    let first_start = body
+                        .iter()
+                        .position(|b| !b.is_ascii_whitespace())
+                        .unwrap_or(0);
+                    let first_tape =
+                        stury::formats::json::build_with_options(&body[first_start..], popts)
+                            .map_err(|e| {
+                                json_parse_err(
+                                    &fname,
+                                    body,
+                                    first_start + e.offset as usize,
+                                    e.kind,
+                                    false,
+                                )
+                            })?;
+                    let first_end = first_start + (first_tape.root_close() as usize).max(1);
+                    if body[first_end.min(body.len())..]
+                        .iter()
+                        .all(u8::is_ascii_whitespace)
+                    {
+                        if let Some(exit) = state.eval_doc(body, FormatId::Json, &doc_opts)? {
+                            return Ok(exit);
+                        }
+                    } else if let Some(exit) =
+                        for_each_json_doc(&raw, &fname, opts.max_depth, false, |slice, tape, _| {
+                            let adv = (tape.root_close() as usize).max(1).min(slice.len());
+                            state.eval_doc(&slice[..adv], FormatId::Json, &doc_opts)
+                        })?
+                    {
+                        return Ok(exit);
+                    }
+                }
+                #[cfg(feature = "cst")]
+                other if other.caps().flags.contains(CapFlags::HAS_CST) => {
+                    let raw = src.read_all_bounded(opts.max_memory)?;
+                    if let Some(exit) = state.eval_doc(&raw, other, &doc_opts)? {
+                        return Ok(exit);
+                    }
+                }
+                other => {
+                    let raw = src.read_all_bounded(opts.max_memory)?;
+                    let sc =
+                        with_parsed_doc_tape(&raw, other, &fname, None, |t| Ok(t.to_scalar(0)))?;
+                    if let Some(exit) = state.eval_value(sc, &doc_opts)? {
+                        return Ok(exit);
+                    }
+                }
+            }
+        }
+    }
+
+    if opts.explain_analyze {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "== sq Analyze ==\nroute=jq-vm inputs={} outputs={} wall_ms={:.3}",
+            state.docs_seen,
+            state.total_emitted,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    finish_output(
+        &mut state.out,
+        opts.exit_status,
+        state.total_emitted,
+        state.last_truthy,
+    )
+}
+
+#[cfg(not(feature = "lang-sq"))]
+fn run_sq(_opts: &CliOptions) -> Result<RunExit, CliError> {
+    Err(CliError::usage(
+        "stury: default 'sq' language is not enabled in this build; pass --jq, --sql, --jsonpath, --xpath, --css, or --peg",
+    ))
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn emit_sq_findings(
+    findings: &[stury::ops::query::SqFinding],
+    default_file: &str,
+    line_offset: usize,
+) {
+    use stury::ops::query::SqSeverity;
+    let mut stderr = io::stderr().lock();
+    for f in findings {
+        let sev = match f.severity {
+            SqSeverity::Error => "error",
+            SqSeverity::Warning => "warning",
+        };
+        if let Some(ref loc) = f.loc {
+            let file = loc.file.as_deref().unwrap_or(default_file);
+            if let (Some(line), Some(col)) = (loc.line, loc.column) {
+                let _ = writeln!(
+                    stderr,
+                    "{file}:{}:{col}: {sev}: {}",
+                    line.saturating_add(line_offset),
+                    f.message
+                );
+            } else {
+                let _ = writeln!(stderr, "{file}:offset {}: {sev}: {}", loc.offset, f.message);
+            }
+        } else {
+            let _ = writeln!(stderr, "{default_file}: {sev}: {}", f.message);
+        }
+    }
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn run_sq_check(opts: &CliOptions) -> Result<RunExit, CliError> {
+    use stury::lang::sq::SqWrapMode;
+
+    let (script, file_label) = if let Some(ref fp) = opts.filter_file {
+        (read_text_file(fp, opts.max_memory)?, fp.clone())
+    } else if let Some(ref flt) = opts.filter {
+        (flt.clone(), String::from("<check>"))
+    } else {
+        return Err(CliError::usage(
+            "stury: check --sq requires a check expression or -f FILE",
+        ));
+    };
+
+    let lazy_exec = LazyExecutor::new(opts.threads);
+    let engine = build_sq_engine(opts, &lazy_exec)?;
+    let search_paths = sq_search_paths(opts);
+    let search_refs: Vec<&str> = search_paths.iter().map(String::as_str).collect();
+    let loader = SqFsLoader;
+    let clock = MonotonicClock::new();
+    let mut run_opts = make_sq_run_opts(opts, &file_label, &search_refs, &loader, &clock);
+    run_opts.compile.wrap_mode = SqWrapMode::Check;
+
+    let compiled = match engine.compile_sq_with_options(&script, &run_opts.compile) {
+        Ok(c) => c,
+        Err(e) => return map_sq_err(e, &script),
+    };
+    emit_sq_warnings(&file_label, &compiled.warnings);
+    run_sq_check_body(opts, &script, &engine, &run_opts, &compiled)
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn run_sq_check_body(
+    opts: &CliOptions,
+    script: &str,
+    engine: &QueryEngine,
+    run_opts: &stury::ops::query::SqRunOptions<'_>,
+    compiled: &stury::lang::sq::CompiledSq,
+) -> Result<RunExit, CliError> {
+    if opts.explain || opts.explain_analyze {
+        explain_sq_vm_route("Check", compiled);
+        if opts.explain && !opts.explain_analyze {
+            return Ok(RunExit::Code(EXIT_OK));
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let (mut total_errors, mut total_warnings, mut docs_seen) = (0usize, 0usize, 0u64);
+
+    for fpath in input_files(opts) {
+        let src = open_input(fpath)?;
+        let fname = src.name().to_owned();
+        let fmt = detect_source_format(&src, opts.from, fpath);
+        let mut doc_opts = run_opts.clone();
+        doc_opts.compile.file_name = &fname;
+
+        match fmt {
+            FormatId::Ndjson => {
+                let mut reader = into_byte_read(src);
+                for_each_input_line(
+                    &mut *reader,
+                    &fname,
+                    true,
+                    opts.max_memory,
+                    |line_no, bytes| {
+                        docs_seen += 1;
+                        let chk =
+                            match engine.check_sq_doc(script, bytes, FormatId::Json, &doc_opts) {
+                                Ok(c) => c,
+                                Err(e) => return map_sq_err(e, script).map(Some),
+                            };
+                        emit_sq_findings(
+                            &chk.findings,
+                            &fname,
+                            (line_no as usize).saturating_sub(1),
+                        );
+                        total_errors += chk.error_count;
+                        total_warnings += chk.warning_count;
+                        Ok(None)
+                    },
+                )?;
+            }
+            FormatId::Rfc7464 => {
+                let bytes = src.read_all_bounded(opts.max_memory)?;
+                for seg in bytes
+                    .split(|&b| b == 0x1E)
+                    .skip(1)
+                    .filter(|s| !s.iter().all(u8::is_ascii_whitespace))
+                {
+                    docs_seen += 1;
+                    let chk = match engine.check_sq_doc(script, seg, FormatId::Json, &doc_opts) {
+                        Ok(c) => c,
+                        Err(e) => return map_sq_err(e, script),
+                    };
+                    emit_sq_findings(&chk.findings, &fname, 0);
+                    total_errors += chk.error_count;
+                    total_warnings += chk.warning_count;
+                }
+            }
+            other if other.caps().flags.contains(CapFlags::HAS_CST) => {
+                let raw = src.read_all_bounded(opts.max_memory)?;
+                if raw.iter().all(u8::is_ascii_whitespace) {
+                    return Err(CliError::runtime(format!("stury: {fname}: empty input")));
+                }
+                docs_seen += 1;
+                let chk = match engine.check_sq_doc(script, &raw, other, &doc_opts) {
+                    Ok(c) => c,
+                    Err(e) => return map_sq_err(e, script),
+                };
+                emit_sq_findings(&chk.findings, &fname, 0);
+                total_errors += chk.error_count;
+                total_warnings += chk.warning_count;
+            }
+            other => {
+                return Err(CliError::usage(format!(
+                    "stury: check --sq does not support format '{}' (supported: json, jsonc, json5, ndjson, json-seq, yaml, xml)",
+                    other.name()
+                )));
+            }
+        }
+    }
+
+    if opts.explain_analyze {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "== sq Analyze ==\nroute=jq-vm program_mode=Check inputs={docs_seen} errors={total_errors} warnings={total_warnings} wall_ms={:.3}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(RunExit::Code(if total_errors > 0 {
+        EXIT_FALSE_OR_DIRTY
+    } else {
+        EXIT_OK
+    }))
+}
+
+#[cfg(not(all(feature = "lang-sq", feature = "cst")))]
+fn run_sq_check(_opts: &CliOptions) -> Result<RunExit, CliError> {
+    Err(CliError::usage(
+        "stury: check --sq requires the 'lang-sq' and 'cst' features",
+    ))
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn normalize_sq_edit_script(script: &str) -> &str {
+    let trimmed = script.trim_start();
+    if let Some(after) = trimmed.strip_prefix("input")
+        && after.starts_with(char::is_whitespace)
+    {
+        let rest = after.trim_start();
+        if let Some(after_upd) = rest.strip_prefix("update")
+            && after_upd.trim_start().starts_with('{')
+        {
+            return rest;
+        }
+    }
+    script
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn run_sq_edit(opts: &CliOptions, script: &str, file_label: &str) -> Result<RunExit, CliError> {
+    use stury::lang::sq::SqWrapMode;
+
+    let eff_script = normalize_sq_edit_script(script);
+    let lazy_exec = LazyExecutor::new(opts.threads);
+    let engine = build_sq_engine(opts, &lazy_exec)?;
+    let search_paths = sq_search_paths(opts);
+    let search_refs: Vec<&str> = search_paths.iter().map(String::as_str).collect();
+    let loader = SqFsLoader;
+    let clock = MonotonicClock::new();
+    let mut run_opts = make_sq_run_opts(opts, file_label, &search_refs, &loader, &clock);
+    run_opts.compile.wrap_mode = SqWrapMode::Edit;
+
+    let compiled = match engine.compile_sq_with_options(eff_script, &run_opts.compile) {
+        Ok(c) => c,
+        Err(e) => return map_sq_err(e, eff_script),
+    };
+    emit_sq_warnings(file_label, &compiled.warnings);
+    run_sq_edit_body(opts, eff_script, &engine, &run_opts, &compiled)
+}
+
+#[cfg(all(feature = "lang-sq", feature = "cst"))]
+fn run_sq_edit_body(
+    opts: &CliOptions,
+    script: &str,
+    engine: &QueryEngine,
+    run_opts: &stury::ops::query::SqRunOptions<'_>,
+    compiled: &stury::lang::sq::CompiledSq,
+) -> Result<RunExit, CliError> {
+    use stury::ops::edit::EditOptions;
+
+    if opts.in_place && (opts.files.is_empty() || opts.files.iter().any(|f| f == "-")) {
+        return Err(CliError::usage(
+            "stury: --in-place requires regular file path(s) and cannot be used with stdin ('-')",
+        ));
+    }
+    let target_format = match opts.to {
+        Some(OutputFormat::Format(f)) => Some(f),
+        Some(OutputFormat::Raw) => {
+            return Err(CliError::usage("stury: edit does not support '--to raw'"));
+        }
+        None => None,
+    };
+
+    if opts.explain || opts.explain_analyze {
+        explain_sq_vm_route("Update", compiled);
+        if opts.explain && !opts.explain_analyze {
+            return Ok(RunExit::Code(EXIT_OK));
+        }
+    }
+
+    let t0 = std::time::Instant::now();
+    let (mut any_dirty, mut docs_seen, mut out) = (false, 0u64, OutWriter::new(opts.unbuffered));
+
+    for fpath in input_files(opts) {
+        let src = open_input(fpath)?;
+        let fname = src.name().to_owned();
+        let raw = src.read_all_bounded(opts.max_memory)?;
+        let fmt = detect_format(opts.from, fpath, &raw[..raw.len().min(8192)]);
+        if !fmt.caps().flags.contains(CapFlags::HAS_CST) {
+            return Err(CliError::runtime(format!(
+                "stury: {fname}: lossless edit is not supported for format '{}' (supported: json, jsonc, json5, yaml, xml)",
+                fmt.name()
+            )));
+        }
+
+        let mut doc_opts = run_opts.clone();
+        doc_opts.compile.file_name = &fname;
+        docs_seen += 1;
+        let commit = match engine.update_doc_sq(
+            script,
+            &raw,
+            fmt,
+            EditOptions {
+                target_format,
+                verify: true,
+                ..EditOptions::default()
+            },
+            &doc_opts,
+        ) {
+            Ok(c) => c,
+            Err(e) => return map_sq_err(e, script),
+        };
+
+        let final_bytes = commit.render_original_encoding();
+        let dirty = final_bytes != raw;
+        if opts.check {
+            any_dirty |= dirty;
+        } else if opts.in_place {
+            if dirty {
+                write_in_place_atomic(fpath.unwrap(), &final_bytes)?;
+            }
+        } else if let Err(e) = out.write_all(&final_bytes).and_then(|()| out.flush_final()) {
+            return map_write_err(WriteError::Io(e));
+        }
+    }
+
+    if opts.explain_analyze {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "== sq Analyze ==\nroute=jq-vm program_mode=Update inputs={docs_seen} dirty={any_dirty} wall_ms={:.3}",
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+    }
+    Ok(RunExit::Code(if opts.check && any_dirty {
+        EXIT_FALSE_OR_DIRTY
+    } else {
+        EXIT_OK
+    }))
+}
+
+#[cfg(not(all(feature = "lang-sq", feature = "cst")))]
+fn run_sq_edit(_opts: &CliOptions, _script: &str, _file_label: &str) -> Result<RunExit, CliError> {
+    Err(CliError::usage(
+        "stury: edit --sq requires the 'lang-sq' and 'cst' features",
+    ))
+}
+
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
+fn is_sq_edit_script(opts: &CliOptions, script: &str) -> bool {
+    if opts.explicit_lang {
+        return opts.lang == QueryLang::Sq;
+    }
+    if opts.filter_file.as_deref().is_some_and(|p| {
+        Path::new(p)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sq"))
+    }) {
+        return true;
+    }
+    let t = script.trim_start();
+    !(t.is_empty()
+        || t.starts_with('.')
+        || t.starts_with('[')
+        || t.starts_with("del(")
+        || t.starts_with("rename("))
 }
 
 // ============================================================================
@@ -1844,6 +2859,15 @@ fn validate_json_framed(
 }
 
 pub(crate) fn run_validate(opts: &CliOptions) -> Result<RunExit, CliError> {
+    if (opts.filter_file.is_some() || opts.explicit_lang) && opts.lang == QueryLang::Sq {
+        return run_sq_check(opts);
+    }
+    if opts.explicit_lang {
+        return Err(CliError::usage(format!(
+            "stury: check does not support --{} (use --sq for declarative checks)",
+            opts.lang.name()
+        )));
+    }
     let lazy_exec = LazyExecutor::new(opts.threads);
 
     for fpath in input_files(opts) {
@@ -2273,11 +3297,16 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
             && let Some((lhs, rhs)) = split_once_outside_delims(inner, b';')
         {
             let rhs = rhs.trim();
-            let new_key = rhs
-                .strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(rhs)
-                .to_owned();
+            let new_key = if rhs.starts_with('"') {
+                match stury::formats::json::build(rhs.as_bytes()).map(|t| t.to_scalar(0)) {
+                    Ok(ScalarValue::Utf8(k)) => k,
+                    _ => {
+                        return Err(cerr(format!("stury: invalid string key {rhs} in rename()")));
+                    }
+                }
+            } else {
+                rhs.to_owned()
+            };
             ops.push(ParsedEditOp::Rename {
                 path: parse_edit_path(lhs)?,
                 new_key,
@@ -2308,7 +3337,26 @@ fn parse_edit_script(script: &str) -> Result<Vec<ParsedEditOp>, CliError> {
 pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
     use stury::ops::edit::{EditOptions, EditSession, EditTarget};
 
-    let (script, _) = resolve_filter(opts)?;
+    if opts.explicit_lang && !matches!(opts.lang, QueryLang::Sq | QueryLang::Jq) {
+        return Err(CliError::usage(format!(
+            "stury: edit does not support --{} (use --sq or --jq)",
+            opts.lang.name()
+        )));
+    }
+    if opts.explicit_lang
+        && opts.lang == QueryLang::Sq
+        && opts.filter.is_none()
+        && opts.filter_file.is_none()
+    {
+        return Err(CliError::usage(
+            "stury: edit --sq requires an update expression or -f FILE",
+        ));
+    }
+
+    let (script, file_label) = resolve_filter(opts)?;
+    if is_sq_edit_script(opts, &script) {
+        return run_sq_edit(opts, &script, &file_label);
+    }
     let ops = parse_edit_script(&script)?;
 
     if opts.in_place && (opts.files.is_empty() || opts.files.iter().any(|f| f == "-")) {

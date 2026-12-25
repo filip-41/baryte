@@ -1,0 +1,1 @@
+assert input.a >= 1 else "bad a"

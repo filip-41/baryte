@@ -3819,4 +3819,420 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
         out_rows, 0,
         "Tier-1 DynamicFilter must prune via Parquet SBBF"
     );
+
+    // 3. Unknown BloomFilterHeader union tags (non-standard algorithm / hash / compression) with
+    //    an all-zero bitset and `bloom_filter_length` in `10 <= L - (1 << ilog2(L)) <= 32` MUST
+    //    conservatively return `true` (never prune present rows!), on both slice & non-slice ReadAt.
+    struct NonSliceReadAt(Vec<u8>);
+    impl ReadAt for NonSliceReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), stury::host::IoError> {
+            let start = usize::try_from(offset).map_err(|_| stury::host::IoError::UnexpectedEof)?;
+            let end = start
+                .checked_add(buf.len())
+                .ok_or(stury::host::IoError::UnexpectedEof)?;
+            buf.copy_from_slice(
+                self.0
+                    .get(start..end)
+                    .ok_or(stury::host::IoError::UnexpectedEof)?,
+            );
+            Ok(())
+        }
+    }
+
+    let build_unknown_bloom_parquet = |values: &[i64], bad_union_fid: i16| -> Vec<u8> {
+        let mut file = Vec::from(&b"PAR1"[..]);
+        let data_off = file.len() as i64;
+        let mut payload = Vec::new();
+        for &v in values {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let hdr = make_plain_v1_page_hdr(
+            payload.len() as i32,
+            payload.len() as i32,
+            values.len() as i32,
+        );
+        file.extend_from_slice(&hdr);
+        file.extend_from_slice(&payload);
+        let total_bytes = file.len() as i64 - data_off;
+
+        let bloom_off = file.len() as i64;
+        let mut bh = ThriftWriter::new();
+        let mut bl = 0i16;
+        bh.field_i32(&mut bl, 1, 1024); // numBytes = 1024
+        for fid in [2i16, 3, 4] {
+            bh.field(&mut bl, fid, 12); // union
+            let mut ul = 0i16;
+            // Use unknown union tag 2 for `bad_union_fid`, standard tag 1 otherwise.
+            let union_tag = if fid == bad_union_fid { 2 } else { 1 };
+            bh.field(&mut ul, union_tag, 12);
+            bh.stop();
+            bh.stop();
+        }
+        bh.stop();
+        // Deliberately all-zero bitset: if header validation were bypassed, `id = 42` would be
+        // falsely pruned!
+        let bitset = vec![0u8; 1024];
+        file.extend_from_slice(&bh.0);
+        file.extend_from_slice(&bitset);
+        let bloom_len = (file.len() as i64 - bloom_off) as i32;
+        assert!(
+            (10..=32).contains(&(bloom_len as usize - (1usize << (bloom_len as usize).ilog2()))),
+            "bloom_len={bloom_len} should fall in algebraic header window"
+        );
+
+        let mut fm = ThriftWriter::new();
+        let mut fl = 0i16;
+        fm.field_i32(&mut fl, 1, 2);
+        fm.field(&mut fl, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, 2);
+            fm.field_i32(&mut sl, 3, 0);
+            fm.field_bytes(&mut sl, 4, b"id");
+            fm.stop();
+        }
+        fm.field_i64(&mut fl, 3, values.len() as i64);
+        fm.field(&mut fl, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, data_off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, 2);
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(0);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(2);
+                    fm.0.extend_from_slice(b"id");
+                    fm.field_i32(&mut ml, 4, 0);
+                    fm.field_i64(&mut ml, 5, values.len() as i64);
+                    fm.field_i64(&mut ml, 6, total_bytes);
+                    fm.field_i64(&mut ml, 7, total_bytes);
+                    fm.field_i64(&mut ml, 9, data_off);
+                    fm.field(&mut ml, 12, 12);
+                    {
+                        let mut stl = 0i16;
+                        fm.field_i64(&mut stl, 3, 0);
+                        fm.field_bytes(&mut stl, 5, &1_000_000i64.to_le_bytes());
+                        fm.field_bytes(&mut stl, 6, &0i64.to_le_bytes());
+                        fm.stop();
+                    }
+                    fm.field_i64(&mut ml, 14, bloom_off);
+                    fm.field_i32(&mut ml, 15, bloom_len);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total_bytes);
+            fm.field_i64(&mut rgl, 3, values.len() as i64);
+            fm.stop();
+        }
+        fm.stop();
+        let flen = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    };
+
+    for bad_fid in [2i16, 3, 4] {
+        let raw = build_unknown_bloom_parquet(&vals, bad_fid);
+        let pred = vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42)),
+        }];
+        let slice_reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(raw.clone()));
+        let got_slice = read_parquet_batches(
+            slice_reader,
+            None,
+            pred.clone(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(
+            collect_rows(&got_slice),
+            vec![vec![ScalarValue::Int64(42)]],
+            "slice reader must not prune present row on unknown bloom union field {bad_fid}"
+        );
+
+        let ra_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReadAt(raw));
+        let got_ra =
+            read_parquet_batches(ra_reader, None, pred, &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(
+            collect_rows(&got_ra),
+            vec![vec![ScalarValue::Int64(42)]],
+            "non-slice ReadAt must not prune present row on unknown bloom union field {bad_fid}"
+        );
+    }
+}
+
+#[test]
+fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limit() {
+    use stury::formats::csv::write::CsvBatchWriter;
+    use stury::formats::json::write::{JsonBatchWriter, JsonWriter};
+    use stury::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
+        StringView, VARIANT_EMPTY_METADATA, VariantColumn, VectorBatch,
+    };
+    use stury::model::format::FormatId;
+    use stury::model::write::{
+        FormatBatchWriter, FormatWriter, WriteError, WriteOptions, format_decimal128,
+    };
+
+    fn build_nested_variant_object(depth: usize) -> (Vec<u8>, Vec<u8>) {
+        // Metadata with 1 key "a": v1, off_size=1, dict_size=1, offsets=[0, 1], "a".
+        let meta = vec![0x01, 0x01, 0x00, 0x01, b'a'];
+        let mut val = Vec::with_capacity(depth * 11 + 1);
+        for level in 0..depth {
+            let child_len = ((depth - 1 - level) * 11 + 1) as u32;
+            // BASIC_OBJECT (2), off_size=4 (3), id_size=1 (0), is_large=0 => hdr = (3 << 2) | 2 = 0x0E
+            val.push(0x0E);
+            val.push(1); // len = 1
+            val.push(0); // field_id = 0 ("a")
+            val.extend_from_slice(&0u32.to_le_bytes());
+            val.extend_from_slice(&child_len.to_le_bytes());
+        }
+        val.push(0x00); // PRIM_NULL
+        (meta, val)
+    }
+
+    fn build_nested_variant_array(depth: usize) -> (Vec<u8>, Vec<u8>) {
+        let meta = VARIANT_EMPTY_METADATA.to_vec();
+        let mut val = Vec::with_capacity(depth * 10 + 1);
+        for level in 0..depth {
+            let child_len = ((depth - 1 - level) * 10 + 1) as u32;
+            // BASIC_ARRAY (3), off_size=4 (3), is_large=0 => hdr = (3 << 2) | 3 = 0x0F
+            val.push(0x0F);
+            val.push(1); // len = 1
+            val.extend_from_slice(&0u32.to_le_bytes());
+            val.extend_from_slice(&child_len.to_le_bytes());
+        }
+        val.push(0x00); // PRIM_NULL
+        (meta, val)
+    }
+
+    fn make_variant_batch(meta: Vec<u8>, val: Vec<u8>) -> VectorBatch<'static> {
+        let mut bufs = BufferBackingList::new();
+        let _ = bufs.push(BufferBacking::from_vec(val.clone()));
+        let view = StringView::try_from_slice(&val, 0, 0).unwrap();
+        let vc = VariantColumn::from_parts(meta, vec![view], bufs);
+        VectorBatch {
+            columns: vec![ColumnVector::new(
+                LogicalType::Variant,
+                ColumnData::Variant(Box::new(vc)),
+            )],
+            sel: None,
+            raw_len: 1,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }
+    }
+
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let depth = 2_500usize;
+            for (is_obj, (meta, val)) in [
+                (true, build_nested_variant_object(depth)),
+                (false, build_nested_variant_array(depth)),
+            ] {
+                let sv = ScalarValue::variant(&meta, &val);
+                let opts = WriteOptions {
+                    compact: true,
+                    ..WriteOptions::default()
+                };
+
+                // 1. JsonWriter::write_scalar
+                let mut out_jw = Vec::new();
+                let mut jw = JsonWriter::new(FormatId::Json, opts.clone()).unwrap();
+                jw.write_scalar(&sv, &mut out_jw).unwrap();
+                jw.finish(&mut out_jw).unwrap();
+                let s = std::str::from_utf8(&out_jw).unwrap().trim();
+                if is_obj {
+                    assert_eq!(s.len(), depth * 6 + 4);
+                    assert!(s.starts_with(r#"{"a":{"a":"#));
+                    assert!(s.contains(r#"{"a":null}"#));
+                    assert!(s.ends_with("}}"));
+                } else {
+                    assert_eq!(s.len(), depth * 2 + 4);
+                    assert!(s.starts_with("[[["));
+                    assert!(s.contains("[null]"));
+                    assert!(s.ends_with("]]"));
+                }
+
+                // 2. JsonBatchWriter::write_batch
+                let batch = make_variant_batch(meta.clone(), val.clone());
+                let mut out_jbw = Vec::new();
+                let mut jbw = JsonBatchWriter::new(FormatId::Ndjson, opts.clone()).unwrap();
+                jbw.begin(&["v"], &[LogicalType::Variant], &mut out_jbw)
+                    .unwrap();
+                jbw.write_batch(&batch, &mut out_jbw).unwrap();
+                jbw.finish(&mut out_jbw).unwrap();
+                let s_jbw = std::str::from_utf8(&out_jbw).unwrap().trim();
+                assert!(s_jbw.starts_with(r#"{"v":"#) && s_jbw.ends_with('}'));
+
+                // 3. CsvBatchWriter::write_batch
+                let mut out_csv = Vec::new();
+                let mut cbw = CsvBatchWriter::new(FormatId::Csv, opts).unwrap();
+                cbw.begin(&["v"], &[LogicalType::Variant], &mut out_csv)
+                    .unwrap();
+                cbw.write_batch(&batch, &mut out_csv).unwrap();
+                cbw.finish(&mut out_csv).unwrap();
+                assert!(std::str::from_utf8(&out_csv).unwrap().contains("null"));
+            }
+
+            // Depth > MAX_JSON_WRITE_DEPTH (10_000) returns clean Err(UnsupportedValue) without crashing.
+            let (too_meta, too_val) = build_nested_variant_object(10_005);
+            let too_sv = ScalarValue::variant(&too_meta, &too_val);
+            let opts = WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            };
+            let mut sink = Vec::new();
+            let mut jw = JsonWriter::new(FormatId::Json, opts.clone()).unwrap();
+            assert!(matches!(
+                jw.write_scalar(&too_sv, &mut sink),
+                Err(WriteError::UnsupportedValue(_))
+            ));
+            let too_batch = make_variant_batch(too_meta, too_val);
+            let mut jbw = JsonBatchWriter::new(FormatId::Ndjson, opts).unwrap();
+            jbw.begin(&["v"], &[LogicalType::Variant], &mut sink)
+                .unwrap();
+            assert!(matches!(
+                jbw.write_batch(&too_batch, &mut sink),
+                Err(WriteError::UnsupportedValue(_))
+            ));
+        })
+        .expect("spawn 1 MiB stack thread");
+    handle
+        .join()
+        .expect("deep variant formatting thread panicked");
+
+    // Decimal zero with negative scale must emit valid RFC 8259 JSON `"0"` across all writers.
+    let mut dec_s = String::new();
+    format_decimal128(0, -2, &mut dec_s);
+    assert_eq!(dec_s, "0");
+    stury::formats::json::validate(dec_s.as_bytes()).unwrap();
+    dec_s.clear();
+    format_decimal128(0, 2, &mut dec_s);
+    assert_eq!(dec_s, "0.00");
+
+    let dec_ty = LogicalType::Decimal {
+        precision: 18,
+        scale: -2,
+    };
+    let dec_batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            dec_ty.clone(),
+            ColumnData::FlatI64(vec![0, 5, -5]),
+        )],
+        sel: None,
+        raw_len: 3,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let opts = WriteOptions {
+        compact: true,
+        ..WriteOptions::default()
+    };
+    let mut jb_out = Vec::new();
+    let mut jbw = JsonBatchWriter::new(FormatId::Ndjson, opts.clone()).unwrap();
+    jbw.begin(&["d"], core::slice::from_ref(&dec_ty), &mut jb_out)
+        .unwrap();
+    jbw.write_batch(&dec_batch, &mut jb_out).unwrap();
+    jbw.finish(&mut jb_out).unwrap();
+    let jb_str = std::str::from_utf8(&jb_out).unwrap();
+    assert_eq!(jb_str, "{\"d\":0}\n{\"d\":500}\n{\"d\":-500}\n");
+    for line in jb_str.lines() {
+        stury::formats::json::validate(line.as_bytes()).unwrap();
+    }
+
+    let mut cb_out = Vec::new();
+    let mut cbw = CsvBatchWriter::new(FormatId::Csv, opts.clone()).unwrap();
+    cbw.begin(&["d"], &[dec_ty], &mut cb_out).unwrap();
+    cbw.write_batch(&dec_batch, &mut cb_out).unwrap();
+    cbw.finish(&mut cb_out).unwrap();
+    assert_eq!(std::str::from_utf8(&cb_out).unwrap(), "d\n0\n500\n-500\n");
+
+    // VariantRef::Decimal4 { value: 0, scale: -2 }
+    let mut dec4_val = vec![8u8 << 2, (-2i8) as u8];
+    dec4_val.extend_from_slice(&0i32.to_le_bytes());
+    let dec4_sv = ScalarValue::variant(&VARIANT_EMPTY_METADATA, &dec4_val);
+    let mut vw_out = Vec::new();
+    let mut jw = JsonWriter::new(FormatId::Json, opts).unwrap();
+    jw.write_scalar(&dec4_sv, &mut vw_out).unwrap();
+    jw.finish(&mut vw_out).unwrap();
+    assert_eq!(std::str::from_utf8(&vw_out).unwrap(), "0\n");
+    stury::formats::json::validate(vw_out.trim_ascii()).unwrap();
+}
+
+#[test]
+fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
+    use stury::formats::json::write::JsonWriter;
+    use stury::formats::yaml::cst::convert_yaml_to_json;
+    use stury::model::format::FormatId;
+    use stury::model::write::{FormatWriter, WriteOptions};
+    use stury::ops::edit::{EditSession, FormatId as CstFormatId};
+
+    let yaml_src = b"null: from_null\n\"\": from_empty\nTrue: from_bool\nFalse: from_false\n";
+    let session = EditSession::parse(yaml_src, CstFormatId::Yaml).unwrap();
+    let (conv_bytes, _) = convert_yaml_to_json(session.tree()).unwrap();
+    let conv_str = std::str::from_utf8(&conv_bytes).unwrap();
+    stury::formats::json::validate(&conv_bytes).unwrap();
+
+    let (tape, _, _) = session.project_tape().unwrap();
+    for sort_keys in [false, true] {
+        let mut out = Vec::new();
+        let mut w = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                sort_keys,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        w.write_tree(&tape, None, &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+        let got = std::str::from_utf8(&out).unwrap().trim();
+        stury::formats::json::validate(got.as_bytes()).unwrap();
+        if !sort_keys {
+            assert_eq!(
+                got,
+                r#"{"null":"from_null","":"from_empty","true":"from_bool","false":"from_false"}"#
+            );
+        } else {
+            assert_eq!(
+                got,
+                r#"{"":"from_empty","false":"from_false","null":"from_null","true":"from_bool"}"#
+            );
+        }
+        assert!(conv_str.contains(r#""null""#));
+        assert!(conv_str.contains(r#""""#));
+        assert!(conv_str.contains(r#""true""#));
+        assert!(conv_str.contains(r#""false""#));
+    }
 }

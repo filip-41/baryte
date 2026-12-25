@@ -27,8 +27,14 @@ pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin};
 pub use convert::{handle_to_scalar, handle_to_scalar_checked, parse_json_strict_to_handle};
 pub(crate) use facts::{apply_with_facts, eval_fact_step};
 pub(crate) use format::eval_jq_format;
-pub(crate) use json_ser::{NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node};
-pub use json_ser::{handle_to_json, write_handle_json_checked};
+pub(crate) use json_ser::{
+    NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node, write_f64_json_bytes,
+    write_i64_fast, write_json_str_bytes, write_u64_fast,
+};
+pub use json_ser::{
+    handle_to_json, write_handle_json_bytes_checked, write_handle_json_checked,
+    write_handle_json_into,
+};
 pub use ops::jq_equal;
 pub(crate) use ops::{cmp_jq_checked, eval_binop_dialect, eval_jq_binop, eval_neg_dialect};
 pub(crate) use paths::{eval_delpaths, eval_getpath, eval_jq_index, eval_jq_slice, eval_setpath};
@@ -178,7 +184,7 @@ pub fn type_name_of(h: ValueHandle, store: &VmStore<'_>) -> &'static str {
         VT::Annotated => type_name_of(store.unwrap_annotated(h), store),
         VT::TreeNode => h
             .as_tree_node()
-            .and_then(|(tid, nidx)| store.tape(tid)?.nodes().get(nidx as usize)?.kind())
+            .and_then(|(tid, nidx)| store.tape_view(tid)?.nodes.get(nidx as usize)?.kind())
             .map_or("null", |k| match k {
                 NK::Null => "null",
                 NK::False | NK::True => "boolean",
@@ -216,7 +222,7 @@ pub fn is_truthy(mut h: ValueHandle, store: &VmStore<'_>) -> bool {
         VT::Bool => h.as_bool().unwrap_or(false),
         VT::TreeNode => h
             .as_tree_node()
-            .and_then(|(tid, nidx)| store.tape(tid)?.nodes().get(nidx as usize)?.kind())
+            .and_then(|(tid, nidx)| store.tape_view(tid)?.nodes.get(nidx as usize)?.kind())
             .is_some_and(|k| !matches!(k, NK::Null | NK::False)),
         _ => true,
     }

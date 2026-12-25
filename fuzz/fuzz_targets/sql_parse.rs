@@ -6,18 +6,137 @@ use libfuzzer_sys::fuzz_target;
 use stury::engine::opt::OptimizerConfig;
 use stury::lang::sql::{SqlOptions, TableSchema};
 use stury::model::columnar::{
-    LogicalType, ScalarValue, TimeUnit, VARIANT_EMPTY_METADATA, variant_enc,
+    BufferBackingList, ColumnData, ColumnVector, DictKeys, LogicalType, OwnedBatch, ScalarValue,
+    StringView, TimeUnit, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, variant_enc,
 };
 use stury::ops::query::{BatchTableSource, QueryEngine, QueryOptions};
 
-fn make_variant(sc: &ScalarValue) -> ScalarValue {
-    let mut raw = Vec::new();
-    variant_enc::encode_scalar(&mut raw, sc);
-    let mut framed = Vec::with_capacity(4 + VARIANT_EMPTY_METADATA.len() + raw.len());
-    framed.extend_from_slice(&(VARIANT_EMPTY_METADATA.len() as u32).to_le_bytes());
-    framed.extend_from_slice(&VARIANT_EMPTY_METADATA);
-    framed.extend_from_slice(&raw);
-    ScalarValue::Variant(framed)
+fn build_input_batch(ts_us: LogicalType, dec10_2: LogicalType, dict_ty: LogicalType) -> OwnedBatch {
+    // 20 rows (>= 16) with 3-entry low-cardinality Dictionary columns (`name` and `cat`) so
+    // `peelable_dict` / `finish_peeled_dict` (requires `0 < dlen < len / 2`) executes during
+    // SQL expression/filter evaluation!
+    const N: usize = 20;
+    let mut ids = Vec::with_capacity(N);
+    let mut vals = Vec::with_capacity(N);
+    let mut prices = Vec::with_capacity(N);
+    let mut dts = Vec::with_capacity(N);
+    let mut tss = Vec::with_capacity(N);
+    let mut flags = Vec::with_capacity(N);
+    let mut name_keys = Vec::with_capacity(N);
+    let mut cat_keys = Vec::with_capacity(N);
+    let mut v_views = Vec::with_capacity(N);
+
+    let mut null_mask = ValidityBitmap::all_valid(N);
+    let mut cat_mask = ValidityBitmap::all_valid(N);
+
+    let mut raw_i10 = Vec::new();
+    variant_enc::encode_i64(&mut raw_i10, 10);
+    let mut raw_hi = Vec::new();
+    variant_enc::encode_str(&mut raw_hi, b"hi");
+    let v_i10 = StringView::try_new_inline(&raw_i10).unwrap();
+    let v_hi = StringView::try_new_inline(&raw_hi).unwrap();
+
+    for i in 0..N {
+        ids.push((i as i64) + 1);
+        vals.push(match i % 4 {
+            0 => 1.5,
+            1 => -2.25,
+            2 => 0.0,
+            _ => (i as f64) * 0.5,
+        });
+        prices.push(1050 + (i as i128) * 150);
+        dts.push(20_000 + (i as i32));
+        tss.push(1_720_051_200_000_000 + (i as i64) * 86_400_000_000);
+        flags.push(u8::from(i % 2 == 0));
+        name_keys.push((i % 3) as u16);
+        cat_keys.push((i % 3) as u16);
+
+        if i % 5 == 2 {
+            null_mask.set_null(i);
+            v_views.push(VariantColumn::null_view());
+        } else {
+            v_views.push(if i % 2 == 0 { v_i10 } else { v_hi });
+        }
+        if i % 7 == 6 {
+            cat_mask.set_null(i);
+        }
+    }
+
+    let name_dict = Arc::new(ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vec![
+                StringView::new_inline(b"alice"),
+                StringView::new_inline(b"bob"),
+                StringView::new_inline(b"carol"),
+            ],
+            buffers: BufferBackingList::Empty,
+        },
+    ));
+    let cat_dict = Arc::new(ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vec![
+                StringView::new_inline(b"alpha"),
+                StringView::new_inline(b"beta"),
+                StringView::new_inline(b"gamma"),
+            ],
+            buffers: BufferBackingList::Empty,
+        },
+    ));
+
+    OwnedBatch {
+        columns: vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(ids)),
+            ColumnVector::with_validity(
+                dict_ty.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(name_keys),
+                    values: name_dict,
+                },
+                Some(null_mask.clone()),
+            ),
+            ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(vals)),
+            ColumnVector::with_validity(
+                dec10_2,
+                ColumnData::FlatI128(prices),
+                Some(null_mask.clone()),
+            ),
+            ColumnVector::with_validity(
+                LogicalType::Date32,
+                ColumnData::FlatI32(dts),
+                Some(null_mask.clone()),
+            ),
+            ColumnVector::with_validity(ts_us, ColumnData::FlatI64(tss), Some(null_mask.clone())),
+            ColumnVector::with_validity(
+                LogicalType::Bool,
+                ColumnData::FlatBool(flags),
+                Some(null_mask),
+            ),
+            ColumnVector::new(
+                LogicalType::Variant,
+                ColumnData::Variant(Box::new(VariantColumn::from_parts(
+                    Arc::<[u8]>::from(VARIANT_EMPTY_METADATA.as_slice()),
+                    v_views,
+                    BufferBackingList::Empty,
+                ))),
+            ),
+            ColumnVector::with_validity(
+                dict_ty,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(cat_keys),
+                    values: cat_dict,
+                },
+                Some(cat_mask),
+            ),
+        ],
+        sel: None,
+        raw_len: N,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    }
 }
 
 fn build_engines() -> (QueryEngine, QueryEngine) {
@@ -29,64 +148,23 @@ fn build_engines() -> (QueryEngine, QueryEngine) {
         precision: 10,
         scale: 2,
     };
+    let dict_ty = LogicalType::Dict {
+        key_bits: 16,
+        value_type: Box::new(LogicalType::Utf8),
+    };
     let input_schema = TableSchema::from_pairs([
         ("id", LogicalType::Int64),
-        ("name", LogicalType::Utf8),
+        ("name", dict_ty.clone()),
         ("val", LogicalType::Float64),
         ("price", dec10_2.clone()),
         ("dt", LogicalType::Date32),
         ("ts", ts_us.clone()),
         ("flag", LogicalType::Bool),
         ("v", LogicalType::Variant),
+        ("cat", dict_ty.clone()),
     ]);
-    let input_rows = vec![
-        vec![
-            ScalarValue::Int64(1),
-            ScalarValue::Utf8("alice".into()),
-            ScalarValue::Float64(1.5),
-            ScalarValue::Decimal128 {
-                value: 1050,
-                precision: 10,
-                scale: 2,
-            },
-            ScalarValue::Date32(20_000),
-            ScalarValue::Timestamp64 {
-                ticks: 1_720_051_200_000_000,
-                unit: TimeUnit::Microsecond,
-                tz_id: 0,
-            },
-            ScalarValue::Bool(true),
-            make_variant(&ScalarValue::Int64(10)),
-        ],
-        vec![
-            ScalarValue::Int64(2),
-            ScalarValue::Utf8("bob".into()),
-            ScalarValue::Float64(-2.25),
-            ScalarValue::Decimal128 {
-                value: 2500,
-                precision: 10,
-                scale: 2,
-            },
-            ScalarValue::Date32(20_001),
-            ScalarValue::Timestamp64 {
-                ticks: 1_720_137_600_000_000,
-                unit: TimeUnit::Microsecond,
-                tz_id: 0,
-            },
-            ScalarValue::Bool(false),
-            make_variant(&ScalarValue::Utf8("hi".into())),
-        ],
-        vec![
-            ScalarValue::Int64(3),
-            ScalarValue::Null,
-            ScalarValue::Float64(0.0),
-            ScalarValue::Null,
-            ScalarValue::Null,
-            ScalarValue::Null,
-            ScalarValue::Null,
-            ScalarValue::Null,
-        ],
-    ];
+    let input_batch = build_input_batch(ts_us, dec10_2, dict_ty);
+
     let t_schema = TableSchema::from_pairs([
         ("id", LogicalType::Int64),
         ("k", LogicalType::Utf8),
@@ -104,7 +182,7 @@ fn build_engines() -> (QueryEngine, QueryEngine) {
             ScalarValue::Int64(200),
         ],
     ];
-    let src_in = Arc::new(BatchTableSource::from_rows(input_schema, &input_rows).unwrap());
+    let src_in = Arc::new(BatchTableSource::new(input_schema, vec![input_batch]));
     let src_t = Arc::new(BatchTableSource::from_rows(t_schema, &t_rows).unwrap());
 
     let mut opt_opts = QueryOptions {

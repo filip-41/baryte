@@ -3188,3 +3188,289 @@ fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
     assert!(n_res.error.is_none());
     assert_eq!(String::from_utf8(n_out.0).unwrap(), "2\n");
 }
+
+fn eval_jq_json_outputs(input_json: &str, expr: &str) -> Vec<String> {
+    let prog = compile_jq(expr).unwrap().program;
+    let mut store = VmStore::new(input_json.as_bytes());
+    let h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
+    let res = JqSession::new(&prog).eval_row(
+        h,
+        &mut store,
+        JqRunConfig::default(),
+        &mut JqRuntimeHooks::default(),
+    );
+    assert!(
+        res.error.is_none(),
+        "unexpected jq error for {input_json} | {expr}: {:?}",
+        res.error
+    );
+    res.outputs
+        .into_iter()
+        .map(|o| handle_to_json(o, &store))
+        .collect()
+}
+
+#[test]
+fn jq_modify_lens_pathless_and_silent_try_parity() {
+    // 1. Static pathless ModifyLens updates (`.a.b |= f`, `.[] |= f`, `.[i] |= f`, chained,
+    //    `+=`/`-=`/`//=`, empty/deletion, null auto-vivification, dup keys, breaks, errors).
+    let lens_ok: &[(&str, &str, &[&str])] = &[
+        (
+            r#"{"a":{"b":1},"c":9}"#,
+            ".a.b |= . + 1",
+            &[r#"{"a":{"b":2},"c":9}"#],
+        ),
+        (
+            r#"{"a":{"b":1,"d":2}}"#,
+            ".a.b |= empty",
+            &[r#"{"a":{"d":2}}"#],
+        ),
+        ("{}", ".a.b |= empty", &["{}"]),
+        ("null", ".a.b |= empty", &["null"]),
+        (r#"{"a":null}"#, ".a.b |= empty", &[r#"{"a":null}"#]),
+        ("null", ".a |= 1", &[r#"{"a":1}"#]),
+        ("null", ".[2] |= 1", &["[null,null,1]"]),
+        ("[1,2,3]", ".[] |= . + 10", &["[11,12,13]"]),
+        (
+            "[1,2,3,1]",
+            ".[] |= if . == 1 then empty else . + 10 end",
+            &["[12,13]"],
+        ),
+        ("[10,20,30]", ".[-1] |= . + 5", &["[10,20,35]"]),
+        ("[10,20,30]", ".[-5] |= empty", &["[10,20,30]"]),
+        (
+            r#"{"x":1,"y":2}"#,
+            ".[] |= if . == 1 then empty else . * 3 end",
+            &[r#"{"y":6}"#],
+        ),
+        (
+            r#"{"items":[{"score":1},{"score":5}]}"#,
+            ".items[].score |= . + 1",
+            &[r#"{"items":[{"score":2},{"score":6}]}"#],
+        ),
+        ("[[1,2],[3]]", ".[][] |= . * 2", &["[[2,4],[6]]"]),
+        (r#"{"a":1,"a":2}"#, ".[] |= . + 10", &[r#"{"a":12}"#]),
+        (
+            r#"{"a":5}"#,
+            ".a += 3 | .a -= 2 | .b //= 9",
+            &[r#"{"a":6,"b":9}"#],
+        ),
+        (
+            "[1,2,3]",
+            "label $out | .[] |= if . == 2 then break $out else . + 10 end",
+            &[],
+        ),
+        (
+            r#"{"a":1}"#,
+            r#"try (.a |= error("x")) catch ."#,
+            &[r#""x""#],
+        ),
+        (r#"{"a":1}"#, r#"(.a |= error("x"))?"#, &[]),
+        (
+            "[1,2]",
+            "try (.[-5] |= 1) catch .",
+            &[r#""Out of bounds negative array index""#],
+        ),
+    ];
+    for &(inp, expr, want) in lens_ok {
+        let got = eval_jq_json_outputs(inp, expr);
+        assert_eq!(got, want, "ModifyLens mismatch for {inp} | {expr}");
+    }
+
+    // `path(.a |= . + 1)` must still error (paused path expression).
+    let prog = compile_jq("path(.a |= . + 1)").unwrap().program;
+    let mut store = VmStore::new(br#"{"a":1}"#);
+    let h = parse_json_strict_to_handle(br#"{"a":1}"#, &mut store).unwrap();
+    let res = JqSession::new(&prog).eval_row(
+        h,
+        &mut store,
+        JqRunConfig::default(),
+        &mut JqRuntimeHooks::default(),
+    );
+    assert!(
+        res.error.is_some(),
+        "path(.a |= . + 1) must raise path error"
+    );
+
+    // 2. Zero-alloc silent `?` / `try` / `?//` AND nested `catch` message preservation.
+    let try_cases: &[(&str, &str, &[&str])] = &[
+        ("[1,2,3]", "[.[] | try .foo]", &["[]"]),
+        ("[1,2,3]", "[.[] | (.foo)?]", &["[]"]),
+        ("[1,2,3]", "[.[] | .foo?]", &["[]"]),
+        (
+            "1",
+            "[try (try .foo catch .)]",
+            &[r#"["Cannot index number with string (\"foo\")"]"#],
+        ),
+        (
+            "1",
+            r#"try (try error("a") catch error("b")) catch ."#,
+            &[r#""b""#],
+        ),
+        ("1", r#"try (try error("a") catch . + "!")"#, &[r#""a!""#]),
+        ("[1,2]", "try select(.a == 1)", &[]),
+        (
+            "[1,2]",
+            "try select(.a == 1) catch .",
+            &[r#""Cannot index array with string (\"a\")""#],
+        ),
+        (r#"{"a":1}"#, r#"1 as $x | (try error("boom")), $x"#, &["1"]),
+        (r#"{"a":1}"#, r#"{"a": 1} | .a as {$x} ?// $y | $y"#, &["1"]),
+    ];
+    for &(inp, expr, want) in try_cases {
+        let got = eval_jq_json_outputs(inp, expr);
+        assert_eq!(got, want, "silent try mismatch for {inp} | {expr}");
+    }
+}
+
+#[test]
+fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
+    let mut ndjson = Vec::new();
+    for i in 0..50i64 {
+        let line = format!(
+            "{{\"id\":{i},\"cat\":{},\"val\":{},\"tag\":\"long_tag_prefix_{i:06}\",\"nested\":{{\"k\":{}}}}}\n",
+            i % 30,
+            50 + i * 5,
+            i * 2
+        );
+        ndjson.extend_from_slice(line.as_bytes());
+    }
+
+    // Exercise warm-reset across filter+project (`SelectField` + `MakeObject` + >12B chunk string),
+    // `.` passthrough (`LINE_TAPE_ID` direct JSON serialization), and `ModifyLens` on `LINE_TAPE_ID`.
+    for expr in [
+        "select(.cat < 20 and .val > 100) | {id: .id, tag: .tag, score: (.val + 1)}",
+        ".",
+        ".nested.k |= . + 1",
+    ] {
+        let prog = compile_jq(expr).unwrap().program;
+        let mut store = VmStore::new(&ndjson);
+        let mut session = JqSession::new(&prog);
+        let wm = session.prepare(&mut store);
+        let cfg = JqRunConfig::default();
+        let mut hooks = JqRuntimeHooks::default();
+        let mut outs = Vec::with_capacity(4);
+        let mut warm_buf = Vec::new();
+
+        let mut pos = 0;
+        while pos < ndjson.len() {
+            let end = ndjson[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(ndjson.len(), |r| pos + r);
+            let line = &ndjson[pos..end];
+            pos = (end + 1).min(ndjson.len());
+            if line.is_empty() {
+                continue;
+            }
+            store.reset_row_keeping_consts(wm);
+            let h = store.parse_json_line_into_tape(line).unwrap();
+            session
+                .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
+                .unwrap();
+            for &oh in &outs {
+                stury::engine::vm::write_handle_json_into(oh, &store, &mut warm_buf);
+                warm_buf.push(b'\n');
+            }
+        }
+
+        // Compare byte-for-byte against fresh per-line evaluation.
+        let mut expected = Vec::new();
+        for line in core::str::from_utf8(&ndjson).unwrap().lines() {
+            for s in eval_jq_json_outputs(line, expr) {
+                expected.extend_from_slice(s.as_bytes());
+                expected.push(b'\n');
+            }
+        }
+        assert_eq!(
+            String::from_utf8(warm_buf).unwrap(),
+            String::from_utf8(expected).unwrap(),
+            "warm-reset NDJSON mismatch for {expr}"
+        );
+
+        // Verify parse error resets line state cleanly and subsequent valid line succeeds.
+        store.reset_row_keeping_consts(wm);
+        assert!(store.parse_json_line_into_tape(b"{bad json").is_err());
+        let first_end = ndjson.iter().position(|&b| b == b'\n').unwrap();
+        let h_ok = store
+            .parse_json_line_into_tape(&ndjson[..first_end])
+            .unwrap();
+        session
+            .eval_row_into(h_ok, &mut store, cfg, &mut hooks, &mut outs)
+            .unwrap();
+    }
+}
+
+#[test]
+fn hybrid_regex_leading_literal_char_class_alternation_regression() {
+    use stury::host::{ByteWrite, IoError};
+    use stury::ops::query::NdjsonTableSource;
+    struct VecByteWrite(Vec<u8>);
+    impl ByteWrite for VecByteWrite {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+            self.0.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+    // Regression for Oniguruma leading `]`, negated `[^]...]`, nested `[[a]...]`, and POSIX
+    // `[:...:]` inside character classes containing `(` before top-level `|`: prefilter must
+    // NOT extract `"foo"` as a required leading literal and drop `"bar"`!
+    let ndjson = b"{\"s\":\"bar\"}\n{\"s\":\"foo]\"}\n{\"s\":\"foo(\"}\n{\"s\":\"fooa\"}\n{\"s\":\"other\"}\n";
+    let eng = QueryEngine::new().with_primary(Arc::new(
+        NdjsonTableSource::from_bytes(ndjson.to_vec()).unwrap(),
+    ));
+    for (pat, want_lines) in [
+        (r#"foo[](]|bar"#, "\"bar\"\n\"foo]\"\n\"foo(\"\n"),
+        (r#"foo[[a](]|bar"#, "\"bar\"\n\"foo(\"\n\"fooa\"\n"),
+        (r#"foo[^](]|bar"#, "\"bar\"\n\"fooa\"\n"),
+        (r#"foo[[:alpha:](]|bar"#, "\"bar\"\n\"foo(\"\n\"fooa\"\n"),
+    ] {
+        let flt = format!(r#"select(.s | test("{pat}")) | .s"#);
+        let c = compile_jq(&flt).unwrap();
+
+        let mut out_json = VecByteWrite(Vec::new());
+        let res_json = eng
+            .query_jq_table_into_json(
+                &c,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+                &mut out_json,
+            )
+            .unwrap();
+        assert!(
+            res_json.error.is_none(),
+            "error for {pat}: {:?}",
+            res_json.error
+        );
+        assert_eq!(
+            String::from_utf8(out_json.0).unwrap(),
+            want_lines,
+            "query_jq_table_into_json dropped alternation branch for {pat}"
+        );
+
+        let res_tbl = eng
+            .query_jq_table(
+                &c,
+                JqRunConfig::default(),
+                &InlineExecutor,
+                &NeverCancel,
+                &NoopClock,
+            )
+            .unwrap();
+        assert!(res_tbl.error.is_none());
+        let tbl_lines: String = res_tbl
+            .values
+            .into_iter()
+            .map(|v| match v {
+                ScalarValue::Utf8(s) => format!("\"{s}\"\n"),
+                other => panic!("unexpected scalar {other:?}"),
+            })
+            .collect();
+        assert_eq!(tbl_lines, want_lines, "query_jq_table mismatch for {pat}");
+    }
+}

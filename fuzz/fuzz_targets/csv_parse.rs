@@ -1,17 +1,22 @@
 #![no_main]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use libfuzzer_sys::fuzz_target;
 use stury::formats::csv::{
     CsvOptions, CsvReadAtSource, CsvSource, read_csv_batches, read_csv_read_at_batches, sniff_csv,
     sniff_csv_read_at,
 };
-use stury::host::{InlineExecutor, IoError, NeverCancel, ReadAt};
+use stury::host::{InlineExecutor, IoError, NeverCancel, ReadAt, ThreadPoolExecutor};
 use stury::model::columnar::{
     BudgetAccount, CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
 };
+
+fn shared_pool() -> &'static ThreadPoolExecutor {
+    static POOL: OnceLock<ThreadPoolExecutor> = OnceLock::new();
+    POOL.get_or_init(|| ThreadPoolExecutor::new(2))
+}
 
 struct NonSliceReadAt(Vec<u8>);
 
@@ -233,6 +238,48 @@ fuzz_target!(|data: &[u8]| {
                 .map(|(s, b)| (s.columns.len(), b.len()))
         ),
     };
+
+    // 2b. Multi-threaded 2-worker speculative slice chunking parity (`ThreadPoolExecutor` vs
+    //     single-threaded `InlineExecutor`) on non-trivial inputs.
+    if src.len() >= 16 {
+        let res_mt = read_csv_batches(
+            src,
+            opts.clone(),
+            None,
+            Vec::new(),
+            shared_pool(),
+            &NeverCancel,
+        );
+        match (&res_slice, &res_mt) {
+            (Ok((sa, ba)), Ok((sb, bb))) => {
+                assert_eq!(sa, sb, "read_csv MT schema mismatch (opts={opts:?})");
+                let vals_a = collect_rows(ba);
+                let vals_b = collect_rows(bb);
+                assert_eq!(
+                    vals_a.len(),
+                    vals_b.len(),
+                    "read_csv MT row count mismatch (opts={opts:?})"
+                );
+                for (ri, (ra, rb)) in vals_a.iter().zip(vals_b.iter()).enumerate() {
+                    assert_eq!(ra.len(), rb.len(), "MT row {ri} col count mismatch");
+                    for (ci, (va, vb)) in ra.iter().zip(rb.iter()).enumerate() {
+                        assert!(
+                            scalar_bits_eq(va, vb),
+                            "MT row {ri} col {ci} mismatch: 1T={va:?} vs 2T={vb:?}"
+                        );
+                    }
+                }
+            }
+            (Err(ea), Err(eb)) => {
+                assert_eq!(ea, eb, "read_csv MT error mismatch (opts={opts:?})");
+            }
+            _ => panic!(
+                "read_csv 1T vs 2T Ok/Err mismatch (opts={opts:?}): 1T={:?}, 2T={:?}",
+                res_slice.as_ref().map(|(s, b)| (s.columns.len(), b.len())),
+                res_mt.as_ref().map(|(s, b)| (s.columns.len(), b.len()))
+            ),
+        }
+    }
 
     // 3. Exercise CsvSource::new with a ScanPredicate on column 0 when ncols > 0.
     if let Ok(schema) = sniff_slice {

@@ -23,7 +23,11 @@ use crate::engine::vm::{
     write_handle_json_checked,
 };
 #[cfg(feature = "lang-jq")]
-use crate::engine::vm::{JqRunOutcome, YieldStop, is_truthy};
+use crate::engine::vm::{
+    JqRunOutcome, YieldStop, is_truthy, write_f64_json_bytes as write_f64_jq,
+    write_handle_json_bytes_checked, write_i64_fast,
+    write_json_str_bytes as write_json_escaped_str_fast, write_u64_fast,
+};
 #[cfg(feature = "lang-jq")]
 use crate::engine::{
     BatchSink, BudgetPool, DynMorselCursor, DynMorselSource, EngineConfig, EngineError,
@@ -1448,7 +1452,7 @@ impl QueryEngine {
                 cancel: Some(cancel),
                 ..JqRuntimeHooks::default()
             };
-            let mut line_buf = String::with_capacity(256);
+            let mut line_buf = Vec::with_capacity(256);
             return Ok(self.eval_handle_json(
                 &mut session,
                 root,
@@ -1482,16 +1486,16 @@ impl QueryEngine {
         cfg: JqRunConfig,
         hooks: &mut JqRuntimeHooks<'_>,
         cancel: &dyn CancelToken,
-        line_buf: &mut String,
+        line_buf: &mut Vec<u8>,
         out: &mut dyn ByteWrite,
     ) -> JqStreamOutcome {
         let (str_lim, work_lim) = (wire_str_limit(cfg), wire_work_limit(cfg));
         self.eval_jq_stream(session, input, store, cfg, hooks, 64, |vh, st| {
             line_buf.clear();
-            write_handle_json_checked(vh, st, line_buf, str_lim, work_lim, Some(cancel))
+            write_handle_json_bytes_checked(vh, st, line_buf, str_lim, work_lim, Some(cancel))
                 .map_err(|_| WriteError::OutOfMemory)?;
-            line_buf.push('\n');
-            out.write_all(line_buf.as_bytes())?;
+            line_buf.push(b'\n');
+            out.write_all(line_buf)?;
             Ok(())
         })
     }
@@ -1715,7 +1719,7 @@ impl QueryEngine {
         cancel: &dyn CancelToken,
         out: &mut dyn ByteWrite,
     ) -> Result<JqStreamOutcome, QueryError> {
-        let mut line_buf = String::with_capacity(256);
+        let mut line_buf = Vec::with_capacity(256);
         let (mut emitted, mut last_truthy) = (0u64, None);
         if let Some(stop) = drive_batch_session(
             program,
@@ -1895,31 +1899,76 @@ fn extract_safe_leading_literal(pat: &str, ci: bool) -> Option<&[u8]> {
     if ci || pat.contains("(?") {
         return None;
     }
-    // Decline if any unescaped top-level `|` alternation exists.
+    // Decline if any unescaped top-level `|` alternation exists, tracking Oniguruma nested
+    // character classes (`[[a]...]`), POSIX classes (`[:...:]`), and leading literal `]` / `[^]`.
     let b = pat.as_bytes();
-    let (mut i, mut paren, mut in_class) = (0usize, 0usize, false);
+    let (mut i, mut paren, mut class_depth, mut first_in_class) = (0usize, 0usize, 0usize, false);
     while i < b.len() {
-        match b[i] {
-            b'\\' => i += 2,
-            b'[' if !in_class => {
-                in_class = true;
+        let c = b[i];
+        if c == b'\\' {
+            i += 2;
+            first_in_class = false;
+            continue;
+        }
+        if class_depth > 0 {
+            if c == b'[' {
+                if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) {
+                    let delim = b[i + 1];
+                    i += 2;
+                    let mut closed = false;
+                    while i + 1 < b.len() {
+                        if b[i] == delim && b[i + 1] == b']' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return None;
+                    }
+                    first_in_class = false;
+                } else {
+                    class_depth += 1;
+                    first_in_class = true;
+                    i += 1;
+                    if b.get(i) == Some(&b'^') {
+                        i += 1;
+                    }
+                }
+            } else if c == b']' && !first_in_class {
+                class_depth -= 1;
+                first_in_class = false;
+                i += 1;
+            } else {
+                first_in_class = false;
                 i += 1;
             }
-            b']' if in_class => {
-                in_class = false;
+            continue;
+        }
+        match c {
+            b'[' => {
+                class_depth = 1;
+                first_in_class = true;
                 i += 1;
+                if b.get(i) == Some(&b'^') {
+                    i += 1;
+                }
             }
-            b'(' if !in_class => {
+            b'(' => {
                 paren += 1;
                 i += 1;
             }
-            b')' if !in_class => {
+            b')' => {
                 paren = paren.saturating_sub(1);
                 i += 1;
             }
-            b'|' if !in_class && paren == 0 => return None,
+            b'|' if paren == 0 => return None,
             _ => i += 1,
         }
+    }
+    if class_depth != 0 || paren != 0 {
+        return None;
     }
     let start = if b.starts_with(b"^") {
         1
@@ -3214,115 +3263,6 @@ impl core::fmt::Write for ByteBufFmt<'_> {
         self.0.extend_from_slice(s.as_bytes());
         Ok(())
     }
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_u64_fast(mut n: u64, out: &mut Vec<u8>) {
-    const DIGITS: &[u8; 200] = b"\
-        0001020304050607080910111213141516171819\
-        2021222324252627282930313233343536373839\
-        4041424344454647484950515253545556575859\
-        6061626364656667686970717273747576777879\
-        8081828384858687888990919293949596979899";
-    let mut tmp = [0u8; 20];
-    let mut pos = 20usize;
-    while n >= 100 {
-        let d = ((n % 100) as usize) * 2;
-        n /= 100;
-        pos -= 2;
-        tmp[pos] = DIGITS[d];
-        tmp[pos + 1] = DIGITS[d + 1];
-    }
-    if n < 10 {
-        pos -= 1;
-        tmp[pos] = b'0' + (n as u8);
-    } else {
-        let d = (n as usize) * 2;
-        pos -= 2;
-        tmp[pos] = DIGITS[d];
-        tmp[pos + 1] = DIGITS[d + 1];
-    }
-    out.extend_from_slice(&tmp[pos..]);
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_i64_fast(v: i64, out: &mut Vec<u8>) {
-    if v < 0 {
-        out.push(b'-');
-    }
-    write_u64_fast(v.unsigned_abs(), out);
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_f64_jq(f: f64, out: &mut Vec<u8>) {
-    if !f.is_finite() {
-        out.extend_from_slice(b"null");
-    } else if f == 0.0 {
-        out.push(b'0');
-    } else {
-        let abs = libm::fabs(f);
-        if abs < 9_007_199_254_740_992.0 && libm::trunc(f) == f {
-            write_i64_fast(f as i64, out);
-        } else if !(1e-4..1e21).contains(&abs) {
-            let start = out.len();
-            let _ = core::fmt::Write::write_fmt(&mut ByteBufFmt(out), format_args!("{f:e}"));
-            if let Some(rel) = out[start..].iter().position(|&b| b == b'e') {
-                let e_idx = start + rel;
-                if out.get(e_idx + 1).is_some_and(|&b| b != b'-') {
-                    out.insert(e_idx + 1, b'+');
-                }
-            }
-        } else {
-            let _ = core::fmt::Write::write_fmt(&mut ByteBufFmt(out), format_args!("{f}"));
-        }
-    }
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_json_escaped_str_fast(s: &[u8], out: &mut Vec<u8>) {
-    out.push(b'"');
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < s.len() {
-        let c = s[i];
-        if c >= 0x20 && c != b'"' && c != b'\\' {
-            i += 1;
-            continue;
-        }
-        if start < i {
-            out.extend_from_slice(&s[start..i]);
-        }
-        match c {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789abcdef";
-                out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(c >> 4) as usize],
-                    HEX[(c & 0xF) as usize],
-                ]);
-            }
-        }
-        i += 1;
-        start = i;
-    }
-    if start < s.len() {
-        out.extend_from_slice(&s[start..]);
-    }
-    out.push(b'"');
 }
 
 #[cfg(feature = "lang-jq")]

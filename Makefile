@@ -2,9 +2,9 @@
 .PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
-NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-yaml,fmt-xml,fmt-parquet,engine-vec,engine-nav,engine-peg,lang-nav,lang-sql,lang-peg,lang-jq,ops-query
+NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-yaml,fmt-xml,fmt-parquet,engine-vec,engine-nav,engine-peg,lang-nav,lang-sql,lang-peg,lang-jq,lang-sq,ops-query
 NO_STD_TEST := $(NO_STD_ALL)
-ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test fuzz_regressions
+ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test cli_conformance --test layers --test fuzz_regressions
 
 check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
@@ -34,7 +34,7 @@ lint:
 	cargo clippy --lib --no-default-features -- -D warnings
 	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav -- -D warnings
 	cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec,lang-sql,ops-query -- -D warnings
-	cargo clippy --lib --no-default-features --features engine-peg,lang-peg,lang-jq -- -D warnings
+	cargo clippy --lib --no-default-features --features engine-peg,lang-peg,lang-jq,lang-sq -- -D warnings
 	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 	cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
 
@@ -70,7 +70,9 @@ fuzz-smoke:
 		hash_join::4096 \
 		sql_parse:sql:4096 \
 		peg_parse:peg:4096 \
-		jq_parse:jq:4096; do \
+		jq_parse:jq:4096 \
+		sq_parse:sq:8192 \
+		write_and_escape:json:8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

@@ -1786,3 +1786,90 @@ fn multi_offset_sniffing_catches_late_schema_drift_without_quote_corruption() {
     assert_eq!(s_qm.columns[1].logical_type, LogicalType::Utf8);
     assert_eq!(s_qm.columns[2].logical_type, LogicalType::Int64);
 }
+
+#[test]
+fn speculative_slice_chunking_sound_on_multiline_quoted_field_with_fake_rows() {
+    use stury::host::OwnedReadAt;
+
+    let pool4 = ThreadPoolExecutor::new(4);
+    // Construct a >260 KiB CSV with a valid RFC 4180 multiline quoted field straddling the first
+    // parallel chunk boundary (~64-96 KiB) whose interior contains 30 fake valid-arity lines
+    // (`id,tag,val` with no quotes) that would fool heuristic boundary-only speculation.
+    let mut csv = String::with_capacity(320 * 1024);
+    csv.push_str("id,note,score\n");
+    let mut id = 0i64;
+    while csv.len() < 63 * 1024 {
+        csv.push_str(&format!("{id},plain_{:04},{}.5\n", id % 100, id % 50));
+        id += 1;
+    }
+    let multiline_row_idx = id as usize;
+    csv.push_str(&format!("{id},\"header_line\n"));
+    let mut expected_note = String::from("header_line\n");
+    // 30 fake valid-arity lines (~6 KiB) crossing chunk boundaries at 64 KiB, 66 KiB, etc.
+    for fake in 0..30usize {
+        let line = format!(
+            "{},fake_valid_arity_row_{fake:03}_padding_to_cross_boundary_cleanly,{}.5\n",
+            10_000 + fake,
+            fake % 50
+        );
+        csv.push_str(&line);
+        expected_note.push_str(&line);
+    }
+    csv.push_str("tail_line\",99.5\n");
+    expected_note.push_str("tail_line");
+    id += 1;
+    while csv.len() < 280 * 1024 {
+        csv.push_str(&format!("{id},plain_{:04},{}.5\n", id % 100, id % 50));
+        id += 1;
+    }
+    let total_expected_rows = id as usize;
+    let bytes = csv.as_bytes();
+
+    for reject_errors in [true, false] {
+        for chunk_size in [64 * 1024usize, stury::formats::csv::DEFAULT_CHUNK_SIZE] {
+            let opts = CsvOptions {
+                reject_errors,
+                chunk_size,
+                ..CsvOptions::default()
+            };
+            let (_, ref_1t) = read_csv_batches(
+                bytes,
+                opts.clone(),
+                None,
+                Vec::new(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap();
+            let (_, par_4t) =
+                read_csv_batches(bytes, opts.clone(), None, Vec::new(), &pool4, &NeverCancel)
+                    .unwrap();
+            let want = collect_rows(&ref_1t);
+            let got = collect_rows(&par_4t);
+            assert_eq!(
+                want.len(),
+                total_expected_rows,
+                "1T row count mismatch reject_errors={reject_errors} chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                got, want,
+                "4T CsvSource mismatch reject_errors={reject_errors} chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                got[multiline_row_idx][1],
+                ScalarValue::Utf8(expected_note.clone())
+            );
+
+            // Also verify slice-backed `CsvReadAtSource` (`ReadAtMode::Slice`) under 4T.
+            let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes.to_vec()));
+            let (_, ra_4t) =
+                read_csv_read_at_batches(reader, opts, None, Vec::new(), &pool4, &NeverCancel)
+                    .unwrap();
+            assert_eq!(
+                collect_rows(&ra_4t),
+                want,
+                "4T CsvReadAtSource(Slice) mismatch reject_errors={reject_errors} chunk_size={chunk_size}"
+            );
+        }
+    }
+}

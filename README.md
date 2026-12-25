@@ -40,11 +40,11 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 - [x] Perform byte-preserving edits on JSONC, YAML (anchors/merge/flow↔block), and XML (repeated-element virtual arrays + namespaces) through one shared contiguous lossless CST without corrupting formatting
 
 ### Milestone 2 — Querying & Analysis
-- [ ] Query and reshape any supported format using `sq` by default (`.sq` scripts, namespaced `import`, bounded recursion/closures, structural/union types, streaming `group`, byte-preserving `sq update`)
+- [x] Query and reshape any supported format using `sq` by default (`.sq` scripts, namespaced `import`, bounded recursion/closures, structural/union types, streaming `group`, byte-preserving `sq update`)
 - [x] Run analytical `SQL` queries with joins (build-side dynamic filters, general decorrelation), CTEs, `O(P log P)` coalesced windows, radix `ORDER BY`, late materialization, dynamic TopK pushdown, exact `Decimal128`/date types, and loud type-mismatch diagnostics
 - [x] Run existing `jq 1.8.2` filters with full compatibility and CVE hardening (`--jq`, preserving `jq` `0–5` exit codes) and universal zero-DOM `--stream` / native `fromstream`
 - [x] Select and extract data with `JSONPath`, `XPath`, and `CSS` selectors
-- [x] Parse and query unstructured logs directly with cut-bounded typed `~peg` grammars from `SQL` or `jq` (`sq` in progress)
+- [x] Parse and query unstructured logs directly with cut-bounded typed `~peg` grammars from `SQL`, `jq`, or `sq`
 - [x] Mix query languages inline with `~lang{...}` embeds
 - [x] Process datasets larger than RAM without losing parallelism (dynamic TMM `BudgetPool` with skew fallback, serialization-free row-page disk spill, streaming decompress/transcode/JSON & CSV output)
 - [x] Inspect query plans, execution stats, and per-operator CPU/memory profiles with `--explain` and `--explain-analyze`

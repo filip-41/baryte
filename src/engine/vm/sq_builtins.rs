@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 use alloc::string::{String, ToString};
+#[cfg(feature = "engine-peg")]
+use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
@@ -18,11 +20,12 @@ use crate::engine::sketches::{DdSketch, KllSketch, UltraLogLog};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::stdlib::{
     base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, bytes_to_hex,
-    civil_from_days, crc32_ieee, days_from_civil, fnv1a64_bytes, hex_decode_bytes,
-    hmac_sha256_bytes, hmac_sha512_bytes, html_escape_str, md5_bytes, net, parse_iso_date32,
-    parse_iso_timestamp_us, sha1_bytes, sha256_bytes, sha512_bytes, stats, url_decode_bytes,
-    url_encode_bytes, uuid_v7_string, weekday_from_days,
+    civil_from_days, crc32_ieee, day_of_year, fnv1a64_bytes, hex_decode_bytes, hmac_sha256_bytes,
+    hmac_sha512_bytes, html_escape_str, md5_bytes, net, parse_iso_date32, parse_iso_timestamp_us,
+    sha1_bytes, sha256_bytes, sha512_bytes, stats, url_decode_bytes, url_encode_bytes,
+    uuid_v7_string, weekday_from_days,
 };
+use crate::host::CancelToken;
 #[cfg(feature = "ops-query")]
 use crate::host::InlineExecutor;
 #[cfg(feature = "ops-query")]
@@ -36,7 +39,8 @@ use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{ColumnVector, LogicalType, OwnedBatch};
 use crate::model::columnar::{ScalarValue, TimeUnit};
 use crate::model::facts::FactKind;
-use crate::model::{Node, NodeKind as NK, TreeTape};
+use crate::model::write::{format_date32, format_timestamp64};
+use crate::model::{NodeKind as NK, offset_to_line_col};
 
 use super::exec::unbox_primitive;
 use super::jq::{
@@ -44,11 +48,23 @@ use super::jq::{
     handle_to_scalar, jq_equal, type_name_of,
 };
 use super::jq_exec::JqRuntimeHooks;
-use super::store::VmStore;
+use super::store::{VmStore, tape_key_bytes, tape_next_sibling};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as VT};
 
 #[cfg(feature = "engine-peg")]
-use crate::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
+use crate::engine::auto::{CompiledRegex, RegexCache, RegexOptions, RegexScratch};
+
+const KNOWN_SQ_FACTS: &[&str] = &[
+    "comment",
+    "comment_inline",
+    "comment_foot",
+    "style",
+    "tag",
+    "anchor",
+    "alias",
+    "name",
+    "attrs",
+];
 
 /// Output of an `sq` builtin invoked by `Op::CallBuiltin` under `EvalDialect::Sq`.
 pub(crate) enum SqBuiltinOut {
@@ -84,6 +100,17 @@ pub trait SqHostHook {
     ) -> Result<Option<(VH, usize)>, String> {
         Err(String::from("PEG parsing requires host bridge"))
     }
+
+    /// Maximum evaluation work budget for bulk `sq` builtins (e.g. `group by`).
+    fn max_steps(&self) -> u64 {
+        super::DEFAULT_MAX_STEPS
+    }
+
+    /// Optional per-session [`RegexCache`] reused across `sq` regex calls.
+    #[cfg(feature = "engine-peg")]
+    fn regex_cache(&mut self) -> Option<&mut RegexCache> {
+        None
+    }
 }
 
 impl<T: SqHostHook + ?Sized> SqHostHook for &mut T {
@@ -109,6 +136,15 @@ impl<T: SqHostHook + ?Sized> SqHostHook for &mut T {
         store: &mut VmStore<'_>,
     ) -> Result<Option<(VH, usize)>, String> {
         (**self).eval_peg(src, input, rule, partial, store)
+    }
+
+    fn max_steps(&self) -> u64 {
+        (**self).max_steps()
+    }
+
+    #[cfg(feature = "engine-peg")]
+    fn regex_cache(&mut self) -> Option<&mut RegexCache> {
+        (**self).regex_cache()
     }
 }
 
@@ -174,24 +210,6 @@ fn next_char_pos(s: &str, pos: usize) -> usize {
     pos + s[pos..].chars().next().map_or(1, char::len_utf8)
 }
 
-#[inline]
-fn node_step(n: Node) -> usize {
-    if n.is_container() {
-        n.n().max(1) as usize
-    } else {
-        1
-    }
-}
-
-fn tape_node_str(tape: &TreeTape<'_>, n: Node, buf: &mut Vec<u8>) -> String {
-    buf.clear();
-    if let Some(Ok(())) = tape.decode_string(n, buf) {
-        String::from_utf8_lossy(buf).into_owned()
-    } else {
-        String::from_utf8_lossy(tape.raw_bytes(n).unwrap_or(&[])).into_owned()
-    }
-}
-
 fn tree_array_child_idxs(tid: u32, nidx: u32, st: &VmStore<'_>) -> Option<Vec<u32>> {
     let tape = st.tape(tid)?;
     let nodes = tape.nodes();
@@ -205,7 +223,7 @@ fn tree_array_child_idxs(tid: u32, nidx: u32, st: &VmStore<'_>) -> Option<Vec<u3
     let (mut idxs, mut cur) = (Vec::new(), nidx as usize + 1);
     while cur < end {
         idxs.push(cur as u32);
-        cur += node_step(nodes[cur]);
+        cur = tape_next_sibling(nodes, cur);
     }
     Some(idxs)
 }
@@ -258,10 +276,11 @@ fn vh_to_obj(h: VH, st: &mut VmStore<'_>) -> Result<Vec<(String, VH)>, String> {
             .min(nodes.len());
         let (mut pairs, mut cur, mut buf) = (Vec::new(), nidx as usize + 1, Vec::new());
         while cur + 1 < end {
-            let k = tape_node_str(tape, nodes[cur], &mut buf);
+            let k =
+                String::from_utf8_lossy(tape_key_bytes(tape, nodes[cur], &mut buf)).into_owned();
             let vi = cur + 1;
             pairs.push((k, VH::from_tree_node(tid, vi as u32)));
-            cur = vi + node_step(nodes[vi]);
+            cur = tape_next_sibling(nodes, vi);
         }
         return Ok(pairs);
     }
@@ -345,20 +364,14 @@ fn vh_display(h: VH, st: &mut VmStore<'_>) -> Result<String, String> {
         }
         VT::StrInline | VT::StrSpan => Ok(String::from(st.str_ref(&u).unwrap_or(""))),
         VT::Date32 => {
-            let (y, m, d) = civil_from_days(u.as_i64().unwrap_or(0) as i32);
-            Ok(alloc::format!("{y:04}-{m:02}-{d:02}"))
+            let mut s = String::with_capacity(10);
+            format_date32(u.as_i64().unwrap_or(0) as i32, &mut s);
+            Ok(s)
         }
         VT::Timestamp64 => {
-            let us = u.as_i64().unwrap_or(0);
-            let (secs, rem) = (us.div_euclid(1_000_000), us.rem_euclid(1_000_000));
-            let (days, sod) = (secs.div_euclid(86_400) as i32, secs.rem_euclid(86_400));
-            let (y, m, d) = civil_from_days(days);
-            let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
-            Ok(if rem == 0 {
-                alloc::format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
-            } else {
-                alloc::format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{rem:06}Z")
-            })
+            let mut s = String::with_capacity(32);
+            format_timestamp64(u.as_i64().unwrap_or(0), TimeUnit::Microsecond, 0, &mut s);
+            Ok(s)
         }
         _ => Ok(handle_to_json(u, st)),
     }
@@ -370,27 +383,52 @@ fn tree_node_loc(h: VH, st: &mut VmStore<'_>, hooks: &JqRuntimeHooks<'_>) -> Opt
         let tape = st.tape(tid)?;
         let nodes = tape.nodes();
         let node = *nodes.get(nidx as usize)?;
-        let start = node.lo() as usize;
+        let src = tape.src();
+        let src_len = src.len();
+        let is_elem = node.kind() == Some(NK::Element);
+        let in_arena =
+            |n: crate::model::Node| (n.flags() & crate::model::node_flags::IN_ARENA) != 0;
+        let span_off = |n: crate::model::Node| {
+            ((n.lo() & crate::model::SPAN_OFFSET_MASK) as usize).min(src_len)
+        };
+        let start = if is_elem {
+            nodes
+                .get(nidx as usize + 1)
+                .filter(|&&t| !in_arena(t))
+                .map_or(0, |&t| {
+                    let lo = span_off(t);
+                    if lo > 0 && src.get(lo - 1) == Some(&b'<') {
+                        lo - 1
+                    } else {
+                        lo
+                    }
+                })
+        } else if in_arena(node) {
+            0
+        } else {
+            span_off(node)
+        };
         let end = if node.is_container() {
             let lim = (nidx as usize)
                 .saturating_add(node.n() as usize)
                 .min(nodes.len());
-            nodes[nidx as usize..lim]
+            let mut max_end = nodes[nidx as usize + 1..lim]
                 .iter()
-                .map(|n| (n.lo() as usize) + if n.is_container() { 0 } else { n.n() as usize })
+                .filter(|&&n| !n.is_container() && !in_arena(n))
+                .map(|&n| span_off(n).saturating_add(n.n() as usize).min(src_len))
                 .max()
-                .unwrap_or(start)
-        } else {
-            start.saturating_add(node.n() as usize)
-        };
-        let (mut ln, mut cl) = (1usize, 1usize);
-        for &b in &tape.src()[..start.min(tape.src().len())] {
-            if b == b'\n' {
-                (ln, cl) = (ln + 1, 1);
-            } else {
-                cl += 1;
+                .unwrap_or(start);
+            if is_elem {
+                let tail = &src[max_end.min(src_len)..];
+                if let Some(rel) = tail.iter().position(|&b| b == b'>') {
+                    max_end = (max_end + rel + 1).min(src_len);
+                }
             }
-        }
+            max_end.max(start)
+        } else {
+            start.saturating_add(node.n() as usize).min(src_len)
+        };
+        let (ln, cl) = offset_to_line_col(src, start);
         (start, end.saturating_sub(start), ln, cl)
     };
     let mut rec = vec![
@@ -418,14 +456,14 @@ fn sq_cmp_sort(a: VH, b: VH, desc: bool, nf: Option<bool>, st: &mut VmStore<'_>)
     ) {
         (true, true) => Ordering::Equal,
         (true, false) => {
-            if nf.unwrap_or(desc) {
+            if nf.unwrap_or(false) {
                 Ordering::Less
             } else {
                 Ordering::Greater
             }
         }
         (false, true) => {
-            if nf.unwrap_or(desc) {
+            if nf.unwrap_or(false) {
                 Ordering::Greater
             } else {
                 Ordering::Less
@@ -503,6 +541,15 @@ impl<'src> Cx<'_, 'src> {
     }
 }
 
+macro_rules! dispatch_f64_1 {
+    ($name:expr, $x:expr, $wrap:expr; $($k:literal => $f:path),+ $(,)?) => {
+        match $name {
+            $($k => $wrap($f($x)),)+
+            _ => unreachable!(),
+        }
+    };
+}
+
 /// Dispatches an `sq` builtin or internal VM helper directly on [`ValueHandle`]s.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn eval_sq_builtin(
@@ -551,6 +598,7 @@ pub(crate) fn eval_sq_builtin(
             c.oo(es)
         }
         "__sq_iter_arr" => Ok(SqBuiltinOut::Stream(c.arr(0)?)),
+        "__sq_pack" => c.ao(args.to_vec()),
         "__sq_inputs" => Ok(SqBuiltinOut::Stream(hooks.extra_inputs.clone())),
         "__sq_pat_lit" => one(VH::from_pattern(
             0,
@@ -623,7 +671,7 @@ pub(crate) fn eval_sq_builtin(
             one(args[0])
         }
         "__sq_sort_by_keys" => eval_sort_by_keys(args, c.st).map(SqBuiltinOut::One),
-        "__sq_group_by_keys" => eval_group_by_keys(args, c.st).map(SqBuiltinOut::One),
+        "__sq_group_by_keys" => eval_group_by_keys(args, c.st, hooks).map(SqBuiltinOut::One),
         #[cfg(feature = "ops-query")]
         "__sq_eval_window" => {
             let (func, spec_s) = (c.s(0)?, c.s(1)?);
@@ -885,100 +933,9 @@ pub(crate) fn eval_sq_builtin(
 
         // ---- Statistics & Time-Series (`std/stats`) ----
         "avg" | "mean" | "median" | "variance" | "stddev" | "sample_variance" | "sample_stddev"
-        | "iqr" | "mad" => {
-            let xs = c.nums(0)?;
-            opt_f(match name {
-                "avg" | "mean" => stats::mean(&xs),
-                "median" => stats::median(&xs),
-                "variance" => stats::variance(&xs, false),
-                "stddev" => stats::stddev(&xs, false),
-                "sample_variance" => stats::variance(&xs, true),
-                "sample_stddev" => stats::stddev(&xs, true),
-                "iqr" => stats::iqr(&xs),
-                _ => stats::mad(&xs),
-            })
-        }
-        "percentile" | "ewma" => {
-            let (xs, p) = (c.nums(0)?, c.f(1)?);
-            opt_f(if name == "percentile" {
-                stats::percentile(&xs, p)
-            } else {
-                stats::ewma(&xs, p)
-            })
-        }
-        "cov" | "corr" => {
-            let (x, y) = (c.nums(0)?, c.nums(1)?);
-            opt_f(if name == "cov" {
-                stats::covariance(&x, &y)
-            } else {
-                stats::correlation(&x, &y)
-            })
-        }
-        "linreg" => {
-            let (x, y) = (c.nums(0)?, c.nums(1)?);
-            one(match stats::linreg(&x, &y) {
-                Some(r) => {
-                    obj!(c.st; "slope" => VH::from_f64(r.slope), "intercept" => VH::from_f64(r.intercept), "r2" => VH::from_f64(r.r2))
-                }
-                None => VH::NULL,
-            })
-        }
-        "minmax_scale" | "cumsum" | "cummin" | "cummax" | "deltas" => {
-            let xs = c.nums(0)?;
-            let v = match name {
-                "minmax_scale" => stats::minmax_scale(&xs),
-                "cumsum" => stats::cumsum(&xs),
-                "cummin" => stats::cummin(&xs),
-                "cummax" => stats::cummax(&xs),
-                _ => stats::deltas(&xs),
-            };
-            c.ao(v.into_iter().map(VH::from_f64).collect())
-        }
-        "zscore" | "fractions" | "pct_change" => {
-            let xs = c.nums(0)?;
-            let v = match name {
-                "zscore" => stats::zscore(&xs),
-                "fractions" => stats::fractions(&xs),
-                _ => stats::pct_change(&xs),
-            };
-            c.ao(v
-                .into_iter()
-                .map(|o| o.map_or(VH::NULL, VH::from_f64))
-                .collect())
-        }
-        "moving_avg" => {
-            let nums = c.nums(0)?;
-            let w = as_i64(args[1], c.st).unwrap_or(0);
-            if w <= 0 {
-                return Err(String::from("moving_avg window must be > 0"));
-            }
-            c.ao(stats::moving_avg(&nums, w as usize)
-                .into_iter()
-                .map(VH::from_f64)
-                .collect())
-        }
-        "histogram" => {
-            let nums = c.nums(0)?;
-            let bins = args
-                .get(1)
-                .and_then(|&v| as_i64(v, c.st))
-                .unwrap_or(10)
-                .max(1) as usize;
-            let hs = stats::histogram(&nums, bins)
-                .into_iter()
-                .map(|b| obj!(c.st; "lo" => VH::from_f64(b.low), "hi" => VH::from_f64(b.high), "count" => VH::from_i64(b.count as i64)))
-                .collect();
-            c.ao(hs)
-        }
-        "summary" => one(match stats::summary(&c.nums(0)?) {
-            None => VH::NULL,
-            Some(s) => obj!(c.st;
-                "count" => VH::from_i64(s.count as i64), "min" => VH::from_f64(s.min),
-                "p25" => VH::from_f64(s.q1), "median" => VH::from_f64(s.median),
-                "mean" => VH::from_f64(s.mean), "p75" => VH::from_f64(s.q3),
-                "max" => VH::from_f64(s.max), "stddev" => VH::from_f64(s.stddev),
-            ),
-        }),
+        | "iqr" | "mad" | "percentile" | "ewma" | "cov" | "corr" | "linreg" | "minmax_scale"
+        | "cumsum" | "cummin" | "cummax" | "deltas" | "zscore" | "fractions" | "pct_change"
+        | "moving_avg" | "histogram" | "summary" => eval_stats_builtin(name, &mut c),
         "fill_forward" | "fill_backward" => {
             let items = c.arr(0)?;
             let (mut out, mut last, fwd) = (
@@ -1082,13 +1039,23 @@ pub(crate) fn eval_sq_builtin(
             }
             one(vh_prune(args[0], name == "prune", c.st))
         }
-        "lower" | "upper" => {
+        "lower" | "upper" | "clean_whitespace" | "to_snake" | "to_camel" | "to_kebab"
+        | "to_pascal" => {
             let s = c.s(0)?;
-            let out = if name == "lower" {
-                s.to_lowercase()
-            } else {
-                s.to_uppercase()
-            };
+            let out = eval_str_case(name, &s);
+            c.so(out.as_bytes())
+        }
+        "pad_left" | "pad_right" => {
+            let s = c.s(0)?;
+            let w = as_i64(args[1], c.st)
+                .ok_or_else(|| alloc::format!("{name}(): width must be int"))?
+                .max(0) as usize;
+            let fill = args
+                .get(2)
+                .map(|_| c.s(2))
+                .transpose()?
+                .unwrap_or_else(|| String::from(" "));
+            let out = pad_str(&s, w, &fill, name == "pad_left");
             c.so(out.as_bytes())
         }
         "trim" | "ltrim" | "rtrim" => {
@@ -1174,14 +1141,29 @@ pub(crate) fn eval_sq_builtin(
                 VH::from_f64(libm::fabs(c.f(0)?))
             })
         }
-        "floor" | "ceil" | "trunc" | "sqrt" => {
-            let x = c.f(0)?;
-            one(match name {
-                "floor" => VH::from_i64(libm::floor(x) as i64),
-                "ceil" => VH::from_i64(libm::ceil(x) as i64),
-                "trunc" => VH::from_i64(libm::trunc(x) as i64),
-                _ => VH::from_f64(libm::sqrt(x)),
-            })
+        "floor" | "ceil" | "trunc" => {
+            one(dispatch_f64_1!(name, c.f(0)?, |v| VH::from_i64(v as i64);
+            "floor" => libm::floor, "ceil" => libm::ceil, "trunc" => libm::trunc))
+        }
+        "sqrt" | "sin" | "cos" | "tan" | "exp" | "log" | "log2" | "log10" => {
+            one(dispatch_f64_1!(name, c.f(0)?, VH::from_f64;
+                "sqrt" => libm::sqrt, "sin" => libm::sin, "cos" => libm::cos, "tan" => libm::tan,
+                "exp" => libm::exp, "log" => libm::log, "log2" => libm::log2, "log10" => libm::log10))
+        }
+        "clamp" => {
+            let (x, lo, hi) = (c.f(0)?, c.f(1)?, c.f(2)?);
+            if lo > hi {
+                return Err(String::from("clamp(): min must be <= max"));
+            }
+            if let (Some(xi), Some(li), Some(hi_i)) = (
+                as_i64(args[0], c.st),
+                as_i64(args[1], c.st),
+                as_i64(args[2], c.st),
+            ) {
+                one(VH::from_i64(xi.clamp(li, hi_i)))
+            } else {
+                one(VH::from_f64(x.clamp(lo, hi)))
+            }
         }
         "round" => {
             let (x, d) = (
@@ -1200,132 +1182,20 @@ pub(crate) fn eval_sq_builtin(
             one(VH::from_f64(libm::pow(a, b)))
         }
         "to_string" | "try_string" | "to_int" | "try_int" | "to_float" | "try_float"
-        | "to_bool" | "try_bool" | "to_date" | "try_date" | "to_datetime" | "try_datetime"
-        | "date_part" => eval_cast_time(name, args, c.st).map(SqBuiltinOut::One),
+        | "to_number" | "try_number" | "to_bool" | "try_bool" | "to_date" | "try_date"
+        | "to_datetime" | "try_datetime" | "date_part" => {
+            eval_cast_time(name, args, c.st).map(SqBuiltinOut::One)
+        }
 
         // ---- `std/encode`, `std/crypto`, `std/net` (shared engine::stdlib) ----
-        "hex_encode" | "base32_encode" | "base58_encode" | "base64_encode" | "base64url_encode" => {
-            let b = c.b(0)?;
-            let s = match name {
-                "hex_encode" => bytes_to_hex(&b),
-                "base32_encode" => base32_encode_bytes(&b),
-                "base58_encode" => base58_encode_bytes(&b),
-                "base64_encode" => B64_STD.encode(&b),
-                _ => URL_SAFE_NO_PAD.encode(&b),
-            };
-            c.so(s.as_bytes())
+        "hex_encode" | "base32_encode" | "base58_encode" | "base64_encode" | "base64url_encode"
+        | "hex_decode" | "base32_decode" | "base58_decode" | "base64_decode"
+        | "base64url_decode" | "uri_encode" | "url_encode" | "uri_decode" | "url_decode"
+        | "html_escape" | "md5" | "sha1" | "sha256" | "sha512" | "hmac_sha256" | "hmac_sha512"
+        | "crc32" | "fnv1a64" | "uuid_v7" | "parse_url" | "parse_query" | "parse_query_string"
+        | "parse_qs" | "parse_logfmt" | "ip_valid" | "ip_canonical" | "ip_class" | "ip_in_cidr" => {
+            eval_std_codec_net(name, &mut c, hooks)
         }
-        "hex_decode" | "base32_decode" | "base58_decode" | "base64_decode" | "base64url_decode" => {
-            let s = c.s(0)?;
-            let b = match name {
-                "hex_decode" => hex_decode_bytes(s.as_bytes()).map_err(String::from)?,
-                "base32_decode" => base32_decode_str(&s).map_err(String::from)?,
-                "base58_decode" => base58_decode_str(&s).map_err(String::from)?,
-                "base64_decode" => B64_STD
-                    .decode(&s)
-                    .map_err(|_| String::from("invalid base64"))?,
-                _ => URL_SAFE_NO_PAD
-                    .decode(&s)
-                    .or_else(|_| URL_SAFE.decode(&s))
-                    .map_err(|_| String::from("invalid base64url"))?,
-            };
-            one(if core::str::from_utf8(&b).is_ok() {
-                c.st.alloc_owned_str(&b)
-            } else {
-                c.st.alloc_owned_bytes(&b)
-            })
-        }
-        "uri_encode" | "url_encode" => {
-            let b = url_encode_bytes(&c.b(0)?);
-            c.so(&b)
-        }
-        "uri_decode" | "url_decode" => {
-            let b = url_decode_bytes(c.s(0)?.as_bytes())
-                .ok_or_else(|| String::from("invalid URI encoding"))?;
-            c.so(&b)
-        }
-        "html_escape" => {
-            let s = html_escape_str(&c.s(0)?, "&#x27;");
-            c.so(s.as_bytes())
-        }
-        "md5" | "sha1" | "sha256" | "sha512" => {
-            let b = c.b(0)?;
-            let hex = match name {
-                "md5" => bytes_to_hex(&md5_bytes(&b)),
-                "sha1" => bytes_to_hex(&sha1_bytes(&b)),
-                "sha256" => bytes_to_hex(&sha256_bytes(&b)),
-                _ => bytes_to_hex(&sha512_bytes(&b)),
-            };
-            c.so(hex.as_bytes())
-        }
-        "hmac_sha256" | "hmac_sha512" => {
-            let (k, d) = (c.b(0)?, c.b(1)?);
-            let hex = if name == "hmac_sha256" {
-                bytes_to_hex(&hmac_sha256_bytes(&k, &d))
-            } else {
-                bytes_to_hex(&hmac_sha512_bytes(&k, &d))
-            };
-            c.so(hex.as_bytes())
-        }
-        "crc32" => one(VH::from_i64(i64::from(crc32_ieee(&c.b(0)?)))),
-        "fnv1a64" => one(VH::from_i64(fnv1a64_bytes(&c.b(0)?) as i64)),
-        "uuid_v7" => {
-            let ms = hooks
-                .clock
-                .map_or(1_700_000_000_000u64, |ck| ck.now_ns() / 1_000_000);
-            let seed = ms.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (hooks.input_line_number as u64);
-            let mut r = [0u8; 10];
-            r[..8].copy_from_slice(&seed.to_le_bytes());
-            (r[8], r[9]) = ((seed >> 16) as u8, (seed >> 24) as u8);
-            c.so(uuid_v7_string(ms, r).as_bytes())
-        }
-        "parse_url" => {
-            let p = net::parse_url(&c.s(0)?).map_err(String::from)?;
-            let os = |o: Option<String>, st: &mut VmStore<'_>| {
-                o.map_or(VH::NULL, |v| st.alloc_owned_str(v.as_bytes()))
-            };
-            let (sc, ui, ho, pa, qu, fr) = (
-                os(p.scheme, c.st),
-                os(p.userinfo, c.st),
-                os(p.host, c.st),
-                c.st.alloc_owned_str(p.path.as_bytes()),
-                os(p.query, c.st),
-                os(p.fragment, c.st),
-            );
-            one(obj!(c.st;
-                "scheme" => sc, "userinfo" => ui, "host" => ho,
-                "port" => p.port.map_or(VH::NULL, |n| VH::from_i64(i64::from(n))),
-                "path" => pa, "query" => qu, "fragment" => fr,
-            ))
-        }
-        "parse_query" | "parse_qs" | "parse_logfmt" => {
-            let s = c.s(0)?;
-            let pairs = if name == "parse_logfmt" {
-                net::parse_logfmt(&s).map_err(String::from)?
-            } else {
-                net::parse_query_string(&s)
-            };
-            let es = pairs
-                .into_iter()
-                .map(|(k, v)| (k, c.st.alloc_owned_str(v.as_bytes())))
-                .collect();
-            c.oo(es)
-        }
-        "ip_valid" => one(VH::from_bool(
-            vh_str(args[0], c.st).is_some_and(|s| net::ip_valid(&s)),
-        )),
-        "ip_canonical" | "ip_class" => {
-            let s = c.s(0)?;
-            let out = if name == "ip_canonical" {
-                net::ip_canonical(&s).map_err(String::from)?
-            } else {
-                String::from(net::ip_class(&s).map_err(String::from)?)
-            };
-            c.so(out.as_bytes())
-        }
-        "ip_in_cidr" => one(VH::from_bool(
-            net::ip_in_cidr(&c.s(0)?, &c.s(1)?).map_err(String::from)?,
-        )),
 
         // ---- Regex, Glob, PEG & Search ----
         "matches" => {
@@ -1343,7 +1213,7 @@ pub(crate) fn eval_sq_builtin(
             let s = c.s(0)?;
             let (pat, flags, typed) =
                 extract_regex_spec(args[1], args.get(2).copied(), prog, c.st)?;
-            let re = compile_sq_regex(&pat, &flags)?;
+            let re = compile_sq_regex(&pat, &flags, hooks)?;
             let mut sc = re.new_scratch();
             let Some((ms, me, caps)) = regex_find_typed(&re, &mut sc, &s, 0, &typed, c.st)? else {
                 return one(VH::ABSENT);
@@ -1366,7 +1236,7 @@ pub(crate) fn eval_sq_builtin(
             let (s, repl) = (c.s(0)?, c.s(2)?);
             let (pat, flags, typed) =
                 extract_regex_spec(args[1], args.get(3).copied(), prog, c.st)?;
-            let re = compile_sq_regex(&pat, &flags)?;
+            let re = compile_sq_regex(&pat, &flags, hooks)?;
             let mut sc = re.new_scratch();
             let out =
                 regex_replace_typed(&re, &mut sc, &s, &repl, name == "regex_replace_all", &typed);
@@ -1389,17 +1259,7 @@ pub(crate) fn eval_sq_builtin(
         )?),
         "facts" => {
             let mut out = Vec::new();
-            for fname in [
-                "comment",
-                "comment_inline",
-                "comment_foot",
-                "style",
-                "tag",
-                "anchor",
-                "alias",
-                "name",
-                "attrs",
-            ] {
+            for &fname in KNOWN_SQ_FACTS {
                 let v = eval_fact_step(args[0], fname, false, true, c.st)?;
                 if v.tag() != VT::Absent {
                     let kh = c.st.alloc_owned_str(fname.as_bytes());
@@ -1417,15 +1277,7 @@ pub(crate) fn eval_sq_builtin(
                 pairs.extend(ov.facts.iter().map(|(k, v)| (k.clone(), false, *v)));
                 pairs.extend(ov.attrs.iter().map(|(k, v)| (k.clone(), true, *v)));
             }
-            for fname in [
-                "comment",
-                "comment_inline",
-                "comment_foot",
-                "style",
-                "tag",
-                "anchor",
-                "alias",
-            ] {
+            for &fname in &KNOWN_SQ_FACTS[..7] {
                 let v = eval_fact_step(args[1], fname, false, true, c.st)?;
                 if v.tag() != VT::Absent && !pairs.iter().any(|(k, a, _)| !a && k == fname) {
                     pairs.push((String::from(fname), false, v));
@@ -1473,6 +1325,291 @@ pub(crate) fn eval_sq_builtin(
     }
 }
 
+macro_rules! dispatch_stats {
+    ($name:expr, $c:expr;
+     opt1: [$($o1:literal => $fo1:expr),+ $(,)?],
+     opt2: [$($o2:literal => $fo2:expr),+ $(,)?],
+     vec1: [$($v1:literal => $fv1:path),+ $(,)?],
+     optv: [$($ov:literal => $fov:path),+ $(,)?]) => {
+        match $name {
+            $($o1 => Ok(SqBuiltinOut::One(($fo1)(&$c.nums(0)?).map_or(VH::NULL, VH::from_f64))),)+
+            $($o2 => { let (a, b) = ($c.nums(0)?, $c.nums(1)?); Ok(SqBuiltinOut::One(($fo2)(&a, &b).map_or(VH::NULL, VH::from_f64))) },)+
+            $($v1 => { let v = $fv1(&$c.nums(0)?); $c.ao(v.into_iter().map(VH::from_f64).collect()) },)+
+            $($ov => { let v = $fov(&$c.nums(0)?); $c.ao(v.into_iter().map(|o| o.map_or(VH::NULL, VH::from_f64)).collect()) },)+
+            _ => unreachable!(),
+        }
+    };
+}
+
+fn eval_stats_builtin(name: &str, c: &mut Cx<'_, '_>) -> Result<SqBuiltinOut, String> {
+    match name {
+        "percentile" | "ewma" => {
+            let (xs, p) = (c.nums(0)?, c.f(1)?);
+            let r = if name == "percentile" {
+                stats::percentile(&xs, p)
+            } else {
+                stats::ewma(&xs, p)
+            };
+            Ok(SqBuiltinOut::One(r.map_or(VH::NULL, VH::from_f64)))
+        }
+        "linreg" => {
+            let (x, y) = (c.nums(0)?, c.nums(1)?);
+            Ok(SqBuiltinOut::One(match stats::linreg(&x, &y) {
+                Some(r) => {
+                    obj!(c.st; "slope" => VH::from_f64(r.slope), "intercept" => VH::from_f64(r.intercept), "r2" => VH::from_f64(r.r2))
+                }
+                None => VH::NULL,
+            }))
+        }
+        "moving_avg" => {
+            let (nums, w) = (c.nums(0)?, as_i64(c.a(1), c.st).unwrap_or(0));
+            if w <= 0 {
+                return Err(String::from("moving_avg window must be > 0"));
+            }
+            c.ao(stats::moving_avg(&nums, w as usize)
+                .into_iter()
+                .map(VH::from_f64)
+                .collect())
+        }
+        "histogram" => {
+            let nums = c.nums(0)?;
+            let bins = c
+                .args
+                .get(1)
+                .and_then(|&v| as_i64(v, c.st))
+                .unwrap_or(10)
+                .max(1) as usize;
+            let hs = stats::histogram(&nums, bins)
+                .into_iter()
+                .map(|b| obj!(c.st; "lo" => VH::from_f64(b.low), "hi" => VH::from_f64(b.high), "count" => VH::from_i64(b.count as i64)))
+                .collect();
+            c.ao(hs)
+        }
+        "summary" => Ok(SqBuiltinOut::One(match stats::summary(&c.nums(0)?) {
+            None => VH::NULL,
+            Some(s) => obj!(c.st;
+                "count" => VH::from_i64(s.count as i64), "min" => VH::from_f64(s.min),
+                "p25" => VH::from_f64(s.q1), "median" => VH::from_f64(s.median),
+                "mean" => VH::from_f64(s.mean), "p75" => VH::from_f64(s.q3),
+                "max" => VH::from_f64(s.max), "stddev" => VH::from_f64(s.stddev),
+            ),
+        })),
+        _ => dispatch_stats!(name, c;
+            opt1: [
+                "avg" => stats::mean, "mean" => stats::mean, "median" => stats::median,
+                "variance" => |xs| stats::variance(xs, false),
+                "stddev" => |xs| stats::stddev(xs, false),
+                "sample_variance" => |xs| stats::variance(xs, true),
+                "sample_stddev" => |xs| stats::stddev(xs, true),
+                "iqr" => stats::iqr, "mad" => stats::mad,
+            ],
+            opt2: ["cov" => stats::covariance, "corr" => stats::correlation],
+            vec1: [
+                "minmax_scale" => stats::minmax_scale, "cumsum" => stats::cumsum,
+                "cummin" => stats::cummin, "cummax" => stats::cummax, "deltas" => stats::deltas,
+            ],
+            optv: ["zscore" => stats::zscore, "fractions" => stats::fractions, "pct_change" => stats::pct_change]
+        ),
+    }
+}
+
+fn eval_std_codec_net(
+    name: &str,
+    c: &mut Cx<'_, '_>,
+    hooks: &JqRuntimeHooks<'_>,
+) -> Result<SqBuiltinOut, String> {
+    let one = |v: VH| Ok(SqBuiltinOut::One(v));
+    macro_rules! enc_bytes {
+        ($($k:literal => $e:expr),+ $(,)?) => {
+            match name { $($k => { let b = c.b(0)?; let s: String = ($e)(&b); return c.so(s.as_bytes()); }),+ _ => {} }
+        };
+    }
+    enc_bytes!(
+        "hex_encode" => bytes_to_hex,
+        "base32_encode" => base32_encode_bytes,
+        "base58_encode" => base58_encode_bytes,
+        "base64_encode" => |b| B64_STD.encode(b),
+        "base64url_encode" => |b| URL_SAFE_NO_PAD.encode(b),
+        "md5" => |b| bytes_to_hex(&md5_bytes(b)),
+        "sha1" => |b| bytes_to_hex(&sha1_bytes(b)),
+        "sha256" => |b| bytes_to_hex(&sha256_bytes(b)),
+        "sha512" => |b| bytes_to_hex(&sha512_bytes(b)),
+    );
+    match name {
+        "hex_decode" | "base32_decode" | "base58_decode" | "base64_decode" | "base64url_decode" => {
+            let s = c.s(0)?;
+            let b = match name {
+                "hex_decode" => hex_decode_bytes(s.as_bytes()).map_err(String::from)?,
+                "base32_decode" => base32_decode_str(&s).map_err(String::from)?,
+                "base58_decode" => base58_decode_str(&s).map_err(String::from)?,
+                "base64_decode" => B64_STD
+                    .decode(&s)
+                    .map_err(|_| String::from("invalid base64"))?,
+                _ => URL_SAFE_NO_PAD
+                    .decode(&s)
+                    .or_else(|_| URL_SAFE.decode(&s))
+                    .map_err(|_| String::from("invalid base64url"))?,
+            };
+            one(if core::str::from_utf8(&b).is_ok() {
+                c.st.alloc_owned_str(&b)
+            } else {
+                c.st.alloc_owned_bytes(&b)
+            })
+        }
+        "uri_encode" | "url_encode" => {
+            let b = url_encode_bytes(&c.b(0)?);
+            c.so(&b)
+        }
+        "uri_decode" | "url_decode" => {
+            let b = url_decode_bytes(c.s(0)?.as_bytes())
+                .ok_or_else(|| String::from("invalid URI encoding"))?;
+            c.so(&b)
+        }
+        "html_escape" => {
+            let s = html_escape_str(&c.s(0)?, "&#x27;");
+            c.so(s.as_bytes())
+        }
+        "hmac_sha256" | "hmac_sha512" => {
+            let (k, d) = (c.b(0)?, c.b(1)?);
+            let hex = if name == "hmac_sha256" {
+                bytes_to_hex(&hmac_sha256_bytes(&k, &d))
+            } else {
+                bytes_to_hex(&hmac_sha512_bytes(&k, &d))
+            };
+            c.so(hex.as_bytes())
+        }
+        "crc32" => one(VH::from_i64(i64::from(crc32_ieee(&c.b(0)?)))),
+        "fnv1a64" => one(VH::from_i64(fnv1a64_bytes(&c.b(0)?) as i64)),
+        "uuid_v7" => {
+            let ms = hooks
+                .clock
+                .map_or(1_700_000_000_000u64, |ck| ck.now_ns() / 1_000_000);
+            let seed = ms.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (hooks.input_line_number as u64);
+            let mut r = [0u8; 10];
+            r[..8].copy_from_slice(&seed.to_le_bytes());
+            (r[8], r[9]) = ((seed >> 16) as u8, (seed >> 24) as u8);
+            c.so(uuid_v7_string(ms, r).as_bytes())
+        }
+        "parse_url" => {
+            let p = net::parse_url(&c.s(0)?).map_err(String::from)?;
+            let os = |o: Option<String>, st: &mut VmStore<'_>| {
+                o.map_or(VH::NULL, |v| st.alloc_owned_str(v.as_bytes()))
+            };
+            let (sc, ui, ho, pa, qu, fr) = (
+                os(p.scheme, c.st),
+                os(p.userinfo, c.st),
+                os(p.host, c.st),
+                c.st.alloc_owned_str(p.path.as_bytes()),
+                os(p.query, c.st),
+                os(p.fragment, c.st),
+            );
+            one(obj!(c.st;
+                "scheme" => sc, "userinfo" => ui, "host" => ho,
+                "port" => p.port.map_or(VH::NULL, |n| VH::from_i64(i64::from(n))),
+                "path" => pa, "query" => qu, "fragment" => fr,
+            ))
+        }
+        "parse_query" | "parse_query_string" | "parse_qs" | "parse_logfmt" => {
+            let s = c.s(0)?;
+            let pairs = if name == "parse_logfmt" {
+                net::parse_logfmt(&s).map_err(String::from)?
+            } else {
+                net::parse_query_string(&s)
+            };
+            let es = pairs
+                .into_iter()
+                .map(|(k, v)| (k, c.st.alloc_owned_str(v.as_bytes())))
+                .collect();
+            c.oo(es)
+        }
+        "ip_valid" => one(VH::from_bool(
+            vh_str(c.a(0), c.st).is_some_and(|s| net::ip_valid(&s)),
+        )),
+        "ip_canonical" => {
+            let s = net::ip_canonical(&c.s(0)?).map_err(String::from)?;
+            c.so(s.as_bytes())
+        }
+        "ip_class" => {
+            let s = net::ip_class(&c.s(0)?).map_err(String::from)?;
+            c.so(s.as_bytes())
+        }
+        _ => one(VH::from_bool(
+            net::ip_in_cidr(&c.s(0)?, &c.s(1)?).map_err(String::from)?,
+        )),
+    }
+}
+
+fn split_words(s: &str) -> Vec<String> {
+    let chars: Vec<char> = s.chars().collect();
+    let (mut words, mut cur) = (Vec::new(), String::new());
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(core::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_camel = !cur.is_empty()
+            && ch.is_uppercase()
+            && (chars
+                .get(i.wrapping_sub(1))
+                .is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || chars.get(i + 1).is_some_and(|n| n.is_lowercase()));
+        if split_camel {
+            words.push(core::mem::take(&mut cur));
+        }
+        for lc in ch.to_lowercase() {
+            cur.push(lc);
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn eval_str_case(name: &str, s: &str) -> String {
+    match name {
+        "lower" => s.to_lowercase(),
+        "upper" => s.to_uppercase(),
+        "clean_whitespace" => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        "to_snake" => split_words(s).join("_"),
+        "to_kebab" => split_words(s).join("-"),
+        _ => {
+            let camel = name == "to_camel";
+            let mut out = String::with_capacity(s.len());
+            for (i, w) in split_words(s).into_iter().enumerate() {
+                if camel && i == 0 {
+                    out.push_str(&w);
+                } else {
+                    let mut cs = w.chars();
+                    if let Some(first) = cs.next() {
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                        out.push_str(cs.as_str());
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+fn pad_str(s: &str, width: usize, fill: &str, left: bool) -> String {
+    let len = s.chars().count();
+    if len >= width || fill.is_empty() {
+        return String::from(s);
+    }
+    let need = width - len;
+    let pad: String = fill.chars().cycle().take(need).collect();
+    if left {
+        alloc::format!("{pad}{s}")
+    } else {
+        alloc::format!("{s}{pad}")
+    }
+}
+
 fn eval_sort_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
     let (rows, keys_arr) = (vh_to_arr(args[0], st)?, vh_to_arr(args[1], st)?);
     let dirs = parse_sort_dirs(&vh_str(args[2], st).unwrap_or_default());
@@ -1503,7 +1640,54 @@ fn eval_sort_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
     Ok(st.alloc_array(idxs.into_iter().map(|i| rows[i]).collect()))
 }
 
-fn eval_group_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
+fn sq_group_key_eq(a: VH, b: VH, st: &mut VmStore<'_>) -> bool {
+    let (au, bu) = (unwrap_val(a, st), unwrap_val(b, st));
+    match (au.tag() == VT::Absent, bu.tag() == VT::Absent) {
+        (true, true) => true,
+        (true, false) | (false, true) => false,
+        (false, false) => jq_equal(au, bu, st),
+    }
+}
+
+fn hash_group_key(kv: &[VH], st: &mut VmStore<'_>) -> u64 {
+    let mut acc = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |acc: &mut u64, v: u64| {
+        *acc = (*acc ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for &k in kv {
+        let u = unwrap_val(k, st);
+        match u.tag() {
+            VT::Absent => mix(&mut acc, 0),
+            VT::Null => mix(&mut acc, 1),
+            VT::Bool => mix(&mut acc, 2 + u64::from(u.as_bool().unwrap_or(false))),
+            VT::Int | VT::UInt | VT::Float => {
+                let f = as_f64(u, st).unwrap_or(0.0);
+                let canon = if f == 0.0 { 0.0f64 } else { f };
+                mix(&mut acc, 4);
+                mix(&mut acc, canon.to_bits());
+            }
+            VT::StrInline | VT::StrSpan | VT::BytesInline | VT::BytesSpan => {
+                mix(&mut acc, 5);
+                mix(
+                    &mut acc,
+                    hash_bytes(st.str_bytes(&u), 0x9e37_79b9_7f4a_7c15),
+                );
+            }
+            _ => {
+                mix(&mut acc, 6);
+                let j = handle_to_json(u, st);
+                mix(&mut acc, hash_bytes(j.as_bytes(), 0x517c_c1b7_2722_0a95));
+            }
+        }
+    }
+    acc
+}
+
+fn eval_group_by_keys(
+    args: &[VH],
+    st: &mut VmStore<'_>,
+    hooks: &JqRuntimeHooks<'_>,
+) -> Result<VH, String> {
     let (rows, keys_arr) = (vh_to_arr(args[0], st)?, vh_to_arr(args[1], st)?);
     let spec_s = vh_str(args[2], st).unwrap_or_default();
     let (knames_s, sets_s) = spec_s.split_once('|').unwrap_or(("", ""));
@@ -1516,8 +1700,24 @@ fn eval_group_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
             .map(|p| p.split(',').filter_map(|x| x.parse().ok()).collect())
             .collect()
     };
+    let max_steps = hooks
+        .sq_host
+        .as_deref()
+        .map_or(super::DEFAULT_MAX_STEPS, SqHostHook::max_steps);
+    let mut work = 0u64;
+    let mut tick = |n: u64| -> Result<(), String> {
+        work = work.saturating_add(n);
+        if work > max_steps {
+            return Err(String::from("step budget exceeded"));
+        }
+        if (work & 63) == 0 && hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(String::from("cancelled"));
+        }
+        Ok(())
+    };
     let mut row_keys = Vec::with_capacity(keys_arr.len());
     for kh in keys_arr {
+        tick(1)?;
         let tup = vh_to_arr(kh, st)?;
         if tup
             .iter()
@@ -1528,9 +1728,13 @@ fn eval_group_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
         row_keys.push(tup);
     }
     let mut out = Vec::new();
+    let nbuckets = rows.len().next_power_of_two().max(16);
+    let mask = nbuckets - 1;
     for active in sets {
         let mut buckets: Vec<(Vec<VH>, Vec<VH>)> = Vec::new();
+        let mut index: Vec<Vec<usize>> = vec![Vec::new(); nbuckets];
         for (ri, &row) in rows.iter().enumerate() {
+            tick(1)?;
             let kv: Vec<VH> = (0..knames.len())
                 .map(|ki| {
                     if active.contains(&ki) {
@@ -1538,19 +1742,32 @@ fn eval_group_by_keys(args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
                             .get(ri)
                             .and_then(|t| t.get(ki))
                             .copied()
-                            .unwrap_or(VH::NULL)
+                            .unwrap_or(VH::ABSENT)
                     } else {
                         VH::NULL
                     }
                 })
                 .collect();
-            if let Some(p) = buckets
-                .iter()
-                .position(|(bk, _)| bk.iter().zip(&kv).all(|(&a, &b)| jq_equal(a, b, st)))
-            {
+            let slot = (hash_group_key(&kv, st) as usize) & mask;
+            let mut found = None;
+            for &bi in &index[slot] {
+                tick(1)?;
+                if buckets[bi]
+                    .0
+                    .iter()
+                    .zip(&kv)
+                    .all(|(&a, &b)| sq_group_key_eq(a, b, st))
+                {
+                    found = Some(bi);
+                    break;
+                }
+            }
+            if let Some(p) = found {
                 buckets[p].1.push(row);
             } else {
+                let bi = buckets.len();
                 buckets.push((kv, vec![row]));
+                index[slot].push(bi);
             }
         }
         if buckets.is_empty() && knames.is_empty() {
@@ -1757,6 +1974,21 @@ fn eval_cast_time(name: &str, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, S
             });
             ret(v.map(VH::from_f64), "float")
         }
+        "to_number" | "try_number" => {
+            let v = as_i64(u, st)
+                .map(VH::from_i64)
+                .or_else(|| as_f64(u, st).map(VH::from_f64))
+                .or_else(|| {
+                    let s = st.str_ref(&u)?.trim();
+                    s.parse::<i64>().ok().map(VH::from_i64).or_else(|| {
+                        s.parse::<f64>()
+                            .ok()
+                            .filter(|f| f.is_finite())
+                            .map(VH::from_f64)
+                    })
+                });
+            ret(v, "number")
+        }
         "to_bool" | "try_bool" => {
             let v = match u.tag() {
                 VT::Bool => u.as_bool(),
@@ -1808,7 +2040,7 @@ fn eval_cast_time(name: &str, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, S
                 "minute" => (sod % 3600) / 60,
                 "second" => sod % 60,
                 "weekday" | "dow" => i64::from(weekday_from_days(days)),
-                "doy" => i64::from(days - days_from_civil(y, 1, 1) + 1),
+                "doy" => i64::from(day_of_year(y, m, d)),
                 "epoch" => secs,
                 other => return Err(alloc::format!("unknown date_part unit '{other}'")),
             };
@@ -1974,7 +2206,7 @@ fn eval_window_via_engine(
             SortKey {
                 col,
                 descending: desc,
-                nulls_first: nf.unwrap_or(!desc),
+                nulls_first: nf.unwrap_or(false),
             }
         })
         .collect();
@@ -2240,7 +2472,7 @@ fn vh_extract_text(h: VH, st: &mut VmStore<'_>) -> String {
         let (mut out, mut buf) = (String::new(), Vec::new());
         for &cn in &nodes[nidx as usize + 1..end] {
             if cn.kind() == Some(NK::Text) {
-                out.push_str(&tape_node_str(tape, cn, &mut buf));
+                out.push_str(&String::from_utf8_lossy(tape_key_bytes(tape, cn, &mut buf)));
             }
         }
         return out;
@@ -2275,7 +2507,11 @@ fn eval_peg_via_hook(
 }
 
 #[cfg(feature = "engine-peg")]
-fn compile_sq_regex(source: &str, flags: &str) -> Result<CompiledRegex, String> {
+fn compile_sq_regex(
+    source: &str,
+    flags: &str,
+    hooks: &mut JqRuntimeHooks<'_>,
+) -> Result<Arc<CompiledRegex>, String> {
     let mut pat = String::new();
     if !flags.is_empty() {
         pat.push_str("(?");
@@ -2285,14 +2521,23 @@ fn compile_sq_regex(source: &str, flags: &str) -> Result<CompiledRegex, String> 
         pat.push(')');
     }
     pat.push_str(source);
-    CompiledRegex::compile(
-        &pat,
-        &RegexOptions {
-            unicode: true,
-            ..RegexOptions::default()
-        },
-    )
-    .map_err(|e| alloc::format!("regex compile error: {e}"))
+    let opts = RegexOptions {
+        unicode: true,
+        ..RegexOptions::default()
+    };
+    if let Some(cache) = hooks
+        .sq_host
+        .as_deref_mut()
+        .and_then(SqHostHook::regex_cache)
+    {
+        cache
+            .get_or_compile(&pat, &opts)
+            .map_err(|e| alloc::format!("regex compile error: {e}"))
+    } else {
+        CompiledRegex::compile(&pat, &opts)
+            .map(Arc::new)
+            .map_err(|e| alloc::format!("regex compile error: {e}"))
+    }
 }
 
 #[cfg(feature = "engine-peg")]
@@ -2507,7 +2752,7 @@ fn match_pattern_spec(
             let Some(s) = vh_str(subj, st) else {
                 return Ok(None);
             };
-            let re = compile_sq_regex(&spec.source, &spec.flags)?;
+            let re = compile_sq_regex(&spec.source, &spec.flags, hooks)?;
             let mut sc = re.new_scratch();
             Ok(
                 regex_find_typed(&re, &mut sc, &s, 0, &spec.typed_captures, st)?
@@ -2529,13 +2774,18 @@ fn match_pattern_spec(
                 make_obj(Vec::new(), st)
             }))
         }
-        SqPatternKind::Struct => match_struct_pat(subj, &spec.source, st),
+        SqPatternKind::Struct => match_struct_pat(subj, &spec.source, st, hooks),
         #[cfg(not(feature = "engine-peg"))]
         SqPatternKind::Regex => Err(String::from("regex patterns require engine-peg feature")),
     }
 }
 
-fn match_struct_pat(subj: VH, desc: &str, st: &mut VmStore<'_>) -> Result<Option<VH>, String> {
+fn match_struct_pat(
+    subj: VH,
+    desc: &str,
+    st: &mut VmStore<'_>,
+    hooks: &mut JqRuntimeHooks<'_>,
+) -> Result<Option<VH>, String> {
     let d = desc.trim();
     if d == "any" {
         return Ok((subj.tag() != VT::Absent).then(|| make_obj(Vec::new(), st)));
@@ -2554,7 +2804,7 @@ fn match_struct_pat(subj: VH, desc: &str, st: &mut VmStore<'_>) -> Result<Option
             return Ok(None);
         };
         let (fl, src) = rest.split_once(':').unwrap_or(("", rest));
-        let re = compile_sq_regex(src, fl)?;
+        let re = compile_sq_regex(src, fl, hooks)?;
         let mut sc = re.new_scratch();
         return Ok(regex_find_typed(&re, &mut sc, &s, 0, &[], st)?.map(|(_, _, c)| make_obj(c, st)));
     }
@@ -2576,7 +2826,7 @@ fn match_struct_pat(subj: VH, desc: &str, st: &mut VmStore<'_>) -> Result<Option
                 .iter()
                 .rfind(|(ek, _)| ek == k)
                 .map_or(VH::ABSENT, |(_, v)| *v);
-            let Some(sc) = match_struct_pat(fv, p, st)? else {
+            let Some(sc) = match_struct_pat(fv, p, st, hooks)? else {
                 return Ok(None);
             };
             if let Ok(sce) = vh_to_obj(sc, st) {
@@ -2585,6 +2835,8 @@ fn match_struct_pat(subj: VH, desc: &str, st: &mut VmStore<'_>) -> Result<Option
         }
         return Ok(Some(make_obj(caps, st)));
     }
+    #[cfg(not(feature = "engine-peg"))]
+    let _ = hooks;
     Ok(None)
 }
 
@@ -2717,7 +2969,7 @@ fn search_text_tree(
             }
             let vi = cur + 1;
             pairs.push((kcs, VH::from_tree_node(tid, vi as u32)));
-            cur = vi + node_step(nodes[vi]);
+            cur = tape_next_sibling(nodes, vi);
         }
         for (kcs, vh) in pairs {
             for cs in kcs {
@@ -2823,7 +3075,7 @@ fn search_text_slice(
             if o.ignore_case && !fl.contains('i') {
                 fl.push('i');
             }
-            let re = compile_sq_regex(&spec.source, &fl)?;
+            let re = compile_sq_regex(&spec.source, &fl, hooks)?;
             let (mut sc, mut pos) = (re.new_scratch(), 0);
             while pos <= text.len() && o.max_matches.is_none_or(|m| hits.len() < m) {
                 let Some((s, e, caps)) =
@@ -2874,6 +3126,39 @@ fn search_text_slice(
     Ok(())
 }
 
+fn is_valid_iso_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 8 || b[2] != b':' || b[5] != b':' {
+        return false;
+    }
+    let p2 = |i: usize| {
+        (b[i].is_ascii_digit() && b[i + 1].is_ascii_digit())
+            .then(|| (b[i] - b'0') * 10 + (b[i + 1] - b'0'))
+    };
+    let (Some(hh), Some(mm), Some(ss)) = (p2(0), p2(3), p2(6)) else {
+        return false;
+    };
+    if hh > 23 || mm > 59 || ss > 60 {
+        return false;
+    }
+    let mut rest = &b[8..];
+    if let Some(after_dot) = rest.strip_prefix(b".") {
+        let n = after_dot.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = &after_dot[n..];
+    }
+    rest.is_empty()
+        || rest == b"Z"
+        || rest == b"z"
+        || (rest.len() == 6
+            && matches!(rest[0], b'+' | b'-')
+            && rest[3] == b':'
+            && rest[1..3].iter().all(u8::is_ascii_digit)
+            && rest[4..6].iter().all(u8::is_ascii_digit))
+}
+
 fn validate_vh_type(
     val: VH,
     ty: &str,
@@ -2883,23 +3168,17 @@ fn validate_vh_type(
     depth: usize,
 ) -> Result<(), String> {
     if depth > 64 {
-        return Ok(());
+        return Err(String::from("shape validation depth limit exceeded"));
     }
     let t = ty.trim();
     if matches!(t, "any" | "seq") {
         return Ok(());
     }
     let u = unwrap_val(val, st);
-    if let Some(inner) = t.strip_suffix('?') {
-        return if matches!(u.tag(), VT::Null | VT::Absent) {
-            Ok(())
-        } else {
-            validate_vh_type(u, inner, shapes, path, st, depth + 1)
-        };
-    }
     let loc_s = if path.is_empty() { "/" } else { path };
-    if t.contains('|') && !t.starts_with('{') && !t.starts_with('[') {
-        for alt in t.split('|') {
+    let alts = split_top_level(t, '|');
+    if alts.len() > 1 {
+        for alt in alts {
             if validate_vh_type(u, alt, shapes, path, st, depth + 1).is_ok() {
                 return Ok(());
             }
@@ -2908,17 +3187,37 @@ fn validate_vh_type(
             "at {loc_s}: value does not match union '{t}'"
         ));
     }
+    if let Some(inner) = t.strip_suffix('?') {
+        return if matches!(u.tag(), VT::Null | VT::Absent) {
+            Ok(())
+        } else {
+            validate_vh_type(u, inner, shapes, path, st, depth + 1)
+        };
+    }
     let exp = |w: &str, st: &VmStore<'_>| {
         alloc::format!("at {loc_s}: expected {w}, got {}", type_name_of(u, st))
     };
     match t {
-        "bool" | "int" | "float" | "number" | "string" | "bytes" => {
+        "bool" | "int" | "float" | "number" | "string" | "bytes" | "date" | "time" | "datetime" => {
             let ok = match t {
                 "bool" => u.tag() == VT::Bool,
                 "int" => as_i64(u, st).is_some(),
                 "float" | "number" => as_f64(u, st).is_some(),
                 "string" => st.str_ref(&u).is_some(),
-                _ => matches!(u.tag(), VT::BytesInline | VT::BytesSpan),
+                "bytes" => matches!(u.tag(), VT::BytesInline | VT::BytesSpan),
+                "date" => {
+                    u.tag() == VT::Date32
+                        || st
+                            .str_ref(&u)
+                            .is_some_and(|s| parse_iso_date32(s).is_some())
+                }
+                "time" => st.str_ref(&u).is_some_and(is_valid_iso_time),
+                _ => {
+                    u.tag() == VT::Timestamp64
+                        || st
+                            .str_ref(&u)
+                            .is_some_and(|s| parse_iso_timestamp_us(s).is_some())
+                }
             };
             ok.then_some(()).ok_or_else(|| exp(t, st))
         }
@@ -2997,7 +3296,7 @@ fn validate_vh_type(
                     return validate_vh_type(u, def, shapes, path, st, depth + 1);
                 }
             }
-            Ok(())
+            Err(alloc::format!("at {loc_s}: unknown shape '{named}'"))
         }
     }
 }
@@ -3075,19 +3374,13 @@ pub(crate) fn tree_markup_field(
         let mut buf = Vec::new();
         while cur < end {
             let cn = nodes[cur];
-            if cn.kind() == Some(NK::Element) && cur + 1 < end {
-                let tn = nodes[cur + 1];
-                buf.clear();
-                let nb: &[u8] = if let Some(Ok(())) = tape.decode_string(tn, &mut buf) {
-                    &buf
-                } else {
-                    tape.raw_bytes(tn).unwrap_or(&[])
-                };
-                if nb == kb {
-                    matches.push(cur as u32);
-                }
+            if cn.kind() == Some(NK::Element)
+                && cur + 1 < end
+                && tape_key_bytes(tape, nodes[cur + 1], &mut buf) == kb
+            {
+                matches.push(cur as u32);
             }
-            cur += node_step(cn);
+            cur = tape_next_sibling(nodes, cur);
         }
     }
     Some(match matches.len() {

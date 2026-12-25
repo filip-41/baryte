@@ -1681,3 +1681,501 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
         &cancel_opts,
     );
 }
+
+// ---------------------------------------------------------------------------
+// 14. Regression Suite (`#254` P0/P1/P2 Fixes, Builtin Sync & `#252` Executor)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn regression_plan_vs_vm_parity_and_executor() {
+    use stury::host::Executor;
+    use stury::lang::sql::TableSchema;
+    use stury::model::columnar::LogicalType;
+
+    struct CountingExec(std::sync::atomic::AtomicUsize);
+    impl Executor for CountingExec {
+        fn parallelism(&self) -> usize {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            2
+        }
+        fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            task(0, 1);
+        }
+    }
+
+    // 2a. `present(null)` must return `true` in `lower_plan` (matching VM & Odin `sq`).
+    let schema = TableSchema::from_pairs([("id", LogicalType::Int64), ("val", LogicalType::Int64)]);
+    let tbl = BatchTableSource::from_rows(
+        schema,
+        &[
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(10)],
+            vec![ScalarValue::Int64(2), ScalarValue::Null],
+            vec![ScalarValue::Int64(3), ScalarValue::Int64(20)],
+        ],
+    )
+    .expect("batch");
+    let eng = QueryEngine::new().with_primary(Arc::new(tbl));
+    let exec = CountingExec(std::sync::atomic::AtomicUsize::new(0));
+    let opts = SqRunOptions::default().with_executor(&exec);
+    let r2a = eng
+        .query_sq_with_options("for r in input { where present(r.val); yield r.id }", &opts)
+        .expect("present(null) plan");
+    assert!(r2a.used_relational_plan);
+    assert_eq!(
+        r2a.values.iter().map(scalar_to_json).collect::<Vec<_>>(),
+        vec!["1", "2", "3"]
+    );
+    assert!(
+        exec.0.load(std::sync::atomic::Ordering::Relaxed) >= 1,
+        "SqRunOptions::executor must be forwarded to relational plan execution"
+    );
+
+    // 2e. `order by ... desc` defaults to NULLS LAST in BOTH plan and VM.
+    let r2e_plan = eng
+        .query_sq("for r in input { order by r.val desc; yield r.id }")
+        .expect("order desc plan");
+    assert!(r2e_plan.used_relational_plan);
+    assert_eq!(
+        r2e_plan
+            .values
+            .iter()
+            .map(scalar_to_json)
+            .collect::<Vec<_>>(),
+        vec!["3", "1", "2"]
+    );
+    expect_one(
+        "[for r in input { order by r.val desc; yield r.id }]",
+        r#"[{"id":1,"val":10},{"id":2,"val":null},{"id":3,"val":20}]"#,
+        "[3,1,2]",
+    );
+
+    // 2d. `for r in input.nonexistent` must NOT silently scan the primary table.
+    let r2d = eng.query_sq("for r in input.nonexistent { yield r.id }");
+    assert!(
+        r2d.is_err(),
+        "expected error on input.nonexistent, got {r2d:?}"
+    );
+
+    // 2b. `HashJoin` matches `null == null` in `lower_plan` (`EvalDialect::Sq`).
+    let l_schema =
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("dept", LogicalType::Utf8)]);
+    let l_tbl = BatchTableSource::from_rows(
+        l_schema.clone(),
+        &[
+            vec![
+                ScalarValue::Int64(1),
+                ScalarValue::Utf8(String::from("eng")),
+            ],
+            vec![ScalarValue::Int64(3), ScalarValue::Null],
+        ],
+    )
+    .expect("lhs");
+    let r_tbl = BatchTableSource::from_rows(
+        l_schema,
+        &[
+            vec![
+                ScalarValue::Int64(10),
+                ScalarValue::Utf8(String::from("eng")),
+            ],
+            vec![ScalarValue::Int64(20), ScalarValue::Null],
+        ],
+    )
+    .expect("rhs");
+    let join_eng = QueryEngine::new()
+        .with_primary(Arc::new(l_tbl))
+        .with_table("rhs", Arc::new(r_tbl));
+    let r2b = join_eng
+        .query_sq("for l in input { join r in sources.rhs on l.dept == r.dept; order by l.id; yield { lid: l.id, rid: r.id } }")
+        .expect("null-eq join plan");
+    assert!(r2b.used_relational_plan);
+    assert_eq!(
+        r2b.values.iter().map(scalar_to_json).collect::<Vec<_>>(),
+        vec![r#"{"lid":1,"rid":10}"#, r#"{"lid":3,"rid":20}"#]
+    );
+
+    // 2c. `let` inside `group` shadows group key properly in `lower_plan`.
+    let r2c = join_eng
+        .query_sq(
+            "for r in input { group by r.dept into g { let dept = 'OVERRIDE'; yield { dept: dept, n: count(g) } } }",
+        )
+        .expect("group let override plan");
+    assert!(r2c.used_relational_plan);
+    assert_eq!(r2c.values.len(), 2);
+    for v in &r2c.values {
+        assert_eq!(scalar_to_json(v), r#"{"dept":"OVERRIDE","n":1}"#);
+    }
+}
+
+#[test]
+fn regression_update_paths_sentinel_in_memory_and_edit_anchors() {
+    let eng = QueryEngine::new();
+
+    // 3a. `for item in input.items[*]` preserves real element paths.
+    let c1 = eng
+        .update_doc_sq(
+            "update { for item in input.items[*] { set item.x = 99 } }",
+            br#"{"items":[{"x":1},{"x":2}]}"#,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .expect("project-all update existing");
+    assert_eq!(
+        String::from_utf8_lossy(&c1.bytes),
+        r#"{"items":[{"x":99},{"x":99}]}"#
+    );
+    let c2 = eng
+        .update_doc_sq(
+            "update { for item in input.items[*] { set item.y = 99 } }",
+            br#"{"items":[{"x":1}]}"#,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .expect("project-all update new key");
+    assert_eq!(
+        String::from_utf8_lossy(&c2.bytes),
+        r#"{"items":[{"x":1,"y":99}]}"#
+    );
+
+    // 3b. `let u = input.user; set u.new_k = 1` writes under `user`, not root.
+    let c3 = eng
+        .update_doc_sq(
+            "update { let u = input.user; set u.new_k = 1 }",
+            br#"{"user":{"name":"Alice"}}"#,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .expect("let path propagation");
+    assert_eq!(
+        String::from_utf8_lossy(&c3.bytes),
+        r#"{"user":{"name":"Alice","new_k":1}}"#
+    );
+
+    // 3c. Literal `"__sq_absent_rhs__"` is treated as a normal string, never hijacked.
+    let c4 = eng
+        .update_doc_sq(
+            r#"update { set input.x = "__sq_absent_rhs__"; append input.xs = "__sq_absent_rhs__" }"#,
+            br#"{"x":"old","xs":[]}"#,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .expect("sentinel string literal");
+    assert_eq!(
+        String::from_utf8_lossy(&c4.bytes),
+        r#"{"x":"__sq_absent_rhs__","xs":["__sq_absent_rhs__"]}"#
+    );
+    assert!(
+        eng.update_doc_sq(
+            "update { set input.x = absent }",
+            br#"{"x":"old"}"#,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .is_err()
+    );
+
+    // 3d. In-memory `doc update` supports `insert` and `move` (`before`/`after`).
+    expect_one(
+        "let xs = [1, 2, 3]; xs update { move xs[2] before xs[0] }",
+        "null",
+        "[3,1,2]",
+    );
+    expect_one(
+        "let xs = [1, 2, 3]; xs update { move xs[0] after xs[1] }",
+        "null",
+        "[2,1,3]",
+    );
+    expect_one(
+        "let xs = [1, 2]; xs update { insert 99 after xs[0] }",
+        "null",
+        "[1,99,2]",
+    );
+    expect_one(
+        "let o = { a: 1, b: 2, c: 3 }; o update { move o.c before o.a }",
+        "null",
+        r#"{"c":3,"a":1,"b":2}"#,
+    );
+    expect_one(
+        "let o = { a: 1, c: 3 }; o update { insert b = 2 after o.a }",
+        "null",
+        r#"{"a":1,"b":2,"c":3}"#,
+    );
+
+    // 8. `update_doc_sq` honors `edit_opts.edit_anchors`.
+    let yaml_doc = b"base: &b\n  x: 1\nref: *b\n";
+    assert!(
+        eng.update_doc_sq(
+            "update { set input.base.x = 99 }",
+            yaml_doc,
+            FormatId::Yaml,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .is_err()
+    );
+    let unshared = eng
+        .update_doc_sq(
+            "update { set input.base.x = 99 }",
+            yaml_doc,
+            FormatId::Yaml,
+            EditOptions {
+                edit_anchors: true,
+                ..EditOptions::default()
+            },
+            &SqRunOptions::default(),
+        )
+        .expect("edit_anchors: true unshares alias");
+    let out_yaml = String::from_utf8_lossy(&unshared.bytes);
+    assert!(
+        out_yaml.contains("99"),
+        "expected updated value: {out_yaml}"
+    );
+}
+
+#[test]
+fn regression_shape_validation_dos_limits_group_absent_and_visit() {
+    let eng = QueryEngine::new();
+
+    // 4a. `date` / `time` / `datetime` validated in shapes.
+    let bad_dt = eng
+        .check_sq_doc(
+            "shape Ev { d: date, t: time, ts: datetime } input: Ev; check {}",
+            br#"{"d":123,"t":true,"ts":[]}"#,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("check bad temporal");
+    assert!(bad_dt.error_count >= 1);
+    let ok_dt = eng
+        .check_sq_doc(
+            "shape Ev { d: date, t: time, ts: datetime } input: Ev; check {}",
+            br#"{"d":"2026-01-15","t":"12:34:56","ts":"2026-01-15T12:34:56Z"}"#,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("check valid temporal");
+    assert_eq!(ok_dt.error_count, 0);
+
+    // 4b. Unions starting with `{` or `[` split cleanly.
+    let ok_u_obj = eng
+        .check_sq_doc(
+            "shape U { x: { a: int } | { b: string } } input: U; check {}",
+            br#"{"x":{"b":"hi"}}"#,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("union obj valid");
+    assert_eq!(ok_u_obj.error_count, 0);
+    let bad_u_arr = eng
+        .check_sq_doc(
+            "shape U { x: [int] | [string] } input: U; check {}",
+            br#"{"x":[true]}"#,
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("union arr invalid");
+    assert!(bad_u_arr.error_count >= 1);
+
+    // 4c. Recursive shape depth > 64 fails instead of silently passing.
+    let mut deep = String::new();
+    for _ in 0..70 {
+        deep.push_str(r#"{"val":1,"next":"#);
+    }
+    deep.push_str(r#"{"val":"NOT_AN_INT"}"#);
+    for _ in 0..70 {
+        deep.push('}');
+    }
+    let deep_res = eng
+        .check_sq_doc(
+            "shape Node { next?: Node, val: int } input: Node; check {}",
+            deep.as_bytes(),
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("check deep recursive");
+    assert!(deep_res.error_count >= 1);
+
+    // 5a. Nested f-string respects `max_depth`.
+    let mut fstr = String::from("1");
+    for i in 0..140 {
+        let q = if i % 2 == 0 { '"' } else { '\'' };
+        fstr = format!("f{q}{{{fstr}}}{q}");
+    }
+    expect_compile_err(&fstr, SqErrorKind::Depth, "depth");
+
+    // 5b. Recursive `~sq{...}` enforces `MAX_EMBED_DEPTH = 16`.
+    let mut emb = String::from("1");
+    for _ in 0..20 {
+        emb = format!("~sq{{{emb}}}");
+    }
+    let emb_err = eng
+        .query_sq_value(&emb, ScalarValue::Null, &SqRunOptions::default())
+        .expect_err("deep ~sq embed must fail");
+    assert!(
+        format!("{emb_err}").contains("depth"),
+        "expected depth error, got: {emb_err}"
+    );
+
+    // 5c. `eval_group_by_keys` uses O(1) hash buckets & respects step budget.
+    let items: Vec<ScalarValue> = (0..1_000)
+        .map(|i| ScalarValue::Struct(vec![(Box::from("k"), ScalarValue::Int64(i))]))
+        .collect();
+    let grp_res = eng
+        .query_sq_value(
+            "count(for r in input { group by r.k into g { yield k } })",
+            ScalarValue::List(items.clone()),
+            &SqRunOptions::default(),
+        )
+        .expect("1000 distinct group keys");
+    assert_eq!(scalar_to_json(&grp_res.values[0]), "1000");
+
+    // 6. `group by` preserves `absent` keys distinct from `null`.
+    expect_one(
+        "[for r in [{k: null, id: 1}, {id: 2}, {k: 1, id: 3}] { group by r.k into g { yield { k: k, p: present(k), n: count(g) } } }]",
+        "null",
+        r#"[{"k":null,"p":true,"n":1},{"p":false,"n":1},{"k":1,"p":true,"n":1}]"#,
+    );
+
+    // 7. `check::visit` traverses `for`/`group`/`match` for module qualification & lateral bans.
+    let loader = MapLoader(BTreeMap::from([(
+        String::from("m.sq"),
+        String::from(
+            "def helper(x) = x + 1\ndef run(xs) = [for x in xs { yield helper(x) }]\ndef mrun(v) = match v { 0 -> helper(0), _ -> helper(v) }",
+        ),
+    )]));
+    let mut mod_opts = SqRunOptions::default();
+    mod_opts.compile.loader = Some(&loader);
+    let mod_res = eval_doc_with_opts(
+        r#"import "m" as m; { a: m.run([1, 2]), b: m.mrun(5) }"#,
+        "null",
+        FormatId::Json,
+        &mod_opts,
+    )
+    .expect("qualified helper inside for and match");
+    assert_eq!(scalar_to_json(&mod_res[0]), r#"{"a":[2,3],"b":6}"#);
+
+    expect_compile_err(
+        "for a in [{id: 1}] { right_join b in (for x in [{id: 1}] { where x.id == a.id; yield x }) on a.id == b.id; yield { a: a, b: b } }",
+        SqErrorKind::Semantic,
+        "lateral",
+    );
+
+    // 9. Oniguruma `translate_onig_pattern_owned` (`[\R]`, `[a\H]`, `foo{,5}`).
+    #[cfg(feature = "lang-jq")]
+    {
+        for (q, inp, exp) in [
+            (r#"test("[\\R]")"#, br#""R""#.as_slice(), "true"),
+            (r#"test("[a\\H]")"#, br#""z""#.as_slice(), "false"),
+            (r#"test("[a\\H]")"#, br#""H""#.as_slice(), "true"),
+            (r#"test("foo{,5}")"#, br#""foo{,5}""#.as_slice(), "true"),
+            (r#"test("foo{,5}")"#, br#""foo""#.as_slice(), "false"),
+        ] {
+            let out = eng.query_jq_json(q, inp).expect(q);
+            assert_eq!(scalar_to_json(&out.values[0]), exp, "jq query {q}");
+        }
+    }
+
+    // Builtin sync smoke tests (newly wired + standard math/string/cast).
+    expect_one(
+        "{ c: clamp(15, 0, 10), cw: clean_whitespace(\"  a\\t\\n b  \"), sn: to_snake('HTTPServer'), kb: to_kebab('fooBar'), cm: to_camel('foo_bar'), ps: to_pascal('foo-bar'), pl: pad_left('7', 3, '0'), pr: pad_right('x', 3, '.'), tn: to_number('42'), tr: present(try_number('nope')), qs: parse_qs('a=1&b=2').b, pqs: parse_query_string('x=9').x, h: fnv1a64('abc') != 0, e0: exp(0), l1: log(1), s0: sin(0), c0: cos(0), t0: tan(0), l2: log2(8), l10: log10(100) }",
+        "null",
+        r#"{"c":10,"cw":"a b","sn":"http_server","kb":"foo-bar","cm":"fooBar","ps":"FooBar","pl":"007","pr":"x..","tn":42,"tr":false,"qs":"2","pqs":"9","h":true,"e0":1,"l1":0,"s0":0,"c0":1,"t0":0,"l2":3,"l10":2}"#,
+    );
+}
+
+#[test]
+fn regression_scalar_yield_xml_loc_and_bom_utf16() {
+    // #266 #1: `yield { value: r.val }` must NOT be stripped to bare scalars (`is_scalar_yield == false`).
+    let schema = TableSchema::from_pairs([("val", LogicalType::Int64)]);
+    let tbl = BatchTableSource::from_rows(
+        schema,
+        &[vec![ScalarValue::Int64(10)], vec![ScalarValue::Int64(20)]],
+    )
+    .expect("batch");
+    let eng = QueryEngine::new().with_primary(Arc::new(tbl));
+    let obj_c = eng
+        .compile_sq("for r in input { yield { value: r.val } }")
+        .expect("compile obj yield");
+    assert!(!obj_c.is_scalar_yield());
+    let obj_res = eng
+        .query_sq("for r in input { yield { value: r.val } }")
+        .expect("query obj yield");
+    assert!(obj_res.used_relational_plan);
+    assert_eq!(
+        obj_res
+            .values
+            .iter()
+            .map(scalar_to_json)
+            .collect::<Vec<_>>(),
+        vec![r#"{"value":10}"#, r#"{"value":20}"#]
+    );
+    let sc_c = eng
+        .compile_sq("for r in input { yield r.val }")
+        .expect("compile scalar yield");
+    assert!(sc_c.is_scalar_yield());
+
+    // #266 #2: XML `loc()` and `check_sq_doc` emit real source byte offset and line:col.
+    let xml = b"<root>\n  <a>2</a>\n</root>\n";
+    let loc_res = eng
+        .query_sq_doc(
+            "loc(input.root.a)",
+            xml,
+            FormatId::Xml,
+            &SqRunOptions::default(),
+        )
+        .expect("xml loc");
+    assert_eq!(
+        scalar_to_json(&loc_res.values[0]),
+        r#"{"offset":9,"length":8,"line":2,"column":3,"format":"xml"}"#
+    );
+    let chk = eng
+        .check_sq_doc(
+            "assert on input.root.a: text(input.root.a) == '1' else 'bad a'",
+            xml,
+            FormatId::Xml,
+            &SqRunOptions::default(),
+        )
+        .expect("xml check");
+    assert_eq!(chk.error_count, 1);
+    let fl = chk.findings[0].loc.as_ref().expect("xml finding loc");
+    assert_eq!((fl.offset, fl.line, fl.column), (9, Some(2), Some(3)));
+
+    // #266 #3: UTF-8 BOM + UTF-16 LE BOM work in query_sq_doc, check_sq_doc, update_doc_sq
+    // and pre-compiled `eval_compiled_sq_*` helpers.
+    let bom_jsonc = b"\xEF\xBB\xBF// hi\n{\"a\": 1}\n";
+    let q_c = eng.compile_sq("input.a").expect("compile input.a");
+    let q_res = eng
+        .eval_compiled_sq_doc(&q_c, bom_jsonc, FormatId::Jsonc, &SqRunOptions::default())
+        .expect("bom jsonc query");
+    assert_eq!(scalar_to_json(&q_res.values[0]), "1");
+
+    let bom_chk = eng
+        .check_sq_doc(
+            "assert input.a == 1",
+            bom_jsonc,
+            FormatId::Jsonc,
+            &SqRunOptions::default(),
+        )
+        .expect("bom jsonc check");
+    assert_eq!(bom_chk.error_count, 0);
+
+    let mut utf16_le = vec![0xFFu8, 0xFEu8];
+    for u in r#"{"a": 1}"#.encode_utf16() {
+        utf16_le.extend_from_slice(&u.to_le_bytes());
+    }
+    let u16_upd = eng
+        .update_doc_sq(
+            "set input.a = 2",
+            &utf16_le,
+            FormatId::Json,
+            EditOptions::default(),
+            &SqRunOptions::default(),
+        )
+        .expect("utf16 update_doc_sq");
+    assert_eq!(String::from_utf8_lossy(&u16_upd.bytes), r#"{"a": 2}"#);
+}

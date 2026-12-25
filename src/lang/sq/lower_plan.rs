@@ -10,10 +10,10 @@ use alloc::{vec, vec::Vec};
 
 use crate::ir::{
     AggOp, AggregateSpec, BinaryOp, BuiltinId, ColId, EvalDialect, ExprArena, ExprId, ExprNode,
-    FrameBound, FrameExclude, FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId,
-    PlanOp, ScanSourceId, SortKey, UnaryOp as IrUnaryOp, WindowFrame, WindowOp, WindowSpec,
+    JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanOp, ScanSourceId, SortKey,
+    UnaryOp as IrUnaryOp, WindowOp, WindowSpec,
 };
-use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate};
+use crate::model::columnar::{LogicalType, ScalarValue};
 
 use super::ast::*;
 use super::lower_vm::collect_window_exprs;
@@ -44,11 +44,13 @@ impl SqTableSchema {
     }
 }
 
-/// Attempts to lower a checked `sq` program into a vectorized [`PlanArena`] (`EvalDialect::Sq`).
+/// Attempts to lower a checked `sq` program into a vectorized [`PlanArena`] (`EvalDialect::Sq`),
+/// returning `(plan, is_scalar_yield)` where `is_scalar_yield` is `true` for bare scalar `yield`
+/// expressions and `false` for object-record `yield { ... }` projections.
 pub(crate) fn try_lower_to_plan(
     prog: &Program,
     schemas: &BTreeMap<String, SqTableSchema>,
-) -> Option<PlanArena> {
+) -> Option<(PlanArena, bool)> {
     if prog
         .decls
         .iter()
@@ -62,6 +64,7 @@ pub(crate) fn try_lower_to_plan(
     let mut l = PlanLowerer {
         plan: PlanArena::new(),
         schemas,
+        is_scalar_yield: false,
     };
     let root = match &expr.kind {
         ExprKind::For(fb) => l.lower_for(fb)?,
@@ -69,12 +72,13 @@ pub(crate) fn try_lower_to_plan(
         _ => return None,
     };
     l.plan.set_root(root);
-    Some(l.plan)
+    Some((l.plan, l.is_scalar_yield))
 }
 
 struct PlanLowerer<'a> {
     plan: PlanArena,
     schemas: &'a BTreeMap<String, SqTableSchema>,
+    is_scalar_yield: bool,
 }
 
 #[derive(Clone)]
@@ -177,12 +181,6 @@ impl PlanLowerer<'_> {
                         ScanSourceId::Named(name.clone()),
                         self.schemas.get(name)?.clone(),
                     ))
-                } else if b == "input" {
-                    let sc = self
-                        .schemas
-                        .get(name)
-                        .or_else(|| self.schemas.get("input"))?;
-                    Some((ScanSourceId::Input(0), sc.clone()))
                 } else {
                     None
                 }
@@ -198,12 +196,10 @@ impl PlanLowerer<'_> {
         };
         let (src_id, src_sc) = self.resolve_scan_source(&fb.source)?;
         let mut scope = RelScope::from_source(alias.clone(), src_sc);
-        let scan_id = self.scan_node(src_id, &scope);
-        let (mut cur, mut pushed, mut seen_join) = (scan_id, Vec::new(), false);
+        let mut cur = self.scan_node(src_id, &scope);
 
         if let Some(hw) = &fb.header_where {
             let pred = lower_expr_into(self.plan.exprs_mut(), hw, &scope)?;
-            pushed.push(pred);
             cur = self.add(
                 PlanOp::Filter {
                     input: cur,
@@ -217,9 +213,6 @@ impl PlanLowerer<'_> {
             match cl {
                 ForClause::Where { cond, .. } => {
                     let pred = lower_expr_into(self.plan.exprs_mut(), cond, &scope)?;
-                    if !seen_join {
-                        pushed.push(pred);
-                    }
                     cur = self.add(
                         PlanOp::Filter {
                             input: cur,
@@ -250,7 +243,6 @@ impl PlanLowerer<'_> {
                     on,
                     ..
                 } => {
-                    seen_join = true;
                     let PatternKind::Bind(ref ralias) = pat.kind else {
                         return None;
                     };
@@ -263,21 +255,16 @@ impl PlanLowerer<'_> {
                     if lk.is_empty() {
                         return None;
                     }
-                    let jk = match kind {
-                        SqJoinKind::Inner => JoinKind::Inner,
-                        SqJoinKind::Left => JoinKind::Left,
-                        SqJoinKind::Right => JoinKind::Right,
-                        SqJoinKind::Full => JoinKind::Full,
-                        SqJoinKind::Semi => JoinKind::Semi,
-                        SqJoinKind::Anti => JoinKind::Anti,
-                    };
-                    let mut spec = JoinSpec::new(jk, lk, rk).with_dialect(EvalDialect::Sq);
+                    let nkeys = lk.len();
+                    let mut spec = JoinSpec::new(*kind, lk, rk)
+                        .with_null_eq(vec![true; nkeys])
+                        .with_dialect(EvalDialect::Sq);
                     if let Some(re) = residual {
                         let mut ra = ExprArena::new();
                         let rid = lower_expr_into(&mut ra, &re, &combined)?;
                         spec = spec.with_residual_arena(ra, rid);
                     }
-                    if !matches!(kind, SqJoinKind::Semi | SqJoinKind::Anti) {
+                    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
                         scope = combined;
                     }
                     cur = self.add(
@@ -289,21 +276,6 @@ impl PlanLowerer<'_> {
                         &scope,
                     );
                 }
-            }
-        }
-
-        if !pushed.is_empty() {
-            let mut preds = Vec::new();
-            for eid in pushed {
-                extract_arena_scan_preds(self.plan.exprs(), eid, &mut preds);
-            }
-            if !preds.is_empty()
-                && let Some(node) = self.plan.node_mut(scan_id)
-                && let PlanOp::Scan {
-                    pushed_predicates, ..
-                } = &mut node.op
-            {
-                *pushed_predicates = preds;
             }
         }
 
@@ -444,7 +416,7 @@ impl PlanLowerer<'_> {
             .map(|(i, a)| (a, i))
             .collect();
         direct_cols.extend(agg.exprs);
-        let post = RelScope {
+        let mut post = RelScope {
             bindings: Vec::new(),
             total_cols: out_types.len(),
             direct_cols,
@@ -453,23 +425,16 @@ impl PlanLowerer<'_> {
         };
 
         let mut cur = self.add(PlanOp::HashAggregate { input, spec }, &post);
-        let lower_post = |s: &mut Self, e: &Expr| -> Option<ExprId> {
+        let lower_post = |s: &mut Self, sc: &RelScope, e: &Expr| -> Option<ExprId> {
             if let Some(sig) = recognize_group_agg_sig(e, &gb.into_name, scope)
-                && let Some(&col) = post.direct_cols.get(&sig)
+                && let Some(&col) = sc.direct_cols.get(&sig)
             {
                 return Some(s.plan.exprs_mut().col(ColId(col as u32)));
             }
-            lower_expr_into(s.plan.exprs_mut(), e, &post)
+            lower_expr_into(s.plan.exprs_mut(), e, sc)
         };
-        for cond in gb
-            .header_where
-            .iter()
-            .chain(gb.clauses.iter().filter_map(|c| match c {
-                ForClause::Where { cond, .. } => Some(cond),
-                _ => None,
-            }))
-        {
-            let predicate = lower_post(self, cond)?;
+        if let Some(cond) = &gb.header_where {
+            let predicate = lower_post(self, &post, cond)?;
             cur = self.add(
                 PlanOp::Filter {
                     input: cur,
@@ -478,15 +443,48 @@ impl PlanLowerer<'_> {
                 &post,
             );
         }
+        for cl in &gb.clauses {
+            match cl {
+                ForClause::Where { cond, .. } => {
+                    let predicate = lower_post(self, &post, cond)?;
+                    cur = self.add(
+                        PlanOp::Filter {
+                            input: cur,
+                            predicate,
+                        },
+                        &post,
+                    );
+                }
+                ForClause::Let { pat, value, .. } => {
+                    let PatternKind::Bind(ref lname) = pat.kind else {
+                        return None;
+                    };
+                    if lname == &gb.into_name {
+                        return None;
+                    }
+                    let eid = lower_post(self, &post, value)?;
+                    let mut exprs: Vec<ExprId> = (0..post.total_cols)
+                        .map(|c| self.plan.exprs_mut().col(ColId(c as u32)))
+                        .collect();
+                    exprs.push(eid);
+                    post.direct_cols.insert(lname.clone(), post.total_cols);
+                    post.total_cols += 1;
+                    post.col_types.push(LogicalType::Variant);
+                    post.col_names.push(lname.clone());
+                    cur = self.add(PlanOp::Project { input: cur, exprs }, &post);
+                }
+                ForClause::Join { .. } => return None,
+            }
+        }
         cur = self.lower_order_limit_offset(
             cur,
             &post,
             &gb.order_by,
             gb.limit.as_ref(),
             gb.offset.as_ref(),
-            lower_post,
+            |s, e| lower_post(s, &post, e),
         )?;
-        self.lower_yield_project(&gb.yield_expr, cur, lower_post)
+        self.lower_yield_project(&gb.yield_expr, cur, |s, e| lower_post(s, &post, e))
     }
 
     fn extract_and_lower_windows(
@@ -590,7 +588,7 @@ impl PlanLowerer<'_> {
                 }
                 _ => return None,
             };
-            let frame = w.frame.map_or_else(WindowFrame::default, conv_window_frame);
+            let frame = w.frame.unwrap_or_default();
             let out_col = cur_sc.total_cols;
             cur_sc.total_cols += 1;
             cur_sc.col_types.push(out_ty);
@@ -663,6 +661,7 @@ impl PlanLowerer<'_> {
         input: PlanId,
         mut lower_val: impl FnMut(&mut Self, &Expr) -> Option<ExprId>,
     ) -> Option<PlanId> {
+        self.is_scalar_yield = !matches!(&yexpr.kind, ExprKind::Object(_));
         let (exprs, names, types) = match &yexpr.kind {
             ExprKind::Object(items) => {
                 let (mut es, mut ns, mut ts) = (
@@ -692,63 +691,6 @@ impl PlanLowerer<'_> {
             types,
             names,
         ))
-    }
-}
-
-fn conv_window_frame(f: SqWindowFrame) -> WindowFrame {
-    let cb = |b| match b {
-        SqFrameBound::UnboundedPreceding => FrameBound::UnboundedPreceding,
-        SqFrameBound::Preceding(n) => FrameBound::Preceding(n),
-        SqFrameBound::CurrentRow => FrameBound::CurrentRow,
-        SqFrameBound::Following(n) => FrameBound::Following(n),
-        SqFrameBound::UnboundedFollowing => FrameBound::UnboundedFollowing,
-    };
-    let kind = match f.unit {
-        SqFrameUnit::Rows => FrameKind::Rows,
-        SqFrameUnit::Range => FrameKind::Range,
-        SqFrameUnit::Groups => FrameKind::Groups,
-    };
-    let ex = match f.exclude {
-        SqFrameExclude::NoOthers => FrameExclude::NoOthers,
-        SqFrameExclude::CurrentRow => FrameExclude::CurrentRow,
-        SqFrameExclude::Group => FrameExclude::Group,
-        SqFrameExclude::Ties => FrameExclude::Ties,
-    };
-    WindowFrame::new(kind, cb(f.start), cb(f.end)).with_exclude(ex)
-}
-
-fn extract_arena_scan_preds(arena: &ExprArena, id: ExprId, out: &mut Vec<ScanPredicate>) {
-    match arena.node(id) {
-        Some(ExprNode::Binary(BinaryOp::And, l, r)) => {
-            extract_arena_scan_preds(arena, l, out);
-            extract_arena_scan_preds(arena, r, out);
-        }
-        Some(ExprNode::Binary(op, l, r)) => {
-            let (fwd, rev) = match op {
-                BinaryOp::Eq => (CmpOp::Eq, CmpOp::Eq),
-                BinaryOp::Ne => (CmpOp::Ne, CmpOp::Ne),
-                BinaryOp::Lt => (CmpOp::Lt, CmpOp::Gt),
-                BinaryOp::Le => (CmpOp::Le, CmpOp::Ge),
-                BinaryOp::Gt => (CmpOp::Gt, CmpOp::Lt),
-                BinaryOp::Ge => (CmpOp::Ge, CmpOp::Le),
-                _ => return,
-            };
-            let pair = match (arena.node(l), arena.node(r)) {
-                (Some(ExprNode::Col(ColId(c))), Some(ExprNode::Lit(li))) => Some((c, li, fwd)),
-                (Some(ExprNode::Lit(li)), Some(ExprNode::Col(ColId(c)))) => Some((c, li, rev)),
-                _ => None,
-            };
-            if let Some((c, li, cmp)) = pair
-                && let Some(lit) = arena.lit(li)
-                && !lit.is_null()
-            {
-                out.push(ScanPredicate {
-                    col: c as usize,
-                    op: PredicateOp::Cmp(cmp, lit.clone()),
-                });
-            }
-        }
-        _ => {}
     }
 }
 
@@ -828,7 +770,7 @@ fn lower_expr_into(arena: &mut ExprArena, expr: &Expr, scope: &RelScope) -> Opti
             };
             if fname == "present" && args.len() == 1 {
                 let a = lower_expr_into(arena, &args[0], scope)?;
-                return Some(arena.unary(IrUnaryOp::IsNotNull, a));
+                return Some(arena.unary(IrUnaryOp::IsPresent, a));
             }
             let bid = BuiltinId::from_name(fname)?;
             let ids: Vec<_> = args

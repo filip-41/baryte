@@ -582,6 +582,43 @@ impl<'a> PlainDecoder<'a> {
             "invalid UTF-8 in Parquet BYTE_ARRAY column"
         };
         out.reserve(n);
+        if check_utf8 && fixed_len.is_none() {
+            // Contiguous runs of `< 128 B` BYTE_ARRAY entries have 4-byte LE length prefixes
+            // `[len, 0, 0, 0]` whose bytes are all ASCII (`< 0x80`). Because ASCII bytes cannot
+            // start or continue a multi-byte UTF-8 sequence, validating the contiguous raw slice
+            // in one SIMD `validate_utf8` call is exact iff every string in the run is valid UTF-8.
+            let orig_out_len = out.len();
+            let mut run_start = self.pos;
+            for _ in 0..n {
+                let hdr_start = self.pos;
+                let len = self.take_u32_le()?;
+                let start_in_buf = base_offset
+                    .checked_add(self.pos)
+                    .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
+                let bytes = self.take(len)?;
+                if len >= 128 {
+                    if run_start < hdr_start
+                        && !crate::kern::utf8::validate_utf8(&self.data[run_start..hdr_start])
+                    {
+                        out.truncate(orig_out_len);
+                        return Err(ParquetError::Corrupt(utf8_err));
+                    }
+                    if !crate::kern::utf8::validate_utf8(bytes) {
+                        out.truncate(orig_out_len);
+                        return Err(ParquetError::Corrupt(utf8_err));
+                    }
+                    run_start = self.pos;
+                }
+                push_string_view(bytes, start_in_buf, buf_idx, false, utf8_err, out)?;
+            }
+            if run_start < self.pos
+                && !crate::kern::utf8::validate_utf8(&self.data[run_start..self.pos])
+            {
+                out.truncate(orig_out_len);
+                return Err(ParquetError::Corrupt(utf8_err));
+            }
+            return Ok(());
+        }
         if check_utf8 {
             for _ in 0..n {
                 let len = match fixed_len {
@@ -1082,5 +1119,65 @@ mod tests {
             DeltaLengthByteArrayState::new(&buf, 0, 1024 * 1024, false).unwrap_err(),
             ParquetError::OutOfMemory
         );
+    }
+
+    #[test]
+    fn plain_read_views_continuous_utf8_and_error_edges() {
+        use crate::model::columnar::BufferBacking;
+
+        let encode = |items: &[&[u8]]| -> Vec<u8> {
+            let mut raw = Vec::new();
+            for &s in items {
+                raw.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                raw.extend_from_slice(s);
+            }
+            raw
+        };
+
+        // Valid mixed <128B (empty, inline, outline, multi-byte UTF-8) and >=128B strings.
+        let long_ok = alloc::format!("東京_{}", "é".repeat(80));
+        let valid_items: Vec<&[u8]> = vec![
+            b"",
+            "a".as_bytes(),
+            "café".as_bytes(),
+            "über_0123456789".as_bytes(),
+            long_ok.as_bytes(),
+            "日本語テスト".as_bytes(),
+        ];
+        let raw = encode(&valid_items);
+        let mut dec = PlainDecoder::new(&raw);
+        let mut views = Vec::new();
+        dec.read_views(valid_items.len(), None, 0, 0, true, &mut views)
+            .unwrap();
+        let bufs = [BufferBacking::Borrowed(&raw)];
+        for (sv, &exp) in views.iter().zip(&valid_items) {
+            assert_eq!(sv.as_bytes(&bufs), exp);
+        }
+
+        // Invalid UTF-8 cases that must all be rejected (and roll back `out`).
+        let long_bad: Vec<u8> = [b"x".repeat(130).as_slice(), &[0xFF]].concat();
+        let bad_cases: Vec<Vec<&[u8]>> = vec![
+            // Truncated lead byte before next string's ASCII length prefix
+            vec![b"ok", &[0xC3], b"next"],
+            // Orphan continuation byte at start of string
+            vec![b"ok", &[0x80, b'a']],
+            // Invalid UTF-8 in final string of <128B run
+            vec![b"caf\xC3\xA9", &[0xE0, 0x80, 0x80]],
+            // Invalid UTF-8 in <128B run before a valid >=128B string
+            vec![&[0xC3], long_ok.as_bytes()],
+            // Valid <128B run followed by invalid >=128B string
+            vec![b"hello", long_bad.as_slice()],
+        ];
+        for case in bad_cases {
+            let raw_bad = encode(&case);
+            let mut dec = PlainDecoder::new(&raw_bad);
+            let mut out = vec![StringView::EMPTY];
+            assert!(
+                dec.read_views(case.len(), None, 0, 0, true, &mut out)
+                    .is_err(),
+                "expected invalid UTF-8 error for {case:?}"
+            );
+            assert_eq!(out.len(), 1, "out must be rolled back on UTF-8 error");
+        }
     }
 }

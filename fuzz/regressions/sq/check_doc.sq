@@ -1,0 +1,4 @@
+check {
+    assert input.a > 0 else "a must be positive"
+    warn on input.s: present(input.s)
+}

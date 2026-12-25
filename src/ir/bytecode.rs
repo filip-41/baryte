@@ -8,7 +8,7 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Total number of forward VM opcodes (`0..NUM_OPCODES`); backtrack opcodes occupy
 /// `NUM_OPCODES..2 * NUM_OPCODES`.
-pub(crate) const NUM_OPCODES: u8 = 60;
+pub(crate) const NUM_OPCODES: u8 = 63;
 
 /// Instruction flag on [`Op::AccStep`] requesting an immediate backtrack after updating the
 /// accumulator slot (used by `reduce`; unset for `foreach`).
@@ -383,6 +383,18 @@ pub enum Op {
     /// Pops top-of-stack value; jumps to `imm32` if `ValueTag::Absent` (or pushes back when
     /// `flags & STEP_OPT != 0`, used by `??` and `yield` skip).
     JumpIfAbsent = 59,
+    /// Pops `reg_a` values and the base input beneath them, constructing an object whose static
+    /// keys live contiguously at `key_consts[imm32..imm32 + reg_a]` (`flags & 1 != 0` guarantees
+    /// all keys are distinct and skips deduplication).
+    MakeObject = 60,
+    /// Pathless recursive lens update (`|=`) sub-operation encoded in `flags` (`0` = enter field,
+    /// `1` = enter int index, `2` = enter iter, `3` = arm leaf, `4` = commit leaf, `5` = empty
+    /// leaf, `6` = exit lens frame).
+    ModifyLens = 61,
+    /// Fused `select(.field)` (`flags == 0xFF`) or `select(.field <cmp> consts[reg_a])`
+    /// (`flags` = `JqBinOp` comparison discriminant, `imm32` = `key_consts` index). Peeks top-of-stack
+    /// and backtracks immediately when falsy without pushing/popping intermediate stack values.
+    SelectField = 62,
 }
 
 /// Maps a forward [`Op`] to its dual backtrack opcode (`op as u8 + NUM_OPCODES`).

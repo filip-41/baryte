@@ -6,9 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use libfuzzer_sys::fuzz_target;
 use stury::formats::parquet::{ParquetReadOptions, ParquetSource, read_parquet_batches};
 use stury::host::{InlineExecutor, IoError, NeverCancel, OwnedReadAt, ReadAt};
+use stury::model::columnar::hash::hash_scalar;
 use stury::model::columnar::{
-    BATCH_SIZE, BudgetAccount, CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate,
-    VectorBatch, eval_column_predicate,
+    BATCH_SIZE, BudgetAccount, CmpOp, ColumnPredicate, DynamicFilter, DynamicFilterConfig,
+    DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue, ScanPredicate, VectorBatch,
+    apply_dynamic_filters_to_batch, eval_column_predicate,
 };
 
 const MAX_FUZZ_INPUT: usize = 65_536;
@@ -78,8 +80,41 @@ impl BudgetAccount for TrackingBudget {
     }
 }
 
+fn typed_scalar_for(raw_n: i32, mode: u8, ty: &LogicalType) -> ScalarValue {
+    match ty {
+        LogicalType::Int32 => ScalarValue::Int32(raw_n),
+        LogicalType::Date32 => ScalarValue::Date32(raw_n),
+        LogicalType::Int64 => ScalarValue::Int64(i64::from(raw_n)),
+        LogicalType::UInt64 => ScalarValue::UInt64(raw_n.unsigned_abs() as u64),
+        LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
+            ticks: i64::from(raw_n) * 1_000,
+            unit: *unit,
+            tz_id: *tz_id,
+        },
+        LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
+            value: i128::from(raw_n) * 25,
+            precision: *precision,
+            scale: *scale,
+        },
+        LogicalType::Float64 => ScalarValue::Float64(f64::from(raw_n) * 0.5),
+        LogicalType::Bool => ScalarValue::Bool((mode & 0x40) != 0),
+        LogicalType::Utf8 => {
+            let s = match raw_n.rem_euclid(4) {
+                0 => "a",
+                1 => "b",
+                2 => "alice",
+                _ => "z",
+            };
+            ScalarValue::Utf8(String::from(s))
+        }
+        LogicalType::Binary => ScalarValue::Binary(vec![b'a' + (raw_n.rem_euclid(4) as u8)]),
+        LogicalType::Null | LogicalType::Dict { .. } | _ => ScalarValue::Null,
+    }
+}
+
 fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
-    match (mode >> 1) & 3 {
+    let raw_n = i32::from((mode >> 4) as i8);
+    match (mode >> 1) & 7 {
         0 => ScanPredicate {
             col: 0,
             op: PredicateOp::IsNotNull,
@@ -88,6 +123,28 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
             col: 0,
             op: PredicateOp::IsNull,
         },
+        2 => {
+            let v0 = typed_scalar_for(raw_n, mode, ty);
+            let v1 = typed_scalar_for(raw_n.wrapping_add(1), mode ^ 0x40, ty);
+            let v2 = typed_scalar_for(raw_n.wrapping_add(2), mode, ty);
+            ScanPredicate {
+                col: 0,
+                op: PredicateOp::InList(vec![v0, v1, v2]),
+            }
+        }
+        3 => {
+            let a = raw_n.min(raw_n.wrapping_add(3));
+            let b = raw_n.max(raw_n.wrapping_add(3));
+            ScanPredicate {
+                col: 0,
+                op: PredicateOp::Between {
+                    lo: typed_scalar_for(a, mode, ty),
+                    hi: typed_scalar_for(b, mode | 0x40, ty),
+                    lo_inclusive: (mode & 0x20) != 0,
+                    hi_inclusive: (mode & 0x40) != 0,
+                },
+            }
+        }
         _ => {
             let cmp = match (mode >> 3) & 7 {
                 0 => CmpOp::Eq,
@@ -97,34 +154,43 @@ fn make_col0_predicate(mode: u8, ty: &LogicalType) -> ScanPredicate {
                 4 => CmpOp::Gt,
                 _ => CmpOp::Ge,
             };
-            let raw_n = i32::from((mode >> 5) as i8);
-            let val = match ty {
-                LogicalType::Int32 => ScalarValue::Int32(raw_n),
-                LogicalType::Date32 => ScalarValue::Date32(raw_n),
-                LogicalType::Int64 => ScalarValue::Int64(i64::from(raw_n)),
-                LogicalType::UInt64 => ScalarValue::UInt64(raw_n.unsigned_abs() as u64),
-                LogicalType::Timestamp64 { unit, tz_id } => ScalarValue::Timestamp64 {
-                    ticks: i64::from(raw_n) * 1_000,
-                    unit: *unit,
-                    tz_id: *tz_id,
-                },
-                LogicalType::Decimal { precision, scale } => ScalarValue::Decimal128 {
-                    value: i128::from(raw_n) * 25,
-                    precision: *precision,
-                    scale: *scale,
-                },
-                LogicalType::Float64 => ScalarValue::Float64(f64::from(raw_n) * 0.5),
-                LogicalType::Bool => ScalarValue::Bool((mode & 0x40) != 0),
-                LogicalType::Utf8 => ScalarValue::Utf8(String::from("a")),
-                LogicalType::Binary => ScalarValue::Binary(vec![b'a']),
-                LogicalType::Null | LogicalType::Dict { .. } | _ => ScalarValue::Null,
-            };
+            let val = typed_scalar_for(raw_n, mode, ty);
             ScanPredicate {
                 col: 0,
                 op: PredicateOp::Cmp(cmp, val),
             }
         }
     }
+}
+
+fn drain_rows_with_dynamic(
+    source: &ParquetSource,
+    dyn_filters: &[Arc<DynamicFilter>],
+) -> Result<Vec<Vec<String>>, stury::formats::parquet::ParquetError> {
+    let mut state = source.new_worker_state();
+    let schema = source.logical_schema();
+    let mut batch = VectorBatch::new_with_schema(&schema, BATCH_SIZE);
+    let mut rows = Vec::new();
+    let mut sel_scratch = Vec::new();
+    let mut gates = Vec::new();
+
+    while let Some(mut morsel) = source.claim_morsel() {
+        while source.next_batch(&mut morsel, &mut state, &mut batch)? {
+            apply_dynamic_filters_to_batch(dyn_filters, &mut batch, &mut sel_scratch, &mut gates);
+            for i in 0..batch.len() {
+                let phys = batch.sel.as_ref().map_or(i, |s| s[i] as usize);
+                rows.push(
+                    batch
+                        .columns
+                        .iter()
+                        .map(|c| canonical_scalar(&c.slice_row_typed_scalar(phys)))
+                        .collect(),
+                );
+            }
+        }
+    }
+    rows.sort();
+    Ok(rows)
 }
 
 fn canonical_scalar(s: &ScalarValue) -> String {
@@ -293,6 +359,129 @@ fuzz_target!(|data: &[u8]| {
                     got_filtered, exp_filtered,
                     "Parquet pushed predicate exact row parity mismatch for {pred:?}"
                 );
+            }
+        }
+        // 4. Exercise `dynamic_filter: Some(...)` pushdown (ColumnPredicate, AlwaysFalse,
+        //    Tier 1 exact, and Tier 2 SBBF-256) with budget-leak and row-parity verification.
+        let slot = Arc::new(DynamicFilterSlot::new());
+        let seed = 0x517c_c1b7_2722_0a95u64;
+        let col0_ty = &logical_schema[0];
+        let raw_n = i32::from((mode >> 4) as i8);
+        let dyn_mode = (mode >> 6) & 3;
+        let dyn_filter_for_ref: Option<Arc<DynamicFilter>> = match dyn_mode {
+            0 => {
+                slot.publish(Arc::new(ColumnPredicate::single(pred.clone())));
+                None
+            }
+            1 => {
+                let df = Arc::new(DynamicFilter::always_false(0, seed));
+                slot.publish_filters(vec![Arc::clone(&df)]);
+                Some(df)
+            }
+            2 => {
+                let df = match col0_ty {
+                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::Date32 => {
+                        let base = i64::from(raw_n);
+                        DynamicFilter::build_from_i64(
+                            0,
+                            vec![base, base.wrapping_add(1), base.wrapping_add(2)],
+                            seed,
+                            DynamicFilterConfig::default(),
+                            None,
+                        )
+                    }
+                    _ => {
+                        let s0 = typed_scalar_for(raw_n, mode, col0_ty);
+                        let s1 = typed_scalar_for(raw_n.wrapping_add(1), mode ^ 0x40, col0_ty);
+                        let h0 = hash_scalar(&s0, seed);
+                        let h1 = hash_scalar(&s1, seed);
+                        DynamicFilter::build_from_hashes(
+                            0,
+                            vec![h0, h1],
+                            None,
+                            Some(vec![s0, s1]),
+                            seed,
+                            DynamicFilterConfig::default(),
+                            None,
+                        )
+                    }
+                };
+                let df = Arc::new(df);
+                slot.publish_filters(vec![Arc::clone(&df)]);
+                Some(df)
+            }
+            _ => {
+                // > TIER1_MAX_KEYS (150) keys to exercise Tier 2 SBBF-256 pushdown.
+                let base = i64::from(raw_n);
+                let keys: Vec<i64> = (0..160i64).map(|k| base.wrapping_add(k * 3)).collect();
+                let df = Arc::new(DynamicFilter::build_from_i64(
+                    0,
+                    keys,
+                    seed,
+                    DynamicFilterConfig {
+                        high_penalty_pushdown: true,
+                        ..DynamicFilterConfig::default()
+                    },
+                    None,
+                ));
+                slot.publish_filters(vec![Arc::clone(&df)]);
+                Some(df)
+            }
+        };
+
+        let budget_df = Arc::new(TrackingBudget::new(FUZZ_BUDGET_BYTES));
+        let mut df_rows: Option<Vec<Vec<String>>> = None;
+        {
+            let opts = ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: Some(Arc::clone(&budget_df) as Arc<dyn BudgetAccount>),
+                max_page_bytes: FUZZ_MAX_PAGE_BYTES,
+                target_parallelism: 2,
+                dynamic_filter: Some(Arc::clone(&slot)),
+            };
+            if let Ok(source) = ParquetSource::with_options(Arc::clone(&reader), opts)
+                && let Ok(rows) = drain_rows(&source, None)
+            {
+                df_rows = Some(rows);
+            }
+        }
+        assert_eq!(
+            budget_df.net_reserved(),
+            0,
+            "dynamic_filter ParquetSource leaked budget bytes"
+        );
+
+        if let Some(got_df) = df_rows
+            && unfiltered_rows.is_some()
+        {
+            let opts_ref = ParquetReadOptions {
+                projection: None,
+                predicates: Vec::new(),
+                budget: None,
+                max_page_bytes: FUZZ_MAX_PAGE_BYTES,
+                target_parallelism: 1,
+                dynamic_filter: None,
+            };
+            if let Ok(src_ref) = ParquetSource::with_options(Arc::clone(&reader), opts_ref) {
+                match dyn_filter_for_ref {
+                    None => {
+                        if let Ok(exp_df) = drain_rows(&src_ref, Some(&pred)) {
+                            assert_eq!(
+                                got_df, exp_df,
+                                "Parquet dynamic ColumnPredicate row parity mismatch for {pred:?}"
+                            );
+                        }
+                    }
+                    Some(df) => {
+                        if let Ok(exp_df) = drain_rows_with_dynamic(&src_ref, &[df]) {
+                            assert_eq!(
+                                got_df, exp_df,
+                                "Parquet dynamic_filter row parity mismatch (dyn_mode={dyn_mode})"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

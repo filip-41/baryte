@@ -56,18 +56,64 @@ impl fmt::Display for CompressError {
 
 impl core::error::Error for CompressError {}
 
+/// Output capacity slack (`16` bytes) reserved past `expected` so 16-byte SIMD wild-copies in
+/// Snappy and `LZ4_RAW` never write out of bounds.
+const WILD_COPY_SLACK: usize = 16;
+
+/// Periodic shuffle index LUT for overlapping back-references with `offset in 2..16`, reading
+/// from the initialized 16-byte window `dst[cur - 16..cur]` (`cur >= 16`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    all(target_arch = "x86_64", not(miri)),
+    test
+))]
+const PERIODIC_SHUFFLE_LUT: [[u8; 16]; 16] = {
+    let mut lut = [[0u8; 16]; 16];
+    let mut off = 2usize;
+    while off < 16 {
+        let base = 16 - off;
+        let mut i = 0usize;
+        while i < 16 {
+            lut[off][i] = (base + (i % off)) as u8;
+            i += 1;
+        }
+        off += 1;
+    }
+    lut
+};
+
+/// Largest multiple of `offset` fitting within a 16-byte SIMD store (`(16 / offset) * offset`).
+#[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
+    all(target_arch = "x86_64", not(miri)),
+    test
+))]
+const PERIODIC_STEP_LUT: [usize; 16] = {
+    let mut steps = [1usize; 16];
+    let mut off = 2usize;
+    while off < 16 {
+        steps[off] = (16 / off) * off;
+        off += 1;
+    }
+    steps
+};
+
 fn prepare_out(
     out: &mut Vec<u8>,
     expected: usize,
     max_bytes: usize,
     resize: bool,
+    slack: usize,
 ) -> Result<(), CompressError> {
     if expected > max_bytes {
         return Err(CompressError::OutOfMemory);
     }
+    let cap = expected
+        .checked_add(slack)
+        .ok_or(CompressError::OutOfMemory)?;
     out.clear();
-    if out.capacity() < expected {
-        out.try_reserve_exact(expected)
+    if out.capacity() < cap {
+        out.try_reserve_exact(cap)
             .map_err(|_| CompressError::OutOfMemory)?;
     }
     if resize {
@@ -76,11 +122,79 @@ fn prepare_out(
     Ok(())
 }
 
+/// SIMD periodic-shuffle overlapping match copy for `offset in 2..16` and `cur >= 16`.
+///
+/// # Safety
+/// - `cur >= 16`, `2 <= offset < 16`, `len >= 1`.
+/// - `dst_base[..cur]` must be fully initialized.
+/// - `dst_base` must be writable up to `cur + len + 15` bytes (`< expected + WILD_COPY_SLACK`).
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline(always)]
+unsafe fn copy_match_periodic_neon(dst_base: *mut u8, cur: usize, offset: usize, len: usize) {
+    use core::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+    // SAFETY: Preconditions guarantee `dst_base[cur - 16..cur]` is initialized and every 16-byte
+    // store at `cur + written` (`written < len`) writes strictly within `cur + len + 15`.
+    unsafe {
+        let prev = vld1q_u8(dst_base.add(cur - 16));
+        let mask = vld1q_u8(PERIODIC_SHUFFLE_LUT[offset].as_ptr());
+        let pat = vqtbl1q_u8(prev, mask);
+        let step = PERIODIC_STEP_LUT[offset];
+        let mut written = 0usize;
+        while written < len {
+            vst1q_u8(dst_base.add(cur + written), pat);
+            written += step;
+        }
+    }
+}
+
+/// SSSE3 periodic-shuffle overlapping match copy for `offset in 2..16` and `cur >= 16`.
+///
+/// # Safety
+/// - Caller must verify CPU supports SSSE3.
+/// - `cur >= 16`, `2 <= offset < 16`, `len >= 1`.
+/// - `dst_base[..cur]` must be fully initialized.
+/// - `dst_base` must be writable up to `cur + len + 15` bytes (`< expected + WILD_COPY_SLACK`).
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[target_feature(enable = "ssse3")]
+unsafe fn copy_match_periodic_ssse3(dst_base: *mut u8, cur: usize, offset: usize, len: usize) {
+    use core::arch::x86_64::{__m128i, _mm_loadu_si128, _mm_shuffle_epi8, _mm_storeu_si128};
+    // SAFETY: Preconditions guarantee SSSE3, `dst_base[cur - 16..cur]` initialized, and every
+    // 16-byte store at `cur + written` (`written < len`) writes strictly within `cur + len + 15`.
+    unsafe {
+        let prev = _mm_loadu_si128(dst_base.add(cur - 16).cast::<__m128i>());
+        let mask = _mm_loadu_si128(PERIODIC_SHUFFLE_LUT[offset].as_ptr().cast::<__m128i>());
+        let pat = _mm_shuffle_epi8(prev, mask);
+        let step = PERIODIC_STEP_LUT[offset];
+        let mut written = 0usize;
+        while written < len {
+            _mm_storeu_si128(dst_base.add(cur + written).cast::<__m128i>(), pat);
+            written += step;
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+fn has_ssse3() -> bool {
+    #[cfg(target_feature = "ssse3")]
+    {
+        true
+    }
+    #[cfg(not(target_feature = "ssse3"))]
+    {
+        matches!(
+            crate::kern::detect_tier(),
+            crate::kern::IsaTier::X86V2 | crate::kern::IsaTier::X86V3 | crate::kern::IsaTier::X86V4
+        )
+    }
+}
+
 /// Copies an overlapping or non-overlapping back-reference match of length `len` into
 /// `dst_base[out_pos..out_pos + len]` from `dst_base[out_pos - offset..]`.
 ///
 /// # Safety
-/// - `dst_base` must point to a valid writable allocation of at least `expected` bytes.
+/// - `dst_base` must point to a valid writable allocation of at least `expected + WILD_COPY_SLACK`
+///   bytes.
 /// - `dst_base[..out_pos]` must be fully initialized.
 /// - `out_pos <= expected`.
 #[inline(always)]
@@ -90,6 +204,7 @@ unsafe fn copy_match_raw(
     offset: usize,
     len: usize,
     expected: usize,
+    #[cfg(all(target_arch = "x86_64", not(miri)))] ssse3: bool,
 ) -> Result<(), CompressError> {
     let cur = *out_pos;
     if offset == 0 || offset > cur {
@@ -105,21 +220,47 @@ unsafe fn copy_match_raw(
             "decompressed block exceeds declared uncompressed size",
         ));
     }
+    if len == 0 {
+        return Ok(());
+    }
 
-    // SAFETY: Caller guarantees `dst_base` is valid for `expected` bytes and `..cur` is
-    // initialized; bounds checks above guarantee `cur - offset < cur` and `new_pos <= expected`.
+    // SAFETY: Caller guarantees `dst_base` is writable for `expected + 16` bytes and `..cur` is
+    // initialized; bounds checks above guarantee `cur - offset < cur` and `new_pos <= expected`,
+    // so every 16-byte wild-copy store at `cur + written` (`written < len`) ends at or before
+    // `new_pos + 15 < expected + 16`.
     unsafe {
-        if offset >= 8 && len <= 16 && cur + 16 <= expected {
+        if offset >= 16 {
             let (src, dst) = (dst_base.add(cur - offset), dst_base.add(cur));
-            core::ptr::copy_nonoverlapping(src, dst, 8);
-            if len > 8 {
-                core::ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
+            if len <= 16 {
+                core::ptr::copy_nonoverlapping(src, dst, 16);
+            } else {
+                let mut written = 0usize;
+                while written < len {
+                    core::ptr::copy_nonoverlapping(src.add(written), dst.add(written), 16);
+                    written += 16;
+                }
             }
-        } else if offset >= len {
-            core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), len);
         } else if offset == 1 {
-            core::ptr::write_bytes(dst_base.add(cur), *dst_base.add(cur - 1), len);
+            let b = *dst_base.add(cur - 1);
+            if len <= 16 {
+                let splat = [b; 16];
+                core::ptr::copy_nonoverlapping(splat.as_ptr(), dst_base.add(cur), 16);
+            } else {
+                core::ptr::write_bytes(dst_base.add(cur), b, len);
+            }
         } else {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            if cur >= 16 {
+                copy_match_periodic_neon(dst_base, cur, offset, len);
+                *out_pos = new_pos;
+                return Ok(());
+            }
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            if ssse3 && cur >= 16 {
+                copy_match_periodic_ssse3(dst_base, cur, offset, len);
+                *out_pos = new_pos;
+                return Ok(());
+            }
             let mut written = len.min(offset);
             core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), written);
             while written < len {
@@ -163,7 +304,10 @@ pub(crate) fn decompress_snappy(
         }
     }
     let expected = uncompressed_len as usize;
-    prepare_out(out, expected, max_bytes, false)?;
+    prepare_out(out, expected, max_bytes, false, WILD_COPY_SLACK)?;
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let ssse3 = has_ssse3();
 
     let (src_len, src_ptr, dst_base) = (src.len(), src.as_ptr(), out.as_mut_ptr());
     let mut out_pos = 0usize;
@@ -192,8 +336,8 @@ pub(crate) fn decompress_snappy(
                     v.checked_add(1)
                         .ok_or(CompressError::Corrupt("Snappy literal length overflow"))?
                 };
-                if lit_len <= 16 && pos + 16 <= src_len && out_pos + 16 <= expected {
-                    // SAFETY: Both `src[pos..pos+16]` and `dst[out_pos..out_pos+16]` are in bounds.
+                if lit_len <= 16 && src_len - pos >= 16 && expected - out_pos >= lit_len {
+                    // SAFETY: `pos + 16 <= src_len` and `out_pos + 16 <= expected + 16`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), 16);
                     }
@@ -252,8 +396,18 @@ pub(crate) fn decompress_snappy(
                 (((tag >> 2) as usize) + 1, off)
             }
         };
-        // SAFETY: `dst_base` has capacity >= `expected` and `..out_pos` is initialized.
-        unsafe { copy_match_raw(dst_base, &mut out_pos, offset, len, expected)? };
+        // SAFETY: `dst_base` has capacity >= `expected + WILD_COPY_SLACK` and `..out_pos` is initialized.
+        unsafe {
+            copy_match_raw(
+                dst_base,
+                &mut out_pos,
+                offset,
+                len,
+                expected,
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                ssse3,
+            )?;
+        }
     }
 
     if out_pos != expected {
@@ -298,7 +452,7 @@ pub(crate) fn decompress_lz4_raw(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<(), CompressError> {
-    prepare_out(out, expected_len, max_bytes, false)?;
+    prepare_out(out, expected_len, max_bytes, false, WILD_COPY_SLACK)?;
     if expected_len == 0 {
         return if src.is_empty() {
             Ok(())
@@ -306,6 +460,9 @@ pub(crate) fn decompress_lz4_raw(
             Err(CompressError::Corrupt("non-empty LZ4_RAW for 0-byte page"))
         };
     }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    let ssse3 = has_ssse3();
 
     let (src_len, src_ptr, dst_base) = (src.len(), src.as_ptr(), out.as_mut_ptr());
     let (mut pos, mut out_pos) = (0usize, 0usize);
@@ -319,19 +476,34 @@ pub(crate) fn decompress_lz4_raw(
         if lit_len == 15 {
             lit_len = read_lz4_extra(src_ptr, src_len, &mut pos, lit_len, expected_len)?;
         }
-        let lit_end = pos
-            .checked_add(lit_len)
-            .filter(|&e| e <= src_len)
-            .ok_or(CompressError::Corrupt("truncated LZ4_RAW literals"))?;
-        let next_out = out_pos
-            .checked_add(lit_len)
-            .filter(|&e| e <= expected_len)
-            .ok_or(CompressError::Corrupt("LZ4_RAW literals exceed output"))?;
-        // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= expected_len`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), lit_len);
+        if lit_len > 0 {
+            if lit_len <= 16 && src_len - pos >= 16 && expected_len - out_pos >= lit_len {
+                // SAFETY: `pos + 16 <= src_len` and `out_pos + 16 <= expected_len + 16`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), 16);
+                }
+                pos += lit_len;
+                out_pos += lit_len;
+            } else {
+                let lit_end = pos
+                    .checked_add(lit_len)
+                    .filter(|&e| e <= src_len)
+                    .ok_or(CompressError::Corrupt("truncated LZ4_RAW literals"))?;
+                let next_out = out_pos
+                    .checked_add(lit_len)
+                    .filter(|&e| e <= expected_len)
+                    .ok_or(CompressError::Corrupt("LZ4_RAW literals exceed output"))?;
+                // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= expected_len`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        src_ptr.add(pos),
+                        dst_base.add(out_pos),
+                        lit_len,
+                    );
+                }
+                (pos, out_pos) = (lit_end, next_out);
+            }
         }
-        (pos, out_pos) = (lit_end, next_out);
         if pos == src_len {
             break;
         }
@@ -347,8 +519,18 @@ pub(crate) fn decompress_lz4_raw(
         if (token & 0x0F) == 15 {
             match_len = read_lz4_extra(src_ptr, src_len, &mut pos, match_len, expected_len)?;
         }
-        // SAFETY: `dst_base` has capacity >= `expected_len` and `..out_pos` is initialized.
-        unsafe { copy_match_raw(dst_base, &mut out_pos, offset, match_len, expected_len)? };
+        // SAFETY: `dst_base` has capacity >= `expected_len + WILD_COPY_SLACK` and `..out_pos` is initialized.
+        unsafe {
+            copy_match_raw(
+                dst_base,
+                &mut out_pos,
+                offset,
+                match_len,
+                expected_len,
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                ssse3,
+            )?;
+        }
     }
 
     if out_pos != expected_len {
@@ -468,7 +650,7 @@ pub(crate) fn decompress_gzip(
     {
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
         {
-            prepare_out(out, expected_len, max_bytes, true)?;
+            prepare_out(out, expected_len, max_bytes, true, 0)?;
             let (written, rc) = zlib_rs::decompress_slice(
                 out,
                 src,
@@ -604,7 +786,7 @@ fn decompress_zstd_c_with(
     max_bytes: usize,
     window_log_max: u32,
 ) -> Result<(), CompressError> {
-    prepare_out(out, expected_len, max_bytes, true)?;
+    prepare_out(out, expected_len, max_bytes, true, 0)?;
     check_zstd_frame_window_limit(src, window_log_max)?;
     let written = dec
         .decompress_to_buffer(src, out)
@@ -661,7 +843,7 @@ pub(crate) fn decompress_zstd_with_window_log_max(
         }
         #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
-            prepare_out(out, expected_len, max_bytes, true)?;
+            prepare_out(out, expected_len, max_bytes, true, 0)?;
             check_zstd_frame_window_limit(src, window_log_max)?;
             let written = ruzstd::decoding::FrameDecoder::new()
                 .decode_all(src, out)
@@ -772,7 +954,7 @@ pub(crate) fn decompress_block(
             if src.len() != expected_uncompressed_len {
                 return Err(CompressError::Corrupt("uncompressed block length mismatch"));
             }
-            prepare_out(out, src.len(), max_bytes, false)?;
+            prepare_out(out, src.len(), max_bytes, false, 0)?;
             out.extend_from_slice(src);
             Ok(())
         }
@@ -870,6 +1052,120 @@ mod tests {
 
         assert!(decompress_gzip(b"not gzip", 10, &mut out, 1024).is_err());
         assert!(decompress_zstd(b"not zstd", 10, &mut out, 1024).is_err());
+    }
+
+    #[test]
+    fn periodic_shuffle_lut_exact_for_all_offsets_and_lens() {
+        let seed_window: [u8; 16] = core::array::from_fn(|i| 0x41u8 + i as u8);
+        for offset in 2..16usize {
+            let lut = PERIODIC_SHUFFLE_LUT[offset];
+            let step = PERIODIC_STEP_LUT[offset];
+            assert!(step >= offset && step <= 16 && step.is_multiple_of(offset));
+            let mut pat = [0u8; 16];
+            for i in 0..16 {
+                let idx = lut[i] as usize;
+                assert!((16 - offset..16).contains(&idx));
+                pat[i] = seed_window[idx];
+            }
+            for len in 1..=64usize {
+                let mut buf = Vec::with_capacity(16 + len + WILD_COPY_SLACK);
+                buf.extend_from_slice(&seed_window);
+                buf.resize(16 + len + WILD_COPY_SLACK, 0xCC);
+                let mut written = 0usize;
+                while written < len {
+                    buf[16 + written..16 + written + 16].copy_from_slice(&pat);
+                    written += step;
+                }
+                let mut expected = seed_window.to_vec();
+                for _ in 0..len {
+                    let b = expected[expected.len() - offset];
+                    expected.push(b);
+                }
+                assert_eq!(
+                    &buf[..16 + len],
+                    expected.as_slice(),
+                    "LUT mismatch for offset={offset} len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn snappy_and_lz4_exhaustive_offsets_1_to_20_and_lens_1_to_64() {
+        let mut out = Vec::new();
+        for prefix_len in [1usize, 3, 7, 15, 16, 20, 24] {
+            let prefix: Vec<u8> = (0..prefix_len).map(|i| b'a' + (i as u8 % 26)).collect();
+            for offset in 1..=20usize {
+                if offset > prefix_len {
+                    continue;
+                }
+                for len in 1..=64usize {
+                    let mut expected = prefix.clone();
+                    for _ in 0..len {
+                        let b = expected[expected.len() - offset];
+                        expected.push(b);
+                    }
+                    // Snappy: varint(total_len) + literal(prefix) + copy-2(len, offset)
+                    let total = expected.len();
+                    let mut sn = Vec::new();
+                    let mut v = total;
+                    loop {
+                        let mut b = (v & 0x7F) as u8;
+                        v >>= 7;
+                        if v != 0 {
+                            b |= 0x80;
+                        }
+                        sn.push(b);
+                        if v == 0 {
+                            break;
+                        }
+                    }
+                    sn.push(((prefix_len - 1) as u8) << 2);
+                    sn.extend_from_slice(&prefix);
+                    sn.push((((len - 1) as u8) << 2) | 0x02);
+                    sn.extend_from_slice(&(offset as u16).to_le_bytes());
+
+                    decompress_snappy(&sn, &mut out, total).unwrap();
+                    assert_eq!(
+                        out, expected,
+                        "Snappy mismatch prefix={prefix_len} offset={offset} len={len}"
+                    );
+                    assert_eq!(
+                        decompress_snappy(&sn, &mut out, total - 1),
+                        Err(CompressError::OutOfMemory)
+                    );
+
+                    // LZ4_RAW supports match_len >= 4.
+                    if len >= 4 {
+                        let mut lz = Vec::new();
+                        let lit_tok = prefix_len.min(15) as u8;
+                        let m_base = len - 4;
+                        let m_tok = m_base.min(15) as u8;
+                        lz.push((lit_tok << 4) | m_tok);
+                        if prefix_len >= 15 {
+                            lz.push((prefix_len - 15) as u8);
+                        }
+                        lz.extend_from_slice(&prefix);
+                        lz.extend_from_slice(&(offset as u16).to_le_bytes());
+                        if m_base >= 15 {
+                            lz.push((m_base - 15) as u8);
+                        }
+                        decompress_lz4_raw(&lz, total, &mut out, total).unwrap();
+                        assert_eq!(
+                            out, expected,
+                            "LZ4_RAW mismatch prefix={prefix_len} offset={offset} len={len}"
+                        );
+                        // Truncated/overshoot malformed variants must fail safely without OOB.
+                        assert!(decompress_lz4_raw(&lz, total - 1, &mut out, total).is_err());
+                        assert!(decompress_lz4_raw(&lz, total + 1, &mut out, total + 1).is_err());
+                        assert!(
+                            decompress_lz4_raw(&lz[..lz.len() - 1], total, &mut out, total)
+                                .is_err()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "io-gzip")]

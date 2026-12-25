@@ -332,10 +332,17 @@ impl<F: FnMut(StreamEvent) -> bool> DemandSink for StreamSink<'_, F> {
 }
 
 enum FusedFrame {
-    Arr(Vec<ScalarValue>),
+    Arr {
+        elems: Vec<ScalarValue>,
+        cursor: usize,
+        parent_slot: usize,
+        had_child: bool,
+    },
     Obj {
         fields: Vec<(Box<str>, ScalarValue)>,
         pending_key: Option<Box<str>>,
+        parent_slot: usize,
+        had_child: bool,
     },
 }
 
@@ -407,7 +414,7 @@ impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
     }
 
     #[inline]
-    fn attach_to_parent(&mut self, val: ScalarValue) -> SinkAction {
+    fn attach_scalar_to_parent(&mut self, val: ScalarValue) -> SinkAction {
         let Some(frame) = self.build_stack.last_mut() else {
             self.nodes_used = 0;
             if !(self.on_value)(val) {
@@ -417,21 +424,36 @@ impl<'a, F: FnMut(ScalarValue) -> bool> FusedStreamSink<'a, F> {
             return SinkAction::Continue;
         };
         match frame {
-            FusedFrame::Arr(arr) => {
-                if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
-                    self.error = Some(String::from("fromstream memory/node limit exceeded"));
-                    return SinkAction::Abort;
+            FusedFrame::Arr {
+                elems,
+                cursor,
+                had_child,
+                ..
+            } => {
+                *had_child = true;
+                let idx = *cursor;
+                *cursor += 1;
+                if idx < elems.len() {
+                    elems[idx] = val;
+                } else {
+                    if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
+                        self.error = Some(String::from("fromstream memory/node limit exceeded"));
+                        return SinkAction::Abort;
+                    }
+                    self.nodes_used += 1;
+                    elems.push(val);
                 }
-                self.nodes_used += 1;
-                arr.push(val);
             }
             FusedFrame::Obj {
                 fields,
                 pending_key,
+                had_child,
+                ..
             } => {
+                *had_child = true;
                 let key = pending_key.take().unwrap_or_default();
                 if let Some((_, existing)) = fields.iter_mut().find(|(fk, _)| *fk == key) {
-                    merge_stream_value(existing, val);
+                    *existing = val;
                 } else {
                     if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
                         self.error = Some(String::from("fromstream memory/node limit exceeded"));
@@ -458,14 +480,151 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
                 self.error = Some(String::from("fromstream depth limit exceeded"));
                 return ((), SinkAction::Abort);
             }
-            self.build_stack.push(if kind == NodeKind::Array {
-                FusedFrame::Arr(Vec::new())
-            } else {
-                FusedFrame::Obj {
-                    fields: Vec::new(),
-                    pending_key: None,
+            // Overlay duplicate containers in place by temporarily moving any matching existing
+            // container out of the parent slot into the new frame, so nested resets (scalars,
+            // `null`, empty `{}`/`[]`, or mismatched kinds) wipe the exact slot in document order.
+            let next_frame = match self.build_stack.last_mut() {
+                None => {
+                    if kind == NodeKind::Array {
+                        FusedFrame::Arr {
+                            elems: Vec::new(),
+                            cursor: 0,
+                            parent_slot: 0,
+                            had_child: false,
+                        }
+                    } else {
+                        FusedFrame::Obj {
+                            fields: Vec::new(),
+                            pending_key: None,
+                            parent_slot: 0,
+                            had_child: false,
+                        }
+                    }
                 }
-            });
+                Some(FusedFrame::Arr {
+                    elems,
+                    cursor,
+                    had_child,
+                    ..
+                }) => {
+                    *had_child = true;
+                    let idx = *cursor;
+                    *cursor += 1;
+                    if idx < elems.len() {
+                        match (kind, &mut elems[idx]) {
+                            (NodeKind::Array, ScalarValue::List(existing)) => FusedFrame::Arr {
+                                elems: core::mem::take(existing),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (NodeKind::Object, ScalarValue::Struct(existing)) => FusedFrame::Obj {
+                                fields: core::mem::take(existing),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (NodeKind::Array, _) => FusedFrame::Arr {
+                                elems: Vec::new(),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (_, _) => FusedFrame::Obj {
+                                fields: Vec::new(),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                        }
+                    } else {
+                        if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
+                            self.error =
+                                Some(String::from("fromstream memory/node limit exceeded"));
+                            return ((), SinkAction::Abort);
+                        }
+                        self.nodes_used += 1;
+                        elems.push(ScalarValue::Null);
+                        if kind == NodeKind::Array {
+                            FusedFrame::Arr {
+                                elems: Vec::new(),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            }
+                        } else {
+                            FusedFrame::Obj {
+                                fields: Vec::new(),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            }
+                        }
+                    }
+                }
+                Some(FusedFrame::Obj {
+                    fields,
+                    pending_key,
+                    had_child,
+                    ..
+                }) => {
+                    *had_child = true;
+                    let key = pending_key.take().unwrap_or_default();
+                    if let Some(idx) = fields.iter().position(|(fk, _)| *fk == key) {
+                        match (kind, &mut fields[idx].1) {
+                            (NodeKind::Array, ScalarValue::List(existing)) => FusedFrame::Arr {
+                                elems: core::mem::take(existing),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (NodeKind::Object, ScalarValue::Struct(existing)) => FusedFrame::Obj {
+                                fields: core::mem::take(existing),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (NodeKind::Array, _) => FusedFrame::Arr {
+                                elems: Vec::new(),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                            (_, _) => FusedFrame::Obj {
+                                fields: Vec::new(),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            },
+                        }
+                    } else {
+                        if self.max_nodes > 0 && self.nodes_used >= self.max_nodes {
+                            self.error =
+                                Some(String::from("fromstream memory/node limit exceeded"));
+                            return ((), SinkAction::Abort);
+                        }
+                        self.nodes_used += 1;
+                        let idx = fields.len();
+                        fields.push((key, ScalarValue::Null));
+                        if kind == NodeKind::Array {
+                            FusedFrame::Arr {
+                                elems: Vec::new(),
+                                cursor: 0,
+                                parent_slot: idx,
+                                had_child: false,
+                            }
+                        } else {
+                            FusedFrame::Obj {
+                                fields: Vec::new(),
+                                pending_key: None,
+                                parent_slot: idx,
+                                had_child: false,
+                            }
+                        }
+                    }
+                }
+            };
+            self.build_stack.push(next_frame);
         }
         self.depth += 1;
         ((), SinkAction::Continue)
@@ -512,7 +671,7 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
             }
             _ => ScalarValue::Null,
         };
-        ((), self.attach_to_parent(val))
+        ((), self.attach_scalar_to_parent(val))
     }
 
     fn on_close(&mut self, _: (), _close_off: u64, _kind: NodeKind) -> ((), SinkAction) {
@@ -523,19 +682,39 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
         let Some(frame) = self.build_stack.pop() else {
             return ((), SinkAction::Continue);
         };
-        let (val, is_empty) = match frame {
-            FusedFrame::Arr(v) => {
-                let empty = v.is_empty();
-                (ScalarValue::List(v), empty)
+        let (val, had_child, parent_slot) = match frame {
+            FusedFrame::Arr {
+                elems,
+                parent_slot,
+                had_child,
+                ..
+            } => {
+                // An empty `[]` (no child events) wipes any overlaid array rather than preserving it.
+                let v = if had_child {
+                    ScalarValue::List(elems)
+                } else {
+                    ScalarValue::List(Vec::new())
+                };
+                (v, had_child, parent_slot)
             }
-            FusedFrame::Obj { fields, .. } => {
-                let empty = fields.is_empty();
-                (ScalarValue::Struct(fields), empty)
+            FusedFrame::Obj {
+                fields,
+                parent_slot,
+                had_child,
+                ..
+            } => {
+                // An empty `{}` (no child events) wipes any overlaid object rather than preserving it.
+                let v = if had_child {
+                    ScalarValue::Struct(fields)
+                } else {
+                    ScalarValue::Struct(Vec::new())
+                };
+                (v, had_child, parent_slot)
             }
         };
         if self.depth == self.truncate_depth {
             self.nodes_used = 0;
-            if is_empty && self.truncate_depth > 0 {
+            if !had_child && self.truncate_depth > 0 {
                 return ((), SinkAction::Continue);
             }
             if !(self.on_value)(val) {
@@ -544,7 +723,12 @@ impl<F: FnMut(ScalarValue) -> bool> DemandSink for FusedStreamSink<'_, F> {
             }
             return ((), SinkAction::Continue);
         }
-        ((), self.attach_to_parent(val))
+        match self.build_stack.last_mut() {
+            Some(FusedFrame::Arr { elems, .. }) => elems[parent_slot] = val,
+            Some(FusedFrame::Obj { fields, .. }) => fields[parent_slot].1 = val,
+            None => {}
+        }
+        ((), SinkAction::Continue)
     }
 }
 
@@ -676,37 +860,6 @@ fn insert_path(
     Ok(())
 }
 
-/// Merges a duplicate object-member value into `dst` with exact parity against [`insert_path`] and
-/// `jq --stream 'fromstream(...)'`: non-empty `Struct`/`List` values recursively overlay into the
-/// existing container of the same kind, while empty containers (`{}`/`[]`) and mismatched kinds
-/// replace `dst`.
-fn merge_stream_value(dst: &mut ScalarValue, src: ScalarValue) {
-    match (dst, src) {
-        (ScalarValue::Struct(dst_fields), ScalarValue::Struct(src_fields))
-            if !src_fields.is_empty() =>
-        {
-            for (k, v) in src_fields {
-                if let Some((_, existing)) = dst_fields.iter_mut().find(|(fk, _)| *fk == k) {
-                    merge_stream_value(existing, v);
-                } else {
-                    dst_fields.push((k, v));
-                }
-            }
-        }
-        (ScalarValue::List(dst_elems), ScalarValue::List(src_elems)) if !src_elems.is_empty() => {
-            let overlap = dst_elems.len().min(src_elems.len());
-            let mut it = src_elems.into_iter();
-            for existing in &mut dst_elems[..overlap] {
-                if let Some(v) = it.next() {
-                    merge_stream_value(existing, v);
-                }
-            }
-            dst_elems.extend(it);
-        }
-        (dst_slot, src_val) => *dst_slot = src_val,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -716,6 +869,7 @@ mod tests {
         Open(NodeKind),
         Key(&'static str),
         Int(i64),
+        Null,
         Close(NodeKind),
     }
 
@@ -761,6 +915,9 @@ mod tests {
                 Ev::Int(_) => {
                     let _ = fused.on_scalar((), lo, len, NodeKind::Number, NodeRole::Value, 0);
                 }
+                Ev::Null => {
+                    let _ = fused.on_scalar((), 0, 0, NodeKind::Null, NodeRole::Value, 0);
+                }
                 Ev::Close(k) => {
                     let _ = fused.on_close((), 0, k);
                 }
@@ -785,6 +942,9 @@ mod tests {
                 }
                 Ev::Int(_) => {
                     let _ = stream.on_scalar((), lo, len, NodeKind::Number, NodeRole::Value, 0);
+                }
+                Ev::Null => {
+                    let _ = stream.on_scalar((), 0, 0, NodeKind::Null, NodeRole::Value, 0);
                 }
                 Ev::Close(k) => {
                     let _ = stream.on_close((), 0, k);
@@ -930,5 +1090,161 @@ mod tests {
         ];
         let (got_n, want_n) = run_both(&nested, 0);
         assert_eq!(got_n, want_n);
+    }
+
+    #[test]
+    fn fused_stream_sink_preserves_intermediate_nested_resets_on_duplicate_keys() {
+        use NodeKind::{Array as Arr, Object as Obj};
+
+        // 1. `{"a":{"c":[1,2]},"a":{"c":null,"c":[9]}}` -> `{"a":{"c":[9]}}` (intermediate null wipes `[1,2]`).
+        let null_reset = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(1),
+            Ev::Int(2),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Null,
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(9),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+        ];
+        let (got_nr, want_nr) = run_both(&null_reset, 0);
+        assert_eq!(got_nr, want_nr);
+        assert_eq!(
+            got_nr,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::Struct(vec![(
+                    Box::from("c"),
+                    ScalarValue::List(vec![ScalarValue::Int64(9)]),
+                )]),
+            )])]
+        );
+
+        // 2. `{"a":{"c":[1,2]},"a":{"c":[],"c":[9]}}` -> `{"a":{"c":[9]}}` (intermediate `[]` wipes `[1,2]`).
+        let empty_arr_reset = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(1),
+            Ev::Int(2),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Close(Arr),
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(9),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+        ];
+        let (got_ear, want_ear) = run_both(&empty_arr_reset, 0);
+        assert_eq!(got_ear, want_ear);
+        assert_eq!(got_ear, got_nr);
+
+        // 3. `{"a":{"c":{"x":1}},"a":{"c":{},"c":{"y":2}}}` -> `{"a":{"c":{"y":2}}}` (intermediate `{}` wipes `{"x":1}`).
+        let empty_obj_reset = vec![
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Obj),
+            Ev::Key("x"),
+            Ev::Int(1),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+            Ev::Key("a"),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Obj),
+            Ev::Close(Obj),
+            Ev::Key("c"),
+            Ev::Open(Obj),
+            Ev::Key("y"),
+            Ev::Int(2),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+            Ev::Close(Obj),
+        ];
+        let (got_eor, want_eor) = run_both(&empty_obj_reset, 0);
+        assert_eq!(got_eor, want_eor);
+        assert_eq!(
+            got_eor,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::Struct(vec![(
+                    Box::from("c"),
+                    ScalarValue::Struct(vec![(Box::from("y"), ScalarValue::Int64(2))]),
+                )]),
+            )])]
+        );
+
+        // 4. Nested inside arrays: `[{"a":[{"c":[1,2]},{"d":99}],"a":[{"c":null,"c":[9]}]}]`
+        //    at both depth 0 and depth 1 -> element 0's `c` resets to `[9]` while element 1 stays `{"d":99}`.
+        let nested_in_arr = vec![
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(1),
+            Ev::Int(2),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Open(Obj),
+            Ev::Key("d"),
+            Ev::Int(99),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+            Ev::Key("a"),
+            Ev::Open(Arr),
+            Ev::Open(Obj),
+            Ev::Key("c"),
+            Ev::Null,
+            Ev::Key("c"),
+            Ev::Open(Arr),
+            Ev::Int(9),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+            Ev::Close(Obj),
+            Ev::Close(Arr),
+        ];
+        for depth in [0, 1] {
+            let (got, want) = run_both(&nested_in_arr, depth);
+            assert_eq!(got, want, "nested_in_arr depth={depth}");
+        }
+        let (got_d1, _) = run_both(&nested_in_arr, 1);
+        assert_eq!(
+            got_d1,
+            vec![ScalarValue::Struct(vec![(
+                Box::from("a"),
+                ScalarValue::List(vec![
+                    ScalarValue::Struct(vec![(
+                        Box::from("c"),
+                        ScalarValue::List(vec![ScalarValue::Int64(9)]),
+                    )]),
+                    ScalarValue::Struct(vec![(Box::from("d"), ScalarValue::Int64(99))]),
+                ]),
+            )])]
+        );
     }
 }

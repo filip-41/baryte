@@ -14,11 +14,13 @@ stury - multi-format structured data query, validation, and lossless edit CLI
 USAGE:
   stury [OPTIONS] [FILTER] [FILE...]
   stury validate|check [OPTIONS] [FILE...]
+  stury check --sq [OPTIONS] FILTER [FILE...]
   stury edit [OPTIONS] [FILTER] [FILE...]
   stury help
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
   --sq                         Stury Query language (default)
+  --sq-shadowing-keywords MODE Shadowing policy: warn, disabled, enforce, strict-enforce
   --jq                         jq 1.8.2 filter language
   --sql                        Stateless SQL over files/tables
   --jsonpath                   RFC 9535 JSONPath
@@ -141,6 +143,15 @@ pub(crate) enum ColorMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SqShadowing {
+    #[default]
+    Warn,
+    Disabled,
+    Enforce,
+    StrictEnforce,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ArgBinding {
     Str(String, String),
@@ -162,6 +173,7 @@ pub(crate) struct CliOptions {
     pub(crate) show_version: bool,
     pub(crate) lang: QueryLang,
     pub(crate) explicit_lang: bool,
+    pub(crate) sq_shadowing: SqShadowing,
     pub(crate) filter: Option<String>,
     pub(crate) filter_file: Option<String>,
     pub(crate) files: Vec<String>,
@@ -369,6 +381,20 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                 return Ok(opts);
             }
             Long("sq") => set_lang(&mut opts, QueryLang::Sq)?,
+            Long("sq-shadowing-keywords") => {
+                let v = next_str_val(&mut parser, "--sq-shadowing-keywords")?;
+                opts.sq_shadowing = match v.to_ascii_lowercase().as_str() {
+                    "warn" => SqShadowing::Warn,
+                    "disabled" => SqShadowing::Disabled,
+                    "enforce" => SqShadowing::Enforce,
+                    "strict-enforce" | "strict_enforce" => SqShadowing::StrictEnforce,
+                    _ => {
+                        return Err(CliError::usage(format!(
+                            "stury: --sq-shadowing-keywords: expected warn, disabled, enforce, or strict-enforce, got '{v}'"
+                        )));
+                    }
+                };
+            }
             Long("jq") => set_lang(&mut opts, QueryLang::Jq)?,
             Long("sql") => set_lang(&mut opts, QueryLang::Sql)?,
             Long("jsonpath") => set_lang(&mut opts, QueryLang::JsonPath)?,
@@ -551,7 +577,17 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
                 }
                 seen_any_positional = true;
                 match opts.subcommand {
-                    Subcommand::Validate => opts.files.push(s),
+                    Subcommand::Validate => {
+                        if opts.explicit_lang
+                            && opts.lang == QueryLang::Sq
+                            && opts.filter.is_none()
+                            && opts.filter_file.is_none()
+                        {
+                            opts.filter = Some(s);
+                        } else {
+                            opts.files.push(s);
+                        }
+                    }
                     Subcommand::Query | Subcommand::Edit => {
                         if opts.filter.is_none() && opts.filter_file.is_none() {
                             opts.filter = Some(s);
@@ -588,6 +624,17 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
             "peg" => opts.lang = QueryLang::Peg,
             _ => {}
         }
+    }
+
+    // Allow `stury check '<expr>' --sq [file...]` where `--sq` follows the filter expression.
+    if opts.subcommand == Subcommand::Validate
+        && opts.explicit_lang
+        && opts.lang == QueryLang::Sq
+        && opts.filter.is_none()
+        && opts.filter_file.is_none()
+        && !opts.files.is_empty()
+    {
+        opts.filter = Some(opts.files.remove(0));
     }
 
     // Validate option combinations.

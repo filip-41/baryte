@@ -17,21 +17,20 @@ use crate::ir::{JqBinOp, JqFormatKind};
 use crate::model::columnar::hash::{hash_bytes, mix64};
 use crate::model::{NodeKind as NK, TreeTape, node_flags};
 
-use super::super::exec::{lookup_field_bytes, tree_field_node, unbox_primitive};
+use super::super::exec::{lookup_field_bytes, unbox_primitive};
 use super::super::jq_exec::ModuleMetaHook;
 use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin};
 use super::super::jq_time::{
     eval_fromrfc3339, eval_gmtime, eval_mktime, eval_strftime, eval_strptime, eval_torfc3339,
 };
 use super::super::store::{
-    MAX_JSON_DEPTH, VmStore, decode_tree_scalar_inline, fast_parse_i64, tape_next_sibling,
+    MAX_JSON_DEPTH, TapeView, VmStore, decode_tree_scalar_inline, fast_parse_i64, tape_next_sibling,
 };
 use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
 use super::convert::parse_json_strict_to_handle;
 use super::format::eval_jq_format;
 use super::json_ser::{format_json_short, write_handle_json_with_work};
 use super::ops::{cmp_jq_checked, eval_jq_add, eval_jq_binop, jq_equal_checked};
-use super::paths::tree_container_len;
 use super::regex::eval_match_impl;
 use super::{
     EvalLimits, MAX_FLATTEN_ELEMS, arena_kind, array_elements, err_bin, err_val,
@@ -430,7 +429,7 @@ fn eval_length(input: VH, store: &mut VmStore<'_>) -> Result<VH, String> {
         VT::BytesInline | VT::BytesSpan => store.str_bytes(&input).len(),
         VT::TreeNode => input
             .as_tree_node()
-            .and_then(|(t, i)| tree_container_len(store.tape(t)?, i as usize))
+            .and_then(|(t, i)| store.tape_view(t)?.container_len_jq(i as usize))
             .ok_or_else(|| err_val(input, store, "has no length"))?,
         _ => match arena_kind(promote_container(input, store)?, store) {
             Some(ASK::Array(v)) => v.len(),
@@ -1075,25 +1074,23 @@ fn eval_field_fold(
         && let Some(mut st) = init_st
     {
         let kb = path[0].as_slice();
-        let fold_obj = |st: &mut (u8, i64, f64), tape: &TreeTape<'_>, eidx: u32| -> bool {
-            if tape.nodes().get(eidx as usize).and_then(|n| n.kind()) != Some(NK::Object) {
+        let fold_obj = |st: &mut (u8, i64, f64), tv: TapeView<'_>, eidx: u32| -> bool {
+            if tv.nodes.get(eidx as usize).and_then(|n| n.kind()) != Some(NK::Object) {
                 return false;
             }
-            let Some(vi) = tree_field_node(tape, eidx, kb) else {
+            let Some(vi) = tv.field_node(eidx, kb) else {
                 return bop == JqBinOp::Add;
             };
-            let n = tape.nodes()[vi as usize];
+            let n = tv.nodes[vi as usize];
             match n.kind() {
                 Some(NK::Null) => bop == JqBinOp::Add,
                 Some(NK::Int) => fold_num_step(st, bop, Some(n.lo() as i64), 0.0),
                 Some(NK::Float) => fold_num_step(st, bop, None, f64::from_bits(n.lo())),
-                Some(NK::Number) => tape.raw_bytes(n).is_some_and(|raw| {
+                Some(NK::Number) => tv.raw_bytes(n).is_some_and(|raw| {
                     if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
                         fast_parse_i64(raw).is_some_and(|v| fold_num_step(st, bop, Some(v), 0.0))
                     } else {
-                        core::str::from_utf8(raw)
-                            .ok()
-                            .and_then(|s| s.parse::<f64>().ok())
+                        crate::model::columnar::parse_num::parse_f64_fast(raw)
                             .is_some_and(|f| !f.is_infinite() && fold_num_step(st, bop, None, f))
                     }
                 }),
@@ -1106,16 +1103,16 @@ fn eval_field_fold(
             _ => VH::NULL,
         };
         if let Some((tid, nidx)) = input.as_tree_node()
-            && let Some(tape) = store.tape(tid)
-            && tape.nodes().get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Array)
+            && let Some(tv) = store.tape_view(tid)
+            && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Array)
         {
-            let nodes = tape.nodes();
+            let nodes = tv.nodes;
             let end = (nidx as usize)
                 .saturating_add(nodes[nidx as usize].n() as usize)
                 .min(nodes.len());
             let (mut cur, mut ok) = (nidx as usize + 1, true);
             while cur < end && ok {
-                ok = fold_obj(&mut st, tape, cur as u32);
+                ok = fold_obj(&mut st, tv, cur as u32);
                 cur = tape_next_sibling(nodes, cur);
             }
             if ok {
@@ -1124,10 +1121,10 @@ fn eval_field_fold(
         } else if input.tag() == VT::ArenaArr
             && let Some(ASK::Array(elems)) = arena_kind(input, store)
             && let Some((tid, _)) = elems.first().and_then(|h| h.as_tree_node())
-            && let Some(tape) = store.tape(tid)
+            && let Some(tv) = store.tape_view(tid)
             && elems.iter().all(|eh| {
                 eh.as_tree_node()
-                    .is_some_and(|(et, ei)| et == tid && fold_obj(&mut st, tape, ei))
+                    .is_some_and(|(et, ei)| et == tid && fold_obj(&mut st, tv, ei))
             })
         {
             return Ok(done(st));

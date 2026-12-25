@@ -411,6 +411,9 @@ impl BinaryOp {
 }
 
 fn needs_onig_translation(pat: &str) -> bool {
+    if pat.contains("{,") {
+        return true;
+    }
     let b = pat.as_bytes();
     let mut i = 0;
     while let Some(rel) = memchr::memchr(b'\\', &b[i..]) {
@@ -435,8 +438,12 @@ fn translate_onig_pattern_owned(pat: &str, extended: bool) -> String {
         if b[i] == b'\\' && i + 1 < b.len() {
             first = false;
             match b[i + 1] {
-                b'R' if depth == 0 => {
-                    out.push_str("(?:\\r\\n|[\\n\\x0B\\x0C\\r\\u{0085}\\u{2028}\\u{2029}])");
+                b'R' => {
+                    out.push_str(if depth > 0 {
+                        "R"
+                    } else {
+                        "(?:\\r\\n|[\\n\\x0B\\x0C\\r\\u{0085}\\u{2028}\\u{2029}])"
+                    });
                     i += 2;
                     continue;
                 }
@@ -450,7 +457,7 @@ fn translate_onig_pattern_owned(pat: &str, extended: bool) -> String {
                     continue;
                 }
                 b'H' => {
-                    out.push_str("[^0-9A-Fa-f]");
+                    out.push_str(if depth > 0 { "H" } else { "[^0-9A-Fa-f]" });
                     i += 2;
                     continue;
                 }
@@ -499,6 +506,10 @@ fn translate_onig_pattern_owned(pat: &str, extended: bool) -> String {
             }
         } else if b[i] == b'[' {
             (depth, first) = (1, true);
+        } else if b[i] == b'{' && b.get(i + 1) == Some(&b',') {
+            out.push_str("\\{");
+            i += 1;
+            continue;
         }
         let ch = pat[i..].chars().next().unwrap();
         out.push(ch);

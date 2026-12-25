@@ -14,7 +14,7 @@ use crate::ir::{
 use crate::model::columnar::ScalarValue;
 
 use super::ast::*;
-use super::check::{extract_peg_entry_fields, extract_regex_named_groups, lookup_builtin_sig};
+use super::check::lookup_builtin_sig;
 
 /// Lowers any checked `sq` program directly into [`JqProgram`] (`EvalDialect::Sq`).
 pub(crate) fn try_lower_to_vm(
@@ -1100,10 +1100,7 @@ impl<'a> VmCompiler<'a> {
                 fail.push(self.op(Op::JumpIfFalse));
             }
             PatternKind::PatLit(pl) => {
-                let (slot, caps) = (
-                    self.intern_pattern_lit(pl),
-                    collect_patlit_capture_names(pl),
-                );
+                let (slot, caps) = (self.intern_pattern_lit(pl), extract_pat_lit_binds(pl));
                 self.load(subj);
                 self.k_i64(i64::from(slot));
                 self.builtin("__sq_match_pat", 2);
@@ -1207,7 +1204,7 @@ impl<'a> VmCompiler<'a> {
                 matches!(
                     c,
                     ForClause::Join {
-                        kind: SqJoinKind::Right | SqJoinKind::Full,
+                        kind: JoinKind::Right | JoinKind::Full,
                         ..
                     }
                 )
@@ -1340,10 +1337,10 @@ impl<'a> VmCompiler<'a> {
                 on,
                 ..
             } => match kind {
-                SqJoinKind::Inner => {
+                JoinKind::Inner => {
                     self.emit_for_step(pat, source, Some(on));
                 }
-                SqJoinKind::Left => {
+                JoinKind::Left => {
                     let mut rnames = Vec::new();
                     collect_pat_names(pat, &mut rnames);
                     let matched = self.alloc_acc();
@@ -1366,18 +1363,18 @@ impl<'a> VmCompiler<'a> {
                     }
                     self.patch_here(j_done);
                 }
-                SqJoinKind::Semi | SqJoinKind::Anti => {
+                JoinKind::Semi | JoinKind::Anti => {
                     let matched = self.alloc_acc();
                     self.emit_exists_flag(matched, |c| {
                         c.emit_for_step(pat, source, Some(on));
                     });
                     self.op_r(Op::AccLoad, matched);
-                    if *kind == SqJoinKind::Anti {
+                    if *kind == JoinKind::Anti {
                         self.op(Op::Not);
                     }
                     self.op(Op::Select);
                 }
-                SqJoinKind::Right | SqJoinKind::Full => unreachable!(),
+                _ => unreachable!(),
             },
         }
     }
@@ -1385,7 +1382,7 @@ impl<'a> VmCompiler<'a> {
     fn compile_materialized_clause(&mut self, cl: &ForClause, rows: u16, vars: &mut Vec<String>) {
         let acc = self.acc_list();
         if let ForClause::Join {
-            kind: kind @ (SqJoinKind::Right | SqJoinKind::Full),
+            kind: kind @ (JoinKind::Right | JoinKind::Full),
             pat,
             source,
             on,
@@ -1398,10 +1395,10 @@ impl<'a> VmCompiler<'a> {
             let lvars = vars.clone();
             collect_pat_names(pat, vars);
             let p1 = ForClause::Join {
-                kind: if *kind == SqJoinKind::Full {
-                    SqJoinKind::Left
+                kind: if *kind == JoinKind::Full {
+                    JoinKind::Left
                 } else {
-                    SqJoinKind::Inner
+                    JoinKind::Inner
                 },
                 pat: pat.clone(),
                 source: source.clone(),
@@ -1448,7 +1445,7 @@ impl<'a> VmCompiler<'a> {
             match cl {
                 ForClause::Let { pat, .. } => collect_pat_names(pat, vars),
                 ForClause::Join {
-                    kind: SqJoinKind::Inner | SqJoinKind::Left,
+                    kind: JoinKind::Inner | JoinKind::Left,
                     pat,
                     ..
                 } => collect_pat_names(pat, vars),
@@ -1460,6 +1457,38 @@ impl<'a> VmCompiler<'a> {
         }
         self.op_r(Op::AccLoad, acc);
         self.store(rows);
+    }
+
+    fn emit_pack_exprs<'e>(&mut self, exprs: impl IntoIterator<Item = &'e Expr>) {
+        let mut n = 0u16;
+        for e in exprs {
+            self.compile_expr(e);
+            n += 1;
+        }
+        if n == 0 {
+            self.k(ScalarValue::List(Vec::new()));
+        } else {
+            self.builtin("__sq_pack", n);
+        }
+    }
+
+    fn eval_row_tuple_array<'e>(
+        &mut self,
+        rows: u16,
+        vars: &[String],
+        exprs: impl IntoIterator<Item = &'e Expr>,
+    ) -> u16 {
+        let acc = self.acc_list();
+        let j = self.begin_fork();
+        self.push_block();
+        self.iter_rows(rows, vars);
+        self.emit_pack_exprs(exprs);
+        self.pop_block();
+        self.push_end(acc, j);
+        let out = self.alloc_temp();
+        self.op_r(Op::AccLoad, acc);
+        self.store(out);
+        out
     }
 
     fn eval_row_expr_array(&mut self, rows: u16, vars: &[String], body: &Expr) -> u16 {
@@ -1477,16 +1506,7 @@ impl<'a> VmCompiler<'a> {
     }
 
     fn compile_order_rows(&mut self, rows: u16, vars: &[String], order_by: &[OrderKey]) {
-        let tup = Expr::new(
-            ExprKind::Array(
-                order_by
-                    .iter()
-                    .map(|ok| ArrayItem::Elem(ok.expr.clone()))
-                    .collect(),
-            ),
-            Span::new(0, 0),
-        );
-        let keys_s = self.eval_row_expr_array(rows, vars, &tup);
+        let keys_s = self.eval_row_tuple_array(rows, vars, order_by.iter().map(|ok| &ok.expr));
         self.load(rows);
         self.load(keys_s);
         self.k_str(&encode_order_dirs(order_by));
@@ -1495,18 +1515,8 @@ impl<'a> VmCompiler<'a> {
     }
 
     fn compile_window_col(&mut self, rows: u16, vars: &[String], w: &WindowExpr) -> u16 {
-        let mk_arr = |es: Vec<Expr>| {
-            Expr::new(
-                ExprKind::Array(es.into_iter().map(ArrayItem::Elem).collect()),
-                w.span,
-            )
-        };
-        let part_s = self.eval_row_expr_array(rows, vars, &mk_arr(w.partition_by.clone()));
-        let ord_s = self.eval_row_expr_array(
-            rows,
-            vars,
-            &mk_arr(w.order_by.iter().map(|ok| ok.expr.clone()).collect()),
-        );
+        let part_s = self.eval_row_tuple_array(rows, vars, w.partition_by.iter());
+        let ord_s = self.eval_row_tuple_array(rows, vars, w.order_by.iter().map(|ok| &ok.expr));
         let arg0_s = match w.args.first() {
             Some(a0) => self.eval_row_expr_array(rows, vars, a0),
             None => {
@@ -1517,7 +1527,7 @@ impl<'a> VmCompiler<'a> {
             }
         };
         let extra_s = self.alloc_temp();
-        self.compile_expr(&mk_arr(w.args.iter().skip(1).cloned().collect()));
+        self.emit_pack_exprs(w.args.iter().skip(1));
         self.store(extra_s);
 
         self.k_str(&w.func);
@@ -1559,15 +1569,7 @@ impl<'a> VmCompiler<'a> {
         } else {
             self.alloc_temp()
         };
-        let k_tup = Expr::new(
-            ExprKind::Array(
-                keys.iter()
-                    .map(|k| ArrayItem::Elem(k.expr.clone()))
-                    .collect(),
-            ),
-            gb.span,
-        );
-        self.compile_expr(&k_tup);
+        self.emit_pack_exprs(keys.iter().map(|k| &k.expr));
         let k_slot = self.alloc_temp();
         self.store(k_slot);
         self.pop_block();
@@ -1727,7 +1729,15 @@ impl<'a> VmCompiler<'a> {
         for item in items {
             match item {
                 UpdateItem::Let { pat, ty, value, .. } => {
+                    let vp = self.try_compile_expr_path(value, lval_paths, false);
                     self.emit_let(pat, ty.as_ref(), value, false);
+                    if let PatternKind::Bind(ref bname) = pat.kind {
+                        if let Some(p) = vp {
+                            lval_paths.insert(bname.clone(), p);
+                        } else {
+                            lval_paths.remove(bname);
+                        }
+                    }
                 }
                 UpdateItem::Where { cond, .. } => {
                     self.compile_expr(cond);
@@ -1742,7 +1752,7 @@ impl<'a> VmCompiler<'a> {
                 } => {
                     let j = self.begin_fork();
                     self.push_block();
-                    let base_p = self.try_compile_expr_path(source, lval_paths);
+                    let base_p = self.try_compile_expr_path(source, lval_paths, true);
                     let idx_acc = self.alloc_acc();
                     self.k_i64(0);
                     self.op_r(Op::AccInit, idx_acc);
@@ -1800,14 +1810,17 @@ impl<'a> VmCompiler<'a> {
                 self.k_str("optional");
                 self.k(ScalarValue::Bool(*optional));
                 self.op(Op::ObjInsert);
-                self.k_str("value");
                 self.compile_expr(value);
                 let j_abs = self.op_f(Op::JumpIfAbsent, STEP_OPT, 0);
-                let j_ins = self.op(Op::Jump);
+                let vs = self.alloc_temp();
+                self.store(vs);
+                self.kv_load("value", vs);
+                let j_done = self.op(Op::Jump);
                 self.patch_here(j_abs);
-                self.k_str("__sq_absent_rhs__");
-                self.patch_here(j_ins);
+                self.k_str("rhs_absent");
+                self.k(ScalarValue::Bool(true));
                 self.op(Op::ObjInsert);
+                self.patch_here(j_done);
             }
             UpdateItem::Drop { target, .. } => self.emit_intent_head("drop", target, lval_paths),
             UpdateItem::Rename {
@@ -1876,8 +1889,13 @@ impl<'a> VmCompiler<'a> {
         &mut self,
         expr: &Expr,
         lval_paths: &BTreeMap<String, u16>,
+        unwrap_project_all: bool,
     ) -> Option<u16> {
-        let (mut steps, mut cur) = (Vec::new(), expr);
+        let mut cur = expr;
+        if unwrap_project_all && let ExprKind::ProjectAll(inner) = &cur.kind {
+            cur = inner;
+        }
+        let mut steps = Vec::new();
         loop {
             match &cur.kind {
                 ExprKind::Field { base, name, .. } => {
@@ -1968,69 +1986,6 @@ impl<'a> VmCompiler<'a> {
 // ---------------------------------------------------------------------------
 // Compact AST serialization & window-extraction helpers
 // ---------------------------------------------------------------------------
-
-fn collect_pat_names(pat: &Pattern, out: &mut Vec<String>) {
-    let push = |out: &mut Vec<String>, n: &str| {
-        if !out.iter().any(|x| x == n) {
-            out.push(String::from(n));
-        }
-    };
-    match &pat.kind {
-        PatternKind::Bind(n) => push(out, n),
-        PatternKind::PatLit(pl) => {
-            for n in collect_patlit_capture_names(pl) {
-                push(out, &n);
-            }
-        }
-        PatternKind::Array { items, rest } => {
-            for it in items {
-                collect_pat_names(it, out);
-            }
-            if let Some(Some(r)) = rest {
-                push(out, r);
-            }
-        }
-        PatternKind::Object { fields, rest } => {
-            for (_, p) in fields {
-                collect_pat_names(p, out);
-            }
-            if let Some(Some(r)) = rest {
-                push(out, r);
-            }
-        }
-        PatternKind::Or(alts) => {
-            if let Some(first) = alts.first() {
-                collect_pat_names(first, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_patlit_capture_names(pl: &PatternLit) -> Vec<String> {
-    match pl {
-        PatternLit::Regex {
-            source,
-            typed_captures,
-            ..
-        } => {
-            let mut out = extract_regex_named_groups(source);
-            for (n, _) in typed_captures {
-                if !out.contains(n) {
-                    out.push(n.clone());
-                }
-            }
-            out
-        }
-        PatternLit::Peg { source, .. } => extract_peg_entry_fields(source),
-        PatternLit::Struct(p) => {
-            let mut out = Vec::new();
-            collect_pat_names(p, &mut out);
-            out
-        }
-        PatternLit::Glob(_) => Vec::new(),
-    }
-}
 
 fn serialize_struct_pat(pat: &Pattern) -> String {
     match &pat.kind {
@@ -2131,23 +2086,25 @@ fn encode_window_spec(w: &WindowExpr) -> String {
     let dirs = encode_order_dirs(&w.order_by);
     let ign = if w.ignore_nulls { "1" } else { "0" };
     let frame = w.frame.map_or_else(String::new, |f| {
-        let u = match f.unit {
-            SqFrameUnit::Rows => "rows",
-            SqFrameUnit::Range => "range",
-            SqFrameUnit::Groups => "groups",
+        let u = match f.kind {
+            FrameKind::Rows => "rows",
+            FrameKind::Range => "range",
+            FrameKind::Groups => "groups",
         };
-        let b = |bd: SqFrameBound| match bd {
-            SqFrameBound::UnboundedPreceding => String::from("up"),
-            SqFrameBound::UnboundedFollowing => String::from("uf"),
-            SqFrameBound::CurrentRow => String::from("cr"),
-            SqFrameBound::Preceding(n) => alloc::format!("p{n}"),
-            SqFrameBound::Following(n) => alloc::format!("f{n}"),
+        let b = |bd: FrameBound| match bd {
+            FrameBound::UnboundedPreceding => String::from("up"),
+            FrameBound::UnboundedFollowing => String::from("uf"),
+            FrameBound::Preceding(n) => alloc::format!("p{n}"),
+            FrameBound::Following(n) => alloc::format!("f{n}"),
+            FrameBound::CurrentRow
+            | FrameBound::PrecedingInterval(_)
+            | FrameBound::FollowingInterval(_) => String::from("cr"),
         };
         let ex = match f.exclude {
-            SqFrameExclude::NoOthers => "no",
-            SqFrameExclude::CurrentRow => "cr",
-            SqFrameExclude::Group => "grp",
-            SqFrameExclude::Ties => "ties",
+            FrameExclude::NoOthers => "no",
+            FrameExclude::CurrentRow => "cr",
+            FrameExclude::Group => "grp",
+            FrameExclude::Ties => "ties",
         };
         alloc::format!("{u}:{}:{}:{ex}", b(f.start), b(f.end))
     });

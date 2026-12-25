@@ -1,6 +1,6 @@
 //! Capability-driven unified query router and executor (`ops::query`).
 //!
-//! Compiles SQL via [`crate::lang::sql`], optimizes plans via the 4-stage multi-dialect optimizer
+//! Compiles SQL via [`crate::lang::sql`], optimizes plans via the 3-stage multi-dialect optimizer
 //! [`crate::engine::opt`], and executes over any [`TableSource`] (in-memory `VectorBatch`es,
 //! CSV, Parquet, NDJSON, or [`crate::model::TreeTape`]) without branching on format identity or
 //! query language.
@@ -75,6 +75,9 @@ pub enum QueryError {
     SqRuntime(String),
     /// Vectorized planning or execution error.
     Engine(EngineError),
+    /// Navigation (`jsonpath` / `xpath` / `css`) evaluation error.
+    #[cfg(feature = "engine-nav")]
+    Nav(crate::engine::nav::NavError),
     /// Embedded language provider was missing or returned an error.
     Embed(String),
 }
@@ -88,12 +91,34 @@ impl fmt::Display for QueryError {
             #[cfg(feature = "lang-sq")]
             Self::SqRuntime(m) => write!(f, "sq runtime error: {m}"),
             Self::Engine(e) => fmt::Display::fmt(e, f),
+            #[cfg(feature = "engine-nav")]
+            Self::Nav(e) => fmt::Display::fmt(e, f),
             Self::Embed(m) => write!(f, "embed error: {m}"),
         }
     }
 }
 
-impl core::error::Error for QueryError {}
+impl core::error::Error for QueryError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Sql(e) => Some(e),
+            #[cfg(feature = "lang-sq")]
+            Self::Sq(e) => Some(e),
+            Self::Engine(e) => Some(e),
+            #[cfg(feature = "engine-nav")]
+            Self::Nav(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "engine-nav")]
+impl From<crate::engine::nav::NavError> for QueryError {
+    #[inline]
+    fn from(e: crate::engine::nav::NavError) -> Self {
+        Self::Nav(e)
+    }
+}
 
 impl From<SqlError> for QueryError {
     #[inline]
@@ -1254,10 +1279,7 @@ impl EmbedProvider for NavEmbedProvider {
         let (mut results, opts) = (Vec::new(), NavOptions::default());
         let eval_tape =
             |tape: &TreeTape<'_>, out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
-                match eval_plan(tape, &plan, &opts)
-                    .map_err(|e| QueryError::Embed(alloc::format!("{e:?}")))?
-                    .value
-                {
+                match eval_plan(tape, &plan, &opts)?.value {
                     NavValue::NodeSet(ns) => out.extend(
                         ns.into_iter()
                             .filter(|&h| (h as usize) < tape.nodes().len())
@@ -1303,13 +1325,13 @@ impl EmbedProvider for NavEmbedProvider {
 pub struct QueryOptions {
     /// SQL frontend options (`null_missing_columns`, `strict_string_number_cmp`, `max_depth`).
     pub sql: SqlOptions,
-    /// 4-stage optimizer configuration.
+    /// 3-stage optimizer configuration.
     pub optimizer: OptimizerConfig,
     /// Vectorized execution engine configuration (memory limit, spill I/O, hash seed).
     pub engine: EngineConfig,
 }
 
-/// Compiled and 4-stage optimized query plan ready for execution or `--explain` rendering.
+/// Compiled and 3-stage optimized query plan ready for execution or `--explain` rendering.
 #[derive(Debug, Clone)]
 pub struct QueryPlan {
     /// Unoptimized logical plan produced by the frontend.

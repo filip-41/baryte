@@ -330,18 +330,17 @@ pub(crate) const fn escaped_mask(mut slash: u64, prev_odd: &mut u64) -> u64 {
     escaped
 }
 
-/// Pure-GPR 8-byte SWAR string stop check.
+/// Pure-GPR 8-byte SWAR string stop check (Lemire–Hüffner 2025 XOR-sub fusion).
 /// Sets bit 7 of the lowest byte in `w` that is `< 0x20`, `>= 0x80`, `'"'`, or `'\\'`,
 /// and returns `0` iff all 8 bytes are clean printable ASCII string bytes.
 #[inline(always)]
 #[must_use]
 pub(crate) const fn string_stop_bytes_8(w: u64) -> u64 {
-    let lo_or_hi = w | w.wrapping_sub(0x2020_2020_2020_2020);
-    let xq = w ^ 0x2222_2222_2222_2222;
-    let q = xq.wrapping_sub(0x0101_0101_0101_0101) & !xq;
-    let xb = w ^ 0x5C5C_5C5C_5C5C_5C5C;
-    let bs = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb;
-    (lo_or_hi | q | bs) & 0x8080_8080_8080_8080
+    // XORing 0x02 maps [0x00..=0x1F] -> [0x00..=0x1F], 0x22 ('"') -> 0x20, and all other
+    // 7-bit ASCII bytes -> [0x21..=0x7F]. Clean bytes produce zero borrow into higher lanes.
+    let lt32_or_q = (w ^ 0x0202_0202_0202_0202).wrapping_sub(0x2121_2121_2121_2121);
+    let bs = (w ^ 0x5C5C_5C5C_5C5C_5C5C).wrapping_sub(0x0101_0101_0101_0101);
+    (w | lt32_or_q | bs) & 0x8080_8080_8080_8080
 }
 
 #[inline(always)]
@@ -957,6 +956,55 @@ mod tests {
                     )
                 };
                 assert_eq!(res, Utf8Scan::Invalid(expected_ptr));
+            }
+        }
+    }
+
+    #[test]
+    fn string_stop_bytes_8_exhaustive_pairs_all_lanes() {
+        let is_stop = |b: u8| !(0x20..0x80).contains(&b) || b == b'"' || b == b'\\';
+        // Single-byte check at every lane 0..8.
+        for lane in 0..8usize {
+            for b in 0u8..=255 {
+                let mut bytes = [b'a'; 8];
+                bytes[lane] = b;
+                let m = string_stop_bytes_8(u64::from_le_bytes(bytes));
+                let got = if m == 0 {
+                    8
+                } else {
+                    (m.trailing_zeros() >> 3) as usize
+                };
+                let want = if is_stop(b) { lane } else { 8 };
+                assert_eq!(got, want, "lane={lane} b=0x{b:02x} m={m:#018x}");
+            }
+        }
+        // Exhaustive 65,536 adjacent `(prev, cur)` pairs across every lane pair `(lane, lane + 1)`
+        // to verify zero false positives / false negatives from cross-lane borrow propagation.
+        for lane in 0..7usize {
+            for prev in 0u8..=255 {
+                let prev_stop = is_stop(prev);
+                for cur in 0u8..=255 {
+                    let mut bytes = [b'a'; 8];
+                    bytes[lane] = prev;
+                    bytes[lane + 1] = cur;
+                    let m = string_stop_bytes_8(u64::from_le_bytes(bytes));
+                    let got = if m == 0 {
+                        8
+                    } else {
+                        (m.trailing_zeros() >> 3) as usize
+                    };
+                    let want = if prev_stop {
+                        lane
+                    } else if is_stop(cur) {
+                        lane + 1
+                    } else {
+                        8
+                    };
+                    assert_eq!(
+                        got, want,
+                        "lane={lane} prev=0x{prev:02x} cur=0x{cur:02x} m={m:#018x}"
+                    );
+                }
             }
         }
     }
