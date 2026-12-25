@@ -8,9 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod exec;
-#[cfg_attr(not(feature = "lang-jq"), allow(unused_imports, dead_code))]
 mod jq_wire;
-#[cfg(feature = "lang-sq")]
 mod sq_wire;
 
 /// Re-exported zero-DOM `--stream` and fused `fromstream` APIs for source compatibility.
@@ -23,10 +21,7 @@ pub mod stream {
 }
 
 pub use crate::lang::is_format_tag;
-#[cfg(feature = "lang-jq")]
-pub use jq_wire::JqStreamOutcome;
-pub use jq_wire::{JqQueryResult, RegistryEmbedHook, validate_embed_tag};
-#[cfg(feature = "lang-sq")]
+pub use jq_wire::{JqQueryResult, JqStreamOutcome, RegistryEmbedHook, validate_embed_tag};
 pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
 #[cfg(feature = "fmt-json")]
@@ -68,15 +63,12 @@ pub enum QueryError {
     /// SQL lexical, syntax, or semantic compilation error.
     Sql(SqlError),
     /// `sq` lexical, syntax, semantic, or module compilation error.
-    #[cfg(feature = "lang-sq")]
     Sq(crate::lang::sq::SqError),
     /// `sq` runtime evaluation, validation, or update error.
-    #[cfg(feature = "lang-sq")]
     SqRuntime(String),
     /// Vectorized planning or execution error.
     Engine(EngineError),
     /// Navigation (`jsonpath` / `xpath` / `css`) evaluation error.
-    #[cfg(feature = "engine-nav")]
     Nav(crate::engine::nav::NavError),
     /// Embedded language provider was missing or returned an error.
     Embed(String),
@@ -86,12 +78,9 @@ impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sql(e) => fmt::Display::fmt(e, f),
-            #[cfg(feature = "lang-sq")]
             Self::Sq(e) => fmt::Display::fmt(e, f),
-            #[cfg(feature = "lang-sq")]
             Self::SqRuntime(m) => write!(f, "sq runtime error: {m}"),
             Self::Engine(e) => fmt::Display::fmt(e, f),
-            #[cfg(feature = "engine-nav")]
             Self::Nav(e) => fmt::Display::fmt(e, f),
             Self::Embed(m) => write!(f, "embed error: {m}"),
         }
@@ -102,17 +91,14 @@ impl core::error::Error for QueryError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Sql(e) => Some(e),
-            #[cfg(feature = "lang-sq")]
             Self::Sq(e) => Some(e),
             Self::Engine(e) => Some(e),
-            #[cfg(feature = "engine-nav")]
             Self::Nav(e) => Some(e),
             _ => None,
         }
     }
 }
 
-#[cfg(feature = "engine-nav")]
 impl From<crate::engine::nav::NavError> for QueryError {
     #[inline]
     fn from(e: crate::engine::nav::NavError) -> Self {
@@ -706,12 +692,19 @@ impl BatchTableSource {
                 }
             }
             Some(NodeKind::Object) => obj_roots.push(0),
-            _ => {
-                return Self::from_rows(
-                    TableSchema::from_pairs([("value", LogicalType::Variant)]),
-                    &[vec![tape.to_scalar(0)]],
-                );
-            }
+            _ => match tape.to_scalar(0) {
+                ScalarValue::Struct(fields) if !fields.is_empty() => {
+                    return Self::from_object_entries([fields
+                        .into_iter()
+                        .map(|(k, v)| (String::from(k.as_ref()), v))]);
+                }
+                val => {
+                    return Self::from_rows(
+                        TableSchema::from_pairs([("value", val.logical_type())]),
+                        &[vec![val]],
+                    );
+                }
+            },
         }
         let mut key_buf = Vec::new();
         let objects: Vec<_> = obj_roots
@@ -1132,6 +1125,171 @@ impl TableSource for NdjsonTableSource {
     }
 }
 
+/// Apache Arrow IPC [`TableSource`] supporting parallel IPC Files (`ARROW1`) and IPC Streams.
+#[cfg(feature = "fmt-arrow")]
+pub struct ArrowTableSource {
+    backing: ArrowBacking,
+    table_schema: TableSchema,
+}
+
+#[cfg(feature = "fmt-arrow")]
+enum ArrowBacking {
+    File(Arc<dyn crate::host::ReadAt>),
+    Stream(Arc<[OwnedBatch]>),
+}
+
+#[cfg(feature = "fmt-arrow")]
+impl ArrowTableSource {
+    /// Opens an Arrow IPC File or Stream from owned `bytes`.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, EngineError> {
+        Self::from_read_at(Arc::new(crate::host::OwnedReadAt::from_vec(bytes)))
+    }
+
+    /// Opens an Arrow IPC File or Stream from a [`crate::host::ReadAt`] reader.
+    pub fn from_read_at(reader: Arc<dyn crate::host::ReadAt>) -> Result<Self, EngineError> {
+        use crate::formats::arrow as a;
+        let mut magic = [0u8; 6];
+        let is_file = reader.len() >= 6
+            && reader.read_exact_at(0, &mut magic).is_ok()
+            && &magic == a::ARROW_MAGIC;
+        let (schema, backing) = if is_file {
+            let probe = a::ArrowFileSource::new(Arc::clone(&reader), Default::default())
+                .map_err(SourceError::from)?;
+            (probe.arrow_schema().clone(), ArrowBacking::File(reader))
+        } else {
+            let len = usize::try_from(reader.len()).map_err(|_| EngineError::OutOfMemory)?;
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                reader.read_exact_at(0, &mut buf)?;
+            }
+            let (sh, bs) = a::read_arrow_stream(buf.as_slice(), Default::default())
+                .map_err(SourceError::from)?;
+            (sh, ArrowBacking::Stream(Arc::from(bs)))
+        };
+        let table_schema = TableSchema::from_pairs(schema.fields.into_iter().map(|f| {
+            let ty = f.logical_type();
+            (f.name, ty)
+        }));
+        Ok(Self {
+            backing,
+            table_schema,
+        })
+    }
+}
+
+#[cfg(feature = "fmt-arrow")]
+impl TableSource for ArrowTableSource {
+    impl_table_source_meta!(table_schema, |s: &Self| match &s.backing {
+        ArrowBacking::Stream(bs) => Some(bs.iter().map(VectorBatch::len).sum()),
+        ArrowBacking::File(_) => None,
+    });
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        _exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        if cancel.is_cancelled() {
+            return Err(EngineError::Cancelled);
+        }
+        match &self.backing {
+            ArrowBacking::File(r) => {
+                let opts = crate::formats::arrow::ArrowReadOptions {
+                    projection: projection.map(<[usize]>::to_vec),
+                    budget,
+                    ..Default::default()
+                };
+                let src = crate::formats::arrow::ArrowFileSource::new(Arc::clone(r), opts)
+                    .map_err(SourceError::from)?;
+                Ok(wrap_filtered(src, predicates, dynamic_filter))
+            }
+            ArrowBacking::Stream(bs) => {
+                let schema = projected_logical_schema(&self.table_schema, projection)?;
+                Ok(wrap_filtered(
+                    OwnedBatchMorselSource::new(
+                        Arc::clone(bs),
+                        schema,
+                        projection.map(<[usize]>::to_vec),
+                    ),
+                    predicates,
+                    dynamic_filter,
+                ))
+            }
+        }
+    }
+}
+
+/// Spreadsheet (`.xlsx` / `.xlsm` / `.ods`) [`TableSource`] for SQL, `jq`, and `sq` queries.
+#[cfg(feature = "fmt-sheet")]
+pub struct SheetTableSource {
+    inner: BatchTableSource,
+    row_count: usize,
+}
+
+#[cfg(feature = "fmt-sheet")]
+impl SheetTableSource {
+    /// Opens an `.xlsx`/`.xlsm`/`.ods` workbook from `bytes` with optional expected format check.
+    pub fn from_bytes(
+        bytes: &[u8],
+        expected_fmt: Option<crate::model::format::FormatId>,
+        has_header: bool,
+    ) -> Result<Self, EngineError> {
+        use crate::formats::sheet::{SheetFormat, SheetReadOptions, SheetReader};
+        let reader = SheetReader::open(bytes).map_err(SourceError::from)?;
+        if let Some(fmt) = expected_fmt
+            && (fmt == crate::model::format::FormatId::Xlsx)
+                != (reader.format() == SheetFormat::Xlsx)
+        {
+            return Err(EngineError::Source(SourceError::new(
+                fmt.name(),
+                SourceErrorKind::Corrupt,
+                "spreadsheet container mismatch",
+            )));
+        }
+        let (sh, batches) = reader
+            .read_batches(&SheetReadOptions {
+                has_header,
+                ..Default::default()
+            })
+            .map_err(SourceError::from)?;
+        let row_count = batches.iter().map(VectorBatch::len).sum();
+        let schema =
+            TableSchema::from_pairs(sh.columns.into_iter().map(|c| (c.name, c.logical_type)));
+        Ok(Self {
+            inner: BatchTableSource::new(schema, batches),
+            row_count,
+        })
+    }
+}
+
+#[cfg(feature = "fmt-sheet")]
+impl TableSource for SheetTableSource {
+    fn table_schema(&self) -> TableSchema {
+        self.inner.table_schema()
+    }
+    fn row_count_hint(&self) -> Option<usize> {
+        Some(self.row_count)
+    }
+    fn exact_row_count(&self) -> Option<u64> {
+        Some(self.row_count as u64)
+    }
+    fn open_source(
+        &self,
+        projection: Option<&[usize]>,
+        predicates: &[ScanPredicate],
+        dynamic_filter: Option<Arc<DynamicFilterSlot>>,
+        budget: Option<Arc<dyn BudgetAccount>>,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+    ) -> Result<Box<dyn DynMorselSource<'static>>, EngineError> {
+        self.inner
+            .open_source(projection, predicates, dynamic_filter, budget, exec, cancel)
+    }
+}
+
 /// Extension hook allowing cross-language `~lang{...}` embeds (`jsonpath`, `xpath`, `css`,
 /// `jq`, `sq`, `peg`) to register cleanly without coupling `ops::query` to any specific language.
 pub trait EmbedProvider: Send + Sync {
@@ -1163,17 +1321,9 @@ impl fmt::Debug for EmbedRegistry {
 }
 
 static SQL_BUILTIN_EMBED: jq_wire::SqlEmbedProvider = jq_wire::SqlEmbedProvider;
-#[cfg(feature = "lang-jq")]
 static JQ_BUILTIN_EMBED: jq_wire::JqEmbedProvider = jq_wire::JqEmbedProvider;
-#[cfg(feature = "lang-sq")]
 static SQ_BUILTIN_EMBED: sq_wire::SqEmbedProvider = sq_wire::SqEmbedProvider;
-#[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 static PEG_BUILTIN_EMBED: jq_wire::PegEmbedProvider = jq_wire::PegEmbedProvider;
-#[cfg(all(
-    feature = "engine-nav",
-    feature = "lang-nav",
-    any(feature = "fmt-json", feature = "fmt-xml")
-))]
 static NAV_BUILTIN_EMBED: NavEmbedProvider = NavEmbedProvider;
 
 impl EmbedRegistry {
@@ -1224,37 +1374,17 @@ impl EmbedRegistry {
         }
         match key.as_str() {
             "sql" => Some(&SQL_BUILTIN_EMBED),
-            #[cfg(feature = "lang-jq")]
             "jq" => Some(&JQ_BUILTIN_EMBED),
-            #[cfg(feature = "lang-sq")]
             "sq" => Some(&SQ_BUILTIN_EMBED),
-            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
             "peg" => Some(&PEG_BUILTIN_EMBED),
-            #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
-            "jsonpath" => Some(&NAV_BUILTIN_EMBED),
-            #[cfg(all(
-                feature = "engine-nav",
-                feature = "lang-nav",
-                any(feature = "fmt-json", feature = "fmt-xml")
-            ))]
-            "xpath" | "css" => Some(&NAV_BUILTIN_EMBED),
+            "jsonpath" | "xpath" | "css" => Some(&NAV_BUILTIN_EMBED),
             _ => None,
         }
     }
 }
 
-#[cfg(all(
-    feature = "engine-nav",
-    feature = "lang-nav",
-    any(feature = "fmt-json", feature = "fmt-xml")
-))]
 struct NavEmbedProvider;
 
-#[cfg(all(
-    feature = "engine-nav",
-    feature = "lang-nav",
-    any(feature = "fmt-json", feature = "fmt-xml")
-))]
 impl EmbedProvider for NavEmbedProvider {
     fn eval_embed(
         &self,
@@ -1263,6 +1393,20 @@ impl EmbedProvider for NavEmbedProvider {
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
         use crate::engine::nav::{NavOptions, NavValue, eval_plan};
+        use crate::formats::{
+            detect::sniff_bytes,
+            dispatch::{ReadOptions, with_doc_tape},
+        };
+        use crate::model::format::FormatId;
+        enum NavDocErr {
+            Src,
+            Q(QueryError),
+        }
+        impl From<SourceError> for NavDocErr {
+            fn from(_: SourceError) -> Self {
+                Self::Src
+            }
+        }
         let lang_lc = lang.to_ascii_lowercase();
         let is_markup = matches!(lang_lc.as_str(), "xpath" | "css");
         let plan = match lang_lc.as_str() {
@@ -1276,32 +1420,41 @@ impl EmbedProvider for NavEmbedProvider {
             }
         }
         .map_err(|e| QueryError::Embed(alloc::format!("{e}")))?;
-        let (mut results, opts) = (Vec::new(), NavOptions::default());
-        let eval_tape =
-            |tape: &TreeTape<'_>, out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
-                match eval_plan(tape, &plan, &opts)?.value {
-                    NavValue::NodeSet(ns) => out.extend(
-                        ns.into_iter()
-                            .filter(|&h| (h as usize) < tape.nodes().len())
-                            .map(|h| tape.to_scalar(h as usize)),
-                    ),
-                    NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
-                    NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
-                    NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
-                }
-                Ok(())
-            };
+        let (mut results, opts, ro) = (Vec::new(), NavOptions::default(), ReadOptions::default());
         let eval_doc = |bytes: &[u8], out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
-            #[cfg(feature = "fmt-xml")]
-            if is_markup && let Ok((tape, _)) = crate::formats::xml::parse_xml_to_tape(bytes) {
-                return eval_tape(&tape, out);
+            let primary = sniff_bytes(bytes).format.unwrap_or(if is_markup {
+                FormatId::Xml
+            } else {
+                FormatId::Json
+            });
+            let fallback = if is_markup {
+                FormatId::Json
+            } else {
+                FormatId::Xml
+            };
+            for fmt in [primary, fallback] {
+                match with_doc_tape::<(), NavDocErr>(bytes, fmt, &ro, |tape, _| {
+                    match eval_plan(tape, &plan, &opts)
+                        .map_err(|e| NavDocErr::Q(e.into()))?
+                        .value
+                    {
+                        NavValue::NodeSet(ns) => out.extend(
+                            ns.into_iter()
+                                .filter(|&h| (h as usize) < tape.nodes().len())
+                                .map(|h| tape.to_scalar(h as usize)),
+                        ),
+                        NavValue::Boolean(b) => out.push(ScalarValue::Bool(b)),
+                        NavValue::Number(n) => out.push(ScalarValue::Float64(n)),
+                        NavValue::String(s) => out.push(ScalarValue::Utf8(s)),
+                    }
+                    Ok(())
+                }) {
+                    Ok(()) => return Ok(()),
+                    Err(NavDocErr::Q(q)) => return Err(q),
+                    Err(NavDocErr::Src) if fmt != fallback => continue,
+                    Err(NavDocErr::Src) => return Ok(()),
+                }
             }
-            let _ = is_markup;
-            #[cfg(feature = "fmt-json")]
-            if let Ok(tape) = crate::formats::json::build(bytes) {
-                return eval_tape(&tape, out);
-            }
-            let _ = (bytes, out, &eval_tape);
             Ok(())
         };
         if input.is_empty() {

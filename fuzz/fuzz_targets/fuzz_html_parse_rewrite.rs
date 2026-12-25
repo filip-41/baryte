@@ -115,16 +115,16 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // 1. Document parse + write_html + re-parse round-trip.
-    if let Ok(doc) = parse_html_with_options(html, &parse_opts) {
-        if let Ok(serialized) = write_html(&doc.tape, doc.facts.as_ref(), &write_opts) {
-            let reparse_opts = HtmlParseOptions {
-                strict_depth: false,
-                max_nodes: 8_192,
-                ..parse_opts
-            };
-            if let Ok(doc2) = parse_html_with_options(&serialized, &reparse_opts) {
-                let _ = write_html(&doc2.tape, doc2.facts.as_ref(), &write_opts);
-            }
+    if let Ok(doc) = parse_html_with_options(html, &parse_opts)
+        && let Ok(serialized) = write_html(&doc.tape, doc.facts.as_ref(), &write_opts)
+    {
+        let reparse_opts = HtmlParseOptions {
+            strict_depth: false,
+            max_nodes: 8_192,
+            ..parse_opts
+        };
+        if let Ok(doc2) = parse_html_with_options(&serialized, &reparse_opts) {
+            let _ = write_html(&doc2.tape, doc2.facts.as_ref(), &write_opts);
         }
     }
 

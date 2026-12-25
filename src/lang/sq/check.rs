@@ -1081,10 +1081,8 @@ impl<'a> Checker<'a> {
             }
             PatternLit::Struct(inner) => self.expand_pat(inner),
             PatternLit::Peg { source, .. } => {
-                #[cfg(feature = "lang-peg")]
                 crate::lang::peg::compile(source)
                     .map_err(|e| self.err(off, format!("invalid ~peg grammar: {e}")))?;
-                let _ = source;
                 Ok(())
             }
             PatternLit::Glob(_) => Ok(()),

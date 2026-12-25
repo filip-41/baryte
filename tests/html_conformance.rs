@@ -413,7 +413,7 @@ fn html5_malformed_eof_dos_caps_and_linear_scaling() {
 // 2. Integration with `engine::nav` CSS4 & XPath 1.0 over Parsed HTML `TreeTape` + `TreeFacts`
 // ================================================================================================
 
-#[cfg(all(feature = "engine-nav", feature = "lang-nav"))]
+#[cfg(feature = "query-nav")]
 #[test]
 fn html5_tape_queries_with_css4_and_xpath() {
     use stury::engine::nav::{
@@ -1110,7 +1110,7 @@ fn html5_foreign_namespace_scopes_and_container_len_consistency() {
     };
     assert_eq!(div_len(&plain), div_len(&with_svg));
 
-    #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-xml"))]
+    #[cfg(all(feature = "query-nav", feature = "fmt-xml"))]
     {
         use stury::engine::nav::{NavOptions, NavValue, eval_plan};
         use stury::lang::xpath;

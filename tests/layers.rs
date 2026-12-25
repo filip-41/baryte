@@ -422,7 +422,6 @@ struct LayerCtx<'a> {
     top: &'a str,
     allowed: &'a [&'static str],
     cur_fmt: Option<&'a str>,
-    is_engine_vm: bool,
 }
 
 fn check_resolved_path(
@@ -436,16 +435,10 @@ fn check_resolved_path(
         return;
     };
     if is_layer(target) && !ctx.allowed.contains(&target) {
-        // Narrow exception while `engine/vm` retains direct JSON parsing hooks.
-        let allowed_vm_json = ctx.is_engine_vm
-            && target == "formats"
-            && path.get(1).map(String::as_str) == Some("json");
-        if !allowed_vm_json {
-            violations.push(format!(
-                "{}:{line}: {via} from `{}` into `{target}` violates DAG (allowed: {:?})",
-                ctx.rel, ctx.top, ctx.allowed
-            ));
-        }
+        violations.push(format!(
+            "{}:{line}: {via} from `{}` into `{target}` violates DAG (allowed: {:?})",
+            ctx.rel, ctx.top, ctx.allowed
+        ));
     }
     if let Some(from_fmt) = ctx.cur_fmt
         && target == "formats"
@@ -546,7 +539,6 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
             } else {
                 None
             },
-            is_engine_vm: top_layer == "engine" && segs.get(1).map(String::as_str) == Some("vm"),
         };
 
         // 1a. `crate::...` references (arbitrary nested brace trees).
@@ -718,18 +710,27 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
         }
     }
 
-    // 4. Ban downward upper-layer `#[cfg(feature = "engine-*|lang-*|ops-*")]` in layers 1–5.
-    if matches!(top, Some("kern" | "host" | "model" | "io" | "formats")) {
+    // 4. Ban downward/cross-layer feature gates across layers 1–8.
+    let banned_gates: &[&str] = match top {
+        Some("kern" | "host" | "model" | "io" | "formats") => &[
+            "feature = \"query-",
+            "feature = \"engine-",
+            "feature = \"lang-",
+            "feature = \"ops-",
+            "feature = \"cli\"",
+        ],
+        Some("ir" | "engine" | "lang") => {
+            &["feature = \"cli\"", "feature = \"ops-", "feature = \"fmt-"]
+        }
+        _ => &[],
+    };
+    if !banned_gates.is_empty() {
         for (idx, line_str) in raw.lines().enumerate() {
             let trimmed = line_str.trim();
             if trimmed.starts_with("//") {
                 continue;
             }
-            for prefix in [
-                "feature = \"engine-",
-                "feature = \"lang-",
-                "feature = \"ops-",
-            ] {
+            for prefix in banned_gates {
                 if trimmed.contains(prefix) {
                     violations.push(format!(
                         "{rel_str}:{}: forbidden downward feature gate `{prefix}...` in layer `{}`",
@@ -858,8 +859,8 @@ fn layer_checker_catches_all_bypass_vectors() {
         "grouped sibling super, std::os, std alias, println!, newtype static: {v10:?}"
     );
 
-    // Engine -> formats is banned (except narrow engine/vm -> formats::json), and downward feature
-    // gates in layers 1–5 are banned.
+    // Engine -> formats is unconditionally banned (including `engine/vm -> formats::json`), and
+    // downward/cross-layer feature gates across layers 1–8 are banned.
     let mut v11 = Vec::new();
     check_source_file(
         Path::new("engine/pipeline/mod.rs"),
@@ -873,17 +874,32 @@ fn layer_checker_catches_all_bypass_vectors() {
     );
     check_source_file(
         Path::new("formats/json/mod.rs"),
-        "#[cfg(feature = \"ops-query\")]\nfn bad() {}\n",
+        "#[cfg(feature = \"query-core\")]\nfn bad() {}\n",
         &mut v11,
     );
     check_source_file(
         Path::new(r"model\columnar\batch.rs"),
-        "#[cfg(feature = \"engine-vec\")]\nfn bad() {}\n",
+        "#[cfg(feature = \"cli\")]\nfn bad() {}\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new("ir/expr.rs"),
+        "#[cfg(feature = \"cli\")]\nfn bad() {}\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new("engine/vm/jq_exec.rs"),
+        "#[cfg(feature = \"fmt-json\")]\nfn bad() {}\n",
+        &mut v11,
+    );
+    check_source_file(
+        Path::new("lang/sq/mod.rs"),
+        "#[cfg(feature = \"ops-query\")]\nfn bad() {}\n",
         &mut v11,
     );
     assert_eq!(
         v11.len(),
-        3,
-        "engine->formats and downward feature gate checks (including Windows backslash paths): {v11:?}"
+        7,
+        "engine->formats and layer 1-8 downward feature gate checks (including Windows backslash paths): {v11:?}"
     );
 }

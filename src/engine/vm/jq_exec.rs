@@ -10,7 +10,6 @@ use alloc::{vec, vec::Vec};
 use core::fmt;
 
 use crate::engine::EngineError;
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::{RegexCache, RegexScratch};
 use crate::engine::budget::MemoryReservation;
 use crate::host::{CancelToken, Clock};
@@ -416,9 +415,7 @@ pub struct JqSession<'a> {
     globals_reset_gen: u64,
     st: RowState,
     uuid_counter: u64,
-    #[cfg(feature = "engine-peg")]
     regex_cache: RegexCache,
-    #[cfg(feature = "engine-peg")]
     regex_scratch: RegexScratch,
 }
 
@@ -457,9 +454,7 @@ impl<'a> JqSession<'a> {
             globals_reset_gen: 0,
             st: RowState::default(),
             uuid_counter: 0,
-            #[cfg(feature = "engine-peg")]
             regex_cache: RegexCache::default(),
-            #[cfg(feature = "engine-peg")]
             regex_scratch: RegexScratch::new(),
         }
     }
@@ -2187,9 +2182,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
             debug_out: &mut self.hooks.debug_out,
             limits,
             uuid_counter: &mut self.s.uuid_counter,
-            #[cfg(feature = "engine-peg")]
             regex_cache: &mut self.s.regex_cache,
-            #[cfg(feature = "engine-peg")]
             regex_scratch: &mut self.s.regex_scratch,
         };
         let res = eval_native_builtin_id(bid, input, args, self.store, &mut benv);
@@ -3700,7 +3693,6 @@ mod tests {
             ValueHandle::from_i64(1_709_164_800)
         );
 
-        #[cfg(feature = "engine-peg")]
         {
             let make_match_prog = |pat: &str, flags: &str, is_test: bool| {
                 JqProgram::new(

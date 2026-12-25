@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use libfuzzer_sys::fuzz_target;
 use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_scalar,
-    parse_json_strict_to_handle,
 };
 use stury::host::{InlineExecutor, NeverCancel, NoopClock, ThreadPoolExecutor};
 use stury::lang::jq::{JqCompileOptions, compile_jq_with_options};
@@ -75,7 +74,7 @@ fn parse_ndjson_canonical(bytes: &[u8]) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for line in bytes.split(|&b| b == b'\n').filter(|l| !l.is_empty()) {
         let mut store = VmStore::new(line);
-        let h = parse_json_strict_to_handle(line, &mut store).ok()?;
+        let h = QueryEngine::parse_json_strict_to_handle(line, &mut store).ok()?;
         out.push(canonical_scalar(&handle_to_scalar(h, &store)));
     }
     Some(out)
@@ -83,7 +82,7 @@ fn parse_ndjson_canonical(bytes: &[u8]) -> Option<Vec<String>> {
 
 fn check_stream_fromstream_parity(json_bytes: &[u8]) {
     let mut store = VmStore::new(json_bytes);
-    let Ok(in_h) = parse_json_strict_to_handle(json_bytes, &mut store) else {
+    let Ok(in_h) = QueryEngine::parse_json_strict_to_handle(json_bytes, &mut store) else {
         return;
     };
     let expected = handle_to_scalar(in_h, &store);
@@ -155,8 +154,8 @@ fuzz_target!(|data: &[u8]| {
         };
         if let Ok(compiled_hybrid) = compile_jq_with_options(filter, &hybrid_opts) {
             let mut store = VmStore::new(json_bytes);
-            let input =
-                parse_json_strict_to_handle(json_bytes, &mut store).unwrap_or(ValueHandle::NULL);
+            let input = QueryEngine::parse_json_strict_to_handle(json_bytes, &mut store)
+                .unwrap_or(ValueHandle::NULL);
             let cfg = JqRunConfig {
                 max_steps: 2_000,
                 max_mem_bytes: 256 * 1024,

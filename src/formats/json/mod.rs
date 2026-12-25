@@ -53,11 +53,14 @@ mod parallel;
 mod parser;
 mod scan;
 mod skip;
+#[cfg(feature = "__columnar")]
 mod source;
+#[cfg(feature = "__columnar")]
 pub mod stream;
 mod tier;
 pub mod write;
 
+#[cfg(feature = "__columnar")]
 pub use crate::model::columnar::{
     ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
 };
@@ -83,17 +86,21 @@ pub use parser::{
 };
 #[doc(hidden)]
 pub use parser::{build_with_tier, parse_with_tier, validate_with_tier};
+#[cfg(feature = "__columnar")]
 pub use source::{
     NdjsonMorsel, NdjsonReadAtMorsel, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource,
     NdjsonWorkerState,
 };
+#[cfg(feature = "__columnar")]
 pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
 
+#[cfg(feature = "__columnar")]
 crate::model::columnar::impl_format_morsel_source!(
     NdjsonSource<'src>, 'src, NdjsonMorsel, NdjsonWorkerState,
     |s, m, st, o, c| NdjsonSource::next_batch(s, m, st, o, c).map_err(Into::into);
     lt = 'src
 );
+#[cfg(feature = "__columnar")]
 crate::model::columnar::impl_format_morsel_source!(
     NdjsonReadAtSource, 'static, NdjsonReadAtMorsel, NdjsonWorkerState,
     |s, m, st, o, c| NdjsonReadAtSource::next_batch(s, m, st, o, c)

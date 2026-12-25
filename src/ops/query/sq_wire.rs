@@ -10,7 +10,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::RegexCache;
 use crate::engine::vm::{
     DEFAULT_MAX_STEPS, JqEmbedHook, JqRunConfig, JqRuntimeHooks, SqHostHook, ValueHandle, ValueTag,
@@ -18,9 +17,11 @@ use crate::engine::vm::{
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::{
-    CmpMode, FrameBound, FrameExclude, FrameKind, JqEmbedSpec, JqProgram, NullTreatment, Op,
-    SortKey, WindowFrame, WindowOp, WindowSpec,
+    CmpMode, FrameBound, FrameExclude, FrameKind, JqEmbedSpec, NullTreatment, SortKey, WindowFrame,
+    WindowOp, WindowSpec,
 };
+#[cfg(feature = "cst")]
+use crate::ir::{JqProgram, Op};
 use crate::lang::sq::ast::RelPos;
 use crate::lang::sq::update::{
     UpdateFacet, UpdateIntent, UpdatePathStep, validate_and_order_intents,
@@ -957,11 +958,8 @@ struct SqHostBridge<'a> {
     _phantom: core::marker::PhantomData<&'a ()>,
     intents: Vec<UpdateIntent>,
     max_steps: u64,
-    #[cfg(feature = "engine-peg")]
     regex_cache: RegexCache,
-    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
     peg_cache: BTreeMap<String, crate::engine::auto::PegEngine>,
-    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
     peg_scratch: crate::engine::auto::PegScratch,
 }
 
@@ -982,11 +980,8 @@ impl<'a> SqHostBridge<'a> {
             _phantom: core::marker::PhantomData,
             intents: Vec::new(),
             max_steps: max_steps.max(1),
-            #[cfg(feature = "engine-peg")]
             regex_cache: RegexCache::new(32),
-            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
             peg_cache: BTreeMap::new(),
-            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
             peg_scratch: crate::engine::auto::PegScratch::new(),
         }
     }
@@ -1192,7 +1187,6 @@ impl SqHostHook for SqHostBridge<'_> {
         self.max_steps
     }
 
-    #[cfg(feature = "engine-peg")]
     fn regex_cache(&mut self) -> Option<&mut RegexCache> {
         Some(&mut self.regex_cache)
     }
@@ -1255,7 +1249,6 @@ impl SqHostHook for SqHostBridge<'_> {
         true
     }
 
-    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
     fn eval_peg(
         &mut self,
         src: &str,

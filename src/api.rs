@@ -4,12 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 use alloc::string::String;
 use alloc::{borrow::Cow, boxed::Box, vec::Vec};
 use core::fmt;
 
-#[cfg(any(feature = "cst", feature = "ops-diff"))]
+#[cfg(feature = "cst")]
 use crate::formats::dispatch;
 use crate::formats::dispatch::{for_each_doc_tape, make_tree_writer, validate_bytes};
 #[cfg(feature = "__columnar")]
@@ -21,13 +21,13 @@ pub use crate::formats::detect::{CompressionKind, SniffConfidence, SniffResult, 
 pub use crate::formats::dispatch::ReadOptions;
 pub use crate::model::format::{CapFlags, Duplicates, FormatCaps, FormatId, RecordFraming};
 pub use crate::model::write::{FactsPolicy, WriteOptions, WriteReport};
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 pub use crate::ops::diff::{DiffOp, DiffOptions, DiffValue};
 #[cfg(feature = "cst")]
 pub use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, InsertSpec, Position, ValueSpec,
 };
-#[cfg(feature = "ops-query")]
+#[cfg(feature = "query-core")]
 pub use crate::ops::query::QueryEngine;
 
 /// Coarse error classification returned by top-level [`crate`] facade functions.
@@ -182,21 +182,21 @@ err_from! {
         crate::ops::edit::EditError::Limit(_) => ErrorKind::LimitExceeded,
         _ => ErrorKind::Edit,
     };
-    #[cfg(feature = "ops-diff")]
+    #[cfg(feature = "cst")]
     crate::ops::diff::DiffError => |e| if matches!(e, crate::ops::diff::DiffError::DepthExceeded) { ErrorKind::LimitExceeded } else { ErrorKind::Diff };
-    #[cfg(feature = "ops-query")]
+    #[cfg(feature = "query-core")]
     crate::ops::query::QueryError => |_e| ErrorKind::Query;
 }
 
 /// Semantic diff result returned by [`diff`].
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffResult {
     /// Ordered RFC 6902 structural operations transforming `old` into `new`.
     pub ops: Vec<DiffOp>,
 }
 
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 impl DiffResult {
     /// Returns `true` when both documents are semantically equal.
     #[must_use]
@@ -337,13 +337,22 @@ pub fn convert(
         return Ok(out);
     }
 
-    #[cfg(feature = "ops-query")]
+    #[cfg(feature = "query-core")]
     if ff.contains(C::READ_TREE) && tf.contains(C::WRITE_BATCH) {
         use crate::lang::sql::TableSchema;
         use crate::model::columnar::{LogicalType, ScalarValue};
         use crate::ops::query::{BatchTableSource, QueryError, TableSource};
         let mut sources = Vec::new();
-        for_each_doc_tape::<Error>(bytes, from, &ro, |tape, _| {
+        for_each_doc_tape::<Error>(bytes, from, &ro, |tape, fa| {
+            if opts.facts_policy == FactsPolicy::Refuse
+                && !(crate::model::write::present_facts(tape, fa) - tc.native_facts).is_empty()
+            {
+                return Err(Error::msg(
+                    ErrorKind::TypeMismatch,
+                    Some(to),
+                    "conversion would drop semantic facts",
+                ));
+            }
             sources.push(BatchTableSource::from_tree_tape(tape).map_err(QueryError::Engine)?);
             Ok(())
         })?;
@@ -379,10 +388,23 @@ pub fn convert(
                         schema[p] = match (&schema[p], &c.logical_type) {
                             (LogicalType::Null, t) | (t, LogicalType::Null) => t.clone(),
                             (a, b) if a == b => a.clone(),
-                            (LogicalType::Int64 | LogicalType::UInt64, LogicalType::Float64)
-                            | (LogicalType::Float64, LogicalType::Int64 | LogicalType::UInt64) => {
-                                LogicalType::Float64
-                            }
+                            (LogicalType::Int64, LogicalType::UInt64)
+                            | (LogicalType::UInt64, LogicalType::Int64) => LogicalType::Decimal {
+                                precision: 20,
+                                scale: 0,
+                            },
+                            (
+                                LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal { .. },
+                                LogicalType::Float64,
+                            )
+                            | (
+                                LogicalType::Float64,
+                                LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal { .. },
+                            ) => LogicalType::Float64,
                             _ => LogicalType::Variant,
                         };
                         p
@@ -421,6 +443,28 @@ pub fn convert(
                         (LogicalType::Float64, ScalarValue::UInt64(n)) => {
                             ScalarValue::Float64(n as f64)
                         }
+                        (
+                            LogicalType::Decimal {
+                                precision,
+                                scale: 0,
+                            },
+                            ScalarValue::Int64(n),
+                        ) => ScalarValue::Decimal128 {
+                            value: i128::from(n),
+                            precision: *precision,
+                            scale: 0,
+                        },
+                        (
+                            LogicalType::Decimal {
+                                precision,
+                                scale: 0,
+                            },
+                            ScalarValue::UInt64(n),
+                        ) => ScalarValue::Decimal128 {
+                            value: i128::from(n),
+                            precision: *precision,
+                            scale: 0,
+                        },
                         (_, v) => v,
                     };
                 }
@@ -464,7 +508,7 @@ pub fn edit(bytes: &[u8], format: FormatId) -> Result<EditSession, Error> {
 }
 
 /// Computes a semantic structural diff between `old` and `new` in `format`.
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 pub fn diff(
     old: &[u8],
     new: &[u8],
@@ -486,14 +530,13 @@ pub fn diff(
     feature = "fmt-json",
     feature = "fmt-csv",
     feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-cbor",
-    feature = "fmt-msgpack",
+    feature = "fmt-config",
+    feature = "fmt-binary",
     feature = "fmt-parquet",
     feature = "fmt-arrow",
     feature = "fmt-sheet",
-    feature = "ops-diff",
-    feature = "ops-query"
+    feature = "cst",
+    feature = "query-core"
 ))]
 mod tests {
     use super::*;

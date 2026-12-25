@@ -1,11 +1,11 @@
 //! RFC 9485 I-Regexp compiler and linear-time matcher backed by `regex-automata`.
 //!
-//! When `engine-peg` is enabled, delegates to [`crate::engine::auto::regex::CompiledRegex`].
+//! When `query-peg` is enabled, delegates to [`crate::engine::auto::regex::CompiledRegex`].
 //! Otherwise validates/translates RFC 9485 directly onto `regex-automata`'s `PikeVM`.
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "engine-peg")]
+#[cfg(feature = "query-peg")]
 mod impl_mod {
     use alloc::sync::Arc;
 
@@ -60,7 +60,7 @@ mod impl_mod {
     }
 }
 
-#[cfg(not(feature = "engine-peg"))]
+#[cfg(not(feature = "query-peg"))]
 mod impl_mod {
     use alloc::format;
     use alloc::sync::Arc;

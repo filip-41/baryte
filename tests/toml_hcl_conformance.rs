@@ -1,7 +1,7 @@
 //! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and Odin
-//! differential test suite for TOML 1.0/1.1 (`fmt-toml`) and HCL2 (`fmt-hcl`).
+//! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
-#![cfg(all(feature = "std", feature = "fmt-toml", feature = "fmt-hcl"))]
+#![cfg(all(feature = "std", feature = "fmt-config"))]
 
 use stury::formats::hcl::{
     self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst,

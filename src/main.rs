@@ -1,6 +1,8 @@
 //! `stury` command-line binary entry point with zero-alloc `-h`/`--help`/`-V`/`--version`
 //! fast path and Unix `SIGPIPE` handoff.
 
+#![deny(unsafe_code)]
+
 mod cli;
 
 use std::env;

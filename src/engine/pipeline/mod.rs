@@ -24,7 +24,6 @@ mod tests {
     use crate::engine::budget::estimate_batch_untracked_bytes;
     use crate::engine::{BudgetPool, EngineConfig, EngineError};
     use crate::host::CancelToken;
-    #[cfg(feature = "fmt-csv")]
     use crate::host::Executor;
     use crate::host::{InlineExecutor, NeverCancel, NoopClock};
     use crate::ir::{AggOp, BinaryOp, Instr, Op};
@@ -34,13 +33,11 @@ mod tests {
         BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, MorselSource, OwnedBatch, ScalarValue,
         StringView, VectorBatch,
     };
-    #[cfg(feature = "fmt-csv")]
     use crate::model::columnar::{ColumnPredicate, DynamicFilterSlot, PredicateOp, ScanPredicate};
     use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
-    #[cfg(feature = "fmt-csv")]
     use core::any::Any;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -498,7 +495,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fmt-csv")]
     #[test]
     fn dag_custom_artifact_and_csv_dynamic_filter_pushdown() {
         struct CountBuildSink(Arc<DynamicFilterSlot>);

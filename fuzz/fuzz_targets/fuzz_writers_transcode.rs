@@ -465,10 +465,11 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Ok(mut yw) = YamlWriter::with_options(yaml_opts.clone()) {
         let mut out = Vec::new();
-        if yw.write_scalar(&scalar, &mut out).is_ok() && yw.finish(&mut out).is_ok() {
-            if let Ok(src) = SourceBuf::from_utf8(out) {
-                let _ = parse_yaml_cst(src);
-            }
+        if yw.write_scalar(&scalar, &mut out).is_ok()
+            && yw.finish(&mut out).is_ok()
+            && let Ok(src) = SourceBuf::from_utf8(out)
+        {
+            let _ = parse_yaml_cst(src);
         }
     }
     if let Ok(tape) = json::build(payload)
@@ -507,10 +508,11 @@ fuzz_target!(|data: &[u8]| {
     };
     if let Ok(mut xw) = XmlWriter::with_options(xml_opts.clone()) {
         let mut out = Vec::new();
-        if xw.write_scalar(&scalar, &mut out).is_ok() && xw.finish(&mut out).is_ok() {
-            if let Ok(src) = SourceBuf::from_utf8(out) {
-                let _ = parse_xml_cst(src);
-            }
+        if xw.write_scalar(&scalar, &mut out).is_ok()
+            && xw.finish(&mut out).is_ok()
+            && let Ok(src) = SourceBuf::from_utf8(out)
+        {
+            let _ = parse_xml_cst(src);
         }
     }
     if let Ok(src) = SourceBuf::from_utf8(payload.to_vec())

@@ -1,6 +1,9 @@
-//! Zero-bloat `lexopt` command-line argument parser with jq 1.8.2 flag parity and stury options.
+//! Zero-bloat `lexopt` CLI argument parser with jq 1.8.2 flag parity and stury options.
+
+#![forbid(unsafe_code)]
 
 use std::ffi::OsString;
+use std::fmt::Display;
 use std::path::Path;
 
 use lexopt::prelude::*;
@@ -15,71 +18,39 @@ USAGE:
   stury [OPTIONS] [FILTER] [FILE...]
   stury validate|check [OPTIONS] [FILE...]
   stury check --sq [OPTIONS] FILTER [FILE...]
+  stury fmt [OPTIONS] [FILE...]
   stury edit [OPTIONS] [FILTER] [FILE...]
+  stury diff [OPTIONS] OLD NEW
+  stury merge [OPTIONS] BASE OURS THEIRS
   stury help
 
 QUERY LANGUAGES (mutually exclusive; default: sq):
   --sq                         Stury Query language (default)
-  --sq-shadowing-keywords MODE Shadowing policy: warn, disabled, enforce, strict-enforce
-  --jq                         jq 1.8.2 filter language
-  --sql                        Stateless SQL over files/tables
-  --jsonpath                   RFC 9535 JSONPath
-  --xpath                      W3C XPath 1.0
-  --xpath-ns PREFIX=URI        Bind XML namespace prefix for XPath (repeatable)
-  --css                        CSS Selectors Level 4 (with pup display suffixes)
-  --peg                        LPEG grammar parser
+  --sq-shadowing-keywords MODE warn, disabled, enforce, strict-enforce
+  --jq / --sql / --jsonpath / --xpath / --css / --peg
+  --xpath-ns PREFIX=URI        Bind XML namespace prefix (repeatable)
 
-INPUT & FORMAT OPTIONS:
-  --from FORMAT                Input format: json, jsonc, json5, ndjson, json-seq,
-                               csv, tsv, yaml, xml, html, parquet
-  --to FORMAT                  Output format: json, ndjson, json-seq, csv, tsv, raw
+INPUT, OUTPUT & SUBCOMMAND OPTIONS:
+  --from FORMAT                json, jsonc, json5, ndjson, json-seq, csv, tsv, yaml, toml,
+                               hcl, xml, html, ini, dotenv, properties, lua, cbor, msgpack,
+                               parquet, arrow, xlsx, ods
+  --to FORMAT                  Any writable format above or raw
+  --facts-policy MODE          preserve, drop, strict
+  --emit-patch                 Emit RFC 6902 JSON Patch (diff)
+  --key COLS                   Primary key column(s) for diff/merge
+  --strategy MODE              ours, theirs, strict, conflict-markers (merge)
   --with NAME=[FORMAT:]PATH    Register auxiliary table/variable (repeatable)
   --null-missing-columns       Treat missing SQL columns as NULL
-  --delimiter CHAR             Override CSV/TSV delimiter byte
-  --no-header                  Treat first CSV/TSV row as data
-  --ragged                     Allow ragged CSV rows and coerce bad cells to NULL
-  --seq                        RFC 7464 0x1E-framed JSON sequences
-  --stream                     Zero-DOM jq --stream [path, value] mode
-  --stream-errors              Like --stream, emitting [\"error\", path] events
-  -n, --null-input             Do not read input; pass null to filter
-  -R, --raw-input              Read input lines as strings (-R -s reads entire input)
-  -s, --slurp                  Collect all input values into a single array
-
-OUTPUT FORMATTING:
-  -c, --compact-output         Compact single-line JSON output
-  -r, --raw-output             Output top-level strings unquoted
-  -j, --join-output            Like -r without trailing newline
-  --raw-output0                Like -r with NUL terminator (fails if string has NUL)
-  -S, --sort-keys              Sort object keys lexicographically
-  -a, --ascii-output           Escape non-ASCII characters as \\uXXXX
-  -C, --color-output           Force ANSI color output
-  -M, --monochrome-output      Disable ANSI color output
-  --color WHEN                 Color mode: auto, always, never
-  --tab                        Indent with tabs
-  --indent N                   Indent width (-1 for tab, 0..=7 spaces; default 2)
-  --unbuffered                 Flush stdout after every emitted value
-
-FILTER, BINDINGS & EXECUTION:
-  -e, --exit-status            Exit 1 on false/null last output, 4 on zero outputs
-  -f, --from-file FILE         Read filter source from FILE (- for stdin)
-  -L, --library-path DIR       Add jq/sq module search directory (repeatable)
-  --arg NAME VALUE             Bind string variable $NAME and $ARGS.named[NAME]
-  --argjson NAME JSON          Bind JSON value variable $NAME and $ARGS.named[NAME]
-  --rawfile NAME FILE          Bind file contents as string variable $NAME
-  --slurpfile NAME FILE        Bind array of JSON values from FILE as $NAME
-  --args                       Consume remaining positional args as $ARGS.positional strings
-  --jsonargs                   Consume remaining positional args as $ARGS.positional JSON
-  --explain                    Print logical and optimized physical query plan to stderr
-  --explain-analyze            Run query and print physical plan + execution profile to stderr
-  -i, --in-place               Rewrite edited files atomically in place (edit subcommand)
-  --check                      Exit 1 if edit would modify any file, without writing
-  --threads N                  Worker thread count (>= 1; 1 runs inline)
-  --max-depth N                Maximum nesting depth
-  --max-memory N               Maximum memory budget in bytes
-  --max-steps N                Maximum VM/nav execution steps
-  --max-nodes N                Maximum emitted stream events / nodes
-  -h, --help                   Show this help message
-  -V, --version                Show version and detected SIMD ISA tier
+  --delimiter CHAR / --no-header / --ragged
+  --seq / --stream / --stream-errors
+  -n/--null-input, -R/--raw-input, -s/--slurp, -e/--exit-status
+  -c/--compact-output, -r/--raw-output, -j/--join-output, --raw-output0
+  -S/--sort-keys, -a/--ascii-output, -C/--color-output, -M/--monochrome-output
+  --color auto|always|never, --tab, --indent N, --unbuffered
+  -f/--from-file FILE, -L/--library-path DIR, --arg, --argjson, --rawfile, --slurpfile
+  --args, --jsonargs, --explain, --explain-analyze, -i/--in-place, --check
+  --threads N, --max-depth N, --max-memory N, --max-steps N, --max-nodes N
+  -h/--help, -V/--version
 ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,7 +59,27 @@ pub(crate) enum Subcommand {
     Query,
     Validate,
     Edit,
+    Fmt,
+    Diff,
+    Merge,
     Help,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CliFactsPolicy {
+    #[default]
+    Preserve,
+    Drop,
+    Strict,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum MergeStrategyArg {
+    #[default]
+    Strict,
+    Ours,
+    Theirs,
+    ConflictMarkers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,7 +106,6 @@ impl QueryLang {
             Self::Peg => "peg",
         }
     }
-
     pub(crate) const fn default_identity(self) -> Option<&'static str> {
         match self {
             Self::Sq => Some("input"),
@@ -164,13 +154,16 @@ pub(crate) struct CliOptions {
     pub(crate) show_version: bool,
     pub(crate) lang: QueryLang,
     pub(crate) explicit_lang: bool,
-    #[cfg(feature = "lang-sq")]
     pub(crate) sq_shadowing: stury::lang::sq::ShadowingPolicy,
     pub(crate) filter: Option<String>,
     pub(crate) filter_file: Option<String>,
     pub(crate) files: Vec<String>,
     pub(crate) from: Option<FormatId>,
     pub(crate) to: Option<OutputFormat>,
+    pub(crate) facts_policy: CliFactsPolicy,
+    pub(crate) emit_patch: bool,
+    pub(crate) keys: Vec<String>,
+    pub(crate) merge_strategy: MergeStrategyArg,
     pub(crate) compact: bool,
     pub(crate) explicit_indent: Option<i8>,
     pub(crate) tab: bool,
@@ -210,125 +203,32 @@ pub(crate) struct CliOptions {
     pub(crate) max_nodes: Option<usize>,
 }
 
-fn next_str_val(parser: &mut lexopt::Parser, flag: &str) -> Result<String, CliError> {
-    let os = parser
-        .value()
-        .map_err(|e| CliError::usage(format!("stury: {flag}: {e}")))?;
-    os_to_string(os, flag)
+fn uerr(m: impl Display) -> CliError {
+    CliError::usage(format!("stury: {m}"))
 }
 
-fn os_to_string(os: OsString, ctx: &str) -> Result<String, CliError> {
+fn os_str(os: OsString, ctx: &str) -> Result<String, CliError> {
     os.into_string()
-        .map_err(|_| CliError::usage(format!("stury: {ctx}: invalid UTF-8 argument")))
+        .map_err(|_| uerr(format!("{ctx}: invalid UTF-8 argument")))
 }
 
-fn parse_pos_int<T>(parser: &mut lexopt::Parser, flag: &str) -> Result<T, CliError>
-where
-    T: core::str::FromStr + PartialEq + From<u8>,
-{
-    let raw = next_str_val(parser, flag)?;
-    let v: T = raw.parse().map_err(|_| {
-        CliError::usage(format!(
-            "stury: {flag}: expected positive integer, got '{raw}'"
-        ))
-    })?;
+fn next_val(p: &mut lexopt::Parser, flag: &str) -> Result<String, CliError> {
+    let os = p.value().map_err(|e| uerr(format!("{flag}: {e}")))?;
+    os_str(os, flag)
+}
+
+fn parse_pos<T: core::str::FromStr + PartialEq + From<u8>>(
+    p: &mut lexopt::Parser,
+    flag: &str,
+) -> Result<T, CliError> {
+    let raw = next_val(p, flag)?;
+    let v: T = raw
+        .parse()
+        .map_err(|_| uerr(format!("{flag}: expected positive integer, got '{raw}'")))?;
     if v == T::from(0) {
-        return Err(CliError::usage(format!(
-            "stury: {flag}: must be >= 1, got 0"
-        )));
+        return Err(uerr(format!("{flag}: must be >= 1, got 0")));
     }
     Ok(v)
-}
-
-fn drain_positional_args(
-    parser: &mut lexopt::Parser,
-    mode: ArgsMode,
-    opts: &mut CliOptions,
-) -> Result<(), CliError> {
-    let flag = if mode == ArgsMode::Json {
-        "--jsonargs"
-    } else {
-        "--args"
-    };
-    let dst = match mode {
-        ArgsMode::Strings => &mut opts.positional_args,
-        ArgsMode::Json => &mut opts.positional_jsonargs,
-        ArgsMode::None => return Ok(()),
-    };
-    if let Ok(raw) = parser.raw_args() {
-        for item in raw {
-            dst.push(os_to_string(item, flag)?);
-        }
-    }
-    Ok(())
-}
-
-fn parse_with_spec(raw: &str) -> Result<WithSpec, CliError> {
-    let (name, rest) = raw.split_once('=').ok_or_else(|| {
-        CliError::usage(format!(
-            "stury: --with expects NAME=[FORMAT:]PATH, got '{raw}'"
-        ))
-    })?;
-    if name.is_empty() {
-        return Err(CliError::usage("stury: --with table name cannot be empty"));
-    }
-    if rest.is_empty() {
-        return Err(CliError::usage("stury: --with path cannot be empty"));
-    }
-    let (format, path) = if let Some((prefix, tail)) = rest.split_once(':')
-        && !prefix.is_empty()
-        && !tail.is_empty()
-        && prefix.len() > 1
-        && let Some(fmt) = FormatId::from_name(prefix)
-    {
-        (Some(fmt), tail)
-    } else {
-        (None, rest)
-    };
-    Ok(WithSpec {
-        name: String::from(name),
-        format,
-        path: String::from(path),
-    })
-}
-
-fn parse_output_format(raw: &str) -> Result<OutputFormat, CliError> {
-    if raw.eq_ignore_ascii_case("raw") {
-        return Ok(OutputFormat::Raw);
-    }
-    let fmt = FormatId::from_name(raw)
-        .ok_or_else(|| CliError::usage(format!("stury: unknown --to format '{raw}'")))?;
-    let caps = fmt.caps();
-    if !caps.flags.contains(CapFlags::WRITE_TREE) && !caps.flags.contains(CapFlags::WRITE_BATCH) {
-        return Err(CliError::usage(format!(
-            "stury: output format '--to {raw}' is not yet supported (supported: json, ndjson, json-seq, csv, tsv, raw)"
-        )));
-    }
-    Ok(OutputFormat::Format(fmt))
-}
-
-fn parse_input_format(raw: &str) -> Result<FormatId, CliError> {
-    let fmt = FormatId::from_name(raw)
-        .ok_or_else(|| CliError::usage(format!("stury: unknown --from format '{raw}'")))?;
-    if !matches!(
-        fmt,
-        FormatId::Json
-            | FormatId::Jsonc
-            | FormatId::Json5
-            | FormatId::Ndjson
-            | FormatId::Rfc7464
-            | FormatId::Csv
-            | FormatId::Tsv
-            | FormatId::Yaml
-            | FormatId::Xml
-            | FormatId::Html
-            | FormatId::Parquet
-    ) {
-        return Err(CliError::usage(format!(
-            "stury: input format '--from {raw}' is not supported yet"
-        )));
-    }
-    Ok(fmt)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -338,332 +238,374 @@ enum ArgsMode {
     Json,
 }
 
+fn drain_pos(p: &mut lexopt::Parser, mode: ArgsMode, o: &mut CliOptions) -> Result<(), CliError> {
+    let (flag, dst) = match mode {
+        ArgsMode::Strings => ("--args", &mut o.positional_args),
+        ArgsMode::Json => ("--jsonargs", &mut o.positional_jsonargs),
+        ArgsMode::None => return Ok(()),
+    };
+    if let Ok(raw) = p.raw_args() {
+        for item in raw {
+            dst.push(os_str(item, flag)?);
+        }
+    }
+    Ok(())
+}
+
+fn parse_with(raw: &str) -> Result<WithSpec, CliError> {
+    let (name, rest) = raw
+        .split_once('=')
+        .ok_or_else(|| uerr(format!("--with expects NAME=[FORMAT:]PATH, got '{raw}'")))?;
+    if name.is_empty() || rest.is_empty() {
+        return Err(uerr("--with name and path cannot be empty"));
+    }
+    let (format, path) = if let Some((pfx, tail)) = rest.split_once(':')
+        && pfx.len() > 1
+        && !tail.is_empty()
+        && let Some(f) = FormatId::from_name(pfx)
+    {
+        (Some(f), tail)
+    } else {
+        (None, rest)
+    };
+    Ok(WithSpec {
+        name: name.into(),
+        format,
+        path: path.into(),
+    })
+}
+
+fn parse_fmt(raw: &str, flag: &str, caps: CapFlags) -> Result<FormatId, CliError> {
+    let f =
+        FormatId::from_name(raw).ok_or_else(|| uerr(format!("unknown {flag} format '{raw}'")))?;
+    if !f.caps().flags.intersects(caps) {
+        return Err(uerr(format!("format '{flag} {raw}' is not supported")));
+    }
+    Ok(f)
+}
+
 pub(crate) fn parse_args() -> Result<CliOptions, CliError> {
     parse_args_from(lexopt::Parser::from_env())
 }
 
-pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, CliError> {
-    let mut opts = CliOptions::default();
-    let mut seen_any_positional = false;
-    let mut args_mode = ArgsMode::None;
-
-    let set_lang = |opts: &mut CliOptions, lang: QueryLang| -> Result<(), CliError> {
-        if opts.explicit_lang && opts.lang != lang {
-            return Err(CliError::usage(format!(
-                "stury: conflicting query language flags (--{} and --{})",
-                opts.lang.name(),
-                lang.name()
-            )));
+pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliError> {
+    let mut o = CliOptions::default();
+    let mut seen_pos = false;
+    let mut amode = ArgsMode::None;
+    let set_lang = |o: &mut CliOptions, l: QueryLang| -> Result<(), CliError> {
+        if o.explicit_lang && o.lang != l {
+            let msg = format!(
+                "conflicting query language flags (--{} and --{})",
+                o.lang.name(),
+                l.name()
+            );
+            return Err(uerr(msg));
         }
-        opts.lang = lang;
-        opts.explicit_lang = true;
+        o.lang = l;
+        o.explicit_lang = true;
         Ok(())
     };
 
-    while let Some(arg) = parser
-        .next()
-        .map_err(|e| CliError::usage(format!("stury: {e}")))?
-    {
+    while let Some(arg) = p.next().map_err(uerr)? {
         match arg {
             Short('h') | Long("help") => {
-                opts.subcommand = Subcommand::Help;
-                return Ok(opts);
+                o.subcommand = Subcommand::Help;
+                return Ok(o);
             }
             Short('V') | Long("version") => {
-                opts.show_version = true;
-                return Ok(opts);
+                o.show_version = true;
+                return Ok(o);
             }
-            Long("sq") => set_lang(&mut opts, QueryLang::Sq)?,
+            Long("sq") => set_lang(&mut o, QueryLang::Sq)?,
+            Long("jq") => set_lang(&mut o, QueryLang::Jq)?,
+            Long("sql") => set_lang(&mut o, QueryLang::Sql)?,
+            Long("jsonpath") => set_lang(&mut o, QueryLang::JsonPath)?,
+            Long("xpath") => set_lang(&mut o, QueryLang::XPath)?,
+            Long("css") => set_lang(&mut o, QueryLang::Css)?,
+            Long("peg") => set_lang(&mut o, QueryLang::Peg)?,
             Long("sq-shadowing-keywords") => {
-                set_lang(&mut opts, QueryLang::Sq)?;
-                let v = next_str_val(&mut parser, "--sq-shadowing-keywords")?;
+                set_lang(&mut o, QueryLang::Sq)?;
+                let v = next_val(&mut p, "--sq-shadowing-keywords")?;
                 match v.to_ascii_lowercase().as_str() {
-                    "warn" => {
-                        #[cfg(feature = "lang-sq")]
-                        {
-                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Warn;
-                        }
-                    }
-                    "disabled" => {
-                        #[cfg(feature = "lang-sq")]
-                        {
-                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Disabled;
-                        }
-                    }
-                    "enforce" => {
-                        #[cfg(feature = "lang-sq")]
-                        {
-                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::Enforce;
-                        }
-                    }
+                    "warn" => o.sq_shadowing = stury::lang::sq::ShadowingPolicy::Warn,
+                    "disabled" => o.sq_shadowing = stury::lang::sq::ShadowingPolicy::Disabled,
+                    "enforce" => o.sq_shadowing = stury::lang::sq::ShadowingPolicy::Enforce,
                     "strict-enforce" | "strict_enforce" => {
-                        #[cfg(feature = "lang-sq")]
-                        {
-                            opts.sq_shadowing = stury::lang::sq::ShadowingPolicy::StrictEnforce;
-                        }
+                        o.sq_shadowing = stury::lang::sq::ShadowingPolicy::StrictEnforce;
                     }
-                    _ => {
-                        return Err(CliError::usage(format!(
-                            "stury: --sq-shadowing-keywords: expected warn, disabled, enforce, or strict-enforce, got '{v}'"
-                        )));
-                    }
+                    _ => return Err(uerr(format!("--sq-shadowing-keywords: invalid '{v}'"))),
                 }
             }
-            Long("jq") => set_lang(&mut opts, QueryLang::Jq)?,
-            Long("sql") => set_lang(&mut opts, QueryLang::Sql)?,
-            Long("jsonpath") => set_lang(&mut opts, QueryLang::JsonPath)?,
-            Long("xpath") => set_lang(&mut opts, QueryLang::XPath)?,
             Long("xpath-ns") => {
-                let raw = next_str_val(&mut parser, "--xpath-ns")?;
-                let (pfx, uri) = raw.split_once('=').ok_or_else(|| {
-                    CliError::usage(format!("stury: --xpath-ns expects PREFIX=URI, got '{raw}'"))
-                })?;
-                opts.xpath_ns.push((String::from(pfx), String::from(uri)));
+                let raw = next_val(&mut p, "--xpath-ns")?;
+                let (pfx, uri) = raw
+                    .split_once('=')
+                    .ok_or_else(|| uerr(format!("--xpath-ns expects PREFIX=URI, got '{raw}'")))?;
+                o.xpath_ns.push((pfx.into(), uri.into()));
             }
-            Long("css") => set_lang(&mut opts, QueryLang::Css)?,
-            Long("peg") => set_lang(&mut opts, QueryLang::Peg)?,
             Short('c') | Long("compact-output") => {
-                opts.compact = true;
-                opts.tab = false;
-                opts.explicit_indent = None;
+                o.compact = true;
+                o.tab = false;
+                o.explicit_indent = None;
             }
-            Short('r') | Long("raw-output") => opts.raw_output = true,
+            Short('r') | Long("raw-output") => o.raw_output = true,
             Short('j') | Long("join-output") => {
-                opts.raw_output = true;
-                opts.join_output = true;
+                o.raw_output = true;
+                o.join_output = true;
             }
             Long("raw-output0") => {
-                opts.raw_output = true;
-                opts.join_output = true;
-                opts.raw_output0 = true;
+                o.raw_output = true;
+                o.join_output = true;
+                o.raw_output0 = true;
             }
-            Short('S') | Long("sort-keys") => opts.sort_keys = true,
-            Short('a') | Long("ascii-output") => opts.ascii_output = true,
-            Short('C') | Long("color-output") => opts.color = ColorMode::Always,
-            Short('M') | Long("monochrome-output") => opts.color = ColorMode::Never,
+            Short('S') | Long("sort-keys") => o.sort_keys = true,
+            Short('a') | Long("ascii-output") => o.ascii_output = true,
+            Short('C') | Long("color-output") => o.color = ColorMode::Always,
+            Short('M') | Long("monochrome-output") => o.color = ColorMode::Never,
             Long("color") => {
-                let v = next_str_val(&mut parser, "--color")?;
-                opts.color = match v.to_ascii_lowercase().as_str() {
+                let v = next_val(&mut p, "--color")?;
+                o.color = match v.to_ascii_lowercase().as_str() {
                     "auto" => ColorMode::Auto,
                     "always" | "true" | "1" => ColorMode::Always,
                     "never" | "false" | "0" => ColorMode::Never,
                     _ => {
-                        return Err(CliError::usage(format!(
-                            "stury: --color: expected auto, always, or never, got '{v}'"
+                        return Err(uerr(format!(
+                            "--color: expected auto, always, or never, got '{v}'"
                         )));
                     }
                 };
             }
             Long("tab") => {
-                opts.tab = true;
-                opts.compact = false;
-                opts.explicit_indent = Some(-1);
+                o.tab = true;
+                o.compact = false;
+                o.explicit_indent = Some(-1);
             }
             Long("indent") => {
-                let raw = next_str_val(&mut parser, "--indent")?;
-                let n: i8 = raw.parse().map_err(|_| {
-                    CliError::usage(format!(
-                        "stury: --indent: expected integer in -1..=7, got '{raw}'"
-                    ))
-                })?;
-                if !(-1..=7).contains(&n) {
-                    return Err(CliError::usage(format!(
-                        "stury: --indent: must be between -1 and 7, got {n}"
-                    )));
-                }
-                opts.compact = false;
-                opts.tab = n == -1;
-                opts.explicit_indent = Some(n);
+                let raw = next_val(&mut p, "--indent")?;
+                let n: i8 = raw
+                    .parse()
+                    .ok()
+                    .filter(|n| (-1..=7).contains(n))
+                    .ok_or_else(|| {
+                        uerr(format!("--indent: must be between -1 and 7, got '{raw}'"))
+                    })?;
+                o.compact = false;
+                o.tab = n == -1;
+                o.explicit_indent = Some(n);
             }
-            Long("unbuffered") => opts.unbuffered = true,
-            Short('n') | Long("null-input") => opts.null_input = true,
-            Short('R') | Long("raw-input") => opts.raw_input = true,
-            Short('s') | Long("slurp") => opts.slurp = true,
-            Short('e') | Long("exit-status") => opts.exit_status = true,
-            Short('f') | Long("from-file") => {
-                opts.filter_file = Some(next_str_val(&mut parser, "-f")?);
-            }
-            Short('L') | Long("library-path") => {
-                opts.lib_paths.push(next_str_val(&mut parser, "-L")?);
-            }
+            Long("unbuffered") => o.unbuffered = true,
+            Short('n') | Long("null-input") => o.null_input = true,
+            Short('R') | Long("raw-input") => o.raw_input = true,
+            Short('s') | Long("slurp") => o.slurp = true,
+            Short('e') | Long("exit-status") => o.exit_status = true,
+            Short('f') | Long("from-file") => o.filter_file = Some(next_val(&mut p, "-f")?),
+            Short('L') | Long("library-path") => o.lib_paths.push(next_val(&mut p, "-L")?),
             Long(f @ ("arg" | "argjson" | "rawfile" | "slurpfile")) => {
-                let (flag, ctor): (&'static str, fn(String, String) -> ArgBinding) = match f {
+                let (fl, ctor): (&str, fn(String, String) -> ArgBinding) = match f {
                     "arg" => ("--arg", ArgBinding::Str),
                     "argjson" => ("--argjson", ArgBinding::Json),
                     "rawfile" => ("--rawfile", ArgBinding::RawFile),
                     _ => ("--slurpfile", ArgBinding::SlurpFile),
                 };
-                let k = next_str_val(&mut parser, flag)?;
-                let v = next_str_val(&mut parser, flag)?;
-                opts.bindings.push(ctor(k, v));
+                o.bindings
+                    .push(ctor(next_val(&mut p, fl)?, next_val(&mut p, fl)?));
             }
             Long(f @ ("args" | "jsonargs")) => {
-                opts.args_mode_used = true;
-                args_mode = if f == "jsonargs" {
+                o.args_mode_used = true;
+                amode = if f == "jsonargs" {
                     ArgsMode::Json
                 } else {
                     ArgsMode::Strings
                 };
-                if opts.filter.is_some() || opts.filter_file.is_some() {
-                    drain_positional_args(&mut parser, args_mode, &mut opts)?;
+                if o.filter.is_some() || o.filter_file.is_some() {
+                    drain_pos(&mut p, amode, &mut o)?;
                     break;
                 }
             }
-            Long("seq") => opts.seq = true,
-            Long("stream") => opts.stream = true,
+            Long("seq") => o.seq = true,
+            Long("stream") => o.stream = true,
             Long("stream-errors") => {
-                opts.stream = true;
-                opts.stream_errors = true;
+                o.stream = true;
+                o.stream_errors = true;
             }
             Long("from") => {
-                opts.from = Some(parse_input_format(&next_str_val(&mut parser, "--from")?)?)
+                let raw = next_val(&mut p, "--from")?;
+                o.from = Some(parse_fmt(
+                    &raw,
+                    "--from",
+                    CapFlags::READ_TREE | CapFlags::READ_TABLE,
+                )?);
             }
-            Long("to") => opts.to = Some(parse_output_format(&next_str_val(&mut parser, "--to")?)?),
+            Long("to") => {
+                let raw = next_val(&mut p, "--to")?;
+                o.to = Some(if raw.eq_ignore_ascii_case("raw") {
+                    OutputFormat::Raw
+                } else {
+                    let f = parse_fmt(&raw, "--to", CapFlags::WRITE_TREE | CapFlags::WRITE_BATCH)?;
+                    OutputFormat::Format(f)
+                });
+            }
+            Long("facts-policy") => {
+                let v = next_val(&mut p, "--facts-policy")?;
+                o.facts_policy = match v.to_ascii_lowercase().as_str() {
+                    "preserve" => CliFactsPolicy::Preserve,
+                    "drop" => CliFactsPolicy::Drop,
+                    "strict" => CliFactsPolicy::Strict,
+                    _ => return Err(uerr(format!("--facts-policy: invalid '{v}'"))),
+                };
+            }
+            Long("emit-patch") => o.emit_patch = true,
+            Long("key") => {
+                let raw = next_val(&mut p, "--key")?;
+                let cols: Vec<String> = raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+                if cols.is_empty() {
+                    return Err(uerr("--key expects non-empty column name(s)"));
+                }
+                o.keys.extend(cols);
+            }
+            Long("strategy") => {
+                let v = next_val(&mut p, "--strategy")?;
+                o.merge_strategy = match v.to_ascii_lowercase().as_str() {
+                    "ours" => MergeStrategyArg::Ours,
+                    "theirs" => MergeStrategyArg::Theirs,
+                    "strict" | "fail" => MergeStrategyArg::Strict,
+                    "conflict-markers" | "markers" => MergeStrategyArg::ConflictMarkers,
+                    _ => return Err(uerr(format!("--strategy: invalid '{v}'"))),
+                };
+            }
             Long("with") => {
-                let spec = parse_with_spec(&next_str_val(&mut parser, "--with")?)?;
-                if opts
-                    .with_tables
+                let spec = parse_with(&next_val(&mut p, "--with")?)?;
+                if o.with_tables
                     .iter()
                     .any(|w| w.name.eq_ignore_ascii_case(&spec.name))
                 {
-                    return Err(CliError::usage(format!(
-                        "stury: duplicate --with table name '{}'",
-                        spec.name
-                    )));
+                    return Err(uerr(format!("duplicate --with table name '{}'", spec.name)));
                 }
-                opts.with_tables.push(spec);
+                o.with_tables.push(spec);
             }
-            Long("null-missing-columns") => opts.null_missing_columns = true,
-            Long("explain") => opts.explain = true,
-            Long("explain-analyze") => opts.explain_analyze = true,
-            Short('i') | Long("in-place") => opts.in_place = true,
-            Long("check") => opts.check = true,
+            Long("null-missing-columns") => o.null_missing_columns = true,
+            Long("explain") => o.explain = true,
+            Long("explain-analyze") => o.explain_analyze = true,
+            Short('i') | Long("in-place") => o.in_place = true,
+            Long("check") => o.check = true,
             Long("delimiter") => {
-                let raw = next_str_val(&mut parser, "--delimiter")?;
-                opts.delimiter = Some(match raw.as_str() {
+                let raw = next_val(&mut p, "--delimiter")?;
+                o.delimiter = Some(match raw.as_str() {
                     "\\t" | "tab" => b'\t',
                     _ if raw.len() == 1 => raw.as_bytes()[0],
                     _ => {
-                        return Err(CliError::usage(format!(
-                            "stury: --delimiter: expected single ASCII byte, got '{raw}'"
+                        return Err(uerr(format!(
+                            "--delimiter: expected single ASCII byte, got '{raw}'"
                         )));
                     }
                 });
             }
-            Long("no-header") => opts.no_header = true,
-            Long("ragged") => opts.ragged = true,
-            Long("threads") => opts.threads = Some(parse_pos_int(&mut parser, "--threads")?),
-            Long("max-depth") => opts.max_depth = Some(parse_pos_int(&mut parser, "--max-depth")?),
-            Long("max-memory") => {
-                opts.max_memory = Some(parse_pos_int(&mut parser, "--max-memory")?)
-            }
-            Long("max-steps") => opts.max_steps = Some(parse_pos_int(&mut parser, "--max-steps")?),
-            Long("max-nodes") => opts.max_nodes = Some(parse_pos_int(&mut parser, "--max-nodes")?),
-            Long(legacy @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
-                return Err(CliError::usage(format!(
-                    "stury: unsupported legacy flag '--{legacy}'"
-                )));
+            Long("no-header") => o.no_header = true,
+            Long("ragged") => o.ragged = true,
+            Long("threads") => o.threads = Some(parse_pos(&mut p, "--threads")?),
+            Long("max-depth") => o.max_depth = Some(parse_pos(&mut p, "--max-depth")?),
+            Long("max-memory") => o.max_memory = Some(parse_pos(&mut p, "--max-memory")?),
+            Long("max-steps") => o.max_steps = Some(parse_pos(&mut p, "--max-steps")?),
+            Long("max-nodes") => o.max_nodes = Some(parse_pos(&mut p, "--max-nodes")?),
+            Long(l @ ("argfile" | "run-tests" | "debug-dump-disasm" | "debug-trace")) => {
+                return Err(uerr(format!("unsupported legacy flag '--{l}'")));
             }
             Value(val) => {
-                let s = os_to_string(val, "argument")?;
-                if !seen_any_positional
-                    && opts.filter_file.is_none()
-                    && !opts.explicit_lang
-                    && opts.filter.is_none()
-                    && args_mode == ArgsMode::None
+                let s = os_str(val, "argument")?;
+                if !seen_pos
+                    && o.filter_file.is_none()
+                    && !o.explicit_lang
+                    && o.filter.is_none()
+                    && amode == ArgsMode::None
                 {
-                    match s.as_str() {
-                        "validate" | "check" => {
-                            opts.subcommand = Subcommand::Validate;
-                            seen_any_positional = true;
-                            continue;
-                        }
-                        "edit" => {
-                            opts.subcommand = Subcommand::Edit;
-                            seen_any_positional = true;
-                            continue;
-                        }
+                    let sub = match s.as_str() {
+                        "validate" | "check" => Some(Subcommand::Validate),
+                        "edit" => Some(Subcommand::Edit),
+                        "fmt" => Some(Subcommand::Fmt),
+                        "diff" => Some(Subcommand::Diff),
+                        "merge" => Some(Subcommand::Merge),
                         "help" => {
-                            opts.subcommand = Subcommand::Help;
-                            return Ok(opts);
+                            o.subcommand = Subcommand::Help;
+                            return Ok(o);
                         }
-                        _ => {}
+                        _ => None,
+                    };
+                    if let Some(sc) = sub {
+                        o.subcommand = sc;
+                        seen_pos = true;
+                        continue;
                     }
                 }
-                seen_any_positional = true;
-                match opts.subcommand {
-                    Subcommand::Validate => opts.files.push(s),
+                seen_pos = true;
+                match o.subcommand {
+                    Subcommand::Validate
+                    | Subcommand::Fmt
+                    | Subcommand::Diff
+                    | Subcommand::Merge => {
+                        o.files.push(s);
+                    }
                     Subcommand::Query | Subcommand::Edit => {
-                        if opts.filter.is_none() && opts.filter_file.is_none() {
-                            opts.filter = Some(s);
-                            if args_mode != ArgsMode::None {
-                                drain_positional_args(&mut parser, args_mode, &mut opts)?;
+                        if o.filter.is_none() && o.filter_file.is_none() {
+                            o.filter = Some(s);
+                            if amode != ArgsMode::None {
+                                drain_pos(&mut p, amode, &mut o)?;
                                 break;
                             }
                         } else {
-                            match args_mode {
-                                ArgsMode::Strings => opts.positional_args.push(s),
-                                ArgsMode::Json => opts.positional_jsonargs.push(s),
-                                ArgsMode::None => opts.files.push(s),
+                            match amode {
+                                ArgsMode::Strings => o.positional_args.push(s),
+                                ArgsMode::Json => o.positional_jsonargs.push(s),
+                                ArgsMode::None => o.files.push(s),
                             }
                         }
                     }
                     Subcommand::Help => {}
                 }
             }
-            other => {
-                return Err(CliError::usage(format!("stury: {}", other.unexpected())));
-            }
+            other => return Err(uerr(other.unexpected())),
         }
     }
 
-    // Auto-select language from `-f` file extension when no explicit mode flag was given.
-    if !opts.explicit_lang
-        && let Some(ref fpath) = opts.filter_file
-        && let Some(ext) = Path::new(fpath).extension().and_then(|e| e.to_str())
+    if !o.explicit_lang
+        && let Some(ref fp) = o.filter_file
+        && let Some(ext) = Path::new(fp).extension().and_then(|e| e.to_str())
     {
         match ext.to_ascii_lowercase().as_str() {
-            "sq" => opts.lang = QueryLang::Sq,
-            "jq" => opts.lang = QueryLang::Jq,
-            "sql" => opts.lang = QueryLang::Sql,
-            "peg" => opts.lang = QueryLang::Peg,
+            "sq" => o.lang = QueryLang::Sq,
+            "jq" => o.lang = QueryLang::Jq,
+            "sql" => o.lang = QueryLang::Sql,
+            "peg" => o.lang = QueryLang::Peg,
             _ => {}
         }
     }
-
-    // Allow `stury check '<expr>' --sq [file...]` where `--sq` follows the filter expression.
-    if opts.subcommand == Subcommand::Validate
-        && opts.explicit_lang
-        && opts.lang == QueryLang::Sq
-        && opts.filter.is_none()
-        && opts.filter_file.is_none()
-        && !opts.files.is_empty()
+    if o.subcommand == Subcommand::Validate
+        && o.explicit_lang
+        && o.lang == QueryLang::Sq
+        && o.filter.is_none()
+        && o.filter_file.is_none()
+        && !o.files.is_empty()
     {
-        opts.filter = Some(opts.files.remove(0));
+        o.filter = Some(o.files.remove(0));
     }
-
-    // Validate option combinations.
-    if opts.in_place && opts.check {
-        return Err(CliError::usage(
-            "stury: --in-place and --check cannot be combined",
-        ));
+    if o.in_place && o.check {
+        return Err(uerr("--in-place and --check cannot be combined"));
     }
-    if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = opts.to
-        && (opts.tab || opts.explicit_indent.is_some_and(|n| n > 0))
+    if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
+        && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))
     {
-        return Err(CliError::usage(format!(
-            "stury: --to {} cannot be combined with --tab or --indent > 0",
+        return Err(uerr(format!(
+            "--to {} cannot be combined with --tab or --indent > 0",
             fmt.name()
         )));
     }
-    if opts.seq {
-        if opts.from.is_none() {
-            opts.from = Some(FormatId::Rfc7464);
-        }
-        if opts.to.is_none() {
-            opts.to = Some(OutputFormat::Format(FormatId::Rfc7464));
-        }
+    if o.seq {
+        o.from.get_or_insert(FormatId::Rfc7464);
+        o.to.get_or_insert(OutputFormat::Format(FormatId::Rfc7464));
     }
-
-    Ok(opts)
+    Ok(o)
 }

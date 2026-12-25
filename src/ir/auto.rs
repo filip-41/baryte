@@ -1,10 +1,6 @@
 //! Dialect-neutral bytecode IR for cut-bounded `~peg` grammars and shared Grok fragment expansion.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(
-    not(all(feature = "engine-peg", feature = "lang-peg")),
-    allow(dead_code)
-)]
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;

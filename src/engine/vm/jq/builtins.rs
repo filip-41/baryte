@@ -5,7 +5,6 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::{RegexCache, RegexScratch};
 use crate::host::CancelToken;
 use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqFormatKind, Op};
@@ -42,9 +41,7 @@ pub(crate) struct BuiltinEnv<'a> {
     pub debug_out: &'a mut Vec<String>,
     pub limits: EvalLimits<'a>,
     pub uuid_counter: &'a mut u64,
-    #[cfg(feature = "engine-peg")]
     pub regex_cache: &'a mut RegexCache,
-    #[cfg(feature = "engine-peg")]
     pub regex_scratch: &'a mut RegexScratch,
 }
 

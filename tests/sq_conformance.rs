@@ -4,8 +4,7 @@
 //! regex fragments, PEG grammars, search, check, lossless CST updates, and bidirectional embeds.
 
 #![cfg(all(
-    feature = "lang-sq",
-    feature = "ops-query",
+    feature = "query-core",
     feature = "cst",
     feature = "fmt-json",
     feature = "fmt-yaml",
@@ -21,7 +20,6 @@ use stury::lang::ModuleLoader;
 use stury::lang::sq::{
     ShadowingPolicy, SqCompileOptions, SqErrorKind, compile_sq, compile_sq_with_options,
 };
-#[cfg(feature = "lang-sql")]
 use stury::lang::sql::{ColumnDef, TableSchema};
 use stury::model::columnar::{ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue};
 use stury::model::cst::FormatId;
@@ -194,7 +192,6 @@ fn expect_runtime_err(src: &str, json: &str, substr: &str) {
     }
 }
 
-#[cfg(feature = "lang-sql")]
 fn make_i64_table_batch(cols: &[(&str, Vec<i64>)]) -> (TableSchema, OwnedBatch) {
     let row_count = cols.first().map_or(0, |c| c.1.len());
     let mut col_defs = Vec::new();
@@ -988,7 +985,6 @@ fn match_patterns_absent_or_patterns_and_regex_fragments() {
     );
 }
 
-#[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 #[test]
 fn peg_grammars_parse_match_and_search() {
     expect_one(
@@ -1609,18 +1605,15 @@ check {
 #[test]
 fn bidirectional_embeds_relational_plan_and_budgets() {
     // From `sq` -> `~jq{...}`, `~jq(expr){...}`, `~jsonpath{...}`, `~sql{...}`
-    #[cfg(feature = "lang-jq")]
     {
         expect_one("~jq{ .a + .b }", r#"{"a":2,"b":3}"#, "5");
         expect_one("~jq(input.sub){ .x * 10 }", r#"{"sub":{"x":4}}"#, "40");
     }
-    #[cfg(feature = "lang-nav")]
     {
         expect_one("~jsonpath{ $.items[1] }", r#"{"items":[10,20,30]}"#, "20");
     }
 
     // Into `sq`: `~sq{...}` inside `jq` AND inside `sql`!
-    #[cfg(feature = "lang-jq")]
     {
         let eng = QueryEngine::new();
         let jq_out = eng
@@ -1629,7 +1622,6 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
         assert_eq!(jq_out.values.len(), 1);
         assert_eq!(scalar_to_json(&jq_out.values[0]), "22");
     }
-    #[cfg(feature = "lang-sql")]
     {
         let (schema, batch) =
             make_i64_table_batch(&[("id", vec![1, 2, 3]), ("amt", vec![10, 25, 5])]);
@@ -2066,7 +2058,6 @@ fn regression_shape_validation_dos_limits_group_absent_and_visit() {
     );
 
     // 9. Oniguruma `translate_onig_pattern_owned` (`[\R]`, `[a\H]`, `foo{,5}`).
-    #[cfg(feature = "lang-jq")]
     {
         for (q, inp, exp) in [
             (r#"test("[\\R]")"#, br#""R""#.as_slice(), "true"),

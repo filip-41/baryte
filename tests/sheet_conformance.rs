@@ -1119,7 +1119,7 @@ fn a1_coordinates_and_error_source_delegation() {
     let _ = BTreeMap::<CellCoord, CellData>::new();
 }
 
-#[cfg(feature = "ops-query")]
+#[cfg(feature = "query-core")]
 #[test]
 fn sheet_table_source_integrates_with_sql_query_engine() {
     use std::sync::Arc;

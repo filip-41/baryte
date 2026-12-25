@@ -2,9 +2,9 @@
 .PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
-NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-yaml,fmt-xml,fmt-parquet,engine-vec,engine-nav,engine-peg,lang-nav,lang-sql,lang-peg,lang-jq,lang-sq,ops-query
+NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
-ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test cli_conformance --test layers --test fuzz_regressions
+ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test html_conformance --test toml_hcl_conformance --test config_kv_lua_conformance --test sheet_conformance --test writers_conformance --test diff_merge_conformance --test binary_arrow_conformance --test cli_conformance --test layers --test corpus_replay
 
 check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
@@ -15,6 +15,7 @@ gate: fmt test lint wasm msrv
 msrv:
 	@if rustup toolchain list | grep -q '^1\.89\.0'; then \
 		cargo +1.89.0 check --all-targets && \
+		cargo +1.89.0 check --all-features --all-targets && \
 		cargo +1.89.0 check --all-targets --no-default-features --features std && \
 		cargo +1.89.0 check --lib --no-default-features && \
 		cargo +1.89.0 check --lib --no-default-features --features $(NO_STD_ALL); \
@@ -31,19 +32,26 @@ test:
 
 lint:
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-features --all-targets -- -D warnings
 	cargo clippy --all-targets --no-default-features --features std -- -D warnings
 	cargo clippy --lib --no-default-features -- -D warnings
-	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,engine-nav,lang-nav -- -D warnings
-	cargo clippy --lib --no-default-features --features fmt-csv,fmt-parquet,engine-vec,lang-sql,ops-query -- -D warnings
-	cargo clippy --lib --no-default-features --features engine-peg,lang-peg,lang-jq,lang-sq -- -D warnings
-	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+	cargo clippy --lib --no-default-features --features fmt-json -- -D warnings
+	cargo clippy --lib --no-default-features --features fmt-config,fmt-html,cst -- -D warnings
+	cargo clippy --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet -- -D warnings
+	cargo clippy --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml,query-nav -- -D warnings
+	cargo clippy --lib --no-default-features --features query-core -- -D warnings
+	RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 	cargo clippy --manifest-path fuzz/Cargo.toml -- -D warnings
 
 wasm:
 	cargo check --lib --no-default-features --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features fmt-json --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features fmt-sheet --target wasm32-unknown-unknown
+	cargo check --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
+	cargo check --target wasm32-wasip1 --no-default-features --features $(NO_STD_ALL)
 	cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 	@if command -v wasmtime >/dev/null 2>&1; then \
 		CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1 && \

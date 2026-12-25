@@ -1,4 +1,4 @@
-//! M3 conformance suite covering streaming YAML 1.2, XML 1.0, Apache Parquet writers
+//! Conformance suite covering streaming YAML 1.2, XML 1.0, Apache Parquet writers
 //! (including DuckDB v2.0.1 differential read-back), and pull-based chunked text transcoding.
 
 #![cfg(all(
@@ -66,7 +66,7 @@ impl TempParquet {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let id = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "stury_m3_wr_{tag}_{}_{id}.parquet",
+            "stury_wr_{tag}_{}_{id}.parquet",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&path);

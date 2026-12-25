@@ -1,7 +1,7 @@
 //! Conformance, property, columnar, and lossless 3-way CST merge tests for `stury::ops::diff`.
 
 #![cfg(all(
-    feature = "ops-diff",
+    feature = "cst",
     feature = "__columnar",
     feature = "fmt-json",
     feature = "fmt-yaml",
@@ -2595,4 +2595,193 @@ fn diff_tapes_matches_diff_values_across_formats_and_options() {
         diff_tapes(&deep, &deep2, &d_opts),
         Err(DiffError::DepthExceeded)
     );
+}
+
+#[test]
+fn merge_cst_adds_keys_sections_and_blocks_across_config_formats() {
+    // TOML: add root key, add key inside [s] table section, and add new [t] table.
+    let toml_base = b"# cfg\na = 1\n\n[s]\nx = 1\n";
+    let toml_ours = b"# cfg\na = 10 # keep\n\n[s]\nx = 1\n";
+    let toml_theirs = b"# cfg\na = 1\nc = 3\n\n[s]\nx = 1\nk = 2\n\n[t]\nz = 9\n";
+    let MergeResult::Clean(toml_out) = merge_cst(
+        toml_base,
+        toml_ours,
+        toml_theirs,
+        FormatId::Toml,
+        &MergeOptions::default(),
+    )
+    .expect("toml merge") else {
+        panic!("expected clean TOML merge");
+    };
+    let toml_s = core::str::from_utf8(&toml_out).unwrap();
+    assert!(
+        toml_s.contains("# cfg") && toml_s.contains("# keep"),
+        "{toml_s}"
+    );
+    assert!(
+        toml_s.contains("a = 10")
+            && toml_s.contains("c = 3")
+            && toml_s.contains("k = 2")
+            && toml_s.contains("z = 9"),
+        "{toml_s}"
+    );
+    stury::validate(&toml_out, FormatId::Toml).expect("merged TOML valid");
+
+    // HCL: add root attribute and add attribute inside labeled block.
+    let hcl_base = b"# hcl\na = 1\nserver \"web\" {\n  host = \"localhost\"\n}\n";
+    let hcl_ours = b"# hcl\na = 2\nserver \"web\" {\n  host = \"localhost\"\n}\n";
+    let hcl_theirs =
+        b"# hcl\na = 1\nb = 3\nserver \"web\" {\n  host = \"localhost\"\n  port = 8080\n}\n";
+    let MergeResult::Clean(hcl_out) = merge_cst(
+        hcl_base,
+        hcl_ours,
+        hcl_theirs,
+        FormatId::Hcl,
+        &MergeOptions::default(),
+    )
+    .expect("hcl merge") else {
+        panic!("expected clean HCL merge");
+    };
+    let hcl_s = core::str::from_utf8(&hcl_out).unwrap();
+    assert!(
+        hcl_s.contains("# hcl")
+            && hcl_s.contains("a = 2")
+            && hcl_s.contains("b = 3")
+            && hcl_s.contains("port"),
+        "{hcl_s}"
+    );
+    stury::validate(&hcl_out, FormatId::Hcl).expect("merged HCL valid");
+
+    // INI, Dotenv, Properties, Lua: adding new keys merges cleanly.
+    for (fmt, base, ours, theirs, expected_sub) in [
+        (
+            FormatId::Ini,
+            b"[s]\na = 1\n".as_slice(),
+            b"[s]\na = 2\n".as_slice(),
+            b"[s]\na = 1\nb = 3\n".as_slice(),
+            "b = 3",
+        ),
+        (
+            FormatId::Dotenv,
+            b"A=1\n".as_slice(),
+            b"A=2\n".as_slice(),
+            b"A=1\nB=3\n".as_slice(),
+            "B=3",
+        ),
+        (
+            FormatId::Properties,
+            b"a=1\n".as_slice(),
+            b"a=2\n".as_slice(),
+            b"a=1\nb=3\n".as_slice(),
+            "b=3",
+        ),
+        (
+            FormatId::Lua,
+            b"return { a = 1 }\n".as_slice(),
+            b"return { a = 2 }\n".as_slice(),
+            b"return { a = 1, b = 3 }\n".as_slice(),
+            "b = 3",
+        ),
+    ] {
+        let MergeResult::Clean(out) =
+            merge_cst(base, ours, theirs, fmt, &MergeOptions::default()).unwrap()
+        else {
+            panic!("expected clean merge for {fmt}");
+        };
+        let txt = core::str::from_utf8(&out).unwrap();
+        assert!(txt.contains(expected_sub), "{fmt}: {txt}");
+        stury::validate(&out, fmt).unwrap();
+    }
+}
+
+#[test]
+fn xml_cst_patch_rejects_invalid_qname_element_and_attr_injection() {
+    let xml = b"<doc><item a=\"1\">ok</item></doc>";
+
+    // Attribute name injection via `@a="1" evil`.
+    let bad_attr_add = [DiffOp::Add {
+        path: "/doc/child".into(),
+        value: DiffValue::Object(vec![
+            ("@a=\"1\" evil".into(), DiffValue::String("2".into())),
+            ("#text".into(), DiffValue::String("x".into())),
+        ]),
+    }];
+    assert!(matches!(
+        apply_patch_cst(xml, FormatId::Xml, &bad_attr_add, EditOptions::default()),
+        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
+    ));
+
+    // Tag name injection via `a b="injected"` with null child.
+    let bad_tag_add = [DiffOp::Add {
+        path: "/doc/child".into(),
+        value: DiffValue::Object(vec![
+            ("@ok".into(), DiffValue::String("1".into())),
+            ("a b=\"injected\"".into(), DiffValue::Null),
+        ]),
+    }];
+    assert!(matches!(
+        apply_patch_cst(xml, FormatId::Xml, &bad_tag_add, EditOptions::default()),
+        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
+    ));
+
+    // Replace with invalid attribute name is also rejected.
+    let bad_attr_rep = [DiffOp::Replace {
+        path: "/doc/item".into(),
+        old_value: None,
+        value: DiffValue::Object(vec![("@bad attr".into(), DiffValue::String("2".into()))]),
+    }];
+    assert!(matches!(
+        apply_patch_cst(xml, FormatId::Xml, &bad_attr_rep, EditOptions::default()),
+        Err(PatchError::CstEdit(stury::ops::edit::EditError::BadName))
+    ));
+
+    // Valid QName attribute & child tag still succeed.
+    let valid_add = [DiffOp::Add {
+        path: "/doc/child".into(),
+        value: DiffValue::Object(vec![
+            ("@xml:lang".into(), DiffValue::String("en".into())),
+            ("#text".into(), DiffValue::String("hi".into())),
+        ]),
+    }];
+    let ok = apply_patch_cst(xml, FormatId::Xml, &valid_add, EditOptions::default()).unwrap();
+    assert_eq!(
+        core::str::from_utf8(&ok.bytes).unwrap(),
+        "<doc><item a=\"1\">ok</item><child xml:lang=\"en\">hi</child></doc>"
+    );
+}
+
+#[test]
+fn edit_session_cross_spec_verify_accepts_xml_to_yaml_and_config_targets() {
+    let mut xml_sess =
+        EditSession::parse(b"<root><a>1</a><b>hi</b></root>", FormatId::Xml).unwrap();
+    let yaml = xml_sess
+        .commit(EditOptions {
+            target_format: Some(FormatId::Yaml),
+            verify: true,
+            ..EditOptions::default()
+        })
+        .expect("Xml -> Yaml verify");
+    stury::validate(&yaml.bytes, FormatId::Yaml).expect("valid YAML output");
+    let yaml_s = core::str::from_utf8(&yaml.bytes).unwrap();
+    assert!(yaml_s.contains("a:") && yaml_s.contains("hi"), "{yaml_s}");
+
+    let mut toml_sess = EditSession::parse(b"a = 1\nb = \"hi\"\n", FormatId::Toml).unwrap();
+    let json = toml_sess
+        .commit(EditOptions {
+            target_format: Some(FormatId::Json),
+            verify: true,
+            ..EditOptions::default()
+        })
+        .expect("Toml -> Json verify");
+    stury::validate(&json.bytes, FormatId::Json).expect("valid JSON output");
+
+    let mut json_sess = EditSession::parse(br#"{"a": 1, "b": "hi"}"#, FormatId::Json).unwrap();
+    let yaml2 = json_sess
+        .commit(EditOptions {
+            target_format: Some(FormatId::Yaml),
+            verify: true,
+            ..EditOptions::default()
+        })
+        .expect("Json -> Yaml verify");
+    stury::validate(&yaml2.bytes, FormatId::Yaml).expect("valid YAML output");
 }

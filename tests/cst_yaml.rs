@@ -2591,7 +2591,7 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
     }
 
     // 3. `jq` VM over attached YAML `TreeTape` agrees 100% with `write_tape_json`.
-    #[cfg(all(feature = "lang-jq", feature = "engine-vec"))]
+    #[cfg(feature = "query-core")]
     {
         use stury::engine::vm::{
             JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_json,
@@ -2634,7 +2634,7 @@ fn yaml_non_finite_float_and_null_keys_match_across_scalar_jq_and_sq() {
     }
 
     // 4. `sq` over YAML document agrees 100% with `write_tape_json`.
-    #[cfg(all(feature = "lang-sq", feature = "ops-query"))]
+    #[cfg(feature = "query-core")]
     {
         use stury::ops::query::{QueryEngine, SqRunOptions};
 

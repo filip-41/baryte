@@ -630,7 +630,6 @@ pub(super) fn materialize_flat_if_needed<'src>(
 /// Reusable per-worker regex cache + scratch for [`apply_filter_arena_cached`].
 #[derive(Default)]
 pub(crate) struct FilterRegexCache {
-    #[cfg(feature = "engine-peg")]
     slot: Option<(
         alloc::string::String,
         crate::engine::auto::regex::CompiledRegex,
@@ -638,7 +637,6 @@ pub(crate) struct FilterRegexCache {
     )>,
 }
 
-#[cfg(feature = "engine-peg")]
 impl FilterRegexCache {
     fn get_or_compile(
         &mut self,
@@ -719,8 +717,6 @@ fn apply_filter_arena_inner(
     sel_scratch: &mut Vec<u32>,
     re_cache: &mut FilterRegexCache,
 ) -> Result<(), EngineError> {
-    #[cfg(not(feature = "engine-peg"))]
-    let _ = re_cache;
     if batch.is_empty() {
         return Ok(());
     }
@@ -805,7 +801,6 @@ fn apply_filter_arena_inner(
     }
 
     // Fast path 3: Direct UTF-8 `Col =~ Lit(spec)` regex test without materializing `FlatBool`.
-    #[cfg(feature = "engine-peg")]
     if !preserve_outliers
         && let ExprNode::Binary(BinaryOp::RegexMatch, lhs, rhs) = node
         && let (Some(ExprNode::Col(c)), Some(ExprNode::Lit(li))) =
@@ -1552,7 +1547,6 @@ impl<'src> EvalEnv<'_, 'src> {
     }
 }
 
-#[cfg(feature = "engine-peg")]
 fn compile_regex_spec(
     spec: &str,
 ) -> Result<crate::engine::auto::regex::CompiledRegex, EngineError> {
@@ -1569,7 +1563,6 @@ fn compile_regex_spec(
         .map_err(|_| EngineError::InvalidPlan("regex compile error"))
 }
 
-#[cfg(feature = "engine-peg")]
 fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
     match &col.data {
         ColumnData::StringView { views, buffers }
@@ -1597,7 +1590,6 @@ fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [
     }
 }
 
-#[cfg(feature = "engine-peg")]
 #[allow(clippy::too_many_arguments)]
 fn eval_regex_match<'src>(
     lhs: &ColumnVector<'_>,
@@ -1654,22 +1646,6 @@ fn eval_regex_match<'src>(
         ColumnData::FlatBool(out),
         val_bm,
         abs_bm,
-    ))
-}
-
-#[cfg(not(feature = "engine-peg"))]
-#[allow(clippy::too_many_arguments)]
-fn eval_regex_match<'src>(
-    _: &ColumnVector<'_>,
-    _: &ErrorMask,
-    _: &ColumnVector<'_>,
-    _: &ErrorMask,
-    _: usize,
-    _: EvalDialect,
-    _: ErrorPolicy<'_>,
-) -> Result<ColumnVector<'src>, EngineError> {
-    Err(EngineError::InvalidPlan(
-        "regex match requires the `engine-peg` crate feature",
     ))
 }
 

@@ -32,43 +32,51 @@ pub use path::{EditStep, EditTarget};
 
 /// Resolves the active [`CstEditDriver`] for `format`.
 pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEditDriver, EditError> {
-    match format {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json | FormatId::Jsonc | FormatId::Json5 => {
-            use crate::formats::json::cst::{JsonDialect, json_driver};
-            Ok(json_driver(
-                JsonDialect::from_format_id(format).ok_or(EditError::InvalidTarget)?,
-            ))
-        }
-        #[cfg(feature = "fmt-yaml")]
-        FormatId::Yaml => Ok(crate::formats::yaml::cst::yaml_driver()),
-        #[cfg(feature = "fmt-xml")]
-        FormatId::Xml => Ok(crate::formats::xml::cst::xml_driver()),
-        _ => Err(EditError::InvalidTarget),
-    }
+    crate::formats::dispatch::cst_driver(format).ok_or(EditError::InvalidTarget)
 }
 
 /// Converts a live CST into `target_format` bytes, returning dropped semantic facts.
 fn convert_tree_to_format(
     tree: &CstTree,
+    driver: &dyn CstEditDriver,
     target_format: FormatId,
 ) -> Result<(Vec<u8>, FactMask), EditError> {
+    use crate::model::write::{WriteError, WriteOptions};
+    if tree.format().is_strict_subset_of(target_format) {
+        return Ok((tree.render(), FactMask::NONE));
+    }
     match (tree.format(), target_format) {
         #[cfg(feature = "fmt-json")]
-        (FormatId::Json | FormatId::Jsonc | FormatId::Json5, FormatId::Json) => {
-            crate::formats::json::cst::convert_cst_to_strict_json(tree)
+        (FormatId::Jsonc | FormatId::Json5, FormatId::Json) => {
+            return crate::formats::json::cst::convert_cst_to_strict_json(tree);
         }
-        #[cfg(feature = "fmt-json")]
-        (FormatId::Json, FormatId::Jsonc | FormatId::Json5)
-        | (FormatId::Jsonc, FormatId::Json5) => Ok((tree.render(), FactMask::NONE)),
         #[cfg(feature = "fmt-yaml")]
         (FormatId::Yaml, FormatId::Json | FormatId::Jsonc | FormatId::Json5) => {
-            crate::formats::yaml::cst::convert_yaml_to_json(tree)
+            return crate::formats::yaml::cst::convert_yaml_to_json(tree);
         }
         #[cfg(feature = "fmt-xml")]
-        (FormatId::Xml, FormatId::Json) => crate::formats::xml::cst::convert_xml_to_json(tree),
-        _ => Err(EditError::InvalidTarget),
+        (FormatId::Xml, FormatId::Json) => {
+            return crate::formats::xml::cst::convert_xml_to_json(tree);
+        }
+        _ => {}
     }
+    let map_we = |e: WriteError| match e {
+        WriteError::UnsupportedValue(_) => EditError::UnspellableValue,
+        _ => EditError::InvalidTarget,
+    };
+    let wfmt = match target_format {
+        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
+        other => other,
+    };
+    let (tape, facts, _) = driver.project_tape(tree)?;
+    let mut writer =
+        crate::formats::make_tree_writer(wfmt, WriteOptions::default()).map_err(map_we)?;
+    let mut out = Vec::new();
+    let r1 = writer
+        .write_tree(&tape, facts.as_ref(), &mut out)
+        .map_err(map_we)?;
+    let r2 = writer.finish(&mut out).map_err(map_we)?;
+    Ok((out, r1.dropped_facts | r2.dropped_facts))
 }
 
 /// Single path-addressed mutation inside an atomic [`EditSession::apply_batch`] call.
@@ -786,7 +794,7 @@ impl EditSession {
         let target_fmt = opts.target_format.unwrap_or(self.format);
         let (cross_spec, encoding) = (target_fmt != self.format, self.tree.source().encoding());
         let (bytes, edits, dropped) = if cross_spec {
-            let (bytes, dropped) = convert_tree_to_format(&self.tree, target_fmt)?;
+            let (bytes, dropped) = convert_tree_to_format(&self.tree, self.driver, target_fmt)?;
             let edits = if bytes == self.tree.source().as_bytes() {
                 Vec::new()
             } else {
@@ -819,13 +827,76 @@ impl EditSession {
             encoding,
         };
         if opts.verify {
-            verify::verify_commit(&self.tree, target_fmt, &result, cross_spec)?;
+            if !cross_spec || crate::formats::dispatch::cst_driver(target_fmt).is_some() {
+                if let Err(err) = verify::verify_commit(&self.tree, target_fmt, &result, cross_spec)
+                    && (err != EditError::InvalidResult
+                        || !verify_typed_cst_commit(&self.tree, self.driver, target_fmt, &result))
+                {
+                    return Err(err);
+                }
+            } else {
+                crate::formats::dispatch::validate_bytes(
+                    &result.bytes,
+                    target_fmt,
+                    &crate::formats::dispatch::ReadOptions::default(),
+                    &crate::host::InlineExecutor,
+                    &crate::host::NeverCancel,
+                )
+                .map_err(|_| EditError::InvalidResult)?;
+            }
         }
         Ok(result)
     }
 }
 
+fn verify_typed_cst_commit(
+    tree: &CstTree,
+    src_driver: &dyn CstEditDriver,
+    target_fmt: FormatId,
+    result: &CommitResult,
+) -> bool {
+    use crate::model::NodeKind as NK;
+    let Ok(eff_driver) = driver_for_format(target_fmt) else {
+        return false;
+    };
+    if apply_edits(tree.source().as_bytes(), &result.edits) != result.bytes
+        || eff_driver.validate_bytes(&result.bytes).is_err()
+    {
+        return false;
+    }
+    let Ok(src) = SourceBuf::from_utf8(result.bytes.clone()) else {
+        return false;
+    };
+    let Ok(reparsed) = eff_driver.parse(src) else {
+        return false;
+    };
+    if reparsed.render() != result.bytes
+        || !reparsed.is_clean()
+        || !reparsed.render_edits().is_empty()
+    {
+        return false;
+    }
+    let (Ok((rt, _, _)), Ok((et, _, _))) = (
+        eff_driver.project_tape(&reparsed),
+        src_driver.project_tape(tree),
+    ) else {
+        return false;
+    };
+    let is_typed = |k: Option<NK>| {
+        matches!(
+            k,
+            Some(NK::Int | NK::Uint | NK::Bytes | NK::Date32 | NK::Timestamp64 | NK::Decimal64)
+        )
+    };
+    let has_typed = et.nodes().iter().any(|n| is_typed(n.kind()))
+        || rt.nodes().iter().any(|n| is_typed(n.kind()));
+    has_typed
+        && crate::ops::diff::DiffValue::from_tape(&et, 0)
+            == crate::ops::diff::DiffValue::from_tape(&rt, 0)
+}
+
 /// Resolves `path` to a [`TreeTape`] node index (`require_unique_key` rejects duplicate keys).
+#[cfg_attr(not(feature = "query-core"), allow(dead_code))]
 pub(crate) fn resolve_tape_path(
     tape: &TreeTape<'_>,
     path: &[EditStep<'_>],

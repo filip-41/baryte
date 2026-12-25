@@ -17,7 +17,7 @@
     feature = "std",
     feature = "fmt-csv",
     feature = "fmt-parquet",
-    feature = "engine-vec"
+    feature = "query-core"
 ))]
 
 use std::path::{Path, PathBuf};

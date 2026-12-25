@@ -1303,12 +1303,14 @@ fn cli_jq_hybrid_xml_scalar_and_explain_edge_cases() {
     assert_eq!(stdout_str(&edit_num_arr), "[\"one\"]");
 
     // `--from html`, `--seq` 0x1E framing + pre-RS drop, SQL `--slurpfile` multi-doc.
-    let html_css = run_cli(
-        &["--css", "--from", "html", "p text{}"],
-        Some(b"<div><p>hi</p></div>"),
-    );
-    assert_eq!(code_of(&html_css), 0, "stderr={}", stderr_str(&html_css));
-    assert_eq!(stdout_str(&html_css), "hi\n");
+    {
+        let html_css = run_cli(
+            &["--css", "--from", "html", "p text{}"],
+            Some(b"<div><p>hi</p></div>"),
+        );
+        assert_eq!(code_of(&html_css), 0, "stderr={}", stderr_str(&html_css));
+        assert_eq!(stdout_str(&html_css), "hi\n");
+    }
 
     let seq_rs = run_cli(
         &["--jq", "--seq", "-c", "."],
@@ -2592,4 +2594,1168 @@ fn cli_streaming_validate_nonroot_tape_pretty_incremental_lines_and_table_jq() {
     let jq_pq = run_cli(&["--jq", "-c", ".", pq_ok.to_str().unwrap()], None);
     assert_eq!(code_of(&jq_pq), 0, "stderr: {}", stderr_str(&jq_pq));
     assert!(!stdout_str(&jq_pq).trim().is_empty());
+}
+
+#[test]
+fn cli_all_formats_query_convert_and_sniff() {
+    let dir = TempDir::new("all-formats");
+
+    // TOML: jq, sq, validate, fmt --to json, and stdin auto-sniffing.
+    let toml_src = "[server]\nhost = \"localhost\"\nport = 8080\n";
+    let toml_file = dir.write("cfg.toml", toml_src);
+    let toml_jq = run_cli(
+        &["--jq", "-c", ".server.port", toml_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&toml_jq), 0, "stderr: {}", stderr_str(&toml_jq));
+    assert_eq!(stdout_str(&toml_jq), "8080\n");
+
+    let toml_sq = run_cli(
+        &["-c", "input.server.host", toml_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&toml_sq), 0, "stderr: {}", stderr_str(&toml_sq));
+    assert_eq!(stdout_str(&toml_sq), "\"localhost\"\n");
+
+    let toml_val = run_cli(&["validate", toml_file.to_str().unwrap()], None);
+    assert_eq!(code_of(&toml_val), 0, "stderr: {}", stderr_str(&toml_val));
+
+    let toml_sniff = run_cli(&["--jq", "-c", ".server.port"], Some(toml_src.as_bytes()));
+    assert_eq!(
+        code_of(&toml_sniff),
+        0,
+        "stderr: {}",
+        stderr_str(&toml_sniff)
+    );
+    assert_eq!(stdout_str(&toml_sniff), "8080\n");
+
+    // HCL: jq, validate, fmt --to json.
+    let hcl_file = dir.write("main.hcl", "region = \"us-east-1\"\nreplicas = 3\n");
+    let hcl_jq = run_cli(
+        &["--jq", "-c", ".replicas", hcl_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&hcl_jq), 0, "stderr: {}", stderr_str(&hcl_jq));
+    assert_eq!(stdout_str(&hcl_jq), "3\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", hcl_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // HTML5: WHATWG tolerant parsing (unclosed <p>, void <br>/<img> that strict XML rejects) + stdin sniff.
+    let html_src = "<!DOCTYPE html><html><body><div class=\"card\"><p>hello<br><img src=\"a.png\"><p>world</div></body></html>";
+    let html_css = run_cli(
+        &["--from", "html", "--css", "p text{}"],
+        Some(html_src.as_bytes()),
+    );
+    assert_eq!(code_of(&html_css), 0, "stderr: {}", stderr_str(&html_css));
+    assert_eq!(stdout_str(&html_css), "hello\nworld\n");
+
+    let html_sniff = run_cli(&["--css", "div.card p text{}"], Some(html_src.as_bytes()));
+    assert_eq!(
+        code_of(&html_sniff),
+        0,
+        "stderr: {}",
+        stderr_str(&html_sniff)
+    );
+    assert_eq!(stdout_str(&html_sniff), "hello\nworld\n");
+
+    // INI: jq, validate, fmt --to json.
+    let ini_file = dir.write("app.ini", "[db]\nhost = pg.local\nport = 5432\n");
+    let ini_jq = run_cli(
+        &["--jq", "-r", ".db.host", ini_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&ini_jq), 0, "stderr: {}", stderr_str(&ini_jq));
+    assert_eq!(stdout_str(&ini_jq), "pg.local\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", ini_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // Dotenv: `.env` basename auto-detection without `--from`.
+    let env_file = dir.write(".env", "APP_ENV=prod\nPORT=9000\n");
+    let env_jq = run_cli(
+        &["--jq", "-r", ".APP_ENV", env_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&env_jq), 0, "stderr: {}", stderr_str(&env_jq));
+    assert_eq!(stdout_str(&env_jq), "prod\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", env_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // Java Properties: jq, validate, fmt --to json.
+    let prop_file = dir.write(
+        "app.properties",
+        "service.name = billing\nservice.port = 7070\n",
+    );
+    let prop_jq = run_cli(
+        &[
+            "--jq",
+            "-r",
+            ".\"service.name\"",
+            prop_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&prop_jq), 0, "stderr: {}", stderr_str(&prop_jq));
+    assert_eq!(stdout_str(&prop_jq), "billing\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", prop_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // Lua table: jq, validate, fmt --to json.
+    let lua_file = dir.write("cfg.lua", "return { name = \"stury\", workers = 4 }\n");
+    let lua_jq = run_cli(
+        &["--jq", "-c", ".workers", lua_file.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&lua_jq), 0, "stderr: {}", stderr_str(&lua_jq));
+    assert_eq!(stdout_str(&lua_jq), "4\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", lua_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // CBOR: JSON -> CBOR -> NDJSON + jq + validate.
+    let cbor_enc = run_cli(
+        &["fmt", "--from", "json", "--to", "cbor"],
+        Some(b"{\"k\":\"v\",\"n\":42}"),
+    );
+    assert_eq!(code_of(&cbor_enc), 0, "stderr: {}", stderr_str(&cbor_enc));
+    let cbor_bytes = cbor_enc.stdout;
+    assert!(!cbor_bytes.is_empty());
+
+    let cbor_to_nd = run_cli(
+        &["fmt", "--from", "cbor", "--to", "ndjson"],
+        Some(&cbor_bytes),
+    );
+    assert_eq!(
+        code_of(&cbor_to_nd),
+        0,
+        "stderr: {}",
+        stderr_str(&cbor_to_nd)
+    );
+    assert_eq!(stdout_str(&cbor_to_nd).trim(), "{\"k\":\"v\",\"n\":42}");
+
+    let cbor_jq = run_cli(&["--jq", "-c", "--from", "cbor", ".n"], Some(&cbor_bytes));
+    assert_eq!(code_of(&cbor_jq), 0, "stderr: {}", stderr_str(&cbor_jq));
+    assert_eq!(stdout_str(&cbor_jq), "42\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", "--from", "cbor"], Some(&cbor_bytes))),
+        0
+    );
+
+    // MessagePack: JSON -> MsgPack -> JSON + jq + validate.
+    let mp_enc = run_cli(
+        &["fmt", "--from", "json", "--to", "msgpack"],
+        Some(b"{\"flag\":true,\"score\":99}"),
+    );
+    assert_eq!(code_of(&mp_enc), 0, "stderr: {}", stderr_str(&mp_enc));
+    let mp_bytes = mp_enc.stdout;
+    let mp_jq = run_cli(
+        &["--jq", "-c", "--from", "msgpack", ".score"],
+        Some(&mp_bytes),
+    );
+    assert_eq!(code_of(&mp_jq), 0, "stderr: {}", stderr_str(&mp_jq));
+    assert_eq!(stdout_str(&mp_jq), "99\n");
+    assert_eq!(
+        code_of(&run_cli(
+            &["validate", "--from", "msgpack"],
+            Some(&mp_bytes)
+        )),
+        0
+    );
+
+    // Tabular seed CSV -> Arrow IPC, XLSX, ODS -> query via --sql, --jq, --sq, validate, fmt.
+    let csv_file = dir.write(
+        "sales.csv",
+        "id,name,amt\n1,alice,10\n2,bob,25\n3,carol,15\n",
+    );
+
+    // Arrow IPC round-trip + SQL + jq + stdin magic sniff (`ARROW1`).
+    let arrow_out = run_cli(
+        &[
+            "--sql",
+            "--to",
+            "arrow",
+            "SELECT * FROM _",
+            csv_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&arrow_out), 0, "stderr: {}", stderr_str(&arrow_out));
+    let arrow_file = dir.write("sales.arrow", &arrow_out.stdout);
+    let arrow_sql = run_cli(
+        &[
+            "--sql",
+            "--to",
+            "csv",
+            "SELECT name, amt FROM _ WHERE amt >= 15 ORDER BY id",
+            arrow_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&arrow_sql), 0, "stderr: {}", stderr_str(&arrow_sql));
+    assert_eq!(stdout_str(&arrow_sql), "name,amt\nbob,25\ncarol,15\n");
+
+    let arrow_sniff = run_cli(
+        &["--sql", "-c", "SELECT SUM(amt) AS total FROM _"],
+        Some(&arrow_out.stdout),
+    );
+    assert_eq!(
+        code_of(&arrow_sniff),
+        0,
+        "stderr: {}",
+        stderr_str(&arrow_sniff)
+    );
+    assert_eq!(stdout_str(&arrow_sniff), "{\"total\":50}\n");
+    assert_eq!(
+        code_of(&run_cli(&["validate", arrow_file.to_str().unwrap()], None)),
+        0
+    );
+
+    // XLSX & ODS round-trip + SQL + fmt --to csv / --to json + jq + validate.
+    for (ext, fmt_name) in [("xlsx", "xlsx"), ("ods", "ods")] {
+        let built = run_cli(
+            &[
+                "--sql",
+                "--to",
+                fmt_name,
+                "SELECT * FROM _",
+                csv_file.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&built),
+            0,
+            "{fmt_name} write stderr: {}",
+            stderr_str(&built)
+        );
+        let sheet_file = dir.write(&format!("sales.{ext}"), &built.stdout);
+
+        let sql_q = run_cli(
+            &[
+                "--sql",
+                "--to",
+                "csv",
+                "SELECT name FROM _ WHERE amt > 12 ORDER BY id",
+                sheet_file.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&sql_q),
+            0,
+            "{fmt_name} sql stderr: {}",
+            stderr_str(&sql_q)
+        );
+        assert_eq!(stdout_str(&sql_q), "name\nbob\ncarol\n");
+
+        let to_csv = run_cli(&["fmt", "--to", "csv", sheet_file.to_str().unwrap()], None);
+        assert_eq!(
+            code_of(&to_csv),
+            0,
+            "{fmt_name} to csv stderr: {}",
+            stderr_str(&to_csv)
+        );
+        assert!(stdout_str(&to_csv).contains("alice"));
+
+        let to_json = run_cli(
+            &["fmt", "-c", "--to", "json", sheet_file.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(
+            code_of(&to_json),
+            0,
+            "{fmt_name} to json stderr: {}",
+            stderr_str(&to_json)
+        );
+        assert!(stdout_str(&to_json).contains("\"bob\""));
+
+        assert_eq!(
+            code_of(&run_cli(&["validate", sheet_file.to_str().unwrap()], None)),
+            0
+        );
+    }
+}
+
+#[test]
+fn cli_lossless_edit_all_cst_formats() {
+    let dir = TempDir::new("cst-edit-all");
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        (
+            "cfg.toml",
+            "# keep header\n[server]\nport = 8080 # keep inline\n",
+            ".server.port = 9090",
+            "# keep header",
+            "9090",
+        ),
+        (
+            "main.hcl",
+            "# hcl comment\nreplicas = 2\n",
+            ".replicas = 5",
+            "# hcl comment",
+            "5",
+        ),
+        (
+            "app.ini",
+            "; ini comment\n[db]\nport = 5432\n",
+            ".db.port = \"5433\"",
+            "; ini comment",
+            "5433",
+        ),
+        (
+            ".env",
+            "# env comment\nPORT=3000\n",
+            ".PORT = \"4000\"",
+            "# env comment",
+            "4000",
+        ),
+        (
+            "app.properties",
+            "# prop comment\nport = 7000\n",
+            ".port = \"7001\"",
+            "# prop comment",
+            "7001",
+        ),
+        (
+            "cfg.lua",
+            "-- lua comment\nreturn { workers = 2 }\n",
+            ".workers = 8",
+            "-- lua comment",
+            "8",
+        ),
+    ];
+
+    for &(fname, src, expr, comment, updated) in cases {
+        let p = dir.write(fname, src);
+        let out = run_cli(&["edit", expr, p.to_str().unwrap()], None);
+        assert_eq!(code_of(&out), 0, "{fname} stderr: {}", stderr_str(&out));
+        let rendered = stdout_str(&out);
+        assert!(
+            rendered.contains(comment),
+            "{fname} lost comment:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(updated),
+            "{fname} missing edit:\n{rendered}"
+        );
+
+        // `--check` reports dirty (exit 1), then `-i` applies cleanly and re-checking reports clean (exit 0).
+        let chk_dirty = run_cli(&["edit", "--check", expr, p.to_str().unwrap()], None);
+        assert_eq!(code_of(&chk_dirty), 1, "{fname} expected dirty");
+
+        let ip = run_cli(&["edit", "-i", expr, p.to_str().unwrap()], None);
+        assert_eq!(code_of(&ip), 0, "{fname} -i stderr: {}", stderr_str(&ip));
+        let on_disk = fs::read_to_string(&p).expect("read edited file");
+        assert!(on_disk.contains(comment) && on_disk.contains(updated));
+
+        let chk_clean = run_cli(&["edit", "--check", expr, p.to_str().unwrap()], None);
+        assert_eq!(code_of(&chk_clean), 0, "{fname} expected clean after -i");
+    }
+}
+
+#[test]
+fn cli_diff_and_merge_subcommands() {
+    let dir = TempDir::new("diff-merge");
+
+    // 1. Semantic diff: equal -> exit 0, different -> exit 1, cross-format JSON vs YAML.
+    let j1 = dir.write("old.json", "{\"a\":1,\"b\":2}\n");
+    let j2 = dir.write("new.json", "{\"a\":1,\"b\":3,\"c\":4}\n");
+    let y1 = dir.write("old.yaml", "a: 1\nb: 2\n");
+
+    let eq = run_cli(&["diff", j1.to_str().unwrap(), y1.to_str().unwrap()], None);
+    assert_eq!(code_of(&eq), 0, "stderr: {}", stderr_str(&eq));
+    assert!(stdout_str(&eq).is_empty());
+
+    let diff = run_cli(&["diff", j1.to_str().unwrap(), j2.to_str().unwrap()], None);
+    assert_eq!(code_of(&diff), 1, "stderr: {}", stderr_str(&diff));
+    let diff_txt = stdout_str(&diff);
+    assert!(
+        diff_txt.contains("/b") && diff_txt.contains("/c"),
+        "{diff_txt}"
+    );
+
+    // 2. `--emit-patch`: valid RFC 6902 JSON Patch that round-trips through `stury edit`.
+    let patch_out = run_cli(
+        &[
+            "diff",
+            "--emit-patch",
+            j1.to_str().unwrap(),
+            j2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&patch_out), 1, "stderr: {}", stderr_str(&patch_out));
+    let patch_json = stdout_str(&patch_out);
+    assert!(patch_json.trim().starts_with('['), "{patch_json}");
+
+    let applied = run_cli(&["edit", patch_json.trim(), j1.to_str().unwrap()], None);
+    assert_eq!(
+        code_of(&applied),
+        0,
+        "apply patch stderr: {}",
+        stderr_str(&applied)
+    );
+    let patched_file = dir.write("patched.json", &applied.stdout);
+    let verify_eq = run_cli(
+        &["diff", patched_file.to_str().unwrap(), j2.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        code_of(&verify_eq),
+        0,
+        "patched != new: {}",
+        stdout_str(&verify_eq)
+    );
+
+    // 3. Columnar `--key` diff on CSV.
+    let c1 = dir.write(
+        "left.csv",
+        "id,name,val\n1,alice,10\n2,bob,20\n3,carol,30\n",
+    );
+    let c2 = dir.write(
+        "right.csv",
+        "id,name,val\n1,alice,10\n2,bob,99\n4,dave,40\n",
+    );
+    let cdiff = run_cli(
+        &[
+            "diff",
+            "--key",
+            "id",
+            c1.to_str().unwrap(),
+            c2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&cdiff), 1, "stderr: {}", stderr_str(&cdiff));
+    let cjson = stdout_str(&cdiff);
+    assert!(
+        cjson.contains("\"added\":[2]") && cjson.contains("\"removed\":[2]"),
+        "{cjson}"
+    );
+    assert!(
+        cjson.contains("\"changed_columns\":[\"val\"]") && cjson.contains("\"unchanged\":1"),
+        "{cjson}"
+    );
+
+    let ceq = run_cli(
+        &[
+            "diff",
+            "--key",
+            "id",
+            c1.to_str().unwrap(),
+            c1.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&ceq), 0, "stderr: {}", stderr_str(&ceq));
+
+    // 4. Lossless 3-way CST `stury merge`: clean merge preserves comments on TOML & JSONC.
+    let base_t = dir.write("base.toml", "# cfg\na = 1\nb = 2\n");
+    let ours_t = dir.write("ours.toml", "# cfg\na = 10 # ours edit\nb = 2\n");
+    let theirs_t = dir.write("theirs.toml", "# cfg\na = 1\nb = 20\n");
+    let clean = run_cli(
+        &[
+            "merge",
+            base_t.to_str().unwrap(),
+            ours_t.to_str().unwrap(),
+            theirs_t.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&clean),
+        0,
+        "merge clean stderr: {}",
+        stderr_str(&clean)
+    );
+    let merged = stdout_str(&clean);
+    assert!(
+        merged.contains("# cfg") && merged.contains("# ours edit"),
+        "{merged}"
+    );
+    assert!(
+        merged.contains("a = 10") && merged.contains("b = 20"),
+        "{merged}"
+    );
+
+    // 5. Conflicting merge strategies: strict (exit 1), ours (exit 0), theirs (exit 0), conflict-markers (exit 1).
+    let base_j = dir.write("base.jsonc", "{\n  // keep\n  \"x\": 1\n}\n");
+    let ours_j = dir.write("ours.jsonc", "{\n  // keep\n  \"x\": 2\n}\n");
+    let theirs_j = dir.write("theirs.jsonc", "{\n  // keep\n  \"x\": 3\n}\n");
+
+    let m_strict = run_cli(
+        &[
+            "merge",
+            "--strategy",
+            "strict",
+            base_j.to_str().unwrap(),
+            ours_j.to_str().unwrap(),
+            theirs_j.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&m_strict), 1, "strict conflict expected exit 1");
+    assert!(
+        stderr_str(&m_strict).contains("conflict"),
+        "stderr: {}",
+        stderr_str(&m_strict)
+    );
+
+    let m_ours = run_cli(
+        &[
+            "merge",
+            "--strategy",
+            "ours",
+            base_j.to_str().unwrap(),
+            ours_j.to_str().unwrap(),
+            theirs_j.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&m_ours), 0, "ours stderr: {}", stderr_str(&m_ours));
+    assert!(stdout_str(&m_ours).contains("// keep") && stdout_str(&m_ours).contains("\"x\": 2"));
+
+    let m_theirs = run_cli(
+        &[
+            "merge",
+            "--strategy",
+            "theirs",
+            base_j.to_str().unwrap(),
+            ours_j.to_str().unwrap(),
+            theirs_j.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&m_theirs),
+        0,
+        "theirs stderr: {}",
+        stderr_str(&m_theirs)
+    );
+    assert!(
+        stdout_str(&m_theirs).contains("// keep") && stdout_str(&m_theirs).contains("\"x\": 3")
+    );
+
+    let m_mark = run_cli(
+        &[
+            "merge",
+            "--strategy",
+            "conflict-markers",
+            base_j.to_str().unwrap(),
+            ours_j.to_str().unwrap(),
+            theirs_j.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&m_mark), 1, "conflict-markers expected exit 1");
+    let mark_out = stdout_str(&m_mark);
+    assert!(
+        mark_out.contains("<<<<<<<")
+            && mark_out.contains("=======")
+            && mark_out.contains(">>>>>>>"),
+        "{mark_out}"
+    );
+}
+
+#[test]
+fn cli_facts_policy_preserve_drop_strict() {
+    let dir = TempDir::new("facts-policy");
+    let y_comment = dir.write("with_comment.yaml", "# top comment\na: 1\n");
+    let y_plain = dir.write("plain.yaml", "a: 1\n");
+    let jc_comment = dir.write("c.jsonc", "{\n  // note\n  \"a\": 1\n}\n");
+
+    let keep = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "preserve",
+            "--to",
+            "yaml",
+            y_comment.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&keep), 0, "preserve stderr: {}", stderr_str(&keep));
+    assert!(
+        stdout_str(&keep).contains("# top comment"),
+        "{}",
+        stdout_str(&keep)
+    );
+
+    let drop_y = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "drop",
+            "--to",
+            "yaml",
+            y_comment.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&drop_y), 0, "drop stderr: {}", stderr_str(&drop_y));
+    assert!(
+        !stdout_str(&drop_y).contains("# top comment"),
+        "{}",
+        stdout_str(&drop_y)
+    );
+
+    let drop_j = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "drop",
+            "--to",
+            "json",
+            "-c",
+            y_comment.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&drop_j),
+        0,
+        "drop->json stderr: {}",
+        stderr_str(&drop_j)
+    );
+    assert_eq!(stdout_str(&drop_j), "{\"a\":1}\n");
+
+    let strict_fail = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "strict",
+            "--to",
+            "json",
+            y_comment.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(
+        code_of(&strict_fail),
+        0,
+        "strict should reject dropped comment"
+    );
+    assert!(
+        stderr_str(&strict_fail).contains("--facts-policy strict"),
+        "{}",
+        stderr_str(&strict_fail)
+    );
+
+    let strict_ok = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "strict",
+            "--to",
+            "yaml",
+            y_plain.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&strict_ok),
+        0,
+        "strict yaml->yaml stderr: {}",
+        stderr_str(&strict_ok)
+    );
+
+    let plain_json = dir.write("plain.json", "{\"a\":1}\n");
+    let strict_json_ok = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "strict",
+            "--to",
+            "json",
+            "-c",
+            plain_json.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&strict_json_ok),
+        0,
+        "strict json->json stderr: {}",
+        stderr_str(&strict_json_ok)
+    );
+    assert_eq!(stdout_str(&strict_json_ok), "{\"a\":1}\n");
+
+    let edit_strict = run_cli(
+        &[
+            "edit",
+            "--facts-policy",
+            "strict",
+            "--to",
+            "json",
+            ".a = 2",
+            jc_comment.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_ne!(
+        code_of(&edit_strict),
+        0,
+        "edit strict should reject dropped JSONC comment"
+    );
+    assert!(
+        stderr_str(&edit_strict).contains("--facts-policy strict"),
+        "{}",
+        stderr_str(&edit_strict)
+    );
+}
+
+#[test]
+fn ndjson_large_u64_table_conversion_and_tsv_error_format() {
+    use stury::{FormatId, WriteOptions};
+
+    let ndjson = b"{\"a\":18446744073709551615}\n{\"a\":1}\n";
+    let wo = WriteOptions::default();
+
+    let csv = stury::convert(ndjson, FormatId::Ndjson, FormatId::Csv, &wo).expect("ndjson->csv");
+    assert_eq!(
+        std::str::from_utf8(&csv).unwrap(),
+        "a\n18446744073709551615\n1\n"
+    );
+
+    for target in [
+        FormatId::Parquet,
+        FormatId::ArrowIpc,
+        FormatId::Xlsx,
+        FormatId::Ods,
+    ] {
+        let out = stury::convert(ndjson, FormatId::Ndjson, target, &wo)
+            .unwrap_or_else(|e| panic!("ndjson->{target}: {e}"));
+        stury::validate(&out, target).unwrap_or_else(|e| panic!("validate {target}: {e}"));
+        if matches!(target, FormatId::Parquet | FormatId::ArrowIpc) {
+            let round = stury::convert(&out, target, FormatId::Csv, &wo).expect("roundtrip csv");
+            assert_eq!(
+                std::str::from_utf8(&round).unwrap(),
+                "a\n18446744073709551615\n1\n",
+                "roundtrip via {target}"
+            );
+        }
+    }
+
+    let tsv_err = stury::validate(b"a\tb\n\"unterminated", FormatId::Tsv).unwrap_err();
+    assert_eq!(tsv_err.format(), Some(FormatId::Tsv));
+}
+
+#[test]
+fn facts_policy_refuse_enforced_across_tree_writers_and_tree_to_batch() {
+    use stury::formats::dispatch::{ReadOptions, with_doc_tape};
+    use stury::formats::make_tree_writer;
+    use stury::model::SourceError;
+    use stury::{FactsPolicy, FormatId, WriteOptions};
+
+    let refuse = WriteOptions {
+        facts_policy: FactsPolicy::Refuse,
+        ..WriteOptions::default()
+    };
+
+    assert!(
+        stury::convert(b"# cmt\na = 1\n", FormatId::Toml, FormatId::Csv, &refuse).is_err(),
+        "Toml(comment) -> Csv under FactsPolicy::Refuse must fail"
+    );
+    assert!(
+        stury::convert(b"# cmt\na: 1\n", FormatId::Yaml, FormatId::Parquet, &refuse).is_err(),
+        "Yaml(comment) -> Parquet under FactsPolicy::Refuse must fail"
+    );
+
+    // Direct make_tree_writer enforces FactsPolicy::Refuse across all tree writers.
+    let ro = ReadOptions {
+        preserve_facts: true,
+        ..Default::default()
+    };
+    for target in [
+        FormatId::Json,
+        FormatId::Ndjson,
+        FormatId::Cbor,
+        FormatId::MsgPack,
+    ] {
+        let res =
+            with_doc_tape::<(), SourceError>(b"# cmt\na = 1\n", FormatId::Toml, &ro, |t, fa| {
+                let mut w = make_tree_writer(target, refuse.clone()).unwrap();
+                let mut out = Vec::new();
+                assert!(
+                    w.write_tree(t, fa, &mut out).is_err(),
+                    "direct make_tree_writer({target}) must refuse dropped comments"
+                );
+                Ok(())
+            });
+        assert!(res.is_ok());
+    }
+
+    // Native comment targets still succeed when comments are supported.
+    with_doc_tape::<(), SourceError>(b"# cmt\na = 1\n", FormatId::Toml, &ro, |t, fa| {
+        let mut w = make_tree_writer(FormatId::Toml, refuse.clone()).unwrap();
+        let mut out = Vec::new();
+        w.write_tree(t, fa, &mut out).unwrap();
+        w.finish(&mut out).unwrap();
+        assert!(std::str::from_utf8(&out).unwrap().contains("# cmt"));
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn cli_fmt_tabular_streaming_and_typed_scalar_tables() {
+    let dir = TempDir::new("fmt-tabular");
+    let csv_bytes = "id,name,amt\n1,alice,10\n2,bob,20\n";
+    let csv_f = dir.write("sales.csv", csv_bytes);
+
+    // 1. Streaming CSV -> Parquet -> CSV preserves exact tabular output.
+    let pq_out = run_cli(&["fmt", "--to", "parquet", csv_f.to_str().unwrap()], None);
+    assert_eq!(code_of(&pq_out), 0, "csv->pq: {}", stderr_str(&pq_out));
+    let pq_f = dir.write("sales.parquet", &pq_out.stdout);
+    let back_csv = run_cli(&["fmt", "--to", "csv", pq_f.to_str().unwrap()], None);
+    assert_eq!(code_of(&back_csv), 0, "pq->csv: {}", stderr_str(&back_csv));
+    assert_eq!(stdout_str(&back_csv), csv_bytes);
+
+    // 2. XLSX & ODS -> CSV route through native READ_TABLE, never JSON blob.
+    for (ext, fmt_name) in [("xlsx", "xlsx"), ("ods", "ods")] {
+        let sh = run_cli(&["fmt", "--to", fmt_name, csv_f.to_str().unwrap()], None);
+        assert_eq!(code_of(&sh), 0, "csv->{ext}: {}", stderr_str(&sh));
+        let sh_f = dir.write(&format!("sales.{ext}"), &sh.stdout);
+        let sh_csv = run_cli(&["fmt", "--to", "csv", sh_f.to_str().unwrap()], None);
+        assert_eq!(code_of(&sh_csv), 0, "{ext}->csv: {}", stderr_str(&sh_csv));
+        assert_eq!(stdout_str(&sh_csv), csv_bytes, "{ext} -> csv corrupted");
+    }
+
+    // 3. JSON array -> Parquet/Arrow/Xlsx/Ods via fmt, --jq, and --sq preserves real column types.
+    let rows_f = dir.write(
+        "rows.json",
+        r#"[{"id":1,"name":"alice"},{"id":2,"name":"bob"}]"#,
+    );
+    for (ext, target) in [
+        ("parquet", "parquet"),
+        ("arrow", "arrow"),
+        ("xlsx", "xlsx"),
+        ("ods", "ods"),
+    ] {
+        let fmt_out = run_cli(&["fmt", "--to", target, rows_f.to_str().unwrap()], None);
+        assert_eq!(
+            code_of(&fmt_out),
+            0,
+            "fmt->{target}: {}",
+            stderr_str(&fmt_out)
+        );
+        let out_f = dir.write(&format!("fmt_rows.{ext}"), &fmt_out.stdout);
+        let sql = run_cli(
+            &[
+                "--sql",
+                "SELECT id, name FROM _ ORDER BY id",
+                "--to",
+                "csv",
+                out_f.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(code_of(&sql), 0, "sql {target}: {}", stderr_str(&sql));
+        assert_eq!(
+            stdout_str(&sql),
+            "id,name\n1,alice\n2,bob\n",
+            "fmt->{target}"
+        );
+
+        let jq_out = run_cli(
+            &["--jq", "--to", target, ".[]", rows_f.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(code_of(&jq_out), 0, "jq->{target}: {}", stderr_str(&jq_out));
+        let jq_f = dir.write(&format!("jq_rows.{ext}"), &jq_out.stdout);
+        let jq_sql = run_cli(
+            &[
+                "--sql",
+                "SELECT id, name FROM _ ORDER BY id",
+                "--to",
+                "csv",
+                jq_f.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&jq_sql),
+            0,
+            "jq sql {target}: {}",
+            stderr_str(&jq_sql)
+        );
+        assert_eq!(
+            stdout_str(&jq_sql),
+            "id,name\n1,alice\n2,bob\n",
+            "jq->{target}"
+        );
+    }
+}
+
+#[test]
+fn cli_facts_policy_multi_doc_guard_and_multi_doc_diff() {
+    let dir = TempDir::new("multidoc-guards");
+    let nd1 = dir.write("a.ndjson", "{\"a\":1}\n{\"a\":2}\n");
+    let nd2 = dir.write("b.ndjson", "{\"a\":1}\n{\"a\":3}\n");
+
+    // 1. MULTI_DOC guard applies uniformly across preserve, drop, and strict.
+    for policy in ["preserve", "drop", "strict"] {
+        for target in ["json", "toml"] {
+            let out = run_cli(
+                &[
+                    "fmt",
+                    "--facts-policy",
+                    policy,
+                    "--from",
+                    "ndjson",
+                    "--to",
+                    target,
+                    nd1.to_str().unwrap(),
+                ],
+                None,
+            );
+            assert_ne!(
+                code_of(&out),
+                0,
+                "expected multi-doc rejection for policy={policy} to={target}, got stdout={}",
+                stdout_str(&out)
+            );
+        }
+    }
+
+    // 2. --facts-policy strict rejects TOML comments -> CSV.
+    let toml_cmt = dir.write("cmt.toml", "# header\na = 1\n");
+    let strict_csv = run_cli(
+        &[
+            "fmt",
+            "--facts-policy",
+            "strict",
+            "--to",
+            "csv",
+            toml_cmt.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&strict_csv), 5);
+    assert!(
+        stderr_str(&strict_csv).contains("--facts-policy strict"),
+        "{}",
+        stderr_str(&strict_csv)
+    );
+
+    // 3. Multi-doc `stury diff` works on NDJSON, YAML, RFC 7464, CBOR, and MsgPack.
+    let nd_diff = run_cli(
+        &["diff", nd1.to_str().unwrap(), nd2.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        code_of(&nd_diff),
+        1,
+        "ndjson diff stderr: {}",
+        stderr_str(&nd_diff)
+    );
+    assert!(
+        stdout_str(&nd_diff).contains("/1/a"),
+        "{}",
+        stdout_str(&nd_diff)
+    );
+
+    let nd_patch = run_cli(
+        &[
+            "diff",
+            "--emit-patch",
+            nd1.to_str().unwrap(),
+            nd2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(
+        code_of(&nd_patch),
+        1,
+        "ndjson patch stderr: {}",
+        stderr_str(&nd_patch)
+    );
+    assert!(
+        stdout_str(&nd_patch).contains("\"/1/a\""),
+        "{}",
+        stdout_str(&nd_patch)
+    );
+
+    let nd_eq = run_cli(
+        &["diff", nd1.to_str().unwrap(), nd1.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&nd_eq), 0);
+
+    let y1 = dir.write("a.yaml", "---\na: 1\n---\nb: 2\n");
+    let y2 = dir.write("b.yaml", "---\na: 1\n---\nb: 9\n");
+    let y_diff = run_cli(&["diff", y1.to_str().unwrap(), y2.to_str().unwrap()], None);
+    assert_eq!(
+        code_of(&y_diff),
+        1,
+        "yaml multi-doc diff: {}",
+        stderr_str(&y_diff)
+    );
+
+    let r1 = dir.write("a.json-seq", "\x1e{\"k\":1}\n\x1e{\"k\":2}\n");
+    let r2 = dir.write("b.json-seq", "\x1e{\"k\":1}\n\x1e{\"k\":9}\n");
+    let r_diff = run_cli(
+        &[
+            "diff",
+            "--from",
+            "json-seq",
+            r1.to_str().unwrap(),
+            r2.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&r_diff), 1, "rfc7464 diff: {}", stderr_str(&r_diff));
+
+    for fmt_name in ["cbor", "msgpack"] {
+        let b1 = run_cli(&["fmt", "--to", fmt_name, nd1.to_str().unwrap()], None);
+        let b2 = run_cli(&["fmt", "--to", fmt_name, nd2.to_str().unwrap()], None);
+        assert_eq!(code_of(&b1), 0);
+        assert_eq!(code_of(&b2), 0);
+        let f1 = dir.write(&format!("a.{fmt_name}"), &b1.stdout);
+        let f2 = dir.write(&format!("b.{fmt_name}"), &b2.stdout);
+        let bd = run_cli(
+            &[
+                "diff",
+                "--from",
+                fmt_name,
+                f1.to_str().unwrap(),
+                f2.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(
+            code_of(&bd),
+            1,
+            "{fmt_name} multi-doc diff: {}",
+            stderr_str(&bd)
+        );
+    }
+
+    // 4. `stury edit . --to yaml ed.xml` succeeds cleanly.
+    let ed_xml = dir.write("ed.xml", "<root><a>1</a><b>hi</b></root>");
+    let xml_yaml = run_cli(
+        &["edit", ".", "--to", "yaml", ed_xml.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        code_of(&xml_yaml),
+        0,
+        "edit xml->yaml: {}",
+        stderr_str(&xml_yaml)
+    );
+    assert!(
+        stdout_str(&xml_yaml).contains("hi"),
+        "{}",
+        stdout_str(&xml_yaml)
+    );
+}
+
+#[test]
+fn cli_html_css_raw_output_toml_jq_and_config_merge_add() {
+    let dir = TempDir::new("html-toml-merge");
+
+    // 1. `-r --from html --css` unwraps elements to raw text matching explicit `text{}`.
+    let html = dir.write(
+        "page.html",
+        "<!doctype html><html><body><article class=\"card\"><h3>Service Card 00000</h3></article><article class=\"card\"><h3>Service Card 00001</h3></article></body></html>",
+    );
+    let raw_css = run_cli(
+        &[
+            "-r",
+            "--from",
+            "html",
+            "--css",
+            "article.card > h3",
+            html.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&raw_css), 0, "stderr: {}", stderr_str(&raw_css));
+    assert_eq!(
+        stdout_str(&raw_css),
+        "Service Card 00000\nService Card 00001\n"
+    );
+
+    let json_css = run_cli(
+        &[
+            "--from",
+            "html",
+            "--css",
+            "article.card > h3",
+            html.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&json_css), 0);
+    assert!(
+        stdout_str(&json_css).contains("\"tag\": \"h3\""),
+        "{}",
+        stdout_str(&json_css)
+    );
+
+    // 2. Zero-copy TOML `--jq -c` query.
+    let toml_f = dir.write(
+        "items.toml",
+        "[[items]]\nname = \"alpha\"\nactive = true\n[[items]]\nname = \"beta\"\nactive = false\n[[items]]\nname = \"gamma\"\nactive = true\n",
+    );
+    let toml_jq = run_cli(
+        &[
+            "--from",
+            "toml",
+            "--jq",
+            "-c",
+            ".items[] | select(.active) | .name",
+            toml_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&toml_jq), 0, "stderr: {}", stderr_str(&toml_jq));
+    assert_eq!(stdout_str(&toml_jq), "\"alpha\"\n\"gamma\"\n");
+
+    // 3. `stury merge` adding keys on TOML & HCL via CLI.
+    let bt = dir.write("b.toml", "a = 1\n");
+    let ot = dir.write("o.toml", "a = 10\n");
+    let tt = dir.write("t.toml", "a = 1\nc = 3\n");
+    let mt = run_cli(
+        &[
+            "merge",
+            bt.to_str().unwrap(),
+            ot.to_str().unwrap(),
+            tt.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&mt), 0, "toml merge stderr: {}", stderr_str(&mt));
+    assert!(
+        stdout_str(&mt).contains("a = 10") && stdout_str(&mt).contains("c = 3"),
+        "{}",
+        stdout_str(&mt)
+    );
+
+    let bh = dir.write("b.hcl", "a = 1\n");
+    let oh = dir.write("o.hcl", "a = 10\n");
+    let th = dir.write("t.hcl", "a = 1\nc = 3\n");
+    let mh = run_cli(
+        &[
+            "merge",
+            bh.to_str().unwrap(),
+            oh.to_str().unwrap(),
+            th.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&mh), 0, "hcl merge stderr: {}", stderr_str(&mh));
+    assert!(
+        stdout_str(&mh).contains("a = 10") && stdout_str(&mh).contains("c = 3"),
+        "{}",
+        stdout_str(&mh)
+    );
 }

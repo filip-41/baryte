@@ -12,15 +12,7 @@
     feature = "fmt-yaml",
     feature = "fmt-xml",
     feature = "fmt-parquet",
-    feature = "engine-vec",
-    feature = "engine-nav",
-    feature = "engine-peg",
-    feature = "lang-nav",
-    feature = "lang-sql",
-    feature = "lang-peg",
-    feature = "lang-jq",
-    feature = "lang-sq",
-    feature = "ops-query"
+    feature = "query-core"
 ))]
 
 use std::fs;
@@ -111,7 +103,7 @@ fn canonical_scalar(v: &ScalarValue) -> String {
 }
 
 #[test]
-fn replay_json_regressions() {
+fn replay_json_corpus() {
     let tiers: Vec<IsaTier> = IsaTier::ALL
         .into_iter()
         .filter(|t| t.is_supported())
@@ -194,7 +186,7 @@ fn replay_json_regressions() {
 }
 
 #[test]
-fn replay_cst_regressions() {
+fn replay_cst_corpus() {
     for path in seed_files("cst") {
         let bytes = fs::read(&path).unwrap();
         let fmt = match path.extension().and_then(|e| e.to_str()) {
@@ -289,7 +281,7 @@ fn replay_cst_regressions() {
 }
 
 #[test]
-fn replay_parquet_regressions() {
+fn replay_parquet_corpus() {
     for path in seed_files("parquet") {
         let bytes = fs::read(&path).unwrap();
         let reader = Arc::new(OwnedReadAt::from_vec(bytes));
@@ -390,7 +382,7 @@ fn replay_parquet_regressions() {
 }
 
 #[test]
-fn replay_sql_regressions() {
+fn replay_sql_corpus() {
     let mut raw_v = Vec::new();
     variant_enc::encode_i64(&mut raw_v, 10);
     let mut framed = Vec::new();
@@ -504,7 +496,7 @@ fn replay_sql_regressions() {
 }
 
 #[test]
-fn replay_jq_regressions() {
+fn replay_jq_corpus() {
     let schema = TableSchema::from_pairs([("a", LogicalType::Int64), ("b", LogicalType::Utf8)]);
     let rows = vec![
         vec![ScalarValue::Int64(1), ScalarValue::Utf8("x".into())],
@@ -562,7 +554,7 @@ fn replay_jq_regressions() {
 }
 
 #[test]
-fn replay_nav_regressions() {
+fn replay_nav_corpus() {
     let json_tape = json::build(br#"{"a":[1,2,{"b":"x"}]}"#).unwrap();
     let xml_buf = SourceBuf::from_utf8(
         b"<r id='1' xmlns:p='http://ex.test/p'><div class='c'><span/></div><a k='v'>hi</a></r>"
@@ -621,7 +613,7 @@ fn replay_nav_regressions() {
 }
 
 #[test]
-fn replay_peg_regressions() {
+fn replay_peg_corpus() {
     let limits = PegLimits {
         max_steps: 50_000,
         max_depth: 128,
@@ -694,7 +686,7 @@ fn replay_peg_regressions() {
 }
 
 #[test]
-fn replay_sq_regressions() {
+fn replay_sq_corpus() {
     let schema = TableSchema::from_pairs([
         ("a", LogicalType::Int64),
         ("b", LogicalType::Utf8),

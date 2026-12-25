@@ -6,109 +6,108 @@
 //! hash aggregation with bounded-memory spill/skew fallback, bit-skipping radix sort and TopK,
 //! O(1)-amortized sliding window evaluation, and per-operator profiling.
 
-#[cfg(feature = "engine-peg")]
+#[cfg(feature = "query-peg")]
 pub mod auto;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod budget;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod coalesce;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod eval_ops;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod filter;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod hash_agg;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod hash_join;
-#[cfg(any(feature = "engine-nav", feature = "engine-peg"))]
+#[cfg(any(feature = "query-nav", feature = "query-peg"))]
 pub(crate) mod iregexp_syntax;
-#[cfg(feature = "engine-nav")]
+#[cfg(feature = "query-nav")]
 pub mod nav;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub mod opt;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod pipeline;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod profile;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod project;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod radix_partition;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod row_store;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub(crate) mod sketches;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod sort;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod spill;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub mod stdlib;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub mod vm;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 mod window;
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 use alloc::sync::Arc;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 use core::fmt;
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 use crate::host::{IoError, SpillIo};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 use crate::model::columnar::LogicalType;
 
 #[cfg(feature = "__columnar")]
 pub use crate::model::columnar::{
     BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use budget::{
     BUDGET_CHUNK_BYTES, BudgetPool, DEFAULT_SPILL_FLOOR_BYTES, MemoryReservation, StageCancel,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use coalesce::CoalesceBatches;
-#[cfg(feature = "engine-vec")]
-#[cfg(feature = "ops-query")]
+#[cfg(feature = "query-core")]
 pub(crate) use eval_ops::OrdScalar;
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use filter::{
     ErrorMask, ErrorPolicy, EvalErrorCode, apply_filter_arena, eval_expr_arena,
     eval_expr_arena_capturing,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use hash_agg::{aggregate_batches, aggregate_output_schema};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use hash_join::{
     HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource, JoinBuildArtifact, JoinStats,
     JoinTableKind, PERFECT_ARRAY_MAX_SPAN, hash_join_batches, hash_join_batches_into_sink,
     join_output_schema, sort_merge_join_batches, sort_merge_join_batches_into_sink,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use pipeline::{
     ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, FilterOp, LimitSink, OpFactory,
     OpStatus, PipelineGraph, PipelineSink, PipelineStage, ProjectOp, PushOperator, Sink,
     SinkContext, StageArtifact, StageId, VmPushOp, WorkerSink, WriterBatchSink,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use profile::{OperatorProfile, QueryProfile};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use project::{apply_project_arena, project_schema_arena};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use sort::{SortCollector, TopKCollector, sort_batches, topk_batches};
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use spill::{
     BufferedSpillReader, BufferedSpillWriter, SPILL_BLOCK_BYTES, SpillBatchReader,
     SpillBatchWriter, SpillSegment,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub use window::{eval_window, window_output_schema};
 
 /// Error returned during vectorized query planning or execution.
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum EngineError {
@@ -139,7 +138,7 @@ pub enum EngineError {
     Source(crate::model::SourceError),
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -160,7 +159,7 @@ impl fmt::Display for EngineError {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl core::error::Error for EngineError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
@@ -171,7 +170,7 @@ impl core::error::Error for EngineError {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl From<IoError> for EngineError {
     #[inline]
     fn from(err: IoError) -> Self {
@@ -182,7 +181,7 @@ impl From<IoError> for EngineError {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl From<crate::model::write::WriteError> for EngineError {
     #[inline]
     fn from(err: crate::model::write::WriteError) -> Self {
@@ -196,7 +195,7 @@ impl From<crate::model::write::WriteError> for EngineError {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl From<crate::model::SourceError> for EngineError {
     #[inline]
     fn from(err: crate::model::SourceError) -> Self {
@@ -210,7 +209,7 @@ impl From<crate::model::SourceError> for EngineError {
 }
 
 /// Configuration parameters for a vectorized [`PipelineGraph`] run.
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 #[derive(Clone)]
 pub struct EngineConfig {
     /// Hard memory reservation ceiling in bytes enforced by [`BudgetPool`] when
@@ -229,7 +228,7 @@ pub struct EngineConfig {
     pub hash_seed: u64,
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl fmt::Debug for EngineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EngineConfig")
@@ -241,7 +240,7 @@ impl fmt::Debug for EngineConfig {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 impl Default for EngineConfig {
     #[inline]
     fn default() -> Self {
@@ -254,13 +253,13 @@ impl Default for EngineConfig {
     }
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 #[inline]
 pub(crate) fn unwrap_dict_type(ty: &LogicalType) -> LogicalType {
     ty.unwrap_dict().clone()
 }
 
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 #[inline]
 pub(crate) fn check_col(index: usize, num_columns: usize) -> Result<(), EngineError> {
     if index >= num_columns {
@@ -270,7 +269,7 @@ pub(crate) fn check_col(index: usize, num_columns: usize) -> Result<(), EngineEr
     }
 }
 
-#[cfg(all(test, feature = "engine-vec"))]
+#[cfg(all(test, feature = "query-core"))]
 mod tests {
     use super::*;
     use crate::model::{SourceError, SourceErrorKind};

@@ -1,23 +1,17 @@
 //! Linear-time jq `_match_impl` regex execution and Oniguruma-to-automata pattern translation.
 
 use alloc::string::String;
-#[cfg(feature = "engine-peg")]
 use alloc::{vec, vec::Vec};
 
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::RegexOptions;
-#[cfg(feature = "engine-peg")]
 use crate::ir::BinaryOp;
 
 use super::super::store::VmStore;
 use super::super::value::ValueHandle as VH;
-#[cfg(feature = "engine-peg")]
 use super::super::value::ValueTag as VT;
 use super::builtins::BuiltinEnv;
-#[cfg(feature = "engine-peg")]
 use super::{err_val, is_truthy};
 
-#[cfg(feature = "engine-peg")]
 fn alloc_match_obj(store: &mut VmStore<'_>, fields: [(&[u8], VH); 4]) -> VH {
     let entries = fields
         .into_iter()
@@ -26,7 +20,6 @@ fn alloc_match_obj(store: &mut VmStore<'_>, fields: [(&[u8], VH); 4]) -> VH {
     store.alloc_object(entries)
 }
 
-#[cfg(feature = "engine-peg")]
 pub(super) fn eval_match_impl(
     input: VH,
     re_h: VH,
@@ -175,18 +168,4 @@ pub(super) fn eval_match_impl(
     } else {
         store.alloc_array(matches)
     })
-}
-
-#[cfg(not(feature = "engine-peg"))]
-pub(super) fn eval_match_impl(
-    _: VH,
-    _: VH,
-    _: VH,
-    _: VH,
-    _: &mut VmStore<'_>,
-    _: &mut BuiltinEnv<'_>,
-) -> Result<VH, String> {
-    Err(String::from(
-        "regex builtins require the `engine-peg` crate feature",
-    ))
 }

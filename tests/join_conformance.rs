@@ -12,7 +12,7 @@
 
 #![cfg(all(
     feature = "std",
-    feature = "engine-vec",
+    feature = "query-core",
     feature = "fmt-csv",
     feature = "fmt-parquet"
 ))]

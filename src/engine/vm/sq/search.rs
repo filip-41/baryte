@@ -1,13 +1,10 @@
 //! Regex, glob, structural pattern, PEG, and recursive tree search builtins for `EvalDialect::Sq`.
 
 use alloc::string::String;
-#[cfg(feature = "engine-peg")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
-#[cfg(feature = "engine-peg")]
 use crate::ir::Op;
 use crate::ir::{JqProgram, SqPatternKind, SqPatternSpec, SqSpecs, SqStructPat};
 use crate::model::NodeKind as NK;
@@ -18,13 +15,11 @@ use super::super::jq_exec::JqRuntimeHooks;
 use super::super::store::VmStore;
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::dispatch::host_mut;
-#[cfg(feature = "engine-peg")]
 use super::{Cx, SqBuiltinOut, SqHostHook};
 use super::{
     as_i64, make_obj, next_char_pos, obj, unwrap_val, vh_str, vh_to_arr, vh_to_obj, visit_children,
 };
 
-#[cfg(feature = "engine-peg")]
 pub(super) fn eval_regex_builtin(
     id: u16,
     c: &mut Cx<'_, '_>,
@@ -126,7 +121,6 @@ pub(super) fn eval_parse_builtin(
     }
 }
 
-#[cfg(feature = "engine-peg")]
 fn compile_sq_regex(
     source: &str,
     flags: &str,
@@ -154,7 +148,6 @@ fn compile_sq_regex(
     .map_err(|e| alloc::format!("regex compile error: {e}"))
 }
 
-#[cfg(feature = "engine-peg")]
 fn match_regex_to_obj(
     subj: VH,
     source: &str,
@@ -171,10 +164,8 @@ fn match_regex_to_obj(
     Ok(regex_find_typed(&re, &mut sc, &s, 0, typed, st)?.map(|(_, _, c)| make_obj(c, st)))
 }
 
-#[cfg(feature = "engine-peg")]
 type CompiledSqRegex = (Arc<CompiledRegex>, Vec<(String, String)>);
 
-#[cfg(feature = "engine-peg")]
 fn compile_regex_arg(
     h: VH,
     flags_arg: Option<VH>,
@@ -204,7 +195,6 @@ fn compile_regex_arg(
     Ok((compile_sq_regex(&src, &flags, hooks)?, typed))
 }
 
-#[cfg(feature = "engine-peg")]
 fn next_typed_match(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -251,10 +241,8 @@ fn next_typed_match(
     None
 }
 
-#[cfg(feature = "engine-peg")]
 type TypedMatchSpan = (usize, usize, Vec<(String, VH)>);
 
-#[cfg(feature = "engine-peg")]
 fn regex_find_typed(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -291,7 +279,6 @@ fn regex_find_typed(
     Ok(Some((s, e, caps)))
 }
 
-#[cfg(feature = "engine-peg")]
 fn regex_replace_typed(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -384,7 +371,6 @@ pub(super) fn match_pattern_spec(
         SqPatternKind::Glob => Ok(vh_str(subj, st)
             .filter(|s| glob_matches(&spec.source, s))
             .map(|_| make_obj(Vec::new(), st))),
-        #[cfg(feature = "engine-peg")]
         SqPatternKind::Regex => match_regex_to_obj(
             subj,
             &spec.source,
@@ -417,8 +403,6 @@ pub(super) fn match_pattern_spec(
             (Some(pid), Some(specs)) => match_struct_pat(subj, pid, specs, st, hooks),
             _ => Ok(None),
         },
-        #[cfg(not(feature = "engine-peg"))]
-        SqPatternKind::Regex => Err(String::from("regex patterns require engine-peg feature")),
     }
 }
 
@@ -439,14 +423,8 @@ fn match_struct_pat(
         SqStructPat::Glob(g) => Ok(vh_str(subj, st)
             .filter(|s| glob_matches(g, s))
             .map(|_| emp(st))),
-        #[cfg(feature = "engine-peg")]
         SqStructPat::Regex { source, flags } => {
             match_regex_to_obj(subj, source, flags, &[], st, hooks)
-        }
-        #[cfg(not(feature = "engine-peg"))]
-        SqStructPat::Regex { .. } => {
-            let _ = hooks;
-            Ok(None)
         }
         SqStructPat::LitJson(lit) => {
             Ok((handle_to_json(unwrap_val(subj, st), st) == *lit).then(|| emp(st)))
@@ -683,7 +661,6 @@ fn search_text_slice(
                 push_text_hit(text, hits, None, 0, text.len(), None, st);
             }
         }
-        #[cfg(feature = "engine-peg")]
         SqPatternKind::Regex => {
             let mut fl = spec.flags.clone();
             if o.ignore_case && !fl.contains('i') {

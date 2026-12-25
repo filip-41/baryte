@@ -7,8 +7,7 @@
     feature = "cst",
     feature = "fmt-json",
     feature = "fmt-xml",
-    feature = "engine-nav",
-    feature = "lang-nav"
+    feature = "query-nav"
 ))]
 
 use stury::engine::nav::{
@@ -1287,7 +1286,7 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
 }
 
 #[test]
-fn nav_ancestor_bloom_reverse_axis_last_and_unescape_regressions() {
+fn nav_ancestor_bloom_reverse_axis_last_and_unescape() {
     use stury::model::{ParseErrorKind, unescape_json_string, unescape_json_string_append};
 
     // 1. Ancestor bloom filter soundness: subject class inside `:is()`/`:not()` must not leak

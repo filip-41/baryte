@@ -11,7 +11,6 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-#[cfg(feature = "engine-peg")]
 use crate::engine::auto::RegexCache;
 use crate::host::CancelToken;
 use crate::ir::WindowFrame;
@@ -104,7 +103,6 @@ pub trait SqHostHook {
         super::DEFAULT_MAX_STEPS
     }
     /// Optional per-session [`RegexCache`] reused across `sq` regex calls.
-    #[cfg(feature = "engine-peg")]
     fn regex_cache(&mut self) -> Option<&mut RegexCache> {
         None
     }

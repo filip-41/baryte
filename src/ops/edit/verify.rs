@@ -56,8 +56,14 @@ pub fn verify_commit(
         effective_format,
         FormatId::Json | FormatId::Jsonc | FormatId::Json5
     );
+    if tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json) {
+        return Ok(());
+    }
+    if !cross_spec {
+        return Err(EditError::InvalidResult);
+    }
     #[cfg(feature = "fmt-xml")]
-    if cross_spec && tree.format() == FormatId::Xml && is_json {
+    if tree.format() == FormatId::Xml && is_json {
         let json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
             .map_err(|_| EditError::InvalidResult)?;
         let exp_tree = eff_driver
@@ -70,7 +76,25 @@ pub fn verify_commit(
             .then_some(())
             .ok_or(EditError::InvalidResult);
     }
-    tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json)
+    let wfmt = match effective_format {
+        FormatId::Jsonc | FormatId::Json5 => FormatId::Json,
+        other => other,
+    };
+    let mut writer =
+        crate::formats::make_tree_writer(wfmt, crate::model::write::WriteOptions::default())
+            .map_err(|_| EditError::InvalidResult)?;
+    let mut expected = Vec::new();
+    writer
+        .write_tree(&edited_tape, None, &mut expected)
+        .and_then(|_| writer.finish(&mut expected))
+        .map_err(|_| EditError::InvalidResult)?;
+    let exp_tree = eff_driver
+        .parse(SourceBuf::from_utf8(expected).map_err(|_| EditError::InvalidResult)?)
+        .map_err(|_| EditError::InvalidResult)?;
+    let (exp_tape, _, _) = eff_driver
+        .project_tape(&exp_tree)
+        .map_err(|_| EditError::InvalidResult)?;
+    tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true)
         .then_some(())
         .ok_or(EditError::InvalidResult)
 }
@@ -126,7 +150,18 @@ fn tapes_semantically_equal_mode(
                     return false;
                 }
             }
-            (NK::Attr, NK::Attr)
+            (NK::Int, NK::Int) | (NK::Uint, NK::Uint) | (NK::Date32, NK::Date32) => {
+                if na.lo() != nb.lo() {
+                    return false;
+                }
+            }
+            (NK::Timestamp64, NK::Timestamp64) | (NK::Decimal64, NK::Decimal64) => {
+                if na.lo() != nb.lo() || na.n() != nb.n() {
+                    return false;
+                }
+            }
+            (NK::Bytes, NK::Bytes)
+            | (NK::Attr, NK::Attr)
             | (NK::Text, NK::Text)
             | (NK::Comment, NK::Comment)
             | (NK::Pi, NK::Pi)

@@ -2,9 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "ops-diff")]
+#[cfg(feature = "cst")]
 pub mod diff;
 #[cfg(feature = "cst")]
 pub mod edit;
-#[cfg(feature = "ops-query")]
+#[cfg(feature = "query-core")]
 pub mod query;

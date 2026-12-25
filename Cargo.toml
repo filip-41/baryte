@@ -31,41 +31,64 @@ path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
 [features]
-default = ["std", "cli", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
+default = [
+    "std",
+    "cli",
+    "cst",
+    "fmt-json",
+    "fmt-csv",
+    "fmt-parquet",
+    "fmt-arrow",
+    "fmt-sheet",
+    "fmt-yaml",
+    "fmt-xml",
+    "fmt-html",
+    "fmt-config",
+    "fmt-binary",
+    "query-nav",
+    "query-peg",
+    "query-core",
+    "io-gzip",
+    "io-zstd",
+    "io-zstd-c",
+]
 std = []
-cli = ["std", "ops-query", "fmt-json", "fmt-csv", "dep:lexopt"]
+cli = [
+    "std",
+    "cst",
+    "fmt-json",
+    "fmt-csv",
+    "fmt-parquet",
+    "fmt-arrow",
+    "fmt-sheet",
+    "fmt-yaml",
+    "fmt-xml",
+    "fmt-html",
+    "fmt-config",
+    "fmt-binary",
+    "query-core",
+    "io-gzip",
+    "io-zstd",
+    "dep:lexopt",
+]
 cst = []
 __columnar = []
 io-gzip = ["dep:miniz_oxide", "dep:zlib-rs"]
 io-zstd = ["dep:ruzstd"]
 io-zstd-c = ["std", "io-zstd", "dep:zstd"]
-fmt-json = ["__columnar"]
+fmt-json = []
 fmt-csv = ["__columnar"]
+fmt-parquet = ["__columnar", "io-gzip", "io-zstd"]
+fmt-arrow = ["__columnar", "io-zstd"]
+fmt-sheet = ["__columnar", "io-gzip", "dep:libm"]
 fmt-yaml = ["cst"]
 fmt-xml = ["cst"]
-fmt-parquet = ["__columnar", "io-gzip", "io-zstd"]
-fmt-parquet-zstd-c = ["std", "fmt-parquet", "io-zstd-c"]
-fmt-arrow = ["__columnar", "io-zstd"]
-fmt-cbor = []
-fmt-msgpack = []
 fmt-html = ["cst"]
-fmt-toml = ["cst"]
-fmt-hcl = ["cst"]
-fmt-ini = ["cst"]
-fmt-dotenv = ["cst"]
-fmt-properties = ["cst"]
-fmt-lua = ["cst"]
-fmt-sheet = ["__columnar", "io-gzip", "dep:libm"]
-ops-diff = ["cst"]
-engine-vec = ["__columnar", "dep:libm", "dep:base64", "dep:regex-automata"]
-engine-nav = ["dep:regex-automata"]
-engine-peg = ["__columnar", "dep:regex-automata"]
-lang-nav = []
-lang-sql = ["__columnar"]
-lang-peg = ["__columnar"]
-lang-jq = ["__columnar"]
-lang-sq = ["__columnar"]
-ops-query = ["__columnar", "engine-vec", "lang-sql"]
+fmt-config = ["cst"]
+fmt-binary = []
+query-nav = ["dep:regex-automata"]
+query-peg = ["__columnar", "dep:regex-automata"]
+query-core = ["__columnar", "query-peg", "query-nav", "dep:libm", "dep:base64"]
 
 [dependencies]
 base64 = { version = "0.22", default-features = false, features = ["alloc"], optional = true }

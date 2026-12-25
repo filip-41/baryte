@@ -3985,6 +3985,7 @@ fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pa
     }
 }
 
+#[cfg(all(feature = "fmt-json", feature = "fmt-csv"))]
 #[test]
 fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limit() {
     use stury::formats::csv::write::CsvBatchWriter;

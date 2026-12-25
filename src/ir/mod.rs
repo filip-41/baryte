@@ -1,72 +1,37 @@
 //! Dialect-neutral intermediate representation for vectorized queries, arena-indexed plan DAGs,
 //! and resumable `JqVm` bytecode.
 
-#[cfg(any(feature = "engine-peg", feature = "lang-peg"))]
+#[cfg(feature = "query-peg")]
 pub mod auto;
-#[cfg(any(
-    feature = "lang-jq",
-    feature = "lang-sql",
-    feature = "lang-sq",
-    feature = "engine-vec"
-))]
+#[cfg(feature = "query-core")]
 mod bytecode;
-#[cfg(any(
-    feature = "engine-vec",
-    feature = "lang-sql",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
+#[cfg(feature = "query-core")]
 mod expr;
-#[cfg(any(feature = "engine-nav", feature = "lang-nav"))]
+#[cfg(feature = "query-nav")]
 pub mod nav;
-#[cfg(any(
-    feature = "engine-vec",
-    feature = "lang-sql",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
+#[cfg(feature = "query-core")]
 mod plan;
 
-#[cfg(any(
-    feature = "lang-jq",
-    feature = "lang-sql",
-    feature = "lang-sq",
-    feature = "engine-vec"
-))]
+#[cfg(feature = "query-core")]
 pub use bytecode::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
     JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
     STEP_OPT, SqPatternKind, SqPatternSpec, THROW_STATIC, on_backtrack,
 };
-#[cfg(any(
-    feature = "lang-jq",
-    feature = "lang-sql",
-    feature = "lang-sq",
-    feature = "engine-vec"
-))]
+#[cfg(feature = "query-core")]
 #[allow(unused_imports)]
 pub(crate) use bytecode::{
     SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPrimType, SqSortDir, SqSpecs, SqStructPat,
     SqTypeSpec, SqWindowSpec,
 };
-#[cfg(feature = "engine-vec")]
+#[cfg(feature = "query-core")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
-#[cfg(any(
-    feature = "engine-vec",
-    feature = "lang-sql",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
+#[cfg(feature = "query-core")]
 pub use expr::{
     BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo,
     SubqueryExpr, SubqueryKind, SymId, UnaryOp, unify_logical_types,
 };
-#[cfg(any(
-    feature = "engine-vec",
-    feature = "lang-sql",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
+#[cfg(feature = "query-core")]
 pub use plan::{
     AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,
     FrameKind, JoinKind, JoinSpec, NullTreatment, PlanArena, PlanId, PlanNode, PlanOp,

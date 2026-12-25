@@ -5,6 +5,7 @@ pub(crate) mod diag;
 pub(crate) mod dispatch;
 pub(crate) mod io;
 pub(crate) mod render;
+pub(crate) mod subcmd;
 
 use std::io::{self as stdio, Write};
 
@@ -50,6 +51,9 @@ pub(crate) fn run() -> RunExit {
         Subcommand::Help => return write_stdout_str(args::HELP_TEXT),
         Subcommand::Validate => dispatch::run_validate(&opts),
         Subcommand::Edit => dispatch::run_edit(&opts),
+        Subcommand::Fmt => subcmd::run_fmt(&opts),
+        Subcommand::Diff => subcmd::run_diff(&opts),
+        Subcommand::Merge => subcmd::run_merge(&opts),
         Subcommand::Query => dispatch::run_query(&opts),
     };
 

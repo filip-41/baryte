@@ -3,12 +3,7 @@
 //! fused `fromstream`, 3-mode `~lang{...}`/`~lang#{...}#` embeds + `~format` guardrails, CVE
 //! budgets, exit codes `0..=5`, `.@fact`, native `bytes`, and `ModuleLoader`.
 
-#![cfg(all(
-    feature = "std",
-    feature = "lang-jq",
-    feature = "ops-query",
-    feature = "fmt-json"
-))]
+#![cfg(all(feature = "std", feature = "query-core", feature = "fmt-json"))]
 
 use std::collections::HashMap;
 use std::fs;
@@ -1026,7 +1021,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
 }
 
 #[test]
-fn jq_frontend_split_stream_embed_regressions() {
+fn jq_frontend_split_stream_embed_invariants() {
     let eng = QueryEngine::new();
 
     // 1. Deep operator chains & flat comma chains return JqErrorKind::Depth (zero stack overflow).
@@ -2787,7 +2782,7 @@ fn hybrid_projected_parallel_json_emit_parity_and_fallbacks() {
 }
 
 #[test]
-fn hybrid_drift_absent_order_u64_variant_and_xml_regressions() {
+fn hybrid_absent_order_u64_variant_and_xml_parity() {
     use stury::host::{ByteWrite, InlineExecutor, IoError, NeverCancel, NoopClock};
     use stury::ops::query::NdjsonTableSource;
 
@@ -2954,7 +2949,7 @@ fn hybrid_drift_absent_order_u64_variant_and_xml_regressions() {
     }
 }
 
-#[cfg(feature = "engine-peg")]
+#[cfg(feature = "query-peg")]
 #[test]
 fn hybrid_ndjson_regex_test_parity_escapes_flags_and_vm_fallbacks() {
     use stury::host::{
@@ -3403,7 +3398,7 @@ fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
 }
 
 #[test]
-fn hybrid_regex_leading_literal_char_class_alternation_regression() {
+fn hybrid_regex_leading_literal_char_class_alternation() {
     use stury::host::{ByteWrite, IoError};
     use stury::ops::query::NdjsonTableSource;
     struct VecByteWrite(Vec<u8>);
@@ -3416,7 +3411,7 @@ fn hybrid_regex_leading_literal_char_class_alternation_regression() {
             Ok(())
         }
     }
-    // Regression for Oniguruma leading `]`, negated `[^]...]`, nested `[[a]...]`, and POSIX
+    // Oniguruma leading `]`, negated `[^]...]`, nested `[[a]...]`, and POSIX
     // `[:...:]` inside character classes containing `(` before top-level `|`: prefilter must
     // NOT extract `"foo"` as a required leading literal and drop `"bar"`!
     let ndjson = b"{\"s\":\"bar\"}\n{\"s\":\"foo]\"}\n{\"s\":\"foo(\"}\n{\"s\":\"fooa\"}\n{\"s\":\"other\"}\n";
@@ -3477,7 +3472,7 @@ fn hybrid_regex_leading_literal_char_class_alternation_regression() {
 }
 
 #[test]
-fn jq_line_tape_has_and_by_builtins_regression() {
+fn jq_line_tape_has_and_by_builtins() {
     let cases: &[(&[u8], &str, &[&str])] = &[
         (br#"{"a":1,"b":2}"#, r#"has("a")"#, &["true"]),
         (br#"{"a":1,"b":2}"#, r#"has("z")"#, &["false"]),
@@ -3536,7 +3531,7 @@ fn jq_line_tape_has_and_by_builtins_regression() {
 }
 
 #[test]
-fn jq_warm_reset_mid_row_compaction_preserves_consts_regression() {
+fn jq_warm_reset_mid_row_compaction_preserves_consts() {
     // Repro 3b: long const key/string across 2+ rows when mid-row compaction runs on Row 1.
     let expr_str = r#"{"long_constant_key_name": "LONG_CONST_STRING_MUST_SURVIVE"}"#;
     let prog_str = compile_jq(expr_str).unwrap().program;
@@ -3636,7 +3631,7 @@ fn jq_warm_reset_mid_row_compaction_preserves_consts_regression() {
 }
 
 #[test]
-fn jq_warm_reset_env_and_globals_no_uaf_regression() {
+fn jq_warm_reset_env_and_globals_no_uaf() {
     let prog = compile_jq(r#"{fresh_obj: {leaked: "from_row_2"}, env: $ENV}"#)
         .unwrap()
         .program;
@@ -3751,7 +3746,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
 }
 
 #[test]
-fn jq_warm_reset_large_scratch_flush_no_leak_regression() {
+fn jq_warm_reset_large_scratch_flush_no_leak() {
     let expr = r#"{"const_key_longer_than_12": "const_val_longer_than_12", "row": .}"#;
     let prog = compile_jq(expr).unwrap().program;
     let line = br#"{"n":1}"#;
@@ -3816,7 +3811,7 @@ fn jq_warm_reset_large_scratch_flush_no_leak_regression() {
 }
 
 #[test]
-fn jq_json_ser_max_out_bytes_single_entry_and_scalar_regression() {
+fn jq_json_ser_max_out_bytes_single_entry_and_scalar() {
     use stury::engine::vm::write_handle_json_checked;
 
     let mut store = VmStore::new(b"");

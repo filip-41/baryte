@@ -57,7 +57,7 @@
 //! ## SQL queries over CSV
 //!
 //! ```
-//! # #[cfg(all(feature = "ops-query", feature = "fmt-csv"))]
+//! # #[cfg(all(feature = "query-core", feature = "fmt-csv"))]
 //! # {
 //! use std::sync::Arc;
 //! use stury::model::columnar::ScalarValue;
@@ -81,7 +81,7 @@
 //! ## `jq` filters over JSON
 //!
 //! ```
-//! # #[cfg(all(feature = "ops-query", feature = "fmt-json", feature = "lang-jq"))]
+//! # #[cfg(all(feature = "query-core", feature = "fmt-json"))]
 //! # {
 //! use stury::model::columnar::ScalarValue;
 //! use stury::ops::query::QueryEngine;
@@ -104,7 +104,7 @@
 //! ## `sq` queries over structured values
 //!
 //! ```
-//! # #[cfg(all(feature = "ops-query", feature = "lang-sq"))]
+//! # #[cfg(feature = "query-core")]
 //! # {
 //! use stury::model::columnar::ScalarValue;
 //! use stury::ops::query::{QueryEngine, SqRunOptions};
@@ -129,23 +129,17 @@ compile_error!("stury requires a little-endian target");
 extern crate alloc;
 
 pub mod api;
-#[cfg(any(feature = "engine-vec", feature = "engine-nav", feature = "engine-peg"))]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub mod engine;
 pub mod formats;
 pub mod host;
 pub mod io;
 pub mod ir;
 pub mod kern;
-#[cfg(any(
-    feature = "lang-nav",
-    feature = "lang-sql",
-    feature = "lang-peg",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
+#[cfg(any(feature = "query-core", feature = "query-nav", feature = "query-peg"))]
 pub mod lang;
 pub mod model;
-#[cfg(any(feature = "cst", feature = "ops-query"))]
+#[cfg(any(feature = "cst", feature = "query-core"))]
 pub mod ops;
 
 pub use api::*;

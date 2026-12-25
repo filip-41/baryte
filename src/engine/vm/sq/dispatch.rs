@@ -532,7 +532,6 @@ pub(crate) fn eval_sq_builtin_id(
                 .flatten()
                 .is_some(),
         )),
-        #[cfg(feature = "engine-peg")]
         Op::SQ_BI_REGEX_MATCH..=Op::SQ_BI_REGEX_REPLACE_ALL => {
             search::eval_regex_builtin(id, &mut c, prog, hooks)
         }

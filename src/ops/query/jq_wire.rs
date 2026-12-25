@@ -3,15 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "lang-jq")]
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
-#[cfg(feature = "lang-jq")]
 use core::any::Any;
-#[cfg(feature = "lang-jq")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::engine::stdlib::scalars_to_column;
@@ -20,36 +17,28 @@ use crate::engine::vm::{
     JsonParseHook, ValueHandle as VH, ValueTag as VT, VmStore, eval_jq_program,
     handle_to_scalar_checked, write_handle_json_checked,
 };
-#[cfg(feature = "lang-jq")]
 use crate::engine::vm::{JqRunOutcome, YieldStop, is_truthy, write_handle_json_bytes_checked};
-#[cfg(feature = "lang-jq")]
 use crate::engine::{
     BatchSink, DynMorselCursor, DynMorselSource, EngineConfig, EngineError, MemoryReservation,
     PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext, StageArtifact, WorkerSink,
 };
-#[cfg(feature = "lang-jq")]
 use crate::host::{ByteWrite, Executor, IoError, SyncLock};
 use crate::host::{CancelToken, Clock};
 use crate::ir::{EmbedMode, JqEmbedSpec, JqProgram};
-#[cfg(feature = "lang-jq")]
 use crate::ir::{EvalDialect, PlanArena, PlanOp};
 use crate::lang::is_format_tag;
-#[cfg(feature = "lang-jq")]
 use crate::model::columnar::{
     BatchSeq, BudgetAccount, BufferBacking, ColumnData, ColumnVector, StringView, VectorBatch,
 };
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
-#[cfg(feature = "lang-jq")]
 use crate::model::write::{
     JsonSink, WriteError, write_col_row_json, write_f64_json_bytes as write_f64_jq,
     write_i64_bytes as write_i64_fast, write_json_escaped_str, write_u64_bytes as write_u64_fast,
 };
-#[cfg(feature = "lang-jq")]
 use crate::model::{SourceError, SourceErrorKind};
 
 use super::{BatchTableSource, EmbedProvider, EmbedRegistry, QueryEngine, QueryError, make_batch};
 
-#[cfg(feature = "lang-jq")]
 use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 
 const MAX_EMBED_DEPTH: usize = 8;
@@ -207,7 +196,6 @@ fn push_checked_str(dst: &mut String, part: &str, limit: usize) -> Result<(), St
     Ok(())
 }
 
-#[cfg(feature = "lang-jq")]
 fn compile_jq_vars(body: &str, vars: &[&str]) -> Result<CompiledJq, String> {
     compile_jq_with_options(
         body,
@@ -507,10 +495,8 @@ pub(super) fn eval_jq_program_on_batches(
     ))
 }
 
-#[cfg(feature = "lang-jq")]
 pub(super) struct JqEmbedProvider;
 
-#[cfg(feature = "lang-jq")]
 pub(super) fn eval_jq_embed_batches(
     body: &str,
     in_names: &[String],
@@ -536,7 +522,6 @@ pub(super) fn eval_jq_embed_batches(
     )
 }
 
-#[cfg(feature = "lang-jq")]
 impl EmbedProvider for JqEmbedProvider {
     fn eval_embed(
         &self,
@@ -586,9 +571,7 @@ impl EmbedProvider for SqlEmbedProvider {
     }
 }
 
-#[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 pub(super) struct PegEmbedProvider;
-#[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 impl EmbedProvider for PegEmbedProvider {
     fn eval_embed(
         &self,
@@ -776,7 +759,6 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 store,
             );
         }
-        #[cfg(feature = "lang-jq")]
         if lang == "jq" && !self.registry.is_custom("jq") {
             let vnames: Vec<&str> = params.keys().map(String::as_str).collect();
             let compiled = compile_jq_vars(&spec.body, &vnames)?;
@@ -973,7 +955,6 @@ fn project_embed_mode(
 
 /// Outcome returned by streaming [`QueryEngine::eval_jq_stream`] and
 /// [`QueryEngine::query_jq_table_into_json`].
-#[cfg(feature = "lang-jq")]
 #[derive(Debug, Clone)]
 pub struct JqStreamOutcome {
     /// Total values emitted to the caller callback or writer.
@@ -992,7 +973,6 @@ pub struct JqStreamOutcome {
     pub error: Option<JqEvalError>,
 }
 
-#[cfg(feature = "lang-jq")]
 impl JqStreamOutcome {
     const fn base(emitted: u64, last_truthy: Option<bool>, exit_code: i32, hybrid: bool) -> Self {
         Self {
@@ -1046,7 +1026,6 @@ impl JqStreamOutcome {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 impl QueryEngine {
     /// Compiles a jq 1.8.2 filter string (including 3-step compile-time hybrid prefix split).
     pub fn compile_jq(&self, src: &str) -> Result<CompiledJq, QueryError> {
@@ -1604,9 +1583,7 @@ impl QueryEngine {
             Err(
                 EngineError::Overflow
                 | EngineError::TypeMismatch(_)
-                | EngineError::InvalidPlan(
-                    "regex compile error" | "regex match requires the `engine-peg` crate feature",
-                ),
+                | EngineError::InvalidPlan("regex compile error"),
             ) => Ok(None),
             Err(EngineError::Cancelled)
                 if drift_detected.load(Ordering::Acquire) && !cancel.is_cancelled() =>
@@ -1755,7 +1732,6 @@ impl QueryEngine {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 fn scan_sorted_batches(
     src: &dyn super::TableSource,
     src_cols: Vec<(String, LogicalType)>,
@@ -1767,7 +1743,6 @@ fn scan_sorted_batches(
     Ok((batches, src_cols.into_iter().map(|(n, _)| n).collect()))
 }
 
-#[cfg(feature = "lang-jq")]
 fn batches_to_root_array(batches: &[OwnedBatch], col_names: &[String]) -> (VmStore<'static>, VH) {
     let mut store = VmStore::new(b"");
     let khs = intern_col_keys(col_names, col_names.len(), &mut store);
@@ -1780,7 +1755,6 @@ fn batches_to_root_array(batches: &[OwnedBatch], col_names: &[String]) -> (VmSto
     (store, root)
 }
 
-#[cfg(feature = "lang-jq")]
 fn write_hybrid_payload(
     payload: FormattedJsonPayload,
     exit_status: bool,
@@ -1799,7 +1773,6 @@ fn write_hybrid_payload(
     JqStreamOutcome::ok(payload.emitted, payload.last_truthy, exit_status, true)
 }
 
-#[cfg(feature = "lang-jq")]
 struct JqDriftGuardSource {
     inner: Box<dyn DynMorselSource<'static>>,
     expected_types: Vec<LogicalType>,
@@ -1807,7 +1780,6 @@ struct JqDriftGuardSource {
     drift_detected: Arc<AtomicBool>,
 }
 
-#[cfg(feature = "lang-jq")]
 struct JqDriftGuardCursor<'a> {
     inner: Box<dyn DynMorselCursor<'static> + 'a>,
     expected_types: &'a [LogicalType],
@@ -1815,7 +1787,6 @@ struct JqDriftGuardCursor<'a> {
     drift_detected: &'a AtomicBool,
 }
 
-#[cfg(feature = "lang-jq")]
 #[inline]
 fn col_has_imprecise_f64_int(col: &ColumnVector<'_>) -> bool {
     const EXP_MASK: u64 = 0x7FF0_0000_0000_0000;
@@ -1834,7 +1805,6 @@ fn col_has_imprecise_f64_int(col: &ColumnVector<'_>) -> bool {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
     fn next_batch(
         &mut self,
@@ -1876,7 +1846,6 @@ impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 impl DynMorselSource<'static> for JqDriftGuardSource {
     #[inline]
     fn schema(&self) -> &[LogicalType] {
@@ -1899,7 +1868,6 @@ impl DynMorselSource<'static> for JqDriftGuardSource {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 #[derive(Default)]
 struct FormattedJsonPayload {
     bufs: Vec<Vec<u8>>,
@@ -1909,14 +1877,12 @@ struct FormattedJsonPayload {
     _reservations: Vec<MemoryReservation>,
 }
 
-#[cfg(feature = "lang-jq")]
 struct JsonEmitPipelineSink {
     prefixes: Arc<[Vec<u8>]>,
     is_obj_out: bool,
     payload: SyncLock<Option<FormattedJsonPayload>>,
 }
 
-#[cfg(feature = "lang-jq")]
 struct JsonEmitWorker {
     prefixes: Arc<[Vec<u8>]>,
     is_obj_out: bool,
@@ -1927,7 +1893,6 @@ struct JsonEmitWorker {
     res: MemoryReservation,
 }
 
-#[cfg(feature = "lang-jq")]
 impl WorkerSink for JsonEmitWorker {
     fn consume_borrowed(
         &mut self,
@@ -1960,7 +1925,6 @@ impl WorkerSink for JsonEmitWorker {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 impl PipelineSink for JsonEmitPipelineSink {
     fn name(&self) -> &'static str {
         "JsonEmit"
@@ -2025,7 +1989,6 @@ impl PipelineSink for JsonEmitPipelineSink {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 enum DirectColReader<'a> {
     I64(&'a [i64]),
     F64(&'a [f64]),
@@ -2034,7 +1997,6 @@ enum DirectColReader<'a> {
     Generic(&'a ColumnVector<'a>),
 }
 
-#[cfg(feature = "lang-jq")]
 impl<'a> DirectColReader<'a> {
     fn from_col(col: &'a ColumnVector<'a>) -> Self {
         if col.validity().is_none() && col.absent().is_none() {
@@ -2085,7 +2047,6 @@ impl<'a> DirectColReader<'a> {
     }
 }
 
-#[cfg(feature = "lang-jq")]
 fn format_batch_json_into(
     batch: &VectorBatch<'_>,
     prefixes: &[Vec<u8>],
@@ -2138,7 +2099,6 @@ fn format_batch_json_into(
     )
 }
 
-#[cfg(feature = "lang-jq")]
 #[inline]
 fn col_row_is_truthy(col: &ColumnVector<'_>, phys: usize) -> bool {
     if !col.is_valid(phys) || col.is_absent(phys) {
@@ -2173,7 +2133,6 @@ fn compute_exit_code(values: &[ScalarValue], exit_status: bool) -> i32 {
     exit_code_from_last(last, exit_status)
 }
 
-#[cfg(feature = "lang-jq")]
 fn outcome_to_result(
     out: JqRunOutcome,
     store: &VmStore<'_>,
@@ -2207,7 +2166,7 @@ fn outcome_to_result(
     }
 }
 
-#[cfg(all(test, feature = "lang-jq"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 

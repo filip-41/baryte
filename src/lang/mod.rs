@@ -5,19 +5,19 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "lang-nav")]
+#[cfg(feature = "query-nav")]
 pub mod css;
-#[cfg(feature = "lang-jq")]
+#[cfg(feature = "query-core")]
 pub mod jq;
-#[cfg(feature = "lang-nav")]
+#[cfg(feature = "query-nav")]
 pub mod jsonpath;
-#[cfg(feature = "lang-peg")]
+#[cfg(feature = "query-peg")]
 pub mod peg;
-#[cfg(feature = "lang-sq")]
+#[cfg(feature = "query-core")]
 pub mod sq;
-#[cfg(feature = "lang-sql")]
+#[cfg(feature = "query-core")]
 pub mod sql;
-#[cfg(feature = "lang-nav")]
+#[cfg(feature = "query-nav")]
 pub mod xpath;
 
 use alloc::string::String;
@@ -32,7 +32,7 @@ pub trait ModuleLoader: Send + Sync {
 /// Validates a relative module import path, rejecting empty paths, empty components (`//` or
 /// trailing `/`), backslashes, absolute paths, Windows drive prefixes, home-directory (`~`)
 /// prefixes (including after any leading `./` segments), NUL bytes, and `..` traversals.
-#[cfg(any(feature = "lang-sq", feature = "lang-jq"))]
+#[cfg(feature = "query-core")]
 pub(crate) fn validate_module_rel_path(path: &str) -> Result<(), String> {
     if path.is_empty() {
         return Err(String::from("module path must not be empty"));
@@ -155,22 +155,18 @@ pub fn is_format_tag(tag: &str) -> bool {
     )
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
+#[cfg(feature = "query-core")]
 pub(crate) struct ScannedEmbed {
     pub lang: String,
-    #[cfg_attr(not(feature = "lang-sq"), allow(dead_code))]
     pub target_expr: Option<String>,
-    #[cfg_attr(not(feature = "lang-sql"), allow(dead_code))]
     pub explicit_mode: Option<crate::ir::EmbedMode>,
-    #[cfg_attr(not(any(feature = "lang-jq", feature = "lang-sq")), allow(dead_code))]
     pub mode: crate::ir::EmbedMode,
-    #[cfg_attr(not(any(feature = "lang-jq", feature = "lang-sq")), allow(dead_code))]
     pub raw: bool,
     pub body: String,
     pub next_pos: usize,
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
+#[cfg(feature = "query-core")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbedScanErrKind {
     Syntax,
@@ -179,7 +175,7 @@ pub(crate) enum EmbedScanErrKind {
     Depth,
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
+#[cfg(feature = "query-core")]
 pub(crate) struct EmbedScanError {
     pub offset: usize,
     pub kind: EmbedScanErrKind,
@@ -187,7 +183,7 @@ pub(crate) struct EmbedScanError {
 }
 
 /// Scans a `~lang[(expr)][:mode][#...]{...}[#...]` embedded query starting at byte offset `start` (`'~'`).
-#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
+#[cfg(feature = "query-core")]
 pub(crate) fn scan_embed(
     src: &str,
     start: usize,
@@ -399,12 +395,6 @@ pub(crate) fn scan_embed(
 }
 
 /// Parses an ASCII hexadecimal digit into `0..=15`.
-#[cfg(any(
-    feature = "lang-nav",
-    feature = "lang-peg",
-    feature = "lang-jq",
-    feature = "lang-sq"
-))]
 #[inline]
 pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
     match b {
@@ -416,13 +406,13 @@ pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
 }
 
 /// Returns `true` for XML / RFC 9535 whitespace (` `, `\t`, `\r`, `\n`).
-#[cfg(feature = "lang-nav")]
+#[cfg(feature = "query-nav")]
 #[inline]
 pub(crate) const fn is_ascii_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
-#[cfg(all(test, feature = "lang-sq"))]
+#[cfg(all(test, feature = "query-core"))]
 mod tests {
     use super::validate_module_rel_path;
 

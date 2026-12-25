@@ -21,36 +21,13 @@ use crate::model::cst::trivia::detect_indent;
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
+    feature = "fmt-config"
 ))]
 use crate::model::cst::trivia::detect_newline_style_opt;
 use crate::model::cst::trivia::{CommentPolicy, classify_item_leading};
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
 #[cfg(feature = "fmt-json")]
 use crate::model::write::write_quoted_escaped_str;
@@ -66,9 +43,9 @@ macro_rules! crate_helpers {
 crate_helpers!(
     /// Byte length of the line break (`\r\n` -> 2, `\n`/`\r` -> 1) at `src[i]`.
     #[inline] fn eol_len(src: &[u8], i: usize) -> usize = 1 + usize::from(src[i] == b'\r' && src.get(i + 1) == Some(&b'\n'));
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
     #[inline] fn hex_nibble(b: u8) -> u8 = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => 0xFF };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
     #[inline] fn synth_tok(ed: &mut BatchEditor<'_>, kind: TK, flags: u8, b: &[u8], l: &[TriviaPiece], t: &[TriviaPiece]) -> Result<ChildId, EE> = Ok(ChildId::token(ed.alloc_synth_token(kind, flags, b, l, t)?)?);
     /// Length of `pieces` with any trailing horizontal-whitespace trivia omitted.
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -82,22 +59,22 @@ crate_helpers!(
     #[cfg(feature = "fmt-json")]
     fn pre_comma_last_token(tree: &CstTree, entry_nid: NodeId, skip_tok: Option<TokenId>) -> Option<TokenId> = edge_non_skip_token(tree, entry_nid, skip_tok, true);
     fn apply_hoisted_comment(ed: &mut BatchEditor<'_>, hoisted: Option<&HoistedComment>) = if let Some(h) = hoisted { let mut c = h.pieces.clone(); c.extend_from_slice(ed.tree().leading_trivia(h.token)); ed.set_lead(h.owner, h.token, c); };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     fn detect_newline_with_ancestors(tree: &CstTree, cur: NodeId) -> &'static [u8] = { let mut c = cur; while !c.is_none() { if let Some(nl) = detect_newline_style_opt(tree, c) { return nl; } c = tree.parent_of(c); } b"\n" };
     #[inline] fn next_tape_sibling(tape: &TreeTape<'_>, idx: usize) -> usize = match tape.nodes().get(idx) { Some(n) if n.is_container() => idx + n.n() as usize, _ => idx + 1 };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     #[inline] fn has_nl(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind() == TrK::Newline);
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     #[inline] fn has_comment(trivia: &[TriviaPiece]) -> bool = trivia.iter().any(|p| p.kind().is_comment());
     #[cfg(feature = "fmt-yaml")]
     #[inline] fn ends_with_nl_byte(bytes: &[u8]) -> bool = matches!(bytes.last(), Some(b'\n' | b'\r'));
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml", feature = "fmt-config"))]
     fn node_outer_trivia(tree: &CstTree, nid: NodeId) -> (Vec<TriviaPiece>, Vec<TriviaPiece>) = (tree.first_token(nid).map(|t| tree.leading_trivia(t).to_vec()).unwrap_or_default(), tree.last_token(nid).map(|t| tree.trailing_trivia(t).to_vec()).unwrap_or_default());
     #[cfg(any(feature = "fmt-json", feature = "fmt-xml"))]
     #[inline] fn make_indent_step(indent: usize, tab: bool) -> Vec<u8> = if tab { b"\t".to_vec() } else { vec![b' '; indent.max(1)] };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
     #[inline] fn validate_comment_ctrl(body: &str) -> Result<(), EE> = if body.bytes().any(|b| b < 0x20 && !matches!(b, b'\t' | b'\r' | b'\n')) { Err(EE::UnspellableValue) } else { Ok(()) };
-    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-toml", feature = "fmt-hcl", feature = "fmt-ini", feature = "fmt-dotenv", feature = "fmt-properties", feature = "fmt-lua"))]
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
     #[inline] fn record_token_comments_to_facts(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, tape_idx: u32) = if tree.token(tid).is_some_and(|t| t.has_comment()) { record_token_comments_to_facts_cold(tree, facts, tid, tape_idx); };
 );
 
@@ -336,12 +313,7 @@ pub(crate) fn resolve_position_in_slots(
     }
 }
 
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl"
-))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn replace_single_token(
     ed: &mut BatchEditor<'_>,
@@ -642,12 +614,7 @@ pub(crate) fn find_next_token_in_doc(
     feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
+    feature = "fmt-config"
 ))]
 pub(crate) fn node_parent_and_slot(tree: &CstTree, nid: NodeId) -> Result<(NodeId, usize), EE> {
     let parent = tree.parent_of(nid);
@@ -709,16 +676,7 @@ pub(crate) fn detect_indent_step_in(
     b"  ".to_vec()
 }
 
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
 pub(crate) fn record_trivia_comments_to_facts(
     tree: &CstTree,
     facts: &mut TreeFacts,
@@ -740,16 +698,7 @@ pub(crate) fn record_trivia_comments_to_facts(
     }
 }
 
-#[cfg(any(
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-config"))]
 #[cold]
 fn record_token_comments_to_facts_cold(
     tree: &CstTree,
@@ -775,14 +724,7 @@ pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(
         })
 }
 
-#[cfg(any(
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(feature = "fmt-config")]
 #[allow(dead_code)]
 mod config {
     use super::*;
@@ -1027,12 +969,5 @@ mod config {
     pub(crate) use define_config_writer;
 }
 
-#[cfg(any(
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua"
-))]
+#[cfg(feature = "fmt-config")]
 pub(crate) use config::*;

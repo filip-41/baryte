@@ -1,7 +1,7 @@
 //! Integration conformance suite for the linear-time regex engine, RFC 9485 I-Regexp,
 //! Grok splicer, and cut-bounded `~peg` compiler + VM (`VectorBatch` and `TreeTape` sinks).
 
-#![cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+#![cfg(feature = "query-peg")]
 
 use std::sync::Arc;
 use std::time::Instant;

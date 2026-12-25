@@ -1790,7 +1790,6 @@ fn validate_pred_for_col<'a>(
 
 /// Lowers a single non-`And` arena conjunct into a [`ScanPredicate`] validated against a
 /// column-type lookup `col_type` and `dialect`.
-#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
 pub(crate) fn try_lower_arena_conjunct_with<'a>(
     arena: &ExprArena,
     id: ExprId,

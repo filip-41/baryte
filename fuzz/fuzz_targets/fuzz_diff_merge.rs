@@ -131,14 +131,12 @@ fn run_merge_cst_and_verify(
     fmt: FormatId,
     opts: &MergeOptions<'_>,
 ) {
-    if let Ok(res) = merge_cst(base, ours, theirs, fmt, opts) {
-        if let MergeResult::Clean(merged) = res {
-            assert!(
-                EditSession::parse(&merged, fmt).is_ok(),
-                "merge_cst Clean output failed to re-parse for {fmt:?}: {:?}",
-                String::from_utf8_lossy(&merged)
-            );
-        }
+    if let Ok(MergeResult::Clean(merged)) = merge_cst(base, ours, theirs, fmt, opts) {
+        assert!(
+            EditSession::parse(&merged, fmt).is_ok(),
+            "merge_cst Clean output failed to re-parse for {fmt:?}: {:?}",
+            String::from_utf8_lossy(&merged)
+        );
     }
 }
 

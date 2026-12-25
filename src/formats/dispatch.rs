@@ -83,16 +83,75 @@ fn chk_w(fmt: F, cap: C, opts: &WriteOptions, msg: &'static str) -> Result<(), W
     Ok(())
 }
 
+struct RefuseFactsWriter {
+    inner: Box<dyn FormatWriter>,
+    native_facts: crate::model::facts::FactMask,
+}
+
+impl FormatWriter for RefuseFactsWriter {
+    #[inline]
+    fn format(&self) -> F {
+        self.inner.format()
+    }
+    fn write_tree(
+        &mut self,
+        tape: &TreeTape<'_>,
+        facts: Option<&TreeFacts>,
+        out: &mut dyn crate::host::ByteWrite,
+    ) -> Result<crate::model::write::WriteReport, WriteError> {
+        let unsupported = crate::model::write::present_facts(tape, facts) - self.native_facts;
+        if !unsupported.is_empty() {
+            return Err(WriteError::UnsupportedValue(
+                "conversion would drop semantic facts",
+            ));
+        }
+        let rep = self.inner.write_tree(tape, facts, out)?;
+        if !rep.dropped_facts.is_empty() {
+            return Err(WriteError::UnsupportedValue(
+                "conversion would drop semantic facts",
+            ));
+        }
+        Ok(rep)
+    }
+    #[cfg(feature = "__columnar")]
+    fn write_scalar(
+        &mut self,
+        value: &crate::model::columnar::ScalarValue,
+        out: &mut dyn crate::host::ByteWrite,
+    ) -> Result<crate::model::write::WriteReport, WriteError> {
+        let rep = self.inner.write_scalar(value, out)?;
+        if !rep.dropped_facts.is_empty() {
+            return Err(WriteError::UnsupportedValue(
+                "conversion would drop semantic facts",
+            ));
+        }
+        Ok(rep)
+    }
+    fn finish(
+        &mut self,
+        out: &mut dyn crate::host::ByteWrite,
+    ) -> Result<crate::model::write::WriteReport, WriteError> {
+        let rep = self.inner.finish(out)?;
+        if !rep.dropped_facts.is_empty() {
+            return Err(WriteError::UnsupportedValue(
+                "conversion would drop semantic facts",
+            ));
+        }
+        Ok(rep)
+    }
+}
+
 /// Constructs a streaming [`FormatWriter`] for `fmt`, validating `opts` against `fmt.caps()`.
 pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWriter>, WriteError> {
     chk_w(fmt, C::WRITE_TREE, &opts, "tree writer not implemented")?;
+    let refuse = opts.facts_policy == crate::model::write::FactsPolicy::Refuse;
     let _ = &opts;
-    match fmt {
+    let writer: Result<Box<dyn FormatWriter>, WriteError> = match fmt {
         #[cfg(feature = "fmt-json")]
         F::Json | F::Ndjson | F::Rfc7464 => bx!(fmts::json::write::JsonWriter::new(fmt, opts)),
-        #[cfg(feature = "fmt-toml")]
+        #[cfg(feature = "fmt-config")]
         F::Toml => bx!(fmts::toml::write::TomlWriter::new(opts)),
-        #[cfg(feature = "fmt-hcl")]
+        #[cfg(feature = "fmt-config")]
         F::Hcl => bx!(fmts::hcl::write::HclWriter::new(opts)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => bx!(fmts::yaml::write::YamlWriter::new(opts)),
@@ -100,19 +159,28 @@ pub fn make_tree_writer(fmt: F, opts: WriteOptions) -> Result<Box<dyn FormatWrit
         F::Xml => bx!(fmts::xml::write::XmlWriter::new(opts)),
         #[cfg(feature = "fmt-html")]
         F::Html => bx!(fmts::html::write::HtmlWriter::new(opts)),
-        #[cfg(feature = "fmt-ini")]
+        #[cfg(feature = "fmt-config")]
         F::Ini => bx!(fmts::ini::write::IniWriter::new(opts)),
-        #[cfg(feature = "fmt-dotenv")]
+        #[cfg(feature = "fmt-config")]
         F::Dotenv => bx!(fmts::dotenv::write::DotenvWriter::new(opts)),
-        #[cfg(feature = "fmt-properties")]
+        #[cfg(feature = "fmt-config")]
         F::Properties => bx!(fmts::properties::write::PropertiesWriter::new(opts)),
-        #[cfg(feature = "fmt-lua")]
+        #[cfg(feature = "fmt-config")]
         F::Lua => bx!(fmts::lua::write::LuaWriter::new(opts)),
-        #[cfg(feature = "fmt-cbor")]
+        #[cfg(feature = "fmt-binary")]
         F::Cbor => bx!(fmts::cbor::CborWriter::from_write_options(opts)),
-        #[cfg(feature = "fmt-msgpack")]
+        #[cfg(feature = "fmt-binary")]
         F::MsgPack => bx!(fmts::msgpack::MsgPackWriter::from_write_options(opts)),
         _ => Err(WriteError::BadOption("feature not enabled: tree writer")),
+    };
+    let writer = writer?;
+    if refuse {
+        Ok(Box::new(RefuseFactsWriter {
+            inner: writer,
+            native_facts: fmt.caps().native_facts,
+        }))
+    } else {
+        Ok(writer)
     }
 }
 
@@ -156,17 +224,17 @@ pub(crate) fn cst_driver(fmt: F) -> Option<&'static dyn CstEditDriver> {
         F::Yaml => Some(fmts::yaml::cst::yaml_driver()),
         #[cfg(feature = "fmt-xml")]
         F::Xml => Some(fmts::xml::cst::xml_driver()),
-        #[cfg(feature = "fmt-toml")]
+        #[cfg(feature = "fmt-config")]
         F::Toml => Some(fmts::toml::toml_driver()),
-        #[cfg(feature = "fmt-hcl")]
+        #[cfg(feature = "fmt-config")]
         F::Hcl => Some(fmts::hcl::hcl_driver()),
-        #[cfg(feature = "fmt-ini")]
+        #[cfg(feature = "fmt-config")]
         F::Ini => Some(fmts::ini::ini_driver()),
-        #[cfg(feature = "fmt-dotenv")]
+        #[cfg(feature = "fmt-config")]
         F::Dotenv => Some(fmts::dotenv::dotenv_driver()),
-        #[cfg(feature = "fmt-properties")]
+        #[cfg(feature = "fmt-config")]
         F::Properties => Some(fmts::properties::properties_driver()),
-        #[cfg(feature = "fmt-lua")]
+        #[cfg(feature = "fmt-config")]
         F::Lua => Some(fmts::lua::lua_driver()),
         _ => None,
     }
@@ -224,17 +292,17 @@ pub fn with_doc_tape<T, E: From<SourceError>>(
                 .map_err(|e| se(fmt, K::OutOfMemory, &format!("{e}")))?;
             f(&t, fa.as_ref())
         }
-        #[cfg(feature = "fmt-toml")]
+        #[cfg(feature = "fmt-config")]
         F::Toml if !opts.preserve_facts => f(
             &fmts::toml::parse_toml_tape(bytes).map_err(|e| ed(fmt, e))?,
             None,
         ),
-        #[cfg(feature = "fmt-cbor")]
+        #[cfg(feature = "fmt-binary")]
         F::Cbor => {
             let d = fmts::cbor::parse(bytes).map_err(SourceError::from)?;
             f(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
         }
-        #[cfg(feature = "fmt-msgpack")]
+        #[cfg(feature = "fmt-binary")]
         F::MsgPack => {
             let d = fmts::msgpack::parse(bytes).map_err(SourceError::from)?;
             f(&d.tape, (!d.facts.is_empty()).then_some(&d.facts))
@@ -271,7 +339,7 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
     opts: &ReadOptions,
     #[allow(unused_mut)] mut f: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
 ) -> Result<(), E> {
-    #[cfg(any(feature = "fmt-cbor", feature = "fmt-msgpack"))]
+    #[cfg(feature = "fmt-binary")]
     macro_rules! bstream {
         ($err:ty, $fn:path) => {{
             enum Se<U> {
@@ -347,9 +415,9 @@ pub fn for_each_doc_tape<E: From<SourceError>>(
             }
             Ok(())
         }
-        #[cfg(feature = "fmt-cbor")]
+        #[cfg(feature = "fmt-binary")]
         F::Cbor => bstream!(fmts::cbor::CborError, fmts::cbor::parse_stream_each),
-        #[cfg(feature = "fmt-msgpack")]
+        #[cfg(feature = "fmt-binary")]
         F::MsgPack => bstream!(
             fmts::msgpack::MsgPackError,
             fmts::msgpack::parse_stream_each
@@ -398,13 +466,13 @@ pub fn validate_bytes(
                     se(fmt, s.kind, &s.message)
                 })
         }
-        #[cfg(feature = "fmt-toml")]
+        #[cfg(feature = "fmt-config")]
         F::Toml => fmts::toml::validate(bytes).map_err(|e| ed(fmt, e)),
         #[cfg(feature = "fmt-yaml")]
         F::Yaml => for_each_doc_tape::<SourceError>(bytes, F::Yaml, opts, |_, _| Ok(())),
-        #[cfg(feature = "fmt-cbor")]
+        #[cfg(feature = "fmt-binary")]
         F::Cbor => for_each_doc_tape::<SourceError>(bytes, F::Cbor, opts, |_, _| Ok(())),
-        #[cfg(feature = "fmt-msgpack")]
+        #[cfg(feature = "fmt-binary")]
         F::MsgPack => for_each_doc_tape::<SourceError>(bytes, F::MsgPack, opts, |_, _| Ok(())),
         #[cfg(feature = "fmt-sheet")]
         F::Xlsx | F::Ods => {
@@ -467,7 +535,11 @@ pub fn read_table_batches(
                 delimiter: opts.delimiter.or((fmt == F::Tsv).then_some(b'\t')),
                 ..Default::default()
             };
-            let (sh, bs) = fmts::csv::read_csv_batches(bytes, co, None, Vec::new(), exec, cancel)?;
+            let (sh, bs) = fmts::csv::read_csv_batches(bytes, co, None, Vec::new(), exec, cancel)
+                .map_err(|e| {
+                let s = SourceError::from(e);
+                se(fmt, s.kind, &s.message)
+            })?;
             let (n, s) = sh
                 .columns
                 .into_iter()
@@ -570,7 +642,26 @@ fn read_ndjson_table_batches(
                     if (vn.flags() & node_flags::HAS_FRAC_OR_EXP) != 0 {
                         LogicalType::Float64
                     } else {
-                        LogicalType::Int64
+                        let raw = tape
+                            .raw_bytes(vn)
+                            .and_then(|b| core::str::from_utf8(b).ok())
+                            .unwrap_or("");
+                        if raw.parse::<i64>().is_ok() {
+                            LogicalType::Int64
+                        } else if raw.parse::<u64>().is_ok() {
+                            LogicalType::UInt64
+                        } else if raw.parse::<i128>().is_ok()
+                            && raw.strip_prefix('-').unwrap_or(raw).len() <= 38
+                        {
+                            LogicalType::Decimal {
+                                precision: 38,
+                                scale: 0,
+                            }
+                        } else if raw.parse::<f64>().is_ok_and(f64::is_finite) {
+                            LogicalType::Float64
+                        } else {
+                            LogicalType::Variant
+                        }
                     }
                 }
                 Some(NK::String) => LogicalType::Utf8,
@@ -578,13 +669,31 @@ fn read_ndjson_table_batches(
             };
             if let Some(pos) = names.iter().position(|n| n == key) {
                 schema[pos] = match (&schema[pos], &ty) {
-                    (LogicalType::Null, t) => t.clone(),
-                    (t, LogicalType::Null) => t.clone(),
+                    (LogicalType::Null, t) | (t, LogicalType::Null) => t.clone(),
                     (a, b) if a == b => a.clone(),
-                    (LogicalType::Int64 | LogicalType::UInt64, LogicalType::Float64)
-                    | (LogicalType::Float64, LogicalType::Int64 | LogicalType::UInt64) => {
-                        LogicalType::Float64
+                    (LogicalType::Int64, LogicalType::UInt64)
+                    | (LogicalType::UInt64, LogicalType::Int64) => LogicalType::Decimal {
+                        precision: 20,
+                        scale: 0,
+                    },
+                    (
+                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
+                        LogicalType::Decimal { .. },
+                    )
+                    | (LogicalType::Decimal { .. }, LogicalType::Int64 | LogicalType::UInt64) => {
+                        LogicalType::Decimal {
+                            precision: 38,
+                            scale: 0,
+                        }
                     }
+                    (
+                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
+                        LogicalType::Float64,
+                    )
+                    | (
+                        LogicalType::Float64,
+                        LogicalType::Int64 | LogicalType::UInt64 | LogicalType::Decimal { .. },
+                    ) => LogicalType::Float64,
                     _ => LogicalType::Variant,
                 };
             } else {
@@ -610,6 +719,14 @@ fn read_ndjson_table_batches(
         .map(|(p, t)| {
             let cs = match t {
                 LogicalType::Int64 => ColSpec::Int64,
+                LogicalType::UInt64 => ColSpec::Decimal128 {
+                    precision: 20,
+                    scale: 0,
+                },
+                LogicalType::Decimal { precision, scale } => ColSpec::Decimal128 {
+                    precision: *precision,
+                    scale: *scale,
+                },
                 LogicalType::Float64 => ColSpec::Float64,
                 LogicalType::Bool => ColSpec::Bool,
                 LogicalType::Utf8 => ColSpec::Utf8,
@@ -659,14 +776,8 @@ fn read_ndjson_table_batches(
     feature = "fmt-yaml",
     feature = "fmt-xml",
     feature = "fmt-html",
-    feature = "fmt-toml",
-    feature = "fmt-hcl",
-    feature = "fmt-ini",
-    feature = "fmt-dotenv",
-    feature = "fmt-properties",
-    feature = "fmt-lua",
-    feature = "fmt-cbor",
-    feature = "fmt-msgpack",
+    feature = "fmt-config",
+    feature = "fmt-binary",
     feature = "fmt-parquet",
     feature = "fmt-arrow",
     feature = "fmt-sheet"

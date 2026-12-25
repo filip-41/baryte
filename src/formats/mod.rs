@@ -4,7 +4,7 @@
 #[cfg(feature = "fmt-arrow")]
 pub mod arrow;
 /// RFC 8949 CBOR streaming reader (`TreeTape` + `TreeFacts`) and deterministic writer.
-#[cfg(feature = "fmt-cbor")]
+#[cfg(feature = "fmt-binary")]
 pub mod cbor;
 /// Parallel SIMD CSV/TSV reader, schema sniffer, and streaming writer.
 #[cfg(feature = "fmt-csv")]
@@ -15,17 +15,17 @@ pub mod detect;
 pub mod dispatch;
 /// Dotenv (`.env`) lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and
 /// streaming writer.
-#[cfg(feature = "fmt-dotenv")]
+#[cfg(feature = "fmt-config")]
 pub mod dotenv;
 /// HCL2 lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and streaming writer.
-#[cfg(feature = "fmt-hcl")]
+#[cfg(feature = "fmt-config")]
 pub mod hcl;
 /// WHATWG HTML5 tolerant parser, streaming HTML5 writer, and constant-RAM streaming HTML rewriter.
 #[cfg(feature = "fmt-html")]
 pub mod html;
 /// INI configuration format lossless Concrete Syntax Tree (CST) parser, tape projector, edit
 /// driver, and streaming writer.
-#[cfg(feature = "fmt-ini")]
+#[cfg(feature = "fmt-config")]
 pub mod ini;
 /// Strict RFC 8259 JSON parser (single-thread and parallel single-document), parallel NDJSON /
 /// RFC 7464 / concatenated stream engine, and streaming JSON/NDJSON/RFC 7464 writers.
@@ -33,23 +33,23 @@ pub mod ini;
 pub mod json;
 /// Lua 5.4 data-table lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver,
 /// and streaming writer.
-#[cfg(feature = "fmt-lua")]
+#[cfg(feature = "fmt-config")]
 pub mod lua;
 /// MessagePack streaming reader (`TreeTape` + `TreeFacts`) and writer.
-#[cfg(feature = "fmt-msgpack")]
+#[cfg(feature = "fmt-binary")]
 pub mod msgpack;
 /// Native parallel Apache Parquet reader with Page Index pruning and dictionary pushdown.
 #[cfg(feature = "fmt-parquet")]
 pub mod parquet;
 /// Java `.properties` lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver,
 /// and streaming writer.
-#[cfg(feature = "fmt-properties")]
+#[cfg(feature = "fmt-config")]
 pub mod properties;
 /// Streaming `.xlsx`/`.xlsm` and `.ods` spreadsheet reader, formula engine, and surgical writeback.
 #[cfg(feature = "fmt-sheet")]
 pub mod sheet;
 /// TOML 1.0/1.1 lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and streaming writer.
-#[cfg(feature = "fmt-toml")]
+#[cfg(feature = "fmt-config")]
 pub mod toml;
 /// XML 1.0 + Namespaces lossless Concrete Syntax Tree (CST) parser, tape projector, and edit driver.
 #[cfg(feature = "fmt-xml")]

@@ -2156,7 +2156,7 @@ pub fn build(src: &[u8]) -> Result<TreeTape<'_>, ParseError> {
     build_with_tier(src, detect_tier(), ParseOptions::default())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "__columnar"))]
 mod tests {
     use super::*;
     use crate::model::columnar::{

@@ -1,12 +1,7 @@
 //! End-to-end analytical SQL conformance, optimizer soundness, multi-format execution, and
 //! optional DuckDB differential cross-check suite.
 
-#![cfg(all(
-    feature = "std",
-    feature = "engine-vec",
-    feature = "lang-sql",
-    feature = "ops-query"
-))]
+#![cfg(all(feature = "std", feature = "query-core"))]
 
 use std::sync::Arc;
 
@@ -2040,7 +2035,7 @@ fn recursive_cte_limits_and_stdlib_edge_cases() {
     );
 
     // XML xpath embed on NavEmbedProvider.
-    #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-xml"))]
+    #[cfg(feature = "fmt-xml")]
     {
         let x_res = eng.query_sql_serial("SELECT * FROM ~xpath{/root}").unwrap();
         assert_eq!(x_res.row_count(), 1);
@@ -3916,7 +3911,7 @@ fn sql_decorrelation_scoping_aliases_pivot_budget_and_xml_embed() {
     );
 
     // 8. Direct zero-CST XML parse in NavEmbedProvider (`~xpath{...}` / `~css{...}`).
-    #[cfg(all(feature = "fmt-xml", feature = "engine-nav", feature = "lang-nav"))]
+    #[cfg(feature = "fmt-xml")]
     {
         use stury::model::columnar::VectorBatch;
         use stury::ops::query::EmbedRegistry;

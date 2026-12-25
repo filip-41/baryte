@@ -1557,7 +1557,6 @@ impl ExecState<'_> {
                     }
                     None => (Vec::new(), Vec::new()),
                 };
-                #[cfg(feature = "lang-jq")]
                 let handled_jq = (base_lang == "jq" && !self.engine.embeds.is_custom("jq"))
                     .then(|| {
                         super::jq_wire::eval_jq_embed_batches(
@@ -1571,9 +1570,6 @@ impl ExecState<'_> {
                         )
                     })
                     .transpose()?;
-                #[cfg(not(feature = "lang-jq"))]
-                let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = None;
-                #[cfg(feature = "lang-sq")]
                 let handled_sq = (handled_jq.is_none()
                     && base_lang == "sq"
                     && !self.engine.embeds.is_custom("sq"))
@@ -1588,11 +1584,6 @@ impl ExecState<'_> {
                     )
                 })
                 .transpose()?;
-                #[cfg(not(feature = "lang-sq"))]
-                let handled_sq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
-                    let _ = &in_names;
-                    None
-                };
                 let (names, batches) = match handled_jq.or(handled_sq) {
                     Some(res) => res,
                     None => self

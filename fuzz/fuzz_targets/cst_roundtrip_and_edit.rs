@@ -1,6 +1,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use stury::formats::json;
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
 use stury::formats::yaml::cst::{
@@ -12,6 +13,7 @@ use stury::model::cst::{
     SyntaxKind, TapeProvenance, apply_edits,
 };
 use stury::model::{NodeKind, TreeTape};
+use stury::ops::diff::DiffValue;
 use stury::ops::edit::{
     BatchEditOp, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
     InsertSpec, Position, ValueSpec,
@@ -422,6 +424,131 @@ fn apply_single_op(
     }
 }
 
+fn check_fast_json_commit(input_bytes: &[u8], ops: &[BatchEditOp<'_>], opts: EditOptions) {
+    let Ok(Some(res)) = EditSession::try_fast_json_commit(input_bytes, ops, opts) else {
+        return;
+    };
+
+    let src_utf8_owned: Vec<u8>;
+    let src_utf8: &[u8] = match res.encoding {
+        SourceEncoding::Utf8 { has_bom: false } => input_bytes,
+        enc => {
+            src_utf8_owned = SourceBuf::from_encoded(input_bytes, enc)
+                .expect("fast_json: result encoding must decode original input")
+                .as_bytes()
+                .to_vec();
+            &src_utf8_owned
+        }
+    };
+
+    let mut prev_end = 0usize;
+    for e in &res.edits {
+        assert!(
+            e.start <= e.end && e.end <= src_utf8.len() && e.start >= prev_end,
+            "fast_json: invalid TextEdit bounds {e:?} for src_len={}",
+            src_utf8.len()
+        );
+        prev_end = e.end;
+    }
+    assert_eq!(
+        apply_edits(src_utf8, &res.edits),
+        res.bytes,
+        "fast_json: apply_edits mismatch"
+    );
+
+    let fast_tape = json::build(&res.bytes)
+        .expect("fast_json: committed bytes must be valid strict RFC 8259 JSON");
+    let reparsed = parse_json_cst(
+        SourceBuf::from_utf8(res.bytes.clone()).expect("fast_json: output must be UTF-8"),
+        JsonDialect::Json,
+    )
+    .expect("fast_json: committed bytes must re-parse as JSON CST");
+    assert_eq!(
+        reparsed.render(),
+        res.bytes,
+        "fast_json: re-parsed JSON CST round-trip mismatch"
+    );
+
+    if !matches!(res.encoding, SourceEncoding::Utf8 { has_bom: false }) {
+        let reencoded = res.render_original_encoding();
+        let decoded = SourceBuf::from_encoded(&reencoded, res.encoding)
+            .expect("fast_json: re-encoded output must decode cleanly");
+        assert_eq!(
+            decoded.as_bytes(),
+            res.bytes.as_slice(),
+            "fast_json: original-encoding round-trip mismatch"
+        );
+    }
+
+    if !opts.reflow
+        && let Ok(mut cst_session) =
+            EditSession::parse_encoded(input_bytes, Some(res.encoding), FormatId::Json)
+        && cst_session.apply_batch(ops).is_ok()
+        && let Ok(cst_res) = cst_session.commit(opts)
+    {
+        let cst_tape = json::build(&cst_res.bytes)
+            .expect("fast_json: CST commit bytes must be valid strict RFC 8259 JSON");
+        assert_eq!(
+            DiffValue::from_tape(&fast_tape, 0),
+            DiffValue::from_tape(&cst_tape, 0),
+            "fast_json: semantic mismatch vs CST EditSession"
+        );
+    }
+}
+
+fn fuzz_fast_json_commit(
+    parse_raw: &[u8],
+    utf8_input: &[u8],
+    step_refs: &[EditStep<'_>],
+    b1: u8,
+    b2: u8,
+    b3: u8,
+) {
+    let second_key = [EditStep::Key(make_key_name(b3))];
+    let fast_ops: Vec<BatchEditOp<'_>> = match b1 & 3 {
+        0 => vec![BatchEditOp::Set {
+            path: step_refs,
+            value: make_value_spec(b2),
+        }],
+        1 => vec![BatchEditOp::Rename {
+            path: step_refs,
+            new_key: make_key_name(b3),
+        }],
+        2 => vec![
+            BatchEditOp::Set {
+                path: step_refs,
+                value: make_value_spec(b2),
+            },
+            BatchEditOp::Set {
+                path: &second_key,
+                value: make_value_spec(b3),
+            },
+        ],
+        _ => vec![
+            BatchEditOp::Set {
+                path: step_refs,
+                value: make_value_spec(b2),
+            },
+            BatchEditOp::Rename {
+                path: &second_key,
+                new_key: make_key_name(b2),
+            },
+        ],
+    };
+
+    let fast_opts = EditOptions {
+        reflow: (b3 & 2) != 0,
+        indent: ((b3 & 6) == 6).then_some(2),
+        verify: (b3 & 7) != 7,
+        ..EditOptions::default()
+    };
+
+    check_fast_json_commit(parse_raw, &fast_ops, fast_opts);
+    if parse_raw != utf8_input {
+        check_fast_json_commit(utf8_input, &fast_ops, fast_opts);
+    }
+}
+
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 || data.len() > 16_384 {
         return;
@@ -613,6 +740,10 @@ fuzz_target!(|data: &[u8]| {
             OwnedStep::Index(i) => EditStep::Index(*i),
         })
         .collect();
+
+    if fmt == FormatId::Json {
+        fuzz_fast_json_commit(parse_raw, &utf8_input, &step_refs, b1, b2, b3);
+    }
 
     let pick_node = |sel: u8| -> ChildId {
         let nid = cst_nodes[(sel as usize) % cst_nodes.len()];

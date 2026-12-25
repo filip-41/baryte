@@ -23,7 +23,6 @@ pub(crate) mod lex;
 pub(crate) mod lower_plan;
 pub(crate) mod lower_vm;
 pub(crate) mod parse;
-#[cfg(feature = "ops-query")]
 pub(crate) mod update;
 
 use alloc::collections::BTreeMap;

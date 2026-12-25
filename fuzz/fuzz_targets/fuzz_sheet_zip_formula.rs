@@ -285,19 +285,19 @@ fuzz_target!(|data: &[u8]| {
         SheetFormat::Xlsx => write_xlsx_workbook(&wb),
         SheetFormat::Ods => write_ods_workbook(&wb),
     };
-    if let Ok(mut archive_bytes) = generated {
-        if archive_bytes.len() <= MAX_FUZZ_INPUT {
-            exercise_archive_bytes(&archive_bytes, flags, &edits);
-            // Also fuzz a lightly mutated copy of the valid archive.
-            if !archive_bytes.is_empty()
-                && let Ok(mut_pos) = u16::arbitrary(&mut u)
-                && let Ok(mut_xor) = u8::arbitrary(&mut u)
-                && mut_xor != 0
-            {
-                let idx = (mut_pos as usize) % archive_bytes.len();
-                archive_bytes[idx] ^= mut_xor;
-                exercise_archive_bytes(&archive_bytes, flags ^ 4, &edits);
-            }
+    if let Ok(mut archive_bytes) = generated
+        && archive_bytes.len() <= MAX_FUZZ_INPUT
+    {
+        exercise_archive_bytes(&archive_bytes, flags, &edits);
+        // Also fuzz a lightly mutated copy of the valid archive.
+        if !archive_bytes.is_empty()
+            && let Ok(mut_pos) = u16::arbitrary(&mut u)
+            && let Ok(mut_xor) = u8::arbitrary(&mut u)
+            && mut_xor != 0
+        {
+            let idx = (mut_pos as usize) % archive_bytes.len();
+            archive_bytes[idx] ^= mut_xor;
+            exercise_archive_bytes(&archive_bytes, flags ^ 4, &edits);
         }
     }
 });

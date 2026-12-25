@@ -2,12 +2,7 @@
 //! Odin `stury`, and adversarial DoS tests for M3 Binary Formats (`cbor`, `msgpack`), Zero-Dep
 //! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
 
-#![cfg(all(
-    feature = "std",
-    feature = "fmt-cbor",
-    feature = "fmt-msgpack",
-    feature = "fmt-arrow"
-))]
+#![cfg(all(feature = "std", feature = "fmt-binary", feature = "fmt-arrow"))]
 
 use std::error::Error;
 use std::io::{Cursor, Read, Write};

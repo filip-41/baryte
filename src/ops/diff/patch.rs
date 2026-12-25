@@ -470,6 +470,18 @@ fn write_xml_escaped(s: &str, is_attr: bool, out: &mut String) {
     }
 }
 
+fn check_xml_qname(name: &str) -> Result<(), PatchError> {
+    #[cfg(feature = "fmt-xml")]
+    if !crate::formats::xml::cst::is_valid_qname(name) {
+        return Err(PatchError::CstEdit(EditError::BadName));
+    }
+    #[cfg(not(feature = "fmt-xml"))]
+    if name.is_empty() {
+        return Err(PatchError::CstEdit(EditError::BadName));
+    }
+    Ok(())
+}
+
 fn render_xml_element_raw(
     tag: &str,
     val: &DiffValue,
@@ -479,6 +491,7 @@ fn render_xml_element_raw(
     if depth >= DEFAULT_MAX_DEPTH {
         return Err(PatchError::DepthExceeded);
     }
+    check_xml_qname(tag)?;
     out.push('<');
     out.push_str(tag);
     match val {
@@ -495,6 +508,7 @@ fn render_xml_element_raw(
             let (mut text, mut children) = (None, Vec::new());
             for (k, v) in entries {
                 if let Some(a) = k.strip_prefix('@') {
+                    check_xml_qname(a)?;
                     out.push(' ');
                     out.push_str(a);
                     out.push_str("=\"");
@@ -807,6 +821,22 @@ fn set_xml_or_value(
     Ok(())
 }
 
+fn is_mutable_map_container(format: FormatId, kind: Option<SyntaxKind>) -> bool {
+    match kind {
+        Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING) => true,
+        Some(SyntaxKind::ROOT) => matches!(format, FormatId::Toml | FormatId::Hcl),
+        #[cfg(feature = "fmt-config")]
+        Some(k)
+            if k == crate::formats::toml::SK_TABLE_SECTION
+                || k == crate::formats::toml::SK_ARRAY_TABLE_SECTION
+                || k == crate::formats::hcl::SK_BLOCK =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
 // CST Add / Remove / Move
 
 fn add_to_session(
@@ -852,7 +882,7 @@ fn add_to_session(
             Ok(())
         };
     }
-    if !matches!(kind, Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING)) && !is_xml {
+    if !is_mutable_map_container(session.format(), kind) && !is_xml {
         return Err(invalid_target(
             full_path,
             "parent CST node is not a mutable container",

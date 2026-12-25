@@ -4,15 +4,15 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 
 *Early development — not yet released.*
 
-## Planned Features
+## Features
 
 - **Querying:** `sq` (Stury Query, `.sq` scripts, namespaced `import`, bounded recursion, closures, structural/union types, declarative `over (...)` windows, `rollup`/`cube`/`grouping_sets`, `right_join`/`full_join`, auto-streaming `inputs`) as the default language, alongside pure `jq 1.8.2`, `SQL` (with approximate `UltraLogLog`/`KLL` sketches and `SUMMARIZE`), `JSONPath`, `XPath`, `CSS`, and cut-bounded `~peg` grammars, composable via `~lang(expr){...}` embeds and heterogeneous cross-format joins with Hive partition pruning.
-- **Formats:** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow, CBOR, MessagePack, XML, HTML (including streaming rewriter), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables.
-- **Streaming I/O:** End-to-end streaming decompression (`zlib-rs`, Brotli, Zstd/LZ4), SIMD chunked UTF-8/16/32 and CP1252 transcoding, unified zero-DOM `--stream` across all formats, streaming Parquet/Arrow/`.sty`/table output, and multi-offset / non-draining stdin auto-detection.
-- **Native storage:** `.sty` binary container (Vortex-compatible columnar encodings and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections) and `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore (`.stury` reserved for a future text format).
-- **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, primary-key columnar & cross-format semantic `diff`, semistructured MIT 3-way `merge`, and a zero-config `stury merge-driver` for Git.
-- **Schemas, profiling & typed codecs:** Tiered bytecode JSON Schema 2020-12 (subsumption, minimal witness synthesis, OpenAPI `diff --compat`), XSD 1.0/1.1, SQL DDL, 2-pass MDL probabilistic inference, static `check --filter` & workspace `stury impact`, `schema migrate`, single-pass `stury inspect` Data X-Ray, portability lints, zero-`syn` `#[derive]` codecs + opt-in zero-copy `serde` `Deserializer`, and multi-target `schema gen` (Rust, TypeScript, Python).
-- **Distribution:** One core Rust library and CLI crate (`stury`, plus thin `stury-derive`, `bindings/c/` Arrow C Data/Stream + cursor ABI, and free-threaded `bindings/python/` Arrow PyCapsule + lossless `edit_file` wheels) and WebAssembly (`wasm32-unknown-unknown` / WASI) targets.
+- **Formats (all 19 enabled in default builds):** JSON (JSONC, JSON5, NDJSON, JSON-seq with parallel multi-core delimiter slicing), CSV/TSV/DSV, Parquet (with Page Index, Bloom filters, logical-type pruning, and byte-range reads), Arrow IPC, CBOR, MessagePack, XML, HTML (including streaming rewriter), YAML, TOML, HCL, Excel/ODS workbooks, INI, Dotenv, `.properties`, and Lua tables — exposed via the unified `stury::*` public facade (`sniff`, `validate`, `convert`, `edit`, `diff`) and streaming writers.
+- **Streaming I/O:** End-to-end streaming decompression (`zlib-rs`/`miniz_oxide`, `zstd`/`ruzstd`, LZ4/Snappy), SIMD chunked UTF-8/16/32 transcoding, zero-DOM `--stream`, streaming Parquet/Arrow/tree/table output, and non-draining stdin auto-detection.
+- **Editing & diffing:** Byte-preserving surgical edits across text formats via one contiguous CST and Retentive Lenses (including UTF-16/BOM/CRLF round-trips), streaming formula-aware Excel/ODS editing, primary-key columnar & cross-format semantic `diff`, and guarded semistructured 3-way `merge`.
+- **Native storage (upcoming — Milestone 4):** `.sty` binary container (Vortex-compatible columnar encodings and Parquet VARIANT auto-shredding plus optional lossless CST/trivia sections) and `.dbsty/` single-writer VLog/WAL/MVCC indexed filestore (`.stury` reserved for a future text format).
+- **Schemas, profiling & typed codecs (upcoming — Milestone 4):** Tiered bytecode JSON Schema 2020-12 (subsumption, minimal witness synthesis, OpenAPI `diff --compat`), XSD 1.0/1.1, SQL DDL, 2-pass MDL probabilistic inference, static `check --filter` & workspace `stury impact`, `schema migrate`, single-pass `stury inspect` Data X-Ray, portability lints, zero-`syn` `#[derive]` codecs + opt-in zero-copy `serde` `Deserializer`, and multi-target `schema gen` (Rust, TypeScript, Python).
+- **Distribution:** One core Rust library and complete `stury` CLI binary (`default` enables all 19 formats, CST editing/diffing, and all query engines), modular `no_std + alloc` / WebAssembly (`wasm32-unknown-unknown` / WASI) feature slices (including minimal zero-columnar `fmt-json`), with upcoming `stury-derive`, `bindings/c/` Arrow C Data/Stream + cursor ABI, and free-threaded `bindings/python/` Arrow PyCapsule wheels (Milestone 5).
 
 ## Planned Architecture vs `stury` 0.x (Odin)
 
@@ -50,10 +50,11 @@ A multi-format data engine, library, and CLI for querying, editing, validating, 
 - [x] Inspect query plans, execution stats, and per-operator CPU/memory profiles with `--explain` and `--explain-analyze`
 
 ### Milestone 3 — Formats & Lossless Editing
-- [ ] Read, write, and convert core data formats (JSON/JSONC/JSON5/NDJSON, CSV/TSV with multi-offset sniffing and explicit type/quarantine policy, Parquet with Page Index/Bloom/`ReadAt` range-reads, Arrow, CBOR, MessagePack) with non-draining stdin auto-detection and uniform multi-doc framing
-- [ ] Read, write, and edit markup and config formats (XML with uncapped parallelism, HTML with streaming rewriter, YAML with cumulative expansion budgets, TOML 1.0/1.1, HCL, INI, Dotenv, `.properties`, Lua) with explicit `--facts-policy` and UTF-16/BOM/CRLF preservation
-- [ ] Stream-read, edit, rewrite formulas, and recalculate cached values in Excel (`.xlsx`/`.xlsm`) and OpenDocument (`.ods`) workbooks with surgical OOXML writeback and `calcChain.xml` sanitization
-- [ ] Compare, apply sub-quadratic patches, and perform guarded semistructured 3-way merges across formats (`diff`, `merge`)
+- [x] Read, write, and convert core data formats (JSON/JSONC/JSON5/NDJSON, CSV/TSV with multi-offset sniffing and explicit type/quarantine policy, Parquet with Page Index/Bloom/`ReadAt` range-reads, Arrow, CBOR, MessagePack) with non-draining stdin auto-detection and uniform multi-doc framing
+- [x] Read, write, and edit markup and config formats (XML with uncapped parallelism, HTML with streaming rewriter, YAML with cumulative expansion budgets, TOML 1.0/1.1, HCL, INI, Dotenv, `.properties`, Lua) with explicit `--facts-policy` and UTF-16/BOM/CRLF preservation
+- [x] Stream-read, edit, rewrite formulas, and recalculate cached values in Excel (`.xlsx`/`.xlsm`) and OpenDocument (`.ods`) workbooks with surgical OOXML writeback and `calcChain.xml` sanitization
+- [x] Compare, apply sub-quadratic patches, and perform guarded semistructured 3-way merges across formats (`diff`, `merge`)
+- [x] Expose the unified `stury::*` public facade (`sniff`, `validate`, `convert`, `edit`, `diff`) and ship all 19 formats, lossless editing, diff/merge, and query engines in the default `stury` CLI binary
 
 ### Milestone 4 — Native Format, Storage & Schemas
 - [ ] Save, load, stream-write, and selectively query `.sty` binary files built on Vortex-compatible encodings and Parquet VARIANT auto-shredding with optional compressed lossless CST/trivia sections

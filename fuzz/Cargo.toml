@@ -14,7 +14,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "fmt-sheet", "ops-diff", "fmt-html", "fmt-toml", "fmt-hcl", "fmt-ini", "fmt-dotenv", "fmt-properties", "fmt-lua", "fmt-cbor", "fmt-msgpack", "fmt-arrow", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
+features = ["std", "cst", "fmt-json", "fmt-csv", "fmt-parquet", "fmt-arrow", "fmt-sheet", "fmt-yaml", "fmt-xml", "fmt-html", "fmt-config", "fmt-binary", "query-nav", "query-peg", "query-core", "io-gzip", "io-zstd"]
 
 [[bin]]
 name = "json_parallel"

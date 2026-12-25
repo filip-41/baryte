@@ -5,6 +5,7 @@ use alloc::borrow::Cow;
 use alloc::string::ToString;
 use alloc::{vec, vec::Vec};
 
+#[cfg(feature = "query-core")]
 use crate::model::columnar::ScalarValue;
 use crate::model::cst::FormatId;
 use crate::model::cst::driver::ValueSpec;
@@ -70,6 +71,7 @@ fn quote_verified_json(s: &str, verify: bool) -> Option<Vec<u8>> {
     .then_some(buf)
 }
 
+#[cfg(feature = "query-core")]
 pub(crate) fn format_verified_json_scalar(value: &ScalarValue, verify: bool) -> Option<Vec<u8>> {
     let out = match value {
         ScalarValue::Null | ScalarValue::Absent => b"null".to_vec(),
@@ -85,15 +87,15 @@ pub(crate) fn format_verified_json_scalar(value: &ScalarValue, verify: bool) -> 
 }
 
 fn format_verified_json_value(value: &ValueSpec, verify: bool) -> Option<Vec<u8>> {
-    let sv = match value {
-        ValueSpec::Null => ScalarValue::Null,
-        ValueSpec::Bool(b) => ScalarValue::Bool(*b),
-        ValueSpec::Int(i) => ScalarValue::Int64(*i),
-        ValueSpec::Float(f) => ScalarValue::Float64(*f),
+    let out = match value {
+        ValueSpec::Null => b"null".to_vec(),
+        ValueSpec::Bool(b) => (if *b { &b"true"[..] } else { &b"false"[..] }).to_vec(),
+        ValueSpec::Int(i) => i.to_string().into_bytes(),
+        ValueSpec::Float(f) if f.is_finite() => alloc::format!("{f}").into_bytes(),
         ValueSpec::String(s) => return quote_verified_json(s, verify),
         _ => return None,
     };
-    format_verified_json_scalar(&sv, verify)
+    (!verify || crate::formats::json::validate(&out).is_ok()).then_some(out)
 }
 
 fn finalize_surgical_json_edits(
