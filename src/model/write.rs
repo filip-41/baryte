@@ -20,7 +20,8 @@ use crate::model::{NodeRole, node_flags};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
-    LogicalType, ScalarValue, TimeUnit, VariantRef, VectorBatch, decode_variant_framed,
+    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantRef, VectorBatch,
+    decode_variant_framed,
 };
 
 /// Default maximum row-group byte budget for columnar streaming writers (`64 MiB`).
@@ -153,18 +154,253 @@ pub const fn civil_from_days_i64(z: i64) -> (i64, u32, u32) {
     )
 }
 
-/// Formats a `Date32` day offset since `1970-01-01` as ISO-8601 `YYYY-MM-DD`.
-pub fn format_date32(days: i32, out: &mut String) {
-    let (y, m, d) = civil_from_days_i64(i64::from(days));
-    if y < 0 {
-        out.push('-');
-    }
-    let _ = write!(out, "{:04}-{m:02}-{d:02}", y.unsigned_abs());
+const DIGIT_PAIRS: &[u8; 200] = b"\
+    0001020304050607080910111213141516171819\
+    2021222324252627282930313233343536373839\
+    4041424344454647484950515253545556575859\
+    6061626364656667686970717273747576777879\
+    8081828384858687888990919293949596979899";
+
+#[inline(always)]
+fn put_pair(n: usize, dst: &mut [u8], pos: usize) {
+    let idx = n * 2;
+    dst[pos] = DIGIT_PAIRS[idx];
+    dst[pos + 1] = DIGIT_PAIRS[idx + 1];
 }
 
-/// Formats a `Timestamp64` tick count as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]`.
+/// Writes `x` (`0..100_000_000`) as 8 zero-padded ASCII decimal digits using 4 fixed-point
+/// multiplies (jeaiii algorithm, zero hardware divisions).
+#[inline(always)]
+fn put_8digits_jeaiii(x: u32, dst: &mut [u8], pos: usize) {
+    const MASK48: u64 = (1u64 << 48) - 1;
+    // ceil(2^48 / 10^6) = 281_474_977; max accumulated error across 4 pairs is 0.103 < 1.0.
+    let mut t = u64::from(x) * 281_474_977;
+    put_pair((t >> 48) as usize, dst, pos);
+    t = (t & MASK48) * 100;
+    put_pair((t >> 48) as usize, dst, pos + 2);
+    t = (t & MASK48) * 100;
+    put_pair((t >> 48) as usize, dst, pos + 4);
+    t = (t & MASK48) * 100;
+    put_pair((t >> 48) as usize, dst, pos + 6);
+}
+
+#[inline(always)]
+fn put_u16_leading(x: u32, buf: &mut [u8], end: usize) -> usize {
+    if x < 10 {
+        buf[end - 1] = b'0' + (x as u8);
+        end - 1
+    } else if x < 100 {
+        put_pair(x as usize, buf, end - 2);
+        end - 2
+    } else {
+        // Exact for 0..=9999: 5243 / 2^19 = 0.01000022888.
+        let hi = (x * 5243) >> 19;
+        let lo = x - hi * 100;
+        put_pair(lo as usize, buf, end - 2);
+        if hi < 10 {
+            buf[end - 3] = b'0' + (hi as u8);
+            end - 3
+        } else {
+            put_pair(hi as usize, buf, end - 4);
+            end - 4
+        }
+    }
+}
+
+#[inline(always)]
+fn put_8digits_leading(x: u32, buf: &mut [u8], end: usize) -> usize {
+    if x < 10_000 {
+        return put_u16_leading(x, buf, end);
+    }
+    put_8digits_jeaiii(x, buf, end - 8);
+    let mut s = end - 8;
+    while buf[s] == b'0' {
+        s += 1;
+    }
+    s
+}
+
+#[inline]
+fn put_16digits(x: u64, buf: &mut [u8], pos: usize) {
+    let hi = (x / 100_000_000) as u32;
+    put_8digits_jeaiii(hi, buf, pos);
+    put_8digits_jeaiii((x - u64::from(hi) * 100_000_000) as u32, buf, pos + 8);
+}
+
+#[inline]
+fn format_u64_buf(n: u64, buf: &mut [u8; 20]) -> &[u8] {
+    let start = if n < 100_000_000 {
+        put_8digits_leading(n as u32, buf, 20)
+    } else if n < 10_000_000_000_000_000 {
+        let hi = (n / 100_000_000) as u32;
+        put_8digits_jeaiii((n - u64::from(hi) * 100_000_000) as u32, buf, 12);
+        put_8digits_leading(hi, buf, 12)
+    } else {
+        let q2 = (n / 10_000_000_000_000_000) as u32;
+        put_16digits(n - u64::from(q2) * 10_000_000_000_000_000, buf, 4);
+        put_u16_leading(q2, buf, 4)
+    };
+    &buf[start..]
+}
+
+#[inline]
+fn format_u128_buf(n: u128, buf: &mut [u8; 40]) -> &[u8] {
+    const P16: u128 = 10_000_000_000_000_000;
+    if n <= u64::MAX as u128 {
+        let mut b20 = [0u8; 20];
+        let s = format_u64_buf(n as u64, &mut b20);
+        let start = 40 - s.len();
+        buf[start..].copy_from_slice(s);
+        return &buf[start..];
+    }
+    let q1 = n / P16;
+    put_16digits((n - q1 * P16) as u64, buf, 24);
+    let start = if q1 < P16 {
+        let mut b20 = [0u8; 20];
+        let s = format_u64_buf(q1 as u64, &mut b20);
+        let start = 24 - s.len();
+        buf[start..24].copy_from_slice(s);
+        start
+    } else {
+        let q2 = (q1 / P16) as u32;
+        put_16digits((q1 - u128::from(q2) * P16) as u64, buf, 8);
+        put_8digits_leading(q2, buf, 8)
+    };
+    &buf[start..]
+}
+
+pub(crate) trait AsciiSink {
+    fn push_ascii(&mut self, b: u8);
+    fn extend_ascii(&mut self, s: &[u8]);
+    fn push_zeros(&mut self, n: usize);
+}
+
+impl AsciiSink for Vec<u8> {
+    #[inline(always)]
+    fn push_ascii(&mut self, b: u8) {
+        self.push(b);
+    }
+    #[inline(always)]
+    fn extend_ascii(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+    #[inline(always)]
+    fn push_zeros(&mut self, n: usize) {
+        self.resize(self.len() + n, b'0');
+    }
+}
+
+impl AsciiSink for String {
+    #[inline(always)]
+    fn push_ascii(&mut self, b: u8) {
+        self.push(b as char);
+    }
+    #[inline(always)]
+    fn extend_ascii(&mut self, s: &[u8]) {
+        if let Ok(st) = core::str::from_utf8(s) {
+            self.push_str(st);
+        }
+    }
+    #[inline(always)]
+    fn push_zeros(&mut self, n: usize) {
+        self.extend(core::iter::repeat_n('0', n));
+    }
+}
+
+/// Appends decimal ASCII representation of `n` without allocation or hardware divisions.
+#[inline]
+pub(crate) fn write_u64_bytes<S: AsciiSink>(n: u64, out: &mut S) {
+    let mut buf = [0u8; 20];
+    out.extend_ascii(format_u64_buf(n, &mut buf));
+}
+
+/// Appends decimal ASCII representation of `v` without allocation or hardware divisions.
+#[inline]
+pub(crate) fn write_i64_bytes<S: AsciiSink>(v: i64, out: &mut S) {
+    if v < 0 {
+        out.push_ascii(b'-');
+    }
+    write_u64_bytes(v.unsigned_abs(), out);
+}
+
+/// Appends decimal ASCII representation of `v` without allocation.
+#[inline]
+pub(crate) fn write_i128_bytes<S: AsciiSink>(v: i128, out: &mut S) {
+    if v < 0 {
+        out.push_ascii(b'-');
+    }
+    let mut buf = [0u8; 40];
+    out.extend_ascii(format_u128_buf(v.unsigned_abs(), &mut buf));
+}
+
+struct StackFmtBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> fmt::Write for StackFmtBuf<N> {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let b = s.as_bytes();
+        let take = b.len().min(N.saturating_sub(self.len));
+        self.buf[self.len..self.len + take].copy_from_slice(&b[..take]);
+        self.len += take;
+        if take == b.len() {
+            Ok(())
+        } else {
+            Err(fmt::Error)
+        }
+    }
+}
+
+#[inline]
+fn write_ymd<S: AsciiSink>(y: i64, m: u32, d: u32, out: &mut S) {
+    if y < 0 {
+        out.push_ascii(b'-');
+    }
+    let ya = y.unsigned_abs();
+    let mut t = [0u8; 10];
+    if ya < 10_000 {
+        let y32 = ya as u32;
+        let hi = (y32 * 5243) >> 19;
+        put_pair(hi as usize, &mut t, 0);
+        put_pair((y32 - hi * 100) as usize, &mut t, 2);
+        t[4] = b'-';
+        put_pair(m as usize, &mut t, 5);
+        t[7] = b'-';
+        put_pair(d as usize, &mut t, 8);
+        out.extend_ascii(&t);
+    } else {
+        write_u64_bytes(ya, out);
+        t[0] = b'-';
+        put_pair(m as usize, &mut t, 1);
+        t[3] = b'-';
+        put_pair(d as usize, &mut t, 4);
+        out.extend_ascii(&t[..6]);
+    }
+}
+
+/// Appends ISO-8601 `YYYY-MM-DD` for `Date32`.
+#[inline]
+pub(crate) fn write_date32_bytes<S: AsciiSink>(days: i32, out: &mut S) {
+    let (y, m, d) = civil_from_days_i64(i64::from(days));
+    write_ymd(y, m, d, out);
+}
+
+/// Formats a `Date32` day offset since `1970-01-01` as ISO-8601 `YYYY-MM-DD`.
+pub fn format_date32(days: i32, out: &mut String) {
+    write_date32_bytes(days, out);
+}
+
+/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64`.
 #[cfg(feature = "__columnar")]
-pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut String) {
+#[inline]
+pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
+    ticks: i64,
+    unit: TimeUnit,
+    tz_id: u16,
+    out: &mut S,
+) {
     let (tps, width): (i128, usize) = match unit {
         TimeUnit::Second => (1, 0),
         TimeUnit::Millisecond => (1_000, 3),
@@ -172,78 +408,172 @@ pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut Stri
         TimeUnit::Nanosecond => (1_000_000_000, 9),
     };
     let t = i128::from(ticks);
-    let (secs, frac) = (t.div_euclid(tps), t.rem_euclid(tps) as u64);
+    let (secs, frac) = (t.div_euclid(tps), t.rem_euclid(tps) as u32);
     let (days, sod) = (
         secs.div_euclid(86_400) as i64,
         secs.rem_euclid(86_400) as u32,
     );
     let (y, mo, d) = civil_from_days_i64(days);
-    if y < 0 {
-        out.push('-');
-    }
-    let _ = write!(
-        out,
-        "{:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}",
-        y.unsigned_abs(),
-        sod / 3600,
-        (sod % 3600) / 60,
-        sod % 60
-    );
+    write_ymd(y, mo, d, out);
+    let mut hms = [b'T', 0, 0, b':', 0, 0, b':', 0, 0];
+    put_pair((sod / 3600) as usize, &mut hms, 1);
+    put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
+    put_pair((sod % 60) as usize, &mut hms, 7);
+    out.extend_ascii(&hms);
     if frac > 0 && width > 0 {
-        let _ = write!(out, ".{frac:0width$}");
+        let mut fb = [b'.'; 10];
+        let hi = frac / 100_000_000;
+        let mut d8 = [0u8; 8];
+        put_8digits_jeaiii(frac - hi * 100_000_000, &mut d8, 0);
+        if width == 9 {
+            fb[1] = b'0' + hi as u8;
+            fb[2..10].copy_from_slice(&d8);
+        } else {
+            fb[1..1 + width].copy_from_slice(&d8[8 - width..8]);
+        }
+        out.extend_ascii(&fb[..1 + width]);
     }
     if tz_id != 0 {
-        out.push('Z');
+        out.push_ascii(b'Z');
+    }
+}
+
+/// Formats a `Timestamp64` tick count as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]`.
+#[cfg(feature = "__columnar")]
+pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut String) {
+    write_timestamp64_bytes(ticks, unit, tz_id, out);
+}
+
+/// Appends a scaled `i128` decimal value without heap allocation.
+#[inline]
+pub(crate) fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: &mut S) {
+    if scale == 0 {
+        write_i128_bytes(value, out);
+        return;
+    }
+    if value < 0 {
+        out.push_ascii(b'-');
+    }
+    let mut buf = [0u8; 40];
+    let digits = format_u128_buf(value.unsigned_abs(), &mut buf);
+    if scale > 0 {
+        let sc = scale as usize;
+        if digits.len() <= sc {
+            out.extend_ascii(b"0.");
+            out.push_zeros(sc - digits.len());
+            out.extend_ascii(digits);
+        } else {
+            let (int_p, frac_p) = digits.split_at(digits.len() - sc);
+            out.extend_ascii(int_p);
+            out.push_ascii(b'.');
+            out.extend_ascii(frac_p);
+        }
+    } else {
+        out.extend_ascii(digits);
+        out.push_zeros(usize::from(scale.unsigned_abs()));
     }
 }
 
 /// Formats a scaled `i128` decimal value without floating-point precision loss.
 pub fn format_decimal128(value: i128, scale: i8, out: &mut String) {
-    if scale == 0 {
-        let _ = write!(out, "{value}");
+    write_decimal128_bytes(value, scale, out);
+}
+
+/// Tries to format `f` (`abs < 1e9`, `<= 6` fractional digits) with exact shortest round-trip
+/// guarantee (`ulp(abs) <= 2^-23 < 1e-6`).
+#[inline]
+fn try_write_short_decimal<S: AsciiSink>(f: f64, abs: f64, out: &mut S) -> bool {
+    let scaled = (abs * 1_000_000.0 + 0.5) as u64;
+    if (scaled as f64) / 1_000_000.0 != abs {
+        return false;
+    }
+    if f.is_sign_negative() {
+        out.push_ascii(b'-');
+    }
+    let int_p = scaled / 1_000_000;
+    let frac_p = (scaled - int_p * 1_000_000) as u32;
+    write_u64_bytes(int_p, out);
+    if frac_p != 0 {
+        let mut d8 = [0u8; 8];
+        put_8digits_jeaiii(frac_p, &mut d8, 0);
+        let mut end = 8usize;
+        while end > 2 && d8[end - 1] == b'0' {
+            end -= 1;
+        }
+        d8[1] = b'.';
+        out.extend_ascii(&d8[1..end]);
+    }
+    true
+}
+
+/// Appends an IEEE-754 `f64` in canonical JSON/jq notation (zero heap alloc).
+#[inline]
+pub(crate) fn write_f64_json_bytes<S: AsciiSink>(f: f64, out: &mut S) {
+    if !f.is_finite() {
+        out.extend_ascii(b"null");
+    } else if f == 0.0 {
+        out.push_ascii(b'0');
+    } else {
+        let abs = f.abs();
+        if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
+            write_i64_bytes(f as i64, out);
+        } else if (1e-4..1e9).contains(&abs) && try_write_short_decimal(f, abs, out) {
+        } else if !(1e-4..1e21).contains(&abs) {
+            let mut sb = StackFmtBuf {
+                buf: [0u8; 40],
+                len: 0,
+            };
+            let _ = write!(sb, "{f:e}");
+            let b = &sb.buf[..sb.len];
+            if let Some(ep) = b.iter().position(|&c| c == b'e') {
+                out.extend_ascii(&b[..=ep]);
+                if b.get(ep + 1).is_some_and(|&c| c != b'-') {
+                    out.push_ascii(b'+');
+                }
+                out.extend_ascii(&b[ep + 1..]);
+            } else {
+                out.extend_ascii(b);
+            }
+        } else {
+            let mut sb = StackFmtBuf {
+                buf: [0u8; 40],
+                len: 0,
+            };
+            let _ = write!(sb, "{f}");
+            out.extend_ascii(&sb.buf[..sb.len]);
+        }
+    }
+}
+
+/// Appends a finite `f64` matching Rust's `Display` (`{f}`) directly into `out` (zero heap alloc).
+#[inline]
+pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
+    if f == 0.0 {
+        out.extend_from_slice(if f.is_sign_negative() { b"-0" } else { b"0" });
         return;
     }
-    if value < 0 {
-        out.push('-');
+    let abs = f.abs();
+    if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
+        write_i64_bytes(f as i64, out);
+        return;
     }
-    let digits = alloc::format!("{}", value.unsigned_abs());
-    if scale > 0 {
-        let sc = scale as usize;
-        if digits.len() <= sc {
-            out.push_str("0.");
-            out.extend(core::iter::repeat_n('0', sc - digits.len()));
-            out.push_str(&digits);
-        } else {
-            let (int_p, frac_p) = digits.split_at(digits.len() - sc);
-            out.push_str(int_p);
-            out.push('.');
-            out.push_str(frac_p);
+    if (1e-6..1e9).contains(&abs) && try_write_short_decimal(f, abs, out) {
+        return;
+    }
+    struct VecFmt<'a>(&'a mut Vec<u8>);
+    impl fmt::Write for VecFmt<'_> {
+        #[inline]
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0.extend_from_slice(s.as_bytes());
+            Ok(())
         }
-    } else {
-        out.push_str(&digits);
-        out.extend(core::iter::repeat_n('0', usize::from(scale.unsigned_abs())));
     }
+    let _ = write!(VecFmt(out), "{f}");
 }
 
 /// Formats an IEEE-754 `f64` in canonical JSON/jq notation (`null` for non-finite values).
 pub fn format_f64_json(f: f64, out: &mut String) {
-    if !f.is_finite() {
-        out.push_str("null");
-    } else if f == 0.0 {
-        out.push('0');
-    } else {
-        let abs = f.abs();
-        if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
-            let _ = write!(out, "{}", f as i64);
-        } else if !(1e-4..1e21).contains(&abs)
-            && let Some((mant, exp)) = alloc::format!("{f:e}").split_once('e')
-        {
-            let sign = if exp.starts_with('-') { "" } else { "+" };
-            let _ = write!(out, "{mant}e{sign}{exp}");
-        } else {
-            let _ = write!(out, "{f}");
-        }
-    }
+    write_f64_json_bytes(f, out);
 }
 
 /// Encodes `input` bytes using standard RFC 4648 Base64 into `out`.
@@ -275,42 +605,78 @@ pub fn encode_base64_std(input: &[u8], out: &mut String) {
 /// code points as `\uXXXX` / UTF-16 surrogate pairs when `ascii` is `true`.
 pub fn write_quoted_escaped_str(s: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
     out.push(quote);
-    if let Ok(valid) = core::str::from_utf8(s) {
-        let (b, mut start, mut i) = (valid.as_bytes(), 0usize, 0usize);
-        while i < b.len() {
-            let c = b[i];
-            if (0x20..0x7f).contains(&c) && c != quote && c != b'\\' {
-                i += 1;
-            } else if c >= 0x80 && !ascii {
-                i += valid[i..].chars().next().map_or(1, char::len_utf8);
-            } else {
-                out.extend_from_slice(&b[start..i]);
-                if c >= 0x80 {
-                    let ch = valid[i..].chars().next().unwrap_or('\u{FFFD}');
-                    for u in ch.encode_utf16(&mut [0u16; 2]) {
-                        write_hex4(*u, out);
-                    }
-                    i += ch.len_utf8();
-                } else {
-                    write_ctrl_escape(c, quote, out);
-                    i += 1;
-                }
-                start = i;
+    let mut i = crate::kern::write::find_json_escape_ascii(s, quote);
+    if i == s.len() {
+        out.extend_from_slice(s);
+        out.push(quote);
+        return;
+    }
+    out.reserve(s.len().saturating_add(4));
+    let mut start = 0usize;
+    while i < s.len() {
+        let c = s[i];
+        if c < 0x80 {
+            if start < i {
+                out.extend_from_slice(&s[start..i]);
             }
-        }
-        out.extend_from_slice(&b[start..]);
-    } else {
-        for &c in s {
-            if (0x20..0x7f).contains(&c) && c != quote && c != b'\\' {
-                out.push(c);
-            } else if c < 0x80 {
-                write_ctrl_escape(c, quote, out);
-            } else {
-                write_hex4(u16::from(c), out);
+            write_ctrl_escape(c, quote, out);
+            i += 1;
+            start = i;
+            i += crate::kern::write::find_json_escape_ascii(&s[i..], quote);
+        } else {
+            if start < i {
+                out.extend_from_slice(&s[start..i]);
             }
+            write_escaped_non_ascii_tail(&s[i..], quote, ascii, out);
+            out.push(quote);
+            return;
         }
     }
+    if start < s.len() {
+        out.extend_from_slice(&s[start..]);
+    }
     out.push(quote);
+}
+
+fn write_escaped_non_ascii_tail(tail: &[u8], quote: u8, ascii: bool, out: &mut Vec<u8>) {
+    let valid_utf8 = !ascii && crate::kern::utf8::validate_utf8(tail);
+    let ascii_str = if ascii {
+        core::str::from_utf8(tail).ok()
+    } else {
+        None
+    };
+    let find = |sl: &[u8]| {
+        if valid_utf8 {
+            crate::kern::write::find_json_escape_utf8(sl, quote)
+        } else {
+            crate::kern::write::find_json_escape_ascii(sl, quote)
+        }
+    };
+    let (mut start, mut i) = (0usize, find(tail));
+    while i < tail.len() {
+        if start < i {
+            out.extend_from_slice(&tail[start..i]);
+        }
+        let c = tail[i];
+        if c < 0x80 {
+            write_ctrl_escape(c, quote, out);
+            i += 1;
+        } else if let Some(valid) = ascii_str {
+            let ch = valid[i..].chars().next().unwrap_or('\u{FFFD}');
+            for u in ch.encode_utf16(&mut [0u16; 2]) {
+                write_hex4(*u, out);
+            }
+            i += ch.len_utf8();
+        } else {
+            write_hex4(u16::from(c), out);
+            i += 1;
+        }
+        start = i;
+        i += find(&tail[i..]);
+    }
+    if start < tail.len() {
+        out.extend_from_slice(&tail[start..]);
+    }
 }
 
 /// Writes UTF-8 bytes `s` as a double-quoted RFC 8259 JSON string into `out`.
@@ -363,7 +729,7 @@ pub(crate) const C_OBJ: usize = 6;
 #[allow(dead_code)]
 pub(crate) const C_FIELD: usize = 7;
 
-const JSON_FLUSH_THRESHOLD: usize = 4096;
+const JSON_FLUSH_THRESHOLD: usize = 16 * 1024;
 #[allow(dead_code)]
 const MAX_JSON_WRITE_DEPTH: usize = 10_000;
 
@@ -531,21 +897,61 @@ impl<'a> JsonSink<'a> {
         res
     }
 
-    pub(crate) fn push_display(
-        &mut self,
-        slot: usize,
-        val: impl fmt::Display,
-    ) -> Result<(), WriteError> {
-        self.push_tmp(slot, false, |s| {
-            let _ = write!(s, "{val}");
+    #[inline]
+    pub(crate) fn push_i64(&mut self, v: i64) -> Result<(), WriteError> {
+        self.emit_in_color(C_NUM, |buf| write_i64_bytes(v, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_u64(&mut self, v: u64) -> Result<(), WriteError> {
+        self.emit_in_color(C_NUM, |buf| write_u64_bytes(v, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_i128(&mut self, v: i128) -> Result<(), WriteError> {
+        self.emit_in_color(C_NUM, |buf| write_i128_bytes(v, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_decimal128(&mut self, value: i128, scale: i8) -> Result<(), WriteError> {
+        self.emit_in_color(C_NUM, |buf| write_decimal128_bytes(value, scale, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_date32(&mut self, days: i32) -> Result<(), WriteError> {
+        self.emit_in_color(C_STR, |buf| {
+            buf.push(b'"');
+            write_date32_bytes(days, buf);
+            buf.push(b'"');
         })
     }
 
+    #[cfg(feature = "__columnar")]
+    #[inline]
+    pub(crate) fn push_timestamp64(
+        &mut self,
+        ticks: i64,
+        unit: TimeUnit,
+        tz_id: u16,
+    ) -> Result<(), WriteError> {
+        self.emit_in_color(C_STR, |buf| {
+            buf.push(b'"');
+            write_timestamp64_bytes(ticks, unit, tz_id, buf);
+            buf.push(b'"');
+        })
+    }
+
+    #[inline]
     pub(crate) fn push_f64(&mut self, f: f64) -> Result<(), WriteError> {
         if !f.is_finite() {
             return self.push_colored(C_NULL, b"null");
         }
-        self.push_tmp(C_NUM, false, |s| format_f64_json(f, s))
+        self.emit_in_color(C_NUM, |buf| write_f64_json_bytes(f, buf))
+    }
+
+    #[inline]
+    pub(crate) fn push_f64_display(&mut self, f: f64) -> Result<(), WriteError> {
+        self.emit_in_color(C_NUM, |buf| write_f64_display_bytes(f, buf))
     }
 
     #[inline]
@@ -622,18 +1028,329 @@ fn emit_tape_str(
 }
 
 /// Canonical [`TreeTape`] (JSON, YAML, XML) to JSON serializer shared by
-/// `JsonWriter` (`strict_cst = false`) and CST JSON export (`strict_cst = true`).
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+/// `JsonWriter` (`strict = false`) and CST JSON export (`strict = true`).
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 enum TapeAct<'a> {
     Val(usize, usize),
     Elem(usize, usize),
     Arr(usize, usize, usize, bool),
+    Obj(usize, usize, usize, bool),
+    ObjKey(usize, usize, bool),
     Key(Cow<'a, [u8]>, usize, bool),
     Str(Cow<'a, [u8]>),
     Open(usize, &'static [u8]),
     Sep(usize, usize),
     Close(usize, &'static [u8], usize),
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[inline]
+fn tape_key_bytes<'a>(
+    tape: &'a TreeTape<'_>,
+    kn: crate::model::Node,
+    buf: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+        tape.raw_bytes(kn).unwrap_or(&[])
+    } else {
+        buf.clear();
+        let _ = tape.decode_string(kn, buf);
+        buf.as_slice()
+    }
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[inline]
+fn tape_keys_eq(
+    tape: &TreeTape<'_>,
+    a: crate::model::Node,
+    b: crate::model::Node,
+    s1: &mut Vec<u8>,
+    s2: &mut Vec<u8>,
+) -> bool {
+    if ((a.flags() | b.flags()) & node_flags::NEEDS_DECODE) == 0 {
+        tape.raw_bytes(a) == tape.raw_bytes(b)
+    } else {
+        tape_key_bytes(tape, a, s1) == tape_key_bytes(tape, b, s2)
+    }
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+fn emit_strict_key(
+    tape: &TreeTape<'_>,
+    kn: crate::model::Node,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+) -> Result<(), WriteError> {
+    match kn.kind() {
+        Some(NodeKind::String) => {
+            scratch.clear();
+            if !matches!(tape.decode_string(kn, scratch), Some(Ok(()))) {
+                return Err(WriteError::BadOption("syntax"));
+            }
+            emit_checked_str(scratch, C_FIELD, true, sink)
+        }
+        Some(NodeKind::Number) => {
+            let b = tape.raw_bytes(kn).ok_or(WriteError::BadOption("target"))?;
+            emit_checked_str(b, C_FIELD, true, sink)
+        }
+        Some(NodeKind::True) => emit_checked_str(b"true", C_FIELD, true, sink),
+        Some(NodeKind::False) => emit_checked_str(b"false", C_FIELD, true, sink),
+        Some(NodeKind::Null) => emit_checked_str(b"null", C_FIELD, true, sink),
+        _ => Err(WriteError::UnsupportedValue("unspellable key")),
+    }
+}
+
+/// Reusable generation-stamped open-addressed table for O(K) object duplicate-key detection.
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+struct KeyDedupTable {
+    slots: Vec<(u32, u32)>,
+    epoch: u32,
+    seed: u64,
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+impl KeyDedupTable {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            epoch: 0,
+            seed: crate::model::columnar::hash::runtime_hash_seed(0x5752_4954),
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self, min_entries: usize) {
+        let need = min_entries.max(16).saturating_mul(2).next_power_of_two();
+        if self.slots.len() < need {
+            self.slots.clear();
+            self.slots.resize(need, (0, 0));
+            self.epoch = 1;
+        } else {
+            self.epoch = self.epoch.wrapping_add(1);
+            if self.epoch == 0 {
+                self.slots.fill((0, 0));
+                self.epoch = 1;
+            }
+        }
+    }
+
+    #[inline]
+    fn hash_key(&self, tape: &TreeTape<'_>, kn: crate::model::Node, s: &mut Vec<u8>) -> u64 {
+        crate::model::columnar::hash::hash_bytes(tape_key_bytes(tape, kn, s), self.seed)
+    }
+
+    #[inline]
+    fn insert_unchecked(&mut self, h: u64, val: u32) {
+        let mask = self.slots.len() - 1;
+        let mut slot = (h as usize) & mask;
+        while self.slots[slot].0 == self.epoch {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot] = (self.epoch, val);
+    }
+
+    /// Probes for `kn`; inserts `new_val` if absent and returns `None`, else returns `Some(existing)`.
+    #[inline]
+    fn probe_or_insert(
+        &mut self,
+        tape: &TreeTape<'_>,
+        kn: crate::model::Node,
+        new_val: u32,
+        key_for_slot: impl Fn(u32) -> usize,
+        s1: &mut Vec<u8>,
+        s2: &mut Vec<u8>,
+    ) -> Option<u32> {
+        let h = self.hash_key(tape, kn, s1);
+        let mask = self.slots.len() - 1;
+        let mut slot = (h as usize) & mask;
+        let nodes = tape.nodes();
+        loop {
+            let (g, existing) = self.slots[slot];
+            if g != self.epoch {
+                self.slots[slot] = (self.epoch, new_val);
+                return None;
+            }
+            if tape_keys_eq(tape, nodes[key_for_slot(existing)], kn, s1, s2) {
+                return Some(existing);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    /// Returns `true` if object `idx..end` has no duplicate keys (O(K), zero heap alloc for `<= 8`
+    /// keys and O(1) epoch reset for wide objects).
+    fn is_unique_object(
+        &mut self,
+        tape: &TreeTape<'_>,
+        idx: usize,
+        end: usize,
+        s1: &mut Vec<u8>,
+        s2: &mut Vec<u8>,
+    ) -> bool {
+        let nodes = tape.nodes();
+        let (mut ki, mut small, mut n_small) = (idx + 1, [(0u64, 0usize); 8], 0usize);
+        while ki < end && n_small < 8 {
+            let vi = tape.next_sibling(ki);
+            if vi >= end {
+                return true;
+            }
+            let next_ki = tape.next_sibling(vi);
+            if n_small == 0 && next_ki >= end {
+                return true;
+            }
+            let kn = nodes[ki];
+            let h = self.hash_key(tape, kn, s1);
+            if small[..n_small]
+                .iter()
+                .any(|&(ph, pki)| ph == h && tape_keys_eq(tape, nodes[pki], kn, s1, s2))
+            {
+                return false;
+            }
+            small[n_small] = (h, ki);
+            n_small += 1;
+            ki = next_ki;
+        }
+        if ki >= end {
+            return true;
+        }
+        let hint = tape.container_len(idx as u32).unwrap_or(0) as usize;
+        self.reset(hint.max(16));
+        for &(h, pki) in &small[..n_small] {
+            self.insert_unchecked(h, pki as u32);
+        }
+        let mut inserted = n_small;
+        while ki < end {
+            let vi = tape.next_sibling(ki);
+            if vi >= end {
+                break;
+            }
+            if inserted * 2 >= self.slots.len() {
+                self.reset(inserted * 2);
+                let mut rki = idx + 1;
+                while rki < ki {
+                    let rvi = tape.next_sibling(rki);
+                    let rh = self.hash_key(tape, nodes[rki], s1);
+                    self.insert_unchecked(rh, rki as u32);
+                    rki = tape.next_sibling(rvi);
+                }
+            }
+            if self
+                .probe_or_insert(tape, nodes[ki], ki as u32, |v| v as usize, s1, s2)
+                .is_some()
+            {
+                return false;
+            }
+            inserted += 1;
+            ki = tape.next_sibling(vi);
+        }
+        true
+    }
+
+    /// Collects deduplicated `(key_idx, val_idx)` pairs in first-key order (last value wins) in O(K).
+    fn collect_dedup_pairs(
+        &mut self,
+        tape: &TreeTape<'_>,
+        idx: usize,
+        end: usize,
+        s1: &mut Vec<u8>,
+        s2: &mut Vec<u8>,
+    ) -> Vec<(usize, usize)> {
+        let nodes = tape.nodes();
+        let hint = tape.container_len(idx as u32).unwrap_or(0) as usize;
+        let mut pairs: Vec<(usize, usize)> = Vec::with_capacity(hint.min(1024));
+        self.reset(hint.max(16));
+        let mut ki = idx + 1;
+        while ki < end {
+            let vi = tape.next_sibling(ki);
+            if vi >= end {
+                break;
+            }
+            if pairs.len() * 2 >= self.slots.len() {
+                self.reset(pairs.len() * 2);
+                for (pos, &(pki, _)) in pairs.iter().enumerate() {
+                    let rh = self.hash_key(tape, nodes[pki], s1);
+                    self.insert_unchecked(rh, pos as u32);
+                }
+            }
+            let new_pos = pairs.len() as u32;
+            match self.probe_or_insert(tape, nodes[ki], new_pos, |p| pairs[p as usize].0, s1, s2) {
+                Some(pos) => pairs[pos as usize].1 = vi,
+                None => pairs.push((ki, vi)),
+            }
+            ki = tape.next_sibling(vi);
+        }
+        pairs
+    }
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[inline]
+fn emit_tape_scalar(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    strict: bool,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+) -> Result<bool, WriteError> {
+    let Some(&node) = tape.nodes().get(idx) else {
+        if strict {
+            return Err(WriteError::BadOption("target"));
+        }
+        sink.push_colored(C_NULL, b"null")?;
+        return Ok(true);
+    };
+    match node.kind() {
+        Some(NodeKind::Null) => sink.push_colored(C_NULL, b"null")?,
+        Some(NodeKind::False) => sink.push_colored(C_FALSE, b"false")?,
+        Some(NodeKind::True) => sink.push_colored(C_TRUE, b"true")?,
+        Some(NodeKind::Number) => match tape.raw_bytes(node) {
+            Some(b) => sink.push_colored(C_NUM, b)?,
+            None if strict => return Err(WriteError::BadOption("target")),
+            None => sink.push_colored(C_NUM, b"0")?,
+        },
+        Some(NodeKind::Float) => {
+            let f = f64::from_bits(node.lo());
+            if strict {
+                if !f.is_finite() {
+                    return Err(WriteError::UnsupportedValue("non-finite float"));
+                }
+                sink.push_f64_display(f)?;
+            } else {
+                sink.push_f64(f)?;
+            }
+        }
+        Some(NodeKind::String) => emit_tape_str(tape, node, C_STR, strict, sink, scratch)?,
+        Some(NodeKind::Array | NodeKind::Object) => return Ok(false),
+        Some(NodeKind::Document | NodeKind::Element) if !strict => return Ok(false),
+        Some(NodeKind::Int) if !strict => sink.push_i64(node.lo() as i64)?,
+        Some(NodeKind::Uint) if !strict => sink.push_u64(node.lo())?,
+        Some(NodeKind::Date32) if !strict => sink.push_date32(node.lo() as i32)?,
+        #[cfg(feature = "__columnar")]
+        Some(NodeKind::Timestamp64) if !strict => {
+            let unit = match (node.n() >> 16) & 3 {
+                0 => TimeUnit::Second,
+                1 => TimeUnit::Millisecond,
+                2 => TimeUnit::Microsecond,
+                _ => TimeUnit::Nanosecond,
+            };
+            sink.push_timestamp64(node.lo() as i64, unit, (node.n() & 0xFFFF) as u16)?;
+        }
+        Some(NodeKind::Decimal64) if !strict => {
+            sink.push_decimal128(i128::from(node.lo() as i64), ((node.n() >> 8) & 0xFF) as i8)?
+        }
+        Some(NodeKind::Bytes) if !strict => {
+            let raw = tape.raw_bytes(node).unwrap_or(&[]);
+            sink.push_tmp(C_STR, true, |s| encode_base64_std(raw, s))?;
+        }
+        Some(NodeKind::Text) if !strict => {
+            sink.push_json_str(tape.raw_bytes(node).unwrap_or(&[]), C_STR)?;
+        }
+        _ if strict => return Err(WriteError::UnsupportedValue("unspellable node")),
+        _ => sink.push_colored(C_NULL, b"null")?,
+    }
+    Ok(true)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
@@ -670,6 +1387,8 @@ pub(crate) fn write_tape_json(
         };
     };
     let mut stack: Vec<TapeAct<'_>> = Vec::with_capacity(32);
+    let mut dedup = KeyDedupTable::new();
+    let mut scratch2: Vec<u8> = Vec::new();
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
         let root_elem = if root.kind() == Some(NodeKind::Element) {
             0
@@ -712,17 +1431,63 @@ pub(crate) fn write_tape_json(
                 emit_checked_str(&bytes, C_FIELD, strict, sink)?;
                 sink.push_colored(C_OBJ, sink.colon())?;
             }
-            TapeAct::Arr(cur, end, depth, first) => {
-                if cur >= end {
-                    sink.push_indent(depth - 1)?;
-                    sink.push_colored(C_ARR, b"]")?;
+            TapeAct::ObjKey(ki, depth, first) => {
+                if !first {
+                    sink.push_colored(C_OBJ, sink.comma())?;
+                }
+                sink.push_indent(depth)?;
+                emit_tape_str(tape, nodes[ki], C_FIELD, false, sink, scratch)?;
+                sink.push_colored(C_OBJ, sink.colon())?;
+            }
+            TapeAct::Obj(mut ki, end, depth, mut first) => loop {
+                let vi = if ki >= end {
+                    end
+                } else if strict {
+                    ki + 1
                 } else {
+                    tape.next_sibling(ki)
+                };
+                if vi >= end {
+                    sink.push_indent(depth - 1)?;
+                    sink.push_colored(C_OBJ, b"}")?;
+                    break;
+                }
+                if !first {
+                    sink.push_colored(C_OBJ, sink.comma())?;
+                }
+                first = false;
+                sink.push_indent(depth)?;
+                if strict {
+                    emit_strict_key(tape, nodes[ki], sink, scratch)?;
+                } else {
+                    emit_tape_str(tape, nodes[ki], C_FIELD, false, sink, scratch)?;
+                }
+                sink.push_colored(C_OBJ, sink.colon())?;
+                let next_ki = tape.next_sibling(vi);
+                if !emit_tape_scalar(tape, vi, strict, sink, scratch)? {
+                    stack.push(TapeAct::Obj(next_ki, end, depth, false));
+                    stack.push(TapeAct::Val(vi, depth));
+                    break;
+                }
+                ki = next_ki;
+            },
+            TapeAct::Arr(mut cur, end, depth, mut first) => {
+                while cur < end {
                     if !first {
                         sink.push_colored(C_ARR, sink.comma())?;
                     }
+                    first = false;
                     sink.push_indent(depth)?;
-                    stack.push(TapeAct::Arr(tape.next_sibling(cur), end, depth, false));
-                    stack.push(TapeAct::Val(cur, depth));
+                    if !emit_tape_scalar(tape, cur, strict, sink, scratch)? {
+                        stack.push(TapeAct::Arr(tape.next_sibling(cur), end, depth, false));
+                        stack.push(TapeAct::Val(cur, depth));
+                        break;
+                    }
+                    cur += 1;
+                }
+                if cur >= end {
+                    sink.push_indent(depth - 1)?;
+                    sink.push_colored(C_ARR, b"]")?;
                 }
             }
             TapeAct::Val(idx, depth) => {
@@ -731,152 +1496,77 @@ pub(crate) fn write_tape_json(
                         "JSON nesting depth limit exceeded",
                     ));
                 }
-                let Some(&node) = nodes.get(idx) else {
-                    if strict {
-                        return Err(WriteError::BadOption("target"));
-                    }
-                    sink.push_colored(C_NULL, b"null")?;
+                if emit_tape_scalar(tape, idx, strict, sink, scratch)? {
                     continue;
-                };
+                }
+                let node = nodes[idx];
                 match node.kind() {
-                    Some(NodeKind::Null) => sink.push_colored(C_NULL, b"null")?,
-                    Some(NodeKind::False) => sink.push_colored(C_FALSE, b"false")?,
-                    Some(NodeKind::True) => sink.push_colored(C_TRUE, b"true")?,
-                    Some(NodeKind::Number) => match tape.raw_bytes(node) {
-                        Some(b) => sink.push_colored(C_NUM, b)?,
-                        None if strict => return Err(WriteError::BadOption("target")),
-                        None => sink.push_colored(C_NUM, b"0")?,
-                    },
-                    Some(NodeKind::Float) => {
-                        let f = f64::from_bits(node.lo());
-                        if strict {
-                            if !f.is_finite() {
-                                return Err(WriteError::UnsupportedValue("non-finite float"));
-                            }
-                            sink.push_display(C_NUM, f)?;
-                        } else {
-                            sink.push_f64(f)?;
-                        }
-                    }
-                    Some(NodeKind::String) => {
-                        emit_tape_str(tape, node, C_STR, strict, sink, scratch)?
-                    }
                     Some(NodeKind::Array) => {
                         let end = idx.saturating_add(node.n() as usize).min(nodes.len());
                         if idx + 1 >= end {
                             sink.push_colored(C_ARR, b"[]")?;
                         } else {
+                            if !strict && depth + 1 > MAX_JSON_WRITE_DEPTH {
+                                return Err(WriteError::UnsupportedValue(
+                                    "JSON nesting depth limit exceeded",
+                                ));
+                            }
                             sink.push_colored(C_ARR, b"[")?;
                             stack.push(TapeAct::Arr(idx + 1, end, depth + 1, true));
                         }
                     }
                     Some(NodeKind::Object) => {
                         let end = idx.saturating_add(node.n() as usize).min(nodes.len());
-                        let (mut pairs, mut ki) = (Vec::<(Cow<'_, [u8]>, usize)>::new(), idx + 1);
-                        while ki < end {
-                            let kn = nodes[ki];
-                            let kb: Cow<'_, [u8]> = if strict {
-                                match kn.kind() {
-                                    Some(NodeKind::String) => {
-                                        scratch.clear();
-                                        if !matches!(tape.decode_string(kn, scratch), Some(Ok(())))
-                                        {
-                                            return Err(WriteError::BadOption("syntax"));
-                                        }
-                                        Cow::Owned(scratch.clone())
-                                    }
-                                    Some(NodeKind::Number) => Cow::Borrowed(
-                                        tape.raw_bytes(kn)
-                                            .ok_or(WriteError::BadOption("target"))?,
-                                    ),
-                                    Some(NodeKind::True) => Cow::Borrowed(b"true"),
-                                    Some(NodeKind::False) => Cow::Borrowed(b"false"),
-                                    Some(NodeKind::Null) => Cow::Borrowed(b"null"),
-                                    _ => {
-                                        return Err(WriteError::UnsupportedValue(
-                                            "unspellable key",
-                                        ));
-                                    }
-                                }
-                            } else if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                                Cow::Borrowed(tape.raw_bytes(kn).unwrap_or(&[]))
-                            } else {
-                                scratch.clear();
-                                let _ = tape.decode_string(kn, scratch);
-                                Cow::Owned(scratch.clone())
-                            };
-                            let vi = if strict {
-                                ki + 1
-                            } else {
-                                tape.next_sibling(ki)
-                            };
-                            if vi >= end {
-                                break;
-                            }
-                            if !strict && let Some(pos) = pairs.iter().position(|(k, _)| *k == kb) {
-                                pairs[pos].1 = vi;
-                            } else {
-                                pairs.push((kb, vi));
-                            }
-                            ki = tape.next_sibling(vi);
-                        }
-                        if pairs.is_empty() {
+                        if idx + 1 >= end {
                             sink.push_colored(C_OBJ, b"{}")?;
-                        } else {
-                            if !strict && sink.sort_keys {
-                                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                        } else if strict {
+                            if idx + 2 > end {
+                                sink.push_colored(C_OBJ, b"{}")?;
+                            } else {
+                                sink.push_colored(C_OBJ, b"{")?;
+                                stack.push(TapeAct::Obj(idx + 1, end, depth + 1, true));
                             }
-                            sink.push_colored(C_OBJ, b"{")?;
-                            stack.push(TapeAct::Close(C_OBJ, b"}", depth));
-                            for (i, (k, vi)) in pairs.into_iter().enumerate().rev() {
-                                stack.push(TapeAct::Val(vi, depth + 1));
-                                stack.push(TapeAct::Key(k, depth + 1, i == 0));
+                        } else if !sink.sort_keys
+                            && dedup.is_unique_object(tape, idx, end, scratch, &mut scratch2)
+                        {
+                            if tape.next_sibling(idx + 1) >= end {
+                                sink.push_colored(C_OBJ, b"{}")?;
+                            } else {
+                                if depth + 1 > MAX_JSON_WRITE_DEPTH {
+                                    return Err(WriteError::UnsupportedValue(
+                                        "JSON nesting depth limit exceeded",
+                                    ));
+                                }
+                                sink.push_colored(C_OBJ, b"{")?;
+                                stack.push(TapeAct::Obj(idx + 1, end, depth + 1, true));
+                            }
+                        } else {
+                            let mut pairs =
+                                dedup.collect_dedup_pairs(tape, idx, end, scratch, &mut scratch2);
+                            if pairs.is_empty() {
+                                sink.push_colored(C_OBJ, b"{}")?;
+                            } else {
+                                if sink.sort_keys {
+                                    pairs.sort_by(|&(ka, _), &(kb, _)| {
+                                        tape_key_bytes(tape, nodes[ka], scratch)
+                                            .cmp(tape_key_bytes(tape, nodes[kb], &mut scratch2))
+                                    });
+                                }
+                                sink.push_colored(C_OBJ, b"{")?;
+                                stack.push(TapeAct::Close(C_OBJ, b"}", depth));
+                                for (i, (ki, vi)) in pairs.into_iter().enumerate().rev() {
+                                    stack.push(TapeAct::Val(vi, depth + 1));
+                                    stack.push(TapeAct::ObjKey(ki, depth + 1, i == 0));
+                                }
                             }
                         }
-                    }
-                    Some(NodeKind::Int) if !strict => sink.push_display(C_NUM, node.lo() as i64)?,
-                    Some(NodeKind::Uint) if !strict => sink.push_display(C_NUM, node.lo())?,
-                    Some(NodeKind::Date32) if !strict => {
-                        sink.push_tmp(C_STR, true, |s| format_date32(node.lo() as i32, s))?
-                    }
-                    #[cfg(feature = "__columnar")]
-                    Some(NodeKind::Timestamp64) if !strict => {
-                        let unit = match (node.n() >> 16) & 3 {
-                            0 => TimeUnit::Second,
-                            1 => TimeUnit::Millisecond,
-                            2 => TimeUnit::Microsecond,
-                            _ => TimeUnit::Nanosecond,
-                        };
-                        sink.push_tmp(C_STR, true, |s| {
-                            format_timestamp64(
-                                node.lo() as i64,
-                                unit,
-                                (node.n() & 0xFFFF) as u16,
-                                s,
-                            )
-                        })?
-                    }
-                    Some(NodeKind::Decimal64) if !strict => sink.push_tmp(C_NUM, false, |s| {
-                        format_decimal128(
-                            i128::from(node.lo() as i64),
-                            ((node.n() >> 8) & 0xFF) as i8,
-                            s,
-                        )
-                    })?,
-                    Some(NodeKind::Bytes) if !strict => {
-                        let raw = tape.raw_bytes(node).unwrap_or(&[]);
-                        sink.push_tmp(C_STR, true, |s| encode_base64_std(raw, s))?
-                    }
-                    Some(NodeKind::Text) if !strict => {
-                        sink.push_json_str(tape.raw_bytes(node).unwrap_or(&[]), C_STR)?
                     }
                     Some(NodeKind::Document) if !strict => match find_first_elem(tape, idx) {
                         Some(el) => stack.push(TapeAct::Elem(el, depth)),
                         None => sink.push_colored(C_NULL, b"null")?,
                     },
                     Some(NodeKind::Element) if !strict => stack.push(TapeAct::Elem(idx, depth)),
-                    _ if strict => return Err(WriteError::UnsupportedValue("unspellable node")),
-                    _ => sink.push_colored(C_NULL, b"null")?,
+                    _ => unreachable!(),
                 }
             }
             TapeAct::Elem(idx, depth) => {
@@ -1008,6 +1698,147 @@ pub(crate) fn write_tape_json(
     Ok(())
 }
 
+/// Writes a Parquet VARIANT v1 [`VariantRef`] directly as JSON into `sink` without allocating
+/// intermediate [`ScalarValue`]s or recursing through `to_scalar()`.
+#[cfg(feature = "__columnar")]
+pub(crate) fn write_variant_ref_json(
+    vref: VariantRef<'_>,
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+) -> Result<(), WriteError> {
+    if depth > MAX_JSON_WRITE_DEPTH {
+        return Err(WriteError::UnsupportedValue(
+            "JSON nesting depth limit exceeded",
+        ));
+    }
+    match vref {
+        VariantRef::Null => sink.push_colored(C_NULL, b"null"),
+        VariantRef::Bool(false) => sink.push_colored(C_FALSE, b"false"),
+        VariantRef::Bool(true) => sink.push_colored(C_TRUE, b"true"),
+        VariantRef::Int8(v) => sink.push_i64(i64::from(v)),
+        VariantRef::Int16(v) => sink.push_i64(i64::from(v)),
+        VariantRef::Int32(v) => sink.push_i64(i64::from(v)),
+        VariantRef::Int64(v) => sink.push_i64(v),
+        VariantRef::Float64(f) => sink.push_f64(f),
+        VariantRef::Decimal4 { value, scale } => sink.push_decimal128(i128::from(value), scale),
+        VariantRef::Decimal8 { value, scale } => sink.push_decimal128(i128::from(value), scale),
+        VariantRef::Decimal16 { value, scale } => sink.push_decimal128(value, scale),
+        VariantRef::Date32(d) => sink.push_date32(d),
+        VariantRef::Timestamp64 { ticks, tz_id, unit } => sink.push_timestamp64(ticks, unit, tz_id),
+        VariantRef::Str(b) => sink.push_json_str(b, C_STR),
+        VariantRef::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s)),
+        VariantRef::Array(arr) => {
+            if arr.is_empty() {
+                return sink.push_colored(C_ARR, b"[]");
+            }
+            sink.push_colored(C_ARR, b"[")?;
+            for i in 0..arr.len() {
+                if i > 0 {
+                    sink.push_colored(C_ARR, sink.comma())?;
+                }
+                sink.push_indent(depth + 1)?;
+                match arr.get(i) {
+                    Some(elem) => write_variant_ref_json(elem, depth + 1, sink)?,
+                    None => sink.push_colored(C_NULL, b"null")?,
+                }
+            }
+            sink.push_indent(depth)?;
+            sink.push_colored(C_ARR, b"]")
+        }
+        VariantRef::Object(obj) => {
+            if obj.is_empty() {
+                return sink.push_colored(C_OBJ, b"{}");
+            }
+            let (colon, sort_keys) = (sink.colon(), sink.sort_keys);
+            sink.push_colored(C_OBJ, b"{")?;
+            let mut emit_kv =
+                |first: &mut bool, k: &[u8], v: VariantRef<'_>| -> Result<(), WriteError> {
+                    if !*first {
+                        sink.push_colored(C_OBJ, sink.comma())?;
+                    }
+                    *first = false;
+                    sink.push_indent(depth + 1)?;
+                    sink.push_json_str(k, C_FIELD)?;
+                    sink.push_colored(C_OBJ, colon)?;
+                    write_variant_ref_json(v, depth + 1, sink)
+                };
+            let mut first = true;
+            if sort_keys {
+                let mut pairs: Vec<(&[u8], VariantRef<'_>)> =
+                    (0..obj.len()).filter_map(|i| obj.get_at(i)).collect();
+                pairs.sort_by(|a, b| a.0.cmp(b.0));
+                for (k, v) in pairs {
+                    emit_kv(&mut first, k, v)?;
+                }
+            } else {
+                for i in 0..obj.len() {
+                    if let Some((k, v)) = obj.get_at(i) {
+                        emit_kv(&mut first, k, v)?;
+                    }
+                }
+            }
+            sink.push_indent(depth)?;
+            sink.push_colored(C_OBJ, b"}")
+        }
+    }
+}
+
+/// Writes physical row `row` of `col` directly as JSON into `sink` without allocating a
+/// per-cell [`ScalarValue`].
+#[cfg(feature = "__columnar")]
+pub(crate) fn write_col_row_json(
+    col: &ColumnVector<'_>,
+    row: usize,
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+) -> Result<(), WriteError> {
+    if !col.is_valid(row) {
+        return sink.push_colored(C_NULL, b"null");
+    }
+    match &col.data {
+        ColumnData::FlatI32(v) => match col.logical_type {
+            LogicalType::Date32 => sink.push_date32(v[row]),
+            LogicalType::Decimal { scale, .. } => sink.push_decimal128(i128::from(v[row]), scale),
+            _ => sink.push_i64(i64::from(v[row])),
+        },
+        ColumnData::FlatI64(v) => match col.logical_type {
+            LogicalType::Timestamp64 { unit, tz_id } => sink.push_timestamp64(v[row], unit, tz_id),
+            LogicalType::Decimal { scale, .. } => sink.push_decimal128(i128::from(v[row]), scale),
+            _ => sink.push_i64(v[row]),
+        },
+        ColumnData::FlatU64(v) => sink.push_u64(v[row]),
+        ColumnData::FlatI128(v) => match col.logical_type {
+            LogicalType::Decimal { scale, .. } => sink.push_decimal128(v[row], scale),
+            _ => sink.push_i128(v[row]),
+        },
+        ColumnData::FlatF64(v) => sink.push_f64(v[row]),
+        ColumnData::FlatBool(v) => {
+            if v[row] != 0 {
+                sink.push_colored(C_TRUE, b"true")
+            } else {
+                sink.push_colored(C_FALSE, b"false")
+            }
+        }
+        ColumnData::StringView { views, buffers } => {
+            let raw = views[row].as_bytes(buffers.as_slice());
+            if matches!(col.logical_type, LogicalType::Binary) {
+                sink.push_tmp(C_STR, true, |s| encode_base64_std(raw, s))
+            } else {
+                sink.push_json_str(raw, C_STR)
+            }
+        }
+        ColumnData::Dictionary { keys, values } => {
+            write_col_row_json(values, keys.get(row), depth, sink)
+        }
+        ColumnData::Constant { value, .. } => write_scalar_json(value, depth, sink),
+        ColumnData::Variant(vc) => match vc.value_ref(row) {
+            Some(vref) => write_variant_ref_json(vref, depth, sink),
+            None => sink.push_colored(C_NULL, b"null"),
+        },
+        _ => write_scalar_json(&col.slice_row_typed_scalar(row), depth, sink),
+    }
+}
+
 /// Writes a [`ScalarValue`] as JSON into `sink`, honoring indentation, color, and key sorting.
 #[cfg(feature = "__columnar")]
 pub(crate) fn write_scalar_json(
@@ -1024,17 +1855,15 @@ pub(crate) fn write_scalar_json(
         ScalarValue::Null | ScalarValue::Absent => sink.push_colored(C_NULL, b"null"),
         ScalarValue::Bool(false) => sink.push_colored(C_FALSE, b"false"),
         ScalarValue::Bool(true) => sink.push_colored(C_TRUE, b"true"),
-        ScalarValue::Int32(v) => sink.push_display(C_NUM, v),
-        ScalarValue::Int64(v) => sink.push_display(C_NUM, v),
-        ScalarValue::UInt64(v) => sink.push_display(C_NUM, v),
-        ScalarValue::Int128(v) => sink.push_display(C_NUM, v),
-        ScalarValue::Decimal128 { value, scale, .. } => {
-            sink.push_tmp(C_NUM, false, |s| format_decimal128(*value, *scale, s))
+        ScalarValue::Int32(v) => sink.push_i64(i64::from(*v)),
+        ScalarValue::Int64(v) => sink.push_i64(*v),
+        ScalarValue::UInt64(v) => sink.push_u64(*v),
+        ScalarValue::Int128(v) => sink.push_i128(*v),
+        ScalarValue::Decimal128 { value, scale, .. } => sink.push_decimal128(*value, *scale),
+        ScalarValue::Date32(d) => sink.push_date32(*d),
+        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+            sink.push_timestamp64(*ticks, *unit, *tz_id)
         }
-        ScalarValue::Date32(d) => sink.push_tmp(C_STR, true, |s| format_date32(*d, s)),
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => sink.push_tmp(C_STR, true, |s| {
-            format_timestamp64(*ticks, *unit, *tz_id, s)
-        }),
         ScalarValue::Float64(f) => sink.push_f64(*f),
         ScalarValue::Utf8(s) => sink.push_json_str(s.as_bytes(), C_STR),
         ScalarValue::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s)),
@@ -1042,7 +1871,7 @@ pub(crate) fn write_scalar_json(
             if let Some((meta, val_bytes)) = decode_variant_framed(raw)
                 && let Some(vref) = VariantRef::decode(meta, val_bytes)
             {
-                write_scalar_json(&vref.to_scalar(val_bytes, true), depth, sink)
+                write_variant_ref_json(vref, depth, sink)
             } else {
                 sink.push_colored(C_NULL, b"null")
             }
@@ -1224,5 +2053,282 @@ impl FormatBatchWriter for Box<dyn FormatBatchWriter> {
     #[inline]
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
         (**self).finish(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn int_formatting_matches_core_fmt() {
+        let mut buf = Vec::new();
+        for n in (0u64..=10_005).chain([
+            99_999,
+            100_000,
+            99_999_999,
+            100_000_000,
+            9_999_999_999_999_999,
+            10_000_000_000_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ]) {
+            buf.clear();
+            write_u64_bytes(n, &mut buf);
+            assert_eq!(core::str::from_utf8(&buf).unwrap(), alloc::format!("{n}"));
+        }
+        for v in [
+            i64::MIN,
+            i64::MIN + 1,
+            -100_000_000,
+            -1,
+            0,
+            1,
+            100_000_000,
+            i64::MAX,
+        ] {
+            buf.clear();
+            write_i64_bytes(v, &mut buf);
+            assert_eq!(core::str::from_utf8(&buf).unwrap(), alloc::format!("{v}"));
+        }
+        for v in [
+            i128::MIN,
+            i128::MIN + 1,
+            -10_000_000_000_000_000_i128,
+            -1,
+            0,
+            1,
+            10_000_000_000_000_000_i128,
+            10_000_000_000_000_000_000_000_000_000_000_000_i128,
+            i128::MAX - 1,
+            i128::MAX,
+        ] {
+            buf.clear();
+            write_i128_bytes(v, &mut buf);
+            assert_eq!(core::str::from_utf8(&buf).unwrap(), alloc::format!("{v}"));
+        }
+    }
+
+    #[test]
+    fn float_formatting_parity_json_and_display() {
+        let cases = [
+            0.0,
+            -0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.0,
+            -42.0,
+            9_007_199_254_740_991.0,
+            9_007_199_254_740_992.0,
+            0.1,
+            0.2,
+            0.3,
+            0.1 + 0.2,
+            19.99,
+            -19.99,
+            1e-4,
+            9.9999e-5,
+            1e-5,
+            1e-6,
+            1e-7,
+            123_456.789,
+            999_999_999.999999,
+            1e9 + 0.5,
+            1e20,
+            1e21,
+            -1e25,
+            core::f64::consts::PI,
+            core::f64::consts::E,
+            f64::MIN_POSITIVE,
+            f64::from_bits(1),
+            f64::MAX,
+            f64::MIN,
+        ];
+        for f in cases {
+            let want_json = if !f.is_finite() {
+                String::from("null")
+            } else if f == 0.0 {
+                String::from("0")
+            } else {
+                let abs = f.abs();
+                if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
+                    alloc::format!("{}", f as i64)
+                } else if !(1e-4..1e21).contains(&abs) {
+                    let s = alloc::format!("{f:e}");
+                    let (m, e) = s.split_once('e').unwrap();
+                    let sign = if e.starts_with('-') { "" } else { "+" };
+                    alloc::format!("{m}e{sign}{e}")
+                } else {
+                    alloc::format!("{f}")
+                }
+            };
+            let mut got_s = String::new();
+            format_f64_json(f, &mut got_s);
+            assert_eq!(got_s, want_json, "format_f64_json mismatch for {f:?}");
+            let mut got_b = Vec::new();
+            write_f64_json_bytes(f, &mut got_b);
+            assert_eq!(
+                core::str::from_utf8(&got_b).unwrap(),
+                want_json,
+                "write_f64_json_bytes mismatch for {f:?}"
+            );
+            if f.is_finite() {
+                got_b.clear();
+                write_f64_display_bytes(f, &mut got_b);
+                assert_eq!(
+                    core::str::from_utf8(&got_b).unwrap(),
+                    alloc::format!("{f}"),
+                    "write_f64_display_bytes mismatch for {f:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn date_timestamp_decimal_and_string_escape_parity() {
+        let mut s = String::new();
+        for days in [-719_528, -1, 0, 19_723, 2_932_897] {
+            s.clear();
+            format_date32(days, &mut s);
+            let (y, m, d) = civil_from_days_i64(i64::from(days));
+            let sign = if y < 0 { "-" } else { "" };
+            assert_eq!(
+                s,
+                alloc::format!("{sign}{:04}-{m:02}-{d:02}", y.unsigned_abs())
+            );
+        }
+        #[cfg(feature = "__columnar")]
+        {
+            for (ticks, unit, tz, want) in [
+                (0, TimeUnit::Second, 0, "1970-01-01T00:00:00"),
+                (1_005, TimeUnit::Millisecond, 1, "1970-01-01T00:00:01.005Z"),
+                (
+                    1_000_042,
+                    TimeUnit::Microsecond,
+                    1,
+                    "1970-01-01T00:00:01.000042Z",
+                ),
+                (
+                    1_000_000_007,
+                    TimeUnit::Nanosecond,
+                    0,
+                    "1970-01-01T00:00:01.000000007",
+                ),
+            ] {
+                s.clear();
+                format_timestamp64(ticks, unit, tz, &mut s);
+                assert_eq!(s, want);
+            }
+        }
+        for (val, sc, want) in [
+            (0, 0, "0"),
+            (12345, 2, "123.45"),
+            (-5, 3, "-0.005"),
+            (42, -3, "42000"),
+            (i128::MIN, 0, "-170141183460469231731687303715884105728"),
+        ] {
+            s.clear();
+            format_decimal128(val, sc, &mut s);
+            assert_eq!(s, want);
+        }
+
+        // SIMD string escape parity (ASCII, DEL 0x7F, controls, valid UTF-8, surrogate pairs, invalid UTF-8).
+        let samples: &[&[u8]] = &[
+            b"",
+            b"clean_short",
+            b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_clean_long_ascii",
+            b"a\x00b\x1fc\x7fd\"e\\f'g\nh\ri\tj",
+            "héllo 😀 日本語 \"quote\" \\ \x7f tail".as_bytes(),
+            b"prefix_\xff\xfe_bad_utf8_\x01",
+        ];
+        for &raw in samples {
+            for quote in [b'"', b'\''] {
+                for ascii in [false, true] {
+                    let mut out = Vec::new();
+                    write_quoted_escaped_str(raw, quote, ascii, &mut out);
+                    let got = core::str::from_utf8(&out).unwrap();
+                    assert!(got.starts_with(quote as char) && got.ends_with(quote as char));
+                    if raw == b"a\x00b\x1fc\x7fd\"e\\f'g\nh\ri\tj" && quote == b'"' {
+                        assert_eq!(got, "\"a\\u0000b\\u001fc\\u007fd\\\"e\\\\f'g\\nh\\ri\\tj\"");
+                    }
+                    if raw == "héllo 😀 日本語 \"quote\" \\ \x7f tail".as_bytes() && quote == b'"'
+                    {
+                        if ascii {
+                            assert!(got.contains("\\u00e9") && got.contains("\\ud83d\\ude00"));
+                        } else {
+                            assert!(got.contains("héllo 😀 日本語") && got.contains("\\u007f"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "__columnar")]
+    #[test]
+    fn nested_variant_json_and_format_scalar_no_stack_overflow() {
+        use crate::model::columnar::{
+            BufferBacking, BufferBackingList, VariantColumn, VariantSubtreeEncoder,
+        };
+
+        // Build nested VARIANT `{"a":1,"arr":[1,2],"n":{"k":[1,{"z":"hi"}]}}`.
+        let mut enc = VariantSubtreeEncoder::with_seed(7);
+        enc.reset(false);
+        assert!(enc.open_container(true));
+        enc.push_key(b"a");
+        enc.push_i64(1);
+        enc.push_key(b"n");
+        assert!(enc.open_container(true));
+        enc.push_key(b"k");
+        assert!(enc.open_container(false));
+        enc.push_i64(1);
+        assert!(enc.open_container(true));
+        enc.push_key(b"z");
+        enc.push_scalar_with(|b| {
+            crate::model::columnar::variant_enc::encode_scalar(
+                b,
+                &ScalarValue::Utf8(String::from("hi")),
+            );
+        });
+        assert!(!enc.close_container());
+        assert!(!enc.close_container());
+        assert!(!enc.close_container());
+        enc.push_key(b"arr");
+        assert!(enc.open_container(false));
+        enc.push_i64(1);
+        enc.push_i64(2);
+        assert!(!enc.close_container());
+        assert!(enc.close_container());
+        let (mut meta, mut val) = (Vec::new(), Vec::new());
+        assert!(enc.finish_into(&mut meta, &mut val));
+
+        // 1. ScalarValue::Variant via format_scalar_json (previously stack-overflowed).
+        let sv = ScalarValue::variant(&meta, &val);
+        let mut out_str = String::new();
+        format_scalar_json(&sv, &mut out_str);
+        assert_eq!(out_str, r#"{"a":1,"arr":[1,2],"n":{"k":[1,{"z":"hi"}]}}"#);
+
+        // 2. ColumnData::Variant via write_col_row_json (with sort_keys=true & false).
+        let mut bufs = BufferBackingList::new();
+        let _ = bufs.push(BufferBacking::from_vec(val.clone()));
+        let view = crate::model::columnar::StringView::try_from_slice(&val, 0, 0).unwrap();
+        let vc = VariantColumn::from_parts(meta, alloc::vec![view], bufs);
+        let col = ColumnVector::new(LogicalType::Variant, ColumnData::Variant(Box::new(vc)));
+        for sort_keys in [false, true] {
+            let mut bytes = Vec::new();
+            let opts = WriteOptions {
+                compact: true,
+                sort_keys,
+                ..WriteOptions::default()
+            };
+            let mut sink = JsonSink::new(&mut bytes, &opts, None, false);
+            write_col_row_json(&col, 0, 0, &mut sink).unwrap();
+            sink.flush_buf().unwrap();
+            assert_eq!(
+                core::str::from_utf8(&bytes).unwrap(),
+                r#"{"a":1,"arr":[1,2],"n":{"k":[1,{"z":"hi"}]}}"#
+            );
+        }
     }
 }

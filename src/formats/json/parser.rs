@@ -1070,6 +1070,16 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
                         );
                     }
                     SinkAction::Stop => {
+                        // Hot inline path for skipping sinks (e.g. relaxed projected NDJSON
+                        // early line-skip): inside a container (`dk >= 2`), a comma or closing
+                        // delimiter immediately validates the stopped value without a cold call.
+                        if S::CAN_SKIP
+                            && dk >= 2
+                            && $np < end
+                            && (*$np == b',' || *$np == dk_close_byte(dk))
+                        {
+                            return (regs, Ok($np.offset_from(base) as u64));
+                        }
                         return (
                             regs,
                             finish_stop_value(
@@ -2144,4 +2154,75 @@ pub fn build_with_options(src: &[u8], opts: ParseOptions) -> Result<TreeTape<'_>
 #[inline]
 pub fn build(src: &[u8]) -> Result<TreeTape<'_>, ParseError> {
     build_with_tier(src, detect_tier(), ParseOptions::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::{
+        ColSpec, ColumnVector, ColumnarProjectSink, ColumnarProjectState, Duplicates,
+        NumericDriftMode, ProjectionPlan, ScalarValue, VectorBatch,
+    };
+
+    #[test]
+    fn projected_early_stop_skips_tail_only_when_opted_in_and_strict_validates_every_byte() {
+        let paths = [(&["a"][..], ColSpec::Int64), (&["b"][..], ColSpec::Int64)];
+        let strict_first =
+            ProjectionPlan::compile(&paths, Duplicates::First, NumericDriftMode::Sql3vl).unwrap();
+        let relaxed_first = strict_first.clone().with_relaxed_early_stop(true);
+        let relaxed_last =
+            ProjectionPlan::compile(&paths, Duplicates::Last, NumericDriftMode::Sql3vl)
+                .unwrap()
+                .with_relaxed_early_stop(true);
+
+        let run_one = |plan: &ProjectionPlan, rec: &[u8]| -> Result<(u64, i64, i64), ParseError> {
+            let mut state = ColumnarProjectState::new(plan);
+            let mut batch = VectorBatch {
+                columns: plan
+                    .schema()
+                    .iter()
+                    .map(|t| ColumnVector::new_empty(t.clone(), 1))
+                    .collect(),
+                sel: None,
+                raw_len: 0,
+                batch_seq: 0,
+                batch_sub_seq: 0,
+                outlier_mask: None,
+                outlier_rows: None,
+            };
+            let mut sink =
+                ColumnarProjectSink::new(plan, &mut batch, &mut state, rec, Some(rec), None, 0);
+            let off = parse(rec, &mut sink)?;
+            state.finish_batch(&mut batch, None).unwrap();
+            let (ScalarValue::Int64(a), ScalarValue::Int64(b)) = (
+                batch.columns[0].slice_row_typed_scalar(0),
+                batch.columns[1].slice_row_typed_scalar(0),
+            ) else {
+                panic!("expected Int64 values");
+            };
+            Ok((off, a, b))
+        };
+
+        // Valid wide record: relaxed_first stops right after `"b":2` (at `,`), while strict scans all.
+        let valid_wide = br#"{"a":1,"b":2,"c":"unused_tail_0000000000000000","d":[1,2,3]}"#;
+        let (strict_off, sa, sb) = run_one(&strict_first, valid_wide).unwrap();
+        let (relaxed_off, ra, rb) = run_one(&relaxed_first, valid_wide).unwrap();
+        assert_eq!((sa, sb), (1, 2));
+        assert_eq!((ra, rb), (1, 2));
+        assert_eq!(strict_off as usize, valid_wide.len());
+        assert_eq!(valid_wide[relaxed_off as usize], b',');
+
+        // Corrupt tail after `"b":2`: strict RFC 8259 and Duplicates::Last MUST reject,
+        // while opt-in relaxed_first skips the tail cleanly.
+        let corrupt_tail = br#"{"a":1,"b":2,"c":INVALID_JSON}"#;
+        assert!(run_one(&strict_first, corrupt_tail).is_err());
+        assert!(run_one(&relaxed_last, corrupt_tail).is_err());
+        let (off, a, b) = run_one(&relaxed_first, corrupt_tail).unwrap();
+        assert_eq!((a, b), (1, 2));
+        assert_eq!(corrupt_tail[off as usize], b',');
+
+        // Corrupt token immediately glued to the stopped value MUST still be rejected even in relaxed mode!
+        let glued_corrupt = br#"{"a":1,"b":2xyz,"c":3}"#;
+        assert!(run_one(&relaxed_first, glued_corrupt).is_err());
+    }
 }

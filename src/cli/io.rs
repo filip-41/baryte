@@ -4,7 +4,7 @@
 
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -224,24 +224,25 @@ pub(crate) fn peek_read_at(reader: &dyn ReadAt, max_bytes: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Reads a UTF-8 file (or stdin when `path == "-"`) for `-f` or `--rawfile`.
+/// Reads a UTF-8 file (or stdin when `path == "-"`) for `-f` or `--rawfile`, strictly bounded
+/// by `max_memory` before buffering unbounded input.
 pub(crate) fn read_text_file(path: &str, max_memory: Option<usize>) -> Result<String, CliError> {
+    let cap = max_memory.unwrap_or(usize::MAX);
     let bytes = if path == "-" {
         let mut r = StdRead::new(io::stdin());
-        read_stream_bounded(&mut r, "<stdin>", max_memory.unwrap_or(usize::MAX))?
+        read_stream_bounded(&mut r, "<stdin>", cap)?
     } else {
-        let mut f = File::open(path).map_err(|e| CliError::usage(format!("stury: {path}: {e}")))?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf)
-            .map_err(|e| CliError::usage(format!("stury: {path}: {e}")))?;
-        if let Some(cap) = max_memory
-            && buf.len() > cap
+        let f = File::open(path).map_err(|e| CliError::usage(format!("stury: {path}: {e}")))?;
+        if let Ok(meta) = f.metadata()
+            && meta.is_file()
+            && !usize::try_from(meta.len()).is_ok_and(|len| len <= cap)
         {
             return Err(CliError::runtime(format!(
                 "stury: {path}: exceeds --max-memory ({cap} bytes)"
             )));
         }
-        buf
+        let mut r = StdRead::new(f);
+        read_stream_bounded(&mut r, path, cap)?
     };
     String::from_utf8(bytes)
         .map_err(|_| CliError::usage(format!("stury: {path}: file is not valid UTF-8")))

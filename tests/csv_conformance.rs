@@ -1578,3 +1578,211 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
     assert_eq!(bs_ra.columns[0].name, "a");
     assert_eq!(bs_ra.columns[0].logical_type, LogicalType::Int64);
 }
+
+#[test]
+fn speculative_chunking_boundary_refutation_late_quote_and_fused_predicates() {
+    let pool4 = ThreadPoolExecutor::new(4);
+
+    // 1. Boundary-inside-quote refutation on >256 KiB parallel slice CSV:
+    //    Place a multiline quoted field straddling the exact 64 KiB boundary so speculative
+    //    `in_quote = false` MUST refute and rewind to exact parity without losing or splitting rows.
+    let mut csv_refute = String::with_capacity(320 * 1024);
+    csv_refute.push_str("id,tag,val\n");
+    let mut id = 0i64;
+    while csv_refute.len() < 64 * 1024 - 24 {
+        csv_refute.push_str(&format!("{id},plain_{:04},{}.5\n", id % 50, id % 100));
+        id += 1;
+    }
+    // Insert a multiline quoted field that straddles the 64 KiB chunk boundary!
+    csv_refute.push_str(&format!(
+        "{id},\"straddle_open\nembedded_line_1\r\nwith_\"\"doubled\"\"_quote\nstraddle_close\",999.25\n"
+    ));
+    id += 1;
+    while csv_refute.len() < 280 * 1024 {
+        csv_refute.push_str(&format!("{id},plain_{:04},{}.5\n", id % 50, id % 100));
+        id += 1;
+    }
+    let bytes = csv_refute.as_bytes();
+    let (_, ref_1t) = read_csv_batches(
+        bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let (_, par_4t) = read_csv_batches(
+        bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let want_all = collect_rows(&ref_1t);
+    assert_eq!(collect_rows(&par_4t), want_all);
+
+    // 2. Late quote inside a speculatively quote-free chunk (0 quotes in head or boundaries,
+    //    single quoted field with embedded comma + doubled quotes buried mid-chunk!).
+    let mut csv_late_q = String::with_capacity(320 * 1024);
+    csv_late_q.push_str("id,tag,val\n");
+    for i in 0..8_000i64 {
+        if i == 2_500 {
+            csv_late_q.push_str("2500,\"late, \"\"quoted\"\" cell\",42.5\n");
+        } else {
+            csv_late_q.push_str(&format!("{i},tag_{:03},{}.5\n", i % 100, i % 50));
+        }
+    }
+    let lq_bytes = csv_late_q.as_bytes();
+    let (_, lq_1t) = read_csv_batches(
+        lq_bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let (_, lq_4t) = read_csv_batches(
+        lq_bytes,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let lq_rows = collect_rows(&lq_4t);
+    assert_eq!(lq_rows, collect_rows(&lq_1t));
+    assert_eq!(
+        lq_rows[2_500][1],
+        ScalarValue::Utf8(String::from("late, \"quoted\" cell"))
+    );
+
+    // 3. Fused raw-slice `ScanPredicate` parity across Eq, Between, InList, and Float64 on both
+    //    strict (`reject_errors = true`) and lenient (`reject_errors = false`) modes.
+    for reject_errors in [true, false] {
+        let preds = vec![
+            ScanPredicate {
+                col: 0,
+                op: PredicateOp::Between {
+                    lo: ScalarValue::Int64(100),
+                    hi: ScalarValue::Int64(5_000),
+                    lo_inclusive: true,
+                    hi_inclusive: true,
+                },
+            },
+            ScanPredicate {
+                col: 1,
+                op: PredicateOp::InList(vec![
+                    ScalarValue::Utf8(String::from("tag_042")),
+                    ScalarValue::Utf8(String::from("late, \"quoted\" cell")),
+                ]),
+            },
+            ScanPredicate {
+                col: 2,
+                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(42.5)),
+            },
+        ];
+        let opts = CsvOptions {
+            reject_errors,
+            ..CsvOptions::default()
+        };
+        let (_, filt) =
+            read_csv_batches(lq_bytes, opts, None, preds, &pool4, &NeverCancel).unwrap();
+        let got = collect_rows(&filt);
+        let expected: Vec<Vec<ScalarValue>> = lq_rows
+            .iter()
+            .filter(|r| {
+                matches!(r[0], ScalarValue::Int64(v) if (100..=5_000).contains(&v))
+                    && matches!(&r[1], ScalarValue::Utf8(s) if s == "tag_042" || s == "late, \"quoted\" cell")
+                    && matches!(r[2], ScalarValue::Float64(v) if v == 42.5)
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            got, expected,
+            "fused predicate mismatch reject_errors={reject_errors}"
+        );
+        assert!(!expected.is_empty());
+    }
+}
+
+#[test]
+fn multi_offset_sniffing_catches_late_schema_drift_without_quote_corruption() {
+    struct NonSliceReadAt(Vec<u8>);
+    impl ReadAt for NonSliceReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.0.get(start..end).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    // 1. Late-file schema drift (> 80 KiB): first 32 KiB looks like (Int64, Int64, Date32),
+    //    middle drifts col 1 to Float64 (`12.75`), tail drifts col 2 to Utf8 (`not_a_date`).
+    let mut drift = String::with_capacity(112 * 1024);
+    drift.push_str("id,amount,dt\n");
+    for i in 0..5_000usize {
+        if i == 2_600 {
+            drift.push_str(&format!("{i},12.75,2024-01-15\n"));
+        } else if i == 4_990 {
+            drift.push_str(&format!("{i},99,not_a_date\n"));
+        } else {
+            drift.push_str(&format!("{i},{},2024-01-15\n", i % 100));
+        }
+    }
+    let drift_bytes = drift.into_bytes();
+    assert!(drift_bytes.len() > 80 * 1024);
+
+    let s_slice = sniff_csv(&drift_bytes, &CsvOptions::default()).unwrap();
+    let s_ra =
+        sniff_csv_read_at(&NonSliceReadAt(drift_bytes.clone()), &CsvOptions::default()).unwrap();
+    assert_eq!(s_slice, s_ra);
+    assert_eq!(s_ra.columns[0].logical_type, LogicalType::Int64);
+    assert_eq!(s_ra.columns[1].logical_type, LogicalType::Float64);
+    assert_eq!(s_ra.columns[2].logical_type, LogicalType::Utf8);
+
+    // Must parse cleanly in strict mode without TypeParseError!
+    let (_, batches) = read_csv_read_at_batches(
+        Arc::new(NonSliceReadAt(drift_bytes)),
+        CsvOptions {
+            reject_errors: true,
+            ..CsvOptions::default()
+        },
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let total: usize = batches.iter().map(VectorBatch::len).sum();
+    assert_eq!(total, 5_000);
+
+    // 2. Multiline quoted field landing at the middle seek offset must NOT falsely widen Int64 col.
+    let mut quoted_mid = String::with_capacity(96 * 1024);
+    quoted_mid.push_str("id,note,score\n");
+    for i in 0..1_500usize {
+        quoted_mid.push_str(&format!("{i},normal_text_payload_{i:04},42\n"));
+    }
+    // Insert a large multiline quoted cell covering the middle of the file.
+    quoted_mid.push_str("1500,\"");
+    for j in 0..400usize {
+        quoted_mid.push_str(&format!("embedded_line_{j}_no_commas\n"));
+    }
+    quoted_mid.push_str("\",42\n");
+    for i in 1_501..3_000usize {
+        quoted_mid.push_str(&format!("{i},normal_text_payload_{i:04},42\n"));
+    }
+    let qm_bytes = quoted_mid.into_bytes();
+    let s_qm = sniff_csv_read_at(&NonSliceReadAt(qm_bytes), &CsvOptions::default()).unwrap();
+    assert_eq!(s_qm.columns[0].logical_type, LogicalType::Int64);
+    assert_eq!(s_qm.columns[1].logical_type, LogicalType::Utf8);
+    assert_eq!(s_qm.columns[2].logical_type, LogicalType::Int64);
+}

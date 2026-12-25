@@ -15,6 +15,7 @@ use crate::model::columnar::parse_num::{
 };
 
 const SNIFF_SAMPLE_BYTES: usize = 32 * 1024;
+const EXTRA_SNIFF_SAMPLE_BYTES: usize = 8 * 1024;
 const MAX_SNIFF_ROW0_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SNIFF_EXTEND_STEP: usize = 1024 * 1024;
 const SNIFF_MAX_ROWS: usize = 128;
@@ -174,6 +175,7 @@ fn detect_delimiter(sample: &[u8], is_full_file: bool, quote: u8) -> u8 {
         .1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_sample_rows(
     src: &[u8],
     start: usize,
@@ -182,11 +184,12 @@ fn extract_sample_rows(
     quote: u8,
     reject_errors: bool,
     is_eof: bool,
+    max_rows: usize,
 ) -> Result<Vec<SampleRow>, CsvError> {
     let mut sample_limit = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
     let (mut rows, mut pos) = (Vec::new(), start);
 
-    while pos < src.len() && rows.len() < SNIFF_MAX_ROWS && (rows.len() < 2 || pos < sample_limit) {
+    while pos < src.len() && rows.len() < max_rows && (rows.len() < 2 || pos < sample_limit) {
         let is_row0 = rows.is_empty();
         let row_limit = if rows.len() < 2 {
             src.len()
@@ -332,10 +335,52 @@ fn infer_has_header(rows: &[SampleRow]) -> bool {
         .all(|f| looks_like_header_name(&f.bytes) && seen.insert(f.bytes.as_slice()))
 }
 
+/// Refines `types` using complete, arity-verified rows sampled from a secondary offset window
+/// (`middle` or `tail`). Skips the first partial line (after an arbitrary seek offset) and
+/// conservatively ignores the window if any row fails strict quote framing or disagrees with
+/// `ncols`, preventing a seek landing inside a multiline quoted field from corrupting types.
+fn refine_types_from_window(
+    window: &[u8],
+    base_offset: usize,
+    delim: u8,
+    quote: u8,
+    ncols: usize,
+    is_eof: bool,
+    types: &mut [InferredType],
+) {
+    let Some(nl) = memchr::memchr(b'\n', window) else {
+        return;
+    };
+    let start = nl + 1;
+    if start >= window.len() {
+        return;
+    }
+    let Ok(rows) = extract_sample_rows(
+        window,
+        start,
+        base_offset,
+        delim,
+        quote,
+        true,
+        is_eof,
+        usize::MAX,
+    ) else {
+        return;
+    };
+    if rows.is_empty() || !rows.iter().all(|r| r.fields.len() == ncols) {
+        return;
+    }
+    for row in &rows {
+        for (c, field) in row.fields.iter().enumerate().take(ncols) {
+            types[c] = types[c].refine(&field.bytes);
+        }
+    }
+}
+
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from `src`.
 pub fn sniff_csv(src: &[u8], opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
     let start = skip_leading_blank_lines(src, if src.starts_with(&UTF8_BOM) { 3 } else { 0 });
-    sniff_csv_inner(src, start, 0, opts, true)
+    sniff_csv_inner(src, start, 0, opts, true, None)
 }
 
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from a [`ReadAt`] source.
@@ -345,7 +390,7 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
     }
     let total_len = reader.len();
     if total_len == 0 {
-        return sniff_csv_inner(&[], 0, 0, opts, true);
+        return sniff_csv_inner(&[], 0, 0, opts, true, None);
     }
     let mut base_off = 0u64;
     if total_len >= UTF8_BOM.len() as u64 {
@@ -416,12 +461,14 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
             )?;
         }
     }
+    let head_end = base_off + buf.len() as u64;
     sniff_csv_inner(
         &buf,
         0,
         base_off as usize,
         opts,
-        base_off + buf.len() as u64 == total_len,
+        head_end == total_len,
+        Some((reader, head_end, total_len)),
     )
 }
 
@@ -431,6 +478,7 @@ fn sniff_csv_inner(
     base_offset: usize,
     opts: &CsvOptions,
     is_eof: bool,
+    extra_reader: Option<(&dyn ReadAt, u64, u64)>,
 ) -> Result<CsvSchema, CsvError> {
     let empty_schema = |delimiter| CsvSchema {
         columns: Vec::new(),
@@ -463,6 +511,7 @@ fn sniff_csv_inner(
         opts.quote,
         opts.reject_errors,
         is_eof,
+        SNIFF_MAX_ROWS,
     )?;
     if rows.is_empty() {
         return Ok(empty_schema(delimiter));
@@ -477,7 +526,82 @@ fn sniff_csv_inner(
             start
         };
     let data_rows = if has_header { &rows[1..] } else { &rows[..] };
-    let columns = infer_column_types(data_rows, ncols)
+    let mut types = infer_column_types(data_rows, ncols);
+
+    // Multi-offset sniffing (middle + tail) catches late-file schema drift (e.g. `Int64 ->
+    // Float64/Utf8`, `Empty -> typed`) without re-scanning the file. Skipped when all columns
+    // are already `Utf8` or the file fits inside the initial head sample.
+    if ncols > 0 && types.iter().any(|&t| t != InferredType::Utf8) {
+        let head_sampled_end = (base_offset + rows.last().map_or(start, |r| r.next_offset)) as u64;
+        if let Some((reader, _head_file_end, total_len)) = extra_reader {
+            if total_len > head_sampled_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64)
+                && total_len > (SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES) as u64
+            {
+                let mut win = vec![0u8; EXTRA_SNIFF_SAMPLE_BYTES];
+                let mid_off = (total_len / 2).max(head_sampled_end);
+                let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES as u64;
+                if mid_off + (EXTRA_SNIFF_SAMPLE_BYTES as u64) <= tail_off
+                    && reader.read_exact_at(mid_off, &mut win).is_ok()
+                {
+                    refine_types_from_window(
+                        &win,
+                        mid_off as usize,
+                        delimiter,
+                        opts.quote,
+                        ncols,
+                        false,
+                        &mut types,
+                    );
+                }
+                if types.iter().any(|&t| t != InferredType::Utf8)
+                    && reader.read_exact_at(tail_off, &mut win).is_ok()
+                {
+                    refine_types_from_window(
+                        &win,
+                        tail_off as usize,
+                        delimiter,
+                        opts.quote,
+                        ncols,
+                        true,
+                        &mut types,
+                    );
+                }
+            }
+        } else if is_eof {
+            let total_len = src.len();
+            let head_end_usize = head_sampled_end as usize;
+            if total_len > head_end_usize.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES)
+                && total_len > SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES
+            {
+                let mid_off = (total_len / 2).max(head_end_usize);
+                let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES;
+                if mid_off + EXTRA_SNIFF_SAMPLE_BYTES <= tail_off {
+                    refine_types_from_window(
+                        &src[mid_off..mid_off + EXTRA_SNIFF_SAMPLE_BYTES],
+                        base_offset + mid_off,
+                        delimiter,
+                        opts.quote,
+                        ncols,
+                        false,
+                        &mut types,
+                    );
+                }
+                if types.iter().any(|&t| t != InferredType::Utf8) {
+                    refine_types_from_window(
+                        &src[tail_off..],
+                        base_offset + tail_off,
+                        delimiter,
+                        opts.quote,
+                        ncols,
+                        true,
+                        &mut types,
+                    );
+                }
+            }
+        }
+    }
+
+    let columns = types
         .into_iter()
         .enumerate()
         .map(|(idx, ty)| {

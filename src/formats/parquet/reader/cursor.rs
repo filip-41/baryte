@@ -9,7 +9,7 @@ use crate::model::columnar::{
 };
 
 use super::super::ParquetError;
-use super::super::prune::{ColumnMeta, RowRange};
+use super::super::prune::{ColumnMeta, RowRange, column_bloom_may_match_slice};
 use super::super::thrift::{
     ColumnMetaData, CompactReader, CompressionCodec, Encoding, OffsetIndex, PageHeader, PageType,
 };
@@ -43,6 +43,9 @@ pub(super) struct DictionaryState {
     pub(super) filter: Option<DictPredicateFilter>,
 }
 
+/// Maximum dictionary cardinality retained zero-copy as compact `DictKeys::U16`.
+const DICT_U16_MAX_LEN: usize = 1024;
+
 #[derive(Debug)]
 pub(super) struct ColumnCursor {
     meta: ColumnMeta,
@@ -52,6 +55,7 @@ pub(super) struct ColumnCursor {
     next_page_idx: usize,
     cur_row: u64,
     active: Option<ActivePage>,
+    bloom_pruned: bool,
 }
 
 fn emit_u16_dict(
@@ -97,6 +101,25 @@ impl ColumnCursor {
             return Err(ParquetError::Corrupt(
                 "ColumnMetaData physical_type disagrees with SchemaElement",
             ));
+        }
+        // Algebraic 32-byte Parquet SBBF pruning: when a Bloom filter proves no row in this column
+        // chunk can satisfy pushed `Eq`/`InList`/`DynamicFilter` predicates, skip dictionary decode
+        // and all page header scans completely.
+        if col_md.bloom_filter_offset.is_some()
+            && (!col_preds.is_empty() || !col_dyn_filters.is_empty())
+            && let Some(full) = ctx.view.full
+            && !column_bloom_may_match_slice(full, col_md, &meta, col_preds, col_dyn_filters)
+        {
+            return Ok(Self {
+                meta,
+                codec: col_md.codec,
+                dict: None,
+                pages: Vec::new(),
+                next_page_idx: 0,
+                cur_row: row_ranges.first().map_or(0, |r| r.start),
+                active: None,
+                bloom_pruned: true,
+            });
         }
         let (chunk_start, chunk_end) = column_chunk_bounds(col_md)?;
         let max_needed_row = row_ranges.last().map_or(0, |r| r.end);
@@ -194,6 +217,7 @@ impl ColumnCursor {
             next_page_idx: 0,
             cur_row: initial_row,
             active: None,
+            bloom_pruned: false,
         })
     }
 
@@ -227,6 +251,10 @@ impl ColumnCursor {
         target_row: u64,
         ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<(), ParquetError> {
+        if self.bloom_pruned {
+            self.cur_row = self.cur_row.max(target_row);
+            return Ok(());
+        }
         if self.cur_row >= target_row {
             return Ok(());
         }
@@ -268,6 +296,9 @@ impl ColumnCursor {
         batch_rows: usize,
         ctx: &mut PageReadCtx<'_, '_>,
     ) -> Result<bool, ParquetError> {
+        if self.bloom_pruned {
+            return Ok(true);
+        }
         if self.dict.as_ref().and_then(|d| d.filter.as_ref()).is_none() {
             return Ok(false);
         }
@@ -308,6 +339,12 @@ impl ColumnCursor {
         decompress_scratch: &mut Vec<u8>,
     ) -> Result<(), ParquetError> {
         sel_out.clear();
+        if self.bloom_pruned {
+            codes_out.clear();
+            *validity_out = None;
+            self.cur_row += batch_rows as u64;
+            return Ok(());
+        }
         let dict = self
             .dict
             .as_ref()
@@ -411,7 +448,7 @@ impl ColumnCursor {
                 LogicalType::Utf8 | LogicalType::Binary
             )
             && !dict.values.is_empty()
-            && dict.values.len() <= 1024
+            && dict.values.len() <= DICT_U16_MAX_LEN
         {
             match sel {
                 None => emit_u16_dict(
@@ -469,12 +506,27 @@ impl ColumnCursor {
         ctx: &mut PageReadCtx<'_, '_>,
         out_col: &mut ColumnVector<'static>,
     ) -> Result<(), ParquetError> {
+        if self.bloom_pruned {
+            // Defensive fallback if a dynamic filter generation changed mid-morsel: SBBF already
+            // proved no row matches the column's non-null `Eq`/`InList`/`DynamicFilter`, so all-NULL
+            // values guarantee downstream predicate evaluation yields an empty selection.
+            out_col.data = ColumnData::Constant {
+                value: crate::model::columnar::ScalarValue::Null,
+                len: total_rows,
+            };
+            out_col.set_arrow_validity(None);
+            self.cur_row += total_rows as u64;
+            return Ok(());
+        }
         if total_rows > 0
             && matches!(
                 self.meta.logical_type,
                 LogicalType::Utf8 | LogicalType::Binary
             )
-            && self.dict.as_ref().is_some_and(|d| d.values.len() <= 1024)
+            && self
+                .dict
+                .as_ref()
+                .is_some_and(|d| d.values.len() <= DICT_U16_MAX_LEN)
         {
             self.ensure_page_loaded(ctx)?;
             let can_emit_dict = self.active.as_ref().is_some_and(|ap| {

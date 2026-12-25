@@ -14,6 +14,8 @@ use core::any::Any;
 #[cfg(feature = "lang-jq")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+use crate::engine::auto::regex::{CompiledRegex, RegexOptions, RegexScratch};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::vm::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession,
@@ -28,6 +30,8 @@ use crate::engine::{
     MemoryReservation, PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext,
     StageArtifact, WorkerSink,
 };
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+use crate::engine::{OpStatus, ProjectOp, PushOperator};
 #[cfg(feature = "lang-jq")]
 use crate::host::{ByteWrite, Executor, IoError, SyncLock};
 use crate::host::{CancelToken, Clock};
@@ -180,6 +184,7 @@ fn batch_row_to_handle_obj(
         b.columns
             .iter()
             .enumerate()
+            .filter(|(_, c)| !c.is_absent(phys))
             .map(|(ci, c)| {
                 let k = keys.get(ci).copied().unwrap_or_else(|| {
                     store.alloc_owned_str(alloc::format!("col_{ci}").as_bytes())
@@ -235,6 +240,13 @@ fn batch_row_handle(
     store: &mut VmStore<'static>,
 ) -> VH {
     let phys = batch.sel.as_ref().map_or(r, |s| s[r] as usize);
+    if let Some(raw) = u32::try_from(phys)
+        .ok()
+        .and_then(|idx| batch.outlier_raw_bytes(idx))
+        && let Ok(h) = crate::engine::vm::parse_json_strict_to_handle(raw, store)
+    {
+        return h;
+    }
     if as_obj {
         batch_row_to_handle_obj(batch, phys, col_keys, store)
     } else {
@@ -1281,15 +1293,79 @@ impl QueryEngine {
         })
     }
 
+    /// Attempts to execute a compiled jq query over this engine's primary [`super::TableSource`]
+    /// purely through the parallel projected hybrid columnar-to-JSON pipeline.
+    ///
+    /// Returns `Ok(None)` with **zero bytes written to `out`** whenever the query lacks an
+    /// explicit projection, references a column absent from the source's schema, or triggers any
+    /// runtime drift guard (non-object row, type promotion/mismatch, `> 2^53` float-promoted
+    /// integer, null-intolerant arithmetic, or integer overflow), allowing callers such as the
+    /// NDJSON CLI dispatcher to fall back cleanly to lossless streaming VM evaluation.
+    pub fn try_query_jq_table_hybrid_into_json(
+        &self,
+        compiled: &CompiledJq,
+        cfg: JqRunConfig,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+        clock: &dyn Clock,
+        out: &mut dyn ByteWrite,
+    ) -> Result<Option<JqStreamOutcome>, QueryError> {
+        let (src, src_cols) = self.primary_source_cols(
+            "try_query_jq_table_hybrid_into_json requires a registered primary TableSource",
+        )?;
+        let Some(hybrid) = compiled.hybrid.as_ref() else {
+            return Ok(None);
+        };
+        if hybrid.prefix.iterates_root
+            || hybrid.residual_tail.is_some()
+            || !hybrid.prefix.has_project()
+        {
+            return Ok(None);
+        }
+        let Some((plan, out_names, _, is_obj_out)) = hybrid.prefix.build_plan_arena(&src_cols)
+        else {
+            return Ok(None);
+        };
+        let Some(payload) = self.run_hybrid_json(
+            src,
+            &plan,
+            &hybrid.prefix.non_null_guarded_cols,
+            &out_names,
+            is_obj_out,
+            exec,
+            cancel,
+            clock,
+        )?
+        else {
+            return Ok(None);
+        };
+        for (wi, start, end) in payload.spans {
+            if let Err(err) = out.write_all(&payload.bufs[wi][start..end]) {
+                return Ok(Some(JqStreamOutcome::from_write_err(
+                    WriteError::Io(err),
+                    payload.emitted,
+                    payload.last_truthy,
+                    true,
+                )));
+            }
+        }
+        Ok(Some(JqStreamOutcome::ok(
+            payload.emitted,
+            payload.last_truthy,
+            cfg.exit_status,
+            true,
+        )))
+    }
+
     /// Executes a compiled jq query over this engine's primary [`super::TableSource`] and streams
     /// compact newline-delimited JSON directly to `out` without materializing intermediate
     /// [`ScalarValue`] rows.
     ///
-    /// When the 3-step compile-time hybrid prefix covers the full query, scanning, filtering,
-    /// projection, and compact JSON serialization run in parallel across `exec` into per-worker
-    /// byte slabs drained in deterministic `BatchSeq` order. Any schema drift, null-guard
-    /// violation, or integer overflow aborts before writing to `out` and transparently falls back
-    /// to pure jq VM execution.
+    /// When the 3-step compile-time hybrid prefix covers the full query with an explicit
+    /// projection, scanning, filtering, projection, and compact JSON serialization run in
+    /// parallel across `exec` into per-worker byte slabs drained in deterministic `BatchSeq`
+    /// order. Any schema drift, null-guard violation, or integer overflow aborts before writing
+    /// to `out` and transparently falls back to pure jq VM execution.
     pub fn query_jq_table_into_json(
         &self,
         compiled: &CompiledJq,
@@ -1308,7 +1384,7 @@ impl QueryEngine {
             .as_ref()
             .and_then(|h| h.prefix.build_plan_arena(&src_cols).map(|p| (h, p)))
         {
-            if hybrid.residual_tail.is_none() {
+            if hybrid.residual_tail.is_none() && hybrid.prefix.has_project() {
                 if let Some(payload) = self.run_hybrid_json(
                     src,
                     &plan,
@@ -1421,7 +1497,10 @@ impl QueryEngine {
         &self,
         src: &dyn super::TableSource,
         extracted: &ExtractedHybridPlan,
+        filter_exprs: Arc<ExprArena>,
+        filter: Option<ExprId>,
         project: Option<Vec<ExprId>>,
+        #[cfg(feature = "engine-peg")] pre_ops: Vec<crate::engine::OpFactory>,
         schema: Vec<LogicalType>,
         sink: Arc<dyn PipelineSink>,
         exec: &dyn Executor,
@@ -1441,21 +1520,24 @@ impl QueryEngine {
         let drift_detected = Arc::new(AtomicBool::new(false));
         let guard_src = JqDriftGuardSource {
             inner: raw_src,
+            expected_types: extracted.scan_types.clone(),
             non_null_cols: extracted.non_null_scan_cols.clone(),
             drift_detected: Arc::clone(&drift_detected),
         };
         let graph = build_hybrid_graph(
             &self.options.engine,
             budget,
-            Arc::clone(&extracted.exprs),
-            extracted.filter,
+            filter_exprs,
+            filter,
             project,
+            #[cfg(feature = "engine-peg")]
+            pre_ops,
             schema,
             sink,
         );
         match run(graph, &guard_src) {
             Ok(v) => Ok(Some(v)),
-            Err(EngineError::Overflow) => Ok(None),
+            Err(EngineError::Overflow | EngineError::TypeMismatch(_)) => Ok(None),
             Err(EngineError::Cancelled)
                 if drift_detected.load(Ordering::Acquire) && !cancel.is_cancelled() =>
             {
@@ -1475,10 +1557,40 @@ impl QueryEngine {
         clock: &dyn Clock,
     ) -> Result<Option<Vec<OwnedBatch>>, QueryError> {
         let extracted = extract_hybrid_plan(plan, non_null_guarded_cols);
+        let Some(prepared) = prepare_hybrid_filter(&extracted.exprs, extracted.filter) else {
+            return Ok(None);
+        };
+        #[cfg(feature = "engine-peg")]
+        let (stage_project, pre_ops) = if !prepared.regexes.is_empty() {
+            let mut ops: Vec<crate::engine::OpFactory> = Vec::with_capacity(2);
+            let regs = Arc::clone(&prepared.regexes);
+            ops.push(Arc::new(move || {
+                Box::new(RegexFilterOp::new(Arc::clone(&regs)))
+            }));
+            if let Some(pids) = extracted.project.clone() {
+                let pa = Arc::clone(&extracted.exprs);
+                ops.push(Arc::new(move || {
+                    Box::new(ProjectOp::from_arena(
+                        (*pa).clone(),
+                        pids.clone(),
+                        EvalDialect::Jq2vl,
+                    ))
+                }));
+            }
+            (None, ops)
+        } else {
+            (extracted.project.clone(), Vec::new())
+        };
+        #[cfg(not(feature = "engine-peg"))]
+        let stage_project = extracted.project.clone();
         self.run_hybrid_stage(
             src,
             &extracted,
-            extracted.project.clone(),
+            prepared.exprs,
+            prepared.residual_filter,
+            stage_project,
+            #[cfg(feature = "engine-peg")]
+            pre_ops,
             extracted.out_types.clone(),
             Arc::new(Sink::Collect),
             exec,
@@ -1504,6 +1616,9 @@ impl QueryEngine {
         clock: &dyn Clock,
     ) -> Result<Option<FormattedJsonPayload>, QueryError> {
         let extracted = extract_hybrid_plan(plan, non_null_guarded_cols);
+        let Some(prepared) = prepare_hybrid_filter(&extracted.exprs, extracted.filter) else {
+            return Ok(None);
+        };
         let prefixes: Arc<[Vec<u8>]> = if is_obj_out {
             Arc::from(build_json_key_prefixes(out_names))
         } else {
@@ -1515,6 +1630,43 @@ impl QueryEngine {
             .project
             .as_deref()
             .and_then(|pids| try_lower_direct_proj(&extracted.exprs, pids));
+        #[cfg(feature = "engine-peg")]
+        let (stage_project, stage_schema, direct_fields, sink_regexes, pre_ops) =
+            if let Some(fields) = fused_fields {
+                (
+                    None,
+                    extracted.scan_types.clone(),
+                    Some(Arc::from(fields)),
+                    Arc::clone(&prepared.regexes),
+                    Vec::new(),
+                )
+            } else if !prepared.regexes.is_empty() {
+                let mut ops: Vec<crate::engine::OpFactory> = Vec::with_capacity(2);
+                let regs = Arc::clone(&prepared.regexes);
+                ops.push(Arc::new(move || {
+                    Box::new(RegexFilterOp::new(Arc::clone(&regs)))
+                }));
+                if let Some(pids) = extracted.project.clone() {
+                    let pa = Arc::clone(&extracted.exprs);
+                    ops.push(Arc::new(move || {
+                        Box::new(ProjectOp::from_arena(
+                            (*pa).clone(),
+                            pids.clone(),
+                            EvalDialect::Jq2vl,
+                        ))
+                    }));
+                }
+                (None, extracted.out_types.clone(), None, Arc::from([]), ops)
+            } else {
+                (
+                    extracted.project.clone(),
+                    extracted.out_types.clone(),
+                    None,
+                    Arc::from([]),
+                    Vec::new(),
+                )
+            };
+        #[cfg(not(feature = "engine-peg"))]
         let (stage_project, stage_schema, direct_fields) = if let Some(fields) = fused_fields {
             (None, extracted.scan_types.clone(), Some(Arc::from(fields)))
         } else {
@@ -1523,12 +1675,18 @@ impl QueryEngine {
         let sink = Arc::new(JsonEmitPipelineSink::new(
             prefixes,
             direct_fields,
+            #[cfg(feature = "engine-peg")]
+            sink_regexes,
             is_obj_out,
         ));
         self.run_hybrid_stage(
             src,
             &extracted,
+            prepared.exprs,
+            prepared.residual_filter,
             stage_project,
+            #[cfg(feature = "engine-peg")]
+            pre_ops,
             stage_schema,
             Arc::clone(&sink) as Arc<dyn PipelineSink>,
             exec,
@@ -1621,7 +1779,17 @@ fn batches_to_root_array(batches: &[OwnedBatch], col_names: &[String]) -> (VmSto
     let rows = batches
         .iter()
         .flat_map(|b| (0..b.len()).map(move |r| (b, b.sel.as_ref().map_or(r, |s| s[r] as usize))))
-        .map(|(b, phys)| batch_row_to_handle_obj(b, phys, &khs, &mut store))
+        .map(|(b, phys)| {
+            if let Some(raw) = u32::try_from(phys)
+                .ok()
+                .and_then(|idx| b.outlier_raw_bytes(idx))
+                && let Ok(h) = crate::engine::vm::parse_json_strict_to_handle(raw, &mut store)
+            {
+                h
+            } else {
+                batch_row_to_handle_obj(b, phys, &khs, &mut store)
+            }
+        })
         .collect();
     let root = store.alloc_array(rows);
     (store, root)
@@ -1679,13 +1847,346 @@ fn extract_hybrid_plan(plan: &PlanArena, non_null_guarded_cols: &[String]) -> Ex
     }
 }
 
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+struct CompiledHybridRegex {
+    regex: Arc<CompiledRegex>,
+    lit: Option<Arc<[u8]>>,
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+impl Clone for CompiledHybridRegex {
+    fn clone(&self) -> Self {
+        Self {
+            regex: Arc::clone(&self.regex),
+            lit: self.lit.clone(),
+        }
+    }
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+impl CompiledHybridRegex {
+    #[inline]
+    fn finder(&self) -> Option<memchr::memmem::Finder<'_>> {
+        self.lit.as_deref().map(memchr::memmem::Finder::new)
+    }
+
+    #[inline(always)]
+    fn is_match_with(
+        &self,
+        finder: Option<&memchr::memmem::Finder<'_>>,
+        hay: &[u8],
+        scratch: &mut RegexScratch,
+    ) -> bool {
+        if let Some(f) = finder
+            && f.find(hay).is_none()
+        {
+            return false;
+        }
+        self.regex.is_match(hay, scratch)
+    }
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+fn extract_safe_leading_literal(pat: &str, ci: bool) -> Option<&[u8]> {
+    if ci || pat.contains("(?") {
+        return None;
+    }
+    // Decline if any unescaped top-level `|` alternation exists.
+    let b = pat.as_bytes();
+    let (mut i, mut paren, mut in_class) = (0usize, 0usize, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'[' if !in_class => {
+                in_class = true;
+                i += 1;
+            }
+            b']' if in_class => {
+                in_class = false;
+                i += 1;
+            }
+            b'(' if !in_class => {
+                paren += 1;
+                i += 1;
+            }
+            b')' if !in_class => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'|' if !in_class && paren == 0 => return None,
+            _ => i += 1,
+        }
+    }
+    let start = if b.starts_with(b"^") {
+        1
+    } else if b.starts_with(b"\\A") {
+        2
+    } else {
+        0
+    };
+    let mut end = start;
+    while end < b.len() {
+        let c = b[end];
+        if !c.is_ascii()
+            || matches!(
+                c,
+                b'.' | b'^'
+                    | b'$'
+                    | b'*'
+                    | b'+'
+                    | b'?'
+                    | b'('
+                    | b')'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'|'
+                    | b'\\'
+            )
+        {
+            break;
+        }
+        end += 1;
+    }
+    // If immediately followed by an optional quantifier (`?`, `*`, `{0`), exclude the last byte.
+    if end > start
+        && matches!(b.get(end), Some(b'?' | b'*'))
+            | (b.get(end) == Some(&b'{') && b.get(end + 1) == Some(&b'0'))
+    {
+        end -= 1;
+    }
+    (end.saturating_sub(start) >= 2).then(|| &b[start..end])
+}
+
 #[cfg(feature = "lang-jq")]
+struct PreparedHybridFilter {
+    exprs: Arc<ExprArena>,
+    residual_filter: Option<ExprId>,
+    #[cfg(feature = "engine-peg")]
+    regexes: Arc<[(usize, CompiledHybridRegex)]>,
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+fn compile_hybrid_regex(spec: &str) -> Option<CompiledHybridRegex> {
+    let (flags, pat) = BinaryOp::decode_regex_spec(spec)?;
+    let ci = (flags & BinaryOp::REGEX_FLAG_CI) != 0;
+    let opts = RegexOptions {
+        unicode: (flags & BinaryOp::REGEX_FLAG_UNICODE) != 0,
+        case_insensitive: ci,
+        multi_line: false,
+        dot_matches_new_line: (flags & BinaryOp::REGEX_FLAG_DOT_ALL) != 0,
+        ..RegexOptions::default()
+    };
+    let regex = Arc::new(CompiledRegex::compile(pat, &opts).ok()?);
+    let lit = extract_safe_leading_literal(pat, ci).map(Arc::<[u8]>::from);
+    Some(CompiledHybridRegex { regex, lit })
+}
+
+#[cfg(feature = "lang-jq")]
+fn prepare_hybrid_filter(
+    exprs: &Arc<ExprArena>,
+    filter: Option<ExprId>,
+) -> Option<PreparedHybridFilter> {
+    let Some(fid) = filter else {
+        return Some(PreparedHybridFilter {
+            exprs: Arc::clone(exprs),
+            residual_filter: None,
+            #[cfg(feature = "engine-peg")]
+            regexes: Arc::from([]),
+        });
+    };
+    let mut valid = true;
+    exprs.visit_expr(fid, &mut |_, node| {
+        if let ExprNode::Binary(BinaryOp::RegexMatch, _, r) = node {
+            #[cfg(not(feature = "engine-peg"))]
+            {
+                let _ = r;
+                valid = false;
+            }
+            #[cfg(feature = "engine-peg")]
+            {
+                let ok = match exprs.node(r) {
+                    Some(ExprNode::Lit(li)) => match exprs.lit(li) {
+                        Some(ScalarValue::Utf8(s)) => compile_hybrid_regex(s).is_some(),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if !ok {
+                    valid = false;
+                }
+            }
+        }
+    });
+    if !valid {
+        return None;
+    }
+    #[cfg(not(feature = "engine-peg"))]
+    {
+        Some(PreparedHybridFilter {
+            exprs: Arc::clone(exprs),
+            residual_filter: Some(fid),
+        })
+    }
+    #[cfg(feature = "engine-peg")]
+    {
+        let mut conjuncts = Vec::new();
+        exprs.split_and(fid, &mut conjuncts);
+        let mut regexes = Vec::new();
+        let mut residuals = Vec::new();
+        for cid in conjuncts {
+            if let Some(ExprNode::Binary(BinaryOp::RegexMatch, l, r)) = exprs.node(cid)
+                && let (Some(ExprNode::Col(col)), Some(ExprNode::Lit(li))) =
+                    (exprs.node(l), exprs.node(r))
+                && let Some(ScalarValue::Utf8(spec)) = exprs.lit(li)
+            {
+                let compiled = compile_hybrid_regex(spec)?;
+                regexes.push((col.0 as usize, compiled));
+            } else {
+                residuals.push(cid);
+            }
+        }
+        if regexes.is_empty() {
+            return Some(PreparedHybridFilter {
+                exprs: Arc::clone(exprs),
+                residual_filter: Some(fid),
+                regexes: Arc::from([]),
+            });
+        }
+        let (out_exprs, residual_filter) = if residuals.is_empty() {
+            (Arc::clone(exprs), None)
+        } else if residuals.len() == 1 {
+            (Arc::clone(exprs), Some(residuals[0]))
+        } else {
+            let mut cloned = (**exprs).clone();
+            let mut acc = residuals[0];
+            for &next in &residuals[1..] {
+                acc = cloned.binary(BinaryOp::And, acc, next);
+            }
+            (Arc::new(cloned), Some(acc))
+        };
+        Some(PreparedHybridFilter {
+            exprs: out_exprs,
+            residual_filter,
+            regexes: Arc::from(regexes),
+        })
+    }
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+struct RegexFilterOp {
+    filters: Vec<(usize, CompiledHybridRegex, RegexScratch)>,
+    sel_scratch: Vec<u32>,
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+impl RegexFilterOp {
+    fn new(compiled: Arc<[(usize, CompiledHybridRegex)]>) -> Self {
+        let filters = compiled
+            .iter()
+            .map(|(col, re)| (*col, re.clone(), re.regex.new_scratch()))
+            .collect();
+        Self {
+            filters,
+            sel_scratch: Vec::with_capacity(crate::model::columnar::BATCH_SIZE),
+        }
+    }
+}
+
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+impl PushOperator for RegexFilterOp {
+    #[inline]
+    fn name(&self) -> &'static str {
+        "RegexFilter"
+    }
+
+    fn try_filter_in_place(
+        &mut self,
+        batch: &mut VectorBatch<'_>,
+    ) -> Option<Result<(), EngineError>> {
+        if batch.is_empty() {
+            return Some(Ok(()));
+        }
+        for (col_idx, re, scratch) in &mut self.filters {
+            let Some(col) = batch.columns.get(*col_idx) else {
+                return Some(Err(EngineError::ColumnOutOfBounds {
+                    index: *col_idx,
+                    num_columns: batch.columns.len(),
+                }));
+            };
+            if col.logical_type != LogicalType::Utf8 || !col.is_fast_all_valid() {
+                return Some(Err(EngineError::TypeMismatch(
+                    "cannot be matched, as it is not a string",
+                )));
+            }
+            let ColumnData::StringView { views, buffers } = &col.data else {
+                return Some(Err(EngineError::TypeMismatch(
+                    "cannot be matched, as it is not a string",
+                )));
+            };
+            let bufs = buffers.as_slice();
+            let n = batch.len();
+            let finder = re.finder();
+            self.sel_scratch.clear();
+            self.sel_scratch.reserve(n);
+            match batch.sel.as_deref() {
+                None => {
+                    for (i, sv) in views.iter().take(n).enumerate() {
+                        if re.is_match_with(finder.as_ref(), sv.as_bytes(bufs), scratch) {
+                            self.sel_scratch.push(i as u32);
+                        }
+                    }
+                }
+                Some(s) => {
+                    for &phys in s {
+                        if re.is_match_with(
+                            finder.as_ref(),
+                            views[phys as usize].as_bytes(bufs),
+                            scratch,
+                        ) {
+                            self.sel_scratch.push(phys);
+                        }
+                    }
+                }
+            }
+            match &mut batch.sel {
+                Some(dst) => core::mem::swap(dst, &mut self.sel_scratch),
+                None => batch.apply_selection(core::mem::take(&mut self.sel_scratch)),
+            }
+            if batch.is_empty() {
+                return Some(Ok(()));
+            }
+        }
+        Some(Ok(()))
+    }
+
+    fn execute(
+        &mut self,
+        input: Option<OwnedBatch>,
+        output: &mut Option<OwnedBatch>,
+    ) -> Result<OpStatus, EngineError> {
+        if let Some(mut batch) = input {
+            if let Some(res) = self.try_filter_in_place(&mut batch) {
+                res?;
+            }
+            if !batch.is_empty() {
+                *output = Some(batch);
+            }
+        }
+        Ok(OpStatus::NeedMoreInput)
+    }
+}
+
+#[cfg(feature = "lang-jq")]
+#[allow(clippy::too_many_arguments)]
 fn build_hybrid_graph(
     base_cfg: &EngineConfig,
     budget: Arc<BudgetPool>,
     exprs: Arc<crate::ir::ExprArena>,
     filter: Option<ExprId>,
     project: Option<Vec<ExprId>>,
+    #[cfg(feature = "engine-peg")] pre_ops: Vec<crate::engine::OpFactory>,
     out_types: Vec<LogicalType>,
     sink: Arc<dyn PipelineSink>,
 ) -> PipelineGraph {
@@ -1697,6 +2198,10 @@ fn build_hybrid_graph(
     }
     if let Some(pids) = project {
         stage = stage.with_project_arena(exprs, pids);
+    }
+    #[cfg(feature = "engine-peg")]
+    for factory in pre_ops {
+        stage = stage.with_operator_factory(factory);
     }
     if !out_types.is_empty() {
         stage = stage.with_output_schema(out_types);
@@ -1713,6 +2218,7 @@ fn build_hybrid_graph(
 #[cfg(feature = "lang-jq")]
 struct JqDriftGuardSource {
     inner: Box<dyn DynMorselSource<'static>>,
+    expected_types: Vec<LogicalType>,
     non_null_cols: Vec<usize>,
     drift_detected: Arc<AtomicBool>,
 }
@@ -1720,8 +2226,34 @@ struct JqDriftGuardSource {
 #[cfg(feature = "lang-jq")]
 struct JqDriftGuardCursor<'a> {
     inner: Box<dyn DynMorselCursor<'static> + 'a>,
+    expected_types: &'a [LogicalType],
     non_null_cols: &'a [usize],
     drift_detected: &'a AtomicBool,
+}
+
+#[cfg(feature = "lang-jq")]
+#[inline]
+fn col_has_imprecise_f64_int(col: &ColumnVector<'_>) -> bool {
+    const EXP_MASK: u64 = 0x7FF0_0000_0000_0000;
+    const MIN_IMPRECISE_EXP: u64 = 1076u64 << 52; // 2^53 (IEEE-754 exact-int ceiling)
+    match &col.data {
+        ColumnData::FlatF64(vals) => {
+            let mut hit = 0u64;
+            for &f in vals {
+                let exp = f.to_bits() & EXP_MASK;
+                hit |= u64::from((MIN_IMPRECISE_EXP..EXP_MASK).contains(&exp));
+            }
+            hit != 0
+        }
+        ColumnData::Constant {
+            value: ScalarValue::Float64(f),
+            ..
+        } => {
+            let exp = f.to_bits() & EXP_MASK;
+            (MIN_IMPRECISE_EXP..EXP_MASK).contains(&exp)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(feature = "lang-jq")]
@@ -1741,7 +2273,14 @@ impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
         if !self.inner.next_batch(out, cancel)? {
             return Ok(false);
         }
+        let type_drifted = out.columns.len() != self.expected_types.len()
+            || out
+                .columns
+                .iter()
+                .zip(self.expected_types)
+                .any(|(c, ty)| &c.logical_type != ty || col_has_imprecise_f64_int(c));
         if out.outlier_mask.is_some()
+            || type_drifted
             || self
                 .non_null_cols
                 .iter()
@@ -1774,6 +2313,7 @@ impl DynMorselSource<'static> for JqDriftGuardSource {
     {
         Box::new(JqDriftGuardCursor {
             inner: self.inner.new_cursor(),
+            expected_types: &self.expected_types,
             non_null_cols: &self.non_null_cols,
             drift_detected: &self.drift_detected,
         })
@@ -1900,6 +2440,8 @@ fn try_lower_direct_proj(arena: &ExprArena, exprs: &[ExprId]) -> Option<Vec<Dire
 struct JsonEmitPipelineSink {
     prefixes: Arc<[Vec<u8>]>,
     direct_fields: Option<Arc<[DirectProjExpr]>>,
+    #[cfg(feature = "engine-peg")]
+    regex_filters: Arc<[(usize, CompiledHybridRegex)]>,
     is_obj_out: bool,
     payload: SyncLock<Option<FormattedJsonPayload>>,
 }
@@ -1909,11 +2451,14 @@ impl JsonEmitPipelineSink {
     fn new(
         prefixes: Arc<[Vec<u8>]>,
         direct_fields: Option<Arc<[DirectProjExpr]>>,
+        #[cfg(feature = "engine-peg")] regex_filters: Arc<[(usize, CompiledHybridRegex)]>,
         is_obj_out: bool,
     ) -> Self {
         Self {
             prefixes,
             direct_fields,
+            #[cfg(feature = "engine-peg")]
+            regex_filters,
             is_obj_out,
             payload: SyncLock::new(None),
         }
@@ -1936,6 +2481,8 @@ impl JsonEmitPipelineSink {
 struct JsonEmitWorker {
     prefixes: Arc<[Vec<u8>]>,
     direct_fields: Option<Arc<[DirectProjExpr]>>,
+    #[cfg(feature = "engine-peg")]
+    regex_filters: Vec<(usize, CompiledHybridRegex, RegexScratch)>,
     is_obj_out: bool,
     buf: Vec<u8>,
     spans: Vec<(BatchSeq, usize, usize)>,
@@ -1955,18 +2502,47 @@ impl WorkerSink for JsonEmitWorker {
             return Ok(false);
         }
         let start = self.buf.len();
-        let last_t = format_batch_json_into(
-            batch,
-            &self.prefixes,
-            self.direct_fields.as_deref(),
-            self.is_obj_out,
-            &mut self.buf,
-        )?;
+        #[cfg(feature = "engine-peg")]
+        let (matched, last_t) = if !self.regex_filters.is_empty() {
+            format_batch_json_regex_into(
+                batch,
+                &mut self.regex_filters,
+                &self.prefixes,
+                self.direct_fields.as_deref(),
+                self.is_obj_out,
+                &mut self.buf,
+            )?
+        } else {
+            (
+                batch.len() as u64,
+                format_batch_json_into(
+                    batch,
+                    &self.prefixes,
+                    self.direct_fields.as_deref(),
+                    self.is_obj_out,
+                    &mut self.buf,
+                )?,
+            )
+        };
+        #[cfg(not(feature = "engine-peg"))]
+        let (matched, last_t) = (
+            batch.len() as u64,
+            format_batch_json_into(
+                batch,
+                &self.prefixes,
+                self.direct_fields.as_deref(),
+                self.is_obj_out,
+                &mut self.buf,
+            )?,
+        );
+        if matched == 0 {
+            return Ok(false);
+        }
         let end = self.buf.len();
         self.res.track_add(end - start)?;
         let seq = batch.seq();
         self.spans.push((seq, start, end));
-        self.emitted += batch.len() as u64;
+        self.emitted += matched;
         if let Some(t) = last_t
             && self.last_row.is_none_or(|(prev, _)| seq >= prev)
         {
@@ -1994,6 +2570,12 @@ impl PipelineSink for JsonEmitPipelineSink {
         Ok(Box::new(JsonEmitWorker {
             prefixes: Arc::clone(&self.prefixes),
             direct_fields: self.direct_fields.clone(),
+            #[cfg(feature = "engine-peg")]
+            regex_filters: self
+                .regex_filters
+                .iter()
+                .map(|(c, re)| (*c, re.clone(), re.regex.new_scratch()))
+                .collect(),
             is_obj_out: self.is_obj_out,
             buf: Vec::with_capacity(64 * 1024),
             spans: Vec::new(),
@@ -2191,6 +2773,152 @@ fn build_json_key_prefixes(names: &[String]) -> Vec<Vec<u8>> {
     out
 }
 
+#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
+fn format_batch_json_regex_into(
+    batch: &VectorBatch<'_>,
+    regex_filters: &mut [(usize, CompiledHybridRegex, RegexScratch)],
+    prefixes: &[Vec<u8>],
+    direct_fields: Option<&[DirectProjExpr]>,
+    is_obj_out: bool,
+    buf: &mut Vec<u8>,
+) -> Result<(u64, Option<bool>), EngineError> {
+    let n = batch.len();
+    if n == 0 {
+        return Ok((0, None));
+    }
+    let mut str_cols: Vec<(&[StringView], &[BufferBacking<'_>])> =
+        Vec::with_capacity(regex_filters.len());
+    for (col_idx, _, _) in regex_filters.iter() {
+        let col = batch
+            .columns
+            .get(*col_idx)
+            .ok_or(EngineError::ColumnOutOfBounds {
+                index: *col_idx,
+                num_columns: batch.columns.len(),
+            })?;
+        if col.logical_type != LogicalType::Utf8 || !col.is_fast_all_valid() {
+            return Err(EngineError::TypeMismatch(
+                "cannot be matched, as it is not a string",
+            ));
+        }
+        let ColumnData::StringView { views, buffers } = &col.data else {
+            return Err(EngineError::TypeMismatch(
+                "cannot be matched, as it is not a string",
+            ));
+        };
+        str_cols.push((views.as_slice(), buffers.as_slice()));
+    }
+    let readers: Vec<DirectColReader<'_>> = match direct_fields {
+        Some(fields) => fields
+            .iter()
+            .map(|e| DirectColReader::from_expr(batch, e))
+            .collect::<Result<Vec<_>, _>>()?,
+        None => batch
+            .columns
+            .iter()
+            .map(DirectColReader::from_col)
+            .collect(),
+    };
+    let sel = batch.sel.as_deref();
+    let mut matched = 0u64;
+    let mut last_phys = 0usize;
+
+    if !is_obj_out {
+        let Some(reader) = readers.first() else {
+            return Ok((0, None));
+        };
+        if regex_filters.len() == 1 {
+            let (views, bufs) = str_cols[0];
+            let (_, ref re, ref mut scratch) = regex_filters[0];
+            let finder = re.finder();
+            match sel {
+                None => {
+                    for (phys, sv) in views.iter().take(n).enumerate() {
+                        if re.is_match_with(finder.as_ref(), sv.as_bytes(bufs), scratch) {
+                            reader.write_row(phys, buf)?;
+                            buf.push(b'\n');
+                            matched += 1;
+                            last_phys = phys;
+                        }
+                    }
+                }
+                Some(s) => {
+                    for &p in s {
+                        let phys = p as usize;
+                        if re.is_match_with(finder.as_ref(), views[phys].as_bytes(bufs), scratch) {
+                            reader.write_row(phys, buf)?;
+                            buf.push(b'\n');
+                            matched += 1;
+                            last_phys = phys;
+                        }
+                    }
+                }
+            }
+        } else {
+            for r in 0..n {
+                let phys = sel.map_or(r, |s| s[r] as usize);
+                let mut ok = true;
+                for ((views, bufs), (_, re, scratch)) in
+                    str_cols.iter().zip(regex_filters.iter_mut())
+                {
+                    let finder = re.finder();
+                    if !re.is_match_with(finder.as_ref(), views[phys].as_bytes(bufs), scratch) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    reader.write_row(phys, buf)?;
+                    buf.push(b'\n');
+                    matched += 1;
+                    last_phys = phys;
+                }
+            }
+        }
+        return Ok((matched, (matched > 0).then(|| reader.is_truthy(last_phys))));
+    }
+
+    let ncols = readers.len();
+    for r in 0..n {
+        let phys = sel.map_or(r, |s| s[r] as usize);
+        let mut ok = true;
+        for ((views, bufs), (_, re, scratch)) in str_cols.iter().zip(regex_filters.iter_mut()) {
+            let finder = re.finder();
+            if !re.is_match_with(finder.as_ref(), views[phys].as_bytes(bufs), scratch) {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if ncols == 0 {
+            buf.extend_from_slice(b"{}\n");
+        } else if prefixes.len() == ncols {
+            for (p, reader) in prefixes.iter().zip(&readers) {
+                buf.extend_from_slice(p);
+                reader.write_row(phys, buf)?;
+            }
+            buf.extend_from_slice(b"}\n");
+        } else {
+            for (ci, reader) in readers.iter().enumerate() {
+                if let Some(p) = prefixes.get(ci) {
+                    buf.extend_from_slice(p);
+                } else {
+                    buf.push(if ci == 0 { b'{' } else { b',' });
+                    let fallback = alloc::format!("col_{ci}");
+                    write_json_escaped_str_fast(fallback.as_bytes(), buf);
+                    buf.push(b':');
+                }
+                reader.write_row(phys, buf)?;
+            }
+            buf.extend_from_slice(b"}\n");
+        }
+        matched += 1;
+    }
+    Ok((matched, (matched > 0).then_some(true)))
+}
+
 #[cfg(feature = "lang-jq")]
 fn format_batch_json_into(
     batch: &VectorBatch<'_>,
@@ -2314,7 +3042,19 @@ fn write_col_value_jq(col: &ColumnVector<'_>, phys: usize, out: &mut Vec<u8>) {
 }
 
 #[cfg(feature = "lang-jq")]
+const MAX_JQ_WRITE_DEPTH: usize = 512;
+
+#[cfg(feature = "lang-jq")]
 fn write_scalar_jq(val: &ScalarValue, out: &mut Vec<u8>) {
+    write_scalar_jq_depth(val, out, 0);
+}
+
+#[cfg(feature = "lang-jq")]
+fn write_scalar_jq_depth(val: &ScalarValue, out: &mut Vec<u8>, depth: usize) {
+    if depth >= MAX_JQ_WRITE_DEPTH {
+        out.extend_from_slice(b"null");
+        return;
+    }
     match val {
         ScalarValue::Null | ScalarValue::Absent => out.extend_from_slice(b"null"),
         ScalarValue::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
@@ -2349,7 +3089,7 @@ fn write_scalar_jq(val: &ScalarValue, out: &mut Vec<u8>) {
                 if i > 0 {
                     out.push(b',');
                 }
-                write_scalar_jq(item, out);
+                write_scalar_jq_depth(item, out, depth + 1);
             }
             out.push(b']');
         }
@@ -2361,7 +3101,7 @@ fn write_scalar_jq(val: &ScalarValue, out: &mut Vec<u8>) {
                 }
                 write_json_escaped_str_fast(k.as_bytes(), out);
                 out.push(b':');
-                write_scalar_jq(v, out);
+                write_scalar_jq_depth(v, out, depth + 1);
             }
             out.push(b'}');
         }
@@ -2369,11 +3109,93 @@ fn write_scalar_jq(val: &ScalarValue, out: &mut Vec<u8>) {
             if let Some((meta, val_bytes)) = crate::model::columnar::decode_variant_framed(raw)
                 && let Some(vref) = crate::model::columnar::VariantRef::decode(meta, val_bytes)
             {
-                let sc = vref.to_scalar(val_bytes, true);
-                write_scalar_jq(&sc, out);
+                write_variant_ref_jq(vref, out, depth + 1);
             } else {
                 out.extend_from_slice(b"null");
             }
+        }
+    }
+}
+
+#[cfg(feature = "lang-jq")]
+fn write_variant_ref_jq(
+    vref: crate::model::columnar::VariantRef<'_>,
+    out: &mut Vec<u8>,
+    depth: usize,
+) {
+    use crate::model::columnar::VariantRef;
+    if depth >= MAX_JQ_WRITE_DEPTH {
+        out.extend_from_slice(b"null");
+        return;
+    }
+    match vref {
+        VariantRef::Null => out.extend_from_slice(b"null"),
+        VariantRef::Bool(b) => out.extend_from_slice(if b { b"true" } else { b"false" }),
+        VariantRef::Int8(v) => write_i64_fast(i64::from(v), out),
+        VariantRef::Int16(v) => write_i64_fast(i64::from(v), out),
+        VariantRef::Int32(v) => write_i64_fast(i64::from(v), out),
+        VariantRef::Int64(v) => write_i64_fast(v, out),
+        VariantRef::Float64(f) => write_f64_jq(f, out),
+        VariantRef::Decimal4 { value, scale } => {
+            let mut s = String::new();
+            format_decimal128(i128::from(value), scale, &mut s);
+            out.extend_from_slice(s.as_bytes());
+        }
+        VariantRef::Decimal8 { value, scale } => {
+            let mut s = String::new();
+            format_decimal128(i128::from(value), scale, &mut s);
+            out.extend_from_slice(s.as_bytes());
+        }
+        VariantRef::Decimal16 { value, scale } => {
+            let mut s = String::new();
+            format_decimal128(value, scale, &mut s);
+            out.extend_from_slice(s.as_bytes());
+        }
+        VariantRef::Date32(d) => {
+            let mut s = String::new();
+            format_date32(d, &mut s);
+            write_json_escaped_str_fast(s.as_bytes(), out);
+        }
+        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
+            let mut s = String::new();
+            format_timestamp64(ticks, unit, tz_id, &mut s);
+            write_json_escaped_str_fast(s.as_bytes(), out);
+        }
+        VariantRef::Str(bytes) => write_json_escaped_str_fast(bytes, out),
+        VariantRef::Binary(bytes) => {
+            let mut s = String::new();
+            encode_base64_std(bytes, &mut s);
+            write_json_escaped_str_fast(s.as_bytes(), out);
+        }
+        VariantRef::Array(arr) => {
+            out.push(b'[');
+            for i in 0..arr.len() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                if let Some(elem) = arr.get(i) {
+                    write_variant_ref_jq(elem, out, depth + 1);
+                } else {
+                    out.extend_from_slice(b"null");
+                }
+            }
+            out.push(b']');
+        }
+        VariantRef::Object(obj) => {
+            out.push(b'{');
+            let mut wrote = false;
+            for i in 0..obj.len() {
+                if let Some((k, v)) = obj.get_at(i) {
+                    if wrote {
+                        out.push(b',');
+                    }
+                    wrote = true;
+                    write_json_escaped_str_fast(k, out);
+                    out.push(b':');
+                    write_variant_ref_jq(v, out, depth + 1);
+                }
+            }
+            out.push(b'}');
         }
     }
 }
@@ -2505,6 +3327,7 @@ fn batch_row_to_struct(b: &OwnedBatch, phys: usize, names: &[String]) -> ScalarV
         b.columns
             .iter()
             .enumerate()
+            .filter(|(_, c)| !c.is_absent(phys))
             .map(|(ci, c)| {
                 (
                     col_name(names, ci).into_boxed_str(),
@@ -2576,5 +3399,38 @@ fn outcome_to_result(
         exit_code,
         used_hybrid_prefix: used_hybrid,
         error,
+    }
+}
+
+#[cfg(all(test, feature = "lang-jq"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_scalar_jq_handles_nested_variant_without_recursion() {
+        let nested = ScalarValue::Struct(vec![
+            ("a".into(), ScalarValue::Int64(1)),
+            (
+                "n".into(),
+                ScalarValue::Struct(vec![("k".into(), ScalarValue::Int64(42))]),
+            ),
+            (
+                "arr".into(),
+                ScalarValue::List(vec![
+                    ScalarValue::Int64(1),
+                    ScalarValue::Utf8("two".into()),
+                    ScalarValue::Struct(vec![("x".into(), ScalarValue::Bool(true))]),
+                ]),
+            ),
+        ]);
+        let col = scalars_to_column(LogicalType::Variant, &[nested]).unwrap();
+        let variant_sc = col.slice_row_typed_scalar(0);
+        assert!(matches!(variant_sc, ScalarValue::Variant(_)));
+        let mut out = Vec::new();
+        write_scalar_jq(&variant_sc, &mut out);
+        let text = core::str::from_utf8(&out).unwrap();
+        assert!(text.contains("\"a\":1"), "{text}");
+        assert!(text.contains("\"n\":{\"k\":42}"), "{text}");
+        assert!(text.contains("\"arr\":[1,\"two\",{\"x\":true}]"), "{text}");
     }
 }

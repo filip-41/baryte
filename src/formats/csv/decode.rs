@@ -11,7 +11,7 @@ use crate::model::columnar::parse_num::{
     parse_bool, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, ColumnData, ColumnPredicate, DynamicFilter,
+    BATCH_SIZE, BudgetAccount, BufferBacking, CmpOp, ColumnData, ColumnPredicate, DynamicFilter,
     DynamicFilterSlot, LogicalType, PredicateOp, ScalarValue, ScanPredicate, SelectivityGate,
     StringView, TrackedBuf, ValidityBitmap, VectorBatch, eval_column_predicate,
 };
@@ -177,6 +177,295 @@ pub struct CsvWorkerState {
     pub(super) dyn_gates: Vec<SelectivityGate>,
 }
 
+#[derive(Debug, Clone)]
+enum FusedIntOp {
+    Cmp(CmpOp, i64),
+    Between {
+        lo: i64,
+        hi: i64,
+        lo_inc: bool,
+        hi_inc: bool,
+    },
+    InList(Vec<i64>),
+}
+
+impl FusedIntOp {
+    #[inline(always)]
+    fn matches(&self, v: i64) -> bool {
+        match self {
+            Self::Cmp(op, rhs) => op.matches(v.cmp(rhs)),
+            Self::Between {
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+            } => {
+                (if *lo_inc { v >= *lo } else { v > *lo })
+                    && (if *hi_inc { v <= *hi } else { v < *hi })
+            }
+            Self::InList(list) => list.contains(&v),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FusedF64Op {
+    Cmp(CmpOp, f64),
+    Between {
+        lo: f64,
+        hi: f64,
+        lo_inc: bool,
+        hi_inc: bool,
+    },
+    InList(Vec<f64>),
+}
+
+impl FusedF64Op {
+    #[inline(always)]
+    fn cmp_f64(lhs: f64, rhs: f64, op: CmpOp) -> bool {
+        lhs.partial_cmp(&rhs)
+            .map_or(op == CmpOp::Ne, |o| op.matches(o))
+    }
+
+    #[inline(always)]
+    fn matches(&self, v: f64) -> bool {
+        match self {
+            Self::Cmp(op, rhs) => Self::cmp_f64(v, *rhs, *op),
+            Self::Between {
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+            } => {
+                let lo_ok = Self::cmp_f64(v, *lo, if *lo_inc { CmpOp::Ge } else { CmpOp::Gt });
+                let hi_ok = Self::cmp_f64(v, *hi, if *hi_inc { CmpOp::Le } else { CmpOp::Lt });
+                lo_ok && hi_ok
+            }
+            Self::InList(list) => list.iter().any(|&rhs| Self::cmp_f64(v, rhs, CmpOp::Eq)),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FusedBytesOp {
+    Eq(Vec<u8>),
+    Cmp(CmpOp, Vec<u8>),
+    Between {
+        lo: Vec<u8>,
+        hi: Vec<u8>,
+        lo_inc: bool,
+        hi_inc: bool,
+    },
+    InList(Vec<Vec<u8>>),
+}
+
+impl FusedBytesOp {
+    #[inline(always)]
+    fn matches(&self, cell: &[u8]) -> bool {
+        match self {
+            Self::Eq(rhs) => cell.len() == rhs.len() && cell == rhs.as_slice(),
+            Self::Cmp(op, rhs) => op.matches(cell.cmp(rhs.as_slice())),
+            Self::Between {
+                lo,
+                hi,
+                lo_inc,
+                hi_inc,
+            } => {
+                let lo_ok = if *lo_inc {
+                    cell >= lo.as_slice()
+                } else {
+                    cell > lo.as_slice()
+                };
+                let hi_ok = if *hi_inc {
+                    cell <= hi.as_slice()
+                } else {
+                    cell < hi.as_slice()
+                };
+                lo_ok && hi_ok
+            }
+            Self::InList(list) => list.iter().any(|rhs| cell == rhs.as_slice()),
+        }
+    }
+}
+
+/// Pre-compiled per-stage fused raw-slice / parse-and-filter predicate plan.
+#[derive(Debug, Clone)]
+enum FusedStageFilter {
+    Int {
+        ops: Vec<FusedIntOp>,
+        /// Canonical ASCII decimal spelling for single-predicate `Eq(val)` fast bypass.
+        eq_ascii: Option<(Vec<u8>, i64)>,
+    },
+    Float(Vec<FusedF64Op>),
+    Bytes(Vec<FusedBytesOp>),
+}
+
+fn compile_fused_stage_filter(ty: &LogicalType, ops: &[PredicateOp]) -> Option<FusedStageFilter> {
+    if ops.is_empty() {
+        return None;
+    }
+    match ty {
+        LogicalType::Int64 | LogicalType::Int32 => {
+            let as_i64 = |s: &ScalarValue| match *s {
+                ScalarValue::Int64(v) => Some(v),
+                ScalarValue::Int32(v) => Some(i64::from(v)),
+                _ => None,
+            };
+            let mut compiled = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    PredicateOp::Cmp(c, s) => compiled.push(FusedIntOp::Cmp(*c, as_i64(s)?)),
+                    PredicateOp::Between {
+                        lo,
+                        hi,
+                        lo_inclusive,
+                        hi_inclusive,
+                    } => compiled.push(FusedIntOp::Between {
+                        lo: as_i64(lo)?,
+                        hi: as_i64(hi)?,
+                        lo_inc: *lo_inclusive,
+                        hi_inc: *hi_inclusive,
+                    }),
+                    PredicateOp::InList(list) if list.len() <= 32 => {
+                        let mut vals = Vec::with_capacity(list.len());
+                        for item in list {
+                            if item.is_null_or_absent() {
+                                continue;
+                            }
+                            vals.push(as_i64(item)?);
+                        }
+                        compiled.push(FusedIntOp::InList(vals));
+                    }
+                    _ => return None,
+                }
+            }
+            let eq_ascii = if compiled.len() == 1
+                && let FusedIntOp::Cmp(CmpOp::Eq, v) = compiled[0]
+            {
+                Some((alloc::format!("{v}").into_bytes(), v))
+            } else {
+                None
+            };
+            Some(FusedStageFilter::Int {
+                ops: compiled,
+                eq_ascii,
+            })
+        }
+        LogicalType::Date32 => {
+            let as_d32 = |s: &ScalarValue| match *s {
+                ScalarValue::Date32(v) => Some(i64::from(v)),
+                _ => None,
+            };
+            let mut compiled = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    PredicateOp::Cmp(c, s) => compiled.push(FusedIntOp::Cmp(*c, as_d32(s)?)),
+                    PredicateOp::Between {
+                        lo,
+                        hi,
+                        lo_inclusive,
+                        hi_inclusive,
+                    } => compiled.push(FusedIntOp::Between {
+                        lo: as_d32(lo)?,
+                        hi: as_d32(hi)?,
+                        lo_inc: *lo_inclusive,
+                        hi_inc: *hi_inclusive,
+                    }),
+                    PredicateOp::InList(list) if list.len() <= 32 => {
+                        let mut vals = Vec::with_capacity(list.len());
+                        for item in list {
+                            if item.is_null_or_absent() {
+                                continue;
+                            }
+                            vals.push(as_d32(item)?);
+                        }
+                        compiled.push(FusedIntOp::InList(vals));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(FusedStageFilter::Int {
+                ops: compiled,
+                eq_ascii: None,
+            })
+        }
+        LogicalType::Float64 => {
+            let as_f64 = |s: &ScalarValue| match *s {
+                ScalarValue::Float64(v) => Some(v),
+                ScalarValue::Int32(v) => Some(f64::from(v)),
+                _ => None,
+            };
+            let mut compiled = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    PredicateOp::Cmp(c, s) => compiled.push(FusedF64Op::Cmp(*c, as_f64(s)?)),
+                    PredicateOp::Between {
+                        lo,
+                        hi,
+                        lo_inclusive,
+                        hi_inclusive,
+                    } => compiled.push(FusedF64Op::Between {
+                        lo: as_f64(lo)?,
+                        hi: as_f64(hi)?,
+                        lo_inc: *lo_inclusive,
+                        hi_inc: *hi_inclusive,
+                    }),
+                    PredicateOp::InList(list) if list.len() <= 32 => {
+                        let mut vals = Vec::with_capacity(list.len());
+                        for item in list {
+                            if item.is_null_or_absent() {
+                                continue;
+                            }
+                            vals.push(as_f64(item)?);
+                        }
+                        compiled.push(FusedF64Op::InList(vals));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(FusedStageFilter::Float(compiled))
+        }
+        LogicalType::Utf8 | LogicalType::Binary => {
+            let as_bytes = |s: &ScalarValue| match s {
+                ScalarValue::Utf8(v) => Some(v.as_bytes().to_vec()),
+                ScalarValue::Binary(v) => Some(v.clone()),
+                _ => None,
+            };
+            let mut compiled = Vec::with_capacity(ops.len());
+            for op in ops {
+                match op {
+                    PredicateOp::Cmp(CmpOp::Eq, s) => compiled.push(FusedBytesOp::Eq(as_bytes(s)?)),
+                    PredicateOp::Cmp(c, s) => compiled.push(FusedBytesOp::Cmp(*c, as_bytes(s)?)),
+                    PredicateOp::Between {
+                        lo,
+                        hi,
+                        lo_inclusive,
+                        hi_inclusive,
+                    } => compiled.push(FusedBytesOp::Between {
+                        lo: as_bytes(lo)?,
+                        hi: as_bytes(hi)?,
+                        lo_inc: *lo_inclusive,
+                        hi_inc: *hi_inclusive,
+                    }),
+                    PredicateOp::InList(list) if list.len() <= 32 => {
+                        let mut vals = Vec::with_capacity(list.len());
+                        for item in list {
+                            if item.is_null_or_absent() {
+                                continue;
+                            }
+                            vals.push(as_bytes(item)?);
+                        }
+                        compiled.push(FusedBytesOp::InList(vals));
+                    }
+                    _ => return None,
+                }
+            }
+            Some(FusedStageFilter::Bytes(compiled))
+        }
+        _ => None,
+    }
+}
+
 /// Shared scan plan and SIMD row/batch decoder used by [`super::CsvSource`] and
 /// [`super::CsvReadAtSource`].
 pub(super) struct CsvScanPlan {
@@ -188,7 +477,7 @@ pub(super) struct CsvScanPlan {
     pub(super) schema_to_slot: Vec<u32>,
     pub(super) proj_to_slot: Vec<usize>,
     pub(super) num_needed: usize,
-    pub(super) pred_stages: Vec<(usize, Vec<PredicateOp>)>,
+    pred_stages: Vec<(usize, Vec<PredicateOp>, Option<FusedStageFilter>)>,
     pub(super) non_pred_proj_cols: Vec<usize>,
     pub(super) raw_prefilters: Vec<Arc<dyn CsvRawPrefilter>>,
     pub(super) str_slots: Vec<usize>,
@@ -253,7 +542,7 @@ impl CsvScanPlan {
             proj_to_slot.push(schema_to_slot[sc] as usize);
         }
 
-        let mut pred_stages: Vec<(usize, Vec<PredicateOp>)> = Vec::new();
+        let mut raw_stages: Vec<(usize, Vec<PredicateOp>)> = Vec::new();
         for pred in predicates {
             if pred.col >= proj_cols.len() {
                 return Err(CsvError::InvalidColumnIndex {
@@ -261,14 +550,21 @@ impl CsvScanPlan {
                     num_columns: proj_cols.len(),
                 });
             }
-            if let Some((_, ops)) = pred_stages.iter_mut().find(|(c, _)| *c == pred.col) {
+            if let Some((_, ops)) = raw_stages.iter_mut().find(|(c, _)| *c == pred.col) {
                 ops.push(pred.op);
             } else {
-                pred_stages.push((pred.col, vec![pred.op]));
+                raw_stages.push((pred.col, vec![pred.op]));
             }
         }
+        let pred_stages: Vec<(usize, Vec<PredicateOp>, Option<FusedStageFilter>)> = raw_stages
+            .into_iter()
+            .map(|(col, ops)| {
+                let fused = compile_fused_stage_filter(&proj_types[col], &ops);
+                (col, ops, fused)
+            })
+            .collect();
         let non_pred_proj_cols: Vec<usize> = (0..proj_cols.len())
-            .filter(|c| !pred_stages.iter().any(|(pc, _)| pc == c))
+            .filter(|c| !pred_stages.iter().any(|(pc, _, _)| pc == c))
             .collect();
         let mut str_slots = Vec::new();
         for (p_idx, ty) in proj_types.iter().enumerate() {
@@ -396,14 +692,18 @@ impl CsvScanPlan {
             return Ok(false);
         }
 
+        let proven_quote_free =
+            matches!(input, ChunkInput::Promotable { .. } | ChunkInput::Shared(_));
         while *cursor < end {
             out.clear_for_reuse();
             let (row_count, batch_start, batch_end) = {
                 let src = input.as_slice();
                 if has_quotes {
                     self.scan_batch_quoted(src, cursor, end, &mut state.spans)?
-                } else {
+                } else if proven_quote_free {
                     self.scan_batch_quote_free(src, cursor, end, &mut state.spans)?
+                } else {
+                    self.scan_batch_spec_quote_free(src, cursor, end, &mut state.spans)?
                 }
             };
             if row_count == 0 {
@@ -513,7 +813,37 @@ impl CsvScanPlan {
             } else {
                 let mut empty = false;
                 for stage_idx in 0..self.pred_stages.len() {
-                    let (pcol, ops) = &self.pred_stages[stage_idx];
+                    let (pcol, ops, fused) = &self.pred_stages[stage_idx];
+                    if let Some(fused_filter) = fused {
+                        let survived = self.parse_and_filter_fused(
+                            &col_src,
+                            ColParseCtx {
+                                proj_idx: *pcol,
+                                use_sel,
+                                out_rows: cur_rows,
+                                batch_start,
+                                batch_window_ok,
+                                chunk_valid_utf8,
+                            },
+                            fused_filter,
+                            state,
+                            out,
+                        )?;
+                        if survived == 0 {
+                            empty = true;
+                            break;
+                        }
+                        if use_sel {
+                            for (prev_col, _, _) in &self.pred_stages[..stage_idx] {
+                                out.columns[*prev_col].compact_by_sel(&state.sub_sel_a);
+                            }
+                            core::mem::swap(&mut state.sel_a, &mut state.sel_b);
+                        } else {
+                            use_sel = true;
+                        }
+                        cur_rows = survived;
+                        continue;
+                    }
                     parse_col!(*pcol, use_sel, cur_rows);
                     if !use_sel {
                         eval_stage_ops(
@@ -541,7 +871,7 @@ impl CsvScanPlan {
                             empty = true;
                             break;
                         }
-                        for (prev_col, _) in &self.pred_stages[..=stage_idx] {
+                        for (prev_col, _, _) in &self.pred_stages[..=stage_idx] {
                             out.columns[*prev_col].compact_by_sel(&state.sub_sel_a);
                         }
                         state.sel_b.clear();
@@ -787,6 +1117,351 @@ impl CsvScanPlan {
         }
     }
 
+    /// Single-pass fused raw-slice / parse-and-filter evaluation for a predicate stage.
+    ///
+    /// Evaluates `filter` directly in registers (or on raw byte slices for `Utf8`/`Binary`)
+    /// before materializing surviving values into `out.columns[ctx.proj_idx]`, eliminating
+    /// rejected-row writes, `eval_column_predicate` re-reads, and `compact_by_sel` copies.
+    ///
+    /// When `!ctx.use_sel`, writes surviving physical row indices into `state.sel_a`.
+    /// When `ctx.use_sel`, writes surviving compact indices into `state.sub_sel_a` and surviving
+    /// physical row indices into `state.sel_b`. Returns the surviving row count.
+    fn parse_and_filter_fused<'out>(
+        &self,
+        col_src: &ColSrc<'out, '_>,
+        ctx: ColParseCtx,
+        filter: &FusedStageFilter,
+        state: &mut CsvWorkerState,
+        out: &mut VectorBatch<'out>,
+    ) -> Result<usize, CsvError> {
+        let src = col_src.src;
+        let proj_idx = ctx.proj_idx;
+        let slot = self.proj_to_slot[proj_idx];
+        let schema_col = self.proj_cols[proj_idx];
+        let (num_needed, reject_errors, quote) =
+            (self.num_needed, self.opts.reject_errors, self.schema.quote);
+        let logical_type = &self.proj_types[proj_idx];
+        let col_vec = &mut out.columns[proj_idx];
+        col_vec.clear_for_reuse();
+        col_vec.set_arrow_validity(None);
+
+        if ctx.use_sel {
+            state.sub_sel_a.clear();
+            state.sel_b.clear();
+        } else {
+            state.sel_a.clear();
+        }
+
+        macro_rules! run_prim {
+            ($dst:expr, $ty:expr, $parse:expr, $pred:expr) => {
+                eval_fused_prim_loop(
+                    src,
+                    &state.spans,
+                    num_needed,
+                    slot,
+                    quote,
+                    reject_errors,
+                    schema_col,
+                    $ty,
+                    ctx.use_sel,
+                    ctx.out_rows,
+                    &mut state.sel_a,
+                    &mut state.sel_b,
+                    &mut state.sub_sel_a,
+                    &mut state.unescape_tmp,
+                    $dst,
+                    $parse,
+                    $pred,
+                )?
+            };
+        }
+
+        macro_rules! dispatch_int_ops {
+            ($dst:expr, $ty:expr, $parse:expr, $to_i64:expr, $ops:expr) => {
+                match $ops.as_slice() {
+                    [FusedIntOp::Cmp(CmpOp::Lt, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) < rhs);
+                    }
+                    [FusedIntOp::Cmp(CmpOp::Le, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) <= rhs);
+                    }
+                    [FusedIntOp::Cmp(CmpOp::Gt, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) > rhs);
+                    }
+                    [FusedIntOp::Cmp(CmpOp::Ge, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) >= rhs);
+                    }
+                    [FusedIntOp::Cmp(CmpOp::Eq, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) == rhs);
+                    }
+                    [FusedIntOp::Cmp(CmpOp::Ne, rhs)] => {
+                        let rhs = *rhs;
+                        run_prim!($dst, $ty, $parse, |v| $to_i64(v) != rhs);
+                    }
+                    [
+                        FusedIntOp::Between {
+                            lo,
+                            hi,
+                            lo_inc: true,
+                            hi_inc: true,
+                        },
+                    ] => {
+                        let (lo, hi) = (*lo, *hi);
+                        run_prim!($dst, $ty, $parse, |v| {
+                            let x = $to_i64(v);
+                            x >= lo && x <= hi
+                        });
+                    }
+                    [FusedIntOp::InList(list)] => {
+                        run_prim!($dst, $ty, $parse, |v| list.contains(&$to_i64(v)));
+                    }
+                    _ => {
+                        run_prim!($dst, $ty, $parse, |v| {
+                            let x = $to_i64(v);
+                            $ops.iter().all(|op| op.matches(x))
+                        });
+                    }
+                }
+            };
+        }
+
+        match (logical_type, filter) {
+            (LogicalType::Int64, FusedStageFilter::Int { ops, eq_ascii }) => {
+                let ColumnData::FlatI64(dst) = &mut col_vec.data else {
+                    unreachable!("Int64 column must use FlatI64");
+                };
+                if let Some((canon, target)) = eq_ascii.as_ref() {
+                    eval_fused_int_eq_ascii(
+                        src,
+                        &state.spans,
+                        num_needed,
+                        slot,
+                        quote,
+                        reject_errors,
+                        schema_col,
+                        LogicalType::Int64,
+                        ctx.use_sel,
+                        ctx.out_rows,
+                        &mut state.sel_a,
+                        &mut state.sel_b,
+                        &mut state.sub_sel_a,
+                        &mut state.unescape_tmp,
+                        dst,
+                        canon.as_slice(),
+                        *target,
+                        parse_i64_fast,
+                    )?;
+                } else {
+                    dispatch_int_ops!(dst, LogicalType::Int64, parse_i64_fast, |v: i64| v, ops);
+                }
+            }
+            (LogicalType::Int32, FusedStageFilter::Int { ops, eq_ascii }) => {
+                let ColumnData::FlatI32(dst) = &mut col_vec.data else {
+                    unreachable!("Int32 column must use FlatI32");
+                };
+                let parse_i32 = |b: &[u8]| parse_i64_fast(b).and_then(|n| i32::try_from(n).ok());
+                if let Some((canon, target)) = eq_ascii.as_ref()
+                    && let Ok(t32) = i32::try_from(*target)
+                {
+                    eval_fused_int_eq_ascii(
+                        src,
+                        &state.spans,
+                        num_needed,
+                        slot,
+                        quote,
+                        reject_errors,
+                        schema_col,
+                        LogicalType::Int32,
+                        ctx.use_sel,
+                        ctx.out_rows,
+                        &mut state.sel_a,
+                        &mut state.sel_b,
+                        &mut state.sub_sel_a,
+                        &mut state.unescape_tmp,
+                        dst,
+                        canon.as_slice(),
+                        t32,
+                        parse_i32,
+                    )?;
+                } else {
+                    dispatch_int_ops!(dst, LogicalType::Int32, parse_i32, i64::from, ops);
+                }
+            }
+            (LogicalType::Date32, FusedStageFilter::Int { ops, .. }) => {
+                let ColumnData::FlatI32(dst) = &mut col_vec.data else {
+                    unreachable!("Date32 column must use FlatI32");
+                };
+                dispatch_int_ops!(dst, LogicalType::Date32, parse_date32_ymd, i64::from, ops);
+            }
+            (LogicalType::Float64, FusedStageFilter::Float(ops)) => {
+                let ColumnData::FlatF64(dst) = &mut col_vec.data else {
+                    unreachable!("Float64 column must use FlatF64");
+                };
+                match ops.as_slice() {
+                    [FusedF64Op::Cmp(CmpOp::Gt, rhs)] if !rhs.is_nan() => {
+                        let rhs = *rhs;
+                        run_prim!(dst, LogicalType::Float64, parse_f64_fast, |v: f64| v > rhs);
+                    }
+                    [FusedF64Op::Cmp(CmpOp::Ge, rhs)] if !rhs.is_nan() => {
+                        let rhs = *rhs;
+                        run_prim!(dst, LogicalType::Float64, parse_f64_fast, |v: f64| v >= rhs);
+                    }
+                    [FusedF64Op::Cmp(CmpOp::Lt, rhs)] if !rhs.is_nan() => {
+                        let rhs = *rhs;
+                        run_prim!(dst, LogicalType::Float64, parse_f64_fast, |v: f64| v < rhs);
+                    }
+                    [FusedF64Op::Cmp(CmpOp::Le, rhs)] if !rhs.is_nan() => {
+                        let rhs = *rhs;
+                        run_prim!(dst, LogicalType::Float64, parse_f64_fast, |v: f64| v <= rhs);
+                    }
+                    _ => {
+                        run_prim!(dst, LogicalType::Float64, parse_f64_fast, |v: f64| {
+                            ops.iter().all(|op| op.matches(v))
+                        });
+                    }
+                }
+            }
+            (LogicalType::Utf8 | LogicalType::Binary, FusedStageFilter::Bytes(ops)) => {
+                let check_utf8 = matches!(logical_type, LogicalType::Utf8) && !ctx.chunk_valid_utf8;
+                let tier = self.tier.get();
+                let has_base_backing = col_src.borrow_src.is_some() || col_src.shared_arc.is_some();
+                state.col_unescape.clear();
+                let mut base_buf_idx: Option<u32> = None;
+                let mut owned_cells: Vec<(usize, u32, u32)> = Vec::new();
+                let mut extra_spans: Vec<(usize, usize, usize)> = Vec::new();
+                let ColumnData::StringView {
+                    views: dst,
+                    buffers,
+                } = &mut col_vec.data
+                else {
+                    unreachable!("Utf8/Binary column must use StringView");
+                };
+                let single_eq = match ops.as_slice() {
+                    [FusedBytesOp::Eq(target)] => Some(target.as_slice()),
+                    _ => None,
+                };
+                for out_i in 0..ctx.out_rows {
+                    let r = if ctx.use_sel {
+                        state.sel_a[out_i] as usize
+                    } else {
+                        out_i
+                    };
+                    let span = state.spans[r * num_needed + slot];
+                    if (span.flags & SPAN_MISSING) != 0
+                        || (span.len == 0 && (span.flags & SPAN_QUOTED) == 0)
+                    {
+                        continue;
+                    }
+                    let escaped = (span.flags & SPAN_HAS_DOUBLED_QUOTE) != 0;
+                    let cell: &[u8] = if span.len == 0 {
+                        &[]
+                    } else if escaped {
+                        let raw = &src[span.start..span.start + span.len as usize];
+                        unescape_doubled_quote(raw, quote, &mut state.unescape_tmp);
+                        &state.unescape_tmp
+                    } else {
+                        &src[span.start..span.start + span.len as usize]
+                    };
+                    let matched = match single_eq {
+                        Some(target) => cell.len() == target.len() && cell == target,
+                        None => ops.iter().all(|op| op.matches(cell)),
+                    };
+                    if !matched {
+                        if check_utf8 && reject_errors && !is_valid_utf8_cell(cell, tier) {
+                            return Err(CsvError::InvalidUtf8 { offset: span.start });
+                        }
+                        continue;
+                    }
+                    if check_utf8 && !is_valid_utf8_cell(cell, tier) {
+                        if reject_errors {
+                            return Err(CsvError::InvalidUtf8 { offset: span.start });
+                        }
+                        continue;
+                    }
+                    let dst_idx = dst.len();
+                    if cell.is_empty() {
+                        dst.push(StringView::EMPTY);
+                    } else if let Some(inline) = StringView::try_new_inline(cell) {
+                        dst.push(inline);
+                    } else if !escaped && has_base_backing {
+                        if ctx.batch_window_ok
+                            && let Some(bb) = col_src.base_buf.as_ref()
+                        {
+                            let bidx =
+                                *base_buf_idx.get_or_insert_with(|| buffers.push(bb.clone()));
+                            dst.push(StringView::new_outline(
+                                cell,
+                                bidx,
+                                (span.start - ctx.batch_start) as u32,
+                            ));
+                        } else {
+                            dst.push(StringView::EMPTY);
+                            extra_spans.push((dst_idx, span.start, span.len as usize));
+                        }
+                    } else {
+                        let off = state.col_unescape.len();
+                        if off + cell.len() > i32::MAX as usize {
+                            return Err(CsvError::ScalarTooLarge { offset: span.start });
+                        }
+                        state.col_unescape.extend_from_slice(cell);
+                        dst.push(StringView::EMPTY);
+                        owned_cells.push((dst_idx, off as u32, cell.len() as u32));
+                    }
+                    if ctx.use_sel {
+                        state.sub_sel_a.push(out_i as u32);
+                        state.sel_b.push(r as u32);
+                    } else {
+                        state.sel_a.push(r as u32);
+                    }
+                }
+                if !state.col_unescape.is_empty() {
+                    let owned = core::mem::take(&mut state.col_unescape);
+                    let bk = BufferBacking::from_vec_with_budget(owned, col_src.budget)
+                        .ok_or(CsvError::OutOfMemory)?;
+                    let bidx = buffers.push(bk);
+                    let slice = buffers.as_slice()[bidx as usize].as_slice();
+                    for (dst_idx, off, len) in owned_cells {
+                        dst[dst_idx] = StringView::new_outline(
+                            &slice[off as usize..(off + len) as usize],
+                            bidx,
+                            off,
+                        );
+                    }
+                }
+                for (dst_idx, start, len) in extra_spans {
+                    let (bk, slice) = if let Some(bsrc) = col_src.borrow_src {
+                        let s = &bsrc[start..start + len];
+                        (BufferBacking::Borrowed(s), s)
+                    } else {
+                        let arc = col_src.shared_arc.unwrap();
+                        (
+                            BufferBacking::Owned {
+                                buf: Arc::clone(arc),
+                                offset: start,
+                                len,
+                            },
+                            &arc.as_slice()[start..start + len],
+                        )
+                    };
+                    let bidx = buffers.push(bk);
+                    dst[dst_idx] = StringView::new_outline(slice, bidx, 0);
+                }
+            }
+            _ => unreachable!("compiled FusedStageFilter must match LogicalType"),
+        }
+
+        Ok(if ctx.use_sel {
+            state.sub_sel_a.len()
+        } else {
+            state.sel_a.len()
+        })
+    }
+
     fn parse_column_rows<'out>(
         &self,
         col_src: &ColSrc<'out, '_>,
@@ -1007,6 +1682,155 @@ impl CsvScanPlan {
         }
         Ok(())
     }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_fused_prim_loop<T: Copy>(
+    src: &[u8],
+    spans: &[FieldSpan],
+    num_needed: usize,
+    slot: usize,
+    quote: u8,
+    reject_errors: bool,
+    schema_col: usize,
+    expected: LogicalType,
+    use_sel: bool,
+    out_rows: usize,
+    sel_a: &mut Vec<u32>,
+    sel_b: &mut Vec<u32>,
+    sub_sel_a: &mut Vec<u32>,
+    unescape_tmp: &mut Vec<u8>,
+    dst: &mut Vec<T>,
+    parse_fn: impl Fn(&[u8]) -> Option<T>,
+    pred_fn: impl Fn(T) -> bool,
+) -> Result<(), CsvError> {
+    if !use_sel {
+        for r in 0..out_rows {
+            let span = spans[r * num_needed + slot];
+            if (span.flags & SPAN_MISSING) != 0 || span.len == 0 {
+                continue;
+            }
+            let bytes = span_bytes(src, span, quote, unescape_tmp);
+            match parse_fn(bytes) {
+                Some(v) => {
+                    if pred_fn(v) {
+                        dst.push(v);
+                        sel_a.push(r as u32);
+                    }
+                }
+                None if reject_errors => {
+                    return Err(CsvError::TypeParseError {
+                        offset: span.start,
+                        column: schema_col,
+                        expected,
+                    });
+                }
+                None => {}
+            }
+        }
+    } else {
+        for (out_i, &r_u32) in sel_a.iter().take(out_rows).enumerate() {
+            let span = spans[r_u32 as usize * num_needed + slot];
+            if (span.flags & SPAN_MISSING) != 0 || span.len == 0 {
+                continue;
+            }
+            let bytes = span_bytes(src, span, quote, unescape_tmp);
+            match parse_fn(bytes) {
+                Some(v) => {
+                    if pred_fn(v) {
+                        dst.push(v);
+                        sub_sel_a.push(out_i as u32);
+                        sel_b.push(r_u32);
+                    }
+                }
+                None if reject_errors => {
+                    return Err(CsvError::TypeParseError {
+                        offset: span.start,
+                        column: schema_col,
+                        expected,
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn eval_fused_int_eq_ascii<T: Copy + PartialEq>(
+    src: &[u8],
+    spans: &[FieldSpan],
+    num_needed: usize,
+    slot: usize,
+    quote: u8,
+    reject_errors: bool,
+    schema_col: usize,
+    expected: LogicalType,
+    use_sel: bool,
+    out_rows: usize,
+    sel_a: &mut Vec<u32>,
+    sel_b: &mut Vec<u32>,
+    sub_sel_a: &mut Vec<u32>,
+    unescape_tmp: &mut Vec<u8>,
+    dst: &mut Vec<T>,
+    canon: &[u8],
+    target: T,
+    parse_fn: impl Fn(&[u8]) -> Option<T>,
+) -> Result<(), CsvError> {
+    macro_rules! check_cell {
+        ($span:expr, $on_hit:expr) => {{
+            if ($span.flags & SPAN_MISSING) != 0 || $span.len == 0 {
+                continue;
+            }
+            let bytes = span_bytes(src, $span, quote, unescape_tmp);
+            if bytes == canon {
+                dst.push(target);
+                $on_hit;
+                continue;
+            }
+            if !reject_errors
+                && bytes[0] != b'+'
+                && bytes[0] != b'0'
+                && !(bytes[0] == b'-' && bytes.get(1) == Some(&b'0'))
+            {
+                continue;
+            }
+            match parse_fn(bytes) {
+                Some(v) => {
+                    if v == target {
+                        dst.push(v);
+                        $on_hit;
+                    }
+                }
+                None if reject_errors => {
+                    return Err(CsvError::TypeParseError {
+                        offset: $span.start,
+                        column: schema_col,
+                        expected,
+                    });
+                }
+                None => {}
+            }
+        }};
+    }
+    if !use_sel {
+        for r in 0..out_rows {
+            let span = spans[r * num_needed + slot];
+            check_cell!(span, sel_a.push(r as u32));
+        }
+    } else {
+        for (out_i, &r_u32) in sel_a.iter().take(out_rows).enumerate() {
+            let span = spans[r_u32 as usize * num_needed + slot];
+            check_cell!(span, {
+                sub_sel_a.push(out_i as u32);
+                sel_b.push(r_u32);
+            });
+        }
+    }
+    Ok(())
 }
 
 fn eval_stage_ops(

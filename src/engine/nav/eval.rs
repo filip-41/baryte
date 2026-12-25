@@ -10,12 +10,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::nav::{
-    HasScope, NavAxis, NavDialect, NavOp, NavPlan, NavPred, NavResultOrder, NodeTest,
+    HasScope, NavAxis, NavCmpOp, NavDialect, NavOp, NavPlan, NavPred, NavResultOrder, NodeTest,
+    XPathFunc,
 };
-use crate::model::{NodeKind, NodeRole};
+use crate::model::{NodeKind, NodeRole, hash_name16};
 
 use super::automata::{
-    MAX_BITPAR_STEPS, MAX_INTERVAL_STEPS, eval_bit_parallel_chain, eval_interval_descendant_chain,
+    BLOOM_CLASS, BLOOM_ID, BLOOM_TAG, MAX_BITPAR_STEPS, MAX_INTERVAL_STEPS, bloom_bit,
+    eval_ancestor_bloom_dfs, eval_bit_parallel_chain, eval_interval_descendant_chain,
     eval_relative_has_fold, eval_staircase_axis,
 };
 use super::index::{TapeBitSet, TapeIndex, decode_node_str, is_vns, push_normalized_key};
@@ -144,10 +146,13 @@ pub(crate) fn eval_plan_from(
         eval_json_ops(ctx, &mut nodes, None, &plan.ops)?;
         return Ok(nodes);
     }
-    if plan.order == NavResultOrder::DedupDocOrder
-        && let Some(fast) = try_automata_fast_path(ctx, start_nodes, plan)?
-    {
-        return Ok(fast);
+    if plan.order == NavResultOrder::DedupDocOrder {
+        if let Some(fast) = try_automata_fast_path(ctx, start_nodes, plan)? {
+            return Ok(fast);
+        }
+        if let Some(fast) = try_ancestor_bloom_fast_path(ctx, plan)? {
+            return Ok(fast);
+        }
     }
     eval_ops_from(ctx, start_nodes, &plan.ops, plan.dialect, plan.order)
 }
@@ -170,6 +175,161 @@ fn eval_ops_from(
     Ok(cur)
 }
 
+#[inline]
+fn pred_needs_attr(pred: &NavPred) -> bool {
+    match pred {
+        NavPred::Class(_) | NavPred::Id(_) | NavPred::AttrMatch { .. } => true,
+        NavPred::And(l, r) => pred_needs_attr(l) || pred_needs_attr(r),
+        _ => false,
+    }
+}
+
+fn pred_is_pos_free(pred: &NavPred) -> bool {
+    match pred {
+        NavPred::Bool(_)
+        | NavPred::String(_)
+        | NavPred::Null
+        | NavPred::AttrMatch { .. }
+        | NavPred::Query { .. }
+        | NavPred::RelativeHas { .. } => true,
+        NavPred::Not(e) => pred_is_pos_free(e),
+        NavPred::And(l, r) | NavPred::Or(l, r) => pred_is_pos_free(l) && pred_is_pos_free(r),
+        _ => false,
+    }
+}
+
+fn extract_anc_bloom(pred: &NavPred, in_anc: bool, m: &mut u64, f: &mut u8) {
+    match pred {
+        NavPred::Class(c) if in_anc => {
+            *m |= bloom_bit(hash_name16(c.as_bytes()), 0x5A3C);
+            *f |= BLOOM_CLASS;
+        }
+        NavPred::Id(id) if in_anc => {
+            *m |= bloom_bit(hash_name16(id.as_bytes()), 0xA5C3);
+            *f |= BLOOM_ID;
+        }
+        NavPred::And(l, r) => {
+            extract_anc_bloom(l, in_anc, m, f);
+            extract_anc_bloom(r, in_anc, m, f);
+        }
+        NavPred::Query { plan, .. } if !in_anc => {
+            let mut on_anc = false;
+            for op in &plan.ops {
+                let (ax, test, preds): (NavAxis, Option<&NodeTest>, &[NavPred]) = match op {
+                    NavOp::Step { axis, test } => (*axis, Some(test), &[]),
+                    NavOp::StepFiltered { axis, test, preds } => (*axis, Some(test), preds),
+                    NavOp::Filter(p) if on_anc => {
+                        (NavAxis::SelfNode, None, core::slice::from_ref(p))
+                    }
+                    _ => break,
+                };
+                if matches!(ax, NavAxis::Ancestor | NavAxis::Parent) {
+                    on_anc = true;
+                    if let Some(NodeTest::Element(nt)) = test
+                        && nt.hash16 != 0
+                    {
+                        *m |= bloom_bit(nt.hash16, 0);
+                        *f |= BLOOM_TAG;
+                    }
+                } else if ax != NavAxis::SelfNode {
+                    break;
+                }
+                if on_anc {
+                    for p in preds {
+                        extract_anc_bloom(p, true, m, f);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_ancestor_bloom_fast_path(
+    ctx: &mut EvalCtx<'_, '_>,
+    plan: &NavPlan,
+) -> Result<Option<Vec<u32>>, NavError> {
+    let [NavOp::Root, first, rest @ ..] = plan.ops.as_slice() else {
+        return Ok(None);
+    };
+    let (test, mut filters): (&NodeTest, Vec<&NavPred>) = match first {
+        NavOp::Step {
+            axis: NavAxis::Descendant,
+            test,
+        } if !rest.is_empty() => (test, Vec::new()),
+        NavOp::StepFiltered {
+            axis: NavAxis::Descendant,
+            test,
+            preds,
+        } if !preds.is_empty() => (test, preds.iter().collect()),
+        _ => return Ok(None),
+    };
+    let NodeTest::Element(nt) = test else {
+        return Ok(None);
+    };
+    for op in rest {
+        let NavOp::Filter(p) = op else {
+            return Ok(None);
+        };
+        filters.push(p);
+    }
+    let dialect = plan.dialect;
+    if dialect == NavDialect::XPath && !filters.iter().all(|p| pred_is_pos_free(p)) {
+        return Ok(None);
+    }
+    let (mut pos_m, mut flags, mut neg) = (0u64, 0u8, None);
+    for (fi, &f) in filters.iter().enumerate() {
+        let (mut m, mut fl) = (0u64, 0u8);
+        extract_anc_bloom(f, false, &mut m, &mut fl);
+        if m != 0 {
+            pos_m |= m;
+            flags |= fl;
+        } else if neg.is_none()
+            && let NavPred::Not(inner) = f
+        {
+            extract_anc_bloom(inner, false, &mut m, &mut fl);
+            if m != 0 {
+                neg = Some((fi, m));
+                flags |= fl;
+            }
+        }
+    }
+    let (req_mask, neg_idx) = match (pos_m, neg) {
+        (m, _) if m != 0 => (m, usize::MAX),
+        (_, Some((fi, m))) => (m, fi),
+        _ => return Ok(None),
+    };
+    let mut out = Vec::new();
+    eval_ancestor_bloom_dfs(
+        ctx,
+        nt.hash16,
+        req_mask,
+        flags,
+        |idx, u| matches_node_test(idx, u, NavAxis::Descendant, test),
+        |ctx, u, hit| {
+            if neg_idx == usize::MAX && !hit {
+                return Ok(false);
+            }
+            for (fi, &f) in filters.iter().enumerate() {
+                if fi == neg_idx && !hit {
+                    continue;
+                }
+                let ok = if dialect == NavDialect::Css {
+                    eval_css_pred_single(ctx, u, f)?
+                } else {
+                    eval_xpath_pred(ctx, u, 1, 1, f)?
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        },
+        &mut out,
+    )?;
+    Ok(Some(out))
+}
+
 fn try_automata_fast_path(
     ctx: &mut EvalCtx<'_, '_>,
     start_nodes: &[u32],
@@ -188,7 +348,10 @@ fn try_automata_fast_path(
     let dialect = plan.dialect;
     let mut axes: Vec<NavAxis> = Vec::with_capacity(ops.len());
     let mut tests: Vec<&NodeTest> = Vec::with_capacity(ops.len());
-    let mut step_preds: Vec<Vec<&NavPred>> = Vec::with_capacity(ops.len());
+    let mut step_hashes = [0u16; MAX_BITPAR_STEPS];
+    let mut needs_attr_mask = 0u64;
+    let mut preds_flat: Vec<&NavPred> = Vec::new();
+    let mut pred_ranges: Vec<(usize, usize)> = Vec::with_capacity(ops.len());
     let (mut all_desc, mut all_elem, mut has_preds) = (true, true, false);
     for op in ops {
         let (axis, test, preds): (NavAxis, &NodeTest, &[NavPred]) = match op {
@@ -196,7 +359,12 @@ fn try_automata_fast_path(
             NavOp::StepFiltered { axis, test, preds } => (*axis, test, preds.as_slice()),
             NavOp::Filter(pred) if !axes.is_empty() && is_inline_step_pred(pred, dialect) => {
                 has_preds = true;
-                step_preds.last_mut().unwrap().push(pred);
+                let s = axes.len() - 1;
+                if s < MAX_BITPAR_STEPS && pred_needs_attr(pred) {
+                    needs_attr_mask |= 1u64 << s;
+                }
+                preds_flat.push(pred);
+                pred_ranges.last_mut().unwrap().1 += 1;
                 continue;
             }
             _ => return Ok(None),
@@ -210,12 +378,23 @@ fn try_automata_fast_path(
         {
             return Ok(None);
         }
+        let s = axes.len();
+        if s < MAX_BITPAR_STEPS {
+            if let NodeTest::Element(nt) = test {
+                step_hashes[s] = nt.hash16;
+            }
+            if preds.iter().any(pred_needs_attr) {
+                needs_attr_mask |= 1u64 << s;
+            }
+        }
         all_desc &= axis == NavAxis::Descendant;
         all_elem &= matches!(test, NodeTest::Element(_));
         has_preds |= !preds.is_empty();
         axes.push(axis);
         tests.push(test);
-        step_preds.push(preds.iter().collect());
+        let p0 = preds_flat.len();
+        preds_flat.extend(preds.iter());
+        pred_ranges.push((p0, preds_flat.len()));
     }
     if axes.is_empty() || (axes.len() == 1 && !has_preds && !all_elem) {
         return Ok(None);
@@ -241,12 +420,15 @@ fn try_automata_fast_path(
             idx,
             root,
             &axes,
+            &step_hashes[..axes.len()],
+            needs_attr_mask,
             all_elem,
             &mut ctx.steps,
             ctx.max_steps,
             |s, u| {
+                let (p0, p1) = pred_ranges[s];
                 matches_node_test(idx, u, axes[s], tests[s])
-                    && step_preds[s]
+                    && preds_flat[p0..p1]
                         .iter()
                         .all(|&p| eval_inline_step_pred(idx, u, p, dialect, html_mode, quirks_mode))
             },
@@ -688,11 +870,129 @@ fn eval_step(
 }
 
 #[inline]
-fn is_pos_one(pred: &NavPred) -> bool {
-    match pred {
-        NavPred::Int(1) => true,
-        NavPred::Number(n) => *n == 1.0,
-        _ => false,
+fn reverse_pos_kind(pred: &NavPred) -> Option<bool> {
+    let is_fn = |p: &NavPred, f: XPathFunc| matches!(p, NavPred::XPathFunc(x, a) if *x == f && a.is_empty());
+    let is_one = |p: &NavPred| matches!(p, NavPred::Int(1) | NavPred::Number(1.0));
+    if is_one(pred) {
+        Some(false)
+    } else if is_fn(pred, XPathFunc::Last) {
+        Some(true)
+    } else if let NavPred::CmpXPath(NavCmpOp::Eq, l, r) = pred {
+        if (is_fn(l, XPathFunc::Position) && is_one(r))
+            || (is_fn(r, XPathFunc::Position) && is_one(l))
+        {
+            Some(false)
+        } else if (is_fn(l, XPathFunc::Position) && is_fn(r, XPathFunc::Last))
+            || (is_fn(r, XPathFunc::Position) && is_fn(l, XPathFunc::Last))
+        {
+            Some(true)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+fn eval_reverse_pos_fast(
+    ctx: &mut EvalCtx<'_, '_>,
+    h: u32,
+    axis: NavAxis,
+    test: &NodeTest,
+    want_last: bool,
+) -> Result<Option<u32>, NavError> {
+    let (idx, nodes) = (ctx.idx, ctx.idx.tape().nodes());
+    match (axis, want_last) {
+        (NavAxis::PrecedingSibling, false) => {
+            let mut walk = h;
+            while let Some(sib) = idx.prev_sibling(walk) {
+                ctx.charge_step()?;
+                if matches_node_test(idx, sib, axis, test) {
+                    return Ok(Some(sib));
+                }
+                walk = sib;
+            }
+            Ok(None)
+        }
+        (NavAxis::PrecedingSibling, true) => {
+            let Some(p) = (!is_vns(h) && h > 0 && !idx.is_attr(h))
+                .then(|| idx.parent_of(h))
+                .flatten()
+            else {
+                return Ok(None);
+            };
+            let first = idx.first_content(p);
+            let paired = matches!(nodes[p as usize].kind(), Some(NodeKind::Object))
+                || nodes[h as usize].kind() == Some(NodeKind::Pi);
+            let stop =
+                if paired && h > first && nodes[(h - 1) as usize].role() == Some(NodeRole::Key) {
+                    h - 1
+                } else {
+                    h
+                };
+            let mut cur = first;
+            while cur < stop {
+                ctx.charge_step()?;
+                let val = if nodes[cur as usize].role() == Some(NodeRole::Key)
+                    && (cur as usize + 1) < nodes.len()
+                {
+                    cur + 1
+                } else {
+                    cur
+                };
+                if matches_node_test(idx, val, axis, test) {
+                    return Ok(Some(val));
+                }
+                cur = idx.node_end(val);
+            }
+            Ok(None)
+        }
+        (NavAxis::Preceding, _) => {
+            let bound = idx.attr_or_vns_owner(h).unwrap_or(h);
+            let check = |cur: u32| {
+                let n = nodes[cur as usize];
+                idx.node_end(cur) <= bound
+                    && n.role() != Some(NodeRole::Key)
+                    && n.kind() != Some(NodeKind::Attr)
+                    && matches_node_test(idx, cur, axis, test)
+            };
+            if want_last {
+                for cur in 0..bound {
+                    ctx.charge_step()?;
+                    if check(cur) {
+                        return Ok(Some(cur));
+                    }
+                }
+            } else {
+                for cur in (0..bound).rev() {
+                    ctx.charge_step()?;
+                    if check(cur) {
+                        return Ok(Some(cur));
+                    }
+                }
+            }
+            Ok(None)
+        }
+        (NavAxis::Ancestor | NavAxis::AncestorOrSelf, _) => {
+            let mut cur = if axis == NavAxis::AncestorOrSelf {
+                Some(h)
+            } else {
+                idx.parent_of(h)
+            };
+            let mut hit = None;
+            while let Some(c) = cur {
+                ctx.charge_step()?;
+                if matches_node_test(idx, c, axis, test) {
+                    if !want_last {
+                        return Ok(Some(c));
+                    }
+                    hit = Some(c);
+                }
+                cur = idx.parent_of(c);
+            }
+            Ok(hit)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -704,20 +1004,18 @@ fn eval_xpath_step_filtered(
     preds: &[NavPred],
 ) -> Result<Vec<u32>, NavError> {
     let mut out = Vec::new();
-    let fast_prev_one = axis == NavAxis::PrecedingSibling && preds.first().is_some_and(is_pos_one);
+    let rev_pos = axis
+        .is_reverse()
+        .then(|| preds.first().and_then(reverse_pos_kind))
+        .flatten();
     for &h in cur {
-        let (mut nodes, pred_start) = if fast_prev_one {
-            let mut found = Vec::new();
-            let mut walk = h;
-            while let Some(sib) = ctx.idx.prev_sibling(walk) {
-                ctx.charge_step()?;
-                if matches_node_test(ctx.idx, sib, NavAxis::PrecedingSibling, test) {
-                    found.push(sib);
-                    break;
-                }
-                walk = sib;
-            }
-            (found, 1)
+        let (mut nodes, pred_start) = if let Some(want_last) = rev_pos {
+            (
+                eval_reverse_pos_fast(ctx, h, axis, test, want_last)?
+                    .into_iter()
+                    .collect(),
+                1,
+            )
         } else {
             let mut n = eval_step(
                 ctx,

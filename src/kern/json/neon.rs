@@ -754,7 +754,24 @@ impl JsonKernel for Arm64Neon {
                 );
             }
             let mut kl_err_acc = vdupq_n_u8(0);
-            let mut acc = ParChunkAcc::<BUILD>::new(chunk_len, init_esc_in);
+            let mut prev_odd_end = init_esc_in;
+            // Dual-candidate NEON state (`[cand0 (str_in=0), cand1 (str_in=1)]`).
+            let mut prev_in_str_v = vcombine_u64(vdup_n_u64(0), vdup_n_u64(!0u64));
+            let mut prev_in_scalar_v = vdupq_n_u64(0);
+            let mut all_scalar_and = vdup_n_u64(!0u64);
+            let mut node_cnt_u8 = vdupq_n_u8(0);
+            let mut node_cnt_u16 = vdupq_n_u16(0);
+            let mut node_cnt_u32 = vdupq_n_u32(0);
+            let mut first_q_blk = u32::MAX;
+            let mut first_q_mask = 0u64;
+            let mut last_q_blk = u32::MAX;
+            let mut last_q_mask = 0u64;
+            let mut starts_scalar_0 = false;
+            let mut any_bs_or_ctrl = false;
+            let mut cur_bs_word = 0u64;
+            #[cfg(all(target_feature = "aes", not(miri)))]
+            let all_ones_v = vdupq_n_u64(!0u64);
+
             let base_ptr = src.as_ptr().add(chunk_start);
             let full_blocks = chunk_len / 64;
             let mut pad_buf = [b' '; 64];
@@ -773,12 +790,15 @@ impl JsonKernel for Arm64Neon {
                 let c2 = cls16_neon!(v2, lo_lut, hi_lut, mask_0f);
                 let c3 = cls16_neon!(v3, lo_lut, hi_lut, mask_0f);
 
-                let (bs, qt) = pack2_neon(
+                let bs_qt = vreinterpretq_u64_u8(vpaddq_u8(
                     fold_tst4_neon!(c0, c1, c2, c3, v_bs, bits),
                     fold_tst4_neon!(c0, c1, c2, c3, v_qt, bits),
-                );
+                ));
+                let bs = vgetq_lane_u64::<0>(bs_qt);
+                let qt = vgetq_lane_u64::<1>(bs_qt);
+
                 // Signed `< 0x20` captures both `< 0x20` controls and `>= 0x80` high bytes;
-                // combine with `bs` in GPR (`special = ctl_or_hi | bs`) to save 8 NEON ops/block.
+                // keep `op`, `struct_all`, `ws`, and `struct_or_ws` inside NEON to avoid GPR bounces.
                 let f_ctl_hi = fold64_neon(
                     vcltq_s8(vreinterpretq_s8_u8(v0), v20_s),
                     vcltq_s8(vreinterpretq_s8_u8(v1), v20_s),
@@ -786,23 +806,38 @@ impl JsonKernel for Arm64Neon {
                     vcltq_s8(vreinterpretq_s8_u8(v3), v20_s),
                     bits,
                 );
-                let (op, st_other, ws, ctl_or_hi) = if BUILD {
-                    let (op, st_other) = pack2_neon(
+                let (op_v, st_all_v, ws_v, ws, ctl_or_hi) = if BUILD {
+                    let op_sto = vreinterpretq_u64_u8(vpaddq_u8(
                         fold_tst4_neon!(c0, c1, c2, c3, v_op, bits),
                         fold_tst4_neon!(c0, c1, c2, c3, v_st_other, bits),
-                    );
-                    let (ws, ctl_or_hi) =
-                        pack2_neon(fold_tst4_neon!(c0, c1, c2, c3, v_ws, bits), f_ctl_hi);
-                    (op, st_other, ws, ctl_or_hi)
+                    ));
+                    let ws_ctl = vreinterpretq_u64_u8(vpaddq_u8(
+                        fold_tst4_neon!(c0, c1, c2, c3, v_ws, bits),
+                        f_ctl_hi,
+                    ));
+                    let op_v = vdupq_laneq_u64::<0>(op_sto);
+                    let st_all_v = vorrq_u64(op_v, vdupq_laneq_u64::<1>(op_sto));
+                    (
+                        op_v,
+                        st_all_v,
+                        vdupq_laneq_u64::<0>(ws_ctl),
+                        vgetq_lane_u64::<0>(ws_ctl),
+                        vgetq_lane_u64::<1>(ws_ctl),
+                    )
                 } else {
-                    // `!BUILD` only needs merged `op | st_other` (0x3C), saving 1 fold64 + umov.
-                    let (st_all, ws) = pack2_neon(
+                    let st_ws = vreinterpretq_u64_u8(vpaddq_u8(
                         fold_tst4_neon!(c0, c1, c2, c3, v_st_all, bits),
                         fold_tst4_neon!(c0, c1, c2, c3, v_ws, bits),
-                    );
+                    ));
                     let s3 = vpadd_u8(vget_low_u8(f_ctl_hi), vget_high_u8(f_ctl_hi));
                     let ctl_or_hi = vget_lane_u64::<0>(vreinterpret_u64_u8(s3));
-                    (st_all, 0, ws, ctl_or_hi)
+                    (
+                        vdupq_n_u64(0),
+                        vdupq_laneq_u64::<0>(st_ws),
+                        vdupq_laneq_u64::<1>(st_ws),
+                        vgetq_lane_u64::<1>(st_ws),
+                        ctl_or_hi,
+                    )
                 };
                 let special = ctl_or_hi | bs;
 
@@ -841,21 +876,132 @@ impl JsonKernel for Arm64Neon {
                     let min_all = vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3));
                     vminvq_u8(min_all) < 0x20
                 };
+                let bit_in_word = b_idx & 63;
+                if has_bs_ctrl {
+                    any_bs_or_ctrl = true;
+                    cur_bs_word |= 1u64 << bit_in_word;
+                }
+                if bit_in_word == 63 {
+                    *out_bs_ctrl_bits.get_unchecked_mut(b_idx >> 6) = cur_bs_word;
+                    cur_bs_word = 0;
+                }
 
-                acc.push_block(
-                    b_idx,
-                    valid_len,
-                    is_partial,
-                    bs,
-                    qt,
-                    op,
-                    st_other,
-                    ws,
-                    special,
-                    has_bs_ctrl,
-                    prefix_xor,
-                    out_masks,
-                    out_bs_ctrl_bits,
+                // On backslash-free blocks (`bs == 0 && prev_odd_end == 0`), keep `q_unesc` in
+                // NEON and run fused in-SIMD `pmull2 + dup + eor + sshr` with zero GPR bounce
+                // (skipping `pmull2` entirely when `qt == 0` so quote-free blocks have 0-cycle carry).
+                let (q_v, m_str) = if (bs | prev_odd_end) == 0 {
+                    if qt != 0 {
+                        let blk_idx = b_idx as u32;
+                        if first_q_blk == u32::MAX {
+                            first_q_blk = blk_idx;
+                            first_q_mask = qt;
+                        }
+                        last_q_blk = blk_idx;
+                        last_q_mask = qt;
+                        #[cfg(all(target_feature = "aes", not(miri)))]
+                        let m_raw = {
+                            let prod: uint64x2_t;
+                            // SAFETY: `+aes` (PMULL2) is compile-time enabled in this `cfg` branch.
+                            core::arch::asm!(
+                                "pmull2 {out:v}.1q, {q:v}.2d, {ones:v}.2d",
+                                out = lateout(vreg) prod,
+                                q = in(vreg) bs_qt,
+                                ones = in(vreg) all_ones_v,
+                                options(pure, nomem, nostack, preserves_flags),
+                            );
+                            vdupq_laneq_u64::<0>(prod)
+                        };
+                        #[cfg(not(all(target_feature = "aes", not(miri))))]
+                        let m_raw = vdupq_n_u64(prefix_xor(qt));
+                        let m = veorq_u64(m_raw, prev_in_str_v);
+                        prev_in_str_v =
+                            vreinterpretq_u64_s64(vshrq_n_s64::<63>(vreinterpretq_s64_u64(m)));
+                        (vdupq_laneq_u64::<1>(bs_qt), m)
+                    } else {
+                        (vdupq_n_u64(0), prev_in_str_v)
+                    }
+                } else {
+                    let escaped = escaped_mask(bs, &mut prev_odd_end);
+                    let qu = qt & !escaped;
+                    if qu != 0 {
+                        let blk_idx = b_idx as u32;
+                        if first_q_blk == u32::MAX {
+                            first_q_blk = blk_idx;
+                            first_q_mask = qu;
+                        }
+                        last_q_blk = blk_idx;
+                        last_q_mask = qu;
+                        let m_raw = vdupq_n_u64(prefix_xor(qu));
+                        let m = veorq_u64(m_raw, prev_in_str_v);
+                        prev_in_str_v =
+                            vreinterpretq_u64_s64(vshrq_n_s64::<63>(vreinterpretq_s64_u64(m)));
+                        (vdupq_n_u64(qu), m)
+                    } else {
+                        (vdupq_n_u64(0), prev_in_str_v)
+                    }
+                };
+
+                // Dual-candidate (`[str_in = 0, str_in = 1]`) token & node bitmasks in NEON.
+                let struct_or_ws_v = vorrq_u64(st_all_v, ws_v);
+                let open_quotes = vandq_u64(q_v, m_str);
+                let outside =
+                    vreinterpretq_u64_u8(vmvnq_u8(vreinterpretq_u8_u64(vorrq_u64(m_str, q_v))));
+                let scalar_bytes = vbicq_u64(outside, struct_or_ws_v);
+                let scalar_starts = vbicq_u64(
+                    scalar_bytes,
+                    vorrq_u64(vshlq_n_u64::<1>(scalar_bytes), prev_in_scalar_v),
+                );
+                prev_in_scalar_v = vshrq_n_u64::<63>(scalar_bytes);
+                let tok01 = vreinterpretq_u64_u8(or3_disjoint(
+                    vreinterpretq_u8_u64(open_quotes),
+                    vreinterpretq_u8_u64(vandq_u64(st_all_v, outside)),
+                    vreinterpretq_u8_u64(scalar_starts),
+                ));
+
+                if b_idx == 0 {
+                    starts_scalar_0 = (vgetq_lane_u64::<0>(scalar_bytes) & 1) != 0;
+                }
+                if is_partial {
+                    let inv_valid = if valid_len == 64 {
+                        0u64
+                    } else {
+                        !((1u64 << valid_len) - 1)
+                    };
+                    all_scalar_and = vand_u64(
+                        all_scalar_and,
+                        vorr_u64(vget_low_u64(scalar_bytes), vdup_n_u64(inv_valid)),
+                    );
+                } else {
+                    all_scalar_and = vand_u64(all_scalar_and, vget_low_u64(scalar_bytes));
+                }
+
+                if BUILD {
+                    let nodes01 = vreinterpretq_u64_u8(or3_disjoint(
+                        vreinterpretq_u8_u64(open_quotes),
+                        vreinterpretq_u8_u64(vandq_u64(op_v, outside)),
+                        vreinterpretq_u8_u64(scalar_starts),
+                    ));
+                    node_cnt_u8 = vaddq_u8(node_cnt_u8, vcntq_u8(vreinterpretq_u8_u64(nodes01)));
+                    if (b_idx & 15) == 15 {
+                        node_cnt_u16 = vpadalq_u8(node_cnt_u16, node_cnt_u8);
+                        node_cnt_u8 = vdupq_n_u8(0);
+                        if (b_idx & 255) == 255 {
+                            node_cnt_u32 = vpadalq_u16(node_cnt_u32, node_cnt_u16);
+                            node_cnt_u16 = vdupq_n_u16(0);
+                        }
+                    }
+                }
+
+                // Store 32-byte aligned `BlockMasks { q_unesc, tok0, tok1, special }` directly
+                // from NEON registers without moving `tok0`/`tok1` through GPRs.
+                let dst = out_masks
+                    .get_unchecked_mut(b_idx)
+                    .as_mut_ptr()
+                    .cast::<u64>();
+                vst1q_u64(dst, vcombine_u64(vget_low_u64(q_v), vget_low_u64(tok01)));
+                vst1q_u64(
+                    dst.add(2),
+                    vcombine_u64(vget_high_u64(tok01), vdup_n_u64(special)),
                 );
             }
 
@@ -863,13 +1009,36 @@ impl JsonKernel for Arm64Neon {
                 let lim = vld1q_u8(KL_OPEN_LIMIT.as_ptr());
                 kl_err_acc = vorrq_u8(kl_err_acc, vqsubq_u8(kl_prev, lim));
             }
-            acc.finish(
+            let (nodes_if_str0, nodes_if_str1) = if BUILD {
+                node_cnt_u16 = vpadalq_u8(node_cnt_u16, node_cnt_u8);
+                node_cnt_u32 = vpadalq_u16(node_cnt_u32, node_cnt_u16);
+                (
+                    vgetq_lane_u32::<0>(node_cnt_u32) + vgetq_lane_u32::<1>(node_cnt_u32),
+                    vgetq_lane_u32::<2>(node_cnt_u32) + vgetq_lane_u32::<3>(node_cnt_u32),
+                )
+            } else {
+                (0, 0)
+            };
+            ParChunkAcc::<BUILD>::finish_raw(
                 src,
                 chunk_start,
                 chunk_end,
                 num_blocks,
                 vmaxvq_u8(kl_err_acc) != 0,
                 out_bs_ctrl_bits,
+                cur_bs_word,
+                vgetq_lane_u64::<0>(prev_in_str_v),
+                vgetq_lane_u64::<0>(prev_in_scalar_v),
+                vgetq_lane_u64::<1>(prev_in_scalar_v),
+                nodes_if_str0,
+                nodes_if_str1,
+                first_q_blk,
+                first_q_mask,
+                last_q_blk,
+                last_q_mask,
+                starts_scalar_0,
+                chunk_len > 0 && vget_lane_u64::<0>(all_scalar_and) == !0u64,
+                any_bs_or_ctrl,
             )
         }
     }

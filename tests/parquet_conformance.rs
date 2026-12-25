@@ -3413,3 +3413,410 @@ fn parquet_v2_rle_bool_decimals_oob_proj_all_null_delta1_and_legacy_ts() {
         );
     }
 }
+
+fn make_plain_v1_page_hdr(uncomp: i32, comp: i32, num_values: i32) -> Vec<u8> {
+    let mut ph = ThriftWriter::new();
+    let mut l = 0i16;
+    ph.field_i32(&mut l, 1, 0); // DATA_PAGE
+    ph.field_i32(&mut l, 2, uncomp);
+    ph.field_i32(&mut l, 3, comp);
+    ph.field(&mut l, 5, 12); // DataPageHeader
+    {
+        let mut dl = 0i16;
+        ph.field_i32(&mut dl, 1, num_values);
+        ph.field_i32(&mut dl, 2, 0); // PLAIN
+        ph.field_i32(&mut dl, 3, 3); // RLE def
+        ph.field_i32(&mut dl, 4, 3); // RLE rep
+        ph.stop();
+    }
+    ph.stop();
+    ph.0
+}
+
+#[test]
+fn float_double_nan_zone_map_never_falsely_prunes_row_group() {
+    // Build a real DOUBLE Parquet file with values [1.0, NaN, 5.0] and spec-compliant Parquet
+    // statistics that omit NaN from min_value/max_value (min = 1.0, max = 5.0, null_count = 0).
+    let mut file = Vec::from(&b"PAR1"[..]);
+    let data_off = file.len() as i64;
+    let mut payload = Vec::with_capacity(24);
+    for v in [1.0f64, f64::NAN, 5.0f64] {
+        payload.extend_from_slice(&v.to_le_bytes());
+    }
+    let hdr = make_plain_v1_page_hdr(payload.len() as i32, payload.len() as i32, 3);
+    file.extend_from_slice(&hdr);
+    file.extend_from_slice(&payload);
+    let total_bytes = file.len() as i64 - data_off;
+
+    let min_b = 1.0f64.to_le_bytes();
+    let max_b = 5.0f64.to_le_bytes();
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 5); // DOUBLE
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"x");
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, 3);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, data_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 5); // DOUBLE
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.extend_from_slice(b"x");
+                fm.field_i32(&mut ml, 4, 0); // UNCOMPRESSED
+                fm.field_i64(&mut ml, 5, 3);
+                fm.field_i64(&mut ml, 6, total_bytes);
+                fm.field_i64(&mut ml, 7, total_bytes);
+                fm.field_i64(&mut ml, 9, data_off);
+                fm.field(&mut ml, 12, 12);
+                {
+                    let mut stl = 0i16;
+                    fm.field_i64(&mut stl, 3, 0);
+                    fm.field_bytes(&mut stl, 5, &max_b);
+                    fm.field_bytes(&mut stl, 6, &min_b);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total_bytes);
+        fm.field_i64(&mut rgl, 3, 3);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&flen.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
+
+    // `!= 1.0`, `> 5.0`, `>= 10.0`, and `= NaN` MUST NOT prune the row group!
+    for op in [
+        PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(1.0)),
+        PredicateOp::Cmp(CmpOp::Gt, ScalarValue::Float64(5.0)),
+        PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Float64(10.0)),
+        PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(f64::NAN)),
+    ] {
+        let src = ParquetSource::new(
+            Arc::clone(&reader),
+            None,
+            vec![ScanPredicate {
+                col: 0,
+                op: op.clone(),
+            }],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            src.stats().row_groups_pruned,
+            0,
+            "op={op:?} must not prune DOUBLE RG that may contain NaN"
+        );
+    }
+
+    // `!= 1.0` end-to-end returns both `NaN` and `5.0` (exact IEEE-754 + SQL parity).
+    let ne_batches = read_parquet_batches(
+        Arc::clone(&reader),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Float64(1.0)),
+        }],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let ne_rows = collect_rows(&ne_batches);
+    assert_eq!(ne_rows.len(), 2);
+    assert!(matches!(ne_rows[0][0], ScalarValue::Float64(v) if v.is_nan()));
+    assert_eq!(ne_rows[1][0], ScalarValue::Float64(5.0));
+
+    // Finite out-of-range equality `= 99.0` CAN safely prune `[1.0, 5.0]`.
+    let eq_src = ParquetSource::new(
+        Arc::clone(&reader),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Float64(99.0)),
+        }],
+        None,
+    )
+    .unwrap();
+    assert_eq!(eq_src.stats().row_groups_pruned, 1);
+}
+
+#[test]
+fn parquet_algebraic_sbbf_prunes_eq_inlist_and_dynamic_filter_without_reading_pages() {
+    // Helper: XXH64(seed = 0) + SBBF block insertion per Apache Parquet BloomFilter spec.
+    fn xxh64(input: &[u8]) -> u64 {
+        const P1: u64 = 0x9E37_79B1_85EB_CA87;
+        const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+        const P3: u64 = 0x1656_67B1_9E37_79F9;
+        const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+        const P5: u64 = 0x27D4_EB2F_1656_67C5;
+        let round = |acc: u64, lane: u64| {
+            acc.wrapping_add(lane.wrapping_mul(P2))
+                .rotate_left(31)
+                .wrapping_mul(P1)
+        };
+        let mut h = P5.wrapping_add(input.len() as u64);
+        let mut pos = 0usize;
+        while pos + 8 <= input.len() {
+            let k1 = round(
+                0,
+                u64::from_le_bytes(input[pos..pos + 8].try_into().unwrap()),
+            );
+            h = (h ^ k1).rotate_left(27).wrapping_mul(P1).wrapping_add(P4);
+            pos += 8;
+        }
+        while pos < input.len() {
+            h = (h ^ u64::from(input[pos]).wrapping_mul(P5))
+                .rotate_left(11)
+                .wrapping_mul(P1);
+            pos += 1;
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(P2);
+        h ^= h >> 29;
+        h = h.wrapping_mul(P3);
+        h ^ (h >> 32)
+    }
+
+    const SALT: [u32; 8] = [
+        0x47b6_137b,
+        0x4497_4d91,
+        0x8824_ad5b,
+        0xa2b7_289d,
+        0x7054_95c7,
+        0x2df1_424b,
+        0x9efc_4947,
+        0x5c6b_fb31,
+    ];
+    let build_sbbf_parquet = |values: &[i64], corrupt_page_for_prune_proof: bool| -> Vec<u8> {
+        let mut file = Vec::from(&b"PAR1"[..]);
+        let data_off = file.len() as i64;
+        let mut payload = Vec::new();
+        for &v in values {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        if corrupt_page_for_prune_proof {
+            // Invalid Thrift PageHeader: if SBBF failed to prune, opening the page would fail!
+            file.extend_from_slice(&[0xFF; 32]);
+        } else {
+            let hdr = make_plain_v1_page_hdr(
+                payload.len() as i32,
+                payload.len() as i32,
+                values.len() as i32,
+            );
+            file.extend_from_slice(&hdr);
+            file.extend_from_slice(&payload);
+        }
+        let total_bytes = file.len() as i64 - data_off;
+
+        // Write 1024-byte (32-block) Parquet SBBF with Thrift BloomFilterHeader.
+        let bloom_off = file.len() as i64;
+        let mut bh = ThriftWriter::new();
+        let mut bl = 0i16;
+        bh.field_i32(&mut bl, 1, 1024); // numBytes = 1024
+        for fid in [2i16, 3, 4] {
+            bh.field(&mut bl, fid, 12); // union { 1: struct {} }
+            let mut ul = 0i16;
+            bh.field(&mut ul, 1, 12);
+            bh.stop();
+            bh.stop();
+        }
+        bh.stop();
+        let mut bitset = vec![0u8; 1024];
+        for &v in values {
+            let h = xxh64(&v.to_le_bytes());
+            let blk = ((((h >> 32) * 32) >> 32) as usize) * 32;
+            let key = h as u32;
+            for (i, &s) in SALT.iter().enumerate() {
+                let mut w =
+                    u32::from_le_bytes(bitset[blk + i * 4..blk + i * 4 + 4].try_into().unwrap());
+                w |= 1u32 << (key.wrapping_mul(s) >> 27);
+                bitset[blk + i * 4..blk + i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+            }
+        }
+        file.extend_from_slice(&bh.0);
+        file.extend_from_slice(&bitset);
+        let bloom_len = (file.len() as i64 - bloom_off) as i32;
+
+        // Footer with wide stats [0, 1_000_000] (so zone-map alone CANNOT prune 500_000!)
+        let mut fm = ThriftWriter::new();
+        let mut fl = 0i16;
+        fm.field_i32(&mut fl, 1, 2);
+        fm.field(&mut fl, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, 2); // INT64
+            fm.field_i32(&mut sl, 3, 0); // REQUIRED
+            fm.field_bytes(&mut sl, 4, b"id");
+            fm.stop();
+        }
+        fm.field_i64(&mut fl, 3, values.len() as i64);
+        fm.field(&mut fl, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, data_off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, 2); // INT64
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(0);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(2);
+                    fm.0.extend_from_slice(b"id");
+                    fm.field_i32(&mut ml, 4, 0); // UNCOMPRESSED
+                    fm.field_i64(&mut ml, 5, values.len() as i64);
+                    fm.field_i64(&mut ml, 6, total_bytes);
+                    fm.field_i64(&mut ml, 7, total_bytes);
+                    fm.field_i64(&mut ml, 9, data_off);
+                    fm.field(&mut ml, 12, 12);
+                    {
+                        let mut stl = 0i16;
+                        fm.field_i64(&mut stl, 3, 0);
+                        fm.field_bytes(&mut stl, 5, &1_000_000i64.to_le_bytes());
+                        fm.field_bytes(&mut stl, 6, &0i64.to_le_bytes());
+                        fm.stop();
+                    }
+                    fm.field_i64(&mut ml, 14, bloom_off);
+                    fm.field_i32(&mut ml, 15, bloom_len);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total_bytes);
+            fm.field_i64(&mut rgl, 3, values.len() as i64);
+            fm.stop();
+        }
+        fm.stop();
+        let flen = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    };
+
+    let vals = [10i64, 42, 999_999];
+    // 1. Valid page: present key matches cleanly; absent key returns 0 rows.
+    let valid_reader: Arc<dyn ReadAt> =
+        Arc::new(OwnedReadAt::from_vec(build_sbbf_parquet(&vals, false)));
+    let hit = read_parquet_batches(
+        Arc::clone(&valid_reader),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(42)),
+        }],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(collect_rows(&hit), vec![vec![ScalarValue::Int64(42)]]);
+
+    // 2. Corrupt page proof: absent `Eq`, `InList`, and `DynamicFilter` MUST prune via SBBF
+    //    WITHOUT ever reading or decoding the page!
+    let proof_reader: Arc<dyn ReadAt> =
+        Arc::new(OwnedReadAt::from_vec(build_sbbf_parquet(&vals, true)));
+    let miss_eq = read_parquet_batches(
+        Arc::clone(&proof_reader),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(500_000)),
+        }],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert!(collect_rows(&miss_eq).is_empty());
+
+    let miss_in = read_parquet_batches(
+        Arc::clone(&proof_reader),
+        None,
+        vec![ScanPredicate {
+            col: 0,
+            op: PredicateOp::InList(vec![
+                ScalarValue::Int64(123_456),
+                ScalarValue::Int64(654_321),
+            ]),
+        }],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert!(collect_rows(&miss_in).is_empty());
+
+    let slot = Arc::new(DynamicFilterSlot::new());
+    let df = DynamicFilter::build_from_i64(
+        0,
+        vec![500_001, 500_002],
+        0x1234,
+        DynamicFilterConfig::default(),
+        None,
+    );
+    slot.publish_filters(vec![Arc::new(df)]);
+    let pq_df = ParquetSource::with_options(
+        Arc::clone(&proof_reader),
+        ParquetReadOptions {
+            dynamic_filter: Some(slot),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut ws = pq_df.new_worker_state();
+    let mut batch = VectorBatch::new_with_schema(&pq_df.logical_schema(), BATCH_SIZE);
+    let mut out_rows = 0usize;
+    while let Some(mut m) = pq_df.claim_morsel() {
+        while pq_df.next_batch(&mut m, &mut ws, &mut batch).unwrap() {
+            out_rows += batch.len();
+        }
+    }
+    assert_eq!(
+        out_rows, 0,
+        "Tier-1 DynamicFilter must prune via Parquet SBBF"
+    );
+}

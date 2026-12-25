@@ -156,6 +156,7 @@ pub struct ProjectionPlan {
     schema: Vec<LogicalType>,
     all_leaves_mask: u64,
     use_inline_mask: bool,
+    relaxed_early_stop: bool,
     /// Duplicate-key policy (`First` or `Last`).
     pub dups: Duplicates,
     /// Numeric drift widening policy (`Sql3vl` or `StrictExact`).
@@ -298,9 +299,30 @@ impl ProjectionPlan {
             nodes,
             leaf_specs,
             use_inline_mask,
+            relaxed_early_stop: false,
             dups,
             drift_mode,
         })
+    }
+
+    /// Enables or disables opt-in relaxed early line-stop for projected NDJSON scanning.
+    ///
+    /// Defaults to `false` (strict RFC 8259 validation of every byte in each record). When set
+    /// to `true` alongside [`Duplicates::First`], [`ColumnarProjectSink`] emits
+    /// [`SinkAction::Stop`] as soon as every demanded leaf in the record has been observed so the
+    /// parser stops immediately without structurally scanning the unused record tail.
+    #[inline]
+    #[must_use]
+    pub const fn with_relaxed_early_stop(mut self, enabled: bool) -> Self {
+        self.relaxed_early_stop = enabled;
+        self
+    }
+
+    /// Returns whether opt-in relaxed early line-stop is enabled on this plan.
+    #[inline]
+    #[must_use]
+    pub const fn relaxed_early_stop(&self) -> bool {
+        self.relaxed_early_stop
     }
 
     #[inline(always)]
@@ -675,6 +697,7 @@ pub struct ColumnarProjectSink<'a, 'src, 'rec> {
     chunk_buf: Option<&'a BufferBacking<'src>>,
     parse_base_off: u32,
     row_idx: usize,
+    relaxed_early_stop: bool,
 }
 
 impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
@@ -713,7 +736,25 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
             chunk_buf,
             parse_base_off,
             row_idx,
+            relaxed_early_stop: plan.relaxed_early_stop,
         }
+    }
+
+    /// Overrides opt-in relaxed early line-stop for this record sink (defaults to
+    /// [`ProjectionPlan::relaxed_early_stop`], which is `false` for strict RFC 8259 parsing).
+    #[inline]
+    #[must_use]
+    pub const fn with_relaxed_early_stop(mut self, enabled: bool) -> Self {
+        self.relaxed_early_stop = enabled;
+        self
+    }
+
+    #[inline(always)]
+    fn can_stop_early(&self, regs: &ProjectRegs) -> bool {
+        self.relaxed_early_stop
+            && self.plan.dups == Duplicates::First
+            && !self.plan.leaf_specs.is_empty()
+            && self.all_node_leaves_seen(regs, 0)
     }
 
     #[inline(always)]
@@ -1022,6 +1063,7 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
                         self.state.invalidate_pending(slot as usize);
                         set_col_null(&mut self.batch.columns[slot as usize], r);
                     }
+                    return (regs, self.after_leaf_action(&regs));
                 } else {
                     bit_set(&mut self.state.bad_type_nodes, child);
                 }
@@ -1132,11 +1174,15 @@ impl<'a, 'src, 'rec> ColumnarProjectSink<'a, 'src, 'rec> {
 
     #[inline(always)]
     fn after_leaf_action(&self, regs: &ProjectRegs) -> SinkAction {
-        if self.plan.dups == Duplicates::First && self.all_node_leaves_seen(regs, regs.cur_node) {
-            SinkAction::SkipRestOfContainer
-        } else {
-            SinkAction::Continue
+        if self.plan.dups == Duplicates::First {
+            if self.can_stop_early(regs) {
+                return SinkAction::Stop;
+            }
+            if self.all_node_leaves_seen(regs, regs.cur_node) {
+                return SinkAction::SkipRestOfContainer;
+            }
         }
+        SinkAction::Continue
     }
 
     #[inline]
@@ -1510,7 +1556,11 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         self.mark_leaf_seen(&mut regs, target);
         self.state.invalidate_pending(slot);
         self.mark_bad_leaf(target);
-        (regs, SinkAction::SkipSubtree)
+        if self.can_stop_early(&regs) {
+            (regs, SinkAction::Stop)
+        } else {
+            (regs, SinkAction::SkipSubtree)
+        }
     }
 
     #[inline(always)]
@@ -1533,8 +1583,13 @@ impl DemandSink for ColumnarProjectSink<'_, '_, '_> {
         if regs.depth >= 1 {
             let parent = self.plan.nodes[regs.cur_node as usize].parent;
             regs.cur_node = parent;
-            if self.plan.dups == Duplicates::First && self.all_node_leaves_seen(&regs, parent) {
-                return (regs, SinkAction::SkipRestOfContainer);
+            if self.plan.dups == Duplicates::First {
+                if self.can_stop_early(&regs) {
+                    return (regs, SinkAction::Stop);
+                }
+                if self.all_node_leaves_seen(&regs, parent) {
+                    return (regs, SinkAction::SkipRestOfContainer);
+                }
             }
         }
         (regs, SinkAction::Continue)
@@ -1807,5 +1862,57 @@ mod tests {
         for r in 0..5 {
             assert!(batch.is_outlier(r), "row {r} must be flagged as outlier");
         }
+    }
+
+    #[test]
+    fn relaxed_early_stop_emits_stop_only_when_opted_in_with_duplicates_first() {
+        let paths = [(&["a"][..], ColSpec::Int64), (&["b"][..], ColSpec::Int64)];
+        let strict_first = ProjectionPlan::compile_with_seed(
+            &paths,
+            Duplicates::First,
+            NumericDriftMode::Sql3vl,
+            1,
+        )
+        .unwrap();
+        assert!(!strict_first.relaxed_early_stop());
+        let relaxed_first = strict_first.clone().with_relaxed_early_stop(true);
+        assert!(relaxed_first.relaxed_early_stop());
+        let relaxed_last = ProjectionPlan::compile_with_seed(
+            &paths,
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+            1,
+        )
+        .unwrap()
+        .with_relaxed_early_stop(true);
+
+        let drive = |plan: &ProjectionPlan| -> SinkAction {
+            let mut state = ColumnarProjectState::new(plan);
+            let mut batch = empty_batch(plan, 1);
+            let mut sink =
+                ColumnarProjectSink::new(plan, &mut batch, &mut state, b"{}", None, None, 0);
+            let mut regs = sink.init_regs();
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Object, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, b"a", NodeKind::String, NodeRole::Key, 0);
+            let (r1, act1) = sink.on_typed_scalar(regs, 1, 0, NodeKind::Int, NodeRole::Value, 0);
+            assert_eq!(act1, SinkAction::Continue);
+            (regs, _) = sink.on_scalar_bytes(r1, b"b", NodeKind::String, NodeRole::Key, 0);
+            let (r2, act2) = sink.on_typed_scalar(regs, 2, 0, NodeKind::Int, NodeRole::Value, 0);
+            sink.finish_regs(r2);
+            state.finish_batch(&mut batch, None).unwrap();
+            assert_eq!(
+                batch.columns[0].slice_row_typed_scalar(0),
+                ScalarValue::Int64(1)
+            );
+            assert_eq!(
+                batch.columns[1].slice_row_typed_scalar(0),
+                ScalarValue::Int64(2)
+            );
+            act2
+        };
+
+        assert_eq!(drive(&strict_first), SinkAction::SkipRestOfContainer);
+        assert_eq!(drive(&relaxed_first), SinkAction::Stop);
+        assert_eq!(drive(&relaxed_last), SinkAction::Continue);
     }
 }

@@ -28,7 +28,7 @@ use crate::model::columnar::{
 
 use super::{
     OwnedBatchMorselSource, QueryEngine, QueryError, QueryPlan, QueryResult, QueryStreamResult,
-    format_explain_analyze_text, make_batch, rows_to_batch, single_col_batch,
+    make_batch, rows_to_batch, single_col_batch,
 };
 
 const MAX_RECURSIVE_ITERS: usize = 10_000;
@@ -1270,6 +1270,7 @@ impl ExecState<'_> {
                 Ok((node.output_names.clone(), node.output_schema.clone(), out))
             }
             PlanOp::Explain { input, analyze } => {
+                let fmt = crate::engine::opt::format_plan_subtree;
                 let text = if *analyze {
                     let t_sub = self.clock.now_ns();
                     let _ = self.eval_node(plan, *input)?;
@@ -1277,9 +1278,21 @@ impl ExecState<'_> {
                         ops: self.profile_ops.clone(),
                         total_ns: self.clock.now_ns().saturating_sub(t_sub),
                     };
-                    format_explain_analyze_text(plan, &prof)
+                    let (b, p) = (fmt(plan, *input), prof.format_explain_analyze());
+                    alloc::format!(
+                        "== Optimized Physical Plan ==\n{b}\n== Execution Profile ==\n{p}"
+                    )
                 } else {
-                    self.plan_ref.format_explain()
+                    let lp = &self.plan_ref.logical_plan;
+                    let lr = lp.root().map(|r| match lp.node(r).map(|n| &n.op) {
+                        Some(PlanOp::Explain { input: i, .. }) => *i,
+                        _ => r,
+                    });
+                    let (ls, os) = (
+                        lr.map_or_else(String::new, |r| fmt(lp, r)),
+                        fmt(plan, *input),
+                    );
+                    alloc::format!("== Logical Plan ==\n{ls}\n== Optimized Physical Plan ==\n{os}")
                 };
                 Ok((
                     node.output_names.clone(),
@@ -2004,5 +2017,25 @@ fn format_logical_type(ty: &LogicalType) -> String {
         LogicalType::List(inner) => alloc::format!("{}[]", format_logical_type(inner)),
         LogicalType::Struct(_) => String::from("STRUCT"),
         LogicalType::Dict { .. } => unreachable!(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::sql::TableSchema;
+
+    #[test]
+    fn explain_and_analyze_render_clean_inner_plan() {
+        let s = TableSchema::from_pairs([("d", LogicalType::Utf8), ("a", LogicalType::Int64)]);
+        let r = [vec![ScalarValue::Utf8("e".into()), ScalarValue::Int64(250)]];
+        let src = Arc::new(super::super::BatchTableSource::from_rows(s, &r).unwrap());
+        let eng = QueryEngine::new().with_table("t", src);
+        let q = "EXPLAIN ANALYZE SELECT d, a * 2 AS x FROM t WHERE a >= 100";
+        let ScalarValue::Utf8(an) = &eng.query_sql_serial(q).unwrap().rows()[0][0] else {
+            panic!()
+        };
+        assert!(!an.contains("Explain[") && an.contains("Project[d, a * 2 AS x]"));
+        assert!(an.contains("pushed_preds=[a >= 100]") && an.contains("Execution Profile"));
     }
 }

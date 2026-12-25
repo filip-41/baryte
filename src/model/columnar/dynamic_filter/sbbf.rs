@@ -2,8 +2,11 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use crate::host::{Executor, SyncLock};
+use crate::host::Executor;
+use crate::host::parallel::DisjointBuf;
 
 use super::super::ValidityBitmap;
 use super::super::hash::hash_numeric_i64;
@@ -25,6 +28,19 @@ fn prefetch_read<T>(ptr: *const T) {
         all(target_arch = "x86_64", not(miri))
     )))]
     let _ = ptr;
+}
+
+#[cfg(all(target_arch = "x86_64", not(miri)))]
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cfg!(target_feature = "avx2")
+    }
 }
 
 const SBBF_SALT: [u32; 8] = [
@@ -69,81 +85,355 @@ impl Sbbf256 {
     #[must_use]
     pub fn from_hashes(hashes: &[u64]) -> Self {
         let mut f = Self::with_ndv(hashes.len());
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_avx2() {
+            // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+            unsafe { f.insert_hashes_avx2(hashes) };
+            return f;
+        }
         for &h in hashes {
             f.insert_hash(h);
         }
         f
     }
 
-    fn build_parallel<T: Sync>(
+    fn build_parallel_items<T: Copy + Sync, const PREHASH: bool>(
         items: &[T],
-        total_n: usize,
-        min_chunk: usize,
         exec: Option<&dyn Executor>,
-        insert_item: impl Fn(&mut Self, &T) + Sync,
+        hash_item: impl Fn(T) -> u64 + Sync + Copy,
     ) -> Self {
         const PAR_MIN: usize = 16_384;
-        let workers = exec.map_or(1, |ex| ex.parallelism().min(items.len() / min_chunk));
+        const MAX_PARTS: usize = 64;
+        const TILE_ITEMS: usize = 1_048_576;
+        let total_n = items.len();
+        let workers = exec.map_or(1, |ex| ex.parallelism().min(total_n / 8_192));
         if workers <= 1 || total_n < PAR_MIN {
             let mut f = Self::with_ndv(total_n);
-            for item in items {
-                insert_item(&mut f, item);
+            for &item in items {
+                f.insert_hash(hash_item(item));
             }
             return f;
         }
         let ex = exec.unwrap();
-        let partials: SyncLock<Vec<Self>> = SyncLock::new(Vec::with_capacity(workers));
-        let chunk_len = items.len().div_ceil(workers);
-        ex.run_parallel(workers, &|wid, _| {
-            let start = wid.saturating_mul(chunk_len);
-            if start >= items.len() {
-                return;
+        let (num_blocks, shift) = Self::layout_for_ndv(total_n);
+        // Ensure each partition owns >= 4 contiguous blocks (>= 128 B cache-line disjoint).
+        let num_parts = (workers * 2)
+            .next_power_of_two()
+            .clamp(16, MAX_PARTS)
+            .min(num_blocks / 4);
+        if num_parts < 2 {
+            let mut f = Self::with_ndv(total_n);
+            for &item in items {
+                f.insert_hash(hash_item(item));
             }
-            let end = (start + chunk_len).min(items.len());
-            let mut local = Self::with_ndv(total_n);
-            for item in &items[start..end] {
-                insert_item(&mut local, item);
-            }
-            partials.with(|v| v.push(local));
-        });
-        let mut list = partials.into_inner();
-        let Some(mut acc) = list.pop() else {
-            return Self::with_ndv(total_n);
-        };
-        for other in &list {
-            acc.merge_or(other);
+            return f;
         }
-        acc
+        let part_bits = num_parts.trailing_zeros();
+        let part_shift = 64 - part_bits;
+        let blocks_per_part = num_blocks >> part_bits;
+        debug_assert!(blocks_per_part >= 4);
+
+        let mut blocks: Vec<[u32; 8]> = Vec::with_capacity(num_blocks);
+        let tile_cap = total_n.min(TILE_ITEMS);
+        let mut scratch: Vec<MaybeUninit<u64>> = Vec::with_capacity(tile_cap);
+        // SAFETY: `MaybeUninit<u64>` requires no initialization; each tile writes `0..tile_len`.
+        unsafe { scratch.set_len(tile_cap) };
+        let mut prehash_buf: Vec<MaybeUninit<u64>> = if PREHASH {
+            let mut v = Vec::with_capacity(tile_cap);
+            // SAFETY: `MaybeUninit<u64>` requires no initialization; Phase 1 writes `0..tile_len`.
+            unsafe { v.set_len(tile_cap) };
+            v
+        } else {
+            Vec::new()
+        };
+        let mut worker_ranges: Vec<([u32; MAX_PARTS + 1], usize)> =
+            vec![([0u32; MAX_PARTS + 1], 0); workers];
+
+        let mut tile_start = 0usize;
+        let mut first_tile = true;
+        while tile_start < total_n {
+            let tile_end = (tile_start + tile_cap).min(total_n);
+            let tile = &items[tile_start..tile_end];
+            let tile_len = tile.len();
+            let active_w = workers.min(tile_len.div_ceil(1_024)).max(1);
+            let chunk_len = tile_len.div_ceil(active_w);
+
+            // Phase 1: Parallel 2-pass count + scatter into `active_w` disjoint slices of `scratch`.
+            {
+                let scratch_shared = DisjointBuf::from_slice(&mut scratch[..tile_len]);
+                let prehash_shared = if PREHASH {
+                    DisjointBuf::from_slice(&mut prehash_buf[..tile_len])
+                } else {
+                    DisjointBuf::from_slice(&mut [])
+                };
+                let ranges_shared = DisjointBuf::from_slice(&mut worker_ranges[..active_w]);
+                ex.run_parallel(active_w, &|wid, _| {
+                    let s = wid.saturating_mul(chunk_len);
+                    let e = (s + chunk_len).min(tile_len);
+                    let mut offs = [0u32; MAX_PARTS + 1];
+                    if s < e {
+                        let sub = &tile[s..e];
+                        let sub_len = e - s;
+                        let mut counts = [0u32; MAX_PARTS];
+                        // SAFETY: `[s..e]` is disjoint per worker `wid`.
+                        let dst = unsafe { scratch_shared.slice_mut(s, sub_len) };
+                        if PREHASH {
+                            // SAFETY: `[s..e]` is disjoint per worker `wid` and `PREHASH` sized `prehash_buf`.
+                            let ph = unsafe { prehash_shared.slice_mut(s, sub_len) };
+                            for (i, &item) in sub.iter().enumerate() {
+                                let h = hash_item(item);
+                                // SAFETY: `i < sub_len == ph.len()`.
+                                unsafe { ph.get_unchecked_mut(i).write(h) };
+                                counts[(h >> part_shift) as usize] += 1;
+                            }
+                            let mut acc = 0u32;
+                            for p in 0..num_parts {
+                                offs[p] = acc;
+                                acc += counts[p];
+                            }
+                            offs[num_parts] = acc;
+                            let mut cur = offs;
+                            // SAFETY: Every element of `ph[..sub_len]` was written above.
+                            let ph_init = unsafe {
+                                core::slice::from_raw_parts(ph.as_ptr().cast::<u64>(), sub_len)
+                            };
+                            for &h in ph_init {
+                                let p = (h >> part_shift) as usize;
+                                let idx = cur[p] as usize;
+                                cur[p] = (idx + 1) as u32;
+                                // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
+                                unsafe { dst.get_unchecked_mut(idx).write(h) };
+                            }
+                        } else {
+                            for &item in sub {
+                                counts[(hash_item(item) >> part_shift) as usize] += 1;
+                            }
+                            let mut acc = 0u32;
+                            for p in 0..num_parts {
+                                offs[p] = acc;
+                                acc += counts[p];
+                            }
+                            offs[num_parts] = acc;
+                            let mut cur = offs;
+                            for &item in sub {
+                                let h = hash_item(item);
+                                let p = (h >> part_shift) as usize;
+                                let idx = cur[p] as usize;
+                                cur[p] = (idx + 1) as u32;
+                                // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
+                                unsafe { dst.get_unchecked_mut(idx).write(h) };
+                            }
+                        }
+                    }
+                    // SAFETY: Unique slot `wid` in `worker_ranges`.
+                    unsafe {
+                        *ranges_shared.get_mut(wid) = (offs, s);
+                    }
+                });
+            }
+
+            // Phase 2: Zero-atomic parallel insert into disjoint 128 B-aligned block slices.
+            // SAFETY: Phase 1 initialized every slot in `scratch[..tile_len]`.
+            let scratch_init: &[u64] =
+                unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u64>(), tile_len) };
+            let ranges_ref = &worker_ranges[..active_w];
+            let blocks_shared =
+                DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
+            let next_part = AtomicUsize::new(0);
+            let p_workers = ex.parallelism().min(num_parts).max(1);
+            ex.run_parallel(p_workers, &|_, _| loop {
+                let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
+                if p >= num_parts {
+                    break;
+                }
+                let block_base = p * blocks_per_part;
+                // SAFETY: Partition `p` exclusively owns `[block_base..block_base + blocks_per_part]`.
+                let my_uninit = unsafe { blocks_shared.slice_mut(block_base, blocks_per_part) };
+                if first_tile {
+                    for slot in my_uninit.iter_mut() {
+                        slot.write([0u32; 8]);
+                    }
+                }
+                // SAFETY: Every slot in `my_uninit` is initialized on `first_tile` before use.
+                let my_blocks: &mut [[u32; 8]] = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        my_uninit.as_mut_ptr().cast::<[u32; 8]>(),
+                        blocks_per_part,
+                    )
+                };
+                Self::insert_partition_ranges(
+                    my_blocks,
+                    shift,
+                    block_base,
+                    scratch_init,
+                    ranges_ref,
+                    p,
+                );
+            });
+
+            first_tile = false;
+            tile_start = tile_end;
+        }
+
+        // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements on `first_tile`.
+        unsafe { blocks.set_len(num_blocks) };
+        Self::from_blocks_inner(blocks)
     }
 
-    /// Builds an [`Sbbf256`] in parallel across `exec` workers via [`Self::merge_or`] when
-    /// profitable, falling back to [`Self::from_hashes`] on single-worker or small inputs.
+    #[inline]
+    fn insert_partition_ranges(
+        my_blocks: &mut [[u32; 8]],
+        shift: u32,
+        block_base: usize,
+        scratch: &[u64],
+        worker_ranges: &[([u32; 65], usize)],
+        part: usize,
+    ) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_avx2() {
+            // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+            unsafe {
+                Self::insert_partition_ranges_avx2(
+                    my_blocks,
+                    shift,
+                    block_base,
+                    scratch,
+                    worker_ranges,
+                    part,
+                );
+            }
+            return;
+        }
+        for &(offs, base) in worker_ranges {
+            let s = base + offs[part] as usize;
+            let e = base + offs[part + 1] as usize;
+            for &h in &scratch[s..e] {
+                let bi = ((h >> shift) as usize) - block_base;
+                Self::insert_in_block(&mut my_blocks[bi], h);
+            }
+        }
+    }
+
+    /// Builds an [`Sbbf256`] in parallel across `exec` workers via disjoint 128 B-aligned radix
+    /// partitions (zero filter duplication, zero atomics).
     #[must_use]
     pub fn from_hashes_parallel(hashes: &[u64], exec: Option<&dyn Executor>) -> Self {
-        Self::build_parallel(hashes, hashes.len(), 8_192, exec, |f, &h| f.insert_hash(h))
+        Self::build_parallel_items::<u64, false>(hashes, exec, |h| h)
     }
 
     /// Builds an [`Sbbf256`] directly from `i64` keys in parallel across `exec` workers.
     #[must_use]
     pub fn from_i64_parallel(keys: &[i64], seed: u64, exec: Option<&dyn Executor>) -> Self {
-        Self::build_parallel(keys, keys.len(), 8_192, exec, |f, &k| {
-            f.insert_hash(hash_numeric_i64(k, seed));
-        })
+        Self::build_parallel_items::<i64, true>(keys, exec, move |k| hash_numeric_i64(k, seed))
     }
 
-    /// Builds an [`Sbbf256`] in parallel from worker-partitioned hash chunks.
+    /// Builds an [`Sbbf256`] in parallel directly from already-radix-sharded worker hash buckets
+    /// (`worker_shards[w][s]` where `s = (h >> (64 - log2(num_shards))) as usize`) with zero extra
+    /// scratch allocation and zero atomics.
     #[allow(dead_code)]
     #[must_use]
-    pub(crate) fn from_hash_chunks_parallel(
-        chunks: &[&[u64]],
+    pub(crate) fn from_radix_shards_parallel(
+        worker_shards: &[Vec<Vec<u64>>],
         total_n: usize,
         exec: Option<&dyn Executor>,
     ) -> Self {
-        Self::build_parallel(chunks, total_n, 1, exec, |f, c| {
-            for &h in *c {
-                f.insert_hash(h);
+        const PAR_MIN: usize = 16_384;
+        let num_shards = worker_shards.first().map_or(0, Vec::len);
+        let (num_blocks, shift) = Self::layout_for_ndv(total_n);
+        if let Some(ex) = exec
+            && ex.parallelism() > 1
+            && total_n >= PAR_MIN
+            && num_shards.is_power_of_two()
+            && num_shards > 1
+            && num_blocks >= 8
+        {
+            // Keep each partition >= 4 blocks (>= 128 B) to avoid false sharing across cache lines.
+            let num_parts = num_shards.min(num_blocks / 4);
+            if num_parts >= 2 {
+                let shards_per_part = num_shards / num_parts;
+                let blocks_per_part = num_blocks / num_parts;
+                let mut blocks: Vec<[u32; 8]> = Vec::with_capacity(num_blocks);
+                let blocks_shared =
+                    DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
+                let next_part = AtomicUsize::new(0);
+                let workers = ex.parallelism().min(num_parts).max(1);
+                ex.run_parallel(workers, &|_, _| loop {
+                    let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
+                    if p >= num_parts {
+                        break;
+                    }
+                    let block_base = p * blocks_per_part;
+                    // SAFETY: Partition `p` exclusively owns `[block_base..block_base + blocks_per_part]`.
+                    let my_uninit = unsafe { blocks_shared.slice_mut(block_base, blocks_per_part) };
+                    for slot in my_uninit.iter_mut() {
+                        slot.write([0u32; 8]);
+                    }
+                    // SAFETY: Every slot in `my_uninit` was initialized to `[0u32; 8]` above.
+                    let my_blocks: &mut [[u32; 8]] = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            my_uninit.as_mut_ptr().cast::<[u32; 8]>(),
+                            blocks_per_part,
+                        )
+                    };
+                    let s_lo = p * shards_per_part;
+                    let s_hi = s_lo + shards_per_part;
+                    Self::insert_radix_shards(
+                        my_blocks,
+                        shift,
+                        block_base,
+                        worker_shards,
+                        s_lo,
+                        s_hi,
+                    );
+                });
+                // SAFETY: Every partition `0..num_parts` initialized all `blocks_per_part` elements.
+                unsafe { blocks.set_len(num_blocks) };
+                return Self::from_blocks_inner(blocks);
             }
-        })
+        }
+        let mut f = Self::with_ndv(total_n);
+        for w in worker_shards {
+            for shard in w {
+                for &h in shard {
+                    f.insert_hash(h);
+                }
+            }
+        }
+        f
+    }
+
+    #[inline]
+    fn insert_radix_shards(
+        my_blocks: &mut [[u32; 8]],
+        shift: u32,
+        block_base: usize,
+        worker_shards: &[Vec<Vec<u64>>],
+        s_lo: usize,
+        s_hi: usize,
+    ) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_avx2() {
+            // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+            unsafe {
+                Self::insert_radix_shards_avx2(
+                    my_blocks,
+                    shift,
+                    block_base,
+                    worker_shards,
+                    s_lo,
+                    s_hi,
+                );
+            }
+            return;
+        }
+        for s in s_lo..s_hi {
+            for w in worker_shards {
+                for &h in &w[s] {
+                    let bi = ((h >> shift) as usize) - block_base;
+                    Self::insert_in_block(&mut my_blocks[bi], h);
+                }
+            }
+        }
     }
 
     #[inline(always)]
@@ -167,26 +457,179 @@ impl Sbbf256 {
         }
     }
 
-    /// Inserts a 64-bit hash into its 256-bit block.
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
     #[inline(always)]
-    pub fn insert_hash(&mut self, h: u64) {
-        let idx = self.block_index(h);
+    fn insert_in_block_scalar(b: &mut [u32; 8], h: u64) {
         let m = Self::block_mask(h);
-        let b = &mut self.blocks[idx];
         for i in 0..8 {
             b[i] |= m[i];
         }
     }
 
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn insert_in_block_avx2(b: &mut [u32; 8], h: u64) {
+        use core::arch::x86_64::{
+            __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_or_si256, _mm256_set1_epi32,
+            _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_storeu_si256,
+        };
+        let k = (h ^ (h >> 32)) as u32;
+        // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; unaligned load/store and AVX2 enabled.
+        unsafe {
+            let vk = _mm256_set1_epi32(k as i32);
+            let salt = _mm256_loadu_si256(SBBF_SALT.as_ptr().cast::<__m256i>());
+            let sh = _mm256_srli_epi32::<27>(_mm256_mullo_epi32(vk, salt));
+            let mask = _mm256_sllv_epi32(_mm256_set1_epi32(1), sh);
+            let ptr = b.as_mut_ptr().cast::<__m256i>();
+            let blk = _mm256_loadu_si256(ptr);
+            _mm256_storeu_si256(ptr, _mm256_or_si256(blk, mask));
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn insert_hashes_avx2(&mut self, hashes: &[u64]) {
+        for &h in hashes {
+            let idx = self.block_index(h);
+            // SAFETY: `idx < self.blocks.len()` and caller verified AVX2.
+            unsafe { Self::insert_in_block_avx2(&mut self.blocks[idx], h) };
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn insert_partition_ranges_avx2(
+        my_blocks: &mut [[u32; 8]],
+        shift: u32,
+        block_base: usize,
+        scratch: &[u64],
+        worker_ranges: &[([u32; 65], usize)],
+        part: usize,
+    ) {
+        for &(offs, base) in worker_ranges {
+            let s = base + offs[part] as usize;
+            let e = base + offs[part + 1] as usize;
+            for &h in &scratch[s..e] {
+                let bi = ((h >> shift) as usize) - block_base;
+                // SAFETY: `bi < my_blocks.len()` and caller verified AVX2.
+                unsafe { Self::insert_in_block_avx2(&mut my_blocks[bi], h) };
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn insert_radix_shards_avx2(
+        my_blocks: &mut [[u32; 8]],
+        shift: u32,
+        block_base: usize,
+        worker_shards: &[Vec<Vec<u64>>],
+        s_lo: usize,
+        s_hi: usize,
+    ) {
+        for s in s_lo..s_hi {
+            for w in worker_shards {
+                for &h in &w[s] {
+                    let bi = ((h >> shift) as usize) - block_base;
+                    // SAFETY: `bi < my_blocks.len()` and caller verified AVX2.
+                    unsafe { Self::insert_in_block_avx2(&mut my_blocks[bi], h) };
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn insert_in_block(b: &mut [u32; 8], h: u64) {
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            use core::arch::aarch64::{
+                vdupq_n_u32, vld1q_u32, vmulq_u32, vorrq_u32, vreinterpretq_s32_u32, vshlq_u32,
+                vshrq_n_u32, vst1q_u32,
+            };
+            let k = (h ^ (h >> 32)) as u32;
+            // SAFETY: `SBBF_SALT` and `b` hold 8 contiguous `u32` lanes (4-byte aligned).
+            unsafe {
+                let vk = vdupq_n_u32(k);
+                let ones = vdupq_n_u32(1);
+                let s_lo = vld1q_u32(SBBF_SALT.as_ptr());
+                let s_hi = vld1q_u32(SBBF_SALT.as_ptr().add(4));
+                let sh_lo = vshrq_n_u32::<27>(vmulq_u32(vk, s_lo));
+                let sh_hi = vshrq_n_u32::<27>(vmulq_u32(vk, s_hi));
+                let m_lo = vshlq_u32(ones, vreinterpretq_s32_u32(sh_lo));
+                let m_hi = vshlq_u32(ones, vreinterpretq_s32_u32(sh_hi));
+                let ptr = b.as_mut_ptr();
+                vst1q_u32(ptr, vorrq_u32(vld1q_u32(ptr), m_lo));
+                vst1q_u32(ptr.add(4), vorrq_u32(vld1q_u32(ptr.add(4)), m_hi));
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+                unsafe { Self::insert_in_block_avx2(b, h) };
+            } else {
+                Self::insert_in_block_scalar(b, h);
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "x86_64", not(miri))
+        )))]
+        {
+            Self::insert_in_block_scalar(b, h);
+        }
+    }
+
+    /// Inserts a 64-bit hash into its 256-bit block.
+    #[inline(always)]
+    pub fn insert_hash(&mut self, h: u64) {
+        let idx = self.block_index(h);
+        Self::insert_in_block(&mut self.blocks[idx], h);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn contains_in_block_avx2(b: &[u32; 8], h: u64) -> bool {
+        use core::arch::x86_64::{
+            __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_sllv_epi32,
+            _mm256_srli_epi32, _mm256_testc_si256,
+        };
+        let k = (h ^ (h >> 32)) as u32;
+        // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; unaligned loads and AVX2 enabled.
+        unsafe {
+            let vk = _mm256_set1_epi32(k as i32);
+            let salt = _mm256_loadu_si256(SBBF_SALT.as_ptr().cast::<__m256i>());
+            let sh = _mm256_srli_epi32::<27>(_mm256_mullo_epi32(vk, salt));
+            let mask = _mm256_sllv_epi32(_mm256_set1_epi32(1), sh);
+            let blk = _mm256_loadu_si256(b.as_ptr().cast::<__m256i>());
+            _mm256_testc_si256(blk, mask) != 0
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    #[inline(always)]
+    fn contains_in_block_scalar(b: &[u32; 8], h: u64) -> bool {
+        let k = (h ^ (h >> 32)) as u32;
+        let mut hit = !0u32;
+        let mut i = 0;
+        while i < 8 {
+            hit &= b[i] >> (k.wrapping_mul(SBBF_SALT[i]) >> 27);
+            i += 1;
+        }
+        (hit & 1) != 0
+    }
+
     #[inline(always)]
     fn contains_in_block(b: &[u32; 8], h: u64) -> bool {
-        let k = (h ^ (h >> 32)) as u32;
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
             use core::arch::aarch64::{
                 vbicq_u32, vdupq_n_u32, vld1q_u32, vmaxvq_u32, vmulq_u32, vorrq_u32,
                 vreinterpretq_s32_u32, vshlq_u32, vshrq_n_u32,
             };
+            let k = (h ^ (h >> 32)) as u32;
             // SAFETY: `SBBF_SALT` and `b` each hold 8 contiguous `u32` lanes; loading 4 lanes at
             // offsets 0 and 4 is strictly in-bounds and properly 4-byte aligned.
             unsafe {
@@ -204,35 +647,21 @@ impl Sbbf256 {
                 vmaxvq_u32(miss) == 0
             }
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2", not(miri)))]
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
         {
-            use core::arch::x86_64::{
-                __m256i, _mm256_loadu_si256, _mm256_mullo_epi32, _mm256_set1_epi32,
-                _mm256_sllv_epi32, _mm256_srli_epi32, _mm256_testc_si256,
-            };
-            // SAFETY: `SBBF_SALT` and `b` are 32 bytes each; `_mm256_loadu_si256` permits unaligned
-            // 32-byte loads and AVX2 is verified by `target_feature = "avx2"`.
-            unsafe {
-                let vk = _mm256_set1_epi32(k as i32);
-                let salt = _mm256_loadu_si256(SBBF_SALT.as_ptr().cast::<__m256i>());
-                let sh = _mm256_srli_epi32::<27>(_mm256_mullo_epi32(vk, salt));
-                let mask = _mm256_sllv_epi32(_mm256_set1_epi32(1), sh);
-                let blk = _mm256_loadu_si256(b.as_ptr().cast::<__m256i>());
-                _mm256_testc_si256(blk, mask) != 0
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+                unsafe { Self::contains_in_block_avx2(b, h) }
+            } else {
+                Self::contains_in_block_scalar(b, h)
             }
         }
         #[cfg(not(any(
             all(target_arch = "aarch64", not(miri)),
-            all(target_arch = "x86_64", target_feature = "avx2", not(miri))
+            all(target_arch = "x86_64", not(miri))
         )))]
         {
-            let mut hit = !0u32;
-            let mut i = 0;
-            while i < 8 {
-                hit &= b[i] >> (k.wrapping_mul(SBBF_SALT[i]) >> 27);
-                i += 1;
-            }
-            (hit & 1) != 0
+            Self::contains_in_block_scalar(b, h)
         }
     }
 
@@ -256,6 +685,76 @@ impl Sbbf256 {
         int_bounds: Option<(i64, i64)>,
         sel_out: &mut Vec<u32>,
         to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        if has_avx2() {
+            // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+            unsafe {
+                self.eval_i64_batch_avx2(
+                    vals, bm, sel_in, raw_len, seed, int_bounds, sel_out, to_i64,
+                );
+            }
+            return;
+        }
+        self.eval_i64_batch_impl(
+            vals,
+            bm,
+            sel_in,
+            raw_len,
+            seed,
+            int_bounds,
+            sel_out,
+            to_i64,
+            #[cfg(all(target_arch = "x86_64", not(miri)))]
+            Self::contains_in_block_scalar,
+            #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+            Self::contains_in_block,
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn eval_i64_batch_avx2<T: Copy>(
+        &self,
+        vals: &[T],
+        bm: Option<&ValidityBitmap>,
+        sel_in: Option<&[u32]>,
+        raw_len: usize,
+        seed: u64,
+        int_bounds: Option<(i64, i64)>,
+        sel_out: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        self.eval_i64_batch_impl(
+            vals,
+            bm,
+            sel_in,
+            raw_len,
+            seed,
+            int_bounds,
+            sel_out,
+            to_i64,
+            |b, h| {
+                // SAFETY: Caller runs under `#[target_feature(enable = "avx2")]`.
+                unsafe { Self::contains_in_block_avx2(b, h) }
+            },
+        );
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_i64_batch_impl<T: Copy>(
+        &self,
+        vals: &[T],
+        bm: Option<&ValidityBitmap>,
+        sel_in: Option<&[u32]>,
+        raw_len: usize,
+        seed: u64,
+        int_bounds: Option<(i64, i64)>,
+        sel_out: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+        probe_block: impl Fn(&[u32; 8], u64) -> bool + Copy,
     ) {
         const CHUNK: usize = 64;
         let blocks = self.blocks.as_slice();
@@ -288,7 +787,7 @@ impl Sbbf256 {
             ($n_cand:expr) => {{
                 let mut out_n = 0usize;
                 for i in 0..$n_cand {
-                    let hit = Self::contains_in_block(&blocks[c_bi[i] & mask], c_hash[i]);
+                    let hit = probe_block(&blocks[c_bi[i] & mask], c_hash[i]);
                     out_buf[out_n] = c_row[i];
                     out_n += usize::from(hit);
                 }
@@ -369,12 +868,64 @@ impl Sbbf256 {
         flush_chunk!(n_cand);
     }
 
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn merge_or_avx2(&mut self, other: &Self) {
+        use core::arch::x86_64::{
+            __m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_storeu_si256,
+        };
+        for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
+            // SAFETY: Both `dst` and `src` are 32 bytes; AVX2 verified by caller.
+            unsafe {
+                let d = dst.as_mut_ptr().cast::<__m256i>();
+                let v = _mm256_or_si256(
+                    _mm256_loadu_si256(d),
+                    _mm256_loadu_si256(src.as_ptr().cast::<__m256i>()),
+                );
+                _mm256_storeu_si256(d, v);
+            }
+        }
+    }
+
     /// Merges `other` into `self` via block-wise bitwise OR.
     pub fn merge_or(&mut self, other: &Self) {
         debug_assert_eq!(
             (self.blocks.len(), self.shift),
             (other.blocks.len(), other.shift)
         );
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            use core::arch::aarch64::{vld1q_u32, vorrq_u32, vst1q_u32};
+            for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
+                // SAFETY: Each `[u32; 8]` is 8 contiguous 4-byte aligned `u32` lanes.
+                unsafe {
+                    let d = dst.as_mut_ptr();
+                    let s = src.as_ptr();
+                    vst1q_u32(d, vorrq_u32(vld1q_u32(d), vld1q_u32(s)));
+                    vst1q_u32(
+                        d.add(4),
+                        vorrq_u32(vld1q_u32(d.add(4)), vld1q_u32(s.add(4))),
+                    );
+                }
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            if has_avx2() {
+                // SAFETY: Runtime/compile-time `has_avx2()` verified AVX2 support.
+                unsafe { self.merge_or_avx2(other) };
+            } else {
+                for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
+                    for i in 0..8 {
+                        dst[i] |= src[i];
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(
+            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "x86_64", not(miri))
+        )))]
         for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
             for i in 0..8 {
                 dst[i] |= src[i];

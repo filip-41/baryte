@@ -357,6 +357,14 @@ impl<'a> JqSession<'a> {
         JqSession::with_program(CowProgram::Owned(program))
     }
 
+    /// Returns the number of [`JqRuntimeHooks::extra_inputs`] entries consumed during the last
+    /// evaluation on this session.
+    #[inline]
+    #[must_use]
+    pub const fn inputs_consumed(&self) -> usize {
+        self.st.input_cursor
+    }
+
     fn with_program(program: CowProgram<'a>) -> Self {
         Self {
             program,

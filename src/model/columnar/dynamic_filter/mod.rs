@@ -413,15 +413,7 @@ impl DynamicFilter {
         let repr = select_amq_repr(
             total_rows,
             config,
-            || {
-                let chunks: Vec<&[u64]> = worker_hashes
-                    .iter()
-                    .flat_map(|w| w.iter())
-                    .filter(|v| !v.is_empty())
-                    .map(Vec::as_slice)
-                    .collect();
-                Sbbf256::from_hash_chunks_parallel(&chunks, total_rows, exec)
-            },
+            || Sbbf256::from_radix_shards_parallel(worker_hashes, total_rows, exec),
             || {
                 ok_s.then(|| {
                     ShardedBinaryFuse::<u16>::try_build_from_worker_shards(
@@ -844,18 +836,47 @@ impl DynamicFilter {
         sel_out: &mut Vec<u32>,
         to_i64: impl Fn(T) -> i64 + Copy,
     ) {
-        if let FilterRepr::Sbbf256 { filter, .. } = &self.repr {
-            filter.eval_i64_batch(
-                vals,
-                bm,
-                sel_in,
-                raw_len,
-                self.seed,
-                self.int_bounds(),
-                sel_out,
-                to_i64,
-            );
-            return;
+        match &self.repr {
+            FilterRepr::Sbbf256 { filter, .. } => {
+                filter.eval_i64_batch(
+                    vals,
+                    bm,
+                    sel_in,
+                    raw_len,
+                    self.seed,
+                    self.int_bounds(),
+                    sel_out,
+                    to_i64,
+                );
+                return;
+            }
+            FilterRepr::ShardedFuse8(f) => {
+                f.eval_i64_batch(
+                    vals,
+                    bm,
+                    sel_in,
+                    raw_len,
+                    self.seed,
+                    self.int_bounds(),
+                    sel_out,
+                    to_i64,
+                );
+                return;
+            }
+            FilterRepr::ShardedFuse16(f) => {
+                f.eval_i64_batch(
+                    vals,
+                    bm,
+                    sel_in,
+                    raw_len,
+                    self.seed,
+                    self.int_bounds(),
+                    sel_out,
+                    to_i64,
+                );
+                return;
+            }
+            _ => {}
         }
         macro_rules! run_pred {
             ($k:ident => $cond:expr) => {{
@@ -1523,5 +1544,84 @@ mod tests {
         let df_one = DynamicFilter::from_sbbf256_i64(0, one_blk, 1, (0, 100), seed, false);
         df_one.eval_column(&col_non_null, None, n, &mut got, None);
         assert!(got.is_empty());
+
+        // ShardedFuse8 and ShardedFuse16 `eval_i64_batch` match scalar `may_match_i64`.
+        // Use a compact key count under Miri so `make miri` stays fast while still exercising
+        // every branch and unchecked load inside `ShardedBinaryFuse::eval_i64_batch`.
+        let fuse_filters: Vec<DynamicFilter> = if cfg!(miri) {
+            let small_keys: Vec<i64> = (0..256i64).map(|i| i * 19 - 2_000).collect();
+            let f8 = ShardedBinaryFuse::<u8>::try_build_from_i64_slice(&small_keys, seed, 8, None)
+                .expect("fuse8");
+            let f16 =
+                ShardedBinaryFuse::<u16>::try_build_from_i64_slice(&small_keys, seed, 8, None)
+                    .expect("fuse16");
+            let bnds = Some((
+                ScalarValue::Int64(-2_000),
+                ScalarValue::Int64(255 * 19 - 2_000),
+            ));
+            vec![
+                DynamicFilter {
+                    col: 0,
+                    seed,
+                    build_rows: small_keys.len(),
+                    bounds: bnds.clone(),
+                    repr: FilterRepr::ShardedFuse8(f8),
+                },
+                DynamicFilter {
+                    col: 0,
+                    seed,
+                    build_rows: small_keys.len(),
+                    bounds: bnds,
+                    repr: FilterRepr::ShardedFuse16(f16),
+                },
+            ]
+        } else {
+            let big_keys: Vec<i64> = (0..35_000i64).map(|i| i * 13 - 200_000).collect();
+            [
+                (false, 15.0, DynamicFilterTier::Tier3BinaryFuse8),
+                (true, 30.0, DynamicFilterTier::Tier3BinaryFuse16),
+            ]
+            .into_iter()
+            .map(|(hp, ratio, want_tier)| {
+                let df_f = DynamicFilter::build_from_i64(
+                    0,
+                    big_keys.clone(),
+                    seed,
+                    DynamicFilterConfig {
+                        high_penalty_pushdown: hp,
+                        probe_build_ratio: ratio,
+                        deduplicated: true,
+                        tight_ram: false,
+                    },
+                    None,
+                );
+                assert_eq!(df_f.tier(), want_tier);
+                df_f
+            })
+            .collect()
+        };
+        for df_f in &fuse_filters {
+            let exp_f = |nullable: bool, sel: Option<&[u32]>| -> Vec<u32> {
+                let mut out = Vec::new();
+                let it: Vec<usize> = match sel {
+                    None => (0..n).collect(),
+                    Some(s) => s.iter().map(|&r| r as usize).collect(),
+                };
+                for r in it {
+                    if (!nullable || bm.is_valid(r)) && df_f.may_match_i64(probe[r]) {
+                        out.push(r as u32);
+                    }
+                }
+                out
+            };
+            df_f.eval_column(&col_non_null, None, n, &mut got, None);
+            assert_eq!(got, exp_f(false, None));
+            df_f.eval_column(&col_non_null, Some(&sel_in), n, &mut got, None);
+            assert_eq!(got, exp_f(false, Some(&sel_in)));
+            df_f.eval_column(&col_nullable, None, n, &mut got, None);
+            assert_eq!(got, exp_f(true, None));
+            df_f.eval_column(&col_nullable, Some(&sel_in), n, &mut got, None);
+            assert_eq!(got, exp_f(true, Some(&sel_in)));
+        }
     }
 }

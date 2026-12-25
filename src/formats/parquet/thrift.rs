@@ -197,6 +197,13 @@ pub(crate) struct ColumnMetaData {
     pub(crate) data_page_offset: i64,
     pub(crate) dictionary_page_offset: Option<i64>,
     pub(crate) statistics: Option<Statistics>,
+    pub(crate) bloom_filter_offset: Option<i64>,
+    pub(crate) bloom_filter_length: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BloomFilterHeader {
+    pub(crate) num_bytes: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -632,6 +639,7 @@ impl<'a> CompactReader<'a> {
         let (mut physical_type, mut codec, mut total_compressed_size, mut data_page_offset) =
             (None, None, 0, 0);
         let (mut dictionary_page_offset, mut statistics) = (None, None);
+        let (mut bloom_filter_offset, mut bloom_filter_length) = (None, None);
         read_fields!(self, depth = 0,
             (1, CT_I32) => physical_type = Some(self.read_enum()?),
             (4, CT_I32) => codec = Some(self.read_enum()?),
@@ -639,6 +647,8 @@ impl<'a> CompactReader<'a> {
             (9, CT_I64) => data_page_offset = self.read_zigzag_i64()?,
             (11, CT_I64) => dictionary_page_offset = Some(self.read_zigzag_i64()?),
             (12, CT_STRUCT) if need_stats => statistics = Some(self.read_statistics()?),
+            (14, CT_I64) if need_stats => bloom_filter_offset = Some(self.read_zigzag_i64()?),
+            (15, CT_I32) if need_stats => bloom_filter_length = Some(self.read_zigzag_i32()?),
         );
         Ok(ColumnMetaData {
             physical_type: physical_type
@@ -648,7 +658,43 @@ impl<'a> CompactReader<'a> {
             data_page_offset,
             dictionary_page_offset,
             statistics,
+            bloom_filter_offset,
+            bloom_filter_length,
         })
+    }
+
+    /// Reads a Parquet `BloomFilterHeader`, returning `Ok(Some(..))` only when it declares the
+    /// standard `SplitBlockAlgorithm` (`BLOCK`), `XXHASH`, `UNCOMPRESSED`, and a valid power-of-two
+    /// bitset size `>= 32`. Unknown algorithms/hashes/compressions return `Ok(None)` conservatively.
+    pub(crate) fn read_bloom_filter_header(
+        &mut self,
+    ) -> Result<Option<BloomFilterHeader>, ParquetError> {
+        fn read_union_is_field1(r: &mut CompactReader<'_>) -> Result<bool, ParquetError> {
+            let mut is_one = false;
+            read_fields!(r, depth = 1,
+                (1, CT_STRUCT) => {
+                    r.skip_value(CT_STRUCT, false, 2)?;
+                    is_one = true;
+                },
+            );
+            Ok(is_one)
+        }
+
+        let (mut num_bytes, mut alg_ok, mut hash_ok, mut comp_ok) = (None, false, false, false);
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => num_bytes = Some(self.read_zigzag_i32()?),
+            (2, CT_STRUCT) => alg_ok = read_union_is_field1(self)?,
+            (3, CT_STRUCT) => hash_ok = read_union_is_field1(self)?,
+            (4, CT_STRUCT) => comp_ok = read_union_is_field1(self)?,
+        );
+        let Some(nb) = num_bytes else {
+            return Ok(None);
+        };
+        if alg_ok && hash_ok && comp_ok && nb >= 32 && (nb as u32).is_power_of_two() {
+            Ok(Some(BloomFilterHeader { num_bytes: nb }))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(crate) fn read_page_header(&mut self) -> Result<PageHeader, ParquetError> {

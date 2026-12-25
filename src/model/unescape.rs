@@ -38,6 +38,19 @@ pub(crate) const fn decode_hex4_bytes(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<
     Some(((d0 as u16) << 12) | ((d1 as u16) << 8) | ((d2 as u16) << 4) | (d3 as u16))
 }
 
+static ESC_LUT: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'"' as usize] = b'"';
+    t[b'\\' as usize] = b'\\';
+    t[b'/' as usize] = b'/';
+    t[b'b' as usize] = 0x08;
+    t[b'f' as usize] = 0x0C;
+    t[b'n' as usize] = b'\n';
+    t[b'r' as usize] = b'\r';
+    t[b't' as usize] = b'\t';
+    t
+};
+
 /// Appends the unescaped UTF-8 contents of an RFC 8259 string span (excluding surrounding quotes)
 /// onto `out`.
 ///
@@ -48,81 +61,95 @@ pub fn unescape_json_string_append(raw: &[u8], out: &mut Vec<u8>) -> Result<(), 
     if out.try_reserve(raw.len()).is_err() {
         return Err(ParseErrorKind::OutOfMemory);
     }
-    let mut i = 0;
-    while i < raw.len() {
-        let b = raw[i];
-        if b != b'\\' {
+    let len = raw.len();
+    let mut i = 0usize;
+    while i < len {
+        // Peel up to 4 literal bytes inline so dense escapes (`"ab\n"`) skip `memchr` call overhead.
+        let quick_end = (i + 4).min(len);
+        while i < quick_end {
+            let b = raw[i];
+            if b == b'\\' {
+                break;
+            }
             out.push(b);
             i += 1;
-            continue;
         }
-        if i + 1 >= raw.len() {
+        if i == quick_end {
+            if i >= len {
+                return Ok(());
+            }
+            let Some(rel) = memchr::memchr(b'\\', &raw[i..]) else {
+                out.extend_from_slice(&raw[i..]);
+                return Ok(());
+            };
+            if rel != 0 {
+                out.extend_from_slice(&raw[i..i + rel]);
+                i += rel;
+            }
+        }
+        if i + 1 >= len {
             return Err(ParseErrorKind::UnexpectedEof);
         }
         let esc = raw[i + 1];
-        match esc {
-            b'"' | b'\\' | b'/' => {
-                out.push(esc);
-                i += 2;
-            }
-            b'b' => {
-                out.push(0x08);
-                i += 2;
-            }
-            b'f' => {
-                out.push(0x0C);
-                i += 2;
-            }
-            b'n' => {
-                out.push(b'\n');
-                i += 2;
-            }
-            b'r' => {
-                out.push(b'\r');
-                i += 2;
-            }
-            b't' => {
-                out.push(b'\t');
-                i += 2;
-            }
-            b'u' => {
-                if i + 6 > raw.len() {
-                    return Err(ParseErrorKind::UnexpectedEof);
-                }
-                let hi = decode_hex4_bytes(raw[i + 2], raw[i + 3], raw[i + 4], raw[i + 5])
-                    .ok_or(ParseErrorKind::InvalidUnicodeEscape)?;
-                i += 6;
-                let cp = if (0xD800..=0xDBFF).contains(&hi) {
-                    if i + 6 > raw.len() {
-                        let truncated = i == raw.len()
-                            || (raw[i] == b'\\' && raw.get(i + 1).is_none_or(|&b| b == b'u'));
-                        return Err(if truncated {
-                            ParseErrorKind::UnexpectedEof
-                        } else {
-                            ParseErrorKind::InvalidUnicodeEscape
-                        });
-                    }
-                    if raw[i] != b'\\' || raw[i + 1] != b'u' {
-                        return Err(ParseErrorKind::InvalidUnicodeEscape);
-                    }
-                    let lo = decode_hex4_bytes(raw[i + 2], raw[i + 3], raw[i + 4], raw[i + 5])
-                        .ok_or(ParseErrorKind::InvalidUnicodeEscape)?;
-                    if !(0xDC00..=0xDFFF).contains(&lo) {
-                        return Err(ParseErrorKind::InvalidUnicodeEscape);
-                    }
-                    i += 6;
-                    0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00))
-                } else if (0xDC00..=0xDFFF).contains(&hi) {
+        let mapped = ESC_LUT[esc as usize];
+        if mapped != 0 {
+            out.push(mapped);
+            i += 2;
+            continue;
+        }
+        if esc != b'u' {
+            return Err(ParseErrorKind::InvalidEscape);
+        }
+        loop {
+            let Some(&[_, _, h0, h1, h2, h3]) = raw.get(i..i + 6) else {
+                return Err(ParseErrorKind::UnexpectedEof);
+            };
+            let hi =
+                decode_hex4_bytes(h0, h1, h2, h3).ok_or(ParseErrorKind::InvalidUnicodeEscape)?;
+            i += 6;
+            if hi < 0x80 {
+                out.push(hi as u8);
+            } else if hi < 0x800 {
+                out.extend_from_slice(&[(0xC0 | (hi >> 6)) as u8, (0x80 | (hi & 0x3F)) as u8]);
+            } else if (hi & 0xF800) != 0xD800 {
+                out.extend_from_slice(&[
+                    (0xE0 | (hi >> 12)) as u8,
+                    (0x80 | ((hi >> 6) & 0x3F)) as u8,
+                    (0x80 | (hi & 0x3F)) as u8,
+                ]);
+            } else {
+                if hi >= 0xDC00 {
                     return Err(ParseErrorKind::InvalidUnicodeEscape);
-                } else {
-                    u32::from(hi)
-                };
-                if let Some(ch) = char::from_u32(cp) {
-                    let mut buf = [0u8; 4];
-                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
                 }
+                let Some(&[p0, p1, l0, l1, l2, l3]) = raw.get(i..i + 6) else {
+                    let truncated =
+                        i == len || (raw[i] == b'\\' && raw.get(i + 1).is_none_or(|&b| b == b'u'));
+                    return Err(if truncated {
+                        ParseErrorKind::UnexpectedEof
+                    } else {
+                        ParseErrorKind::InvalidUnicodeEscape
+                    });
+                };
+                if p0 != b'\\' || p1 != b'u' {
+                    return Err(ParseErrorKind::InvalidUnicodeEscape);
+                }
+                let lo = decode_hex4_bytes(l0, l1, l2, l3)
+                    .ok_or(ParseErrorKind::InvalidUnicodeEscape)?;
+                if (lo & 0xFC00) != 0xDC00 {
+                    return Err(ParseErrorKind::InvalidUnicodeEscape);
+                }
+                i += 6;
+                let cp = 0x10000 + ((u32::from(hi - 0xD800) << 10) | u32::from(lo - 0xDC00));
+                out.extend_from_slice(&[
+                    (0xF0 | (cp >> 18)) as u8,
+                    (0x80 | ((cp >> 12) & 0x3F)) as u8,
+                    (0x80 | ((cp >> 6) & 0x3F)) as u8,
+                    (0x80 | (cp & 0x3F)) as u8,
+                ]);
             }
-            _ => return Err(ParseErrorKind::InvalidEscape),
+            if !(i + 1 < len && raw[i] == b'\\' && raw[i + 1] == b'u') {
+                break;
+            }
         }
     }
     Ok(())

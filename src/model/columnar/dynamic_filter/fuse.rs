@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 
 use crate::host::{Executor, SyncLock};
 
+use super::super::ValidityBitmap;
 use super::super::hash::{hash_numeric_i64, mix64};
 use super::{ceil_usize, ln_f64};
 
@@ -341,6 +342,125 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
             .bit_xor(self.fingerprints[base + h1])
             .bit_xor(self.fingerprints[base + h2]);
         f == W::from_hash(mh)
+    }
+
+    /// Branchless-compacted batch scan over flat integer keys with hoisted fuse layout invariants
+    /// and unchecked fingerprint loads (zero per-row bounds checks or `Vec::push` branches).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_i64_batch<T: Copy>(
+        &self,
+        vals: &[T],
+        bm: Option<&ValidityBitmap>,
+        sel_in: Option<&[u32]>,
+        raw_len: usize,
+        seed: u64,
+        int_bounds: Option<(i64, i64)>,
+        sel_out: &mut Vec<u32>,
+        to_i64: impl Fn(T) -> i64 + Copy,
+    ) {
+        const OUT_CHUNK: usize = 64;
+        let shard_shift = self.shard_shift;
+        let shard_array_len = self.shard_array_len;
+        let seg_len = self.seg_len;
+        let seg_len_mask = self.seg_len_mask;
+        let seg_count_len = self.seg_count_len;
+        let seeds = self.shard_seeds.as_slice();
+        let fps = self.fingerprints.as_slice();
+        let num_shards = seeds.len();
+        let expected_shards = if shard_shift == 64 {
+            1usize
+        } else {
+            1usize << (64 - shard_shift)
+        };
+        if num_shards != expected_shards
+            || !seg_len.is_power_of_two()
+            || seg_len_mask != seg_len - 1
+            || (seg_count_len & seg_len_mask) != 0
+            || seg_count_len.checked_add(seg_len.saturating_mul(2)) != Some(shard_array_len)
+            || num_shards.checked_mul(shard_array_len) != Some(fps.len())
+        {
+            return;
+        }
+        let bounds_u = match int_bounds {
+            Some((lo, hi)) if lo > hi => return,
+            Some((lo, hi)) => Some((lo as u64, (hi as u64).wrapping_sub(lo as u64))),
+            None => None,
+        };
+
+        let mut out_buf = [0u32; OUT_CHUNK];
+        let mut out_n = 0usize;
+
+        macro_rules! probe_one {
+            ($row:expr, $k:expr) => {{
+                let h = hash_numeric_i64($k, seed);
+                let shard = if shard_shift == 64 {
+                    0
+                } else {
+                    (h >> shard_shift) as usize
+                };
+                // SAFETY: `shard < expected_shards == seeds.len()` checked up front.
+                let s_seed = unsafe { *seeds.get_unchecked(shard) };
+                let mh = mix64(h.wrapping_add(s_seed));
+                let (h0, h1, h2) = fuse_triple(mh, seg_count_len, seg_len, seg_len_mask);
+                let base = shard * shard_array_len;
+                // SAFETY: `h0, h1, h2 < shard_array_len` and `num_shards * shard_array_len == fps.len()`.
+                let f = unsafe {
+                    (*fps.get_unchecked(base + h0))
+                        .bit_xor(*fps.get_unchecked(base + h1))
+                        .bit_xor(*fps.get_unchecked(base + h2))
+                };
+                out_buf[out_n] = $row;
+                out_n += usize::from(f == W::from_hash(mh));
+                if out_n == OUT_CHUNK {
+                    sel_out.extend_from_slice(&out_buf);
+                    out_n = 0;
+                }
+            }};
+        }
+
+        if sel_in.is_none() && bm.is_none() {
+            if let Some((lo_u, span_u)) = bounds_u {
+                for (r, &raw_k) in vals[..raw_len].iter().enumerate() {
+                    let k = to_i64(raw_k);
+                    if (k as u64).wrapping_sub(lo_u) <= span_u {
+                        probe_one!(r as u32, k);
+                    }
+                }
+            } else {
+                for (r, &raw_k) in vals[..raw_len].iter().enumerate() {
+                    probe_one!(r as u32, to_i64(raw_k));
+                }
+            }
+        } else {
+            macro_rules! check_row {
+                ($r:expr, $raw_k:expr) => {{
+                    if bm.is_none_or(|v| v.is_valid($r)) {
+                        let k = to_i64($raw_k);
+                        if bounds_u
+                            .is_none_or(|(lo_u, span_u)| (k as u64).wrapping_sub(lo_u) <= span_u)
+                        {
+                            probe_one!($r as u32, k);
+                        }
+                    }
+                }};
+            }
+            match sel_in {
+                None => {
+                    for (r, &raw_k) in vals[..raw_len].iter().enumerate() {
+                        check_row!(r, raw_k);
+                    }
+                }
+                Some(sel) => {
+                    for &r_u32 in sel {
+                        let r = r_u32 as usize;
+                        check_row!(r, vals[r]);
+                    }
+                }
+            }
+        }
+        if out_n > 0 {
+            sel_out.extend_from_slice(&out_buf[..out_n]);
+        }
     }
 
     #[inline]

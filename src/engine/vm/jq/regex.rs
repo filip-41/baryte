@@ -3,11 +3,11 @@
 use alloc::string::String;
 #[cfg(feature = "engine-peg")]
 use alloc::{vec, vec::Vec};
-#[cfg(feature = "engine-peg")]
-use core::fmt::Write as _;
 
 #[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::RegexOptions;
+#[cfg(feature = "engine-peg")]
+use crate::ir::BinaryOp;
 
 use super::super::store::VmStore;
 use super::super::value::ValueHandle as VH;
@@ -35,11 +35,14 @@ pub(super) fn eval_match_impl(
     store: &mut VmStore<'_>,
     env: &mut BuiltinEnv<'_>,
 ) -> Result<VH, String> {
-    let hay = String::from(
-        store
-            .str_ref(&input)
-            .ok_or_else(|| err_val(input, store, "cannot be matched, as it is not a string"))?,
-    );
+    let is_str = matches!(input.tag(), VT::StrInline | VT::StrSpan);
+    if !is_str {
+        return Err(err_val(
+            input,
+            store,
+            "cannot be matched, as it is not a string",
+        ));
+    }
     let pat = store
         .str_ref(&re_h)
         .ok_or_else(|| err_val(re_h, store, "is not a string"))?;
@@ -51,20 +54,9 @@ pub(super) fn eval_match_impl(
             .ok_or_else(|| err_val(flags_h, store, "is not a string"))?
     };
     let is_test = is_truthy(is_test_h, store);
-    let (mut global, mut ignore_empty, mut ci, mut dot_all, mut extended) =
-        (false, false, false, false, false);
-    for ch in flags.chars() {
-        match ch {
-            'g' => global = true,
-            'n' => ignore_empty = true,
-            'i' => ci = true,
-            'm' | 'p' => dot_all = true,
-            'x' => extended = true,
-            's' | 'l' => {}
-            _ => return Err(alloc::format!("{flags} is not a valid modifier string")),
-        }
-    }
-    let translated = translate_onig_pattern(pat, extended);
+    let (global, ignore_empty, ci, dot_all, extended) = BinaryOp::parse_jq_regex_flags(flags)
+        .ok_or_else(|| alloc::format!("{flags} is not a valid modifier string"))?;
+    let translated = BinaryOp::translate_onig_pattern(pat, extended);
     let opts = RegexOptions {
         unicode: true,
         case_insensitive: ci,
@@ -74,13 +66,18 @@ pub(super) fn eval_match_impl(
     };
     let regex = env
         .regex_cache
-        .get_or_compile(&translated, &opts)
+        .get_or_compile(translated.as_ref(), &opts)
         .map_err(|e| alloc::format!("regex compile error: {e}"))?;
     if is_test && !ignore_empty {
         return Ok(VH::from_bool(
-            regex.is_match(hay.as_bytes(), env.regex_scratch),
+            regex.is_match(store.str_bytes(&input), env.regex_scratch),
         ));
     }
+    let hay = String::from(
+        store
+            .str_ref(&input)
+            .ok_or_else(|| err_val(input, store, "cannot be matched, as it is not a string"))?,
+    );
     let (hb, is_ascii) = (hay.as_bytes(), hay.is_ascii());
     let limits = env.limits;
     let b2c = if is_ascii {
@@ -178,90 +175,6 @@ pub(super) fn eval_match_impl(
     } else {
         store.alloc_array(matches)
     })
-}
-
-#[cfg(feature = "engine-peg")]
-fn translate_onig_pattern(pat: &str, extended: bool) -> String {
-    let mut out = String::with_capacity(pat.len() + 8);
-    if extended {
-        out.push_str("(?x)");
-    }
-    let b = pat.as_bytes();
-    let (mut i, mut depth, mut first) = (0usize, 0usize, false);
-    while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
-            first = false;
-            match b[i + 1] {
-                b'R' if depth == 0 => {
-                    out.push_str("(?:\\r\\n|[\\n\\x0B\\x0C\\r\\u{0085}\\u{2028}\\u{2029}])");
-                    i += 2;
-                    continue;
-                }
-                b'h' => {
-                    out.push_str(if depth > 0 {
-                        "0-9A-Fa-f"
-                    } else {
-                        "[0-9A-Fa-f]"
-                    });
-                    i += 2;
-                    continue;
-                }
-                b'H' => {
-                    out.push_str("[^0-9A-Fa-f]");
-                    i += 2;
-                    continue;
-                }
-                b'p' | b'P' if pat[i + 2..].starts_with('{') && pat[i + 3..].contains('}') => {
-                    let rel = pat[i + 3..].find('}').unwrap();
-                    let (neg, raw) = (b[i + 1] == b'P', &pat[i + 3..i + 3 + rel]);
-                    let (en, prop) = raw.strip_prefix('^').map_or((neg, raw), |p| (!neg, p));
-                    match (en, prop) {
-                        (false, "Word") => out.push_str("\\w"),
-                        (true, "Word") => out.push_str("\\W"),
-                        (false, "In_Basic_Latin") => out.push_str("[\\x00-\\x7F]"),
-                        (true, "In_Basic_Latin") => out.push_str("[^\\x00-\\x7F]"),
-                        (false, "ASCII_Hex_Digit") => out.push_str("[0-9A-Fa-f]"),
-                        (true, "ASCII_Hex_Digit") => out.push_str("[^0-9A-Fa-f]"),
-                        _ => {
-                            let _ = write!(out, "\\{}{{{prop}}}", if en { 'P' } else { 'p' });
-                        }
-                    }
-                    i += 4 + rel;
-                    continue;
-                }
-                _ => {
-                    out.push('\\');
-                    let ch = pat[i + 1..].chars().next().unwrap();
-                    out.push(ch);
-                    i += 1 + ch.len_utf8();
-                    continue;
-                }
-            }
-        }
-        if depth > 0 {
-            if b[i] == b'['
-                && b.get(i + 1) == Some(&b':')
-                && let Some(end) = pat[i + 2..].find(":]")
-            {
-                out.push_str(&pat[i..i + 4 + end]);
-                (i, first) = (i + 4 + end, false);
-                continue;
-            }
-            if b[i] == b'[' {
-                (depth, first) = (depth + 1, true);
-            } else if b[i] == b']' && !first {
-                depth -= 1;
-            } else if !(first && b[i] == b'^') {
-                first = false;
-            }
-        } else if b[i] == b'[' {
-            (depth, first) = (1, true);
-        }
-        let ch = pat[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
 }
 
 #[cfg(not(feature = "engine-peg"))]

@@ -314,11 +314,11 @@ fn sigpipe_and_pipe_streaming() {
     assert_eq!(code_of(&slurp), 0);
     assert_eq!(stdout_str(&slurp), "[1,2,3]\n");
 
-    // --seq in query mode skips corrupt record and warns on stderr; exit 0
+    // --seq in query mode skips corrupt record and warns on stderr; exit 0 (with 0x1E RS prefix)
     let seq_in = b"\x1e{\"a\":1}\n\x1e{bad\n\x1e{\"a\":2}\n";
     let seq_q = run_cli(&["--jq", "--seq", "-c", ".a"], Some(seq_in));
     assert_eq!(code_of(&seq_q), 0);
-    assert_eq!(stdout_str(&seq_q), "1\n2\n");
+    assert_eq!(stdout_str(&seq_q), "\x1e1\n\x1e2\n");
     assert!(!stderr_str(&seq_q).is_empty());
 
     // --seq in validate mode fails exit 5 on corrupt record
@@ -984,4 +984,383 @@ fn library_streaming_writers_and_execute_into_sink() {
         .unwrap();
     assert_eq!(out2, b"99\n");
     ByteWrite::flush(&mut out2).unwrap();
+}
+
+#[test]
+fn wave4_cli_jq_hybrid_bugs_and_explain_regressions() {
+    let dir = TempDir::new("wave4_regressions");
+
+    // #1: Nested JSON object/array in NDJSON must not stack-overflow.
+    let nested_f = dir.write("nested.ndjson", "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n");
+    let nested_out = run_cli(
+        &["--jq", "-c", "select(.a == 1)", nested_f.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        code_of(&nested_out),
+        0,
+        "stderr={}",
+        stderr_str(&nested_out)
+    );
+    assert_eq!(
+        stdout_str(&nested_out),
+        "{\"a\":1,\"n\":{\"k\":1},\"arr\":[1,2]}\n"
+    );
+
+    // #2: NDJSON late fields, late type changes, and non-object rows fall back losslessly.
+    let mut late_field = String::new();
+    for _ in 0..200 {
+        late_field.push_str("{\"a\":1}\n");
+    }
+    late_field.push_str("{\"a\":2,\"b\":42}\n");
+    let lf_path = dir.write("late_field.ndjson", &late_field);
+    let lf_b = run_cli(&["--jq", "-c", ".b", lf_path.to_str().unwrap()], None);
+    assert_eq!(code_of(&lf_b), 0);
+    let lf_b_text = stdout_str(&lf_b);
+    let lf_b_lines: Vec<&str> = lf_b_text.lines().collect();
+    assert_eq!(lf_b_lines.len(), 201);
+    assert_eq!(lf_b_lines[0], "null");
+    assert_eq!(lf_b_lines[200], "42");
+    let lf_sel = run_cli(
+        &["--jq", "-c", "select(.a == 2)", lf_path.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&lf_sel), 0);
+    assert_eq!(stdout_str(&lf_sel), "{\"a\":2,\"b\":42}\n");
+
+    let mut late_type = String::new();
+    for _ in 0..200 {
+        late_type.push_str("{\"a\":1}\n");
+    }
+    late_type.push_str("{\"a\":\"str\"}\n");
+    let lt_path = dir.write("late_type.ndjson", &late_type);
+    let lt_sel = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "select(.a == \"str\")",
+            lt_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&lt_sel), 0);
+    assert_eq!(stdout_str(&lt_sel), "{\"a\":\"str\"}\n");
+    let lt_proj = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "select(.a == \"str\") | {a}",
+            lt_path.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&lt_proj), 0);
+    assert_eq!(stdout_str(&lt_proj), "{\"a\":\"str\"}\n");
+
+    let mut non_obj = String::new();
+    for _ in 0..200 {
+        non_obj.push_str("{\"a\":1}\n");
+    }
+    non_obj.push_str("[1,2,3]\n");
+    let no_path = dir.write("non_obj.ndjson", &non_obj);
+    let no_sel = run_cli(
+        &["--jq", "-c", "select(.a == 1)", no_path.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&no_sel), 5);
+    let no_proj = run_cli(&["--jq", "-c", ".a", no_path.to_str().unwrap()], None);
+    assert_eq!(code_of(&no_proj), 5);
+
+    // #3: Absent keys not fabricated, key order preserved, >i64::MAX integers exact.
+    let abs_f = dir.write("abs.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3}\n");
+    let abs_out = run_cli(
+        &["--jq", "-c", "select(.a == 3)", abs_f.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&abs_out), 0);
+    assert_eq!(stdout_str(&abs_out), "{\"a\":3}\n");
+
+    let ord_f = dir.write("ord.ndjson", "{\"a\":1,\"b\":2}\n{\"b\":4,\"a\":3}\n");
+    let ord_out = run_cli(
+        &["--jq", "-c", "select(.a == 3)", ord_f.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&ord_out), 0);
+    assert_eq!(stdout_str(&ord_out), "{\"b\":4,\"a\":3}\n");
+
+    let u64_f = dir.write(
+        "u64.ndjson",
+        "{\"a\":18446744073709551615}\n{\"a\":18446744073709551614}\n",
+    );
+    let u64_out = run_cli(&["--jq", "-c", ".a", u64_f.to_str().unwrap()], None);
+    assert_eq!(code_of(&u64_out), 0);
+    assert_eq!(
+        stdout_str(&u64_out),
+        "18446744073709551615\n18446744073709551614\n"
+    );
+
+    // #4: `--jq --from xml` and `--sql --from xml` return structured XML document.
+    let xml_jq = run_cli(
+        &["--jq", "--from", "xml", "-c", "."],
+        Some(br#"<root a="1"><b>hi</b></root>"#),
+    );
+    assert_eq!(code_of(&xml_jq), 0, "stderr={}", stderr_str(&xml_jq));
+    assert_eq!(stdout_str(&xml_jq), "{\"@a\":\"1\",\"b\":\"hi\"}\n");
+
+    let xml_sql = run_cli(
+        &["--sql", "--from", "xml", "-c", "SELECT b FROM _"],
+        Some(br#"<root a="1"><b>hi</b></root>"#),
+    );
+    assert_eq!(code_of(&xml_sql), 0, "stderr={}", stderr_str(&xml_sql));
+    assert_eq!(stdout_str(&xml_sql), "{\"b\":\"hi\"}\n");
+
+    // #5: `--jq -c --max-memory 262144` streams large NDJSON in O(1) RAM without OOM.
+    let mut mem_ndjson = String::with_capacity(30_000 * 20);
+    for _ in 0..30_000 {
+        mem_ndjson.push_str("{\"a\":1234567890}\n");
+    }
+    let mem_f = dir.write("mem.ndjson", &mem_ndjson);
+    let mem_out = run_cli(
+        &[
+            "--jq",
+            "-c",
+            "--max-memory",
+            "262144",
+            ".a",
+            mem_f.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&mem_out), 0, "stderr={}", stderr_str(&mem_out));
+    assert_eq!(stdout_str(&mem_out).lines().count(), 30_000);
+
+    // #6: `input` loops over remaining unconsumed inputs matching `jq 1.8.2`.
+    let inp_even = run_cli(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n4\n"));
+    assert_eq!(code_of(&inp_even), 0, "stderr={}", stderr_str(&inp_even));
+    assert_eq!(stdout_str(&inp_even), "[1,2]\n[3,4]\n");
+
+    let inp_odd = run_cli(&["--jq", "-c", "[., input]"], Some(b"1\n2\n3\n"));
+    assert_eq!(code_of(&inp_odd), 5);
+    assert_eq!(stdout_str(&inp_odd), "[1,2]\n");
+
+    let inp_cond = run_cli(
+        &["--jq", "-c", "if . == 1 then [., input] else [.] end"],
+        Some(b"1\n2\n3\n"),
+    );
+    assert_eq!(code_of(&inp_cond), 0);
+    assert_eq!(stdout_str(&inp_cond), "[1,2]\n[3]\n");
+
+    // #7: `--stream` honors `-f`, `--arg`, `-L`, `-s`, and `halt_error(N)`.
+    let st_arg = run_cli(
+        &[
+            "--jq",
+            "--stream",
+            "-c",
+            "--arg",
+            "k",
+            "a",
+            "select(.[0][0] == $k)",
+        ],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(code_of(&st_arg), 0, "stderr={}", stderr_str(&st_arg));
+    assert_eq!(stdout_str(&st_arg), "[[\"a\"],1]\n");
+
+    let st_halt = run_cli(
+        &["--jq", "--stream", "-c", "halt_error(7)"],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(code_of(&st_halt), 7);
+
+    let st_slurp = run_cli(
+        &["--jq", "--stream", "-cs", "."],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(code_of(&st_slurp), 0, "stderr={}", stderr_str(&st_slurp));
+    assert_eq!(
+        stdout_str(&st_slurp),
+        "[[[\"a\"],1],[[\"b\"],2],[[\"b\"]]]\n"
+    );
+
+    let flt_f = dir.write("st_flt.jq", "select(length == 2 and .[0][0] == \"b\")");
+    let st_file = run_cli(
+        &["--jq", "--stream", "-c", "-f", flt_f.to_str().unwrap()],
+        Some(b"{\"a\":1,\"b\":2}\n"),
+    );
+    assert_eq!(code_of(&st_file), 0, "stderr={}", stderr_str(&st_file));
+    assert_eq!(stdout_str(&st_file), "[[\"b\"],2]\n");
+
+    // #12: Invalid UTF-8 in `-R` / `validate --from ndjson`, `\r` preservation, bounded `read_text_file`.
+    let raw_bad_utf8 = run_cli(&["--jq", "-R", "-c", "."], Some(b"ok\n\xff\xfe\n"));
+    assert_eq!(
+        code_of(&raw_bad_utf8),
+        0,
+        "stderr={}",
+        stderr_str(&raw_bad_utf8)
+    );
+    assert_eq!(stdout_str(&raw_bad_utf8), "\"ok\"\n\"\u{fffd}\u{fffd}\"\n");
+
+    let raw_crlf = run_cli(&["--jq", "-R", "-c", "."], Some(b"abc\r\n"));
+    assert_eq!(code_of(&raw_crlf), 0);
+    assert_eq!(stdout_str(&raw_crlf), "\"abc\\r\"\n");
+
+    let val_bad_utf8 = run_cli(
+        &["validate", "--from", "ndjson"],
+        Some(b"{\"a\":\"\xff\"}\n"),
+    );
+    assert_eq!(code_of(&val_bad_utf8), 5);
+
+    let big_raw = dir.write("big_raw.txt", "x".repeat(128));
+    let bounded_rf = run_cli(
+        &[
+            "--jq",
+            "--max-memory",
+            "32",
+            "--rawfile",
+            "big",
+            big_raw.to_str().unwrap(),
+            "-n",
+            "$big",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&bounded_rf), 5);
+
+    // #13: `stury edit` handles `|` in strings, `=` in keys, and RFC 6902 numeric object keys.
+    let edit_pipe = run_cli(
+        &["edit", ".a = \"foo|bar\" | .b = 2"],
+        Some(b"{\"a\":\"old\",\"b\":1}"),
+    );
+    assert_eq!(code_of(&edit_pipe), 0, "stderr={}", stderr_str(&edit_pipe));
+    assert_eq!(stdout_str(&edit_pipe), "{\"a\":\"foo|bar\",\"b\":2}");
+
+    let edit_eq = run_cli(&["edit", ".[\"a=b\"] = 1"], Some(b"{\"a=b\":0}"));
+    assert_eq!(code_of(&edit_eq), 0, "stderr={}", stderr_str(&edit_eq));
+    assert_eq!(stdout_str(&edit_eq), "{\"a=b\":1}");
+
+    let edit_num_obj = run_cli(
+        &[
+            "edit",
+            "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
+        ],
+        Some(b"{\"0\":\"zero\"}"),
+    );
+    assert_eq!(
+        code_of(&edit_num_obj),
+        0,
+        "stderr={}",
+        stderr_str(&edit_num_obj)
+    );
+    assert_eq!(stdout_str(&edit_num_obj), "{\"0\":\"one\"}");
+
+    let edit_num_arr = run_cli(
+        &[
+            "edit",
+            "[{\"op\":\"replace\",\"path\":\"/0\",\"value\":\"one\"}]",
+        ],
+        Some(b"[\"zero\"]"),
+    );
+    assert_eq!(
+        code_of(&edit_num_arr),
+        0,
+        "stderr={}",
+        stderr_str(&edit_num_arr)
+    );
+    assert_eq!(stdout_str(&edit_num_arr), "[\"one\"]");
+
+    // #14: `--from html`, `--seq` 0x1E framing + pre-RS drop, SQL `--slurpfile` multi-doc.
+    let html_css = run_cli(
+        &["--css", "--from", "html", "p text{}"],
+        Some(b"<div><p>hi</p></div>"),
+    );
+    assert_eq!(code_of(&html_css), 0, "stderr={}", stderr_str(&html_css));
+    assert_eq!(stdout_str(&html_css), "hi\n");
+
+    let seq_rs = run_cli(
+        &["--jq", "--seq", "-c", "."],
+        Some(b"junk-before-rs\x1e{\"a\":1}\n"),
+    );
+    assert_eq!(code_of(&seq_rs), 0, "stderr={}", stderr_str(&seq_rs));
+    assert_eq!(seq_rs.stdout, b"\x1e{\"a\":1}\n");
+
+    let slurp_nd = dir.write("multi.ndjson", "1\n2\n3\n");
+    let sql_slurp = run_cli(
+        &[
+            "--sql",
+            "--slurpfile",
+            "x",
+            slurp_nd.to_str().unwrap(),
+            "-c",
+            "SELECT $x AS vals",
+        ],
+        None,
+    );
+    assert_eq!(code_of(&sql_slurp), 0, "stderr={}", stderr_str(&sql_slurp));
+    assert_eq!(stdout_str(&sql_slurp), "{\"vals\":[1,2,3]}\n");
+
+    // Bonus: `--explain` & `--explain-analyze` for `jq`, `nav`, and `peg`.
+    let clean_nd = dir.write("clean.ndjson", "{\"a\":1,\"b\":2}\n{\"a\":3,\"b\":4}\n");
+    let jq_ex = run_cli(
+        &[
+            "--jq",
+            "--explain",
+            "-c",
+            "select(.a > 0) | {b}",
+            clean_nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jq_ex), 0);
+    let jq_ex_err = stderr_str(&jq_ex);
+    assert!(jq_ex_err.contains("== jq Route =="), "{jq_ex_err}");
+    assert!(
+        jq_ex_err.contains("== jq Columnar Prefix =="),
+        "{jq_ex_err}"
+    );
+    assert!(jq_ex_err.contains("Scan["), "{jq_ex_err}");
+
+    let jq_ea = run_cli(
+        &[
+            "--jq",
+            "--explain-analyze",
+            "-c",
+            "select(.a > 0) | {b}",
+            clean_nd.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&jq_ea), 0);
+    let jq_ea_err = stderr_str(&jq_ea);
+    assert!(jq_ea_err.contains("== jq Analyze =="), "{jq_ea_err}");
+    assert!(
+        jq_ea_err.contains("route=hybrid-columnar-prefix"),
+        "{jq_ea_err}"
+    );
+    assert!(jq_ea_err.contains("wall_ms="), "{jq_ea_err}");
+
+    let nav_ea = run_cli(
+        &["--jsonpath", "--explain-analyze", "-c", "$.items[*]"],
+        Some(b"{\"items\":[10,20]}"),
+    );
+    assert_eq!(code_of(&nav_ea), 0);
+    let nav_err = stderr_str(&nav_ea);
+    assert!(nav_err.contains("== jsonpath NavPlan =="), "{nav_err}");
+    assert!(nav_err.contains("== jsonpath Analyze =="), "{nav_err}");
+    assert!(nav_err.contains("docs=1 matched=2"), "{nav_err}");
+
+    let peg_ea = run_cli(
+        &[
+            "--peg",
+            "--explain-analyze",
+            "-c",
+            "main <- { k: [a-z]+ '=' v: [0-9]+:int }",
+        ],
+        Some(b"age=42"),
+    );
+    assert_eq!(code_of(&peg_ea), 0, "stderr={}", stderr_str(&peg_ea));
+    let peg_err = stderr_str(&peg_ea);
+    assert!(peg_err.contains("== peg Program =="), "{peg_err}");
+    assert!(peg_err.contains("captures=["), "{peg_err}");
+    assert!(peg_err.contains("== peg Analyze =="), "{peg_err}");
+    assert!(peg_err.contains("matches=1"), "{peg_err}");
 }

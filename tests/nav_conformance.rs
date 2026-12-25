@@ -1285,3 +1285,108 @@ fn doc_order_staircase_preceding_vns_and_linear_nested_has_scaling() {
     assert_eq!(ns1.value.as_nodes().unwrap().len(), n * 3); // xml + a + b
     assert_eq!(ns1.value, ns2.value);
 }
+
+#[test]
+fn nav_ancestor_bloom_reverse_axis_last_and_unescape_regressions() {
+    use stury::model::{ParseErrorKind, unescape_json_string, unescape_json_string_append};
+
+    // 1. Ancestor bloom filter soundness: subject class inside `:is()`/`:not()` must not leak
+    //    into ancestor bloom requirements, and deep CSS/XPath ancestor chains stay exact.
+    let xml = r#"<root id="r">
+        <div id="d1" class="a"><section class="b"><article class="c">
+            <div id="hit" class="inner"><p id="p1">ok</p></div>
+        </article></section></div>
+        <div id="d2" class="a"><section class="x"><article class="c">
+            <div id="miss" class="inner"><p id="p2">no</p></div>
+        </article></section></div>
+    </root>"#;
+    let cst = parse_xml(xml);
+    let (tape, _, _) = project_xml_tape(&cst).unwrap();
+    let sel = |q: &str| {
+        elem_ids(
+            &tape,
+            &eval_nodes(&tape, &css::compile(q).unwrap()).unwrap(),
+        )
+    };
+    let xp = |q: &str| {
+        elem_ids(
+            &tape,
+            &eval_nodes(&tape, &xpath::compile(q).unwrap()).unwrap(),
+        )
+    };
+
+    assert_eq!(sel(".a .b .c div.inner"), vec!["hit"]);
+    assert_eq!(sel("div.inner:is(.a .b .c div.inner)"), vec!["hit"]);
+    assert_eq!(sel("div.inner:not(.a .b .c div.inner)"), vec!["miss"]);
+    assert_eq!(sel("p:is(div section article p)"), vec!["p1", "p2"]);
+    assert_eq!(sel("#d1 section article p"), vec!["p1"]);
+    assert_eq!(
+        xp("//p[ancestor::article/ancestor::section]"),
+        vec!["p1", "p2"]
+    );
+
+    // 2. Reverse-axis `[last()]`, `[position() = last()]`, and `[1]` early-exit parity (including
+    //    chained predicates, attribute/namespace origins, and strict document order).
+    let list = r#"<root id="r"><g id="g1"><i id="i1" k="1"/><i id="i2" k="2"/><i id="i3" k="3"/></g><g id="g2"><i id="i4" k="4"/></g></root>"#;
+    let list_cst = parse_xml(list);
+    let (lt, _, _) = project_xml_tape(&list_cst).unwrap();
+    let lxp = |q: &str| elem_ids(&lt, &eval_nodes(&lt, &xpath::compile(q).unwrap()).unwrap());
+
+    assert_eq!(lxp("//i[@id='i4']/preceding::i[last()]"), vec!["i1"]);
+    assert_eq!(
+        lxp("//i[@id='i4']/preceding::i[position() = last()]"),
+        vec!["i1"]
+    );
+    assert_eq!(lxp("//i[@id='i4']/preceding::i[1]"), vec!["i3"]);
+    assert_eq!(
+        lxp("//i[@id='i4']/preceding::i[last()][@k='1']"),
+        vec!["i1"]
+    );
+    assert_eq!(
+        lxp("//i[@id='i4']/preceding::i[last()][@k='9']"),
+        Vec::<String>::new()
+    );
+    assert_eq!(lxp("//i[@id='i4']/@k/preceding::i[last()]"), vec!["i1"]);
+    assert_eq!(
+        lxp("//i[@id='i3']/preceding-sibling::i[last()]"),
+        vec!["i1"]
+    );
+    assert_eq!(
+        lxp("//i[@id='i3']/preceding-sibling::i[position() = last()]"),
+        vec!["i1"]
+    );
+    assert_eq!(lxp("//i[@id='i3']/preceding-sibling::i[1]"), vec!["i2"]);
+    assert_eq!(lxp("//i[@id='i1']/ancestor::*[last()]"), vec!["r"]);
+    assert_eq!(lxp("//i[@id='i1']/ancestor::*[1]"), vec!["g1"]);
+    assert_eq!(lxp("//i[@id='i1']/ancestor-or-self::*[last()]"), vec!["r"]);
+    assert_eq!(lxp("//i[@id='i1']/ancestor-or-self::*[1]"), vec!["i1"]);
+
+    // 3. `unescape_json_string`: long clean spans, dense escapes, consecutive `\uXXXX`, surrogates,
+    //    and strict error parity.
+    let mut out = Vec::new();
+    let long_clean = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    unescape_json_string(long_clean, &mut out).unwrap();
+    assert_eq!(out, long_clean);
+    unescape_json_string(
+        br#"pre\u0041\u00e9\u65e5\u672c\uD83D\uDE00\uD83D\uDE01\n\t\"\\\/post"#,
+        &mut out,
+    )
+    .unwrap();
+    assert_eq!(out, "preAé日本😀😁\n\t\"\\/post".as_bytes());
+    unescape_json_string_append(br#"!\u0021"#, &mut out).unwrap();
+    assert_eq!(out, "preAé日本😀😁\n\t\"\\/post!!".as_bytes());
+    for (bad, want) in [
+        (&b"abc\\"[..], ParseErrorKind::UnexpectedEof),
+        (&b"\\x"[..], ParseErrorKind::InvalidEscape),
+        (&b"\\u123"[..], ParseErrorKind::UnexpectedEof),
+        (&b"\\u123G"[..], ParseErrorKind::InvalidUnicodeEscape),
+        (&b"\\uDC00"[..], ParseErrorKind::InvalidUnicodeEscape),
+        (&b"\\uD83D"[..], ParseErrorKind::UnexpectedEof),
+        (&b"\\uD83D\\u12"[..], ParseErrorKind::UnexpectedEof),
+        (&b"\\uD83D\\n"[..], ParseErrorKind::InvalidUnicodeEscape),
+        (&b"\\uD83D\\u0041"[..], ParseErrorKind::InvalidUnicodeEscape),
+        (&b"\\uD83Dabc"[..], ParseErrorKind::InvalidUnicodeEscape),
+    ] {
+        assert_eq!(unescape_json_string(bad, &mut out), Err(want), "{bad:?}");
+    }
+}

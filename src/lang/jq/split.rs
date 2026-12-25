@@ -51,8 +51,12 @@ pub struct ColumnarPrefix {
     /// Columns that participate in numeric arithmetic (`+`/`-`/`*`/`/`/`%`) and therefore require
     /// strict numeric columnar types (no string/array/object polymorphism, no `outlier_mask`).
     pub numeric_guarded_cols: Vec<String>,
-    /// Columns that participate in null-intolerant arithmetic (`-`, `*`, unary `-`) where jq raises
-    /// a `TypeError` on `null` (so any batch containing nulls in these columns must fall back to VM).
+    /// Columns that require strict UTF-8 string values (e.g. `.field | test(...)`), where any
+    /// non-string value raises a jq `TypeError` and must fall back to VM.
+    pub string_guarded_cols: Vec<String>,
+    /// Columns that participate in null-intolerant operations (`-`, `*`, unary `-`, `test`) where
+    /// jq raises a `TypeError` on `null` (so any batch containing nulls in these columns must fall
+    /// back to VM).
     pub non_null_guarded_cols: Vec<String>,
     /// Shared expression arena backing all [`PrefixOp`] expressions.
     pub exprs: ExprArena,
@@ -71,6 +75,15 @@ pub struct HybridSplit {
 }
 
 impl ColumnarPrefix {
+    /// Returns `true` when this prefix contains an explicit [`PrefixOp::Project`] stage.
+    #[inline]
+    #[must_use]
+    pub fn has_project(&self) -> bool {
+        self.ops
+            .iter()
+            .any(|op| matches!(op, PrefixOp::Project { .. }))
+    }
+
     /// Instantiates a concrete [`PlanArena`] (`Scan` -> `Filter` -> `Project`) under
     /// [`EvalDialect::Jq2vl`] for a source exposing `source_cols` (`(name, LogicalType)`).
     ///
@@ -98,6 +111,7 @@ impl ColumnarPrefix {
                     ty,
                     LogicalType::Int32 | LogicalType::Int64 | LogicalType::Float64
                 ))
+                || (self.string_guarded_cols.contains(name) && *ty != LogicalType::Utf8)
             {
                 return None;
             }
@@ -236,6 +250,7 @@ struct SplitState {
     arena: ExprArena,
     cols: Vec<String>,
     num_cols: BTreeSet<String>,
+    str_cols: BTreeSet<String>,
     non_null_cols: BTreeSet<String>,
 }
 
@@ -267,7 +282,7 @@ impl SplitState {
                 return None;
             }
             let ex = match &ent.value {
-                Some(v) => self.lower_expr(v)?,
+                Some(v) => self.lower_expr(v, false)?,
                 None => {
                     let cid = self.intern_col(&key);
                     self.arena.col(cid)
@@ -280,7 +295,7 @@ impl SplitState {
     }
 
     /// Lowers a guaranteed cardinality-1 pure jq expression directly into `self.arena`.
-    fn lower_expr(&mut self, e: &Expr) -> Option<ExprId> {
+    fn lower_expr(&mut self, e: &Expr, allow_regex: bool) -> Option<ExprId> {
         match &e.kind {
             ExprKind::Null => Some(self.arena.lit_expr(ScalarValue::Null)),
             ExprKind::Bool(b) => Some(self.arena.lit_expr(ScalarValue::Bool(*b))),
@@ -297,13 +312,78 @@ impl SplitState {
                 let cid = self.intern_col(name);
                 Some(self.arena.col(cid))
             }
+            ExprKind::Pipe(lhs, rhs) if allow_regex => {
+                if let ExprKind::Field {
+                    target,
+                    name,
+                    opt: false,
+                } = &lhs.kind
+                    && matches!(target.kind, ExprKind::Identity)
+                    && let ExprKind::Call {
+                        name: fn_name,
+                        args,
+                    } = &rhs.kind
+                    && fn_name == "test"
+                {
+                    let (pat, flags_str) = match args.as_slice() {
+                        [
+                            Expr {
+                                kind: ExprKind::Str(p),
+                                ..
+                            },
+                        ] => (p.as_str(), ""),
+                        [
+                            Expr {
+                                kind: ExprKind::Str(p),
+                                ..
+                            },
+                            Expr {
+                                kind: ExprKind::Str(f),
+                                ..
+                            },
+                        ] => (p.as_str(), f.as_str()),
+                        [
+                            Expr {
+                                kind: ExprKind::Str(p),
+                                ..
+                            },
+                            Expr {
+                                kind: ExprKind::Null,
+                                ..
+                            },
+                        ] => (p.as_str(), ""),
+                        _ => return None,
+                    };
+                    let (_, ignore_empty, ci, dot_all, extended) =
+                        BinaryOp::parse_jq_regex_flags(flags_str)?;
+                    if ignore_empty || has_unsupported_onig_feature(pat) {
+                        return None;
+                    }
+                    let translated = BinaryOp::translate_onig_pattern(pat, extended);
+                    let flag_bits = BinaryOp::REGEX_FLAG_UNICODE
+                        | if ci { BinaryOp::REGEX_FLAG_CI } else { 0 }
+                        | if dot_all {
+                            BinaryOp::REGEX_FLAG_DOT_ALL
+                        } else {
+                            0
+                        };
+                    let spec = BinaryOp::encode_regex_spec(flag_bits, translated.as_ref());
+                    self.str_cols.insert(name.clone());
+                    self.non_null_cols.insert(name.clone());
+                    let cid = self.intern_col(name);
+                    let col = self.arena.col(cid);
+                    let lit = self.arena.lit_expr(ScalarValue::Utf8(spec));
+                    return Some(self.arena.binary(BinaryOp::RegexMatch, col, lit));
+                }
+                None
+            }
             ExprKind::Neg(inner) => {
                 if matches!(inner.kind, ExprKind::Null) {
                     return None;
                 }
                 mark_numeric_cols(inner, &mut self.num_cols);
                 mark_numeric_cols(inner, &mut self.non_null_cols);
-                let a = self.lower_expr(inner)?;
+                let a = self.lower_expr(inner, false)?;
                 Some(self.arena.unary(UnaryOp::Neg, a))
             }
             ExprKind::And(a, b) | ExprKind::Or(a, b) => {
@@ -312,7 +392,10 @@ impl SplitState {
                 } else {
                     BinaryOp::Or
                 };
-                let (l, r) = (self.lower_expr(a)?, self.lower_expr(b)?);
+                let (l, r) = (
+                    self.lower_expr(a, allow_regex)?,
+                    self.lower_expr(b, allow_regex)?,
+                );
                 Some(self.arena.binary(op, l, r))
             }
             ExprKind::Binary { op, lhs, rhs } => {
@@ -348,7 +431,7 @@ impl SplitState {
                     JqBinOp::Gt => BinaryOp::Gt,
                     JqBinOp::Ge => BinaryOp::Ge,
                 };
-                let (l, r) = (self.lower_expr(lhs)?, self.lower_expr(rhs)?);
+                let (l, r) = (self.lower_expr(lhs, false)?, self.lower_expr(rhs, false)?);
                 Some(self.arena.binary(ir_op, l, r))
             }
             _ => None,
@@ -378,6 +461,7 @@ pub(crate) fn try_split_jq_prefix(
         arena: ExprArena::new(),
         cols: Vec::new(),
         num_cols: BTreeSet::new(),
+        str_cols: BTreeSet::new(),
         non_null_cols: BTreeSet::new(),
     };
     let mut ops = Vec::new();
@@ -385,7 +469,7 @@ pub(crate) fn try_split_jq_prefix(
     while idx < stages.len() {
         match &stages[idx].kind {
             ExprKind::Call { name, args } if name == "select" && args.len() == 1 => {
-                let Some(predicate) = st.lower_expr(&args[0]) else {
+                let Some(predicate) = st.lower_expr(&args[0], true) else {
                     break;
                 };
                 ops.push(PrefixOp::Filter { predicate });
@@ -463,6 +547,7 @@ pub(crate) fn try_split_jq_prefix(
             iterates_root,
             referenced_cols: st.cols,
             numeric_guarded_cols: st.num_cols.into_iter().collect(),
+            string_guarded_cols: st.str_cols.into_iter().collect(),
             non_null_guarded_cols: st.non_null_cols.into_iter().collect(),
             exprs: st.arena,
             ops,
@@ -506,6 +591,49 @@ fn mark_numeric_cols(e: &Expr, num_cols: &mut BTreeSet<String>) {
     }
 }
 
+fn has_unsupported_onig_feature(pat: &str) -> bool {
+    let b = pat.as_bytes();
+    let (mut i, mut class_depth, mut first) = (0usize, 0usize, false);
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if let Some(&nx) = b.get(i + 1) {
+                if class_depth == 0 && (matches!(nx, b'1'..=b'9') || nx == b'k') {
+                    return true;
+                }
+                i += 2;
+                first = false;
+                continue;
+            }
+            break;
+        }
+        if class_depth > 0 {
+            if b[i] == b'[' {
+                (class_depth, first) = (class_depth + 1, true);
+            } else if b[i] == b']' && !first {
+                class_depth -= 1;
+            } else if !(first && b[i] == b'^') {
+                first = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'[' {
+            (class_depth, first) = (1, true);
+            i += 1;
+            continue;
+        }
+        if b[i] == b'(' && b.get(i + 1) == Some(&b'?') {
+            match b.get(i + 2) {
+                Some(b'=' | b'!' | b'>' | b'(') => return true,
+                Some(b'<') if matches!(b.get(i + 3), Some(b'=' | b'!')) => return true,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn infer_arena_expr_type(arena: &ExprArena, id: ExprId, schema: &[LogicalType]) -> LogicalType {
     match arena.node(id) {
         Some(ExprNode::Col(ColId(c))) => schema
@@ -520,7 +648,9 @@ fn infer_arena_expr_type(arena: &ExprArena, id: ExprId, schema: &[LogicalType]) 
             _ => LogicalType::Variant,
         },
         Some(ExprNode::Binary(op, lhs, rhs)) => {
-            if op.to_cmp_op().is_some() || matches!(op, BinaryOp::And | BinaryOp::Or) {
+            if op.to_cmp_op().is_some()
+                || matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::RegexMatch)
+            {
                 LogicalType::Bool
             } else {
                 let (lt, rt) = (

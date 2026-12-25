@@ -499,7 +499,7 @@ pub(super) fn decode_dictionary_page(
     let mut dict_vec = ColumnVector::new_empty(meta.logical_type.clone(), 0);
     try_reserve_col_vec(&mut dict_vec, num_values)?;
     let mut plain = PlainDecoder::new(bytes);
-    let dict_needs_utf8 = meta.logical_type == LogicalType::Utf8 && !bytes.is_ascii();
+    let dict_needs_utf8 = meta.logical_type == LogicalType::Utf8 && !is_all_ascii_simd(bytes);
     decode_plain_non_null(
         meta,
         &mut plain,

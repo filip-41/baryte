@@ -9,13 +9,65 @@
 use alloc::vec::Vec;
 
 use crate::ir::nav::{HasScope, NavAxis};
-use crate::model::{NodeKind, NodeRole};
+use crate::model::{Node, NodeKind, NodeRole, hash_name16, node_ns};
 
 use super::NavError;
-use super::index::{TapeBitSet, TapeIndex, is_vns};
+use super::eval::EvalCtx;
+use super::index::{ElementView, TapeBitSet, TapeIndex, is_vns};
 
 pub(crate) const MAX_INTERVAL_STEPS: usize = 32;
 pub(crate) const MAX_BITPAR_STEPS: usize = 64;
+
+pub(crate) const BLOOM_TAG: u8 = 1 << 0;
+pub(crate) const BLOOM_CLASS: u8 = 1 << 1;
+pub(crate) const BLOOM_ID: u8 = 1 << 2;
+
+#[inline(always)]
+pub(crate) const fn bloom_bit(hash16: u16, salt: u16) -> u64 {
+    let h = hash16 ^ salt;
+    1u64 << (((h ^ (h >> 6)) as u32) & 63)
+}
+
+#[inline]
+fn elem_bloom_bits(idx: &TapeIndex<'_, '_>, elem: u32, node: Node, flags: u8, html: bool) -> u64 {
+    let mut bits = if (flags & BLOOM_TAG) != 0 {
+        let h = node.name_hash16();
+        let h = if h != 0 {
+            h
+        } else {
+            hash_name16(idx.element_view(elem).local_name())
+        };
+        bloom_bit(h, 0)
+    } else {
+        0
+    };
+    if (flags & (BLOOM_CLASS | BLOOM_ID)) == 0 || node.attr_count() == 0 {
+        return bits;
+    }
+    let (tape, nodes) = (idx.tape(), idx.tape().nodes());
+    let (fc, ci) = (
+        tape.first_content(elem),
+        node.is_html_ns() || (html && node.ns_id() == node_ns::NONE),
+    );
+    for c in (elem as usize + 2..fc.saturating_sub(1)).step_by(2) {
+        if let (Some(k), Some(v)) = (tape.raw_bytes(nodes[c]), tape.raw_bytes(nodes[c + 1])) {
+            if (flags & BLOOM_CLASS) != 0
+                && (k == b"class" || (ci && k.eq_ignore_ascii_case(b"class")))
+            {
+                for tok in v.split(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C)) {
+                    if !tok.is_empty() {
+                        bits |= bloom_bit(hash_name16(tok), 0x5A3C);
+                    }
+                }
+            } else if (flags & BLOOM_ID) != 0
+                && (k == b"id" || (ci && k.eq_ignore_ascii_case(b"id")))
+            {
+                bits |= bloom_bit(hash_name16(v), 0xA5C3);
+            }
+        }
+    }
+    bits
+}
 
 /// 1. Interval-Frontier ASTA: pure descendant chain using `k` `u32` registers and 0 heap.
 #[allow(clippy::too_many_arguments)]
@@ -65,12 +117,15 @@ where
 }
 
 /// 2. Bit-Parallel ASTA: mixed `Child`/`Descendant` chains (`k <= 64`) with dead-subtree skips,
-///    attribute-slot jumps (`first_content`), and leaf-element fast skipping when `all_elem`.
+///    redundant-step & leaf-element pruning, inline `name_hash16`/`attr_count` screening, and
+///    attribute-slot jumps (`first_content`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn eval_bit_parallel_chain<F>(
     idx: &TapeIndex<'_, '_>,
     root: u32,
     axes: &[NavAxis],
+    step_hashes: &[u16],
+    needs_attr_mask: u64,
     all_elem: bool,
     steps: &mut usize,
     max_steps: usize,
@@ -87,6 +142,7 @@ where
         return Ok(());
     }
     let root_end = idx.node_end(root) as usize;
+    let last_bit = 1u64 << (k - 1);
     let mut is_desc = 0u64;
     for (s, &ax) in axes.iter().enumerate() {
         if matches!(ax, NavAxis::Descendant | NavAxis::DescendantOrSelf) {
@@ -140,42 +196,129 @@ where
             i += 1;
             continue;
         }
-        let (mut next_c, mut next_d, mut m) = (0u64, desc_m, active);
-        while m != 0 {
-            let s = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if matches_step(s, i as u32) {
-                if s + 1 == k {
-                    out.push(i as u32);
-                } else {
-                    let nb = 1u64 << (s + 1);
-                    if (is_desc & nb) != 0 {
-                        next_d |= nb;
+        let fc = if node.is_container() {
+            idx.first_content(i as u32) as usize
+        } else {
+            node_end
+        };
+        let has_children = fc < node_end
+            && !(all_elem && fc + 1 == node_end && nodes[fc].kind() != Some(NodeKind::Element));
+        // Prune steps whose descendant successor is already active in `desc_m`, non-terminal steps
+        // on childless leaves, and attr-requiring steps on attribute-free elements.
+        let mut m = active & !(desc_m >> 1);
+        if !has_children {
+            m &= last_bit;
+        }
+        if all_elem && node.attr_count() == 0 {
+            m &= !needs_attr_mask;
+        }
+        let (mut next_c, mut next_d) = (0u64, desc_m);
+        if m != 0 {
+            let nh = node.name_hash16();
+            while m != 0 {
+                let s = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let sh = step_hashes[s];
+                if sh != 0 && nh != 0 && nh != sh {
+                    continue;
+                }
+                if matches_step(s, i as u32) {
+                    if s + 1 == k {
+                        out.push(i as u32);
                     } else {
-                        next_c |= nb;
+                        let nb = 1u64 << (s + 1);
+                        if (is_desc & nb) != 0 {
+                            next_d |= nb;
+                        } else {
+                            next_c |= nb;
+                        }
                     }
                 }
             }
         }
-        if node.is_container() {
-            if (next_c | next_d) == 0 {
-                i = node_end;
-                continue;
-            }
-            let fc = idx.first_content(i as u32) as usize;
-            if fc >= node_end
-                || (all_elem && fc + 1 == node_end && nodes[fc].kind() != Some(NodeKind::Element))
-            {
-                i = node_end;
-                continue;
-            }
+        if has_children && (next_c | next_d) != 0 {
             stack.push((node_end, child_m, desc_m));
             child_m = next_c;
             desc_m = next_d;
             i = fc;
         } else {
-            i += 1;
+            i = node_end;
         }
+    }
+    Ok(())
+}
+
+/// 2b. Rooted element DFS with per-frame `u64` cumulative ancestor tag/class/id bloom mask.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn eval_ancestor_bloom_dfs<S, P>(
+    ctx: &mut EvalCtx<'_, '_>,
+    subj_h16: u16,
+    req_mask: u64,
+    bloom_flags: u8,
+    mut matches_subject: S,
+    mut eval_candidate: P,
+    out: &mut Vec<u32>,
+) -> Result<(), NavError>
+where
+    S: FnMut(&TapeIndex<'_, '_>, u32) -> bool,
+    P: FnMut(&mut EvalCtx<'_, '_>, u32, bool) -> Result<bool, NavError>,
+{
+    let (idx, html) = (ctx.idx, ctx.html_mode);
+    let nodes = idx.tape().nodes();
+    if nodes.is_empty() {
+        return Ok(());
+    }
+    let (root_end, mut stack) = (
+        idx.node_end(0) as usize,
+        Vec::<(usize, u64)>::with_capacity(32),
+    );
+    let mut anc = if nodes[0].kind() == Some(NodeKind::Element) {
+        elem_bloom_bits(idx, 0, nodes[0], bloom_flags, html)
+    } else {
+        0
+    };
+    let mut i = idx.first_content(0) as usize;
+    while i < root_end {
+        ctx.charge_step()?;
+        while let Some(&(end, prev)) = stack.last() {
+            if i < end {
+                break;
+            }
+            anc = prev;
+            stack.pop();
+        }
+        let node = nodes[i];
+        let node_end = if node.is_container() {
+            (i + node.n() as usize).min(nodes.len())
+        } else {
+            i + 1
+        };
+        let is_elem = node.kind() == Some(NodeKind::Element);
+        if is_elem {
+            let nh = node.name_hash16();
+            if (subj_h16 == 0 || nh == 0 || nh == subj_h16)
+                && matches_subject(idx, i as u32)
+                && eval_candidate(ctx, i as u32, (anc & req_mask) == req_mask)?
+            {
+                out.push(i as u32);
+            }
+        }
+        if node.is_container() {
+            let fc = idx.first_content(i as u32) as usize;
+            if fc < node_end && !(fc + 1 == node_end && nodes[fc].kind() != Some(NodeKind::Element))
+            {
+                if is_elem {
+                    let next = anc | elem_bloom_bits(idx, i as u32, node, bloom_flags, html);
+                    if next != anc {
+                        stack.push((node_end, anc));
+                        anc = next;
+                    }
+                }
+                i = fc;
+                continue;
+            }
+        }
+        i = node_end;
     }
     Ok(())
 }
@@ -356,6 +499,30 @@ where
         }
         NavAxis::Ancestor | NavAxis::AncestorOrSelf => {
             let inc_self = axis == NavAxis::AncestorOrSelf;
+            if let &[h] = inputs {
+                let (mut vns_hit, mut cur) = (
+                    None,
+                    if inc_self && !is_vns(h) {
+                        Some(h)
+                    } else {
+                        idx.parent_of(h)
+                    },
+                );
+                if inc_self && is_vns(h) && matches_node(h) {
+                    vns_hit = Some(h);
+                }
+                let start = out.len();
+                while let Some(c) = cur {
+                    charge()?;
+                    if matches_node(c) {
+                        out.push(c);
+                    }
+                    cur = idx.parent_of(c);
+                }
+                out[start..].reverse();
+                out.extend(vns_hit);
+                return Ok(());
+            }
             let (mut seen, mut vns_hits) = (TapeBitSet::new(n), Vec::new());
             for &h in inputs {
                 let mut cur = if inc_self && is_vns(h) {
@@ -407,26 +574,19 @@ where
         }
         NavAxis::Preceding => {
             // Grust Staircase Pruning: `Union_{h in inputs} preceding(h) == preceding(h_max)`
-            // where `h_max = argmax_h bound(h)`, resolved in a single O(N) pass with 1 bitset.
-            let mut best: Option<(u32, usize)> = None;
-            for &h in inputs {
-                let bound = idx.attr_or_vns_owner(h).unwrap_or(h) as usize;
-                if best.is_none_or(|(_, b)| bound > b) {
-                    best = Some((h, bound));
-                }
-            }
-            if let Some((h_max, bound)) = best {
-                let mut anc = TapeBitSet::new(n);
-                let mut a = idx.parent_of(h_max);
-                while let Some(x) = a {
-                    anc.set(x as usize);
-                    a = idx.parent_of(x);
-                }
-                for cur in 0..bound {
-                    charge()?;
-                    if !anc.contains(cur) && !skip_slot(cur) && matches_node(cur as u32) {
-                        out.push(cur as u32);
-                    }
+            // where `cur < bound` is a non-ancestor iff `node_end(cur) <= bound` (0 B sidecar).
+            let bound = inputs
+                .iter()
+                .map(|&h| idx.attr_or_vns_owner(h).unwrap_or(h) as usize)
+                .max()
+                .unwrap_or(0);
+            for cur in 0..bound {
+                charge()?;
+                if (idx.node_end(cur as u32) as usize) <= bound
+                    && !skip_slot(cur)
+                    && matches_node(cur as u32)
+                {
+                    out.push(cur as u32);
                 }
             }
         }

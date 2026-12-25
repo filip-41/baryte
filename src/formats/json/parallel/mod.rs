@@ -17,7 +17,7 @@ use crate::kern::json::{
     SUM_HAS_BS_OR_CTRL, SUM_KL_UTF8_ERR, SUM_QUOTE_PARITY_0, SUM_STARTS_SCALAR_0,
     scan_parallel_chunk_with_tier,
 };
-use crate::kern::{IsaTier, detect_tier};
+use crate::kern::{IsaTier, detect_tier, prefix_xor_u64};
 use crate::model::parallel::{DepthPeak, ParallelTapeBuf};
 use crate::model::{ChildCount, ParseError, ParseErrorKind, TreeTape};
 
@@ -639,6 +639,170 @@ struct Phase1bCarry {
     tape_cursor: u64,
 }
 
+/// Rectifies a chunk scanned under `init_esc_in = 0` when Phase 1B discovers `carry.esc_in == 1`
+/// and `b_star == b'"'` by flipping the single `q_unesc` bit at `r_prefix` in block `r_prefix >> 6`
+/// and swapping `tok0 <-> tok1` on subsequent blocks, avoiding a full-chunk SIMD Phase 1A re-scan.
+///
+/// Returns `false` only on extreme edge cases (`(r_prefix & 63) == 63` with trailing blocks or
+/// multi-block all-scalar escaped quote), signaling caller to fall back to full chunk rescan.
+fn rectify_escaped_quote_chunk<const BUILD: bool>(
+    src: &[u8],
+    cs: usize,
+    ce: usize,
+    sum: &mut ChunkSummary,
+    masks_chunk: &mut [MaybeUninit<BlockMasks>],
+) -> bool {
+    let nblk = sum.num_blocks as usize;
+    let r = sum.r_prefix as usize;
+    let b = r >> 6;
+    let bit = r & 63;
+    if b >= nblk || (bit == 63 && b + 1 < nblk) {
+        return false;
+    }
+
+    let blk_abs = cs + (b << 6);
+    let valid_len = (ce - blk_abs).min(64);
+    let valid_mask = if valid_len == 64 {
+        !0u64
+    } else {
+        (1u64 << valid_len) - 1
+    };
+
+    let (mut op, mut st_other, mut ws) = (0u64, 0u64, !valid_mask);
+    for i in 0..valid_len {
+        let m = 1u64 << i;
+        match src[blk_abs + i] {
+            b'{' | b'[' => op |= m,
+            b'}' | b']' | b',' | b':' => st_other |= m,
+            b' ' | b'\t' | b'\n' | b'\r' => ws |= m,
+            _ => {}
+        }
+    }
+    let struct_all = op | st_other;
+    let struct_or_ws = struct_all | ws;
+    let prev_sc0 = u64::from(b > 0);
+    let prev_sc1 = 0u64;
+
+    let eval_blk = |q_unesc: u64| {
+        let m_str0 = prefix_xor_u64(q_unesc);
+        let oq0 = q_unesc & m_str0;
+        let out0 = !(m_str0 | q_unesc);
+        let sc0 = out0 & !struct_or_ws;
+        let scs0 = sc0 & !((sc0 << 1) | prev_sc0);
+        let tok0 = oq0 | (struct_all & out0) | scs0;
+
+        let m_str1 = !m_str0;
+        let oq1 = q_unesc & m_str1;
+        let out1 = !(m_str1 | q_unesc);
+        let sc1 = out1 & !struct_or_ws;
+        let scs1 = sc1 & !((sc1 << 1) | prev_sc1);
+        let tok1 = oq1 | (struct_all & out1) | scs1;
+
+        let (n0, n1) = if BUILD {
+            (
+                (oq0 | (op & out0) | scs0).count_ones(),
+                (oq1 | (op & out1) | scs1).count_ones(),
+            )
+        } else {
+            (0, 0)
+        };
+        (
+            tok0,
+            tok1,
+            n0,
+            n1,
+            (sc0 >> 63) != 0,
+            (sc1 >> 63) != 0,
+            (sc0 & 1) != 0,
+            (sc0 & valid_mask) == valid_mask,
+        )
+    };
+
+    // SAFETY: Phase 1A initialized all `nblk` slots of `masks_chunk`.
+    let q_old = unsafe { masks_chunk[b].assume_init_ref() }.q_unesc;
+    let q_new = q_old ^ (1u64 << bit);
+    let (_, _, old_n0, old_n1, _, _, _, _) = eval_blk(q_old);
+    let (new_tok0, new_tok1, new_n0, new_n1, new_end_sc0, new_end_sc1, new_starts_sc0, new_all_sc) =
+        eval_blk(q_new);
+
+    if new_all_sc && b + 1 < nblk {
+        return false;
+    }
+
+    // SAFETY: Phase 1A initialized `masks_chunk[b]`.
+    let bm_b = unsafe { masks_chunk[b].assume_init_mut() };
+    bm_b.q_unesc = q_new;
+    bm_b.tok0 = new_tok0;
+    bm_b.tok1 = new_tok1;
+
+    for slot in &mut masks_chunk[b + 1..nblk] {
+        // SAFETY: Phase 1A initialized every slot in `0..nblk`.
+        let bm = unsafe { slot.assume_init_mut() };
+        core::mem::swap(&mut bm.tok0, &mut bm.tok1);
+    }
+
+    if BUILD {
+        let pre_n0 = u32::from(b > 0);
+        let post_old0 = sum.nodes_if_str0 - pre_n0 - old_n0;
+        let post_old1 = sum.nodes_if_str1 - old_n1;
+        sum.nodes_if_str0 = pre_n0 + new_n0 + post_old1;
+        sum.nodes_if_str1 = new_n1 + post_old0;
+    }
+
+    sum.flags ^= SUM_QUOTE_PARITY_0;
+    if b + 1 < nblk {
+        let e0 = (sum.flags & SUM_ENDS_SCALAR_0) != 0;
+        let e1 = (sum.flags & SUM_ENDS_SCALAR_1) != 0;
+        sum.flags &= !(SUM_ENDS_SCALAR_0 | SUM_ENDS_SCALAR_1 | SUM_ALL_SCALAR | SUM_ALL_DIGITS);
+        if e1 {
+            sum.flags |= SUM_ENDS_SCALAR_0;
+        }
+        if e0 {
+            sum.flags |= SUM_ENDS_SCALAR_1;
+        }
+    } else {
+        sum.flags &= !(SUM_ENDS_SCALAR_0 | SUM_ENDS_SCALAR_1 | SUM_ALL_SCALAR | SUM_ALL_DIGITS);
+        if new_end_sc0 {
+            sum.flags |= SUM_ENDS_SCALAR_0;
+        }
+        if new_end_sc1 {
+            sum.flags |= SUM_ENDS_SCALAR_1;
+        }
+        if new_all_sc {
+            sum.flags |= SUM_ALL_SCALAR;
+        }
+    }
+    if b == 0 {
+        if new_starts_sc0 {
+            sum.flags |= SUM_STARTS_SCALAR_0;
+        } else {
+            sum.flags &= !SUM_STARTS_SCALAR_0;
+        }
+    }
+
+    if (r & 1) == 1 {
+        sum.first_quote_0 = r as u32;
+        if sum.last_quote_0 == u32::MAX {
+            sum.last_quote_0 = r as u32;
+        }
+    } else {
+        let mut fq = u32::MAX;
+        for (j, slot) in masks_chunk[b..nblk].iter().enumerate() {
+            // SAFETY: Phase 1A initialized every slot in `0..nblk`.
+            let q = unsafe { slot.assume_init_ref() }.q_unesc;
+            if q != 0 {
+                fq = (((b + j) as u32) << 6) + q.trailing_zeros();
+                break;
+            }
+        }
+        sum.first_quote_0 = fq;
+        if fq == u32::MAX {
+            sum.last_quote_0 = u32::MAX;
+        }
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_phase1b<const BUILD: bool>(
     src: &[u8],
@@ -671,17 +835,25 @@ fn resolve_phase1b<const BUILD: bool>(
 
         if carry.esc_in == 1 && (sum.r_prefix as usize) < clen && sum.b_star == b'"' {
             let nblk = sum.num_blocks as usize;
-            sum = scan_parallel_chunk_with_tier::<BUILD>(
-                tier,
+            if !rectify_escaped_quote_chunk::<BUILD>(
                 src,
                 cs,
                 ce,
-                part.doc_start,
-                c_global + 1 == part.num_chunks,
-                1,
+                &mut sum,
                 &mut masks_buf[blk_base..blk_base + nblk],
-                &mut bs_ctrl_buf[w_base..w_base + nblk.div_ceil(64)],
-            );
+            ) {
+                sum = scan_parallel_chunk_with_tier::<BUILD>(
+                    tier,
+                    src,
+                    cs,
+                    ce,
+                    part.doc_start,
+                    c_global + 1 == part.num_chunks,
+                    1,
+                    &mut masks_buf[blk_base..blk_base + nblk],
+                    &mut bs_ctrl_buf[w_base..w_base + nblk.div_ceil(64)],
+                );
+            }
             *sum_slot = sum;
         }
 
@@ -1071,6 +1243,150 @@ mod tests {
             assert_eq!(ranges.len(), 3, "expected 3 elements at pad={pad}");
             assert_eq!(&bytes[ranges[1].clone()], br#"{"b":[1,2,3]}"#);
             assert_eq!(&bytes[ranges[2].clone()], br#"{"c":"ok"}"#);
+        }
+    }
+
+    #[test]
+    fn rectify_escaped_quote_matches_full_rescan_bit_for_bit() {
+        let tier = detect_tier().clamp_supported();
+        let suffixes: &[&[u8]] = &[
+            b"",
+            b"abc",
+            b"abc\"def",
+            b"\", \"k\": [1, 2, 3], \"s\": \"hi\"}",
+            b"\"1234567890123456789012345678901234567890123456789012345678901234567890",
+            b"   {\"a\": [true, false, null, 42, \"x\\\"y\"]}   \"tail",
+            b"\"\"\"\"\"\"\"\"\"\"",
+        ];
+        for r_prefix in [0usize, 1, 2, 3, 62, 63, 64, 65, 127, 128] {
+            for &suf in suffixes {
+                for repeat_tail in [0usize, 1, 2] {
+                    let mut chunk = vec![b'\\'; r_prefix];
+                    chunk.push(b'"');
+                    chunk.extend_from_slice(suf);
+                    for _ in 0..repeat_tail {
+                        chunk.extend_from_slice(b",\"k\":[1,{\"x\":\"y\"},true]");
+                    }
+                    let nblk = chunk.len().div_ceil(64);
+                    let wlen = nblk.div_ceil(64);
+
+                    let check_mode = |is_build: bool| {
+                        let mut m0 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
+                        let mut b0 = vec![0u64; wlen];
+                        let mut m1 = vec![MaybeUninit::<BlockMasks>::uninit(); nblk];
+                        let mut b1 = vec![0u64; wlen];
+                        let (mut s0, s1) = if is_build {
+                            (
+                                scan_parallel_chunk_with_tier::<true>(
+                                    tier,
+                                    &chunk,
+                                    0,
+                                    chunk.len(),
+                                    0,
+                                    true,
+                                    0,
+                                    &mut m0,
+                                    &mut b0,
+                                ),
+                                scan_parallel_chunk_with_tier::<true>(
+                                    tier,
+                                    &chunk,
+                                    0,
+                                    chunk.len(),
+                                    0,
+                                    true,
+                                    1,
+                                    &mut m1,
+                                    &mut b1,
+                                ),
+                            )
+                        } else {
+                            (
+                                scan_parallel_chunk_with_tier::<false>(
+                                    tier,
+                                    &chunk,
+                                    0,
+                                    chunk.len(),
+                                    0,
+                                    true,
+                                    0,
+                                    &mut m0,
+                                    &mut b0,
+                                ),
+                                scan_parallel_chunk_with_tier::<false>(
+                                    tier,
+                                    &chunk,
+                                    0,
+                                    chunk.len(),
+                                    0,
+                                    true,
+                                    1,
+                                    &mut m1,
+                                    &mut b1,
+                                ),
+                            )
+                        };
+                        let ok = if is_build {
+                            rectify_escaped_quote_chunk::<true>(
+                                &chunk,
+                                0,
+                                chunk.len(),
+                                &mut s0,
+                                &mut m0,
+                            )
+                        } else {
+                            rectify_escaped_quote_chunk::<false>(
+                                &chunk,
+                                0,
+                                chunk.len(),
+                                &mut s0,
+                                &mut m0,
+                            )
+                        };
+                        if !ok {
+                            return;
+                        }
+                        assert_eq!(
+                            (
+                                s0.nodes_if_str0,
+                                s0.nodes_if_str1,
+                                s0.r_prefix,
+                                s0.r_suffix,
+                                s0.first_quote_0,
+                                s0.last_quote_0,
+                                s0.num_blocks,
+                                s0.b_star,
+                                s0.flags,
+                            ),
+                            (
+                                s1.nodes_if_str0,
+                                s1.nodes_if_str1,
+                                s1.r_prefix,
+                                s1.r_suffix,
+                                s1.first_quote_0,
+                                s1.last_quote_0,
+                                s1.num_blocks,
+                                s1.b_star,
+                                s1.flags,
+                            ),
+                            "ChunkSummary mismatch (build={is_build}, r={r_prefix}, len={})",
+                            chunk.len()
+                        );
+                        for i in 0..nblk {
+                            // SAFETY: Both buffers were initialized by `scan_parallel_chunk_with_tier`.
+                            let (a, b) = unsafe { (m0[i].assume_init(), m1[i].assume_init()) };
+                            assert_eq!(
+                                (a.q_unesc, a.tok0, a.tok1, a.special),
+                                (b.q_unesc, b.tok0, b.tok1, b.special),
+                                "BlockMasks[{i}] mismatch (build={is_build}, r={r_prefix}, len={})",
+                                chunk.len()
+                            );
+                        }
+                    };
+                    check_mode(false);
+                    check_mode(true);
+                }
+            }
         }
     }
 }

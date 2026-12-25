@@ -29,7 +29,7 @@ QUERY LANGUAGES (mutually exclusive; default: sq):
 
 INPUT & FORMAT OPTIONS:
   --from FORMAT                Input format: json, jsonc, json5, ndjson, json-seq,
-                               csv, tsv, yaml, xml, parquet
+                               csv, tsv, yaml, xml, html, parquet
   --to FORMAT                  Output format: json, ndjson, json-seq, csv, tsv, raw
   --with NAME=[FORMAT:]PATH    Register auxiliary table/variable (repeatable)
   --null-missing-columns       Treat missing SQL columns as NULL
@@ -316,6 +316,7 @@ fn parse_input_format(raw: &str) -> Result<FormatId, CliError> {
             | FormatId::Tsv
             | FormatId::Yaml
             | FormatId::Xml
+            | FormatId::Html
             | FormatId::Parquet
     ) {
         return Err(CliError::usage(format!(
@@ -603,8 +604,13 @@ pub(crate) fn parse_args_from(mut parser: lexopt::Parser) -> Result<CliOptions, 
             fmt.name()
         )));
     }
-    if opts.seq && opts.from.is_none() {
-        opts.from = Some(FormatId::Rfc7464);
+    if opts.seq {
+        if opts.from.is_none() {
+            opts.from = Some(FormatId::Rfc7464);
+        }
+        if opts.to.is_none() {
+            opts.to = Some(OutputFormat::Format(FormatId::Rfc7464));
+        }
     }
 
     Ok(opts)

@@ -14,10 +14,17 @@ pub mod decorrelate;
 pub mod passes;
 
 use alloc::collections::BTreeMap;
+use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use crate::ir::{PlanArena, PlanId, PlanOp, ScanSourceId, SetOpKind};
+use crate::ir::{
+    AggOp, BinaryOp, ColId, ExprArena, ExprId, ExprNode, JoinSpec, PlanArena, PlanId, PlanOp,
+    ScanSourceId, SortKey, UnaryOp, WindowOp,
+};
+use crate::model::columnar::{PredicateOp, ScalarValue, ScanPredicate};
+use crate::model::write::format_scalar_json;
 
 use super::EngineError;
 
@@ -105,181 +112,469 @@ pub fn optimize_plan(
     Ok(OptimizedPlan { plan, stats })
 }
 
-/// Formats `plan` as an indented human-readable tree for `EXPLAIN`.
+/// Formats the plan subtree rooted at `root` as an indented human-readable tree for `EXPLAIN`.
 #[must_use]
-pub fn format_plan_tree(plan: &PlanArena) -> String {
+pub fn format_plan_subtree(plan: &PlanArena, root: PlanId) -> String {
     let mut out = String::new();
-    if let Some(root) = plan.root() {
-        fmt_node(plan, root, 0, &mut out);
-    }
+    fmt_node(plan, root, 0, &mut out);
     out
 }
 
-fn fmt_node(plan: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
-    for _ in 0..depth {
-        out.push_str("  ");
+/// Formats `plan` as an indented human-readable tree for `EXPLAIN`.
+#[must_use]
+pub fn format_plan_tree(plan: &PlanArena) -> String {
+    plan.root()
+        .map_or_else(String::new, |r| format_plan_subtree(plan, r))
+}
+
+/// Formats an [`OptimizedPlan`] as an indented physical plan tree followed by a compact
+/// optimizer statistics summary line.
+#[must_use]
+pub fn format_optimized_plan(opt: &OptimizedPlan) -> String {
+    let (mut out, s) = (format_plan_tree(&opt.plan), &opt.stats);
+    let pairs = [
+        ("subqueries_unnested", s.subqueries_unnested),
+        ("aegraph_rewrites", s.aegraph_rewrites),
+        ("predicates_pushed", s.predicates_pushed),
+        ("scans_pruned", s.scans_pruned),
+        ("joins_reordered", s.joins_reordered),
+        ("dynamic_filters", s.dynamic_filters_enabled),
+        ("top_n_windows", s.top_n_windows_eliminated),
+    ];
+    let st: Vec<_> = pairs.into_iter().filter(|x| x.1 > 0).collect();
+    let tail = if st.is_empty() {
+        "none".into()
+    } else {
+        jmap(&st, |(k, v)| format!("{k}={v}"))
+    };
+    let _ = writeln!(out, "-- stats: {tail}");
+    out
+}
+
+fn col(ns: &[String], c: usize) -> String {
+    ns.get(c)
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| format!("col{c}"))
+}
+fn jmap<T>(xs: &[T], f: impl FnMut(&T) -> String) -> String {
+    xs.iter().map(f).collect::<Vec<_>>().join(", ")
+}
+fn cols(cs: &[usize], ns: &[String]) -> String {
+    jmap(cs, |&c| col(ns, c))
+}
+fn named_or(ns: &[String], cs: &[usize]) -> String {
+    if ns.len() == cs.len() && !ns.is_empty() {
+        ns.join(", ")
+    } else {
+        jmap(cs, |c| format!("{c}"))
     }
-    let Some(node) = plan.node(id) else {
+}
+fn scalar_s(v: &ScalarValue) -> String {
+    match v {
+        ScalarValue::Null => "NULL".into(),
+        ScalarValue::Absent => "ABSENT".into(),
+        ScalarValue::Utf8(s) => format!("'{}'", s.replace('\'', "''")),
+        _ => {
+            let mut s = String::new();
+            format_scalar_json(v, &mut s);
+            s
+        }
+    }
+}
+fn pred_s(p: &ScanPredicate, ns: &[String]) -> String {
+    let c = col(ns, p.col);
+    match &p.op {
+        PredicateOp::Cmp(op, v) => {
+            let s = ["=", "!=", "<", "<=", ">", ">="][*op as usize];
+            format!("{c} {s} {}", scalar_s(v))
+        }
+        PredicateOp::Between { lo, hi, .. } => {
+            format!("{c} BETWEEN {} AND {}", scalar_s(lo), scalar_s(hi))
+        }
+        PredicateOp::InList(vs) => format!("{c} IN ({})", jmap(vs, scalar_s)),
+        PredicateOp::IsNull => format!("{c} IS NULL"),
+        PredicateOp::IsNotNull => format!("{c} IS NOT NULL"),
+    }
+}
+const fn bin_info(op: BinaryOp) -> (u8, &'static str, bool) {
+    use BinaryOp as B;
+    match op {
+        B::Or => (1, "OR", true),
+        B::And => (2, "AND", true),
+        B::Eq => (3, "=", false),
+        B::Ne => (3, "!=", false),
+        B::Lt => (3, "<", false),
+        B::Le => (3, "<=", false),
+        B::Gt => (3, ">", false),
+        B::Ge => (3, ">=", false),
+        B::Add => (4, "+", true),
+        B::Sub => (4, "-", false),
+        B::Mul => (5, "*", true),
+        B::Div => (5, "/", false),
+        B::Mod => (5, "%", false),
+    }
+}
+fn expr_s(a: &ExprArena, id: ExprId, ns: &[String], pp: u8, d: usize) -> String {
+    use ExprNode as E;
+    use UnaryOp as U;
+    if d > 64 {
+        return "...".into();
+    }
+    let Some(node) = a.node(id) else {
+        return format!("?expr({})", id.0);
+    };
+    let e = |x, p| expr_s(a, x, ns, p, d + 1);
+    let ty = |i| {
+        a.logical_type(i)
+            .map_or_else(|| "?".into(), |t| format!("{:?}", t.unwrap_dict()))
+    };
+    match node {
+        E::Col(ColId(c)) => col(ns, c as usize),
+        E::Lit(i) => a.lit(i).map_or_else(|| "?lit".into(), scalar_s),
+        E::Binary(op, l, r) => {
+            let (p, sym, assoc) = bin_info(op);
+            let s = format!("{} {sym} {}", e(l, p), e(r, p + u8::from(!assoc)));
+            if p < pp { format!("({s})") } else { s }
+        }
+        E::Unary(U::Neg, x) => format!("-{}", e(x, 6)),
+        E::Unary(U::Not, x) => format!("NOT {}", e(x, 3)),
+        E::Unary(U::IsNull, x) => format!("{} IS NULL", e(x, 4)),
+        E::Unary(U::IsNotNull, x) => format!("{} IS NOT NULL", e(x, 4)),
+        E::Unary(U::IsPresent, x) => format!("PRESENT({})", e(x, 0)),
+        E::Between(x, l, h, _, _) => format!("{} BETWEEN {} AND {}", e(x, 4), e(l, 4), e(h, 4)),
+        E::InList(x, s, n) => format!("{} IN ({})", e(x, 4), jmap(a.args(s, n), |&x| e(x, 0))),
+        E::Cast(x, t) => format!("CAST({} AS {})", e(x, 0), ty(t)),
+        E::TryCatch(b, fb) => {
+            let is_null = matches!(a.node(fb), Some(E::Lit(i)) if matches!(a.lit(i), Some(ScalarValue::Null)));
+            match (is_null, a.node(b)) {
+                (true, Some(E::Cast(x, t))) => format!("TRY_CAST({} AS {})", e(x, 0), ty(t)),
+                _ => format!("TRY({}, {})", e(b, 0), e(fb, 0)),
+            }
+        }
+        E::Call(bi, s, n) => format!("{bi:?}({})", jmap(a.args(s, n), |&x| e(x, 0))),
+        E::PathGet(b, s, n) => format!(
+            "{}.{}",
+            e(b, 7),
+            jmap(a.path(s, n), |&i| a.sym(i).unwrap_or("?").into()).replace(", ", ".")
+        ),
+        E::Case(s, n, el) => {
+            let mut o = String::from("CASE");
+            for pr in a.args(s, n * 2).chunks_exact(2) {
+                let _ = write!(o, " WHEN {} THEN {}", e(pr[0], 0), e(pr[1], 0));
+            }
+            format!(
+                "{o}{} END",
+                el.map_or_else(String::new, |x| format!(" ELSE {}", e(x, 0)))
+            )
+        }
+        E::IsDistinctFrom(l, r, neg) => format!(
+            "{} IS {}DISTINCT FROM {}",
+            e(l, 4),
+            if neg { "NOT " } else { "" },
+            e(r, 4)
+        ),
+        E::Interval(i) => a.interval(i).map_or_else(
+            || "?iv".into(),
+            |v| format!("INTERVAL({}m,{}d,{}ns)", v.months, v.days, v.nanos),
+        ),
+        E::Param(i) => format!("${}", a.param_name(i).unwrap_or("?")),
+        E::OuterCol(dep, ColId(c)) => format!("outer({dep}).col{c}"),
+        E::Subquery(i) => a
+            .subquery(i)
+            .map_or_else(|| "?sub".into(), |s| format!("SUBQUERY(#{})", s.plan_id.0)),
+    }
+}
+fn agg_s(op: &AggOp, ns: &[String]) -> String {
+    use AggOp as A;
+    let (tag, c) = match *op {
+        A::CountStar => return "COUNT(*)".into(),
+        A::Grouping(m) => return format!("GROUPING({m})"),
+        A::GroupingOrdered { len, .. } => return format!("GROUPING({len})"),
+        A::ApproxQuantile { col: c, q } => return format!("APPROX_QUANTILE({}, {q})", col(ns, c)),
+        A::ApproxQuantileRel { col: c, q, alpha } => {
+            return format!("APPROX_QUANTILE_REL({}, {q}, {alpha})", col(ns, c));
+        }
+        A::Count(c) => ("COUNT(", c),
+        A::Sum(c) => ("SUM(", c),
+        A::Min(c) => ("MIN(", c),
+        A::Max(c) => ("MAX(", c),
+        A::Avg(c) => ("AVG(", c),
+        A::CountDistinct(c) => ("COUNT(DISTINCT ", c),
+        A::SumDistinct(c) => ("SUM(DISTINCT ", c),
+        A::AvgDistinct(c) => ("AVG(DISTINCT ", c),
+        A::ApproxCountDistinct(c) => ("APPROX_COUNT_DISTINCT(", c),
+    };
+    format!("{tag}{})", col(ns, c))
+}
+fn win_s(op: &WindowOp, ns: &[String]) -> String {
+    use WindowOp as W;
+    let (tag, c) = match *op {
+        W::RowNumber => return "ROW_NUMBER()".into(),
+        W::Rank => return "RANK()".into(),
+        W::DenseRank => return "DENSE_RANK()".into(),
+        W::CountStar => return "COUNT(*)".into(),
+        W::Lag { col: c, offset, .. } => return format!("LAG({}, {offset})", col(ns, c)),
+        W::Lead { col: c, offset, .. } => return format!("LEAD({}, {offset})", col(ns, c)),
+        W::NthValue { col: c, n, .. } => return format!("NTH_VALUE({}, {n})", col(ns, c)),
+        W::FirstValue { col: c, .. } => ("FIRST_VALUE(", c),
+        W::LastValue { col: c, .. } => ("LAST_VALUE(", c),
+        W::Sum(c) => ("SUM(", c),
+        W::Avg(c) => ("AVG(", c),
+        W::Count(c) => ("COUNT(", c),
+        W::Min(c) => ("MIN(", c),
+        W::Max(c) => ("MAX(", c),
+    };
+    format!("{tag}{})", col(ns, c))
+}
+fn keys_s(ks: &[SortKey], ns: &[String]) -> String {
+    jmap(ks, |k| {
+        let dir = if k.descending { "DESC" } else { "ASC" };
+        let nf = if k.nulls_first { " NULLS FIRST" } else { "" };
+        format!("{} {dir}{nf}", col(ns, k.col))
+    })
+}
+fn join_on(p: &PlanArena, l: PlanId, r: PlanId, sp: &JoinSpec) -> String {
+    let cn = |id| p.node(id).map_or(&[][..], |n| n.output_names.as_slice());
+    let (ln, rn, mut ks) = (cn(l), cn(r), Vec::new());
+    for (i, (&lk, &rk)) in sp.left_keys.iter().zip(&sp.right_keys).enumerate() {
+        let eq = ["=", "IS NOT DISTINCT FROM"][usize::from(sp.key_null_eq(i))];
+        ks.push(format!("{} {eq} {}", col(ln, lk), col(rn, rk)));
+    }
+    let mut s = format!("on=[{}]", ks.join(", "));
+    if let Some((ra, id)) = &sp.residual {
+        let _ = write!(s, ", filter={}", expr_s(ra, *id, &[ln, rn].concat(), 0, 0));
+    }
+    s
+}
+fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
+    use PlanOp as O;
+    let _ = write!(out, "{:w$}", "", w = depth * 2);
+    let Some(n) = p.node(id) else {
         let _ = writeln!(out, "<missing PlanId({})>", id.0);
         return;
     };
-    match &node.op {
-        PlanOp::Scan {
+    let ex = p.exprs();
+    let cn = |i| p.node(i).map_or(&[][..], |x| x.output_names.as_slice());
+    let e0 = |id, ns| expr_s(ex, id, ns, 0, 0);
+    let line = match &n.op {
+        O::Scan {
+            source,
+            projection: pr,
+            pushed_predicates: pp,
+        } => {
+            let ns = &n.output_names;
+            let mut s = match source {
+                ScanSourceId::Input(k) => format!("Scan[input({k})]"),
+                ScanSourceId::Named(t) => format!("Scan[{t}]"),
+            };
+            if let Some(v) = pr {
+                let _ = write!(s, " proj=[{}]", named_or(ns, v));
+            }
+            if !pp.is_empty() {
+                let _ = write!(s, " pushed_preds=[{}]", jmap(pp, |x| pred_s(x, ns)));
+            }
+            s
+        }
+        O::Values { rows } => format!("Values[rows={}]", rows.len()),
+        O::Filter { input, predicate } => format!("Filter[{}]", e0(*predicate, cn(*input))),
+        O::Project { input, exprs } => {
+            let (ins, mut xs) = (cn(*input), Vec::with_capacity(exprs.len()));
+            for (k, &eid) in exprs.iter().enumerate() {
+                let s = e0(eid, ins);
+                match n.output_names.get(k) {
+                    Some(a) if !a.is_empty() && a != &s => xs.push(format!("{s} AS {a}")),
+                    _ => xs.push(s),
+                }
+            }
+            format!("Project[{}]", xs.join(", "))
+        }
+        O::Distinct { on_cols, .. } if on_cols.is_empty() => "Distinct[all]".into(),
+        O::Distinct { input, on_cols } => format!("Distinct[on=[{}]]", cols(on_cols, cn(*input))),
+        O::HashAggregate { input, spec } => {
+            let ins = cn(*input);
+            let gb = cols(&spec.group_by, ins);
+            let ag = jmap(&spec.aggs, |a| agg_s(a, ins));
+            let mut s = format!("HashAggregate[group_by=[{gb}], aggs=[{ag}]");
+            if !spec.grouping_sets.is_empty() {
+                let _ = write!(s, ", sets={}", spec.grouping_sets.len());
+            }
+            s + "]"
+        }
+        O::Window { input, spec } => {
+            let ins = cn(*input);
+            let (pt, od) = (cols(&spec.partition_by, ins), keys_s(&spec.order_by, ins));
+            let fs = jmap(&spec.funcs, |f| win_s(f, ins));
+            format!("Window[part=[{pt}], order=[{od}], funcs=[{fs}]]")
+        }
+        O::Sort { input, keys } => format!("Sort[{}]", keys_s(keys, cn(*input))),
+        O::TopK { input, keys, limit } => {
+            format!("TopK[limit={limit}, keys=[{}]]", keys_s(keys, cn(*input)))
+        }
+        O::Limit { limit, offset, .. } => format!("Limit[limit={limit:?}, offset={offset}]"),
+        O::HashJoin { left, right, spec } => {
+            let on = join_on(p, *left, *right, spec);
+            let df = spec.dynamic_filter.enabled;
+            format!("HashJoin[{:?}, {on}, dyn_filter={df}]", spec.kind)
+        }
+        O::DependentJoin {
+            left,
+            kind,
+            correlated_cols: c,
+            ..
+        } => {
+            format!("DependentJoin[{kind:?}, corr=[{}]]", cols(c, cn(*left)))
+        }
+        O::DelimJoin {
+            left,
+            right,
+            spec,
+            delim_id: d,
+            ..
+        } => {
+            let on = join_on(p, *left, *right, spec);
+            format!("DelimJoin[id={d}, {:?}, {on}]", spec.kind)
+        }
+        O::DelimGet { delim_id, cols: cs } => {
+            format!(
+                "DelimGet[id={delim_id}, cols=[{}]]",
+                named_or(&n.output_names, cs)
+            )
+        }
+        O::SetOp { kind, all, .. } => format!("{kind:?}[all={all}]"),
+        O::Unnest {
+            input,
+            col: c,
+            with_ordinality: o,
+            outer,
+        } => {
+            let c = col(cn(*input), *c);
+            format!("Unnest[col={c}, ordinality={o}, outer={outer}]")
+        }
+        O::RecursiveCte {
+            name,
+            union_all: a,
+            using_key: u,
+            ..
+        } => {
+            let u = cols(u, &n.output_names);
+            format!("RecursiveCte[{name}, all={a}, using_key=[{u}]]")
+        }
+        O::CteRef { name } => format!("CteRef[{name}]"),
+        O::Pivot {
+            input,
+            on_col,
+            in_values: iv,
+            aggs,
+            dynamic: d,
+            ..
+        } => {
+            let ins = cn(*input);
+            let (c, ag, k) = (
+                col(ins, *on_col),
+                jmap(aggs, |(op, _)| agg_s(op, ins)),
+                iv.len(),
+            );
+            format!("Pivot[on={c}, aggs=[{ag}], vals={k}, dynamic={d}]")
+        }
+        O::Unpivot {
+            value_col_names: vn,
+            name_col: nc,
+            value_col: v,
+            ..
+        } => {
+            format!("Unpivot[cols=[{}] -> ({nc}, {v})]", vn.join(", "))
+        }
+        O::Describe { input } => format!("Describe[cols=[{}]]", cn(*input).join(", ")),
+        O::Summarize { input } => format!("Summarize[cols=[{}]]", cn(*input).join(", ")),
+        O::Explain { analyze, .. } => format!("Explain[analyze={analyze}]"),
+        O::Embed { lang, body, .. } => {
+            let b = body.trim().lines().next().unwrap_or("");
+            format!("Embed[{lang}: {b}]")
+        }
+        O::JqVm {
+            input, input_col, ..
+        } => format!("JqVm[in={}]", col(cn(*input), *input_col)),
+    };
+    let _ = writeln!(out, "{line}");
+    n.op.for_each_child(|c| fmt_node(p, c, depth + 1, out));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{AggregateSpec, EvalDialect};
+    use crate::model::columnar::{CmpOp, LogicalType};
+    use alloc::vec;
+
+    #[test]
+    fn format_plan_tree_subtree_and_stats() {
+        use PlanOp as O;
+        let mut p = PlanArena::new();
+        let add = |p: &mut PlanArena, op, ns: &[&str]| {
+            let s = ns.iter().map(|&x| String::from(x)).collect();
+            let ty = vec![LogicalType::Int64; ns.len()];
+            p.add_named_node(EvalDialect::Sql3vl, op, ty, s)
+        };
+        let pred = PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(100));
+        let (source, projection) = (ScanSourceId::Named("sales".into()), Some(vec![0, 2]));
+        let pushed_predicates = vec![ScanPredicate { col: 1, op: pred }];
+        let op = O::Scan {
             source,
             projection,
             pushed_predicates,
-        } => {
-            match source {
-                ScanSourceId::Input(n) => {
-                    let _ = write!(out, "Scan[input({n})]");
-                }
-                ScanSourceId::Named(s) => {
-                    let _ = write!(out, "Scan[{s}]");
-                }
-            }
-            if let Some(proj) = projection {
-                let _ = write!(out, " proj={proj:?}");
-            }
-            if !pushed_predicates.is_empty() {
-                let _ = write!(out, " pushed_preds={}", pushed_predicates.len());
-            }
-            out.push('\n');
-        }
-        PlanOp::Values { rows } => {
-            let _ = writeln!(out, "Values[rows={}]", rows.len());
-        }
-        PlanOp::Filter { predicate, .. } => {
-            let _ = writeln!(out, "Filter[expr={}]", predicate.0);
-        }
-        PlanOp::Project { exprs, .. } => {
-            let _ = writeln!(out, "Project[cols={}]", exprs.len());
-        }
-        PlanOp::Distinct { on_cols, .. } => {
-            let _ = writeln!(out, "Distinct[on={on_cols:?}]");
-        }
-        PlanOp::HashAggregate { spec, .. } => {
-            let _ = writeln!(
-                out,
-                "HashAggregate[group_by={:?}, aggs={}, sets={}]",
-                spec.group_by,
-                spec.aggs.len(),
-                spec.grouping_sets.len()
-            );
-        }
-        PlanOp::Window { spec, .. } => {
-            let _ = writeln!(
-                out,
-                "Window[part={:?}, order={}, funcs={}]",
-                spec.partition_by,
-                spec.order_by.len(),
-                spec.funcs.len()
-            );
-        }
-        PlanOp::Sort { keys, .. } => {
-            let _ = writeln!(out, "Sort[keys={}]", keys.len());
-        }
-        PlanOp::TopK { keys, limit, .. } => {
-            let _ = writeln!(out, "TopK[keys={}, limit={limit}]", keys.len());
-        }
-        PlanOp::Limit { limit, offset, .. } => {
-            let _ = writeln!(out, "Limit[limit={limit:?}, offset={offset}]");
-        }
-        PlanOp::HashJoin { spec, .. } => {
-            let _ = writeln!(
-                out,
-                "HashJoin[{:?}, keys={:?}={:?}, dyn_filter={}]",
-                spec.kind, spec.left_keys, spec.right_keys, spec.dynamic_filter.enabled
-            );
-        }
-        PlanOp::DependentJoin {
-            kind,
-            correlated_cols,
-            ..
-        } => {
-            let _ = writeln!(out, "DependentJoin[{kind:?}, corr={correlated_cols:?}]");
-        }
-        PlanOp::DelimJoin { spec, delim_id, .. } => {
-            let _ = writeln!(
-                out,
-                "DelimJoin[id={delim_id}, {:?}, keys={:?}={:?}]",
-                spec.kind, spec.left_keys, spec.right_keys
-            );
-        }
-        PlanOp::DelimGet { delim_id, cols } => {
-            let _ = writeln!(out, "DelimGet[id={delim_id}, cols={cols:?}]");
-        }
-        PlanOp::SetOp { kind, all, .. } => {
-            let k = match kind {
-                SetOpKind::Union => "Union",
-                SetOpKind::Intersect => "Intersect",
-                SetOpKind::Except => "Except",
-            };
-            let _ = writeln!(out, "{k}[all={all}]");
-        }
-        PlanOp::Unnest {
-            col,
-            with_ordinality,
-            outer,
-            ..
-        } => {
-            let _ = writeln!(
-                out,
-                "Unnest[col={col}, ordinality={with_ordinality}, outer={outer}]"
-            );
-        }
-        PlanOp::RecursiveCte {
-            name,
-            union_all,
-            using_key,
-            ..
-        } => {
-            let _ = writeln!(
-                out,
-                "RecursiveCte[{name}, all={union_all}, using_key={using_key:?}]"
-            );
-        }
-        PlanOp::CteRef { name } => {
-            let _ = writeln!(out, "CteRef[{name}]");
-        }
-        PlanOp::Pivot {
-            on_col,
-            in_values,
-            dynamic,
-            ..
-        } => {
-            let _ = writeln!(
-                out,
-                "Pivot[on={on_col}, vals={}, dynamic={dynamic}]",
-                in_values.len()
-            );
-        }
-        PlanOp::Unpivot {
-            value_cols,
-            name_col,
-            value_col,
-            ..
-        } => {
-            let _ = writeln!(
-                out,
-                "Unpivot[cols={value_cols:?} -> ({name_col}, {value_col})]"
-            );
-        }
-        PlanOp::Describe { .. } => {
-            let _ = writeln!(out, "Describe");
-        }
-        PlanOp::Summarize { .. } => {
-            let _ = writeln!(out, "Summarize");
-        }
-        PlanOp::Explain { analyze, .. } => {
-            let _ = writeln!(out, "Explain[analyze={analyze}]");
-        }
-        PlanOp::Embed { lang, .. } => {
-            let _ = writeln!(out, "Embed[{lang}]");
-        }
-        PlanOp::JqVm { .. } => {
-            let _ = writeln!(out, "JqVm");
-        }
+        };
+        let sc = add(&mut p, op, &["dept", "amt"]);
+        let e = p.exprs_mut();
+        let (c0, c1, pm) = (e.col(ColId(0)), e.col(ColId(1)), e.param_expr("min"));
+        let lit = e.lit_expr(ScalarValue::Utf8("eng".into()));
+        let eq = e.binary(BinaryOp::Eq, c0, lit);
+        let ge = e.binary(BinaryOp::Ge, c1, pm);
+        let predicate = e.binary(BinaryOp::And, eq, ge);
+        let fl = add(
+            &mut p,
+            O::Filter {
+                input: sc,
+                predicate,
+            },
+            &["dept", "amt"],
+        );
+        let spec = AggregateSpec::new(vec![0], vec![AggOp::Sum(1), AggOp::CountStar]);
+        let ag = add(
+            &mut p,
+            O::HashAggregate { input: fl, spec },
+            &["dept", "tot", "n"],
+        );
+        let e = p.exprs_mut();
+        let (a0, a1) = (e.col(ColId(0)), e.col(ColId(1)));
+        let two = e.lit_expr(ScalarValue::Int64(2));
+        let exprs = vec![a0, e.binary(BinaryOp::Mul, a1, two)];
+        let pr = add(&mut p, O::Project { input: ag, exprs }, &["dept", "dbl"]);
+        let keys = vec![SortKey::desc(1)];
+        let tk = O::TopK {
+            input: pr,
+            keys,
+            limit: 5,
+        };
+        let tk = add(&mut p, tk, &[]);
+        let ex = O::Explain {
+            input: tk,
+            analyze: true,
+        };
+        add(&mut p, ex, &[]);
+        let full = format_plan_tree(&p);
+        assert!(full.starts_with("Explain[analyze=true]\n"));
+        assert!(!format_plan_subtree(&p, tk).contains("Explain["));
+        assert!(full.contains("TopK[limit=5, keys=[dbl DESC]]"));
+        assert!(full.contains("Project[dept, tot * 2 AS dbl]"));
+        assert!(full.contains("HashAggregate[group_by=[dept], aggs=[SUM(amt), COUNT(*)]]"));
+        assert!(full.contains("Filter[dept = 'eng' AND amt >= $min]"));
+        assert!(full.contains("Scan[sales] proj=[dept, amt] pushed_preds=[amt >= 100]"));
+        let stats = OptStats {
+            predicates_pushed: 2,
+            ..Default::default()
+        };
+        let opt = format_optimized_plan(&OptimizedPlan { plan: p, stats });
+        assert!(opt.contains("-- stats: predicates_pushed=2\n"));
     }
-    node.op
-        .for_each_child(|c| fmt_node(plan, c, depth + 1, out));
 }

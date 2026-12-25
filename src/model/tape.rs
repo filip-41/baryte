@@ -453,9 +453,18 @@ impl<'src> TreeTape<'src> {
     #[cfg(feature = "__columnar")]
     #[must_use]
     pub fn to_scalar(&self, idx: usize) -> super::columnar::ScalarValue {
+        self.to_scalar_depth(idx, 0)
+    }
+
+    #[cfg(feature = "__columnar")]
+    fn to_scalar_depth(&self, idx: usize, depth: usize) -> super::columnar::ScalarValue {
         use super::columnar::ScalarValue;
         use alloc::string::String;
 
+        const MAX_SCALAR_DEPTH: usize = 1024;
+        if depth >= MAX_SCALAR_DEPTH {
+            return ScalarValue::Null;
+        }
         let Some(&n) = self.nodes.get(idx) else {
             return ScalarValue::Null;
         };
@@ -474,6 +483,7 @@ impl<'src> TreeTape<'src> {
                     s.parse::<i64>()
                         .ok()
                         .map(ScalarValue::Int64)
+                        .or_else(|| s.parse::<u64>().ok().map(ScalarValue::UInt64))
                         .or_else(|| s.parse::<f64>().ok().map(ScalarValue::Float64))
                 })
                 .unwrap_or(ScalarValue::Null),
@@ -482,7 +492,7 @@ impl<'src> TreeTape<'src> {
                 let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
                 let (mut items, mut ci) = (Vec::new(), idx + 1);
                 while ci < end {
-                    items.push(self.to_scalar(ci));
+                    items.push(self.to_scalar_depth(ci, depth + 1));
                     ci = self.next_sibling(ci);
                 }
                 ScalarValue::List(items)
@@ -498,29 +508,111 @@ impl<'src> TreeTape<'src> {
                     if vi >= end {
                         break;
                     }
-                    fields.push((k, self.to_scalar(vi)));
+                    fields.push((k, self.to_scalar_depth(vi, depth + 1)));
                     ki = self.next_sibling(vi);
                 }
                 ScalarValue::Struct(fields)
             }
-            Some(NodeKind::Text) => ScalarValue::Utf8(
+            Some(NodeKind::Text | NodeKind::Attr) => ScalarValue::Utf8(
                 self.raw_bytes(n)
                     .map(|b| String::from_utf8_lossy(b).into_owned())
                     .unwrap_or_default(),
             ),
-            Some(NodeKind::Element) => {
+            Some(NodeKind::Document) => {
                 let end = idx.saturating_add(n.n() as usize).min(self.nodes.len());
-                let mut text = String::new();
-                for &child in &self.nodes[idx + 1..end] {
-                    if child.kind() == Some(NodeKind::Text)
-                        && let Some(b) = self.raw_bytes(child)
-                    {
-                        text.push_str(&String::from_utf8_lossy(b));
+                let mut cur = idx + 1;
+                while cur < end {
+                    if self.nodes[cur].kind() == Some(NodeKind::Element) {
+                        return self.to_scalar_depth(cur, depth + 1);
                     }
+                    cur = self.next_sibling(cur);
                 }
-                ScalarValue::Utf8(text)
+                ScalarValue::Null
             }
+            Some(NodeKind::Element) => self.element_to_scalar(idx, depth),
             _ => ScalarValue::Null,
         }
+    }
+
+    #[cfg(feature = "__columnar")]
+    fn element_to_scalar(&self, idx: usize, depth: usize) -> super::columnar::ScalarValue {
+        use super::columnar::ScalarValue;
+        use alloc::boxed::Box;
+        use alloc::string::String;
+
+        let end = idx
+            .saturating_add(self.nodes[idx].n() as usize)
+            .min(self.nodes.len());
+        let mut attrs: Vec<(Box<str>, ScalarValue)> = Vec::new();
+        let mut children: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut all_text = String::new();
+        let mut non_ws_text = String::new();
+        let mut buf = Vec::new();
+        let mut cur = idx + 2;
+        while cur < end {
+            let cn = self.nodes[cur];
+            match cn.kind() {
+                Some(NodeKind::String) if cn.role() == Some(NodeRole::Key) => {
+                    if cur + 1 < end && self.nodes[cur + 1].kind() == Some(NodeKind::Attr) {
+                        let mut k = String::from("@");
+                        k.push_str(&self.decode_string_lossy(cn, &mut buf));
+                        let v = self
+                            .raw_bytes(self.nodes[cur + 1])
+                            .map(|b| String::from_utf8_lossy(b).into_owned())
+                            .unwrap_or_default();
+                        attrs.push((k.into_boxed_str(), ScalarValue::Utf8(v)));
+                    }
+                    cur += 2;
+                }
+                Some(NodeKind::Element) => {
+                    let tag = self
+                        .nodes
+                        .get(cur + 1)
+                        .and_then(|tn| self.raw_bytes(*tn))
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                        list.push(cur);
+                    } else {
+                        children.push((tag, alloc::vec![cur]));
+                    }
+                    cur = self.next_sibling(cur);
+                }
+                Some(NodeKind::Text) => {
+                    if let Some(b) = self.raw_bytes(cn) {
+                        let s = String::from_utf8_lossy(b);
+                        all_text.push_str(&s);
+                        if !cn.is_ws_only() {
+                            non_ws_text.push_str(&s);
+                        }
+                    }
+                    cur += 1;
+                }
+                _ => cur = self.next_sibling(cur),
+            }
+        }
+        if attrs.is_empty() && children.is_empty() {
+            return ScalarValue::Utf8(all_text);
+        }
+        let mut fields =
+            Vec::with_capacity(attrs.len() + children.len() + usize::from(!non_ws_text.is_empty()));
+        fields.extend(attrs);
+        if !non_ws_text.is_empty() {
+            fields.push((Box::from("#text"), ScalarValue::Utf8(non_ws_text)));
+        }
+        for (tag, indices) in children {
+            let val = if indices.len() == 1 {
+                self.to_scalar_depth(indices[0], depth + 1)
+            } else {
+                ScalarValue::List(
+                    indices
+                        .into_iter()
+                        .map(|ci| self.to_scalar_depth(ci, depth + 1))
+                        .collect(),
+                )
+            };
+            fields.push((tag.into_boxed_str(), val));
+        }
+        ScalarValue::Struct(fields)
     }
 }

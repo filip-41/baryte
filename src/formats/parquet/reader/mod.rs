@@ -181,6 +181,9 @@ pub struct ParquetFileMeta {
     file_meta: FileMetaData,
     file_schema: Vec<ColumnMeta>,
     leaf_max_rep: Vec<u8>,
+    /// Sorted, deduplicated file leaf indices whose `ColumnChunk::meta_data` were decoded when
+    /// parsing the footer (`None` means all columns were decoded).
+    projected_cols: Option<Vec<usize>>,
 }
 
 impl ParquetFileMeta {
@@ -202,11 +205,26 @@ impl ParquetFileMeta {
             ));
         }
         let (file_schema, leaf_max_rep) = extract_flat_schema(&file_meta.schema)?;
+        let projected_cols = footer_proj.map(|cols| {
+            let mut v = cols.to_vec();
+            v.sort_unstable();
+            v.dedup();
+            v
+        });
         Ok(Self {
             file_meta,
             file_schema,
             leaf_max_rep,
+            projected_cols,
         })
+    }
+
+    #[inline]
+    fn covers_projection(&self, projection: &[usize]) -> bool {
+        match &self.projected_cols {
+            None => true,
+            Some(parsed) => projection.iter().all(|c| parsed.binary_search(c).is_ok()),
+        }
     }
 }
 
@@ -277,18 +295,32 @@ impl ParquetSource {
         Self::with_file_meta(reader, meta, options)
     }
 
-    /// Opens a Parquet file reusing pre-parsed [`ParquetFileMeta`] without re-reading the footer.
+    /// Opens a Parquet file reusing pre-parsed [`ParquetFileMeta`] without re-reading the footer
+    /// when `meta` covers all requested projected columns (automatically re-reading the full
+    /// footer if `options.projection` requests columns omitted from a projection-filtered `meta`).
     pub fn with_file_meta(
         reader: Arc<dyn ReadAt>,
         meta: Arc<ParquetFileMeta>,
         options: ParquetReadOptions,
     ) -> Result<Self, ParquetError> {
+        let projection: Vec<usize> = options
+            .projection
+            .unwrap_or_else(|| (0..meta.file_schema.len()).collect());
+        for &fc in &projection {
+            if fc >= meta.file_schema.len() {
+                return Err(ParquetError::InvalidArgument(
+                    "projection column index out of bounds",
+                ));
+            }
+        }
+        let meta = if meta.covers_projection(&projection) {
+            meta
+        } else {
+            Arc::new(ParquetFileMeta::read(&*reader, None)?)
+        };
         let file_meta = &meta.file_meta;
         let file_schema = &meta.file_schema;
         let leaf_max_rep = &meta.leaf_max_rep;
-        let projection: Vec<usize> = options
-            .projection
-            .unwrap_or_else(|| (0..file_schema.len()).collect());
 
         let mut projected_schema = Vec::with_capacity(projection.len());
         for &fc in &projection {
@@ -1218,4 +1250,219 @@ pub fn read_parquet_batches(
         || source.claim_morsel().map(|m| (0, m)),
         |m, s, b| source.next_batch(m, s, b),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::{NeverCancel, OwnedReadAt};
+    use crate::model::columnar::ColumnData;
+
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn zigzag(out: &mut Vec<u8>, v: i64) {
+        varint(out, ((v << 1) ^ (v >> 63)) as u64);
+    }
+    fn fhdr(out: &mut Vec<u8>, last: &mut i16, id: i16, ty: u8) {
+        let d = id - *last;
+        if (1..=15).contains(&d) {
+            out.push(((d as u8) << 4) | ty);
+        } else {
+            out.push(ty);
+            zigzag(out, i64::from(id));
+        }
+        *last = id;
+    }
+    fn encode_v1_page(vals: &[i64]) -> Vec<u8> {
+        let mut payload = Vec::with_capacity(vals.len() * 8);
+        for &v in vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut hdr = Vec::new();
+        let mut l = 0;
+        fhdr(&mut hdr, &mut l, 1, 5);
+        zigzag(&mut hdr, 0); // DATA_PAGE
+        fhdr(&mut hdr, &mut l, 2, 5);
+        zigzag(&mut hdr, payload.len() as i64);
+        fhdr(&mut hdr, &mut l, 3, 5);
+        zigzag(&mut hdr, payload.len() as i64);
+        fhdr(&mut hdr, &mut l, 5, 12);
+        {
+            let mut dl = 0;
+            fhdr(&mut hdr, &mut dl, 1, 5);
+            zigzag(&mut hdr, vals.len() as i64);
+            fhdr(&mut hdr, &mut dl, 2, 5);
+            zigzag(&mut hdr, 0); // PLAIN
+            fhdr(&mut hdr, &mut dl, 3, 5);
+            zigzag(&mut hdr, 3); // RLE
+            fhdr(&mut hdr, &mut dl, 4, 5);
+            zigzag(&mut hdr, 3); // RLE
+            hdr.push(0);
+        }
+        hdr.push(0);
+        hdr.extend_from_slice(&payload);
+        hdr
+    }
+    fn build_two_i64_col_parquet(c0: &[i64], c1: &[i64]) -> Vec<u8> {
+        assert_eq!(c0.len(), c1.len());
+        let nrows = c0.len() as i64;
+        let p0 = encode_v1_page(c0);
+        let p1 = encode_v1_page(c1);
+        let mut file = Vec::from(&b"PAR1"[..]);
+        let off0 = file.len() as i64;
+        file.extend_from_slice(&p0);
+        let off1 = file.len() as i64;
+        file.extend_from_slice(&p1);
+
+        let mut footer = Vec::new();
+        let mut l = 0;
+        fhdr(&mut footer, &mut l, 1, 5);
+        zigzag(&mut footer, 1); // version
+        // schema: list<SchemaElement> of 3 (root, c0, c1)
+        fhdr(&mut footer, &mut l, 2, 9);
+        footer.push((3u8 << 4) | 12);
+        // root
+        {
+            let mut sl = 0;
+            fhdr(&mut footer, &mut sl, 4, 8);
+            varint(&mut footer, 4);
+            footer.extend_from_slice(b"root");
+            fhdr(&mut footer, &mut sl, 5, 5);
+            zigzag(&mut footer, 2);
+            footer.push(0);
+        }
+        // leaf cols
+        for name in [b"c0", b"c1"] {
+            let mut sl = 0;
+            fhdr(&mut footer, &mut sl, 1, 5);
+            zigzag(&mut footer, 2); // INT64
+            fhdr(&mut footer, &mut sl, 3, 5);
+            zigzag(&mut footer, 0); // REQUIRED
+            fhdr(&mut footer, &mut sl, 4, 8);
+            varint(&mut footer, name.len() as u64);
+            footer.extend_from_slice(name);
+            footer.push(0);
+        }
+        fhdr(&mut footer, &mut l, 3, 6);
+        zigzag(&mut footer, nrows);
+        // row_groups: list<RowGroup> of 1
+        fhdr(&mut footer, &mut l, 4, 9);
+        footer.push((1u8 << 4) | 12);
+        {
+            let mut rl = 0;
+            fhdr(&mut footer, &mut rl, 1, 9);
+            footer.push((2u8 << 4) | 12);
+            for (name, off, page_len) in [
+                (&b"c0"[..], off0, p0.len() as i64),
+                (&b"c1"[..], off1, p1.len() as i64),
+            ] {
+                let mut cl = 0;
+                fhdr(&mut footer, &mut cl, 2, 6);
+                zigzag(&mut footer, off);
+                fhdr(&mut footer, &mut cl, 3, 12);
+                {
+                    let mut ml = 0;
+                    fhdr(&mut footer, &mut ml, 1, 5);
+                    zigzag(&mut footer, 2); // INT64
+                    fhdr(&mut footer, &mut ml, 2, 9);
+                    footer.push((1u8 << 4) | 5);
+                    zigzag(&mut footer, 0); // PLAIN
+                    fhdr(&mut footer, &mut ml, 3, 9);
+                    footer.push((1u8 << 4) | 8);
+                    varint(&mut footer, name.len() as u64);
+                    footer.extend_from_slice(name);
+                    fhdr(&mut footer, &mut ml, 4, 5);
+                    zigzag(&mut footer, 0); // UNCOMPRESSED
+                    fhdr(&mut footer, &mut ml, 5, 6);
+                    zigzag(&mut footer, nrows);
+                    fhdr(&mut footer, &mut ml, 6, 6);
+                    zigzag(&mut footer, page_len);
+                    fhdr(&mut footer, &mut ml, 7, 6);
+                    zigzag(&mut footer, page_len);
+                    fhdr(&mut footer, &mut ml, 9, 6);
+                    zigzag(&mut footer, off);
+                    footer.push(0);
+                }
+                footer.push(0);
+            }
+            fhdr(&mut footer, &mut rl, 2, 6);
+            zigzag(&mut footer, (p0.len() + p1.len()) as i64);
+            fhdr(&mut footer, &mut rl, 3, 6);
+            zigzag(&mut footer, nrows);
+            footer.push(0);
+        }
+        footer.push(0);
+
+        let flen = footer.len() as u32;
+        file.extend_from_slice(&footer);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    #[test]
+    fn with_file_meta_rereads_footer_when_projection_exceeds_cached_cols() {
+        let bytes = build_two_i64_col_parquet(&[10, 20, 30], &[100, 200, 300]);
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
+
+        // Open projecting only column 0; its cached `file_meta()` only parsed col 0 metadata.
+        let src0 = ParquetSource::new(Arc::clone(&reader), Some(&[0]), Vec::new(), None).unwrap();
+        let meta0 = src0.file_meta();
+        assert_eq!(meta0.projected_cols.as_deref(), Some(&[0usize][..]));
+
+        // Re-open with `with_file_meta` projecting column 1: must auto-reread footer instead of
+        // failing with `Corrupt("ColumnChunk missing meta_data")`.
+        let src1 = ParquetSource::with_file_meta(
+            Arc::clone(&reader),
+            Arc::clone(&meta0),
+            ParquetReadOptions {
+                projection: Some(vec![1]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut st = src1.new_worker_state();
+        let mut m = src1.claim_morsel().unwrap();
+        let mut batch = VectorBatch::new_with_schema(&src1.logical_schema(), BATCH_SIZE);
+        assert!(src1.next_batch(&mut m, &mut st, &mut batch).unwrap());
+        assert_eq!(batch.len(), 3);
+        assert!(matches!(
+            &batch.columns[0].data,
+            ColumnData::FlatI64(v) if v[..3] == [100, 200, 300]
+        ));
+
+        // Re-open with `projection: None` (all columns) also works cleanly.
+        let src_all = ParquetSource::with_file_meta(
+            reader,
+            meta0,
+            ParquetReadOptions {
+                projection: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut st_all = src_all.new_worker_state();
+        let mut m_all = src_all.claim_morsel().unwrap();
+        let mut b_all = VectorBatch::new_with_schema(&src_all.logical_schema(), BATCH_SIZE);
+        assert!(
+            src_all
+                .next_batch(&mut m_all, &mut st_all, &mut b_all)
+                .unwrap()
+        );
+        assert_eq!(b_all.columns.len(), 2);
+        assert!(matches!(
+            &b_all.columns[0].data,
+            ColumnData::FlatI64(v) if v[..3] == [10, 20, 30]
+        ));
+        assert!(matches!(
+            &b_all.columns[1].data,
+            ColumnData::FlatI64(v) if v[..3] == [100, 200, 300]
+        ));
+        let _ = NeverCancel;
+    }
 }

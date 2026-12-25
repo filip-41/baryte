@@ -23,9 +23,9 @@ use crate::ir::{
     SortKey, UnaryOp, try_lower_arena_conjunct_with,
 };
 use crate::model::columnar::{
-    BufferBackingList, CmpOp, ColumnData, ColumnVector, LogicalType, PredicateOp, ScalarValue,
-    StringView, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef, VectorBatch,
-    decode_variant_framed, eval_column_predicate, variant_enc,
+    BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType, PredicateOp,
+    ScalarValue, StringView, VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantRef,
+    VectorBatch, decode_variant_framed, eval_column_predicate, variant_enc,
 };
 
 use super::EngineError;
@@ -723,6 +723,67 @@ fn apply_filter_arena_inner(
         return Ok(());
     }
 
+    // Fast path 3: Direct UTF-8 `Col =~ Lit(spec)` regex test without materializing `FlatBool`.
+    #[cfg(feature = "engine-peg")]
+    if !preserve_outliers
+        && let ExprNode::Binary(BinaryOp::RegexMatch, lhs, rhs) = node
+        && let (Some(ExprNode::Col(c)), Some(ExprNode::Lit(li))) =
+            (arena.node(lhs), arena.node(rhs))
+        && let Some(ScalarValue::Utf8(spec)) = arena.lit(li)
+        && let Some(col) = batch.columns.get(c.0 as usize)
+        && col.logical_type == LogicalType::Utf8
+        && let ColumnData::StringView { views, buffers } = &col.data
+    {
+        let re = compile_regex_spec(spec)?;
+        let mut scratch = re.new_scratch();
+        let n = batch.len();
+        let sel = batch.sel.as_deref();
+        let bufs = buffers.as_slice();
+        sel_scratch.clear();
+        sel_scratch.reserve(n);
+        if col.is_fast_all_valid() {
+            match sel {
+                None => {
+                    for (i, sv) in views.iter().take(n).enumerate() {
+                        if re.is_match(sv.as_bytes(bufs), &mut scratch) {
+                            sel_scratch.push(i as u32);
+                        }
+                    }
+                }
+                Some(s) => {
+                    for &phys in s {
+                        if re.is_match(views[phys as usize].as_bytes(bufs), &mut scratch) {
+                            sel_scratch.push(phys);
+                        }
+                    }
+                }
+            }
+        } else {
+            for i in 0..n {
+                let phys = sel.map_or(i as u32, |s| s[i]);
+                let p = phys as usize;
+                match col_row_kind(col, p) {
+                    RowKind::Valid => {
+                        if re.is_match(views[p].as_bytes(bufs), &mut scratch) {
+                            sel_scratch.push(phys);
+                        }
+                    }
+                    RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
+                        return Err(EngineError::TypeMismatch(
+                            "cannot be matched, as it is not a string",
+                        ));
+                    }
+                    RowKind::Absent if dialect == EvalDialect::Sq => {
+                        return Err(EvalErrorCode::AbsentInStrictOp.into_engine_error());
+                    }
+                    RowKind::Null | RowKind::Absent => {}
+                }
+            }
+        }
+        apply_sel_scratch(batch, sel_scratch);
+        return Ok(());
+    }
+
     let n = batch.len();
     let mut err_mask = ErrorMask::new(n);
     let evaluated = EvalEnv {
@@ -741,6 +802,52 @@ fn apply_filter_arena_inner(
     sel_scratch.clear();
     sel_scratch.reserve(n);
     let sel = batch.sel.as_deref();
+    if !preserve_outliers {
+        match &evaluated.data {
+            ColumnData::FlatBool(vals) => {
+                match (sel, evaluated.validity()) {
+                    (None, None) => {
+                        for (i, &v) in vals.iter().enumerate() {
+                            if v != 0 {
+                                sel_scratch.push(i as u32);
+                            }
+                        }
+                    }
+                    (Some(s), None) => {
+                        for (&phys, &v) in s.iter().zip(vals.iter()) {
+                            if v != 0 {
+                                sel_scratch.push(phys);
+                            }
+                        }
+                    }
+                    (None, Some(bm)) => {
+                        for (i, &v) in vals.iter().enumerate() {
+                            if v != 0 && bm.is_valid(i) {
+                                sel_scratch.push(i as u32);
+                            }
+                        }
+                    }
+                    (Some(s), Some(bm)) => {
+                        for (i, (&phys, &v)) in s.iter().zip(vals.iter()).enumerate() {
+                            if v != 0 && bm.is_valid(i) {
+                                sel_scratch.push(phys);
+                            }
+                        }
+                    }
+                }
+                apply_sel_scratch(batch, sel_scratch);
+                return Ok(());
+            }
+            ColumnData::Constant { value, .. } => {
+                if eval_const_truthy(value, dialect)? {
+                    return Ok(());
+                }
+                apply_sel_scratch(batch, sel_scratch);
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     for i in 0..n {
         let phys = sel.map_or(i as u32, |s| s[i]);
         if preserve_outliers && batch.is_outlier(phys as usize) {
@@ -832,6 +939,238 @@ fn policy_for(capture: bool, err: &mut ErrorMask) -> ErrorPolicy<'_> {
     }
 }
 
+#[inline]
+fn peelable_dict<'a, 'src>(
+    col: &'a ColumnVector<'src>,
+    err: &ErrorMask,
+    len: usize,
+) -> Option<(&'a DictKeys, &'a Arc<ColumnVector<'src>>)> {
+    if err.any_error() {
+        return None;
+    }
+    if let ColumnData::Dictionary { keys, values } = &col.data {
+        let dlen = values.len();
+        if dlen > 0 && dlen < len / 2 && keys.len() == len {
+            return Some((keys, values));
+        }
+    }
+    None
+}
+
+#[inline]
+fn is_uniform_const(col: &ColumnVector<'_>) -> bool {
+    match &col.data {
+        ColumnData::Constant { value, .. } => col.validity().is_none() || value.is_null_or_absent(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn resize_const_col<'src>(col: &ColumnVector<'src>, new_len: usize) -> ColumnVector<'src> {
+    let ColumnData::Constant { value, .. } = &col.data else {
+        unreachable!("resize_const_col called on non-Constant column");
+    };
+    let (validity, absent) = match value {
+        ScalarValue::Null => (
+            (new_len > 0).then(|| ValidityBitmap::all_null(new_len)),
+            None,
+        ),
+        ScalarValue::Absent => (
+            (new_len > 0).then(|| ValidityBitmap::all_null(new_len)),
+            (new_len > 0).then(|| Box::new(ValidityBitmap::all_valid(new_len))),
+        ),
+        _ => (None, None),
+    };
+    ColumnVector::with_validity_and_absent(
+        col.logical_type.clone(),
+        ColumnData::Constant {
+            value: value.clone(),
+            len: new_len,
+        },
+        validity,
+        absent,
+    )
+}
+
+#[inline]
+const fn builtin_propagates_null(builtin: BuiltinId) -> bool {
+    !matches!(
+        builtin,
+        BuiltinId::Coalesce
+            | BuiltinId::IfNull
+            | BuiltinId::Concat
+            | BuiltinId::ConcatWs
+            | BuiltinId::ConcatStrict
+            | BuiltinId::NullIf
+            | BuiltinId::TypeOf
+            | BuiltinId::Greatest
+            | BuiltinId::Least
+    )
+}
+
+/// Remaps a peeled dictionary evaluation result (`dict_out` / `dict_err` of length `values.len()`)
+/// back onto `len` rows via `keys`, preserving exact outer NULL/absent semantics and checking
+/// errors strictly on referenced valid rows so unreferenced dictionary entries never fail.
+fn finish_peeled_dict<'src>(
+    dict_col: &ColumnVector<'src>,
+    keys: &DictKeys,
+    mut dict_out: ColumnVector<'src>,
+    dict_err: &ErrorMask,
+    len: usize,
+    preserve_absent: bool,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let outer_valid = dict_col.validity();
+    let has_err = dict_err.any_error();
+
+    if let ColumnData::FlatBool(ref bools) = dict_out.data {
+        if dict_out.is_fast_all_valid() && !has_err {
+            let out: Vec<u8> = match (outer_valid, keys) {
+                (None, DictKeys::U16(ks)) => ks.iter().map(|&k| bools[k as usize]).collect(),
+                (None, DictKeys::U32(ks)) => ks.iter().map(|&k| bools[k as usize]).collect(),
+                (Some(bm), DictKeys::U16(ks)) => ks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| if bm.is_valid(i) { bools[k as usize] } else { 0 })
+                    .collect(),
+                (Some(bm), DictKeys::U32(ks)) => ks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &k)| if bm.is_valid(i) { bools[k as usize] } else { 0 })
+                    .collect(),
+            };
+            let out_abs = if preserve_absent {
+                dict_col.absent().cloned().map(Box::new)
+            } else {
+                None
+            };
+            return Ok(ColumnVector::with_validity_and_absent(
+                LogicalType::Bool,
+                ColumnData::FlatBool(out),
+                outer_valid.cloned(),
+                out_abs,
+            ));
+        }
+        let inner_valid = dict_out.validity();
+        let outer_abs = preserve_absent.then(|| dict_col.absent()).flatten();
+        let inner_abs = preserve_absent.then(|| dict_out.absent()).flatten();
+        let mut out = Vec::with_capacity(len);
+        let mut val_bm = None;
+        let mut abs_bm = None;
+        for i in 0..len {
+            if outer_valid.is_some_and(|bm| !bm.is_valid(i)) {
+                out.push(0);
+                mark_null(&mut val_bm, len, i);
+                if outer_abs.is_some_and(|bm| i < bm.len() && bm.is_valid(i)) {
+                    mark_absent(&mut abs_bm, len, i);
+                }
+                continue;
+            }
+            let k = keys.get(i);
+            if has_err && let Some(code) = dict_err.code_at(k) {
+                policy.record(i, code)?;
+                out.push(0);
+                mark_null(&mut val_bm, len, i);
+            } else if inner_valid.is_some_and(|bm| !bm.is_valid(k)) {
+                out.push(0);
+                mark_null(&mut val_bm, len, i);
+                if inner_abs.is_some_and(|bm| k < bm.len() && bm.is_valid(k)) {
+                    mark_absent(&mut abs_bm, len, i);
+                }
+            } else {
+                out.push(bools[k]);
+            }
+        }
+        return Ok(ColumnVector::with_validity_and_absent(
+            LogicalType::Bool,
+            ColumnData::FlatBool(out),
+            val_bm,
+            abs_bm,
+        ));
+    }
+
+    let mut out_val_bm = outer_valid.cloned();
+    let mut out_abs_bm = if preserve_absent {
+        dict_col.absent().cloned().map(Box::new)
+    } else {
+        None
+    };
+
+    if has_err {
+        for i in 0..len {
+            if outer_valid.is_some_and(|bm| !bm.is_valid(i)) {
+                continue;
+            }
+            let k = keys.get(i);
+            if let Some(code) = dict_err.code_at(k) {
+                policy.record(i, code)?;
+                mark_null(&mut out_val_bm, len, i);
+                if let Some(ab) = out_abs_bm.as_mut()
+                    && i < ab.len()
+                {
+                    ab.set_null(i);
+                }
+            }
+        }
+    }
+
+    if let ColumnData::Constant { value, .. } = &dict_out.data {
+        if out_val_bm.is_none() && out_abs_bm.is_none() {
+            return Ok(ColumnVector::with_validity_and_absent(
+                dict_out.logical_type.clone(),
+                ColumnData::Constant {
+                    value: value.clone(),
+                    len,
+                },
+                (value.is_null_or_absent() && len > 0).then(|| ValidityBitmap::all_null(len)),
+                (value.is_absent() && len > 0).then(|| Box::new(ValidityBitmap::all_valid(len))),
+            ));
+        }
+        if value.is_null_or_absent() {
+            if value.is_absent() && preserve_absent && len > 0 {
+                out_abs_bm = Some(Box::new(ValidityBitmap::all_valid(len)));
+            }
+            return Ok(ColumnVector::with_validity_and_absent(
+                dict_out.logical_type.clone(),
+                ColumnData::Constant {
+                    value: value.clone(),
+                    len,
+                },
+                (len > 0).then(|| ValidityBitmap::all_null(len)),
+                out_abs_bm,
+            ));
+        }
+        return Ok(ColumnVector::with_validity_and_absent(
+            dict_out.logical_type.clone(),
+            ColumnData::Constant {
+                value: value.clone(),
+                len,
+            },
+            out_val_bm,
+            out_abs_bm,
+        ));
+    }
+
+    if matches!(dict_out.data, ColumnData::Dictionary { .. }) {
+        let dlen = dict_out.len();
+        dict_out = materialize_flat_if_needed(&dict_out, dlen);
+    }
+
+    let lt = LogicalType::Dict {
+        key_bits: keys.key_bits(),
+        value_type: Box::new(dict_out.logical_type.clone()),
+    };
+    Ok(ColumnVector::with_validity_and_absent(
+        lt,
+        ColumnData::Dictionary {
+            keys: keys.clone(),
+            values: Arc::new(dict_out),
+        },
+        out_val_bm,
+        out_abs_bm,
+    ))
+}
+
 #[derive(Clone, Copy)]
 struct EvalEnv<'a, 'src> {
     batch: &'a VectorBatch<'src>,
@@ -917,6 +1256,30 @@ impl<'src> EvalEnv<'_, 'src> {
             }
             ExprNode::Unary(op, arg) => {
                 let (v, err) = self.child(arg, cap)?;
+                if let Some((keys, values)) = peelable_dict(&v, &err, len)
+                    && (v.is_fast_all_valid() || (op == UnaryOp::Neg && !v.has_absent()))
+                {
+                    let dlen = values.len();
+                    let empty = ErrorMask::new(dlen);
+                    let mut de = ErrorMask::new(dlen);
+                    let dict_out = eval_unary(
+                        op,
+                        values,
+                        &empty,
+                        dlen,
+                        dialect,
+                        ErrorPolicy::Capture(&mut de),
+                    )?;
+                    return finish_peeled_dict(
+                        &v,
+                        keys,
+                        dict_out,
+                        &de,
+                        len,
+                        dialect != EvalDialect::Sql3vl,
+                        &mut policy,
+                    );
+                }
                 eval_unary(op, &v, &err, len, dialect, policy)
             }
             ExprNode::Binary(op, lhs, rhs) => {
@@ -926,10 +1289,110 @@ impl<'src> EvalEnv<'_, 'src> {
                     return eval_logic_cols(op, &l, &le, &r, &re, dialect, len, policy);
                 }
                 let (r, re) = self.child(rhs, cap)?;
+                if op == BinaryOp::RegexMatch {
+                    return eval_regex_match(&l, &le, &r, &re, len, dialect, policy);
+                }
+                if !le.any_error() && !re.any_error() {
+                    let peeled = if let Some((keys, values)) = peelable_dict(&l, &le, len)
+                        && is_uniform_const(&r)
+                        && (l.is_fast_all_valid()
+                            || (!l.has_absent() && dialect == EvalDialect::Sql3vl))
+                    {
+                        Some((&l, keys, values, &r, true))
+                    } else if let Some((keys, values)) = peelable_dict(&r, &re, len)
+                        && is_uniform_const(&l)
+                        && (r.is_fast_all_valid()
+                            || (!r.has_absent() && dialect == EvalDialect::Sql3vl))
+                    {
+                        Some((&r, keys, values, &l, false))
+                    } else {
+                        None
+                    };
+                    if let Some((dict_col, keys, values, const_col, dict_on_lhs)) = peeled {
+                        let dlen = values.len();
+                        let empty = ErrorMask::new(dlen);
+                        let c_resized = resize_const_col(const_col, dlen);
+                        let (pl, pr) = if dict_on_lhs {
+                            (values.as_ref(), &c_resized)
+                        } else {
+                            (&c_resized, values.as_ref())
+                        };
+                        let mut de = ErrorMask::new(dlen);
+                        let dict_out = arith::eval_binary(
+                            op,
+                            pl,
+                            &empty,
+                            pr,
+                            &empty,
+                            dlen,
+                            dialect,
+                            ErrorPolicy::Capture(&mut de),
+                        )?;
+                        return finish_peeled_dict(
+                            dict_col,
+                            keys,
+                            dict_out,
+                            &de,
+                            len,
+                            dialect != EvalDialect::Sql3vl,
+                            &mut policy,
+                        );
+                    }
+                }
                 arith::eval_binary(op, &l, &le, &r, &re, len, dialect, policy)
             }
             ExprNode::Between(arg, lo, hi, lo_inc, hi_inc) => {
                 let (a, ae) = self.child(arg, cap)?;
+                if let Some((keys, values)) = peelable_dict(&a, &ae, len)
+                    && (a.is_fast_all_valid()
+                        || (!a.has_absent() && dialect == EvalDialect::Sql3vl))
+                    && matches!(self.arena.node(lo), Some(ExprNode::Lit(_)))
+                    && matches!(self.arena.node(hi), Some(ExprNode::Lit(_)))
+                    && let (Some(ExprNode::Lit(lo_i)), Some(ExprNode::Lit(hi_i))) =
+                        (self.arena.node(lo), self.arena.node(hi))
+                    && let (Some(lo_v), Some(hi_v)) = (self.arena.lit(lo_i), self.arena.lit(hi_i))
+                {
+                    let dlen = values.len();
+                    let empty = ErrorMask::new(dlen);
+                    let lo_d = const_col_for_scalar(lo_v.clone(), dlen);
+                    let hi_d = const_col_for_scalar(hi_v.clone(), dlen);
+                    let (mut e1, mut e2, mut de) = (
+                        ErrorMask::new(dlen),
+                        ErrorMask::new(dlen),
+                        ErrorMask::new(dlen),
+                    );
+                    let c1 = arith::eval_binary(
+                        if lo_inc { BinaryOp::Ge } else { BinaryOp::Gt },
+                        values,
+                        &empty,
+                        &lo_d,
+                        &empty,
+                        dlen,
+                        dialect,
+                        ErrorPolicy::Capture(&mut e1),
+                    )?;
+                    let c2 = arith::eval_binary(
+                        if hi_inc { BinaryOp::Le } else { BinaryOp::Lt },
+                        values,
+                        &empty,
+                        &hi_d,
+                        &empty,
+                        dlen,
+                        dialect,
+                        ErrorPolicy::Capture(&mut e2),
+                    )?;
+                    let dict_out = eval_logic_cols(
+                        BinaryOp::And,
+                        &c1,
+                        &e1,
+                        &c2,
+                        &e2,
+                        dialect,
+                        dlen,
+                        ErrorPolicy::Capture(&mut de),
+                    )?;
+                    return finish_peeled_dict(&a, keys, dict_out, &de, len, false, &mut policy);
+                }
                 let (c1, e1) = self.cmp_rhs(
                     if lo_inc { BinaryOp::Ge } else { BinaryOp::Gt },
                     &a,
@@ -955,6 +1418,58 @@ impl<'src> EvalEnv<'_, 'src> {
                     ));
                 }
                 let (a, ae) = self.child(arg, cap)?;
+                if let Some((keys, values)) = peelable_dict(&a, &ae, len)
+                    && (a.is_fast_all_valid()
+                        || (!a.has_absent() && dialect == EvalDialect::Sql3vl))
+                    && items
+                        .iter()
+                        .all(|&id| matches!(self.arena.node(id), Some(ExprNode::Lit(_))))
+                {
+                    let dlen = values.len();
+                    let empty = ErrorMask::new(dlen);
+                    let eval_item =
+                        |id: ExprId| -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
+                            let Some(ExprNode::Lit(li)) = self.arena.node(id) else {
+                                return Err(EngineError::InvalidPlan(
+                                    "literal index out of bounds",
+                                ));
+                            };
+                            let val = self
+                                .arena
+                                .lit(li)
+                                .ok_or(EngineError::InvalidPlan("literal index out of bounds"))?;
+                            let rhs = const_col_for_scalar(val.clone(), dlen);
+                            let mut ee = ErrorMask::new(dlen);
+                            let eq = arith::eval_binary(
+                                BinaryOp::Eq,
+                                values,
+                                &empty,
+                                &rhs,
+                                &empty,
+                                dlen,
+                                dialect,
+                                ErrorPolicy::Capture(&mut ee),
+                            )?;
+                            Ok((eq, ee))
+                        };
+                    let (mut acc, mut acc_err) = eval_item(items[0])?;
+                    for &id in &items[1..] {
+                        let (eq, ee) = eval_item(id)?;
+                        let mut ne = ErrorMask::new(dlen);
+                        acc = eval_logic_cols(
+                            BinaryOp::Or,
+                            &acc,
+                            &acc_err,
+                            &eq,
+                            &ee,
+                            dialect,
+                            dlen,
+                            ErrorPolicy::Capture(&mut ne),
+                        )?;
+                        acc_err = ne;
+                    }
+                    return finish_peeled_dict(&a, keys, acc, &acc_err, len, false, &mut policy);
+                }
                 let (mut acc, mut acc_err) = self.cmp_rhs(BinaryOp::Eq, &a, &ae, items[0], cap)?;
                 for &id in &items[1..] {
                     let (eq, ee) = self.cmp_rhs(BinaryOp::Eq, &a, &ae, id, true)?;
@@ -985,6 +1500,14 @@ impl<'src> EvalEnv<'_, 'src> {
                     .logical_type(ty_idx)
                     .ok_or(EngineError::InvalidPlan("type index out of bounds"))?;
                 let (v, err) = self.child(arg, cap)?;
+                if let Some((keys, values)) = peelable_dict(&v, &err, len) {
+                    let dlen = values.len();
+                    let empty = ErrorMask::new(dlen);
+                    let mut de = ErrorMask::new(dlen);
+                    let dict_out =
+                        cast::eval_cast(values, &empty, to, dlen, ErrorPolicy::Capture(&mut de))?;
+                    return finish_peeled_dict(&v, keys, dict_out, &de, len, true, &mut policy);
+                }
                 cast::eval_cast(&v, &err, to, len, policy)
             }
             ExprNode::TryCatch(body, fallback) => {
@@ -1053,6 +1576,125 @@ impl<'src> EvalEnv<'_, 'src> {
             )),
         }
     }
+}
+
+#[cfg(feature = "engine-peg")]
+fn compile_regex_spec(
+    spec: &str,
+) -> Result<crate::engine::auto::regex::CompiledRegex, EngineError> {
+    let (flags, pat) = BinaryOp::decode_regex_spec(spec)
+        .ok_or(EngineError::InvalidPlan("invalid regex match spec"))?;
+    let opts = crate::engine::auto::regex::RegexOptions {
+        unicode: (flags & BinaryOp::REGEX_FLAG_UNICODE) != 0,
+        case_insensitive: (flags & BinaryOp::REGEX_FLAG_CI) != 0,
+        multi_line: false,
+        dot_matches_new_line: (flags & BinaryOp::REGEX_FLAG_DOT_ALL) != 0,
+        ..crate::engine::auto::regex::RegexOptions::default()
+    };
+    crate::engine::auto::regex::CompiledRegex::compile(pat, &opts)
+        .map_err(|_| EngineError::InvalidPlan("regex compile error"))
+}
+
+#[cfg(feature = "engine-peg")]
+fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
+    match &col.data {
+        ColumnData::StringView { views, buffers }
+            if matches!(base_logical_type(&col.logical_type), LogicalType::Utf8) =>
+        {
+            Some(views[row].as_bytes(buffers.as_slice()))
+        }
+        ColumnData::Constant {
+            value: ScalarValue::Utf8(s),
+            ..
+        } => Some(s.as_bytes()),
+        ColumnData::Dictionary { keys, values } => col_row_utf8_bytes(values, keys.get(row)),
+        ColumnData::Variant(vc) => match vc.value_ref(row) {
+            Some(VariantRef::Str(b)) => Some(b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[cfg(feature = "engine-peg")]
+#[allow(clippy::too_many_arguments)]
+fn eval_regex_match<'src>(
+    lhs: &ColumnVector<'_>,
+    l_err: &ErrorMask,
+    rhs: &ColumnVector<'_>,
+    r_err: &ErrorMask,
+    len: usize,
+    dialect: EvalDialect,
+    mut policy: ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let spec = match &rhs.data {
+        ColumnData::Constant {
+            value: ScalarValue::Utf8(s),
+            ..
+        } if !r_err.any_error() => s.as_str(),
+        _ => return Err(EngineError::InvalidPlan("regex pattern must be a constant")),
+    };
+    let compiled = compile_regex_spec(spec)?;
+    let mut scratch = compiled.new_scratch();
+    let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
+    for i in 0..len {
+        if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
+            policy.record(i, code)?;
+            mark_null(&mut val_bm, len, i);
+            out.push(0);
+            continue;
+        }
+        match col_row_kind(lhs, i) {
+            RowKind::Valid => {
+                if let Some(bytes) = col_row_utf8_bytes(lhs, i) {
+                    out.push(u8::from(compiled.is_match(bytes, &mut scratch)));
+                } else {
+                    policy.record(i, EvalErrorCode::TypeMismatch)?;
+                    mark_null(&mut val_bm, len, i);
+                    out.push(0);
+                }
+            }
+            RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
+                policy.record(i, EvalErrorCode::TypeMismatch)?;
+                mark_null(&mut val_bm, len, i);
+                out.push(0);
+            }
+            RowKind::Absent => {
+                if dialect == EvalDialect::Sq {
+                    policy.record(i, EvalErrorCode::AbsentInStrictOp)?;
+                    mark_absent(&mut abs_bm, len, i);
+                }
+                mark_null(&mut val_bm, len, i);
+                out.push(0);
+            }
+            RowKind::Null => {
+                mark_null(&mut val_bm, len, i);
+                out.push(0);
+            }
+        }
+    }
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::Bool,
+        ColumnData::FlatBool(out),
+        val_bm,
+        abs_bm,
+    ))
+}
+
+#[cfg(not(feature = "engine-peg"))]
+#[allow(clippy::too_many_arguments)]
+fn eval_regex_match<'src>(
+    _: &ColumnVector<'_>,
+    _: &ErrorMask,
+    _: &ColumnVector<'_>,
+    _: &ErrorMask,
+    _: usize,
+    _: EvalDialect,
+    _: ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    Err(EngineError::InvalidPlan(
+        "regex match requires the `engine-peg` crate feature",
+    ))
 }
 
 fn splice_try_catch<'src>(
@@ -1469,6 +2111,84 @@ fn eval_builtin<'src>(
         eval_cols.push(col);
         arg_errs.push(err);
     }
+    if !eval_cols.is_empty() && arg_errs.iter().all(|e| !e.any_error()) {
+        let mut dict_idx: Option<usize> = None;
+        let mut all_others_const = true;
+        let mut other_has_absent = false;
+        for (i, col) in eval_cols.iter().enumerate() {
+            if intervals[i].is_some() {
+                continue;
+            }
+            if peelable_dict(col, &arg_errs[i], len).is_some() {
+                if dict_idx.is_some() {
+                    all_others_const = false;
+                    break;
+                }
+                dict_idx = Some(i);
+            } else if is_uniform_const(col) {
+                if matches!(
+                    &col.data,
+                    ColumnData::Constant {
+                        value: ScalarValue::Absent,
+                        ..
+                    }
+                ) {
+                    other_has_absent = true;
+                }
+            } else {
+                all_others_const = false;
+                break;
+            }
+        }
+        if all_others_const
+            && let Some(di) = dict_idx
+            && let Some((keys, values)) = peelable_dict(&eval_cols[di], &arg_errs[di], len)
+        {
+            let dict_col = &eval_cols[di];
+            let valid_ok = dict_col.is_fast_all_valid()
+                || (!dict_col.has_absent()
+                    && builtin_propagates_null(builtin)
+                    && (env.dialect != EvalDialect::Sq || !other_has_absent));
+            if valid_ok {
+                let dlen = values.len();
+                let mut peeled_cols = Vec::with_capacity(eval_cols.len());
+                let mut peeled_errs = Vec::with_capacity(eval_cols.len());
+                for (i, col) in eval_cols.iter().enumerate() {
+                    peeled_errs.push(ErrorMask::new(dlen));
+                    if i == di {
+                        peeled_cols.push((**values).clone());
+                    } else if intervals[i].is_some() {
+                        peeled_cols.push(null_const_col(dlen));
+                    } else {
+                        peeled_cols.push(resize_const_col(col, dlen));
+                    }
+                }
+                let peeled_ctx = super::stdlib::EvalContext {
+                    dialect: env.dialect,
+                    row_count: dlen,
+                    arg_errors: &peeled_errs,
+                    intervals: &intervals,
+                };
+                let mut de = ErrorMask::new(dlen);
+                let dict_out = super::stdlib::dispatch_builtin(
+                    builtin,
+                    &peeled_cols,
+                    &peeled_ctx,
+                    &mut ErrorPolicy::Capture(&mut de),
+                )?;
+                return finish_peeled_dict(
+                    dict_col,
+                    keys,
+                    dict_out,
+                    &de,
+                    len,
+                    env.dialect != EvalDialect::Sql3vl,
+                    &mut policy,
+                );
+            }
+        }
+    }
+
     let ctx = super::stdlib::EvalContext {
         dialect: env.dialect,
         row_count: len,
@@ -2330,5 +3050,183 @@ mod tests {
                 scale: 2,
             }
         );
+    }
+
+    #[test]
+    fn peel_dict_ignores_unreferenced_errors_and_matches_flat_eval() {
+        use crate::model::columnar::BufferBacking;
+
+        // Dictionary has 4 entries (index 3 is unreferenced `"bad_int"` and `0` divisor);
+        // batch has 24 rows (> 2 * 4) so peeling engages.
+        let mut arena_bytes = Vec::new();
+        let mut views = Vec::new();
+        for s in ["  Alpha_01  ", "Beta_02", "GAMMA_03", "not_a_number"] {
+            let off = arena_bytes.len() as u32;
+            arena_bytes.extend_from_slice(s.as_bytes());
+            let sv = StringView::try_new_inline(s.as_bytes())
+                .unwrap_or_else(|| StringView::new_outline(s.as_bytes(), 0, off));
+            views.push(sv);
+        }
+        let str_vals = Arc::new(ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views,
+                buffers: BufferBackingList::One(BufferBacking::from_vec(arena_bytes)),
+            },
+        ));
+        let num_str_vals = Arc::new(ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"10"),
+                    StringView::new_inline(b"20"),
+                    StringView::new_inline(b"30"),
+                    StringView::new_inline(b"not_an_int"),
+                ],
+                buffers: BufferBackingList::Empty,
+            },
+        ));
+        // Entry 3 is 0 (div-by-zero) and entry 2 is i64::MIN (neg overflow), unreferenced!
+        let int_vals = Arc::new(ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![2, 5, i64::MIN, 0]),
+        ));
+
+        let n = 24usize;
+        // Only reference dict codes 0 and 1 on valid rows; put code 3 on NULL rows to ensure
+        // outer-null rows never inspect or fail on their dummy dictionary index.
+        let mut str_keys = Vec::with_capacity(n);
+        let mut int_keys = Vec::with_capacity(n);
+        let mut bm = ValidityBitmap::all_valid(n);
+        for i in 0..n {
+            if i % 6 == 5 {
+                bm.set_null(i);
+                str_keys.push(3u16); // points at "not_a_number" / "not_an_int"
+                int_keys.push(3u16); // points at 0
+            } else {
+                str_keys.push((i % 3) as u16);
+                int_keys.push((i % 2) as u16);
+            }
+        }
+        let mk_dict =
+            |keys: Vec<u16>, vals: Arc<ColumnVector<'static>>, val: Option<ValidityBitmap>| {
+                ColumnVector::with_validity(
+                    LogicalType::Dict {
+                        key_bits: 16,
+                        value_type: Box::new(vals.logical_type.clone()),
+                    },
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(keys),
+                        values: vals,
+                    },
+                    val,
+                )
+            };
+        let dict_batch = VectorBatch {
+            columns: vec![
+                mk_dict(str_keys.clone(), str_vals, Some(bm.clone())),
+                mk_dict(str_keys, num_str_vals, Some(bm.clone())),
+                mk_dict(int_keys, int_vals, Some(bm)),
+            ],
+            sel: None,
+            raw_len: n,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        // Materialized flat reference batch for exact row-by-row parity checks.
+        let flat_batch = VectorBatch {
+            columns: dict_batch
+                .columns
+                .iter()
+                .map(|c| materialize_flat_if_needed(c, n))
+                .collect(),
+            sel: None,
+            raw_len: n,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+
+        let mut arena = ExprArena::new();
+        let (c0, c1, c2) = (
+            arena.col(crate::ir::ColId(0)),
+            arena.col(crate::ir::ColId(1)),
+            arena.col(crate::ir::ColId(2)),
+        );
+        let lower_c0 = arena.call(BuiltinId::Lower, &[c0]);
+        let trim_c0 = arena.call(BuiltinId::Trim, &[c0]);
+        let upper_trim = arena.call(BuiltinId::Upper, &[trim_c0]);
+        let len_c0 = arena.call(BuiltinId::StrLen, &[c0]);
+        let lit_like = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("%beta%".into())));
+        let ilike_c0 = arena.call(BuiltinId::ILike, &[c0, lit_like]);
+        let lit_a = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("  alpha_01  ".into())));
+        let lit_b = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("gamma_03".into())));
+        let lower_eq = arena.binary(BinaryOp::Eq, lower_c0, lit_a);
+        let lower_in = arena.in_list(lower_c0, &[lit_a, lit_b]);
+        let cast_c1 = arena.cast(c1, LogicalType::Int64);
+        let lit_10 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(10)));
+        let lit_25 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(25)));
+        let cast_between = arena.between(cast_c1, lit_10, lit_25, true, true);
+        let div_100 = {
+            let l100 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(100)));
+            arena.binary(BinaryOp::Div, l100, c2)
+        };
+        let neg_c2 = arena.unary(UnaryOp::Neg, c2);
+
+        for expr in [
+            lower_c0,
+            upper_trim,
+            len_c0,
+            ilike_c0,
+            lower_eq,
+            lower_in,
+            cast_c1,
+            cast_between,
+            div_100,
+            neg_c2,
+        ] {
+            let got = eval_expr_arena(&dict_batch, &arena, expr, EvalDialect::Sql3vl).unwrap();
+            let exp = eval_expr_arena(&flat_batch, &arena, expr, EvalDialect::Sql3vl).unwrap();
+            assert_eq!(got.len(), exp.len());
+            for r in 0..n {
+                assert_eq!(
+                    got.is_valid(r),
+                    exp.is_valid(r),
+                    "row {r} validity mismatch"
+                );
+                if exp.is_valid(r) {
+                    assert_eq!(
+                        got.slice_row_typed_scalar(r),
+                        exp.slice_row_typed_scalar(r),
+                        "row {r} value mismatch"
+                    );
+                }
+            }
+        }
+        // Projections stay Dictionary-encoded while predicates materialize FlatBool.
+        let low_out = eval_expr_arena(&dict_batch, &arena, lower_c0, EvalDialect::Sql3vl).unwrap();
+        assert!(matches!(low_out.data, ColumnData::Dictionary { .. }));
+        let eq_out = eval_expr_arena(&dict_batch, &arena, lower_eq, EvalDialect::Sql3vl).unwrap();
+        assert!(matches!(eq_out.data, ColumnData::FlatBool(_)));
+
+        // When a valid row DOES reference dict entry 3 ("not_an_int"), FailFast errors and
+        // Capture records ONLY the referencing row(s).
+        let mut bad_batch = dict_batch.clone();
+        if let ColumnData::Dictionary {
+            keys: DictKeys::U16(ks),
+            ..
+        } = &mut bad_batch.columns[1].data
+        {
+            ks[2] = 3; // row 2 is valid -> must fail!
+        }
+        assert!(eval_expr_arena(&bad_batch, &arena, cast_c1, EvalDialect::Sql3vl).is_err());
+        let (cap_col, cap_err) =
+            eval_expr_arena_capturing(&bad_batch, &arena, cast_c1, EvalDialect::Sql3vl).unwrap();
+        assert_eq!(cap_err.entries(), &[(2, EvalErrorCode::InvalidCast)]);
+        assert!(!cap_col.is_valid(2));
+        assert_eq!(cap_col.slice_row_typed_scalar(0), ScalarValue::Int64(10));
     }
 }

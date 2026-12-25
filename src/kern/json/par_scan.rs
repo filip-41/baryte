@@ -293,8 +293,56 @@ impl<const BUILD: bool> ParChunkAcc<BUILD> {
         kl_utf8_err: bool,
         out_bs_ctrl_bits: &mut [u64],
     ) -> ChunkSummary {
+        Self::finish_raw(
+            src,
+            chunk_start,
+            chunk_end,
+            num_blocks,
+            kl_utf8_err,
+            out_bs_ctrl_bits,
+            self.cur_bs_word,
+            self.prev_in_str0,
+            self.prev_in_scalar0,
+            self.prev_in_scalar1,
+            self.nodes_if_str0,
+            self.nodes_if_str1,
+            self.first_q_blk,
+            self.first_q_mask,
+            self.last_q_blk,
+            self.last_q_mask,
+            self.starts_scalar_0,
+            self.all_scalar,
+            self.any_bs_or_ctrl,
+        )
+    }
+
+    /// Shared finalizer for Phase 1A chunk summaries (used by both [`ParChunkAcc::finish`] and
+    /// the in-NEON ARM64 chunk scanner).
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn finish_raw(
+        src: &[u8],
+        chunk_start: usize,
+        chunk_end: usize,
+        num_blocks: usize,
+        kl_utf8_err: bool,
+        out_bs_ctrl_bits: &mut [u64],
+        cur_bs_word: u64,
+        prev_in_str0: u64,
+        prev_in_scalar0: u64,
+        prev_in_scalar1: u64,
+        nodes_if_str0: u32,
+        nodes_if_str1: u32,
+        first_q_blk: u32,
+        first_q_mask: u64,
+        last_q_blk: u32,
+        last_q_mask: u64,
+        starts_scalar_0: bool,
+        all_scalar: bool,
+        any_bs_or_ctrl: bool,
+    ) -> ChunkSummary {
         if (num_blocks & 63) != 0 {
-            out_bs_ctrl_bits[num_blocks >> 6] = self.cur_bs_word;
+            out_bs_ctrl_bits[num_blocks >> 6] = cur_bs_word;
         }
 
         // Compute leading and trailing `\` runs once per chunk (O(1) on normal JSON).
@@ -313,52 +361,52 @@ impl<const BUILD: bool> ParChunkAcc<BUILD> {
             r_suffix += 1;
         }
 
-        let first_quote_0 = if self.first_q_blk != u32::MAX {
-            (self.first_q_blk << 6) + self.first_q_mask.trailing_zeros()
+        let first_quote_0 = if first_q_blk != u32::MAX {
+            (first_q_blk << 6) + first_q_mask.trailing_zeros()
         } else {
             u32::MAX
         };
-        let last_quote_0 = if self.last_q_blk != u32::MAX {
-            (self.last_q_blk << 6) + (63 - self.last_q_mask.leading_zeros())
+        let last_quote_0 = if last_q_blk != u32::MAX {
+            (last_q_blk << 6) + (63 - last_q_mask.leading_zeros())
         } else {
             u32::MAX
         };
 
-        let all_digits = if self.all_scalar {
+        let all_digits = if all_scalar {
             slice.iter().all(|&b| b.wrapping_sub(b'0') < 10)
         } else {
             false
         };
 
         let mut flags = 0u8;
-        if (self.prev_in_str0 & 1) != 0 {
+        if (prev_in_str0 & 1) != 0 {
             flags |= SUM_QUOTE_PARITY_0;
         }
-        if self.prev_in_scalar0 != 0 {
+        if prev_in_scalar0 != 0 {
             flags |= SUM_ENDS_SCALAR_0;
         }
-        if self.prev_in_scalar1 != 0 {
+        if prev_in_scalar1 != 0 {
             flags |= SUM_ENDS_SCALAR_1;
         }
-        if self.starts_scalar_0 {
+        if starts_scalar_0 {
             flags |= SUM_STARTS_SCALAR_0;
         }
         if kl_utf8_err {
             flags |= SUM_KL_UTF8_ERR;
         }
-        if self.all_scalar {
+        if all_scalar {
             flags |= SUM_ALL_SCALAR;
         }
         if all_digits {
             flags |= SUM_ALL_DIGITS;
         }
-        if self.any_bs_or_ctrl {
+        if any_bs_or_ctrl {
             flags |= SUM_HAS_BS_OR_CTRL;
         }
 
         ChunkSummary {
-            nodes_if_str0: self.nodes_if_str0,
-            nodes_if_str1: self.nodes_if_str1,
+            nodes_if_str0,
+            nodes_if_str1,
             r_prefix: r_prefix as u32,
             r_suffix: r_suffix as u32,
             first_quote_0,

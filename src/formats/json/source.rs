@@ -450,7 +450,13 @@ impl NdjsonReadAtSource {
     ) -> Result<Self, SourceError> {
         let common = NdjsonCommon::new(plan, opts)?;
         let file_len = reader.len();
-        let chunk_bytes = opts.chunk_size.clamp(4096, MAX_BUFFER_CHUNK_BYTES) as u64;
+        let chunk_bytes = if opts.chunk_size == DEFAULT_STREAM_CHUNK_SIZE && file_len > 128 * 1024 {
+            // Keep default chunks at 128 KiB on medium files so multi-core scans stay
+            // well-balanced and allocations stay below OS large-mmap/vm_allocate thresholds.
+            (file_len / 180).clamp(64 * 1024, 128 * 1024)
+        } else {
+            opts.chunk_size.clamp(4096, MAX_BUFFER_CHUNK_BYTES) as u64
+        };
         let prefilter_needles = match opts.prefilter {
             PrefilterMode::Strict => None,
             PrefilterMode::RelaxedSkip { needles } => {

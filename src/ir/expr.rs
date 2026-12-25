@@ -1,9 +1,11 @@
 //! Flat arena-indexed expression IR ([`ExprArena`], [`ExprNode`], [`ExprId`]), typed AST
 //! ([`Expr`]), and scan-predicate pushdown extraction.
 
+use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use super::EvalDialect;
 use super::plan::{FrameInterval, PlanId};
@@ -308,9 +310,75 @@ pub enum BinaryOp {
     And,
     /// Logical disjunction (`OR`).
     Or,
+    /// Regular-expression test (`haystack =~ spec`), returning `Bool`.
+    ///
+    /// The right-hand operand is a UTF-8 string encoded via [`Self::encode_regex_spec`] (a
+    /// 1-byte ASCII flag header `'0'..='7'` followed directly by the translated regex pattern).
+    RegexMatch,
 }
 
 impl BinaryOp {
+    /// Case-insensitive regex flag bit (`(?i)` / jq `"i"`).
+    pub const REGEX_FLAG_CI: u8 = 1;
+    /// Dot-matches-newline regex flag bit (`(?s)` / jq `"m"` or `"p"`).
+    pub const REGEX_FLAG_DOT_ALL: u8 = 2;
+    /// Unicode regex flag bit (`(?u)` / jq default).
+    pub const REGEX_FLAG_UNICODE: u8 = 4;
+
+    /// Encodes a regex flag mask (`0..=7`) and translated pattern into a UTF-8 literal for
+    /// [`Self::RegexMatch`].
+    #[must_use]
+    pub fn encode_regex_spec(flags: u8, pattern: &str) -> String {
+        let mut out = String::with_capacity(1 + pattern.len());
+        out.push((b'0' + (flags & 0x07)) as char);
+        out.push_str(pattern);
+        out
+    }
+
+    /// Decodes a [`Self::RegexMatch`] right-hand literal produced by [`Self::encode_regex_spec`]
+    /// into `(flags, pattern)`.
+    #[inline]
+    #[must_use]
+    pub fn decode_regex_spec(spec: &str) -> Option<(u8, &str)> {
+        let &first = spec.as_bytes().first()?;
+        (b'0'..=b'7')
+            .contains(&first)
+            .then(|| (first - b'0', &spec[1..]))
+    }
+
+    /// Parses jq regex modifier characters (`g`, `n`, `i`, `m`, `p`, `x`, `s`, `l`) into
+    /// `(global, ignore_empty, case_insensitive, dot_all, extended)`.
+    ///
+    /// Returns `None` if `flags` contains any invalid modifier character.
+    #[must_use]
+    pub fn parse_jq_regex_flags(flags: &str) -> Option<(bool, bool, bool, bool, bool)> {
+        let (mut global, mut ignore_empty, mut ci, mut dot_all, mut extended) =
+            (false, false, false, false, false);
+        for ch in flags.chars() {
+            match ch {
+                'g' => global = true,
+                'n' => ignore_empty = true,
+                'i' => ci = true,
+                'm' | 'p' => dot_all = true,
+                'x' => extended = true,
+                's' | 'l' => {}
+                _ => return None,
+            }
+        }
+        Some((global, ignore_empty, ci, dot_all, extended))
+    }
+
+    /// Translates Oniguruma-specific escapes (`\R`, `\h`, `\H`, `\p{...}`, `\P{...}`, and `x`
+    /// extended mode) to `regex-automata` syntax, borrowing `pat` with zero heap allocation when
+    /// no translation is required.
+    #[must_use]
+    pub fn translate_onig_pattern<'a>(pat: &'a str, extended: bool) -> Cow<'a, str> {
+        if !extended && !needs_onig_translation(pat) {
+            return Cow::Borrowed(pat);
+        }
+        Cow::Owned(translate_onig_pattern_owned(pat, extended))
+    }
+
     /// Converts comparison operators into [`CmpOp`], returning `None` for non-comparisons.
     #[inline]
     #[must_use]
@@ -340,6 +408,103 @@ impl BinaryOp {
             _ => None,
         }
     }
+}
+
+fn needs_onig_translation(pat: &str) -> bool {
+    let b = pat.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = memchr::memchr(b'\\', &b[i..]) {
+        let p = i + rel;
+        match b.get(p + 1) {
+            Some(b'R' | b'h' | b'H' | b'p' | b'P') => return true,
+            Some(_) => i = p + 2,
+            None => break,
+        }
+    }
+    false
+}
+
+fn translate_onig_pattern_owned(pat: &str, extended: bool) -> String {
+    let mut out = String::with_capacity(pat.len() + 8);
+    if extended {
+        out.push_str("(?x)");
+    }
+    let b = pat.as_bytes();
+    let (mut i, mut depth, mut first) = (0usize, 0usize, false);
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            first = false;
+            match b[i + 1] {
+                b'R' if depth == 0 => {
+                    out.push_str("(?:\\r\\n|[\\n\\x0B\\x0C\\r\\u{0085}\\u{2028}\\u{2029}])");
+                    i += 2;
+                    continue;
+                }
+                b'h' => {
+                    out.push_str(if depth > 0 {
+                        "0-9A-Fa-f"
+                    } else {
+                        "[0-9A-Fa-f]"
+                    });
+                    i += 2;
+                    continue;
+                }
+                b'H' => {
+                    out.push_str("[^0-9A-Fa-f]");
+                    i += 2;
+                    continue;
+                }
+                b'p' | b'P' if pat[i + 2..].starts_with('{') && pat[i + 3..].contains('}') => {
+                    let rel = pat[i + 3..].find('}').unwrap();
+                    let (neg, raw) = (b[i + 1] == b'P', &pat[i + 3..i + 3 + rel]);
+                    let (en, prop) = raw.strip_prefix('^').map_or((neg, raw), |p| (!neg, p));
+                    match (en, prop) {
+                        (false, "Word") => out.push_str("\\w"),
+                        (true, "Word") => out.push_str("\\W"),
+                        (false, "In_Basic_Latin") => out.push_str("[\\x00-\\x7F]"),
+                        (true, "In_Basic_Latin") => out.push_str("[^\\x00-\\x7F]"),
+                        (false, "ASCII_Hex_Digit") => out.push_str("[0-9A-Fa-f]"),
+                        (true, "ASCII_Hex_Digit") => out.push_str("[^0-9A-Fa-f]"),
+                        _ => {
+                            let _ = write!(out, "\\{}{{{prop}}}", if en { 'P' } else { 'p' });
+                        }
+                    }
+                    i += 4 + rel;
+                    continue;
+                }
+                _ => {
+                    out.push('\\');
+                    let ch = pat[i + 1..].chars().next().unwrap();
+                    out.push(ch);
+                    i += 1 + ch.len_utf8();
+                    continue;
+                }
+            }
+        }
+        if depth > 0 {
+            if b[i] == b'['
+                && b.get(i + 1) == Some(&b':')
+                && let Some(end) = pat[i + 2..].find(":]")
+            {
+                out.push_str(&pat[i..i + 4 + end]);
+                (i, first) = (i + 4 + end, false);
+                continue;
+            }
+            if b[i] == b'[' {
+                (depth, first) = (depth + 1, true);
+            } else if b[i] == b']' && !first {
+                depth -= 1;
+            } else if !(first && b[i] == b'^') {
+                first = false;
+            }
+        } else if b[i] == b'[' {
+            (depth, first) = (1, true);
+        }
+        let ch = pat[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Unary operator for negation, boolean inversion, and null tests.
