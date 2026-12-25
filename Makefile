@@ -1,5 +1,5 @@
 .DEFAULT_GOAL := check
-.PHONY: check gate fmt test lint wasm miri asan fuzz-smoke clean
+.PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-yaml,fmt-xml,fmt-parquet,engine-vec,engine-nav,engine-peg,lang-nav,lang-sql,lang-peg,lang-jq,ops-query
@@ -10,7 +10,15 @@ check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
 	cargo clippy --all-targets -- -D warnings
 
-gate: fmt test lint wasm
+gate: fmt test lint wasm msrv
+
+msrv:
+	@if rustup toolchain list | grep -q '^1\.89\.0'; then \
+		cargo +1.89.0 check --all-targets && \
+		cargo +1.89.0 check --all-targets --no-default-features --features std && \
+		cargo +1.89.0 check --lib --no-default-features && \
+		cargo +1.89.0 check --lib --no-default-features --features $(NO_STD_ALL); \
+	fi
 
 fmt:
 	cargo fmt --all -- --check

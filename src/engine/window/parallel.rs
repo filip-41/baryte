@@ -316,8 +316,11 @@ fn eval_bounded_win_cols(
             ),
             WindowOp::Sum(c)
                 if combined.columns[*c].is_fast_all_valid()
-                    && let ColumnData::FlatF64(vals) = &combined.columns[*c].data =>
+                    && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
             {
+                let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
+                    unreachable!()
+                };
                 eval_bounded_f64_sum_direct(
                     vals,
                     full_order.map(|o| &o[halo_start..halo_end]),
@@ -331,8 +334,11 @@ fn eval_bounded_win_cols(
             }
             WindowOp::Min(c) | WindowOp::Max(c)
                 if combined.columns[*c].is_fast_all_valid()
-                    && let ColumnData::FlatF64(vals) = &combined.columns[*c].data =>
+                    && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
             {
+                let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
+                    unreachable!()
+                };
                 eval_bounded_f64_minmax_direct(
                     vals,
                     full_order.map(|o| &o[halo_start..halo_end]),

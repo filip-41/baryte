@@ -471,6 +471,8 @@ pub fn topk_batches(
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use super::*;
     use crate::model::columnar::{
         BufferBacking, BufferBackingList, ColumnVector, StringView, ValidityBitmap,

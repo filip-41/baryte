@@ -1091,23 +1091,23 @@ impl Compiler {
                 );
                 return self.compile_array_collect(&ip);
             }
-            ("sort_by" | "group_by" | "unique_by" | "min_by" | "max_by", 1)
-                if let Some(path) = extract_pure_field_path(&args[0]) =>
-            {
-                let (bn, extra) = match name {
-                    "sort_by" => ("_sort_field", Some(SV::Int64(-1))),
-                    "group_by" => ("_group_field", None),
-                    "unique_by" => ("_unique_field", None),
-                    _ => ("_minmax_field", Some(SV::Bool(name == "max_by"))),
-                };
-                let ar = 1 + u16::from(extra.is_some());
-                self.op(Op::CheckPath);
-                if let Some(c) = extra {
-                    self.emit_const(c);
+            ("sort_by" | "group_by" | "unique_by" | "min_by" | "max_by", 1) => {
+                if let Some(path) = extract_pure_field_path(&args[0]) {
+                    let (bn, extra) = match name {
+                        "sort_by" => ("_sort_field", Some(SV::Int64(-1))),
+                        "group_by" => ("_group_field", None),
+                        "unique_by" => ("_unique_field", None),
+                        _ => ("_minmax_field", Some(SV::Bool(name == "max_by"))),
+                    };
+                    let ar = 1 + u16::from(extra.is_some());
+                    self.op(Op::CheckPath);
+                    if let Some(c) = extra {
+                        self.emit_const(c);
+                    }
+                    self.emit_key_spec(&path);
+                    self.emit_builtin(bn, ar);
+                    return Ok(());
                 }
-                self.emit_key_spec(&path);
-                self.emit_builtin(bn, ar);
-                return Ok(());
             }
             _ => {}
         }

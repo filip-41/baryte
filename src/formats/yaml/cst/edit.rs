@@ -132,10 +132,13 @@ impl CstEditDriver for YamlCstAdapter {
         match self.resolve_step(tree, cur, step) {
             Ok(next) => Ok(next),
             Err(EE::NotFound)
-                if let EditStep::Key(k) = step
+                if matches!(step, EditStep::Key(_))
                     && tree.is_kind(cur, SK::MAPPING)
                     && tree.node_has_flag(cur, NF::MERGED_MAP) =>
             {
+                let EditStep::Key(k) = step else {
+                    unreachable!()
+                };
                 let (src_en, anc) = find_inherited_merge_entry(tree, cur, k).ok_or(EE::NotFound)?;
                 unshare_with(
                     allow,

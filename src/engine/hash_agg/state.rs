@@ -695,13 +695,14 @@ impl GroupAggCol {
                     f64_min(x, y)
                 });
             }
-            (Self::MinMaxBytes(a, m, v), Self::MinMaxBytes(b, _, _))
+            (Self::MinMaxBytes(a, m, v), Self::MinMaxBytes(b, _, _)) => {
                 if let Some(cand) = b[0].as_deref()
                     && a[0]
                         .as_deref()
-                        .is_none_or(|cur| better_bytes(cand, cur, *m, *v)) =>
-            {
-                a[0] = Some(cand.to_vec());
+                        .is_none_or(|cur| better_bytes(cand, cur, *m, *v))
+                {
+                    a[0] = Some(cand.to_vec());
+                }
             }
             (Self::ApproxCountDistinct(a), Self::ApproxCountDistinct(b)) => a[0].merge(&b[0]),
             (Self::ApproxQuantile(a, _), Self::ApproxQuantile(b, _)) => a[0].merge(&b[0]),

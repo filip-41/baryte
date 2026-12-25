@@ -211,10 +211,8 @@ fn translate_onig_pattern(pat: &str, extended: bool) -> String {
                     i += 2;
                     continue;
                 }
-                b'p' | b'P'
-                    if pat[i + 2..].starts_with('{')
-                        && let Some(rel) = pat[i + 3..].find('}') =>
-                {
+                b'p' | b'P' if pat[i + 2..].starts_with('{') && pat[i + 3..].contains('}') => {
+                    let rel = pat[i + 3..].find('}').unwrap();
                     let (neg, raw) = (b[i + 1] == b'P', &pat[i + 3..i + 3 + rel]);
                     let (en, prop) = raw.strip_prefix('^').map_or((neg, raw), |p| (!neg, p));
                     match (en, prop) {
