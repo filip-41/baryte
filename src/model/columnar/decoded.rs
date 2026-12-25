@@ -4,7 +4,7 @@
 //! branchless 64-lane selection compaction kernels.
 
 use alloc::borrow::Cow;
-#[cfg(feature = "query-core")]
+#[allow(unused_imports)]
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -495,7 +495,7 @@ pub(crate) fn eval_ord_cmp_flat<T: Copy + PartialOrd>(
 
 /// Evaluates `a[r] <cmp> b[r]` across two flat all-valid slices with auto-vectorized 64-lane
 /// comparisons and ONE shared compaction/tail/selection loop per `T`.
-#[cfg(feature = "query-core")]
+#[allow(dead_code)]
 #[inline(never)]
 pub(crate) fn eval_ord_cmp_pair<T: Copy + PartialOrd>(
     a: &[T],
@@ -531,7 +531,7 @@ pub(crate) fn eval_ord_cmp_pair<T: Copy + PartialOrd>(
     }
 }
 
-#[cfg(feature = "query-core")]
+#[allow(dead_code)]
 #[inline(never)]
 fn gather_slice_with_keys<T: Copy>(
     src: &[T],
@@ -553,7 +553,7 @@ fn gather_slice_with_keys<T: Copy>(
 
 /// Materializes `Dictionary` and scalar `Constant` columns into dense flat [`ColumnVector`]s
 /// while preserving both `validity` and `absent` bitmaps.
-#[cfg(feature = "query-core")]
+#[allow(dead_code)]
 pub(crate) fn materialize_flat_col<'src>(
     col: &ColumnVector<'src>,
     len: usize,
