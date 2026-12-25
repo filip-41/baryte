@@ -133,7 +133,9 @@ impl From<MsgPackError> for SourceError {
     fn from(err: MsgPackError) -> Self {
         let kind = match &err {
             MsgPackError::Io(e) => SourceErrorKind::Io(*e),
-            MsgPackError::LimitExceeded(_) => SourceErrorKind::OutOfMemory,
+            MsgPackError::LimitExceeded(_) | MsgPackError::DepthExceeded(_) => {
+                SourceErrorKind::OutOfMemory
+            }
             _ => SourceErrorKind::Corrupt,
         };
         Self::new("msgpack", kind, alloc::format!("{err}"))

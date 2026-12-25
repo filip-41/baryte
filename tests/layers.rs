@@ -19,8 +19,11 @@ fn allowed_deps(layer: &str) -> Option<&'static [&'static str]> {
         "ops" => Some(&[
             "host", "model", "io", "formats", "ir", "engine", "lang", "ops",
         ]),
+        "api" => Some(&[
+            "host", "model", "io", "formats", "ir", "engine", "lang", "ops", "api",
+        ]),
         "cli" => Some(&[
-            "kern", "host", "model", "io", "formats", "ir", "engine", "lang", "ops", "cli",
+            "kern", "host", "model", "io", "formats", "ir", "engine", "lang", "ops", "api", "cli",
         ]),
         _ => None,
     }
@@ -30,11 +33,9 @@ fn is_layer(name: &str) -> bool {
     allowed_deps(name).is_some()
 }
 
-/// Only `yaml -> json` (flow fast-path) and `sheet -> xml` are allowed across sibling formats.
+/// Only `dispatch` (the single format gateway) and `yaml -> json` (flow fast-path) are allowed across formats.
 fn allowed_format_dep(from_fmt: &str, to_fmt: &str) -> bool {
-    from_fmt == to_fmt
-        || (from_fmt == "yaml" && to_fmt == "json")
-        || (from_fmt == "sheet" && to_fmt == "xml")
+    from_fmt == to_fmt || from_fmt == "dispatch" || (from_fmt == "yaml" && to_fmt == "json")
 }
 
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {

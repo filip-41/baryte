@@ -29,11 +29,10 @@ fn alloc_tape_str(tape: &TreeTape<'_>, node: Node, store: &mut VmStore<'_>) -> V
 
 #[inline]
 pub(crate) fn canonical_fact_name(raw: &str) -> &str {
-    let s = raw.strip_prefix('@').unwrap_or(raw);
-    match s {
+    match raw.strip_prefix('@').unwrap_or(raw) {
         "comment_head" | "head_comment" => "comment",
         "inline_comment" => "comment_inline",
-        "foot_comment" => "comment_foot",
+        "foot_comment" | "footer_comment" => "comment_foot",
         other => other,
     }
 }
@@ -46,6 +45,46 @@ fn is_repeated_fact(name: &str) -> bool {
     )
 }
 
+const READONLY_FACTS: &[&str] = &[
+    "name",
+    "namespace",
+    "content",
+    "pi",
+    "doctype",
+    "directives",
+    "merge",
+];
+const ALL_FACTS: &[&str] = &[
+    "comment",
+    "comment_inline",
+    "comment_foot",
+    "tag",
+    "tag_number",
+    "anchor",
+    "alias",
+    "style",
+    "template_syntax",
+    "name",
+    "namespace",
+    "content",
+    "attrs",
+    "formula",
+    "link",
+    "doctype",
+    "pi",
+    "directives",
+    "merge",
+    "cdata",
+];
+
+fn upsert_fact(list: &mut Vec<(String, VH)>, name: String, val: VH) {
+    if let Some(p) = list.iter().position(|(k, _)| k == &name) {
+        list[p].1 = val;
+    } else {
+        list.push((name, val));
+    }
+}
+
 /// Attaches immutable fact/attribute annotations onto `base` (`expr with { @k: v, &a: v }`).
 pub(crate) fn apply_with_facts(
     base: VH,
@@ -56,8 +95,10 @@ pub(crate) fn apply_with_facts(
         return Ok(VH::ABSENT);
     }
     let (inner, mut facts, mut attrs) = if base.tag() == VT::Annotated
-        && let Some(slot) = base.arena_slot()
-        && let Some(ASK::Annotated(ov)) = store.arena.slot(slot).map(|s| &s.kind)
+        && let Some(ASK::Annotated(ov)) = base
+            .arena_slot()
+            .and_then(|s| store.arena.slot(s))
+            .map(|s| &s.kind)
     {
         (ov.inner, ov.facts.clone(), ov.attrs.clone())
     } else {
@@ -68,31 +109,23 @@ pub(crate) fn apply_with_facts(
             continue;
         }
         if is_attr {
-            let name = String::from(raw_name.strip_prefix('&').unwrap_or(&raw_name));
-            if let Some(pos) = attrs.iter().position(|(k, _)| k == &name) {
-                attrs[pos].1 = val;
-            } else {
-                attrs.push((name, val));
-            }
+            upsert_fact(
+                &mut attrs,
+                String::from(raw_name.strip_prefix('&').unwrap_or(&raw_name)),
+                val,
+            );
         } else {
             let name = String::from(canonical_fact_name(&raw_name));
-            if matches!(
-                name.as_str(),
-                "name" | "namespace" | "content" | "pi" | "doctype" | "directives" | "merge"
-            ) {
+            if READONLY_FACTS.contains(&name.as_str()) {
                 return Err(alloc::format!("fact '@{name}' is read-only"));
             }
-            let norm_val =
-                if is_repeated_fact(&name) && matches!(val.tag(), VT::StrInline | VT::StrSpan) {
-                    store.alloc_array(vec![val])
-                } else {
-                    val
-                };
-            if let Some(pos) = facts.iter().position(|(k, _)| k == &name) {
-                facts[pos].1 = norm_val;
+            let nv = if is_repeated_fact(&name) && matches!(val.tag(), VT::StrInline | VT::StrSpan)
+            {
+                store.alloc_array(vec![val])
             } else {
-                facts.push((name, norm_val));
-            }
+                val
+            };
+            upsert_fact(&mut facts, name, nv);
         }
     }
     Ok(store.alloc_annotated(FactOverlay {
@@ -142,31 +175,7 @@ pub(crate) fn eval_fact_step(
     };
 
     let Some((tid, nidx)) = target.as_tree_node() else {
-        if !is_attr
-            && !matches!(
-                cname,
-                "comment"
-                    | "comment_inline"
-                    | "comment_foot"
-                    | "tag"
-                    | "tag_number"
-                    | "anchor"
-                    | "alias"
-                    | "style"
-                    | "template_syntax"
-                    | "name"
-                    | "namespace"
-                    | "content"
-                    | "attrs"
-                    | "formula"
-                    | "link"
-                    | "doctype"
-                    | "pi"
-                    | "directives"
-                    | "merge"
-                    | "cdata"
-            )
-        {
+        if !is_attr && !ALL_FACTS.contains(&cname) {
             return Err(alloc::format!("unknown fact .@{name}"));
         }
         return Ok(empty_or_missing(store));
@@ -202,27 +211,29 @@ pub(crate) fn eval_fact_step(
             let Some((tag_idx, end)) = element_range(nodes, nidx as usize) else {
                 return Ok(empty_or_missing(store));
             };
-            let (mut cur, mut entries) = (tag_idx + 1, Vec::new());
-            if sq_mode {
-                let mut list = Vec::new();
-                while cur + 1 < end && nodes[cur + 1].kind() == Some(NK::Attr) {
-                    let kn = store.alloc_owned_str(b"name");
-                    let kv = store.alloc_owned_str(b"value");
-                    let an = alloc_tape_str(tape, nodes[cur], store);
-                    let av = alloc_tape_str(tape, nodes[cur + 1], store);
-                    list.push(store.alloc_object(vec![(kn, an), (kv, av)]));
-                    cur += 2;
-                }
-                return Ok(store.alloc_array(list));
-            }
+            let (mut cur, mut pairs) = (tag_idx + 1, Vec::new());
             while cur + 1 < end && nodes[cur + 1].kind() == Some(NK::Attr) {
-                entries.push((
+                pairs.push((
                     alloc_tape_str(tape, nodes[cur], store),
                     alloc_tape_str(tape, nodes[cur + 1], store),
                 ));
                 cur += 2;
             }
-            Ok(store.alloc_object(entries))
+            Ok(if sq_mode {
+                let list = pairs
+                    .into_iter()
+                    .map(|(an, av)| {
+                        let (kn, kv) = (
+                            store.alloc_owned_str(b"name"),
+                            store.alloc_owned_str(b"value"),
+                        );
+                        store.alloc_object(vec![(kn, an), (kv, av)])
+                    })
+                    .collect();
+                store.alloc_array(list)
+            } else {
+                store.alloc_object(pairs)
+            })
         }
         "content" => {
             let Some((start, end)) = element_range(nodes, nidx as usize) else {

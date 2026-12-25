@@ -2317,8 +2317,7 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
             let compiled = eng.compile_sq(src).expect("compile sq");
             let prog = compiled.bytecode.as_ref().expect("bytecode");
             let mut store = VmStore::new(line);
-            let input_h = store
-                .parse_json_line_into_tape(line)
+            let input_h = QueryEngine::parse_json_line_into_tape(line, &mut store)
                 .expect("parse_json_line_into_tape");
             assert_eq!(input_h.as_tree_node(), Some((u32::MAX, 0)));
             let mut hooks = JqRuntimeHooks::default();

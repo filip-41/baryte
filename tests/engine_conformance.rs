@@ -32,8 +32,8 @@ use stury::host::{
     Executor, FileReadAt, InlineExecutor, MonotonicClock, NeverCancel, ReadAt, ThreadPoolExecutor,
 };
 use stury::ir::{
-    AggOp, AggregateSpec, BinaryOp, Expr, FrameBound, FrameKind, SortKey, UnaryOp, WindowFrame,
-    WindowOp, WindowSpec,
+    AggOp, AggregateSpec, BinaryOp, ColId, EvalDialect, ExprArena, FrameBound, FrameKind, SortKey,
+    UnaryOp, WindowFrame, WindowOp, WindowSpec,
 };
 use stury::model::columnar::{OwnedBatch, ScalarValue};
 
@@ -177,28 +177,24 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
 
     // Filter: id >= 5000 AND id < 17500 AND (val IS NOT NULL OR grp = 3)
     // Top-level id predicates push down to CsvSource/ParquetSource; OR stays residual!
-    let filter_expr = Expr::binary(
-        BinaryOp::And,
-        Expr::binary(
-            BinaryOp::And,
-            Expr::binary(
-                BinaryOp::Ge,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(5000)),
-            ),
-            Expr::binary(
-                BinaryOp::Lt,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(17500)),
-            ),
-        ),
-        Expr::binary(
-            BinaryOp::Or,
-            Expr::unary(UnaryOp::IsNotNull, Expr::col(2)),
-            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(3))),
-        ),
+    let mut arena = ExprArena::new();
+    let (c0, c1, c2) = (
+        arena.col(ColId(0)),
+        arena.col(ColId(1)),
+        arena.col(ColId(2)),
     );
-    let (pushed, residual) = PipelineGraph::split_filter(&filter_expr);
+    let l5k = arena.lit_expr(ScalarValue::Int64(5000));
+    let l17k = arena.lit_expr(ScalarValue::Int64(17500));
+    let l3 = arena.lit_expr(ScalarValue::Int64(3));
+    let ge5k = arena.binary(BinaryOp::Ge, c0, l5k);
+    let lt17k = arena.binary(BinaryOp::Lt, c0, l17k);
+    let id_range = arena.binary(BinaryOp::And, ge5k, lt17k);
+    let not_null = arena.unary(UnaryOp::IsNotNull, c2);
+    let eq3 = arena.binary(BinaryOp::Eq, c1, l3);
+    let or_rhs = arena.binary(BinaryOp::Or, not_null, eq3);
+    let filter_expr = arena.binary(BinaryOp::And, id_range, or_rhs);
+    let (pushed, residual) =
+        arena.extract_scan_predicates_arena(filter_expr, None, EvalDialect::Sql3vl);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -229,7 +225,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
 
     let mut pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(agg_spec));
     if let Some(f) = residual {
-        pipe = pipe.with_filter(f);
+        pipe = pipe.with_filter_arena(Arc::new(arena), f);
     }
 
     let clock = MonotonicClock::new();
@@ -1002,30 +998,24 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
 
     // Selective pushed predicate `k BETWEEN 92000 AND 95999` + residual `(score % 2 = 0) OR (tag = 0)`
     // -> ORDER BY score DESC NULLS LAST, k ASC LIMIT 25.
-    let full_filter = Expr::binary(
-        BinaryOp::And,
-        Expr::between(
-            Expr::col(0),
-            Expr::lit(ScalarValue::Int64(92_000)),
-            Expr::lit(ScalarValue::Int64(95_999)),
-            true,
-            true,
-        ),
-        Expr::binary(
-            BinaryOp::Or,
-            Expr::binary(
-                BinaryOp::Eq,
-                Expr::binary(
-                    BinaryOp::Mod,
-                    Expr::col(1),
-                    Expr::lit(ScalarValue::Int64(2)),
-                ),
-                Expr::lit(ScalarValue::Int64(0)),
-            ),
-            Expr::binary(BinaryOp::Eq, Expr::col(2), Expr::lit(ScalarValue::Int64(0))),
-        ),
+    let mut arena = ExprArena::new();
+    let (c0, c1, c2) = (
+        arena.col(ColId(0)),
+        arena.col(ColId(1)),
+        arena.col(ColId(2)),
     );
-    let (pushed, residual) = PipelineGraph::split_filter(&full_filter);
+    let l92k = arena.lit_expr(ScalarValue::Int64(92_000));
+    let l95k = arena.lit_expr(ScalarValue::Int64(95_999));
+    let l2 = arena.lit_expr(ScalarValue::Int64(2));
+    let l0 = arena.lit_expr(ScalarValue::Int64(0));
+    let btw = arena.between(c0, l92k, l95k, true, true);
+    let mod2 = arena.binary(BinaryOp::Mod, c1, l2);
+    let mod_eq0 = arena.binary(BinaryOp::Eq, mod2, l0);
+    let tag_eq0 = arena.binary(BinaryOp::Eq, c2, l0);
+    let or_rhs = arena.binary(BinaryOp::Or, mod_eq0, tag_eq0);
+    let full_filter = arena.binary(BinaryOp::And, btw, or_rhs);
+    let (pushed, residual) =
+        arena.extract_scan_predicates_arena(full_filter, None, EvalDialect::Sql3vl);
     assert_eq!(pushed.len(), 1);
     assert!(residual.is_some());
 
@@ -1059,7 +1049,7 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
 
     let mut pipe = PipelineGraph::new().with_sink(Sink::TopK { keys, limit: 25 });
     if let Some(f) = residual {
-        pipe = pipe.with_filter(f);
+        pipe = pipe.with_filter_arena(Arc::new(arena), f);
     }
 
     let clock = MonotonicClock::new();
@@ -1490,28 +1480,23 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
         }
     }
 
-    let filter = Expr::binary(
-        BinaryOp::And,
-        Expr::binary(
-            BinaryOp::And,
-            Expr::binary(
-                BinaryOp::Ge,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(2000)),
-            ),
-            Expr::binary(
-                BinaryOp::Lt,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(6500)),
-            ),
-        ),
-        Expr::binary(
-            BinaryOp::Or,
-            Expr::unary(UnaryOp::IsNotNull, Expr::col(2)),
-            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(3))),
-        ),
+    let mut arena = ExprArena::new();
+    let (c0, c1, c2) = (
+        arena.col(ColId(0)),
+        arena.col(ColId(1)),
+        arena.col(ColId(2)),
     );
-    let (pushed, residual) = PipelineGraph::split_filter(&filter);
+    let l2k = arena.lit_expr(ScalarValue::Int64(2000));
+    let l6500 = arena.lit_expr(ScalarValue::Int64(6500));
+    let l3 = arena.lit_expr(ScalarValue::Int64(3));
+    let ge2k = arena.binary(BinaryOp::Ge, c0, l2k);
+    let lt6500 = arena.binary(BinaryOp::Lt, c0, l6500);
+    let id_range = arena.binary(BinaryOp::And, ge2k, lt6500);
+    let not_null = arena.unary(UnaryOp::IsNotNull, c2);
+    let eq3 = arena.binary(BinaryOp::Eq, c1, l3);
+    let or_rhs = arena.binary(BinaryOp::Or, not_null, eq3);
+    let filter = arena.binary(BinaryOp::And, id_range, or_rhs);
+    let (pushed, residual) = arena.extract_scan_predicates_arena(filter, None, EvalDialect::Sql3vl);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -1527,7 +1512,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
     };
     let mut pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(agg));
     if let Some(f) = residual {
-        pipe = pipe.with_filter(f);
+        pipe = pipe.with_filter_arena(Arc::new(arena), f);
     }
 
     let raw = csv.into_bytes();
@@ -1781,14 +1766,12 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
     let bytes = build_pure_rust_indexed_parquet(100, 1000);
     let lo_ts = 57_500 * 10i64;
     let hi_ts = 59_250 * 10i64;
-    let filter = Expr::between(
-        Expr::col(0),
-        Expr::lit(ScalarValue::Int64(lo_ts)),
-        Expr::lit(ScalarValue::Int64(hi_ts)),
-        true,
-        true,
-    );
-    let (pushed, residual) = PipelineGraph::split_filter(&filter);
+    let mut arena = ExprArena::new();
+    let c0 = arena.col(ColId(0));
+    let lo = arena.lit_expr(ScalarValue::Int64(lo_ts));
+    let hi = arena.lit_expr(ScalarValue::Int64(hi_ts));
+    let filter = arena.between(c0, lo, hi, true, true);
+    let (pushed, residual) = arena.extract_scan_predicates_arena(filter, None, EvalDialect::Sql3vl);
     assert_eq!(pushed.len(), 1);
     assert!(residual.is_none());
 
@@ -1959,8 +1942,8 @@ fn high_card_string_view_radix_hash_agg_widths_and_spill_parity() {
 
 #[test]
 fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
-    use stury::engine::{EngineError, eval_expr};
-    use stury::ir::{BinaryOp, EvalDialect, Expr, UnaryOp};
+    use stury::engine::{EngineError, eval_expr_arena};
+    use stury::ir::{BinaryOp, ColId, EvalDialect, ExprArena, UnaryOp};
     use stury::model::columnar::{
         BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
         StringView, TimeUnit, VariantColumn, VectorBatch, variant_enc,
@@ -1997,12 +1980,19 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
         3,
     );
 
-    let mul = eval_expr(
-        &batch,
-        &Expr::binary(BinaryOp::Mul, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let mut a = ExprArena::new();
+    let (c0, c1, c2, c3) = (
+        a.col(ColId(0)),
+        a.col(ColId(1)),
+        a.col(ColId(2)),
+        a.col(ColId(3)),
+    );
+    let e_mul01 = a.binary(BinaryOp::Mul, c0, c1);
+    let e_mul22 = a.binary(BinaryOp::Mul, c2, c2);
+    let e_div01 = a.binary(BinaryOp::Div, c0, c1);
+    let e_mod01 = a.binary(BinaryOp::Mod, c0, c1);
+
+    let mul = eval_expr_arena(&batch, &a, e_mul01, EvalDialect::Sql3vl).unwrap();
     assert_eq!(
         mul.slice_row_typed_scalar(0),
         ScalarValue::Decimal128 {
@@ -2022,31 +2012,16 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
 
     // Overflow when sum of scales > 38 (20 + 20 = 40).
     assert_eq!(
-        eval_expr(
-            &batch,
-            &Expr::binary(BinaryOp::Mul, Expr::col(2), Expr::col(2)),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap_err(),
+        eval_expr_arena(&batch, &a, e_mul22, EvalDialect::Sql3vl).unwrap_err(),
         EngineError::Overflow
     );
 
     // Div by zero in Sql3vl fails; SqSafeDiv yields NULL on row 2.
     assert_eq!(
-        eval_expr(
-            &batch,
-            &Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap_err(),
+        eval_expr_arena(&batch, &a, e_div01, EvalDialect::Sql3vl).unwrap_err(),
         EngineError::DivisionByZero
     );
-    let sq_div = eval_expr(
-        &batch,
-        &Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let sq_div = eval_expr_arena(&batch, &a, e_div01, EvalDialect::Sq).unwrap();
     assert_eq!(
         sq_div.slice_row_typed_scalar(0),
         ScalarValue::Decimal128 {
@@ -2066,12 +2041,7 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     assert_eq!(sq_div.slice_row_typed_scalar(2), ScalarValue::Null);
 
     // Mod aligns scales (Decimal(5,2) % Decimal(10,1) -> scale 2): -5.50 % 2.0 = -1.50.
-    let sq_mod = eval_expr(
-        &batch,
-        &Expr::binary(BinaryOp::Mod, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let sq_mod = eval_expr_arena(&batch, &a, e_mod01, EvalDialect::Sq).unwrap();
     assert_eq!(
         sq_mod.slice_row_typed_scalar(1),
         ScalarValue::Decimal128 {
@@ -2133,23 +2103,20 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     let cast_batch = mk_batch(vec![bin_col, ts_utc_col, var_col, var_two], 2);
 
     // Invalid UTF-8 Binary -> Utf8 errors in strict CAST, yields NULL in TRY_CAST.
-    assert!(
-        eval_expr(
-            &cast_batch,
-            &Expr::cast(Expr::col(0), LogicalType::Utf8),
-            EvalDialect::Sql3vl,
-        )
-        .is_err()
-    );
-    let try_bin = eval_expr(
-        &cast_batch,
-        &Expr::try_catch(
-            Expr::cast(Expr::col(0), LogicalType::Utf8),
-            Expr::lit(ScalarValue::Null),
-        ),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let cast_c0_str = a.cast(c0, LogicalType::Utf8);
+    let try_cast_c0_str = a.try_cast(c0, LogicalType::Utf8);
+    let cast_c1_str = a.cast(c1, LogicalType::Utf8);
+    let cast_c2_i64 = a.cast(c2, LogicalType::Int64);
+    let cast_c2_f64 = a.cast(c2, LogicalType::Float64);
+    let cast_c2_bool = a.cast(c2, LogicalType::Bool);
+    let cast_c2_str = a.cast(c2, LogicalType::Utf8);
+    let neg_c2 = a.unary(UnaryOp::Neg, c2);
+    let cast_c0_i64 = a.cast(c0, LogicalType::Int64);
+    let div_c2_c3 = a.binary(BinaryOp::Div, c2, c3);
+    let cast_c0_f64 = a.cast(c0, LogicalType::Float64);
+
+    assert!(eval_expr_arena(&cast_batch, &a, cast_c0_str, EvalDialect::Sql3vl).is_err());
+    let try_bin = eval_expr_arena(&cast_batch, &a, try_cast_c0_str, EvalDialect::Sql3vl).unwrap();
     assert_eq!(
         try_bin.slice_row_typed_scalar(0),
         ScalarValue::Utf8("valid_utf8".into())
@@ -2157,63 +2124,34 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     assert_eq!(try_bin.slice_row_typed_scalar(1), ScalarValue::Null);
 
     // TZ preserved on CAST(Timestamp64 { tz_id: 1 } AS VARCHAR).
-    let ts_str = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(1), LogicalType::Utf8),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let ts_str = eval_expr_arena(&cast_batch, &a, cast_c1_str, EvalDialect::Sql3vl).unwrap();
     assert_eq!(
         ts_str.slice_row_typed_scalar(0),
         ScalarValue::Utf8("2024-01-01 00:00:00Z".into())
     );
 
     // Variant CAST & unary negation preserve values and NULLs cleanly.
-    let v_i64 = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(2), LogicalType::Int64),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let v_i64 = eval_expr_arena(&cast_batch, &a, cast_c2_i64, EvalDialect::Sql3vl).unwrap();
     assert_eq!(v_i64.slice_row_typed_scalar(0), ScalarValue::Int64(5));
     assert_eq!(v_i64.slice_row_typed_scalar(1), ScalarValue::Null);
 
-    let v_f64 = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(2), LogicalType::Float64),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let v_f64 = eval_expr_arena(&cast_batch, &a, cast_c2_f64, EvalDialect::Sql3vl).unwrap();
     assert_eq!(v_f64.slice_row_typed_scalar(0), ScalarValue::Float64(5.0));
 
-    let v_bool = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(2), LogicalType::Bool),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let v_bool = eval_expr_arena(&cast_batch, &a, cast_c2_bool, EvalDialect::Sql3vl).unwrap();
     assert_eq!(v_bool.slice_row_typed_scalar(0), ScalarValue::Bool(true));
 
-    let v_str = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(2), LogicalType::Utf8),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let v_str = eval_expr_arena(&cast_batch, &a, cast_c2_str, EvalDialect::Sql3vl).unwrap();
     assert_eq!(
         v_str.slice_row_typed_scalar(0),
         ScalarValue::Utf8("5".into())
     );
 
-    let v_neg = eval_expr(
-        &cast_batch,
-        &Expr::unary(UnaryOp::Neg, Expr::col(2)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
-    let v_neg_i64 = eval_expr(
+    let v_neg = eval_expr_arena(&cast_batch, &a, neg_c2, EvalDialect::Sql3vl).unwrap();
+    let v_neg_i64 = eval_expr_arena(
         &mk_batch(vec![v_neg], 2),
-        &Expr::cast(Expr::col(0), LogicalType::Int64),
+        &a,
+        cast_c0_i64,
         EvalDialect::Sql3vl,
     )
     .unwrap();
@@ -2221,15 +2159,11 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
     assert_eq!(v_neg_i64.slice_row_typed_scalar(1), ScalarValue::Null);
 
     // 3. Variant Int / Int in Jq2vl produces floating-point 2.5 (5 / 2 = 2.5), while Sql3vl stays int 2.
-    let jq_div = eval_expr(
-        &cast_batch,
-        &Expr::binary(BinaryOp::Div, Expr::col(2), Expr::col(3)),
-        EvalDialect::Jq2vl,
-    )
-    .unwrap();
-    let jq_div_f64 = eval_expr(
+    let jq_div = eval_expr_arena(&cast_batch, &a, div_c2_c3, EvalDialect::Jq2vl).unwrap();
+    let jq_div_f64 = eval_expr_arena(
         &mk_batch(vec![jq_div], 2),
-        &Expr::cast(Expr::col(0), LogicalType::Float64),
+        &a,
+        cast_c0_f64,
         EvalDialect::Sql3vl,
     )
     .unwrap();
@@ -2378,7 +2312,7 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
 
 #[test]
 fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
-    use stury::engine::eval_expr;
+    use stury::engine::eval_expr_arena;
     use stury::ir::EvalDialect;
     use stury::model::columnar::{
         BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, StringView,
@@ -2503,14 +2437,14 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
     }
 
     let batch = mk_batch(vec![struct_col, list_struct_col, list_var_col], 3);
+    let mut ea = ExprArena::new();
+    let (c0, c1, c2) = (ea.col(ColId(0)), ea.col(ColId(1)), ea.col(ColId(2)));
+    let e_struct = ea.cast(c0, LogicalType::Variant);
+    let e_list_struct = ea.cast(c1, LogicalType::Variant);
+    let e_list_var = ea.cast(c2, LogicalType::Variant);
 
     // CAST(Struct AS VARIANT) preserves fields and nulls (never turns Struct into VariantRef::Null).
-    let cast_struct = eval_expr(
-        &batch,
-        &Expr::cast(Expr::col(0), LogicalType::Variant),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let cast_struct = eval_expr_arena(&batch, &ea, e_struct, EvalDialect::Sql3vl).unwrap();
     assert!(cast_struct.is_valid(0));
     let Some(VariantRef::Object(obj0)) = variant_at(&cast_struct, 0) else {
         panic!(
@@ -2532,12 +2466,8 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
     assert!(matches!(obj2.get(b"name"), Some(VariantRef::Null)));
 
     // CAST(List<Struct> AS VARIANT) preserves array elements and nested object keys.
-    let cast_list_struct = eval_expr(
-        &batch,
-        &Expr::cast(Expr::col(1), LogicalType::Variant),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let cast_list_struct =
+        eval_expr_arena(&batch, &ea, e_list_struct, EvalDialect::Sql3vl).unwrap();
     let Some(VariantRef::Array(arr0)) = variant_at(&cast_list_struct, 0) else {
         panic!("expected VariantRef::Array at row 0");
     };
@@ -2552,12 +2482,7 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
     assert_eq!(as_i64(e1.get(b"k")), Some(2));
 
     // CAST(List<Variant(Object)> AS VARIANT) re-interns per-element object metadata properly.
-    let cast_list_var = eval_expr(
-        &batch,
-        &Expr::cast(Expr::col(2), LogicalType::Variant),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let cast_list_var = eval_expr_arena(&batch, &ea, e_list_var, EvalDialect::Sql3vl).unwrap();
     let Some(VariantRef::Array(varr0)) = variant_at(&cast_list_var, 0) else {
         panic!("expected VariantRef::Array for List<Variant(Object)>");
     };
@@ -2576,12 +2501,9 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
         ("x".into(), ScalarValue::Int64(99)),
         ("y".into(), ScalarValue::Utf8("ok".into())),
     ]);
-    let cast_const = eval_expr(
-        &batch,
-        &Expr::cast(Expr::lit(const_struct), LogicalType::Variant),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let lc = ea.lit_expr(const_struct);
+    let e_const = ea.cast(lc, LogicalType::Variant);
+    let cast_const = eval_expr_arena(&batch, &ea, e_const, EvalDialect::Sql3vl).unwrap();
     let Some(VariantRef::Object(cobj)) = variant_at(&cast_const, 0) else {
         panic!("expected VariantRef::Object for constant struct cast");
     };
@@ -2591,7 +2513,7 @@ fn cast_struct_and_list_to_variant_preserves_nested_fields_and_metadata() {
 
 #[test]
 fn unary_neg_constant_variant_null_yields_null() {
-    use stury::engine::eval_expr;
+    use stury::engine::eval_expr_arena;
     use stury::ir::EvalDialect;
     use stury::model::columnar::{
         ColumnData, ColumnVector, LogicalType, VARIANT_EMPTY_METADATA, VectorBatch,
@@ -2610,13 +2532,16 @@ fn unary_neg_constant_variant_null_yields_null() {
         outlier_rows: None,
     };
     let framed_null = ScalarValue::variant(&VARIANT_EMPTY_METADATA, &[0x00]);
-    let neg_expr = Expr::unary(UnaryOp::Neg, Expr::lit(framed_null.clone()));
-    let is_null_expr = Expr::unary(UnaryOp::IsNull, Expr::lit(framed_null.clone()));
-    let is_not_null_expr = Expr::unary(UnaryOp::IsNotNull, Expr::lit(framed_null.clone()));
-    let add_expr = Expr::binary(BinaryOp::Add, Expr::lit(framed_null), Expr::col(0));
+    let mut a = ExprArena::new();
+    let c0 = a.col(ColId(0));
+    let ln = a.lit_expr(framed_null);
+    let neg_expr = a.unary(UnaryOp::Neg, ln);
+    let is_null_expr = a.unary(UnaryOp::IsNull, ln);
+    let is_not_null_expr = a.unary(UnaryOp::IsNotNull, ln);
+    let add_expr = a.binary(BinaryOp::Add, ln, c0);
 
     for dialect in [EvalDialect::Sql3vl, EvalDialect::Jq2vl, EvalDialect::Sq] {
-        let neg = eval_expr(&batch, &neg_expr, dialect)
+        let neg = eval_expr_arena(&batch, &a, neg_expr, dialect)
             .unwrap_or_else(|e| panic!("-variant(NULL) must not fail under {dialect:?}: {e:?}"));
         assert_eq!(neg.logical_type, LogicalType::Variant);
         for r in 0..3 {
@@ -2624,8 +2549,8 @@ fn unary_neg_constant_variant_null_yields_null() {
             assert_eq!(neg.slice_row_typed_scalar(r), ScalarValue::Null);
         }
 
-        let isn = eval_expr(&batch, &is_null_expr, dialect).unwrap();
-        let isnn = eval_expr(&batch, &is_not_null_expr, dialect).unwrap();
+        let isn = eval_expr_arena(&batch, &a, is_null_expr, dialect).unwrap();
+        let isnn = eval_expr_arena(&batch, &a, is_not_null_expr, dialect).unwrap();
         for r in 0..3 {
             assert_eq!(isn.slice_row_typed_scalar(r), ScalarValue::Bool(true));
             assert_eq!(isnn.slice_row_typed_scalar(r), ScalarValue::Bool(false));
@@ -2633,7 +2558,7 @@ fn unary_neg_constant_variant_null_yields_null() {
     }
 
     // Binary arithmetic with constant Variant NULL yields NULL in Sql3vl (not TypeMismatch).
-    let added = eval_expr(&batch, &add_expr, EvalDialect::Sql3vl).unwrap();
+    let added = eval_expr_arena(&batch, &a, add_expr, EvalDialect::Sql3vl).unwrap();
     for r in 0..3 {
         assert!(!added.is_valid(r));
         assert_eq!(added.slice_row_typed_scalar(r), ScalarValue::Null);

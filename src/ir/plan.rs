@@ -4,7 +4,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{EvalDialect, Expr, ExprArena, ExprId, JqProgram};
+use super::{EvalDialect, ExprArena, ExprId, JqProgram};
 use crate::model::columnar::{LogicalType, ScalarValue, ScanPredicate};
 
 /// Aggregate reduction operation over a group or full relation.
@@ -216,16 +216,6 @@ impl JoinSpec {
     #[must_use]
     pub fn with_residual_arena(mut self, arena: ExprArena, expr: ExprId) -> Self {
         self.residual = Some((arena, expr));
-        self
-    }
-
-    /// Lowers a standalone [`Expr`] into the canonical [`ExprArena`] residual predicate.
-    #[inline]
-    #[must_use]
-    pub fn with_residual_expr(mut self, expr: Expr) -> Self {
-        let mut arena = ExprArena::new();
-        let id = arena.lower_expr(&expr);
-        self.residual = Some((arena, id));
         self
     }
 

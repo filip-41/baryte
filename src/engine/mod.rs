@@ -74,8 +74,8 @@ pub use coalesce::CoalesceBatches;
 pub(crate) use eval_ops::OrdScalar;
 #[cfg(feature = "engine-vec")]
 pub use filter::{
-    ErrorMask, ErrorPolicy, EvalErrorCode, apply_filter, apply_filter_arena, eval_expr,
-    eval_expr_arena, eval_expr_arena_capturing, eval_expr_capturing,
+    ErrorMask, ErrorPolicy, EvalErrorCode, apply_filter_arena, eval_expr_arena,
+    eval_expr_arena_capturing,
 };
 #[cfg(feature = "engine-vec")]
 pub use hash_agg::{aggregate_batches, aggregate_output_schema};
@@ -94,7 +94,7 @@ pub use pipeline::{
 #[cfg(feature = "engine-vec")]
 pub use profile::{OperatorProfile, QueryProfile};
 #[cfg(feature = "engine-vec")]
-pub use project::{apply_project, apply_project_arena, project_schema, project_schema_arena};
+pub use project::{apply_project_arena, project_schema_arena};
 #[cfg(feature = "engine-vec")]
 pub use row_store::{ROW_BLOCK_BYTES, RowBlockStore, RowId, RowLayout};
 #[cfg(feature = "engine-vec")]

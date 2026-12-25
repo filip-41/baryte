@@ -153,7 +153,10 @@ impl From<CborError> for SourceError {
     fn from(err: CborError) -> Self {
         let kind = match &err {
             CborError::Io(e) => SourceErrorKind::Io(*e),
-            CborError::LimitExceeded(_) => SourceErrorKind::OutOfMemory,
+            CborError::LimitExceeded(_)
+            | CborError::DepthExceeded(_)
+            | CborError::TagChainExceeded(_)
+            | CborError::ExcessiveEmptyChunks(_) => SourceErrorKind::OutOfMemory,
             _ => SourceErrorKind::Corrupt,
         };
         Self::new("cbor", kind, alloc::format!("{err}"))

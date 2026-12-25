@@ -23,14 +23,11 @@ use super::exec::unbox_primitive;
 use super::store::{MAX_JSON_DEPTH, VmStore};
 use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
 
-pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin};
-pub use convert::{handle_to_scalar, handle_to_scalar_checked, parse_json_strict_to_handle};
-pub(crate) use facts::{apply_with_facts, eval_fact_step};
+pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin_id};
+pub use convert::{handle_to_scalar, handle_to_scalar_checked};
+pub(crate) use facts::{apply_with_facts, canonical_fact_name, eval_fact_step};
 pub(crate) use format::eval_jq_format;
-pub(crate) use json_ser::{
-    NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node, write_f64_json_bytes,
-    write_i64_fast, write_json_str_bytes, write_u64_fast,
-};
+pub(crate) use json_ser::{NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node};
 pub use json_ser::{
     handle_to_json, write_handle_json_bytes_checked, write_handle_json_checked,
     write_handle_json_into,

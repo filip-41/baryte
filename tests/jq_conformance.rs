@@ -17,8 +17,7 @@ use std::sync::Arc;
 
 use stury::engine::vm::{
     JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession, ValueHandle, VectorVmOperator,
-    VmStore, eval_jq_program, handle_to_json, handle_to_scalar, jq_equal,
-    parse_json_strict_to_handle, type_name_of,
+    VmStore, eval_jq_program, handle_to_json, handle_to_scalar, jq_equal, type_name_of,
 };
 use stury::host::{AtomicCancelToken, InlineExecutor, NeverCancel, NoopClock};
 use stury::ir::{EvalDialect, Instr, JqBinOp, JqExitCode, JqProgram, Op};
@@ -35,6 +34,17 @@ use stury::ops::query::{
     BatchTableSource, JsonStreamConfig, QueryEngine, StreamEvent, StreamPathStep,
     fromstream_json_truncated, stream_json_zero_dom, validate_embed_tag,
 };
+
+fn parse_json_strict_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Result<ValueHandle, String> {
+    QueryEngine::parse_json_strict_to_handle(src, store)
+}
+
+fn jq_test_hooks<'a>() -> JqRuntimeHooks<'a> {
+    JqRuntimeHooks {
+        json_parse: Some(QueryEngine::json_parse_hook()),
+        ..JqRuntimeHooks::default()
+    }
+}
 
 struct DirModuleLoader {
     root: std::path::PathBuf,
@@ -174,7 +184,7 @@ fn parse_jq_fixture_input(raw: &str, store: &mut VmStore<'_>) -> Result<ValueHan
             .replace("-NaN", "nan")
             .replace("NaN", "nan");
         if let Ok(c) = compile_jq(&rewritten) {
-            let mut hooks = JqRuntimeHooks::default();
+            let mut hooks = jq_test_hooks();
             let out = eval_jq_program(
                 &c.program,
                 ValueHandle::NULL,
@@ -363,7 +373,7 @@ fn run_conformance_slice(suite: &str, shard: usize, num_shards: usize) {
         };
 
         let meta_cb = |name: &str| inspect_module_meta(name, &opts).map_err(|e| e.message);
-        let mut hooks = JqRuntimeHooks::default();
+        let mut hooks = jq_test_hooks();
         hooks.env.insert("PAGER".into(), "less".into());
         hooks.modulemeta_hook = Some(&meta_cb);
         let cfg = JqRunConfig {
@@ -848,7 +858,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     // 2. Uncatchable step budget, memory limit, and CancelToken.
     let prog = compile_jq(r#"try ([range(100000)]) catch "caught""#).unwrap();
     let mut store = VmStore::new(b"");
-    let mut hooks = JqRuntimeHooks::default();
+    let mut hooks = jq_test_hooks();
     let out = eval_jq_program(
         &prog.program,
         ValueHandle::NULL,
@@ -869,7 +879,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     cancel.cancel();
     let mut hooks_c = JqRuntimeHooks {
         cancel: Some(&cancel),
-        ..JqRuntimeHooks::default()
+        ..jq_test_hooks()
     };
     let out_c = eval_jq_program(
         &prog.program,
@@ -887,7 +897,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     let run_exit = |expr: &str, exit_status: bool| -> i32 {
         let p = compile_jq(expr).unwrap();
         let mut st = VmStore::new(b"");
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         eval_jq_program(
             &p.program,
             ValueHandle::NULL,
@@ -921,7 +931,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
         r#"[(.b1 | type), (.b1 | length), (.b2 == .b2), (.b2 == .s2), (.b1 | tojson), (.b1 | hex_encode), ((.b2 + .b1) | [type, length])]"#,
     )
     .unwrap();
-    let mut hk = JqRuntimeHooks::default();
+    let mut hk = jq_test_hooks();
     let out_b = eval_jq_program(
         &p_bytes.program,
         obj,
@@ -945,7 +955,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     let tid = fst.attach_tape_with_facts(&tape, Some(&facts));
     let root_h = ValueHandle::from_tree_node(tid, 0);
     let p_fact = compile_jq(r#"[.@comment, .@style, .a]"#).unwrap();
-    let mut hk_f = JqRuntimeHooks::default();
+    let mut hk_f = jq_test_hooks();
     let out_f = eval_jq_program(
         &p_fact.program,
         root_h,
@@ -984,7 +994,7 @@ fn cve_budgets_exit_codes_facts_bytes_and_modules() {
     let run_mod = |expr: &str| -> String {
         let c = compile_jq_with_options(expr, &mopts).unwrap();
         let mut st = VmStore::new(b"");
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         let r = eval_jq_program(
             &c.program,
             ValueHandle::NULL,
@@ -1101,7 +1111,7 @@ fn jq_frontend_split_stream_embed_regressions() {
         };
         let c = compile_jq_with_options(r#"import "mod_d" as m; [m::get, $d]"#, &mopts).unwrap();
         let mut st = VmStore::new(b"");
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         hk.vars.insert("d".into(), ValueHandle::from_i64(1));
         let out = eval_jq_program(
             &c.program,
@@ -1477,7 +1487,7 @@ fn unified_vm_sq_dialect_absent_multi_row_halt_and_full_opcodes() {
                   st: &mut VmStore<'_>| {
         let prog = JqProgram::new(code, consts, keys, EvalDialect::Sq);
         let mut session = JqSession::new(&prog);
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         session.eval_row(input, st, JqRunConfig::default(), &mut hk)
     };
 
@@ -1764,7 +1774,7 @@ fn optional_live_jq_differential_check() {
             .unwrap_or_else(|e| panic!("stury jq compile failed on [{label}] `{expr}`: {e}"));
         let mut store = VmStore::new(input_json.as_bytes());
         let in_h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
-        let mut hooks = JqRuntimeHooks::default();
+        let mut hooks = jq_test_hooks();
         let outcome = eval_jq_program(&compiled.program, in_h, &mut store, cfg, &mut hooks);
         assert!(
             outcome.error.is_none(),
@@ -1824,7 +1834,7 @@ fn tree_node_detach_cow_aliasing_hash_sub_and_dup_keys() {
         let p = compile_jq(expr).unwrap();
         let mut st = VmStore::new(input_json.as_bytes());
         let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         let out = eval_jq_program(&p.program, inh, &mut st, JqRunConfig::default(), &mut hk);
         assert!(
             out.error.is_none(),
@@ -1933,7 +1943,7 @@ fn tree_node_detach_cow_aliasing_hash_sub_and_dup_keys() {
         let a_arr = st.alloc_array(a_elems);
         let root = st.alloc_array(vec![v_arr, a_arr]);
         let prog = compile_jq("(.[0] - .[1]) | length").unwrap();
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         let out = eval_jq_program(
             &prog.program,
             root,
@@ -1986,7 +1996,7 @@ fn jq_reduce_slice_nan_path_and_resource_limits() {
         let p = compile_jq(expr).unwrap();
         let mut st = VmStore::new(input_json.as_bytes());
         let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-        let mut hk = JqRuntimeHooks::default();
+        let mut hk = jq_test_hooks();
         let out = eval_jq_program(&p.program, inh, &mut st, cfg, &mut hk);
         let vals = out
             .outputs
@@ -2123,7 +2133,7 @@ fn jq_reduce_slice_nan_path_and_resource_limits() {
         cancel.cancel();
         let mut hk = JqRuntimeHooks {
             cancel: Some(&cancel),
-            ..JqRuntimeHooks::default()
+            ..jq_test_hooks()
         };
         let out = eval_jq_program(
             &p.program,
@@ -2154,7 +2164,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
             let p = compile_jq(expr).unwrap();
             let mut st = VmStore::new(input_json.as_bytes());
             let inh = parse_json_strict_to_handle(input_json.as_bytes(), &mut st).unwrap();
-            let mut hk = JqRuntimeHooks::default();
+            let mut hk = jq_test_hooks();
             let out = eval_jq_program(&p.program, inh, &mut st, cfg, &mut hk);
             let vals = out
                 .outputs
@@ -2387,7 +2397,7 @@ fn jq_modify_cow_path_provenance_uncatchable_limits_and_dos() {
         cancel.cancel();
         let mut hk = JqRuntimeHooks {
             cancel: Some(&cancel),
-            ..JqRuntimeHooks::default()
+            ..jq_test_hooks()
         };
         let out = eval_jq_program(
             &p.program,
@@ -3193,12 +3203,8 @@ fn eval_jq_json_outputs(input_json: &str, expr: &str) -> Vec<String> {
     let prog = compile_jq(expr).unwrap().program;
     let mut store = VmStore::new(input_json.as_bytes());
     let h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
-    let res = JqSession::new(&prog).eval_row(
-        h,
-        &mut store,
-        JqRunConfig::default(),
-        &mut JqRuntimeHooks::default(),
-    );
+    let res =
+        JqSession::new(&prog).eval_row(h, &mut store, JqRunConfig::default(), &mut jq_test_hooks());
     assert!(
         res.error.is_none(),
         "unexpected jq error for {input_json} | {expr}: {:?}",
@@ -3281,12 +3287,8 @@ fn jq_modify_lens_pathless_and_silent_try_parity() {
     let prog = compile_jq("path(.a |= . + 1)").unwrap().program;
     let mut store = VmStore::new(br#"{"a":1}"#);
     let h = parse_json_strict_to_handle(br#"{"a":1}"#, &mut store).unwrap();
-    let res = JqSession::new(&prog).eval_row(
-        h,
-        &mut store,
-        JqRunConfig::default(),
-        &mut JqRuntimeHooks::default(),
-    );
+    let res =
+        JqSession::new(&prog).eval_row(h, &mut store, JqRunConfig::default(), &mut jq_test_hooks());
     assert!(
         res.error.is_some(),
         "path(.a |= . + 1) must raise path error"
@@ -3348,7 +3350,7 @@ fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
         let mut session = JqSession::new(&prog);
         let wm = session.prepare(&mut store);
         let cfg = JqRunConfig::default();
-        let mut hooks = JqRuntimeHooks::default();
+        let mut hooks = jq_test_hooks();
         let mut outs = Vec::with_capacity(4);
         let mut warm_buf = Vec::new();
 
@@ -3364,7 +3366,7 @@ fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
                 continue;
             }
             store.reset_row_keeping_consts(wm);
-            let h = store.parse_json_line_into_tape(line).unwrap();
+            let h = QueryEngine::parse_json_line_into_tape(line, &mut store).unwrap();
             session
                 .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
                 .unwrap();
@@ -3390,11 +3392,10 @@ fn jq_warm_reset_ndjson_loop_zero_alloc_parity() {
 
         // Verify parse error resets line state cleanly and subsequent valid line succeeds.
         store.reset_row_keeping_consts(wm);
-        assert!(store.parse_json_line_into_tape(b"{bad json").is_err());
+        assert!(QueryEngine::parse_json_line_into_tape(b"{bad json", &mut store).is_err());
         let first_end = ndjson.iter().position(|&b| b == b'\n').unwrap();
-        let h_ok = store
-            .parse_json_line_into_tape(&ndjson[..first_end])
-            .unwrap();
+        let h_ok =
+            QueryEngine::parse_json_line_into_tape(&ndjson[..first_end], &mut store).unwrap();
         session
             .eval_row_into(h_ok, &mut store, cfg, &mut hooks, &mut outs)
             .unwrap();
@@ -3518,11 +3519,11 @@ fn jq_line_tape_has_and_by_builtins_regression() {
         let mut session = JqSession::new(&prog);
         let wm = session.prepare(&mut store);
         let cfg = JqRunConfig::default();
-        let mut hooks = JqRuntimeHooks::default();
+        let mut hooks = jq_test_hooks();
         let mut outs = Vec::new();
         for _ in 0..2 {
             assert!(store.reset_row_keeping_consts(wm));
-            let h = store.parse_json_line_into_tape(line).unwrap();
+            let h = QueryEngine::parse_json_line_into_tape(line, &mut store).unwrap();
             assert_eq!(h.as_tree_node(), Some((u32::MAX, 0)));
             session
                 .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
@@ -3546,7 +3547,7 @@ fn jq_warm_reset_mid_row_compaction_preserves_consts_regression() {
         max_mem_bytes: 16 * 1024,
         ..JqRunConfig::default()
     };
-    let mut hooks = JqRuntimeHooks::default();
+    let mut hooks = jq_test_hooks();
     let mut outs = Vec::new();
 
     // Row 1: allocate scratch garbage so `check_mem` triggers `compact_store` mid-row.
@@ -3585,7 +3586,7 @@ fn jq_warm_reset_mid_row_compaction_preserves_consts_regression() {
     assert!(!store.reset_row_keeping_consts(wm));
     let wm2 = session.prepare(&mut store);
     assert!(store.reset_row_keeping_consts(wm2));
-    let row4_in = store.parse_json_line_into_tape(b"{}").unwrap();
+    let row4_in = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
     session
         .eval_row_into(row4_in, &mut store, cfg, &mut hooks, &mut outs)
         .unwrap();
@@ -3640,7 +3641,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
         .unwrap()
         .program;
     let cfg = JqRunConfig::default();
-    let mut hooks = JqRuntimeHooks::default();
+    let mut hooks = jq_test_hooks();
     hooks.env.insert("APP_MODE".to_string(), "prod".to_string());
     let want = r#"{"fresh_obj":{"leaked":"from_row_2"},"env":{"APP_MODE":"prod"}}"#;
 
@@ -3652,7 +3653,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
         let mut outs = Vec::new();
         for row in 1..=3 {
             assert!(store.reset_row_keeping_consts(wm));
-            let h = store.parse_json_line_into_tape(b"{}").unwrap();
+            let h = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
             session
                 .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
                 .unwrap();
@@ -3673,7 +3674,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
         let mut outs = Vec::new();
         for row in 1..=3 {
             assert!(store.reset_row_keeping_consts(wm));
-            let h = store.parse_json_line_into_tape(b"{}").unwrap();
+            let h = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
             session
                 .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
                 .unwrap();
@@ -3691,7 +3692,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
         };
         assert!(store.reset_row_keeping_consts(wm));
         let _garbage = store.alloc_owned_str("G".repeat(20 * 1024).as_bytes());
-        let h = store.parse_json_line_into_tape(b"{}").unwrap();
+        let h = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
         session
             .eval_row_into(h, &mut store, compact_cfg, &mut hooks, &mut outs)
             .unwrap();
@@ -3699,7 +3700,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
         assert_eq!(handle_to_json(outs[0], &store), want);
 
         assert!(!store.reset_row_keeping_consts(wm));
-        let h2 = store.parse_json_line_into_tape(b"{}").unwrap();
+        let h2 = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
         session
             .eval_row_into(h2, &mut store, cfg, &mut hooks, &mut outs)
             .unwrap();
@@ -3735,7 +3736,7 @@ fn jq_warm_reset_env_and_globals_no_uaf_regression() {
             let mut outs = Vec::new();
             for row in 1..=3 {
                 assert!(store.reset_row_keeping_consts(wm));
-                let h = store.parse_json_line_into_tape(b"{}").unwrap();
+                let h = QueryEngine::parse_json_line_into_tape(b"{}", &mut store).unwrap();
                 session
                     .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
                     .unwrap();
@@ -3796,11 +3797,11 @@ fn jq_warm_reset_large_scratch_flush_no_leak_regression() {
     // Subsequent rows reuse the single per-row scratch slab with constant `buffers.len()` and
     // intact const strings.
     let cfg = JqRunConfig::default();
-    let mut hooks = JqRuntimeHooks::default();
+    let mut hooks = jq_test_hooks();
     let mut outs = Vec::new();
     for _ in 0..5 {
         let _ = store.alloc_owned_str(b"per_row_scratch_string_longer_than_12");
-        let h = store.parse_json_line_into_tape(line).unwrap();
+        let h = QueryEngine::parse_json_line_into_tape(line, &mut store).unwrap();
         session
             .eval_row_into(h, &mut store, cfg, &mut hooks, &mut outs)
             .unwrap();
@@ -3841,9 +3842,7 @@ fn jq_json_ser_max_out_bytes_single_entry_and_scalar_regression() {
     // Also verify `TreeNode` (`LINE_TAPE_ID`) top-level large string & single-entry object.
     let big_json = format!(r#"{{"k":"{}"}}"#, "x".repeat(100_000));
     let mut tree_store = VmStore::new(big_json.as_bytes());
-    let th = tree_store
-        .parse_json_line_into_tape(big_json.as_bytes())
-        .unwrap();
+    let th = QueryEngine::parse_json_line_into_tape(big_json.as_bytes(), &mut tree_store).unwrap();
     let mut out = String::new();
     assert!(write_handle_json_checked(th, &tree_store, &mut out, 1024, usize::MAX, None).is_err());
 
@@ -3995,7 +3994,7 @@ fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
     for use_stream in [false, true] {
         let mut store = VmStore::new(b"");
         let mut session = JqSession::new(&direct_compiled.program);
-        let mut hooks = JqRuntimeHooks::default();
+        let mut hooks = jq_test_hooks();
         hooks.vars.insert(
             "myvar".into(),
             store.alloc_owned_str(b"PARAM_STRING_MUST_SURVIVE_COMPACTION_999"),

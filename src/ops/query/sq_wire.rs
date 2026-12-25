@@ -4,12 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use alloc::borrow::Cow;
+use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
@@ -17,10 +14,13 @@ use alloc::{vec, vec::Vec};
 use crate::engine::auto::RegexCache;
 use crate::engine::vm::{
     DEFAULT_MAX_STEPS, JqEmbedHook, JqRunConfig, JqRuntimeHooks, SqHostHook, ValueHandle, ValueTag,
-    VmStore, eval_jq_program, handle_to_json, handle_to_scalar, handle_to_scalar_checked,
+    VmStore, eval_jq_program, handle_to_scalar, handle_to_scalar_checked,
 };
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
-use crate::ir::{EmbedMode, JqEmbedSpec};
+use crate::ir::{
+    CmpMode, FrameBound, FrameExclude, FrameKind, JqEmbedSpec, JqProgram, NullTreatment, Op,
+    SortKey, WindowFrame, WindowOp, WindowSpec,
+};
 use crate::lang::sq::ast::RelPos;
 use crate::lang::sq::update::{
     UpdateFacet, UpdateIntent, UpdatePathStep, validate_and_order_intents,
@@ -30,29 +30,27 @@ use crate::lang::sq::{
 };
 #[cfg(feature = "cst")]
 use crate::lang::sq::{SqProgramMode, SqWrapMode};
-use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::cst::editor::TextEdit;
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::cst::helpers::format_quoted_string;
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::cst::layout::QuoteStyle;
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::cst::source::{SourceBuf, SourceEncoding};
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::facts::FactMask;
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-use crate::model::{DemandSink, NodeRole, SPAN_OFFSET_MASK, SinkAction, node_flags};
+use crate::model::columnar::{ColumnVector, LogicalType, OwnedBatch, ScalarValue};
 #[cfg(feature = "cst")]
 use crate::model::{LineIndex, NodeKind};
 use crate::model::{TreeTape, format::FormatId};
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
+use crate::ops::edit::BatchEditOp;
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
+use crate::ops::edit::fast_json::{
+    SurgicalJsonTapeEdit, decode_json_utf8, format_verified_json_scalar,
+    try_apply_surgical_json_tape_edits,
+};
 #[cfg(feature = "cst")]
 use crate::ops::edit::{
     CommitResult, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
-    InsertSpec, Position, ValueSpec,
+    InsertSpec, Position, ValueSpec, resolve_tape_path,
 };
 
-use super::jq_wire::{RegistryEmbedHook, validate_embed_tag};
+use super::jq_wire::{
+    RegistryEmbedHook, default_json_parse_hook, project_embed_handles, scalars_to_variant_batches,
+    validate_embed_tag,
+};
 use super::{EmbedProvider, QueryEngine, QueryError, QueryPlan, TableSource, scalars_to_column};
 
 const MAX_EMBED_DEPTH: usize = 8;
@@ -135,8 +133,7 @@ pub struct SqRunOptions<'a> {
     pub clock: Option<&'a dyn Clock>,
     /// Optional cooperative cancellation token.
     pub cancel: Option<&'a dyn CancelToken>,
-    /// Optional parallel [`Executor`] used for vectorized [`crate::ir::PlanArena`] fast paths
-    /// (defaults to [`InlineExecutor`] when `None`).
+    /// Optional parallel [`Executor`] used for vectorized [`crate::ir::PlanArena`] fast paths.
     pub executor: Option<&'a dyn Executor>,
 }
 
@@ -166,11 +163,10 @@ impl Default for SqRunOptions<'_> {
 
 /// Built-in [`EmbedProvider`] executing `~sq{ ... }` from SQL and `jq`.
 pub(super) struct SqEmbedProvider;
-
 impl EmbedProvider for SqEmbedProvider {
     fn eval_embed(
         &self,
-        _lang: &str,
+        _: &str,
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
@@ -178,18 +174,15 @@ impl EmbedProvider for SqEmbedProvider {
     }
 }
 
-struct DepthSqEmbedProvider {
-    depth: usize,
-}
-
+struct DepthSqEmbedProvider(usize);
 impl EmbedProvider for DepthSqEmbedProvider {
     fn eval_embed(
         &self,
-        _lang: &str,
+        _: &str,
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_sq_embed_at_depth(body, input, self.depth + 1)
+        eval_sq_embed_at_depth(body, input, self.0 + 1)
     }
 }
 
@@ -229,10 +222,11 @@ fn eval_sq_embed_at_depth(
         _ => ScalarValue::List(vals),
     };
     let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
-    scalars_to_embed_out(
-        eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, embed_depth)?
-            .values,
-    )
+    let out = eng.eval_compiled_sq_scalar_at_depth(&compiled, doc, &opts, embed_depth)?;
+    Ok((
+        vec![String::from("value")],
+        scalars_to_variant_batches(&out.values)?,
+    ))
 }
 
 /// Executes a `~sq{ ... }` embed per row over SQL batches while preserving input column names.
@@ -244,14 +238,8 @@ pub(super) fn eval_sq_embed_batches(
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    let owned;
-    let eng = match engine {
-        Some(e) => e,
-        None => {
-            owned = QueryEngine::new();
-            &owned
-        }
-    };
+    let owned = engine.is_none().then(QueryEngine::new);
+    let eng = engine.unwrap_or_else(|| owned.as_ref().unwrap());
     let opts = SqRunOptions {
         clock,
         cancel,
@@ -265,21 +253,10 @@ pub(super) fn eval_sq_embed_batches(
                 .values,
         );
     }
-    scalars_to_embed_out(out)
-}
-
-fn scalars_to_embed_out(
-    values: Vec<ScalarValue>,
-) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-    let batches = if values.is_empty() {
-        Vec::new()
-    } else {
-        vec![super::make_batch(
-            vec![scalars_to_column(LogicalType::Variant, &values)?],
-            values.len(),
-        )]
-    };
-    Ok((vec![String::from("value")], batches))
+    Ok((
+        vec![String::from("value")],
+        scalars_to_variant_batches(&out)?,
+    ))
 }
 
 fn batches_to_scalars(
@@ -294,31 +271,30 @@ fn batches_to_scalars(
             && b.columns.len() == 1
             && col_names.is_none_or(|ns| ns.first().map(String::as_str) == Some("value"));
         for r in 0..b.len() {
-            let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+            let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
             if single_val {
-                let sv = b.columns[0].slice_row_typed_scalar(phys);
+                let sv = b.columns[0].slice_row_typed_scalar(p);
                 if !(omit_absent && matches!(sv, ScalarValue::Absent)) {
                     out.push(sv);
                 }
-            } else {
-                let fields = b
-                    .columns
+                continue;
+            }
+            out.push(ScalarValue::Struct(
+                b.columns
                     .iter()
                     .enumerate()
                     .filter_map(|(ci, c)| {
-                        let sv = c.slice_row_typed_scalar(phys);
-                        if omit_absent && matches!(sv, ScalarValue::Absent) {
-                            return None;
-                        }
-                        let k = col_names
-                            .and_then(|ns| ns.get(ci))
-                            .cloned()
-                            .unwrap_or_else(|| alloc::format!("col_{ci}"));
-                        Some((k.into_boxed_str(), sv))
+                        let sv = c.slice_row_typed_scalar(p);
+                        (!(omit_absent && matches!(sv, ScalarValue::Absent))).then(|| {
+                            let k = col_names
+                                .and_then(|ns| ns.get(ci))
+                                .cloned()
+                                .unwrap_or_else(|| alloc::format!("col_{ci}"));
+                            (k.into_boxed_str(), sv)
+                        })
                     })
-                    .collect();
-                out.push(ScalarValue::Struct(fields));
-            }
+                    .collect(),
+            ));
         }
     }
     out
@@ -372,12 +348,11 @@ impl QueryEngine {
         };
         if let Some(prim) = &self.primary {
             let sc = to_sq(prim.as_ref());
-            eff.table_schemas
-                .entry(String::from("input"))
-                .or_insert_with(|| sc.clone());
-            eff.table_schemas
-                .entry(String::from("inputs"))
-                .or_insert(sc);
+            for alias in ["input", "inputs"] {
+                eff.table_schemas
+                    .entry(String::from(alias))
+                    .or_insert_with(|| sc.clone());
+            }
         }
         for (name, tbl) in &self.tables {
             eff.table_schemas
@@ -399,14 +374,17 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
     ) -> Result<SqQueryResult, QueryError> {
         let compiled = self.compile_sq_with_options(src, &opts.compile)?;
-
-        // Fast path: vectorized relational `PlanArena` -> `optimize_plan` -> `PipelineGraph`.
+        let (exec, cancel) = (
+            opts.executor.unwrap_or(&InlineExecutor),
+            opts.cancel.unwrap_or(&NeverCancel),
+        );
         if let Some(plan) = compiled.plan.clone()
             && self.primary.is_some()
         {
             let root = plan.root().and_then(|rid| plan.node(rid));
-            let output_names = root.map(|n| n.output_names.clone()).unwrap_or_default();
-            let output_schema = root.map(|n| n.output_schema.clone()).unwrap_or_default();
+            let (output_names, output_schema) = root
+                .map(|n| (n.output_names.clone(), n.output_schema.clone()))
+                .unwrap_or_default();
             let optimized = crate::engine::opt::optimize_plan(
                 plan.clone(),
                 &crate::engine::opt::OptimizerConfig::default(),
@@ -418,12 +396,7 @@ impl QueryEngine {
                 output_schema,
                 param_names: Vec::new(),
             };
-            let res = self.execute(
-                &qp,
-                opts.executor.unwrap_or(&InlineExecutor),
-                opts.cancel.unwrap_or(&NeverCancel),
-                opts.clock.unwrap_or(&NoopClock),
-            )?;
+            let res = self.execute(&qp, exec, cancel, opts.clock.unwrap_or(&NoopClock))?;
             return Ok(SqQueryResult {
                 values: batches_to_scalars(
                     &res.batches,
@@ -436,13 +409,8 @@ impl QueryEngine {
                 warnings: compiled.warnings,
             });
         }
-
         let input_sv = match &self.primary {
-            Some(p) => table_source_to_scalar(
-                p.as_ref(),
-                opts.executor.unwrap_or(&InlineExecutor),
-                opts.cancel.unwrap_or(&NeverCancel),
-            )?,
+            Some(p) => table_source_to_scalar(p.as_ref(), exec, cancel)?,
             None => ScalarValue::Null,
         };
         self.eval_compiled_sq_scalar_at_depth(&compiled, input_sv, opts, 0)
@@ -511,7 +479,7 @@ impl QueryEngine {
         facts: Option<&crate::model::facts::TreeFacts>,
         opts: &SqRunOptions<'_>,
         collect_findings: bool,
-    ) -> Result<(SqQueryResult, Vec<SqFinding>), QueryError> {
+    ) -> Result<(SqQueryResult, Vec<SqFinding>, Vec<UpdateIntent>), QueryError> {
         let (bytes, format) = src;
         let mut store = VmStore::new(bytes);
         let tid = store.attach_tape_with_facts(tape, facts);
@@ -529,7 +497,11 @@ impl QueryEngine {
             opts,
             0,
         )?;
-        Ok((res, host.findings.take().unwrap_or_default()))
+        Ok((
+            res,
+            host.findings.take().unwrap_or_default(),
+            core::mem::take(&mut host.intents),
+        ))
     }
 
     #[cfg(feature = "cst")]
@@ -541,38 +513,39 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
         collect_findings: bool,
     ) -> Result<(SqQueryResult, Vec<SqFinding>), QueryError> {
+        let parse_err = |e: &dyn core::fmt::Display| {
+            QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
+        };
         #[cfg(feature = "fmt-json")]
         if format == FormatId::Json {
-            let (src_utf8, _) = decode_json_utf8(bytes)?;
-            let src = src_utf8.as_ref();
-            let tape = crate::formats::json::build(src)
-                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
-            return self.eval_tape_with_facts(
+            let (src_utf8, _) = decode_json_utf8(bytes).map_err(|e| parse_err(&e))?;
+            let tape = crate::formats::json::build(src_utf8.as_ref()).map_err(|e| parse_err(&e))?;
+            let (res, findings, _) = self.eval_tape_with_facts(
                 compiled,
-                (src, format),
+                (src_utf8.as_ref(), format),
                 &tape,
                 None,
                 opts,
                 collect_findings,
-            );
+            )?;
+            return Ok((res, findings));
         }
-        let session = EditSession::parse_encoded(bytes, None, format)
-            .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
+        let session = EditSession::parse_encoded(bytes, None, format).map_err(|e| parse_err(&e))?;
         let (tape, facts, _) = session
             .project_tape()
             .map_err(|e| QueryError::SqRuntime(alloc::format!("tape projection error: {e}")))?;
-        self.eval_tape_with_facts(
+        let (res, findings, _) = self.eval_tape_with_facts(
             compiled,
             (session.tree().source().as_bytes(), format),
             &tape,
             facts.as_ref(),
             opts,
             collect_findings,
-        )
+        )?;
+        Ok((res, findings))
     }
 
-    /// Evaluates a `sq` query over a parsed document preserving zero-copy CST/tape provenance
-    /// (`is`, `raw()`, `loc()`, `text()`, `.@fact`, `.&attr`, `same`, `search(raw(input), ...)`).
+    /// Evaluates a `sq` query over a parsed document preserving zero-copy CST/tape provenance.
     #[cfg(feature = "cst")]
     pub fn query_sq_doc(
         &self,
@@ -600,8 +573,7 @@ impl QueryEngine {
             .0)
     }
 
-    /// Evaluates a `sq` `check { ... }` or `shape` validation program against a document, returning
-    /// structured findings with source `loc` provenance.
+    /// Evaluates a `sq` `check { ... }` or `shape` validation program against a document.
     #[cfg(feature = "cst")]
     pub fn check_sq_doc(
         &self,
@@ -616,8 +588,7 @@ impl QueryEngine {
         self.check_compiled_sq_doc(&compiled, bytes, format, &eff)
     }
 
-    /// Evaluates a pre-compiled [`CompiledSq`] validation program against a document
-    /// (auto-detecting UTF-8 BOM and UTF-16 encodings).
+    /// Evaluates a pre-compiled [`CompiledSq`] validation program against a document.
     #[cfg(feature = "cst")]
     pub fn check_compiled_sq_doc(
         &self,
@@ -648,20 +619,19 @@ impl QueryEngine {
         facts: Option<&crate::model::facts::TreeFacts>,
         opts: &SqRunOptions<'_>,
     ) -> Result<Vec<UpdateIntent>, QueryError> {
-        let (res, _) = self.eval_tape_with_facts(compiled, src, tape, facts, opts, false)?;
-        let sv = res
-            .values
-            .into_iter()
-            .next()
-            .unwrap_or(ScalarValue::List(Vec::new()));
-        let intents = decode_intents_scalar(&sv)?;
+        let (res, _, recorded) =
+            self.eval_tape_with_facts(compiled, src, tape, facts, opts, false)?;
+        let intents = if res.values.is_empty() {
+            Vec::new()
+        } else {
+            recorded
+        };
         let eks = collect_existing_keys_for_intents(tape, &intents);
         validate_and_order_intents(intents, &eks).map_err(QueryError::SqRuntime)
     }
 
     /// Evaluates a `sq` `update { ... }` (or unwrapped edit statements) against a document via
-    /// lossless CST [`EditSession`], enforcing snapshot evaluation, `set` vs `set?`, and 3-pass
-    /// conflict validation with atomic rollback.
+    /// lossless CST [`EditSession`].
     #[cfg(feature = "cst")]
     pub fn update_doc_sq(
         &self,
@@ -678,7 +648,7 @@ impl QueryEngine {
     }
 
     /// Evaluates a pre-compiled [`CompiledSq`] `update { ... }` program against a document via
-    /// lossless CST [`EditSession`] (auto-detecting UTF-8 BOM and UTF-16 encodings).
+    /// lossless CST [`EditSession`].
     #[cfg(feature = "cst")]
     pub fn update_compiled_doc_sq(
         &self,
@@ -694,43 +664,74 @@ impl QueryEngine {
             )));
         }
 
-        // Fast path for strict RFC 8259 JSON: parse directly with SIMD `json::build`, run the VM
-        // and 3-pass conflict validator, and apply clean scalar/key span splices in one O(N) pass
-        // without constructing a full CST (validating with SIMD `json::validate` when `verify` is
-        // set, and falling back to CST for structural, reflow, or cross-format edits).
         #[cfg(feature = "fmt-json")]
-        let precomputed_ordered = if format == FormatId::Json {
-            let (src_utf8, encoding) = decode_json_utf8(bytes)?;
-            let src = src_utf8.as_ref();
+        let precomputed = if format == FormatId::Json {
             if let Some(sets) = compiled
                 .bytecode
                 .as_ref()
-                .and_then(|p| p.sq_specs.static_root_sets.as_deref())
+                .and_then(extract_static_root_sets)
             {
                 if opts.cancel.is_some_and(CancelToken::is_cancelled) {
                     return Err(QueryError::SqRuntime(String::from("cancelled")));
                 }
-                if let Some(commit) =
-                    try_apply_static_root_json_sets(src, sets, encoding, edit_opts)?
+                let steps: Vec<_> = sets
+                    .iter()
+                    .map(|(k, _)| [EditStep::Key(k.as_str())])
+                    .collect();
+                let ops: Vec<_> = steps
+                    .iter()
+                    .zip(&sets)
+                    .map(|(p, (_, v))| BatchEditOp::Set {
+                        path: p.as_slice(),
+                        value: v.clone(),
+                    })
+                    .collect();
+                if let Some(c) =
+                    EditSession::try_fast_json_commit(bytes, &ops, edit_opts).map_err(|e| {
+                        QueryError::SqRuntime(alloc::format!("document parse error: {e}"))
+                    })?
                 {
-                    return Ok(commit);
+                    return Ok(c);
                 }
             }
+            let (src_utf8, enc) = decode_json_utf8(bytes)
+                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
+            let src = src_utf8.as_ref();
             let tape = crate::formats::json::build(src)
                 .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
             let ordered =
                 self.eval_and_order_update_intents(compiled, (src, format), &tape, None, opts)?;
-            if let Some(res) =
-                try_apply_surgical_json_edits(src, &tape, &ordered, encoding, edit_opts)
+            let edits: Option<Vec<_>> = ordered
+                .iter()
+                .map(|it| match it {
+                    UpdateIntent::SetValue {
+                        node_idx: Some(nidx),
+                        value,
+                        ..
+                    } => Some(SurgicalJsonTapeEdit::SetScalar {
+                        node_idx: *nidx,
+                        raw_json: format_verified_json_scalar(value, edit_opts.verify)?,
+                    }),
+                    UpdateIntent::Rename {
+                        node_idx, new_key, ..
+                    } => Some(SurgicalJsonTapeEdit::RenameKey {
+                        node_idx: *node_idx,
+                        new_key: new_key.as_str(),
+                    }),
+                    _ => None,
+                })
+                .collect();
+            if let Some(ref e) = edits
+                && let Some(c) = try_apply_surgical_json_tape_edits(src, &tape, e, enc, edit_opts)
             {
-                return res;
+                return Ok(c);
             }
             Some(ordered)
         } else {
             None
         };
         #[cfg(not(feature = "fmt-json"))]
-        let precomputed_ordered: Option<Vec<UpdateIntent>> = None;
+        let precomputed: Option<Vec<UpdateIntent>> = None;
 
         let mut session = EditSession::parse_encoded(bytes, None, format)
             .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
@@ -740,7 +741,7 @@ impl QueryEngine {
             let (tape, facts, prov) = session
                 .project_tape()
                 .map_err(|e| QueryError::SqRuntime(alloc::format!("tape projection error: {e}")))?;
-            let ordered = match precomputed_ordered {
+            let ordered = match precomputed {
                 Some(ord) => ord,
                 None => self.eval_and_order_update_intents(
                     compiled,
@@ -765,9 +766,9 @@ impl QueryEngine {
         opts: &SqRunOptions<'_>,
         embed_depth: usize,
     ) -> Result<SqQueryResult, QueryError> {
-        let mut store = alloc::boxed::Box::new(VmStore::new(b""));
+        let mut store = Box::new(VmStore::new(b""));
         let input_h = store.from_scalar(&input_sv);
-        let mut host = alloc::boxed::Box::new(SqHostBridge::new(
+        let mut host = Box::new(SqHostBridge::new(
             #[cfg(feature = "cst")]
             None,
             opts.max_steps,
@@ -792,35 +793,44 @@ impl QueryEngine {
             )));
         };
         let mut vars = BTreeMap::new();
-        let args_map = self
-            .params
-            .iter()
-            .map(|(k, v)| (k.clone().into_boxed_str(), v.clone()))
-            .collect();
-        vars.insert(
-            String::from("args"),
-            store.from_scalar(&ScalarValue::Struct(args_map)),
-        );
-        let cancel = opts.cancel.unwrap_or(&NeverCancel);
-        let exec = opts.executor.unwrap_or(&InlineExecutor);
-        let mut src_fields = Vec::with_capacity(self.tables.len());
-        for (tname, tsrc) in &self.tables {
-            src_fields.push((
-                tname.clone().into_boxed_str(),
-                table_source_to_scalar(tsrc.as_ref(), exec, cancel)?,
-            ));
+        if prog.globals.iter().any(|g| g == "args") {
+            let fs = self
+                .params
+                .iter()
+                .map(|(k, v)| (k.clone().into_boxed_str(), v.clone()))
+                .collect();
+            vars.insert(
+                String::from("args"),
+                store.from_scalar(&ScalarValue::Struct(fs)),
+            );
         }
-        vars.insert(
-            String::from("sources"),
-            store.from_scalar(&ScalarValue::Struct(src_fields)),
-        );
-        let extra_inputs = if !opts.extra_inputs.is_empty() {
+        if prog.globals.iter().any(|g| g == "sources") {
+            let (cancel, exec) = (
+                opts.cancel.unwrap_or(&NeverCancel),
+                opts.executor.unwrap_or(&InlineExecutor),
+            );
+            let fs = self
+                .tables
+                .iter()
+                .map(|(n, s)| {
+                    Ok((
+                        n.clone().into_boxed_str(),
+                        table_source_to_scalar(s.as_ref(), exec, cancel)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, QueryError>>()?;
+            vars.insert(
+                String::from("sources"),
+                store.from_scalar(&ScalarValue::Struct(fs)),
+            );
+        }
+        let extra_inputs = if opts.extra_inputs.is_empty() {
+            vec![input_h]
+        } else {
             opts.extra_inputs
                 .iter()
                 .map(|sv| store.from_scalar(sv))
                 .collect()
-        } else {
-            vec![input_h]
         };
         let cfg = JqRunConfig {
             max_steps: opts.max_steps.max(1),
@@ -840,6 +850,7 @@ impl QueryEngine {
             clock: opts.clock,
             cancel: opts.cancel,
             embed_hook: Some(&mut embed_hook),
+            json_parse: default_json_parse_hook(),
             sq_host: Some(sq_host),
             ..JqRuntimeHooks::default()
         };
@@ -847,21 +858,19 @@ impl QueryEngine {
         if let Some(err) = outcome.error {
             return Err(QueryError::SqRuntime(err.message));
         }
-        let mut values = Vec::with_capacity(outcome.outputs.len());
-        for h in outcome.outputs {
-            if h.tag() != ValueTag::Absent {
-                values.push(
-                    handle_to_scalar_checked(
-                        h,
-                        store,
-                        opts.max_mem_bytes.max(1024 * 1024),
-                        opts.max_steps.min(4_000_000) as usize,
-                        opts.cancel,
-                    )
-                    .map_err(QueryError::SqRuntime)?,
-                );
-            }
-        }
+        let (mem_lim, work_lim) = (
+            opts.max_mem_bytes.max(1024 * 1024),
+            opts.max_steps.min(4_000_000) as usize,
+        );
+        let values = outcome
+            .outputs
+            .into_iter()
+            .filter(|h| h.tag() != ValueTag::Absent)
+            .map(|h| {
+                handle_to_scalar_checked(h, store, mem_lim, work_lim, opts.cancel)
+                    .map_err(QueryError::SqRuntime)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(SqQueryResult {
             values,
             used_relational_plan: false,
@@ -872,7 +881,7 @@ impl QueryEngine {
 }
 
 // ---------------------------------------------------------------------------
-// Depth-tracked embed hook & host bridge for `doc update` / raw provenance
+// Depth-tracked embed hook & host bridge
 // ---------------------------------------------------------------------------
 
 struct SqDepthEmbedHook<'a> {
@@ -898,7 +907,7 @@ impl JqEmbedHook for SqDepthEmbedHook<'_> {
         }
         let (lang, _) = validate_embed_tag(&spec.lang).map_err(|e| alloc::format!("{e}"))?;
         if lang == "sq" && !self.engine.embeds.is_custom("sq") {
-            let compiled = alloc::boxed::Box::new(
+            let compiled = Box::new(
                 self.engine
                     .compile_sq_with_options(&spec.body, &self.opts.compile)
                     .map_err(|e| alloc::format!("{e}"))?,
@@ -917,21 +926,7 @@ impl JqEmbedHook for SqDepthEmbedHook<'_> {
                 .eval_compiled_sq_scalar_at_depth(&compiled, in_sv, &sub_opts, self.embed_depth + 1)
                 .map_err(|e| alloc::format!("{e}"))?;
             let outs: Vec<ValueHandle> = res.values.iter().map(|v| store.from_scalar(v)).collect();
-            return Ok(match spec.mode {
-                EmbedMode::Scalar => outs,
-                EmbedMode::Table => vec![store.alloc_array(outs)],
-                EmbedMode::Text => {
-                    let joined: Vec<String> = outs
-                        .into_iter()
-                        .map(|h| {
-                            store
-                                .str_ref(&h)
-                                .map_or_else(|| handle_to_json(h, store), String::from)
-                        })
-                        .collect();
-                    vec![store.alloc_owned_str(joined.join("\n").as_bytes())]
-                }
-            });
+            return project_embed_handles(spec.mode, outs, self.cfg, self.opts.cancel, store);
         }
         let mut nested_eng = QueryEngine {
             primary: self.engine.primary.clone(),
@@ -941,12 +936,9 @@ impl JqEmbedHook for SqDepthEmbedHook<'_> {
             options: self.engine.options.clone(),
         };
         if !nested_eng.embeds.is_custom("sq") {
-            nested_eng.embeds.register(
-                "sq",
-                Arc::new(DepthSqEmbedProvider {
-                    depth: self.embed_depth + 1,
-                }),
-            );
+            nested_eng
+                .embeds
+                .register("sq", Arc::new(DepthSqEmbedProvider(self.embed_depth + 1)));
         }
         RegistryEmbedHook::from_engine(&nested_eng)
             .with_runtime(self.cfg, self.opts.clock, self.opts.cancel)
@@ -963,9 +955,14 @@ struct SqHostBridge<'a> {
     findings: Option<Vec<SqFinding>>,
     #[cfg(not(feature = "cst"))]
     _phantom: core::marker::PhantomData<&'a ()>,
+    intents: Vec<UpdateIntent>,
     max_steps: u64,
     #[cfg(feature = "engine-peg")]
     regex_cache: RegexCache,
+    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+    peg_cache: BTreeMap<String, crate::engine::auto::PegEngine>,
+    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+    peg_scratch: crate::engine::auto::PegScratch,
 }
 
 impl<'a> SqHostBridge<'a> {
@@ -983,23 +980,159 @@ impl<'a> SqHostBridge<'a> {
             findings: collect_findings.then(Vec::new),
             #[cfg(not(feature = "cst"))]
             _phantom: core::marker::PhantomData,
+            intents: Vec::new(),
             max_steps: max_steps.max(1),
             #[cfg(feature = "engine-peg")]
             regex_cache: RegexCache::new(32),
+            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+            peg_cache: BTreeMap::new(),
+            #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+            peg_scratch: crate::engine::auto::PegScratch::new(),
         }
     }
 }
 
+fn decode_path_handle(h: ValueHandle, store: &VmStore<'_>) -> Result<Vec<UpdatePathStep>, String> {
+    let ScalarValue::List(xs) = handle_to_scalar(h, store) else {
+        return Ok(Vec::new());
+    };
+    xs.into_iter()
+        .map(|x| match x {
+            ScalarValue::Utf8(s) => Ok(UpdatePathStep::Key(s)),
+            ScalarValue::Int64(i) if i >= 0 => Ok(UpdatePathStep::Index(i as usize)),
+            _ => Err(String::from("invalid path step in update lvalue")),
+        })
+        .collect()
+}
+
 impl SqHostHook for SqHostBridge<'_> {
-    fn eval_doc_update(
+    fn record_update_intent(
+        &mut self,
+        op_code: u8,
+        path_h: ValueHandle,
+        node_idx: Option<u32>,
+        facet_raw: Option<&str>,
+        value_h: ValueHandle,
+        extra: Option<&str>,
+        src_path_h: ValueHandle,
+        src_node_idx: Option<u32>,
+        store: &mut VmStore<'_>,
+    ) -> Result<(), String> {
+        let (order, path, absent) = (
+            self.intents.len(),
+            decode_path_handle(path_h, store)?,
+            value_h.tag() == ValueTag::Absent,
+        );
+        let facet = facet_raw.and_then(|s| {
+            s.strip_prefix('&')
+                .map(|a| UpdateFacet::Attr(String::from(a)))
+                .or_else(|| {
+                    s.strip_prefix('@')
+                        .map(|f| UpdateFacet::Fact(String::from(f)))
+                })
+        });
+        let val = || handle_to_scalar(value_h, store);
+        let parent = || path[..path.len().saturating_sub(1)].to_vec();
+        let rel = |after: bool| if after { RelPos::After } else { RelPos::Before };
+        let intent = match op_code {
+            0 if absent => {
+                return Err(String::from(
+                    "cannot assign 'absent' with 'set' (use 'set?' to skip absent values or 'drop' to delete)",
+                ));
+            }
+            0 | 1 if !absent => match facet {
+                Some(facet) => UpdateIntent::SetFacet {
+                    path,
+                    node_idx,
+                    facet,
+                    value: val(),
+                },
+                None => UpdateIntent::SetValue {
+                    path,
+                    node_idx,
+                    value: val(),
+                    autovivify: true,
+                },
+            },
+            2 => match facet {
+                Some(facet) => UpdateIntent::DeleteFacet {
+                    path,
+                    node_idx,
+                    facet,
+                },
+                None if node_idx.is_some() || !path.is_empty() => UpdateIntent::Drop {
+                    path,
+                    node_idx: node_idx.unwrap_or(0),
+                },
+                None => return Ok(()),
+            },
+            3 => UpdateIntent::Rename {
+                path,
+                node_idx: node_idx.unwrap_or(0),
+                new_key: String::from(extra.ok_or_else(|| String::from("rename missing new_key"))?),
+            },
+            4 | 5 if !absent => UpdateIntent::Insert {
+                container_path: parent(),
+                anchor_path: path,
+                anchor_node_idx: node_idx.unwrap_or(0),
+                pos: rel(op_code == 5),
+                key: extra.map(String::from),
+                value: val(),
+                order,
+            },
+            6 | 7 => UpdateIntent::Move {
+                container_path: parent(),
+                target_path: decode_path_handle(src_path_h, store)?,
+                target_node_idx: src_node_idx.unwrap_or(0),
+                anchor_path: path,
+                anchor_node_idx: node_idx.unwrap_or(0),
+                pos: rel(op_code == 7),
+                order,
+            },
+            8 if !absent => UpdateIntent::Append {
+                container_path: path,
+                container_node_idx: node_idx,
+                value: val(),
+                order,
+            },
+            9 if !absent => UpdateIntent::Prepend {
+                container_path: path,
+                container_node_idx: node_idx,
+                value: val(),
+                order,
+            },
+            10 => {
+                let ScalarValue::Struct(es) = val() else {
+                    return Err(String::from(
+                        "merge requires an object on the right-hand side",
+                    ));
+                };
+                UpdateIntent::Merge {
+                    path,
+                    node_idx,
+                    entries: es
+                        .into_iter()
+                        .map(|(k, v)| (String::from(k.as_ref()), v))
+                        .collect(),
+                }
+            }
+            _ => return Ok(()),
+        };
+        self.intents.push(intent);
+        Ok(())
+    }
+
+    fn begin_doc_update(&mut self) -> usize {
+        self.intents.len()
+    }
+
+    fn finish_doc_update(
         &mut self,
         target: ValueHandle,
-        intents_h: ValueHandle,
+        mark: usize,
         store: &mut VmStore<'_>,
     ) -> Result<ValueHandle, String> {
-        let intents = decode_intents_scalar(&handle_to_scalar(intents_h, store))
-            .map_err(|e| alloc::format!("{e}"))?;
-
+        let intents = self.intents.split_off(mark.min(self.intents.len()));
         #[cfg(feature = "cst")]
         if let Some((raw_bytes, format, _)) = self.raw
             && target.as_tree_node() == Some((0, 0))
@@ -1020,7 +1153,6 @@ impl SqHostHook for SqHostBridge<'_> {
             let (ntape, _, _) = re.project_tape().map_err(|e| e_str(&e))?;
             return Ok(store.from_scalar(&ntape.to_scalar(0)));
         }
-
         let (mut root_sv, mut eks) = (handle_to_scalar(target, store), BTreeMap::new());
         collect_existing_keys_scalar(&root_sv, &mut Vec::new(), &mut eks);
         for it in &validate_and_order_intents(intents, &eks)? {
@@ -1029,15 +1161,31 @@ impl SqHostHook for SqHostBridge<'_> {
         Ok(store.from_scalar(&root_sv))
     }
 
-    fn doc_meta(&self) -> Option<(&[u8], &str, Option<&str>)> {
-        #[cfg(feature = "cst")]
-        {
-            self.raw.map(|(b, f, file)| (b, f.name(), file))
-        }
-        #[cfg(not(feature = "cst"))]
-        {
-            None
-        }
+    fn eval_window(
+        &mut self,
+        func: &str,
+        dirs: &[(bool, Option<bool>)],
+        ignore_nulls: bool,
+        frame: Option<WindowFrame>,
+        part_rows: &[ValueHandle],
+        order_rows: &[ValueHandle],
+        arg0_vals: &[ValueHandle],
+        extra_vals: &[ValueHandle],
+        store: &mut VmStore<'_>,
+        cancel: Option<&dyn CancelToken>,
+    ) -> Result<Vec<ValueHandle>, String> {
+        eval_window_via_engine(
+            func,
+            dirs,
+            ignore_nulls,
+            frame,
+            part_rows,
+            order_rows,
+            arg0_vals,
+            extra_vals,
+            store,
+            cancel,
+        )
     }
 
     fn max_steps(&self) -> u64 {
@@ -1049,34 +1197,27 @@ impl SqHostHook for SqHostBridge<'_> {
         Some(&mut self.regex_cache)
     }
 
+    #[cfg(feature = "cst")]
+    fn doc_meta(&self) -> Option<(&[u8], &str, Option<&str>)> {
+        self.raw.map(|(b, f, file)| (b, f.name(), file))
+    }
+
+    #[cfg(feature = "cst")]
     fn line_col(&mut self, src: &[u8], offset: usize) -> Option<(usize, usize)> {
-        #[cfg(feature = "cst")]
-        {
-            let (raw, _, _) = self.raw?;
-            if src.as_ptr() == raw.as_ptr() && src.len() == raw.len() {
-                let idx = self.line_index.get_or_insert_with(|| LineIndex::new(raw));
-                return Some(idx.line_col(raw, offset));
-            }
-            None
-        }
-        #[cfg(not(feature = "cst"))]
-        {
-            let _ = (src, offset);
-            None
-        }
+        let (raw, _, _) = self.raw?;
+        (src.as_ptr() == raw.as_ptr() && src.len() == raw.len()).then(|| {
+            self.line_index
+                .get_or_insert_with(|| LineIndex::new(raw))
+                .line_col(raw, offset)
+        })
     }
 
+    #[cfg(feature = "cst")]
     fn has_finding_sink(&self) -> bool {
-        #[cfg(feature = "cst")]
-        {
-            self.findings.is_some()
-        }
-        #[cfg(not(feature = "cst"))]
-        {
-            false
-        }
+        self.findings.is_some()
     }
 
+    #[cfg(feature = "cst")]
     fn record_finding(
         &mut self,
         is_warning: bool,
@@ -1085,43 +1226,36 @@ impl SqHostHook for SqHostBridge<'_> {
         loc_format: Option<&str>,
         loc_file: Option<&str>,
     ) -> bool {
-        #[cfg(feature = "cst")]
-        {
-            let Some(ref mut findings) = self.findings else {
-                return false;
-            };
-            let (fmt, fl) = if loc_format.is_some() || loc_file.is_some() {
-                (loc_format.map(String::from), loc_file.map(String::from))
+        let Some(ref mut findings) = self.findings else {
+            return false;
+        };
+        let (format, file) = if loc_format.is_some() || loc_file.is_some() {
+            (loc_format.map(String::from), loc_file.map(String::from))
+        } else {
+            self.raw.map_or((None, None), |(_, f, fl)| {
+                (Some(String::from(f.name())), fl.map(String::from))
+            })
+        };
+        findings.push(SqFinding {
+            severity: if is_warning {
+                SqSeverity::Warning
             } else {
-                self.raw.map_or((None, None), |(_, f, fl)| {
-                    (Some(String::from(f.name())), fl.map(String::from))
-                })
-            };
-            findings.push(SqFinding {
-                severity: if is_warning {
-                    SqSeverity::Warning
-                } else {
-                    SqSeverity::Error
-                },
-                message: String::from(message),
-                loc: loc.map(|(offset, length, line, column)| SqLoc {
-                    offset,
-                    length,
-                    line,
-                    column,
-                    format: fmt,
-                    file: fl,
-                }),
-            });
-            true
-        }
-        #[cfg(not(feature = "cst"))]
-        {
-            let _ = (is_warning, message, loc, loc_format, loc_file);
-            false
-        }
+                SqSeverity::Error
+            },
+            message: String::from(message),
+            loc: loc.map(|(offset, length, line, column)| SqLoc {
+                offset,
+                length,
+                line,
+                column,
+                format,
+                file,
+            }),
+        });
+        true
     }
 
+    #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
     fn eval_peg(
         &mut self,
         src: &str,
@@ -1130,232 +1264,334 @@ impl SqHostHook for SqHostBridge<'_> {
         partial: bool,
         store: &mut VmStore<'_>,
     ) -> Result<Option<(ValueHandle, usize)>, String> {
-        #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
-        {
-            use crate::engine::auto::{PegEngine, PegLimits, PegScratch};
+        use crate::engine::auto::{PegEngine, PegLimits};
+        if !self.peg_cache.contains_key(src) {
+            if self.peg_cache.len() >= 16 {
+                self.peg_cache.clear();
+            }
             let pprog = crate::lang::peg::compile(src)
                 .map_err(|e| alloc::format!("PEG compile error: {e}"))?;
             let eng = PegEngine::new(pprog).map_err(|e| alloc::format!("PEG engine error: {e}"))?;
-            let (mut sc, lim) = (PegScratch::new(), PegLimits::default());
-            let Ok(m) = (match rule {
-                Some(r) => eng.parse_with_rule(input, r, partial, &lim, &mut sc),
-                None => eng.parse(input, partial, &lim, &mut sc),
-            }) else {
-                return Ok(None);
-            };
-            let slice = &input[..m.end_pos];
-            let tape_res = match rule {
-                Some(r) => crate::lang::peg::compile(&alloc::format!("__sq_entry__ <- {r}\n{src}"))
-                    .ok()
-                    .and_then(|p| PegEngine::new(p).ok())
-                    .and_then(|we| {
-                        we.parse_to_tape(slice, true, &lim, &mut PegScratch::new())
-                            .ok()
-                    }),
-                None => eng.parse_to_tape(slice, true, &lim, &mut sc).ok(),
-            };
-            let vh = match tape_res.filter(|tr| !tr.tape.nodes().is_empty()) {
-                Some(tr) => store.from_scalar(&tr.tape.to_scalar(0)),
-                None => store.alloc_owned_str(slice),
-            };
-            Ok(Some((vh, m.end_pos)))
+            self.peg_cache.insert(String::from(src), eng);
         }
-        #[cfg(not(all(feature = "engine-peg", feature = "lang-peg")))]
-        {
-            let _ = (src, input, rule, partial, store);
-            Err(String::from("PEG parsing requires engine-peg and lang-peg"))
-        }
+        let (eng, lim) = (&self.peg_cache[src], PegLimits::default());
+        let tr = match rule {
+            Some(r) => eng.parse_to_tape_with_rule(input, r, partial, &lim, &mut self.peg_scratch),
+            None => eng.parse_to_tape(input, partial, &lim, &mut self.peg_scratch),
+        };
+        let Ok(tr) = tr else {
+            return Ok(None);
+        };
+        let vh = if !tr.tape.nodes().is_empty() {
+            store.from_scalar(&tr.tape.to_scalar(0))
+        } else {
+            store.alloc_owned_str(&input[..tr.end_pos])
+        };
+        Ok(Some((vh, tr.end_pos)))
     }
 }
 
 // ---------------------------------------------------------------------------
-// Finding & UpdateIntent decoding + lossless CST / in-memory application
+// Vectorized `engine::window::eval_window` host bridge
 // ---------------------------------------------------------------------------
 
-type StructFields = [(alloc::boxed::Box<str>, ScalarValue)];
-
-fn fget<'a>(fs: &'a StructFields, k: &str) -> Option<&'a ScalarValue> {
-    fs.iter().rfind(|(fk, _)| fk.as_ref() == k).map(|(_, v)| v)
+fn push_win_col(
+    scs: &[ScalarValue],
+    cols: &mut Vec<ColumnVector<'static>>,
+) -> Result<usize, String> {
+    let mask = scs.iter().fold(0u8, |m, sv| {
+        m | match sv {
+            ScalarValue::Null | ScalarValue::Absent => 0,
+            ScalarValue::Int64(_) | ScalarValue::Int32(_) => 1,
+            ScalarValue::Float64(_) => 2,
+            ScalarValue::Utf8(_) => 4,
+            ScalarValue::Bool(_) => 8,
+            _ => 16,
+        }
+    });
+    let ltype = match mask {
+        0 | 1 => LogicalType::Int64,
+        2 | 3 => LogicalType::Float64,
+        4 => LogicalType::Utf8,
+        8 => LogicalType::Bool,
+        _ => LogicalType::Variant,
+    };
+    let ci = cols.len();
+    cols.push(scalars_to_column(ltype, scs).map_err(|e| alloc::format!("window col: {e}"))?);
+    Ok(ci)
 }
 
-fn fstr<'a>(fs: &'a StructFields, k: &str) -> Option<&'a str> {
-    match fget(fs, k) {
-        Some(ScalarValue::Utf8(s)) => Some(s.as_str()),
-        _ => None,
+#[allow(clippy::too_many_arguments)]
+fn eval_window_via_engine(
+    func: &str,
+    dirs: &[(bool, Option<bool>)],
+    ignore_nulls: bool,
+    frame: Option<WindowFrame>,
+    part_rows: &[ValueHandle],
+    order_rows: &[ValueHandle],
+    arg0_vals: &[ValueHandle],
+    extra_vals: &[ValueHandle],
+    st: &mut VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<Vec<ValueHandle>, String> {
+    let n = part_rows.len().max(order_rows.len()).max(arg0_vals.len());
+    if n == 0 {
+        return Ok(Vec::new());
     }
+    let mut cols = Vec::new();
+    let push_tuples = |rows: &[ValueHandle], cols: &mut Vec<ColumnVector<'static>>| {
+        let lists: Vec<Vec<ScalarValue>> = rows
+            .iter()
+            .map(|&r| match handle_to_scalar(r, st) {
+                ScalarValue::List(xs) => xs,
+                _ => Vec::new(),
+            })
+            .collect();
+        (0..lists.first().map_or(0, Vec::len))
+            .map(|ci| {
+                let scs: Vec<_> = lists
+                    .iter()
+                    .map(|row| row.get(ci).cloned().unwrap_or(ScalarValue::Null))
+                    .collect();
+                push_win_col(&scs, cols)
+            })
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let part_idxs = push_tuples(part_rows, &mut cols)?;
+    let order_keys: Vec<_> = push_tuples(order_rows, &mut cols)?
+        .into_iter()
+        .enumerate()
+        .map(|(oi, col)| {
+            let &(descending, nf) = dirs.get(oi).unwrap_or(&(false, None));
+            SortKey {
+                col,
+                descending,
+                nulls_first: nf.unwrap_or(false),
+            }
+        })
+        .collect();
+    let orig_col = push_win_col(
+        &(0..n)
+            .map(|i| ScalarValue::Int64(i as i64))
+            .collect::<Vec<_>>(),
+        &mut cols,
+    )?;
+    let arg0_col = (!arg0_vals.is_empty())
+        .then(|| {
+            push_win_col(
+                &arg0_vals
+                    .iter()
+                    .map(|&h| handle_to_scalar(h, st))
+                    .collect::<Vec<_>>(),
+                &mut cols,
+            )
+        })
+        .transpose()?;
+    let nt = if ignore_nulls {
+        NullTreatment::IgnoreNulls
+    } else {
+        NullTreatment::RespectNulls
+    };
+    let off = extra_vals
+        .first()
+        .and_then(|&v| match handle_to_scalar(v, st) {
+            ScalarValue::Int64(i) => Some(i),
+            ScalarValue::UInt64(u) => i64::try_from(u).ok(),
+            _ => None,
+        })
+        .unwrap_or(1)
+        .max(0) as usize;
+    let default = extra_vals.get(1).map(|&v| handle_to_scalar(v, st));
+    let col = || arg0_col.ok_or_else(|| alloc::format!("{func}() requires arg"));
+    let win_op = match func {
+        "row_number" => WindowOp::RowNumber,
+        "rank" => WindowOp::Rank,
+        "dense_rank" => WindowOp::DenseRank,
+        "percent_rank" => WindowOp::PercentRank,
+        "cume_dist" => WindowOp::CumeDist,
+        "count" => arg0_col.map_or(WindowOp::CountStar, WindowOp::Count),
+        "sum" => WindowOp::Sum(col()?),
+        "avg" | "mean" => WindowOp::Avg(col()?),
+        "min" => WindowOp::Min(col()?),
+        "max" => WindowOp::Max(col()?),
+        "lag" => WindowOp::Lag {
+            col: col()?,
+            offset: off,
+            default,
+            null_treatment: nt,
+        },
+        "lead" => WindowOp::Lead {
+            col: col()?,
+            offset: off,
+            default,
+            null_treatment: nt,
+        },
+        "first_value" => WindowOp::FirstValue {
+            col: col()?,
+            null_treatment: nt,
+        },
+        "last_value" => WindowOp::LastValue {
+            col: col()?,
+            null_treatment: nt,
+        },
+        "nth_value" => WindowOp::NthValue {
+            col: col()?,
+            n: off.max(1),
+            null_treatment: nt,
+        },
+        other => return Err(alloc::format!("unsupported window function '{other}'")),
+    };
+    let has_ord = !order_keys.is_empty();
+    let spec = WindowSpec {
+        partition_by: part_idxs,
+        order_by: order_keys,
+        funcs: vec![win_op],
+        frame: frame.unwrap_or(WindowFrame {
+            kind: if has_ord {
+                FrameKind::Range
+            } else {
+                FrameKind::Rows
+            },
+            start: FrameBound::UnboundedPreceding,
+            end: if has_ord {
+                FrameBound::CurrentRow
+            } else {
+                FrameBound::UnboundedFollowing
+            },
+            exclude: FrameExclude::NoOthers,
+        }),
+    };
+    let out_batches = crate::engine::eval_window(
+        &[super::make_batch(cols, n)],
+        &spec,
+        CmpMode::Sql3vl,
+        &InlineExecutor,
+        cancel.unwrap_or(&NeverCancel),
+    )
+    .map_err(|e| alloc::format!("window execution error: {e}"))?;
+    let mut result = vec![ValueHandle::NULL; n];
+    for ob in out_batches {
+        let vc = ob.columns.len().saturating_sub(1);
+        for r in 0..ob.len() {
+            let p = ob.sel.as_ref().map_or(r, |s| s[r] as usize);
+            if let ScalarValue::Int64(orig) = ob.columns[orig_col].slice_row_typed_scalar(p)
+                && (orig as usize) < n
+            {
+                result[orig as usize] = st.from_scalar(&ob.columns[vc].slice_row_typed_scalar(p));
+            }
+        }
+    }
+    Ok(result)
 }
 
-fn fu32(fs: &StructFields, k: &str) -> Option<u32> {
-    match fget(fs, k) {
-        Some(ScalarValue::Int64(i)) if *i >= 0 => Some(*i as u32),
-        _ => None,
+#[cfg(all(feature = "cst", feature = "fmt-json"))]
+fn extract_static_root_sets(prog: &JqProgram) -> Option<Vec<(String, ValueSpec)>> {
+    #[rustfmt::skip]
+    const PAT: [Op; 23] = [
+        Op::PushConst, Op::Comma, Op::Pop, Op::PushConst, Op::StoreLocal, Op::LoadInput,
+        Op::StoreLocal, Op::LoadLocal, Op::Field, Op::StoreLocal, Op::LoadLocal, Op::CallBuiltin,
+        Op::StoreLocal, Op::PushConst, Op::LoadLocal, Op::LoadLocal, Op::PushConst, Op::PushConst,
+        Op::PushConst, Op::PushConst, Op::PushConst, Op::CallBuiltin, Op::Pop,
+    ];
+    let code = &prog.code;
+    if !prog.funcs.is_empty()
+        || !prog.globals.is_empty()
+        || !prog.embeds.is_empty()
+        || !prog.patterns.is_empty()
+        || code.len() < 26
+        || code[0].op != Op::Jump
+        || code[0].imm32 != 1
+        || code[code.len() - 1].op != Op::Ret
+        || code[code.len() - 2].op != Op::PushConst
+    {
+        return None;
     }
+    let body = &code[1..code.len() - 2];
+    if !body.len().is_multiple_of(23) {
+        return None;
+    }
+    let is_null = |imm: u32| matches!(prog.consts.get(imm as usize), Some(ScalarValue::Null));
+    let is_bi = |ins: crate::ir::Instr, id: u16| {
+        (ins.flags & Op::BUILTIN_BY_ID) != 0 && ins.imm32 == u32::from(id)
+    };
+    body.chunks_exact(23)
+        .enumerate()
+        .map(|(ci, b)| {
+            if !b.iter().zip(PAT).all(|(ins, op)| ins.op == op)
+                || b[1].imm32 as usize != 1 + ci * 23 + 22
+                || !is_bi(b[11], Op::SQ_BI_TREE_NODE_IDX)
+                || !is_bi(b[21], Op::SQ_BI_EMIT_INTENT)
+                || !matches!(
+                    prog.consts.get(b[13].imm32 as usize),
+                    Some(ScalarValue::Int64(0))
+                )
+                || b[14].reg_a != b[4].reg_a
+                || b[15].reg_a != b[12].reg_a
+                || ![b[0], b[16], b[18], b[19], b[20]]
+                    .into_iter()
+                    .all(|x| is_null(x.imm32))
+            {
+                return None;
+            }
+            let Some(ScalarValue::List(ks)) = prog.consts.get(b[3].imm32 as usize) else {
+                return None;
+            };
+            let [ScalarValue::Utf8(key)] = ks.as_slice() else {
+                return None;
+            };
+            let val = prog.consts.get(b[17].imm32 as usize)?;
+            if prog.key_consts.get(b[8].imm32 as usize).map(String::as_str) != Some(key.as_str())
+                || matches!(val, ScalarValue::Absent)
+                || matches!(val, ScalarValue::Float64(f) if !f.is_finite())
+            {
+                return None;
+            }
+            Some((key.clone(), ValueSpec::from_scalar(val)))
+        })
+        .collect()
 }
+
+// ---------------------------------------------------------------------------
+// Finding decoding + lossless CST / in-memory update application
+// ---------------------------------------------------------------------------
 
 #[cfg(feature = "cst")]
 fn scalar_to_finding(sv: ScalarValue) -> Option<SqFinding> {
     let ScalarValue::Struct(fs) = sv else {
         return None;
     };
-    let severity = if fstr(&fs, "severity") == Some("warning") {
-        SqSeverity::Warning
-    } else {
-        SqSeverity::Error
-    };
-    let message = String::from(fstr(&fs, "message").unwrap_or(""));
-    let loc = match fget(&fs, "loc") {
-        Some(ScalarValue::Struct(lfs)) => Some(SqLoc {
-            offset: fu32(lfs, "offset").unwrap_or(0) as usize,
-            length: fu32(lfs, "length").unwrap_or(0) as usize,
-            line: fu32(lfs, "line").map(|v| v as usize),
-            column: fu32(lfs, "column").map(|v| v as usize),
-            format: fstr(lfs, "format").map(String::from),
-            file: fstr(lfs, "file").map(String::from),
-        }),
+    fn sget<'a>(es: &'a [(Box<str>, ScalarValue)], k: &str) -> Option<&'a ScalarValue> {
+        es.iter().rfind(|(fk, _)| fk.as_ref() == k).map(|(_, v)| v)
+    }
+    fn sstr<'a>(es: &'a [(Box<str>, ScalarValue)], k: &str) -> Option<&'a str> {
+        match sget(es, k) {
+            Some(ScalarValue::Utf8(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+    let su = |es: &[(Box<str>, ScalarValue)], k: &str| match sget(es, k) {
+        Some(ScalarValue::Int64(i)) if *i >= 0 => Some(*i as usize),
         _ => None,
     };
     Some(SqFinding {
-        severity,
-        message,
-        loc,
-    })
-}
-
-fn decode_intents_scalar(sv: &ScalarValue) -> Result<Vec<UpdateIntent>, QueryError> {
-    let ScalarValue::List(items) = sv else {
-        return Ok(Vec::new());
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for (order, it) in items.iter().enumerate() {
-        let ScalarValue::Struct(fs) = it else {
-            continue;
-        };
-        let Some(op) = fstr(fs, "op") else { continue };
-        let (path, nidx) = (decode_path_steps(fget(fs, "path"))?, fu32(fs, "node_idx"));
-        let facet = fstr(fs, "facet").and_then(|s| {
-            s.strip_prefix('&')
-                .map(|a| UpdateFacet::Attr(String::from(a)))
-                .or_else(|| {
-                    s.strip_prefix('@')
-                        .map(|f| UpdateFacet::Fact(String::from(f)))
-                })
-        });
-        let value = fget(fs, "value").cloned().unwrap_or(ScalarValue::Absent);
-        let is_absent = matches!(fget(fs, "rhs_absent"), Some(ScalarValue::Bool(true)))
-            || matches!(value, ScalarValue::Absent);
-        let pos = if fstr(fs, "pos") == Some("after") {
-            RelPos::After
+        severity: if sstr(&fs, "severity") == Some("warning") {
+            SqSeverity::Warning
         } else {
-            RelPos::Before
-        };
-        let parent = || path[..path.len().saturating_sub(1)].to_vec();
-        let intent = match op {
-            "set" if is_absent => {
-                if matches!(fget(fs, "optional"), Some(ScalarValue::Bool(true))) {
-                    continue;
-                }
-                return Err(QueryError::SqRuntime(String::from(
-                    "cannot assign 'absent' with 'set' (use 'set?' to skip absent values or 'drop' to delete)",
-                )));
-            }
-            "set" => match facet {
-                Some(facet) => UpdateIntent::SetFacet {
-                    path,
-                    node_idx: nidx,
-                    facet,
-                    value,
-                },
-                None => UpdateIntent::SetValue {
-                    path,
-                    node_idx: nidx,
-                    value,
-                    autovivify: true,
-                },
-            },
-            "drop" => match facet {
-                Some(facet) => UpdateIntent::DeleteFacet {
-                    path,
-                    node_idx: nidx,
-                    facet,
-                },
-                None if nidx.is_some() || !path.is_empty() => UpdateIntent::Drop {
-                    path,
-                    node_idx: nidx.unwrap_or(0),
-                },
-                None => continue,
-            },
-            "rename" => UpdateIntent::Rename {
-                path,
-                node_idx: nidx.unwrap_or(0),
-                new_key: String::from(fstr(fs, "new_key").ok_or_else(|| {
-                    QueryError::SqRuntime(String::from("rename missing new_key"))
-                })?),
-            },
-            "insert" if !is_absent => UpdateIntent::Insert {
-                container_path: parent(),
-                anchor_path: path,
-                anchor_node_idx: nidx.unwrap_or(0),
-                pos,
-                key: fstr(fs, "key").map(String::from),
-                value,
-                order,
-            },
-            "move" => UpdateIntent::Move {
-                container_path: parent(),
-                target_path: decode_path_steps(fget(fs, "src_path"))?,
-                target_node_idx: fu32(fs, "src_node_idx").unwrap_or(0),
-                anchor_path: path,
-                anchor_node_idx: nidx.unwrap_or(0),
-                pos,
-                order,
-            },
-            "append" if !is_absent => UpdateIntent::Append {
-                container_path: path,
-                container_node_idx: nidx,
-                value,
-                order,
-            },
-            "prepend" if !is_absent => UpdateIntent::Prepend {
-                container_path: path,
-                container_node_idx: nidx,
-                value,
-                order,
-            },
-            "merge" => {
-                let ScalarValue::Struct(entries) = value else {
-                    return Err(QueryError::SqRuntime(String::from(
-                        "merge requires an object on the right-hand side",
-                    )));
-                };
-                UpdateIntent::Merge {
-                    path,
-                    node_idx: nidx,
-                    entries: entries
-                        .into_iter()
-                        .map(|(k, v)| (String::from(k.as_ref()), v))
-                        .collect(),
-                }
-            }
-            _ => continue,
-        };
-        out.push(intent);
-    }
-    Ok(out)
-}
-
-fn decode_path_steps(v: Option<&ScalarValue>) -> Result<Vec<UpdatePathStep>, QueryError> {
-    let Some(ScalarValue::List(xs)) = v else {
-        return Ok(Vec::new());
-    };
-    xs.iter()
-        .map(|x| match x {
-            ScalarValue::Utf8(s) => Ok(UpdatePathStep::Key(s.clone())),
-            ScalarValue::Int64(i) if *i >= 0 => Ok(UpdatePathStep::Index(*i as usize)),
-            _ => Err(QueryError::SqRuntime(String::from(
-                "invalid path step in update lvalue",
-            ))),
-        })
-        .collect()
+            SqSeverity::Error
+        },
+        message: String::from(sstr(&fs, "message").unwrap_or("")),
+        loc: match sget(&fs, "loc") {
+            Some(ScalarValue::Struct(lfs)) => Some(SqLoc {
+                offset: su(lfs, "offset").unwrap_or(0),
+                length: su(lfs, "length").unwrap_or(0),
+                line: su(lfs, "line"),
+                column: su(lfs, "column"),
+                format: sstr(lfs, "format").map(String::from),
+                file: sstr(lfs, "file").map(String::from),
+            }),
+            _ => None,
+        },
+    })
 }
 
 fn collect_existing_keys_scalar(
@@ -1389,76 +1625,19 @@ fn collect_existing_keys_scalar(
     }
 }
 
-/// Decodes raw bytes into UTF-8 for strict JSON, borrowing directly without copying when plain
-/// UTF-8 without BOM, and decoding UTF-8 BOM / UTF-16 LE/BE via [`SourceBuf`] otherwise.
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn decode_json_utf8<'a>(bytes: &'a [u8]) -> Result<(Cow<'a, [u8]>, SourceEncoding), QueryError> {
-    let enc = SourceBuf::detect_encoding(bytes);
-    match enc {
-        SourceEncoding::Utf8 { has_bom: false } => Ok((Cow::Borrowed(bytes), enc)),
-        _ => {
-            let sbuf = SourceBuf::from_encoded(bytes, enc)
-                .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
-            let actual_enc = sbuf.encoding();
-            Ok((Cow::Owned(sbuf.as_bytes().to_vec()), actual_enc))
-        }
-    }
-}
-
-#[cfg(feature = "cst")]
-fn resolve_tape_node_by_path(tape: &TreeTape<'_>, path: &[UpdatePathStep]) -> Option<usize> {
-    let nodes = tape.nodes();
-    let mut cur = (!nodes.is_empty()).then_some(0usize)?;
-    let mut buf = Vec::new();
-    for step in path {
-        let node = *nodes.get(cur)?;
-        let (end, mut p, mut found) = (
-            cur.saturating_add(node.n() as usize).min(nodes.len()),
-            cur + 1,
-            None,
-        );
-        match (node.kind()?, step) {
-            (NodeKind::Object, UpdatePathStep::Key(want)) => {
-                while p + 1 < end {
-                    if tape.decode_string_lossy(nodes[p], &mut buf) == *want {
-                        found = Some(p + 1);
-                    }
-                    p = tape.next_sibling(p + 1);
-                }
-            }
-            (NodeKind::Array, UpdatePathStep::Index(idx)) => {
-                for i in 0.. {
-                    if p >= end {
-                        break;
-                    }
-                    if i == *idx {
-                        found = Some(p);
-                        break;
-                    }
-                    p = tape.next_sibling(p);
-                }
-            }
-            _ => return None,
-        }
-        cur = found?;
-    }
-    Some(cur)
-}
-
-/// Collects existing object keys ONLY for container paths referenced by `Rename` or keyed `Insert`
-/// intents, avoiding full-document `ScalarValue` materialization.
 #[cfg(feature = "cst")]
 fn collect_existing_keys_for_intents(
     tape: &TreeTape<'_>,
     intents: &[UpdateIntent],
 ) -> BTreeMap<Vec<UpdatePathStep>, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
     if !intents.iter().any(|it| {
         matches!(
             it,
             UpdateIntent::Rename { .. } | UpdateIntent::Insert { key: Some(_), .. }
         )
     }) {
-        return BTreeMap::new();
+        return out;
     }
     if tape
         .nodes()
@@ -1466,11 +1645,10 @@ fn collect_existing_keys_for_intents(
         .and_then(|n| n.kind())
         .is_some_and(NodeKind::is_markup)
     {
-        let mut eks = BTreeMap::new();
-        collect_existing_keys_scalar(&tape.to_scalar(0), &mut Vec::new(), &mut eks);
-        return eks;
+        collect_existing_keys_scalar(&tape.to_scalar(0), &mut Vec::new(), &mut out);
+        return out;
     }
-    let (mut out, mut buf, nodes) = (BTreeMap::new(), Vec::new(), tape.nodes());
+    let (mut buf, nodes) = (Vec::new(), tape.nodes());
     for it in intents {
         let parent_path = match it {
             UpdateIntent::Rename { path, .. } if !path.is_empty() => &path[..path.len() - 1],
@@ -1484,7 +1662,7 @@ fn collect_existing_keys_for_intents(
         if out.contains_key(parent_path) {
             continue;
         }
-        let Some(cidx) = resolve_tape_node_by_path(tape, parent_path) else {
+        let Some(cidx) = resolve_tape_path(tape, &as_edit_steps(parent_path), false) else {
             continue;
         };
         if nodes[cidx].kind() != Some(NodeKind::Object) {
@@ -1501,320 +1679,6 @@ fn collect_existing_keys_for_intents(
         out.insert(parent_path.to_vec(), keys);
     }
     out
-}
-
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn can_surgical_json(opts: EditOptions) -> bool {
-    !(opts.reflow && (opts.indent.is_some() || opts.tab))
-        && opts.target_format.is_none_or(|tf| tf == FormatId::Json)
-}
-
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn json_scalar_span(
-    src: &[u8],
-    s: usize,
-    len: usize,
-    kind: NodeKind,
-    flags: u16,
-) -> Option<(usize, usize)> {
-    if (flags & node_flags::IN_ARENA) != 0 {
-        return None;
-    }
-    let e = s.checked_add(len)?;
-    match kind {
-        NodeKind::Null | NodeKind::False | NodeKind::True | NodeKind::Number => {
-            (e <= src.len()).then_some((s, e))
-        }
-        NodeKind::String => (s > 0 && e < src.len() && src[s - 1] == b'"' && src[e] == b'"')
-            .then_some((s - 1, e + 1)),
-        _ => None,
-    }
-}
-
-/// Zero-DOM surgical patcher for static top-level `set input.<key> = <const>` JSON updates.
-/// Validates the entire document with SIMD [`crate::formats::json::validate`], resolves target
-/// root keys via [`DemandSink`] stopping once all keys match, proves with `memchr`/`memmem` that
-/// no duplicate or `\u`-escaped key exists in the remainder, and splices in one exact-sized pass.
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn try_apply_static_root_json_sets(
-    src_utf8: &[u8],
-    sets: &[(String, ScalarValue)],
-    encoding: SourceEncoding,
-    edit_opts: EditOptions,
-) -> Result<Option<CommitResult>, QueryError> {
-    if !can_surgical_json(edit_opts)
-        || !sets.iter().all(|(k, _)| {
-            k.bytes()
-                .all(|b| b >= 0x20 && !matches!(b, b'"' | b'\\' | b'/'))
-        })
-    {
-        return Ok(None);
-    }
-    let Some(repls) = sets
-        .iter()
-        .map(|(_, v)| format_verified_json_scalar(v, edit_opts.verify))
-        .collect::<Option<Vec<_>>>()
-    else {
-        return Ok(None);
-    };
-    crate::formats::json::validate(src_utf8)
-        .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
-
-    struct RootKeySink<'a> {
-        src: &'a [u8],
-        sets: &'a [(String, ScalarValue)],
-        spans: Vec<Option<(usize, usize)>>,
-        found: usize,
-        fallback: bool,
-    }
-    impl DemandSink for RootKeySink<'_> {
-        type Regs = (u32, u32);
-        #[inline]
-        fn init_regs(&mut self) -> Self::Regs {
-            (0, u32::MAX)
-        }
-        #[inline]
-        fn finish_regs(&mut self, _: Self::Regs) {}
-        #[inline]
-        fn on_open(
-            &mut self,
-            (d, act): Self::Regs,
-            _: u64,
-            k: NodeKind,
-            _: NodeRole,
-        ) -> (Self::Regs, SinkAction) {
-            if (d == 0 && k != NodeKind::Object) || (d == 1 && act != u32::MAX) {
-                self.fallback = true;
-                return ((d, u32::MAX), SinkAction::Stop);
-            }
-            ((d + 1, u32::MAX), SinkAction::Continue)
-        }
-        #[inline]
-        fn on_close(
-            &mut self,
-            (d, _): Self::Regs,
-            _: u64,
-            _: NodeKind,
-        ) -> (Self::Regs, SinkAction) {
-            ((d.saturating_sub(1), u32::MAX), SinkAction::Continue)
-        }
-        #[inline]
-        fn on_scalar(
-            &mut self,
-            (d, act): Self::Regs,
-            lo: u64,
-            len: u32,
-            kind: NodeKind,
-            role: NodeRole,
-            flags: u16,
-        ) -> (Self::Regs, SinkAction) {
-            if d == 1 && role == NodeRole::Key {
-                if (flags & (node_flags::NEEDS_DECODE | node_flags::IN_ARENA)) != 0 {
-                    self.fallback = true;
-                    return ((1, u32::MAX), SinkAction::Stop);
-                }
-                let kb = self.src.get(lo as usize..lo as usize + len as usize);
-                return match kb.and_then(|k| self.sets.iter().position(|(s, _)| s.as_bytes() == k))
-                {
-                    Some(pos) => ((1, pos as u32), SinkAction::Continue),
-                    None => ((1, u32::MAX), SinkAction::SkipSubtree),
-                };
-            }
-            if d == 1 && act != u32::MAX {
-                let Some(sp) = json_scalar_span(self.src, lo as usize, len as usize, kind, flags)
-                else {
-                    self.fallback = true;
-                    return ((1, u32::MAX), SinkAction::Stop);
-                };
-                if self.spans[act as usize].replace(sp).is_none() {
-                    self.found += 1;
-                    if self.found == self.sets.len() {
-                        return ((1, u32::MAX), SinkAction::Stop);
-                    }
-                }
-            }
-            ((d, u32::MAX), SinkAction::Continue)
-        }
-    }
-
-    let mut sink = RootKeySink {
-        src: src_utf8,
-        sets,
-        spans: vec![None; sets.len()],
-        found: 0,
-        fallback: false,
-    };
-    let _ = crate::formats::json::parse(src_utf8, &mut sink)
-        .map_err(|e| QueryError::SqRuntime(alloc::format!("document parse error: {e}")))?;
-    if sink.fallback || sink.found != sets.len() {
-        return Ok(None);
-    }
-    let tail = &src_utf8[sink
-        .spans
-        .iter()
-        .flatten()
-        .map(|&(_, e)| e)
-        .max()
-        .unwrap_or(0)..];
-    if memchr::memchr(b'\\', tail)
-        .is_some_and(|p| memchr::memmem::find(&tail[p..], b"\\u").is_some())
-        || sets.iter().any(|(k, _)| {
-            memchr::memmem::find(tail, alloc::format!("\"{k}\"").as_bytes()).is_some()
-        })
-    {
-        return Ok(None);
-    }
-    let raw_edits = sink
-        .spans
-        .into_iter()
-        .zip(repls)
-        .map(|(sp, r)| (sp.unwrap().0, sp.unwrap().1, r))
-        .collect();
-    Ok(finalize_surgical_json_edits(src_utf8, raw_edits, encoding))
-}
-
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn finalize_surgical_json_edits(
-    src_utf8: &[u8],
-    mut raw_edits: Vec<(usize, usize, Vec<u8>)>,
-    encoding: SourceEncoding,
-) -> Option<CommitResult> {
-    raw_edits.sort_by_key(|(start, _, _)| *start);
-    if raw_edits.windows(2).any(|w| w[0].1 >= w[1].0) {
-        return None;
-    }
-    let cont = |b: Option<&u8>| b.is_some_and(|&x| (x & 0xC0) == 0x80);
-    let (mut edits, mut final_len) = (Vec::with_capacity(raw_edits.len()), src_utf8.len());
-    for (mut start, mut end, mut repl) in raw_edits {
-        if let Some(orig) = src_utf8.get(start..end) {
-            let mut pfx = orig.iter().zip(&repl).take_while(|(a, b)| a == b).count();
-            while pfx > 0 && (cont(orig.get(pfx)) || cont(repl.get(pfx))) {
-                pfx -= 1;
-            }
-            start += pfx;
-            repl.drain(..pfx);
-            let orig = &src_utf8[start..end];
-            let mut sfx = orig
-                .iter()
-                .rev()
-                .zip(repl.iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while sfx > 0 && (cont(orig.get(orig.len() - sfx)) || cont(repl.get(repl.len() - sfx)))
-            {
-                sfx -= 1;
-            }
-            end -= sfx;
-            repl.truncate(repl.len() - sfx);
-        }
-        if start != end || !repl.is_empty() {
-            final_len = final_len - (end - start) + repl.len();
-            edits.push(TextEdit {
-                start,
-                end,
-                replacement: repl,
-            });
-        }
-    }
-    let (mut bytes, mut cursor) = (Vec::with_capacity(final_len), 0usize);
-    for e in &edits {
-        bytes.extend_from_slice(&src_utf8[cursor..e.start]);
-        bytes.extend_from_slice(&e.replacement);
-        cursor = e.end;
-    }
-    bytes.extend_from_slice(&src_utf8[cursor..]);
-    Some(CommitResult {
-        bytes,
-        edits,
-        dropped: FactMask::NONE,
-        unshared: Vec::new(),
-        encoding,
-    })
-}
-
-/// Fast surgical byte-span patcher for strict RFC 8259 JSON updates when every validated intent
-/// replaces an existing scalar value or renames an existing object key in place.
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn try_apply_surgical_json_edits(
-    src_utf8: &[u8],
-    tape: &TreeTape<'_>,
-    ordered: &[UpdateIntent],
-    encoding: SourceEncoding,
-    edit_opts: EditOptions,
-) -> Option<Result<CommitResult, QueryError>> {
-    if !can_surgical_json(edit_opts) {
-        return None;
-    }
-    let nodes = tape.nodes();
-    let mut raw_edits = Vec::with_capacity(ordered.len());
-    for intent in ordered {
-        match intent {
-            UpdateIntent::SetValue {
-                node_idx: Some(nidx),
-                value,
-                ..
-            } => {
-                let node = *nodes.get(*nidx as usize)?;
-                if *nidx == 0 || node.role() == Some(NodeRole::Key) {
-                    return None;
-                }
-                let (s, e) = json_scalar_span(
-                    src_utf8,
-                    (node.lo() & SPAN_OFFSET_MASK) as usize,
-                    node.n() as usize,
-                    node.kind()?,
-                    node.flags(),
-                )?;
-                raw_edits.push((s, e, format_verified_json_scalar(value, edit_opts.verify)?));
-            }
-            UpdateIntent::Rename {
-                node_idx, new_key, ..
-            } => {
-                let knode = *nodes.get((*node_idx as usize).checked_sub(1)?)?;
-                if knode.kind() != Some(NodeKind::String) || knode.role() != Some(NodeRole::Key) {
-                    return None;
-                }
-                let (s, e) = json_scalar_span(
-                    src_utf8,
-                    (knode.lo() & SPAN_OFFSET_MASK) as usize,
-                    knode.n() as usize,
-                    NodeKind::String,
-                    knode.flags(),
-                )?;
-                let mut repl = Vec::with_capacity(new_key.len() + 2);
-                format_quoted_string(new_key, QuoteStyle::Double, &mut repl);
-                if edit_opts.verify
-                    && (repl.first() != Some(&b'"')
-                        || repl.last() != Some(&b'"')
-                        || crate::formats::json::validate(&repl).is_err())
-                {
-                    return None;
-                }
-                raw_edits.push((s, e, repl));
-            }
-            _ => return None,
-        }
-    }
-    finalize_surgical_json_edits(src_utf8, raw_edits, encoding).map(Ok)
-}
-
-#[cfg(all(feature = "cst", feature = "fmt-json"))]
-fn format_verified_json_scalar(value: &ScalarValue, verify: bool) -> Option<Vec<u8>> {
-    let out = match value {
-        ScalarValue::Null | ScalarValue::Absent => b"null".to_vec(),
-        ScalarValue::Bool(b) => if *b { b"true".as_slice() } else { b"false" }.to_vec(),
-        ScalarValue::Int32(i) => i.to_string().into_bytes(),
-        ScalarValue::Int64(i) => i.to_string().into_bytes(),
-        ScalarValue::UInt64(u) => u.to_string().into_bytes(),
-        ScalarValue::Float64(f) if f.is_finite() => alloc::format!("{f}").into_bytes(),
-        ScalarValue::Utf8(s) => {
-            let mut buf = Vec::with_capacity(s.len() + 2);
-            format_quoted_string(s, QuoteStyle::Double, &mut buf);
-            buf
-        }
-        _ => return None,
-    };
-    (!verify || crate::formats::json::validate(&out).is_ok()).then_some(out)
 }
 
 #[cfg(feature = "cst")]
@@ -1847,6 +1711,13 @@ fn apply_validated_intents(
             Ok,
         )
     };
+    macro_rules! on_tgt {
+        ($s:expr, $cid:expr, $path:expr, |$t:ident| $body:expr) => {{
+            let steps = as_edit_steps($path);
+            let $t = $cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
+            $body.map_err(me)?;
+        }};
+    }
     session.transaction(|s| {
         for it in ordered {
             match it {
@@ -1867,7 +1738,7 @@ fn apply_validated_intents(
                 UpdateIntent::Merge { path, entries, .. } => {
                     let mut steps = as_edit_steps(path);
                     for (k, val) in entries {
-                        steps.push(EditStep::Key(k.as_str()));
+                        steps.push(EditStep::Key(k));
                         s.set_path(&steps, ValueSpec::from_scalar(val), true)
                             .map_err(me)?;
                         steps.pop();
@@ -1879,38 +1750,39 @@ fn apply_validated_intents(
                     facet,
                     value,
                 } => {
-                    let (cid, steps) = (node_idx.and_then(|n| rcid(n, s)), as_edit_steps(path));
-                    let t = cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
-                    match build_fact_edit(facet, value, format)? {
-                        None => s.delete_fact(t, build_fact_selector(facet)?).map_err(me)?,
-                        Some(f) => s.set_fact(t, f).map_err(me)?,
-                    }
+                    let edit = build_fact_edit(facet, value, format)?;
+                    let sel = edit
+                        .is_none()
+                        .then(|| build_fact_selector(facet))
+                        .transpose()?;
+                    let cid = node_idx.and_then(|n| rcid(n, s));
+                    on_tgt!(s, cid, path, |t| match edit {
+                        Some(f) => s.set_fact(t, f),
+                        None => s.delete_fact(t, sel.unwrap()),
+                    });
                 }
                 UpdateIntent::DeleteFacet {
                     path,
                     node_idx,
                     facet,
                 } => {
-                    let (cid, steps) = (node_idx.and_then(|n| rcid(n, s)), as_edit_steps(path));
-                    let t = cid.map_or(EditTarget::Path(&steps), EditTarget::Node);
-                    s.delete_fact(t, build_fact_selector(facet)?).map_err(me)?;
+                    let (sel, cid) = (
+                        build_fact_selector(facet)?,
+                        node_idx.and_then(|n| rcid(n, s)),
+                    );
+                    on_tgt!(s, cid, path, |t| s.delete_fact(t, sel));
                 }
                 UpdateIntent::Rename {
                     path,
                     node_idx,
                     new_key,
                 } => {
-                    let (cid, steps) = (rcid(*node_idx, s), as_edit_steps(path));
-                    s.rename(
-                        cid.map_or(EditTarget::Path(&steps), EditTarget::Node),
-                        new_key,
-                    )
-                    .map_err(me)?;
+                    let cid = rcid(*node_idx, s);
+                    on_tgt!(s, cid, path, |t| s.rename(t, new_key));
                 }
                 UpdateIntent::Drop { path, node_idx } => {
-                    let (cid, steps) = (rcid(*node_idx, s), as_edit_steps(path));
-                    s.delete(cid.map_or(EditTarget::Path(&steps), EditTarget::Node))
-                        .map_err(me)?;
+                    let cid = rcid(*node_idx, s);
+                    on_tgt!(s, cid, path, |t| s.delete(t));
                 }
                 UpdateIntent::Move {
                     container_path,
@@ -1921,17 +1793,16 @@ fn apply_validated_intents(
                     pos,
                     ..
                 } => {
-                    let (a, cid) = (
+                    let (a, cid, dp) = (
                         anc(*anchor_node_idx, anchor_path, s)?,
                         rcid(*target_node_idx, s),
+                        as_edit_steps(container_path),
                     );
-                    let (sp, dp) = (as_edit_steps(target_path), as_edit_steps(container_path));
-                    s.move_node(
-                        cid.map_or(EditTarget::Path(&sp), EditTarget::Node),
+                    on_tgt!(s, cid, target_path, |t| s.move_node(
+                        t,
                         EditTarget::Path(&dp),
-                        rel(*pos, a),
-                    )
-                    .map_err(me)?;
+                        rel(*pos, a)
+                    ));
                 }
                 UpdateIntent::Append {
                     container_path,
@@ -1950,16 +1821,12 @@ fn apply_validated_intents(
                     } else {
                         Position::First
                     };
-                    let (cid, steps) = (
-                        container_node_idx.and_then(|n| rcid(n, s)),
-                        as_edit_steps(container_path),
-                    );
-                    s.insert(
-                        cid.map_or(EditTarget::Path(&steps), EditTarget::Node),
+                    let cid = container_node_idx.and_then(|n| rcid(n, s));
+                    on_tgt!(s, cid, container_path, |t| s.insert(
+                        t,
                         pos,
-                        InsertSpec::Item(ValueSpec::from_scalar(value)),
-                    )
-                    .map_err(me)?;
+                        InsertSpec::Item(ValueSpec::from_scalar(value))
+                    ));
                 }
                 UpdateIntent::Insert {
                     container_path,
@@ -1970,8 +1837,10 @@ fn apply_validated_intents(
                     value,
                     ..
                 } => {
-                    let a = anc(*anchor_node_idx, anchor_path, s)?;
-                    let v = ValueSpec::from_scalar(value);
+                    let (a, v) = (
+                        anc(*anchor_node_idx, anchor_path, s)?,
+                        ValueSpec::from_scalar(value),
+                    );
                     let spec = match key {
                         Some(k) => InsertSpec::Member {
                             key: k.clone(),
@@ -1996,7 +1865,7 @@ fn apply_validated_intents(
 fn build_fact_selector(facet: &UpdateFacet) -> Result<FactSelector, QueryError> {
     match facet {
         UpdateFacet::Attr(name) => Ok(FactSelector::XmlAttr(name.clone())),
-        UpdateFacet::Fact(raw) => match canonical_fact(raw) {
+        UpdateFacet::Fact(raw) => match crate::engine::vm::canonical_fact_name(raw) {
             "comment" => Ok(FactSelector::HeadComment),
             "comment_inline" => Ok(FactSelector::InlineComment),
             "comment_foot" => Ok(FactSelector::FooterComment),
@@ -2029,7 +1898,7 @@ fn build_fact_edit(
             name: name.clone(),
             value: req_str("attribute value must be a string")?,
         })),
-        UpdateFacet::Fact(raw) => match canonical_fact(raw) {
+        UpdateFacet::Fact(raw) => match crate::engine::vm::canonical_fact_name(raw) {
             c @ ("name" | "namespace" | "content" | "pi" | "doctype" | "directives" | "merge") => {
                 err(alloc::format!("fact '@{c}' is read-only"))
             }
@@ -2083,16 +1952,6 @@ fn build_fact_edit(
 }
 
 #[cfg(feature = "cst")]
-fn canonical_fact(raw: &str) -> &str {
-    match raw.strip_prefix('@').unwrap_or(raw) {
-        "comment_head" | "head_comment" => "comment",
-        "inline_comment" => "comment_inline",
-        "foot_comment" | "footer_comment" => "comment_foot",
-        other => other,
-    }
-}
-
-#[cfg(feature = "cst")]
 fn as_edit_steps(p: &[UpdatePathStep]) -> Vec<EditStep<'_>> {
     p.iter()
         .map(|s| match s {
@@ -2126,15 +1985,31 @@ fn walk_mut<'a>(
     Some(cur)
 }
 
-fn remove_at(
+fn eval_intent_steps(
     root: &mut ScalarValue,
     parent: &[UpdatePathStep],
     step: &UpdatePathStep,
-) -> Result<(Option<alloc::boxed::Box<str>>, ScalarValue), String> {
-    match (
-        walk_mut(root, parent, false).ok_or_else(|| String::from("source container not found"))?,
-        step,
-    ) {
+    insert: Option<(RelPos, Option<Box<str>>, ScalarValue)>,
+) -> Result<(Option<Box<str>>, ScalarValue), String> {
+    let cont = walk_mut(root, parent, false).ok_or_else(|| String::from("container not found"))?;
+    if let Some((pos, key, value)) = insert {
+        let adj = |i: usize| i + usize::from(pos != RelPos::Before);
+        match (cont, step, key) {
+            (ScalarValue::List(xs), UpdatePathStep::Index(i), None) if *i < xs.len() => {
+                xs.insert(adj(*i), value)
+            }
+            (ScalarValue::Struct(es), UpdatePathStep::Key(ak), Some(k)) => {
+                let p = es
+                    .iter()
+                    .position(|(ek, _)| ek.as_ref() == ak.as_str())
+                    .ok_or_else(|| String::from("anchor key not found"))?;
+                es.insert(adj(p), (k, value));
+            }
+            _ => return Err(String::from("invalid insert/move target or anchor")),
+        }
+        return Ok((None, ScalarValue::Null));
+    }
+    match (cont, step) {
         (ScalarValue::List(xs), UpdatePathStep::Index(i)) if *i < xs.len() => {
             Ok((None, xs.remove(*i)))
         }
@@ -2150,57 +2025,23 @@ fn remove_at(
     }
 }
 
-fn insert_rel(
-    root: &mut ScalarValue,
-    container_path: &[UpdatePathStep],
-    anchor: &UpdatePathStep,
-    pos: RelPos,
-    key: Option<alloc::boxed::Box<str>>,
-    value: ScalarValue,
-) -> Result<(), String> {
-    let adj = |i: usize| i + usize::from(pos != RelPos::Before);
-    match (
-        walk_mut(root, container_path, false)
-            .ok_or_else(|| String::from("target container not found"))?,
-        anchor,
-        key,
-    ) {
-        (ScalarValue::List(xs), UpdatePathStep::Index(i), None) if *i < xs.len() => {
-            xs.insert(adj(*i), value)
-        }
-        (ScalarValue::Struct(es), UpdatePathStep::Key(ak), Some(k)) => {
-            let p = es
-                .iter()
-                .position(|(ek, _)| ek.as_ref() == ak.as_str())
-                .ok_or_else(|| String::from("anchor key not found"))?;
-            es.insert(adj(p), (k, value));
-        }
-        _ => return Err(String::from("invalid insert/move target or anchor")),
-    }
-    Ok(())
-}
-
-fn upsert_struct_field(
-    es: &mut Vec<(alloc::boxed::Box<str>, ScalarValue)>,
-    k: &str,
-    v: ScalarValue,
-) {
+fn upsert_struct_field(es: &mut Vec<(Box<str>, ScalarValue)>, k: &str, v: ScalarValue) {
     if let Some(p) = es.iter().position(|(ek, _)| ek.as_ref() == k) {
         es[p].1 = v;
     } else {
-        es.push((alloc::boxed::Box::from(k), v));
+        es.push((Box::from(k), v));
     }
 }
 
 fn apply_intent_in_memory(root: &mut ScalarValue, intent: &UpdateIntent) -> Result<(), String> {
     match intent {
         UpdateIntent::SetValue { path, value, .. } => {
-            let Some((last, parent_p)) = path.split_last() else {
+            let Some((last, par)) = path.split_last() else {
                 *root = value.clone();
                 return Ok(());
             };
             match (
-                walk_mut(root, parent_p, true)
+                walk_mut(root, par, true)
                     .ok_or_else(|| String::from("cannot traverse update path"))?,
                 last,
             ) {
@@ -2215,7 +2056,7 @@ fn apply_intent_in_memory(root: &mut ScalarValue, intent: &UpdateIntent) -> Resu
         }
         UpdateIntent::Drop { path, .. } => {
             if let Some((last, par)) = path.split_last() {
-                let _ = remove_at(root, par, last);
+                let _ = eval_intent_steps(root, par, last, None);
             }
         }
         UpdateIntent::Rename { path, new_key, .. } => {
@@ -2261,16 +2102,18 @@ fn apply_intent_in_memory(root: &mut ScalarValue, intent: &UpdateIntent) -> Resu
             value,
             ..
         } => {
-            let anchor = anchor_path
+            let a = anchor_path
                 .last()
                 .ok_or_else(|| String::from("insert anchor missing"))?;
-            insert_rel(
+            eval_intent_steps(
                 root,
                 container_path,
-                anchor,
-                *pos,
-                key.as_ref().map(|k| k.clone().into_boxed_str()),
-                value.clone(),
+                a,
+                Some((
+                    *pos,
+                    key.as_ref().map(|k| k.clone().into_boxed_str()),
+                    value.clone(),
+                )),
             )?;
         }
         UpdateIntent::Move {
@@ -2280,19 +2123,17 @@ fn apply_intent_in_memory(root: &mut ScalarValue, intent: &UpdateIntent) -> Resu
             pos,
             ..
         } => {
-            let (Some((t_last, t_par)), Some(a_last)) =
-                (target_path.split_last(), anchor_path.last())
-            else {
+            let (Some((tl, tp)), Some(al)) = (target_path.split_last(), anchor_path.last()) else {
                 return Err(String::from("invalid move path"));
             };
-            let (rk, rv) = remove_at(root, t_par, t_last)?;
-            let adj_a = match (t_par == container_path.as_slice(), t_last, a_last) {
+            let (rk, rv) = eval_intent_steps(root, tp, tl, None)?;
+            let adj_a = match (tp == container_path.as_slice(), tl, al) {
                 (true, UpdatePathStep::Index(ti), UpdatePathStep::Index(ai)) if ti < ai => {
                     UpdatePathStep::Index(ai - 1)
                 }
-                _ => a_last.clone(),
+                _ => al.clone(),
             };
-            insert_rel(root, container_path, &adj_a, *pos, rk, rv)?;
+            eval_intent_steps(root, container_path, &adj_a, Some((*pos, rk, rv)))?;
         }
         _ => {}
     }

@@ -1,36 +1,25 @@
 //! Compact 64-bit bytecode instruction set for the resumable fork-stack `JqVm`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{EvalDialect, WindowFrame};
 use crate::model::columnar::{LogicalType, ScalarValue};
 
-/// Total number of forward VM opcodes (`0..NUM_OPCODES`); backtrack opcodes occupy
-/// `NUM_OPCODES..2 * NUM_OPCODES`.
 pub(crate) const NUM_OPCODES: u8 = 63;
 
-/// Instruction flag on [`Op::AccStep`] requesting an immediate backtrack after updating the
-/// accumulator slot (used by `reduce`; unset for `foreach`).
+/// `Op::AccStep` flag: backtrack immediately after updating accumulator (`reduce`).
 pub const ACC_STEP_BACKTRACK: u8 = 1 << 0;
-
-/// Instruction flag marking an optional step (`?` suffix) on [`Op::Index`], [`Op::Slice`],
-/// [`Op::JqIter`], or [`Op::FactStep`].
+/// Optional step (`?`) flag on `Index`, `Slice`, `JqIter`, `FactStep`, `TryBegin`, `JumpIfAbsent`.
 pub const STEP_OPT: u8 = 1 << 0;
-
-/// Instruction flag on [`Op::FactStep`] indicating an attribute step (`.&attr`) rather than a
-/// semantic fact step (`.@fact`).
+/// `Op::FactStep` flag: attribute step (`.&attr`) rather than semantic fact (`.@fact`).
 pub const FACT_ATTR: u8 = 1 << 1;
-
-/// Instruction flag on [`Op::Embed`] indicating a second dynamic bindings argument is on the stack.
+/// `Op::Embed` flag: dynamic bindings argument is present on the stack.
 pub const EMBED_HAS_ARG2: u8 = 1 << 0;
-
-/// Instruction flag on [`Op::Throw`] indicating the error message is a static string in
-/// `key_consts[imm32]` instead of popping the top-of-stack error value.
+/// `Op::Throw` flag: static message in `key_consts[imm32]` instead of stack value.
 pub const THROW_STATIC: u8 = 1 << 0;
-
-/// Instruction flag on [`Op::Halt`] indicating a custom exit code (`flags & 0x7F`) was supplied
-/// or popped (`HALT_DYNAMIC`).
+/// `Op::Halt` flag: explicit exit code (`flags & 0x7F`) or dynamic value on stack.
 pub const HALT_WITH_VALUE: u8 = 1 << 0;
 
 macro_rules! define_jq_enum {
@@ -78,33 +67,20 @@ macro_rules! define_jq_enum {
 define_jq_enum! {
     /// Binary operator sub-code carried in [`Instr::flags`] for [`Op::BinOp`].
     pub enum JqBinOp {
-        /// Addition / concatenation / object merge (`+`).
-        Add = 0,
-        /// Subtraction / array difference (`-`).
-        Sub = 1,
-        /// Multiplication / string repetition / recursive object merge (`*`).
-        Mul = 2,
-        /// Division / string split (`/`).
-        Div = 3,
-        /// Modulo (`%`).
-        Mod = 4,
-        /// Equality (`==`, with `NaN != NaN`).
-        Eq = 5,
-        /// Inequality (`!=`, with `NaN != NaN` yielding `true`).
-        Ne = 6,
-        /// Less-than (`<`).
-        Lt = 7,
-        /// Less-than-or-equal (`<=`).
-        Le = 8,
-        /// Greater-than (`>`).
-        Gt = 9,
-        /// Greater-than-or-equal (`>=`).
-        Ge = 10,
-        /// Lossless fidelity equality (`same`: semantic + attached facts/attrs + member order).
-        Same = 11,
-        /// View provenance identity (`is`: same `(doc_id, node_idx)` view origin).
-        Is = 12,
-        /// Membership test (`in`: element present in array / key in object).
+        /// `+`
+        Add = 0, /// `-`
+        Sub = 1, /// `*`
+        Mul = 2, /// `/`
+        Div = 3, /// `%`
+        Mod = 4, /// `==`
+        Eq = 5, /// `!=`
+        Ne = 6, /// `<`
+        Lt = 7, /// `<=`
+        Le = 8, /// `>`
+        Gt = 9, /// `>=`
+        Ge = 10, /// `same` (fidelity equality)
+        Same = 11, /// `is` (view provenance identity)
+        Is = 12, /// `in` (membership)
         In = 13,
     }
 }
@@ -114,28 +90,17 @@ define_jq_enum! {
     /// `@sh`, `@base64`, `@base64d`, `@base32`, and `@base32d`.
     pub enum JqFormatKind {
         /// `@text`
-        Text = 0 => "text",
-        /// `@json`
-        Json = 1 => "json",
-        /// `@uri`
-        Uri = 2 => "uri",
-        /// `@urid`
-        Urid = 3 => "urid",
-        /// `@csv`
-        Csv = 4 => "csv",
-        /// `@tsv`
-        Tsv = 5 => "tsv",
-        /// `@html`
-        Html = 6 => "html",
-        /// `@sh`
-        Sh = 7 => "sh",
-        /// `@base64`
-        Base64 = 8 => "base64",
-        /// `@base64d`
-        Base64d = 9 => "base64d",
-        /// `@base32`
-        Base32 = 10 => "base32",
-        /// `@base32d`
+        Text = 0 => "text", /// `@json`
+        Json = 1 => "json", /// `@uri`
+        Uri = 2 => "uri", /// `@urid`
+        Urid = 3 => "urid", /// `@csv`
+        Csv = 4 => "csv", /// `@tsv`
+        Tsv = 5 => "tsv", /// `@html`
+        Html = 6 => "html", /// `@sh`
+        Sh = 7 => "sh", /// `@base64`
+        Base64 = 8 => "base64", /// `@base64d`
+        Base64d = 9 => "base64d", /// `@base32`
+        Base32 = 10 => "base32", /// `@base32d`
         Base32d = 11 => "base32d",
     }
 }
@@ -183,6 +148,7 @@ pub struct SqPatternSpec {
 }
 
 /// Compact typed structural pattern node (`~p{ ... }`) stored in [`SqSpecs::struct_pats`].
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum SqStructPat {
     Any,
@@ -193,6 +159,7 @@ pub(crate) enum SqStructPat {
     Object(Vec<(String, u32)>),
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub(crate) enum SqPrimType {
@@ -207,6 +174,7 @@ pub(crate) enum SqPrimType {
     DateTime,
 }
 
+#[allow(dead_code)]
 impl SqPrimType {
     #[inline]
     pub(crate) const fn name(self) -> &'static str {
@@ -217,6 +185,7 @@ impl SqPrimType {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqTypeSpec {
     Any,
@@ -224,18 +193,15 @@ pub(crate) enum SqTypeSpec {
     Named(String),
     List(u32),
     Map(u32),
-    /// `(fields: (name, optional, type_idx), open)`
     Object(Vec<(String, bool, u32)>, bool),
     Nullable(u32),
     Union(Vec<u32>),
 }
 
-/// `(desc, nulls_first)` sort direction entry.
 pub(crate) type SqSortDir = (bool, Option<bool>);
-
-/// `(key_names, active_key_index_sets)` group-by specification.
 pub(crate) type SqGroupSpec = (Vec<String>, Vec<Vec<usize>>);
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SqWindowSpec {
     pub(crate) func: String,
@@ -244,13 +210,13 @@ pub(crate) struct SqWindowSpec {
     pub(crate) frame: Option<WindowFrame>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SqFastMsgPart {
     Lit(String),
     Field(u8),
 }
 
-/// `(is_warn, cond_field, op, rhs, on_field, msg_parts)` fast-path `check` rule.
 pub(crate) type SqFastCheckRule = (
     bool,
     u8,
@@ -259,11 +225,10 @@ pub(crate) type SqFastCheckRule = (
     Option<u8>,
     Vec<SqFastMsgPart>,
 );
-
-/// `(fields, rules)` fast-path `check { for x in arr { assert/warn ... } }` specification.
 pub(crate) type SqFastCheckSpec = (Vec<String>, Vec<SqFastCheckRule>);
 
 /// Compact typed `sq` compiler metadata tables attached to [`JqProgram`].
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct SqSpecs {
     pub(crate) struct_pats: Vec<SqStructPat>,
@@ -274,23 +239,20 @@ pub(crate) struct SqSpecs {
     pub(crate) windows: Vec<SqWindowSpec>,
     pub(crate) groups: Vec<SqGroupSpec>,
     pub(crate) fast_checks: Vec<SqFastCheckSpec>,
-    pub(crate) static_root_sets: Option<Vec<(String, ScalarValue)>>,
 }
 
+#[allow(dead_code)]
 impl SqSpecs {
     #[inline]
-    pub(crate) const fn new() -> Self {
-        Self {
-            struct_pats: Vec::new(),
-            obj_pat_keys: Vec::new(),
-            types: Vec::new(),
-            shapes: Vec::new(),
-            sort_dirs: Vec::new(),
-            windows: Vec::new(),
-            groups: Vec::new(),
-            fast_checks: Vec::new(),
-            static_root_sets: None,
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.struct_pats.is_empty()
+            && self.obj_pat_keys.is_empty()
+            && self.types.is_empty()
+            && self.shapes.is_empty()
+            && self.sort_dirs.is_empty()
+            && self.windows.is_empty()
+            && self.groups.is_empty()
+            && self.fast_checks.is_empty()
     }
 }
 
@@ -351,163 +313,72 @@ impl JqExitCode {
 }
 
 /// Forward bytecode opcodes executed by the resumable fork-stack `JqVm`.
+#[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Op {
-    /// Pushes constant `consts[imm32]` onto the VM value stack.
     PushConst = 0,
-    /// Pushes the active row's input value onto the VM value stack.
     LoadInput = 1,
-    /// Indexes the top-of-stack object by key constant `key_consts[imm32]`.
     Field = 2,
-    /// 1:N generator (`.[]`) over top-of-stack array or object; pushes a backtrack `ForkFrame`
-    /// when multiple elements remain.
     Iter = 3,
-    /// Branch generator (`a, b`): pushes a backtrack frame targeting PC `imm32`, continues at
-    /// `pc + 1`.
     Comma = 4,
-    /// Pops `rhs`, `lhs` and pushes `lhs + rhs` under the program's [`EvalDialect`].
     Add = 5,
-    /// Pops `rhs`, `lhs` and pushes `lhs > rhs` under the program's [`EvalDialect`].
     Gt = 6,
-    /// Pops condition; backtracks when falsy, errors on non-bool under `Sql3vl`/`Sq`.
     Select = 7,
-    /// Pops `new_val`, `obj`; COW-sets field `key_consts[imm32]` on `obj` and pushes updated
-    /// `obj`.
     SetField = 8,
-    /// Duplicates the top-of-stack value (marking arena containers `SHARED`).
     Dup = 9,
-    /// Unconditional jump to instruction index `imm32`.
     Jump = 10,
-    /// Yields the top-of-stack value to the output batch; suspends mid-row when `BATCH_SIZE` is
-    /// reached.
     Ret = 11,
-    /// Pops initial value into accumulator slot `reg_a` (persists across `BACKTRACK`).
     AccInit = 12,
-    /// Pops updated value into accumulator slot `reg_a` (persists across `BACKTRACK`); backtracks
-    /// immediately when [`ACC_STEP_BACKTRACK`] is set in `flags`.
     AccStep = 13,
-    /// Pushes accumulator slot `reg_a` onto the value stack (marking arena containers `SHARED`).
     AccLoad = 14,
-    /// Begins recording traversed [`Op::Field`]/[`Op::Iter`] steps onto the fork-safe path tape.
     PathBegin = 15,
-    /// Pops the traversed value and matching path-tape mark, pushing an array of recorded path
-    /// steps onto the value stack.
     PathEnd = 16,
-    /// Pushes local slot `reg_a` from the active call frame onto the value stack.
     LoadLocal = 17,
-    /// Pops top-of-stack value into local slot `reg_a` of the active call frame.
     StoreLocal = 18,
-    /// Pops and discards the top-of-stack value.
     Pop = 19,
-    /// Swaps the top two values on the stack.
     Swap = 20,
-    /// Copies the value `reg_a` slots below the stack top onto the top (`0` == `Dup`).
     Pick = 21,
-    /// Pushes an exact arbitrary-precision integer parsed from decimal string `key_consts[imm32]`.
     PushBigInt = 22,
-    /// Immediately backtracks (`empty`).
     Empty = 23,
-    /// Pops condition; jumps to `imm32` if falsy (`false` or `null` in jq).
     JumpIfFalse = 24,
-    /// Pops condition; jumps to `imm32` if truthy.
     JumpIfTrue = 25,
-    /// Arms a `try`/`catch` handler at PC `imm32` (`flags & STEP_OPT` marks optional `?` error
-    /// suppression with no catch output).
     TryBegin = 26,
-    /// Disarms the innermost armed `TryBegin` frame (`DisarmedTry` semantics: re-arms on normal
-    /// backtrack into the `try` body, stays disarmed during downstream error unwind).
     TryEnd = 27,
-    /// Pushes a `label $l` frame storing a unique label id in local `reg_a` and jumping to `imm32`
-    /// (or backtracking) when `break $l` triggers.
     Label = 28,
-    /// Unwinds forks past `Try` frames to the active `Label` whose id is in local `reg_a` (or
-    /// `imm32` lexical hops up).
     Break = 29,
-    /// Raises a catchable jq error from the top-of-stack value (or `key_consts[imm32]` when
-    /// [`THROW_STATIC`] is set).
     Throw = 30,
-    /// Terminates execution immediately (`halt` / `halt_error(n)`), uncatchable by `try/catch`.
     Halt = 31,
-    /// Pops `rhs`, `lhs` and evaluates [`JqBinOp`] encoded in `flags`.
     BinOp = 32,
-    /// Pops top-of-stack value and pushes unary negation (`-x`).
     Neg = 33,
-    /// Pops top-of-stack value and pushes boolean negation (`not`).
     Not = 34,
-    /// Pops `key`, `container` and indexes `container[key]` (records path step; `flags & STEP_OPT`
-    /// suppresses type errors).
     Index = 35,
-    /// Pops `end`, `start`, `container` and slices `container[start:end]` (records slice path step;
-    /// `flags & STEP_OPT` suppresses type errors).
     Slice = 36,
-    /// Strict jq `.[]` / `.[]?` container iterator (errors on non-iterable unless `flags & STEP_OPT`
-    /// is set).
     JqIter = 37,
-    /// Evaluates a semantic fact step `.@fact` (or attribute `.&attr` when [`FACT_ATTR`] is set)
-    /// named by `key_consts[imm32]` (or dynamic key when `imm32 == u32::MAX`).
     FactStep = 38,
-    /// Asserts that `PathBegin` is not active (or marks a non-path value inside `path(...)`).
     CheckPath = 39,
-    /// Pops `val`, `path_arr`, `target` and pushes `setpath(path_arr; val)`.
     SetPath = 40,
-    /// Pops `paths_arr`, `target` and pushes `delpaths(paths_arr)`.
     DelPaths = 41,
-    /// Pops `path_arr`, `target` and pushes `getpath(path_arr)`.
     GetPath = 42,
-    /// Pops `elem` and appends it to the array stored in accumulator slot `reg_a`, then backtracks.
     ArrayPush = 43,
-    /// Pushes a fresh empty object `{}` onto the value stack.
     ObjInit = 44,
-    /// Pops `val`, `key`, `obj` and COW-inserts `(key, val)` into `obj`, pushing the updated `obj`.
     ObjInsert = 45,
-    /// Pushes global variable `globals[imm32]` (`$ENV`, `$DOCINDEX`, `--arg`, etc.).
     LoadGlobal = 46,
-    /// Pushes local slot `reg_a` from `imm32` lexical environment frames up.
     LoadUpLocal = 47,
-    /// Pushes a closure argument referencing `funcs[imm32]` captured in the current env (or
-    /// `reg_a` hops up when `flags == 1` to forward a parameter closure).
     MakeClosure = 48,
-    /// Calls `funcs[imm32]` with `reg_a` closure arguments from the closure-arg stack (`flags` =
-    /// lexical hops to the defining environment).
     CallDef = 49,
-    /// Tail-calls `funcs[imm32]` with `reg_a` closure arguments (reusing the current call frame).
     TailCallDef = 50,
-    /// Invokes closure parameter `reg_a` located `imm32` lexical environment hops up.
     CallClosure = 51,
-    /// Returns from the active function call frame to its saved return PC and environment.
     FuncRet = 52,
-    /// Invokes native jq builtin `key_consts[imm32]` (or numeric builtin id `imm32`) with `reg_a`
-    /// evaluated arguments popped from the stack (top = last arg, below args = input `.`).
     CallBuiltin = 53,
-    /// Formats top-of-stack value using [`JqFormatKind`] `imm32`.
     Format = 54,
-    /// Evaluates embedded query `embeds[imm32]` against top-of-stack input (and optional arg2
-    /// bindings when [`EMBED_HAS_ARG2`] is set).
     Embed = 55,
-    /// Pushes a first-class value closure (`ValueTag::Closure`) capturing `funcs[imm32]` and
-    /// the active lexical environment onto the value stack.
     MakeValClosure = 56,
-    /// Pops `reg_a` value arguments and a callee `ValueTag::Closure`, binds arguments into
-    /// `locals[0..reg_a]` of a fresh activation parented at the closure's captured env, and jumps.
     CallValClosure = 57,
-    /// Pops `reg_a` `(name_key, val)` pairs and a base value, attaching an immutable fact/attr
-    /// overlay onto the base value (skipping `absent` entries; `flags` bitmask marks attributes).
     WithFacts = 58,
-    /// Pops top-of-stack value; jumps to `imm32` if `ValueTag::Absent` (or pushes back when
-    /// `flags & STEP_OPT != 0`, used by `??` and `yield` skip).
     JumpIfAbsent = 59,
-    /// Pops `reg_a` values and the base input beneath them, constructing an object whose static
-    /// keys live contiguously at `key_consts[imm32..imm32 + reg_a]` (`flags & 1 != 0` guarantees
-    /// all keys are distinct and skips deduplication).
     MakeObject = 60,
-    /// Pathless recursive lens update (`|=`) sub-operation encoded in `flags` (`0` = enter field,
-    /// `1` = enter int index, `2` = enter iter, `3` = arm leaf, `4` = commit leaf, `5` = empty
-    /// leaf, `6` = exit lens frame).
     ModifyLens = 61,
-    /// Fused `select(.field)` (`flags == 0xFF`) or `select(.field <cmp> consts[reg_a])`
-    /// (`flags` = `JqBinOp` comparison discriminant, `imm32` = `key_consts` index). Peeks top-of-stack
-    /// and backtracks immediately when falsy without pushing/popping intermediate stack values.
     SelectField = 62,
 }
 
@@ -571,7 +442,233 @@ impl Instr {
             imm32,
         }
     }
+
+    /// Constructs an [`Op::CallBuiltin`] instruction dispatched by compact `u16` builtin ID.
+    #[inline]
+    #[must_use]
+    pub const fn call_builtin_id(arity: u16, id: u16) -> Self {
+        Self {
+            op: Op::CallBuiltin,
+            flags: Op::BUILTIN_BY_ID,
+            reg_a: arity,
+            imm32: id as u32,
+        }
+    }
 }
+
+macro_rules! define_builtin_ids {
+    (
+        $enum_name:ident, $id_fn:ident, $name_fn:ident, $names_const:ident;
+        $($const_name:ident => $str_name:literal),* $(,)?
+    ) => {
+        #[repr(u16)]
+        #[allow(non_camel_case_types)]
+        enum $enum_name { $($const_name,)* }
+
+        impl Op {
+            const $names_const: &'static [&'static str] = &[$($str_name),*];
+            $(#[allow(missing_docs)] pub const $const_name: u16 = $enum_name::$const_name as u16;)*
+
+            /// Resolves a builtin name to its compact `u16` dispatch ID.
+            #[inline]
+            #[must_use]
+            pub fn $id_fn(name: &str) -> Option<u16> {
+                match name {
+                    $($str_name => Some(Self::$const_name),)*
+                    _ => None,
+                }
+            }
+
+            /// Returns the canonical name for a compact `u16` builtin ID.
+            #[inline]
+            #[must_use]
+            pub const fn $name_fn(id: u16) -> Option<&'static str> {
+                let idx = id as usize;
+                if idx < Self::$names_const.len() {
+                    Some(Self::$names_const[idx])
+                } else {
+                    None
+                }
+            }
+        }
+    };
+}
+
+impl Op {
+    /// Flag on [`Op::CallBuiltin`] indicating `imm32` holds a compact `u16` builtin ID rather
+    /// than a `key_consts` string index.
+    pub const BUILTIN_BY_ID: u8 = 1 << 0;
+
+    /// Returns `true` when jq builtin `id` preserves input provenance inside `path(...)`.
+    #[inline]
+    #[must_use]
+    pub const fn jq_builtin_preserves_path(id: u16) -> bool {
+        matches!(
+            id,
+            Self::JQ_BI_ARRAYS
+                | Self::JQ_BI_BOOLEANS
+                | Self::JQ_BI_ITERABLES
+                | Self::JQ_BI_NULLS
+                | Self::JQ_BI_NUMBERS
+                | Self::JQ_BI_OBJECTS
+                | Self::JQ_BI_SCALARS
+                | Self::JQ_BI_STRINGS
+                | Self::JQ_BI_VALUES
+                | Self::JQ_BI_DEBUG
+                | Self::JQ_BI_STDERR
+        )
+    }
+}
+
+#[rustfmt::skip]
+define_builtin_ids!(
+    JqBiId, jq_builtin_id, jq_builtin_name, JQ_BI_NAMES;
+    // Generator / special VM builtins
+    JQ_BI_INPUT => "input", JQ_BI_INPUTS => "inputs", JQ_BI_RANGE => "range",
+    // Type predicates (path-preserving)
+    JQ_BI_NULLS => "nulls", JQ_BI_BOOLEANS => "booleans", JQ_BI_NUMBERS => "numbers",
+    JQ_BI_STRINGS => "strings", JQ_BI_ARRAYS => "arrays", JQ_BI_OBJECTS => "objects",
+    JQ_BI_ITERABLES => "iterables", JQ_BI_SCALARS => "scalars", JQ_BI_VALUES => "values",
+    // Core jq builtins
+    JQ_BI_TYPE => "type", JQ_BI_LENGTH => "length", JQ_BI_UTF8BYTELENGTH => "utf8bytelength",
+    JQ_BI_KEYS => "keys", JQ_BI_KEYS_UNSORTED => "keys_unsorted", JQ_BI_HAS => "has",
+    JQ_BI_CONTAINS => "contains", JQ_BI_ADD => "add", JQ_BI_SORT => "sort",
+    JQ_BI_SORT_BY_IMPL => "_sort_by_impl", JQ_BI_SORT_FIELD => "_sort_field",
+    JQ_BI_UNIQUE => "unique", JQ_BI_UNIQUE_BY_IMPL => "_unique_by_impl",
+    JQ_BI_GROUP_BY_IMPL => "_group_by_impl", JQ_BI_GROUP_FIELD => "_group_field",
+    JQ_BI_UNIQUE_FIELD => "_unique_field", JQ_BI_MIN => "min", JQ_BI_MAX => "max",
+    JQ_BI_MIN_BY_IMPL => "_min_by_impl", JQ_BI_MAX_BY_IMPL => "_max_by_impl",
+    JQ_BI_MINMAX_FIELD => "_minmax_field", JQ_BI_MAP_FIELD_ADD => "_map_field_add",
+    JQ_BI_REDUCE_FIELD_OP => "_reduce_field_op", JQ_BI_FLATTEN_IMPL => "_flatten",
+    JQ_BI_BSEARCH => "bsearch", JQ_BI_TOSTRING => "tostring", JQ_BI_TOJSON => "tojson",
+    JQ_BI_FROMJSON => "fromjson", JQ_BI_TONUMBER => "tonumber", JQ_BI_EXPLODE => "explode",
+    JQ_BI_IMPLODE => "implode", JQ_BI_STARTSWITH => "startswith", JQ_BI_ENDSWITH => "endswith",
+    JQ_BI_SPLIT => "split", JQ_BI_STRINDICES => "_strindices",
+    JQ_BI_ASCII_DOWNCASE => "ascii_downcase", JQ_BI_ASCII_UPCASE => "ascii_upcase",
+    JQ_BI_TRIM => "trim", JQ_BI_LTRIM => "ltrim", JQ_BI_RTRIM => "rtrim",
+    JQ_BI_FORMAT => "format", JQ_BI_NAN => "nan", JQ_BI_INFINITE => "infinite",
+    JQ_BI_ISNAN => "isnan", JQ_BI_ISINFINITE => "isinfinite", JQ_BI_ISNORMAL => "isnormal",
+    JQ_BI_HAVE_DECNUM => "have_decnum", JQ_BI_HAVE_LITERAL_NUMBERS => "have_literal_numbers",
+    JQ_BI_NOW => "now", JQ_BI_GMTIME => "gmtime", JQ_BI_LOCALTIME => "localtime",
+    JQ_BI_MKTIME => "mktime", JQ_BI_STRFTIME => "strftime", JQ_BI_STRFLOCALTIME => "strflocaltime",
+    JQ_BI_STRPTIME => "strptime", JQ_BI_FROMRFC3339 => "fromrfc3339", JQ_BI_TORFC3339 => "torfc3339",
+    JQ_BI_UUID_V4 => "uuid_v4", JQ_BI_UUID_V7 => "uuid_v7", JQ_BI_DEBUG => "debug",
+    JQ_BI_STDERR => "stderr", JQ_BI_BUILTINS => "builtins", JQ_BI_MODULEMETA => "modulemeta",
+    JQ_BI_GET_SEARCH_LIST => "get_search_list", JQ_BI_GET_PROG_ORIGIN => "get_prog_origin",
+    JQ_BI_GET_JQ_ORIGIN => "get_jq_origin", JQ_BI_INPUT_FILENAME => "input_filename",
+    JQ_BI_INPUT_LINE_NUMBER => "input_line_number", JQ_BI_HEX_ENCODE => "hex_encode",
+    JQ_BI_BASE64URL_ENCODE => "base64url_encode", JQ_BI_MD5 => "md5", JQ_BI_SHA256 => "sha256",
+    JQ_BI_HEX_DECODE => "hex_decode", JQ_BI_BASE64URL_DECODE => "base64url_decode",
+    JQ_BI_MATCH_IMPL => "_match_impl",
+    // Math 0-arg
+    JQ_BI_ACOS => "acos", JQ_BI_ACOSH => "acosh", JQ_BI_ASIN => "asin", JQ_BI_ASINH => "asinh",
+    JQ_BI_ATAN => "atan", JQ_BI_ATANH => "atanh", JQ_BI_CBRT => "cbrt", JQ_BI_CEIL => "ceil",
+    JQ_BI_COS => "cos", JQ_BI_COSH => "cosh", JQ_BI_ERF => "erf", JQ_BI_ERFC => "erfc",
+    JQ_BI_EXP => "exp", JQ_BI_EXP10 => "exp10", JQ_BI_EXP2 => "exp2", JQ_BI_EXPM1 => "expm1",
+    JQ_BI_FABS => "fabs", JQ_BI_FLOOR => "floor", JQ_BI_GAMMA => "gamma", JQ_BI_LGAMMA => "lgamma",
+    JQ_BI_J0 => "j0", JQ_BI_J1 => "j1", JQ_BI_LOG => "log", JQ_BI_LOG10 => "log10",
+    JQ_BI_LOG1P => "log1p", JQ_BI_LOG2 => "log2", JQ_BI_LOGB => "logb",
+    JQ_BI_NEARBYINT => "nearbyint", JQ_BI_RINT => "rint", JQ_BI_ROUND => "round",
+    JQ_BI_SIGNIFICAND => "significand", JQ_BI_SIN => "sin", JQ_BI_SINH => "sinh",
+    JQ_BI_SQRT => "sqrt", JQ_BI_TAN => "tan", JQ_BI_TANH => "tanh", JQ_BI_TGAMMA => "tgamma",
+    JQ_BI_TRUNC => "trunc", JQ_BI_Y0 => "y0", JQ_BI_Y1 => "y1", JQ_BI_FREXP => "frexp",
+    JQ_BI_MODF => "modf", JQ_BI_LGAMMA_R => "lgamma_r",
+    // Math 2-arg & 3-arg
+    JQ_BI_ATAN2 => "atan2", JQ_BI_COPYSIGN => "copysign", JQ_BI_DREM => "drem",
+    JQ_BI_REMAINDER => "remainder", JQ_BI_FDIM => "fdim", JQ_BI_FMAX => "fmax",
+    JQ_BI_FMIN => "fmin", JQ_BI_FMOD => "fmod", JQ_BI_HYPOT => "hypot", JQ_BI_JN => "jn",
+    JQ_BI_LDEXP => "ldexp", JQ_BI_SCALBLN => "scalbln", JQ_BI_NEXTAFTER => "nextafter",
+    JQ_BI_NEXTTOWARD => "nexttoward", JQ_BI_POW => "pow", JQ_BI_YN => "yn",
+    JQ_BI_SCALB => "scalb", JQ_BI_FMA => "fma",
+);
+
+#[rustfmt::skip]
+define_builtin_ids!(
+    SqBiId, sq_builtin_id, sq_builtin_name, SQ_BI_NAMES;
+    // Internal compiler helpers
+    SQ_BI_FSTR => "__sq_fstr", SQ_BI_OBJ_SPREAD => "__sq_obj_spread",
+    SQ_BI_ITER_ARR => "__sq_iter_arr", SQ_BI_CAN_FAST_ITER => "__sq_can_fast_iter",
+    SQ_BI_PACK => "__sq_pack", SQ_BI_INPUTS => "__sq_inputs", SQ_BI_PAT_LIT => "__sq_pat_lit",
+    SQ_BI_MATCH_PAT => "__sq_match_pat", SQ_BI_PAT_ARR => "__sq_pat_arr",
+    SQ_BI_PAT_OBJ => "__sq_pat_obj", SQ_BI_MATCH_FAIL => "__sq_match_fail",
+    SQ_BI_LET_FAIL => "__sq_let_fail", SQ_BI_VALIDATE_TYPE => "__sq_validate_type",
+    SQ_BI_SORT_BY_KEYS => "__sq_sort_by_keys", SQ_BI_GROUP_BY_KEYS => "__sq_group_by_keys",
+    SQ_BI_EVAL_WINDOW => "__sq_eval_window", SQ_BI_CHECK_TREE_FOR => "__sq_check_tree_for",
+    SQ_BI_FINDING => "__sq_finding", SQ_BI_EMIT_INTENT => "__sq_emit_intent",
+    SQ_BI_BEGIN_DOC_UPDATE => "__sq_begin_doc_update",
+    SQ_BI_FINISH_DOC_UPDATE => "__sq_finish_doc_update",
+    SQ_BI_TREE_NODE_IDX => "__sq_tree_node_idx",
+    // Aggregates, sketches, sequences, wrangling & statistics (contiguous range COUNT..=SUMMARY)
+    SQ_BI_COUNT => "count", SQ_BI_COUNT_DISTINCT => "count_distinct",
+    SQ_BI_APPROX_COUNT_DISTINCT => "approx_count_distinct",
+    SQ_BI_APPROX_MEDIAN => "approx_median", SQ_BI_APPROX_QUANTILE => "approx_quantile",
+    SQ_BI_APPROX_QUANTILE_REL => "approx_quantile_rel", SQ_BI_SUM => "sum", SQ_BI_MIN => "min",
+    SQ_BI_MAX => "max", SQ_BI_FIRST => "first", SQ_BI_LAST => "last", SQ_BI_COLLECT => "collect",
+    SQ_BI_ANY => "any", SQ_BI_ALL => "all", SQ_BI_DISTINCT => "distinct", SQ_BI_DEDUP => "dedup",
+    SQ_BI_SORT => "sort", SQ_BI_REVERSE => "reverse", SQ_BI_FLATTEN => "flatten",
+    SQ_BI_CHUNK => "chunk", SQ_BI_WINDOWS => "windows", SQ_BI_ZIP => "zip", SQ_BI_UNION => "union",
+    SQ_BI_INTERSECT => "intersect", SQ_BI_EXCEPT => "except", SQ_BI_FROM_MEMBERS => "from_members",
+    SQ_BI_FILL_FORWARD => "fill_forward", SQ_BI_FILL_BACKWARD => "fill_backward",
+    SQ_BI_UNSPARSIFY => "unsparsify", SQ_BI_UNNEST => "unnest", SQ_BI_PIVOT => "pivot",
+    SQ_BI_MELT => "melt", SQ_BI_AVG => "avg", SQ_BI_MEAN => "mean", SQ_BI_MEDIAN => "median",
+    SQ_BI_VARIANCE => "variance", SQ_BI_STDDEV => "stddev",
+    SQ_BI_SAMPLE_VARIANCE => "sample_variance", SQ_BI_SAMPLE_STDDEV => "sample_stddev",
+    SQ_BI_IQR => "iqr", SQ_BI_MAD => "mad", SQ_BI_PERCENTILE => "percentile", SQ_BI_EWMA => "ewma",
+    SQ_BI_COV => "cov", SQ_BI_CORR => "corr", SQ_BI_LINREG => "linreg",
+    SQ_BI_MINMAX_SCALE => "minmax_scale", SQ_BI_CUMSUM => "cumsum", SQ_BI_CUMMIN => "cummin",
+    SQ_BI_CUMMAX => "cummax", SQ_BI_DELTAS => "deltas", SQ_BI_ZSCORE => "zscore",
+    SQ_BI_FRACTIONS => "fractions", SQ_BI_PCT_CHANGE => "pct_change",
+    SQ_BI_MOVING_AVG => "moving_avg", SQ_BI_HISTOGRAM => "histogram", SQ_BI_SUMMARY => "summary",
+    // Scalar, object & string
+    SQ_BI_PRESENT => "present", SQ_BI_TYPE => "type", SQ_BI_IS_EMPTY => "is_empty",
+    SQ_BI_NULLIF => "nullif", SQ_BI_KEYS => "keys", SQ_BI_VALUES => "values",
+    SQ_BI_MEMBERS => "members", SQ_BI_HAS => "has", SQ_BI_DEEP_MERGE => "deep_merge",
+    SQ_BI_MERGE_PATCH => "merge_patch", SQ_BI_PRUNE => "prune", SQ_BI_PRUNE_NULLS => "prune_nulls",
+    SQ_BI_LOWER => "lower", SQ_BI_UPPER => "upper", SQ_BI_CLEAN_WHITESPACE => "clean_whitespace",
+    SQ_BI_TO_SNAKE => "to_snake", SQ_BI_TO_CAMEL => "to_camel", SQ_BI_TO_KEBAB => "to_kebab",
+    SQ_BI_TO_PASCAL => "to_pascal", SQ_BI_PAD_LEFT => "pad_left", SQ_BI_PAD_RIGHT => "pad_right",
+    SQ_BI_TRIM => "trim", SQ_BI_LTRIM => "ltrim", SQ_BI_RTRIM => "rtrim", SQ_BI_SPLIT => "split",
+    SQ_BI_STR_JOIN => "str_join", SQ_BI_REPLACE => "replace", SQ_BI_STARTS_WITH => "starts_with",
+    SQ_BI_ENDS_WITH => "ends_with", SQ_BI_CONTAINS => "contains", SQ_BI_SUBSTR => "substr",
+    SQ_BI_BYTE_LENGTH => "byte_length", SQ_BI_CODEPOINT_LENGTH => "codepoint_length",
+    SQ_BI_GRAPHEME_LENGTH => "grapheme_length",
+    // Math & casts & time (contiguous casts range TO_STRING..=DATE_PART)
+    SQ_BI_ABS => "abs", SQ_BI_FLOOR => "floor", SQ_BI_CEIL => "ceil", SQ_BI_TRUNC => "trunc",
+    SQ_BI_SQRT => "sqrt", SQ_BI_SIN => "sin", SQ_BI_COS => "cos", SQ_BI_TAN => "tan",
+    SQ_BI_EXP => "exp", SQ_BI_LOG => "log", SQ_BI_LOG2 => "log2", SQ_BI_LOG10 => "log10",
+    SQ_BI_CLAMP => "clamp", SQ_BI_ROUND => "round", SQ_BI_POW => "pow",
+    SQ_BI_TO_STRING => "to_string", SQ_BI_TRY_STRING => "try_string", SQ_BI_TO_INT => "to_int",
+    SQ_BI_TRY_INT => "try_int", SQ_BI_TO_FLOAT => "to_float", SQ_BI_TRY_FLOAT => "try_float",
+    SQ_BI_TO_NUMBER => "to_number", SQ_BI_TRY_NUMBER => "try_number", SQ_BI_TO_BOOL => "to_bool",
+    SQ_BI_TRY_BOOL => "try_bool", SQ_BI_TO_DATE => "to_date", SQ_BI_TRY_DATE => "try_date",
+    SQ_BI_TO_DATETIME => "to_datetime", SQ_BI_TRY_DATETIME => "try_datetime",
+    SQ_BI_DATE_PART => "date_part",
+    // std/encode, std/crypto, std/net (contiguous extra range BASE32_ENCODE..=IP_IN_CIDR)
+    SQ_BI_HEX_ENCODE => "hex_encode", SQ_BI_BASE64_ENCODE => "base64_encode",
+    SQ_BI_BASE64URL_ENCODE => "base64url_encode", SQ_BI_HEX_DECODE => "hex_decode",
+    SQ_BI_BASE64_DECODE => "base64_decode", SQ_BI_BASE64URL_DECODE => "base64url_decode",
+    SQ_BI_URI_ENCODE => "uri_encode", SQ_BI_URL_ENCODE => "url_encode",
+    SQ_BI_URI_DECODE => "uri_decode", SQ_BI_URL_DECODE => "url_decode",
+    SQ_BI_HTML_ESCAPE => "html_escape", SQ_BI_MD5 => "md5", SQ_BI_SHA256 => "sha256",
+    SQ_BI_BASE32_ENCODE => "base32_encode", SQ_BI_BASE58_ENCODE => "base58_encode",
+    SQ_BI_SHA1 => "sha1", SQ_BI_SHA512 => "sha512", SQ_BI_BASE32_DECODE => "base32_decode",
+    SQ_BI_BASE58_DECODE => "base58_decode", SQ_BI_HMAC_SHA256 => "hmac_sha256",
+    SQ_BI_HMAC_SHA512 => "hmac_sha512", SQ_BI_CRC32 => "crc32", SQ_BI_FNV1A64 => "fnv1a64",
+    SQ_BI_UUID_V7 => "uuid_v7", SQ_BI_PARSE_URL => "parse_url",
+    SQ_BI_PARSE_QUERY => "parse_query", SQ_BI_PARSE_QUERY_STRING => "parse_query_string",
+    SQ_BI_PARSE_QS => "parse_qs", SQ_BI_PARSE_LOGFMT => "parse_logfmt",
+    SQ_BI_IP_VALID => "ip_valid", SQ_BI_IP_CANONICAL => "ip_canonical",
+    SQ_BI_IP_CLASS => "ip_class", SQ_BI_IP_IN_CIDR => "ip_in_cidr",
+    // Regex, glob, PEG & search
+    SQ_BI_MATCHES => "matches", SQ_BI_REGEX_MATCH => "regex_match",
+    SQ_BI_REGEX_CAPTURE => "regex_capture", SQ_BI_REGEX_REPLACE => "regex_replace",
+    SQ_BI_REGEX_REPLACE_ALL => "regex_replace_all", SQ_BI_PARSE => "parse",
+    SQ_BI_TRY_PARSE => "try_parse", SQ_BI_SEARCH => "search",
+    // Facts & provenance
+    SQ_BI_FACT => "fact", SQ_BI_ATTR => "attr", SQ_BI_FACTS => "facts",
+    SQ_BI_COPY_FACTS => "copy_facts", SQ_BI_LOC => "loc", SQ_BI_RAW => "raw",
+    SQ_BI_TEXT => "text", SQ_BI_SOURCE_FORMAT => "source_format",
+);
 
 /// Compiled bytecode program executed by `engine::vm::VectorVmOperator` and the jq evaluator.
 #[derive(Debug, Clone, PartialEq)]
@@ -600,7 +697,7 @@ pub struct JqProgram {
     pub embeds: Vec<JqEmbedSpec>,
     /// Compiled `sq` pattern/grammar specifications indexed by `ValueTag::Pattern`.
     pub patterns: Vec<SqPatternSpec>,
-    pub(crate) sq_specs: SqSpecs,
+    pub(crate) sq_specs: Option<Box<SqSpecs>>,
     /// Module metadata entries `(module_name, json_metadata)` for `modulemeta`.
     pub module_meta: Vec<(String, String)>,
     /// Number of top-level local slots used by entry code.
@@ -631,7 +728,7 @@ impl JqProgram {
             global_inits: Vec::new(),
             embeds: Vec::new(),
             patterns: Vec::new(),
-            sq_specs: SqSpecs::new(),
+            sq_specs: None,
             module_meta: Vec::new(),
             entry_locals: 0,
             entry_accs: 0,
@@ -654,240 +751,68 @@ impl JqProgram {
         self.passthrough_cols = cols;
         self
     }
+
+    /// Returns borrowed `sq` compiler metadata when present.
+    #[inline]
+    pub(crate) fn sq_specs(&self) -> Option<&SqSpecs> {
+        self.sq_specs.as_deref()
+    }
+
+    /// Resolves the canonical builtin name for an [`Op::CallBuiltin`] instruction, supporting both
+    /// compact `u16` ID encoding and legacy `key_consts` string indices.
+    #[inline]
+    #[must_use]
+    pub fn builtin_name(&self, ins: Instr) -> Option<&str> {
+        if ins.op != Op::CallBuiltin {
+            return None;
+        }
+        if (ins.flags & Op::BUILTIN_BY_ID) != 0 {
+            let id = ins.imm32 as u16;
+            if self.dialect == EvalDialect::Sq {
+                Op::sq_builtin_name(id)
+            } else {
+                Op::jq_builtin_name(id)
+            }
+        } else {
+            self.key_consts.get(ins.imm32 as usize).map(String::as_str)
+        }
+    }
 }
 
 /// Canonical list of `"name/arity"` jq builtins exposed by `builtins/0`.
+#[rustfmt::skip]
 pub const JQ_BUILTIN_NAMES: &[&str] = &[
-    "not/0",
-    "IN/1",
-    "IN/2",
-    "INDEX/1",
-    "INDEX/2",
-    "JOIN/2",
-    "JOIN/3",
-    "JOIN/4",
-    "abs/0",
-    "acos/0",
-    "acosh/0",
-    "add/0",
-    "add/1",
-    "all/0",
-    "all/1",
-    "all/2",
-    "any/0",
-    "any/1",
-    "any/2",
-    "arrays/0",
-    "ascii_downcase/0",
-    "ascii_upcase/0",
-    "asin/0",
-    "asinh/0",
-    "atan/0",
-    "atan2/2",
-    "atanh/0",
-    "base64url_decode/0",
-    "base64url_encode/0",
-    "booleans/0",
-    "bsearch/1",
-    "builtins/0",
-    "capture/1",
-    "capture/2",
-    "cbrt/0",
-    "ceil/0",
-    "combinations/0",
-    "combinations/1",
-    "contains/1",
-    "copysign/2",
-    "cos/0",
-    "cosh/0",
-    "debug/0",
-    "debug/1",
-    "del/1",
-    "delpaths/1",
-    "drem/2",
-    "empty/0",
-    "endswith/1",
-    "env/0",
-    "erf/0",
-    "erfc/0",
-    "error/0",
-    "error/1",
-    "exp/0",
-    "exp10/0",
-    "exp2/0",
-    "explode/0",
-    "expm1/0",
-    "fabs/0",
-    "fdim/2",
-    "finites/0",
-    "first/0",
-    "first/1",
-    "flatten/0",
-    "flatten/1",
-    "floor/0",
-    "fma/3",
-    "fmax/2",
-    "fmin/2",
-    "fmod/2",
-    "format/1",
-    "frexp/0",
-    "from_entries/0",
-    "fromdate/0",
-    "fromdateiso8601/0",
-    "fromjson/0",
-    "fromstream/1",
-    "gamma/0",
-    "get_jq_origin/0",
-    "get_prog_origin/0",
-    "get_search_list/0",
-    "getpath/1",
-    "gmtime/0",
-    "group_by/1",
-    "gsub/2",
-    "gsub/3",
-    "halt/0",
-    "halt_error/0",
-    "halt_error/1",
-    "has/1",
-    "have_decnum/0",
-    "have_literal_numbers/0",
-    "hex_decode/0",
-    "hex_encode/0",
-    "hypot/2",
-    "implode/0",
-    "in/1",
-    "index/1",
-    "indices/1",
-    "infinite/0",
-    "input/0",
-    "input_filename/0",
-    "input_line_number/0",
-    "inputs/0",
-    "inside/1",
-    "isempty/1",
-    "isfinite/0",
-    "isinfinite/0",
-    "isnan/0",
-    "isnormal/0",
-    "iterables/0",
-    "j0/0",
-    "j1/0",
-    "jn/2",
-    "join/1",
-    "keys/0",
-    "keys_unsorted/0",
-    "last/0",
-    "last/1",
-    "ldexp/2",
-    "length/0",
-    "lgamma/0",
-    "lgamma_r/0",
-    "limit/2",
-    "localtime/0",
-    "log/0",
-    "log10/0",
-    "log1p/0",
-    "log2/0",
-    "logb/0",
-    "ltrim/0",
-    "ltrimstr/1",
-    "map/1",
-    "map_values/1",
-    "match/1",
-    "match/2",
-    "max/0",
-    "max_by/1",
-    "md5/0",
-    "min/0",
-    "min_by/1",
-    "mktime/0",
-    "modf/0",
-    "modulemeta/0",
-    "nan/0",
-    "nearbyint/0",
-    "nextafter/2",
-    "nexttoward/2",
-    "normals/0",
-    "now/0",
-    "nth/1",
-    "nth/2",
-    "nulls/0",
-    "numbers/0",
-    "objects/0",
-    "path/1",
-    "paths/0",
-    "paths/1",
-    "pick/1",
-    "pow/2",
-    "range/1",
-    "range/2",
-    "range/3",
-    "recurse/0",
-    "recurse/1",
-    "recurse/2",
-    "remainder/2",
-    "repeat/1",
-    "reverse/0",
-    "rindex/1",
-    "rint/0",
-    "round/0",
-    "rtrim/0",
-    "rtrimstr/1",
-    "scalars/0",
-    "scalb/2",
-    "scalbln/2",
-    "scan/1",
-    "scan/2",
-    "select/1",
-    "setpath/2",
-    "sha256/0",
-    "significand/0",
-    "sin/0",
-    "sinh/0",
-    "skip/2",
-    "sort/0",
-    "sort_by/1",
-    "split/1",
-    "split/2",
-    "splits/1",
-    "splits/2",
-    "sqrt/0",
-    "startswith/1",
-    "stderr/0",
-    "strflocaltime/1",
-    "strftime/1",
-    "strings/0",
-    "strptime/1",
-    "sub/2",
-    "sub/3",
-    "tan/0",
-    "tanh/0",
-    "test/1",
-    "test/2",
-    "tgamma/0",
-    "to_entries/0",
-    "toboolean/0",
-    "todate/0",
-    "todateiso8601/0",
-    "tojson/0",
-    "tonumber/0",
-    "tostream/0",
-    "tostring/0",
-    "transpose/0",
-    "trim/0",
-    "trimstr/1",
-    "trunc/0",
-    "truncate_stream/1",
-    "type/0",
-    "unique/0",
-    "unique_by/1",
-    "until/2",
-    "utf8bytelength/0",
-    "values/0",
-    "walk/1",
-    "while/2",
-    "with_entries/1",
-    "y0/0",
-    "y1/0",
-    "yn/2",
+    "not/0", "IN/1", "IN/2", "INDEX/1", "INDEX/2", "JOIN/2", "JOIN/3", "JOIN/4", "abs/0",
+    "acos/0", "acosh/0", "add/0", "add/1", "all/0", "all/1", "all/2", "any/0", "any/1", "any/2",
+    "arrays/0", "ascii_downcase/0", "ascii_upcase/0", "asin/0", "asinh/0", "atan/0", "atan2/2",
+    "atanh/0", "base64url_decode/0", "base64url_encode/0", "booleans/0", "bsearch/1",
+    "builtins/0", "capture/1", "capture/2", "cbrt/0", "ceil/0", "combinations/0",
+    "combinations/1", "contains/1", "copysign/2", "cos/0", "cosh/0", "debug/0", "debug/1",
+    "del/1", "delpaths/1", "drem/2", "empty/0", "endswith/1", "env/0", "erf/0", "erfc/0",
+    "error/0", "error/1", "exp/0", "exp10/0", "exp2/0", "explode/0", "expm1/0", "fabs/0",
+    "fdim/2", "finites/0", "first/0", "first/1", "flatten/0", "flatten/1", "floor/0", "fma/3",
+    "fmax/2", "fmin/2", "fmod/2", "format/1", "frexp/0", "from_entries/0", "fromdate/0",
+    "fromdateiso8601/0", "fromjson/0", "fromstream/1", "gamma/0", "get_jq_origin/0",
+    "get_prog_origin/0", "get_search_list/0", "getpath/1", "gmtime/0", "group_by/1", "gsub/2",
+    "gsub/3", "halt/0", "halt_error/0", "halt_error/1", "has/1", "have_decnum/0",
+    "have_literal_numbers/0", "hex_decode/0", "hex_encode/0", "hypot/2", "implode/0", "in/1",
+    "index/1", "indices/1", "infinite/0", "input/0", "input_filename/0", "input_line_number/0",
+    "inputs/0", "inside/1", "isempty/1", "isfinite/0", "isinfinite/0", "isnan/0", "isnormal/0",
+    "iterables/0", "j0/0", "j1/0", "jn/2", "join/1", "keys/0", "keys_unsorted/0", "last/0",
+    "last/1", "ldexp/2", "length/0", "lgamma/0", "lgamma_r/0", "limit/2", "localtime/0", "log/0",
+    "log10/0", "log1p/0", "log2/0", "logb/0", "ltrim/0", "ltrimstr/1", "map/1", "map_values/1",
+    "match/1", "match/2", "max/0", "max_by/1", "md5/0", "min/0", "min_by/1", "mktime/0", "modf/0",
+    "modulemeta/0", "nan/0", "nearbyint/0", "nextafter/2", "nexttoward/2", "normals/0", "now/0",
+    "nth/1", "nth/2", "nulls/0", "numbers/0", "objects/0", "path/1", "paths/0", "paths/1",
+    "pick/1", "pow/2", "range/1", "range/2", "range/3", "recurse/0", "recurse/1", "recurse/2",
+    "remainder/2", "repeat/1", "reverse/0", "rindex/1", "rint/0", "round/0", "rtrim/0",
+    "rtrimstr/1", "scalars/0", "scalb/2", "scalbln/2", "scan/1", "scan/2", "select/1",
+    "setpath/2", "sha256/0", "significand/0", "sin/0", "sinh/0", "skip/2", "sort/0", "sort_by/1",
+    "split/1", "split/2", "splits/1", "splits/2", "sqrt/0", "startswith/1", "stderr/0",
+    "strflocaltime/1", "strftime/1", "strings/0", "strptime/1", "sub/2", "sub/3", "tan/0",
+    "tanh/0", "test/1", "test/2", "tgamma/0", "to_entries/0", "toboolean/0", "todate/0",
+    "todateiso8601/0", "tojson/0", "tonumber/0", "tostream/0", "tostring/0", "transpose/0",
+    "trim/0", "trimstr/1", "trunc/0", "truncate_stream/1", "type/0", "unique/0", "unique_by/1",
+    "until/2", "utf8bytelength/0", "values/0", "walk/1", "while/2", "with_entries/1", "y0/0",
+    "y1/0", "yn/2",
 ];

@@ -8,7 +8,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64_STD;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
-use crate::engine::stdlib::{html_escape_str, url_decode_bytes, url_encode_bytes};
+use crate::engine::stdlib::{
+    base32_decode_str, base32_encode_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
+};
 use crate::ir::JqFormatKind as F;
 
 use super::super::exec::unbox_primitive;
@@ -132,7 +134,7 @@ pub(crate) fn eval_jq_format(
             let enc = if matches!(fmt, F::Base64) {
                 B64_STD.encode(&raw)
             } else {
-                base32_encode(&raw)
+                base32_encode_bytes(&raw)
             };
             if enc.len() > str_lim {
                 return Err(String::from("format output exceeds memory limit"));
@@ -158,7 +160,11 @@ pub(crate) fn eval_jq_format(
             let s = store
                 .str_ref(&val)
                 .ok_or_else(|| err_val(val, store, "cannot be base32-decoded"))?;
-            let dec = base32_decode(s)
+            let valid_pad = s.len().is_multiple_of(8)
+                && matches!(s.len() - s.trim_end_matches('=').len(), 0 | 1 | 3 | 4 | 6);
+            let dec = valid_pad
+                .then(|| base32_decode_str(s).ok())
+                .flatten()
                 .ok_or_else(|| alloc::format!("string (\"{s}\") is not valid base32 data"))?;
             core::str::from_utf8(&dec)
                 .map_err(|_| String::from("decoded base32 is not valid UTF-8"))?;
@@ -242,63 +248,6 @@ fn format_sh_scalar(e: VH, store: &VmStore<'_>, out: &mut String) -> Result<(), 
         _ => return Err(err_val(e, store, "can not be escaped for shell")),
     }
     Ok(())
-}
-
-fn base32_encode(data: &[u8]) -> String {
-    const ALPH: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
-    for ch in data.chunks(5) {
-        let mut buf = [0u8; 5];
-        buf[..ch.len()].copy_from_slice(ch);
-        let n = buf.iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
-        let count = [0, 2, 4, 5, 7, 8][ch.len()];
-        for k in 0..8 {
-            out.push(if k < count {
-                ALPH[((n >> (35 - k * 5)) & 0x1F) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
-
-fn base32_decode(s: &str) -> Option<Vec<u8>> {
-    let b = s.as_bytes();
-    if !b.len().is_multiple_of(8) {
-        return None;
-    }
-    let mut out = Vec::with_capacity((b.len() / 8) * 5);
-    for ch in b.chunks_exact(8) {
-        let (mut acc, mut pad) = (0u64, 0usize);
-        for &c in ch {
-            acc <<= 5;
-            if c == b'=' {
-                pad += 1;
-            } else if pad > 0 {
-                return None;
-            } else {
-                acc |= u64::from(match c {
-                    b'A'..=b'Z' => c - b'A',
-                    b'a'..=b'z' => c - b'a',
-                    b'2'..=b'7' => c - b'2' + 26,
-                    _ => return None,
-                });
-            }
-        }
-        let nbytes = match pad {
-            0 => 5,
-            1 => 4,
-            3 => 3,
-            4 => 2,
-            6 => 1,
-            _ => return None,
-        };
-        for k in 0..nbytes {
-            out.push(((acc >> (32 - k * 8)) & 0xFF) as u8);
-        }
-    }
-    Some(out)
 }
 
 fn jq_utf8_lossy(bytes: &[u8]) -> String {

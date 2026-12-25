@@ -32,9 +32,9 @@ use stury::host::{
     ThreadPoolExecutor,
 };
 use stury::ir::{
-    AggOp, AggregateSpec, BinaryOp, CmpMode, DynamicFilterPushdown, Expr, FrameBound, FrameExclude,
-    FrameInterval, FrameKind, JoinKind, JoinSpec, NullTreatment, SortKey, WindowFrame, WindowOp,
-    WindowSpec,
+    AggOp, AggregateSpec, BinaryOp, CmpMode, ColId, DynamicFilterPushdown, ExprArena, FrameBound,
+    FrameExclude, FrameInterval, FrameKind, JoinKind, JoinSpec, NullTreatment, SortKey,
+    WindowFrame, WindowOp, WindowSpec,
 };
 use stury::model::columnar::{
     BATCH_SIZE, ColumnData, ColumnVector, DynamicFilter, DynamicFilterConfig, DynamicFilterSlot,
@@ -439,12 +439,10 @@ fn multi_key_mark_join_3vl_with_partial_nulls_and_residual_predicate() {
     let s2 = [LogicalType::Int64, LogicalType::Int64];
     let l2 = make_i64_pair_batch(&[(Some(1), 50), (Some(1), 150)]);
     let r2 = make_i64_pair_batch(&[(Some(1), 100)]);
-    let res_spec =
-        JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_expr(Expr::Binary {
-            op: BinaryOp::Lt,
-            lhs: Box::new(Expr::Col(1)),
-            rhs: Box::new(Expr::Col(3)),
-        });
+    let mut ra = ExprArena::new();
+    let (rc1, rc3) = (ra.col(ColId(1)), ra.col(ColId(3)));
+    let rid = ra.binary(BinaryOp::Lt, rc1, rc3);
+    let res_spec = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_arena(ra, rid);
     let (res_out, _) = hash_join_batches(
         &[l2],
         &s2,
@@ -2084,12 +2082,10 @@ fn mark_join_3vl_null_eq_wide_keys_residual_grace_and_sort_merge() {
     let schema1 = [LogicalType::Int64, LogicalType::Int64];
     let lb_res = make_i64_pair_batch(&[(None, 10), (None, 30)]);
     let rb_res = make_i64_pair_batch(&[(Some(1), 20)]);
-    let res_expr = Expr::Binary {
-        op: BinaryOp::Gt,
-        lhs: Box::new(Expr::Col(1)),
-        rhs: Box::new(Expr::Col(3)),
-    };
-    let spec_res = JoinSpec::new(JoinKind::Mark, vec![0], vec![0]).with_residual_expr(res_expr);
+    let mut ra = ExprArena::new();
+    let (rc1, rc3) = (ra.col(ColId(1)), ra.col(ColId(3)));
+    let rid = ra.binary(BinaryOp::Gt, rc1, rc3);
+    let spec_res = JoinSpec::new(JoinKind::Mark, vec![0], vec![0]).with_residual_arena(ra, rid);
     let (out_r, _) = hash_join_batches(
         &[lb_res],
         &schema1,
@@ -2493,12 +2489,10 @@ fn join_large_batch_exceeding_batch_size_preserves_all_rows() {
     let single_probe = make_i64_pair_batch(&[(Some(1), 5000)]);
     let many_build: Vec<(Option<i64>, i64)> = (0..n as i64).map(|i| (Some(1), i)).collect();
     let rb_many = make_i64_pair_batch(&many_build);
-    let res_expr = Expr::Binary {
-        op: BinaryOp::Gt,
-        lhs: Box::new(Expr::Col(1)),
-        rhs: Box::new(Expr::Col(3)),
-    };
-    let spec_res = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_expr(res_expr);
+    let mut ra = ExprArena::new();
+    let (rc1, rc3) = (ra.col(ColId(1)), ra.col(ColId(3)));
+    let rid = ra.binary(BinaryOp::Gt, rc1, rc3);
+    let spec_res = JoinSpec::new(JoinKind::Inner, vec![0], vec![0]).with_residual_arena(ra, rid);
     let (out_res, _) = hash_join_batches(
         &[single_probe],
         &schema,

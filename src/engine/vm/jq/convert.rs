@@ -193,23 +193,3 @@ pub fn handle_to_scalar_checked(
         }
     }
 }
-
-/// Strict RFC 8259 JSON parser converting UTF-8 JSON bytes into a [`ValueHandle`].
-/// When `src` borrows from `store`'s active chunk, attaches the parsed [`crate::model::TreeTape`]
-/// zero-copy using the store's warm `MemberGaps` without eagerly promoting containers.
-pub fn parse_json_strict_to_handle(
-    src: &[u8],
-    store: &mut VmStore<'_>,
-) -> Result<ValueHandle, String> {
-    #[cfg(feature = "fmt-json")]
-    {
-        store.parse_json_persistent_tape(src)
-    }
-    #[cfg(not(feature = "fmt-json"))]
-    {
-        let _ = (src, store);
-        Err(String::from(
-            "JSON parsing requires the `fmt-json` crate feature",
-        ))
-    }
-}

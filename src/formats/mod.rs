@@ -11,6 +11,8 @@ pub mod cbor;
 pub mod csv;
 /// Non-draining multi-format binary, compression, archive, and text stream sniffer.
 pub mod detect;
+/// Single `match FormatId` gateway for tree/table readers, validators, CST drivers, and writers.
+pub mod dispatch;
 /// Dotenv (`.env`) lossless Concrete Syntax Tree (CST) parser, tape projector, edit driver, and
 /// streaming writer.
 #[cfg(feature = "fmt-dotenv")]
@@ -56,98 +58,6 @@ pub mod xml;
 #[cfg(feature = "fmt-yaml")]
 pub mod yaml;
 
-use alloc::boxed::Box;
-
-use crate::model::format::{CapFlags, FormatId};
-use crate::model::write::{FormatWriter, WriteError, WriteOptions};
-
 #[cfg(feature = "__columnar")]
-use crate::model::write::FormatBatchWriter;
-
-/// Constructs a streaming [`FormatWriter`] for `fmt`, validating `opts` against `fmt.caps()`.
-pub fn make_tree_writer(
-    fmt: FormatId,
-    opts: WriteOptions,
-) -> Result<Box<dyn FormatWriter>, WriteError> {
-    let caps = fmt.caps();
-    if !caps.flags.contains(CapFlags::WRITE_TREE) {
-        return Err(WriteError::BadOption(
-            "tree output writer is not implemented for this format",
-        ));
-    }
-    if opts.tab && !caps.flags.contains(CapFlags::WRITE_PRETTY) {
-        return Err(WriteError::BadOption(
-            "--tab is not supported for this output format",
-        ));
-    }
-    match fmt {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464 => {
-            Ok(Box::new(json::write::JsonWriter::new(fmt, opts)?))
-        }
-        #[cfg(feature = "fmt-toml")]
-        FormatId::Toml => Ok(Box::new(toml::write::TomlWriter::new(opts)?)),
-        #[cfg(feature = "fmt-hcl")]
-        FormatId::Hcl => Ok(Box::new(hcl::write::HclWriter::new(opts)?)),
-        #[cfg(feature = "fmt-yaml")]
-        FormatId::Yaml => Ok(Box::new(yaml::write::YamlWriter::new(opts)?)),
-        #[cfg(feature = "fmt-xml")]
-        FormatId::Xml => Ok(Box::new(xml::write::XmlWriter::new(opts)?)),
-        #[cfg(feature = "fmt-html")]
-        FormatId::Html => Ok(Box::new(html::write::HtmlWriter::new(opts)?)),
-        #[cfg(feature = "fmt-ini")]
-        FormatId::Ini => Ok(Box::new(ini::write::IniWriter::new(opts)?)),
-        #[cfg(feature = "fmt-dotenv")]
-        FormatId::Dotenv => Ok(Box::new(dotenv::write::DotenvWriter::new(opts)?)),
-        #[cfg(feature = "fmt-properties")]
-        FormatId::Properties => Ok(Box::new(properties::write::PropertiesWriter::new(opts)?)),
-        #[cfg(feature = "fmt-lua")]
-        FormatId::Lua => Ok(Box::new(lua::write::LuaWriter::new(opts)?)),
-        #[cfg(feature = "fmt-cbor")]
-        FormatId::Cbor => Ok(Box::new(cbor::CborWriter::from_write_options(opts)?)),
-        #[cfg(feature = "fmt-msgpack")]
-        FormatId::MsgPack => Ok(Box::new(msgpack::MsgPackWriter::from_write_options(opts)?)),
-        _ => Err(WriteError::BadOption(
-            "tree output writer feature is not enabled for this format",
-        )),
-    }
-}
-
-/// Constructs a streaming columnar [`FormatBatchWriter`] for `fmt`, validating `opts` against
-/// `fmt.caps()`.
-#[cfg(feature = "__columnar")]
-pub fn make_batch_writer(
-    fmt: FormatId,
-    opts: WriteOptions,
-) -> Result<Box<dyn FormatBatchWriter>, WriteError> {
-    let caps = fmt.caps();
-    if !caps.flags.contains(CapFlags::WRITE_BATCH) {
-        return Err(WriteError::BadOption(
-            "batch output writer is not implemented for this format",
-        ));
-    }
-    if opts.tab && !caps.flags.contains(CapFlags::WRITE_PRETTY) {
-        return Err(WriteError::BadOption(
-            "--tab is not supported for this output format",
-        ));
-    }
-    match fmt {
-        #[cfg(feature = "fmt-json")]
-        FormatId::Json | FormatId::Ndjson | FormatId::Rfc7464 => {
-            Ok(Box::new(json::write::JsonBatchWriter::new(fmt, opts)?))
-        }
-        #[cfg(feature = "fmt-csv")]
-        FormatId::Csv | FormatId::Tsv => Ok(Box::new(csv::write::CsvBatchWriter::new(fmt, opts)?)),
-        #[cfg(feature = "fmt-yaml")]
-        FormatId::Yaml => Ok(Box::new(yaml::write::YamlBatchWriter::new(opts)?)),
-        #[cfg(feature = "fmt-xml")]
-        FormatId::Xml => Ok(Box::new(xml::write::XmlBatchWriter::new(opts)?)),
-        #[cfg(feature = "fmt-parquet")]
-        FormatId::Parquet => Ok(Box::new(parquet::write::ParquetBatchWriter::new(opts)?)),
-        #[cfg(feature = "fmt-arrow")]
-        FormatId::ArrowIpc => Ok(Box::new(arrow::ArrowBatchWriter::from_write_options(opts)?)),
-        _ => Err(WriteError::BadOption(
-            "batch output writer feature is not enabled for this format",
-        )),
-    }
-}
+pub use dispatch::make_batch_writer;
+pub use dispatch::make_tree_writer;

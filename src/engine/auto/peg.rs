@@ -120,22 +120,17 @@ impl Default for PegLimits {
 }
 impl PegLimits {
     const fn resolved(self) -> Self {
+        const fn nz(v: usize, d: usize) -> usize {
+            if v == 0 { d } else { v }
+        }
         Self {
             max_steps: if self.max_steps == 0 {
                 DEFAULT_MAX_STEPS
             } else {
                 self.max_steps
             },
-            max_depth: if self.max_depth == 0 {
-                DEFAULT_MAX_DEPTH
-            } else {
-                self.max_depth
-            },
-            max_captures: if self.max_captures == 0 {
-                DEFAULT_MAX_CAPTURES
-            } else {
-                self.max_captures
-            },
+            max_depth: nz(self.max_depth, DEFAULT_MAX_DEPTH),
+            max_captures: nz(self.max_captures, DEFAULT_MAX_CAPTURES),
         }
     }
 }
@@ -218,17 +213,18 @@ impl fmt::Display for PegError {
         match self {
             Self::Regex(e) => fmt::Display::fmt(e, f),
             Self::NoMatch(fail) => fmt::Display::fmt(fail, f),
-            Self::LimitExceeded(st) => {
-                let reason = match st {
+            Self::LimitExceeded(st) => write!(
+                f,
+                "PEG resource limit exceeded ({})",
+                match st {
                     PegStatus::StepsLimit => "step budget",
                     PegStatus::DepthLimit => "call-stack depth",
                     PegStatus::CapturesLimit => "capture limit",
                     PegStatus::NoMatch => "no match",
                     PegStatus::InvalidRule => "unknown rule",
                     PegStatus::Ok => "ok",
-                };
-                write!(f, "PEG resource limit exceeded ({reason})")
-            }
+                }
+            ),
             Self::InvalidRule => f.write_str("unknown PEG rule"),
             Self::Tape(m) => write!(f, "PEG tape error: {m}"),
         }
@@ -437,44 +433,35 @@ struct ShuftiLut {
     range: Option<(u8, u8)>,
 }
 
-/// Internal accelerated VM instruction stream (1:1 PC-aligned with [`PegProgram::insts`]).
 #[derive(Debug, Clone, Copy)]
 enum ExecInstr {
-    /// Original bytecode instruction executed as-is.
     Raw(PegInstr),
-    /// SIMD Shufti ASCII span (`class_idx`, `min_count`).
     ShuftiSpan(u32, u8),
-    /// Negated 1-byte ASCII span (`b0`, `min_count`, `class_idx`) via `memchr`.
-    SkipToByte1(u8, u8, u32),
-    /// Negated 2-byte ASCII span (`b0`, `b1`, `min_count`, `class_idx`) via `memchr2`.
-    SkipToByte2(u8, u8, u8, u32),
-    /// Negated 3-byte ASCII span (`b0`, `b1`, `b2`, `min_count`, `class_idx`) via `memchr3`.
-    SkipToByte3(u8, u8, u8, u8, u32),
-    /// Peephole-fused `(!b0 .)*` loop jumping straight to `next_pc`.
-    SkipLoop1(u8, u32),
-    /// Peephole-fused `(![b0 b1] .)*` loop jumping straight to `next_pc`.
-    SkipLoop2(u8, u8, u32),
-    /// Peephole-fused `(![b0 b1 b2] .)*` loop jumping straight to `next_pc`.
-    SkipLoop3(u8, u8, u8, u32),
+    SkipToBytes(u8, [u8; 3], u8, u32),
+    SkipLoop(u8, [u8; 3], u32),
 }
 
 const MAX_LINEAR_FIELDS: usize = 32;
 
-/// Fused straight-line instruction for deterministic flat record grammars (`fill_lines_batch`).
 #[derive(Debug, Clone, Copy)]
 enum LinearOp {
     Char(u8),
     Literal(u32, u32),
     ShuftiSpan(u32, u8),
-    Skip1(u8, u8, u32),
-    Skip2(u8, u8, u8, u32),
-    Skip3(u8, u8, u8, u8, u32),
+    Skip(u8, [u8; 3], u8, u32),
     OpenCap,
     CloseCap(u16, CoerceKind),
     CapShufti(u16, CoerceKind, u32, u8),
-    CapSkip1(u16, CoerceKind, u8, u8, u32),
-    CapSkip2(u16, CoerceKind, u8, u8, u8, u32),
-    CapSkip3(u16, CoerceKind, u8, u8, u8, u8, u32),
+    CapSkip(u16, CoerceKind, u8, [u8; 3], u8, u32),
+}
+
+#[inline(always)]
+fn memchr_small(n: u8, bs: [u8; 3], hay: &[u8]) -> Option<usize> {
+    match n {
+        1 => memchr::memchr(bs[0], hay),
+        2 => memchr::memchr2(bs[0], bs[1], hay),
+        _ => memchr::memchr3(bs[0], bs[1], bs[2], hay),
+    }
 }
 
 /// Precompiled straight-line record plan bypassing VM stack/capture-slot overhead in batch scans.
@@ -587,25 +574,33 @@ impl<'src> TapeOut<'src> {
             Err(PegError::Tape("sink aborted"))
         }
     }
+    fn push(
+        &mut self,
+        out: (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+        sp: (u32, u32),
+    ) -> Result<(), PegError> {
+        self.check(out)?;
+        self.spans.push(sp);
+        Ok(())
+    }
     fn open(&mut self, pos: u32, hi: u32, nk: NodeKind) -> Result<(), PegError> {
         let o = self
             .sink
             .on_open(self.r, u64::from(pos), nk, NodeRole::Value);
-        self.check(o)?;
-        self.spans.push((pos, hi));
-        Ok(())
+        self.push(o, (pos, hi))
     }
     fn close(&mut self, pos: u32, nk: NodeKind) -> Result<(), PegError> {
         let o = self.sink.on_close(self.r, u64::from(pos), nk);
         self.check(o)
     }
+    fn bytes_node(&mut self, b: &[u8], role: NodeRole, sp: (u32, u32)) -> Result<(), PegError> {
+        let o = self
+            .sink
+            .on_scalar_bytes(self.r, b, NodeKind::String, role, ascii_flag(b));
+        self.push(o, sp)
+    }
     fn key(&mut self, kb: &[u8], sp: (u32, u32)) -> Result<(), PegError> {
-        let o =
-            self.sink
-                .on_scalar_bytes(self.r, kb, NodeKind::String, NodeRole::Key, ascii_flag(kb));
-        self.check(o)?;
-        self.spans.push(sp);
-        Ok(())
+        self.bytes_node(kb, NodeRole::Key, sp)
     }
     fn emit_typed(
         &mut self,
@@ -617,17 +612,21 @@ impl<'src> TapeOut<'src> {
         let o = self
             .sink
             .on_typed_scalar(self.r, payload, meta, nk, NodeRole::Value, 0);
-        self.check(o)?;
-        self.spans.push(sp);
-        Ok(())
+        self.push(o, sp)
     }
     fn emit_span(&mut self, lo: u32, hi: u32, nk: NodeKind, flags: u16) -> Result<(), PegError> {
         let o = self
             .sink
             .on_scalar(self.r, u64::from(lo), hi - lo, nk, NodeRole::Value, flags);
-        self.check(o)?;
-        self.spans.push((lo, hi));
-        Ok(())
+        self.push(o, (lo, hi))
+    }
+    fn emit_bool(&mut self, b: bool, sp: (u32, u32)) -> Result<(), PegError> {
+        self.emit_span(
+            sp.0,
+            sp.1,
+            if b { NodeKind::True } else { NodeKind::False },
+            0,
+        )
     }
     fn coerced(
         &mut self,
@@ -636,42 +635,30 @@ impl<'src> TapeOut<'src> {
         hi: u32,
         c: CoerceKind,
     ) -> Result<(), PegError> {
-        let sl = &inp[lo as usize..hi as usize];
+        let (sl, sp) = (&inp[lo as usize..hi as usize], (lo, hi));
         match c {
-            CoerceKind::Int => self.emit_typed(
-                parse_i64_fast(sl).unwrap_or(0) as u64,
-                0,
-                NodeKind::Int,
-                (lo, hi),
-            ),
+            CoerceKind::Int => {
+                self.emit_typed(parse_i64_fast(sl).unwrap_or(0) as u64, 0, NodeKind::Int, sp)
+            }
             CoerceKind::Float => self.emit_typed(
                 parse_f64_fast(sl).unwrap_or(0.0).to_bits(),
                 0,
                 NodeKind::Float,
-                (lo, hi),
+                sp,
             ),
             CoerceKind::Date => self.emit_typed(
                 i64::from(parse_date32_ymd(sl).unwrap_or(0)) as u64,
                 0,
                 NodeKind::Date32,
-                (lo, hi),
+                sp,
             ),
             CoerceKind::Timestamp => self.emit_typed(
                 parse_timestamp64_iso8601(sl, TimeUnit::Microsecond, false).unwrap_or(0) as u64,
                 u32::from(TimeUnit::Microsecond as u8) << 16,
                 NodeKind::Timestamp64,
-                (lo, hi),
+                sp,
             ),
-            CoerceKind::Bool => self.emit_span(
-                lo,
-                hi,
-                if parse_bool_word(sl).unwrap_or(false) {
-                    NodeKind::True
-                } else {
-                    NodeKind::False
-                },
-                0,
-            ),
+            CoerceKind::Bool => self.emit_bool(parse_bool_word(sl).unwrap_or(false), sp),
             CoerceKind::Null => self.emit_span(lo, hi, NodeKind::Null, 0),
             CoerceKind::None | CoerceKind::Str => {
                 self.emit_span(lo, hi, NodeKind::String, ascii_flag(sl))
@@ -679,28 +666,12 @@ impl<'src> TapeOut<'src> {
         }
     }
     fn const_val(&mut self, cv: &ConstVal, pos: u32) -> Result<(), PegError> {
+        let sp = (pos, pos);
         match cv {
-            ConstVal::Int(n) => self.emit_typed(*n as u64, 0, NodeKind::Int, (pos, pos)),
-            ConstVal::Float(f) => self.emit_typed(f.to_bits(), 0, NodeKind::Float, (pos, pos)),
-            ConstVal::Str(s) => {
-                let b = s.as_bytes();
-                let o = self.sink.on_scalar_bytes(
-                    self.r,
-                    b,
-                    NodeKind::String,
-                    NodeRole::Value,
-                    ascii_flag(b),
-                );
-                self.check(o)?;
-                self.spans.push((pos, pos));
-                Ok(())
-            }
-            ConstVal::Bool(b) => self.emit_span(
-                pos,
-                pos,
-                if *b { NodeKind::True } else { NodeKind::False },
-                0,
-            ),
+            ConstVal::Int(n) => self.emit_typed(*n as u64, 0, NodeKind::Int, sp),
+            ConstVal::Float(f) => self.emit_typed(f.to_bits(), 0, NodeKind::Float, sp),
+            ConstVal::Str(s) => self.bytes_node(s.as_bytes(), NodeRole::Value, sp),
+            ConstVal::Bool(b) => self.emit_bool(*b, sp),
             ConstVal::Null => self.emit_span(pos, pos, NodeKind::Null, 0),
         }
     }
@@ -789,6 +760,19 @@ impl PegEngine {
         sc: &mut PegScratch,
     ) -> Result<PegTapeResult<'src>, PegError> {
         let m = self.parse(input, partial, lim, sc)?;
+        self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
+    }
+    /// Executes a specific grammar rule (by name) on `input` and flushes captures into a
+    /// zero-copy [`TreeTape`] with `loc()` spans.
+    pub fn parse_to_tape_with_rule<'src>(
+        &self,
+        input: &'src [u8],
+        rule: &str,
+        partial: bool,
+        lim: &PegLimits,
+        sc: &mut PegScratch,
+    ) -> Result<PegTapeResult<'src>, PegError> {
+        let m = self.parse_with_rule(input, rule, partial, lim, sc)?;
         self.caps_to_tape(input, m.end_pos, &sc.caps, &sc.cap_ends)
     }
     /// Parses newline-delimited records in `input` directly into typed columnar [`VectorBatch`]es.
@@ -1120,8 +1104,8 @@ impl PegEngine {
                         fail = true;
                     }
                 }
-                ExecInstr::SkipToByte1(b0, m, c) => {
-                    let rel = memchr::memchr(b0, &inp[pos..]);
+                ExecInstr::SkipToBytes(n, bs, m, c) => {
+                    let rel = memchr_small(n, bs, &inp[pos..]);
                     if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
                         (pos, pc) = (next, pc + 1);
                     } else {
@@ -1131,41 +1115,8 @@ impl PegEngine {
                         fail = true;
                     }
                 }
-                ExecInstr::SkipToByte2(b0, b1, m, c) => {
-                    let rel = memchr::memchr2(b0, b1, &inp[pos..]);
-                    if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
-                        (pos, pc) = (next, pc + 1);
-                    } else {
-                        tr.fail_at(sup, pos, rule, || {
-                            self.program.classes[c as usize].raw.clone()
-                        });
-                        fail = true;
-                    }
-                }
-                ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
-                    let rel = memchr::memchr3(b0, b1, b2, &inp[pos..]);
-                    if let Some(next) = self.scan_skip_bytes(rel, inp, pos, m, c) {
-                        (pos, pc) = (next, pc + 1);
-                    } else {
-                        tr.fail_at(sup, pos, rule, || {
-                            self.program.classes[c as usize].raw.clone()
-                        });
-                        fail = true;
-                    }
-                }
-                ExecInstr::SkipLoop1(b0, next_pc) => {
-                    let rel = memchr::memchr(b0, &inp[pos..]);
-                    pos = Self::scan_skip_loop(rel, inp, pos);
-                    pc = next_pc;
-                }
-                ExecInstr::SkipLoop2(b0, b1, next_pc) => {
-                    let rel = memchr::memchr2(b0, b1, &inp[pos..]);
-                    pos = Self::scan_skip_loop(rel, inp, pos);
-                    pc = next_pc;
-                }
-                ExecInstr::SkipLoop3(b0, b1, b2, next_pc) => {
-                    let rel = memchr::memchr3(b0, b1, b2, &inp[pos..]);
-                    pos = Self::scan_skip_loop(rel, inp, pos);
+                ExecInstr::SkipLoop(n, bs, next_pc) => {
+                    pos = Self::scan_skip_loop(memchr_small(n, bs, &inp[pos..]), inp, pos);
                     pc = next_pc;
                 }
                 ExecInstr::Raw(PegInstr::Char(b)) => {
@@ -1467,21 +1418,11 @@ impl PegEngine {
                     }
                     pos = end;
                 }
-                LinearOp::Skip1(b0, m, c) => {
-                    let rel = memchr::memchr(b0, &line[pos..]);
-                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
+                LinearOp::Skip(n, bs, m, c) => {
+                    pos =
+                        self.scan_skip_bytes(memchr_small(n, bs, &line[pos..]), line, pos, m, c)?;
                 }
-                LinearOp::Skip2(b0, b1, m, c) => {
-                    let rel = memchr::memchr2(b0, b1, &line[pos..]);
-                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
-                }
-                LinearOp::Skip3(b0, b1, b2, m, c) => {
-                    let rel = memchr::memchr3(b0, b1, b2, &line[pos..]);
-                    pos = self.scan_skip_bytes(rel, line, pos, m, c)?;
-                }
-                LinearOp::OpenCap => {
-                    cap_lo = pos;
-                }
+                LinearOp::OpenCap => cap_lo = pos,
                 LinearOp::CloseCap(fi, coerce) => {
                     let f = fi as usize;
                     spans[f] = (cap_lo as u32, pos as u32);
@@ -1490,8 +1431,7 @@ impl PegEngine {
                     }
                 }
                 LinearOp::CapShufti(fi, coerce, c, m) => {
-                    let lo = pos;
-                    let end = self.scan_shufti(c, line, lo);
+                    let (lo, end) = (pos, self.scan_shufti(c, line, pos));
                     if end - lo < usize::from(m) {
                         return None;
                     }
@@ -1502,32 +1442,10 @@ impl PegEngine {
                     }
                     pos = end;
                 }
-                LinearOp::CapSkip1(fi, coerce, b0, m, c) => {
+                LinearOp::CapSkip(fi, coerce, n, bs, m, c) => {
                     let lo = pos;
-                    let rel = memchr::memchr(b0, &line[lo..]);
-                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
-                    let f = fi as usize;
-                    spans[f] = (lo as u32, end as u32);
-                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
-                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
-                    }
-                    pos = end;
-                }
-                LinearOp::CapSkip2(fi, coerce, b0, b1, m, c) => {
-                    let lo = pos;
-                    let rel = memchr::memchr2(b0, b1, &line[lo..]);
-                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
-                    let f = fi as usize;
-                    spans[f] = (lo as u32, end as u32);
-                    if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
-                        parsed[f] = parse_coercion(&line[lo..end], coerce)?;
-                    }
-                    pos = end;
-                }
-                LinearOp::CapSkip3(fi, coerce, b0, b1, b2, m, c) => {
-                    let lo = pos;
-                    let rel = memchr::memchr3(b0, b1, b2, &line[lo..]);
-                    let end = self.scan_skip_bytes(rel, line, lo, m, c)?;
+                    let end =
+                        self.scan_skip_bytes(memchr_small(n, bs, &line[lo..]), line, lo, m, c)?;
                     let f = fi as usize;
                     spans[f] = (lo as u32, end as u32);
                     if !matches!(coerce, CoerceKind::None | CoerceKind::Str) {
@@ -1559,80 +1477,15 @@ impl PegEngine {
         let nf = self.program.fields.len();
         sc.batch_full_buf.clear();
         sc.batch_full_buf.resize(nf, None);
-
         let lim = opts.limits.resolved();
-        if let Some(plan) = &self.linear_plan
-            && plan.all_fields_present
-            && plan.step_count <= lim.max_steps
-            && plan.cap_count <= lim.max_captures
-        {
-            let mut spans = [(0u32, 0u32); MAX_LINEAR_FIELDS];
-            let mut parsed = [ParsedCapVal::None; MAX_LINEAR_FIELDS];
-            while *pos < end && out.raw_len < bsz {
-                if cancel.is_cancelled() {
-                    return Err(ScanErr::Cancel);
-                }
-                let st = *pos;
-                let nl = memchr::memchr(b'\n', &src[st..end]).map_or(end, |r| st + r);
-                let line = &src[st..nl - usize::from(nl > st && src[nl - 1] == b'\r')];
-                let cur_lno = *lno;
-                (*lno, *pos) = (cur_lno + 1, (nl + 1).min(end));
-                if line.is_empty() {
-                    continue;
-                }
-                if line.len() <= u32::MAX as usize
-                    && let Some(end_pos) =
-                        self.exec_linear_line(plan, line, opts.partial, &mut spans, &mut parsed)
-                {
-                    let row = out.raw_len;
-                    for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
-                        let (lo, hi) = spans[fi];
-                        let abs_lo = st + lo as usize;
-                        let abs_hi = st + hi as usize;
-                        append_slice_col(
-                            col,
-                            row,
-                            src,
-                            abs_lo,
-                            &src[abs_lo..abs_hi],
-                            parsed[fi],
-                            &mut sc.batch_full_buf[fi],
-                        );
-                    }
-                    if opts.include_loc
-                        && let Some(lc) = out.columns.get_mut(nf)
-                        && let ColumnData::Struct { fields, len } = &mut lc.data
-                    {
-                        for (i, v) in [st as i64, end_pos as i64, cur_lno as i64, 1]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            if let ColumnData::FlatI64(col) = &mut fields[i].1.data {
-                                col.push(v);
-                            }
-                        }
-                        *len = row + 1;
-                    }
-                    out.raw_len = row + 1;
-                } else if !opts.skip_unmatched {
-                    // Replay single failing line through full VM for exact Phase-2 diagnostics.
-                    if let Err(e) = self.run_rule(
-                        line,
-                        self.program.entry_rule,
-                        opts.partial,
-                        true,
-                        true,
-                        &opts.limits,
-                        sc,
-                    ) {
-                        return Err(ScanErr::Peg(e));
-                    }
-                }
-            }
-            return Ok(());
+        let linear = self.linear_plan.as_ref().filter(|p| {
+            p.all_fields_present && p.step_count <= lim.max_steps && p.cap_count <= lim.max_captures
+        });
+        let mut spans = [(0u32, 0u32); MAX_LINEAR_FIELDS];
+        let mut parsed = [ParsedCapVal::None; MAX_LINEAR_FIELDS];
+        if linear.is_none() {
+            sc.batch_seen.resize(nf, None);
         }
-
-        sc.batch_seen.resize(nf, None);
         while *pos < end && out.raw_len < bsz {
             if cancel.is_cancelled() {
                 return Err(ScanErr::Cancel);
@@ -1645,88 +1498,116 @@ impl PegEngine {
             if line.is_empty() {
                 continue;
             }
-            match self.run_rule(
-                line,
-                self.program.entry_rule,
-                opts.partial,
-                true,
-                !opts.skip_unmatched,
-                &opts.limits,
-                sc,
-            ) {
-                Ok(m) => {
-                    let row = out.raw_len;
-                    sc.batch_seen.fill(None);
-                    for (ci, &s) in sc.caps.iter().enumerate() {
-                        let fi = if s.kind == CapEventKind::Capture as u8
-                            && s.payload != u32::from(UNNAMED_FIELD)
-                        {
-                            Some(s.payload as usize)
-                        } else if s.kind == CapEventKind::Const as u8 {
-                            Some(s.hi as usize)
-                        } else {
-                            None
-                        };
-                        if let Some(i) = fi
-                            && i < nf
-                        {
-                            sc.batch_seen[i] = Some(ci);
-                        }
-                    }
+            let row = out.raw_len;
+            let matched_end = if let Some(plan) = linear {
+                if line.len() <= u32::MAX as usize
+                    && let Some(ep) =
+                        self.exec_linear_line(plan, line, opts.partial, &mut spans, &mut parsed)
+                {
                     for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
-                        match sc.batch_seen[fi] {
-                            Some(ci) => {
-                                let s = sc.caps[ci];
-                                if s.kind == CapEventKind::Const as u8 {
+                        let (abs_lo, abs_hi) =
+                            (st + spans[fi].0 as usize, st + spans[fi].1 as usize);
+                        append_slice_col(
+                            col,
+                            row,
+                            src,
+                            abs_lo,
+                            &src[abs_lo..abs_hi],
+                            parsed[fi],
+                            &mut sc.batch_full_buf[fi],
+                        );
+                    }
+                    Some(ep)
+                } else if !opts.skip_unmatched {
+                    self.run_rule(
+                        line,
+                        self.program.entry_rule,
+                        opts.partial,
+                        true,
+                        true,
+                        &opts.limits,
+                        sc,
+                    )
+                    .map_err(ScanErr::Peg)?;
+                    None
+                } else {
+                    None
+                }
+            } else {
+                match self.run_rule(
+                    line,
+                    self.program.entry_rule,
+                    opts.partial,
+                    true,
+                    !opts.skip_unmatched,
+                    &opts.limits,
+                    sc,
+                ) {
+                    Ok(m) => {
+                        sc.batch_seen.fill(None);
+                        for (ci, &s) in sc.caps.iter().enumerate() {
+                            let fi = if s.kind == CapEventKind::Capture as u8
+                                && s.payload != u32::from(UNNAMED_FIELD)
+                            {
+                                Some(s.payload as usize)
+                            } else if s.kind == CapEventKind::Const as u8 {
+                                Some(s.hi as usize)
+                            } else {
+                                None
+                            };
+                            if let Some(i) = fi.filter(|&i| i < nf) {
+                                sc.batch_seen[i] = Some(ci);
+                            }
+                        }
+                        for (fi, col) in out.columns.iter_mut().take(nf).enumerate() {
+                            match sc.batch_seen[fi] {
+                                Some(ci) if sc.caps[ci].kind == CapEventKind::Const as u8 => {
                                     append_const_col(
                                         col,
                                         row,
-                                        &self.program.consts[s.payload as usize],
+                                        &self.program.consts[sc.caps[ci].payload as usize],
                                     );
-                                } else {
-                                    let cached = if s.coerce >= CoerceKind::Int as u8
-                                        && s.coerce <= CoerceKind::Timestamp as u8
-                                    {
-                                        sc.coerced_vals[..sc.coerced_len as usize]
-                                            .iter()
-                                            .rev()
-                                            .find_map(|&(idx, v)| (idx == ci as u32).then_some(v))
-                                            .unwrap_or(ParsedCapVal::None)
-                                    } else {
-                                        ParsedCapVal::None
-                                    };
+                                }
+                                Some(ci) => {
+                                    let s = sc.caps[ci];
+                                    let cached = (CoerceKind::Int as u8
+                                        ..=CoerceKind::Timestamp as u8)
+                                        .contains(&s.coerce)
+                                        .then(|| {
+                                            sc.coerced_vals[..sc.coerced_len as usize]
+                                                .iter()
+                                                .rev()
+                                                .find_map(|&(idx, v)| {
+                                                    (idx == ci as u32).then_some(v)
+                                                })
+                                        })
+                                        .flatten()
+                                        .unwrap_or(ParsedCapVal::None);
+                                    let (alo, ahi) = (st + s.lo as usize, st + s.hi as usize);
                                     append_slice_col(
                                         col,
                                         row,
                                         src,
-                                        st + s.lo as usize,
-                                        &src[st + s.lo as usize..st + s.hi as usize],
+                                        alo,
+                                        &src[alo..ahi],
                                         cached,
                                         &mut sc.batch_full_buf[fi],
                                     );
                                 }
-                            }
-                            None => append_null_col(col, row),
-                        }
-                    }
-                    if opts.include_loc
-                        && let Some(lc) = out.columns.get_mut(nf)
-                        && let ColumnData::Struct { fields, len } = &mut lc.data
-                    {
-                        for (i, v) in [st as i64, m.end_pos as i64, cur_lno as i64, 1]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            if let ColumnData::FlatI64(col) = &mut fields[i].1.data {
-                                col.push(v);
+                                None => append_null_col(col, row),
                             }
                         }
-                        *len = row + 1;
+                        Some(m.end_pos)
                     }
-                    out.raw_len = row + 1;
+                    Err(PegError::NoMatch(_)) if opts.skip_unmatched => None,
+                    Err(e) => return Err(ScanErr::Peg(e)),
                 }
-                Err(PegError::NoMatch(_)) if opts.skip_unmatched => {}
-                Err(e) => return Err(ScanErr::Peg(e)),
+            };
+            if let Some(end_pos) = matched_end {
+                if opts.include_loc {
+                    push_loc_row(out, nf, row, st, end_pos, cur_lno);
+                }
+                out.raw_len = row + 1;
             }
         }
         Ok(())
@@ -1761,6 +1642,29 @@ impl Default for PegBatchOptions {
             partial: false,
             limits: PegLimits::default(),
         }
+    }
+}
+
+fn push_loc_row(
+    out: &mut VectorBatch<'_>,
+    nf: usize,
+    row: usize,
+    st: usize,
+    end_pos: usize,
+    cur_lno: usize,
+) {
+    if let Some(lc) = out.columns.get_mut(nf)
+        && let ColumnData::Struct { fields, len } = &mut lc.data
+    {
+        for (i, v) in [st as i64, end_pos as i64, cur_lno as i64, 1]
+            .into_iter()
+            .enumerate()
+        {
+            if let ColumnData::FlatI64(col) = &mut fields[i].1.data {
+                col.push(v);
+            }
+        }
+        *len = row + 1;
     }
 }
 
@@ -2240,12 +2144,7 @@ fn compile_exec_insts(prog: &PegProgram) -> Vec<ExecInstr> {
                 if cls.negated
                     && let Some((n, bs)) = extract_small_ascii_set(cls)
                 {
-                    match n {
-                        1 => ExecInstr::SkipToByte1(bs[0], m, c),
-                        2 => ExecInstr::SkipToByte2(bs[0], bs[1], m, c),
-                        3 => ExecInstr::SkipToByte3(bs[0], bs[1], bs[2], m, c),
-                        _ => ExecInstr::Raw(inst),
-                    }
+                    ExecInstr::SkipToBytes(n, bs, m, c)
                 } else {
                     ExecInstr::Raw(inst)
                 }
@@ -2254,13 +2153,6 @@ fn compile_exec_insts(prog: &PegProgram) -> Vec<ExecInstr> {
         })
         .collect();
 
-    // Peephole-fuse `(!delim .)*` loops:
-    //   pc+0: Choice(pc+6, 0)
-    //   pc+1: Choice(pc+4, 2)
-    //   pc+2: Char(b) | Charset(c) (1..=3 positive ASCII bytes)
-    //   pc+3: FailTwice
-    //   pc+4: Any
-    //   pc+5: PartialCommit(pc+1)
     let len = insts.len();
     for pc in 0..len.saturating_sub(5) {
         let p = pc as u32;
@@ -2272,19 +2164,14 @@ fn compile_exec_insts(prog: &PegProgram) -> Vec<ExecInstr> {
         {
             match insts[pc + 2] {
                 PegInstr::Char(b0) if b0 < 128 => {
-                    out[pc] = ExecInstr::SkipLoop1(b0, p + 6);
+                    out[pc] = ExecInstr::SkipLoop(1, [b0, 0, 0], p + 6)
                 }
                 PegInstr::Charset(c) => {
                     let cls = &prog.classes[c as usize];
                     if !cls.negated
                         && let Some((n, bs)) = extract_small_ascii_set(cls)
                     {
-                        out[pc] = match n {
-                            1 => ExecInstr::SkipLoop1(bs[0], p + 6),
-                            2 => ExecInstr::SkipLoop2(bs[0], bs[1], p + 6),
-                            3 => ExecInstr::SkipLoop3(bs[0], bs[1], bs[2], p + 6),
-                            _ => continue,
-                        };
+                        out[pc] = ExecInstr::SkipLoop(n, bs, p + 6);
                     }
                 }
                 _ => {}
@@ -2342,14 +2229,8 @@ fn compile_linear_plan(prog: &PegProgram, exec_insts: &[ExecInstr]) -> Option<Li
                 {
                     let fused = match exec_insts[pc + 1] {
                         ExecInstr::ShuftiSpan(c, m) => Some(LinearOp::CapShufti(fi, coerce, c, m)),
-                        ExecInstr::SkipToByte1(b0, m, c) => {
-                            Some(LinearOp::CapSkip1(fi, coerce, b0, m, c))
-                        }
-                        ExecInstr::SkipToByte2(b0, b1, m, c) => {
-                            Some(LinearOp::CapSkip2(fi, coerce, b0, b1, m, c))
-                        }
-                        ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
-                            Some(LinearOp::CapSkip3(fi, coerce, b0, b1, b2, m, c))
+                        ExecInstr::SkipToBytes(n, bs, m, c) => {
+                            Some(LinearOp::CapSkip(fi, coerce, n, bs, m, c))
                         }
                         _ => None,
                     };
@@ -2381,16 +2262,8 @@ fn compile_linear_plan(prog: &PegProgram, exec_insts: &[ExecInstr]) -> Option<Li
                 ops.push(LinearOp::ShuftiSpan(c, m));
                 pc += 1;
             }
-            ExecInstr::SkipToByte1(b0, m, c) => {
-                ops.push(LinearOp::Skip1(b0, m, c));
-                pc += 1;
-            }
-            ExecInstr::SkipToByte2(b0, b1, m, c) => {
-                ops.push(LinearOp::Skip2(b0, b1, m, c));
-                pc += 1;
-            }
-            ExecInstr::SkipToByte3(b0, b1, b2, m, c) => {
-                ops.push(LinearOp::Skip3(b0, b1, b2, m, c));
+            ExecInstr::SkipToBytes(n, bs, m, c) => {
+                ops.push(LinearOp::Skip(n, bs, m, c));
                 pc += 1;
             }
             _ => return None,
@@ -2423,16 +2296,7 @@ fn utf8_char_width(inp: &[u8], pos: usize) -> Option<usize> {
     core::str::from_utf8(inp.get(pos..pos + w)?).ok().map(|_| w)
 }
 
-/// Maps byte `offset` in `src` to 1-based `(line, col)` counting UTF-8 codepoints.
-#[must_use]
-pub fn offset_to_line_col(src: &[u8], offset: usize) -> (usize, usize) {
-    let (end, mut line, mut ls) = (offset.min(src.len()), 1usize, 0usize);
-    for p in memchr::memchr_iter(b'\n', &src[..end]) {
-        (line, ls) = (line + 1, p + 1);
-    }
-    let col = core::str::from_utf8(&src[ls..end]).map_or(end - ls + 1, |s| s.chars().count() + 1);
-    (line, col)
-}
+pub use crate::model::offset_to_line_col;
 
 fn esc_byte(b: u8) -> String {
     match b {

@@ -28,7 +28,7 @@ mod tests {
     use crate::host::Executor;
     use crate::host::{InlineExecutor, NeverCancel, NoopClock};
     use crate::ir::{AggOp, BinaryOp, Instr, Op};
-    use crate::ir::{AggregateSpec, EvalDialect, Expr, JqProgram, SortKey, WindowSpec};
+    use crate::ir::{AggregateSpec, ColId, EvalDialect, ExprArena, JqProgram, SortKey, WindowSpec};
     use crate::model::columnar::BatchSliceSource;
     use crate::model::columnar::{
         BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, MorselSource, OwnedBatch, ScalarValue,
@@ -57,15 +57,13 @@ mod tests {
 
         let batches = [b];
         let src = BatchSliceSource::from_batches(&batches);
-        let filter = Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(2)));
-        let project = vec![
-            Expr::col(0),
-            Expr::binary(
-                BinaryOp::Mul,
-                Expr::col(1),
-                Expr::lit(ScalarValue::Float64(2.0)),
-            ),
-        ];
+        let mut arena = ExprArena::new();
+        let (c0, c1) = (arena.col(ColId(0)), arena.col(ColId(1)));
+        let l2 = arena.lit_expr(ScalarValue::Int64(2));
+        let lf2 = arena.lit_expr(ScalarValue::Float64(2.0));
+        let filter = arena.binary(BinaryOp::Ge, c0, l2);
+        let mul = arena.binary(BinaryOp::Mul, c1, lf2);
+        let arena = Arc::new(arena);
         let agg = AggregateSpec {
             group_by: vec![0],
             aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
@@ -73,8 +71,8 @@ mod tests {
         };
 
         let pipe = PipelineGraph::new()
-            .with_filter(filter)
-            .with_project(project)
+            .with_filter_arena(Arc::clone(&arena), filter)
+            .with_project_arena(arena, vec![c0, mul])
             .with_sink(Sink::HashAggregate(agg));
 
         let (out, profile) = pipe
@@ -156,11 +154,18 @@ mod tests {
         ));
 
         let cutoff = Arc::new(AtomicU64::new(u64::MAX));
-        let filter = Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(2)));
+        let mut arena = ExprArena::new();
+        let c0 = arena.col(ColId(0));
+        let l2 = arena.lit_expr(ScalarValue::Int64(2));
+        let filter = arena.binary(BinaryOp::Ge, c0, l2);
         let prog_c = Arc::clone(&program);
         let graph = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || {
-                Box::new(FilterOp::new(filter.clone(), EvalDialect::Sql3vl))
+                Box::new(FilterOp::from_arena(
+                    arena.clone(),
+                    filter,
+                    EvalDialect::Sql3vl,
+                ))
             }))
             .with_operator_factory(Arc::new(move || Box::new(VmPushOp::new(&prog_c, 0))))
             .with_pipeline_sink(Arc::new(LimitSink::with_cutoff_seq(5, Arc::clone(&cutoff))));
@@ -199,6 +204,10 @@ mod tests {
         }
         b.raw_len = 8;
 
+        let mut arena = ExprArena::new();
+        let c1 = arena.col(ColId(1));
+        let l30 = arena.lit_expr(ScalarValue::Float64(30.0));
+        let f30 = arena.binary(BinaryOp::Ge, c1, l30);
         let graph = PipelineGraph::new()
             .with_sink(Sink::HashAggregate(AggregateSpec {
                 group_by: vec![0],
@@ -207,11 +216,7 @@ mod tests {
             }))
             .then_stage(
                 PipelineStage::new()
-                    .with_filter(Expr::binary(
-                        BinaryOp::Ge,
-                        Expr::col(1),
-                        Expr::lit(ScalarValue::Float64(30.0)),
-                    ))
+                    .with_filter_arena(Arc::new(arena), f30)
                     .with_sink(Sink::TopK {
                         keys: vec![SortKey::desc(1)],
                         limit: 2,
@@ -383,14 +388,14 @@ mod tests {
 
         let mut g = PipelineGraph::empty(EngineConfig::default());
         let s0 = g.add_source_stage(0, Vec::new(), PipelineStage::new());
+        let mut arena = ExprArena::new();
+        let c0 = arena.col(ColId(0));
+        let l15 = arena.lit_expr(ScalarValue::Int64(15));
+        let f15 = arena.binary(BinaryOp::Ge, c0, l15);
         let s1 = g.add_source_stage(
             1,
             vec![s0],
-            PipelineStage::new().with_filter(Expr::binary(
-                BinaryOp::Ge,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(15)),
-            )),
+            PipelineStage::new().with_filter_arena(Arc::new(arena), f15),
         );
         let s2 = g.add_stage(
             vec![s0, s1],
@@ -723,10 +728,17 @@ mod tests {
 
         let exec = crate::host::ThreadPoolExecutor::new(4);
         let limit_sink = Arc::new(LimitSink::new(5));
-        let filter = Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(0)));
+        let mut arena = ExprArena::new();
+        let c0 = arena.col(ColId(0));
+        let l0 = arena.lit_expr(ScalarValue::Int64(0));
+        let filter = arena.binary(BinaryOp::Ge, c0, l0);
         let graph = PipelineGraph::new()
             .with_operator_factory(Arc::new(move || {
-                Box::new(FilterOp::new(filter.clone(), EvalDialect::Sql3vl))
+                Box::new(FilterOp::from_arena(
+                    arena.clone(),
+                    filter,
+                    EvalDialect::Sql3vl,
+                ))
             }))
             .with_pipeline_sink(Arc::clone(&limit_sink) as Arc<dyn PipelineSink>);
 
@@ -840,9 +852,11 @@ mod tests {
             Vec::new(),
             PipelineStage::new().with_sink(Sink::Sort(vec![SortKey::asc(0)])),
         );
+        let mut pa = ExprArena::new();
+        let pc0 = pa.col(ColId(0));
         let s1 = g.add_stage(
             vec![s0],
-            PipelineStage::new().with_project(vec![Expr::col(0)]),
+            PipelineStage::new().with_project_arena(Arc::new(pa), vec![pc0]),
         );
         let g = g.with_output_stage(s1);
         let (out, _, prof) = g

@@ -58,9 +58,8 @@ pub(crate) use expr::try_lower_arena_conjunct_with;
     feature = "lang-sq"
 ))]
 pub use expr::{
-    BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo,
-    SubqueryExpr, SubqueryKind, SymId, UnaryOp, extract_scan_predicates,
-    extract_scan_predicates_for, unify_logical_types,
+    BinaryOp, BuiltinId, ColId, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo,
+    SubqueryExpr, SubqueryKind, SymId, UnaryOp, unify_logical_types,
 };
 #[cfg(any(
     feature = "engine-vec",

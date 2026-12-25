@@ -2,9 +2,8 @@
 //! active scratch slab and [`ValueArena`] for `O(writes + allocs)` detach and O(1) remap.
 
 use alloc::borrow::Cow;
-#[cfg(feature = "fmt-json")]
-use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
@@ -17,11 +16,9 @@ use crate::model::columnar::{
     MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, TimeUnit, TrackedBuf, VARIANT_EMPTY_METADATA,
     VariantRef, decode_variant_framed,
 };
-#[cfg(feature = "fmt-json")]
-use crate::model::{ChildCount, DemandSink, SinkAction};
 use crate::model::{
-    Node, NodeKind as NK, NodeRole, SPAN_OFFSET_MASK, TreeTape, node_flags,
-    unescape_json_string_append,
+    ChildCount, DemandSink, Node, NodeKind as NK, NodeRole, SPAN_OFFSET_MASK, SinkAction, TreeTape,
+    node_flags, unescape_json_string_append,
 };
 
 use super::value::{
@@ -36,10 +33,24 @@ pub(crate) const LINE_TAPE_ID: u32 = u32::MAX;
 const MIN_SCRATCH_CAP: usize = 8 * 1024;
 const MAX_SCRATCH_GROW_CAP: usize = 2 * 1024 * 1024;
 
+/// Callback injecting strict RFC 8259 JSON parsing into the VM (`fromjson`, `modulemeta`,
+/// module data `global_inits`) without introducing a downward `engine -> formats` dependency.
+pub trait JsonParseHook {
+    /// Parses one strict RFC 8259 JSON document into `store` (depth <= `MAX_JSON_DEPTH`).
+    fn parse_json(&self, src: &[u8], store: &mut VmStore<'_>) -> Result<ValueHandle, String>;
+
+    /// Parses a whitespace-separated sequence of strict JSON values (used by jq module data
+    /// `import "...json" as $d;`), returning parsed handles.
+    fn parse_json_stream(
+        &self,
+        src: &[u8],
+        store: &mut VmStore<'_>,
+    ) -> Result<Vec<ValueHandle>, String>;
+}
+
 #[derive(Clone, Copy)]
 enum TapeCounts<'a> {
     Tape(&'a TreeTape<'a>),
-    #[cfg(feature = "fmt-json")]
     Slice(&'a [ChildCount]),
 }
 
@@ -84,60 +95,37 @@ impl<'a> TapeView<'a> {
     where
         'a: 'b,
     {
-        if kn.kind() == Some(NK::String) {
-            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                return self.raw_bytes(kn).unwrap_or(&[]);
-            }
-            tmp.clear();
-            return if let Some(raw) = self.raw_bytes(kn)
-                && unescape_json_string_append(raw, tmp).is_ok()
-            {
-                tmp.as_slice()
-            } else {
-                &[]
-            };
-        }
-        if kn.is_typed_key() {
+        if kn.kind() != Some(NK::String) && kn.is_typed_key() {
             return kn.format_typed_key(tmp);
         }
         if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-            self.raw_bytes(kn).unwrap_or(&[])
+            return self.raw_bytes(kn).unwrap_or(&[]);
+        }
+        tmp.clear();
+        if let Some(raw) = self.raw_bytes(kn)
+            && unescape_json_string_append(raw, tmp).is_ok()
+        {
+            tmp.as_slice()
         } else {
-            tmp.clear();
-            if let Some(raw) = self.raw_bytes(kn)
-                && unescape_json_string_append(raw, tmp).is_ok()
-            {
-                tmp.as_slice()
-            } else {
-                &[]
-            }
+            &[]
         }
     }
 
     #[inline]
     fn key_cow(&self, kn: Node) -> Cow<'a, [u8]> {
-        if kn.kind() == Some(NK::String) {
-            if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-                return Cow::Borrowed(self.raw_bytes(kn).unwrap_or(&[]));
-            }
-            let mut tmp = Vec::new();
-            if let Some(raw) = self.raw_bytes(kn) {
-                let _ = unescape_json_string_append(raw, &mut tmp);
-            }
-            return Cow::Owned(tmp);
-        }
-        if let Some(typed) = kn.format_typed_key_cow() {
+        if kn.kind() != Some(NK::String)
+            && let Some(typed) = kn.format_typed_key_cow()
+        {
             return typed;
         }
         if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
-            Cow::Borrowed(self.raw_bytes(kn).unwrap_or(&[]))
-        } else {
-            let mut tmp = Vec::new();
-            if let Some(raw) = self.raw_bytes(kn) {
-                let _ = unescape_json_string_append(raw, &mut tmp);
-            }
-            Cow::Owned(tmp)
+            return Cow::Borrowed(self.raw_bytes(kn).unwrap_or(&[]));
         }
+        let mut tmp = Vec::new();
+        if let Some(raw) = self.raw_bytes(kn) {
+            let _ = unescape_json_string_append(raw, &mut tmp);
+        }
+        Cow::Owned(tmp)
     }
 
     #[inline]
@@ -163,7 +151,6 @@ impl<'a> TapeView<'a> {
         }
         match self.counts {
             TapeCounts::Tape(t) => t.container_len(idx),
-            #[cfg(feature = "fmt-json")]
             TapeCounts::Slice(cs) => cs
                 .binary_search_by_key(&idx, |c| c.node)
                 .ok()
@@ -258,51 +245,22 @@ impl<'a> TapeView<'a> {
 
     /// Deduplicated `(key_idx, val_idx)` pairs for an object (first-key order, last-key wins).
     pub(crate) fn object_pairs(&self, obj_idx: usize) -> Vec<(u32, u32)> {
-        const SMALL: usize = 16;
-        let Some(&node) = self
-            .nodes
-            .get(obj_idx)
-            .filter(|n| n.kind() == Some(NK::Object))
-        else {
-            return Vec::new();
-        };
-        let end = obj_idx
-            .saturating_add(node.n() as usize)
-            .min(self.nodes.len());
-        let (mut cur, mut out) = (obj_idx + 1, Vec::<(u32, u32)>::new());
-        let (mut ta, mut tb) = (Vec::new(), Vec::new());
-        let mut seen: Option<BTreeMap<Cow<'a, [u8]>, usize>> = None;
-        while cur + 1 < end {
-            let (ki, vi) = (cur as u32, (cur + 1) as u32);
-            if let Some(map) = &mut seen {
-                let k = self.key_cow(self.nodes[cur]);
-                if let Some(&pos) = map.get(&k) {
-                    out[pos].1 = vi;
-                } else {
-                    map.insert(k, out.len());
-                    out.push((ki, vi));
-                }
-            } else if let Some((_, ov)) = out.iter_mut().find(|(ok, _)| {
-                self.keys_eq(self.nodes[*ok as usize], self.nodes[cur], &mut ta, &mut tb)
-            }) {
-                *ov = vi;
-            } else {
-                out.push((ki, vi));
-                if out.len() > SMALL {
-                    let mut map = BTreeMap::new();
-                    for (pos, &(ok, _)) in out.iter().enumerate() {
-                        map.insert(self.key_cow(self.nodes[ok as usize]), pos);
-                    }
-                    seen = Some(map);
-                }
-            }
-            cur = tape_next_sibling(self.nodes, cur + 1);
-        }
-        out
+        self.scan_object_keys(obj_idx, true)
+            .map_or_else(Vec::new, |(p, _, _)| p)
     }
 
     /// Returns `(unique_len, has_dups)` for an object (zero-alloc for `<= 16` unique keys).
     pub(crate) fn object_len_and_dups(&self, obj_idx: usize) -> Option<(usize, bool)> {
+        self.scan_object_keys(obj_idx, false)
+            .map(|(_, len, dups)| (len, dups))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scan_object_keys(
+        &self,
+        obj_idx: usize,
+        keep_pairs: bool,
+    ) -> Option<(Vec<(u32, u32)>, usize, bool)> {
         const SMALL: usize = 16;
         let &node = self
             .nodes
@@ -312,49 +270,86 @@ impl<'a> TapeView<'a> {
             .saturating_add(node.n() as usize)
             .min(self.nodes.len());
         let (mut cur, mut count, mut has_dups) = (obj_idx + 1, 0usize, false);
-        let mut small = [0u32; SMALL];
+        let (mut small, mut out) = ([0u32; SMALL], Vec::<(u32, u32)>::new());
         let (mut ta, mut tb) = (Vec::new(), Vec::new());
-        let mut seen: Option<BTreeSet<Cow<'a, [u8]>>> = None;
-        while cur + 1 < end {
-            if let Some(set) = &mut seen {
-                if !set.insert(self.key_cow(self.nodes[cur])) {
-                    has_dups = true;
+        let mut seen: Option<BTreeMap<Cow<'a, [u8]>, usize>> = None;
+        let insert = |map: &mut BTreeMap<Cow<'a, [u8]>, usize>,
+                      k,
+                      ki,
+                      vi,
+                      c: &mut usize,
+                      d: &mut bool,
+                      o: &mut Vec<(u32, u32)>| {
+            if let Some(&pos) = map.get(&k) {
+                *d = true;
+                if keep_pairs {
+                    o[pos].1 = vi;
                 }
-            } else if small[..count]
-                .iter()
-                .any(|&ok| self.keys_eq(self.nodes[ok as usize], self.nodes[cur], &mut ta, &mut tb))
-            {
+            } else {
+                map.insert(k, *c);
+                if keep_pairs {
+                    o.push((ki, vi));
+                }
+                *c += 1;
+            }
+        };
+        while cur + 1 < end {
+            let (ki, vi) = (cur as u32, (cur + 1) as u32);
+            if let Some(map) = &mut seen {
+                insert(
+                    map,
+                    self.key_cow(self.nodes[cur]),
+                    ki,
+                    vi,
+                    &mut count,
+                    &mut has_dups,
+                    &mut out,
+                );
+            } else if let Some(pos) = small[..count].iter().position(|&ok| {
+                self.keys_eq(self.nodes[ok as usize], self.nodes[cur], &mut ta, &mut tb)
+            }) {
                 has_dups = true;
+                if keep_pairs {
+                    out[pos].1 = vi;
+                }
             } else if count < SMALL {
-                small[count] = cur as u32;
+                small[count] = ki;
+                if keep_pairs {
+                    out.push((ki, vi));
+                }
                 count += 1;
             } else {
-                let mut set = BTreeSet::new();
-                for &ok in &small[..count] {
-                    set.insert(self.key_cow(self.nodes[ok as usize]));
-                }
-                if !set.insert(self.key_cow(self.nodes[cur])) {
-                    has_dups = true;
-                }
-                seen = Some(set);
+                let mut map: BTreeMap<_, _> = small[..count]
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &ok)| (self.key_cow(self.nodes[ok as usize]), p))
+                    .collect();
+                insert(
+                    &mut map,
+                    self.key_cow(self.nodes[cur]),
+                    ki,
+                    vi,
+                    &mut count,
+                    &mut has_dups,
+                    &mut out,
+                );
+                seen = Some(map);
             }
             cur = tape_next_sibling(self.nodes, cur + 1);
         }
-        Some((seen.map_or(count, |s| s.len()), has_dups))
+        Some((out, count, has_dups))
     }
 }
 
 /// Zero-alloc streaming [`DemandSink`] writing strict JSON lines into [`VmStore`]'s reusable
 /// `line_nodes` / `line_frames` / `line_counts` buffers (eliminates per-line `TapeSink` allocs
 /// and 8 KB stack frame initialization across NDJSON rows).
-#[cfg(feature = "fmt-json")]
-struct WarmLineSink<'a> {
+pub struct WarmLineSink<'a> {
     nodes: &'a mut Vec<Node>,
     frames: &'a mut Vec<u64>,
     counts: &'a mut Vec<ChildCount>,
 }
 
-#[cfg(feature = "fmt-json")]
 impl DemandSink for WarmLineSink<'_> {
     const CAN_SKIP: bool = false;
     type Regs = u64;
@@ -427,9 +422,7 @@ impl DemandSink for WarmLineSink<'_> {
 #[derive(Clone)]
 pub(crate) enum AttachedTape<'src> {
     Borrowed(&'src TreeTape<'src>),
-    #[cfg(feature = "fmt-json")]
     Owned(Arc<TreeTape<'src>>),
-    #[cfg(feature = "fmt-json")]
     Inline(TreeTape<'src>),
 }
 
@@ -438,9 +431,7 @@ impl<'src> AttachedTape<'src> {
     pub(crate) fn as_tape(&self) -> &TreeTape<'src> {
         match self {
             Self::Borrowed(t) => t,
-            #[cfg(feature = "fmt-json")]
             Self::Owned(t) => t,
-            #[cfg(feature = "fmt-json")]
             Self::Inline(t) => t,
         }
     }
@@ -473,23 +464,12 @@ pub struct VmStore<'src> {
     pub arena: ValueArena,
     tapes: Vec<AttachedTape<'src>>,
     tape_facts: Vec<Option<&'src crate::model::facts::TreeFacts>>,
-    #[cfg(feature = "fmt-json")]
-    warm_gaps: Option<Box<crate::formats::json::MemberGaps>>,
-    #[cfg(feature = "fmt-json")]
-    json_tier: crate::kern::IsaTier,
-    #[cfg(feature = "fmt-json")]
     line_src: &'src [u8],
-    #[cfg(feature = "fmt-json")]
     line_nodes: Vec<Node>,
-    #[cfg(feature = "fmt-json")]
     line_frames: Vec<u64>,
-    #[cfg(feature = "fmt-json")]
     line_counts: Vec<ChildCount>,
-    #[cfg(feature = "fmt-json")]
     line_root_close: u64,
-    #[cfg(feature = "fmt-json")]
     line_active: bool,
-    #[cfg(feature = "fmt-json")]
     line_materialized_tid: Option<u32>,
     chunk_base_buf: u32,
     chunk_buf_count: u32,
@@ -503,33 +483,6 @@ pub struct VmStore<'src> {
     pub(crate) consts_gen: u64,
     pub(crate) row_resets: u64,
     pub(crate) num_mode: NumMode,
-}
-
-#[cfg(feature = "fmt-json")]
-#[cold]
-fn format_json_parse_err(bytes: &[u8], e: crate::model::ParseError) -> alloc::string::String {
-    let (mut line, mut col) = (1usize, 1usize);
-    for &b in &bytes[..(e.offset as usize).min(bytes.len())] {
-        if b == b'\n' {
-            (line, col) = (line + 1, 1);
-        } else {
-            col += 1;
-        }
-    }
-    if matches!(e.kind, crate::model::ParseErrorKind::DepthExceeded) {
-        alloc::format!("line {line}, column {col}: Exceeds the depth limit")
-    } else {
-        alloc::format!("line {line}, column {col}: {:?}", e.kind)
-    }
-}
-
-#[cfg(feature = "fmt-json")]
-#[inline]
-fn strict_json_opts() -> crate::formats::json::ParseOptions {
-    crate::formats::json::ParseOptions {
-        max_depth: MAX_JSON_DEPTH,
-        ..crate::formats::json::ParseOptions::default()
-    }
 }
 
 #[inline]
@@ -627,9 +580,19 @@ macro_rules! store_alloc {
 }
 
 impl<'src> VmStore<'src> {
-    /// Creates a new [`VmStore`] bound to `chunk_src`.
+    /// Creates a new [`VmStore`] bound to `chunk_src` with a deterministic default hash seed.
     #[must_use]
     pub fn new(chunk_src: &'src [u8]) -> Self {
+        Self::with_arena(chunk_src, ValueArena::new())
+    }
+
+    /// Creates a new [`VmStore`] bound to `chunk_src` with an explicit object-index hash `seed`.
+    #[must_use]
+    pub fn with_seed(chunk_src: &'src [u8], seed: u64) -> Self {
+        Self::with_arena(chunk_src, ValueArena::with_seed(seed))
+    }
+
+    fn with_arena(chunk_src: &'src [u8], arena: ValueArena) -> Self {
         let mut buffers = Vec::new();
         let (chunk_base_buf, chunk_buf_count) = Self::push_chunked_slice(&mut buffers, chunk_src);
         Self {
@@ -640,26 +603,15 @@ impl<'src> VmStore<'src> {
             untracked_flushed_scratch_bytes: 0,
             tracked_flushed_scratch_bytes: 0,
             allocs_since_check: 0,
-            arena: ValueArena::new(),
+            arena,
             tapes: Vec::new(),
             tape_facts: Vec::new(),
-            #[cfg(feature = "fmt-json")]
-            warm_gaps: None,
-            #[cfg(feature = "fmt-json")]
-            json_tier: crate::kern::detect_tier(),
-            #[cfg(feature = "fmt-json")]
             line_src: &[],
-            #[cfg(feature = "fmt-json")]
             line_nodes: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_frames: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_counts: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_root_close: 0,
-            #[cfg(feature = "fmt-json")]
             line_active: false,
-            #[cfg(feature = "fmt-json")]
             line_materialized_tid: None,
             chunk_base_buf,
             chunk_buf_count,
@@ -673,10 +625,14 @@ impl<'src> VmStore<'src> {
         }
     }
 
-    /// Seals currently interned constant strings into a tight immutable owned buffer and captures
-    /// a [`VmConstWatermark`] marking all interned program constants, globals, and backing buffers
-    /// so [`Self::reset_row_keeping_consts`] can rewind per-row allocations in O(1) across NDJSON
-    /// rows.
+    /// Returns the store's active chunk source slice for zero-copy subslice checks.
+    #[inline]
+    #[must_use]
+    pub fn chunk_src(&self) -> &'src [u8] {
+        self.chunk_src
+    }
+
+    /// Seals interned constants into an immutable buffer and captures a [`VmConstWatermark`].
     #[inline]
     #[must_use]
     pub fn const_watermark(&mut self) -> VmConstWatermark {
@@ -720,20 +676,11 @@ impl<'src> VmStore<'src> {
         }
     }
 
-    /// Rewinds per-row arena slots, scratch bytes, and attached line tapes back to `wm` in O(1)
-    /// while preserving all interned constants, heap capacities, and warm JSON `MemberGaps`.
-    ///
-    /// Returns `true` if interned constants survived intact at `wm`, or `false` if a mid-row
-    /// compaction invalidated `wm` (in which case the store is safely cleared and any
-    /// [`super::JqSession`] automatically re-interns constants on the next row or on a fresh
-    /// [`super::JqSession::prepare`]).
+    /// Rewinds per-row allocations back to `wm` in O(1); returns `false` if compaction invalidated `wm`.
     #[inline]
     pub fn reset_row_keeping_consts(&mut self, wm: VmConstWatermark) -> bool {
-        #[cfg(feature = "fmt-json")]
-        {
-            self.line_active = false;
-            self.line_materialized_tid = None;
-        }
+        self.line_active = false;
+        self.line_materialized_tid = None;
         if self.tapes.len() > wm.tapes_len {
             self.tapes.truncate(wm.tapes_len);
             self.tape_facts.truncate(wm.tapes_len);
@@ -774,10 +721,21 @@ impl<'src> VmStore<'src> {
         self.arena.seed_from_rng(rng);
     }
 
+    fn attach_entry(
+        &mut self,
+        tape: AttachedTape<'src>,
+        facts: Option<&'src crate::model::facts::TreeFacts>,
+    ) -> u32 {
+        let id = u32::try_from(self.tapes.len()).expect("VmStore tapes exceeded u32::MAX");
+        self.tapes.push(tape);
+        self.tape_facts.push(facts);
+        id
+    }
+
     /// Attaches a zero-copy [`TreeTape`] to this store and returns its `tape_id`.
     #[inline]
     pub fn attach_tape(&mut self, tape: &'src TreeTape<'src>) -> u32 {
-        self.attach_tape_with_facts(tape, None)
+        self.attach_entry(AttachedTape::Borrowed(tape), None)
     }
 
     /// Attaches a zero-copy [`TreeTape`] paired with optional semantic [`crate::model::facts::TreeFacts`].
@@ -787,138 +745,66 @@ impl<'src> VmStore<'src> {
         tape: &'src TreeTape<'src>,
         facts: Option<&'src crate::model::facts::TreeFacts>,
     ) -> u32 {
-        let id = u32::try_from(self.tapes.len()).expect("VmStore tapes exceeded u32::MAX");
-        self.tapes.push(AttachedTape::Borrowed(tape));
-        self.tape_facts.push(facts);
-        id
+        self.attach_entry(AttachedTape::Borrowed(tape), facts)
     }
 
-    #[cfg(feature = "fmt-json")]
+    /// Attaches an owned [`TreeTape`] borrowing from `chunk_src` and returns its `tape_id`.
     #[inline]
-    pub(crate) fn attach_inline_tape(&mut self, tape: TreeTape<'src>) -> u32 {
-        let id = u32::try_from(self.tapes.len()).expect("VmStore tapes exceeded u32::MAX");
-        self.tapes.push(AttachedTape::Inline(tape));
-        self.tape_facts.push(None);
-        id
+    pub fn attach_inline_tape(&mut self, tape: TreeTape<'src>) -> u32 {
+        self.attach_entry(AttachedTape::Inline(tape), None)
     }
 
-    /// Parses one strict RFC 8259 JSON line into this store's reusable warm tape buffer
-    /// (zero per-line heap allocation when `src` borrows from `chunk_src`).
-    ///
-    /// The returned `TreeNode` handle remains valid until the next call to
-    /// [`Self::parse_json_line_into_tape`] or [`Self::reset_row_keeping_consts`].
-    #[cfg(feature = "fmt-json")]
-    pub fn parse_json_line_into_tape(
+    /// Populates `LINE_TAPE_ID` when `bytes` borrows `chunk_src` (`< 256 MiB`) using `parse_fn`.
+    pub fn parse_warm_line_with<E>(
         &mut self,
-        src: &[u8],
-    ) -> Result<ValueHandle, alloc::string::String> {
-        let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
-        if bytes.len() < (1 << 28)
-            && let Some(rec_lo) = subslice_offset(self.chunk_src, bytes)
-        {
-            let rec_hi = rec_lo + bytes.len();
-            if self.line_nodes.capacity() == 0 {
-                self.line_nodes.reserve((bytes.len() >> 3).max(32));
-                self.line_frames.reserve(16);
-            }
-            let tier = self.json_tier;
-            let gaps = self
-                .warm_gaps
-                .get_or_insert_with(|| Box::new(crate::formats::json::MemberGaps::new()));
-            let mut sink = WarmLineSink {
-                nodes: &mut self.line_nodes,
-                frames: &mut self.line_frames,
-                counts: &mut self.line_counts,
-            };
-            return match crate::formats::json::parse_with_gaps(
-                self.chunk_src,
-                rec_lo,
-                rec_hi,
-                gaps,
-                &mut sink,
-                tier,
-                strict_json_opts(),
-            ) {
-                Ok(root_close) => {
-                    if self.line_counts.len() > 1 {
-                        self.line_counts.sort_unstable_by_key(|c| c.node);
-                    }
-                    self.line_src = &self.chunk_src[rec_lo..rec_hi];
-                    self.line_root_close = root_close;
-                    self.line_active = true;
-                    self.line_materialized_tid = None;
-                    Ok(VH::from_tree_node(LINE_TAPE_ID, 0))
-                }
-                Err(e) => {
-                    self.line_active = false;
-                    self.line_materialized_tid = None;
-                    self.line_nodes.clear();
-                    Err(format_json_parse_err(bytes, e))
-                }
-            };
+        bytes: &[u8],
+        parse_fn: impl FnOnce(&'src [u8], usize, usize, &mut WarmLineSink<'_>) -> Result<u64, E>,
+    ) -> Result<Option<ValueHandle>, E> {
+        let Some(rec_lo) = (bytes.len() < (1 << 28))
+            .then(|| subslice_offset(self.chunk_src, bytes))
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let rec_hi = rec_lo + bytes.len();
+        if self.line_nodes.capacity() == 0 {
+            self.line_nodes.reserve((bytes.len() >> 3).max(32));
+            self.line_frames.reserve(16);
         }
-        self.parse_json_persistent_tape(src)
-    }
-
-    /// Parses strict RFC 8259 JSON into a persistent attached tape or owned arena value
-    /// (safe when multiple parsed documents coexist simultaneously, e.g. `fromjson`).
-    #[cfg(feature = "fmt-json")]
-    pub(crate) fn parse_json_persistent_tape(
-        &mut self,
-        src: &[u8],
-    ) -> Result<ValueHandle, alloc::string::String> {
-        let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
-        let opts = strict_json_opts();
-        if let Some(rec_lo) = subslice_offset(self.chunk_src, bytes) {
-            let rec_hi = rec_lo + bytes.len();
-            let mut sink = crate::model::TapeSink::new(&self.chunk_src[rec_lo..rec_hi]);
-            let tier = self.json_tier;
-            let gaps = self
-                .warm_gaps
-                .get_or_insert_with(|| Box::new(crate::formats::json::MemberGaps::new()));
-            let parsed = crate::formats::json::parse_with_gaps(
-                self.chunk_src,
-                rec_lo,
-                rec_hi,
-                gaps,
-                &mut sink,
-                tier,
-                opts,
-            );
-            let tape = match parsed {
-                Ok(root_close) => sink.finish(root_close),
-                Err(e) if e.kind == crate::model::ParseErrorKind::SinkAborted => Err(sink
-                    .failure_kind()
-                    .map_or(e, |k| crate::model::ParseError::from_u64(e.offset, k))),
-                Err(e) => Err(e),
+        let mut sink = WarmLineSink {
+            nodes: &mut self.line_nodes,
+            frames: &mut self.line_frames,
+            counts: &mut self.line_counts,
+        };
+        match parse_fn(self.chunk_src, rec_lo, rec_hi, &mut sink) {
+            Ok(root_close) => {
+                if self.line_counts.len() > 1 {
+                    self.line_counts.sort_unstable_by_key(|c| c.node);
+                }
+                self.line_src = &self.chunk_src[rec_lo..rec_hi];
+                self.line_root_close = root_close;
+                self.line_active = true;
+                self.line_materialized_tid = None;
+                Ok(Some(VH::from_tree_node(LINE_TAPE_ID, 0)))
             }
-            .map_err(|e| format_json_parse_err(bytes, e))?;
-            let tid = self.attach_inline_tape(tape);
-            return Ok(VH::from_tree_node(tid, 0));
+            Err(e) => {
+                self.line_active = false;
+                self.line_materialized_tid = None;
+                self.line_nodes.clear();
+                Err(e)
+            }
         }
-        let tape = crate::formats::json::build_with_tier(bytes, self.json_tier, opts)
-            .map_err(|e| format_json_parse_err(bytes, e))?;
-        self.promote_tape_node_owned(&tape, 0)
-            .map_err(alloc::string::String::from)
     }
 
     #[inline]
     pub(crate) fn has_active_line_tape(&self) -> bool {
-        #[cfg(feature = "fmt-json")]
-        {
-            self.line_active
-        }
-        #[cfg(not(feature = "fmt-json"))]
-        {
-            false
-        }
+        self.line_active
     }
 
     /// Returns a zero-overhead [`TapeView`] for either a persistent attached tape or the active
     /// warm single-line tape (`LINE_TAPE_ID`).
     #[inline]
     pub(crate) fn tape_view(&self, tape_id: u32) -> Option<TapeView<'_>> {
-        #[cfg(feature = "fmt-json")]
         if tape_id == LINE_TAPE_ID {
             return self.line_active.then_some(TapeView {
                 nodes: &self.line_nodes,
@@ -936,29 +822,22 @@ impl<'src> VmStore<'src> {
     /// that require `&TreeTape` (cached per line so repeated calls materialize at most once).
     #[cold]
     pub(crate) fn materialize_line_tape(&mut self) -> Option<u32> {
-        #[cfg(feature = "fmt-json")]
-        {
-            if !self.line_active {
-                return None;
-            }
-            if let Some(tid) = self.line_materialized_tid {
-                return Some(tid);
-            }
-            let tape = TreeTape::from_parallel_parts(
-                self.line_src,
-                self.line_nodes.clone(),
-                Vec::new(),
-                self.line_counts.clone(),
-                self.line_root_close,
-            );
-            let tid = self.attach_inline_tape(tape);
-            self.line_materialized_tid = Some(tid);
-            Some(tid)
+        if !self.line_active {
+            return None;
         }
-        #[cfg(not(feature = "fmt-json"))]
-        {
-            None
+        if let Some(tid) = self.line_materialized_tid {
+            return Some(tid);
         }
+        let tape = TreeTape::from_parallel_parts(
+            self.line_src,
+            self.line_nodes.clone(),
+            Vec::new(),
+            self.line_counts.clone(),
+            self.line_root_close,
+        );
+        let tid = self.attach_inline_tape(tape);
+        self.line_materialized_tid = Some(tid);
+        Some(tid)
     }
 
     #[inline]
@@ -986,7 +865,6 @@ impl<'src> VmStore<'src> {
             tape_id = self.materialize_line_tape()?;
         }
         let slot = self.tapes.get_mut(tape_id as usize)?;
-        #[cfg(feature = "fmt-json")]
         if matches!(slot, AttachedTape::Inline(_)) {
             let prev = core::mem::replace(slot, AttachedTape::Inline(TreeTape::new(&[])));
             if let AttachedTape::Inline(t) = prev {
@@ -1001,6 +879,14 @@ impl<'src> VmStore<'src> {
     #[must_use]
     pub fn tape_facts(&self, tape_id: u32) -> Option<&'src crate::model::facts::TreeFacts> {
         self.tape_facts.get(tape_id as usize).copied().flatten()
+    }
+
+    #[inline]
+    fn raw_chunk_span(&self, raw: &[u8]) -> Option<(u32, u32)> {
+        (!self.chunk_src.is_empty())
+            .then(|| subslice_offset(self.chunk_src, raw))
+            .flatten()
+            .and_then(|o| Some((u32::try_from(o).ok()?, u32::try_from(raw.len()).ok()?)))
     }
 
     fn decode_tape_scalar(&mut self, tape: &TreeTape<'_>, node: Node, tmp: &mut Vec<u8>) -> VH {
@@ -1040,11 +926,8 @@ impl<'src> VmStore<'src> {
                 }),
             Some(NK::Bytes) => self.alloc_owned_bytes(tape.raw_bytes(node).unwrap_or(&[])),
             _ => {
-                if !self.chunk_src.is_empty()
-                    && (node.flags() & node_flags::NEEDS_DECODE) == 0
-                    && let Some(raw) = tape.raw_bytes(node)
-                    && let Some(off) = subslice_offset(self.chunk_src, raw)
-                    && let (Ok(o), Ok(l)) = (u32::try_from(off), u32::try_from(raw.len()))
+                if (node.flags() & node_flags::NEEDS_DECODE) == 0
+                    && let Some((o, l)) = tape.raw_bytes(node).and_then(|r| self.raw_chunk_span(r))
                 {
                     return self.alloc_chunk_str(o, l);
                 }
@@ -1056,7 +939,7 @@ impl<'src> VmStore<'src> {
 
     #[inline]
     pub(crate) fn tree_node_to_handle(&mut self, tid: u32, nidx: u32) -> VH {
-        let mut owned_key: Option<Vec<u8>> = None;
+        let mut owned_key = None;
         let chunk_span = if let Some(tv) = self.tape_view(tid) {
             let Some(&node) = tv.nodes.get(nidx as usize) else {
                 return VH::NULL;
@@ -1075,12 +958,8 @@ impl<'src> VmStore<'src> {
                 return h;
             } else if node.kind() == Some(NK::String)
                 && (node.flags() & node_flags::NEEDS_DECODE) == 0
-                && !self.chunk_src.is_empty()
-                && let Some(raw) = tv.raw_bytes(node)
-                && let Some(off) = subslice_offset(self.chunk_src, raw)
-                && let (Ok(o), Ok(l)) = (u32::try_from(off), u32::try_from(raw.len()))
             {
-                Some((o, l))
+                tv.raw_bytes(node).and_then(|r| self.raw_chunk_span(r))
             } else {
                 None
             }
@@ -1096,11 +975,10 @@ impl<'src> VmStore<'src> {
         let Some(att) = self.clone_attached_tape(tid) else {
             return VH::NULL;
         };
-        let tape = att.as_tape();
-        let Some(&node) = tape.nodes().get(nidx as usize) else {
+        let Some(&node) = att.as_tape().nodes().get(nidx as usize) else {
             return VH::NULL;
         };
-        self.decode_tape_scalar(tape, node, &mut Vec::new())
+        self.decode_tape_scalar(att.as_tape(), node, &mut Vec::new())
     }
 
     #[inline]
@@ -1732,13 +1610,11 @@ impl<'src> VmStore<'src> {
         self.set_object_field(obj_slot, key, val)
     }
 
-    /// Sets `key` to `new_val` on object slot `obj_slot` with `SHARED` COW and lazy indexing.
-    pub fn set_object_field(
+    fn mutate_object(
         &mut self,
         obj_slot: u32,
-        key: ValueHandle,
-        new_val: ValueHandle,
-    ) -> ValueHandle {
+        f: impl FnOnce(&mut super::value::ArenaObject, &[BufferBacking<'src>], &[u8], Option<u32>, u64),
+    ) -> VH {
         self.allocs_since_check = self.allocs_since_check.saturating_add(1);
         let t = self.arena.prepare_object_write(obj_slot);
         let (bufs, sc, sid, seed) = (
@@ -1750,10 +1626,7 @@ impl<'src> VmStore<'src> {
         let delta = self.arena.slot_mut(t).and_then(|s| match &mut s.kind {
             ASK::Object(obj) => {
                 let before = obj.estimated_bytes();
-                let kb = resolve_handle_bytes(bufs, sc, sid, &key);
-                obj.set_entry(kb, key, new_val, seed, |b, o, l| {
-                    resolve_span(bufs, sc, sid, b, o, l).unwrap_or(&[])
-                });
+                f(obj, bufs, sc, sid, seed);
                 Some((before, obj.estimated_bytes()))
             }
             _ => None,
@@ -1764,26 +1637,30 @@ impl<'src> VmStore<'src> {
         VH::from_arena_object(t)
     }
 
+    /// Sets `key` to `new_val` on object slot `obj_slot` with `SHARED` COW and lazy indexing.
+    pub fn set_object_field(
+        &mut self,
+        obj_slot: u32,
+        key: ValueHandle,
+        new_val: ValueHandle,
+    ) -> ValueHandle {
+        self.mutate_object(obj_slot, |obj, bufs, sc, sid, seed| {
+            let kb = resolve_handle_bytes(bufs, sc, sid, &key);
+            obj.set_entry(kb, key, new_val, seed, |b, o, l| {
+                resolve_span(bufs, sc, sid, b, o, l).unwrap_or(&[])
+            });
+        })
+    }
+
     pub(crate) fn remove_object_field_bytes(&mut self, obj_slot: u32, kb: &[u8]) -> VH {
-        self.allocs_since_check = self.allocs_since_check.saturating_add(1);
-        let t = self.arena.prepare_object_write(obj_slot);
-        let (bufs, sc, sid) = (&self.buffers, &self.active_scratch, self.active_scratch_id);
-        let delta = self.arena.slot_mut(t).and_then(|s| match &mut s.kind {
-            ASK::Object(obj) => {
-                let (before, old) = (obj.estimated_bytes(), obj.entries.len());
-                obj.entries
-                    .retain(|(k, _)| resolve_handle_bytes(bufs, sc, sid, k) != kb);
-                if obj.entries.len() != old {
-                    obj.invalidate_index();
-                }
-                Some((before, obj.estimated_bytes()))
+        self.mutate_object(obj_slot, |obj, bufs, sc, sid, _| {
+            let old = obj.entries.len();
+            obj.entries
+                .retain(|(k, _)| resolve_handle_bytes(bufs, sc, sid, k) != kb);
+            if obj.entries.len() != old {
+                obj.invalidate_index();
             }
-            _ => None,
-        });
-        if let Some((b, a)) = delta {
-            self.arena.note_bytes_delta(b, a);
-        }
-        VH::from_arena_object(t)
+        })
     }
 
     pub(crate) fn concat_str_handles(&mut self, lhs: VH, rhs: VH) -> VH {
@@ -1975,23 +1852,12 @@ impl<'src> VmStore<'src> {
             arena: self.arena,
             tapes: Vec::new(),
             tape_facts: Vec::new(),
-            #[cfg(feature = "fmt-json")]
-            warm_gaps: None,
-            #[cfg(feature = "fmt-json")]
-            json_tier: self.json_tier,
-            #[cfg(feature = "fmt-json")]
             line_src: &[],
-            #[cfg(feature = "fmt-json")]
             line_nodes: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_frames: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_counts: Vec::new(),
-            #[cfg(feature = "fmt-json")]
             line_root_close: 0,
-            #[cfg(feature = "fmt-json")]
             line_active: false,
-            #[cfg(feature = "fmt-json")]
             line_materialized_tid: None,
             chunk_base_buf: new_base,
             chunk_buf_count: new_count,

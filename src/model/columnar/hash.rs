@@ -31,22 +31,6 @@ pub const fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Returns a runtime-randomized 64-bit hash seed under `std`, or a deterministic mixed seed
-/// derived from `salt` under `no_std`.
-#[allow(dead_code)]
-#[inline]
-#[must_use]
-pub(crate) fn runtime_hash_seed(salt: u64) -> u64 {
-    #[cfg(feature = "std")]
-    {
-        mix64(crate::host::os_seed() ^ salt)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        mix64(0x9e37_79b9_7f4a_7c15 ^ salt)
-    }
-}
-
 /// Fast canonical 64-bit hash of an inline `StringView`'s two `u64` words (`len <= 12`).
 #[inline(always)]
 #[must_use]

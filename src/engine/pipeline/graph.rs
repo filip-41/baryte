@@ -9,16 +9,15 @@ use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::host::{CancelToken, Clock, Executor, SyncLock};
-use crate::ir::{EvalDialect, Expr, ExprArena, ExprId, extract_scan_predicates};
+use crate::ir::{EvalDialect, ExprArena, ExprId};
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, DynMorselSource, LogicalType, MorselSource, OwnedBatch,
-    ScanPredicate, VectorBatch,
+    BATCH_SIZE, BudgetAccount, DynMorselSource, LogicalType, MorselSource, OwnedBatch, VectorBatch,
 };
 
 use super::super::budget::{
     BudgetPool, CombinedCancel, StageCancel, estimate_batch_untracked_bytes,
 };
-use super::super::filter::apply_filter_arena;
+use super::super::filter::{FilterRegexCache, apply_filter_arena_cached};
 use super::super::profile::{OperatorProfile, QueryProfile};
 use super::super::project::{apply_project_arena, project_schema_arena};
 use super::super::{EngineConfig, EngineError};
@@ -84,18 +83,10 @@ macro_rules! shared_stage_setters {
         stage_setters!($self_pat, $get_stage;
             /// Sets the [`EvalDialect`] governing filter, projection, and sink comparison semantics.
             fn with_dialect(dialect: EvalDialect) => |st| st.dialect = dialect;
-            /// Attaches a residual vectorized filter expression evaluated in-place on every scan batch.
-            fn with_filter(expr: Expr) => |st| {
-                let mut arena = ExprArena::new();
-                let id = arena.lower_expr(&expr);
-                st.filter = Some((Arc::new(arena), id));
-            };
-            /// Attaches a vectorized projection list evaluated after any filter.
-            fn with_project(exprs: Vec<Expr>) => |st| {
-                let mut arena = ExprArena::new();
-                let ids = exprs.iter().map(|e| arena.lower_expr(e)).collect();
-                st.project = Some((Arc::new(arena), ids));
-            };
+            /// Attaches an arena-indexed residual vectorized filter evaluated in-place on every scan batch.
+            fn with_filter_arena(arena: Arc<ExprArena>, expr: ExprId) => |st| st.filter = Some((arena, expr));
+            /// Attaches an arena-indexed vectorized projection list evaluated after any filter.
+            fn with_project_arena(arena: Arc<ExprArena>, exprs: Vec<ExprId>) => |st| st.project = Some((arena, exprs));
             /// Sets the terminal [`Sink`] operator for this stage.
             fn with_sink(sink: Sink) => |st| st.sink = sink.into_pipeline_sink();
             /// Sets an open [`PipelineSink`] implementation directly on this stage.
@@ -126,10 +117,6 @@ impl PipelineStage {
     shared_stage_setters!(self, Some(&mut self));
 
     stage_setters!(self, Some(&mut self);
-        /// Attaches an arena-indexed residual vectorized filter evaluated in-place on every scan batch.
-        fn with_filter_arena(arena: Arc<ExprArena>, expr: ExprId) => |st| st.filter = Some((arena, expr));
-        /// Attaches an arena-indexed vectorized projection list evaluated after any filter.
-        fn with_project_arena(arena: Arc<ExprArena>, exprs: Vec<ExprId>) => |st| st.project = Some((arena, exprs));
         /// Declares the post-operator schema entering the stage sink (used when zero rows are produced).
         fn with_output_schema(schema: Vec<LogicalType>) => |st| st.output_schema = Some(schema);
     );
@@ -278,13 +265,6 @@ impl PipelineGraph {
         self
     }
 
-    /// Splits a filter expression into pushable [`ScanPredicate`]s and any residual [`Expr`].
-    #[inline]
-    #[must_use]
-    pub fn split_filter(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>) {
-        extract_scan_predicates(expr)
-    }
-
     /// Executes a single-source pipeline in parallel, collecting output batches into memory.
     pub fn execute<'src, S: MorselSource<'src>>(
         &self,
@@ -317,7 +297,15 @@ impl PipelineGraph {
             });
         let (artifacts, profile) =
             self.execute_dag_into_sink(sources, exec, cancel, clock, &mut collect)?;
-        Ok((collect.into_batches(), artifacts, profile))
+        let mut batches = collect.into_batches();
+        if self
+            .output_stage
+            .and_then(|id| self.nodes.get(id.0 as usize))
+            .is_some_and(|n| n.stage.sink.is_passthrough_collect())
+        {
+            batches.sort_by_key(|b| (b.batch_seq, b.batch_sub_seq));
+        }
+        Ok((batches, artifacts, profile))
     }
 
     /// Executes a multi-input DAG in topological order over `sources`, streaming the output
@@ -881,6 +869,7 @@ fn run_stage_worker<'src>(
         sink_prof: OperatorProfile::new(stage.sink.name()),
     };
 
+    let mut re_cache = FilterRegexCache::default();
     let scan_res = scan_dyn_morsels(
         source,
         cutoff.as_deref(),
@@ -892,12 +881,13 @@ fn run_stage_worker<'src>(
                 let tf0 = ctx.clock.now_ns();
                 flt_prof.rows_in += batch.len() as u64;
                 flt_prof.batches += 1;
-                apply_filter_arena(
+                apply_filter_arena_cached(
                     batch,
                     filter_arena,
                     *filter_id,
                     stage.dialect,
                     &mut sel_scratch,
+                    &mut re_cache,
                 )?;
                 flt_prof.time_ns += ctx.clock.now_ns().saturating_sub(tf0);
                 flt_prof.rows_out += batch.len() as u64;

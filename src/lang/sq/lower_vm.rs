@@ -136,12 +136,8 @@ pub(crate) fn try_lower_to_vm(
             }
         },
         ProgramBody::Update(items) => {
-            if prog.decls.is_empty() && input_type.is_none() {
-                c.sq_specs.static_root_sets = try_lower_static_root_sets(items);
-            }
-            let acc = c.acc_list();
-            c.compile_update_items(items, acc, &mut BTreeMap::new());
-            c.op_r(Op::AccLoad, acc);
+            c.compile_update_items(items, &mut BTreeMap::new());
+            c.k(ScalarValue::Bool(true));
             c.op(Op::Ret);
         }
     }
@@ -154,7 +150,7 @@ pub(crate) fn try_lower_to_vm(
     program.globals = c.globals;
     program.embeds = c.embeds;
     program.patterns = c.patterns;
-    program.sq_specs = c.sq_specs;
+    program.sq_specs = (!c.sq_specs.is_empty()).then(|| alloc::boxed::Box::new(c.sq_specs));
     program.entry_locals = c.frames[0].next_local;
     program.entry_accs = c.frames[0].next_acc;
     Some(program)
@@ -206,7 +202,7 @@ struct VmCompiler<'a> {
 
 impl<'a> VmCompiler<'a> {
     fn new(shapes: &[ShapeDecl], std_aliases: &'a BTreeMap<String, String>) -> Self {
-        let mut sq_specs = SqSpecs::new();
+        let mut sq_specs = SqSpecs::default();
         for sd in shapes {
             let tid = lower_fields(&sd.fields, sd.open, &mut sq_specs.types);
             sq_specs.shapes.push((sd.name.clone(), tid));
@@ -355,8 +351,12 @@ impl<'a> VmCompiler<'a> {
         self.op_f(Op::Field, if opt { STEP_OPT } else { 0 }, k);
     }
     fn builtin(&mut self, name: &str, arity: u16) {
-        let k = intern(&mut self.key_consts, String::from(name));
-        self.emit(Instr::with_reg(Op::CallBuiltin, arity, k));
+        if let Some(id) = Op::sq_builtin_id(name) {
+            self.emit(Instr::call_builtin_id(arity, id));
+        } else {
+            let k = intern(&mut self.key_consts, String::from(name));
+            self.emit(Instr::with_reg(Op::CallBuiltin, arity, k));
+        }
     }
     fn k(&mut self, v: ScalarValue) {
         let c = intern(&mut self.consts, v);
@@ -907,14 +907,15 @@ impl<'a> VmCompiler<'a> {
             ExprKind::DocUpdate { target, items } => {
                 self.compile_expr(target);
                 let ts = self.store_temp();
-                let acc = self.acc_list();
+                self.builtin("__sq_begin_doc_update", 0);
+                let ms = self.store_temp();
                 self.push_block();
                 self.bind_local(String::from("input"), ts);
-                self.compile_update_items(items, acc, &mut BTreeMap::new());
+                self.compile_update_items(items, &mut BTreeMap::new());
                 self.pop_block();
                 self.load(ts);
-                self.op_r(Op::AccLoad, acc);
-                self.builtin("__sq_doc_update", 2);
+                self.load(ms);
+                self.builtin("__sq_finish_doc_update", 2);
             }
             ExprKind::Window(_) => {
                 if let Some(&s) = self.win_slots.get(&expr.span.start) {
@@ -1678,7 +1679,6 @@ impl<'a> VmCompiler<'a> {
     fn compile_update_items(
         &mut self,
         items: &[UpdateItem],
-        acc: u16,
         lval_paths: &mut BTreeMap<String, u16>,
     ) {
         for item in items {
@@ -1730,100 +1730,95 @@ impl<'a> VmCompiler<'a> {
                         self.op_r(Op::AccLoad, p_acc);
                         child_paths.insert(bname.clone(), self.store_temp());
                     }
-                    self.compile_update_items(body, acc, &mut child_paths);
+                    self.compile_update_items(body, &mut child_paths);
                     self.pop_block();
                     self.op(Op::Empty);
                     self.end_fork(j);
                 }
-                _ => self.emit_update_verb(item, acc, lval_paths),
+                _ => self.emit_update_verb(item, lval_paths),
             }
         }
     }
 
-    fn emit_update_verb(
-        &mut self,
-        item: &UpdateItem,
-        acc: u16,
-        lval_paths: &BTreeMap<String, u16>,
-    ) {
+    fn emit_update_verb(&mut self, item: &UpdateItem, lval_paths: &BTreeMap<String, u16>) {
         let j = self.begin_fork();
-        match item {
+        let (op_code, target, value_expr, extra_str, move_src): (
+            i64,
+            &LValue,
+            Option<&Expr>,
+            Option<&str>,
+            Option<&LValue>,
+        ) = match item {
             UpdateItem::Set {
                 optional,
                 target,
                 value,
                 ..
-            } => {
-                self.emit_intent_head("set", target, lval_paths);
-                self.kv("optional", |c| c.k(ScalarValue::Bool(*optional)));
-                self.compile_expr(value);
-                let j_abs = self.op_f(Op::JumpIfAbsent, STEP_OPT, 0);
-                let vs = self.store_temp();
-                self.kv("value", |c| c.load(vs));
-                let j_done = self.op(Op::Jump);
-                self.patch_here(j_abs);
-                self.kv("rhs_absent", |c| c.k(ScalarValue::Bool(true)));
-                self.patch_here(j_done);
-            }
-            UpdateItem::Drop { target, .. } => self.emit_intent_head("drop", target, lval_paths),
+            } => (i64::from(*optional), target, Some(value), None, None),
+            UpdateItem::Drop { target, .. } => (2, target, None, None, None),
             UpdateItem::Rename {
                 target, new_key, ..
-            } => {
-                self.emit_intent_head("rename", target, lval_paths);
-                self.kv("new_key", |c| c.k_str(new_key));
-            }
+            } => (3, target, None, Some(new_key.as_str()), None),
             UpdateItem::Insert {
                 key,
                 value,
                 pos,
                 anchor,
                 ..
-            } => {
-                self.emit_intent_head("insert", anchor, lval_paths);
-                if let Some(k) = key {
-                    self.kv("key", |c| c.k_str(k));
-                }
-                self.kv("pos", |c| {
-                    c.k_str(if *pos == RelPos::Before {
-                        "before"
-                    } else {
-                        "after"
-                    })
-                });
-                self.kv("value", |c| c.compile_expr(value));
-            }
+            } => (
+                if *pos == RelPos::Before { 4 } else { 5 },
+                anchor,
+                Some(value),
+                key.as_deref(),
+                None,
+            ),
             UpdateItem::Move {
                 target,
                 pos,
                 anchor,
                 ..
-            } => {
-                self.emit_intent_head("move", anchor, lval_paths);
-                self.kv("pos", |c| {
-                    c.k_str(if *pos == RelPos::Before {
-                        "before"
-                    } else {
-                        "after"
-                    })
-                });
-                let (sp, sn, _) = self.compile_lvalue_path(target, lval_paths);
-                self.kv("src_path", |c| c.load(sp));
-                self.kv("src_node_idx", |c| c.load(sn));
-            }
-            UpdateItem::Append { target, value, .. }
-            | UpdateItem::Prepend { target, value, .. }
-            | UpdateItem::Merge { target, value, .. } => {
-                let op_name = match item {
-                    UpdateItem::Append { .. } => "append",
-                    UpdateItem::Prepend { .. } => "prepend",
-                    _ => "merge",
-                };
-                self.emit_intent_head(op_name, target, lval_paths);
-                self.kv("value", |c| c.compile_expr(value));
-            }
+            } => (
+                if *pos == RelPos::Before { 6 } else { 7 },
+                anchor,
+                None,
+                None,
+                Some(target),
+            ),
+            UpdateItem::Append { target, value, .. } => (8, target, Some(value), None, None),
+            UpdateItem::Prepend { target, value, .. } => (9, target, Some(value), None, None),
+            UpdateItem::Merge { target, value, .. } => (10, target, Some(value), None, None),
             _ => unreachable!(),
+        };
+        let (ps, ns, facet) = self.compile_lvalue_path(target, lval_paths);
+        let src_slots = move_src.map(|s| {
+            let (sp, sn, _) = self.compile_lvalue_path(s, lval_paths);
+            (sp, sn)
+        });
+        let emit_opt_str = |c: &mut Self, s: Option<&str>| match s {
+            Some(x) => c.k_str(x),
+            None => c.k(ScalarValue::Null),
+        };
+        self.k_i64(op_code);
+        self.load(ps);
+        self.load(ns);
+        emit_opt_str(self, facet.as_deref());
+        match value_expr {
+            Some(v) => self.compile_expr(v),
+            None => self.k(ScalarValue::Absent),
         }
-        self.push_end(acc, j);
+        emit_opt_str(self, extra_str);
+        match src_slots {
+            Some((sp, sn)) => {
+                self.load(sp);
+                self.load(sn);
+            }
+            None => {
+                self.k(ScalarValue::Null);
+                self.k(ScalarValue::Null);
+            }
+        }
+        self.builtin("__sq_emit_intent", 8);
+        self.end_fork(j);
     }
 
     fn try_compile_expr_path(
@@ -1849,12 +1844,17 @@ impl<'a> VmCompiler<'a> {
                 }
                 ExprKind::Ident(root) if root == "input" || lval_paths.contains_key(root) => {
                     steps.reverse();
-                    let lv = LValue {
-                        root: root.clone(),
-                        steps,
-                        span: expr.span,
-                    };
-                    return Some(self.compile_lvalue_path(&lv, lval_paths).0);
+                    return Some(
+                        self.compile_lvalue_path(
+                            &LValue {
+                                root: root.clone(),
+                                steps,
+                                span: expr.span,
+                            },
+                            lval_paths,
+                        )
+                        .0,
+                    );
                 }
                 _ => return None,
             }
@@ -1866,20 +1866,38 @@ impl<'a> VmCompiler<'a> {
         lv: &LValue,
         lval_paths: &BTreeMap<String, u16>,
     ) -> (u16, u16, Option<String>) {
-        let p_acc = self.acc_list();
-        if let Some(&bp) = lval_paths.get(&lv.root) {
-            self.fork_push(p_acc, |c| {
-                c.load(bp);
-                c.builtin("__sq_iter_arr", 1);
-            });
-        }
+        let static_fields = !lval_paths.contains_key(&lv.root)
+            && lv.root == "input"
+            && lv.steps.iter().all(|s| !matches!(s, LValueStep::Index(_)));
+        let (mut facet, p_acc) = (None, (!static_fields).then(|| self.acc_list()));
+        let ps_static = if static_fields {
+            let ks = lv
+                .steps
+                .iter()
+                .filter_map(|s| match s {
+                    LValueStep::Field(f) => Some(ScalarValue::Utf8(f.clone())),
+                    _ => None,
+                })
+                .collect();
+            self.k(ScalarValue::List(ks));
+            Some(self.store_temp())
+        } else {
+            if let Some(&bp) = lval_paths.get(&lv.root) {
+                self.fork_push(p_acc.unwrap(), |c| {
+                    c.load(bp);
+                    c.builtin("__sq_iter_arr", 1);
+                });
+            }
+            None
+        };
         self.compile_expr(&Expr::new(ExprKind::Ident(lv.root.clone()), lv.span));
         let cur_val = self.store_temp();
-        let mut facet = None;
         for step in &lv.steps {
             match step {
                 LValueStep::Field(f) => {
-                    self.fork_push(p_acc, |c| c.k_str(f));
+                    if let Some(pa) = p_acc {
+                        self.fork_push(pa, |c| c.k_str(f));
+                    }
                     self.load(cur_val);
                     self.field(f, true);
                     self.store(cur_val);
@@ -1887,7 +1905,7 @@ impl<'a> VmCompiler<'a> {
                 LValueStep::Index(ix) => {
                     self.compile_expr(ix);
                     let is = self.store_temp();
-                    self.fork_push(p_acc, |c| c.load(is));
+                    self.fork_push(p_acc.unwrap(), |c| c.load(is));
                     self.load(cur_val);
                     self.load(is);
                     self.op_f(Op::Index, STEP_OPT, 0);
@@ -1897,22 +1915,13 @@ impl<'a> VmCompiler<'a> {
                 LValueStep::Attr(a) => facet = Some(alloc::format!("&{a}")),
             }
         }
-        self.op_r(Op::AccLoad, p_acc);
-        let ps = self.store_temp();
+        let ps = ps_static.unwrap_or_else(|| {
+            self.op_r(Op::AccLoad, p_acc.unwrap());
+            self.store_temp()
+        });
         self.load(cur_val);
         self.builtin("__sq_tree_node_idx", 1);
         (ps, self.store_temp(), facet)
-    }
-
-    fn emit_intent_head(&mut self, op_name: &str, target: &LValue, lp: &BTreeMap<String, u16>) {
-        let (ps, ns, facet) = self.compile_lvalue_path(target, lp);
-        self.op(Op::ObjInit);
-        self.kv("op", |c| c.k_str(op_name));
-        self.kv("path", |c| c.load(ps));
-        self.kv("node_idx", |c| c.load(ns));
-        if let Some(f) = facet {
-            self.kv("facet", |c| c.k_str(&f));
-        }
     }
 }
 
@@ -2239,35 +2248,4 @@ fn try_lower_fast_check_for(var: &str, items: &[CheckItem]) -> Option<SqFastChec
         ));
     }
     Some((fields, rules))
-}
-
-fn try_lower_static_root_sets(items: &[UpdateItem]) -> Option<Vec<(String, ScalarValue)>> {
-    if items.is_empty() {
-        return None;
-    }
-    let mut out: Vec<(String, ScalarValue)> = Vec::with_capacity(items.len());
-    for item in items {
-        let UpdateItem::Set {
-            optional: false,
-            target,
-            value,
-            ..
-        } = item
-        else {
-            return None;
-        };
-        let (true, [LValueStep::Field(key)], ExprKind::Lit(lit)) =
-            (target.root == "input", target.steps.as_slice(), &value.kind)
-        else {
-            return None;
-        };
-        if out.iter().any(|(k, _)| k == key)
-            || matches!(lit, Literal::Absent)
-            || matches!(lit, Literal::Float(f) if !f.is_finite())
-        {
-            return None;
-        }
-        out.push((key.clone(), lit_to_scalar(lit)?));
-    }
-    Some(out)
 }

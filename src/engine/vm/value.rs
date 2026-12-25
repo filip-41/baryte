@@ -10,56 +10,35 @@ use core::fmt::{self, Write as _};
 use core::mem::{align_of, size_of};
 
 use crate::host::Rng;
-use crate::model::columnar::hash::{hash_bytes, runtime_hash_seed};
+use crate::model::columnar::hash::hash_bytes;
 use crate::model::columnar::{StringView, TimeUnit};
 
 /// Discriminant tag stored in byte 0 of every 16-byte [`ValueHandle`].
+#[allow(missing_docs)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ValueTag {
-    /// Explicit JSON/SQL `null`.
     Null = 0,
-    /// Absent / missing field sentinel.
     Absent = 1,
-    /// Boolean scalar.
     Bool = 2,
-    /// Inline signed 64-bit integer.
     Int = 3,
-    /// Inline IEEE-754 64-bit float.
     Float = 4,
-    /// Inline days since Unix epoch.
     Date32 = 5,
-    /// Inline 64-bit timestamp.
     Timestamp64 = 6,
-    /// Inline 64-bit scaled decimal.
     Decimal64 = 7,
-    /// Inline UTF-8 string (`0..=12` bytes).
     StrInline = 8,
-    /// Out-of-line UTF-8 string span `(buf_id, offset, len)`.
     StrSpan = 9,
-    /// Inline binary bytes (`0..=12` bytes).
     BytesInline = 10,
-    /// Out-of-line binary span `(buf_id, offset, len)`.
     BytesSpan = 11,
-    /// Tape node reference `(doc_id, node_idx)`.
     TreeNode = 12,
-    /// Parquet VARIANT v1 encoded span `(buf_id, offset, len)`.
     VariantRef = 13,
-    /// Cold [`ValueArena`] array slot.
     ArenaArr = 14,
-    /// Cold [`ValueArena`] object slot.
     ArenaObj = 15,
-    /// Cold [`ValueArena`] 128-bit scaled decimal slot.
     ArenaDecimal128 = 16,
-    /// Cold [`ValueArena`] arbitrary-precision integer slot.
     ArenaBigInt = 17,
-    /// Inline unsigned 64-bit integer.
     UInt = 18,
-    /// Inline first-class value closure `(func_id: u32, env_id: u32)`.
     Closure = 19,
-    /// Inline compiled pattern/grammar handle `(pat_kind: u8, slot: u32)`.
     Pattern = 20,
-    /// Cold [`ValueArena`] fact/attribute annotated value slot.
     Annotated = 21,
 }
 
@@ -131,29 +110,11 @@ impl ValueHandle {
     #[must_use]
     pub const fn tag(self) -> ValueTag {
         use ValueTag::*;
+        #[rustfmt::skip]
         const TAGS: [ValueTag; 22] = [
-            Null,
-            Absent,
-            Bool,
-            Int,
-            Float,
-            Date32,
-            Timestamp64,
-            Decimal64,
-            StrInline,
-            StrSpan,
-            BytesInline,
-            BytesSpan,
-            TreeNode,
-            VariantRef,
-            ArenaArr,
-            ArenaObj,
-            ArenaDecimal128,
-            ArenaBigInt,
-            UInt,
-            Closure,
-            Pattern,
-            Annotated,
+            Null, Absent, Bool, Int, Float, Date32, Timestamp64, Decimal64, StrInline, StrSpan,
+            BytesInline, BytesSpan, TreeNode, VariantRef, ArenaArr, ArenaObj, ArenaDecimal128,
+            ArenaBigInt, UInt, Closure, Pattern, Annotated,
         ];
         if (self.raw[0] as usize) < TAGS.len() {
             TAGS[self.raw[0] as usize]
@@ -980,12 +941,16 @@ macro_rules! arena_alloc {
     };
 }
 
+const DEFAULT_ARENA_SEED: u64 = 0x243f_6a88_85a3_08d3;
+
 impl ValueArena {
-    /// Creates an empty [`ValueArena`] with a runtime-randomized object-index hash seed.
+    /// Creates an empty [`ValueArena`] with a deterministic object-index hash seed.
+    /// Callers needing randomized seeds should construct with [`Self::with_seed`] or call
+    /// [`Self::seed_from_rng`].
     #[inline]
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(0x243f_6a88_85a3_08d3))
+    pub const fn new() -> Self {
+        Self::with_seed(DEFAULT_ARENA_SEED)
     }
     /// Creates an empty [`ValueArena`] using an explicit 64-bit object-index hash `seed`.
     #[inline]

@@ -122,6 +122,10 @@ impl CapFlags {
     pub const WRITE_SORT_KEYS: Self = Self(1 << 14);
     /// Format writer supports ASCII-only escaping (`-a`).
     pub const WRITE_ASCII: Self = Self(1 << 15);
+    /// Format has a parser projecting into [`crate::model::TreeTape`].
+    pub const READ_TREE: Self = Self(1 << 16);
+    /// Format exposes columnar tabular batches (`MorselSource` / `TableSource`).
+    pub const READ_TABLE: Self = Self(1 << 17);
 
     /// Raw `u32` capability bitmask.
     #[inline]
@@ -202,20 +206,19 @@ pub struct FormatCaps {
     pub default_framing: Option<RecordFraming>,
 }
 
-const fn cap_or(a: CapFlags, b: CapFlags) -> CapFlags {
-    a.union(b)
+const fn mk_caps(
+    flags: u32,
+    native_facts: FactMask,
+    default_duplicates: Duplicates,
+    default_framing: Option<RecordFraming>,
+) -> FormatCaps {
+    FormatCaps {
+        flags: CapFlags(flags),
+        native_facts,
+        default_duplicates,
+        default_framing,
+    }
 }
-
-const JSON_WRITE_CAPS: CapFlags = CapFlags::WRITE_TREE
-    .union(CapFlags::WRITE_BATCH)
-    .union(CapFlags::WRITE_PRETTY)
-    .union(CapFlags::WRITE_SORT_KEYS)
-    .union(CapFlags::WRITE_ASCII);
-
-const NDJSON_WRITE_CAPS: CapFlags = CapFlags::WRITE_TREE
-    .union(CapFlags::WRITE_BATCH)
-    .union(CapFlags::WRITE_SORT_KEYS)
-    .union(CapFlags::WRITE_ASCII);
 
 const XML_FACTS: FactMask = FactMask::XML_ATTR
     .union(FactMask::XML_NAMESPACE)
@@ -230,178 +233,90 @@ const YAML_FACTS: FactMask = FactMask::YAML_TAG
     .union(FactMask::STYLE)
     .union(FactMask::COMMENT);
 
-const JSONC_FACTS: FactMask = FactMask::COMMENT;
-const JSON5_FACTS: FactMask = FactMask::COMMENT.union(FactMask::STYLE);
+const STYLE_COMMENT: FactMask = FactMask::COMMENT.union(FactMask::STYLE);
 
 impl FormatId {
     /// Returns the static [`FormatCaps`] descriptor for this format.
     #[inline]
     #[must_use]
     pub const fn caps(self) -> FormatCaps {
+        use CapFlags as C;
+        use Duplicates as D;
+        use FactMask as F;
+        const SR: u32 = C::STREAM_READ.0;
+        const PAR: u32 = C::RANDOM_ACCESS_PARALLEL.0;
+        const TAB: u32 = C::TABULAR_NATIVE.0;
+        const MD: u32 = C::MULTI_DOC.0;
+        const MK: u32 = C::MARKUP_TREE.0;
+        const CST: u32 = C::HAS_CST.0;
+        const NSK: u32 = C::NON_STRING_KEYS.0;
+        const NFF: u32 = C::NON_FINITE_FLOATS.0;
+        const NB: u32 = C::NATIVE_BYTES.0;
+        const NT: u32 = C::NATIVE_TEMPORAL.0;
+        const COM: u32 = C::COMMENTS.0;
+        const WT: u32 = C::WRITE_TREE.0;
+        const WB: u32 = C::WRITE_BATCH.0;
+        const WP: u32 = C::WRITE_PRETTY.0;
+        const WS: u32 = C::WRITE_SORT_KEYS.0;
+        const WA: u32 = C::WRITE_ASCII.0;
+        const RT: u32 = C::READ_TREE.0;
+        const RTB: u32 = C::READ_TABLE.0;
+        const ND_W: u32 = WT | WB | WS | WA;
+        const JSON_W: u32 = ND_W | WP;
+        const CFG_FLAT: u32 = CST | RT | WT | WS | WA;
+        const CFG_PRETTY: u32 = CFG_FLAT | WP;
+        const BIN_TREE: u32 = SR | MD | NSK | NFF | NB | NT | RT | WT | WS;
+
         match self {
-            Self::Json => FormatCaps {
-                flags: cap_or(
-                    CapFlags::RANDOM_ACCESS_PARALLEL
-                        .union(CapFlags::MULTI_DOC)
-                        .union(CapFlags::HAS_CST),
-                    JSON_WRITE_CAPS,
-                ),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Jsonc => FormatCaps {
-                flags: CapFlags::HAS_CST.union(CapFlags::COMMENTS),
-                native_facts: JSONC_FACTS,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Json5 => FormatCaps {
-                flags: CapFlags::HAS_CST
-                    .union(CapFlags::COMMENTS)
-                    .union(CapFlags::NON_FINITE_FLOATS),
-                native_facts: JSON5_FACTS,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Ndjson => FormatCaps {
-                flags: cap_or(
-                    CapFlags::STREAM_READ
-                        .union(CapFlags::RANDOM_ACCESS_PARALLEL)
-                        .union(CapFlags::TABULAR_NATIVE)
-                        .union(CapFlags::MULTI_DOC),
-                    NDJSON_WRITE_CAPS,
-                ),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: Some(RecordFraming::Newline),
-            },
-            Self::Rfc7464 => FormatCaps {
-                flags: cap_or(
-                    CapFlags::STREAM_READ
-                        .union(CapFlags::RANDOM_ACCESS_PARALLEL)
-                        .union(CapFlags::MULTI_DOC),
-                    NDJSON_WRITE_CAPS,
-                ),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: Some(RecordFraming::RecordSeparator),
-            },
-            Self::Csv | Self::Tsv => FormatCaps {
-                flags: CapFlags::STREAM_READ
-                    .union(CapFlags::RANDOM_ACCESS_PARALLEL)
-                    .union(CapFlags::TABULAR_NATIVE)
-                    .union(CapFlags::WRITE_BATCH),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: Some(RecordFraming::Newline),
-            },
-            Self::Yaml => FormatCaps {
-                flags: CapFlags::MULTI_DOC
-                    .union(CapFlags::HAS_CST)
-                    .union(CapFlags::NON_STRING_KEYS)
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::COMMENTS)
-                    .union(CapFlags::WRITE_TREE)
-                    .union(CapFlags::WRITE_BATCH)
-                    .union(CapFlags::WRITE_PRETTY)
-                    .union(CapFlags::WRITE_SORT_KEYS)
-                    .union(CapFlags::WRITE_ASCII),
-                native_facts: YAML_FACTS,
-                default_duplicates: Duplicates::Refuse,
-                default_framing: None,
-            },
-            Self::Xml => FormatCaps {
-                flags: CapFlags::MARKUP_TREE
-                    .union(CapFlags::HAS_CST)
-                    .union(CapFlags::COMMENTS)
-                    .union(CapFlags::WRITE_TREE)
-                    .union(CapFlags::WRITE_BATCH)
-                    .union(CapFlags::WRITE_PRETTY)
-                    .union(CapFlags::WRITE_SORT_KEYS),
-                native_facts: XML_FACTS,
-                default_duplicates: Duplicates::All,
-                default_framing: None,
-            },
-            Self::Html => FormatCaps {
-                flags: CapFlags::MARKUP_TREE.union(CapFlags::COMMENTS),
-                native_facts: XML_FACTS,
-                default_duplicates: Duplicates::All,
-                default_framing: None,
-            },
-            Self::Parquet => FormatCaps {
-                flags: CapFlags::RANDOM_ACCESS_PARALLEL
-                    .union(CapFlags::TABULAR_NATIVE)
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_BYTES)
-                    .union(CapFlags::NATIVE_TEMPORAL)
-                    .union(CapFlags::WRITE_BATCH),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Toml => FormatCaps {
-                flags: CapFlags::COMMENTS
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_TEMPORAL),
-                native_facts: FactMask::COMMENT.union(FactMask::STYLE),
-                default_duplicates: Duplicates::Refuse,
-                default_framing: None,
-            },
-            Self::Cbor => FormatCaps {
-                flags: CapFlags::STREAM_READ
-                    .union(CapFlags::MULTI_DOC)
-                    .union(CapFlags::NON_STRING_KEYS)
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_BYTES)
-                    .union(CapFlags::NATIVE_TEMPORAL),
-                native_facts: FactMask::CBOR_TAG.union(FactMask::RAW_NUMERIC),
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::MsgPack => FormatCaps {
-                flags: CapFlags::STREAM_READ
-                    .union(CapFlags::MULTI_DOC)
-                    .union(CapFlags::NON_STRING_KEYS)
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_BYTES)
-                    .union(CapFlags::NATIVE_TEMPORAL),
-                native_facts: FactMask::MSGPACK_EXT,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Ini | Self::Dotenv | Self::Hcl | Self::Properties => FormatCaps {
-                flags: CapFlags::COMMENTS,
-                native_facts: FactMask::COMMENT,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Lua => FormatCaps {
-                flags: CapFlags::COMMENTS
-                    .union(CapFlags::NON_STRING_KEYS)
-                    .union(CapFlags::NON_FINITE_FLOATS),
-                native_facts: FactMask::COMMENT,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::Xlsx | Self::Ods => FormatCaps {
-                flags: CapFlags::TABULAR_NATIVE.union(CapFlags::NATIVE_TEMPORAL),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
-            Self::ArrowIpc => FormatCaps {
-                flags: CapFlags::STREAM_READ
-                    .union(CapFlags::RANDOM_ACCESS_PARALLEL)
-                    .union(CapFlags::TABULAR_NATIVE)
-                    .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_BYTES)
-                    .union(CapFlags::NATIVE_TEMPORAL)
-                    .union(CapFlags::WRITE_BATCH),
-                native_facts: FactMask::NONE,
-                default_duplicates: Duplicates::Last,
-                default_framing: None,
-            },
+            Self::Json => mk_caps(PAR | CST | RT | JSON_W, F::NONE, D::Last, None),
+            Self::Jsonc => mk_caps(CST | COM | RT, F::COMMENT, D::Last, None),
+            Self::Json5 => mk_caps(CST | COM | NFF | RT, STYLE_COMMENT, D::Last, None),
+            Self::Ndjson => mk_caps(
+                SR | PAR | TAB | MD | RT | RTB | ND_W,
+                F::NONE,
+                D::Last,
+                Some(RecordFraming::Newline),
+            ),
+            Self::Rfc7464 => mk_caps(
+                SR | PAR | MD | RT | ND_W,
+                F::NONE,
+                D::Last,
+                Some(RecordFraming::RecordSeparator),
+            ),
+            Self::Csv | Self::Tsv => mk_caps(
+                SR | PAR | TAB | RTB | WB,
+                F::NONE,
+                D::Last,
+                Some(RecordFraming::Newline),
+            ),
+            Self::Yaml => mk_caps(
+                MD | CST | NSK | NFF | COM | RT | JSON_W,
+                YAML_FACTS,
+                D::Refuse,
+                None,
+            ),
+            Self::Xml => mk_caps(
+                MK | CST | COM | RT | WT | WB | WP | WS,
+                XML_FACTS,
+                D::All,
+                None,
+            ),
+            Self::Html => mk_caps(MK | COM | RT | WT | WP, XML_FACTS, D::All, None),
+            Self::Parquet => mk_caps(PAR | TAB | NFF | NB | NT | RTB | WB, F::NONE, D::Last, None),
+            Self::Toml => mk_caps(COM | NFF | NT | CFG_PRETTY, STYLE_COMMENT, D::Refuse, None),
+            Self::Hcl => mk_caps(COM | CFG_PRETTY, STYLE_COMMENT, D::Last, None),
+            Self::Cbor => mk_caps(BIN_TREE, F::CBOR_TAG.union(F::RAW_NUMERIC), D::Last, None),
+            Self::MsgPack => mk_caps(BIN_TREE, F::MSGPACK_EXT, D::Last, None),
+            Self::Ini | Self::Dotenv => mk_caps(COM | CFG_FLAT, F::STYLE, D::Last, None),
+            Self::Properties => mk_caps(COM | CFG_FLAT, F::NONE, D::Last, None),
+            Self::Lua => mk_caps(COM | NSK | NFF | CFG_PRETTY, F::STYLE, D::Last, None),
+            Self::Xlsx | Self::Ods => mk_caps(TAB | NT | RTB | RT | WB, F::NONE, D::Last, None),
+            Self::ArrowIpc => mk_caps(
+                SR | PAR | TAB | NFF | NB | NT | RTB | WB,
+                F::NONE,
+                D::Last,
+                None,
+            ),
         }
     }
 
@@ -456,25 +371,26 @@ impl FormatId {
             "json" => Some(Self::Json),
             "jsonc" => Some(Self::Jsonc),
             "json5" => Some(Self::Json5),
-            "ndjson" | "jsonl" => Some(Self::Ndjson),
+            "ndjson" | "jsonl" | "ldjson" | "jsonlines" => Some(Self::Ndjson),
             "json-seq" | "jsonseq" | "rfc7464" | "seq" => Some(Self::Rfc7464),
             "yaml" | "yml" => Some(Self::Yaml),
-            "toml" => Some(Self::Toml),
+            "toml" | "toml1.0" | "toml1.1" | "toml:1.0" | "toml:1.1" => Some(Self::Toml),
             "xml" => Some(Self::Xml),
-            "html" | "htm" => Some(Self::Html),
+            "html" | "htm" | "html5" => Some(Self::Html),
             "csv" => Some(Self::Csv),
-            "tsv" => Some(Self::Tsv),
-            "parquet" | "pq" => Some(Self::Parquet),
+            "tsv" | "tab" => Some(Self::Tsv),
+            "parquet" | "pq" | "parq" => Some(Self::Parquet),
             "cbor" => Some(Self::Cbor),
-            "msgpack" | "mp" => Some(Self::MsgPack),
+            "msgpack" | "mp" | "mpk" | "msgpk" => Some(Self::MsgPack),
             "ini" | "cfg" => Some(Self::Ini),
             "dotenv" | "env" => Some(Self::Dotenv),
-            "hcl" | "tf" | "tfvars" => Some(Self::Hcl),
-            "properties" | "props" => Some(Self::Properties),
-            "lua" => Some(Self::Lua),
-            "xlsx" => Some(Self::Xlsx),
-            "ods" => Some(Self::Ods),
-            "arrow" | "arrow-ipc" | "ipc" | "feather" => Some(Self::ArrowIpc),
+            "hcl" | "hcl2" | "tf" | "tfvars" => Some(Self::Hcl),
+            "properties" | "props" | "java-properties" => Some(Self::Properties),
+            "lua" | "lua5.4" | "lua-config" => Some(Self::Lua),
+            "xlsx" | "xlsm" | "excel" => Some(Self::Xlsx),
+            "ods" | "odf" | "opendocument" => Some(Self::Ods),
+            "arrow" | "arrow-ipc" | "arrows" | "arrow:stream" | "arrow:file" | "ipc"
+            | "feather" => Some(Self::ArrowIpc),
             _ => None,
         }
     }

@@ -11,8 +11,8 @@ use crate::engine::eval_ops::decimal_to_f64;
 use crate::host::CancelToken;
 use crate::model::columnar::{TimeUnit, VariantRef, decode_variant_framed};
 use crate::model::write::{
-    AsciiSink, write_date32_bytes, write_f64_json_bytes as write_f64_model, write_i64_bytes,
-    write_json_escaped_str, write_json_escaped_str_sink, write_u64_bytes,
+    AsciiSink, write_date32_bytes, write_f64_json_bytes, write_i64_bytes,
+    write_json_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{NodeKind as NK, node_flags};
 
@@ -49,37 +49,9 @@ impl JsonOut for Vec<u8> {
     }
 }
 
-/// Fast 2-digit table unsigned integer formatter shared by VM JSON serialization and hybrid emit.
-#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
-#[inline]
-pub(crate) fn write_u64_fast(n: u64, out: &mut Vec<u8>) {
-    write_u64_bytes(n, out);
-}
-
-/// Fast signed integer formatter shared by VM JSON serialization and hybrid emit.
-#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
-#[inline]
-pub(crate) fn write_i64_fast(v: i64, out: &mut Vec<u8>) {
-    write_i64_bytes(v, out);
-}
-
 #[inline]
 fn write_json_str_out(s: &[u8], out: &mut impl JsonOut) {
     write_json_escaped_str_sink(s, false, out);
-}
-
-/// Fast SIMD JSON-escaped string writer directly into `Vec<u8>`.
-#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
-#[inline]
-pub(crate) fn write_json_str_bytes(s: &[u8], out: &mut Vec<u8>) {
-    write_json_escaped_str(s, false, out);
-}
-
-/// Fast jq-compatible `f64` JSON writer directly into `Vec<u8>`.
-#[cfg_attr(not(all(feature = "ops-query", feature = "lang-jq")), allow(dead_code))]
-#[inline]
-pub(crate) fn write_f64_json_bytes(f: f64, out: &mut Vec<u8>) {
-    write_f64_model(f, out);
 }
 
 /// Converts a [`ValueHandle`] to canonical jq JSON text (iterative, stack-safe up to 10,000 depth).
@@ -163,10 +135,10 @@ fn write_scalar_handle_out(
         }),
         VT::Int => write_i64_bytes(h.as_i64().unwrap_or(0), out),
         VT::UInt => write_u64_bytes(h.as_u64().unwrap_or(0), out),
-        VT::Float => write_f64_model(h.as_f64().unwrap_or(0.0), out),
+        VT::Float => write_f64_json_bytes(h.as_f64().unwrap_or(0.0), out),
         VT::Decimal64 => {
             let (v, _, s) = h.as_decimal64().unwrap_or((0, 18, 0));
-            write_f64_model(decimal_to_f64(i128::from(v), s), out);
+            write_f64_json_bytes(decimal_to_f64(i128::from(v), s), out);
         }
         VT::StrInline | VT::StrSpan => write_json_str_out(store.str_bytes(&h), out),
         VT::BytesInline | VT::BytesSpan => {
@@ -180,7 +152,7 @@ fn write_scalar_handle_out(
         },
         VT::ArenaDecimal128 => match arena_kind(h, store) {
             Some(&ASK::Decimal128 { value, scale, .. }) => {
-                write_f64_model(decimal_to_f64(value, scale), out)
+                write_f64_json_bytes(decimal_to_f64(value, scale), out)
             }
             _ => out.push_ascii(b'0'),
         },
@@ -381,11 +353,27 @@ pub(crate) fn write_handle_json_with_work(
     write_handle_json_out(root, store, out, max_out_bytes, work, work_limit, cancel)
 }
 
+#[inline]
+fn check_json_out_lim(
+    out: &impl JsonOut,
+    extra: usize,
+    max_out_bytes: usize,
+) -> Result<(), String> {
+    if out.byte_len() > max_out_bytes
+        || (extra > 0
+            && max_out_bytes >= 256
+            && out.byte_len().saturating_add(extra) > max_out_bytes)
+    {
+        return Err(String::from("tojson output exceeds memory limit"));
+    }
+    Ok(())
+}
+
 /// Zero-alloc recursive fast path for shallow `ArenaArr`/`ArenaObj`/scalar trees (`depth <= 32`),
 /// falling back seamlessly to `write_node_iter` on deep trees, `TreeNode`, or `VariantRef`.
 #[allow(clippy::too_many_arguments)]
 fn write_handle_json_out(
-    mut h: VH,
+    h: VH,
     store: &VmStore<'_>,
     out: &mut impl JsonOut,
     max_out_bytes: usize,
@@ -393,14 +381,8 @@ fn write_handle_json_out(
     work_limit: usize,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<(), String> {
-    while h.tag() == VT::Annotated {
-        h = store.unwrap_annotated(h);
-    }
     write_handle_fast(h, 0, store, out, max_out_bytes, work, work_limit, cancel)?;
-    if out.byte_len() > max_out_bytes {
-        return Err(String::from("tojson output exceeds memory limit"));
-    }
-    Ok(())
+    check_json_out_lim(out, 0, max_out_bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -415,9 +397,7 @@ fn write_handle_fast(
     cancel: Option<&dyn CancelToken>,
 ) -> Result<(), String> {
     check_work(work, work_limit, cancel, "tojson work budget exceeded")?;
-    if out.byte_len() > max_out_bytes {
-        return Err(String::from("tojson output exceeds memory limit"));
-    }
+    check_json_out_lim(out, 0, max_out_bytes)?;
     while h.tag() == VT::Annotated {
         h = store.unwrap_annotated(h);
     }
@@ -427,14 +407,7 @@ fn write_handle_fast(
                 out.push_str("{}");
                 return Ok(());
             };
-            if max_out_bytes >= 256
-                && out
-                    .byte_len()
-                    .saturating_add(o.entries.len().saturating_mul(4))
-                    > max_out_bytes
-            {
-                return Err(String::from("tojson output exceeds memory limit"));
-            }
+            check_json_out_lim(out, o.entries.len().saturating_mul(4), max_out_bytes)?;
             out.push_ascii(b'{');
             for (i, &(k, v)) in o.entries.iter().enumerate() {
                 if i > 0 {
@@ -461,9 +434,7 @@ fn write_handle_fast(
                 out.push_str("[]");
                 return Ok(());
             };
-            if max_out_bytes >= 256 && out.byte_len().saturating_add(es.len()) > max_out_bytes {
-                return Err(String::from("tojson output exceeds memory limit"));
-            }
+            check_json_out_lim(out, es.len(), max_out_bytes)?;
             out.push_ascii(b'[');
             for (i, &e) in es.iter().enumerate() {
                 if i > 0 {
@@ -495,10 +466,7 @@ fn write_handle_fast(
         ),
         _ => {
             write_scalar_handle_out(h, store, out)?;
-            if out.byte_len() > max_out_bytes {
-                return Err(String::from("tojson output exceeds memory limit"));
-            }
-            Ok(())
+            check_json_out_lim(out, 0, max_out_bytes)
         }
     }
 }
@@ -520,13 +488,10 @@ fn write_node_iter(
         Ascii(u8),
         Key(NodeKey<'a>),
     }
-    let mut stack: Vec<Frame<'_>> = vec![Frame::Val(root, start_depth)];
-    let mut tmp = Vec::new();
+    let (mut stack, mut tmp) = (vec![Frame::Val(root, start_depth)], Vec::new());
     while let Some(frame) = stack.pop() {
         check_work(work, work_limit, cancel, "tojson work budget exceeded")?;
-        if out.byte_len() > max_out_bytes {
-            return Err(String::from("tojson output exceeds memory limit"));
-        }
+        check_json_out_lim(out, 0, max_out_bytes)?;
         match frame {
             Frame::Ascii(c) => out.push_ascii(c),
             Frame::Key(k) => {
@@ -546,20 +511,18 @@ fn write_node_iter(
                         } else if let Some(f) =
                             crate::model::columnar::parse_num::parse_f64_fast(s.as_bytes())
                         {
-                            write_f64_model(f, out);
+                            write_f64_json_bytes(f, out);
                         } else {
                             out.push_str("null");
                         }
                     }
                     UnpackedNode::Bytes(b) => write_json_str_out(B64_STD.encode(b).as_bytes(), out),
                     UnpackedNode::Str(k) => write_json_str_out(k.as_bytes(store, &mut tmp), out),
-                    UnpackedNode::Decimal16(v, s) => write_f64_model(decimal_to_f64(v, s), out),
+                    UnpackedNode::Decimal16(v, s) => {
+                        write_f64_json_bytes(decimal_to_f64(v, s), out)
+                    }
                     UnpackedNode::Array(kids) => {
-                        if max_out_bytes >= 256
-                            && out.byte_len().saturating_add(kids.len()) > max_out_bytes
-                        {
-                            return Err(String::from("tojson output exceeds memory limit"));
-                        }
+                        check_json_out_lim(out, kids.len(), max_out_bytes)?;
                         out.push_ascii(b'[');
                         stack.push(Frame::Ascii(b']'));
                         for (i, c) in kids.into_iter().enumerate().rev() {
@@ -570,12 +533,7 @@ fn write_node_iter(
                         }
                     }
                     UnpackedNode::Object(pairs) => {
-                        if max_out_bytes >= 256
-                            && out.byte_len().saturating_add(pairs.len().saturating_mul(4))
-                                > max_out_bytes
-                        {
-                            return Err(String::from("tojson output exceeds memory limit"));
-                        }
+                        check_json_out_lim(out, pairs.len().saturating_mul(4), max_out_bytes)?;
                         out.push_ascii(b'{');
                         stack.push(Frame::Ascii(b'}'));
                         for (i, (k, v)) in pairs.into_iter().enumerate().rev() {

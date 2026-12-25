@@ -226,8 +226,12 @@ impl Compiler {
 
     #[inline]
     fn emit_builtin(&mut self, name: &str, arity: u16) {
-        let kid = self.intern_key(name);
-        self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
+        if let Some(id) = Op::jq_builtin_id(name) {
+            self.emit(Instr::call_builtin_id(arity, id));
+        } else {
+            let kid = self.intern_key(name);
+            self.emit(Instr::with_reg(Op::CallBuiltin, arity, kid));
+        }
     }
 
     #[inline]

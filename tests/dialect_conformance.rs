@@ -22,9 +22,9 @@ use stury::engine::vm::{
 };
 use stury::engine::{
     BatchSliceSource, BudgetPool, CoalesceBatches, EngineError, EvalErrorCode, PipelineGraph,
-    PushOperator, Sink, StageCancel, TopKCollector, VmPushOp, aggregate_batches, apply_filter,
-    apply_filter_arena, apply_project, apply_project_arena, eval_expr, eval_expr_arena,
-    eval_expr_capturing, project_schema_arena, sort_batches,
+    PushOperator, Sink, StageCancel, TopKCollector, VmPushOp, aggregate_batches,
+    apply_filter_arena, apply_project_arena, eval_expr_arena, eval_expr_arena_capturing,
+    project_schema_arena, sort_batches,
 };
 use stury::formats::json::{
     Framing, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource, ParseOptions,
@@ -33,8 +33,8 @@ use stury::formats::json::{
 use stury::host::{InlineExecutor, IoError, NeverCancel, NoopClock, OwnedReadAt, ReadAt};
 use stury::ir::{
     ACC_STEP_BACKTRACK, AggOp, AggregateSpec, BinaryOp, BuiltinId, CmpMode, ColId, DialectConfig,
-    EvalDialect, Expr, ExprArena, Instr, JqProgram, LogicMode, LogicPlanes, Op, PlanArena, PlanOp,
-    ScanSourceId, SortKey, UnaryOp, extract_scan_predicates_for, on_backtrack,
+    EvalDialect, ExprArena, Instr, JqProgram, LogicMode, LogicPlanes, Op, PlanArena, PlanOp,
+    ScanSourceId, SortKey, UnaryOp, on_backtrack,
 };
 use stury::model::SourceErrorKind;
 use stury::model::columnar::hash::{hash_col_row, hash_scalar};
@@ -117,13 +117,41 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         outlier_rows: None,
     };
 
+    let mut a = ExprArena::new();
+    let (ac0, ac1) = (a.col(ColId(0)), a.col(ColId(1)));
+    let is_pres_0 = a.unary(UnaryOp::IsPresent, ac0);
+    let is_null_0 = a.unary(UnaryOp::IsNull, ac0);
+    let is_not_null_0 = a.unary(UnaryOp::IsNotNull, ac0);
+    let div_01 = a.binary(BinaryOp::Div, ac0, ac1);
+    let l1 = a.lit_expr(ScalarValue::Int64(1));
+    let div_eq_one = a.binary(BinaryOp::Eq, div_01, l1);
+    let add_01 = a.binary(BinaryOp::Add, ac0, ac1);
+    let lt_01 = a.binary(BinaryOp::Lt, ac0, ac1);
+    let l5 = a.lit_expr(ScalarValue::Int64(5));
+    let gt_0_5 = a.binary(BinaryOp::Gt, ac0, l5);
+    let l0 = a.lit_expr(ScalarValue::Int64(0));
+    let add_0_1 = a.binary(BinaryOp::Add, ac0, l1);
+    let neg_1 = a.unary(UnaryOp::Neg, ac1);
+    let lm1 = a.lit_expr(ScalarValue::Int64(-1));
+    let try_div = a.try_catch(div_01, lm1);
+    let l2 = a.lit_expr(ScalarValue::Int64(2));
+    let div_0_2 = a.binary(BinaryOp::Div, ac0, l2);
+    let div_1_0 = a.binary(BinaryOp::Div, l1, l0);
+    let try_safe_fb = a.try_catch(div_0_2, div_1_0);
+    let lfb = a.lit_expr(ScalarValue::Utf8(String::from("div_zero_fallback")));
+    let try_mixed = a.try_catch(div_01, lfb);
+    let eq_01 = a.binary(BinaryOp::Eq, ac0, ac1);
+    let ne_01 = a.binary(BinaryOp::Ne, ac0, ac1);
+    let lfalse = a.lit_expr(ScalarValue::Bool(false));
+    let sc_expr = a.binary(BinaryOp::And, lfalse, div_eq_one);
+    let not_0 = a.unary(UnaryOp::Not, ac0);
+    let not_1 = a.unary(UnaryOp::Not, ac1);
+    let labs = a.lit_expr(ScalarValue::Absent);
+    let l50 = a.lit_expr(ScalarValue::Int64(50));
+    let gt_0_50 = a.binary(BinaryOp::Gt, ac0, l50);
+
     // 1. `present(null) == true`, `present(absent) == false`, `IS NULL`, `IS NOT NULL`
-    let pres = eval_expr(
-        &batch,
-        &Expr::unary(UnaryOp::IsPresent, Expr::col(0)),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let pres = eval_expr_arena(&batch, &a, is_pres_0, EvalDialect::Sq).unwrap();
     assert_eq!(pres.slice_row_scalar(0), ScalarValue::Bool(false)); // present(absent) == false
     assert_eq!(pres.slice_row_scalar(1), ScalarValue::Bool(true)); // present(null) == true
     assert_eq!(pres.slice_row_scalar(2), ScalarValue::Bool(true));
@@ -133,7 +161,7 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         (EvalDialect::Jq2vl, true),
         (EvalDialect::Sq, false),
     ] {
-        let is_n = eval_expr(&batch, &Expr::unary(UnaryOp::IsNull, Expr::col(0)), dialect).unwrap();
+        let is_n = eval_expr_arena(&batch, &a, is_null_0, dialect).unwrap();
         assert_eq!(
             is_n.slice_row_scalar(0),
             ScalarValue::Bool(expect_is_null_row0),
@@ -142,12 +170,7 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         assert_eq!(is_n.slice_row_scalar(1), ScalarValue::Bool(true));
         assert_eq!(is_n.slice_row_scalar(2), ScalarValue::Bool(false));
 
-        let is_nn = eval_expr(
-            &batch,
-            &Expr::unary(UnaryOp::IsNotNull, Expr::col(0)),
-            dialect,
-        )
-        .unwrap();
+        let is_nn = eval_expr_arena(&batch, &a, is_not_null_0, dialect).unwrap();
         assert_eq!(
             is_nn.slice_row_scalar(0),
             ScalarValue::Bool(false),
@@ -159,128 +182,87 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
 
     // 2. FailFast: `WHERE 1/0 = 1` MUST fail immediately (never silently drop rows!).
     let mut b_div = batch.clone();
-    let div_eq_one = Expr::binary(
-        BinaryOp::Eq,
-        Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
-        Expr::lit(ScalarValue::Int64(1)),
-    );
     let mut scratch = Vec::new();
     assert_eq!(
-        apply_filter(&mut b_div, &div_eq_one, EvalDialect::Sql3vl, &mut scratch).unwrap_err(),
+        apply_filter_arena(
+            &mut b_div,
+            &a,
+            div_eq_one,
+            EvalDialect::Sql3vl,
+            &mut scratch
+        )
+        .unwrap_err(),
         EngineError::DivisionByZero
     );
     assert_eq!(
-        eval_expr(&batch, &div_eq_one, EvalDialect::Jq2vl).unwrap_err(),
+        eval_expr_arena(&batch, &a, div_eq_one, EvalDialect::Jq2vl).unwrap_err(),
         EngineError::DivisionByZero
     );
 
     // 3. FailFast: `Sq` strict `absent` arithmetic/ordering & non-bool filter predicate MUST fail!
-    let add_01 = Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1));
-    let lt_01 = Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::col(1));
     assert!(matches!(
-        eval_expr(&batch, &add_01, EvalDialect::Sq),
+        eval_expr_arena(&batch, &a, add_01, EvalDialect::Sq),
         Err(EngineError::TypeMismatch(_))
     ));
     assert!(matches!(
-        eval_expr(&batch, &lt_01, EvalDialect::Sq),
+        eval_expr_arena(&batch, &a, lt_01, EvalDialect::Sq),
         Err(EngineError::TypeMismatch(_))
     ));
     let mut b_sq_ord = batch.clone();
     assert!(matches!(
-        apply_filter(
-            &mut b_sq_ord,
-            &Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(ScalarValue::Int64(5))),
-            EvalDialect::Sq,
-            &mut scratch,
-        ),
+        apply_filter_arena(&mut b_sq_ord, &a, gt_0_5, EvalDialect::Sq, &mut scratch),
         Err(EngineError::TypeMismatch(_))
     ));
     let mut b_nonbool = one_row_batch(vec![col_i64_valid(0)]);
     assert!(matches!(
-        apply_filter(
-            &mut b_nonbool,
-            &Expr::lit(ScalarValue::Int64(0)),
-            EvalDialect::Sq,
-            &mut scratch
-        ),
+        apply_filter_arena(&mut b_nonbool, &a, l0, EvalDialect::Sq, &mut scratch),
         Err(EngineError::TypeMismatch(_))
     ));
     assert!(matches!(
-        apply_filter(&mut b_nonbool, &Expr::col(0), EvalDialect::Sq, &mut scratch),
+        apply_filter_arena(&mut b_nonbool, &a, ac0, EvalDialect::Sq, &mut scratch),
         Err(EngineError::TypeMismatch(_))
     ));
 
     // 4. FailFast integer overflow (`i64::MAX + 1`, `-i64::MIN`).
     let ovf_batch = one_row_batch(vec![col_i64_valid(i64::MAX), col_i64_valid(i64::MIN)]);
     assert_eq!(
-        eval_expr(
-            &ovf_batch,
-            &Expr::binary(
-                BinaryOp::Add,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(1))
-            ),
-            EvalDialect::Sql3vl
-        )
-        .unwrap_err(),
+        eval_expr_arena(&ovf_batch, &a, add_0_1, EvalDialect::Sql3vl).unwrap_err(),
         EngineError::Overflow
     );
     assert_eq!(
-        eval_expr(
-            &ovf_batch,
-            &Expr::unary(UnaryOp::Neg, Expr::col(1)),
-            EvalDialect::Sq
-        )
-        .unwrap_err(),
+        eval_expr_arena(&ovf_batch, &a, neg_1, EvalDialect::Sq).unwrap_err(),
         EngineError::Overflow
     );
 
-    // 5. `eval_expr_capturing` captures per-row errors into transient `ErrorMask`!
-    let div_01 = Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1));
-    let (cap_div, div_mask) = eval_expr_capturing(&batch, &div_01, EvalDialect::Sql3vl).unwrap();
+    // 5. `eval_expr_arena_capturing` captures per-row errors into transient `ErrorMask`!
+    let (cap_div, div_mask) =
+        eval_expr_arena_capturing(&batch, &a, div_01, EvalDialect::Sql3vl).unwrap();
     assert!(div_mask.is_error(2));
     assert_eq!(div_mask.code_at(2), Some(EvalErrorCode::DivisionByZero));
     assert!(!div_mask.is_error(3));
     assert_eq!(cap_div.slice_row_scalar(3), ScalarValue::Int64(4));
 
-    let (_, sq_abs_mask) = eval_expr_capturing(&batch, &add_01, EvalDialect::Sq).unwrap();
+    let (_, sq_abs_mask) = eval_expr_arena_capturing(&batch, &a, add_01, EvalDialect::Sq).unwrap();
     assert_eq!(
         sq_abs_mask.code_at(0),
         Some(EvalErrorCode::AbsentInStrictOp)
     );
     assert!(!sq_abs_mask.is_error(1));
 
-    // 6. `Expr::TryCatch` resolves errored rows cleanly without leaking errors onto ColumnVector!
-    let try_div = Expr::try_catch(div_01.clone(), Expr::lit(ScalarValue::Int64(-1)));
-    let resolved = eval_expr(&batch, &try_div, EvalDialect::Sql3vl).unwrap();
+    // 6. `ExprNode::TryCatch` resolves errored rows cleanly without leaking errors onto ColumnVector!
+    let resolved = eval_expr_arena(&batch, &a, try_div, EvalDialect::Sql3vl).unwrap();
     assert!(resolved.is_null(0));
     assert!(resolved.is_null(1));
     assert_eq!(resolved.slice_row_scalar(2), ScalarValue::Int64(-1));
     assert_eq!(resolved.slice_row_scalar(3), ScalarValue::Int64(4));
 
     // Fallback error on non-errored row does NOT fire!
-    let try_safe_fb = Expr::try_catch(
-        Expr::binary(
-            BinaryOp::Div,
-            Expr::col(0),
-            Expr::lit(ScalarValue::Int64(2)),
-        ),
-        Expr::binary(
-            BinaryOp::Div,
-            Expr::lit(ScalarValue::Int64(1)),
-            Expr::lit(ScalarValue::Int64(0)),
-        ),
-    );
-    let ok_fb = eval_expr(&batch, &try_safe_fb, EvalDialect::Sql3vl).unwrap();
+    let ok_fb = eval_expr_arena(&batch, &a, try_safe_fb, EvalDialect::Sql3vl).unwrap();
     assert_eq!(ok_fb.slice_row_scalar(2), ScalarValue::Int64(5));
     assert_eq!(ok_fb.slice_row_scalar(3), ScalarValue::Int64(10));
 
     // TryCatch with mixed fallback type produces clean Parquet VARIANT v1 column!
-    let try_mixed = Expr::try_catch(
-        div_01,
-        Expr::lit(ScalarValue::Utf8(String::from("div_zero_fallback"))),
-    );
-    let mixed_col = eval_expr(&batch, &try_mixed, EvalDialect::Sql3vl).unwrap();
+    let mixed_col = eval_expr_arena(&batch, &a, try_mixed, EvalDialect::Sql3vl).unwrap();
     assert_eq!(
         mixed_col.slice_row_scalar(2),
         ScalarValue::Utf8(String::from("div_zero_fallback"))
@@ -288,53 +270,32 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
     assert_eq!(mixed_col.slice_row_scalar(3), ScalarValue::Int64(4));
 
     // 7. Dialect null/absent comparisons & short-circuit logic.
-    let eq_01 = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::col(1));
-    let ne_01 = Expr::binary(BinaryOp::Ne, Expr::col(0), Expr::col(1));
-    let sql_eq = eval_expr(&batch, &eq_01, EvalDialect::Sql3vl).unwrap();
+    let sql_eq = eval_expr_arena(&batch, &a, eq_01, EvalDialect::Sql3vl).unwrap();
     assert!(sql_eq.is_null(0) && sql_eq.is_null(1));
-    let jq_eq = eval_expr(&batch, &eq_01, EvalDialect::Jq2vl).unwrap();
+    let jq_eq = eval_expr_arena(&batch, &a, eq_01, EvalDialect::Jq2vl).unwrap();
     assert_eq!(jq_eq.slice_row_scalar(0), ScalarValue::Bool(true)); // absent == null in jq
     assert_eq!(jq_eq.slice_row_scalar(1), ScalarValue::Bool(true));
-    let sq_eq = eval_expr(&batch, &eq_01, EvalDialect::Sq).unwrap();
+    let sq_eq = eval_expr_arena(&batch, &a, eq_01, EvalDialect::Sq).unwrap();
     assert_eq!(sq_eq.slice_row_scalar(0), ScalarValue::Bool(false)); // absent != null in sq
     assert_eq!(sq_eq.slice_row_scalar(1), ScalarValue::Bool(true));
-    let sq_ne = eval_expr(&batch, &ne_01, EvalDialect::Sq).unwrap();
+    let sq_ne = eval_expr_arena(&batch, &a, ne_01, EvalDialect::Sq).unwrap();
     assert_eq!(sq_ne.slice_row_scalar(0), ScalarValue::Bool(true));
 
     // Jq2vl short-circuit: `false AND (1/0 = 1)` does NOT error!
-    let sc_expr = Expr::binary(
-        BinaryOp::And,
-        Expr::lit(ScalarValue::Bool(false)),
-        div_eq_one,
-    );
-    let sc_jq = eval_expr(&batch, &sc_expr, EvalDialect::Jq2vl).unwrap();
+    let sc_jq = eval_expr_arena(&batch, &a, sc_expr, EvalDialect::Jq2vl).unwrap();
     assert_eq!(sc_jq.slice_row_scalar(2), ScalarValue::Bool(false));
 
     // Jq2vl `1 + null == 1`, `NOT null == true`, `NOT 0 == false`.
     let b_jq_add = one_row_batch(vec![col_i64_valid(7), col_i64_null()]);
-    let r_jq = eval_expr(&b_jq_add, &add_01, EvalDialect::Jq2vl).unwrap();
+    let r_jq = eval_expr_arena(&b_jq_add, &a, add_01, EvalDialect::Jq2vl).unwrap();
     assert_eq!(r_jq.slice_row_scalar(0), ScalarValue::Int64(7));
     let b_logic = one_row_batch(vec![col_bool_null(), col_i64_valid(0)]);
-    let not_null_sql = eval_expr(
-        &b_logic,
-        &Expr::unary(UnaryOp::Not, Expr::col(0)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let not_null_sql = eval_expr_arena(&b_logic, &a, not_0, EvalDialect::Sql3vl).unwrap();
     assert!(not_null_sql.is_null(0));
-    let not_null_sq = eval_expr(
-        &b_logic,
-        &Expr::unary(UnaryOp::Not, Expr::col(0)),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let not_null_sq = eval_expr_arena(&b_logic, &a, not_0, EvalDialect::Sq).unwrap();
     assert_eq!(not_null_sq.slice_row_scalar(0), ScalarValue::Bool(true));
     assert!(matches!(
-        eval_expr(
-            &b_logic,
-            &Expr::unary(UnaryOp::Not, Expr::col(1)),
-            EvalDialect::Sq
-        ),
+        eval_expr_arena(&b_logic, &a, not_1, EvalDialect::Sq),
         Err(EngineError::TypeMismatch(_))
     ));
 
@@ -344,24 +305,19 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
         col_f64((1i64 << 53) as f64),
     ]);
     for d in [EvalDialect::Sql3vl, EvalDialect::Jq2vl, EvalDialect::Sq] {
-        let r = eval_expr(&b_big, &eq_01, d).unwrap();
+        let r = eval_expr_arena(&b_big, &a, eq_01, d).unwrap();
         assert_eq!(r.slice_row_scalar(0), ScalarValue::Bool(false));
     }
 
     // Sq safe division by zero returns Null.
     let b_div0 = one_row_batch(vec![col_i64_valid(10), col_i64_valid(0)]);
-    let sq_div = eval_expr(
-        &b_div0,
-        &Expr::binary(BinaryOp::Div, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let sq_div = eval_expr_arena(&b_div0, &a, div_01, EvalDialect::Sq).unwrap();
     assert!(sq_div.is_null(0));
 
-    // `apply_filter` preserves outlier rows under `Jq2vl` / `Sq` and handles `Constant::Absent`.
+    // `apply_filter_arena` preserves outlier rows under `Jq2vl` / `Sq` and handles `Constant::Absent`.
     for d in [EvalDialect::Jq2vl, EvalDialect::Sq] {
         let mut b_abs = one_row_batch(vec![col_i64_valid(1)]);
-        apply_filter(&mut b_abs, &Expr::lit(ScalarValue::Absent), d, &mut scratch).unwrap();
+        apply_filter_arena(&mut b_abs, &a, labs, d, &mut scratch).unwrap();
         assert_eq!(b_abs.len(), 0);
 
         let mut c_out = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 100, 0]));
@@ -376,17 +332,7 @@ fn three_dialect_matrix_fail_fast_and_try_catch_semantics() {
             outlier_rows: None,
         };
         b_out.mark_outlier(2);
-        apply_filter(
-            &mut b_out,
-            &Expr::binary(
-                BinaryOp::Gt,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(50)),
-            ),
-            d,
-            &mut scratch,
-        )
-        .unwrap();
+        apply_filter_arena(&mut b_out, &a, gt_0_50, d, &mut scratch).unwrap();
         assert_eq!(b_out.len(), 2);
         assert!(b_out.has_outliers());
     }
@@ -800,21 +746,21 @@ fn mersenne_boundaries_unified_hashing_and_cross_batch_promotion() {
         precision: 10,
         scale: 2,
     }];
-    let bad_push = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(5)));
+    let mut pa = ExprArena::new();
+    let pc0 = pa.col(ColId(0));
+    let l5 = pa.lit_expr(ScalarValue::Int64(5));
+    let bad_push = pa.binary(BinaryOp::Eq, pc0, l5);
     let (pushed, residual) =
-        extract_scan_predicates_for(&bad_push, &dec_schema, EvalDialect::Sql3vl);
+        pa.extract_scan_predicates_arena(bad_push, Some(&dec_schema), EvalDialect::Sql3vl);
     assert!(pushed.is_empty() && residual.is_some());
-    let ok_push = Expr::binary(
-        BinaryOp::Eq,
-        Expr::col(0),
-        Expr::lit(ScalarValue::Decimal128 {
-            value: 500,
-            precision: 10,
-            scale: 2,
-        }),
-    );
+    let l500 = pa.lit_expr(ScalarValue::Decimal128 {
+        value: 500,
+        precision: 10,
+        scale: 2,
+    });
+    let ok_push = pa.binary(BinaryOp::Eq, pc0, l500);
     let (pushed_ok, res_ok) =
-        extract_scan_predicates_for(&ok_push, &dec_schema, EvalDialect::Sql3vl);
+        pa.extract_scan_predicates_arena(ok_push, Some(&dec_schema), EvalDialect::Sql3vl);
     assert_eq!(pushed_ok.len(), 1);
     assert!(res_ok.is_none());
 }
@@ -1601,12 +1547,12 @@ fn ndjson_sources_reject_concatenated_and_preserve_streaming_invariants() {
     let src_mem = NdjsonSource::new(bytes, p_pipe.clone(), opts).unwrap();
     let reader_p: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(Arc::from(bytes)));
     let src_ra = NdjsonReadAtSource::new(reader_p, p_pipe, opts, None).unwrap();
+    let mut fa = ExprArena::new();
+    let fc0 = fa.col(ColId(0));
+    let fl5 = fa.lit_expr(ScalarValue::Int64(5));
+    let flt_lt5 = fa.binary(BinaryOp::Lt, fc0, fl5);
     let pipe = PipelineGraph::new()
-        .with_filter(Expr::binary(
-            BinaryOp::Lt,
-            Expr::col(0),
-            Expr::lit(ScalarValue::Int64(5)),
-        ))
+        .with_filter_arena(Arc::new(fa), flt_lt5)
         .with_sink(Sink::HashAggregate(AggregateSpec {
             group_by: vec![2],
             aggs: vec![AggOp::CountStar, AggOp::Sum(1)],
@@ -1796,11 +1742,12 @@ fn ir_plan_graph_dag_construction() {
         },
         vec![LogicalType::Int64, LogicalType::Utf8],
     );
-    let pred_id = g.exprs_mut().lower_expr(&Expr::binary(
-        BinaryOp::Gt,
-        Expr::col(0),
-        Expr::lit(ScalarValue::Int64(0)),
-    ));
+    let pred_id = {
+        let ea = g.exprs_mut();
+        let c0 = ea.col(ColId(0));
+        let l0 = ea.lit_expr(ScalarValue::Int64(0));
+        ea.binary(BinaryOp::Gt, c0, l0)
+    };
     let flt = g.add_node(
         EvalDialect::Sql3vl,
         PlanOp::Filter {
@@ -1848,17 +1795,21 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
     };
 
     // Strict `Sq` ordering on absent triggers AbsentInStrictOp on non-outlier rows,
-    // but must preserve outlier rows cleanly under both `apply_filter` and `apply_project`.
-    let ord_pred = Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(ScalarValue::Int64(3)));
+    // but must preserve outlier rows cleanly under both `apply_filter_arena` and `apply_project_arena`.
+    let mut a = ExprArena::new();
+    let c0 = a.col(ColId(0));
+    let l3 = a.lit_expr(ScalarValue::Int64(3));
+    let l10 = a.lit_expr(ScalarValue::Int64(10));
+    let ord_pred = a.binary(BinaryOp::Gt, c0, l3);
     let mut scratch = Vec::new();
     let mut b_ok = make_batch(true);
-    apply_filter(&mut b_ok, &ord_pred, EvalDialect::Sq, &mut scratch).unwrap();
+    apply_filter_arena(&mut b_ok, &a, ord_pred, EvalDialect::Sq, &mut scratch).unwrap();
     assert_eq!(b_ok.len(), 2); // row 0 (outlier preserved) + row 2 (5 > 3)
     assert!(b_ok.is_outlier(0));
 
     let mut b_err = make_batch(false);
     assert!(matches!(
-        apply_filter(&mut b_err, &ord_pred, EvalDialect::Sq, &mut scratch),
+        apply_filter_arena(&mut b_err, &a, ord_pred, EvalDialect::Sq, &mut scratch),
         Err(EngineError::TypeMismatch(_))
     ));
 
@@ -1877,29 +1828,23 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
         outlier_rows: None,
     };
     b_div_out.mark_outlier(0);
-    let div_expr = Expr::binary(
-        BinaryOp::Div,
-        Expr::lit(ScalarValue::Int64(10)),
-        Expr::col(0),
-    );
-    let div_pred = Expr::binary(
-        BinaryOp::Gt,
-        div_expr.clone(),
-        Expr::lit(ScalarValue::Int64(3)),
-    );
-    let proj = apply_project(
-        &b_div_out,
-        std::slice::from_ref(&div_expr),
-        EvalDialect::Jq2vl,
-    )
-    .unwrap();
+    let div_expr = a.binary(BinaryOp::Div, l10, c0);
+    let div_pred = a.binary(BinaryOp::Gt, div_expr, l3);
+    let proj = apply_project_arena(&b_div_out, &a, &[div_expr], EvalDialect::Jq2vl).unwrap();
     assert_eq!(proj.len(), 3);
     assert!(proj.is_outlier(0));
     assert_eq!(proj.columns[0].slice_row_scalar(1), ScalarValue::Int64(5));
     assert_eq!(proj.columns[0].slice_row_scalar(2), ScalarValue::Int64(2));
 
     let mut b_div_flt = b_div_out.clone();
-    apply_filter(&mut b_div_flt, &div_pred, EvalDialect::Jq2vl, &mut scratch).unwrap();
+    apply_filter_arena(
+        &mut b_div_flt,
+        &a,
+        div_pred,
+        EvalDialect::Jq2vl,
+        &mut scratch,
+    )
+    .unwrap();
     assert_eq!(b_div_flt.len(), 2); // outlier row 0 + row 1 (10/2=5 > 3)
 
     // Non-outlier row with 0 still fails fast in both filter and project.
@@ -1907,13 +1852,14 @@ fn outlier_preservation_under_fail_fast_filter_and_project() {
     b_div_clean.columns[0] =
         ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![0, 0, 5]));
     assert!(matches!(
-        apply_project(&b_div_clean, &[div_expr], EvalDialect::Jq2vl),
+        apply_project_arena(&b_div_clean, &a, &[div_expr], EvalDialect::Jq2vl),
         Err(EngineError::DivisionByZero)
     ));
     assert!(matches!(
-        apply_filter(
+        apply_filter_arena(
             &mut b_div_clean,
-            &div_pred,
+            &a,
+            div_pred,
             EvalDialect::Jq2vl,
             &mut scratch
         ),
@@ -1962,45 +1908,47 @@ fn variant_comparisons_across_all_three_dialects() {
         outlier_rows: None,
     };
 
-    let eq_vv = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::col(1));
-    let gt_vv = Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::col(1));
-    let eq_vf = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::col(2));
+    let mut a = ExprArena::new();
+    let (c0, c1, c2) = (a.col(ColId(0)), a.col(ColId(1)), a.col(ColId(2)));
+    let eq_vv = a.binary(BinaryOp::Eq, c0, c1);
+    let gt_vv = a.binary(BinaryOp::Gt, c0, c1);
+    let eq_vf = a.binary(BinaryOp::Eq, c0, c2);
 
     // Sq: Variant == Variant and Variant == FlatI64 work accurately (not hardcoded false/true).
-    let sq_eq = eval_expr(&batch, &eq_vv, EvalDialect::Sq).unwrap();
+    let sq_eq = eval_expr_arena(&batch, &a, eq_vv, EvalDialect::Sq).unwrap();
     assert_eq!(sq_eq.slice_row_scalar(0), ScalarValue::Bool(true)); // 10 == 10
     assert_eq!(sq_eq.slice_row_scalar(1), ScalarValue::Bool(false)); // 20 == 15
     assert_eq!(sq_eq.slice_row_scalar(2), ScalarValue::Bool(true)); // null == null
     assert_eq!(sq_eq.slice_row_scalar(3), ScalarValue::Bool(false)); // "abc" == 10
 
-    let sq_vf = eval_expr(&batch, &eq_vf, EvalDialect::Sq).unwrap();
+    let sq_vf = eval_expr_arena(&batch, &a, eq_vf, EvalDialect::Sq).unwrap();
     assert_eq!(sq_vf.slice_row_scalar(0), ScalarValue::Bool(true)); // 10 == 10
     assert_eq!(sq_vf.slice_row_scalar(2), ScalarValue::Bool(false)); // null == 0
 
     // Sq ordering on mismatched types fails fast, while matching rows succeed via slice.
     assert!(matches!(
-        eval_expr(&batch, &gt_vv, EvalDialect::Sq),
+        eval_expr_arena(&batch, &a, gt_vv, EvalDialect::Sq),
         Err(EngineError::TypeMismatch(_))
     ));
     let mut sub = batch.clone();
     sub.apply_selection(vec![0, 1, 2]);
-    let sq_gt = eval_expr(&sub, &gt_vv, EvalDialect::Sq).unwrap();
+    let sq_gt = eval_expr_arena(&sub, &a, gt_vv, EvalDialect::Sq).unwrap();
     assert_eq!(sq_gt.slice_row_scalar(0), ScalarValue::Bool(false)); // 10 > 10
     assert_eq!(sq_gt.slice_row_scalar(1), ScalarValue::Bool(true)); // 20 > 15
     assert_eq!(sq_gt.slice_row_scalar(2), ScalarValue::Bool(false)); // null > null
 
     // Sql3vl on compatible Variant rows yields SQL 3VL NULL on inline Variant::Null.
-    let sql_eq = eval_expr(&sub, &eq_vv, EvalDialect::Sql3vl).unwrap();
+    let sql_eq = eval_expr_arena(&sub, &a, eq_vv, EvalDialect::Sql3vl).unwrap();
     assert_eq!(sql_eq.slice_row_scalar(0), ScalarValue::Bool(true));
     assert_eq!(sql_eq.slice_row_scalar(1), ScalarValue::Bool(false));
     assert_eq!(sql_eq.slice_row_scalar(2), ScalarValue::Null);
     assert!(matches!(
-        eval_expr(&batch, &eq_vv, EvalDialect::Sql3vl),
+        eval_expr_arena(&batch, &a, eq_vv, EvalDialect::Sql3vl),
         Err(EngineError::TypeMismatch(_))
     ));
 
     // Jq2vl total order handles mixed types cleanly ("abc" > 10).
-    let jq_gt = eval_expr(&batch, &gt_vv, EvalDialect::Jq2vl).unwrap();
+    let jq_gt = eval_expr_arena(&batch, &a, gt_vv, EvalDialect::Jq2vl).unwrap();
     assert_eq!(jq_gt.slice_row_scalar(0), ScalarValue::Bool(false));
     assert_eq!(jq_gt.slice_row_scalar(1), ScalarValue::Bool(true));
     assert_eq!(jq_gt.slice_row_scalar(2), ScalarValue::Bool(false));
@@ -2124,15 +2072,13 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
         outlier_mask: None,
         outlier_rows: None,
     };
-    let tc_expr = Expr::try_catch(
-        Expr::binary(
-            BinaryOp::Div,
-            Expr::lit(ScalarValue::Int64(10)),
-            Expr::col(0),
-        ),
-        Expr::lit(sc1.clone()),
-    );
-    let tc_col = eval_expr(&tc_batch, &tc_expr, EvalDialect::Jq2vl).unwrap();
+    let mut tca = ExprArena::new();
+    let tc0 = tca.col(ColId(0));
+    let tc10 = tca.lit_expr(ScalarValue::Int64(10));
+    let tc_div = tca.binary(BinaryOp::Div, tc10, tc0);
+    let tc_fb = tca.lit_expr(sc1.clone());
+    let tc_expr = tca.try_catch(tc_div, tc_fb);
+    let tc_col = eval_expr_arena(&tc_batch, &tca, tc_expr, EvalDialect::Jq2vl).unwrap();
     let ColumnData::Variant(tcvc) = &tc_col.data else {
         panic!("expected VariantColumn from TryCatch");
     };
@@ -2235,16 +2181,19 @@ fn cross_batch_variant_object_metadata_merge_sort_topk_and_try_catch() {
 
 #[test]
 fn sq_absent_equality_and_predicate_pushdown_guard() {
-    let eq_abs = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Absent));
+    let mut a = ExprArena::new();
+    let c0 = a.col(ColId(0));
+    let abs = a.lit_expr(ScalarValue::Absent);
+    let eq_abs = a.binary(BinaryOp::Eq, c0, abs);
     let (pushed, residual) =
-        extract_scan_predicates_for(&eq_abs, &[LogicalType::Int64], EvalDialect::Sq);
+        a.extract_scan_predicates_arena(eq_abs, Some(&[LogicalType::Int64]), EvalDialect::Sq);
     assert!(pushed.is_empty());
-    assert_eq!(residual, Some(eq_abs.clone()));
+    assert_eq!(residual, Some(eq_abs));
 
     let (pushed_null_col, residual_null_col) =
-        extract_scan_predicates_for(&eq_abs, &[LogicalType::Null], EvalDialect::Sq);
+        a.extract_scan_predicates_arena(eq_abs, Some(&[LogicalType::Null]), EvalDialect::Sq);
     assert!(pushed_null_col.is_empty());
-    assert_eq!(residual_null_col, Some(eq_abs.clone()));
+    assert_eq!(residual_null_col, Some(eq_abs));
 
     let mut col = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 0, 0]));
     col.set_null(1);
@@ -2259,7 +2208,7 @@ fn sq_absent_equality_and_predicate_pushdown_guard() {
         outlier_rows: None,
     };
     let mut scratch = Vec::new();
-    apply_filter(&mut batch, &eq_abs, EvalDialect::Sq, &mut scratch).unwrap();
+    apply_filter_arena(&mut batch, &a, eq_abs, EvalDialect::Sq, &mut scratch).unwrap();
     assert_eq!(batch.len(), 1);
     let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
     assert!(batch.columns[0].is_absent(phys));
@@ -2348,12 +2297,10 @@ fn jq_object_key_first_ordering_and_timestamp_unit_normalization() {
         outlier_mask: None,
         outlier_rows: None,
     };
-    let ts_gt = eval_expr(
-        &ts_batch,
-        &Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let mut tsa = ExprArena::new();
+    let (tc0, tc1) = (tsa.col(ColId(0)), tsa.col(ColId(1)));
+    let gt01 = tsa.binary(BinaryOp::Gt, tc0, tc1);
+    let ts_gt = eval_expr_arena(&ts_batch, &tsa, gt01, EvalDialect::Sql3vl).unwrap();
     assert_eq!(ts_gt.slice_row_scalar(0), ScalarValue::Bool(true));
 
     let vm_gt_prog = JqProgram::new(
@@ -2419,38 +2366,34 @@ fn logical_type_decimal_scale_and_temporal_comparisons() {
         outlier_rows: None,
     };
 
-    let eq_1 = eval_expr(
-        &dec_batch,
-        &Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::col(1)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let mut da = ExprArena::new();
+    let (dc0, dc1, dc2, dc3, dc4, dc5, dc6) = (
+        da.col(ColId(0)),
+        da.col(ColId(1)),
+        da.col(ColId(2)),
+        da.col(ColId(3)),
+        da.col(ColId(4)),
+        da.col(ColId(5)),
+        da.col(ColId(6)),
+    );
+    let e_eq01 = da.binary(BinaryOp::Eq, dc0, dc1);
+    let e_lt02 = da.binary(BinaryOp::Lt, dc0, dc2);
+    let e_gt34 = da.binary(BinaryOp::Gt, dc3, dc4);
+    let e_eq56 = da.binary(BinaryOp::Eq, dc5, dc6);
+
+    let eq_1 = eval_expr_arena(&dec_batch, &da, e_eq01, EvalDialect::Sql3vl).unwrap();
     assert_eq!(eq_1.slice_row_scalar(0), ScalarValue::Bool(true));
 
-    let lt_50 = eval_expr(
-        &dec_batch,
-        &Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::col(2)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let lt_50 = eval_expr_arena(&dec_batch, &da, e_lt02, EvalDialect::Sql3vl).unwrap();
     assert_eq!(lt_50.slice_row_scalar(0), ScalarValue::Bool(true));
 
     // Exact decimal vs fractional f64 with |v| > 2^53 (1.234567890123456789 > 1.2345678901234567).
-    let gt_frac = eval_expr(
-        &dec_batch,
-        &Expr::binary(BinaryOp::Gt, Expr::col(3), Expr::col(4)),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let gt_frac = eval_expr_arena(&dec_batch, &da, e_gt34, EvalDialect::Sql3vl).unwrap();
     assert_eq!(gt_frac.slice_row_scalar(0), ScalarValue::Bool(true));
 
     // Date32 vs Int32 must NOT compare raw backing i32s under Sql3vl.
     assert!(matches!(
-        eval_expr(
-            &dec_batch,
-            &Expr::binary(BinaryOp::Eq, Expr::col(5), Expr::col(6)),
-            EvalDialect::Sql3vl,
-        ),
+        eval_expr_arena(&dec_batch, &da, e_eq56, EvalDialect::Sql3vl),
         Err(EngineError::TypeMismatch(_))
     ));
 
@@ -2711,33 +2654,27 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
         outlier_mask: None,
         outlier_rows: None,
     };
-    let div_eq = Expr::binary(
-        BinaryOp::Eq,
-        Expr::binary(
-            BinaryOp::Div,
-            Expr::lit(ScalarValue::Int64(1)),
-            Expr::col(1),
-        ),
-        Expr::lit(ScalarValue::Int64(1)),
+    let mut sca = ExprArena::new();
+    let (sc0, sc1, sc2, sc3) = (
+        sca.col(ColId(0)),
+        sca.col(ColId(1)),
+        sca.col(ColId(2)),
+        sca.col(ColId(3)),
     );
+    let l1 = sca.lit_expr(ScalarValue::Int64(1));
+    let div_1 = sca.binary(BinaryOp::Div, l1, sc1);
+    let div_eq = sca.binary(BinaryOp::Eq, div_1, l1);
+    let and_div = sca.binary(BinaryOp::And, sc0, div_eq);
+    let or_div = sca.binary(BinaryOp::Or, sc0, div_eq);
+
     let mut b_false = sc_batch.clone();
     b_false.apply_selection(vec![0]);
-    let and_res = eval_expr(
-        &b_false,
-        &Expr::binary(BinaryOp::And, Expr::col(0), div_eq.clone()),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let and_res = eval_expr_arena(&b_false, &sca, and_div, EvalDialect::Sql3vl).unwrap();
     assert_eq!(and_res.slice_row_scalar(0), ScalarValue::Bool(false));
 
     let mut b_true = sc_batch;
     b_true.apply_selection(vec![1]);
-    let or_res = eval_expr(
-        &b_true,
-        &Expr::binary(BinaryOp::Or, Expr::col(0), div_eq),
-        EvalDialect::Sql3vl,
-    )
-    .unwrap();
+    let or_res = eval_expr_arena(&b_true, &sca, or_div, EvalDialect::Sql3vl).unwrap();
     assert_eq!(or_res.slice_row_scalar(0), ScalarValue::Bool(true));
 
     // 2. Jq2vl NaN parity between FlatF64 and Variant(Float64).
@@ -2777,33 +2714,17 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
         (BinaryOp::Eq, false), // NaN == NaN
         (BinaryOp::Ne, true),  // NaN != NaN
     ] {
-        let f_res = eval_expr(
-            &nan_batch,
-            &Expr::binary(op, Expr::col(0), Expr::col(0)),
-            EvalDialect::Jq2vl,
-        )
-        .unwrap();
-        let v_res = eval_expr(
-            &nan_batch,
-            &Expr::binary(op, Expr::col(2), Expr::col(2)),
-            EvalDialect::Jq2vl,
-        )
-        .unwrap();
+        let f_op = sca.binary(op, sc0, sc0);
+        let v_op = sca.binary(op, sc2, sc2);
+        let f_res = eval_expr_arena(&nan_batch, &sca, f_op, EvalDialect::Jq2vl).unwrap();
+        let v_res = eval_expr_arena(&nan_batch, &sca, v_op, EvalDialect::Jq2vl).unwrap();
         assert_eq!(f_res.slice_row_scalar(0), ScalarValue::Bool(expected));
         assert_eq!(v_res.slice_row_scalar(0), ScalarValue::Bool(expected));
     }
-    let f_lt = eval_expr(
-        &nan_batch,
-        &Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::col(1)),
-        EvalDialect::Jq2vl,
-    )
-    .unwrap();
-    let v_lt = eval_expr(
-        &nan_batch,
-        &Expr::binary(BinaryOp::Lt, Expr::col(2), Expr::col(3)),
-        EvalDialect::Jq2vl,
-    )
-    .unwrap();
+    let e_flt = sca.binary(BinaryOp::Lt, sc0, sc1);
+    let e_vlt = sca.binary(BinaryOp::Lt, sc2, sc3);
+    let f_lt = eval_expr_arena(&nan_batch, &sca, e_flt, EvalDialect::Jq2vl).unwrap();
+    let v_lt = eval_expr_arena(&nan_batch, &sca, e_vlt, EvalDialect::Jq2vl).unwrap();
     assert_eq!(f_lt.slice_row_scalar(0), ScalarValue::Bool(true));
     assert_eq!(v_lt.slice_row_scalar(0), ScalarValue::Bool(true));
 
@@ -2893,20 +2814,13 @@ fn sql3vl_short_circuit_jq_nan_parity_and_null_promotion() {
         outlier_mask: None,
         outlier_rows: None,
     };
-    let c32 = eval_expr(
-        &cast_batch,
-        &Expr::cast(Expr::col(0), LogicalType::Int32),
-        EvalDialect::Sq,
-    )
-    .unwrap();
+    let cast_c0_i32 = sca.cast(sc0, LogicalType::Int32);
+    let cast_c1_i32 = sca.cast(sc1, LogicalType::Int32);
+    let c32 = eval_expr_arena(&cast_batch, &sca, cast_c0_i32, EvalDialect::Sq).unwrap();
     assert_eq!(c32.slice_row_scalar(0), ScalarValue::Int32(42));
     assert!(c32.is_absent(1));
     assert!(matches!(
-        eval_expr(
-            &cast_batch,
-            &Expr::cast(Expr::col(1), LogicalType::Int32),
-            EvalDialect::Sql3vl,
-        ),
+        eval_expr_arena(&cast_batch, &sca, cast_c1_i32, EvalDialect::Sql3vl),
         Err(EngineError::TypeMismatch(_))
     ));
 }

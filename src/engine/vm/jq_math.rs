@@ -5,20 +5,22 @@
 use alloc::string::String;
 use alloc::vec;
 
+use crate::ir::Op;
+
 use super::jq::err_val;
 use super::store::VmStore;
 use super::value::{ArenaSlotKind, BigIntVal, ValueHandle, ValueTag};
 
-pub(super) fn try_eval_math_builtin(
-    name: &str,
+pub(super) fn try_eval_math_builtin_id(
+    id: u16,
     input: ValueHandle,
     args: &[ValueHandle],
     store: &mut VmStore<'_>,
 ) -> Result<Option<ValueHandle>, String> {
     match args.len() {
-        0 => eval_math0(name, input, store),
-        2 => eval_math2(name, args[0], args[1], store),
-        3 if name == "fma" => Ok(Some(ValueHandle::from_f64(libm::fma(
+        0 => eval_math0(id, input, store),
+        2 => eval_math2(id, args[0], args[1], store),
+        3 if id == Op::JQ_BI_FMA => Ok(Some(ValueHandle::from_f64(libm::fma(
             need_f64(args[0], store)?,
             need_f64(args[1], store)?,
             need_f64(args[2], store)?,
@@ -101,37 +103,37 @@ fn clamped_ldexp(x: f64, n: f64) -> f64 {
 }
 
 fn eval_math0(
-    name: &str,
+    id: u16,
     input: ValueHandle,
     store: &mut VmStore<'_>,
 ) -> Result<Option<ValueHandle>, String> {
-    let f: fn(f64) -> f64 = match name {
-        "acos" => libm::acos,
-        "acosh" => libm::acosh,
-        "asin" => libm::asin,
-        "asinh" => libm::asinh,
-        "atan" => libm::atan,
-        "atanh" => libm::atanh,
-        "cbrt" => libm::cbrt,
-        "ceil" => libm::ceil,
-        "cos" => libm::cos,
-        "cosh" => libm::cosh,
-        "erf" => libm::erf,
-        "erfc" => libm::erfc,
-        "exp" => libm::exp,
-        "exp10" => |x| libm::pow(10.0, x),
-        "exp2" => libm::exp2,
-        "expm1" => libm::expm1,
-        "fabs" => libm::fabs,
-        "floor" => libm::floor,
-        "gamma" | "lgamma" => |x| libm::lgamma_r(x).0,
-        "j0" => libm::j0,
-        "j1" => libm::j1,
-        "log" => libm::log,
-        "log10" => libm::log10,
-        "log1p" => libm::log1p,
-        "log2" => libm::log2,
-        "logb" => |x| {
+    let f: fn(f64) -> f64 = match id {
+        Op::JQ_BI_ACOS => libm::acos,
+        Op::JQ_BI_ACOSH => libm::acosh,
+        Op::JQ_BI_ASIN => libm::asin,
+        Op::JQ_BI_ASINH => libm::asinh,
+        Op::JQ_BI_ATAN => libm::atan,
+        Op::JQ_BI_ATANH => libm::atanh,
+        Op::JQ_BI_CBRT => libm::cbrt,
+        Op::JQ_BI_CEIL => libm::ceil,
+        Op::JQ_BI_COS => libm::cos,
+        Op::JQ_BI_COSH => libm::cosh,
+        Op::JQ_BI_ERF => libm::erf,
+        Op::JQ_BI_ERFC => libm::erfc,
+        Op::JQ_BI_EXP => libm::exp,
+        Op::JQ_BI_EXP10 => |x| libm::pow(10.0, x),
+        Op::JQ_BI_EXP2 => libm::exp2,
+        Op::JQ_BI_EXPM1 => libm::expm1,
+        Op::JQ_BI_FABS => libm::fabs,
+        Op::JQ_BI_FLOOR => libm::floor,
+        Op::JQ_BI_GAMMA | Op::JQ_BI_LGAMMA => |x| libm::lgamma_r(x).0,
+        Op::JQ_BI_J0 => libm::j0,
+        Op::JQ_BI_J1 => libm::j1,
+        Op::JQ_BI_LOG => libm::log,
+        Op::JQ_BI_LOG10 => libm::log10,
+        Op::JQ_BI_LOG1P => libm::log1p,
+        Op::JQ_BI_LOG2 => libm::log2,
+        Op::JQ_BI_LOGB => |x| {
             if x.is_nan() {
                 f64::NAN
             } else if x == 0.0 {
@@ -142,25 +144,25 @@ fn eval_math0(
                 f64::from(libm::frexp(x).1 - 1)
             }
         },
-        "nearbyint" | "rint" => libm::rint,
-        "round" => libm::round,
-        "significand" => |x| {
+        Op::JQ_BI_NEARBYINT | Op::JQ_BI_RINT => libm::rint,
+        Op::JQ_BI_ROUND => libm::round,
+        Op::JQ_BI_SIGNIFICAND => |x| {
             if x == 0.0 || !x.is_finite() {
                 x
             } else {
                 libm::frexp(x).0 * 2.0
             }
         },
-        "sin" => libm::sin,
-        "sinh" => libm::sinh,
-        "sqrt" => libm::sqrt,
-        "tan" => libm::tan,
-        "tanh" => libm::tanh,
-        "tgamma" => libm::tgamma,
-        "trunc" => libm::trunc,
-        "y0" => libm::y0,
-        "y1" => libm::y1,
-        "frexp" => {
+        Op::JQ_BI_SIN => libm::sin,
+        Op::JQ_BI_SINH => libm::sinh,
+        Op::JQ_BI_SQRT => libm::sqrt,
+        Op::JQ_BI_TAN => libm::tan,
+        Op::JQ_BI_TANH => libm::tanh,
+        Op::JQ_BI_TGAMMA => libm::tgamma,
+        Op::JQ_BI_TRUNC => libm::trunc,
+        Op::JQ_BI_Y0 => libm::y0,
+        Op::JQ_BI_Y1 => libm::y1,
+        Op::JQ_BI_FREXP => {
             let (m, e) = libm::frexp(need_f64(input, store)?);
             return Ok(alloc_pair(
                 store,
@@ -168,7 +170,7 @@ fn eval_math0(
                 ValueHandle::from_i64(i64::from(e)),
             ));
         }
-        "modf" => {
+        Op::JQ_BI_MODF => {
             let (frac, intg) = libm::modf(need_f64(input, store)?);
             return Ok(alloc_pair(
                 store,
@@ -176,7 +178,7 @@ fn eval_math0(
                 ValueHandle::from_f64(intg),
             ));
         }
-        "lgamma_r" => {
+        Op::JQ_BI_LGAMMA_R => {
             let (v, s) = libm::lgamma_r(need_f64(input, store)?);
             return Ok(alloc_pair(
                 store,
@@ -187,15 +189,20 @@ fn eval_math0(
         _ => return Ok(None),
     };
     if matches!(
-        name,
-        "floor" | "ceil" | "trunc" | "round" | "rint" | "nearbyint"
+        id,
+        Op::JQ_BI_FLOOR
+            | Op::JQ_BI_CEIL
+            | Op::JQ_BI_TRUNC
+            | Op::JQ_BI_ROUND
+            | Op::JQ_BI_RINT
+            | Op::JQ_BI_NEARBYINT
     ) && matches!(
         input.tag(),
         ValueTag::Int | ValueTag::UInt | ValueTag::ArenaBigInt
     ) {
         return Ok(Some(input));
     }
-    if name == "fabs"
+    if id == Op::JQ_BI_FABS
         && let Some(abs) = abs_exact(input, store)
     {
         return Ok(Some(abs));
@@ -204,26 +211,26 @@ fn eval_math0(
 }
 
 fn eval_math2(
-    name: &str,
+    id: u16,
     a0: ValueHandle,
     a1: ValueHandle,
     store: &mut VmStore<'_>,
 ) -> Result<Option<ValueHandle>, String> {
-    let f: fn(f64, f64) -> f64 = match name {
-        "atan2" => libm::atan2,
-        "copysign" => libm::copysign,
-        "drem" | "remainder" => libm::remainder,
-        "fdim" => libm::fdim,
-        "fmax" => libm::fmax,
-        "fmin" => libm::fmin,
-        "fmod" => libm::fmod,
-        "hypot" => libm::hypot,
-        "jn" => |n, x| libm::jn(n as i32, x),
-        "ldexp" | "scalbln" => clamped_ldexp,
-        "nextafter" | "nexttoward" => libm::nextafter,
-        "pow" => libm::pow,
-        "yn" => |n, x| libm::yn(n as i32, x),
-        "scalb" => |x, n| {
+    let f: fn(f64, f64) -> f64 = match id {
+        Op::JQ_BI_ATAN2 => libm::atan2,
+        Op::JQ_BI_COPYSIGN => libm::copysign,
+        Op::JQ_BI_DREM | Op::JQ_BI_REMAINDER => libm::remainder,
+        Op::JQ_BI_FDIM => libm::fdim,
+        Op::JQ_BI_FMAX => libm::fmax,
+        Op::JQ_BI_FMIN => libm::fmin,
+        Op::JQ_BI_FMOD => libm::fmod,
+        Op::JQ_BI_HYPOT => libm::hypot,
+        Op::JQ_BI_JN => |n, x| libm::jn(n as i32, x),
+        Op::JQ_BI_LDEXP | Op::JQ_BI_SCALBLN => clamped_ldexp,
+        Op::JQ_BI_NEXTAFTER | Op::JQ_BI_NEXTTOWARD => libm::nextafter,
+        Op::JQ_BI_POW => libm::pow,
+        Op::JQ_BI_YN => |n, x| libm::yn(n as i32, x),
+        Op::JQ_BI_SCALB => |x, n| {
             if x.is_nan() || n.is_nan() {
                 f64::NAN
             } else if x == 0.0 {

@@ -45,15 +45,7 @@ fn is_fast_plain_ascii(b: &[u8], is_key: bool) -> bool {
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/'))
 }
 
-/// Policy governing non-native semantic facts encountered when serializing a [`TreeTape`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum FactsPolicy {
-    /// Drop facts the target format cannot represent and report them in [`WriteReport::dropped_facts`].
-    #[default]
-    Drop,
-    /// Refuse serialization with [`WriteError::UnsupportedValue`] when any fact would be dropped.
-    Refuse,
-}
+pub use crate::model::write::FactsPolicy;
 
 /// Extended options for [`YamlWriter`] and [`YamlBatchWriter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1073,8 +1065,10 @@ pub struct YamlWriter {
 impl YamlWriter {
     /// Creates a new [`YamlWriter`] from shared [`WriteOptions`].
     pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
+        let facts_policy = opts.facts_policy;
         Self::with_options(YamlWriteOptions {
             base: opts,
+            facts_policy,
             ..Default::default()
         })
     }
@@ -1344,8 +1338,10 @@ pub struct YamlBatchWriter {
 impl YamlBatchWriter {
     /// Creates a new [`YamlBatchWriter`] from shared [`WriteOptions`].
     pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
+        let facts_policy = opts.facts_policy;
         Self::with_options(YamlWriteOptions {
             base: opts,
+            facts_policy,
             ..Default::default()
         })
     }

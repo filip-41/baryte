@@ -81,6 +81,16 @@ pub struct WriteReport {
     pub dropped_facts: FactMask,
 }
 
+/// Policy governing non-native semantic facts encountered when serializing a [`TreeTape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FactsPolicy {
+    /// Drop facts the target format cannot represent and report them in [`WriteReport::dropped_facts`].
+    #[default]
+    Drop,
+    /// Refuse serialization with [`WriteError::UnsupportedValue`] when any fact would be dropped.
+    Refuse,
+}
+
 /// Format-agnostic serialization options shared across tree and columnar streaming writers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteOptions {
@@ -117,6 +127,8 @@ pub struct WriteOptions {
     pub write_header: bool,
     /// Maximum buffered row-group byte budget for columnar binary writers (`64 MiB` default).
     pub max_row_group_bytes: usize,
+    /// Policy governing semantic facts that the target format cannot natively represent.
+    pub facts_policy: FactsPolicy,
 }
 
 impl Default for WriteOptions {
@@ -138,6 +150,7 @@ impl Default for WriteOptions {
             delimiter: None,
             write_header: true,
             max_row_group_bytes: DEFAULT_MAX_ROW_GROUP_BYTES,
+            facts_policy: FactsPolicy::Drop,
         }
     }
 }

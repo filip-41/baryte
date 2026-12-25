@@ -532,9 +532,10 @@ impl From<ParseError> for SourceError {
     fn from(err: ParseError) -> Self {
         let kind = match err.kind {
             ParseErrorKind::Cancelled => SourceErrorKind::Cancelled,
-            ParseErrorKind::OutOfMemory | ParseErrorKind::BudgetExceeded => {
-                SourceErrorKind::OutOfMemory
-            }
+            ParseErrorKind::OutOfMemory
+            | ParseErrorKind::BudgetExceeded
+            | ParseErrorKind::DepthExceeded
+            | ParseErrorKind::NodeLimitExceeded => SourceErrorKind::OutOfMemory,
             _ => SourceErrorKind::Corrupt,
         };
         Self::new("json", kind, alloc::format!("{err}"))

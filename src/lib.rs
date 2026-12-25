@@ -128,6 +128,7 @@ compile_error!("stury requires a little-endian target");
 
 extern crate alloc;
 
+pub mod api;
 #[cfg(any(feature = "engine-vec", feature = "engine-nav", feature = "engine-peg"))]
 pub mod engine;
 pub mod formats;
@@ -146,6 +147,8 @@ pub mod lang;
 pub mod model;
 #[cfg(any(feature = "cst", feature = "ops-query"))]
 pub mod ops;
+
+pub use api::*;
 
 /// Crate version string (`CARGO_PKG_VERSION`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,5 +1,5 @@
-//! Flat arena-indexed expression IR ([`ExprArena`], [`ExprNode`], [`ExprId`]), typed AST
-//! ([`Expr`]), and scan-predicate pushdown extraction.
+//! Flat arena-indexed expression IR ([`ExprArena`], [`ExprNode`], [`ExprId`]) and scan-predicate
+//! pushdown extraction.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -780,8 +780,6 @@ impl ExprArena {
         fn is_empty -> bool = |s| s.nodes.is_empty();
         /// Returns all expression nodes stored in this arena.
         fn nodes -> &[ExprNode] = |s| &s.nodes;
-        /// Returns resolved static [`ExprTypeInfo`] entries populated by typechecking.
-        fn expr_types -> &[ExprTypeInfo] = |s| &s.expr_types;
     }
     /// Returns the resolved [`ExprTypeInfo`] for `id`, if populated by typechecking.
     #[inline]
@@ -1066,32 +1064,6 @@ impl ExprArena {
             }
         }
         (pushed, residual)
-    }
-
-    fn lift_expr(&self, id: ExprId) -> Option<Expr> {
-        Some(match self.node(id)? {
-            ExprNode::Col(c) => Expr::col(c.0 as usize),
-            ExprNode::Lit(i) => Expr::lit(self.lit(i)?.clone()),
-            ExprNode::Binary(op, l, r) => Expr::binary(op, self.lift_expr(l)?, self.lift_expr(r)?),
-            ExprNode::Unary(op, a) => Expr::unary(op, self.lift_expr(a)?),
-            ExprNode::Between(a, l, h, li, hi) => Expr::between(
-                self.lift_expr(a)?,
-                self.lift_expr(l)?,
-                self.lift_expr(h)?,
-                li,
-                hi,
-            ),
-            ExprNode::InList(a, s, n) => Expr::in_list(
-                self.lift_expr(a)?,
-                self.args(s, n)
-                    .iter()
-                    .map(|&x| self.lift_expr(x))
-                    .collect::<Option<_>>()?,
-            ),
-            ExprNode::Cast(a, ti) => Expr::cast(self.lift_expr(a)?, self.logical_type(ti)?.clone()),
-            ExprNode::TryCatch(b, f) => Expr::try_catch(self.lift_expr(b)?, self.lift_expr(f)?),
-            _ => return None,
-        })
     }
 
     fn rewrite_slice(
@@ -1575,155 +1547,6 @@ impl ExprArena {
             ExprTypeInfo::new(LogicalType::Variant, true, dialect != EvalDialect::Sql3vl)
         })
     }
-
-    /// Lowers a boxed [`Expr`] tree into flat [`ExprNode`] entries in this arena.
-    pub fn lower_expr(&mut self, expr: &Expr) -> ExprId {
-        match expr {
-            Expr::Col(idx) => self.col(ColId(*idx as u32)),
-            Expr::Lit(val) => self.lit_expr(val.clone()),
-            Expr::Binary { op, lhs, rhs } => {
-                let (l, r) = (self.lower_expr(lhs), self.lower_expr(rhs));
-                self.binary(*op, l, r)
-            }
-            Expr::Unary { op, arg } => {
-                let a = self.lower_expr(arg);
-                self.unary(*op, a)
-            }
-            Expr::Between {
-                arg,
-                lo,
-                hi,
-                lo_inclusive,
-                hi_inclusive,
-            } => {
-                let (a, l, h) = (
-                    self.lower_expr(arg),
-                    self.lower_expr(lo),
-                    self.lower_expr(hi),
-                );
-                self.between(a, l, h, *lo_inclusive, *hi_inclusive)
-            }
-            Expr::InList { arg, list } => {
-                let a = self.lower_expr(arg);
-                let ids: Vec<ExprId> = list.iter().map(|i| self.lower_expr(i)).collect();
-                self.in_list(a, &ids)
-            }
-            Expr::Cast { arg, to } => {
-                let a = self.lower_expr(arg);
-                self.cast(a, to.clone())
-            }
-            Expr::TryCatch { body, fallback } => {
-                let (b, f) = (self.lower_expr(body), self.lower_expr(fallback));
-                self.try_catch(b, f)
-            }
-        }
-    }
-}
-
-/// Typed scalar expression tree evaluated over columnar batches.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum Expr {
-    /// Reference to a zero-based column index in the current batch.
-    Col(usize),
-    /// Constant scalar literal.
-    Lit(ScalarValue),
-    /// Binary operation over two sub-expressions.
-    Binary {
-        /// Binary operator.
-        op: BinaryOp,
-        /// Left-hand operand.
-        lhs: Box<Expr>,
-        /// Right-hand operand.
-        rhs: Box<Expr>,
-    },
-    /// Unary operation over one sub-expression.
-    Unary {
-        /// Unary operator.
-        op: UnaryOp,
-        /// Operand expression.
-        arg: Box<Expr>,
-    },
-    /// Range comparison (`lo <=/< arg <=/< hi`).
-    Between {
-        /// Tested value expression.
-        arg: Box<Expr>,
-        /// Lower bound expression.
-        lo: Box<Expr>,
-        /// Upper bound expression.
-        hi: Box<Expr>,
-        /// `true` for `>= lo`, `false` for `> lo`.
-        lo_inclusive: bool,
-        /// `true` for `<= hi`, `false` for `< hi`.
-        hi_inclusive: bool,
-    },
-    /// Membership test (`arg IN (list...)`).
-    InList {
-        /// Tested value expression.
-        arg: Box<Expr>,
-        /// Candidate expressions.
-        list: Vec<Expr>,
-    },
-    /// Explicit type conversion.
-    Cast {
-        /// Source expression.
-        arg: Box<Expr>,
-        /// Target logical type.
-        to: LogicalType,
-    },
-    /// Scoped per-row error capture (`try body catch fallback`): evaluates `body` capturing row
-    /// errors into a transient error mask and substitutes `fallback` for errored rows before
-    /// returning a clean column vector.
-    TryCatch {
-        /// Expression evaluated with per-row error capture.
-        body: Box<Expr>,
-        /// Fallback expression substituted wherever `body` errored.
-        fallback: Box<Expr>,
-    },
-}
-
-macro_rules! expr_builders {
-    ($( $(#[$m:meta])* fn $name:ident($($arg:ident: $ty:ty),+) -> $body:expr; )*) => {
-        $(
-            $(#[$m])*
-            #[inline]
-            #[must_use]
-            pub fn $name($($arg: $ty),+) -> Self {
-                $body
-            }
-        )*
-    };
-}
-
-impl Expr {
-    /// Creates a column reference expression.
-    #[inline]
-    #[must_use]
-    pub const fn col(index: usize) -> Self {
-        Self::Col(index)
-    }
-    /// Creates a scalar literal expression.
-    #[inline]
-    #[must_use]
-    pub const fn lit(value: ScalarValue) -> Self {
-        Self::Lit(value)
-    }
-    expr_builders! {
-        /// Creates a binary expression.
-        fn binary(op: BinaryOp, lhs: Expr, rhs: Expr) -> Self::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) };
-        /// Creates a unary expression.
-        fn unary(op: UnaryOp, arg: Expr) -> Self::Unary { op, arg: Box::new(arg) };
-        /// Creates a range `BETWEEN` expression.
-        fn between(arg: Expr, lo: Expr, hi: Expr, lo_inclusive: bool, hi_inclusive: bool) -> Self::Between {
-            arg: Box::new(arg), lo: Box::new(lo), hi: Box::new(hi), lo_inclusive, hi_inclusive
-        };
-        /// Creates a membership `IN` list expression.
-        fn in_list(arg: Expr, list: Vec<Expr>) -> Self::InList { arg: Box::new(arg), list };
-        /// Creates a type cast expression.
-        fn cast(arg: Expr, to: LogicalType) -> Self::Cast { arg: Box::new(arg), to };
-        /// Creates a scoped `try body catch fallback` expression.
-        fn try_catch(body: Expr, fallback: Expr) -> Self::TryCatch { body: Box::new(body), fallback: Box::new(fallback) };
-    }
 }
 
 /// Attempts to lower a single non-`And` arena conjunct into a [`ScanPredicate`].
@@ -1977,38 +1800,6 @@ pub(crate) fn try_lower_arena_conjunct_with<'a>(
     validate_pred_for_col(try_lower_arena_conjunct(arena, id)?, col_type, dialect)
 }
 
-/// Splits top-level `AND` conjuncts of `expr` into schema- and dialect-verified [`ScanPredicate`]s
-/// suitable for SQL 3VL format scan pushdown, leaving type-mismatched or non-3VL null-matching
-/// conjuncts in the residual [`Expr`].
-#[must_use]
-pub fn extract_scan_predicates_for(
-    expr: &Expr,
-    schema: &[LogicalType],
-    dialect: EvalDialect,
-) -> (Vec<ScanPredicate>, Option<Expr>) {
-    let mut arena = ExprArena::new();
-    let root = arena.lower_expr(expr);
-    let (pushed, res) = arena.extract_scan_predicates_arena(root, Some(schema), dialect);
-    (pushed, res.and_then(|id| arena.lift_expr(id)))
-}
-
-/// Splits top-level `AND` conjuncts of `expr` into [`ScanPredicate`]s suitable for format scan
-/// pushdown under [`EvalDialect::Sql3vl`], plus any residual [`Expr`] that must be evaluated in
-/// the vectorized filter.
-///
-/// Pushable forms:
-/// - `Col op Lit` and flipped `Lit op Col` (`=`, `!=`, `<`, `<=`, `>`, `>=`)
-/// - `Between` with a `Col` target and `Lit` bounds
-/// - `InList` with a `Col` target and all-`Lit` items
-/// - `IsNull(Col)` and `IsNotNull(Col)`
-#[must_use]
-pub fn extract_scan_predicates(expr: &Expr) -> (Vec<ScanPredicate>, Option<Expr>) {
-    let mut arena = ExprArena::new();
-    let root = arena.lower_expr(expr);
-    let (pushed, res) = arena.extract_scan_predicates_arena(root, None, EvalDialect::Sql3vl);
-    (pushed, res.and_then(|id| arena.lift_expr(id)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2017,49 +1808,33 @@ mod tests {
 
     #[test]
     fn extract_splits_all_pushable_forms_and_preserves_residuals() {
-        let e = Expr::binary(
-            BinaryOp::And,
-            Expr::binary(
-                BinaryOp::And,
-                Expr::binary(
-                    BinaryOp::Ge,
-                    Expr::col(0),
-                    Expr::lit(ScalarValue::Int64(10)),
-                ),
-                Expr::binary(BinaryOp::Lt, Expr::lit(ScalarValue::Int64(5)), Expr::col(1)),
-            ),
-            Expr::binary(
-                BinaryOp::And,
-                Expr::between(
-                    Expr::col(2),
-                    Expr::lit(ScalarValue::Float64(1.0)),
-                    Expr::lit(ScalarValue::Float64(9.0)),
-                    true,
-                    false,
-                ),
-                Expr::binary(
-                    BinaryOp::And,
-                    Expr::in_list(
-                        Expr::col(3),
-                        vec![
-                            Expr::lit(ScalarValue::Utf8(String::from("a"))),
-                            Expr::lit(ScalarValue::Utf8(String::from("b"))),
-                        ],
-                    ),
-                    Expr::binary(
-                        BinaryOp::And,
-                        Expr::unary(UnaryOp::IsNotNull, Expr::col(4)),
-                        Expr::binary(
-                            BinaryOp::And,
-                            Expr::unary(UnaryOp::IsNull, Expr::col(5)),
-                            Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::col(1)),
-                        ),
-                    ),
-                ),
-            ),
+        let mut a = ExprArena::new();
+        let (c0, c1, c2, c3, c4, c5) = (
+            a.col(ColId(0)),
+            a.col(ColId(1)),
+            a.col(ColId(2)),
+            a.col(ColId(3)),
+            a.col(ColId(4)),
+            a.col(ColId(5)),
         );
+        let l10 = a.lit_expr(ScalarValue::Int64(10));
+        let l5 = a.lit_expr(ScalarValue::Int64(5));
+        let f1 = a.lit_expr(ScalarValue::Float64(1.0));
+        let f9 = a.lit_expr(ScalarValue::Float64(9.0));
+        let sa = a.lit_expr(ScalarValue::Utf8(String::from("a")));
+        let sb = a.lit_expr(ScalarValue::Utf8(String::from("b")));
+        let p0 = a.binary(BinaryOp::Ge, c0, l10);
+        let p1 = a.binary(BinaryOp::Lt, l5, c1);
+        let p2 = a.between(c2, f1, f9, true, false);
+        let p3 = a.in_list(c3, &[sa, sb]);
+        let p4 = a.unary(UnaryOp::IsNotNull, c4);
+        let p5 = a.unary(UnaryOp::IsNull, c5);
+        let res_gt = a.binary(BinaryOp::Gt, c0, c1);
+        let e = [p1, p2, p3, p4, p5, res_gt]
+            .into_iter()
+            .fold(p0, |acc, rhs| a.binary(BinaryOp::And, acc, rhs));
 
-        let (preds, residual) = extract_scan_predicates(&e);
+        let (preds, residual) = a.extract_scan_predicates_arena(e, None, EvalDialect::Sql3vl);
         assert_eq!(preds.len(), 6);
         assert_eq!(
             preds[0],
@@ -2112,30 +1887,28 @@ mod tests {
                 op: PredicateOp::IsNull,
             }
         );
-        assert_eq!(
-            residual,
-            Some(Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::col(1)))
-        );
+        assert_eq!(residual, Some(res_gt));
     }
 
     #[test]
     fn non_pushable_expressions_stay_residual() {
+        let mut a = ExprArena::new();
+        let (c0, c1) = (a.col(ColId(0)), a.col(ColId(1)));
+        let l1 = a.lit_expr(ScalarValue::Int64(1));
+        let l2 = a.lit_expr(ScalarValue::Int64(2));
         // Cross-column OR stays residual; same-column OR lowers into `PredicateOp::Or`.
-        let cross_or = Expr::binary(
-            BinaryOp::Or,
-            Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(1))),
-            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(2))),
-        );
-        let (preds, residual) = extract_scan_predicates(&cross_or);
+        let eq01 = a.binary(BinaryOp::Eq, c0, l1);
+        let eq12 = a.binary(BinaryOp::Eq, c1, l2);
+        let cross_or = a.binary(BinaryOp::Or, eq01, eq12);
+        let (preds, residual) =
+            a.extract_scan_predicates_arena(cross_or, None, EvalDialect::Sql3vl);
         assert!(preds.is_empty());
         assert_eq!(residual, Some(cross_or));
 
-        let same_or = Expr::binary(
-            BinaryOp::Or,
-            Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(1))),
-            Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(2))),
-        );
-        let (or_preds, or_res) = extract_scan_predicates(&same_or);
+        let eq02 = a.binary(BinaryOp::Eq, c0, l2);
+        let same_or = a.binary(BinaryOp::Or, eq01, eq02);
+        let (or_preds, or_res) =
+            a.extract_scan_predicates_arena(same_or, None, EvalDialect::Sql3vl);
         assert!(or_res.is_none());
         assert_eq!(
             or_preds,
@@ -2148,11 +1921,9 @@ mod tests {
             }]
         );
 
-        let dyn_in = Expr::in_list(
-            Expr::col(0),
-            vec![Expr::lit(ScalarValue::Int64(1)), Expr::col(1)],
-        );
-        let (preds2, residual2) = extract_scan_predicates(&dyn_in);
+        let dyn_in = a.in_list(c0, &[l1, c1]);
+        let (preds2, residual2) =
+            a.extract_scan_predicates_arena(dyn_in, None, EvalDialect::Sql3vl);
         assert!(preds2.is_empty());
         assert_eq!(residual2, Some(dyn_in));
     }
@@ -2183,38 +1954,34 @@ mod tests {
     #[test]
     fn sq_dialect_blocks_unsound_null_ordering_between_and_inlist_pushdown() {
         let schema = [LogicalType::Int64];
+        let mut a = ExprArena::new();
+        let c0 = a.col(ColId(0));
+        let l1 = a.lit_expr(ScalarValue::Int64(1));
+        let l2 = a.lit_expr(ScalarValue::Int64(2));
+        let l5 = a.lit_expr(ScalarValue::Int64(5));
         let residual_cases = [
-            Expr::unary(UnaryOp::IsNull, Expr::col(0)),
-            Expr::binary(BinaryOp::Lt, Expr::col(0), Expr::lit(ScalarValue::Int64(5))),
-            Expr::binary(BinaryOp::Le, Expr::col(0), Expr::lit(ScalarValue::Int64(5))),
-            Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::lit(ScalarValue::Int64(5))),
-            Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(5))),
-            Expr::between(
-                Expr::col(0),
-                Expr::lit(ScalarValue::Int64(1)),
-                Expr::lit(ScalarValue::Int64(5)),
-                true,
-                true,
-            ),
-            Expr::in_list(
-                Expr::col(0),
-                vec![
-                    Expr::lit(ScalarValue::Int64(1)),
-                    Expr::lit(ScalarValue::Int64(2)),
-                ],
-            ),
+            a.unary(UnaryOp::IsNull, c0),
+            a.binary(BinaryOp::Lt, c0, l5),
+            a.binary(BinaryOp::Le, c0, l5),
+            a.binary(BinaryOp::Gt, c0, l5),
+            a.binary(BinaryOp::Ge, c0, l5),
+            a.between(c0, l1, l5, true, true),
+            a.in_list(c0, &[l1, l2]),
         ];
-        for expr in &residual_cases {
-            let (preds, residual) = extract_scan_predicates_for(expr, &schema, EvalDialect::Sq);
+        for expr in residual_cases {
+            let (preds, residual) =
+                a.extract_scan_predicates_arena(expr, Some(&schema), EvalDialect::Sq);
             assert!(preds.is_empty(), "Sq must not push {expr:?}");
             assert!(residual.is_some());
         }
-        let eq_expr = Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(5)));
-        let (eq_preds, eq_res) = extract_scan_predicates_for(&eq_expr, &schema, EvalDialect::Sq);
+        let eq_expr = a.binary(BinaryOp::Eq, c0, l5);
+        let (eq_preds, eq_res) =
+            a.extract_scan_predicates_arena(eq_expr, Some(&schema), EvalDialect::Sq);
         assert_eq!(eq_preds.len(), 1);
         assert!(eq_res.is_none());
-        let not_null = Expr::unary(UnaryOp::IsNotNull, Expr::col(0));
-        let (nn_preds, nn_res) = extract_scan_predicates_for(&not_null, &schema, EvalDialect::Sq);
+        let not_null = a.unary(UnaryOp::IsNotNull, c0);
+        let (nn_preds, nn_res) =
+            a.extract_scan_predicates_arena(not_null, Some(&schema), EvalDialect::Sq);
         assert_eq!(nn_preds.len(), 1);
         assert!(nn_res.is_none());
     }

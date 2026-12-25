@@ -5,28 +5,24 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 use core::cmp::Ordering;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64_URL;
-
 #[cfg(feature = "engine-peg")]
 use crate::engine::auto::regex::{RegexCache, RegexScratch};
-use crate::engine::stdlib::{bytes_to_hex, hex_decode_bytes, md5_bytes, sha256_bytes};
 use crate::host::CancelToken;
-use crate::ir::{JqBinOp, JqFormatKind};
-use crate::model::columnar::hash::{hash_bytes, mix64};
-use crate::model::{NodeKind as NK, TreeTape, node_flags};
+use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqFormatKind, Op};
+use crate::model::columnar::hash::{f64_to_sortable_u64, hash_bytes, mix64};
+use crate::model::{NodeKind as NK, TreeTape};
 
+use super::super::eval_vm_stdlib_builtin;
 use super::super::exec::{lookup_field_bytes, unbox_primitive};
 use super::super::jq_exec::ModuleMetaHook;
-use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin};
+use super::super::jq_math::{abs_exact, handle_as_f64, try_eval_math_builtin_id};
 use super::super::jq_time::{
     eval_fromrfc3339, eval_gmtime, eval_mktime, eval_strftime, eval_strptime, eval_torfc3339,
 };
 use super::super::store::{
-    MAX_JSON_DEPTH, TapeView, VmStore, decode_tree_scalar_inline, fast_parse_i64, tape_next_sibling,
+    JsonParseHook, MAX_JSON_DEPTH, TapeView, VmStore, decode_tree_scalar_inline, tape_next_sibling,
 };
 use super::super::value::{ArenaSlotKind as ASK, BigIntVal, ValueHandle as VH, ValueTag as VT};
-use super::convert::parse_json_strict_to_handle;
 use super::format::eval_jq_format;
 use super::json_ser::{format_json_short, write_handle_json_with_work};
 use super::ops::{cmp_jq_checked, eval_jq_add, eval_jq_binop, jq_equal_checked};
@@ -40,6 +36,7 @@ pub(crate) struct BuiltinEnv<'a> {
     pub now_secs: f64,
     pub module_meta: &'a [(String, String)],
     pub modulemeta_hook: Option<ModuleMetaHook<'a>>,
+    pub json_parse: Option<&'a dyn JsonParseHook>,
     pub input_filename: Option<&'a str>,
     pub input_line_number: i64,
     pub debug_out: &'a mut Vec<String>,
@@ -134,9 +131,9 @@ fn array_child_handles(h: VH, store: &mut VmStore<'_>) -> Result<Option<Vec<VH>>
     }
 }
 
-/// Dispatches all native jq 1.8.2 builtins plus internal fast-path array/field kernels.
-pub(crate) fn eval_native_builtin(
-    name: &str,
+/// Dispatches all native jq 1.8.2 builtins plus internal fast-path array/field kernels by `u16` ID.
+pub(crate) fn eval_native_builtin_id(
+    id: u16,
     input: VH,
     args: &[VH],
     store: &mut VmStore<'_>,
@@ -148,21 +145,21 @@ pub(crate) fn eval_native_builtin(
         for (i, &a) in args.iter().enumerate() {
             uargs[i] = unbox_primitive(a, store);
         }
-        if let Some(res) = try_eval_math_builtin(name, input, &uargs[..args.len()], store)? {
+        if let Some(res) = try_eval_math_builtin_id(id, input, &uargs[..args.len()], store)? {
             return Ok(BuiltinOutcome::Value(res));
         }
     }
     let ty = type_name_of(input, store);
-    if let Some(keep) = match name {
-        "nulls" => Some(ty == "null"),
-        "booleans" => Some(ty == "boolean"),
-        "numbers" => Some(ty == "number"),
-        "strings" => Some(ty == "string"),
-        "arrays" => Some(ty == "array"),
-        "objects" => Some(ty == "object"),
-        "iterables" => Some(matches!(ty, "array" | "object")),
-        "scalars" => Some(!matches!(ty, "array" | "object")),
-        "values" => Some(ty != "null"),
+    if let Some(keep) = match id {
+        Op::JQ_BI_NULLS => Some(ty == "null"),
+        Op::JQ_BI_BOOLEANS => Some(ty == "boolean"),
+        Op::JQ_BI_NUMBERS => Some(ty == "number"),
+        Op::JQ_BI_STRINGS => Some(ty == "string"),
+        Op::JQ_BI_ARRAYS => Some(ty == "array"),
+        Op::JQ_BI_OBJECTS => Some(ty == "object"),
+        Op::JQ_BI_ITERABLES => Some(matches!(ty, "array" | "object")),
+        Op::JQ_BI_SCALARS => Some(!matches!(ty, "array" | "object")),
+        Op::JQ_BI_VALUES => Some(ty != "null"),
         _ => None,
     } {
         return Ok(if keep {
@@ -202,23 +199,22 @@ pub(crate) fn eval_native_builtin(
         }};
     }
 
-    let val = match (name, args.len()) {
-        ("type", 0) => s_alloc!(ty.as_bytes()),
-        ("length", 0) => eval_length(input, store)?,
-        ("utf8bytelength", 0) => {
+    let val = match (id, args.len()) {
+        (Op::JQ_BI_TYPE, 0) => s_alloc!(ty.as_bytes()),
+        (Op::JQ_BI_LENGTH, 0) => eval_length(input, store)?,
+        (Op::JQ_BI_UTF8BYTELENGTH, 0) => {
             VH::from_i64(s_err!(input, "only strings have UTF-8 byte length").len() as i64)
         }
-        ("keys" | "keys_unsorted", 0) => eval_keys(input, name == "keys", store)?,
-        ("has", 1) => eval_has(input, uargs[0], store)?,
-        ("contains", 1) => eval_contains(input, uargs[0], store, env.limits)?,
-        ("add", 0) => eval_add0(input, store, env.limits)?,
-        (
-            "sort" | "_sort_by_impl" | "_sort_field" | "unique" | "_unique_by_impl"
-            | "_group_by_impl" | "_group_field" | "_unique_field" | "min" | "max" | "_min_by_impl"
-            | "_max_by_impl" | "_minmax_field",
-            _,
-        ) => eval_order_op(name, input, args, store, env.limits.cancel)?,
-        ("_map_field_add", 1) => eval_field_fold(
+        (Op::JQ_BI_KEYS | Op::JQ_BI_KEYS_UNSORTED, 0) => {
+            eval_keys(input, id == Op::JQ_BI_KEYS, store)?
+        }
+        (Op::JQ_BI_HAS, 1) => eval_has(input, uargs[0], store)?,
+        (Op::JQ_BI_CONTAINS, 1) => eval_contains(input, uargs[0], store, env.limits)?,
+        (Op::JQ_BI_ADD, 0) => eval_add0(input, store, env.limits)?,
+        (Op::JQ_BI_SORT..=Op::JQ_BI_MINMAX_FIELD, _) => {
+            eval_order_op(id, input, args, store, env.limits.cancel)?
+        }
+        (Op::JQ_BI_MAP_FIELD_ADD, 1) => eval_field_fold(
             input,
             VH::NULL,
             args[0],
@@ -228,33 +224,36 @@ pub(crate) fn eval_native_builtin(
             store,
             env.limits,
         )?,
-        ("_reduce_field_op", 3) => {
+        (Op::JQ_BI_REDUCE_FIELD_OP, 3) => {
             let c = args[2].as_i64().unwrap_or(0);
             let bop = JqBinOp::from_u8((c & 0xFF) as u8).unwrap_or(JqBinOp::Add);
             eval_field_fold(input, args[0], args[1], bop, c, false, store, env.limits)?
         }
-        ("_flatten", 1) => eval_flatten(input, args[0], store, env.limits)?,
-        ("bsearch", 1) => eval_bsearch(input, uargs[0], store, env.limits.cancel)?,
-        ("tostring", 0) if matches!(input.tag(), VT::StrInline | VT::StrSpan) => input,
-        ("tojson" | "tostring", 0) => tojson_checked(input, store, env.limits)?,
-        ("fromjson", 0) => {
+        (Op::JQ_BI_FLATTEN_IMPL, 1) => eval_flatten(input, args[0], store, env.limits)?,
+        (Op::JQ_BI_BSEARCH, 1) => eval_bsearch(input, uargs[0], store, env.limits.cancel)?,
+        (Op::JQ_BI_TOSTRING, 0) if matches!(input.tag(), VT::StrInline | VT::StrSpan) => input,
+        (Op::JQ_BI_TOJSON | Op::JQ_BI_TOSTRING, 0) => tojson_checked(input, store, env.limits)?,
+        (Op::JQ_BI_FROMJSON, 0) => {
             let b = s_err!(input, "only strings can be parsed")
                 .as_bytes()
                 .to_vec();
-            parse_json_strict_to_handle(&b, store)?
+            env.json_parse
+                .ok_or_else(|| String::from("JSON parsing requires a JsonParseHook"))?
+                .parse_json(&b, store)?
         }
-        ("tonumber", 0) => eval_tonumber(input, store)?,
-        ("explode", 0) => eval_explode(input, store, env.limits)?,
-        ("implode", 0) => eval_implode(input, store)?,
-        ("startswith" | "endswith", 1) => {
+        (Op::JQ_BI_TONUMBER, 0) => eval_tonumber(input, store)?,
+        (Op::JQ_BI_EXPLODE, 0) => eval_explode(input, store, env.limits)?,
+        (Op::JQ_BI_IMPLODE, 0) => eval_implode(input, store)?,
+        (Op::JQ_BI_STARTSWITH | Op::JQ_BI_ENDSWITH, 1) => {
+            let name = Op::jq_builtin_name(id).unwrap_or("");
             let (a, b) = s_pair!(alloc::format!("{name}() requires string inputs"));
-            VH::from_bool(if name == "startswith" {
+            VH::from_bool(if id == Op::JQ_BI_STARTSWITH {
                 a.starts_with(b)
             } else {
                 a.ends_with(b)
             })
         }
-        ("split", 1) => {
+        (Op::JQ_BI_SPLIT, 1) => {
             if !matches!(input.tag(), VT::StrInline | VT::StrSpan)
                 || !matches!(uargs[0].tag(), VT::StrInline | VT::StrSpan)
             {
@@ -262,7 +261,7 @@ pub(crate) fn eval_native_builtin(
             }
             eval_split_handles(input, uargs[0], store, env.limits)?
         }
-        ("_strindices", 1) => {
+        (Op::JQ_BI_STRINDICES, 1) => {
             let (a, b) = (
                 s_err!(input, "cannot be searched, as it is not a string"),
                 s_err!(uargs[0], "is not a string"),
@@ -270,73 +269,73 @@ pub(crate) fn eval_native_builtin(
             let out = eval_strindices(a, b, store.estimated_owned_bytes(), env.limits)?;
             arr!(out)
         }
-        ("ascii_downcase" | "ascii_upcase" | "trim" | "ltrim" | "rtrim", 0) => {
-            let s = store.str_ref(&input).ok_or_else(|| match name {
-                "ascii_downcase" => err_val(input, store, "cannot be lowercased"),
-                "ascii_upcase" => err_val(input, store, "cannot be uppercased"),
+        (
+            Op::JQ_BI_ASCII_DOWNCASE
+            | Op::JQ_BI_ASCII_UPCASE
+            | Op::JQ_BI_TRIM
+            | Op::JQ_BI_LTRIM
+            | Op::JQ_BI_RTRIM,
+            0,
+        ) => {
+            let s = store.str_ref(&input).ok_or_else(|| match id {
+                Op::JQ_BI_ASCII_DOWNCASE => err_val(input, store, "cannot be lowercased"),
+                Op::JQ_BI_ASCII_UPCASE => err_val(input, store, "cannot be uppercased"),
                 _ => String::from("trim input must be a string"),
             })?;
-            let out = match name {
-                "ascii_downcase" => s.to_ascii_lowercase(),
-                "ascii_upcase" => s.to_ascii_uppercase(),
-                "trim" => String::from(s.trim()),
-                "ltrim" => String::from(s.trim_start()),
+            let out = match id {
+                Op::JQ_BI_ASCII_DOWNCASE => s.to_ascii_lowercase(),
+                Op::JQ_BI_ASCII_UPCASE => s.to_ascii_uppercase(),
+                Op::JQ_BI_TRIM => String::from(s.trim()),
+                Op::JQ_BI_LTRIM => String::from(s.trim_start()),
                 _ => String::from(s.trim_end()),
             };
             s_alloc!(out.as_bytes())
         }
-        ("format", 1) => {
+        (Op::JQ_BI_FORMAT, 1) => {
             let f = s_msg!(uargs[0], "format/1 requires a string format name");
             let kind = JqFormatKind::from_name(f)
                 .ok_or_else(|| alloc::format!("{f} is not a valid format"))?;
             eval_jq_format(kind, input, store, env.limits)?
         }
-        ("nan", 0) => VH::from_f64(f64::NAN),
-        ("infinite", 0) => VH::from_f64(f64::INFINITY),
-        ("isnan" | "isinfinite" | "isnormal", 0) => {
-            VH::from_bool(handle_as_f64(input, store).is_some_and(|f| match name {
-                "isnan" => f.is_nan(),
-                "isinfinite" => f.is_infinite(),
+        (Op::JQ_BI_NAN, 0) => VH::from_f64(f64::NAN),
+        (Op::JQ_BI_INFINITE, 0) => VH::from_f64(f64::INFINITY),
+        (Op::JQ_BI_ISNAN | Op::JQ_BI_ISINFINITE | Op::JQ_BI_ISNORMAL, 0) => {
+            VH::from_bool(handle_as_f64(input, store).is_some_and(|f| match id {
+                Op::JQ_BI_ISNAN => f.is_nan(),
+                Op::JQ_BI_ISINFINITE => f.is_infinite(),
                 _ => f.is_normal(),
             }))
         }
-        ("have_decnum" | "have_literal_numbers", 0) => VH::from_bool(false),
-        ("now", 0) => VH::from_f64(env.now_secs),
-        ("gmtime" | "localtime", 0) => eval_gmtime(input, store)?,
-        ("mktime", 0) => eval_mktime(promote_container(input, store)?, store)?,
-        ("strftime" | "strflocaltime", 1) => {
+        (Op::JQ_BI_HAVE_DECNUM | Op::JQ_BI_HAVE_LITERAL_NUMBERS, 0) => VH::from_bool(false),
+        (Op::JQ_BI_NOW, 0) => VH::from_f64(env.now_secs),
+        (Op::JQ_BI_GMTIME | Op::JQ_BI_LOCALTIME, 0) => eval_gmtime(input, store)?,
+        (Op::JQ_BI_MKTIME, 0) => eval_mktime(promote_container(input, store)?, store)?,
+        (Op::JQ_BI_STRFTIME | Op::JQ_BI_STRFLOCALTIME, 1) => {
+            let name = Op::jq_builtin_name(id).unwrap_or("strftime");
             eval_strftime(promote_container(input, store)?, uargs[0], store, name)?
         }
-        ("strptime", 1) => eval_strptime(input, uargs[0], store)?,
-        ("fromrfc3339", 0) => eval_fromrfc3339(input, store)?,
-        ("torfc3339", 0) => eval_torfc3339(input, store)?,
-        ("uuid_v4" | "uuid_v7", 0) => {
-            eval_uuid(name == "uuid_v7", env.now_secs, env.uuid_counter, store)
-        }
-        ("debug" | "stderr", 0) => {
-            let mut s = String::new();
-            let mut work = 0usize;
-            let res = write_handle_json_with_work(
-                input,
-                store,
-                &mut s,
-                env.limits.str_limit(),
-                &mut work,
-                env.limits.max_work,
-                env.limits.cancel,
-            );
-            env.limits.charge_work(work);
-            res?;
-            env.debug_out.push(s);
+        (Op::JQ_BI_STRPTIME, 1) => eval_strptime(input, uargs[0], store)?,
+        (Op::JQ_BI_FROMRFC3339, 0) => eval_fromrfc3339(input, store)?,
+        (Op::JQ_BI_TORFC3339, 0) => eval_torfc3339(input, store)?,
+        (Op::JQ_BI_UUID_V4 | Op::JQ_BI_UUID_V7, 0) => eval_uuid(
+            id == Op::JQ_BI_UUID_V7,
+            env.now_secs,
+            env.uuid_counter,
+            store,
+        ),
+        (Op::JQ_BI_DEBUG | Op::JQ_BI_STDERR, 0) => {
+            let jh = tojson_checked(input, store, env.limits)?;
+            env.debug_out
+                .push(String::from(store.str_ref(&jh).unwrap_or("")));
             input
         }
-        ("builtins", 0) => arr!(
+        (Op::JQ_BI_BUILTINS, 0) => arr!(
             crate::ir::JQ_BUILTIN_NAMES
                 .iter()
                 .map(|s| store.alloc_owned_str(s.as_bytes()))
                 .collect()
         ),
-        ("modulemeta", 0) => {
+        (Op::JQ_BI_MODULEMETA, 0) => {
             let mn = String::from(s_msg!(
                 input,
                 "modulemeta input module name must be a string"
@@ -348,45 +347,64 @@ pub(crate) fn eval_native_builtin(
             } else {
                 return Err(alloc::format!("module not found: {mn}"));
             };
-            parse_json_strict_to_handle(mj.as_bytes(), store)?
+            env.json_parse
+                .ok_or_else(|| String::from("JSON parsing requires a JsonParseHook"))?
+                .parse_json(mj.as_bytes(), store)?
         }
-        ("get_search_list", 0) => store.alloc_array(Vec::new()),
-        ("get_prog_origin" | "get_jq_origin", 0) => s_alloc!(b""),
-        ("input_filename", 0) => env
+        (Op::JQ_BI_GET_SEARCH_LIST, 0) => store.alloc_array(Vec::new()),
+        (Op::JQ_BI_GET_PROG_ORIGIN | Op::JQ_BI_GET_JQ_ORIGIN, 0) => s_alloc!(b""),
+        (Op::JQ_BI_INPUT_FILENAME, 0) => env
             .input_filename
             .map_or(VH::NULL, |f| store.alloc_owned_str(f.as_bytes())),
-        ("input_line_number", 0) => VH::from_i64(env.input_line_number),
-        ("hex_encode" | "base64url_encode" | "md5" | "sha256", 0) => {
-            if !matches!(
-                input.tag(),
-                VT::StrInline | VT::StrSpan | VT::BytesInline | VT::BytesSpan
-            ) {
-                return Err(alloc::format!("{name} requires string or bytes input"));
-            }
-            let raw = store.str_bytes(&input).to_vec();
-            let out = match name {
-                "hex_encode" => bytes_to_hex(&raw),
-                "base64url_encode" => B64_URL.encode(&raw),
-                "md5" => bytes_to_hex(&md5_bytes(&raw)),
-                _ => bytes_to_hex(&sha256_bytes(&raw)),
+        (Op::JQ_BI_INPUT_LINE_NUMBER, 0) => VH::from_i64(env.input_line_number),
+        (
+            Op::JQ_BI_HEX_ENCODE
+            | Op::JQ_BI_BASE64URL_ENCODE
+            | Op::JQ_BI_MD5
+            | Op::JQ_BI_SHA256
+            | Op::JQ_BI_HEX_DECODE
+            | Op::JQ_BI_BASE64URL_DECODE,
+            0,
+        ) => {
+            let (bid, str_only) = match id {
+                Op::JQ_BI_HEX_ENCODE => (BuiltinId::ToHex, false),
+                Op::JQ_BI_BASE64URL_ENCODE => (BuiltinId::Base64UrlEncode, false),
+                Op::JQ_BI_MD5 => (BuiltinId::Md5, false),
+                Op::JQ_BI_SHA256 => (BuiltinId::Sha256, false),
+                Op::JQ_BI_HEX_DECODE => (BuiltinId::FromHex, true),
+                _ => (BuiltinId::Base64UrlDecode, true),
             };
-            s_alloc!(out.as_bytes())
-        }
-        ("hex_decode" | "base64url_decode", 0) => {
-            let s = store
-                .str_ref(&input)
-                .ok_or_else(|| alloc::format!("{name} requires string input"))?;
-            let dec = if name == "hex_decode" {
-                hex_decode_bytes(s.as_bytes()).map_err(String::from)?
+            let ok = if str_only {
+                store.str_ref(&input).is_some()
             } else {
-                B64_URL
-                    .decode(s)
-                    .map_err(|_| String::from("invalid base64url data"))?
+                matches!(
+                    input.tag(),
+                    VT::StrInline | VT::StrSpan | VT::BytesInline | VT::BytesSpan
+                )
             };
-            store.alloc_owned_bytes(&dec)
+            if !ok {
+                let kind = if str_only {
+                    "string"
+                } else {
+                    "string or bytes"
+                };
+                return Err(alloc::format!(
+                    "{} requires {kind} input",
+                    Op::jq_builtin_name(id).unwrap_or("builtin")
+                ));
+            }
+            eval_vm_stdlib_builtin(bid, &[input], EvalDialect::Jq2vl, store)?
         }
-        ("_match_impl", 3) => eval_match_impl(input, uargs[0], uargs[1], uargs[2], store, env)?,
-        _ => return Err(alloc::format!("unknown builtin {name}/{}", args.len())),
+        (Op::JQ_BI_MATCH_IMPL, 3) => {
+            eval_match_impl(input, uargs[0], uargs[1], uargs[2], store, env)?
+        }
+        _ => {
+            return Err(alloc::format!(
+                "unknown builtin {}/{}",
+                Op::jq_builtin_name(id).unwrap_or("<unknown>"),
+                args.len()
+            ));
+        }
     };
     Ok(BuiltinOutcome::Value(val))
 }
@@ -633,19 +651,6 @@ fn eval_add0(input: VH, store: &mut VmStore<'_>, limits: EvalLimits<'_>) -> Resu
         .try_fold(VH::NULL, |acc, e| eval_jq_add(acc, e, store, limits))
 }
 
-#[inline]
-fn f64_to_sortable_u64(f: f64) -> u64 {
-    if f.is_nan() {
-        return 0;
-    }
-    let b = if f == 0.0 {
-        0.0f64.to_bits()
-    } else {
-        f.to_bits()
-    };
-    if (b >> 63) != 0 { !b } else { b | (1u64 << 63) }
-}
-
 fn unwrap_scalar_keys(keys: &[VH], store: &VmStore<'_>) -> Option<Vec<VH>> {
     keys.iter()
         .map(|&k| match arena_kind(k, store)? {
@@ -862,20 +867,23 @@ fn group_or_unique_with_keys(
 }
 
 fn eval_order_op(
-    name: &str,
+    id: u16,
     input: VH,
     args: &[VH],
     store: &mut VmStore<'_>,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<VH, String> {
-    let verb = if matches!(name, "_group_by_impl" | "_group_field") {
+    let verb = if matches!(id, Op::JQ_BI_GROUP_BY_IMPL | Op::JQ_BI_GROUP_FIELD) {
         "grouped"
     } else {
         "sorted"
     };
     let (elems, raw_keys) = if matches!(
-        name,
-        "_sort_field" | "_group_field" | "_unique_field" | "_minmax_field"
+        id,
+        Op::JQ_BI_SORT_FIELD
+            | Op::JQ_BI_GROUP_FIELD
+            | Op::JQ_BI_UNIQUE_FIELD
+            | Op::JQ_BI_MINMAX_FIELD
     ) {
         extract_field_elems_and_keys(input, args[0], verb, store)?
     } else {
@@ -895,9 +903,9 @@ fn eval_order_op(
     };
     let uw = unwrap_scalar_keys(&raw_keys, store);
     let keys = uw.as_deref().unwrap_or(&raw_keys);
-    match name {
-        "sort" | "_sort_by_impl" | "_sort_field" => {
-            let k = if name == "_sort_field" {
+    match id {
+        Op::JQ_BI_SORT | Op::JQ_BI_SORT_BY_IMPL | Op::JQ_BI_SORT_FIELD => {
+            let k = if id == Op::JQ_BI_SORT_FIELD {
                 args[1].as_i64().unwrap_or(-1)
             } else {
                 -1
@@ -905,18 +913,18 @@ fn eval_order_op(
             let ord = sort_indices_by_keys(keys, (k >= 0).then_some(k as usize), store, cancel)?;
             Ok(store.alloc_array(ord.into_iter().map(|i| elems[i as usize]).collect()))
         }
-        "_group_by_impl" | "_group_field" => {
+        Op::JQ_BI_GROUP_BY_IMPL | Op::JQ_BI_GROUP_FIELD => {
             group_or_unique_with_keys(&elems, keys, true, store, cancel)
         }
-        "unique" | "_unique_by_impl" | "_unique_field" => {
+        Op::JQ_BI_UNIQUE | Op::JQ_BI_UNIQUE_BY_IMPL | Op::JQ_BI_UNIQUE_FIELD => {
             group_or_unique_with_keys(&elems, keys, false, store, cancel)
         }
         _ => {
             if elems.is_empty() {
                 return Ok(VH::NULL);
             }
-            let is_max = matches!(name, "max" | "_max_by_impl")
-                || (name == "_minmax_field" && args[1].as_bool().unwrap_or(false));
+            let is_max = matches!(id, Op::JQ_BI_MAX | Op::JQ_BI_MAX_BY_IMPL)
+                || (id == Op::JQ_BI_MINMAX_FIELD && args[1].as_bool().unwrap_or(false));
             let mut best = 0usize;
             for i in 1..elems.len() {
                 let o = cmp_jq_checked(keys[i], keys[best], store, cancel)?;
@@ -1074,19 +1082,13 @@ fn eval_field_fold(
             let Some(vi) = tv.field_node(eidx, kb) else {
                 return bop == JqBinOp::Add;
             };
-            let n = tv.nodes[vi as usize];
-            match n.kind() {
-                Some(NK::Null) => bop == JqBinOp::Add,
-                Some(NK::Int) => fold_num_step(st, bop, Some(n.lo() as i64), 0.0),
-                Some(NK::Float) => fold_num_step(st, bop, None, f64::from_bits(n.lo())),
-                Some(NK::Number) => tv.raw_bytes(n).is_some_and(|raw| {
-                    if (n.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
-                        fast_parse_i64(raw).is_some_and(|v| fold_num_step(st, bop, Some(v), 0.0))
-                    } else {
-                        crate::model::columnar::parse_num::parse_f64_fast(raw)
-                            .is_some_and(|f| !f.is_infinite() && fold_num_step(st, bop, None, f))
-                    }
-                }),
+            let Some(h) = tv.decode_scalar_inline(tv.nodes[vi as usize]) else {
+                return false;
+            };
+            match h.tag() {
+                VT::Null => bop == JqBinOp::Add,
+                VT::Int => fold_num_step(st, bop, h.as_i64(), 0.0),
+                VT::Float => fold_num_step(st, bop, None, h.as_f64().unwrap_or(0.0)),
                 _ => false,
             }
         };

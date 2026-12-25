@@ -34,7 +34,6 @@ use stury::engine::nav::{NavOptions, NavValue, eval_plan, is_vns};
 use stury::engine::opt::OptimizerConfig;
 use stury::engine::vm::{
     JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_scalar,
-    parse_json_strict_to_handle,
 };
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::formats::json::{
@@ -167,7 +166,7 @@ fn replay_json_regressions() {
 
         // Verify `--stream` -> `FusedFromStream` round-trip on valid JSON seeds.
         let mut store = VmStore::new(&bytes);
-        if let Ok(in_h) = parse_json_strict_to_handle(&bytes, &mut store) {
+        if let Ok(in_h) = QueryEngine::parse_json_strict_to_handle(&bytes, &mut store) {
             let expected = handle_to_scalar(in_h, &store);
             let scfg = JsonStreamConfig {
                 stream_errors: false,
@@ -537,8 +536,12 @@ fn replay_jq_regressions() {
 
         let sample = br#"[{"k":"a","v":1},{"k":"a","v":2},{"k":"b","v":3}]"#;
         let mut store = VmStore::new(sample);
-        let input = parse_json_strict_to_handle(sample, &mut store).unwrap_or(ValueHandle::NULL);
-        let mut hooks = JqRuntimeHooks::default();
+        let input = QueryEngine::parse_json_strict_to_handle(sample, &mut store)
+            .unwrap_or(ValueHandle::NULL);
+        let mut hooks = JqRuntimeHooks {
+            json_parse: Some(QueryEngine::json_parse_hook()),
+            ..JqRuntimeHooks::default()
+        };
         let _ = eval_jq_program(&c_hybrid.program, input, &mut store, cfg, &mut hooks);
 
         if c_hybrid.hybrid.is_some() {

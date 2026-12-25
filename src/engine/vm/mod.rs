@@ -9,7 +9,7 @@ mod jq;
 mod jq_exec;
 mod jq_math;
 mod jq_time;
-mod sq_builtins;
+mod sq;
 mod store;
 mod value;
 
@@ -30,26 +30,52 @@ use crate::model::columnar::{
 };
 
 pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY};
+#[allow(unused_imports)]
+pub(crate) use jq::canonical_fact_name;
 pub use jq::{
-    handle_to_json, handle_to_scalar, handle_to_scalar_checked, is_truthy, jq_equal,
-    parse_json_strict_to_handle, type_name_of, write_handle_json_bytes_checked,
-    write_handle_json_checked, write_handle_json_into,
+    handle_to_json, handle_to_scalar, handle_to_scalar_checked, is_truthy, jq_equal, type_name_of,
+    write_handle_json_bytes_checked, write_handle_json_checked, write_handle_json_into,
 };
-#[cfg_attr(
-    not(all(feature = "ops-query", feature = "lang-jq")),
-    allow(unused_imports)
-)]
-pub(crate) use jq::{write_f64_json_bytes, write_i64_fast, write_json_str_bytes, write_u64_fast};
 pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
     JqSession, ModuleMetaHook, YieldStop, eval_jq_program,
 };
-pub use sq_builtins::SqHostHook;
-pub use store::{VmConstWatermark, VmStore};
+pub use sq::SqHostHook;
+pub use store::{JsonParseHook, VmConstWatermark, VmStore, WarmLineSink};
 pub use value::{
     ARENA_FLAG_OLD, ARENA_FLAG_SHARED, ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal,
     FactOverlay, ValueArena, ValueHandle, ValueTag,
 };
+
+/// Shared `VmValue <-> ScalarValue` adapter dispatching cold scalar builtins through
+/// [`crate::engine::stdlib::STDLIB_TABLE`] without duplicating scalar kernels across `jq` and `sq`.
+pub(super) fn eval_vm_stdlib_builtin(
+    builtin: crate::ir::BuiltinId,
+    args: &[ValueHandle],
+    dialect: crate::ir::EvalDialect,
+    store: &mut VmStore<'_>,
+) -> Result<ValueHandle, alloc::string::String> {
+    let cols: Vec<ColumnVector<'static>> = args
+        .iter()
+        .map(|&h| crate::engine::filter::const_col_for_scalar(handle_to_scalar(h, store), 1))
+        .collect();
+    let ctx = crate::engine::stdlib::EvalContext {
+        dialect,
+        row_count: 1,
+        arg_errors: &[],
+        intervals: &[],
+    };
+    let mut policy = crate::engine::filter::ErrorPolicy::FailFast;
+    let out = crate::engine::stdlib::dispatch_builtin(builtin, &cols, &ctx, &mut policy)
+        .map_err(|e| alloc::format!("{e}"))?;
+    if out.is_absent(0) {
+        Ok(ValueHandle::ABSENT)
+    } else if !out.is_valid(0) {
+        Ok(ValueHandle::NULL)
+    } else {
+        Ok(store.from_scalar(&out.slice_row_typed_scalar(0)))
+    }
+}
 
 #[derive(Default)]
 struct CurBatch<'src> {
@@ -256,36 +282,30 @@ impl<'src> VectorVmOperator<'src> {
             self.output_budget.as_ref(),
             expected_ty,
         )?;
-        if self.output_type.is_none()
-            && self.emitted_output_type.is_none()
-            && !matches!(out_col.logical_type, LogicalType::Null)
-        {
+        if expected_ty.is_none() && !matches!(out_col.logical_type, LogicalType::Null) {
             self.emitted_output_type = Some(out_col.logical_type.clone());
         }
         let mut columns: Vec<ColumnVector<'src>> = if self.passthrough_cols.is_empty() {
-            self.cur
-                .col_arcs
-                .iter()
-                .map(|c| ColumnVector::wrap_dictionary_arc(parent_rows.clone(), Arc::clone(c)))
-                .collect()
+            (0..self.cur.col_arcs.len()).collect::<Vec<_>>()
         } else {
-            let mut cols = Vec::with_capacity(self.passthrough_cols.len() + 1);
-            for &idx in &self.passthrough_cols {
-                let c = self
-                    .cur
-                    .col_arcs
-                    .get(idx)
-                    .ok_or(EngineError::ColumnOutOfBounds {
-                        index: idx,
-                        num_columns: self.cur.col_arcs.len(),
-                    })?;
-                cols.push(ColumnVector::wrap_dictionary_arc(
-                    parent_rows.clone(),
-                    Arc::clone(c),
-                ));
-            }
-            cols
-        };
+            self.passthrough_cols.clone()
+        }
+        .into_iter()
+        .map(|idx| {
+            let c = self
+                .cur
+                .col_arcs
+                .get(idx)
+                .ok_or(EngineError::ColumnOutOfBounds {
+                    index: idx,
+                    num_columns: self.cur.col_arcs.len(),
+                })?;
+            Ok(ColumnVector::wrap_dictionary_arc(
+                parent_rows.clone(),
+                Arc::clone(c),
+            ))
+        })
+        .collect::<Result<Vec<_>, EngineError>>()?;
         columns.push(out_col);
         let outlier_mask = self.cur.outlier_mask.as_ref().and_then(|bm| {
             let c = bm.compact_by_sel(&parent_rows);

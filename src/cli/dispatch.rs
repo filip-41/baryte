@@ -736,14 +736,9 @@ fn parse_fused_fromstream_depth(filter: &str) -> Option<usize> {
 
 #[cfg(feature = "lang-jq")]
 fn jq_uses_inputs(prog: &stury::ir::JqProgram) -> bool {
-    prog.code.iter().any(|ins| {
-        ins.op == stury::ir::Op::CallBuiltin
-            && ins.reg_a == 0
-            && prog
-                .key_consts
-                .get(ins.imm32 as usize)
-                .is_some_and(|s| s == "input" || s == "inputs")
-    })
+    prog.code
+        .iter()
+        .any(|ins| ins.reg_a == 0 && matches!(prog.builtin_name(*ins), Some("input" | "inputs")))
 }
 
 #[cfg(feature = "lang-jq")]
@@ -758,12 +753,12 @@ fn jq_uses_cli_hooks(
                 "ENV" | "DOCINDEX" | "FILEINDEX" | "FILENAME" | "ARGS"
             ) || bound_vars.contains_key(g)
         }),
-        stury::ir::Op::CallBuiltin => prog.key_consts.get(ins.imm32 as usize).is_some_and(|s| {
-            matches!(
-                s.as_str(),
+        stury::ir::Op::CallBuiltin => matches!(
+            prog.builtin_name(*ins),
+            Some(
                 "input_filename" | "input_line_number" | "debug" | "stderr" | "modulemeta" | "env"
             )
-        }),
+        ),
         _ => false,
     })
 }
@@ -2088,14 +2083,14 @@ fn run_sq(opts: &CliOptions) -> Result<RunExit, CliError> {
         };
 
     let bc = prep.compiled.bytecode.as_ref();
-    let uses_inputs = bc.is_some_and(|b| b.key_consts.iter().any(|k| k == "__sq_inputs"));
+    let uses_inputs = bc.is_some_and(|p| {
+        p.code
+            .iter()
+            .any(|ins| p.builtin_name(*ins) == Some("__sq_inputs"))
+    });
     let iterates_input = bc.is_some_and(|p| {
         p.code.windows(2).any(|w| {
-            w[0].op == stury::ir::Op::LoadInput
-                && w[1].op == stury::ir::Op::CallBuiltin
-                && p.key_consts
-                    .get(w[1].imm32 as usize)
-                    .is_some_and(|k| k == "__sq_iter_arr")
+            w[0].op == stury::ir::Op::LoadInput && p.builtin_name(w[1]) == Some("__sq_iter_arr")
         })
     });
 
@@ -3318,6 +3313,43 @@ pub(crate) fn run_edit(opts: &CliOptions) -> Result<RunExit, CliError> {
     let (exit, _, _) = run_cst_edit_loop(opts, |fname, raw, fmt, edit_opts| {
         let edit_err =
             |e: stury::ops::edit::EditError| CliError::runtime(format!("stury: {fname}: {e}"));
+        if fmt == FormatId::Json {
+            let step_vecs: Option<Vec<Vec<stury::ops::edit::EditStep<'_>>>> = ops
+                .iter()
+                .map(|op| match op {
+                    ParsedEditOp::Set { path, .. } | ParsedEditOp::Rename { path, .. } => path
+                        .iter()
+                        .map(|s| match s {
+                            OwnedStep::Key(k) => Some(stury::ops::edit::EditStep::Key(k)),
+                            OwnedStep::Index(i) => Some(stury::ops::edit::EditStep::Index(*i)),
+                            OwnedStep::KeyOrIndex(..) => None,
+                        })
+                        .collect(),
+                    ParsedEditOp::Delete { .. } => None,
+                })
+                .collect();
+            if let Some(svs) = step_vecs {
+                let batch_ops: Vec<_> = ops
+                    .iter()
+                    .zip(&svs)
+                    .map(|(op, path)| match op {
+                        ParsedEditOp::Set { value, .. } => stury::ops::edit::BatchEditOp::Set {
+                            path,
+                            value: value.clone(),
+                        },
+                        ParsedEditOp::Rename { new_key, .. } => {
+                            stury::ops::edit::BatchEditOp::Rename { path, new_key }
+                        }
+                        ParsedEditOp::Delete { .. } => unreachable!(),
+                    })
+                    .collect();
+                if let Some(c) = EditSession::try_fast_json_commit(raw, &batch_ops, edit_opts)
+                    .map_err(edit_err)?
+                {
+                    return Ok(Ok(c));
+                }
+            }
+        }
         let mut session = EditSession::parse_encoded(raw, None, fmt).map_err(edit_err)?;
         for op in &ops {
             match op {

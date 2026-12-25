@@ -2,21 +2,11 @@
 
 use alloc::vec::Vec;
 
-use crate::ir::{EvalDialect, Expr, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo};
+use crate::ir::{EvalDialect, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo};
 use crate::model::columnar::{ColumnVector, LogicalType, OutlierRows, ValidityBitmap, VectorBatch};
 
 use super::EngineError;
 use super::filter::{decimal_binop_type, eval_expr_arena, eval_expr_arena_capturing};
-
-/// Computes the output schema produced by applying `exprs` to an `input_schema`.
-pub fn project_schema(
-    input_schema: &[LogicalType],
-    exprs: &[Expr],
-) -> Result<Vec<LogicalType>, EngineError> {
-    let mut arena = ExprArena::new();
-    let ids: Vec<ExprId> = exprs.iter().map(|e| arena.lower_expr(e)).collect();
-    project_schema_arena(input_schema, &arena, &ids)
-}
 
 /// Computes the output schema produced by applying arena-indexed `exprs` to an `input_schema`.
 pub fn project_schema_arena(
@@ -80,23 +70,12 @@ pub(crate) fn compact_outliers_by_sel<'src>(
     (outlier_mask, outlier_rows)
 }
 
-/// Evaluates projection `exprs` over `batch`, emitting a dense projected [`VectorBatch`].
-///
-/// [`Expr::Col`] entries pass columns through directly (zero-copy for backing buffers) when no
-/// selection vector is active, and materialize arithmetic/cast expressions via vectorized loops.
-/// Backing buffers are owned per column and compacted when dead buffer memory dominates.
-pub fn apply_project<'src>(
-    batch: &VectorBatch<'src>,
-    exprs: &[Expr],
-    dialect: EvalDialect,
-) -> Result<VectorBatch<'src>, EngineError> {
-    let mut arena = ExprArena::new();
-    let ids: Vec<ExprId> = exprs.iter().map(|e| arena.lower_expr(e)).collect();
-    apply_project_arena(batch, &arena, &ids, dialect)
-}
-
 /// Evaluates arena-indexed projection `exprs` inside `arena` over `batch`, emitting a dense
 /// projected [`VectorBatch`].
+///
+/// [`ExprNode::Col`] entries pass columns through directly (zero-copy for backing buffers) when no
+/// selection vector is active, and materialize arithmetic/cast expressions via vectorized loops.
+/// Backing buffers are owned per column and compacted when dead buffer memory dominates.
 pub fn apply_project_arena<'src>(
     batch: &VectorBatch<'src>,
     arena: &ExprArena,
@@ -270,7 +249,7 @@ fn eval_project_expr<'src>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{BinaryOp, UnaryOp};
+    use crate::ir::{BinaryOp, ColId, UnaryOp};
     use crate::model::columnar::{ColumnData, ScalarValue};
     use alloc::vec;
 
@@ -286,18 +265,22 @@ mod tests {
         }
         batch.raw_len = 3;
 
+        let mut arena = ExprArena::new();
+        let (c0, c1) = (arena.col(ColId(0)), arena.col(ColId(1)));
         let exprs = vec![
-            Expr::col(0),
-            Expr::binary(BinaryOp::Mul, Expr::col(0), Expr::col(1)),
-            Expr::cast(Expr::col(0), LogicalType::Utf8),
+            c0,
+            arena.binary(BinaryOp::Mul, c0, c1),
+            arena.cast(c0, LogicalType::Utf8),
         ];
-        let schema = project_schema(&[LogicalType::Int64, LogicalType::Float64], &exprs).unwrap();
+        let schema =
+            project_schema_arena(&[LogicalType::Int64, LogicalType::Float64], &arena, &exprs)
+                .unwrap();
         assert_eq!(
             schema,
             vec![LogicalType::Int64, LogicalType::Float64, LogicalType::Utf8]
         );
 
-        let out = apply_project(&batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        let out = apply_project_arena(&batch, &arena, &exprs, EvalDialect::Sql3vl).unwrap();
         assert_eq!(out.len(), 3);
         assert_eq!(
             out.columns[1].slice_row_scalar(0),
@@ -334,11 +317,13 @@ mod tests {
         }
         batch.raw_len = 3;
 
-        let exprs = vec![Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1))];
-        let out_schema = project_schema(&[dec_ty.clone(), dec_ty], &exprs).unwrap();
+        let mut arena = ExprArena::new();
+        let (c0, c1) = (arena.col(ColId(0)), arena.col(ColId(1)));
+        let exprs = vec![arena.binary(BinaryOp::Add, c0, c1)];
+        let out_schema = project_schema_arena(&[dec_ty.clone(), dec_ty], &arena, &exprs).unwrap();
         assert_eq!(out_schema, vec![dec_out.clone()]);
 
-        let projected = apply_project(&batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        let projected = apply_project_arena(&batch, &arena, &exprs, EvalDialect::Sql3vl).unwrap();
         assert_eq!(projected.columns[0].logical_type, dec_out);
         let mut topk = super::super::TopKCollector::new(
             out_schema,
@@ -389,8 +374,9 @@ mod tests {
             outlier_mask: None,
             outlier_rows: None,
         };
-        let mixed_schema = project_schema(&[d2, d4], &exprs).unwrap();
-        let mixed_proj = apply_project(&mixed_batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        let mixed_schema = project_schema_arena(&[d2, d4], &arena, &exprs).unwrap();
+        let mixed_proj =
+            apply_project_arena(&mixed_batch, &arena, &exprs, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             mixed_schema,
             vec![LogicalType::Decimal {
@@ -418,31 +404,21 @@ mod tests {
         use crate::model::{DemandSink, NodeKind, NodeRole};
 
         // 1. infer_expr_type returns Variant for Variant arithmetic and Utf8 for Utf8 + Utf8.
+        let mut arena = ExprArena::new();
+        let (c0, c1) = (arena.col(ColId(0)), arena.col(ColId(1)));
+        let add01 = arena.binary(BinaryOp::Add, c0, c1);
+        let sub01 = arena.binary(BinaryOp::Sub, c0, c1);
         let s_var = [LogicalType::Variant, LogicalType::Int64];
         assert_eq!(
-            project_schema(
-                &s_var,
-                &[Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1))]
-            )
-            .unwrap(),
+            project_schema_arena(&s_var, &arena, &[add01]).unwrap(),
             vec![LogicalType::Variant]
         );
         let s_str = [LogicalType::Utf8, LogicalType::Utf8];
         assert_eq!(
-            project_schema(
-                &s_str,
-                &[Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1))]
-            )
-            .unwrap(),
+            project_schema_arena(&s_str, &arena, &[add01]).unwrap(),
             vec![LogicalType::Utf8]
         );
-        assert!(
-            project_schema(
-                &s_str,
-                &[Expr::binary(BinaryOp::Sub, Expr::col(0), Expr::col(1))]
-            )
-            .is_err()
-        );
+        assert!(project_schema_arena(&s_str, &arena, &[sub01]).is_err());
 
         // 2. ColumnarProjectSink drops unused chunk buffers on pure-numeric batches and supports
         //    on_scalar_bytes / on_typed_scalar without aborting.
@@ -527,17 +503,20 @@ mod tests {
             outlier_mask: None,
             outlier_rows: None,
         };
+        let mut arena = ExprArena::new();
+        let (c0, c1, c2) = (
+            arena.col(ColId(0)),
+            arena.col(ColId(1)),
+            arena.col(ColId(2)),
+        );
+        let l12 = arena.lit_expr(ScalarValue::Int64(12));
         let exprs = [
-            Expr::unary(UnaryOp::Neg, Expr::col(0)),
-            Expr::binary(BinaryOp::Add, Expr::col(1), Expr::col(1)),
-            Expr::binary(
-                BinaryOp::Add,
-                Expr::col(2),
-                Expr::lit(ScalarValue::Int64(12)),
-            ),
+            arena.unary(UnaryOp::Neg, c0),
+            arena.binary(BinaryOp::Add, c1, c1),
+            arena.binary(BinaryOp::Add, c2, l12),
         ];
-        let inferred = project_schema(&schema, &exprs).unwrap();
-        let projected = apply_project(&batch, &exprs, EvalDialect::Sql3vl).unwrap();
+        let inferred = project_schema_arena(&schema, &arena, &exprs).unwrap();
+        let projected = apply_project_arena(&batch, &arena, &exprs, EvalDialect::Sql3vl).unwrap();
         let actual: Vec<LogicalType> = projected
             .columns
             .iter()

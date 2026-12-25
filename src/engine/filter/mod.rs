@@ -2,11 +2,12 @@
 //! and selection-vector filtering.
 //!
 //! No [`ColumnVector`] or [`VectorBatch`] ever stores an unthrown error state. Default expression
-//! evaluation ([`eval_expr`], [`apply_filter`]) runs under [`ErrorPolicy::FailFast`] and
-//! immediately propagates any active-row runtime error (`DivisionByZero`, `Overflow`, strict `Sq`
-//! `absent` arithmetic/ordering, invalid non-bool `Sq` filter predicates). Scoped `try ... catch`
-//! ([`Expr::TryCatch`] and [`eval_expr_capturing`]) evaluates under [`ErrorPolicy::Capture`] into
-//! a transient [`ErrorMask`] and resolves errored rows before returning a clean [`ColumnVector`].
+//! evaluation ([`eval_expr_arena`], [`apply_filter_arena`]) runs under [`ErrorPolicy::FailFast`]
+//! and immediately propagates any active-row runtime error (`DivisionByZero`, `Overflow`, strict
+//! `Sq` `absent` arithmetic/ordering, invalid non-bool `Sq` filter predicates). Scoped `try ... catch`
+//! ([`ExprNode::TryCatch`] and [`eval_expr_arena_capturing`]) evaluates under
+//! [`ErrorPolicy::Capture`] into a transient [`ErrorMask`] and resolves errored rows before
+//! returning a clean [`ColumnVector`].
 
 mod arith;
 mod cast;
@@ -19,8 +20,8 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{
-    BinaryOp, BuiltinId, EvalDialect, Expr, ExprArena, ExprId, ExprNode, LogicMode, LogicPlanes,
-    SortKey, UnaryOp, try_lower_arena_conjunct_with,
+    BinaryOp, BuiltinId, EvalDialect, ExprArena, ExprId, ExprNode, LogicMode, LogicPlanes, SortKey,
+    UnaryOp, try_lower_arena_conjunct_with,
 };
 use crate::model::columnar::{
     BufferBackingList, CmpOp, ColumnData, ColumnVector, DictKeys, LogicalType, PredicateOp,
@@ -626,21 +627,38 @@ pub(super) fn materialize_flat_if_needed<'src>(
     }
 }
 
-/// Evaluates `expr` as a filter predicate over `batch` under [`ErrorPolicy::FailFast`], updating
-/// `batch.sel`, compacting when fewer than 25% of rows remain active, and compacting dead string
-/// backing buffers.
-pub fn apply_filter(
-    batch: &mut VectorBatch<'_>,
-    expr: &Expr,
-    dialect: EvalDialect,
-    sel_scratch: &mut Vec<u32>,
-) -> Result<(), EngineError> {
-    if batch.is_empty() {
-        return Ok(());
+/// Reusable per-worker regex cache + scratch for [`apply_filter_arena_cached`].
+#[derive(Default)]
+pub(crate) struct FilterRegexCache {
+    #[cfg(feature = "engine-peg")]
+    slot: Option<(
+        alloc::string::String,
+        crate::engine::auto::regex::CompiledRegex,
+        crate::engine::auto::regex::RegexScratch,
+    )>,
+}
+
+#[cfg(feature = "engine-peg")]
+impl FilterRegexCache {
+    fn get_or_compile(
+        &mut self,
+        spec: &str,
+    ) -> Result<
+        (
+            &crate::engine::auto::regex::CompiledRegex,
+            &mut crate::engine::auto::regex::RegexScratch,
+        ),
+        EngineError,
+    > {
+        let hit = self.slot.as_ref().is_some_and(|(s, _, _)| s == spec);
+        if !hit {
+            let re = compile_regex_spec(spec)?;
+            let sc = re.new_scratch();
+            self.slot = Some((alloc::string::String::from(spec), re, sc));
+        }
+        let (_, re, sc) = self.slot.as_mut().unwrap();
+        Ok((re, sc))
     }
-    let mut arena = ExprArena::new();
-    let root = arena.lower_expr(expr);
-    apply_filter_arena(batch, &arena, root, dialect, sel_scratch)
 }
 
 /// Evaluates arena-indexed predicate `expr` inside `arena` over `batch` under
@@ -652,10 +670,22 @@ pub fn apply_filter_arena(
     dialect: EvalDialect,
     sel_scratch: &mut Vec<u32>,
 ) -> Result<(), EngineError> {
+    let mut re_cache = FilterRegexCache::default();
+    apply_filter_arena_cached(batch, arena, expr, dialect, sel_scratch, &mut re_cache)
+}
+
+pub(crate) fn apply_filter_arena_cached(
+    batch: &mut VectorBatch<'_>,
+    arena: &ExprArena,
+    expr: ExprId,
+    dialect: EvalDialect,
+    sel_scratch: &mut Vec<u32>,
+    re_cache: &mut FilterRegexCache,
+) -> Result<(), EngineError> {
     if batch.is_empty() {
         return Ok(());
     }
-    apply_filter_arena_inner(batch, arena, expr, dialect, sel_scratch)?;
+    apply_filter_arena_inner(batch, arena, expr, dialect, sel_scratch, re_cache)?;
     batch.compact_if_sparse(1, 4);
     batch.compact_dead_buffers();
     Ok(())
@@ -687,7 +717,10 @@ fn apply_filter_arena_inner(
     expr: ExprId,
     dialect: EvalDialect,
     sel_scratch: &mut Vec<u32>,
+    re_cache: &mut FilterRegexCache,
 ) -> Result<(), EngineError> {
+    #[cfg(not(feature = "engine-peg"))]
+    let _ = re_cache;
     if batch.is_empty() {
         return Ok(());
     }
@@ -695,9 +728,9 @@ fn apply_filter_arena_inner(
         .node(expr)
         .ok_or(EngineError::InvalidPlan("ExprId out of bounds"))?;
     if let ExprNode::Binary(BinaryOp::And, lhs, rhs) = node {
-        apply_filter_arena_inner(batch, arena, lhs, dialect, sel_scratch)?;
+        apply_filter_arena_inner(batch, arena, lhs, dialect, sel_scratch, re_cache)?;
         if !batch.is_empty() {
-            apply_filter_arena_inner(batch, arena, rhs, dialect, sel_scratch)?;
+            apply_filter_arena_inner(batch, arena, rhs, dialect, sel_scratch, re_cache)?;
         }
         return Ok(());
     }
@@ -730,19 +763,24 @@ fn apply_filter_arena_inner(
                 pred.op,
                 PredicateOp::IsNotNull | PredicateOp::Cmp(CmpOp::Eq | CmpOp::Ne, _)
             );
-        let bad_bytes = |v: &ScalarValue| {
-            matches!(
-                (&col.logical_type, v),
-                (LogicalType::Binary, ScalarValue::Utf8(_))
-                    | (LogicalType::Utf8, ScalarValue::Binary(_))
-            )
-        };
-        let skip_bin = match &pred.op {
-            PredicateOp::Cmp(_, v) => bad_bytes(v),
-            PredicateOp::Between { lo, hi, .. } => bad_bytes(lo) || bad_bytes(hi),
-            _ => false,
-        };
-        if !skip_sq && !skip_bin {
+        fn pred_has_bad_bytes(ty: &LogicalType, op: &PredicateOp) -> bool {
+            let base = base_logical_type(ty);
+            let bad = |v: &ScalarValue| {
+                matches!(
+                    (base, v),
+                    (LogicalType::Binary, ScalarValue::Utf8(_))
+                        | (LogicalType::Utf8, ScalarValue::Binary(_))
+                )
+            };
+            match op {
+                PredicateOp::Cmp(_, v) => bad(v),
+                PredicateOp::Between { lo, hi, .. } => bad(lo) || bad(hi),
+                PredicateOp::InList(vs) => vs.iter().any(bad),
+                PredicateOp::Or(ops) => ops.iter().any(|p| pred_has_bad_bytes(ty, p)),
+                _ => false,
+            }
+        }
+        if !skip_sq && !pred_has_bad_bytes(&col.logical_type, &pred.op) {
             eval_column_predicate(
                 col,
                 &pred.op,
@@ -777,36 +815,36 @@ fn apply_filter_arena_inner(
         && col.logical_type == LogicalType::Utf8
         && let ColumnData::StringView { views, buffers } = &col.data
     {
-        let re = compile_regex_spec(spec)?;
-        let mut scratch = re.new_scratch();
+        let (re, scratch) = re_cache.get_or_compile(spec)?;
         let n = batch.len();
         let sel = batch.sel.as_deref();
         let bufs = buffers.as_slice();
         sel_scratch.clear();
         sel_scratch.reserve(n);
-        let fast = col.is_fast_all_valid();
-        for i in 0..n {
-            let phys = sel.map_or(i as u32, |s| s[i]);
-            let p = phys as usize;
-            if fast {
-                if re.is_match(views[p].as_bytes(bufs), &mut scratch) {
+        if col.is_fast_all_valid() {
+            for i in 0..n {
+                let phys = sel.map_or(i as u32, |s| s[i]);
+                if re.is_match(views[phys as usize].as_bytes(bufs), scratch) {
                     sel_scratch.push(phys);
                 }
-                continue;
             }
-            match col_row_kind(col, p) {
-                RowKind::Valid if re.is_match(views[p].as_bytes(bufs), &mut scratch) => {
-                    sel_scratch.push(phys);
+        } else {
+            for i in 0..n {
+                let phys = sel.map_or(i as u32, |s| s[i]);
+                match col_row_kind(col, phys as usize) {
+                    RowKind::Valid if re.is_match(views[phys as usize].as_bytes(bufs), scratch) => {
+                        sel_scratch.push(phys);
+                    }
+                    RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
+                        return Err(EngineError::TypeMismatch(
+                            "cannot be matched, as it is not a string",
+                        ));
+                    }
+                    RowKind::Absent if dialect == EvalDialect::Sq => {
+                        return Err(EvalErrorCode::AbsentInStrictOp.into_engine_error());
+                    }
+                    _ => {}
                 }
-                RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
-                    return Err(EngineError::TypeMismatch(
-                        "cannot be matched, as it is not a string",
-                    ));
-                }
-                RowKind::Absent if dialect == EvalDialect::Sq => {
-                    return Err(EvalErrorCode::AbsentInStrictOp.into_engine_error());
-                }
-                _ => {}
             }
         }
         apply_sel_scratch(batch, sel_scratch);
@@ -824,38 +862,22 @@ fn apply_filter_arena_inner(
     .eval(expr, policy_for(preserve_outliers, &mut err_mask))?;
     sel_scratch.clear();
     let sel = batch.sel.as_deref();
-    if !preserve_outliers {
-        match &evaluated.data {
-            ColumnData::FlatBool(vals) => {
+    if !preserve_outliers && let ColumnData::Constant { value, .. } = &evaluated.data {
+        if eval_const_truthy(value, dialect)? {
+            let Some(bm) = evaluated.validity() else {
+                return Ok(());
+            };
+            if bm.count_valid() > 0 {
                 sel_scratch.reserve(n);
-                let bm = evaluated.validity();
-                for (i, &v) in vals.iter().enumerate() {
-                    if v != 0 && bm.is_none_or(|b| b.is_valid(i)) {
+                for i in 0..n {
+                    if bm.is_valid(i) {
                         sel_scratch.push(sel.map_or(i as u32, |s| s[i]));
                     }
                 }
-                apply_sel_scratch(batch, sel_scratch);
-                return Ok(());
             }
-            ColumnData::Constant { value, .. } => {
-                match evaluated.validity() {
-                    None if eval_const_truthy(value, dialect)? => return Ok(()),
-                    None => {}
-                    Some(bm) if bm.count_valid() > 0 && eval_const_truthy(value, dialect)? => {
-                        sel_scratch.reserve(n);
-                        for i in 0..n {
-                            if bm.is_valid(i) {
-                                sel_scratch.push(sel.map_or(i as u32, |s| s[i]));
-                            }
-                        }
-                    }
-                    Some(_) => {}
-                }
-                apply_sel_scratch(batch, sel_scratch);
-                return Ok(());
-            }
-            _ => {}
         }
+        apply_sel_scratch(batch, sel_scratch);
+        return Ok(());
     }
     sel_scratch.reserve(n);
     for i in 0..n {
@@ -881,20 +903,9 @@ fn apply_filter_arena_inner(
     Ok(())
 }
 
-/// Evaluates `expr` over the active rows of `batch` under [`ErrorPolicy::FailFast`], returning a
-/// clean dense [`ColumnVector`] of length `batch.len()` owning its own backing buffers.
-pub fn eval_expr<'src>(
-    batch: &VectorBatch<'src>,
-    expr: &Expr,
-    dialect: EvalDialect,
-) -> Result<ColumnVector<'src>, EngineError> {
-    let mut arena = ExprArena::new();
-    let root = arena.lower_expr(expr);
-    eval_expr_arena(batch, &arena, root, dialect)
-}
-
 /// Evaluates arena-indexed `expr` inside `arena` over the active rows of `batch` under
-/// [`ErrorPolicy::FailFast`].
+/// [`ErrorPolicy::FailFast`], returning a clean dense [`ColumnVector`] of length `batch.len()`
+/// owning its own backing buffers.
 pub fn eval_expr_arena<'src>(
     batch: &VectorBatch<'src>,
     arena: &ExprArena,
@@ -910,20 +921,9 @@ pub fn eval_expr_arena<'src>(
     .eval(expr, ErrorPolicy::FailFast)
 }
 
-/// Evaluates `expr` over the active rows of `batch` under [`ErrorPolicy::Capture`], returning a
-/// clean [`ColumnVector`] and the transient [`ErrorMask`] recording any errored rows.
-pub fn eval_expr_capturing<'src>(
-    batch: &VectorBatch<'src>,
-    expr: &Expr,
-    dialect: EvalDialect,
-) -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
-    let mut arena = ExprArena::new();
-    let root = arena.lower_expr(expr);
-    eval_expr_arena_capturing(batch, &arena, root, dialect)
-}
-
 /// Evaluates arena-indexed `expr` inside `arena` over the active rows of `batch` under
-/// [`ErrorPolicy::Capture`].
+/// [`ErrorPolicy::Capture`], returning a clean [`ColumnVector`] and the transient [`ErrorMask`]
+/// recording any errored rows.
 pub fn eval_expr_arena_capturing<'src>(
     batch: &VectorBatch<'src>,
     arena: &ExprArena,
@@ -981,26 +981,9 @@ fn resize_const_col<'src>(col: &ColumnVector<'src>, new_len: usize) -> ColumnVec
     let ColumnData::Constant { value, .. } = &col.data else {
         unreachable!("resize_const_col called on non-Constant column");
     };
-    let (validity, absent) = match value {
-        ScalarValue::Null => (
-            (new_len > 0).then(|| ValidityBitmap::all_null(new_len)),
-            None,
-        ),
-        ScalarValue::Absent => (
-            (new_len > 0).then(|| ValidityBitmap::all_null(new_len)),
-            (new_len > 0).then(|| Box::new(ValidityBitmap::all_valid(new_len))),
-        ),
-        _ => (None, None),
-    };
-    ColumnVector::with_validity_and_absent(
-        col.logical_type.clone(),
-        ColumnData::Constant {
-            value: value.clone(),
-            len: new_len,
-        },
-        validity,
-        absent,
-    )
+    let mut out = const_col_for_scalar(value.clone(), new_len);
+    out.logical_type = col.logical_type.clone();
+    out
 }
 
 #[inline]
@@ -1035,6 +1018,11 @@ fn finish_peeled_dict<'src>(
     let has_err = dict_err.any_error();
 
     if let ColumnData::FlatBool(ref bools) = dict_out.data {
+        let (inner_valid, outer_abs, inner_abs) = (
+            dict_out.validity(),
+            preserve_absent.then(|| dict_col.absent()).flatten(),
+            preserve_absent.then(|| dict_out.absent()).flatten(),
+        );
         if dict_out.is_fast_all_valid() && !has_err {
             let out: Vec<u8> = (0..len)
                 .map(|i| {
@@ -1049,35 +1037,23 @@ fn finish_peeled_dict<'src>(
                 LogicalType::Bool,
                 ColumnData::FlatBool(out),
                 outer_valid.cloned(),
-                preserve_absent
-                    .then(|| dict_col.absent().cloned().map(Box::new))
-                    .flatten(),
+                outer_abs.cloned().map(Box::new),
             ));
         }
-        let (inner_valid, outer_abs, inner_abs) = (
-            dict_out.validity(),
-            preserve_absent.then(|| dict_col.absent()).flatten(),
-            preserve_absent.then(|| dict_out.absent()).flatten(),
-        );
         let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
+        let bit_at = |bm: Option<&ValidityBitmap>, i: usize| {
+            bm.is_some_and(|b| i < b.len() && b.is_valid(i))
+        };
         for i in 0..len {
             let (is_null, is_abs, val) = if outer_valid.is_some_and(|bm| !bm.is_valid(i)) {
-                (
-                    true,
-                    outer_abs.is_some_and(|bm| i < bm.len() && bm.is_valid(i)),
-                    0,
-                )
+                (true, bit_at(outer_abs, i), 0)
             } else {
                 let k = keys.get(i);
                 if has_err && let Some(code) = dict_err.code_at(k) {
                     policy.record(i, code)?;
                     (true, false, 0)
                 } else if inner_valid.is_some_and(|bm| !bm.is_valid(k)) {
-                    (
-                        true,
-                        inner_abs.is_some_and(|bm| k < bm.len() && bm.is_valid(k)),
-                        0,
-                    )
+                    (true, bit_at(inner_abs, k), 0)
                 } else {
                     (false, false, bools[k])
                 }
@@ -1346,6 +1322,27 @@ impl<'src> EvalEnv<'_, 'src> {
                     if lo_inc { BinaryOp::Ge } else { BinaryOp::Gt },
                     if hi_inc { BinaryOp::Le } else { BinaryOp::Lt },
                 );
+                fn cmp_lit<'a>(
+                    op: BinaryOp,
+                    vals: &ColumnVector<'a>,
+                    lit: &ScalarValue,
+                    dlen: usize,
+                    empty: &ErrorMask,
+                    dialect: EvalDialect,
+                ) -> Result<(ColumnVector<'a>, ErrorMask), EngineError> {
+                    let mut em = ErrorMask::new(dlen);
+                    let c = arith::eval_binary(
+                        op,
+                        vals,
+                        empty,
+                        &const_col_for_scalar(lit.clone(), dlen),
+                        empty,
+                        dlen,
+                        dialect,
+                        ErrorPolicy::Capture(&mut em),
+                    )?;
+                    Ok((c, em))
+                }
                 if let (Some(ExprNode::Lit(lo_i)), Some(ExprNode::Lit(hi_i))) =
                     (self.arena.node(lo), self.arena.node(hi))
                     && let (Some(lo_v), Some(hi_v)) = (self.arena.lit(lo_i), self.arena.lit(hi_i))
@@ -1357,27 +1354,8 @@ impl<'src> EvalEnv<'_, 'src> {
                         false,
                         &mut policy,
                         |vals, dlen, empty, de| {
-                            let (mut e1, mut e2) = (ErrorMask::new(dlen), ErrorMask::new(dlen));
-                            let c1 = arith::eval_binary(
-                                lo_op,
-                                vals,
-                                empty,
-                                &const_col_for_scalar(lo_v.clone(), dlen),
-                                empty,
-                                dlen,
-                                dialect,
-                                ErrorPolicy::Capture(&mut e1),
-                            )?;
-                            let c2 = arith::eval_binary(
-                                hi_op,
-                                vals,
-                                empty,
-                                &const_col_for_scalar(hi_v.clone(), dlen),
-                                empty,
-                                dlen,
-                                dialect,
-                                ErrorPolicy::Capture(&mut e2),
-                            )?;
+                            let (c1, e1) = cmp_lit(lo_op, vals, lo_v, dlen, empty, dialect)?;
+                            let (c2, e2) = cmp_lit(hi_op, vals, hi_v, dlen, empty, dialect)?;
                             eval_logic_cols(
                                 BinaryOp::And,
                                 &c1,
@@ -1603,6 +1581,13 @@ fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [
             value: ScalarValue::Utf8(s),
             ..
         } => Some(s.as_bytes()),
+        ColumnData::Constant {
+            value: ScalarValue::Variant(f),
+            ..
+        } => match decode_variant_framed(f).and_then(|(m, v)| VariantRef::decode(m, v)) {
+            Some(VariantRef::Str(b)) => Some(b),
+            _ => None,
+        },
         ColumnData::Dictionary { keys, values } => col_row_utf8_bytes(values, keys.get(row)),
         ColumnData::Variant(vc) => match vc.value_ref(row) {
             Some(VariantRef::Str(b)) => Some(b),
@@ -1634,7 +1619,7 @@ fn eval_regex_match<'src>(
     let mut scratch = compiled.new_scratch();
     let (mut out, mut val_bm, mut abs_bm) = (Vec::with_capacity(len), None, None);
     for i in 0..len {
-        let res = if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
+        let ok_res = if let Some(code) = l_err.code_at(i).or_else(|| r_err.code_at(i)) {
             Err(code)
         } else {
             match col_row_kind(lhs, i) {
@@ -1644,17 +1629,14 @@ fn eval_regex_match<'src>(
                 RowKind::Null | RowKind::Absent if dialect == EvalDialect::Jq2vl => {
                     Err(EvalErrorCode::TypeMismatch)
                 }
-                rk => {
-                    if rk == RowKind::Absent && dialect == EvalDialect::Sq {
-                        mark_absent(&mut abs_bm, len, i);
-                        Err(EvalErrorCode::AbsentInStrictOp)
-                    } else {
-                        Ok(None)
-                    }
+                RowKind::Absent if dialect == EvalDialect::Sq => {
+                    mark_absent(&mut abs_bm, len, i);
+                    Err(EvalErrorCode::AbsentInStrictOp)
                 }
+                _ => Ok(None),
             }
         };
-        match res {
+        match ok_res {
             Ok(Some(b)) => out.push(u8::from(b)),
             Ok(None) => {
                 mark_null(&mut val_bm, len, i);
@@ -2106,14 +2088,15 @@ fn eval_builtin<'src>(
         arg_errs.push(err);
     }
     if !eval_cols.is_empty() && arg_errs.iter().all(|e| !e.any_error()) {
-        let (mut dict_idx, mut all_others_const, mut other_has_absent) = (None, true, false);
-        for (i, col) in eval_cols.iter().enumerate() {
-            if intervals[i].is_some() {
-                continue;
-            }
+        let (mut dict_idx, mut ok, mut other_has_absent) = (None, true, false);
+        for (i, col) in eval_cols
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| intervals[i].is_none())
+        {
             if peelable_dict(col, &arg_errs[i], len).is_some() {
                 if dict_idx.replace(i).is_some() {
-                    all_others_const = false;
+                    ok = false;
                     break;
                 }
             } else if is_uniform_const(col) {
@@ -2125,19 +2108,19 @@ fn eval_builtin<'src>(
                     }
                 );
             } else {
-                all_others_const = false;
+                ok = false;
                 break;
             }
         }
-        if all_others_const && let Some(di) = dict_idx {
-            let valid_ok = eval_cols[di].is_fast_all_valid()
-                || (!eval_cols[di].has_absent()
-                    && builtin_propagates_null(builtin)
-                    && (env.dialect != EvalDialect::Sq || !other_has_absent));
-            if let Some(out) = env.try_peel(
+        if ok
+            && let Some(di) = dict_idx
+            && let Some(out) = env.try_peel(
                 &eval_cols[di],
                 &arg_errs[di],
-                valid_ok,
+                eval_cols[di].is_fast_all_valid()
+                    || (!eval_cols[di].has_absent()
+                        && builtin_propagates_null(builtin)
+                        && (env.dialect != EvalDialect::Sq || !other_has_absent)),
                 env.dialect != EvalDialect::Sql3vl,
                 &mut policy,
                 |vals, dlen, _, de| {
@@ -2155,22 +2138,21 @@ fn eval_builtin<'src>(
                             }
                         })
                         .collect();
-                    let peeled_ctx = super::stdlib::EvalContext {
-                        dialect: env.dialect,
-                        row_count: dlen,
-                        arg_errors: &peeled_errs,
-                        intervals: &intervals,
-                    };
                     super::stdlib::dispatch_builtin(
                         builtin,
                         &peeled_cols,
-                        &peeled_ctx,
+                        &super::stdlib::EvalContext {
+                            dialect: env.dialect,
+                            row_count: dlen,
+                            arg_errors: &peeled_errs,
+                            intervals: &intervals,
+                        },
                         &mut ErrorPolicy::Capture(de),
                     )
                 },
-            )? {
-                return Ok(out);
-            }
+            )?
+        {
+            return Ok(out);
         }
     }
 
@@ -2296,7 +2278,7 @@ fn eval_path_get_names<'src>(
         ColumnData::Constant { value, .. } if value.is_null_or_absent() => {
             finish(const_col_for_scalar(missing, len), &[])
         }
-        _ if matches!(flat.logical_type, LogicalType::Null) => {
+        _ if flat.logical_type == LogicalType::Null => {
             finish(const_col_for_scalar(missing, len), &[])
         }
         ColumnData::Struct { .. } => {
@@ -2399,22 +2381,19 @@ mod tests {
         batch.columns[1].set_arrow_validity(Some(bm));
         batch.raw_len = 10;
 
-        let expr = Expr::binary(
-            BinaryOp::And,
-            Expr::binary(BinaryOp::Ge, Expr::col(0), Expr::lit(ScalarValue::Int64(7))),
-            Expr::binary(
-                BinaryOp::Or,
-                Expr::binary(
-                    BinaryOp::Gt,
-                    Expr::col(1),
-                    Expr::lit(ScalarValue::Float64(75.0)),
-                ),
-                Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(9))),
-            ),
-        );
+        let mut a = ExprArena::new();
+        let (c0, c1) = (a.col(crate::ir::ColId(0)), a.col(crate::ir::ColId(1)));
+        let l7 = a.lit_expr(ScalarValue::Int64(7));
+        let l75 = a.lit_expr(ScalarValue::Float64(75.0));
+        let l9 = a.lit_expr(ScalarValue::Int64(9));
+        let ge7 = a.binary(BinaryOp::Ge, c0, l7);
+        let gt75 = a.binary(BinaryOp::Gt, c1, l75);
+        let eq9 = a.binary(BinaryOp::Eq, c0, l9);
+        let or_rhs = a.binary(BinaryOp::Or, gt75, eq9);
+        let expr = a.binary(BinaryOp::And, ge7, or_rhs);
 
         let mut scratch = Vec::new();
-        apply_filter(&mut batch, &expr, EvalDialect::Sql3vl, &mut scratch).unwrap();
+        apply_filter_arena(&mut batch, &a, expr, EvalDialect::Sql3vl, &mut scratch).unwrap();
         assert!(batch.sel.is_none());
         assert_eq!(batch.len(), 2);
         assert_eq!(batch.columns[0].slice_row_scalar(0), ScalarValue::Int64(9));
@@ -2465,48 +2444,42 @@ mod tests {
         };
 
         let mut scratch = Vec::new();
+        let mut ea = ExprArena::new();
+        let (c0, c1) = (ea.col(crate::ir::ColId(0)), ea.col(crate::ir::ColId(1)));
+        let la = ea.lit_expr(ScalarValue::Utf8(alloc::string::String::from(
+            "long_string_alpha_0001",
+        )));
+        let lg = ea.lit_expr(ScalarValue::Utf8(alloc::string::String::from(
+            "long_string_gamma_0003",
+        )));
+        let lb = ea.lit_expr(ScalarValue::Utf8(alloc::string::String::from(
+            "long_string_beta__0002",
+        )));
         let mut b_or = mk_batch();
-        let expr_or = Expr::binary(
-            BinaryOp::Or,
-            Expr::binary(
-                BinaryOp::Eq,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Utf8(alloc::string::String::from(
-                    "long_string_alpha_0001",
-                ))),
-            ),
-            Expr::binary(
-                BinaryOp::Eq,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Utf8(alloc::string::String::from(
-                    "long_string_gamma_0003",
-                ))),
-            ),
-        );
-        apply_filter(&mut b_or, &expr_or, EvalDialect::Sql3vl, &mut scratch).unwrap();
+        let eq_a = ea.binary(BinaryOp::Eq, c0, la);
+        let eq_g = ea.binary(BinaryOp::Eq, c0, lg);
+        let expr_or = ea.binary(BinaryOp::Or, eq_a, eq_g);
+        apply_filter_arena(&mut b_or, &ea, expr_or, EvalDialect::Sql3vl, &mut scratch).unwrap();
         assert_eq!(b_or.len(), 2);
 
         let mut b_not = mk_batch();
-        let expr_not = Expr::unary(
-            UnaryOp::Not,
-            Expr::binary(
-                BinaryOp::Eq,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Utf8(alloc::string::String::from(
-                    "long_string_beta__0002",
-                ))),
-            ),
-        );
-        apply_filter(&mut b_not, &expr_not, EvalDialect::Sql3vl, &mut scratch).unwrap();
+        let eq_b = ea.binary(BinaryOp::Eq, c0, lb);
+        let expr_not = ea.unary(UnaryOp::Not, eq_b);
+        apply_filter_arena(&mut b_not, &ea, expr_not, EvalDialect::Sql3vl, &mut scratch).unwrap();
         assert_eq!(b_not.len(), 2);
 
         let mut b_cast = mk_batch();
-        let expr_cast = Expr::binary(
-            BinaryOp::Gt,
-            Expr::cast(Expr::col(1), LogicalType::Int64),
-            Expr::lit(ScalarValue::Int64(50)),
-        );
-        apply_filter(&mut b_cast, &expr_cast, EvalDialect::Sql3vl, &mut scratch).unwrap();
+        let cast_c1 = ea.cast(c1, LogicalType::Int64);
+        let l50 = ea.lit_expr(ScalarValue::Int64(50));
+        let expr_cast = ea.binary(BinaryOp::Gt, cast_c1, l50);
+        apply_filter_arena(
+            &mut b_cast,
+            &ea,
+            expr_cast,
+            EvalDialect::Sql3vl,
+            &mut scratch,
+        )
+        .unwrap();
         assert_eq!(b_cast.len(), 1);
         let phys = b_cast.sel.as_ref().map_or(0, |s| s[0] as usize);
         assert_eq!(
@@ -2538,28 +2511,16 @@ mod tests {
             outlier_rows: None,
         };
 
-        let cmp_r = eval_expr(
-            &batch,
-            &Expr::binary(
-                BinaryOp::Eq,
-                Expr::col(0),
-                Expr::lit(ScalarValue::Binary(payload.to_vec())),
-            ),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let mut a = ExprArena::new();
+        let c0 = a.col(crate::ir::ColId(0));
+        let lp = a.lit_expr(ScalarValue::Binary(payload.to_vec()));
+        let ls = a.lit_expr(ScalarValue::Binary(b"short".to_vec()));
+        let eq_r = a.binary(BinaryOp::Eq, c0, lp);
+        let eq_l = a.binary(BinaryOp::Eq, ls, c0);
+        let cmp_r = eval_expr_arena(&batch, &a, eq_r, EvalDialect::Sql3vl).unwrap();
         assert!(matches!(cmp_r.data, ColumnData::FlatBool(ref v) if v == &[1, 0]));
 
-        let cmp_l = eval_expr(
-            &batch,
-            &Expr::binary(
-                BinaryOp::Eq,
-                Expr::lit(ScalarValue::Binary(b"short".to_vec())),
-                Expr::col(0),
-            ),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let cmp_l = eval_expr_arena(&batch, &a, eq_l, EvalDialect::Sql3vl).unwrap();
         assert!(matches!(cmp_l.data, ColumnData::FlatBool(ref v) if v == &[0, 1]));
     }
 
@@ -2591,19 +2552,14 @@ mod tests {
             outlier_mask: None,
             outlier_rows: None,
         };
-        let mut b_flt = b.clone();
-        let mut scratch = Vec::new();
-        apply_filter(
-            &mut b_flt,
-            &Expr::unary(UnaryOp::IsNull, Expr::col(0)),
-            EvalDialect::Sq,
-            &mut scratch,
-        )
-        .unwrap();
-        assert_eq!(b_flt.sel.as_deref(), Some(&[1u32][..]));
-
         let mut arena = ExprArena::new();
         let c0 = arena.col(crate::ir::ColId(0));
+        let is_null = arena.unary(UnaryOp::IsNull, c0);
+        let mut b_flt = b.clone();
+        let mut scratch = Vec::new();
+        apply_filter_arena(&mut b_flt, &arena, is_null, EvalDialect::Sq, &mut scratch).unwrap();
+        assert_eq!(b_flt.sel.as_deref(), Some(&[1u32][..]));
+
         let lower_id = arena.call(BuiltinId::Lower, &[c0]);
         let len_id = arena.call(BuiltinId::StrLen, &[c0]);
         assert!(eval_expr_arena(&b, &arena, lower_id, EvalDialect::Sq).is_err());
@@ -2648,7 +2604,7 @@ mod tests {
         let mut arena = ExprArena::new();
         let c0 = arena.col(crate::ir::ColId(0));
         let c1 = arena.col(crate::ir::ColId(1));
-        let ten = arena.lower_expr(&Expr::lit(ScalarValue::Int64(10)));
+        let ten = arena.lit_expr(ScalarValue::Int64(10));
         let div = arena.binary(BinaryOp::Div, ten, c1);
         let coal = arena.call(BuiltinId::Coalesce, &[c0, div]);
 
@@ -2796,18 +2752,12 @@ mod tests {
             outlier_mask: None,
             outlier_rows: None,
         };
-        let gt = eval_expr(
-            &batch,
-            &Expr::binary(BinaryOp::Gt, Expr::col(0), Expr::col(1)),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
-        let eq = eval_expr(
-            &batch,
-            &Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::col(1)),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let mut a = ExprArena::new();
+        let (c0, c1) = (a.col(crate::ir::ColId(0)), a.col(crate::ir::ColId(1)));
+        let e_gt = a.binary(BinaryOp::Gt, c0, c1);
+        let e_eq = a.binary(BinaryOp::Eq, c0, c1);
+        let gt = eval_expr_arena(&batch, &a, e_gt, EvalDialect::Sql3vl).unwrap();
+        let eq = eval_expr_arena(&batch, &a, e_eq, EvalDialect::Sql3vl).unwrap();
         assert!(matches!(gt.data, ColumnData::FlatBool(ref v) if v == &[1, 0]));
         assert!(matches!(eq.data, ColumnData::FlatBool(ref v) if v == &[0, 1]));
     }
@@ -2856,23 +2806,22 @@ mod tests {
             outlier_rows: None,
         };
 
+        let mut a = ExprArena::new();
+        let (c0, c1, c2, c3) = (
+            a.col(crate::ir::ColId(0)),
+            a.col(crate::ir::ColId(1)),
+            a.col(crate::ir::ColId(2)),
+            a.col(crate::ir::ColId(3)),
+        );
         // CAST(ts_millis AS DATE): 2 days + 500ms -> day 2; -1ms (1969-12-31 23:59:59.999) -> day -1.
-        let as_date = eval_expr(
-            &batch,
-            &Expr::cast(Expr::col(0), LogicalType::Date32),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let e_date = a.cast(c0, LogicalType::Date32);
+        let as_date = eval_expr_arena(&batch, &a, e_date, EvalDialect::Sql3vl).unwrap();
         assert_eq!(as_date.slice_row_typed_scalar(0), ScalarValue::Date32(2));
         assert_eq!(as_date.slice_row_typed_scalar(1), ScalarValue::Date32(-1));
 
         // CAST(ts_nanos AS TIMESTAMP(us)): divides by 1000.
-        let ns_to_us = eval_expr(
-            &batch,
-            &Expr::cast(Expr::col(1), ts_us.clone()),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let e_ns_us = a.cast(c1, ts_us.clone());
+        let ns_to_us = eval_expr_arena(&batch, &a, e_ns_us, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             ns_to_us.slice_row_typed_scalar(0),
             ScalarValue::Timestamp64 {
@@ -2891,8 +2840,8 @@ mod tests {
         );
 
         // CAST(Date32 AS TIMESTAMP(s)) and CAST(Utf8 AS TIMESTAMP(ms)).
-        let d_to_s =
-            eval_expr(&batch, &Expr::cast(Expr::col(2), ts_s), EvalDialect::Sql3vl).unwrap();
+        let e_d_s = a.cast(c2, ts_s);
+        let d_to_s = eval_expr_arena(&batch, &a, e_d_s, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             d_to_s.slice_row_typed_scalar(0),
             ScalarValue::Timestamp64 {
@@ -2910,18 +2859,14 @@ mod tests {
             }
         );
 
-        let str_to_ms = eval_expr(
-            &batch,
-            &Expr::cast(
-                Expr::col(3),
-                LogicalType::Timestamp64 {
-                    unit: TimeUnit::Millisecond,
-                    tz_id: 0,
-                },
-            ),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let e_str_ms = a.cast(
+            c3,
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 0,
+            },
+        );
+        let str_to_ms = eval_expr_arena(&batch, &a, e_str_ms, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             str_to_ms.slice_row_typed_scalar(0),
             ScalarValue::Timestamp64 {
@@ -2956,23 +2901,19 @@ mod tests {
             outlier_rows: None,
         };
 
+        let mut a = ExprArena::new();
+        let (c0, c1, c2) = (
+            a.col(crate::ir::ColId(0)),
+            a.col(crate::ir::ColId(1)),
+            a.col(crate::ir::ColId(2)),
+        );
         // CAST('10.50' AS DECIMAL(10,2)) + CAST('1.25' AS DECIMAL(10,2)) == 11.75 (Decimal(11,2)).
-        let sum = eval_expr(
-            &batch,
-            &Expr::binary(
-                BinaryOp::Add,
-                Expr::cast(
-                    Expr::lit(ScalarValue::Utf8(alloc::string::String::from("10.50"))),
-                    dec10_2.clone(),
-                ),
-                Expr::cast(
-                    Expr::lit(ScalarValue::Utf8(alloc::string::String::from("1.25"))),
-                    dec10_2,
-                ),
-            ),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let s10 = a.lit_expr(ScalarValue::Utf8(alloc::string::String::from("10.50")));
+        let s1 = a.lit_expr(ScalarValue::Utf8(alloc::string::String::from("1.25")));
+        let d10 = a.cast(s10, dec10_2.clone());
+        let d1 = a.cast(s1, dec10_2);
+        let e_sum = a.binary(BinaryOp::Add, d10, d1);
+        let sum = eval_expr_arena(&batch, &a, e_sum, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             sum.logical_type,
             LogicalType::Decimal {
@@ -2990,12 +2931,8 @@ mod tests {
         );
 
         // Mixed-scale Decimal(10, 2) + Decimal(10, 3): 10.50 + 1.255 = 11.755 (Decimal(12, 3)).
-        let mixed = eval_expr(
-            &batch,
-            &Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(2)),
-            EvalDialect::Sql3vl,
-        )
-        .unwrap();
+        let e_mixed = a.binary(BinaryOp::Add, c0, c2);
+        let mixed = eval_expr_arena(&batch, &a, e_mixed, EvalDialect::Sql3vl).unwrap();
         assert_eq!(
             mixed.logical_type,
             LogicalType::Decimal {
@@ -3014,17 +2951,10 @@ mod tests {
 
         // WHERE price + tax > 20: row 0 (11.75) filtered out, row 1 (20.75) kept!
         let mut scratch = Vec::new();
-        apply_filter(
-            &mut batch,
-            &Expr::binary(
-                BinaryOp::Gt,
-                Expr::binary(BinaryOp::Add, Expr::col(0), Expr::col(1)),
-                Expr::lit(ScalarValue::Int64(20)),
-            ),
-            EvalDialect::Sql3vl,
-            &mut scratch,
-        )
-        .unwrap();
+        let add01 = a.binary(BinaryOp::Add, c0, c1);
+        let l20 = a.lit_expr(ScalarValue::Int64(20));
+        let gt20 = a.binary(BinaryOp::Gt, add01, l20);
+        apply_filter_arena(&mut batch, &a, gt20, EvalDialect::Sql3vl, &mut scratch).unwrap();
         assert_eq!(batch.len(), 1);
         let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
         assert_eq!(
@@ -3145,18 +3075,18 @@ mod tests {
         let trim_c0 = arena.call(BuiltinId::Trim, &[c0]);
         let upper_trim = arena.call(BuiltinId::Upper, &[trim_c0]);
         let len_c0 = arena.call(BuiltinId::StrLen, &[c0]);
-        let lit_like = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("%beta%".into())));
+        let lit_like = arena.lit_expr(ScalarValue::Utf8("%beta%".into()));
         let ilike_c0 = arena.call(BuiltinId::ILike, &[c0, lit_like]);
-        let lit_a = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("  alpha_01  ".into())));
-        let lit_b = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("gamma_03".into())));
+        let lit_a = arena.lit_expr(ScalarValue::Utf8("  alpha_01  ".into()));
+        let lit_b = arena.lit_expr(ScalarValue::Utf8("gamma_03".into()));
         let lower_eq = arena.binary(BinaryOp::Eq, lower_c0, lit_a);
         let lower_in = arena.in_list(lower_c0, &[lit_a, lit_b]);
         let cast_c1 = arena.cast(c1, LogicalType::Int64);
-        let lit_10 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(10)));
-        let lit_25 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(25)));
+        let lit_10 = arena.lit_expr(ScalarValue::Int64(10));
+        let lit_25 = arena.lit_expr(ScalarValue::Int64(25));
         let cast_between = arena.between(cast_c1, lit_10, lit_25, true, true);
         let div_100 = {
-            let l100 = arena.lower_expr(&Expr::lit(ScalarValue::Int64(100)));
+            let l100 = arena.lit_expr(ScalarValue::Int64(100));
             arena.binary(BinaryOp::Div, l100, c2)
         };
         let neg_c2 = arena.unary(UnaryOp::Neg, c2);
@@ -3243,9 +3173,9 @@ mod tests {
         // Also test direct `BinaryOp::Eq` on a peeled builtin returning a uniform constant.
         let mut arena = ExprArena::new();
         let c0 = arena.col(crate::ir::ColId(0));
-        let zero = arena.lower_expr(&Expr::lit(ScalarValue::Int64(0)));
+        let zero = arena.lit_expr(ScalarValue::Int64(0));
         let sign = arena.call(BuiltinId::Sign, &[c0]);
-        let one = arena.lower_expr(&Expr::lit(ScalarValue::Int64(1)));
+        let one = arena.lit_expr(ScalarValue::Int64(1));
         let pred = arena.binary(BinaryOp::Eq, sign, one);
         let pred_gt = arena.binary(BinaryOp::Gt, sign, zero);
 
@@ -3365,8 +3295,8 @@ mod tests {
         };
         let mut arena = ExprArena::new();
         let c0 = arena.col(crate::ir::ColId(0));
-        let pat = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("a".into())));
-        let rep = arena.lower_expr(&Expr::lit(ScalarValue::Utf8("b".repeat(100_000))));
+        let pat = arena.lit_expr(ScalarValue::Utf8("a".into()));
+        let rep = arena.lit_expr(ScalarValue::Utf8("b".repeat(100_000)));
         let replace_expr = arena.call(BuiltinId::Replace, &[c0, pat, rep]);
 
         let got = eval_expr_arena(&dict_batch, &arena, replace_expr, EvalDialect::Sql3vl)

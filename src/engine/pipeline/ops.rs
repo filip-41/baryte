@@ -6,12 +6,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::host::CancelToken;
-use crate::ir::{EvalDialect, Expr, ExprArena, ExprId, JqProgram};
+use crate::ir::{EvalDialect, ExprArena, ExprId, JqProgram};
 use crate::model::columnar::{BATCH_SIZE, BudgetAccount, DynMorselSource, OwnedBatch, VectorBatch};
 
 use super::super::EngineError;
 use super::super::budget::{BudgetPool, MemoryReservation};
-use super::super::filter::apply_filter_arena;
+use super::super::filter::{FilterRegexCache, apply_filter_arena_cached};
 use super::super::project::apply_project_arena_owned;
 use super::super::vm::{ValueHandle, VectorVmOperator, VmStore};
 use super::ArtifactStore;
@@ -103,17 +103,10 @@ pub struct FilterOp {
     root: ExprId,
     dialect: EvalDialect,
     sel_scratch: Vec<u32>,
+    re_cache: FilterRegexCache,
 }
 
 impl FilterOp {
-    /// Creates a new [`FilterOp`] evaluating `expr` under `dialect`.
-    #[inline]
-    #[must_use]
-    pub fn new(expr: Expr, dialect: EvalDialect) -> Self {
-        let mut arena = ExprArena::new();
-        let root = arena.lower_expr(&expr);
-        Self::from_arena(arena, root, dialect)
-    }
     /// Creates a new [`FilterOp`] directly from a canonical [`ExprArena`] and [`ExprId`].
     #[inline]
     #[must_use]
@@ -123,6 +116,7 @@ impl FilterOp {
             root,
             dialect,
             sel_scratch: Vec::with_capacity(BATCH_SIZE),
+            re_cache: FilterRegexCache::default(),
         }
     }
 }
@@ -137,12 +131,13 @@ impl PushOperator for FilterOp {
         &mut self,
         batch: &mut VectorBatch<'_>,
     ) -> Option<Result<(), EngineError>> {
-        Some(apply_filter_arena(
+        Some(apply_filter_arena_cached(
             batch,
             &self.arena,
             self.root,
             self.dialect,
             &mut self.sel_scratch,
+            &mut self.re_cache,
         ))
     }
     fn execute(
@@ -151,12 +146,13 @@ impl PushOperator for FilterOp {
         output: &mut Option<OwnedBatch>,
     ) -> Result<OpStatus, EngineError> {
         if let Some(mut batch) = input {
-            apply_filter_arena(
+            apply_filter_arena_cached(
                 &mut batch,
                 &self.arena,
                 self.root,
                 self.dialect,
                 &mut self.sel_scratch,
+                &mut self.re_cache,
             )?;
             if !batch.is_empty() {
                 *output = Some(batch);
@@ -174,14 +170,6 @@ pub struct ProjectOp {
 }
 
 impl ProjectOp {
-    /// Creates a new [`ProjectOp`] evaluating `exprs` under `dialect`.
-    #[inline]
-    #[must_use]
-    pub fn new(exprs: Vec<Expr>, dialect: EvalDialect) -> Self {
-        let mut arena = ExprArena::new();
-        let ids = exprs.iter().map(|e| arena.lower_expr(e)).collect();
-        Self::from_arena(arena, ids, dialect)
-    }
     /// Creates a new [`ProjectOp`] directly from a canonical [`ExprArena`] and [`ExprId`] list.
     #[inline]
     #[must_use]

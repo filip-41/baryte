@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "fmt-json")]
+pub(crate) mod fast_json;
 /// Unified target resolution for paths, direct CST nodes, and tape provenance handles.
 pub mod path;
 /// Post-commit round-trip, edit-application, and tape-equivalence verifier.
@@ -327,6 +329,18 @@ impl EditSession {
     /// Parses UTF-8 bytes without BOM into an [`EditSession`].
     pub fn parse(src: &[u8], format: FormatId) -> Result<Self, EditError> {
         Self::from_source_buf(SourceBuf::from_utf8(src.to_vec())?, format)
+    }
+
+    /// Attempts a zero-CST surgical byte-span patch on strict RFC 8259 JSON `raw` bytes for pure
+    /// scalar `Set` and/or key `Rename` operations, returning `Ok(Some(commit))` when applicable
+    /// or `Ok(None)` when the caller should fall back to [`EditSession::parse_encoded`].
+    #[cfg(feature = "fmt-json")]
+    pub fn try_fast_json_commit(
+        raw: &[u8],
+        ops: &[BatchEditOp<'_>],
+        opts: EditOptions,
+    ) -> Result<Option<CommitResult>, EditError> {
+        fast_json::try_fast_json_commit(raw, ops, opts)
     }
 
     /// Decodes `raw` bytes using `encoding` (or auto-detected BOM encoding when `None`).
@@ -809,6 +823,51 @@ impl EditSession {
         }
         Ok(result)
     }
+}
+
+/// Resolves `path` to a [`TreeTape`] node index (`require_unique_key` rejects duplicate keys).
+pub(crate) fn resolve_tape_path(
+    tape: &TreeTape<'_>,
+    path: &[EditStep<'_>],
+    require_unique_key: bool,
+) -> Option<usize> {
+    let nodes = tape.nodes();
+    let (mut cur, mut buf) = ((!nodes.is_empty()).then_some(0usize)?, Vec::new());
+    for step in path {
+        let node = *nodes.get(cur)?;
+        let (end, mut p, mut found) = (
+            cur.saturating_add(node.n() as usize).min(nodes.len()),
+            cur + 1,
+            None,
+        );
+        match (node.kind()?, step) {
+            (crate::model::NodeKind::Object, EditStep::Key(want)) => {
+                let mut count = 0usize;
+                while p + 1 < end {
+                    if tape.decode_string_lossy(nodes[p], &mut buf) == *want {
+                        (found, count) = (Some(p + 1), count + 1);
+                    }
+                    p = tape.next_sibling(p + 1);
+                }
+                if require_unique_key && count != 1 {
+                    return None;
+                }
+            }
+            (crate::model::NodeKind::Array, EditStep::Index(idx)) => {
+                let mut i = 0;
+                while p < end {
+                    if i == *idx {
+                        found = Some(p);
+                        break;
+                    }
+                    (i, p) = (i + 1, tape.next_sibling(p));
+                }
+            }
+            _ => return None,
+        }
+        cur = found?;
+    }
+    Some(cur)
 }
 
 fn batch_value_path<'a>(op: &BatchEditOp<'a>) -> Option<&'a [EditStep<'a>]> {

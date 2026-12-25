@@ -55,36 +55,23 @@ pub(crate) fn jq_equal_with_work(
     work: &mut usize,
     limits: EvalLimits<'_>,
 ) -> Result<bool, String> {
+    let mut total = limits.work_used.map_or(*work, core::cell::Cell::get);
+    let res = cmp_values_jq_with_work(
+        a,
+        b,
+        store,
+        MAX_JSON_DEPTH,
+        true,
+        &mut total,
+        limits.max_work,
+        limits.cancel,
+    );
     if let Some(cell) = limits.work_used {
-        let mut total = cell.get();
-        let res = cmp_values_jq_with_work(
-            a,
-            b,
-            store,
-            MAX_JSON_DEPTH,
-            true,
-            &mut total,
-            limits.max_work,
-            limits.cancel,
-        );
         cell.set(total);
-        *work = total;
-        res.map(|o| o == Some(Ordering::Equal))
-            .map_err(String::from)
-    } else {
-        cmp_values_jq_with_work(
-            a,
-            b,
-            store,
-            MAX_JSON_DEPTH,
-            true,
-            work,
-            limits.max_work,
-            limits.cancel,
-        )
-        .map(|o| o == Some(Ordering::Equal))
-        .map_err(String::from)
     }
+    *work = total;
+    res.map(|o| o == Some(Ordering::Equal))
+        .map_err(String::from)
 }
 
 /// Exact jq `==` equality (`NaN != NaN`, `-0.0 == 0`, `bytes != string`).
@@ -120,9 +107,37 @@ fn bi_handle(bi: BigIntVal, store: &mut VmStore<'_>) -> VH {
         .map_or_else(|| store.alloc_bigint(bi), VH::from_i64)
 }
 
-#[inline]
-fn i64_rem_safe(a: i64, b: i64) -> i64 {
-    if a == i64::MIN && b == -1 { 0 } else { a % b }
+fn try_concat_str_or_bytes(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    str_lim: usize,
+) -> Result<Option<VH>, String> {
+    let (lt, rt) = (lhs.tag(), rhs.tag());
+    if matches!(lt, VT::StrInline | VT::StrSpan) && matches!(rt, VT::StrInline | VT::StrSpan) {
+        if store
+            .str_bytes(&lhs)
+            .len()
+            .saturating_add(store.str_bytes(&rhs).len())
+            > str_lim
+        {
+            return Err(String::from("string concatenation exceeds memory limit"));
+        }
+        return Ok(Some(store.concat_str_handles(lhs, rhs)));
+    }
+    if matches!(lt, VT::BytesInline | VT::BytesSpan)
+        && matches!(rt, VT::BytesInline | VT::BytesSpan)
+    {
+        let (a, b) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
+        if a.len().saturating_add(b.len()) > str_lim {
+            return Err(String::from("bytes concatenation exceeds memory limit"));
+        }
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        return Ok(Some(store.alloc_owned_bytes(&out)));
+    }
+    Ok(None)
 }
 
 /// Evaluates binary operators with full [`DialectConfig`] semantics (`Jq2vl`, `Sq`, `Sql3vl`).
@@ -254,40 +269,18 @@ pub(crate) fn eval_binop_dialect(
                     return Ok(n);
                 }
                 if sq {
-                    if matches!(lt, VT::StrInline | VT::StrSpan)
-                        && matches!(rt, VT::StrInline | VT::StrSpan)
-                    {
-                        let (lb, rb) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
-                        let total = lb.len().saturating_add(rb.len());
-                        if total > limits.str_limit() {
-                            return Err(String::from("concatenated string exceeds memory limit"));
-                        }
-                        let mut out = Vec::with_capacity(total);
-                        out.extend_from_slice(lb);
-                        out.extend_from_slice(rb);
-                        return Ok(store.alloc_owned_str(&out));
+                    if let Some(h) = try_concat_str_or_bytes(lhs, rhs, store, limits.str_limit())? {
+                        return Ok(h);
                     }
-                    if matches!(lt, VT::BytesInline | VT::BytesSpan)
-                        && matches!(rt, VT::BytesInline | VT::BytesSpan)
+                    if super::type_name_of(lhs, store) == "array"
+                        && super::type_name_of(rhs, store) == "array"
                     {
-                        let (lb, rb) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
-                        let total = lb.len().saturating_add(rb.len());
-                        if total > limits.str_limit() {
-                            return Err(String::from("concatenated bytes exceed memory limit"));
-                        }
-                        let mut out = Vec::with_capacity(total);
-                        out.extend_from_slice(lb);
-                        out.extend_from_slice(rb);
-                        return Ok(store.alloc_owned_bytes(&out));
-                    }
-                    if matches!(super::type_name_of(lhs, store), "array")
-                        && matches!(super::type_name_of(rhs, store), "array")
-                    {
-                        let lp = promote_container(lhs, store)?;
-                        let rp = promote_container(rhs, store)?;
+                        let (lp, rp) = (
+                            promote_container(lhs, store)?,
+                            promote_container(rhs, store)?,
+                        );
                         let mut elems = array_elements_shared(lp, store).unwrap_or_default();
-                        let rhs_elems = array_elements_shared(rp, store).unwrap_or_default();
-                        elems.extend(rhs_elems);
+                        elems.extend(array_elements_shared(rp, store).unwrap_or_default());
                         return Ok(store.alloc_array(elems));
                     }
                 }
@@ -315,6 +308,16 @@ pub(crate) fn eval_binop_dialect(
                     B::Div => Ok(VH::from_f64(a as f64 / b as f64)),
                     _ => unreachable!(),
                 };
+            }
+            if op == B::Sub
+                && (matches!(lt, VT::Decimal64 | VT::ArenaDecimal128)
+                    || matches!(rt, VT::Decimal64 | VT::ArenaDecimal128))
+                && lt != VT::Float
+                && rt != VT::Float
+                && let Some(res) = super::super::exec::try_sub_numbers(lhs, rhs, store, false)
+                    .map_err(|_| String::from("decimal arithmetic overflow"))?
+            {
+                return Ok(res);
             }
             let (Some(fa), Some(fb)) = (handle_as_f64(lhs, store), handle_as_f64(rhs, store))
             else {
@@ -362,6 +365,24 @@ pub(crate) fn eval_neg_dialect(
             store,
         )),
         VT::Float => Ok(VH::from_f64(-v.as_f64().unwrap())),
+        VT::Decimal64 => {
+            let (val, p, s) = v.as_decimal64().unwrap();
+            Ok(val.checked_neg().map_or_else(
+                || store.alloc_decimal128(-i128::from(val), p.max(19), s),
+                |x| VH::from_decimal64(x, p, s),
+            ))
+        }
+        VT::ArenaDecimal128 => match arena_kind(v, store) {
+            Some(&ASK::Decimal128 {
+                value,
+                precision,
+                scale,
+            }) => value
+                .checked_neg()
+                .map(|x| store.alloc_decimal128(x, precision, scale))
+                .ok_or_else(|| String::from("decimal arithmetic overflow")),
+            _ => Err(err_val(v, store, "cannot be negated")),
+        },
         VT::ArenaBigInt if jq => Ok(bi_handle(
             to_exact_bigint(v, store).unwrap().negate(),
             store,
@@ -402,97 +423,83 @@ fn eval_sq_same(
     store: &mut VmStore<'_>,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<bool, String> {
-    type FactOverlayParts = (VH, Vec<(String, VH)>, Vec<(String, VH)>);
-    let get_ov = |h: VH, store: &VmStore<'_>| -> FactOverlayParts {
+    let get_ov = |h: VH, store: &VmStore<'_>| {
         if h.tag() == VT::Annotated
-            && let Some(slot) = h.arena_slot()
-            && let Some(ASK::Annotated(ov)) = store.arena.slot(slot).map(|s| &s.kind)
+            && let Some(ASK::Annotated(ov)) = arena_kind(h, store)
         {
             return (ov.inner, ov.facts.clone(), ov.attrs.clone());
         }
         (h, Vec::new(), Vec::new())
     };
-    let (ai, af, aa) = get_ov(a, store);
-    let (bi, bf, ba) = get_ov(b, store);
+    let ((ai, af, aa), (bi, bf, ba)) = (get_ov(a, store), get_ov(b, store));
     if af.len() != bf.len() || aa.len() != ba.len() {
         return Ok(false);
     }
-    for ((k1, v1), (k2, v2)) in af.iter().zip(&bf) {
+    for ((k1, v1), (k2, v2)) in af.iter().zip(&bf).chain(aa.iter().zip(&ba)) {
         if k1 != k2 || !jq_equal_checked(*v1, *v2, store, cancel)? {
             return Ok(false);
         }
     }
-    for ((k1, v1), (k2, v2)) in aa.iter().zip(&ba) {
-        if k1 != k2 || !jq_equal_checked(*v1, *v2, store, cancel)? {
-            return Ok(false);
-        }
-    }
-    // Check TreeFacts equality if either side is a TreeNode.
     if ai.tag() == VT::TreeNode || bi.tag() == VT::TreeNode {
-        for fname in [
-            "comment",
-            "comment_inline",
-            "comment_foot",
-            "style",
-            "tag",
-            "anchor",
-            "alias",
-            "name",
-            "attrs",
-        ] {
+        for &fname in super::super::sq::KNOWN_SQ_FACTS {
             let fa = super::facts::eval_fact_step(ai, fname, false, true, store)?;
             let fb = super::facts::eval_fact_step(bi, fname, false, true, store)?;
-            if fa.tag() == VT::Absent && fb.tag() == VT::Absent {
-                continue;
-            }
-            if fa.tag() == VT::Absent
-                || fb.tag() == VT::Absent
-                || !jq_equal_checked(fa, fb, store, cancel)?
+            if (fa.tag() == VT::Absent) != (fb.tag() == VT::Absent)
+                || (fa.tag() != VT::Absent && !jq_equal_checked(fa, fb, store, cancel)?)
             {
                 return Ok(false);
             }
         }
     }
     let (au, bu) = (unbox_primitive(ai, store), unbox_primitive(bi, store));
-    // `same` distinguishes integer from floating-point scalars (1 same 1.0 == false).
-    if (au.tag() == VT::Int && bu.tag() == VT::Float)
-        || (au.tag() == VT::Float && bu.tag() == VT::Int)
+    if matches!(
+        (au.tag(), bu.tag()),
+        (VT::Int, VT::Float) | (VT::Float, VT::Int)
+    ) || !jq_equal_checked(au, bu, store, cancel)?
     {
         return Ok(false);
     }
-    if !jq_equal_checked(au, bu, store, cancel)? {
-        return Ok(false);
-    }
-    // For objects, also require identical key order!
-    if super::type_name_of(au, store) == "object" {
-        let ap = promote_container(au, store)?;
-        let bp = promote_container(bu, store)?;
-        let ae = object_entries_shared(ap, store).unwrap_or_default();
-        let be = object_entries_shared(bp, store).unwrap_or_default();
-        if ae.len() != be.len() {
-            return Ok(false);
-        }
-        for ((k1, v1), (k2, v2)) in ae.iter().zip(&be) {
-            if store.str_bytes(k1) != store.str_bytes(k2) || !eval_sq_same(*v1, *v2, store, cancel)?
-            {
+    match super::type_name_of(au, store) {
+        "object" => {
+            let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
+            let (ae, be) = (
+                object_entries_shared(ap, store).unwrap_or_default(),
+                object_entries_shared(bp, store).unwrap_or_default(),
+            );
+            if ae.len() != be.len() {
                 return Ok(false);
             }
-        }
-    } else if super::type_name_of(au, store) == "array" {
-        let ap = promote_container(au, store)?;
-        let bp = promote_container(bu, store)?;
-        let ae = array_elements_shared(ap, store).unwrap_or_default();
-        let be = array_elements_shared(bp, store).unwrap_or_default();
-        if ae.len() != be.len() {
-            return Ok(false);
-        }
-        for (v1, v2) in ae.iter().zip(&be) {
-            if !eval_sq_same(*v1, *v2, store, cancel)? {
-                return Ok(false);
+            for ((k1, v1), (k2, v2)) in ae.iter().zip(&be) {
+                if store.str_bytes(k1) != store.str_bytes(k2)
+                    || !eval_sq_same(*v1, *v2, store, cancel)?
+                {
+                    return Ok(false);
+                }
             }
         }
+        "array" => {
+            let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
+            let (ae, be) = (
+                array_elements_shared(ap, store).unwrap_or_default(),
+                array_elements_shared(bp, store).unwrap_or_default(),
+            );
+            if ae.len() != be.len() {
+                return Ok(false);
+            }
+            for (v1, v2) in ae.iter().zip(&be) {
+                if !eval_sq_same(*v1, *v2, store, cancel)? {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => {}
     }
     Ok(true)
+}
+
+#[inline]
+fn i64_rem_safe(a: i64, b: i64) -> i64 {
+    if a == i64::MIN && b == -1 { 0 } else { a % b }
 }
 
 pub(super) fn eval_jq_add(
@@ -516,38 +523,8 @@ pub(super) fn eval_jq_add(
     {
         return Ok(num);
     }
-    let str_lim = limits.str_limit();
-    macro_rules! check_str_lim {
-        ($n:expr, $msg:expr) => {
-            if $n > str_lim {
-                return Err(String::from($msg));
-            }
-        };
-    }
-    if matches!(lhs.tag(), VT::StrInline | VT::StrSpan)
-        && matches!(rhs.tag(), VT::StrInline | VT::StrSpan)
-    {
-        check_str_lim!(
-            store
-                .str_bytes(&lhs)
-                .len()
-                .saturating_add(store.str_bytes(&rhs).len()),
-            "string concatenation exceeds memory limit"
-        );
-        return Ok(store.concat_str_handles(lhs, rhs));
-    }
-    if matches!(lhs.tag(), VT::BytesInline | VT::BytesSpan)
-        && matches!(rhs.tag(), VT::BytesInline | VT::BytesSpan)
-    {
-        let (a, b) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
-        check_str_lim!(
-            a.len().saturating_add(b.len()),
-            "bytes concatenation exceeds memory limit"
-        );
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        out.extend_from_slice(a);
-        out.extend_from_slice(b);
-        return Ok(store.alloc_owned_bytes(&out));
+    if let Some(h) = try_concat_str_or_bytes(lhs, rhs, store, limits.str_limit())? {
+        return Ok(h);
     }
     let (lp, rp) = (
         promote_container(lhs, store)?,

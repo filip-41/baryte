@@ -14,34 +14,25 @@ use core::any::Any;
 #[cfg(feature = "lang-jq")]
 use core::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-use crate::engine::auto::regex::{CompiledRegex, RegexOptions, RegexScratch};
 use crate::engine::stdlib::scalars_to_column;
 use crate::engine::vm::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRuntimeHooks, JqSession,
-    ValueHandle as VH, ValueTag as VT, VmStore, eval_jq_program, handle_to_scalar_checked,
-    write_handle_json_checked,
+    JsonParseHook, ValueHandle as VH, ValueTag as VT, VmStore, eval_jq_program,
+    handle_to_scalar_checked, write_handle_json_checked,
 };
 #[cfg(feature = "lang-jq")]
-use crate::engine::vm::{
-    JqRunOutcome, YieldStop, is_truthy, write_f64_json_bytes as write_f64_jq,
-    write_handle_json_bytes_checked, write_i64_fast,
-    write_json_str_bytes as write_json_escaped_str_fast, write_u64_fast,
-};
+use crate::engine::vm::{JqRunOutcome, YieldStop, is_truthy, write_handle_json_bytes_checked};
 #[cfg(feature = "lang-jq")]
 use crate::engine::{
-    BatchSink, BudgetPool, DynMorselCursor, DynMorselSource, EngineConfig, EngineError,
-    MemoryReservation, PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext,
-    StageArtifact, WorkerSink,
+    BatchSink, DynMorselCursor, DynMorselSource, EngineConfig, EngineError, MemoryReservation,
+    PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext, StageArtifact, WorkerSink,
 };
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-use crate::engine::{OpStatus, ProjectOp, PushOperator};
 #[cfg(feature = "lang-jq")]
 use crate::host::{ByteWrite, Executor, IoError, SyncLock};
 use crate::host::{CancelToken, Clock};
-#[cfg(feature = "lang-jq")]
-use crate::ir::{BinaryOp, EvalDialect, ExprArena, ExprId, ExprNode, PlanArena, PlanOp};
 use crate::ir::{EmbedMode, JqEmbedSpec, JqProgram};
+#[cfg(feature = "lang-jq")]
+use crate::ir::{EvalDialect, PlanArena, PlanOp};
 use crate::lang::is_format_tag;
 #[cfg(feature = "lang-jq")]
 use crate::model::columnar::{
@@ -49,7 +40,10 @@ use crate::model::columnar::{
 };
 use crate::model::columnar::{LogicalType, OwnedBatch, ScalarValue};
 #[cfg(feature = "lang-jq")]
-use crate::model::write::{JsonSink, WriteError, write_col_row_json, write_scalar_json};
+use crate::model::write::{
+    JsonSink, WriteError, write_col_row_json, write_f64_json_bytes as write_f64_jq,
+    write_i64_bytes as write_i64_fast, write_json_escaped_str, write_u64_bytes as write_u64_fast,
+};
 #[cfg(feature = "lang-jq")]
 use crate::model::{SourceError, SourceErrorKind};
 
@@ -61,30 +55,148 @@ use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 const MAX_EMBED_DEPTH: usize = 8;
 const MAX_WIRE_STR_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIRE_WORK: usize = 4_000_000;
+#[cfg(feature = "fmt-json")]
+const MAX_JSON_DEPTH: usize = 10_000;
+
+#[cfg(feature = "fmt-json")]
+#[cold]
+fn format_json_parse_err(bytes: &[u8], e: crate::model::ParseError) -> String {
+    let (line, col) = crate::model::offset_to_line_col(bytes, e.offset as usize);
+    if matches!(e.kind, crate::model::ParseErrorKind::DepthExceeded) {
+        alloc::format!("line {line}, column {col}: Exceeds the depth limit")
+    } else {
+        alloc::format!("line {line}, column {col}: {:?}", e.kind)
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+#[inline]
+fn strict_json_opts() -> crate::formats::json::ParseOptions {
+    crate::formats::json::ParseOptions {
+        max_depth: MAX_JSON_DEPTH,
+        ..crate::formats::json::ParseOptions::default()
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+fn parse_json_persistent_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
+    let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
+    let (opts, outer) = (strict_json_opts(), store.chunk_src());
+    let (os, ss) = (outer.as_ptr() as usize, bytes.as_ptr() as usize);
+    if ss >= os && ss.saturating_add(bytes.len()) <= os + outer.len() {
+        let tape =
+            crate::formats::json::build_with_options(&outer[ss - os..ss - os + bytes.len()], opts)
+                .map_err(|e| format_json_parse_err(bytes, e))?;
+        return Ok(VH::from_tree_node(store.attach_inline_tape(tape), 0));
+    }
+    let tape = crate::formats::json::build_with_options(bytes, opts)
+        .map_err(|e| format_json_parse_err(bytes, e))?;
+    store
+        .promote_tape_node_owned(&tape, 0)
+        .map_err(String::from)
+}
+
+#[cfg(feature = "fmt-json")]
+struct StrictJsonParseHook;
+
+#[cfg(feature = "fmt-json")]
+impl JsonParseHook for StrictJsonParseHook {
+    fn parse_json(&self, src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
+        parse_json_persistent_to_handle(src, store)
+    }
+
+    fn parse_json_stream(&self, src: &[u8], store: &mut VmStore<'_>) -> Result<Vec<VH>, String> {
+        let b = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
+        let (mut vals, mut pos) = (Vec::new(), 0usize);
+        let opts = crate::formats::json::ParseOptions {
+            max_depth: MAX_JSON_DEPTH,
+            allow_bom: false,
+            allow_trailing: true,
+        };
+        while let Some(i) = b[pos..].iter().position(|c| !c.is_ascii_whitespace()) {
+            pos += i;
+            let mut sink = crate::model::TapeSink::new(&b[pos..]);
+            let Ok(n) = crate::formats::json::parse_with_options(&b[pos..], &mut sink, opts) else {
+                break;
+            };
+            let Some(val) = sink
+                .finish(n)
+                .ok()
+                .and_then(|t| store.promote_tape_node_owned(&t, 0).ok())
+            else {
+                break;
+            };
+            vals.push(val);
+            if n == 0 {
+                break;
+            }
+            pos += n as usize;
+        }
+        Ok(vals)
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+static STRICT_JSON_PARSE_HOOK: StrictJsonParseHook = StrictJsonParseHook;
 
 #[inline]
-const fn wire_byte_limit(cfg: JqRunConfig) -> usize {
-    if cfg.max_mem_bytes == 0 {
+pub(super) fn default_json_parse_hook() -> Option<&'static dyn JsonParseHook> {
+    #[cfg(feature = "fmt-json")]
+    {
+        Some(&STRICT_JSON_PARSE_HOOK)
+    }
+    #[cfg(not(feature = "fmt-json"))]
+    {
+        None
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+impl QueryEngine {
+    /// Returns the built-in strict RFC 8259 [`JsonParseHook`] backed by `formats::json`.
+    #[inline]
+    #[must_use]
+    pub fn json_parse_hook() -> &'static dyn JsonParseHook {
+        &STRICT_JSON_PARSE_HOOK
+    }
+
+    /// Parses one strict RFC 8259 JSON value into `store` (zero-copy when borrowing `chunk_src`).
+    pub fn parse_json_strict_to_handle(src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
+        parse_json_persistent_to_handle(src, store)
+    }
+
+    /// Parses one strict RFC 8259 JSON line into `store`'s reusable warm single-line tape buffer.
+    pub fn parse_json_line_into_tape(src: &[u8], store: &mut VmStore<'_>) -> Result<VH, String> {
+        let bytes = src.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(src);
+        let opts = strict_json_opts();
+        if let Some(h) = store.parse_warm_line_with(bytes, |chunk, lo, hi, sink| {
+            crate::formats::json::parse_with_options(&chunk[lo..hi], sink, opts)
+                .map_err(|e| format_json_parse_err(bytes, e))
+        })? {
+            return Ok(h);
+        }
+        parse_json_persistent_to_handle(src, store)
+    }
+}
+
+#[inline]
+const fn wire_limits(cfg: JqRunConfig) -> (usize, usize, usize) {
+    let bl = if cfg.max_mem_bytes == 0 {
         usize::MAX
     } else {
         cfg.max_mem_bytes
-    }
-}
-#[inline]
-const fn wire_str_limit(cfg: JqRunConfig) -> usize {
-    if cfg.max_mem_bytes == 0 || cfg.max_mem_bytes >= MAX_WIRE_STR_BYTES {
+    };
+    let sl = if bl < MAX_WIRE_STR_BYTES {
+        bl
+    } else {
         MAX_WIRE_STR_BYTES
-    } else {
-        cfg.max_mem_bytes
-    }
-}
-#[inline]
-const fn wire_work_limit(cfg: JqRunConfig) -> usize {
-    if cfg.max_steps >= MAX_WIRE_WORK as u64 {
-        MAX_WIRE_WORK
-    } else {
+    };
+    let wl = if cfg.max_steps < MAX_WIRE_WORK as u64 {
         cfg.max_steps as usize
-    }
+    } else {
+        MAX_WIRE_WORK
+    };
+    (bl, sl, wl)
 }
 
 fn push_checked_str(dst: &mut String, part: &str, limit: usize) -> Result<(), String> {
@@ -176,28 +288,9 @@ fn intern_col_keys(names: &[String], count: usize, store: &mut VmStore<'_>) -> V
         .collect()
 }
 
-fn batch_row_to_handle_obj(
-    b: &OwnedBatch,
-    phys: usize,
-    keys: &[VH],
-    store: &mut VmStore<'static>,
-) -> VH {
-    let entries =
-        b.columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.is_absent(phys))
-            .map(|(ci, c)| {
-                let k = keys.get(ci).copied().unwrap_or_else(|| {
-                    store.alloc_owned_str(alloc::format!("col_{ci}").as_bytes())
-                });
-                (k, store.from_column_row(c, phys))
-            })
-            .collect();
-    store.alloc_object(entries)
-}
-
-fn scalars_to_variant_batches(results: &[ScalarValue]) -> Result<Vec<OwnedBatch>, QueryError> {
+pub(super) fn scalars_to_variant_batches(
+    results: &[ScalarValue],
+) -> Result<Vec<OwnedBatch>, QueryError> {
     Ok(if results.is_empty() {
         Vec::new()
     } else {
@@ -219,22 +312,6 @@ fn params_to_vars(engine: Option<&QueryEngine>, store: &mut VmStore<'_>) -> BTre
         .unwrap_or_default()
 }
 
-fn compact_session_store(
-    store: &mut VmStore<'_>,
-    session: &mut JqSession<'_>,
-    hooks: &mut JqRuntimeHooks<'_>,
-    col_keys: &mut [VH],
-) {
-    if store.scratch_bytes() >= store.compaction_threshold_bytes {
-        store.compact_if_needed_with_visitor(true, |visit| {
-            session.visit_cached_roots(&mut *visit);
-            hooks.vars.values_mut().for_each(&mut *visit);
-            hooks.extra_inputs.iter_mut().for_each(&mut *visit);
-            col_keys.iter_mut().for_each(&mut *visit);
-        });
-    }
-}
-
 fn batch_row_handle(
     batch: &OwnedBatch,
     r: usize,
@@ -246,15 +323,27 @@ fn batch_row_handle(
     if let Some(raw) = u32::try_from(phys)
         .ok()
         .and_then(|idx| batch.outlier_raw_bytes(idx))
-        && let Ok(h) = crate::engine::vm::parse_json_strict_to_handle(raw, store)
+        && let Some(h) = default_json_parse_hook().and_then(|hp| hp.parse_json(raw, store).ok())
     {
         return h;
     }
-    if as_obj {
-        batch_row_to_handle_obj(batch, phys, col_keys, store)
-    } else {
-        store.from_column_row(&batch.columns[0], phys)
+    if !as_obj {
+        return store.from_column_row(&batch.columns[0], phys);
     }
+    let entries = batch
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_absent(phys))
+        .map(|(ci, c)| {
+            let k = col_keys
+                .get(ci)
+                .copied()
+                .unwrap_or_else(|| store.alloc_owned_str(alloc::format!("col_{ci}").as_bytes()));
+            (k, store.from_column_row(c, phys))
+        })
+        .collect();
+    store.alloc_object(entries)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,17 +379,15 @@ fn drive_batch_session<T>(
         clock,
         cancel,
         embed_hook: Some(&mut embed_hook),
+        json_parse: default_json_parse_hook(),
         ..JqRuntimeHooks::default()
     };
-    let mut col_keys: Vec<VH> = Vec::new();
-    let mut last_compactions = store.compactions_run;
     if batches.is_empty() {
-        if emit_on_empty && let Some(done) = on_row(&mut session, VH::NULL, &mut store, &mut hooks)
-        {
-            return Ok(Some(done));
-        }
-        return Ok(None);
+        return Ok(emit_on_empty
+            .then(|| on_row(&mut session, VH::NULL, &mut store, &mut hooks))
+            .flatten());
     }
+    let (mut col_keys, mut last_compactions) = (Vec::<VH>::new(), store.compactions_run);
     for batch in batches {
         let row_as_obj = as_obj.unwrap_or(batch.columns.len() > 1);
         for r in 0..batch.len() {
@@ -315,16 +402,21 @@ fn drive_batch_session<T>(
                 last_compactions = store.compactions_run;
             }
             let row_h = batch_row_handle(batch, r, row_as_obj, &col_keys, &mut store);
-            let compactions_before = store.compactions_run;
+            let before = store.compactions_run;
             if let Some(done) = on_row(&mut session, row_h, &mut store, &mut hooks) {
                 return Ok(Some(done));
             }
-            if store.compactions_run != compactions_before {
-                // Mid-row compaction invalidated `col_keys`; clear before post-row compaction
-                // so stale handles are never traced, and re-intern lazily on the next row.
+            if store.compactions_run != before {
                 col_keys.clear();
             }
-            compact_session_store(&mut store, &mut session, &mut hooks, &mut col_keys);
+            if store.scratch_bytes() >= store.compaction_threshold_bytes {
+                store.compact_if_needed_with_visitor(true, |visit| {
+                    session.visit_cached_roots(&mut *visit);
+                    hooks.vars.values_mut().for_each(&mut *visit);
+                    hooks.extra_inputs.iter_mut().for_each(&mut *visit);
+                    col_keys.iter_mut().for_each(&mut *visit);
+                });
+            }
             if !col_keys.is_empty() {
                 last_compactions = store.compactions_run;
             }
@@ -347,7 +439,7 @@ fn run_session_over_batches(
     emit_on_empty: bool,
     out_values: &mut Vec<ScalarValue>,
 ) -> Result<(i32, Option<JqEvalError>), QueryError> {
-    let (byte_lim, work_lim) = (wire_byte_limit(cfg), wire_work_limit(cfg));
+    let (byte_lim, _, work_lim) = wire_limits(cfg);
     if let Some(done) = drive_batch_session(
         program,
         batches,
@@ -465,7 +557,6 @@ impl EmbedProvider for JqEmbedProvider {
 }
 
 pub(super) struct SqlEmbedProvider;
-
 impl EmbedProvider for SqlEmbedProvider {
     fn eval_embed(
         &self,
@@ -497,7 +588,6 @@ impl EmbedProvider for SqlEmbedProvider {
 
 #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 pub(super) struct PegEmbedProvider;
-
 #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 impl EmbedProvider for PegEmbedProvider {
     fn eval_embed(
@@ -518,11 +608,7 @@ impl EmbedProvider for PegEmbedProvider {
         let mut eval_str = |s: &str, out: &mut Vec<ScalarValue>| -> Result<(), QueryError> {
             match eng.parse_to_tape(s.as_bytes(), true, &lim, &mut sc) {
                 Ok(tr) if !tr.tape.nodes().is_empty() => out.push(tr.tape.to_scalar(0)),
-                Ok(_) => {
-                    if let Ok(m) = eng.parse(s.as_bytes(), true, &lim, &mut sc) {
-                        out.push(ScalarValue::Utf8(String::from(&s[..m.end_pos])));
-                    }
-                }
+                Ok(tr) => out.push(ScalarValue::Utf8(String::from(&s[..tr.end_pos]))),
                 Err(crate::engine::auto::PegError::NoMatch(_)) => {}
                 Err(e) => return Err(QueryError::Embed(alloc::format!("{e}"))),
             }
@@ -582,20 +668,16 @@ impl<'a> RegistryEmbedHook<'a> {
     pub const fn new(registry: &'a EmbedRegistry) -> Self {
         Self::init(registry, None)
     }
-
     pub(super) const fn from_engine(engine: &'a QueryEngine) -> Self {
         Self::init(&engine.embeds, Some(engine))
     }
-
     pub(super) const fn with_runtime(
         mut self,
         cfg: JqRunConfig,
         clock: Option<&'a dyn Clock>,
         cancel: Option<&'a dyn CancelToken>,
     ) -> Self {
-        self.cfg = cfg;
-        self.clock = clock;
-        self.cancel = cancel;
+        (self.cfg, self.clock, self.cancel) = (cfg, clock, cancel);
         self
     }
 }
@@ -606,8 +688,7 @@ fn handle_as_embed_text(
     cfg: JqRunConfig,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<String, String> {
-    let hu = store.unbox_tree_scalar(h);
-    let str_lim = wire_str_limit(cfg);
+    let (hu, (_, str_lim, work_lim)) = (store.unbox_tree_scalar(h), wire_limits(cfg));
     if matches!(hu.tag(), VT::StrInline | VT::StrSpan) {
         let bytes = store.str_bytes(&hu);
         if bytes.len() > str_lim {
@@ -616,9 +697,37 @@ fn handle_as_embed_text(
         Ok(String::from_utf8_lossy(bytes).into_owned())
     } else {
         let mut out = String::new();
-        write_handle_json_checked(hu, store, &mut out, str_lim, wire_work_limit(cfg), cancel)?;
+        write_handle_json_checked(hu, store, &mut out, str_lim, work_lim, cancel)?;
         Ok(out)
     }
+}
+
+pub(super) fn project_embed_handles(
+    mode: EmbedMode,
+    outs: Vec<VH>,
+    cfg: JqRunConfig,
+    cancel: Option<&dyn CancelToken>,
+    store: &mut VmStore<'_>,
+) -> Result<Vec<VH>, String> {
+    Ok(match mode {
+        EmbedMode::Scalar => outs,
+        EmbedMode::Table => vec![store.alloc_array(outs)],
+        EmbedMode::Text => {
+            let (_, str_lim, _) = wire_limits(cfg);
+            let mut joined = String::new();
+            for (i, h) in outs.into_iter().enumerate() {
+                if i > 0 {
+                    joined.push('\n');
+                }
+                push_checked_str(
+                    &mut joined,
+                    &handle_as_embed_text(h, store, cfg, cancel)?,
+                    str_lim,
+                )?;
+            }
+            vec![store.alloc_owned_str(joined.as_bytes())]
+        }
+    })
 }
 
 impl JqEmbedHook for RegistryEmbedHook<'_> {
@@ -636,16 +745,11 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
             return Err(String::from("cancelled"));
         }
         let (lang, _) = validate_embed_tag(&spec.lang).map_err(|e| alloc::format!("{e}"))?;
+        let (byte_lim, _, work_lim) = wire_limits(self.cfg);
         let mut params = self.engine.map(|e| e.params.clone()).unwrap_or_default();
         if let Some(bh) = arg2 {
-            match handle_to_scalar_checked(
-                bh,
-                store,
-                wire_byte_limit(self.cfg),
-                wire_work_limit(self.cfg),
-                self.cancel,
-            )? {
-                ScalarValue::Struct(fields) => fields.into_iter().for_each(|(k, v)| {
+            match handle_to_scalar_checked(bh, store, byte_lim, work_lim, self.cancel)? {
+                ScalarValue::Struct(fs) => fs.into_iter().for_each(|(k, v)| {
                     params.insert(String::from(k.as_ref()), v);
                 }),
                 ScalarValue::Null => {}
@@ -688,37 +792,29 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 clock: self.clock,
                 cancel: self.cancel,
                 embed_hook: Some(&mut nested),
+                json_parse: default_json_parse_hook(),
                 ..JqRuntimeHooks::default()
             };
             let out = eval_jq_program(&compiled.program, input, store, self.cfg, &mut hooks);
             if let Some(err) = out.error {
                 return Err(err.message);
             }
-            return Ok(match spec.mode {
-                EmbedMode::Scalar => out.outputs,
-                EmbedMode::Table => vec![store.alloc_array(out.outputs)],
-                EmbedMode::Text => {
-                    let str_lim = wire_str_limit(self.cfg);
-                    let mut joined = String::new();
-                    for (i, h) in out.outputs.into_iter().enumerate() {
-                        if i > 0 {
-                            joined.push('\n');
-                        }
-                        let part = handle_as_embed_text(h, store, self.cfg, self.cancel)?;
-                        push_checked_str(&mut joined, &part, str_lim)?;
-                    }
-                    vec![store.alloc_owned_str(joined.as_bytes())]
-                }
-            });
+            return project_embed_handles(spec.mode, out.outputs, self.cfg, self.cancel, store);
         }
-        let Some(provider) = self.registry.get(&lang) else {
-            return Err(alloc::format!(
-                "no embed provider registered for '~{lang}{{...}}'"
-            ));
-        };
-        let in_text = handle_as_embed_text(input, store, self.cfg, self.cancel)?;
-        let in_col = scalars_to_column(LogicalType::Utf8, &[ScalarValue::Utf8(in_text)])
-            .map_err(|e| alloc::format!("{e}"))?;
+        let provider = self
+            .registry
+            .get(&lang)
+            .ok_or_else(|| alloc::format!("no embed provider registered for '~{lang}{{...}}'"))?;
+        let in_col = scalars_to_column(
+            LogicalType::Utf8,
+            &[ScalarValue::Utf8(handle_as_embed_text(
+                input,
+                store,
+                self.cfg,
+                self.cancel,
+            )?)],
+        )
+        .map_err(|e| alloc::format!("{e}"))?;
         let (names, out_batches) = provider
             .eval_embed(&lang, &spec.body, &[make_batch(vec![in_col], 1)])
             .map_err(|e| alloc::format!("{e}"))?;
@@ -744,20 +840,13 @@ fn eval_sql_on_jq_input(
     cancel: Option<&dyn CancelToken>,
     store: &VmStore<'_>,
 ) -> Result<super::QueryResult, String> {
-    let sc = handle_to_scalar_checked(
-        input,
-        store,
-        wire_byte_limit(cfg),
-        wire_work_limit(cfg),
-        cancel,
-    )?;
+    let (byte_lim, _, work_lim) = wire_limits(cfg);
+    let sc = handle_to_scalar_checked(input, store, byte_lim, work_lim, cancel)?;
     let eng = QueryEngine {
         primary: None,
         tables: parent.map(|p| p.tables.clone()).unwrap_or_default(),
         params: params.clone(),
-        embeds: parent
-            .map(|p| p.embeds.clone())
-            .unwrap_or_else(|| registry.clone()),
+        embeds: parent.map_or_else(|| registry.clone(), |p| p.embeds.clone()),
         options: parent.map(|p| p.options.clone()).unwrap_or_default(),
     };
     let to_obj = |fs: Vec<(alloc::boxed::Box<str>, ScalarValue)>| {
@@ -779,13 +868,10 @@ fn eval_sql_on_jq_input(
         ScalarValue::Struct(fs) if !fs.is_empty() => {
             BatchTableSource::from_object_entries([to_obj(fs)])
         }
-        other => {
-            let schema = crate::lang::sql::TableSchema::from_pairs([(
-                "value",
-                crate::engine::stdlib::scalar_type_of(&other),
-            )]);
-            BatchTableSource::from_rows(schema, &[vec![other]])
-        }
+        other => BatchTableSource::from_rows(
+            crate::lang::sql::TableSchema::from_pairs([("value", other.logical_type())]),
+            &[vec![other]],
+        ),
     }
     .map_err(|e| alloc::format!("{e}"))?;
     eng.with_primary(Arc::new(src))
@@ -825,7 +911,7 @@ fn format_rows_as_text_checked(
     cancel: Option<&dyn CancelToken>,
     store: &mut VmStore<'_>,
 ) -> Result<String, String> {
-    let (str_lim, work_lim) = (wire_str_limit(cfg), wire_work_limit(cfg));
+    let (_, str_lim, work_lim) = wire_limits(cfg);
     let mut text = String::new();
     for (ri, row) in rows.iter().enumerate() {
         if ri > 0 {
@@ -908,55 +994,32 @@ pub struct JqStreamOutcome {
 
 #[cfg(feature = "lang-jq")]
 impl JqStreamOutcome {
-    const fn new(
-        emitted: u64,
-        last_truthy: Option<bool>,
-        exit_code: i32,
-        halted: bool,
-        broken_pipe: bool,
-        used_hybrid_prefix: bool,
-        error: Option<JqEvalError>,
-    ) -> Self {
+    const fn base(emitted: u64, last_truthy: Option<bool>, exit_code: i32, hybrid: bool) -> Self {
         Self {
             emitted,
             last_truthy,
             exit_code,
-            halted,
-            broken_pipe,
-            used_hybrid_prefix,
-            error,
+            halted: false,
+            broken_pipe: false,
+            used_hybrid_prefix: hybrid,
+            error: None,
         }
     }
-
     const fn ok(emitted: u64, last_truthy: Option<bool>, exit_status: bool, hybrid: bool) -> Self {
-        Self::new(
+        Self::base(
             emitted,
             last_truthy,
             exit_code_from_last(last_truthy, exit_status),
-            false,
-            false,
             hybrid,
-            None,
         )
     }
-
-    const fn err(
-        emitted: u64,
-        last_truthy: Option<bool>,
-        error: JqEvalError,
-        hybrid: bool,
-    ) -> Self {
-        Self::new(
-            emitted,
-            last_truthy,
-            error.exit_code,
-            false,
-            false,
-            hybrid,
-            Some(error),
-        )
+    fn err(emitted: u64, last_truthy: Option<bool>, error: JqEvalError, hybrid: bool) -> Self {
+        let code = error.exit_code;
+        Self {
+            error: Some(error),
+            ..Self::base(emitted, last_truthy, code, hybrid)
+        }
     }
-
     fn from_write_err(
         err: WriteError,
         emitted: u64,
@@ -964,7 +1027,11 @@ impl JqStreamOutcome {
         hybrid: bool,
     ) -> Self {
         if matches!(err, WriteError::Io(IoError::BrokenPipe)) {
-            return Self::new(emitted, last_truthy, 0, true, true, hybrid, None);
+            return Self {
+                halted: true,
+                broken_pipe: true,
+                ..Self::base(emitted, last_truthy, 0, hybrid)
+            };
         }
         Self::err(
             emitted,
@@ -1001,7 +1068,10 @@ impl QueryEngine {
         hooks: &mut JqRuntimeHooks<'_>,
         f: impl FnOnce(&mut JqRuntimeHooks<'_>) -> R,
     ) -> R {
-        if hooks.embed_hook.is_some() {
+        if hooks.json_parse.is_none() {
+            hooks.json_parse = default_json_parse_hook();
+        }
+        if hooks.embed_hook.is_some() || hooks.sq_host.is_some() {
             return f(hooks);
         }
         let mut embed_hook =
@@ -1017,11 +1087,9 @@ impl QueryEngine {
             doc_index: hooks.doc_index,
             file_index: hooks.file_index,
             embed_hook: Some(&mut embed_hook),
-            sq_host: hooks
-                .sq_host
-                .as_mut()
-                .map(|h| h as &mut dyn crate::engine::vm::SqHostHook),
+            sq_host: None,
             modulemeta_hook: hooks.modulemeta_hook,
+            json_parse: hooks.json_parse,
             debug_out: core::mem::take(&mut hooks.debug_out),
         };
         let out = f(&mut scoped);
@@ -1043,9 +1111,8 @@ impl QueryEngine {
         out
     }
 
-    /// Evaluates a compiled jq [`JqSession`] over one input [`VH`], streaming each yielded
-    /// [`VH`] directly to `on_emit` in bounded chunks (`chunk_yield`) and stopping immediately on
-    /// [`IoError::BrokenPipe`] without materializing all outputs in RAM.
+    /// Evaluates a compiled jq [`JqSession`] over one input [`VH`], streaming each yielded [`VH`]
+    /// to `on_emit` in bounded chunks (`chunk_yield`) and stopping immediately on `BrokenPipe`.
     #[allow(clippy::too_many_arguments)]
     pub fn eval_jq_stream<F>(
         &self,
@@ -1066,11 +1133,8 @@ impl QueryEngine {
                 .entry(k.clone())
                 .or_insert_with(|| store.from_scalar(v));
         }
-        let yield_cap = chunk_yield.max(1);
-        let mut emitted = 0u64;
-        let mut last_truthy = None;
-        let mut batch: Vec<VH> = Vec::with_capacity(yield_cap.min(64));
-
+        let (yield_cap, mut emitted, mut last_truthy) = (chunk_yield.max(1), 0u64, None);
+        let mut batch = Vec::with_capacity(yield_cap.min(64));
         self.with_embed_hook(cfg, hooks, |active_hooks| {
             session.reset_for_row(store, active_hooks);
             loop {
@@ -1097,15 +1161,15 @@ impl QueryEngine {
                     Ok(_) => break,
                     Err(err) => {
                         return if let JqEvalErrorKind::Halt(code) = err.kind {
-                            JqStreamOutcome::new(
+                            JqStreamOutcome {
                                 emitted,
                                 last_truthy,
-                                code,
-                                true,
-                                false,
-                                false,
-                                (code != 0 && !err.message.is_empty()).then_some(err),
-                            )
+                                exit_code: code,
+                                halted: true,
+                                broken_pipe: false,
+                                used_hybrid_prefix: false,
+                                error: (code != 0 && !err.message.is_empty()).then_some(err),
+                            }
                         } else {
                             JqStreamOutcome::err(emitted, last_truthy, err, false)
                         };
@@ -1128,7 +1192,7 @@ impl QueryEngine {
         self.eval_jq_handle(&compiled.program, in_h, &mut store, cfg, None, None)
     }
 
-    /// Evaluates a jq filter string directly against raw JSON bytes using a zero-copy attached [`crate::model::TreeTape`].
+    /// Evaluates a jq filter string directly against raw JSON bytes using a zero-copy [`crate::model::TreeTape`].
     #[cfg(feature = "fmt-json")]
     pub fn query_jq_json(
         &self,
@@ -1139,11 +1203,7 @@ impl QueryEngine {
         let bytes = json_src
             .strip_prefix(&[0xEF, 0xBB, 0xBF])
             .unwrap_or(json_src);
-        let opts = crate::formats::json::ParseOptions {
-            max_depth: 10_000,
-            ..crate::formats::json::ParseOptions::default()
-        };
-        let tape = crate::formats::json::build_with_options(bytes, opts)
+        let tape = crate::formats::json::build_with_options(bytes, strict_json_opts())
             .map_err(|e| QueryError::Embed(alloc::format!("{e:?}")))?;
         let mut store = VmStore::new(bytes);
         let tid = store.attach_tape(&tape);
@@ -1172,6 +1232,7 @@ impl QueryEngine {
             clock,
             cancel,
             embed_hook: Some(&mut embed_hook),
+            json_parse: default_json_parse_hook(),
             ..JqRuntimeHooks::default()
         };
         outcome_to_result(
@@ -1201,9 +1262,42 @@ impl QueryEngine {
         Ok((src, cols))
     }
 
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_hybrid_tail_or_collect<'a>(
+        &self,
+        compiled: &'a CompiledJq,
+        src: &dyn super::TableSource,
+        src_cols: &[(String, LogicalType)],
+        require_tail: bool,
+        exec: &dyn Executor,
+        cancel: &dyn CancelToken,
+        clock: &dyn Clock,
+    ) -> Result<Option<(Vec<OwnedBatch>, Vec<String>, bool, Option<&'a JqProgram>)>, QueryError>
+    {
+        let Some(hybrid) = compiled.hybrid.as_ref() else {
+            return Ok(None);
+        };
+        if require_tail && hybrid.residual_tail.is_none() {
+            return Ok(None);
+        }
+        let Some((plan, out_names, _, is_obj_out)) = hybrid.prefix.build_plan_arena(src_cols)
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .run_hybrid_collect(
+                src,
+                &plan,
+                &hybrid.prefix.non_null_guarded_cols,
+                exec,
+                cancel,
+                clock,
+            )?
+            .map(|cur| (cur, out_names, is_obj_out, hybrid.residual_tail.as_ref())))
+    }
+
     /// Executes a compiled jq query over this engine's primary [`super::TableSource`], using a
-    /// projected parallel [`PipelineGraph`] prefix when safe and falling back transparently to the
-    /// pure VM on schema drift, null-guard violation, or integer overflow.
+    /// projected parallel [`PipelineGraph`] prefix when safe and falling back to the pure VM.
     pub fn query_jq_table(
         &self,
         compiled: &CompiledJq,
@@ -1214,21 +1308,11 @@ impl QueryEngine {
     ) -> Result<JqQueryResult, QueryError> {
         let (src, src_cols) =
             self.primary_source_cols("query_jq_table requires a registered primary TableSource")?;
-        let mut all_values: Vec<ScalarValue> = Vec::new();
-        if let Some((hybrid, (plan, out_names, _, is_obj_out))) = compiled
-            .hybrid
-            .as_ref()
-            .and_then(|h| h.prefix.build_plan_arena(&src_cols).map(|p| (h, p)))
-            && let Some(cur) = self.run_hybrid_collect(
-                src,
-                &plan,
-                &hybrid.prefix.non_null_guarded_cols,
-                exec,
-                cancel,
-                clock,
-            )?
+        let mut all_values = Vec::new();
+        if let Some((cur, out_names, is_obj_out, tail)) =
+            self.run_hybrid_tail_or_collect(compiled, src, &src_cols, false, exec, cancel, clock)?
         {
-            if let Some(ref tail) = hybrid.residual_tail {
+            if let Some(tail) = tail {
                 let (exit_code, error) = run_session_over_batches(
                     tail,
                     &cur,
@@ -1256,7 +1340,19 @@ impl QueryEngine {
                 for r in 0..b.len() {
                     let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
                     all_values.push(if is_obj_out {
-                        batch_row_to_struct(b, phys, &out_names)
+                        ScalarValue::Struct(
+                            b.columns
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, c)| !c.is_absent(phys))
+                                .map(|(ci, c)| {
+                                    (
+                                        col_name(&out_names, ci).into_boxed_str(),
+                                        c.slice_row_typed_scalar(phys),
+                                    )
+                                })
+                                .collect(),
+                        )
                     } else {
                         b.columns[0].slice_row_typed_scalar(phys)
                     });
@@ -1309,12 +1405,6 @@ impl QueryEngine {
 
     /// Attempts to execute a compiled jq query over this engine's primary [`super::TableSource`]
     /// purely through the parallel projected hybrid columnar-to-JSON pipeline.
-    ///
-    /// Returns `Ok(None)` with **zero bytes written to `out`** whenever the query lacks an
-    /// explicit projection, references a column absent from the source's schema, or triggers any
-    /// runtime drift guard (non-object row, type promotion/mismatch, `> 2^53` float-promoted
-    /// integer, null-intolerant arithmetic, or integer overflow), allowing callers such as the
-    /// NDJSON CLI dispatcher to fall back cleanly to lossless streaming VM evaluation.
     pub fn try_query_jq_table_hybrid_into_json(
         &self,
         compiled: &CompiledJq,
@@ -1327,15 +1417,11 @@ impl QueryEngine {
         let (src, src_cols) = self.primary_source_cols(
             "try_query_jq_table_hybrid_into_json requires a registered primary TableSource",
         )?;
-        let Some(hybrid) = compiled.hybrid.as_ref() else {
+        let Some(hybrid) = compiled.hybrid.as_ref().filter(|h| {
+            !h.prefix.iterates_root && h.residual_tail.is_none() && h.prefix.has_project()
+        }) else {
             return Ok(None);
         };
-        if hybrid.prefix.iterates_root
-            || hybrid.residual_tail.is_some()
-            || !hybrid.prefix.has_project()
-        {
-            return Ok(None);
-        }
         let Some((plan, out_names, _, is_obj_out)) = hybrid.prefix.build_plan_arena(&src_cols)
         else {
             return Ok(None);
@@ -1355,14 +1441,7 @@ impl QueryEngine {
     }
 
     /// Executes a compiled jq query over this engine's primary [`super::TableSource`] and streams
-    /// compact newline-delimited JSON directly to `out` without materializing intermediate
-    /// [`ScalarValue`] rows.
-    ///
-    /// When the 3-step compile-time hybrid prefix covers the full query with an explicit
-    /// projection, scanning, filtering, projection, and compact JSON serialization run in
-    /// parallel across `exec` into per-worker byte slabs drained in deterministic `BatchSeq`
-    /// order. Any schema drift, null-guard violation, or integer overflow aborts before writing
-    /// to `out` and transparently falls back to pure jq VM execution.
+    /// compact newline-delimited JSON directly to `out`.
     pub fn query_jq_table_into_json(
         &self,
         compiled: &CompiledJq,
@@ -1372,46 +1451,23 @@ impl QueryEngine {
         clock: &dyn Clock,
         out: &mut dyn ByteWrite,
     ) -> Result<JqStreamOutcome, QueryError> {
+        if let Some(o) =
+            self.try_query_jq_table_hybrid_into_json(compiled, cfg, exec, cancel, clock, out)?
+        {
+            return Ok(o);
+        }
         let (src, src_cols) = self.primary_source_cols(
             "query_jq_table_into_json requires a registered primary TableSource",
         )?;
-
-        if let Some((hybrid, (plan, out_names, _, is_obj_out))) = compiled
-            .hybrid
-            .as_ref()
-            .and_then(|h| h.prefix.build_plan_arena(&src_cols).map(|p| (h, p)))
+        if let Some((cur, out_names, is_obj_out, Some(tail))) =
+            self.run_hybrid_tail_or_collect(compiled, src, &src_cols, true, exec, cancel, clock)?
         {
-            if hybrid.residual_tail.is_none() && hybrid.prefix.has_project() {
-                if let Some(payload) = self.run_hybrid_json(
-                    src,
-                    &plan,
-                    &hybrid.prefix.non_null_guarded_cols,
-                    &out_names,
-                    is_obj_out,
-                    exec,
-                    cancel,
-                    clock,
-                )? {
-                    return Ok(write_hybrid_payload(payload, cfg.exit_status, out));
-                }
-            } else if let Some(ref tail) = hybrid.residual_tail
-                && let Some(cur) = self.run_hybrid_collect(
-                    src,
-                    &plan,
-                    &hybrid.prefix.non_null_guarded_cols,
-                    exec,
-                    cancel,
-                    clock,
-                )?
-            {
-                let mut outcome = self.stream_program_over_batches_json(
-                    tail, &cur, &out_names, is_obj_out, cfg, clock, cancel, out,
-                )?;
-                outcome.used_hybrid_prefix = true;
-                return Ok(outcome);
-            }
+            let mut outcome = self.stream_program_over_batches_json(
+                tail, &cur, &out_names, is_obj_out, cfg, clock, cancel, out,
+            )?;
+            outcome.used_hybrid_prefix = true;
+            return Ok(outcome);
         }
-
         let (batches, col_names) = scan_sorted_batches(src, src_cols, exec, cancel)?;
         if compiled
             .hybrid
@@ -1424,9 +1480,9 @@ impl QueryEngine {
                 vars: params_to_vars(Some(self), &mut store),
                 clock: Some(clock),
                 cancel: Some(cancel),
+                json_parse: default_json_parse_hook(),
                 ..JqRuntimeHooks::default()
             };
-            let mut line_buf = Vec::with_capacity(256);
             return Ok(self.eval_handle_json(
                 &mut session,
                 root,
@@ -1434,11 +1490,10 @@ impl QueryEngine {
                 cfg,
                 &mut hooks,
                 cancel,
-                &mut line_buf,
+                &mut Vec::with_capacity(256),
                 out,
             ));
         }
-
         self.stream_program_over_batches_json(
             &compiled.program,
             &batches,
@@ -1463,7 +1518,7 @@ impl QueryEngine {
         line_buf: &mut Vec<u8>,
         out: &mut dyn ByteWrite,
     ) -> JqStreamOutcome {
-        let (str_lim, work_lim) = (wire_str_limit(cfg), wire_work_limit(cfg));
+        let (_, str_lim, work_lim) = wire_limits(cfg);
         self.eval_jq_stream(session, input, store, cfg, hooks, 64, |vh, st| {
             line_buf.clear();
             write_handle_json_bytes_checked(vh, st, line_buf, str_lim, work_lim, Some(cancel))
@@ -1478,48 +1533,81 @@ impl QueryEngine {
     fn run_hybrid_stage<T>(
         &self,
         src: &dyn super::TableSource,
-        extracted: &ExtractedHybridPlan,
-        filter_exprs: Arc<ExprArena>,
-        filter: Option<ExprId>,
-        project: Option<Vec<ExprId>>,
-        #[cfg(feature = "engine-peg")] pre_ops: Vec<crate::engine::OpFactory>,
-        schema: Vec<LogicalType>,
+        plan: &PlanArena,
+        non_null_guarded_cols: &[String],
         sink: Arc<dyn PipelineSink>,
         exec: &dyn Executor,
         cancel: &dyn CancelToken,
         run: impl FnOnce(PipelineGraph, &JqDriftGuardSource) -> Result<T, EngineError>,
     ) -> Result<Option<T>, QueryError> {
+        let (mut scan_proj, mut scan_types, mut non_null_cols, mut filter, mut project, mut out_ty) =
+            (None, Vec::new(), Vec::new(), None, None, Vec::new());
+        for node in plan.nodes() {
+            match &node.op {
+                PlanOp::Scan { projection, .. } => {
+                    scan_proj = projection.clone();
+                    scan_types = node.output_schema.clone();
+                    non_null_cols = non_null_guarded_cols
+                        .iter()
+                        .filter_map(|name| node.output_names.iter().position(|n| n == name))
+                        .collect();
+                    out_ty = node.output_schema.clone();
+                }
+                PlanOp::Filter { predicate, .. } => {
+                    filter = Some(*predicate);
+                    out_ty = node.output_schema.clone();
+                }
+                PlanOp::Project { exprs, .. } => {
+                    project = Some(exprs.clone());
+                    out_ty = node.output_schema.clone();
+                }
+                _ => {}
+            }
+        }
         let budget = super::exec::resolve_budget(self);
-        let budget_acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
         let raw_src = src.open_source(
-            extracted.scan_projection.as_deref(),
+            scan_proj.as_deref(),
             &[],
             None,
-            Some(budget_acct),
+            Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
             exec,
             cancel,
         )?;
         let drift_detected = Arc::new(AtomicBool::new(false));
         let guard_src = JqDriftGuardSource {
             inner: raw_src,
-            expected_types: extracted.scan_types.clone(),
-            non_null_cols: extracted.non_null_scan_cols.clone(),
+            expected_types: scan_types,
+            non_null_cols,
             drift_detected: Arc::clone(&drift_detected),
         };
-        let graph = build_hybrid_graph(
-            &self.options.engine,
-            budget,
-            filter_exprs,
-            filter,
-            project,
-            #[cfg(feature = "engine-peg")]
-            pre_ops,
-            schema,
-            sink,
-        );
+        let exprs = Arc::new(plan.exprs().clone());
+        let mut stage = PipelineStage::new()
+            .with_dialect(EvalDialect::Jq2vl)
+            .with_pipeline_sink(sink);
+        if let Some(fid) = filter {
+            stage = stage.with_filter_arena(Arc::clone(&exprs), fid);
+        }
+        if let Some(pids) = project {
+            stage = stage.with_project_arena(exprs, pids);
+        }
+        if !out_ty.is_empty() {
+            stage = stage.with_output_schema(out_ty);
+        }
+        let mut graph = PipelineGraph::empty(EngineConfig {
+            budget_pool: Some(budget),
+            ..self.options.engine.clone()
+        });
+        let sid = graph.add_source_stage(0, Vec::new(), stage);
+        let graph = graph.with_output_stage(sid);
         match run(graph, &guard_src) {
             Ok(v) => Ok(Some(v)),
-            Err(EngineError::Overflow | EngineError::TypeMismatch(_)) => Ok(None),
+            Err(
+                EngineError::Overflow
+                | EngineError::TypeMismatch(_)
+                | EngineError::InvalidPlan(
+                    "regex compile error" | "regex match requires the `engine-peg` crate feature",
+                ),
+            ) => Ok(None),
             Err(EngineError::Cancelled)
                 if drift_detected.load(Ordering::Acquire) && !cancel.is_cancelled() =>
             {
@@ -1538,30 +1626,10 @@ impl QueryEngine {
         cancel: &dyn CancelToken,
         clock: &dyn Clock,
     ) -> Result<Option<Vec<OwnedBatch>>, QueryError> {
-        let extracted = extract_hybrid_plan(plan, non_null_guarded_cols);
-        let Some(prepared) = prepare_hybrid_filter(&extracted.exprs, extracted.filter) else {
-            return Ok(None);
-        };
-        #[cfg(feature = "engine-peg")]
-        let (stage_project, pre_ops) = if !prepared.regexes.is_empty() {
-            (
-                None,
-                build_regex_pre_ops(&prepared.regexes, &extracted.exprs, &extracted.project),
-            )
-        } else {
-            (extracted.project.clone(), Vec::new())
-        };
-        #[cfg(not(feature = "engine-peg"))]
-        let stage_project = extracted.project.clone();
         self.run_hybrid_stage(
             src,
-            &extracted,
-            prepared.exprs,
-            prepared.residual_filter,
-            stage_project,
-            #[cfg(feature = "engine-peg")]
-            pre_ops,
-            extracted.out_types.clone(),
+            plan,
+            non_null_guarded_cols,
             Arc::new(Sink::Collect),
             exec,
             cancel,
@@ -1585,74 +1653,44 @@ impl QueryEngine {
         cancel: &dyn CancelToken,
         clock: &dyn Clock,
     ) -> Result<Option<FormattedJsonPayload>, QueryError> {
-        let extracted = extract_hybrid_plan(plan, non_null_guarded_cols);
-        let Some(prepared) = prepare_hybrid_filter(&extracted.exprs, extracted.filter) else {
-            return Ok(None);
-        };
         let prefixes: Arc<[Vec<u8>]> = if is_obj_out {
-            Arc::from(build_json_key_prefixes(out_names))
+            Arc::from(
+                out_names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let mut p = Vec::with_capacity(name.len() + 4);
+                        p.push(if i == 0 { b'{' } else { b',' });
+                        write_json_escaped_str(name.as_bytes(), false, &mut p);
+                        p.push(b':');
+                        p
+                    })
+                    .collect::<Vec<_>>(),
+            )
         } else {
             Arc::from(Vec::new())
         };
-        // Fuse simple projections (`Col`, `Lit`, `Col (+|-|*) Lit`) directly into `JsonEmitWorker`
-        // to eliminate temporary projected `VectorBatch` allocations and column clones.
-        let fused_fields = extracted
-            .project
-            .as_deref()
-            .and_then(|pids| try_lower_direct_proj(&extracted.exprs, pids));
-        #[cfg(feature = "engine-peg")]
-        let (stage_project, stage_schema, direct_fields, sink_regexes, pre_ops) =
-            if let Some(fields) = fused_fields {
-                (
-                    None,
-                    extracted.scan_types.clone(),
-                    Some(Arc::from(fields)),
-                    Arc::clone(&prepared.regexes),
-                    Vec::new(),
-                )
-            } else {
-                let has_re = !prepared.regexes.is_empty();
-                (
-                    (!has_re).then(|| extracted.project.clone()).flatten(),
-                    extracted.out_types.clone(),
-                    None,
-                    Arc::from([]),
-                    if has_re {
-                        build_regex_pre_ops(&prepared.regexes, &extracted.exprs, &extracted.project)
-                    } else {
-                        Vec::new()
-                    },
-                )
-            };
-        #[cfg(not(feature = "engine-peg"))]
-        let (stage_project, stage_schema, direct_fields) = if let Some(fields) = fused_fields {
-            (None, extracted.scan_types.clone(), Some(Arc::from(fields)))
-        } else {
-            (extracted.project.clone(), extracted.out_types.clone(), None)
-        };
-        let sink = Arc::new(JsonEmitPipelineSink::new(
+        let sink = Arc::new(JsonEmitPipelineSink {
             prefixes,
-            direct_fields,
-            #[cfg(feature = "engine-peg")]
-            sink_regexes,
             is_obj_out,
-        ));
+            payload: SyncLock::new(None),
+        });
         self.run_hybrid_stage(
             src,
-            &extracted,
-            prepared.exprs,
-            prepared.residual_filter,
-            stage_project,
-            #[cfg(feature = "engine-peg")]
-            pre_ops,
-            stage_schema,
+            plan,
+            non_null_guarded_cols,
             Arc::clone(&sink) as Arc<dyn PipelineSink>,
             exec,
             cancel,
             |graph, guard| {
-                let mut discard = DiscardBatchSink;
-                graph.execute_dag_into_sink(&[guard], exec, cancel, clock, &mut discard)?;
-                Ok(sink.take_payload())
+                struct Discard;
+                impl BatchSink for Discard {
+                    fn push_batch(&mut self, _: OwnedBatch) -> Result<(), EngineError> {
+                        Ok(())
+                    }
+                }
+                graph.execute_dag_into_sink(&[guard], exec, cancel, clock, &mut Discard)?;
+                Ok(sink.payload.with(Option::take).unwrap_or_default())
             },
         )
     }
@@ -1669,8 +1707,7 @@ impl QueryEngine {
         cancel: &dyn CancelToken,
         out: &mut dyn ByteWrite,
     ) -> Result<JqStreamOutcome, QueryError> {
-        let mut line_buf = Vec::with_capacity(256);
-        let (mut emitted, mut last_truthy) = (0u64, None);
+        let (mut line_buf, mut emitted, mut last_truthy) = (Vec::with_capacity(256), 0u64, None);
         if let Some(stop) = drive_batch_session(
             program,
             batches,
@@ -1736,73 +1773,11 @@ fn batches_to_root_array(batches: &[OwnedBatch], col_names: &[String]) -> (VmSto
     let khs = intern_col_keys(col_names, col_names.len(), &mut store);
     let rows = batches
         .iter()
-        .flat_map(|b| (0..b.len()).map(move |r| (b, b.sel.as_ref().map_or(r, |s| s[r] as usize))))
-        .map(|(b, phys)| {
-            if let Some(raw) = u32::try_from(phys)
-                .ok()
-                .and_then(|idx| b.outlier_raw_bytes(idx))
-                && let Ok(h) = crate::engine::vm::parse_json_strict_to_handle(raw, &mut store)
-            {
-                h
-            } else {
-                batch_row_to_handle_obj(b, phys, &khs, &mut store)
-            }
-        })
+        .flat_map(|b| (0..b.len()).map(move |r| (b, r)))
+        .map(|(b, r)| batch_row_handle(b, r, true, &khs, &mut store))
         .collect();
     let root = store.alloc_array(rows);
     (store, root)
-}
-
-#[cfg(feature = "lang-jq")]
-struct ExtractedHybridPlan {
-    scan_projection: Option<Vec<usize>>,
-    scan_types: Vec<LogicalType>,
-    non_null_scan_cols: Vec<usize>,
-    exprs: Arc<ExprArena>,
-    filter: Option<ExprId>,
-    project: Option<Vec<ExprId>>,
-    out_types: Vec<LogicalType>,
-}
-
-#[cfg(feature = "lang-jq")]
-fn extract_hybrid_plan(plan: &PlanArena, non_null_guarded_cols: &[String]) -> ExtractedHybridPlan {
-    let mut scan_projection = None;
-    let mut scan_types = Vec::new();
-    let mut non_null_scan_cols = Vec::new();
-    let mut filter = None;
-    let mut project = None;
-    let mut out_types = Vec::new();
-    for node in plan.nodes() {
-        match &node.op {
-            PlanOp::Scan { projection, .. } => {
-                scan_projection = projection.clone();
-                scan_types = node.output_schema.clone();
-                non_null_scan_cols = non_null_guarded_cols
-                    .iter()
-                    .filter_map(|name| node.output_names.iter().position(|n| n == name))
-                    .collect();
-                out_types = node.output_schema.clone();
-            }
-            PlanOp::Filter { predicate, .. } => {
-                filter = Some(*predicate);
-                out_types = node.output_schema.clone();
-            }
-            PlanOp::Project { exprs, .. } => {
-                project = Some(exprs.clone());
-                out_types = node.output_schema.clone();
-            }
-            _ => {}
-        }
-    }
-    ExtractedHybridPlan {
-        scan_projection,
-        scan_types,
-        non_null_scan_cols,
-        exprs: Arc::new(plan.exprs().clone()),
-        filter,
-        project,
-        out_types,
-    }
 }
 
 #[cfg(feature = "lang-jq")]
@@ -1822,264 +1797,6 @@ fn write_hybrid_payload(
         }
     }
     JqStreamOutcome::ok(payload.emitted, payload.last_truthy, exit_status, true)
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-fn build_regex_pre_ops(
-    regexes: &Arc<[(usize, Arc<CompiledRegex>)]>,
-    exprs: &Arc<ExprArena>,
-    project: &Option<Vec<ExprId>>,
-) -> Vec<crate::engine::OpFactory> {
-    let mut ops: Vec<crate::engine::OpFactory> = Vec::with_capacity(2);
-    let regs = Arc::clone(regexes);
-    ops.push(Arc::new(move || {
-        Box::new(RegexFilterOp::new(Arc::clone(&regs)))
-    }));
-    if let Some(pids) = project.clone() {
-        let pa = Arc::clone(exprs);
-        ops.push(Arc::new(move || {
-            Box::new(ProjectOp::from_arena(
-                (*pa).clone(),
-                pids.clone(),
-                EvalDialect::Jq2vl,
-            ))
-        }));
-    }
-    ops
-}
-
-#[cfg(feature = "lang-jq")]
-struct PreparedHybridFilter {
-    exprs: Arc<ExprArena>,
-    residual_filter: Option<ExprId>,
-    #[cfg(feature = "engine-peg")]
-    regexes: Arc<[(usize, Arc<CompiledRegex>)]>,
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-fn compile_hybrid_regex(spec: &str) -> Option<Arc<CompiledRegex>> {
-    let (flags, pat) = BinaryOp::decode_regex_spec(spec)?;
-    let opts = RegexOptions {
-        unicode: (flags & BinaryOp::REGEX_FLAG_UNICODE) != 0,
-        case_insensitive: (flags & BinaryOp::REGEX_FLAG_CI) != 0,
-        multi_line: false,
-        dot_matches_new_line: (flags & BinaryOp::REGEX_FLAG_DOT_ALL) != 0,
-        ..RegexOptions::default()
-    };
-    CompiledRegex::compile(pat, &opts).ok().map(Arc::new)
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-fn utf8_str_col<'a>(
-    batch: &'a VectorBatch<'a>,
-    col_idx: usize,
-) -> Result<(&'a [StringView], &'a [BufferBacking<'a>]), EngineError> {
-    let col = batch
-        .columns
-        .get(col_idx)
-        .ok_or(EngineError::ColumnOutOfBounds {
-            index: col_idx,
-            num_columns: batch.columns.len(),
-        })?;
-    match &col.data {
-        ColumnData::StringView { views, buffers }
-            if col.logical_type == LogicalType::Utf8 && col.is_fast_all_valid() =>
-        {
-            Ok((views.as_slice(), buffers.as_slice()))
-        }
-        _ => Err(EngineError::TypeMismatch(
-            "cannot be matched, as it is not a string",
-        )),
-    }
-}
-
-#[cfg(feature = "lang-jq")]
-fn prepare_hybrid_filter(
-    exprs: &Arc<ExprArena>,
-    filter: Option<ExprId>,
-) -> Option<PreparedHybridFilter> {
-    let Some(fid) = filter else {
-        return Some(PreparedHybridFilter {
-            exprs: Arc::clone(exprs),
-            residual_filter: None,
-            #[cfg(feature = "engine-peg")]
-            regexes: Arc::from([]),
-        });
-    };
-    let mut valid = true;
-    exprs.visit_expr(fid, &mut |_, node| {
-        if let ExprNode::Binary(BinaryOp::RegexMatch, _, r) = node {
-            #[cfg(not(feature = "engine-peg"))]
-            {
-                let _ = r;
-                valid = false;
-            }
-            #[cfg(feature = "engine-peg")]
-            {
-                valid &= matches!(
-                    exprs.node(r).and_then(|n| match n {
-                        ExprNode::Lit(li) => exprs.lit(li),
-                        _ => None,
-                    }),
-                    Some(ScalarValue::Utf8(s)) if compile_hybrid_regex(s).is_some()
-                );
-            }
-        }
-    });
-    if !valid {
-        return None;
-    }
-    #[cfg(not(feature = "engine-peg"))]
-    return Some(PreparedHybridFilter {
-        exprs: Arc::clone(exprs),
-        residual_filter: Some(fid),
-    });
-    #[cfg(feature = "engine-peg")]
-    {
-        let (mut conjuncts, mut regexes, mut residuals) = (Vec::new(), Vec::new(), Vec::new());
-        exprs.split_and(fid, &mut conjuncts);
-        for cid in conjuncts {
-            if let Some(ExprNode::Binary(BinaryOp::RegexMatch, l, r)) = exprs.node(cid)
-                && let (Some(ExprNode::Col(col)), Some(ExprNode::Lit(li))) =
-                    (exprs.node(l), exprs.node(r))
-                && let Some(ScalarValue::Utf8(spec)) = exprs.lit(li)
-            {
-                regexes.push((col.0 as usize, compile_hybrid_regex(spec)?));
-            } else {
-                residuals.push(cid);
-            }
-        }
-        let (out_exprs, residual_filter) = match residuals.as_slice() {
-            [] => (Arc::clone(exprs), None),
-            [single] => (Arc::clone(exprs), Some(*single)),
-            _ if regexes.is_empty() => (Arc::clone(exprs), Some(fid)),
-            [first, rest @ ..] => {
-                let mut cloned = (**exprs).clone();
-                let acc = rest
-                    .iter()
-                    .fold(*first, |a, &b| cloned.binary(BinaryOp::And, a, b));
-                (Arc::new(cloned), Some(acc))
-            }
-        };
-        Some(PreparedHybridFilter {
-            exprs: out_exprs,
-            residual_filter,
-            regexes: Arc::from(regexes),
-        })
-    }
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-struct RegexFilterOp {
-    filters: Vec<(usize, Arc<CompiledRegex>, RegexScratch)>,
-    sel_scratch: Vec<u32>,
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-impl RegexFilterOp {
-    fn new(compiled: Arc<[(usize, Arc<CompiledRegex>)]>) -> Self {
-        Self {
-            filters: compiled
-                .iter()
-                .map(|(col, re)| (*col, Arc::clone(re), re.new_scratch()))
-                .collect(),
-            sel_scratch: Vec::with_capacity(crate::model::columnar::BATCH_SIZE),
-        }
-    }
-}
-
-#[cfg(all(feature = "lang-jq", feature = "engine-peg"))]
-impl PushOperator for RegexFilterOp {
-    #[inline]
-    fn name(&self) -> &'static str {
-        "RegexFilter"
-    }
-
-    fn try_filter_in_place(
-        &mut self,
-        batch: &mut VectorBatch<'_>,
-    ) -> Option<Result<(), EngineError>> {
-        if batch.is_empty() {
-            return Some(Ok(()));
-        }
-        for (col_idx, re, scratch) in &mut self.filters {
-            let (views, bufs) = match utf8_str_col(batch, *col_idx) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(e)),
-            };
-            let n = batch.len();
-            self.sel_scratch.clear();
-            self.sel_scratch.reserve(n);
-            let sel = batch.sel.as_deref();
-            for i in 0..n {
-                let phys = sel.map_or(i as u32, |s| s[i]);
-                if re.is_match(views[phys as usize].as_bytes(bufs), scratch) {
-                    self.sel_scratch.push(phys);
-                }
-            }
-            match &mut batch.sel {
-                Some(dst) => core::mem::swap(dst, &mut self.sel_scratch),
-                None => batch.apply_selection(core::mem::take(&mut self.sel_scratch)),
-            }
-            if batch.is_empty() {
-                break;
-            }
-        }
-        Some(Ok(()))
-    }
-
-    fn execute(
-        &mut self,
-        input: Option<OwnedBatch>,
-        output: &mut Option<OwnedBatch>,
-    ) -> Result<OpStatus, EngineError> {
-        if let Some(mut batch) = input {
-            if let Some(res) = self.try_filter_in_place(&mut batch) {
-                res?;
-            }
-            if !batch.is_empty() {
-                *output = Some(batch);
-            }
-        }
-        Ok(OpStatus::NeedMoreInput)
-    }
-}
-
-#[cfg(feature = "lang-jq")]
-#[allow(clippy::too_many_arguments)]
-fn build_hybrid_graph(
-    base_cfg: &EngineConfig,
-    budget: Arc<BudgetPool>,
-    exprs: Arc<crate::ir::ExprArena>,
-    filter: Option<ExprId>,
-    project: Option<Vec<ExprId>>,
-    #[cfg(feature = "engine-peg")] pre_ops: Vec<crate::engine::OpFactory>,
-    out_types: Vec<LogicalType>,
-    sink: Arc<dyn PipelineSink>,
-) -> PipelineGraph {
-    let mut stage = PipelineStage::new()
-        .with_dialect(EvalDialect::Jq2vl)
-        .with_pipeline_sink(sink);
-    if let Some(fid) = filter {
-        stage = stage.with_filter_arena(Arc::clone(&exprs), fid);
-    }
-    if let Some(pids) = project {
-        stage = stage.with_project_arena(exprs, pids);
-    }
-    #[cfg(feature = "engine-peg")]
-    for factory in pre_ops {
-        stage = stage.with_operator_factory(factory);
-    }
-    if !out_types.is_empty() {
-        stage = stage.with_output_schema(out_types);
-    }
-    let cfg = EngineConfig {
-        budget_pool: Some(budget),
-        ..base_cfg.clone()
-    };
-    let mut graph = PipelineGraph::empty(cfg);
-    let sid = graph.add_source_stage(0, Vec::new(), stage);
-    graph.with_output_stage(sid)
 }
 
 #[cfg(feature = "lang-jq")]
@@ -2102,23 +1819,17 @@ struct JqDriftGuardCursor<'a> {
 #[inline]
 fn col_has_imprecise_f64_int(col: &ColumnVector<'_>) -> bool {
     const EXP_MASK: u64 = 0x7FF0_0000_0000_0000;
-    const MIN_IMPRECISE_EXP: u64 = 1076u64 << 52; // 2^53 (IEEE-754 exact-int ceiling)
+    const MIN_IMPRECISE_EXP: u64 = 1076u64 << 52;
     match &col.data {
         ColumnData::FlatF64(vals) => {
-            let mut hit = 0u64;
-            for &f in vals {
-                let exp = f.to_bits() & EXP_MASK;
-                hit |= u64::from((MIN_IMPRECISE_EXP..EXP_MASK).contains(&exp));
-            }
-            hit != 0
+            vals.iter().fold(0u64, |hit, &f| {
+                hit | u64::from((MIN_IMPRECISE_EXP..EXP_MASK).contains(&(f.to_bits() & EXP_MASK)))
+            }) != 0
         }
         ColumnData::Constant {
             value: ScalarValue::Float64(f),
             ..
-        } => {
-            let exp = f.to_bits() & EXP_MASK;
-            (MIN_IMPRECISE_EXP..EXP_MASK).contains(&exp)
-        }
+        } => (MIN_IMPRECISE_EXP..EXP_MASK).contains(&(f.to_bits() & EXP_MASK)),
         _ => false,
     }
 }
@@ -2130,12 +1841,10 @@ impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
         out: &mut VectorBatch<'static>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, SourceError> {
+        let drift_err =
+            || SourceError::new("jq", SourceErrorKind::Cancelled, "jq schema drift detected");
         if self.drift_detected.load(Ordering::Relaxed) {
-            return Err(SourceError::new(
-                "jq",
-                SourceErrorKind::Cancelled,
-                "jq schema drift detected",
-            ));
+            return Err(drift_err());
         }
         if !self.inner.next_batch(out, cancel)? {
             return Ok(false);
@@ -2146,19 +1855,22 @@ impl DynMorselCursor<'static> for JqDriftGuardCursor<'_> {
                 .iter()
                 .zip(self.expected_types)
                 .any(|(c, ty)| &c.logical_type != ty || col_has_imprecise_f64_int(c));
-        if out.outlier_mask.is_some()
-            || type_drifted
-            || self
-                .non_null_cols
-                .iter()
-                .any(|&ci| out.columns.get(ci).is_some_and(col_has_any_null))
-        {
+        let null_viol = self.non_null_cols.iter().any(|&ci| {
+            out.columns.get(ci).is_some_and(|col| {
+                col.validity().is_some_and(|bm| bm.count_nulls() > 0)
+                    || col.absent().is_some_and(|bm| bm.count_valid() > 0)
+                    || matches!(
+                        col.data,
+                        ColumnData::Constant {
+                            value: ScalarValue::Null,
+                            ..
+                        }
+                    )
+            })
+        });
+        if out.outlier_mask.is_some() || type_drifted || null_viol {
             self.drift_detected.store(true, Ordering::Release);
-            return Err(SourceError::new(
-                "jq",
-                SourceErrorKind::Cancelled,
-                "jq schema drift detected",
-            ));
+            return Err(drift_err());
         }
         Ok(true)
     }
@@ -2188,16 +1900,7 @@ impl DynMorselSource<'static> for JqDriftGuardSource {
 }
 
 #[cfg(feature = "lang-jq")]
-struct DiscardBatchSink;
-
-#[cfg(feature = "lang-jq")]
-impl BatchSink for DiscardBatchSink {
-    fn push_batch(&mut self, _batch: OwnedBatch) -> Result<(), EngineError> {
-        Ok(())
-    }
-}
-
-#[cfg(feature = "lang-jq")]
+#[derive(Default)]
 struct FormattedJsonPayload {
     bufs: Vec<Vec<u8>>,
     spans: Vec<(usize, usize, usize)>,
@@ -2207,149 +1910,15 @@ struct FormattedJsonPayload {
 }
 
 #[cfg(feature = "lang-jq")]
-#[derive(Clone, Copy)]
-enum DirectArith {
-    Add,
-    Sub,
-    Mul,
-}
-
-#[cfg(feature = "lang-jq")]
-impl DirectArith {
-    #[inline(always)]
-    fn apply_i64(self, a: i64, b: i64) -> Option<i64> {
-        match self {
-            Self::Add => a.checked_add(b),
-            Self::Sub => a.checked_sub(b),
-            Self::Mul => a.checked_mul(b),
-        }
-    }
-
-    #[inline(always)]
-    fn apply_f64(self, a: f64, b: f64) -> f64 {
-        match self {
-            Self::Add => a + b,
-            Self::Sub => a - b,
-            Self::Mul => a * b,
-        }
-    }
-}
-
-#[cfg(feature = "lang-jq")]
-#[derive(Clone, Copy)]
-enum DirectNum {
-    I64(i64),
-    F64(f64),
-}
-
-#[cfg(feature = "lang-jq")]
-#[derive(Clone)]
-enum DirectProjExpr {
-    Col(usize),
-    LitBytes {
-        bytes: Vec<u8>,
-        truthy: bool,
-    },
-    Arith {
-        col: usize,
-        op: DirectArith,
-        k: DirectNum,
-    },
-}
-
-#[cfg(feature = "lang-jq")]
-fn try_lower_direct_proj(arena: &ExprArena, exprs: &[ExprId]) -> Option<Vec<DirectProjExpr>> {
-    let mut out = Vec::with_capacity(exprs.len());
-    for &id in exprs {
-        let direct = match arena.node(id)? {
-            ExprNode::Col(cid) => DirectProjExpr::Col(cid.0 as usize),
-            ExprNode::Lit(li) => {
-                let v = arena.lit(li)?;
-                let mut bytes = Vec::new();
-                write_scalar_jq(v, &mut bytes);
-                let truthy = !matches!(
-                    v,
-                    ScalarValue::Null | ScalarValue::Absent | ScalarValue::Bool(false)
-                );
-                DirectProjExpr::LitBytes { bytes, truthy }
-            }
-            ExprNode::Binary(bop @ (BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul), lhs, rhs) => {
-                let op = match bop {
-                    BinaryOp::Add => DirectArith::Add,
-                    BinaryOp::Sub => DirectArith::Sub,
-                    BinaryOp::Mul => DirectArith::Mul,
-                    _ => return None,
-                };
-                let (c, l) = match (bop, arena.node(lhs)?, arena.node(rhs)?) {
-                    (_, ExprNode::Col(c), ExprNode::Lit(l)) => (c, l),
-                    (BinaryOp::Add | BinaryOp::Mul, ExprNode::Lit(l), ExprNode::Col(c)) => (c, l),
-                    _ => return None,
-                };
-                let k = match arena.lit(l)? {
-                    ScalarValue::Int64(v) => DirectNum::I64(*v),
-                    ScalarValue::Float64(v) => DirectNum::F64(*v),
-                    _ => return None,
-                };
-                DirectProjExpr::Arith {
-                    col: c.0 as usize,
-                    op,
-                    k,
-                }
-            }
-            _ => return None,
-        };
-        out.push(direct);
-    }
-    Some(out)
-}
-
-#[cfg(feature = "lang-jq")]
 struct JsonEmitPipelineSink {
     prefixes: Arc<[Vec<u8>]>,
-    direct_fields: Option<Arc<[DirectProjExpr]>>,
-    #[cfg(feature = "engine-peg")]
-    regex_filters: Arc<[(usize, Arc<CompiledRegex>)]>,
     is_obj_out: bool,
     payload: SyncLock<Option<FormattedJsonPayload>>,
 }
 
 #[cfg(feature = "lang-jq")]
-impl JsonEmitPipelineSink {
-    fn new(
-        prefixes: Arc<[Vec<u8>]>,
-        direct_fields: Option<Arc<[DirectProjExpr]>>,
-        #[cfg(feature = "engine-peg")] regex_filters: Arc<[(usize, Arc<CompiledRegex>)]>,
-        is_obj_out: bool,
-    ) -> Self {
-        Self {
-            prefixes,
-            direct_fields,
-            #[cfg(feature = "engine-peg")]
-            regex_filters,
-            is_obj_out,
-            payload: SyncLock::new(None),
-        }
-    }
-
-    fn take_payload(&self) -> FormattedJsonPayload {
-        self.payload
-            .with(Option::take)
-            .unwrap_or(FormattedJsonPayload {
-                bufs: Vec::new(),
-                spans: Vec::new(),
-                emitted: 0,
-                last_truthy: None,
-                _reservations: Vec::new(),
-            })
-    }
-}
-
-#[cfg(feature = "lang-jq")]
 struct JsonEmitWorker {
     prefixes: Arc<[Vec<u8>]>,
-    direct_fields: Option<Arc<[DirectProjExpr]>>,
-    #[cfg(feature = "engine-peg")]
-    regex_filters: Vec<(usize, Arc<CompiledRegex>, RegexScratch)>,
     is_obj_out: bool,
     buf: Vec<u8>,
     spans: Vec<(BatchSeq, usize, usize)>,
@@ -2363,21 +1932,14 @@ impl WorkerSink for JsonEmitWorker {
     fn consume_borrowed(
         &mut self,
         batch: &VectorBatch<'_>,
-        _ctx: &SinkContext<'_>,
+        _: &SinkContext<'_>,
     ) -> Result<bool, EngineError> {
         if batch.is_empty() {
             return Ok(false);
         }
         let start = self.buf.len();
-        let (matched, last_t) = format_batch_json_into(
-            batch,
-            #[cfg(feature = "engine-peg")]
-            &mut self.regex_filters,
-            &self.prefixes,
-            self.direct_fields.as_deref(),
-            self.is_obj_out,
-            &mut self.buf,
-        )?;
+        let (matched, last_t) =
+            format_batch_json_into(batch, &self.prefixes, self.is_obj_out, &mut self.buf);
         if matched == 0 {
             return Ok(false);
         }
@@ -2393,7 +1955,6 @@ impl WorkerSink for JsonEmitWorker {
         }
         Ok(false)
     }
-
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
         self
     }
@@ -2404,7 +1965,6 @@ impl PipelineSink for JsonEmitPipelineSink {
     fn name(&self) -> &'static str {
         "JsonEmit"
     }
-
     fn new_worker(
         &self,
         _: &[LogicalType],
@@ -2412,13 +1972,6 @@ impl PipelineSink for JsonEmitPipelineSink {
     ) -> Result<Box<dyn WorkerSink>, EngineError> {
         Ok(Box::new(JsonEmitWorker {
             prefixes: Arc::clone(&self.prefixes),
-            direct_fields: self.direct_fields.clone(),
-            #[cfg(feature = "engine-peg")]
-            regex_filters: self
-                .regex_filters
-                .iter()
-                .map(|(c, re)| (*c, Arc::clone(re), re.new_scratch()))
-                .collect(),
             is_obj_out: self.is_obj_out,
             buf: Vec::with_capacity(64 * 1024),
             spans: Vec::new(),
@@ -2427,7 +1980,6 @@ impl PipelineSink for JsonEmitPipelineSink {
             res: ctx.budget.register_reservation(0),
         }))
     }
-
     fn finalize(
         &self,
         workers: Vec<Box<dyn WorkerSink>>,
@@ -2437,24 +1989,23 @@ impl PipelineSink for JsonEmitPipelineSink {
         _: &dyn CancelToken,
         _: &mut dyn BatchSink,
     ) -> Result<Option<StageArtifact>, EngineError> {
-        let mut bufs = Vec::with_capacity(workers.len());
-        let mut tagged: Vec<(BatchSeq, usize, usize, usize)> = Vec::new();
-        let mut reservations = Vec::with_capacity(workers.len());
-        let mut total_emitted = 0u64;
-        let mut best_last: Option<(BatchSeq, bool)> = None;
-
+        let (mut bufs, mut tagged, mut reservations, mut emitted, mut best_last) = (
+            Vec::with_capacity(workers.len()),
+            Vec::new(),
+            Vec::with_capacity(workers.len()),
+            0u64,
+            None::<(BatchSeq, bool)>,
+        );
         for w in workers {
             if let Ok(jw) = w.into_any().downcast::<JsonEmitWorker>() {
                 let wi = bufs.len();
-                total_emitted += jw.emitted;
+                emitted += jw.emitted;
                 if let Some((seq, t)) = jw.last_row
                     && best_last.is_none_or(|(prev, _)| seq >= prev)
                 {
                     best_last = Some((seq, t));
                 }
-                for (seq, s, e) in jw.spans {
-                    tagged.push((seq, wi, s, e));
-                }
+                tagged.extend(jw.spans.into_iter().map(|(seq, s, e)| (seq, wi, s, e)));
                 bufs.push(jw.buf);
                 reservations.push(jw.res);
             }
@@ -2465,7 +2016,7 @@ impl PipelineSink for JsonEmitPipelineSink {
             *slot = Some(FormattedJsonPayload {
                 bufs,
                 spans,
-                emitted: total_emitted,
+                emitted,
                 last_truthy: best_last.map(|(_, t)| t),
                 _reservations: reservations,
             });
@@ -2480,11 +2031,7 @@ enum DirectColReader<'a> {
     F64(&'a [f64]),
     Str(&'a [StringView], &'a [BufferBacking<'a>]),
     Bool(&'a [u8]),
-    F64Arith(&'a [f64], DirectArith, f64),
-    I64Arith(&'a [i64], DirectArith, i64),
-    Lit(&'a [u8], bool),
-    GenericCol(&'a ColumnVector<'a>),
-    GenericArith(&'a ColumnVector<'a>, DirectArith, DirectNum),
+    Generic(&'a ColumnVector<'a>),
 }
 
 #[cfg(feature = "lang-jq")]
@@ -2501,220 +2048,60 @@ impl<'a> DirectColReader<'a> {
                 _ => {}
             }
         }
-        Self::GenericCol(col)
-    }
-
-    fn from_expr(
-        batch: &'a VectorBatch<'a>,
-        expr: &'a DirectProjExpr,
-    ) -> Result<Self, EngineError> {
-        let get_col = |ci: usize| {
-            batch.columns.get(ci).ok_or(EngineError::ColumnOutOfBounds {
-                index: ci,
-                num_columns: batch.columns.len(),
-            })
-        };
-        match expr {
-            DirectProjExpr::Col(ci) => Ok(Self::from_col(get_col(*ci)?)),
-            DirectProjExpr::LitBytes { bytes, truthy } => Ok(Self::Lit(bytes, *truthy)),
-            DirectProjExpr::Arith { col: ci, op, k } => {
-                let col = get_col(*ci)?;
-                if col.validity().is_none() && col.absent().is_none() {
-                    match (&col.data, *k) {
-                        (ColumnData::FlatF64(v), DirectNum::I64(kv)) => {
-                            return Ok(Self::F64Arith(v, *op, kv as f64));
-                        }
-                        (ColumnData::FlatF64(v), DirectNum::F64(kv)) => {
-                            return Ok(Self::F64Arith(v, *op, kv));
-                        }
-                        (ColumnData::FlatI64(v), DirectNum::I64(kv)) => {
-                            return Ok(Self::I64Arith(v, *op, kv));
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(Self::GenericArith(col, *op, *k))
-            }
-        }
+        Self::Generic(col)
     }
 
     #[inline(always)]
-    fn write_row(&self, phys: usize, out: &mut Vec<u8>) -> Result<(), EngineError> {
+    fn write_row(&self, phys: usize, out: &mut Vec<u8>) {
         match self {
             Self::I64(v) => write_i64_fast(v[phys], out),
             Self::F64(v) => write_f64_jq(v[phys], out),
-            Self::Str(views, bufs) => write_json_escaped_str_fast(views[phys].as_bytes(bufs), out),
-            Self::Bool(v) => out.extend_from_slice(if v[phys] != 0 { b"true" } else { b"false" }),
-            Self::F64Arith(v, op, k) => write_f64_jq(op.apply_f64(v[phys], *k), out),
-            Self::I64Arith(v, op, k) => {
-                write_i64_fast(op.apply_i64(v[phys], *k).ok_or(EngineError::Overflow)?, out);
+            Self::Str(views, bufs) => {
+                write_json_escaped_str(views[phys].as_bytes(bufs), false, out)
             }
-            Self::Lit(bytes, _) => out.extend_from_slice(bytes),
-            Self::GenericCol(col) => write_col_value_jq(col, phys, out),
-            Self::GenericArith(col, op, k) => write_direct_arith_fallback(col, *op, *k, phys, out)?,
+            Self::Bool(v) => out.extend_from_slice(if v[phys] != 0 { b"true" } else { b"false" }),
+            Self::Generic(col) => {
+                if !col.is_valid(phys) || col.is_absent(phys) {
+                    out.extend_from_slice(b"null");
+                } else if let (LogicalType::UInt64, ColumnData::FlatU64(v)) =
+                    (&col.logical_type, &col.data)
+                {
+                    write_u64_fast(v[phys], out);
+                } else {
+                    let mut sink = JsonSink::compact_direct(out);
+                    let _ = write_col_row_json(col, phys, 0, &mut sink);
+                    let _ = sink.flush_buf();
+                }
+            }
         }
-        Ok(())
     }
 
     fn is_truthy(&self, phys: usize) -> bool {
         match self {
             Self::Bool(v) => v[phys] != 0,
-            Self::Lit(_, truthy) => *truthy,
-            Self::GenericCol(col) => col_row_is_truthy(col, phys),
+            Self::Generic(col) => col_row_is_truthy(col, phys),
             _ => true,
         }
     }
 }
 
 #[cfg(feature = "lang-jq")]
-fn write_direct_arith_fallback(
-    col: &ColumnVector<'_>,
-    op: DirectArith,
-    k: DirectNum,
-    phys: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), EngineError> {
-    let sc = if !col.is_valid(phys) || col.is_absent(phys) {
-        ScalarValue::Null
-    } else {
-        col.slice_row_typed_scalar(phys)
-    };
-    let lhs = match sc {
-        ScalarValue::Null | ScalarValue::Absent if matches!(op, DirectArith::Add) => {
-            match k {
-                DirectNum::I64(kv) => write_i64_fast(kv, out),
-                DirectNum::F64(kv) => write_f64_jq(kv, out),
-            }
-            return Ok(());
-        }
-        ScalarValue::Int64(v) => DirectNum::I64(v),
-        ScalarValue::Int32(v) => DirectNum::I64(i64::from(v)),
-        ScalarValue::Float64(v) => DirectNum::F64(v),
-        _ => return Err(EngineError::Overflow),
-    };
-    match (lhs, k) {
-        (DirectNum::I64(a), DirectNum::I64(b)) => {
-            write_i64_fast(op.apply_i64(a, b).ok_or(EngineError::Overflow)?, out);
-        }
-        (a, b) => {
-            let af = match a {
-                DirectNum::I64(v) => v as f64,
-                DirectNum::F64(v) => v,
-            };
-            let bf = match b {
-                DirectNum::I64(v) => v as f64,
-                DirectNum::F64(v) => v,
-            };
-            write_f64_jq(op.apply_f64(af, bf), out);
-        }
-    }
-    Ok(())
-}
-
-#[cfg(feature = "lang-jq")]
-fn build_json_key_prefixes(names: &[String]) -> Vec<Vec<u8>> {
-    names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let mut p = Vec::with_capacity(name.len() + 4);
-            p.push(if i == 0 { b'{' } else { b',' });
-            write_json_escaped_str_fast(name.as_bytes(), &mut p);
-            p.push(b':');
-            p
-        })
-        .collect()
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline(always)]
-fn write_json_row(
-    phys: usize,
-    readers: &[DirectColReader<'_>],
-    prefixes: &[Vec<u8>],
-    is_obj_out: bool,
-    buf: &mut Vec<u8>,
-) -> Result<(), EngineError> {
-    if !is_obj_out {
-        readers[0].write_row(phys, buf)?;
-        buf.push(b'\n');
-        return Ok(());
-    }
-    if readers.is_empty() {
-        buf.extend_from_slice(b"{}\n");
-        return Ok(());
-    }
-    for (ci, reader) in readers.iter().enumerate() {
-        if let Some(p) = prefixes.get(ci) {
-            buf.extend_from_slice(p);
-        } else {
-            buf.push(if ci == 0 { b'{' } else { b',' });
-            write_json_escaped_str_fast(alloc::format!("col_{ci}").as_bytes(), buf);
-            buf.push(b':');
-        }
-        reader.write_row(phys, buf)?;
-    }
-    buf.extend_from_slice(b"}\n");
-    Ok(())
-}
-
-#[cfg(feature = "lang-jq")]
 fn format_batch_json_into(
     batch: &VectorBatch<'_>,
-    #[cfg(feature = "engine-peg")] regex_filters: &mut [(
-        usize,
-        Arc<CompiledRegex>,
-        RegexScratch,
-    )],
     prefixes: &[Vec<u8>],
-    direct_fields: Option<&[DirectProjExpr]>,
     is_obj_out: bool,
     buf: &mut Vec<u8>,
-) -> Result<(u64, Option<bool>), EngineError> {
+) -> (u64, Option<bool>) {
     let n = batch.len();
-    if n == 0 {
-        return Ok((0, None));
-    }
-    #[cfg(feature = "engine-peg")]
-    let str_cols = regex_filters
+    let readers: Vec<_> = batch
+        .columns
         .iter()
-        .map(|(col_idx, _, _)| utf8_str_col(batch, *col_idx))
-        .collect::<Result<Vec<_>, _>>()?;
-    let readers: Vec<DirectColReader<'_>> = match direct_fields {
-        Some(fields) => fields
-            .iter()
-            .map(|e| DirectColReader::from_expr(batch, e))
-            .collect::<Result<Vec<_>, _>>()?,
-        None => batch
-            .columns
-            .iter()
-            .map(DirectColReader::from_col)
-            .collect(),
-    };
-    if !is_obj_out && readers.is_empty() {
-        return Ok((0, None));
+        .map(DirectColReader::from_col)
+        .collect();
+    if n == 0 || (!is_obj_out && readers.is_empty()) {
+        return (0, None);
     }
     let sel = batch.sel.as_deref();
-    #[cfg(feature = "engine-peg")]
-    if !regex_filters.is_empty() {
-        let (mut matched, mut last_phys) = (0u64, 0usize);
-        for r in 0..n {
-            let phys = sel.map_or(r, |s| s[r] as usize);
-            if str_cols
-                .iter()
-                .zip(regex_filters.iter_mut())
-                .all(|((views, bufs), (_, re, sc))| re.is_match(views[phys].as_bytes(bufs), sc))
-            {
-                write_json_row(phys, &readers, prefixes, is_obj_out, buf)?;
-                last_phys = phys;
-                matched += 1;
-            }
-        }
-        return Ok((
-            matched,
-            (matched > 0).then(|| is_obj_out || readers[0].is_truthy(last_phys)),
-        ));
-    }
     let per_row = if !is_obj_out {
         20
     } else if readers.is_empty() {
@@ -2724,19 +2111,31 @@ fn format_batch_json_into(
     };
     buf.reserve(n.saturating_mul(per_row));
     for r in 0..n {
-        write_json_row(
-            sel.map_or(r, |s| s[r] as usize),
-            &readers,
-            prefixes,
-            is_obj_out,
-            buf,
-        )?;
+        let phys = sel.map_or(r, |s| s[r] as usize);
+        if !is_obj_out {
+            readers[0].write_row(phys, buf);
+            buf.push(b'\n');
+        } else if readers.is_empty() {
+            buf.extend_from_slice(b"{}\n");
+        } else {
+            for (ci, reader) in readers.iter().enumerate() {
+                if let Some(p) = prefixes.get(ci) {
+                    buf.extend_from_slice(p);
+                } else {
+                    buf.push(if ci == 0 { b'{' } else { b',' });
+                    write_json_escaped_str(alloc::format!("col_{ci}").as_bytes(), false, buf);
+                    buf.push(b':');
+                }
+                reader.write_row(phys, buf);
+            }
+            buf.extend_from_slice(b"}\n");
+        }
     }
     let last_phys = sel.map_or(n - 1, |s| s[n - 1] as usize);
-    Ok((
+    (
         n as u64,
         Some(is_obj_out || readers[0].is_truthy(last_phys)),
-    ))
+    )
 }
 
 #[cfg(feature = "lang-jq")]
@@ -2754,60 +2153,6 @@ fn col_row_is_truthy(col: &ColumnVector<'_>, phys: usize) -> bool {
         ColumnData::Dictionary { keys, values } => col_row_is_truthy(values, keys.get(phys)),
         _ => col.logical_type != LogicalType::Null,
     }
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_col_value_jq(col: &ColumnVector<'_>, phys: usize, out: &mut Vec<u8>) {
-    if !col.is_valid(phys) || col.is_absent(phys) {
-        out.extend_from_slice(b"null");
-        return;
-    }
-    if let (LogicalType::UInt64, ColumnData::FlatU64(v)) = (&col.logical_type, &col.data) {
-        write_u64_fast(v[phys], out);
-        return;
-    }
-    let mut sink = JsonSink::compact_direct(out);
-    let _ = write_col_row_json(col, phys, 0, &mut sink);
-    let _ = sink.flush_buf();
-}
-
-#[cfg(feature = "lang-jq")]
-#[inline]
-fn write_scalar_jq(val: &ScalarValue, out: &mut Vec<u8>) {
-    let mut sink = JsonSink::compact_direct(out);
-    let _ = write_scalar_json(val, 0, &mut sink);
-    let _ = sink.flush_buf();
-}
-
-#[cfg(feature = "lang-jq")]
-fn batch_row_to_struct(b: &OwnedBatch, phys: usize, names: &[String]) -> ScalarValue {
-    ScalarValue::Struct(
-        b.columns
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| !c.is_absent(phys))
-            .map(|(ci, c)| {
-                (
-                    col_name(names, ci).into_boxed_str(),
-                    c.slice_row_typed_scalar(phys),
-                )
-            })
-            .collect(),
-    )
-}
-
-#[cfg(feature = "lang-jq")]
-fn col_has_any_null(col: &ColumnVector<'_>) -> bool {
-    col.validity().is_some_and(|bm| bm.count_nulls() > 0)
-        || col.absent().is_some_and(|bm| bm.count_valid() > 0)
-        || matches!(
-            col.data,
-            ColumnData::Constant {
-                value: ScalarValue::Null,
-                ..
-            }
-        )
 }
 
 const fn exit_code_from_last(last_truthy: Option<bool>, exit_status: bool) -> i32 {
@@ -2836,18 +2181,19 @@ fn outcome_to_result(
     cfg: JqRunConfig,
     cancel: Option<&dyn CancelToken>,
 ) -> JqQueryResult {
-    let (byte_lim, work_lim) = (wire_byte_limit(cfg), wire_work_limit(cfg));
-    let mut values = Vec::with_capacity(out.outputs.len());
-    let mut error = out.error;
-    let mut exit_code = out.exit_code;
+    let (byte_lim, _, work_lim) = wire_limits(cfg);
+    let (mut values, mut error, mut exit_code) = (
+        Vec::with_capacity(out.outputs.len()),
+        out.error,
+        out.exit_code,
+    );
     for h in out.outputs {
         match handle_to_scalar_checked(h, store, byte_lim, work_lim, cancel) {
             Ok(v) => values.push(v),
             Err(msg) => {
                 if error.is_none() {
                     let e = wire_limit_err(msg, cancel);
-                    exit_code = e.exit_code;
-                    error = Some(e);
+                    (exit_code, error) = (e.exit_code, Some(e));
                 }
                 break;
             }
@@ -2886,7 +2232,9 @@ mod tests {
         let variant_sc = col.slice_row_typed_scalar(0);
         assert!(matches!(variant_sc, ScalarValue::Variant(_)));
         let mut out = Vec::new();
-        write_scalar_jq(&variant_sc, &mut out);
+        let mut sink = JsonSink::compact_direct(&mut out);
+        let _ = crate::model::write::write_scalar_json(&variant_sc, 0, &mut sink);
+        let _ = sink.flush_buf();
         let text = core::str::from_utf8(&out).unwrap();
         assert!(text.contains("\"a\":1"), "{text}");
         assert!(text.contains("\"n\":{\"k\":42}"), "{text}");

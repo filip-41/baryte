@@ -457,12 +457,41 @@ pub(super) fn try_add_numbers(
     store: &mut VmStore<'_>,
     allow_bi: bool,
 ) -> Result<Option<VH>, EngineError> {
+    try_add_or_sub_numbers(lhs, rhs, store, allow_bi, false)
+}
+
+pub(super) fn try_sub_numbers(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    allow_bi: bool,
+) -> Result<Option<VH>, EngineError> {
+    try_add_or_sub_numbers(lhs, rhs, store, allow_bi, true)
+}
+
+fn try_add_or_sub_numbers(
+    lhs: VH,
+    rhs: VH,
+    store: &mut VmStore<'_>,
+    allow_bi: bool,
+    sub: bool,
+) -> Result<Option<VH>, EngineError> {
     if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
-        return match a.checked_add(b) {
+        let res = if sub {
+            a.checked_sub(b)
+        } else {
+            a.checked_add(b)
+        };
+        return match res {
             Some(s) => Ok(Some(VH::from_i64(s))),
-            None if allow_bi => Ok(Some(
-                store.alloc_bigint(BigIntVal::from_i128(i128::from(a) + i128::from(b))),
-            )),
+            None if allow_bi => {
+                let wide = if sub {
+                    i128::from(a) - i128::from(b)
+                } else {
+                    i128::from(a) + i128::from(b)
+                };
+                Ok(Some(store.alloc_bigint(BigIntVal::from_i128(wide))))
+            }
             None => Err(EngineError::Overflow),
         };
     }
@@ -470,7 +499,12 @@ pub(super) fn try_add_numbers(
         return Ok(None);
     };
     if matches!(na, VmNum::Float(_)) || matches!(nb, VmNum::Float(_)) {
-        return Ok(Some(VH::from_f64(na.to_f64() + nb.to_f64())));
+        let f = if sub {
+            na.to_f64() - nb.to_f64()
+        } else {
+            na.to_f64() + nb.to_f64()
+        };
+        return Ok(Some(VH::from_f64(f)));
     }
     let big = match (na, nb) {
         (VmNum::Decimal(va, pa, sa), VmNum::Decimal(vb, pb, sb)) => {
@@ -484,10 +518,13 @@ pub(super) fn try_add_numbers(
                         .and_then(|p| v.checked_mul(p))
                 }
             };
-            if let Some(sum) = sc(va, sa)
-                .zip(sc(vb, sb))
-                .and_then(|(a, b)| a.checked_add(b))
-            {
+            if let Some(sum) = sc(va, sa).zip(sc(vb, sb)).and_then(|(a, b)| {
+                if sub {
+                    a.checked_sub(b)
+                } else {
+                    a.checked_add(b)
+                }
+            }) {
                 let is_int = |t| matches!(t, VT::Int | VT::UInt | VT::ArenaBigInt);
                 return Ok(Some(if ts == 0 && is_int(lhs.tag()) && is_int(rhs.tag()) {
                     if let Ok(v) = i64::try_from(sum) {
@@ -510,9 +547,15 @@ pub(super) fn try_add_numbers(
             if ts != 0 || !allow_bi {
                 return Err(EngineError::Overflow);
             }
-            dec_to_bigint(va, sa)
-                .try_add_exact(&dec_to_bigint(vb, sb))
-                .map_err(|_| EngineError::Overflow)?
+            if sub {
+                dec_to_bigint(va, sa)
+                    .try_add_exact(&dec_to_bigint(vb, sb).negate())
+                    .map_err(|_| EngineError::Overflow)?
+            } else {
+                dec_to_bigint(va, sa)
+                    .try_add_exact(&dec_to_bigint(vb, sb))
+                    .map_err(|_| EngineError::Overflow)?
+            }
         }
         (VmNum::BigInt(a), VmNum::BigInt(b)) if allow_bi => {
             a.try_add_exact(b).map_err(|_| EngineError::Overflow)?
@@ -905,16 +948,40 @@ mod tests {
             ValueTag::ArenaBigInt
         );
 
-        #[cfg(feature = "fmt-json")]
         {
-            use crate::model::{TapeSink, TreeTape};
+            use crate::model::{Node, NodeKind as NK, NodeRole as NR, TreeTape};
             let j1 = br#"{"b":[1, 200000000000000000000000000000000000000000000],"a":1}"#;
             let j2 = br#"{"a":1,"b":[1, 100000000000000000000000000000000000000000000]}"#;
-            let (mut s1, mut s2) = (TapeSink::new(j1), TapeSink::new(j2));
-            let r1 = crate::formats::json::parse(j1, &mut s1).unwrap();
-            let t1: TreeTape<'_> = s1.finish(r1).unwrap();
-            let r2 = crate::formats::json::parse(j2, &mut s2).unwrap();
-            let t2: TreeTape<'_> = s2.finish(r2).unwrap();
+            let t1 = TreeTape::from_parallel_parts(
+                j1,
+                alloc::vec![
+                    Node::new_raw(0, 7, NK::Object, NR::Value, 2),
+                    Node::new_raw(2, 1, NK::String, NR::Key, 0),
+                    Node::new_raw(5, 3, NK::Array, NR::Value, 2),
+                    Node::new_raw(6, 1, NK::Number, NR::Value, 0),
+                    Node::new_raw(9, 45, NK::Number, NR::Value, 0),
+                    Node::new_raw(57, 1, NK::String, NR::Key, 0),
+                    Node::new_raw(60, 1, NK::Number, NR::Value, 0),
+                ],
+                Vec::new(),
+                Vec::new(),
+                j1.len() as u64,
+            );
+            let t2 = TreeTape::from_parallel_parts(
+                j2,
+                alloc::vec![
+                    Node::new_raw(0, 7, NK::Object, NR::Value, 2),
+                    Node::new_raw(2, 1, NK::String, NR::Key, 0),
+                    Node::new_raw(5, 1, NK::Number, NR::Value, 0),
+                    Node::new_raw(8, 1, NK::String, NR::Key, 0),
+                    Node::new_raw(11, 3, NK::Array, NR::Value, 2),
+                    Node::new_raw(12, 1, NK::Number, NR::Value, 0),
+                    Node::new_raw(15, 45, NK::Number, NR::Value, 0),
+                ],
+                Vec::new(),
+                Vec::new(),
+                j2.len() as u64,
+            );
             let mut zc_store = VmStore::new(b"");
             let (h1, h2) = (
                 ValueHandle::from_tree_node(zc_store.attach_tape(&t1), 0),
@@ -934,9 +1001,13 @@ mod tests {
             );
             assert_eq!(zc_store.arena.len(), 0);
             let big = b"100000000000000000000000000000000000000000000000000";
-            let mut sb = TapeSink::new(big);
-            let rb = crate::formats::json::parse(big, &mut sb).unwrap();
-            let tb = sb.finish(rb).unwrap();
+            let tb = TreeTape::from_parallel_parts(
+                big,
+                alloc::vec![Node::new_raw(0, big.len() as u32, NK::Number, NR::Value, 0)],
+                Vec::new(),
+                Vec::new(),
+                big.len() as u64,
+            );
             let mut sql_st = VmStore::new(big);
             sql_st.num_mode = crate::ir::NumMode::SqlStrict;
             let bid = sql_st.attach_tape(&tb);
