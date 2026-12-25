@@ -2871,3 +2871,56 @@ fn merge_toml_array_of_tables_keyed_and_unkeyed_edits() {
         "[[items]]\n0 = \"new\"\n"
     );
 }
+
+#[test]
+fn fast_json_root_sets_single_pass_handles_nested_same_key_dups_escapes_and_syntax_errors() {
+    use stury::model::cst::driver::ValueSpec;
+    use stury::model::cst::layout::EditError;
+    use stury::ops::edit::{BatchEditOp, EditOptions, EditSession, EditStep};
+
+    let ops = [
+        BatchEditOp::Set {
+            path: &[EditStep::Key("version")],
+            value: ValueSpec::Int(3),
+        },
+        BatchEditOp::Set {
+            path: &[EditStep::Key("org")],
+            value: ValueSpec::String("acme-v2".into()),
+        },
+    ];
+
+    // 1. Nested object containing keys with the same names ("org", "version") must succeed in 1 pass.
+    let nested_same =
+        br#"{"org":"acme","version":2,"depts":[{"org":"nested","version":99,"s":"a\u0062c"}]}"#;
+    let res = EditSession::try_fast_json_commit(nested_same, &ops, EditOptions::default())
+        .expect("nested same-name keys")
+        .expect("fast path should succeed");
+    assert_eq!(
+        core::str::from_utf8(&res.bytes).unwrap(),
+        r#"{"org":"acme-v2","version":3,"depts":[{"org":"nested","version":99,"s":"a\u0062c"}]}"#
+    );
+
+    // 2. Duplicate root key AFTER a non-target subtree must fall back (`Ok(None)`), never corrupt.
+    let dup_root = br#"{"org":"acme","version":2,"depts":[1,2,3],"org":"later"}"#;
+    let dup_res = EditSession::try_fast_json_commit(dup_root, &ops, EditOptions::default())
+        .expect("valid JSON");
+    assert!(dup_res.is_none());
+
+    // 3. Escaped root key (`\u006frg` == `org`) after target keys must fall back cleanly.
+    let esc_root = br#"{"org":"acme","version":2,"depts":[1,2,3],"\u006frg":"later"}"#;
+    let esc_res = EditSession::try_fast_json_commit(esc_root, &ops, EditOptions::default())
+        .expect("valid JSON");
+    assert!(esc_res.is_none());
+
+    // 4. Invalid JSON inside a tail subtree or trailing garbage MUST still fail with SyntaxError.
+    let bad_tail = br#"{"org":"acme","version":2,"depts":[1,2,tru]}"#;
+    assert!(matches!(
+        EditSession::try_fast_json_commit(bad_tail, &ops, EditOptions::default()),
+        Err(EditError::SyntaxError)
+    ));
+    let trailing = br#"{"org":"acme","version":2,"depts":[]} garbage"#;
+    assert!(matches!(
+        EditSession::try_fast_json_commit(trailing, &ops, EditOptions::default()),
+        Err(EditError::SyntaxError)
+    ));
+}

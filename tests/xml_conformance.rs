@@ -171,3 +171,68 @@ fn xml_cst_move_with_many_local_namespaces_linear_scaling() {
     assert!(out.contains("xmlns:outer=\"urn:outer\""));
     assert!(out.contains("outer:k=\"1\""));
 }
+
+#[test]
+fn xml_direct_tape_swar_and_leaf_element_edge_cases_match_cst() {
+    use stury::formats::xml::cst::{parse_xml_cst, project_xml_tape};
+    use stury::formats::xml::parse_xml_to_tape;
+
+    let valid: &[&[u8]] = &[
+        // Boundary lengths (7, 8, 9, 16, 32) across SWAR chunks in text & attrs
+        b"<r a=\"1234567\" b=\"12345678\" c=\"123456789\" d=\"0123456789abcdef0123456789abcdef\"><t>1234567</t><u/><i>12345678</i><j>123456789</j><k>0123456789abcdef0123456789abcdef</k></r>",
+        // Opposite quotes inside attrs + `]` allowed in text + entity/UTF-8 after >=8B ASCII
+        b"<r a=\"12345678'ok'\" b='12345678\"ok\"' c=\"12345678&amp;tail\" d=\"12345678\xC3\xA9\"><t>12345678]ok]1</t><t>12345678&lt;ref</t><t>12345678\xE6\x97\xA5</t><t>12345678\x7F</t></r>",
+        // Leaf-element fast-path fallbacks: child markup, comment, CDATA, entity, leading newline
+        b"<r><t>plain_lead<b>child</b></t><t>plain_lead<!--c-->more</t><t>plain_lead<![CDATA[cd]]>more</t><t>plain_lead\r\nnext</t><t>\n  indented</t></r>",
+    ];
+    for &xml in valid {
+        let (direct, dfacts) = parse_xml_to_tape(xml).expect("direct parse");
+        let cst = parse_xml_cst(SourceBuf::from_utf8(xml.to_vec()).unwrap()).expect("cst parse");
+        let (projected, pfacts, _) = project_xml_tape(&cst).expect("project");
+        assert_eq!(direct.nodes().len(), projected.nodes().len());
+        for (i, (&dn, &pn)) in direct
+            .nodes()
+            .iter()
+            .zip(projected.nodes().iter())
+            .enumerate()
+        {
+            assert_eq!(
+                (
+                    dn.kind(),
+                    dn.role(),
+                    dn.flags(),
+                    dn.n(),
+                    dn.ns_id(),
+                    dn.name_hash16()
+                ),
+                (
+                    pn.kind(),
+                    pn.role(),
+                    pn.flags(),
+                    pn.n(),
+                    pn.ns_id(),
+                    pn.name_hash16()
+                ),
+                "node {i} mismatch"
+            );
+            assert_eq!(direct.raw_bytes(dn), projected.raw_bytes(pn));
+        }
+        assert_eq!(dfacts, pfacts);
+    }
+
+    let invalid: &[&[u8]] = &[
+        b"<r a=\"0123456789<bad\"/>",
+        b"<r a=\"0123456789\x01bad\"/>",
+        b"<r><t>0123456789]]>bad</t></r>",
+        b"<r><t>0123456789\x00bad</t></r>",
+        b"<r><t>0123456789\xFF\xFE</t></r>",
+        b"<r><t>plain_text</wrong></r>",
+    ];
+    for &xml in invalid {
+        assert!(
+            parse_xml_to_tape(xml).is_err(),
+            "expected error for {:?}",
+            String::from_utf8_lossy(xml)
+        );
+    }
+}

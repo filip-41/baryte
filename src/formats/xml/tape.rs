@@ -21,7 +21,7 @@ use crate::model::cst::source::SourceEncoding;
 use crate::model::facts::{FactKind, FactSpan, NamespaceId, NamespaceTable, NsBinding, TreeFacts};
 use crate::model::{
     DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape, hash_name16,
-    node_flags as TF, node_ns, pack_element_lo,
+    node_flags as TF, node_ns, pack_element_lo, pack_span_meta,
 };
 
 /// Parses UTF-8 XML 1.0 + Namespaces `src` directly into a document-order Markup [`TreeTape`]
@@ -40,7 +40,7 @@ pub fn parse_xml_to_tape_with_depth(
     src: &[u8],
     max_depth: usize,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>), EE> {
-    let mut sink = TapeSink::new(src);
+    let mut sink = TapeSink::with_capacity(src, src.len() >> 3);
     let regs = sink.init_regs();
     let mut p = DirectXmlParser {
         src,
@@ -48,7 +48,11 @@ pub fn parse_xml_to_tape_with_depth(
         max_depth,
         sink,
         regs,
-        st: ParserState::default(),
+        st: ParserState {
+            frames: Vec::with_capacity(16),
+            attrs: Vec::with_capacity(8),
+            ..ParserState::default()
+        },
     };
     p.parse_document()?;
     finalize_xml_tape(p.sink, p.regs, p.st.facts, p.st.scopes, src.len() as u64)
@@ -131,10 +135,53 @@ impl<'a> DirectXmlParser<'a> {
     }
 
     #[inline(always)]
+    fn emit_attr_pair(
+        &mut self,
+        name: Span,
+        val: Span,
+        af: u8,
+        a_ns: u8,
+        a_h16: u16,
+    ) -> Result<(), EE> {
+        self.emit_meta(
+            name,
+            NK::String,
+            NR::Key,
+            fl_if((af & F_N_ASC) != 0, TF::PURE_ASCII),
+            a_ns,
+            a_h16,
+        )?;
+        let fl = fl_if((af & F_V_ASC) != 0, TF::PURE_ASCII)
+            | fl_if(a_ns == node_ns::HTML, TF::IS_HTML_NS);
+        if (af & F_IN_BUF) != 0 {
+            let vi = self.next_idx()?;
+            let r = self.sink.on_scalar_bytes(
+                self.regs,
+                &self.st.attr_buf[val.0..val.1],
+                NK::Attr,
+                NR::Value,
+                fl,
+            );
+            self.chk(r)?;
+            self.sink.set_node_meta(self.regs, vi, a_ns, a_h16);
+            Ok(())
+        } else {
+            self.emit_meta(val, NK::Attr, NR::Value, fl, a_ns, a_h16)
+        }
+    }
+
+    #[inline(always)]
     fn emit_meta(&mut self, s: Span, k: NK, role: NR, fl: u16, ns: u8, h: u16) -> Result<(), EE> {
-        let i = self.emit_src(s.0, s.1 - s.0, k, role, fl)?;
-        self.sink.set_node_meta(self.regs, i, ns, h);
-        Ok(())
+        let _ = self.next_idx()?;
+        let r = self.sink.on_scalar(
+            self.regs,
+            pack_span_meta(s.0 as u64, ns, h),
+            (s.1 - s.0) as u32,
+            k,
+            role,
+            fl,
+        );
+        self.chk(r)
     }
 
     #[inline]
@@ -262,9 +309,9 @@ impl<'a> DirectXmlParser<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            Some(&b'<') if !self.src[self.pos..].starts_with(b"<!--") => Ok(()),
-            None => Ok(()),
-            _ => self.skip_trailing_slow(),
+            Some(&b' ' | &b'\t' | &b'\r') => self.skip_trailing_slow(),
+            Some(&b'<') if self.src.get(self.pos + 1) == Some(&b'!') => self.skip_trailing_slow(),
+            _ => Ok(()),
         }
     }
 
@@ -367,7 +414,8 @@ impl<'a> DirectXmlParser<'a> {
         // Ultra-fast path: unprefixed zero-attribute start tag (`<title>`, `<owner>`, ...).
         if !tag_col && self.src.get(self.pos) == Some(&b'>') && self.st.ns.is_empty() {
             self.pos += 1;
-            let h16 = hash_name16(&self.src[ns_s..ns_e]);
+            let tag_bytes = &self.src[ns_s..ns_e];
+            let h16 = hash_name16(tag_bytes);
             let elem_idx = self.next_idx()?;
             let r = self.sink.on_open(
                 self.regs,
@@ -384,8 +432,54 @@ impl<'a> DirectXmlParser<'a> {
                 node_ns::NONE,
                 h16,
             )?;
-            self.st.ns.enter_plain();
             let preserve = self.st.frames.last().is_some_and(|f| f.3);
+            // Leaf-element fast path: `<title>plain text</title>` (skip frame/ns push+pop).
+            if let Some(&b0) = self.src.get(self.pos)
+                && !matches!(b0, b'<' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                let t_start = self.pos;
+                let (t_end, t_asc, amp_or_cr, _) = scan_text_end(self.src, t_start)?;
+                let close_name_s = t_end + 2;
+                let close_gt = close_name_s + tag_bytes.len();
+                if !amp_or_cr
+                    && self.src.get(t_end..close_name_s) == Some(b"</")
+                    && self.src.get(close_name_s..close_gt) == Some(tag_bytes)
+                    && self.src.get(close_gt) == Some(&b'>')
+                {
+                    let fl = fl_if(t_asc, TF::PURE_ASCII);
+                    self.emit_src(t_start, t_end - t_start, NK::Text, NR::Value, fl)?;
+                    self.pos = close_gt + 1;
+                    let r = self.sink.on_close(self.regs, self.pos as u64, NK::Element);
+                    self.chk(r)?;
+                    return if preserve {
+                        Ok(())
+                    } else {
+                        self.skip_trailing()
+                    };
+                }
+                self.pos = t_end;
+                self.st.ns.enter_plain();
+                self.st.frames.push((
+                    (ns_s, ns_e),
+                    elem_idx,
+                    self.st.ns_stack.len() as u32,
+                    preserve,
+                ));
+                if !amp_or_cr {
+                    if self.src.get(t_end + 1) != Some(&b'!') {
+                        let fl = fl_if(t_asc, TF::PURE_ASCII);
+                        return self
+                            .emit_src(t_start, t_end - t_start, NK::Text, NR::Value, fl)
+                            .map(|_| ());
+                    }
+                    self.st.text_span = Some((t_start, t_end - t_start, t_asc, false));
+                } else {
+                    self.promote_text();
+                    decode_xml_text_into(&self.src[t_start..t_end], &mut self.st.text_buf)?;
+                }
+                return Ok(());
+            }
+            self.st.ns.enter_plain();
             self.st.frames.push((
                 (ns_s, ns_e),
                 elem_idx,
@@ -405,8 +499,10 @@ impl<'a> DirectXmlParser<'a> {
         loop {
             let ws = self.pos;
             self.skip_ws();
-            if self.src.get(self.pos) == Some(&b'>') || self.src[self.pos..].starts_with(b"/>") {
-                break;
+            match self.src.get(self.pos) {
+                Some(&b'>') => break,
+                Some(&b'/') if self.src.get(self.pos + 1) == Some(&b'>') => break,
+                _ => {}
             }
             let alo = self.pos;
             let (ahi, acol, aasc) = scan_name_end(self.src, alo)?;
@@ -427,7 +523,10 @@ impl<'a> DirectXmlParser<'a> {
             let (vend, vasc, dec) = scan_attr_value_end(self.src, vq, q)?;
             self.pos = vend;
             let an = &self.src[alo..ahi];
-            (any_xmlns, any_col) = (any_xmlns | an.starts_with(b"xmlns"), any_col | acol);
+            if !any_xmlns && an.first() == Some(&b'x') && an.starts_with(b"xmlns") {
+                any_xmlns = true;
+            }
+            any_col |= acol;
             let (val, in_buf, f_asc) = if dec {
                 let lo = self.st.attr_buf.len();
                 decode_xml_into(&self.src[vq + 1..vend - 1], true, &mut self.st.attr_buf)?;
@@ -511,44 +610,32 @@ impl<'a> DirectXmlParser<'a> {
             elem_ns,
             elem_h16,
         )?;
-        for i in 0..self.st.attrs.len() {
-            let (name, val, af) = self.st.attrs[i];
-            let an = &self.src[name.0..name.1];
-            if any_xmlns && an.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(an).is_some() {
-                continue;
+        if !any_xmlns && !any_col {
+            for i in 0..self.st.attrs.len() {
+                let (name, val, af) = self.st.attrs[i];
+                let a_h16 = hash_name16(&self.src[name.0..name.1]);
+                self.emit_attr_pair(name, val, af, node_ns::NONE, a_h16)?;
             }
-            let (a_ns, a_h16) = if (af & F_N_COL) == 0 {
-                (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
-            } else {
-                let (pfx, local) = NamespaceTable::split_qname(an);
-                (
-                    intern_ns_uri(&mut self.st.facts, self.st.ns.resolve_prefix(pfx)),
-                    hash_name16(local),
-                )
-            };
-            self.emit_meta(
-                name,
-                NK::String,
-                NR::Key,
-                fl_if((af & F_N_ASC) != 0, TF::PURE_ASCII),
-                a_ns,
-                a_h16,
-            )?;
-            let fl = fl_if((af & F_V_ASC) != 0, TF::PURE_ASCII)
-                | fl_if(a_ns == node_ns::HTML, TF::IS_HTML_NS);
-            if (af & F_IN_BUF) != 0 {
-                let vi = self.next_idx()?;
-                let r = self.sink.on_scalar_bytes(
-                    self.regs,
-                    &self.st.attr_buf[val.0..val.1],
-                    NK::Attr,
-                    NR::Value,
-                    fl,
-                );
-                self.chk(r)?;
-                self.sink.set_node_meta(self.regs, vi, a_ns, a_h16);
-            } else {
-                self.emit_meta(val, NK::Attr, NR::Value, fl, a_ns, a_h16)?;
+        } else {
+            for i in 0..self.st.attrs.len() {
+                let (name, val, af) = self.st.attrs[i];
+                let an = &self.src[name.0..name.1];
+                if any_xmlns
+                    && an.starts_with(b"xmlns")
+                    && NamespaceTable::xmlns_prefix(an).is_some()
+                {
+                    continue;
+                }
+                let (a_ns, a_h16) = if (af & F_N_COL) == 0 {
+                    (NamespaceId::EMPTY.compact_u8(), hash_name16(an))
+                } else {
+                    let (pfx, local) = NamespaceTable::split_qname(an);
+                    (
+                        intern_ns_uri(&mut self.st.facts, self.st.ns.resolve_prefix(pfx)),
+                        hash_name16(local),
+                    )
+                };
+                self.emit_attr_pair(name, val, af, a_ns, a_h16)?;
             }
         }
 
@@ -631,11 +718,21 @@ impl<'a> DirectXmlParser<'a> {
             let (end, asc, amp_or_cr, ws) = scan_text_end(self.src, start)?;
             self.pos = end;
             let in_char_data = self.st.text_span.is_some() || self.st.text_buf_on;
-            let next_is_cdata = self.src[end..].starts_with(b"<![CDATA[");
-            if !preserve && ws && !in_char_data && !next_is_cdata {
+            if !preserve
+                && ws
+                && !in_char_data
+                && (self.src.get(end + 1) != Some(&b'!')
+                    || !self.src[end..].starts_with(b"<![CDATA["))
+            {
                 return Ok(());
             }
-            if self.st.text_span.is_none() && !self.st.text_buf_on && !amp_or_cr {
+            if !in_char_data && !amp_or_cr {
+                if self.src.get(end + 1) != Some(&b'!') {
+                    let fl = fl_if(asc, TF::PURE_ASCII) | fl_if(ws, TF::IS_WS_ONLY);
+                    return self
+                        .emit_src(start, end - start, NK::Text, NR::Value, fl)
+                        .map(|_| ());
+                }
                 self.st.text_span = Some((start, end - start, asc, ws));
             } else {
                 self.promote_text();

@@ -2694,3 +2694,61 @@ fn parquet_chunk_builder_multi_rg_roundtrip_and_duckdb_oracle() {
         assert_eq!(res.trim(), format!("400,200,{expected_sum},5"));
     }
 }
+
+#[test]
+fn xml_writer_fast_escape_names_and_escaped_keys_parity() {
+    use stury::formats::json;
+    use stury::formats::xml::write::{XmlWriteOptions, XmlWriter};
+    use stury::model::write::{FormatWriter, WriteError, WriteOptions};
+
+    let input = br#"[
+        {"id": 1, "plain": "0123456789abcdef0123456789abcdef", "esc": "0123456789&<>\"'\r\n\t", "uni": "0123456789\u00e9\u65e5", "k\u005fesc": "val\u007f"},
+        {"id": 2, "plain": "short", "esc": "a<b&c>d", "uni": "\u03b1\u03b2", "empty": {}, "nil": null}
+    ]"#;
+    let tape = json::build(input).expect("json build");
+
+    for sort_keys in [false, true] {
+        let mut out = Vec::new();
+        let mut w = XmlWriter::with_options(XmlWriteOptions {
+            base: WriteOptions {
+                sort_keys,
+                ..WriteOptions::default()
+            },
+            ..XmlWriteOptions::default()
+        })
+        .unwrap();
+        w.write_tree(&tape, None, &mut out).expect("write xml");
+        let s = String::from_utf8(out.clone()).expect("utf8");
+        assert!(s.contains("<k_esc>val\x7F</k_esc>"));
+        assert!(s.contains("0123456789&amp;&lt;&gt;\"'&#13;\n\t"));
+        assert!(s.contains("0123456789\u{00E9}\u{65E5}"));
+        assert!(s.contains("<empty/>"));
+        assert!(s.contains("<nil/>"));
+        stury::formats::xml::parse_xml_to_tape(&out).expect("written XML is well-formed");
+    }
+
+    // Single-key root object with escaped JSON key unwraps cleanly.
+    let single = json::build(br#"{"r\u006fot": {"x": 1}}"#).expect("build");
+    let mut single_out = Vec::new();
+    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
+    w.write_tree(&single, None, &mut single_out).unwrap();
+    assert!(String::from_utf8(single_out).unwrap().starts_with("<root>"));
+
+    // Illegal XML 1.0 control character after >=8B ASCII prefix must be rejected.
+    let bad_ctrl = json::build(br#"{"msg": "0123456789\u0001bad"}"#).expect("build");
+    let mut err_out = Vec::new();
+    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
+    assert!(matches!(
+        w.write_tree(&bad_ctrl, None, &mut err_out),
+        Err(WriteError::UnsupportedValue(_))
+    ));
+
+    // Invalid XML tag name containing `:` in non-QName data mode must be rejected.
+    let bad_key = json::build(br#"{"a:b": 1}"#).expect("build");
+    let mut err_out2 = Vec::new();
+    let mut w = XmlWriter::new(WriteOptions::default()).unwrap();
+    assert!(matches!(
+        w.write_tree(&bad_key, None, &mut err_out2),
+        Err(WriteError::UnsupportedValue(_))
+    ));
+}

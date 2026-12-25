@@ -723,13 +723,17 @@ pub(crate) fn scan_name_end(bytes: &[u8], start: usize) -> Result<(usize, bool, 
         && NAME_LUT[b0 as usize] == 1
     {
         let mut i = start + 1;
-        while i < bytes.len() && NAME_LUT[bytes[i] as usize].wrapping_sub(1) < 2 {
+        while i < bytes.len() {
+            let cls = NAME_LUT[bytes[i] as usize];
+            if cls.wrapping_sub(1) >= 2 {
+                if cls == 0 {
+                    return Ok((i, false, true));
+                }
+                return scan_name_end_slow(bytes, i, false, false, true);
+            }
             i += 1;
         }
-        if i >= bytes.len() || NAME_LUT[bytes[i] as usize] == 0 {
-            return Ok((i, false, true));
-        }
-        return scan_name_end_slow(bytes, i, false, false, true);
+        return Ok((i, false, true));
     }
     scan_name_end_slow(bytes, start, true, false, true)
 }
@@ -790,6 +794,34 @@ fn scan_name_end_slow(
     Ok((i, saw_colon, is_ascii))
 }
 
+#[inline(always)]
+const fn swar_xml_attr_stop(w: u64, quote: u8) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let q = w ^ (LO * quote as u64);
+    let lt = w ^ (LO * b'<' as u64);
+    let amp = w ^ (LO * b'&' as u64);
+    (w | w.wrapping_sub(LO * 0x20)
+        | (q.wrapping_sub(LO) & !q)
+        | (lt.wrapping_sub(LO) & !lt)
+        | (amp.wrapping_sub(LO) & !amp))
+        & HI
+}
+
+#[inline(always)]
+const fn swar_xml_text_stop(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let lt = w ^ (LO * b'<' as u64);
+    let amp = w ^ (LO * b'&' as u64);
+    let rb = w ^ (LO * b']' as u64);
+    (w | w.wrapping_sub(LO * 0x20)
+        | (lt.wrapping_sub(LO) & !lt)
+        | (amp.wrapping_sub(LO) & !amp)
+        | (rb.wrapping_sub(LO) & !rb))
+        & HI
+}
+
 /// Scans a quoted attribute value starting at `quote_pos`, returning `(end, is_ascii, needs_decode)`.
 #[inline]
 pub(crate) fn scan_attr_value_end(
@@ -797,7 +829,40 @@ pub(crate) fn scan_attr_value_end(
     quote_pos: usize,
     quote: u8,
 ) -> Result<(usize, bool, bool), EE> {
-    let (mut i, mut is_ascii, mut needs_decode) = (quote_pos + 1, true, false);
+    let mut i = quote_pos + 1;
+    let (chunks, _) = bytes[i..].as_chunks::<8>();
+    for c in chunks {
+        let m = swar_xml_attr_stop(u64::from_le_bytes(*c), quote);
+        if m != 0 {
+            i += (m.trailing_zeros() >> 3) as usize;
+            if bytes[i] == quote {
+                return Ok((i + 1, true, false));
+            }
+            return scan_attr_value_end_slow(bytes, quote_pos, i, quote);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == quote {
+            return Ok((i + 1, true, false));
+        }
+        if !(0x20..0x80).contains(&b) || b == b'<' || b == b'&' {
+            return scan_attr_value_end_slow(bytes, quote_pos, i, quote);
+        }
+        i += 1;
+    }
+    Err(EE::SyntaxError)
+}
+
+#[cold]
+fn scan_attr_value_end_slow(
+    bytes: &[u8],
+    quote_pos: usize,
+    mut i: usize,
+    quote: u8,
+) -> Result<(usize, bool, bool), EE> {
+    let (mut is_ascii, mut needs_decode) = (true, false);
     while i < bytes.len() {
         let b = bytes[i];
         match ATTR_LUT[b as usize] {
@@ -834,7 +899,49 @@ pub(crate) fn scan_attr_value_end(
 /// Scans character data up to `<`, returning `(end, is_ascii, has_amp_or_cr, raw_ws_only)`.
 #[inline]
 pub(crate) fn scan_text_end(bytes: &[u8], start: usize) -> Result<(usize, bool, bool, bool), EE> {
-    let (mut i, mut is_ascii, mut has_amp_or_cr, mut raw_ws_only) = (start, true, false, true);
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'<' {
+        return Ok((i, true, false, true));
+    }
+    if i < bytes.len() && (0x20..0x80).contains(&bytes[i]) && !matches!(bytes[i], b'&' | b']') {
+        let (chunks, _) = bytes[i..].as_chunks::<8>();
+        for c in chunks {
+            let m = swar_xml_text_stop(u64::from_le_bytes(*c));
+            if m != 0 {
+                i += (m.trailing_zeros() >> 3) as usize;
+                if bytes[i] == b'<' {
+                    return Ok((i, true, false, false));
+                }
+                return scan_text_end_slow(bytes, start, i, false);
+            }
+            i += 8;
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'<' {
+                return Ok((i, true, false, false));
+            }
+            if !(0x20..0x80).contains(&b) || b == b'&' || b == b']' {
+                return scan_text_end_slow(bytes, start, i, false);
+            }
+            i += 1;
+        }
+        return Ok((i, true, false, false));
+    }
+    scan_text_end_slow(bytes, start, i, true)
+}
+
+#[cold]
+fn scan_text_end_slow(
+    bytes: &[u8],
+    start: usize,
+    mut i: usize,
+    mut raw_ws_only: bool,
+) -> Result<(usize, bool, bool, bool), EE> {
+    let (mut is_ascii, mut has_amp_or_cr) = (true, false);
     while i < bytes.len() {
         let b = bytes[i];
         match TEXT_LUT[b as usize] {

@@ -73,7 +73,12 @@ fns! {
     pub fn validate_with_options(src: &[u8], opts: &TomlParseOptions) -> Result<(), EE> { parse_dom(src, opts).map(|_| ()) }
     #[inline(always)] const fn pack_span(lo: usize, len: usize) -> u64 { (lo as u64) | ((len as u64) << 32) }
     #[inline(always)] const fn ascii_fl(a: bool) -> u16 { if a { tape_flags::PURE_ASCII } else { 0 } }
-    #[inline(always)] const fn bloom_mask(kh: u64) -> u64 { (1u64 << (kh & 63)) | (1u64 << ((kh >> 6) & 63)) }
+    #[inline(always)] const fn bloom_mask_bytes(bytes: &[u8]) -> u64 {
+        let len = bytes.len();
+        if len == 0 { return 1; }
+        let (b0, b1, bm) = (bytes[0] as usize, bytes[len - 1] as usize, bytes[len >> 1] as usize);
+        (1u64 << ((b0 ^ (len << 2) ^ (bm >> 1)) & 63)) | (1u64 << ((b1.wrapping_mul(31) ^ bm ^ len) & 63))
+    }
     #[inline(always)] const fn slot_hash(p: u32, kh: u64) -> u64 { let h = kh ^ (p as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15); (h ^ (h >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15) }
     #[inline(always)] const fn swar_basic_bad(w: u64) -> u64 { const HI: u64 = 0x8080_8080_8080_8080; const LO: u64 = 0x0101_0101_0101_0101; let (q, bs) = (w ^ (LO * b'"' as u64), w ^ (LO * b'\\' as u64)); (w | w.wrapping_sub(LO * 0x20) | w.wrapping_add(LO) | (q.wrapping_sub(LO) & !q) | (bs.wrapping_sub(LO) & !bs)) & HI }
     #[inline(always)] const fn dom_node(parent: u32, key_lo: u32, key_len: u32, kind: u8, flags: u8) -> DomNode { DomNode { val: 0, key_lo, key_len, parent, first: NIL, last: NIL, next: NIL, kind, flags, count: 0, _pad: 0 } }
@@ -81,7 +86,7 @@ fns! {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
         let (chunks, rem) = bytes.as_chunks::<8>();
-        for &c in chunks { h = (h.rotate_left(5) ^ u64::from_le_bytes(c)).wrapping_mul(K); }
+        for c in chunks { h = (h.rotate_left(5) ^ u64::from_le_bytes(*c)).wrapping_mul(K); }
         for &b in rem { h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K); }
         h ^= h >> 33; h = h.wrapping_mul(0xff51_afd7_ed55_8ccd); h ^ (h >> 33)
     }
@@ -92,7 +97,7 @@ fns! {
     }
     fn parse_dom<'a>(src: &'a [u8], opts: &TomlParseOptions) -> Result<DomArena<'a>, EE> {
         if src.len() > u32::MAX as usize { return Err(EE::Limit(CstLimitError::SourceTooLarge)); }
-        let mut p = DirectTomlParser { src, pos: 0, spec: opts.spec, arena: DomArena::new(src, opts.limits), cur_table: 0, cur_depth: 0, key_path: Vec::with_capacity(4), stack: Vec::with_capacity(8), seal_scratch: Vec::new() };
+        let mut p = DirectTomlParser { src, pos: 0, spec: opts.spec, arena: DomArena::new(src, opts.limits), cur_table: 0, cur_depth: 0, hdr_cache: None, key_path: Vec::with_capacity(4), stack: Vec::with_capacity(8), seal_scratch: Vec::new() };
         p.parse_document()?; Ok(p.arena)
     }
 }
@@ -118,7 +123,7 @@ pub(crate) struct KeyRef {
     len: u32,
     owned: bool,
     ascii: bool,
-    hash: u64,
+    bloom: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -154,7 +159,7 @@ impl<'a> DomArena<'a> {
             let lo = self.str_buf.len();
             if lo.saturating_add(bytes.len()) > u32::MAX as usize { return Err(EE::Limit(CstLimitError::SourceTooLarge)); }
             self.str_buf.extend_from_slice(bytes);
-            Ok(KeyRef { lo: lo as u32, len: bytes.len() as u32, owned: true, ascii: bytes.is_ascii(), hash: hash_key(bytes) })
+            Ok(KeyRef { lo: lo as u32, len: bytes.len() as u32, owned: true, ascii: bytes.is_ascii(), bloom: bloom_mask_bytes(bytes) })
         }
         #[inline] fn insert_index(&mut self, parent: u32, cid: u32, kh: u64) {
             if (self.indexed + 1) * 10 >= self.index.len() * 7 {
@@ -186,23 +191,23 @@ impl<'a> DomArena<'a> {
                 }
             }
         }
-        #[inline] fn find_child(&self, parent: u32, key: KeyRef) -> Option<u32> {
+        #[inline] fn find_child_with_hash(&self, parent: u32, key: KeyRef) -> (Option<u32>, u64) {
             let (p, kb) = (&self.nodes[parent as usize], self.slice(key.lo, key.len, key.owned));
             if p.count <= INDEXED_AFTER {
-                let mask = bloom_mask(key.hash);
-                if (p.val & mask) != mask { return None; }
+                if (p.val & key.bloom) != key.bloom { return (None, 0); }
                 let mut c = p.first;
-                while c != NIL { if self.key_bytes(c) == kb { return Some(c); } c = self.nodes[c as usize].next; }
-                return None;
+                while c != NIL { if self.key_bytes(c) == kb { return (Some(c), 0); } c = self.nodes[c as usize].next; }
+                return (None, 0);
             }
-            let sh = slot_hash(parent, key.hash);
+            let kh = hash_key(kb);
+            let sh = slot_hash(parent, kh);
             let (hi, mask, mut i) = (sh & 0xFFFF_FFFF_0000_0000, self.index.len() - 1, (sh as usize) & (self.index.len() - 1));
             loop {
                 let slot = self.index[i];
-                if slot == 0 { return None; }
+                if slot == 0 { return (None, kh); }
                 if (slot & 0xFFFF_FFFF_0000_0000) == hi {
                     let cid = (slot as u32) - 1;
-                    if self.nodes[cid as usize].parent == parent && self.key_bytes(cid) == kb { return Some(cid); }
+                    if self.nodes[cid as usize].parent == parent && self.key_bytes(cid) == kb { return (Some(cid), kh); }
                 }
                 i = (i + 1) & mask;
             }
@@ -213,13 +218,15 @@ impl<'a> DomArena<'a> {
             self.check_depth(depth)?;
             let mut cur = table;
             for &seg in parents {
-                cur = match self.find_child(cur, seg) {
+                let (found, kh) = self.find_child_with_hash(cur, seg);
+                cur = match found {
                     Some(cid) => { let n = self.nodes[cid as usize]; if n.kind != K_TABLE || (n.flags & MODE_MASK) != MODE_DOTTED { return Err(EE::SyntaxError); } cid }
-                    None => self.alloc_node(cur, Some(seg), K_TABLE, MODE_DOTTED)?,
+                    None => self.alloc_node_hashed(cur, Some(seg), kh, K_TABLE, MODE_DOTTED)?,
                 };
             }
-            if self.find_child(cur, leaf).is_some() { return Err(EE::SyntaxError); }
-            Ok((self.alloc_node(cur, Some(leaf), K_FALSE, 0)?, depth))
+            let (found, kh) = self.find_child_with_hash(cur, leaf);
+            if found.is_some() { return Err(EE::SyntaxError); }
+            Ok((self.alloc_node_hashed(cur, Some(leaf), kh, K_FALSE, 0)?, depth))
         }
     }
 
@@ -228,6 +235,18 @@ impl<'a> DomArena<'a> {
         &mut self,
         parent: u32,
         key: Option<KeyRef>,
+        kind: u8,
+        flags: u8,
+    ) -> Result<u32, EE> {
+        self.alloc_node_hashed(parent, key, 0, kind, flags)
+    }
+
+    #[inline]
+    fn alloc_node_hashed(
+        &mut self,
+        parent: u32,
+        key: Option<KeyRef>,
+        known_hash: u64,
         kind: u8,
         flags: u8,
     ) -> Result<u32, EE> {
@@ -245,18 +264,20 @@ impl<'a> DomArena<'a> {
         let id = id as u32;
         self.nodes
             .push(dom_node(parent, klo, klen, kind, flags | kf));
-        let prev = self.nodes[parent as usize].last;
+        let p = &mut self.nodes[parent as usize];
+        let prev = p.last;
+        p.last = id;
+        let cnt = p.count;
         if prev == NIL {
-            self.nodes[parent as usize].first = id;
+            p.first = id;
         } else {
             self.nodes[prev as usize].next = id;
         }
-        self.nodes[parent as usize].last = id;
         if let Some(k) = key {
-            let cnt = self.nodes[parent as usize].count;
             if cnt < INDEXED_AFTER {
-                self.nodes[parent as usize].count = cnt + 1;
-                self.nodes[parent as usize].val |= bloom_mask(k.hash);
+                let p = &mut self.nodes[parent as usize];
+                p.count = cnt + 1;
+                p.val |= k.bloom;
             } else if cnt == INDEXED_AFTER {
                 self.nodes[parent as usize].count = INDEXED_AFTER + 1;
                 let mut c = self.nodes[parent as usize].first;
@@ -266,35 +287,22 @@ impl<'a> DomArena<'a> {
                     c = self.nodes[c as usize].next;
                 }
             } else {
-                self.insert_index(parent, id, k.hash);
+                let kh = if known_hash != 0 {
+                    known_hash
+                } else {
+                    hash_key(self.key_bytes(id))
+                };
+                self.insert_index(parent, id, kh);
             }
         }
         Ok(id)
     }
 
-    pub(crate) fn open_header(&mut self, path: &[KeyRef], is_arr: bool) -> Result<u32, EE> {
-        let (&last, parents) = path.split_last().ok_or(EE::SyntaxError)?;
-        self.check_depth(path.len())?;
-        let mut cur = 0u32;
-        for &seg in parents {
-            cur = match self.find_child(cur, seg) {
-                Some(cid) => match self.nodes[cid as usize] {
-                    n if n.kind == K_TABLE && (n.flags & MODE_MASK) != MODE_SEALED => cid,
-                    n if n.kind == K_AOT && n.last != NIL => n.last,
-                    _ => return Err(EE::SyntaxError),
-                },
-                None => self.alloc_node(cur, Some(seg), K_TABLE, MODE_IMPLICIT)?,
-            };
-        }
-        if is_arr {
-            let aot = match self.find_child(cur, last) {
-                Some(cid) if self.nodes[cid as usize].kind == K_AOT => cid,
-                Some(_) => return Err(EE::SyntaxError),
-                None => self.alloc_node(cur, Some(last), K_AOT, 0)?,
-            };
-            return self.alloc_node(aot, None, K_TABLE, MODE_HEADER);
-        }
-        if let Some(cid) = self.find_child(cur, last) {
+    #[inline]
+    fn open_table_child(&mut self, parent: u32, leaf: KeyRef, depth: usize) -> Result<u32, EE> {
+        self.check_depth(depth)?;
+        let (found, kh) = self.find_child_with_hash(parent, leaf);
+        if let Some(cid) = found {
             let n = &mut self.nodes[cid as usize];
             if n.kind != K_TABLE || (n.flags & MODE_MASK) != MODE_IMPLICIT {
                 return Err(EE::SyntaxError);
@@ -302,7 +310,46 @@ impl<'a> DomArena<'a> {
             n.flags = (n.flags & !MODE_MASK) | MODE_HEADER;
             return Ok(cid);
         }
-        self.alloc_node(cur, Some(last), K_TABLE, MODE_HEADER)
+        self.alloc_node_hashed(parent, Some(leaf), kh, K_TABLE, MODE_HEADER)
+    }
+
+    fn open_header_with_parent(
+        &mut self,
+        path: &[KeyRef],
+        is_arr: bool,
+    ) -> Result<(u32, Option<u32>), EE> {
+        let (&last, parents) = path.split_last().ok_or(EE::SyntaxError)?;
+        self.check_depth(path.len())?;
+        let (mut cur, mut all_tables) = (0u32, true);
+        for &seg in parents {
+            let (found, kh) = self.find_child_with_hash(cur, seg);
+            cur = match found {
+                Some(cid) => match self.nodes[cid as usize] {
+                    n if n.kind == K_TABLE && (n.flags & MODE_MASK) != MODE_SEALED => cid,
+                    n if n.kind == K_AOT && n.last != NIL => {
+                        all_tables = false;
+                        n.last
+                    }
+                    _ => return Err(EE::SyntaxError),
+                },
+                None => self.alloc_node_hashed(cur, Some(seg), kh, K_TABLE, MODE_IMPLICIT)?,
+            };
+        }
+        if is_arr {
+            let (found, kh) = self.find_child_with_hash(cur, last);
+            let aot = match found {
+                Some(cid) if self.nodes[cid as usize].kind == K_AOT => cid,
+                Some(_) => return Err(EE::SyntaxError),
+                None => self.alloc_node_hashed(cur, Some(last), kh, K_AOT, 0)?,
+            };
+            return Ok((self.alloc_node(aot, None, K_TABLE, MODE_HEADER)?, None));
+        }
+        let cache_parent = (all_tables && !parents.is_empty()).then_some(cur);
+        Ok((self.open_table_child(cur, last, path.len())?, cache_parent))
+    }
+
+    pub(crate) fn open_header(&mut self, path: &[KeyRef], is_arr: bool) -> Result<u32, EE> {
+        self.open_header_with_parent(path, is_arr).map(|(id, _)| id)
     }
 }
 
@@ -313,6 +360,7 @@ struct DirectTomlParser<'a> {
     arena: DomArena<'a>,
     cur_table: u32,
     cur_depth: usize,
+    hdr_cache: Option<(usize, usize, usize, u32)>,
     key_path: Vec<KeyRef>,
     stack: Vec<ValFrame>,
     seal_scratch: Vec<u32>,
@@ -358,10 +406,11 @@ impl<'a> DirectTomlParser<'a> {
             if self.src.get(self.pos) == Some(&b'#') { self.skip_comment()?; }
             (self.pos >= self.src.len() || self.eat_eol()?).then_some(()).ok_or(EE::SyntaxError)
         }
-        fn scan_rest_key_path(&mut self, first: KeyRef) -> Result<(), EE> {
+        fn scan_rest_key_path(&mut self, first: KeyRef) -> Result<usize, EE> {
             self.key_path.clear(); self.key_path.push(first); self.skip_hws();
-            while self.src.get(self.pos) == Some(&b'.') { self.pos += 1; self.skip_hws(); let k = self.scan_key_seg()?; self.key_path.push(k); self.skip_hws(); }
-            Ok(())
+            let mut last_dot_end = 0usize;
+            while self.src.get(self.pos) == Some(&b'.') { self.pos += 1; self.skip_hws(); last_dot_end = self.pos; let k = self.scan_key_seg()?; self.key_path.push(k); self.skip_hws(); }
+            Ok(last_dot_end)
         }
         #[cold] fn decode_to_buf(&mut self, start: usize, end: usize) -> Result<(u8, u64, u8), EE> {
             let dec = decode_toml_string(&self.src[start..end], self.spec)?;
@@ -411,14 +460,14 @@ impl<'a> DirectTomlParser<'a> {
                 let mut i = start + 1;
                 while i < s.len() && (BYTE_CLS[s[i] as usize] & C_BARE) != 0 { i += 1; }
                 self.pos = i;
-                return Ok(KeyRef { lo: start as u32, len: (i - start) as u32, owned: false, ascii: true, hash: hash_key(&s[start..i]) });
+                return Ok(KeyRef { lo: start as u32, len: (i - start) as u32, owned: false, ascii: true, bloom: bloom_mask_bytes(&s[start..i]) });
             }
             if b == b'"' || b == b'\'' {
                 let lit = b == b'\'';
                 if s.get(start..start + 3) == Some(if lit { b"'''" } else { b"\"\"\"" }) { return Err(EE::SyntaxError); }
                 let (kind, val, fl) = self.scan_single_line_string(start, lit)?;
                 let (lo, len, owned) = (val as u32, (val >> 32) as u32, kind == K_STR_OWN);
-                return Ok(KeyRef { lo, len, owned, ascii: (fl & F_VAL_ASCII) != 0, hash: hash_key(self.arena.slice(lo, len, owned)) });
+                return Ok(KeyRef { lo, len, owned, ascii: (fl & F_VAL_ASCII) != 0, bloom: bloom_mask_bytes(self.arena.slice(lo, len, owned)) });
             }
             Err(EE::SyntaxError)
         }
@@ -429,10 +478,11 @@ impl<'a> DirectTomlParser<'a> {
                 self.pos += 1; self.skip_hws();
                 let depth = base_d + 1;
                 self.arena.check_depth(depth)?;
-                if self.arena.find_child(table, first).is_some() { return Err(EE::SyntaxError); }
-                return Ok((self.arena.alloc_node(table, Some(first), K_FALSE, 0)?, depth));
+                let (found, kh) = self.arena.find_child_with_hash(table, first);
+                if found.is_some() { return Err(EE::SyntaxError); }
+                return Ok((self.arena.alloc_node_hashed(table, Some(first), kh, K_FALSE, 0)?, depth));
             }
-            self.scan_rest_key_path(first)?;
+            let _ = self.scan_rest_key_path(first)?;
             if self.src.get(self.pos) != Some(&b'=') { return Err(EE::SyntaxError); }
             self.pos += 1; self.skip_hws();
             self.arena.resolve_dotted(table, &self.key_path, base_d)
@@ -440,16 +490,22 @@ impl<'a> DirectTomlParser<'a> {
         #[inline] fn scan_single_line_string(&mut self, start: usize, lit: bool) -> Result<(u8, u64, u8), EE> {
             let (s, cs, q, mask) = (self.src, start + 1, if lit { b'\'' } else { b'"' }, if lit { C_LIT } else { C_BASIC });
             let mut i = cs;
-            if !lit {
-                for &c in s[cs..].as_chunks::<8>().0 {
-                    let bad = swar_basic_bad(u64::from_le_bytes(c));
-                    if bad != 0 {
-                        i += (bad.trailing_zeros() >> 3) as usize;
-                        if s[i] == b'"' { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }
-                        break;
-                    }
-                    i += 8;
+            if !lit && let Some(head) = s.get(cs..cs + 16) {
+                let bad0 = swar_basic_bad(u64::from_le_bytes(head[..8].try_into().unwrap()));
+                if bad0 != 0 {
+                    i = cs + (bad0.trailing_zeros() >> 3) as usize;
+                    if s[i] == b'"' { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }
+                    return self.scan_single_line_slow(start, cs, i, false, b'"', C_BASIC);
                 }
+                let bad1 = swar_basic_bad(u64::from_le_bytes(head[8..16].try_into().unwrap()));
+                if bad1 != 0 {
+                    i = cs + 8 + (bad1.trailing_zeros() >> 3) as usize;
+                    if s[i] == b'"' { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }
+                    return self.scan_single_line_slow(start, cs, i, false, b'"', C_BASIC);
+                }
+                i = cs + 16 + crate::kern::write::find_json_escape_ascii(&s[cs + 16..], b'"');
+                if i < s.len() && s[i] == b'"' { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }
+                return self.scan_single_line_slow(start, cs, i, false, b'"', C_BASIC);
             }
             while i < s.len() && (BYTE_CLS[s[i] as usize] & mask) != 0 { i += 1; }
             if i < s.len() && s[i] == q { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }
@@ -470,17 +526,60 @@ impl<'a> DirectTomlParser<'a> {
             if self.src[self.pos] == b'[' {
                 let is_arr = self.src.get(self.pos + 1) == Some(&b'[');
                 self.pos += 1 + usize::from(is_arr);
+                let hdr_start = self.pos;
+                if !is_arr
+                    && let Some((plo, plen, pdepth, pid)) = self.hdr_cache
+                    && self.src.get(hdr_start..hdr_start + plen) == Some(&self.src[plo..plo + plen])
+                {
+                    let seg_start = hdr_start + plen;
+                    if let Some(&b0) = self.src.get(seg_start)
+                        && (BYTE_CLS[b0 as usize] & C_BARE) != 0
+                    {
+                        let mut seg_end = seg_start + 1;
+                        while seg_end < self.src.len()
+                            && (BYTE_CLS[self.src[seg_end] as usize] & C_BARE) != 0
+                        {
+                            seg_end += 1;
+                        }
+                        if self.src.get(seg_end) == Some(&b']') {
+                            self.pos = seg_end + 1;
+                            self.expect_eol()?;
+                            let leaf = KeyRef {
+                                lo: seg_start as u32,
+                                len: (seg_end - seg_start) as u32,
+                                owned: false,
+                                ascii: true,
+                                bloom: bloom_mask_bytes(&self.src[seg_start..seg_end]),
+                            };
+                            self.cur_table = self.arena.open_table_child(pid, leaf, pdepth + 1)?;
+                            self.cur_depth = pdepth + 1;
+                            continue;
+                        }
+                    }
+                }
                 self.skip_hws();
                 let first = self.scan_key_seg()?;
-                self.scan_rest_key_path(first)?;
+                let last_dot_end = self.scan_rest_key_path(first)?;
                 let want: &[u8] = if is_arr { b"]]" } else { b"]" };
                 if self.src.get(self.pos..self.pos + want.len()) != Some(want) {
                     return Err(EE::SyntaxError);
                 }
                 self.pos += want.len();
                 self.expect_eol()?;
-                self.cur_table = self.arena.open_header(&self.key_path, is_arr)?;
+                let (tbl, cache_parent) =
+                    self.arena.open_header_with_parent(&self.key_path, is_arr)?;
+                self.cur_table = tbl;
                 self.cur_depth = self.key_path.len();
+                if let Some(pid) = cache_parent
+                    && last_dot_end > hdr_start
+                {
+                    self.hdr_cache = Some((
+                        hdr_start,
+                        last_dot_end - hdr_start,
+                        self.key_path.len() - 1,
+                        pid,
+                    ));
+                }
             } else {
                 let (slot, depth) = self.parse_entry_head(self.cur_table, self.cur_depth)?;
                 let b = *self.src.get(self.pos).ok_or(EE::SyntaxError)?;
@@ -657,23 +756,19 @@ fn emit_tape<'a>(src: &'a [u8], arena: &DomArena<'a>) -> Result<TreeTape<'a>, EE
         }};
     }
     step!(sink.on_open(r, 0, NK::Object, NR::Value));
-    let mut st: Vec<(u32, u32)> = Vec::with_capacity(16);
-    st.push((0, nodes[0].first));
-    while let Some(&mut (cid, ref mut next)) = st.last_mut() {
+    let mut st: Vec<(bool, u32)> = Vec::with_capacity(16);
+    st.push((true, nodes[0].first));
+    while let Some(&mut (is_tbl, ref mut next)) = st.last_mut() {
         let cur = *next;
         if cur == NIL {
-            let nk = if nodes[cid as usize].kind == K_TABLE {
-                NK::Object
-            } else {
-                NK::Array
-            };
+            let nk = if is_tbl { NK::Object } else { NK::Array };
             st.pop();
             step!(sink.on_close(r, 0, nk));
             continue;
         }
-        let n = nodes[cur as usize];
+        let n = &nodes[cur as usize];
         *next = n.next;
-        if nodes[cid as usize].kind == K_TABLE {
+        if is_tbl {
             let (kf, lo, len) = (ascii_fl((n.flags & F_KEY_ASCII) != 0), n.key_lo, n.key_len);
             if (n.flags & F_KEY_OWNED) == 0 {
                 step!(sink.on_scalar(r, u64::from(lo), len, NK::String, NR::Key, kf));
@@ -686,11 +781,11 @@ fn emit_tape<'a>(src: &'a [u8], arena: &DomArena<'a>) -> Result<TreeTape<'a>, EE
         match n.kind {
             K_TABLE => {
                 step!(sink.on_open(r, 0, NK::Object, NR::Value));
-                st.push((cur, n.first));
+                st.push((true, n.first));
             }
             K_ARRAY | K_AOT => {
                 step!(sink.on_open(r, 0, NK::Array, NR::Value));
-                st.push((cur, n.first));
+                st.push((false, n.first));
             }
             K_TRUE => step!(sink.on_scalar(r, 0, 0, NK::True, NR::Value, 0)),
             K_FALSE => step!(sink.on_scalar(r, 0, 0, NK::False, NR::Value, 0)),

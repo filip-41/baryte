@@ -28,9 +28,66 @@ use crate::model::columnar::{
 #[cfg(feature = "__columnar")]
 use crate::model::write::{FormatBatchWriter, write_i128_bytes, write_timestamp64_bytes};
 
-const FLUSH_THRESHOLD: usize = 16 * 1024;
+const FLUSH_THRESHOLD: usize = 64 * 1024;
 const MAX_XML_WRITE_DEPTH: usize = 512;
 const EMPTY_LIST_ERR: &str = "empty list cannot be represented in XML";
+
+const NL_SPACES: [u8; 65] = {
+    let mut b = [b' '; 65];
+    b[0] = b'\n';
+    b
+};
+const NL_TABS: [u8; 65] = {
+    let mut b = [b'\t'; 65];
+    b[0] = b'\n';
+    b
+};
+
+/// ASCII XML name classes: `1` start (`A-Za-z_`), `2` cont (`0-9-.`), `0` invalid/colon/non-ASCII.
+const XML_NAME_LUT: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0usize);
+    while i < 256 {
+        t[i] = match i as u8 {
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => 1,
+            b'0'..=b'9' | b'-' | b'.' => 2,
+            _ => 0,
+        };
+        i += 1;
+    }
+    t
+};
+
+/// XML escape classes: `0` plain in text+attr, `1` plain in text / escaped in attr (`"\n\t`),
+/// `2` always escaped (`&<>\r`), `3` illegal ASCII control or non-ASCII (`>= 0x80`).
+const XML_ESC_LUT: [u8; 256] = {
+    let (mut t, mut i) = ([3u8; 256], 0usize);
+    while i < 256 {
+        t[i] = match i as u8 {
+            b'&' | b'<' | b'>' | b'\r' => 2,
+            b'"' | b'\n' | b'\t' => 1,
+            0x20..=0x7F => 0,
+            _ => 3,
+        };
+        i += 1;
+    }
+    t
+};
+
+#[inline(always)]
+const fn swar_xml_esc_stop(w: u64) -> u64 {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let amp = w ^ (LO * b'&' as u64);
+    let lt = w ^ (LO * b'<' as u64);
+    let gt = w ^ (LO * b'>' as u64);
+    let qt = w ^ (LO * b'"' as u64);
+    (w | w.wrapping_sub(LO * 0x20)
+        | (amp.wrapping_sub(LO) & !amp)
+        | (lt.wrapping_sub(LO) & !lt)
+        | (gt.wrapping_sub(LO) & !gt)
+        | (qt.wrapping_sub(LO) & !qt))
+        & HI
+}
 
 /// Extended options for [`XmlWriter`] and [`XmlBatchWriter`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,7 +124,25 @@ fn validate_xml_opts(opts: &XmlWriteOptions) -> Result<(), WriteError> {
     Ok(())
 }
 
-fn check_xml_name(name: &[u8], qname: bool) -> Result<&str, WriteError> {
+#[inline]
+fn check_xml_name(name: &[u8], qname: bool) -> Result<(), WriteError> {
+    if let Some(&b0) = name.first()
+        && XML_NAME_LUT[b0 as usize] == 1
+    {
+        let mut i = 1;
+        while i < name.len() {
+            if XML_NAME_LUT[name[i] as usize] == 0 {
+                return check_xml_name_slow(name, qname);
+            }
+            i += 1;
+        }
+        return Ok(());
+    }
+    check_xml_name_slow(name, qname)
+}
+
+#[cold]
+fn check_xml_name_slow(name: &[u8], qname: bool) -> Result<(), WriteError> {
     let s = core::str::from_utf8(name)
         .map_err(|_| WriteError::UnsupportedValue("XML name is not valid UTF-8"))?;
     let ok = if qname {
@@ -75,7 +150,7 @@ fn check_xml_name(name: &[u8], qname: bool) -> Result<&str, WriteError> {
     } else {
         is_valid_ncname(s)
     };
-    ok.then_some(s)
+    ok.then_some(())
         .ok_or(WriteError::UnsupportedValue("invalid XML name"))
 }
 
@@ -119,35 +194,65 @@ impl<'a> XmlSink<'a> {
         self.push_buf_fn(|b| b.extend_from_slice(s))
     }
 
-    fn push_indent(&mut self, depth: usize) -> Result<(), WriteError> {
+    #[inline]
+    fn push_indent_noflush(&mut self, depth: usize) {
         if self.compact {
-            return Ok(());
+            return;
         }
-        let (n, ch) = if self.tab {
-            (depth, b'\t')
+        let n = if self.tab {
+            depth
         } else {
-            (depth.saturating_mul(usize::from(self.indent)), b' ')
+            depth.saturating_mul(usize::from(self.indent))
         };
-        self.push_buf_fn(|b| {
-            b.push(b'\n');
-            b.resize(b.len() + n, ch);
-        })
+        if n < 65 {
+            let src = if self.tab { &NL_TABS } else { &NL_SPACES };
+            self.buf.extend_from_slice(&src[..=n]);
+        } else {
+            self.buf.push(b'\n');
+            let ch = if self.tab { b'\t' } else { b' ' };
+            self.buf.resize(self.buf.len() + n, ch);
+        }
     }
 
+    #[inline]
+    fn push_indent(&mut self, depth: usize) -> Result<(), WriteError> {
+        self.push_indent_noflush(depth);
+        if self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
     fn push_tag(&mut self, pfx: &[u8], tag: &[u8], sfx: &[u8]) -> Result<(), WriteError> {
-        self.push_bytes(pfx)?;
-        self.push_bytes(tag)?;
-        self.push_bytes(sfx)
+        self.buf.reserve(pfx.len() + tag.len() + sfx.len());
+        self.buf.extend_from_slice(pfx);
+        self.buf.extend_from_slice(tag);
+        self.buf.extend_from_slice(sfx);
+        if self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
     }
 
+    #[inline]
     fn emit_wrapped(
         &mut self,
         tag: &[u8],
         body: impl FnOnce(&mut Self) -> Result<(), WriteError>,
     ) -> Result<(), WriteError> {
-        self.push_tag(b"<", tag, b">")?;
+        self.buf.reserve(tag.len() * 2 + 5);
+        self.buf.push(b'<');
+        self.buf.extend_from_slice(tag);
+        self.buf.push(b'>');
         body(self)?;
-        self.push_tag(b"</", tag, b">")
+        self.buf.extend_from_slice(b"</");
+        self.buf.extend_from_slice(tag);
+        self.buf.push(b'>');
+        if self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
     }
 
     fn push_buf_fn(&mut self, f: impl FnOnce(&mut Vec<u8>)) -> Result<(), WriteError> {
@@ -178,30 +283,93 @@ impl<'a> XmlSink<'a> {
         self.push_bytes(b64.as_bytes())
     }
 
+    #[inline]
+    fn push_escaped_noflush(&mut self, raw: &[u8], is_attr: bool) -> Result<(), WriteError> {
+        let max_plain = u8::from(!is_attr);
+        let (chunks, _) = raw.as_chunks::<8>();
+        let mut i = 0;
+        for c in chunks {
+            let m = swar_xml_esc_stop(u64::from_le_bytes(*c));
+            if m != 0 {
+                i += (m.trailing_zeros() >> 3) as usize;
+                break;
+            }
+            i += 8;
+        }
+        while i < raw.len() && XML_ESC_LUT[raw[i] as usize] <= max_plain {
+            i += 1;
+        }
+        if i == raw.len() {
+            if is_attr {
+                self.buf.reserve(raw.len() + 2);
+                self.buf.push(b'"');
+                self.buf.extend_from_slice(raw);
+                self.buf.push(b'"');
+            } else {
+                self.buf.extend_from_slice(raw);
+            }
+            return Ok(());
+        }
+        self.push_escaped_slow(raw, i, is_attr)
+    }
+
+    #[inline]
     fn push_escaped(&mut self, raw: &[u8], is_attr: bool) -> Result<(), WriteError> {
-        let s = Self::check_xml_str(raw, "XML string is not valid UTF-8")?;
-        self.push_buf_fn(|buf| {
-            if is_attr {
-                buf.push(b'"');
+        self.push_escaped_noflush(raw, is_attr)?;
+        if self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn push_escaped_slow(
+        &mut self,
+        raw: &[u8],
+        first_special: usize,
+        is_attr: bool,
+    ) -> Result<(), WriteError> {
+        let _ = Self::check_xml_str(&raw[first_special..], "XML string is not valid UTF-8")?;
+        let max_plain = u8::from(!is_attr);
+        self.buf.reserve(raw.len() + 16);
+        if is_attr {
+            self.buf.push(b'"');
+        }
+        self.buf.extend_from_slice(&raw[..first_special]);
+        let (mut seg, mut i) = (first_special, first_special);
+        while i < raw.len() {
+            let b = raw[i];
+            if XML_ESC_LUT[b as usize] <= max_plain || b >= 0x80 {
+                i += 1;
+                continue;
             }
-            let mut cbuf = [0u8; 4];
-            for ch in s.chars() {
-                let esc: Option<&[u8]> = match ch {
-                    '&' => Some(b"&amp;"),
-                    '<' => Some(b"&lt;"),
-                    '>' => Some(b"&gt;"),
-                    '\r' => Some(b"&#13;"),
-                    '"' if is_attr => Some(b"&quot;"),
-                    '\n' if is_attr => Some(b"&#10;"),
-                    '\t' if is_attr => Some(b"&#9;"),
-                    _ => None,
-                };
-                buf.extend_from_slice(esc.unwrap_or_else(|| ch.encode_utf8(&mut cbuf).as_bytes()));
+            if i > seg {
+                self.buf.extend_from_slice(&raw[seg..i]);
             }
-            if is_attr {
-                buf.push(b'"');
-            }
-        })
+            let esc: &[u8] = match b {
+                b'&' => b"&amp;",
+                b'<' => b"&lt;",
+                b'>' => b"&gt;",
+                b'\r' => b"&#13;",
+                b'"' => b"&quot;",
+                b'\n' => b"&#10;",
+                b'\t' => b"&#9;",
+                _ => unreachable!("validated by check_xml_str"),
+            };
+            self.buf.extend_from_slice(esc);
+            i += 1;
+            seg = i;
+        }
+        if seg < raw.len() {
+            self.buf.extend_from_slice(&raw[seg..]);
+        }
+        if is_attr {
+            self.buf.push(b'"');
+        }
+        if self.buf.len() >= FLUSH_THRESHOLD {
+            self.flush_buf()?;
+        }
+        Ok(())
     }
 
     fn check_xml_str<'b>(raw: &'b [u8], msg: &'static str) -> Result<&'b str, WriteError> {
@@ -431,7 +599,7 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
             }
             self.sink.push_bytes(b" xmlns=")?;
         } else if let Some(p) = pfx {
-            let _ = check_xml_name(p, false)?;
+            check_xml_name(p, false)?;
             if p == b"xmlns" || uri.is_empty() || !seen_pfx.insert(p) {
                 return Err(WriteError::UnsupportedValue(
                     "invalid XML namespace declaration",
@@ -583,6 +751,36 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
         Ok(())
     }
 
+    #[inline]
+    fn emit_element_attr(
+        &mut self,
+        elem_idx: u32,
+        k_idx: usize,
+        v_idx: usize,
+        seen_attrs: &mut SmallSeen<'a>,
+        elem_preserve: &mut bool,
+    ) -> Result<(), WriteError> {
+        let nodes = self.tape.nodes();
+        let an = self.tape.raw_bytes(nodes[k_idx]).unwrap_or(&[]);
+        check_xml_name(an, true)?;
+        if an == b"xmlns" || an.starts_with(b"xmlns:") || !seen_attrs.insert(an) {
+            return Err(WriteError::UnsupportedValue(
+                "invalid or duplicate XML attribute",
+            ));
+        }
+        self.check_qname_prefix(elem_idx, an)?;
+        let av = self.tape.raw_bytes(nodes[v_idx]).unwrap_or(&[]);
+        if an == b"xml:space" {
+            match av {
+                b"preserve" => *elem_preserve = true,
+                b"default" => *elem_preserve = false,
+                _ => {}
+            }
+        }
+        self.sink.push_tag(b" ", an, b"=")?;
+        self.sink.push_escaped(av, true)
+    }
+
     fn emit_element(
         &mut self,
         idx: usize,
@@ -600,7 +798,7 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
             .get(idx + 1)
             .and_then(|n| self.tape.raw_bytes(*n))
             .ok_or(WriteError::UnsupportedValue("XML element missing tag name"))?;
-        let _ = check_xml_name(tag, true)?;
+        check_xml_name(tag, true)?;
         if tag.starts_with(b"xmlns:") {
             return Err(WriteError::UnsupportedValue("illegal xmlns element prefix"));
         }
@@ -608,41 +806,45 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
         self.sink.push_tag(b"<", tag, b"")?;
         self.emit_ns_decls(idx as u32)?;
 
-        let (mut cur, mut attrs) = (idx + 2, Vec::new());
-        while cur + 1 < end
-            && nodes[cur].role() == Some(NodeRole::Key)
-            && nodes[cur + 1].kind() == Some(NodeKind::Attr)
-        {
-            attrs.push((cur, cur + 1));
-            cur += 2;
-        }
-        if self.sink.sort_keys {
+        let mut cur = idx + 2;
+        let (mut elem_preserve, mut seen_attrs) = (preserve_space, SmallSeen::new());
+        if !self.sink.sort_keys {
+            while cur + 1 < end
+                && nodes[cur].role() == Some(NodeRole::Key)
+                && nodes[cur + 1].kind() == Some(NodeKind::Attr)
+            {
+                self.emit_element_attr(
+                    idx as u32,
+                    cur,
+                    cur + 1,
+                    &mut seen_attrs,
+                    &mut elem_preserve,
+                )?;
+                cur += 2;
+            }
+        } else {
+            let mut attrs = Vec::new();
+            while cur + 1 < end
+                && nodes[cur].role() == Some(NodeRole::Key)
+                && nodes[cur + 1].kind() == Some(NodeKind::Attr)
+            {
+                attrs.push((cur, cur + 1));
+                cur += 2;
+            }
             attrs.sort_by(|&(ka, _), &(kb, _)| {
                 self.tape
                     .raw_bytes(nodes[ka])
                     .cmp(&self.tape.raw_bytes(nodes[kb]))
             });
-        }
-        let (mut elem_preserve, mut seen_attrs) = (preserve_space, SmallSeen::new());
-        for (k_idx, v_idx) in attrs {
-            let an = self.tape.raw_bytes(nodes[k_idx]).unwrap_or(&[]);
-            let _ = check_xml_name(an, true)?;
-            if an == b"xmlns" || an.starts_with(b"xmlns:") || !seen_attrs.insert(an) {
-                return Err(WriteError::UnsupportedValue(
-                    "invalid or duplicate XML attribute",
-                ));
+            for (k_idx, v_idx) in attrs {
+                self.emit_element_attr(
+                    idx as u32,
+                    k_idx,
+                    v_idx,
+                    &mut seen_attrs,
+                    &mut elem_preserve,
+                )?;
             }
-            self.check_qname_prefix(idx as u32, an)?;
-            let av = self.tape.raw_bytes(nodes[v_idx]).unwrap_or(&[]);
-            if an == b"xml:space" {
-                match av {
-                    b"preserve" => elem_preserve = true,
-                    b"default" => elem_preserve = false,
-                    _ => {}
-                }
-            }
-            self.sink.push_tag(b" ", an, b"=")?;
-            self.sink.push_escaped(av, true)?;
         }
 
         let mut nodes_cur = cur;
@@ -705,20 +907,56 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
             return self.sink.push_tag(b"<", root_tag.as_bytes(), b"/>");
         };
         if root.kind() == Some(NodeKind::Object) {
-            let pairs = collect_obj_pairs(self.tape, 0, (root.n() as usize).min(nodes.len()));
-            if pairs.len() == 1 {
-                let (ki, vi) = pairs[0];
-                let key = decode_tape_str(self.tape, nodes[ki], &mut self.scratch).to_vec();
-                if check_xml_name(&key, false).is_ok() && nodes[vi].kind() != Some(NodeKind::Array)
-                {
-                    return self.emit_named_data(&key, vi, 0, true);
+            let end = (root.n() as usize).min(nodes.len());
+            let ki = 1;
+            if ki < end {
+                let vi = self.tape.next_sibling(ki);
+                if vi < end && self.tape.next_sibling(vi) >= end {
+                    let kn = nodes[ki];
+                    if nodes[vi].kind() != Some(NodeKind::Array) {
+                        if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+                            let key = self.tape.raw_bytes(kn).unwrap_or(&[]);
+                            if check_xml_name(key, false).is_ok() {
+                                return self.emit_named_data(key, vi, 0, true);
+                            }
+                        } else {
+                            let key = decode_tape_str(self.tape, kn, &mut self.scratch).to_vec();
+                            if check_xml_name(&key, false).is_ok() {
+                                return self.emit_named_data(&key, vi, 0, true);
+                            }
+                        }
+                    }
                 }
             }
         }
         self.emit_named_data(root_tag.as_bytes(), 0, 0, true)
     }
 
+    #[inline]
+    fn emit_obj_field(&mut self, ki: usize, vi: usize, depth: usize) -> Result<(), WriteError> {
+        let kn = self.tape.nodes()[ki];
+        self.sink.push_indent_noflush(depth);
+        if (kn.flags() & node_flags::NEEDS_DECODE) == 0 {
+            let k = self.tape.raw_bytes(kn).unwrap_or(&[]);
+            self.emit_named_data(k, vi, depth, false)
+        } else {
+            let k = decode_tape_str(self.tape, kn, &mut self.scratch).to_vec();
+            self.emit_named_data(&k, vi, depth, false)
+        }
+    }
+
     fn emit_named_data(
+        &mut self,
+        tag: &[u8],
+        idx: usize,
+        depth: usize,
+        wrap_array: bool,
+    ) -> Result<(), WriteError> {
+        check_xml_name(tag, false)?;
+        self.emit_named_data_checked(tag, idx, depth, wrap_array)
+    }
+
+    fn emit_named_data_checked(
         &mut self,
         tag: &[u8],
         idx: usize,
@@ -730,7 +968,6 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                 "XML nesting depth limit exceeded",
             ));
         }
-        let _ = check_xml_name(tag, false)?;
         let nodes = self.tape.nodes();
         let node = nodes[idx];
         match node.kind() {
@@ -745,76 +982,111 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                 let (mut cur, mut first) = (idx + 1, true);
                 while cur < end {
                     if wrap_array {
-                        self.sink.push_indent(depth + 1)?;
-                        self.emit_named_data(b"item", cur, depth + 1, true)?;
+                        self.sink.push_indent_noflush(depth + 1);
+                        self.emit_named_data_checked(b"item", cur, depth + 1, true)?;
                     } else {
                         if !first {
-                            self.sink.push_indent(depth)?;
+                            self.sink.push_indent_noflush(depth);
                         }
-                        self.emit_named_data(tag, cur, depth, true)?;
+                        self.emit_named_data_checked(tag, cur, depth, true)?;
                     }
                     first = false;
                     cur = self.tape.next_sibling(cur);
                 }
                 if wrap_array {
-                    self.sink.push_indent(depth)?;
+                    self.sink.push_indent_noflush(depth);
                     self.sink.push_tag(b"</", tag, b">")?;
                 }
                 Ok(())
             }
             Some(NodeKind::Object) => {
                 let end = idx.saturating_add(node.n() as usize).min(nodes.len());
-                let mut pairs = collect_obj_pairs(self.tape, idx, end);
-                if pairs.is_empty() {
+                if idx + 1 >= end || self.tape.next_sibling(idx + 1) >= end {
                     return self.sink.push_tag(b"<", tag, b"/>");
                 }
-                if self.sink.sort_keys {
+                self.sink.push_tag(b"<", tag, b">")?;
+                if !self.sink.sort_keys {
+                    let mut ki = idx + 1;
+                    while ki < end {
+                        let vi = self.tape.next_sibling(ki);
+                        if vi >= end {
+                            break;
+                        }
+                        self.emit_obj_field(ki, vi, depth + 1)?;
+                        ki = self.tape.next_sibling(vi);
+                    }
+                } else {
+                    let mut pairs = collect_obj_pairs(self.tape, idx, end);
                     let (tape, s1, s2) = (self.tape, &mut self.scratch, &mut self.scratch2);
                     pairs.sort_by(|&(ka, _), &(kb, _)| {
                         decode_tape_str(tape, nodes[ka], s1)
                             .cmp(decode_tape_str(tape, nodes[kb], s2))
                     });
+                    for (ki, vi) in pairs {
+                        self.emit_obj_field(ki, vi, depth + 1)?;
+                    }
                 }
-                self.sink.push_tag(b"<", tag, b">")?;
-                for (ki, vi) in pairs {
-                    let k = decode_tape_str(self.tape, nodes[ki], &mut self.scratch).to_vec();
-                    self.sink.push_indent(depth + 1)?;
-                    self.emit_named_data(&k, vi, depth + 1, false)?;
-                }
-                self.sink.push_indent(depth)?;
+                self.sink.push_indent_noflush(depth);
                 self.sink.push_tag(b"</", tag, b">")
             }
             Some(NodeKind::Null) => self.sink.push_tag(b"<", tag, b"/>"),
             _ => self.sink.emit_wrapped(tag, |s| match node.kind() {
-                Some(NodeKind::True) => s.push_bytes(b"true"),
-                Some(NodeKind::False) => s.push_bytes(b"false"),
-                Some(NodeKind::Number) => s.push_bytes(self.tape.raw_bytes(node).unwrap_or(b"0")),
-                Some(NodeKind::Int) => s.push_buf_fn(|b| write_i64_bytes(node.lo() as i64, b)),
-                Some(NodeKind::Uint) => s.push_buf_fn(|b| write_u64_bytes(node.lo(), b)),
+                Some(NodeKind::True) => {
+                    s.buf.extend_from_slice(b"true");
+                    Ok(())
+                }
+                Some(NodeKind::False) => {
+                    s.buf.extend_from_slice(b"false");
+                    Ok(())
+                }
+                Some(NodeKind::Number) => {
+                    s.buf
+                        .extend_from_slice(self.tape.raw_bytes(node).unwrap_or(b"0"));
+                    Ok(())
+                }
+                Some(NodeKind::Int) => {
+                    write_i64_bytes(node.lo() as i64, &mut s.buf);
+                    Ok(())
+                }
+                Some(NodeKind::Uint) => {
+                    write_u64_bytes(node.lo(), &mut s.buf);
+                    Ok(())
+                }
                 Some(NodeKind::Float) => s.push_f64(f64::from_bits(node.lo())),
                 Some(NodeKind::Date32) => {
-                    s.push_buf_fn(|b| write_date32_bytes(node.lo() as i32, b))
+                    write_date32_bytes(node.lo() as i32, &mut s.buf);
+                    Ok(())
                 }
                 #[cfg(feature = "__columnar")]
                 Some(NodeKind::Timestamp64) => {
                     use TimeUnit as U;
                     let u = [U::Second, U::Millisecond, U::Microsecond, U::Nanosecond]
                         [((node.n() >> 16) & 3) as usize];
-                    s.push_buf_fn(|b| {
-                        write_timestamp64_bytes(node.lo() as i64, u, (node.n() & 0xFFFF) as u16, b)
-                    })
+                    write_timestamp64_bytes(
+                        node.lo() as i64,
+                        u,
+                        (node.n() & 0xFFFF) as u16,
+                        &mut s.buf,
+                    );
+                    Ok(())
                 }
-                Some(NodeKind::Decimal64) => s.push_buf_fn(|b| {
+                Some(NodeKind::Decimal64) => {
                     write_decimal128_bytes(
                         i128::from(node.lo() as i64),
                         ((node.n() >> 8) & 0xFF) as i8,
-                        b,
-                    )
-                }),
+                        &mut s.buf,
+                    );
+                    Ok(())
+                }
                 Some(NodeKind::Bytes) => s.push_base64(self.tape.raw_bytes(node).unwrap_or(&[])),
                 Some(NodeKind::String | NodeKind::Text) => {
-                    let raw = decode_tape_str(self.tape, node, &mut self.scratch).to_vec();
-                    s.push_escaped(&raw, false)
+                    if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
+                        s.push_escaped_noflush(self.tape.raw_bytes(node).unwrap_or(&[]), false)
+                    } else {
+                        self.scratch.clear();
+                        let _ = self.tape.decode_string(node, &mut self.scratch);
+                        s.push_escaped_noflush(&self.scratch, false)
+                    }
                 }
                 _ => Ok(()),
             }),
@@ -937,7 +1209,7 @@ fn write_scalar_xml(
             "XML nesting depth limit exceeded",
         ));
     }
-    let _ = check_xml_name(tag, false)?;
+    check_xml_name(tag, false)?;
     match val {
         ScalarValue::Null | ScalarValue::Absent => sink.push_tag(b"<", tag, b"/>"),
         ScalarValue::List(items) if items.is_empty() => {
@@ -960,14 +1232,17 @@ fn write_scalar_xml(
             Ok(())
         }
         ScalarValue::Struct(fields) if fields.is_empty() => sink.push_tag(b"<", tag, b"/>"),
-        ScalarValue::Struct(fields) => {
-            let mut order: Vec<usize> = (0..fields.len()).collect();
-            if sink.sort_keys {
+        ScalarValue::Struct(fields) => sink.emit_wrapped(tag, |s| {
+            if !s.sort_keys {
+                for (name, val) in fields {
+                    s.push_indent_noflush(depth + 1);
+                    write_scalar_xml(name.as_bytes(), val, depth + 1, false, s)?;
+                }
+            } else {
+                let mut order: Vec<usize> = (0..fields.len()).collect();
                 order.sort_by(|&a, &b| fields[a].0.cmp(&fields[b].0));
-            }
-            sink.emit_wrapped(tag, |s| {
                 for idx in order {
-                    s.push_indent(depth + 1)?;
+                    s.push_indent_noflush(depth + 1);
                     write_scalar_xml(
                         fields[idx].0.as_bytes(),
                         &fields[idx].1,
@@ -976,9 +1251,10 @@ fn write_scalar_xml(
                         s,
                     )?;
                 }
-                s.push_indent(depth)
-            })
-        }
+            }
+            s.push_indent_noflush(depth);
+            Ok(())
+        }),
         ScalarValue::Variant(raw) => {
             write_scalar_xml(tag, &variant_to_scalar(raw), depth, wrap_array, sink)
         }
@@ -1081,7 +1357,7 @@ impl XmlBatchWriter {
                 .get(i)
                 .filter(|s| !s.is_empty())
                 .map_or_else(|| alloc::format!("col_{i}"), |&s| String::from(s));
-            let _ = check_xml_name(name.as_bytes(), false)?;
+            check_xml_name(name.as_bytes(), false)?;
             self.col_names.push(name);
             self.col_order.push(i);
         }

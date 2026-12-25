@@ -2468,3 +2468,60 @@ fn toml_tape_decimal_float_fast_path_matches_std_parse() {
     assert!(toml::parse_toml_tape(b"x = 2.\n").is_err());
     assert!(toml::parse_toml_tape(b"x = 2.5x\n").is_err());
 }
+
+#[test]
+fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
+    // 1. Single-line string boundary lengths (0..128) with tabs, escapes, UTF-8 across 8B/16B/64B.
+    let mut src = String::new();
+    for len in [0usize, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 108] {
+        let payload = "a".repeat(len);
+        src.push_str(&format!("p_{len} = \"{payload}\"\n"));
+        src.push_str(&format!("t_{len} = \"{payload}\trest\"\n"));
+        src.push_str(&format!("e_{len} = \"{payload}\\nrest\"\n"));
+        src.push_str(&format!("u_{len} = \"{payload}\u{00E9}rest\"\n"));
+    }
+
+    // 2. Bloom -> hash-index transition at INDEXED_AFTER (16 -> 24 keys) + consecutive dotted headers.
+    src.push_str("[wide]\n");
+    for i in 0..24 {
+        src.push_str(&format!("k_{i:02} = {i}\n"));
+    }
+    for i in 0..20 {
+        src.push_str(&format!(
+            "[service.svc_{i:04}]\nid = {i}\nname = \"svc_{i:04}\"\n"
+        ));
+    }
+    src.push_str("[service.svc_0000.nested]\nflag = true\n");
+
+    // 3. Array-of-tables must NOT reuse a cached dotted-header parent across `[[aot]]` instances.
+    src.push_str("[[aot]]\n[aot.sub]\nv = 1\n[[aot]]\n[aot.sub]\nv = 2\n");
+
+    let direct = toml::parse_toml_tape(src.as_bytes()).expect("direct parse");
+    let cst = parse_toml_str(&src, TomlSpec::V1_1).expect("cst parse");
+    let (projected, _, _) = project_toml_tape(&cst).expect("project");
+    assert_eq!(tape_to_json(&direct), tape_to_json(&projected));
+
+    // Reject duplicate keys across bloom-to-index boundary and duplicate cached dotted headers.
+    let mut dup_idx = String::from("[wide]\n");
+    for i in 0..20 {
+        dup_idx.push_str(&format!("k_{i:02} = {i}\n"));
+    }
+    dup_idx.push_str("k_00 = 99\n");
+    assert!(toml::parse_toml_tape(dup_idx.as_bytes()).is_err());
+
+    let dup_hdr = b"[service.svc_0]\na = 1\n[service.svc_1]\na = 2\n[service.svc_0]\na = 3\n";
+    assert!(toml::parse_toml_tape(dup_hdr).is_err());
+
+    // Reject raw control bytes & DEL at 7B/8B/15B/16B/17B/64B boundaries in basic strings.
+    for len in [0usize, 7, 8, 15, 16, 17, 64] {
+        for bad in *b"\x00\x01\x1F\x7F" {
+            let mut s = format!("k = \"{}", "a".repeat(len)).into_bytes();
+            s.push(bad);
+            s.extend_from_slice(b"\"\n");
+            assert!(
+                toml::parse_toml_tape(&s).is_err(),
+                "expected reject for control byte 0x{bad:02x} at offset {len}"
+            );
+        }
+    }
+}

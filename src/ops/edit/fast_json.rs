@@ -179,7 +179,6 @@ fn try_apply_static_root_json_sets(
     else {
         return Ok(None);
     };
-    crate::formats::json::validate(src_utf8).map_err(|_| EditError::SyntaxError)?;
 
     struct RootKeySink<'a> {
         src: &'a [u8],
@@ -189,6 +188,7 @@ fn try_apply_static_root_json_sets(
         fallback: bool,
     }
     impl DemandSink for RootKeySink<'_> {
+        const CAN_SKIP: bool = false;
         type Regs = (u32, u32);
         #[inline]
         fn init_regs(&mut self) -> Self::Regs {
@@ -238,7 +238,7 @@ fn try_apply_static_root_json_sets(
                 return match kb.and_then(|k| self.sets.iter().position(|(s, _)| s.as_bytes() == k))
                 {
                     Some(pos) => ((1, pos as u32), SinkAction::Continue),
-                    None => ((1, u32::MAX), SinkAction::SkipSubtree),
+                    None => ((1, u32::MAX), SinkAction::Continue),
                 };
             }
             if d == 1 && act != u32::MAX {
@@ -252,9 +252,6 @@ fn try_apply_static_root_json_sets(
                     return ((1, u32::MAX), SinkAction::Stop);
                 }
                 self.found += 1;
-                if self.found == self.sets.len() {
-                    return ((1, u32::MAX), SinkAction::Stop);
-                }
             }
             ((d, u32::MAX), SinkAction::Continue)
         }
@@ -269,21 +266,6 @@ fn try_apply_static_root_json_sets(
     };
     let _ = crate::formats::json::parse(src_utf8, &mut sink).map_err(|_| EditError::SyntaxError)?;
     if sink.fallback || sink.found != sets.len() {
-        return Ok(None);
-    }
-    let tail = &src_utf8[sink
-        .spans
-        .iter()
-        .flatten()
-        .map(|&(_, e)| e)
-        .max()
-        .unwrap_or(0)..];
-    if memchr::memchr(b'\\', tail)
-        .is_some_and(|p| memchr::memmem::find(&tail[p..], b"\\u").is_some())
-        || sets.iter().any(|(k, _)| {
-            memchr::memmem::find(tail, alloc::format!("\"{k}\"").as_bytes()).is_some()
-        })
-    {
         return Ok(None);
     }
     let raw_edits = sink
