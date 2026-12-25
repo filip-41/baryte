@@ -236,7 +236,7 @@ fn push_nfa_succs(states: &[thompson::State], u: usize, out: &mut Vec<usize>) {
 /// NFA using dominators of `Match` from `start_anchored()`. Because the NFA is built from the
 /// parsed HIR, all escapes (`\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\pX`, `\PX`), flags (`(?i)`, `(?x)`),
 /// character classes, and alternations are already resolved. Used to accelerate
-/// [`CompiledRegex::count_matching_lines`].
+/// [`CompiledRegex::count_matching_lines`] and [`CompiledRegex::for_each_matching_line`].
 fn extract_required_inner_literal(nfa: &thompson::NFA) -> Option<Prefilter> {
     const MAX_NFA_STATES: usize = 4096;
     const UNDEF: usize = usize::MAX;
@@ -648,18 +648,28 @@ impl CompiledRegex {
         )
     }
 
-    /// Counts `\n`-delimited lines in `buf` matching this regex with exact parity against
-    /// line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
+    /// Invokes `f` on each `\n`-delimited line in `buf` matching this regex with exact parity
+    /// against line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
     /// candidate lines (`memrchr`/`memchr` for line bounds only on prefilter hits).
-    pub fn count_matching_lines(&self, buf: &[u8], scratch: &mut RegexScratch) -> usize {
+    ///
+    /// Stops immediately and propagates the error if `f` returns `Err(e)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates any error returned by `f`.
+    pub fn for_each_matching_line<E>(
+        &self,
+        buf: &[u8],
+        scratch: &mut RegexScratch,
+        mut f: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
         if buf.is_empty() {
-            return 0;
+            return Ok(());
         }
         let pre = self.inner_prefilter.as_ref().or(self.prefilter.as_ref());
         if let Some(pre) = pre
             && !self.is_match(b"", scratch)
         {
-            let mut count = 0usize;
             let mut pos = 0usize;
             while pos < buf.len() {
                 let Some(span) = pre.find(buf, Span::from(pos..buf.len())) else {
@@ -669,22 +679,41 @@ impl CompiledRegex {
                     memchr::memrchr(b'\n', &buf[pos..span.start]).map_or(pos, |r| pos + r + 1);
                 let line_end =
                     memchr::memchr(b'\n', &buf[span.start..]).map_or(buf.len(), |r| span.start + r);
-                if self.is_match(&buf[line_start..line_end], scratch) {
-                    count += 1;
+                let line = &buf[line_start..line_end];
+                if self.is_match(line, scratch) {
+                    f(line)?;
                 }
-                pos = (line_end + 1).min(buf.len());
+                if line_end == buf.len() {
+                    break;
+                }
+                pos = line_end + 1;
             }
-            return count;
+            return Ok(());
         }
-        let mut count = 0usize;
         let mut pos = 0usize;
         while pos < buf.len() {
             let nl = memchr::memchr(b'\n', &buf[pos..]).map_or(buf.len(), |r| pos + r);
-            if self.is_match(&buf[pos..nl], scratch) {
-                count += 1;
+            let line = &buf[pos..nl];
+            if self.is_match(line, scratch) {
+                f(line)?;
             }
-            pos = (nl + 1).min(buf.len());
+            if nl == buf.len() {
+                break;
+            }
+            pos = nl + 1;
         }
+        Ok(())
+    }
+
+    /// Counts `\n`-delimited lines in `buf` matching this regex with exact parity against
+    /// line-by-line [`Self::is_match`], using SIMD literal prefilters to jump directly to
+    /// candidate lines (`memrchr`/`memchr` for line bounds only on prefilter hits).
+    pub fn count_matching_lines(&self, buf: &[u8], scratch: &mut RegexScratch) -> usize {
+        let mut count = 0usize;
+        let _ = self.for_each_matching_line::<core::convert::Infallible>(buf, scratch, |_| {
+            count += 1;
+            Ok(())
+        });
         count
     }
 

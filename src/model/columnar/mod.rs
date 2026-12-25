@@ -110,13 +110,34 @@ pub trait BudgetAccount: Send + Sync {
     fn release(&self, bytes: usize);
 }
 
-/// Owned byte buffer with optional exact 1:1 memory-budget release on final [`Arc`] drop.
+#[cfg(feature = "__columnar")]
+enum TrackedData {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+    Static(&'static [u8]),
+}
+
+#[cfg(feature = "__columnar")]
+impl TrackedData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared(s) => s,
+            Self::Static(s) => s,
+        }
+    }
+}
+
+/// Owned, shared, or static byte buffer with optional exact 1:1 memory-budget release on final
+/// [`Arc`] drop.
 ///
-/// Stores a `Vec<u8>` directly (avoiding hidden `into_boxed_slice` reallocation copies) and
-/// invokes [`BudgetAccount::release`] with the exact `reserved` byte count when dropped.
+/// Stores a `Vec<u8>`, shared `Arc<[u8]>`, or `'static` slice directly (enabling zero-copy Arrow
+/// IPC / mmap slicing without extra copies) and invokes [`BudgetAccount::release`] with the exact
+/// `reserved` byte count when dropped.
 #[cfg(feature = "__columnar")]
 pub struct TrackedBuf {
-    data: Vec<u8>,
+    data: TrackedData,
     reserved: usize,
     acct: Option<Arc<dyn BudgetAccount>>,
 }
@@ -125,7 +146,7 @@ pub struct TrackedBuf {
 impl fmt::Debug for TrackedBuf {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TrackedBuf")
-            .field("len", &self.data.len())
+            .field("len", &self.data.as_slice().len())
             .field("reserved", &self.reserved)
             .field("tracked", &self.acct.is_some())
             .finish()
@@ -139,7 +160,29 @@ impl TrackedBuf {
     #[must_use]
     pub const fn new(data: Vec<u8>) -> Self {
         Self {
-            data,
+            data: TrackedData::Owned(data),
+            reserved: 0,
+            acct: None,
+        }
+    }
+
+    /// Wraps a shared `Arc<[u8]>` slice in an untracked [`TrackedBuf`] for zero-copy slicing.
+    #[inline]
+    #[must_use]
+    pub const fn from_shared(data: Arc<[u8]>) -> Self {
+        Self {
+            data: TrackedData::Shared(data),
+            reserved: 0,
+            acct: None,
+        }
+    }
+
+    /// Wraps a `'static` byte slice in an untracked [`TrackedBuf`] with zero heap allocation.
+    #[inline]
+    #[must_use]
+    pub const fn from_static(data: &'static [u8]) -> Self {
+        Self {
+            data: TrackedData::Static(data),
             reserved: 0,
             acct: None,
         }
@@ -156,7 +199,7 @@ impl TrackedBuf {
             data.shrink_to_fit();
         }
         Self {
-            data,
+            data: TrackedData::Owned(data),
             reserved,
             acct: Some(acct),
         }
@@ -164,11 +207,11 @@ impl TrackedBuf {
 
     crate::model::ref_getters! {
         /// Returns the underlying byte slice.
-        fn as_slice -> &[u8] = |s| &s.data;
+        fn as_slice -> &[u8] = |s| s.data.as_slice();
         /// Returns the byte length of the buffer.
-        fn len -> usize = |s| s.data.len();
+        fn len -> usize = |s| s.data.as_slice().len();
         /// Returns `true` if the buffer has length `0`.
-        fn is_empty -> bool = |s| s.data.is_empty();
+        fn is_empty -> bool = |s| s.data.as_slice().is_empty();
         /// Returns the byte count released to the attached [`BudgetAccount`] on drop.
         fn reserved_bytes -> usize = |s| s.reserved;
         /// Returns the attached [`BudgetAccount`], if any.

@@ -78,6 +78,8 @@ pub enum FormatId {
     Xlsx = 19,
     /// OpenDocument spreadsheet (`.ods`).
     Ods = 20,
+    /// Apache Arrow IPC file or stream (`.arrow`, `.ipc`, `.feather`).
+    ArrowIpc = 21,
 }
 
 /// Bitflag capability set describing what a [`FormatId`] supports natively.
@@ -336,13 +338,25 @@ impl FormatId {
                 default_duplicates: Duplicates::Refuse,
                 default_framing: None,
             },
-            Self::Cbor | Self::MsgPack => FormatCaps {
+            Self::Cbor => FormatCaps {
                 flags: CapFlags::STREAM_READ
                     .union(CapFlags::MULTI_DOC)
                     .union(CapFlags::NON_STRING_KEYS)
                     .union(CapFlags::NON_FINITE_FLOATS)
-                    .union(CapFlags::NATIVE_BYTES),
-                native_facts: FactMask::NONE,
+                    .union(CapFlags::NATIVE_BYTES)
+                    .union(CapFlags::NATIVE_TEMPORAL),
+                native_facts: FactMask::CBOR_TAG.union(FactMask::RAW_NUMERIC),
+                default_duplicates: Duplicates::Last,
+                default_framing: None,
+            },
+            Self::MsgPack => FormatCaps {
+                flags: CapFlags::STREAM_READ
+                    .union(CapFlags::MULTI_DOC)
+                    .union(CapFlags::NON_STRING_KEYS)
+                    .union(CapFlags::NON_FINITE_FLOATS)
+                    .union(CapFlags::NATIVE_BYTES)
+                    .union(CapFlags::NATIVE_TEMPORAL),
+                native_facts: FactMask::MSGPACK_EXT,
                 default_duplicates: Duplicates::Last,
                 default_framing: None,
             },
@@ -362,6 +376,18 @@ impl FormatId {
             },
             Self::Xlsx | Self::Ods => FormatCaps {
                 flags: CapFlags::TABULAR_NATIVE.union(CapFlags::NATIVE_TEMPORAL),
+                native_facts: FactMask::NONE,
+                default_duplicates: Duplicates::Last,
+                default_framing: None,
+            },
+            Self::ArrowIpc => FormatCaps {
+                flags: CapFlags::STREAM_READ
+                    .union(CapFlags::RANDOM_ACCESS_PARALLEL)
+                    .union(CapFlags::TABULAR_NATIVE)
+                    .union(CapFlags::NON_FINITE_FLOATS)
+                    .union(CapFlags::NATIVE_BYTES)
+                    .union(CapFlags::NATIVE_TEMPORAL)
+                    .union(CapFlags::WRITE_BATCH),
                 native_facts: FactMask::NONE,
                 default_duplicates: Duplicates::Last,
                 default_framing: None,
@@ -408,6 +434,7 @@ impl FormatId {
             Self::Lua => "lua",
             Self::Xlsx => "xlsx",
             Self::Ods => "ods",
+            Self::ArrowIpc => "arrow",
         }
     }
 
@@ -437,6 +464,7 @@ impl FormatId {
             "lua" => Some(Self::Lua),
             "xlsx" => Some(Self::Xlsx),
             "ods" => Some(Self::Ods),
+            "arrow" | "arrow-ipc" | "ipc" | "feather" => Some(Self::ArrowIpc),
             _ => None,
         }
     }

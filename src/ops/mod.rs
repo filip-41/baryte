@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "ops-diff")]
+pub mod diff;
 #[cfg(feature = "cst")]
 pub mod edit;
 #[cfg(feature = "ops-query")]

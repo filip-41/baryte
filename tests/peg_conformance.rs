@@ -250,6 +250,155 @@ fn grok_builtin_custom_cycle_and_depth_caps() {
     assert!(matches!(reg.expand("%{D1}"), Err(GrokError::DepthExceeded)));
 }
 
+#[test]
+fn regex_for_each_matching_line_differential_parity_and_early_break() {
+    fn naive_matching_lines<'a>(re: &CompiledRegex, buf: &'a [u8]) -> Vec<&'a [u8]> {
+        let mut sc = re.new_scratch();
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let nl = buf[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(buf.len(), |r| pos + r);
+            let line = &buf[pos..nl];
+            if re.is_match(line, &mut sc) {
+                out.push(line);
+            }
+            pos = (nl + 1).min(buf.len());
+        }
+        out
+    }
+
+    let corpora: &[&[u8]] = &[
+        b"",
+        b"\n",
+        b"\n\n\n",
+        b"single_line_no_newline",
+        b"foo\n",
+        b"foo\r\nbar\r\nfoo\r\n\r\n",
+        b"no_hit_1\nfoo bar foo1 baz foo2\nfoo nope foo\nfoo999\nno_hit_2",
+        b"\"GET /api/v2/checkout/1 HTTP/1.1\" 200 \n\
+          prefix \"GET /api/v2/checkout/2 HTTP/1.1\" 502 \"POST /api/v2/checkout/3 HTTP/1.1\" 504 \n\
+          \"PUT /api/v2/checkout/9 HTTP/1.1\" 503 \r\n\
+          \"DELETE /api/v2/checkout/42 HTTP/1.1\" 500 ",
+        "ascii\ncafé 日本語 🚀\nCAFÉ 日本語\nstraße\nSTRASSE\ncafé only\n日本語 multi 日本語 hit\n"
+            .as_bytes(),
+        b"a\nb\nfoo\nbar\n\n00000000001000000000000000\n",
+    ];
+
+    let ml_opts = RegexOptions {
+        multi_line: true,
+        ..RegexOptions::default()
+    };
+    let uni_opts = RegexOptions {
+        unicode: true,
+        ..RegexOptions::default()
+    };
+    let uni_ci_opts = RegexOptions {
+        unicode: true,
+        case_insensitive: true,
+        ..RegexOptions::default()
+    };
+    let pv_opts = RegexOptions {
+        dense_dfa_limit: 0,
+        hybrid_cache_capacity: 0,
+        ..RegexOptions::default()
+    };
+
+    let specs: &[(&str, RegexOptions)] = &[
+        // Inner-literal prefilter (nginx 4a pattern + multi-hit dedup).
+        (
+            r#""[A-Z]+ /api/v2/checkout/[0-9]+ HTTP/1\.1" 50[0234] "#,
+            RegexOptions::default(),
+        ),
+        (r"foo[0-9]+", RegexOptions::default()),
+        // Anchored `^`, `$`, `\A`, `\z`, CRLF, and multiline.
+        (r"^foo", RegexOptions::default()),
+        (r"^foo$", RegexOptions::default()),
+        (r"foo$", RegexOptions::default()),
+        (r"foo\r?$", RegexOptions::default()),
+        (r"\Afoo\r?\z", RegexOptions::default()),
+        (r"^foo\r?$", ml_opts),
+        (r"^bar", ml_opts),
+        (r"^$", RegexOptions::default()),
+        (r"^$", ml_opts),
+        // Nullable / empty-matching & no-prefilter fallbacks.
+        (r"a*", RegexOptions::default()),
+        (r"[0-9]{3}", RegexOptions::default()),
+        (r"\b[0-9]+\b", RegexOptions::default()),
+        // Prefix alternation & newline-containing alternation.
+        (r"foo|bar", RegexOptions::default()),
+        (r"foo\n|bar", RegexOptions::default()),
+        (r"a\nb|b", RegexOptions::default()),
+        (r"\n|foo999", RegexOptions::default()),
+        // Non-ASCII UTF-8 (case-sensitive & Unicode case-insensitive).
+        ("日本語", RegexOptions::default()),
+        ("café", uni_opts),
+        ("café", uni_ci_opts),
+        ("straße", uni_ci_opts),
+        ("🚀", uni_opts),
+        // Hybrid DFA and PikeVmOnly backend tiers.
+        (r"[01]*1[01]{14}", RegexOptions::default()),
+        (r"foo[0-9]+", pv_opts),
+    ];
+
+    for (pat, opts) in specs {
+        let re = CompiledRegex::compile(pat, opts).expect("compile regex");
+        let mut sc = re.new_scratch();
+        for &buf in corpora {
+            let want = naive_matching_lines(&re, buf);
+            let mut got: Vec<Vec<u8>> = Vec::new();
+            re.for_each_matching_line::<core::convert::Infallible>(buf, &mut sc, |line| {
+                got.push(line.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            let want_owned: Vec<Vec<u8>> = want.iter().map(|l| l.to_vec()).collect();
+            assert_eq!(
+                got, want_owned,
+                "for_each_matching_line mismatch for pat={pat:?}, opts={opts:?}, buf={buf:?}"
+            );
+            assert_eq!(
+                re.count_matching_lines(buf, &mut sc),
+                want.len(),
+                "count_matching_lines mismatch for pat={pat:?}"
+            );
+        }
+    }
+
+    // Early termination (`Err(BrokenPipe)`) on BOTH prefilter fast path and fallback line scan.
+    let buf = b"line0\nmatch-100\nmiss\nmatch-200\nmatch-300\nmatch-400";
+    for (pat, opts) in [
+        (r"match-[0-9]+", RegexOptions::default()), // inner/prefix prefilter fast path
+        (r"[0-9]{3}", RegexOptions::default()),     // no-prefilter fallback path
+        (r"a*", RegexOptions::default()),           // empty-match fallback path
+    ] {
+        let re = CompiledRegex::compile(pat, &opts).unwrap();
+        let mut sc = re.new_scratch();
+        for stop_after in [1usize, 2, 3] {
+            let mut seen = Vec::new();
+            let res: Result<(), std::io::Error> = re.for_each_matching_line(buf, &mut sc, |line| {
+                seen.push(line.to_vec());
+                if seen.len() == stop_after {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "downstream closed",
+                    ));
+                }
+                Ok(())
+            });
+            let err = res.expect_err("expected BrokenPipe early break");
+            assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+            assert_eq!(
+                seen.len(),
+                stop_after,
+                "callback must stop immediately after returning Err for pat={pat:?}"
+            );
+        }
+    }
+}
+
 // ===========================================================================
 // 2. Cut-Bounded ~peg: Static Safety, Syntax, Provenance, Cuts & Packrat
 // ===========================================================================

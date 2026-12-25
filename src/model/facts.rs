@@ -48,8 +48,14 @@ impl FactMask {
     pub const STYLE: Self = Self(1 << 8);
     /// Comments attached to nodes.
     pub const COMMENT: Self = Self(1 << 9);
+    /// CBOR semantic tag (`Major 6`).
+    pub const CBOR_TAG: Self = Self(1 << 10);
+    /// MessagePack extension payload (`type + bytes`).
+    pub const MSGPACK_EXT: Self = Self(1 << 11);
+    /// Raw arbitrary-precision integer or decimal spelling.
+    pub const RAW_NUMERIC: Self = Self(1 << 12);
     /// All recognized fact bits.
-    pub const ALL: Self = Self((1 << 10) - 1);
+    pub const ALL: Self = Self((1 << 13) - 1);
 
     const_methods!(
         /// Raw `u32` bits.
@@ -749,6 +755,7 @@ impl FactStyle {
 
 /// Semantic fact payload associated with a tape node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FactKind {
     /// XML DOCTYPE declaration span.
     XmlDoctype(FactSpan),
@@ -764,6 +771,19 @@ pub enum FactKind {
     Style(FactStyle),
     /// Attached comment span.
     Comment(FactSpan),
+    /// CBOR semantic tag number (RFC 8949 Major 6).
+    CborTag(u64),
+    /// MessagePack extension type code and payload span.
+    MsgPackExt {
+        /// Signed MessagePack extension type (`-128..=127`).
+        ext_type: i8,
+        /// Extension payload bytes in source or [`TreeFacts::arena`].
+        data: FactSpan,
+    },
+    /// Raw arbitrary-precision integer bytes (e.g. CBOR tag 2/3 or JSON BigInt).
+    RawBigInt(FactSpan),
+    /// Raw exact decimal bytes (e.g. CBOR tag 4).
+    RawDecimal(FactSpan),
 }
 
 impl FactKind {
@@ -778,6 +798,9 @@ impl FactKind {
             Self::YamlAlias(_) => FactMask::YAML_ALIAS,
             Self::Style(_) => FactMask::STYLE,
             Self::Comment(_) => FactMask::COMMENT,
+            Self::CborTag(_) => FactMask::CBOR_TAG,
+            Self::MsgPackExt { .. } => FactMask::MSGPACK_EXT,
+            Self::RawBigInt(_) | Self::RawDecimal(_) => FactMask::RAW_NUMERIC,
         }
     }
 }
