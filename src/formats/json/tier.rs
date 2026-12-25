@@ -6,8 +6,7 @@ use crate::formats::json::common::ParseOptions;
 use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::numblocks::{NumBlockStop, run_number_blocks_impl};
 use crate::formats::json::parser::{
-    MemberRunExit, parse_core, parse_core_with_gaps, run_member_run_impl,
-    validate_ndjson_chunk_impl,
+    MemberRunExit, parse_core_with_gaps, run_member_run_impl, validate_ndjson_chunk_impl,
 };
 use crate::formats::json::scan::{
     IndentState, ScanRes, scan_string_escaped_impl, scan_string_long_impl, scan_string_utf8_impl,
@@ -82,12 +81,6 @@ pub(super) trait ParserTier: Sized {
         sink: &mut S,
         regs: S::Regs,
     ) -> (*const u8, usize, IndentState, S::Regs, MemberRunExit);
-
-    unsafe fn parse_entry<S: DemandSink>(
-        src: &[u8],
-        sink: &mut S,
-        opts: ParseOptions,
-    ) -> Result<u64, ParseError>;
 
     unsafe fn parse_entry_with_gaps<S: DemandSink>(
         gap_slice: &[u8],
@@ -224,16 +217,6 @@ macro_rules! impl_parser_tier {
 
             #[inline(never)]
             $(#[target_feature(enable = $feat)])?
-            unsafe fn parse_entry<S: DemandSink>(
-                src: &[u8],
-                sink: &mut S,
-                opts: ParseOptions,
-            ) -> Result<u64, ParseError> {
-                parse_core::<S, Self>(src, sink, opts)
-            }
-
-            #[inline(never)]
-            $(#[target_feature(enable = $feat)])?
             unsafe fn parse_entry_with_gaps<S: DemandSink>(
                 gap_slice: &[u8],
                 rec_lo: usize,
@@ -353,4 +336,57 @@ macro_rules! dispatch_parser_tier {
     }};
 }
 
+/// Dispatches cold/allocating JSON sinks, capping x86-64 monomorphizations at `X86V2Tier`
+/// (SSE4.2 + POPCNT) instead of instantiating separate AVX2/AVX-512 parser copies.
+#[cfg(feature = "__columnar")]
+macro_rules! dispatch_parser_tier_cold {
+    ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(test),
+            not(miri)
+        ))]
+        {
+            let _ = $tier;
+            // SAFETY: `target_feature = "neon"` is enabled at compile time on this aarch64 build.
+            unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) }
+        }
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(test),
+            not(miri)
+        )))]
+        {
+            let tier = $tier.clamp_supported();
+            #[cfg(target_arch = "aarch64")]
+            if tier == crate::kern::IsaTier::Arm64Neon {
+                // SAFETY: `clamp_supported()` verified NEON is supported on this CPU.
+                return unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            if matches!(
+                tier,
+                crate::kern::IsaTier::X86V4
+                    | crate::kern::IsaTier::X86V3
+                    | crate::kern::IsaTier::X86V2
+            ) {
+                // SAFETY: `clamp_supported()` verified at least SSE4.2 + POPCNT support on this CPU.
+                return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
+            }
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if tier == crate::kern::IsaTier::WasmSimd128 {
+                // SAFETY: Compiled with `-C target-feature=+simd128`.
+                return unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) };
+            }
+            let _ = tier;
+            // SAFETY: `PortableTier` requires no ISA extensions.
+            unsafe { crate::formats::json::tier::PortableTier::$method($($arg),*) }
+        }
+    }};
+}
+
 pub(super) use dispatch_parser_tier;
+#[cfg(feature = "__columnar")]
+pub(super) use dispatch_parser_tier_cold;

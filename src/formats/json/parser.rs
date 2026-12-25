@@ -22,6 +22,8 @@ use crate::formats::json::scan::{
     INDENT_CLOSE, INDENT_OPEN, INDENT_SAME, IndentState, expect_colon, scan_and_emit_member_key,
     scan_and_emit_number, scan_and_emit_string, skip_ws, skip_ws_after_colon, skip_ws_indent,
 };
+#[cfg(feature = "__columnar")]
+use crate::formats::json::tier::dispatch_parser_tier_cold;
 use crate::formats::json::tier::{ParserTier, dispatch_parser_tier};
 use crate::host::CancelToken;
 use crate::kern::json::JsonKernel;
@@ -236,16 +238,6 @@ pub(super) fn parse_core_with_gaps<S: DemandSink, T: ParserTier>(
     );
     sink.finish_regs(regs);
     res
-}
-
-#[inline(always)]
-pub(super) fn parse_core<S: DemandSink, T: ParserTier>(
-    src: &[u8],
-    sink: &mut S,
-    opts: ParseOptions,
-) -> Result<u64, ParseError> {
-    let mut gaps = MemberGaps::new();
-    parse_core_with_gaps::<S, T>(src, 0, src.len(), &mut gaps, sink, opts)
 }
 
 /// Fused colon + post-colon whitespace fast path for `":"` and `": "`, returning `None` when
@@ -2045,14 +2037,29 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
 /// Returns the byte offset immediately past the root value (or the early-stop offset when `sink`
 /// returns [`SinkAction::Stop`]).
 #[doc(hidden)]
-#[inline]
 pub fn parse_with_tier<S: DemandSink>(
     src: &[u8],
     sink: &mut S,
     tier: IsaTier,
     opts: ParseOptions,
 ) -> Result<u64, ParseError> {
-    dispatch_parser_tier!(tier, parse_entry(src, sink, opts))
+    let mut gaps = MemberGaps::new();
+    parse_with_gaps(src, 0, src.len(), &mut gaps, sink, tier, opts)
+}
+
+/// Cold-sink parser entry point capping x86-64 tiers at `X86V2Tier` to avoid redundant
+/// AVX2/AVX-512 parser copies on allocating sinks.
+#[cfg(feature = "__columnar")]
+pub(super) fn parse_with_options_cold<S: DemandSink>(
+    src: &[u8],
+    sink: &mut S,
+    opts: ParseOptions,
+) -> Result<u64, ParseError> {
+    let mut gaps = MemberGaps::new();
+    dispatch_parser_tier_cold!(
+        detect_tier(),
+        parse_entry_with_gaps(src, 0, src.len(), &mut gaps, sink, opts)
+    )
 }
 
 /// Parses strict RFC 8259 JSON into `sink` with custom [`ParseOptions`].

@@ -14,8 +14,9 @@ use crate::engine::auto::regex::{RegexCache, RegexScratch};
 use crate::engine::budget::MemoryReservation;
 use crate::host::{CancelToken, Clock};
 use crate::ir::{
-    ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, ErrorMode, FACT_ATTR, HALT_WITH_VALUE, JqBinOp,
-    JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, LogicMode, Op, STEP_OPT, THROW_STATIC,
+    ACC_STEP_BACKTRACK, DialectConfig, EMBED_HAS_ARG2, ErrorMode, FACT_ATTR, HALT_WITH_VALUE,
+    Instr, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqProgram, LogicMode, Op, STEP_OPT,
+    THROW_STATIC,
 };
 use crate::model::NodeKind;
 
@@ -1124,7 +1125,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         ))
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn throw_value(&mut self, err_val: VH) -> Result<usize, JqEvalError> {
         self.unwind_throw(Some(err_val))
     }
@@ -1165,12 +1167,14 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
     }
 
     /// Zero-alloc unwind to the innermost armed silent `?`/`try` or `?//` handler.
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn throw_suppressed(&mut self) -> Result<usize, JqEvalError> {
         self.unwind_throw(None)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn throw_or_cancel(&mut self, msg: String) -> Result<usize, JqEvalError> {
         if let Some(err) = classify_limit_error(&msg, self.hooks.cancel) {
             return Err(err);
@@ -1181,7 +1185,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         self.throw_msg(msg)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn throw_msg(&mut self, msg: String) -> Result<usize, JqEvalError> {
         if self.is_error_suppressed() {
             return self.throw_suppressed();
@@ -1198,6 +1203,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         )
     }
 
+    #[cold]
+    #[inline(never)]
     fn compact_store(&mut self, outputs: &mut [VH], row_input: &mut VH, extra_gc: &mut [VH]) {
         let s = &mut *self.s;
         let vars = &mut self.hooks.vars;
@@ -1212,6 +1219,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         });
     }
 
+    #[inline(never)]
     fn enter_func(
         &mut self,
         fid: usize,
@@ -1265,6 +1273,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         Ok(m.entry_pc as usize)
     }
 
+    #[cold]
+    #[inline(never)]
     fn check_mem(
         &mut self,
         outputs: &mut [VH],
@@ -1346,14 +1356,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
             };
             return match res {
                 Ok(vi) => Some(self.store.tree_node_to_handle(tid, vi)),
-                Err(_) => {
-                    let real_tid = if tid == LINE_TAPE_ID {
-                        self.store.materialize_line_tape().unwrap_or(tid)
-                    } else {
-                        tid
-                    };
-                    super::sq::tree_markup_field(real_tid, nidx, kb, missing, self.store)
-                }
+                Err(_) => self.lookup_markup_field_slow(tid, nidx, kb, missing),
             };
         }
         if target.tag() == VT::ArenaObj {
@@ -1363,6 +1366,29 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     .unwrap_or(missing),
             );
         }
+        self.lookup_obj_field_slow(target, kb, missing)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_markup_field_slow(
+        &mut self,
+        tid: u32,
+        nidx: u32,
+        kb: &[u8],
+        missing: VH,
+    ) -> Option<VH> {
+        let real_tid = if tid == LINE_TAPE_ID {
+            self.store.materialize_line_tape().unwrap_or(tid)
+        } else {
+            tid
+        };
+        super::sq::tree_markup_field(real_tid, nidx, kb, missing, self.store)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_obj_field_slow(&mut self, target: VH, kb: &[u8], missing: VH) -> Option<VH> {
         let tu = unbox_primitive(target, self.store);
         match type_name_of(tu, self.store) {
             "null" | "absent" => Some(missing),
@@ -1453,6 +1479,22 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         let Some((kind, snap)) = self.s.st.forks.pop() else {
             return Ok(None);
         };
+        if let ForkKind::Comma(tpc, v, vp) = kind {
+            Self::restore_snap(&mut self.s.st, snap);
+            self.store.mark_shared(v);
+            self.push_val_prov(v, vp)?;
+            return Ok(Some((tpc, false)));
+        }
+        self.backtrack_cold(kind, snap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn backtrack_cold(
+        &mut self,
+        kind: ForkKind,
+        snap: ForkSnap,
+    ) -> Result<Option<(usize, bool)>, JqEvalError> {
         match kind {
             ForkKind::TryDisarm(ti) => {
                 if let Some((ForkKind::Try(_, _, _, a), _)) = self.s.st.forks.get_mut(ti) {
@@ -1460,12 +1502,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 }
             }
             ForkKind::Try(..) | ForkKind::Label(..) => {}
-            ForkKind::Comma(tpc, v, vp) => {
-                Self::restore_snap(&mut self.s.st, snap);
-                self.store.mark_shared(v);
-                self.push_val_prov(v, vp)?;
-                return Ok(Some((tpc, false)));
-            }
             ForkKind::RangeVal(rv) => {
                 let (rpc, cur, to, by, asc) = *rv;
                 Self::restore_snap(&mut self.s.st, snap);
@@ -1510,11 +1546,34 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 Self::restore_snap(&mut self.s.st, snap);
                 return Ok(Some((epc, false)));
             }
-            ForkKind::Iter(..) | ForkKind::TreeArrIter(..) | ForkKind::RangeInt(..) => {
+            ForkKind::Comma(..)
+            | ForkKind::Iter(..)
+            | ForkKind::TreeArrIter(..)
+            | ForkKind::RangeInt(..) => {
                 unreachable!()
             }
         }
         Ok(Some((0, true)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn throw_invalid_path_field(
+        &mut self,
+        imm32: u32,
+        kb: &[u8],
+        target: VH,
+    ) -> Result<usize, JqEvalError> {
+        if self.is_error_suppressed() {
+            return self.throw_suppressed();
+        }
+        let kh = self.lens_key_handle(imm32, kb);
+        let msg = alloc::format!(
+            "Invalid path expression near attempt to access element {} of {}",
+            self.short(kh),
+            self.short(target)
+        );
+        self.throw_msg(msg)
     }
 
     #[inline(always)]
@@ -1527,16 +1586,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         let (target, target_prov) = self.pop_val_prov();
         let kb = self.key_str(imm32).as_bytes();
         if self.path_active() && !self.check_path_target(target, target_prov) {
-            if self.is_error_suppressed() {
-                return Ok(Some(self.throw_suppressed()?));
-            }
-            let kh = self.lens_key_handle(imm32, kb);
-            let msg = alloc::format!(
-                "Invalid path expression near attempt to access element {} of {}",
-                self.short(kh),
-                self.short(target)
-            );
-            return Ok(Some(self.throw_msg(msg)?));
+            return Ok(Some(self.throw_invalid_path_field(imm32, kb, target)?));
         }
         let sq_mode = self.prog.dialect == crate::ir::EvalDialect::Sq;
         let val_opt = self.lookup_obj_field_fast(target, kb, missing, sq_mode);
@@ -1590,7 +1640,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         }
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn throw_cannot_index_str(
         &mut self,
         target: VH,
@@ -1609,6 +1660,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         self.throw_msg(msg)
     }
 
+    #[inline(never)]
     fn exec_modify_lens(&mut self, flags: u8, imm32: u32) -> Result<Option<usize>, JqEvalError> {
         macro_rules! throw_sup_or {
             ($mk:expr) => {{
@@ -1893,6 +1945,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         }
     }
 
+    #[inline(never)]
     fn exit_lens_leaf(&mut self, child: VH, status: u8) -> Result<Option<usize>, JqEvalError> {
         let Some(frame) = self.s.st.lens_stack.pop() else {
             return Ok(None);
@@ -1991,6 +2044,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         Ok(None)
     }
 
+    #[cold]
+    #[inline(never)]
     fn exec_path_begin(&mut self, flags: u8, row_input: VH) -> Result<(), JqEvalError> {
         let s = &mut self.s.st;
         match flags {
@@ -2053,6 +2108,7 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         Ok(false)
     }
 
+    #[inline(never)]
     fn exec_builtin(
         &mut self,
         pc: usize,
@@ -2204,6 +2260,664 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn poll_budget_and_mem(
+        &mut self,
+        vm_steps: u64,
+        row_input: &mut VH,
+        outputs: &mut [VH],
+        resv: Option<&mut MemoryReservation>,
+        extra_gc: &mut [VH],
+    ) -> Result<u64, JqEvalError> {
+        self.s.st.steps = vm_steps;
+        if vm_steps >= self.cfg.max_steps {
+            return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
+        }
+        if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
+        }
+        if self.store.allocs_since_check >= BUDGET_ALLOC_INTERVAL {
+            self.store.allocs_since_check = 0;
+        }
+        if resv.is_some()
+            || (self.cfg.max_mem_bytes > 0
+                && self.store.estimated_owned_bytes() > self.cfg.max_mem_bytes)
+        {
+            self.check_mem(outputs, row_input, resv, extra_gc)?;
+        }
+        if self.cfg.max_mem_bytes > 0
+            && self.store.scratch_bytes() >= self.store.compaction_threshold_bytes
+            && self.live_mem_bytes() > self.cfg.max_mem_bytes / 2
+        {
+            self.compact_store(outputs, row_input, extra_gc);
+        }
+        Ok(vm_steps.saturating_add(256).min(self.cfg.max_steps))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_cold_op(
+        &mut self,
+        pc: usize,
+        instr: Instr,
+        opt: bool,
+        dcfg: DialectConfig,
+        missing: VH,
+    ) -> Result<(Option<(usize, bool)>, bool), JqEvalError> {
+        macro_rules! throw {
+            ($msg:expr) => {
+                return Ok((Some((self.throw_msg($msg)?, false)), false))
+            };
+        }
+        macro_rules! try_throw {
+            ($r:expr) => {
+                match $r {
+                    Ok(v) => v,
+                    Err(m) => throw!(m),
+                }
+            };
+        }
+        macro_rules! try_opt {
+            ($r:expr) => {
+                match $r {
+                    Ok(v) => v,
+                    Err(m) => {
+                        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                            return Err(err);
+                        }
+                        if opt {
+                            return Ok((Some((pc, true)), false));
+                        }
+                        throw!(m)
+                    }
+                }
+            };
+        }
+        macro_rules! throw_lazy {
+            ($($arg:tt)+) => {{
+                let npc = if self.is_error_suppressed() {
+                    self.throw_suppressed()?
+                } else {
+                    self.throw_msg(alloc::format!($($arg)+))?
+                };
+                return Ok((Some((npc, false)), false));
+            }};
+        }
+        macro_rules! run_work {
+            (|$lim:ident| $body:expr) => {{
+                let work = core::cell::Cell::new(0usize);
+                let $lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+                let res = $body;
+                self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+                res
+            }};
+        }
+        match instr.op {
+            Op::PushBigInt => {
+                let bi = try_throw!(
+                    BigIntVal::parse_decimal_ascii(self.key_str(instr.imm32))
+                        .ok_or_else(|| String::from("BigInt literal exceeds precision limit"))
+                );
+                let h = self.store.alloc_bigint(bi);
+                self.push_val(h)?;
+            }
+            Op::TryBegin => {
+                let alt = (instr.flags & 2) != 0;
+                self.push_fork(ForkKind::Try(instr.imm32 as usize, opt, alt, true))?;
+                if opt || alt {
+                    self.s.st.suppress_err_depth = self.s.st.suppress_err_depth.saturating_add(1);
+                }
+            }
+            Op::TryEnd => {
+                let want = instr.flags == 2;
+                if let Some(ti) =
+                    self.s.st.forks.iter().rposition(
+                        |(k, _)| matches!(k, ForkKind::Try(_, _, alt, true) if *alt == want),
+                    )
+                {
+                    if let ForkKind::Try(_, _, _, ref mut a) = self.s.st.forks[ti].0 {
+                        *a = false;
+                    }
+                    self.push_fork(ForkKind::TryDisarm(ti))?;
+                }
+            }
+            Op::Label => {
+                let lid = self.s.st.next_label_id;
+                self.s.st.next_label_id += 1;
+                self.set_local(instr.reg_a, VH::from_u64(lid), 0);
+                self.push_fork(ForkKind::Label(lid, instr.imm32 as usize))?;
+            }
+            Op::Break => {
+                let lid = self
+                    .get_local_prov(self.env_up(instr.imm32 as usize), instr.reg_a)
+                    .0
+                    .as_u64()
+                    .unwrap_or(0);
+                let k = self.store.alloc_owned_str(b"__jq");
+                let obj = self.store.alloc_object(vec![(k, VH::from_i64(lid as i64))]);
+                return Ok((Some((self.throw_value(obj)?, false)), false));
+            }
+            Op::Throw => {
+                let ev = if (instr.flags & THROW_STATIC) != 0 {
+                    let m = self
+                        .prog
+                        .key_consts
+                        .get(instr.imm32 as usize)
+                        .map_or(&b"error"[..], String::as_bytes);
+                    self.store.alloc_owned_str(m)
+                } else {
+                    self.pop_val()
+                };
+                return Ok((Some((self.throw_value(ev)?, false)), false));
+            }
+            Op::Halt => {
+                let (code, message) = if (instr.flags & HALT_WITH_VALUE) != 0 {
+                    let (ch, vh) = self.pop2();
+                    (
+                        handle_as_f64(ch, self.store).unwrap_or(5.0) as i32,
+                        self.format_val_or_short(vh),
+                    )
+                } else {
+                    (0, String::new())
+                };
+                return Err(JqEvalError {
+                    kind: JqEvalErrorKind::Halt(code),
+                    message,
+                    exit_code: code,
+                });
+            }
+            Op::Slice => {
+                let (end, start) = self.pop2();
+                let (tgt, tgt_prov) = self.pop_val_prov();
+                if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
+                    throw_lazy!(
+                        "Invalid path expression near attempt to access element {{\"start\":{},\"end\":{}}} of {}",
+                        self.short(start),
+                        self.short(end),
+                        self.short(tgt)
+                    );
+                }
+                let v = match eval_jq_slice(tgt, start, end, self.store) {
+                    Ok(v) => v,
+                    Err(m) if opt && missing == VH::ABSENT => {
+                        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                            return Err(err);
+                        }
+                        VH::ABSENT
+                    }
+                    Err(m) => try_opt!(Err(m)),
+                };
+                let child_prov = self.next_prov();
+                if self.path_active() {
+                    let (ks, ke) = (
+                        self.store.alloc_owned_str(b"start"),
+                        self.store.alloc_owned_str(b"end"),
+                    );
+                    let so = self.store.alloc_object(vec![(ks, start), (ke, end)]);
+                    self.record_path_step(so, v, child_prov)?;
+                }
+                self.push_val_prov(v, child_prov)?;
+            }
+            Op::FactStep => {
+                let (tgt, name) = if instr.imm32 == u32::MAX {
+                    let (kh, t) = self.pop2();
+                    let s =
+                        try_opt!(self.store.str_ref(&kh).map(String::from).ok_or_else(|| {
+                            String::from("fact/attribute name must be a string")
+                        }));
+                    (t, s)
+                } else {
+                    (self.pop_val(), String::from(self.key_str(instr.imm32)))
+                };
+                let v = try_opt!(eval_fact_step(
+                    tgt,
+                    &name,
+                    (instr.flags & FACT_ATTR) != 0,
+                    dcfg.err_mode == ErrorMode::ErrorOnAbsent,
+                    self.store,
+                ));
+                self.push_val(v)?;
+            }
+            Op::SetField => {
+                let (nv, raw) = self.pop2();
+                let omit = dcfg.err_mode == ErrorMode::ErrorOnAbsent && nv.tag() == VT::Absent;
+                let kb = self.key_str(instr.imm32).as_bytes();
+                let v = try_throw!(eval_set_field(raw, kb, nv, omit, self.store));
+                self.push_val(v)?;
+            }
+            Op::PathEnd => {
+                let (res, res_prov) = self.pop_val_prov();
+                let mark = if self.path_active() {
+                    self.s.st.path_marks[self.s.st.path_mark_top as usize]
+                } else {
+                    PathMark {
+                        start: 0,
+                        prev: STACK_EMPTY,
+                        cur_val: res,
+                        cur_prov: res_prov,
+                    }
+                };
+                self.s.st.path_mark_top = mark.prev;
+                let pin = self.s.st.forks.last().map_or(0, |f| f.1.path.0 as usize);
+                if !same_path_val(res, res_prov, mark.cur_val, mark.cur_prov) {
+                    self.s.st.path_tape.truncate((mark.start as usize).max(pin));
+                    throw!(alloc::format!(
+                        "Invalid path expression with result {}",
+                        self.short(res)
+                    ));
+                }
+                let elems = self.s.st.path_tape[mark.start as usize..].to_vec();
+                self.s.st.path_tape.truncate((mark.start as usize).max(pin));
+                let arr = self.store.alloc_array(elems);
+                self.push_val(arr)?;
+            }
+            Op::GetPath => {
+                let (ph, _) = self.pop_val_prov();
+                let (tgt, tgt_prov) = self.pop_val_prov();
+                if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
+                    throw_lazy!("Invalid path expression with result {}", self.short(tgt));
+                }
+                let pp = try_throw!(promote_container(ph, self.store));
+                let steps = array_elements(pp, self.store).unwrap_or_default();
+                let v = match run_work!(|lim| eval_getpath(tgt, pp, self.store, lim)) {
+                    Ok(v) => v,
+                    Err(m) => return Ok((Some((self.throw_or_cancel(m)?, false)), false)),
+                };
+                let (mut cur_p, mut cur_v) = (tgt_prov, tgt);
+                for st in steps {
+                    cur_p =
+                        step_prov(cur_p, cur_v, st, self.store).unwrap_or_else(|| self.next_prov());
+                    if self.path_active() {
+                        self.record_path_step(st, v, cur_p)?;
+                    }
+                    cur_v = v;
+                }
+                if self.path_active() {
+                    let m = &mut self.s.st.path_marks[self.s.st.path_mark_top as usize];
+                    (m.cur_val, m.cur_prov) = (v, cur_p);
+                }
+                self.push_val_prov(v, cur_p)?;
+            }
+            Op::SetPath | Op::DelPaths => {
+                let v = if instr.op == Op::SetPath {
+                    let ((val, ph), tgt) = (self.pop2(), self.pop_val());
+                    try_throw!(eval_setpath(tgt, ph, val, self.store))
+                } else {
+                    let (ph, tgt) = self.pop2();
+                    try_throw!(eval_delpaths(tgt, ph, self.store))
+                };
+                self.push_val(v)?;
+                return Ok((None, true));
+            }
+            Op::Format => {
+                let v = self.pop_val();
+                let kind = JqFormatKind::from_u32(instr.imm32).unwrap_or(JqFormatKind::Text);
+                match run_work!(|lim| eval_jq_format(kind, v, self.store, lim)) {
+                    Ok(out_h) => {
+                        self.push_val(out_h)?;
+                        return Ok((None, true));
+                    }
+                    Err(m) => return Ok((Some((self.throw_or_cancel(m)?, false)), false)),
+                }
+            }
+            Op::Embed => {
+                let arg2 = ((instr.flags & EMBED_HAS_ARG2) != 0).then(|| self.pop_val());
+                let input = self.pop_val();
+                let Some(spec) = self.prog.embeds.get(instr.imm32 as usize) else {
+                    throw!(String::from("invalid embed slot"));
+                };
+                let Some(hook) = self.hooks.embed_hook.as_deref_mut() else {
+                    throw!(alloc::format!(
+                        "~{}{{...}} requires an EmbedRegistry/hook",
+                        spec.lang
+                    ));
+                };
+                let vals = match hook.eval_embed(spec, input, arg2, self.store) {
+                    Ok(v) => v,
+                    Err(m) => return Ok((Some((self.throw_or_cancel(m)?, false)), false)),
+                };
+                if self.emit_stream(pc, vals)? {
+                    return Ok((Some((pc, true)), false));
+                }
+                return Ok((None, true));
+            }
+            Op::CallValClosure => {
+                let arity = instr.reg_a as usize;
+                let mut args = Vec::with_capacity(arity);
+                for _ in 0..arity {
+                    args.push(self.pop_val_prov());
+                }
+                args.reverse();
+                let callee = self.pop_val();
+                let Some((fid, env_id)) = callee.as_closure() else {
+                    throw!(alloc::format!(
+                        "cannot call non-function value of type '{}'",
+                        type_name_of(callee, self.store)
+                    ));
+                };
+                let Some(meta) = self.prog.funcs.get(fid as usize) else {
+                    throw!(String::from("invalid closure function id"));
+                };
+                if meta.num_params as usize != arity {
+                    throw!(alloc::format!(
+                        "function '{}' expects {} arguments, got {arity}",
+                        meta.name,
+                        meta.num_params
+                    ));
+                }
+                let npc = self.enter_func(fid as usize, env_id, Vec::new(), Some(pc + 1))?;
+                for (idx, (v, p)) in args.into_iter().enumerate() {
+                    self.set_local(idx as u16, v, p);
+                }
+                return Ok((Some((npc, false)), false));
+            }
+            Op::WithFacts => {
+                let count = instr.reg_a as usize;
+                let mut pairs = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (val, key) = self.pop2();
+                    let raw_k = self.store.str_ref(&key).unwrap_or("");
+                    pairs.push((String::from(raw_k), raw_k.starts_with('&'), val));
+                }
+                pairs.reverse();
+                let base = self.pop_val();
+                let res = try_throw!(apply_with_facts(base, pairs, self.store));
+                self.push_val(res)?;
+                return Ok((None, true));
+            }
+            _ => unreachable!(),
+        }
+        Ok((None, false))
+    }
+
+    #[inline(never)]
+    fn exec_binop_slow(
+        &mut self,
+        op: JqBinOp,
+        lhs: VH,
+        rhs: VH,
+        dcfg: DialectConfig,
+    ) -> Result<Option<usize>, JqEvalError> {
+        let work = core::cell::Cell::new(0usize);
+        let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+        let res = eval_binop_dialect(op, lhs, rhs, dcfg, self.store, lim);
+        self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+        match res {
+            Ok(v) => {
+                self.push_val(v)?;
+                Ok(None)
+            }
+            Err(m) => Ok(Some(self.throw_or_cancel(m)?)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_neg_or_not_slow(
+        &mut self,
+        is_neg: bool,
+        x: VH,
+        dcfg: DialectConfig,
+    ) -> Result<Option<usize>, JqEvalError> {
+        let res = if is_neg {
+            eval_neg_dialect(x, dcfg, self.store)
+        } else {
+            eval_bool_dialect(x, dcfg.logic, self.store, true)
+        };
+        match res {
+            Ok(v) => {
+                self.push_val(v)?;
+                Ok(None)
+            }
+            Err(m) => Ok(Some(self.throw_msg(m)?)),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_index(
+        &mut self,
+        pc: usize,
+        opt: bool,
+        missing: VH,
+    ) -> Result<Option<(usize, bool)>, JqEvalError> {
+        let (key, _) = self.pop_val_prov();
+        let (tgt, tgt_prov) = self.pop_val_prov();
+        if self.path_active() && !self.check_path_target(tgt, tgt_prov) {
+            let npc = if self.is_error_suppressed() {
+                self.throw_suppressed()?
+            } else {
+                let msg = alloc::format!(
+                    "Invalid path expression near attempt to access element {} of {}",
+                    self.short(key),
+                    self.short(tgt)
+                );
+                self.throw_msg(msg)?
+            };
+            return Ok(Some((npc, false)));
+        }
+        let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
+            && let Some((tid, nidx)) = tgt.as_tree_node()
+            && let Some(idx_vh) = {
+                let real_tid = if tid == LINE_TAPE_ID {
+                    self.store.materialize_line_tape().unwrap_or(tid)
+                } else {
+                    tid
+                };
+                super::sq::tree_index_preserve(real_tid, nidx, key, self.store)
+            } {
+            Ok(idx_vh)
+        } else if (opt || self.is_error_suppressed())
+            && !matches!(
+                type_name_of(tgt, self.store),
+                "null" | "absent" | "object" | "array"
+            )
+        {
+            if opt {
+                if missing == VH::ABSENT {
+                    self.push_val_prov(VH::ABSENT, 0)?;
+                    return Ok(None);
+                }
+                return Ok(Some((pc, true)));
+            }
+            return Ok(Some((self.throw_suppressed()?, false)));
+        } else {
+            let work = core::cell::Cell::new(0usize);
+            let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+            let r = eval_jq_index(tgt, key, missing, self.store, lim);
+            self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+            r
+        };
+        let v = match idx_res {
+            Ok(v) => v,
+            Err(m) => {
+                if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                    return Err(err);
+                }
+                if opt {
+                    if missing == VH::ABSENT {
+                        VH::ABSENT
+                    } else {
+                        return Ok(Some((pc, true)));
+                    }
+                } else {
+                    return Ok(Some((self.throw_msg(m)?, false)));
+                }
+            }
+        };
+        let child_prov = if self.s.uses_path {
+            let cp = step_prov(tgt_prov, tgt, key, self.store).unwrap_or_else(|| self.next_prov());
+            if self.path_active() {
+                self.record_path_step(key, v, cp)?;
+            }
+            cp
+        } else {
+            0
+        };
+        self.push_val_prov(v, child_prov)?;
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn exec_iter_slow(
+        &mut self,
+        pc: usize,
+        op: Op,
+        opt: bool,
+        top: VH,
+        top_prov: u32,
+    ) -> Result<Option<(usize, bool)>, JqEvalError> {
+        if self.path_active() && !self.check_path_target(top, top_prov) {
+            let npc = if self.is_error_suppressed() {
+                self.throw_suppressed()?
+            } else {
+                let msg = alloc::format!(
+                    "Invalid path expression near attempt to iterate through {}",
+                    self.short(top)
+                );
+                self.throw_msg(msg)?
+            };
+            return Ok(Some((npc, false)));
+        }
+        let top_mat = self.store.materialize_line_handle(top);
+        let iter_target = if let Some((tid, nidx)) = top_mat.as_tree_node()
+            && self
+                .store
+                .tape_view(tid)
+                .and_then(|tv| tv.object_len_and_dups(nidx as usize))
+                .is_some_and(|(_, dups)| dups)
+        {
+            promote_tree_object_shallow(self.store, tid, nidx)
+                .map_or(top_mat, VH::from_arena_object)
+        } else {
+            top_mat
+        };
+        if let Some(st) =
+            iter_handle_elem(self.store, iter_target, top_prov, 0, 0, self.path_active())
+        {
+            if st.more {
+                self.store.mark_shared(iter_target);
+                self.push_fork(ForkKind::Iter(pc, iter_target, top_prov, 1, st.next_cursor))?;
+            }
+            if let Some(ps) = st.path_step {
+                self.record_path_step(ps, st.elem, st.elem_prov)?;
+            }
+            self.push_val_prov(st.elem, st.elem_prov)?;
+            Ok(None)
+        } else if matches!(type_name_of(top, self.store), "array" | "object")
+            || opt
+            || op == Op::Iter
+        {
+            Ok(Some((pc, true)))
+        } else {
+            let npc = if self.is_error_suppressed() {
+                self.throw_suppressed()?
+            } else {
+                let msg = alloc::format!(
+                    "Cannot iterate over {} ({})",
+                    type_name_of(top, self.store),
+                    self.short(top)
+                );
+                self.throw_msg(msg)?
+            };
+            Ok(Some((npc, false)))
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn throw_bad_obj_key(&mut self, ku: VH) -> Result<usize, JqEvalError> {
+        if self.is_error_suppressed() {
+            return self.throw_suppressed();
+        }
+        let msg = alloc::format!(
+            "Cannot use {} ({}) as object key",
+            type_name_of(ku, self.store),
+            self.short(ku)
+        );
+        self.throw_msg(msg)
+    }
+
+    #[inline(never)]
+    fn exec_call_def_or_closure(&mut self, pc: usize, instr: Instr) -> Result<usize, JqEvalError> {
+        if instr.op == Op::CallClosure {
+            let cl = self.s.st.envs[self.env_up(instr.imm32 as usize) as usize].closures
+                [instr.reg_a as usize];
+            return self.enter_func(cl.0 as usize, cl.1, Vec::new(), Some(pc + 1));
+        }
+        let start = self
+            .s
+            .st
+            .closure_args
+            .len()
+            .saturating_sub(instr.reg_a as usize);
+        let cls = self.s.st.closure_args.drain(start..).collect();
+        let parent = self.env_up(instr.flags as usize);
+        self.enter_func(
+            instr.imm32 as usize,
+            parent,
+            cls,
+            (instr.op == Op::CallDef).then_some(pc + 1),
+        )
+    }
+
+    #[inline(never)]
+    fn exec_make_object(&mut self, instr: Instr, dcfg: DialectConfig) -> Result<(), JqEvalError> {
+        let (n, base) = (instr.reg_a as usize, instr.imm32 as usize);
+        let (unique, omit_abs) = (
+            (instr.flags & 1) != 0,
+            dcfg.err_mode == ErrorMode::ErrorOnAbsent,
+        );
+        let (mut vals_buf, mut vals_heap) = ([VH::NULL; 8], Vec::new());
+        let vals_slice: &mut [VH] = if n <= 8 {
+            &mut vals_buf[..n]
+        } else {
+            vals_heap.resize(n, VH::NULL);
+            &mut vals_heap
+        };
+        for v in vals_slice.iter_mut().rev() {
+            *v = self.pop_val();
+        }
+        let _ = self.pop_val();
+        let khs = &self.s.key_handles[base..base + n];
+        let obj = if unique && !omit_abs {
+            self.store
+                .alloc_object((0..n).map(|i| (khs[i], vals_slice[i])).collect())
+        } else {
+            let mut obj = self.store.alloc_object(Vec::with_capacity(n));
+            for i in 0..n {
+                if !(omit_abs && vals_slice[i].tag() == VT::Absent) {
+                    obj = self.store.set_object_field(
+                        obj.arena_slot().unwrap(),
+                        khs[i],
+                        vals_slice[i],
+                    );
+                }
+            }
+            obj
+        };
+        self.push_val(obj)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn exec_select_field_slow(
+        &mut self,
+        bop: JqBinOp,
+        fv: VH,
+        rhs: VH,
+        dcfg: DialectConfig,
+    ) -> Result<Result<bool, usize>, JqEvalError> {
+        let work = core::cell::Cell::new(0usize);
+        let lim = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
+        let res = eval_binop_dialect(bop, fv, rhs, dcfg, self.store, lim);
+        self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
+        match res {
+            Ok(v) => Ok(Ok(is_truthy(v, self.store))),
+            Err(m) => Ok(Err(self.throw_or_cancel(m)?)),
+        }
+    }
+
     fn step_yield(
         &mut self,
         row_input: &mut VH,
@@ -2237,64 +2951,12 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 self.push_val(v)?;
             }};
         }
-        macro_rules! push_mem {
-            ($v:expr) => {{
-                push!($v);
-                check_mem!();
-            }};
-        }
         macro_rules! throw {
             ($msg:expr) => {{
                 pc = self.throw_msg($msg)?;
                 continue;
             }};
         }
-        macro_rules! try_throw {
-            ($r:expr) => {
-                match $r {
-                    Ok(v) => v,
-                    Err(m) => throw!(m),
-                }
-            };
-        }
-        macro_rules! try_opt {
-            ($r:expr, $o:expr) => {
-                match $r {
-                    Ok(v) => v,
-                    Err(m) => {
-                        if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                            return Err(err);
-                        }
-                        if $o {
-                            bt = true;
-                            continue;
-                        }
-                        throw!(m)
-                    }
-                }
-            };
-        }
-        macro_rules! throw_lazy {
-            ($($arg:tt)+) => {{
-                pc = if self.is_error_suppressed() {
-                    self.throw_suppressed()?
-                } else {
-                    self.throw_msg(alloc::format!($($arg)+))?
-                };
-                continue;
-            }};
-        }
-        macro_rules! run_work {
-            ($steps:ident, |$lim:ident| $body:expr) => {{
-                let work = core::cell::Cell::new(0usize);
-                let $lim = make_limits(self.cfg, $steps, self.hooks.cancel, Some(&work));
-                let res = $body;
-                $steps = $steps.saturating_add(work.get() as u64);
-                self.s.st.steps = $steps;
-                res
-            }};
-        }
-        macro_rules! chk_path { ($t:expr, $p:expr, $($arg:tt)+) => { if self.path_active() && !self.check_path_target($t, $p) { throw_lazy!($($arg)+); } }; }
 
         if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
             return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
@@ -2304,29 +2966,13 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
 
         loop {
             if vm_steps >= next_poll {
-                self.s.st.steps = vm_steps;
-                if vm_steps >= self.cfg.max_steps {
-                    return Err(eval_err(JqEvalErrorKind::Budget, "step budget exceeded"));
-                }
-                if self.hooks.cancel.is_some_and(CancelToken::is_cancelled) {
-                    return Err(eval_err(JqEvalErrorKind::Cancelled, "cancelled"));
-                }
-                if self.store.allocs_since_check >= BUDGET_ALLOC_INTERVAL {
-                    self.store.allocs_since_check = 0;
-                }
-                if resv.is_some()
-                    || (self.cfg.max_mem_bytes > 0
-                        && self.store.estimated_owned_bytes() > self.cfg.max_mem_bytes)
-                {
-                    self.check_mem(outputs, row_input, resv.as_deref_mut(), extra_gc)?;
-                }
-                if self.cfg.max_mem_bytes > 0
-                    && self.store.scratch_bytes() >= self.store.compaction_threshold_bytes
-                    && self.live_mem_bytes() > self.cfg.max_mem_bytes / 2
-                {
-                    self.compact_store(outputs, row_input, extra_gc);
-                }
-                next_poll = vm_steps.saturating_add(256).min(self.cfg.max_steps);
+                next_poll = self.poll_budget_and_mem(
+                    vm_steps,
+                    row_input,
+                    outputs,
+                    resv.as_deref_mut(),
+                    extra_gc,
+                )?;
             }
             vm_steps += 1;
 
@@ -2368,13 +3014,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     self.store.mark_shared(v);
                     self.push_val_prov(v, p)?;
                 }
-                Op::PushBigInt => {
-                    let bi = try_throw!(
-                        BigIntVal::parse_decimal_ascii(self.key_str(instr.imm32))
-                            .ok_or_else(|| String::from("BigInt literal exceeds precision limit"))
-                    );
-                    push!(self.store.alloc_bigint(bi));
-                }
                 Op::Pop => {
                     let _ = self.pop_val();
                 }
@@ -2394,9 +3033,14 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                 }
                 Op::JumpIfFalse | Op::JumpIfTrue | Op::Select => {
                     let c = self.pop_val();
-                    let ok = try_throw!(eval_bool_dialect(c, dcfg.logic, self.store, false))
-                        .as_bool()
-                        .unwrap_or(false);
+                    let ok = if dcfg.logic == LogicMode::Jq2vl {
+                        is_truthy(c, self.store)
+                    } else {
+                        match eval_bool_dialect(c, dcfg.logic, self.store, false) {
+                            Ok(v) => v.as_bool().unwrap_or(false),
+                            Err(m) => throw!(m),
+                        }
+                    };
                     if instr.op == Op::Select {
                         if !ok {
                             bt = true;
@@ -2425,72 +3069,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     }
                     continue;
                 }
-                Op::TryBegin => {
-                    let alt = (instr.flags & 2) != 0;
-                    self.push_fork(ForkKind::Try(instr.imm32 as usize, opt, alt, true))?;
-                    if opt || alt {
-                        self.s.st.suppress_err_depth =
-                            self.s.st.suppress_err_depth.saturating_add(1);
-                    }
-                }
-                Op::TryEnd => {
-                    let want = instr.flags == 2;
-                    if let Some(ti) = self.s.st.forks.iter().rposition(
-                        |(k, _)| matches!(k, ForkKind::Try(_, _, alt, true) if *alt == want),
-                    ) {
-                        if let ForkKind::Try(_, _, _, ref mut a) = self.s.st.forks[ti].0 {
-                            *a = false;
-                        }
-                        self.push_fork(ForkKind::TryDisarm(ti))?;
-                    }
-                }
-                Op::Label => {
-                    let lid = self.s.st.next_label_id;
-                    self.s.st.next_label_id += 1;
-                    self.set_local(instr.reg_a, VH::from_u64(lid), 0);
-                    self.push_fork(ForkKind::Label(lid, instr.imm32 as usize))?;
-                }
-                Op::Break => {
-                    let lid = self
-                        .get_local_prov(self.env_up(instr.imm32 as usize), instr.reg_a)
-                        .0
-                        .as_u64()
-                        .unwrap_or(0);
-                    let k = self.store.alloc_owned_str(b"__jq");
-                    let obj = self.store.alloc_object(vec![(k, VH::from_i64(lid as i64))]);
-                    pc = self.throw_value(obj)?;
-                    continue;
-                }
-                Op::Throw => {
-                    let ev = if (instr.flags & THROW_STATIC) != 0 {
-                        let m = self
-                            .prog
-                            .key_consts
-                            .get(instr.imm32 as usize)
-                            .map_or(&b"error"[..], String::as_bytes);
-                        self.store.alloc_owned_str(m)
-                    } else {
-                        self.pop_val()
-                    };
-                    pc = self.throw_value(ev)?;
-                    continue;
-                }
-                Op::Halt => {
-                    let (code, message) = if (instr.flags & HALT_WITH_VALUE) != 0 {
-                        let (ch, vh) = self.pop2();
-                        (
-                            handle_as_f64(ch, self.store).unwrap_or(5.0) as i32,
-                            self.format_val_or_short(vh),
-                        )
-                    } else {
-                        (0, String::new())
-                    };
-                    return Err(JqEvalError {
-                        kind: JqEvalErrorKind::Halt(code),
-                        message,
-                        exit_code: code,
-                    });
-                }
                 Op::BinOp | Op::Add | Op::Gt => {
                     let (rhs, lhs) = self.pop2();
                     let op = match instr.op {
@@ -2505,25 +3083,25 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         pc += 1;
                         continue;
                     }
-                    let res = run_work!(vm_steps, |lim| eval_binop_dialect(
-                        op, lhs, rhs, dcfg, self.store, lim
-                    ));
-                    let val = match res {
-                        Ok(v) => v,
-                        Err(m) => {
-                            pc = self.throw_or_cancel(m)?;
-                            continue;
-                        }
-                    };
-                    push_mem!(val);
+                    self.s.st.steps = vm_steps;
+                    let jumped = self.exec_binop_slow(op, lhs, rhs, dcfg)?;
+                    vm_steps = self.s.st.steps;
+                    if let Some(npc) = jumped {
+                        pc = npc;
+                        continue;
+                    }
+                    check_mem!();
                 }
                 Op::Neg | Op::Not => {
                     let x = self.pop_val();
-                    push!(try_throw!(if instr.op == Op::Neg {
-                        eval_neg_dialect(x, dcfg, self.store)
-                    } else {
-                        eval_bool_dialect(x, dcfg.logic, self.store, true)
-                    }));
+                    if instr.op == Op::Not && dcfg.logic == LogicMode::Jq2vl {
+                        push!(VH::from_bool(!is_truthy(x, self.store)));
+                    } else if let Some(npc) =
+                        self.exec_neg_or_not_slow(instr.op == Op::Neg, x, dcfg)?
+                    {
+                        pc = npc;
+                        continue;
+                    }
                 }
                 Op::Field => {
                     if let Some(npc) = self.exec_field(instr.imm32, opt, missing)? {
@@ -2536,110 +3114,16 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     }
                 }
                 Op::Index => {
-                    let (key, _) = self.pop_val_prov();
-                    let (tgt, tgt_prov) = self.pop_val_prov();
-                    chk_path!(
-                        tgt,
-                        tgt_prov,
-                        "Invalid path expression near attempt to access element {} of {}",
-                        self.short(key),
-                        self.short(tgt)
-                    );
-                    let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
-                        && let Some((tid, nidx)) = tgt.as_tree_node()
-                        && let Some(idx_vh) = {
-                            let real_tid = if tid == LINE_TAPE_ID {
-                                self.store.materialize_line_tape().unwrap_or(tid)
-                            } else {
-                                tid
-                            };
-                            super::sq::tree_index_preserve(real_tid, nidx, key, self.store)
-                        } {
-                        Ok(idx_vh)
-                    } else if (opt || self.is_error_suppressed())
-                        && !matches!(
-                            type_name_of(tgt, self.store),
-                            "null" | "absent" | "object" | "array"
-                        )
-                    {
-                        if opt {
-                            if missing == VH::ABSENT {
-                                self.push_val_prov(VH::ABSENT, 0)?;
-                                pc += 1;
-                                continue;
-                            }
-                            bt = true;
-                            continue;
-                        }
-                        pc = self.throw_suppressed()?;
+                    self.s.st.steps = vm_steps;
+                    let jumped = self.exec_index(pc, opt, missing)?;
+                    vm_steps = self.s.st.steps;
+                    if let Some((npc, nbt)) = jumped {
+                        (pc, bt) = (npc, nbt);
                         continue;
-                    } else {
-                        run_work!(vm_steps, |lim| eval_jq_index(
-                            tgt, key, missing, self.store, lim
-                        ))
-                    };
-                    let v = match idx_res {
-                        Ok(v) => v,
-                        Err(m) if opt && missing == VH::ABSENT => {
-                            if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                                return Err(err);
-                            }
-                            VH::ABSENT
-                        }
-                        Err(m) => try_opt!(Err(m), opt),
-                    };
-                    let child_prov = if self.s.uses_path {
-                        let cp = step_prov(tgt_prov, tgt, key, self.store)
-                            .unwrap_or_else(|| self.next_prov());
-                        if self.path_active() {
-                            self.record_path_step(key, v, cp)?;
-                        }
-                        cp
-                    } else {
-                        0
-                    };
-                    self.push_val_prov(v, child_prov)?;
-                }
-                Op::Slice => {
-                    let (end, start) = self.pop2();
-                    let (tgt, tgt_prov) = self.pop_val_prov();
-                    chk_path!(
-                        tgt,
-                        tgt_prov,
-                        "Invalid path expression near attempt to access element {{\"start\":{},\"end\":{}}} of {}",
-                        self.short(start),
-                        self.short(end),
-                        self.short(tgt)
-                    );
-                    let v = match eval_jq_slice(tgt, start, end, self.store) {
-                        Ok(v) => v,
-                        Err(m) if opt && missing == VH::ABSENT => {
-                            if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
-                                return Err(err);
-                            }
-                            VH::ABSENT
-                        }
-                        Err(m) => try_opt!(Err(m), opt),
-                    };
-                    let child_prov = self.next_prov();
-                    if self.path_active() {
-                        let (ks, ke) = (
-                            self.store.alloc_owned_str(b"start"),
-                            self.store.alloc_owned_str(b"end"),
-                        );
-                        let so = self.store.alloc_object(vec![(ks, start), (ke, end)]);
-                        self.record_path_step(so, v, child_prov)?;
                     }
-                    self.push_val_prov(v, child_prov)?;
                 }
                 Op::Iter | Op::JqIter => {
                     let (top, top_prov) = self.pop_val_prov();
-                    chk_path!(
-                        top,
-                        top_prov,
-                        "Invalid path expression near attempt to iterate through {}",
-                        self.short(top)
-                    );
                     if !self.s.uses_path
                         && let Some((tid, nidx)) = top.as_tree_node()
                         && let Some(end) = self.store.tape_view(tid).and_then(|tv| {
@@ -2659,86 +3143,12 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         pc += 1;
                         continue;
                     }
-                    let top_mat = self.store.materialize_line_handle(top);
-                    let iter_target = if let Some((tid, nidx)) = top_mat.as_tree_node()
-                        && self
-                            .store
-                            .tape_view(tid)
-                            .and_then(|tv| tv.object_len_and_dups(nidx as usize))
-                            .is_some_and(|(_, dups)| dups)
+                    if let Some((npc, nbt)) =
+                        self.exec_iter_slow(pc, instr.op, opt, top, top_prov)?
                     {
-                        promote_tree_object_shallow(self.store, tid, nidx)
-                            .map_or(top_mat, VH::from_arena_object)
-                    } else {
-                        top_mat
-                    };
-                    if let Some(st) = iter_handle_elem(
-                        self.store,
-                        iter_target,
-                        top_prov,
-                        0,
-                        0,
-                        self.path_active(),
-                    ) {
-                        if st.more {
-                            self.store.mark_shared(iter_target);
-                            self.push_fork(ForkKind::Iter(
-                                pc,
-                                iter_target,
-                                top_prov,
-                                1,
-                                st.next_cursor,
-                            ))?;
-                        }
-                        if let Some(ps) = st.path_step {
-                            self.record_path_step(ps, st.elem, st.elem_prov)?;
-                        }
-                        self.push_val_prov(st.elem, st.elem_prov)?;
-                    } else if matches!(type_name_of(top, self.store), "array" | "object")
-                        || opt
-                        || instr.op == Op::Iter
-                    {
-                        bt = true;
+                        (pc, bt) = (npc, nbt);
                         continue;
-                    } else {
-                        throw_lazy!(
-                            "Cannot iterate over {} ({})",
-                            type_name_of(top, self.store),
-                            self.short(top)
-                        );
                     }
-                }
-                Op::FactStep => {
-                    let (tgt, name) = if instr.imm32 == u32::MAX {
-                        let (kh, t) = self.pop2();
-                        (
-                            t,
-                            try_opt!(
-                                self.store.str_ref(&kh).map(String::from).ok_or_else(|| {
-                                    String::from("fact/attribute name must be a string")
-                                }),
-                                opt
-                            ),
-                        )
-                    } else {
-                        (self.pop_val(), String::from(self.key_str(instr.imm32)))
-                    };
-                    push!(try_opt!(
-                        eval_fact_step(
-                            tgt,
-                            &name,
-                            (instr.flags & FACT_ATTR) != 0,
-                            dcfg.err_mode == ErrorMode::ErrorOnAbsent,
-                            self.store
-                        ),
-                        opt
-                    ));
-                }
-                Op::SetField => {
-                    let (nv, raw) = self.pop2();
-                    let omit = dcfg.err_mode == ErrorMode::ErrorOnAbsent && nv.tag() == VT::Absent;
-                    let kb = self.key_str(instr.imm32).as_bytes();
-                    push!(try_throw!(eval_set_field(raw, kb, nv, omit, self.store)));
                 }
                 Op::CheckPath => {}
                 Op::PathBegin => {
@@ -2748,78 +3158,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     {
                         self.exec_path_begin(instr.flags, *row_input)?;
                     }
-                }
-                Op::PathEnd => {
-                    let (res, res_prov) = self.pop_val_prov();
-                    let mark = if self.path_active() {
-                        self.s.st.path_marks[self.s.st.path_mark_top as usize]
-                    } else {
-                        PathMark {
-                            start: 0,
-                            prev: STACK_EMPTY,
-                            cur_val: res,
-                            cur_prov: res_prov,
-                        }
-                    };
-                    self.s.st.path_mark_top = mark.prev;
-                    let pin = self.s.st.forks.last().map_or(0, |f| f.1.path.0 as usize);
-                    if !same_path_val(res, res_prov, mark.cur_val, mark.cur_prov) {
-                        self.s.st.path_tape.truncate((mark.start as usize).max(pin));
-                        throw!(alloc::format!(
-                            "Invalid path expression with result {}",
-                            self.short(res)
-                        ));
-                    }
-                    let elems = self.s.st.path_tape[mark.start as usize..].to_vec();
-                    self.s.st.path_tape.truncate((mark.start as usize).max(pin));
-                    push!(self.store.alloc_array(elems));
-                }
-                Op::GetPath => {
-                    let (ph, _) = self.pop_val_prov();
-                    let (tgt, tgt_prov) = self.pop_val_prov();
-                    if self.path_active() {
-                        chk_path!(
-                            tgt,
-                            tgt_prov,
-                            "Invalid path expression with result {}",
-                            self.short(tgt)
-                        );
-                    }
-                    let pp = try_throw!(promote_container(ph, self.store));
-                    let steps = array_elements(pp, self.store).unwrap_or_default();
-                    let gp_res = run_work!(vm_steps, |lim| eval_getpath(tgt, pp, self.store, lim));
-                    let v = match gp_res {
-                        Ok(v) => v,
-                        Err(m) => {
-                            pc = self.throw_or_cancel(m)?;
-                            continue;
-                        }
-                    };
-                    let mut cur_p = tgt_prov;
-                    let mut cur_v = tgt;
-                    for st in steps {
-                        cur_p = step_prov(cur_p, cur_v, st, self.store)
-                            .unwrap_or_else(|| self.next_prov());
-                        if self.path_active() {
-                            self.record_path_step(st, v, cur_p)?;
-                        }
-                        cur_v = v;
-                    }
-                    if self.path_active() {
-                        let m = &mut self.s.st.path_marks[self.s.st.path_mark_top as usize];
-                        m.cur_val = v;
-                        m.cur_prov = cur_p;
-                    }
-                    self.push_val_prov(v, cur_p)?;
-                }
-                Op::SetPath | Op::DelPaths => {
-                    push_mem!(if instr.op == Op::SetPath {
-                        let ((val, ph), tgt) = (self.pop2(), self.pop_val());
-                        try_throw!(eval_setpath(tgt, ph, val, self.store))
-                    } else {
-                        let (ph, tgt) = self.pop2();
-                        try_throw!(eval_delpaths(tgt, ph, self.store))
-                    });
                 }
                 Op::AccInit | Op::AccStep => {
                     let (v, p) = self.pop_val_prov();
@@ -2861,11 +3199,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     let (obj_idx, (obj, obj_p)) = (self.s.st.val_top, self.pop_val_prov());
                     let ku = unbox_primitive(key, self.store);
                     if !matches!(ku.tag(), VT::StrInline | VT::StrSpan) {
-                        throw_lazy!(
-                            "Cannot use {} ({}) as object key",
-                            type_name_of(ku, self.store),
-                            self.short(ku)
-                        );
+                        pc = self.throw_bad_obj_key(ku)?;
+                        continue;
                     }
                     if dcfg.err_mode == ErrorMode::ErrorOnAbsent && val.tag() == VT::Absent {
                         self.push_val_prov(obj, obj_p)?;
@@ -2907,27 +3242,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     s.closure_env_watermark = s.closure_env_watermark.max(s.envs.len() as u32);
                     s.closure_args.push(ClosureVal(instr.imm32, s.cur_env));
                 }
-                Op::CallDef | Op::TailCallDef => {
-                    let start = self
-                        .s
-                        .st
-                        .closure_args
-                        .len()
-                        .saturating_sub(instr.reg_a as usize);
-                    let cls = self.s.st.closure_args.drain(start..).collect();
-                    let parent = self.env_up(instr.flags as usize);
-                    pc = self.enter_func(
-                        instr.imm32 as usize,
-                        parent,
-                        cls,
-                        (instr.op == Op::CallDef).then_some(pc + 1),
-                    )?;
-                    continue;
-                }
-                Op::CallClosure => {
-                    let cl = self.s.st.envs[self.env_up(instr.imm32 as usize) as usize].closures
-                        [instr.reg_a as usize];
-                    pc = self.enter_func(cl.0 as usize, cl.1, Vec::new(), Some(pc + 1))?;
+                Op::CallDef | Op::TailCallDef | Op::CallClosure => {
+                    pc = self.exec_call_def_or_closure(pc, instr)?;
                     continue;
                 }
                 Op::FuncRet => {
@@ -2957,17 +3273,6 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     }
                     continue;
                 }
-                Op::Format => {
-                    let v = self.pop_val();
-                    let kind = JqFormatKind::from_u32(instr.imm32).unwrap_or(JqFormatKind::Text);
-                    match run_work!(vm_steps, |lim| eval_jq_format(kind, v, self.store, lim)) {
-                        Ok(out_h) => push_mem!(out_h),
-                        Err(m) => {
-                            pc = self.throw_or_cancel(m)?;
-                            continue;
-                        }
-                    }
-                }
                 Op::CallBuiltin => {
                     self.s.st.steps = vm_steps;
                     if let Some((npc, nbt)) =
@@ -2980,80 +3285,11 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     vm_steps = self.s.st.steps;
                     check_mem!();
                 }
-                Op::Embed => {
-                    let arg2 = ((instr.flags & EMBED_HAS_ARG2) != 0).then(|| self.pop_val());
-                    let input = self.pop_val();
-                    let Some(spec) = self.prog.embeds.get(instr.imm32 as usize) else {
-                        throw!(String::from("invalid embed slot"));
-                    };
-                    let Some(hook) = self.hooks.embed_hook.as_deref_mut() else {
-                        throw!(alloc::format!(
-                            "~{}{{...}} requires an EmbedRegistry/hook",
-                            spec.lang
-                        ));
-                    };
-                    let vals = match hook.eval_embed(spec, input, arg2, self.store) {
-                        Ok(v) => v,
-                        Err(m) => {
-                            pc = self.throw_or_cancel(m)?;
-                            continue;
-                        }
-                    };
-                    if self.emit_stream(pc, vals)? {
-                        bt = true;
-                        continue;
-                    }
-                    check_mem!();
-                }
                 Op::MakeValClosure => {
                     let s = &mut self.s.st;
                     s.closure_env_watermark = s.closure_env_watermark.max(s.envs.len() as u32);
                     let cur = s.cur_env;
                     push!(VH::from_closure(instr.imm32, cur));
-                }
-                Op::CallValClosure => {
-                    let arity = instr.reg_a as usize;
-                    let mut args = Vec::with_capacity(arity);
-                    for _ in 0..arity {
-                        args.push(self.pop_val_prov());
-                    }
-                    args.reverse();
-                    let callee = self.pop_val();
-                    let Some((fid, env_id)) = callee.as_closure() else {
-                        throw!(alloc::format!(
-                            "cannot call non-function value of type '{}'",
-                            type_name_of(callee, self.store)
-                        ));
-                    };
-                    let Some(meta) = self.prog.funcs.get(fid as usize) else {
-                        throw!(String::from("invalid closure function id"));
-                    };
-                    if meta.num_params as usize != arity {
-                        throw!(alloc::format!(
-                            "function '{}' expects {} arguments, got {arity}",
-                            meta.name,
-                            meta.num_params
-                        ));
-                    }
-                    pc = self.enter_func(fid as usize, env_id, Vec::new(), Some(pc + 1))?;
-                    for (idx, (v, p)) in args.into_iter().enumerate() {
-                        self.set_local(idx as u16, v, p);
-                    }
-                    continue;
-                }
-                Op::WithFacts => {
-                    let count = instr.reg_a as usize;
-                    let mut pairs = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        let (val, key) = self.pop2();
-                        let raw_k = self.store.str_ref(&key).unwrap_or("");
-                        let is_attr = raw_k.starts_with('&');
-                        pairs.push((String::from(raw_k), is_attr, val));
-                    }
-                    pairs.reverse();
-                    let base = self.pop_val();
-                    let res = try_throw!(apply_with_facts(base, pairs, self.store));
-                    push_mem!(res);
                 }
                 Op::JumpIfAbsent => {
                     let v = self.pop_val();
@@ -3068,41 +3304,8 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                     }
                 }
                 Op::MakeObject => {
-                    let (n, base) = (instr.reg_a as usize, instr.imm32 as usize);
-                    let (unique, omit_abs) = (
-                        (instr.flags & 1) != 0,
-                        dcfg.err_mode == ErrorMode::ErrorOnAbsent,
-                    );
-                    let (mut vals_buf, mut vals_heap) = ([VH::NULL; 8], Vec::new());
-                    let vals_slice: &mut [VH] = if n <= 8 {
-                        &mut vals_buf[..n]
-                    } else {
-                        vals_heap.resize(n, VH::NULL);
-                        &mut vals_heap
-                    };
-                    for v in vals_slice.iter_mut().rev() {
-                        *v = self.pop_val();
-                    }
-                    let _ = self.pop_val();
-                    let khs = &self.s.key_handles[base..base + n];
-                    if unique && !omit_abs {
-                        push_mem!(
-                            self.store
-                                .alloc_object((0..n).map(|i| (khs[i], vals_slice[i])).collect())
-                        );
-                    } else {
-                        let mut obj = self.store.alloc_object(Vec::with_capacity(n));
-                        for i in 0..n {
-                            if !(omit_abs && vals_slice[i].tag() == VT::Absent) {
-                                obj = self.store.set_object_field(
-                                    obj.arena_slot().unwrap(),
-                                    khs[i],
-                                    vals_slice[i],
-                                );
-                            }
-                        }
-                        push_mem!(obj);
-                    }
+                    self.exec_make_object(instr, dcfg)?;
+                    check_mem!();
                 }
                 Op::ModifyLens => {
                     if let Some(npc) = self.exec_modify_lens(instr.flags, instr.imm32)? {
@@ -3135,12 +3338,13 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         {
                             res.as_bool().unwrap_or(false)
                         } else {
-                            match run_work!(vm_steps, |lim| eval_binop_dialect(
-                                bop, fv, rhs, dcfg, self.store, lim
-                            )) {
-                                Ok(v) => is_truthy(v, self.store),
-                                Err(m) => {
-                                    pc = self.throw_or_cancel(m)?;
+                            self.s.st.steps = vm_steps;
+                            let slow = self.exec_select_field_slow(bop, fv, rhs, dcfg)?;
+                            vm_steps = self.s.st.steps;
+                            match slow {
+                                Ok(k) => k,
+                                Err(npc) => {
+                                    pc = npc;
                                     continue;
                                 }
                             }
@@ -3150,6 +3354,35 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
                         let _ = self.pop_val();
                         bt = true;
                         continue;
+                    }
+                }
+                Op::PushBigInt
+                | Op::TryBegin
+                | Op::TryEnd
+                | Op::Label
+                | Op::Break
+                | Op::Throw
+                | Op::Halt
+                | Op::Slice
+                | Op::FactStep
+                | Op::SetField
+                | Op::PathEnd
+                | Op::GetPath
+                | Op::SetPath
+                | Op::DelPaths
+                | Op::Format
+                | Op::Embed
+                | Op::CallValClosure
+                | Op::WithFacts => {
+                    self.s.st.steps = vm_steps;
+                    let (jumped, need_mem) = self.exec_cold_op(pc, instr, opt, dcfg, missing)?;
+                    vm_steps = self.s.st.steps;
+                    if let Some((npc, nbt)) = jumped {
+                        (pc, bt) = (npc, nbt);
+                        continue;
+                    }
+                    if need_mem {
+                        check_mem!();
                     }
                 }
             }

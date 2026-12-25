@@ -139,30 +139,15 @@ impl<'a> BatchEditor<'a> {
     pub fn tree(&self) -> &CstTree {
         self.tree
     }
-    #[inline(never)]
-    fn run_dyn(
-        tree: &'a mut CstTree,
-        f: &mut dyn FnMut(&mut BatchEditor<'_>) -> Result<(), EditError>,
-    ) -> Result<(), EditError> {
-        let mut ed = Self::new(tree);
-        f(&mut ed)?;
-        ed.commit()?;
-        Ok(())
-    }
-
     #[inline]
     pub(crate) fn run<R>(
         tree: &'a mut CstTree,
         f: impl FnOnce(&mut BatchEditor<'_>) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
-        let mut f = Some(f);
-        let mut out = None;
-        Self::run_dyn(tree, &mut |ed| {
-            let f = f.take().expect("BatchEditor::run closure invoked once");
-            out = Some(f(ed)?);
-            Ok(())
-        })?;
-        Ok(out.expect("BatchEditor::run closure succeeded without output"))
+        let mut ed = Self::new(tree);
+        let res = f(&mut ed)?;
+        ed.commit()?;
+        Ok(res)
     }
 
     editor_methods!(
@@ -200,6 +185,7 @@ impl<'a> BatchEditor<'a> {
     );
 
     /// Applies all queued edits and propagates [`super::node_flags::SUBTREE_DIRTY`] bottom-up in one pass.
+    #[inline(never)]
     pub fn commit(&mut self) -> Result<CommitStats, CstLimitError> {
         let ops = core::mem::take(&mut self.ops);
         if ops.is_empty() {

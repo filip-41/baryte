@@ -11,10 +11,11 @@ pub use crate::model::stream::{
     FusedFromStream, FusedStreamSink, JsonStreamConfig, StreamEvent, StreamPathStep, StreamSink,
 };
 
-use super::{ParseOptions, parse_with_options};
+use super::{ParseOptions, parser::parse_with_options_cold};
 
-/// Zero-DOM JSON `--stream` driver directly over [`parse_with_options`] and
+/// Zero-DOM JSON `--stream` driver directly over [`crate::formats::json::parse_with_options`] and
 /// [`crate::model::DemandSink`] — allocates zero `TreeTape` nodes.
+#[inline]
 pub fn stream_json_zero_dom<F>(
     src: &[u8],
     cfg: JsonStreamConfig,
@@ -23,6 +24,15 @@ pub fn stream_json_zero_dom<F>(
 where
     F: FnMut(StreamEvent) -> bool,
 {
+    stream_json_zero_dom_dyn(src, cfg, &mut on_event)
+}
+
+#[inline(never)]
+fn stream_json_zero_dom_dyn(
+    src: &[u8],
+    cfg: JsonStreamConfig,
+    on_event: &mut dyn FnMut(StreamEvent) -> bool,
+) -> Result<(), String> {
     let mut pos = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
@@ -41,9 +51,9 @@ where
 
     while pos < src.len() {
         let slice = &src[pos..];
-        let mut sink = StreamSink::new(slice, emitted, cfg.max_nodes, &mut on_event);
+        let mut sink = StreamSink::new(slice, emitted, cfg.max_nodes, &mut *on_event);
 
-        match parse_with_options(slice, &mut sink, parse_opts) {
+        match parse_with_options_cold(slice, &mut sink, parse_opts) {
             Ok(consumed) => {
                 emitted = sink.emitted();
                 if sink.stopped_by_cb() {
@@ -74,6 +84,7 @@ where
 
 /// Streams JSON zero-DOM and invokes `on_value` for each reconstructed value under fused
 /// `fromstream(truncate_depth | truncate_stream)` without allocating [`StreamEvent`]s.
+#[inline]
 pub fn stream_json_fused_truncated<F>(
     src: &[u8],
     truncate_depth: usize,
@@ -83,6 +94,16 @@ pub fn stream_json_fused_truncated<F>(
 where
     F: FnMut(ScalarValue) -> bool,
 {
+    stream_json_fused_truncated_dyn(src, truncate_depth, cfg, &mut on_value)
+}
+
+#[inline(never)]
+fn stream_json_fused_truncated_dyn(
+    src: &[u8],
+    truncate_depth: usize,
+    cfg: JsonStreamConfig,
+    on_value: &mut dyn FnMut(ScalarValue) -> bool,
+) -> Result<(), String> {
     let mut pos = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
         3
     } else {
@@ -105,9 +126,9 @@ where
             truncate_depth,
             cfg.max_depth,
             cfg.max_nodes,
-            &mut on_value,
+            &mut *on_value,
         );
-        match parse_with_options(slice, &mut sink, parse_opts) {
+        match parse_with_options_cold(slice, &mut sink, parse_opts) {
             Ok(consumed) => {
                 if let Some(e) = sink.take_error() {
                     return Err(e);
