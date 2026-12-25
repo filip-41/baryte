@@ -1,0 +1,15 @@
+# y
+def: &d
+  k: 1
+a: *d
+b: 2
+# y
+def: &d
+  k: 1
+a: *d
+b: 3
+# y
+def: &d
+  k: 1
+a: *d
+b: 4

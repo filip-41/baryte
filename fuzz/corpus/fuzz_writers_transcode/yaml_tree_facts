@@ -1,0 +1,5 @@
+B# head
+root:
+  k: "0123"
+  flag: yes
+  arr: [1, 2]

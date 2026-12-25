@@ -1,0 +1,1 @@
+=IF(AND(A1>0,B2<>"x"),SUM(Sheet1!A1:B2)+VLOOKUP(1,A1:C3,2,FALSE),#DIV/0!)

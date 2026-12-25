@@ -1,0 +1,16 @@
+# cfg
+a = 1
+[[items]]
+id = 1
+v = 10
+      # cfg
+a = 2
+[[items]]
+id = 1
+v = 20
+      # cfg
+a = 1
+[[items]]
+id = 1
+v = 10
+x = 3
