@@ -7,11 +7,15 @@
 
 mod batch;
 mod bitmap;
+mod buffer_table;
 mod ffi;
-#[cfg_attr(not(feature = "engine-vec"), allow(dead_code))]
-pub(crate) mod hash;
+pub mod hash;
+#[cfg(any(feature = "fmt-csv", feature = "fmt-json"))]
+pub(crate) mod parse_num;
+mod planar;
 mod predicate;
 mod string_view;
+mod variant;
 mod vector;
 
 use alloc::boxed::Box;
@@ -23,14 +27,28 @@ use core::ops::Range;
 
 pub use batch::{OwnedBatch, VectorBatch};
 pub use bitmap::ValidityBitmap;
+pub use buffer_table::{BufIdxRemap, BufferTable, MAX_BUFFER_CHUNK_BYTES};
 pub use ffi::{
     ARROW_FLAG_DICTIONARY_ORDERED, ARROW_FLAG_MAP_KEYS_SORTED, ARROW_FLAG_NULLABLE, ArrowArray,
     ArrowSchema,
 };
+pub use hash::{
+    MERSENNE_P, cmp_i64_f64, hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64,
+    mersenne_residue_decimal128, mersenne_residue_f64, mersenne_residue_i64,
+};
+pub use planar::{ArrowValidity, ErrorVector, EvalErrorCode, PlanarState, State4};
 pub use predicate::{
     CmpOp, PredicateOp, ScanPredicate, eval_column_predicate, eval_stats_may_match,
 };
 pub use string_view::StringView;
+#[cfg(feature = "engine-vec")]
+pub(crate) use variant::append_or_promote;
+pub use variant::{
+    DenseUnionData, NumericDriftMode, UNION_MAX_TYPED_CHILDREN, UNION_TAG_BINARY_OVERFLOW,
+    UNION_TAG_NON_VALUE, merge_and_promote,
+};
+#[cfg(feature = "fmt-json")]
+pub(crate) use variant::{UnionScalar, promote_flat_to_union, write_union_child_at};
 pub use vector::{ColumnData, ColumnVector};
 
 /// Default row capacity for vectorized morsel batches.
@@ -250,6 +268,31 @@ impl<'src> BufferBacking<'src> {
         }
     }
 
+    /// Creates an owned backing buffer from `data`, reserving its byte length against `budget`
+    /// when provided and non-empty. Returns `None` if `budget` denies the reservation.
+    #[inline]
+    #[must_use]
+    pub fn from_vec_with_budget(
+        data: Vec<u8>,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Option<Self> {
+        let len = data.len();
+        if let Some(acct) = budget
+            && len > 0
+        {
+            if !acct.try_reserve(len) {
+                return None;
+            }
+            Some(Self::from_tracked(Arc::new(TrackedBuf::with_budget(
+                data,
+                len,
+                Arc::clone(acct),
+            ))))
+        } else {
+            Some(Self::from_vec(data))
+        }
+    }
+
     /// Converts a borrowed backing buffer into an owned `'static` buffer, reserving its byte length
     /// against `budget` when provided; already-owned buffers transfer with zero copies and keep
     /// their existing tracking.
@@ -261,22 +304,7 @@ impl<'src> BufferBacking<'src> {
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<BufferBacking<'static>> {
         match self {
-            Self::Borrowed(s) => {
-                let len = s.len();
-                if let Some(acct) = budget
-                    && len > 0
-                {
-                    if !acct.try_reserve(len) {
-                        return None;
-                    }
-                    let data = s.to_vec();
-                    Some(BufferBacking::from_tracked(Arc::new(
-                        TrackedBuf::with_budget(data, len, Arc::clone(acct)),
-                    )))
-                } else {
-                    Some(BufferBacking::from_vec(s.to_vec()))
-                }
-            }
+            Self::Borrowed(s) => BufferBacking::from_vec_with_budget(s.to_vec(), budget),
             Self::Owned { buf, offset, len } => Some(BufferBacking::Owned { buf, offset, len }),
         }
     }
@@ -347,6 +375,8 @@ pub enum LogicalType {
         /// Logical type of dictionary values.
         value_type: Box<LogicalType>,
     },
+    /// Three-tier semi-structured variant column (`ShreddedObject` or `DenseUnion`).
+    Variant,
 }
 
 /// Owned compact scalar value for constants, predicates, statistics, and row materialization.
@@ -355,20 +385,44 @@ pub enum LogicalType {
 pub enum ScalarValue {
     /// SQL/JSON `null`.
     Null,
+    /// Missing / absent field value (distinct from `Null` in `Sq` and 4-state `PlanarState`).
+    Absent,
     /// Boolean scalar.
     Bool(bool),
-    /// 32-bit signed integer (also represents `Date32` or narrow `Decimal`).
+    /// 32-bit signed integer (also represents narrow `Decimal`).
     Int32(i32),
-    /// 64-bit signed integer (also represents `Timestamp64` or medium `Decimal`).
+    /// 64-bit signed integer (also represents medium `Decimal`).
     Int64(i64),
-    /// 128-bit signed integer (represents wide `Decimal128`).
+    /// 128-bit signed integer.
     Int128(i128),
+    /// Exact lossless 128-bit scaled decimal.
+    Decimal128 {
+        /// Unscaled 128-bit integer mantissa.
+        value: i128,
+        /// Total decimal precision (`1..=38`).
+        precision: u8,
+        /// Fractional decimal scale.
+        scale: i8,
+    },
+    /// Days since Unix epoch (`1970-01-01`).
+    Date32(i32),
+    /// Lossless 64-bit timestamp with unit and interned timezone identifier.
+    Timestamp64 {
+        /// Ticks since Unix epoch in `unit`.
+        ticks: i64,
+        /// Interned timezone identifier (`0` = naive / no timezone).
+        tz_id: u16,
+        /// Tick resolution unit.
+        unit: TimeUnit,
+    },
     /// 64-bit IEEE-754 float.
     Float64(f64),
     /// Owned UTF-8 string.
     Utf8(String),
     /// Owned raw byte sequence.
     Binary(Vec<u8>),
+    /// Owned binary-encoded semi-structured variant payload.
+    Variant(Vec<u8>),
 }
 
 impl ScalarValue {
@@ -377,6 +431,20 @@ impl ScalarValue {
     #[must_use]
     pub const fn is_null(&self) -> bool {
         matches!(self, Self::Null)
+    }
+
+    /// Returns `true` if this scalar is [`ScalarValue::Absent`].
+    #[inline]
+    #[must_use]
+    pub const fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+
+    /// Returns `true` if this scalar is [`ScalarValue::Null`] or [`ScalarValue::Absent`].
+    #[inline]
+    #[must_use]
+    pub const fn is_null_or_absent(&self) -> bool {
+        matches!(self, Self::Null | Self::Absent)
     }
 }
 

@@ -5,17 +5,17 @@
 #![cfg(all(feature = "cst", feature = "fmt-xml"))]
 
 use stury::formats::xml::cst::{
-    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, project_xml_tape,
+    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, project_xml_tape, xml_tape_to_json_bytes,
 };
 use stury::model::cst::{
     CommentPolicy, CstLimitError, FormatId, SourceBuf, SourceEncoding, TapeProvenance, apply_edits,
 };
 use stury::model::facts::{FactKind, FactMask, NamespaceId, PrefixId};
-use stury::model::{NodeKind, node_flags as tape_flags};
+use stury::model::{NodeKind, NodeRole, node_flags as tape_flags};
 use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::{
-    EditError, EditFormat, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
-    InsertSpec, Position, ValueSpec,
+    EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector, InsertSpec,
+    Position, ValueSpec,
 };
 
 fn verify_opts() -> EditOptions {
@@ -25,39 +25,76 @@ fn verify_opts() -> EditOptions {
     }
 }
 
-fn find_tape_member_val(
-    tape: &stury::model::TreeTape<'_>,
-    obj_idx: usize,
-    key: &str,
-) -> Option<usize> {
-    let len = tape.container_len(obj_idx as u32)?;
-    let mut cur = obj_idx + 1;
-    let mut buf = Vec::new();
-    for _ in 0..len {
-        let kn = tape.nodes()[cur];
-        let matched = kn.kind() == Some(NodeKind::String)
-            && matches!(tape.decode_string(kn, &mut buf), Some(Ok(())))
-            && buf.as_slice() == key.as_bytes();
-        let val_idx = cur + 1;
-        if matched {
-            return Some(val_idx);
-        }
-        cur = if tape.nodes()[val_idx].is_container() {
-            val_idx + tape.nodes()[val_idx].n() as usize
-        } else {
-            val_idx + 1
-        };
+/// Returns the raw/decoded UTF-8 text of a markup or string node at `idx`.
+fn node_text(tape: &stury::model::TreeTape<'_>, idx: usize) -> String {
+    let n = tape.nodes()[idx];
+    if n.kind() == Some(NodeKind::String) {
+        let mut buf = Vec::new();
+        assert!(matches!(tape.decode_string(n, &mut buf), Some(Ok(()))));
+        String::from_utf8(buf).unwrap()
+    } else {
+        String::from_utf8(tape.raw_bytes(n).unwrap().to_vec()).unwrap()
     }
-    None
 }
 
-fn decode_tape_str(tape: &stury::model::TreeTape<'_>, idx: usize) -> String {
-    let mut buf = Vec::new();
-    assert!(matches!(
-        tape.decode_string(tape.nodes()[idx], &mut buf),
-        Some(Ok(()))
-    ));
-    String::from_utf8(buf).unwrap()
+/// Returns direct child element indices (with tag name) inside an `Element` at `elem_idx`
+/// in exact document order.
+fn elem_child_elements(tape: &stury::model::TreeTape<'_>, elem_idx: usize) -> Vec<(String, usize)> {
+    assert_eq!(tape.nodes()[elem_idx].kind(), Some(NodeKind::Element));
+    let len = tape.container_len(elem_idx as u32).unwrap();
+    let mut cur = elem_idx + 2; // skip Element + tag-name String(Key)
+    let mut out = Vec::new();
+    for _ in 0..len {
+        if tape.nodes()[cur].role() == Some(NodeRole::Key) {
+            cur += 2; // (Key, Attr) or (Key, Pi)
+            continue;
+        }
+        if tape.nodes()[cur].kind() == Some(NodeKind::Element) {
+            out.push((node_text(tape, cur + 1), cur));
+            cur += tape.nodes()[cur].n() as usize;
+        } else {
+            cur += 1;
+        }
+    }
+    out
+}
+
+/// Finds the first direct child `Element` named `tag` inside `elem_idx`.
+fn find_child_elem(tape: &stury::model::TreeTape<'_>, elem_idx: usize, tag: &str) -> Option<usize> {
+    elem_child_elements(tape, elem_idx)
+        .into_iter()
+        .find_map(|(name, idx)| (name == tag).then_some(idx))
+}
+
+/// Collects direct ordered content items (`Element`, `Text`, `Comment`, `Pi`) inside `elem_idx`
+/// (skipping `(Key, Attr)` attribute pairs).
+fn elem_content_nodes(
+    tape: &stury::model::TreeTape<'_>,
+    elem_idx: usize,
+) -> Vec<(NodeKind, usize)> {
+    assert_eq!(tape.nodes()[elem_idx].kind(), Some(NodeKind::Element));
+    let len = tape.container_len(elem_idx as u32).unwrap();
+    let mut cur = elem_idx + 2;
+    let mut out = Vec::new();
+    for _ in 0..len {
+        if tape.nodes()[cur].role() == Some(NodeRole::Key) {
+            let val_idx = cur + 1;
+            let vk = tape.nodes()[val_idx].kind().unwrap();
+            if vk == NodeKind::Pi {
+                out.push((vk, val_idx));
+            }
+            cur += 2;
+            continue;
+        }
+        let k = tape.nodes()[cur].kind().unwrap();
+        out.push((k, cur));
+        cur = if tape.nodes()[cur].is_container() {
+            cur + tape.nodes()[cur].n() as usize
+        } else {
+            cur + 1
+        };
+    }
+    out
 }
 
 #[test]
@@ -117,7 +154,7 @@ fn lossless_roundtrip_real_world_xml_bom_crlf_pis_cdata_comments_entities() {
         ("svg_bom_crlf", svg),
         ("soap_mixed", soap_mixed),
     ] {
-        let mut sess = EditSession::parse(raw.as_bytes(), EditFormat::Xml)
+        let mut sess = EditSession::parse(raw.as_bytes(), FormatId::Xml)
             .unwrap_or_else(|e| panic!("{label} parse failed: {e:?}"));
         assert!(sess.tree().is_clean(), "{label} should start clean");
         assert_eq!(sess.tree().render(), raw.as_bytes(), "{label} round-trip");
@@ -194,7 +231,7 @@ fn security_and_w3c_xml_well_formedness_rejections() {
     // UTF-8 BOM via `parse_encoded` paired with non-UTF-8 encoding declaration must also fail.
     let bom_raw = b"\xEF\xBB\xBF<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><a/>";
     assert_eq!(
-        EditSession::parse_encoded(bom_raw, None, EditFormat::Xml).err(),
+        EditSession::parse_encoded(bom_raw, None, FormatId::Xml).err(),
         Some(EditError::SyntaxError)
     );
 
@@ -290,9 +327,11 @@ fn w3c_namespaces_1_0_rules_and_defaulting_asymmetry() {
     // and `NamespaceId::EMPTY`, while `a:x` resolves to `"http://u"`.
     let asym = b"<good xmlns=\"http://u\" xmlns:a=\"http://u\" x=\"1\" a:x=\"2\"/>";
     let tree = parse_xml_cst(SourceBuf::from_utf8(asym.to_vec()).unwrap()).unwrap();
-    let (_, facts, _) = project_xml_tape(&tree).unwrap();
+    let (tape, facts, _) = project_xml_tape(&tree).unwrap();
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
+    assert_eq!(node_text(&tape, 1), "good");
     let facts = facts.expect("facts present");
-    let elem_facts = facts.facts_for(2);
+    let elem_facts = facts.facts_for(0);
     let attrs: Vec<_> = elem_facts
         .iter()
         .filter_map(|e| match e.kind {
@@ -317,44 +356,84 @@ fn tape_projection_canonical_flags_facts_and_mixed_content() {
     let (tape, facts, prov) = project_xml_tape(&tree).unwrap();
     assert_eq!(tape.nodes().len(), prov.len());
 
-    let doc_idx = find_tape_member_val(&tape, 0, "doc").unwrap();
-    let ascii_idx = find_tape_member_val(&tape, doc_idx, "ascii").unwrap();
-    let utf8_idx = find_tape_member_val(&tape, doc_idx, "utf8").unwrap();
-    let plain_idx = find_tape_member_val(&tape, doc_idx, "plain").unwrap();
-    let empty_idx = find_tape_member_val(&tape, doc_idx, "empty").unwrap();
-    let mix_idx = find_tape_member_val(&tape, doc_idx, "mix").unwrap();
-    let split_idx = find_tape_member_val(&tape, doc_idx, "split").unwrap();
+    // Root node 0 is `Element` with tag name `"doc"` at index 1 and decoded `Attr("id")`.
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
+    assert_eq!(node_text(&tape, 1), "doc");
+    assert_eq!(node_text(&tape, 2), "id");
+    assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Attr));
+    assert_eq!(node_text(&tape, 3), "a & b");
 
-    // Decoded entities and CDATA are placed in arena with IN_ARENA, NEEDS_DECODE == 0, accurate PURE_ASCII.
-    let n_ascii = tape.nodes()[ascii_idx];
+    let ascii_elem = find_child_elem(&tape, 0, "ascii").unwrap();
+    let utf8_elem = find_child_elem(&tape, 0, "utf8").unwrap();
+    let plain_elem = find_child_elem(&tape, 0, "plain").unwrap();
+    let empty_elem = find_child_elem(&tape, 0, "empty").unwrap();
+    let mix_elem = find_child_elem(&tape, 0, "mix").unwrap();
+    let split_elem = find_child_elem(&tape, 0, "split").unwrap();
+
+    // Decoded entities and CDATA emit `NodeKind::Text` in arena with IN_ARENA, NEEDS_DECODE == 0, accurate PURE_ASCII.
+    let ascii_items = elem_content_nodes(&tape, ascii_elem);
+    assert_eq!(ascii_items.len(), 1);
+    assert_eq!(ascii_items[0].0, NodeKind::Text);
+    let n_ascii = tape.nodes()[ascii_items[0].1];
     assert_ne!(n_ascii.flags() & tape_flags::IN_ARENA, 0);
     assert_eq!(n_ascii.flags() & tape_flags::NEEDS_DECODE, 0);
     assert_ne!(n_ascii.flags() & tape_flags::PURE_ASCII, 0);
-    assert_eq!(decode_tape_str(&tape, ascii_idx), "a < b");
+    assert_eq!(node_text(&tape, ascii_items[0].1), "a < b");
 
-    let n_utf8 = tape.nodes()[utf8_idx];
+    let utf8_items = elem_content_nodes(&tape, utf8_elem);
+    assert_eq!(utf8_items.len(), 1);
+    assert_eq!(utf8_items[0].0, NodeKind::Text);
+    let n_utf8 = tape.nodes()[utf8_items[0].1];
     assert_ne!(n_utf8.flags() & tape_flags::IN_ARENA, 0);
     assert_eq!(n_utf8.flags() & tape_flags::NEEDS_DECODE, 0);
     assert_eq!(n_utf8.flags() & tape_flags::PURE_ASCII, 0);
-    assert_eq!(decode_tape_str(&tape, utf8_idx), "hi 😀");
+    assert_eq!(node_text(&tape, utf8_items[0].1), "hi 😀");
 
     // Plain ASCII text stays zero-copy in source with PURE_ASCII.
-    let n_plain = tape.nodes()[plain_idx];
+    let plain_items = elem_content_nodes(&tape, plain_elem);
+    assert_eq!(plain_items.len(), 1);
+    assert_eq!(plain_items[0].0, NodeKind::Text);
+    let n_plain = tape.nodes()[plain_items[0].1];
     assert_eq!(n_plain.flags() & tape_flags::IN_ARENA, 0);
     assert_ne!(n_plain.flags() & tape_flags::PURE_ASCII, 0);
-    assert_eq!(decode_tape_str(&tape, plain_idx), "hello");
+    assert_eq!(node_text(&tape, plain_items[0].1), "hello");
 
-    assert_eq!(tape.nodes()[empty_idx].kind(), Some(NodeKind::Null));
-    assert_eq!(decode_tape_str(&tape, split_idx), "hello");
+    // Empty element has zero content children.
+    assert!(elem_content_nodes(&tape, empty_elem).is_empty());
 
-    // Mixed content projects `#text` array + child `b`.
-    let b_idx = find_tape_member_val(&tape, mix_idx, "b").unwrap();
-    assert_eq!(decode_tape_str(&tape, b_idx), "bold");
-    let text_idx = find_tape_member_val(&tape, mix_idx, "#text").unwrap();
-    assert_eq!(tape.nodes()[text_idx].kind(), Some(NodeKind::Array));
-    assert_eq!(tape.container_len(text_idx as u32), Some(2));
-    assert_eq!(decode_tape_str(&tape, text_idx + 1), "pre ");
-    assert_eq!(decode_tape_str(&tape, text_idx + 2), " post");
+    // Interleaved comment inside text preserves exact document order: `Text("hel")`, `Comment`, `Text("lo")`.
+    let split_items = elem_content_nodes(&tape, split_elem);
+    assert_eq!(split_items.len(), 3);
+    assert_eq!(split_items[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, split_items[0].1), "hel");
+    assert_eq!(split_items[1].0, NodeKind::Comment);
+    assert_eq!(split_items[2].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, split_items[2].1), "lo");
+
+    // Mixed content preserves exact document order: `Text("pre ")`, `Element("b")`, `Text(" post")`.
+    let mix_items = elem_content_nodes(&tape, mix_elem);
+    assert_eq!(mix_items.len(), 3);
+    assert_eq!(mix_items[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, mix_items[0].1), "pre ");
+    assert_eq!(mix_items[1].0, NodeKind::Element);
+    assert_eq!(node_text(&tape, mix_items[1].1 + 1), "b");
+    let b_items = elem_content_nodes(&tape, mix_items[1].1);
+    assert_eq!(b_items.len(), 1);
+    assert_eq!(node_text(&tape, b_items[0].1), "bold");
+    assert_eq!(mix_items[2].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, mix_items[2].1), " post");
+
+    // On-demand XML-as-JSON view produces the canonical JSON object projection.
+    let json_bytes = xml_tape_to_json_bytes(&tape).unwrap();
+    let json_str = core::str::from_utf8(&json_bytes).unwrap();
+    assert!(json_str.contains(r#""ascii": "a < b""#), "{json_str}");
+    assert!(json_str.contains(r#""plain": "hello""#), "{json_str}");
+    assert!(json_str.contains(r#""empty": null"#), "{json_str}");
+    assert!(json_str.contains(r#""split": "hello""#), "{json_str}");
+    assert!(
+        json_str.contains(r##""mix": {"#text": ["pre ", " post"], "b": "bold"}"##),
+        "{json_str}"
+    );
 
     // Facts cover PI, Attr, Namespace, CDATA, Comment.
     let facts = facts.expect("facts");
@@ -370,22 +449,36 @@ fn tape_projection_canonical_flags_facts_and_mixed_content() {
 #[test]
 fn repeated_element_virtual_arrays_read_set_insert_delete_reorder() {
     let raw = b"<root>\n  <head>h</head>\n  <item id=\"1\">one</item>\n  <mid>m</mid>\n  <item id=\"2\">two</item>\n  <item id=\"3\">three</item>\n</root>\n";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
-    // Non-adjacent `<item>` siblings group in document order into a virtual array.
+    // Canonical Markup TreeTape preserves exact interleaved document order (no BTreeMap grouping!),
+    // so CSS `b + a` / `:nth-child` and XPath `following-sibling::*` stay exact.
     let (tape, _, prov) = sess.project_tape().unwrap();
-    let root_idx = find_tape_member_val(&tape, 0, "root").unwrap();
-    let item_arr_idx = find_tape_member_val(&tape, root_idx, "item").unwrap();
-    assert_eq!(tape.nodes()[item_arr_idx].kind(), Some(NodeKind::Array));
-    assert_eq!(tape.container_len(item_arr_idx as u32), Some(3));
-    assert!(matches!(
-        prov[item_arr_idx],
-        TapeProvenance::XmlVirtualArray { .. }
-    ));
-    assert!(matches!(prov[item_arr_idx + 1], TapeProvenance::Direct(_)));
-    assert_eq!(decode_tape_str(&tape, item_arr_idx + 1), "one");
-    assert_eq!(decode_tape_str(&tape, item_arr_idx + 2), "two");
-    assert_eq!(decode_tape_str(&tape, item_arr_idx + 3), "three");
+    assert_eq!(tape.nodes().len(), prov.len());
+    let children = elem_child_elements(&tape, 0);
+    let tags: Vec<&str> = children.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(tags, vec!["head", "item", "mid", "item", "item"]);
+    for &(_, idx) in &children {
+        assert!(matches!(prov[idx], TapeProvenance::Direct(_)));
+    }
+    assert_eq!(
+        node_text(&tape, elem_content_nodes(&tape, children[1].1)[0].1),
+        "one"
+    );
+    assert_eq!(
+        node_text(&tape, elem_content_nodes(&tape, children[3].1)[0].1),
+        "two"
+    );
+    assert_eq!(
+        node_text(&tape, elem_content_nodes(&tape, children[4].1)[0].1),
+        "three"
+    );
+    // On-demand JSON view groups repeated `<item>` siblings into an array in document order.
+    let json_view = String::from_utf8(xml_tape_to_json_bytes(&tape).unwrap()).unwrap();
+    assert_eq!(
+        json_view,
+        r#"{"root": {"head": "h", "item": ["one", "two", "three"], "mid": "m"}}"#
+    );
 
     // Set second `<item>` via index path.
     sess.set(
@@ -474,7 +567,7 @@ fn repeated_element_virtual_arrays_read_set_insert_delete_reorder() {
 #[test]
 fn set_insert_delete_rename_replace_raw_and_hoisted_comments() {
     let raw = b"<root>\n  <empty id='e1'/>\n  <box>\n    <x>1</x>\n  </box>\n  <!-- detached -->\n\n  <!-- attached -->\n  <drop1>d1</drop1>\n  <drop2>d2</drop2>\n  <keep>k</keep>\n</root>\n";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     // Expanding self-closing `<empty id='e1'/>` via `set` preserves its attribute.
     sess.set(
@@ -597,7 +690,7 @@ fn set_insert_delete_rename_replace_raw_and_hoisted_comments() {
     );
 
     // Verify `CommentPolicy::DeleteAttached` strips previously hoisted detached comments on commit.
-    let mut sess_del = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess_del = EditSession::parse(raw, FormatId::Xml).unwrap();
     sess_del
         .delete(EditTarget::Path(&[
             EditStep::Key("root"),
@@ -619,7 +712,7 @@ fn set_insert_delete_rename_replace_raw_and_hoisted_comments() {
 #[test]
 fn facts_xml_attr_ns_pi_and_comments_and_cross_driver_refusal() {
     let raw = b"<root xmlns:a=\"http://a\" xmlns:b=\"http://b\" id='1'>\n  <a:item>hi</a:item>\n</root>\n";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     // XmlAttr: add/update preserving single-quote style, reject expanded-QName collision.
     sess.set_fact(
@@ -785,7 +878,7 @@ fn facts_xml_attr_ns_pi_and_comments_and_cross_driver_refusal() {
     // Cross-driver refusal: JSON and YAML drivers must return `UnspellableValue` for XML facts.
     #[cfg(feature = "fmt-json")]
     {
-        let mut js = EditSession::parse(b"{\"a\": 1}", EditFormat::Jsonc).unwrap();
+        let mut js = EditSession::parse(b"{\"a\": 1}", FormatId::Jsonc).unwrap();
         assert_eq!(
             js.set_fact(
                 EditTarget::Path(&[]),
@@ -803,7 +896,7 @@ fn facts_xml_attr_ns_pi_and_comments_and_cross_driver_refusal() {
     }
     #[cfg(feature = "fmt-yaml")]
     {
-        let mut ys = EditSession::parse(b"a: 1\n", EditFormat::Yaml).unwrap();
+        let mut ys = EditSession::parse(b"a: 1\n", FormatId::Yaml).unwrap();
         assert_eq!(
             ys.set_fact(
                 EditTarget::Path(&[]),
@@ -846,7 +939,7 @@ fn move_node_mandatory_namespace_fixup_all_cases_and_delta_indent() {
   <dst_plain/>
 </root>
 ";
-    let mut sess = EditSession::parse(raw.as_bytes(), EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw.as_bytes(), FormatId::Xml).unwrap();
 
     // Move `<p:widget>` from depth 4 (6-space indent) into `<dst_shadow>` (depth 2 -> 4-space indent).
     // - `p` is shadowed in dst (`http://p-SHADOWED` != `http://p-src`) -> emits `xmlns:p="http://p-src"`
@@ -933,7 +1026,7 @@ fn move_node_mandatory_namespace_fixup_all_cases_and_delta_indent() {
     );
 
     // Verify expanded-name lookup confirms exact semantic namespace preservation after move!
-    let mut reparsed = EditSession::parse(out.as_bytes(), EditFormat::Xml).unwrap();
+    let mut reparsed = EditSession::parse(out.as_bytes(), FormatId::Xml).unwrap();
     assert!(
         reparsed
             .resolve(EditTarget::Path(&[
@@ -978,7 +1071,7 @@ fn utf16_offset_map_minimal_text_edits_and_xml_to_json_conversion() {
     let enc = SourceEncoding::Utf16Le { has_bom: true };
     let encoded = SourceBuf::encode_from_utf8(utf8_src.as_bytes(), enc).unwrap();
 
-    let mut sess = EditSession::parse_encoded(&encoded, None, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse_encoded(&encoded, None, FormatId::Xml).unwrap();
     sess.set(
         EditTarget::Path(&[
             EditStep::Key("catalog"),
@@ -1001,7 +1094,7 @@ fn utf16_offset_map_minimal_text_edits_and_xml_to_json_conversion() {
     assert!(orig_range.start >= 2 && orig_range.end <= encoded.len());
     let reencoded = res.render_original_encoding();
     assert!(reencoded.starts_with(&[0xFF, 0xFE]));
-    let roundtrip_sess = EditSession::parse_encoded(&reencoded, None, EditFormat::Xml).unwrap();
+    let roundtrip_sess = EditSession::parse_encoded(&reencoded, None, FormatId::Xml).unwrap();
     assert_eq!(roundtrip_sess.tree().render(), res.bytes);
 
     // Cross-spec XML -> JSON conversion via `EditOptions::target_format` with `verify: true`!
@@ -1038,7 +1131,7 @@ fn utf16_offset_map_minimal_text_edits_and_xml_to_json_conversion() {
 #[test]
 fn layout_flow_to_block_block_to_flow_and_xml_space_preserve() {
     let raw = b"<root><a>1</a><pre xml:space=\"preserve\">  <b>2</b>  </pre></root>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
     sess.flow_to_block(EditTarget::Path(&[EditStep::Key("root")]), 2, false)
         .unwrap();
     let res = sess.commit(verify_opts()).unwrap();
@@ -1082,7 +1175,7 @@ fn linear_time_scan_name_end_20000_tags() {
 #[test]
 fn head_comment_after_xmldecl_and_preserves_detached_banners() {
     let raw = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<root>\n  <!-- zone1 banner -->\n\n  <!-- old head -->\n  <item>v</item>\n</root>\n";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     // Document HeadComment must land AFTER `<?xml ...?>`, never before it.
     sess.set_fact(
@@ -1128,7 +1221,7 @@ fn head_comment_after_xmldecl_and_preserves_detached_banners() {
 fn value_spec_raw_respects_depth_ancestor_ns_and_closing_comments() {
     // Ancestor `xmlns:p` scope and closing comments inside `ValueSpec::Raw` member body.
     let raw = b"<root xmlns:p=\"http://p\"/>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
     sess.insert(
         EditTarget::Path(&[EditStep::Key("root")]),
         Position::Last,
@@ -1152,7 +1245,7 @@ fn value_spec_raw_respects_depth_ancestor_ns_and_closing_comments() {
     for _ in 0..MAX_XML_DEPTH - 2 {
         deep_xml.push_str("</a>");
     }
-    let mut deep_sess = EditSession::parse(deep_xml.as_bytes(), EditFormat::Xml).unwrap();
+    let mut deep_sess = EditSession::parse(deep_xml.as_bytes(), FormatId::Xml).unwrap();
     let mut path: Vec<EditStep<'_>> = vec![EditStep::Key("a"); MAX_XML_DEPTH - 2];
     path.push(EditStep::Key("parent"));
     // `parent` is at depth MAX_XML_DEPTH - 1 (255). A child `<c>` is at 256, so `<c><too_deep/></c>` reaches 257!
@@ -1191,7 +1284,7 @@ fn value_spec_raw_respects_depth_ancestor_ns_and_closing_comments() {
 #[test]
 fn atomic_edits_leave_self_closing_parent_untouched_on_failure() {
     let raw = b"<parent/>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     // Failing `insert` with invalid raw XML, NaN float, illegal NUL char, empty array.
     assert_eq!(
@@ -1259,7 +1352,7 @@ fn atomic_edits_leave_self_closing_parent_untouched_on_failure() {
 #[test]
 fn whitespace_only_strings_in_insert_and_object_array_verify_cleanly() {
     let raw = b"<root><box/><item>x</item></root>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     sess.insert(
         EditTarget::Path(&[EditStep::Key("root")]),
@@ -1294,7 +1387,7 @@ fn whitespace_only_strings_in_insert_and_object_array_verify_cleanly() {
 #[test]
 fn doc_level_xml_pi_preserves_raw_utf8_bom() {
     let raw = "\u{FEFF}<root/>".as_bytes();
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     sess.set_fact(
         EditTarget::Path(&[]),
@@ -1322,7 +1415,7 @@ fn doc_level_xml_pi_preserves_raw_utf8_bom() {
 #[test]
 fn reorder_virtual_array_takes_precedence_over_matching_child_count() {
     let raw = b"<root><item><a/><b/></item><item><c/><d/></item></root>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     sess.reorder(
         EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("item")]),
@@ -1339,7 +1432,7 @@ fn reorder_virtual_array_takes_precedence_over_matching_child_count() {
 #[test]
 fn block_to_flow_and_flow_to_block_mixed_content_and_pi_children() {
     let raw = b"<root>\n  <p><b>foo</b> <i>bar</i></p>\n  <m>hi <b>foo</b>\n    <i>bar</i></m>\n  <box>\n    <?pi a?>\n    <x/>\n  </box>\n</root>\n";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     sess.block_to_flow(EditTarget::Path(&[EditStep::Key("root")]))
         .unwrap();
@@ -1364,7 +1457,7 @@ fn block_to_flow_and_flow_to_block_mixed_content_and_pi_children() {
 fn xml_space_default_override_dynamic_updates_and_move_across_boundary() {
     // 1. `xml:space="default"` nested inside `xml:space="preserve"` overrides preserve!
     let raw = b"<root><pre xml:space=\"preserve\">  <inner xml:space=\"default\"><leaf>x</leaf><a/><b/></inner>  </pre><dst/></root>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
 
     // Setting `<leaf>` (under `xml:space="default"`) to `"   "` must escape leading space so `verify: true` passes.
     sess.set(
@@ -1416,12 +1509,15 @@ fn xml_space_default_override_dynamic_updates_and_move_across_boundary() {
     .unwrap();
 
     // Verify `XmlPi` fact set/delete also accepts a tag-name token target via `resolve_element_node`.
-    let (tape_pi, _, prov_pi) = sess.project_tape().unwrap();
-    let root_key_tok = prov_pi[1];
-    assert!(matches!(root_key_tok, TapeProvenance::Direct(_)));
-    assert!(!tape_pi.nodes().is_empty());
+    let root_key_tok = {
+        let (tape_pi, _, prov_pi) = sess.project_tape().unwrap();
+        assert!(!tape_pi.nodes().is_empty());
+        assert!(matches!(prov_pi[1], TapeProvenance::Direct(_)));
+        prov_pi[1]
+    };
+    let root_key_cid = sess.resolve_provenance(root_key_tok).unwrap();
     sess.set_fact(
-        EditTarget::TapeNode(1),
+        EditTarget::Node(root_key_cid),
         FactEdit::XmlPi {
             target: "tok-pi".into(),
             data: "1".into(),
@@ -1429,14 +1525,14 @@ fn xml_space_default_override_dynamic_updates_and_move_across_boundary() {
     )
     .unwrap();
     sess.delete_fact(
-        EditTarget::TapeNode(1),
+        EditTarget::Node(root_key_cid),
         FactSelector::XmlPi("tok-pi".into()),
     )
     .unwrap();
 
     // 3. Moving a subtree across an `xml:space` boundary emits explicit `xml:space` for parity.
     let raw_move = b"<root>\n  <pre xml:space=\"preserve\"><kept>   </kept></pre>\n  <normal>\n    <box>\n      <a/>\n    </box>\n  </normal>\n  <dst/>\n</root>\n";
-    let mut ms = EditSession::parse(raw_move, EditFormat::Xml).unwrap();
+    let mut ms = EditSession::parse(raw_move, FormatId::Xml).unwrap();
     // Move `<kept>   </kept>` OUT of `xml:space="preserve"` into `<dst/>`.
     ms.move_node(
         EditTarget::Path(&[
@@ -1470,17 +1566,17 @@ fn xml_space_default_override_dynamic_updates_and_move_across_boundary() {
 
 #[test]
 fn resolve_virtual_array_raw_rejections_tabs_multiline_noop_move_utf16_and_sorted_ns() {
-    // 1. Read-only `resolve(EditTarget::TapeNode)` on `XmlVirtualArray` succeeds.
+    // 1. Read-only `resolve_provenance` on direct sibling `Element` succeeds in document order.
     let raw = b"<root><item>1</item><item>2</item></root>";
-    let mut sess = EditSession::parse(raw, EditFormat::Xml).unwrap();
-    let (tape, _, prov) = sess.project_tape().unwrap();
-    let root_idx = find_tape_member_val(&tape, 0, "root").unwrap();
-    let arr_idx = find_tape_member_val(&tape, root_idx, "item").unwrap();
-    assert!(matches!(
-        prov[arr_idx],
-        TapeProvenance::XmlVirtualArray { .. }
-    ));
-    let resolved = sess.resolve(EditTarget::TapeNode(arr_idx as u32)).unwrap();
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
+    let first_item_prov = {
+        let (tape, _, prov) = sess.project_tape().unwrap();
+        let children = elem_child_elements(&tape, 0);
+        assert_eq!(children.len(), 2);
+        assert!(matches!(prov[children[0].1], TapeProvenance::Direct(_)));
+        prov[children[0].1]
+    };
+    let resolved = sess.resolve_provenance(first_item_prov).unwrap();
     assert!(resolved.as_node().is_some());
 
     // 2. `import_raw_xml_element` rejects `<?xml ...?>` and sibling `XML_PI` even with empty NS scope.
@@ -1518,7 +1614,7 @@ fn resolve_virtual_array_raw_rejections_tabs_multiline_noop_move_utf16_and_sorte
   <dst/>
 </root>
 ";
-    let mut cs = EditSession::parse(raw_comments.as_bytes(), EditFormat::Xml).unwrap();
+    let mut cs = EditSession::parse(raw_comments.as_bytes(), FormatId::Xml).unwrap();
     // Same-parent no-op move must not displace `<!-- detached banner -->`.
     cs.move_node(
         EditTarget::Path(&[EditStep::Key("root"), EditStep::Key("first")]),
@@ -1558,18 +1654,18 @@ fn resolve_virtual_array_raw_rejections_tabs_multiline_noop_move_utf16_and_sorte
             SourceBuf::encode_from_utf8(b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><a/>", enc)
                 .unwrap();
         assert_eq!(
-            EditSession::parse_encoded(&bad, None, EditFormat::Xml).err(),
+            EditSession::parse_encoded(&bad, None, FormatId::Xml).err(),
             Some(EditError::SyntaxError)
         );
         let ok =
             SourceBuf::encode_from_utf8(b"<?xml version=\"1.0\" encoding=\"UTF-16\"?><a/>", enc)
                 .unwrap();
-        assert!(EditSession::parse_encoded(&ok, None, EditFormat::Xml).is_ok());
+        assert!(EditSession::parse_encoded(&ok, None, FormatId::Xml).is_ok());
     }
 
     // 5. Deterministic sorted multi-NS fixup order on `move_node`.
     let raw_ns = b"<root>\n  <src xmlns:z=\"http://z\" xmlns:a=\"http://a\" xmlns:m=\"http://m\">\n    <z:el a:k=\"1\" m:k=\"2\"/>\n  </src>\n  <dst/>\n</root>\n";
-    let mut ns_sess = EditSession::parse(raw_ns, EditFormat::Xml).unwrap();
+    let mut ns_sess = EditSession::parse(raw_ns, FormatId::Xml).unwrap();
     ns_sess
         .move_node(
             EditTarget::Path(&[
@@ -1600,9 +1696,9 @@ fn resolve_virtual_array_raw_rejections_tabs_multiline_noop_move_utf16_and_sorte
 }
 
 #[test]
-fn fuzz_regressions_xml_mixed_content_whitespace() {
+fn xml_mixed_content_whitespace_edge_cases() {
     // 1. `FooterComment` on a text-bearing element must not inject whitespace into character data.
-    let mut s_fc = EditSession::parse(b"<root>+b/></root>", EditFormat::Xml).unwrap();
+    let mut s_fc = EditSession::parse(b"<root>+b/></root>", FormatId::Xml).unwrap();
     s_fc.set_fact(
         EditTarget::Path(&[EditStep::Key("root")]),
         FactEdit::FooterComment("footer note".into()),
@@ -1614,7 +1710,7 @@ fn fuzz_regressions_xml_mixed_content_whitespace() {
     // 2. Deleting + inserting raw element into mixed-content parent must not inject whitespace
     // that alters adjacent `XML_TEXT` on re-parse.
     let mixed = b"<root xmlns:a=\"http://a\">\nt>0x10<sr b=\"http://other\"/>\n</root>\n";
-    let mut s_mx = EditSession::parse(mixed, EditFormat::Xml).unwrap();
+    let mut s_mx = EditSession::parse(mixed, FormatId::Xml).unwrap();
     s_mx.delete(EditTarget::Path(&[
         EditStep::Key("root"),
         EditStep::Key("sr"),

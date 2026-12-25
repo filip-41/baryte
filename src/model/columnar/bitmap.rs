@@ -48,6 +48,29 @@ impl ValidityBitmap {
         }
     }
 
+    /// Creates a bitmap of length `len` from LSB-ordered 64-bit `words`, masking any unused tail
+    /// bits in the final word to `0`.
+    ///
+    /// # Panics
+    /// Panics if `words.len() < len.div_ceil(64)`.
+    #[must_use]
+    pub fn from_words(mut words: Vec<u64>, len: usize) -> Self {
+        let n_words = len.div_ceil(64);
+        assert!(
+            words.len() >= n_words,
+            "ValidityBitmap::from_words requires at least {n_words} words for len {len}, got {}",
+            words.len()
+        );
+        words.truncate(n_words);
+        let rem = len & 63;
+        if rem != 0
+            && let Some(last) = words.last_mut()
+        {
+            *last &= (1u64 << rem) - 1;
+        }
+        Self { words, len }
+    }
+
     /// Returns the logical number of rows covered by this bitmap.
     #[inline]
     #[must_use]

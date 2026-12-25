@@ -117,6 +117,32 @@ fn encode_scalar(val: &ScalarValue, out: &mut Vec<u8>) {
             out.extend_from_slice(&(b.len() as u32).to_le_bytes());
             out.extend_from_slice(b);
         }
+        ScalarValue::Absent => out.push(8),
+        ScalarValue::Date32(d) => {
+            out.push(9);
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+            out.push(10);
+            out.extend_from_slice(&ticks.to_le_bytes());
+            out.extend_from_slice(&tz_id.to_le_bytes());
+            out.push(*unit as u8);
+        }
+        ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        } => {
+            out.push(11);
+            out.extend_from_slice(&value.to_le_bytes());
+            out.push(*precision);
+            out.push(*scale as u8);
+        }
+        ScalarValue::Variant(b) => {
+            out.push(12);
+            out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            out.extend_from_slice(b);
+        }
     }
 }
 
@@ -146,6 +172,34 @@ fn decode_scalar(buf: &[u8], pos: &mut usize) -> Result<ScalarValue, EngineError
             let len = u32::from_le_bytes(read_arr(buf, pos)?) as usize;
             let slice = read_slice(buf, pos, len)?;
             Ok(ScalarValue::Binary(slice.to_vec()))
+        }
+        8 => Ok(ScalarValue::Absent),
+        9 => Ok(ScalarValue::Date32(i32::from_le_bytes(read_arr(buf, pos)?))),
+        10 => {
+            let ticks = i64::from_le_bytes(read_arr(buf, pos)?);
+            let tz_id = u16::from_le_bytes(read_arr(buf, pos)?);
+            let unit = match read_u8(buf, pos)? {
+                0 => crate::model::columnar::TimeUnit::Second,
+                1 => crate::model::columnar::TimeUnit::Millisecond,
+                2 => crate::model::columnar::TimeUnit::Microsecond,
+                _ => crate::model::columnar::TimeUnit::Nanosecond,
+            };
+            Ok(ScalarValue::Timestamp64 { ticks, tz_id, unit })
+        }
+        11 => {
+            let value = i128::from_le_bytes(read_arr(buf, pos)?);
+            let precision = read_u8(buf, pos)?;
+            let scale = read_u8(buf, pos)? as i8;
+            Ok(ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale,
+            })
+        }
+        12 => {
+            let len = u32::from_le_bytes(read_arr(buf, pos)?) as usize;
+            let slice = read_slice(buf, pos, len)?;
+            Ok(ScalarValue::Variant(slice.to_vec()))
         }
         _ => Err(EngineError::Io(crate::host::IoError::InvalidInput)),
     }
@@ -610,7 +664,7 @@ fn rows_to_owned_batch(rows: &[Vec<ScalarValue>], schema: &[LogicalType]) -> Own
         }
     }
     for (c_idx, bm_opt) in valids.into_iter().enumerate() {
-        batch.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
+        batch.columns[c_idx].set_arrow_validity(bm_opt.filter(|b| !b.all_are_valid()));
     }
     if !str_arena.is_empty() {
         batch.buffers.push(BufferBacking::from_vec(str_arena));

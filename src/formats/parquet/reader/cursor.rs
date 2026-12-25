@@ -4,6 +4,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, ScanPredicate, TrackedBuf,
     ValidityBitmap,
@@ -66,6 +67,7 @@ impl ColumnCursor {
         view: &MorselBytes<'_>,
         col_preds: &[&ScanPredicate],
         decompress_scratch: &mut Vec<u8>,
+        decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
     ) -> Result<Self, ParquetError> {
@@ -100,6 +102,7 @@ impl ColumnCursor {
                         payload,
                         col_preds,
                         decompress_scratch,
+                        decompressor,
                         budget,
                         max_page_bytes,
                     )?);
@@ -156,6 +159,7 @@ impl ColumnCursor {
                             payload,
                             col_preds,
                             decompress_scratch,
+                            decompressor,
                             budget,
                             max_page_bytes,
                         )?);
@@ -202,6 +206,7 @@ impl ColumnCursor {
         &mut self,
         view: &MorselBytes<'_>,
         decompress_scratch: &mut Vec<u8>,
+        decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
     ) -> Result<(), ParquetError> {
@@ -224,6 +229,7 @@ impl ColumnCursor {
             &desc,
             view,
             decompress_scratch,
+            decompressor,
             budget,
             max_page_bytes,
         )?;
@@ -237,6 +243,7 @@ impl ColumnCursor {
         target_row: u64,
         view: &MorselBytes<'_>,
         decompress_scratch: &mut Vec<u8>,
+        decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
     ) -> Result<(), ParquetError> {
@@ -264,7 +271,13 @@ impl ColumnCursor {
         }
         let dict_len = self.dict.as_ref().map(|d| d.values.len());
         while self.cur_row < target_row {
-            self.ensure_page_loaded(view, decompress_scratch, budget, max_page_bytes)?;
+            self.ensure_page_loaded(
+                view,
+                decompress_scratch,
+                decompressor,
+                budget,
+                max_page_bytes,
+            )?;
             let skip_n = (target_row - self.cur_row)
                 .min(self.active.as_ref().unwrap().rows_remaining as u64)
                 as usize;
@@ -285,6 +298,7 @@ impl ColumnCursor {
         batch_rows: usize,
         view: &MorselBytes<'_>,
         decompress_scratch: &mut Vec<u8>,
+        decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
     ) -> Result<bool, ParquetError> {
@@ -306,7 +320,13 @@ impl ColumnCursor {
             let rows = (next.row_end - next.row_start) as usize;
             let is_dict_enc = matches!(enc, Encoding::RleDictionary | Encoding::PlainDictionary);
             if is_dict_enc && rows >= batch_rows {
-                self.ensure_page_loaded(view, decompress_scratch, budget, max_page_bytes)?;
+                self.ensure_page_loaded(
+                    view,
+                    decompress_scratch,
+                    decompressor,
+                    budget,
+                    max_page_bytes,
+                )?;
                 return Ok(true);
             }
         }
@@ -399,7 +419,8 @@ impl ColumnCursor {
     }
 
     /// Materializes `codes` (either all `0..raw_len` or only `sel` rows) from `self.dict` into
-    /// `out_col`, zero-copying any out-of-line `StringView` backing buffer via `Arc::clone`.
+    /// `out_col`, retaining [`ColumnData::Dictionary`] for low-cardinality non-null string/binary
+    /// columns when safe and zero-copying any out-of-line `StringView` backing buffer via `Arc::clone`.
     pub(super) fn materialize_dict_codes(
         &self,
         codes: &[u32],
@@ -409,12 +430,66 @@ impl ColumnCursor {
         out_col: &mut ColumnVector,
         out_bufs: &mut Vec<BufferBacking<'static>>,
     ) -> Result<(), ParquetError> {
-        if matches!(out_col.data, ColumnData::Dictionary { .. }) {
-            *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), raw_len);
-        }
         let dict = self.dict.as_ref().ok_or(ParquetError::Corrupt(
             "missing dictionary for materialization",
         ))?;
+        let count = sel.map_or(raw_len, |s| s.len());
+        let all_surviving_valid = match (validity, sel) {
+            (None, _) => true,
+            (Some(bm), None) => bm.all_are_valid(),
+            (Some(bm), Some(indices)) => indices.iter().all(|&r| bm.is_valid(r as usize)),
+        };
+        if count > 0
+            && all_surviving_valid
+            && matches!(
+                self.meta.logical_type,
+                LogicalType::Utf8 | LogicalType::Binary
+            )
+            && !dict.values.is_empty()
+            && dict.values.len() <= 1024
+        {
+            let dict_buf_idx = dict
+                .backing
+                .as_ref()
+                .map_or(0, |b| ensure_batch_buf(out_bufs, b));
+            let mut dict_vals = dict.values.clone();
+            if dict_buf_idx != 0
+                && let ColumnData::StringView(views) = &mut dict_vals.data
+            {
+                for sv in views.iter_mut() {
+                    if !sv.is_inline() {
+                        *sv = sv.with_loc(dict_buf_idx, sv.offset().unwrap_or(0));
+                    }
+                }
+            }
+            match &mut out_col.data {
+                ColumnData::Dictionary { keys, values } => {
+                    keys.clear();
+                    keys.reserve(count);
+                    match sel {
+                        None => keys.extend_from_slice(&codes[..raw_len]),
+                        Some(indices) => keys.extend(indices.iter().map(|&r| codes[r as usize])),
+                    }
+                    **values = dict_vals;
+                }
+                _ => {
+                    let keys = match sel {
+                        None => codes[..raw_len].to_vec(),
+                        Some(indices) => indices.iter().map(|&r| codes[r as usize]).collect(),
+                    };
+                    out_col.data = ColumnData::Dictionary {
+                        keys,
+                        values: alloc::boxed::Box::new(dict_vals),
+                    };
+                }
+            }
+            out_col.set_arrow_validity(None);
+            return Ok(());
+        }
+
+        if matches!(out_col.data, ColumnData::Dictionary { .. }) {
+            *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), raw_len);
+        }
         gather_from_dict(dict, codes, validity, raw_len, sel, out_col, out_bufs)
     }
 
@@ -424,6 +499,7 @@ impl ColumnCursor {
         total_rows: usize,
         view: &MorselBytes<'_>,
         decompress_scratch: &mut Vec<u8>,
+        decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
         out_col: &mut ColumnVector,
@@ -440,9 +516,15 @@ impl ColumnCursor {
             )
             && self.dict.as_ref().is_some_and(|d| d.values.len() <= 1024)
         {
-            self.ensure_page_loaded(view, decompress_scratch, budget, max_page_bytes)?;
+            self.ensure_page_loaded(
+                view,
+                decompress_scratch,
+                decompressor,
+                budget,
+                max_page_bytes,
+            )?;
             let can_emit_dict = self.active.as_ref().is_some_and(|ap| {
-                ap.def_all_valid
+                ap.def_bitmap.is_none()
                     && ap.rows_remaining >= total_rows
                     && matches!(
                         ap.values,
@@ -509,7 +591,7 @@ impl ColumnCursor {
                         };
                     }
                 }
-                out_col.validity = None;
+                out_col.set_arrow_validity(None);
                 ap.rows_remaining -= total_rows;
                 self.cur_row += total_rows as u64;
                 if ap.rows_remaining == 0 {
@@ -528,7 +610,13 @@ impl ColumnCursor {
         let mut rows_written = 0usize;
 
         while rem > 0 {
-            self.ensure_page_loaded(view, decompress_scratch, budget, max_page_bytes)?;
+            self.ensure_page_loaded(
+                view,
+                decompress_scratch,
+                decompressor,
+                budget,
+                max_page_bytes,
+            )?;
             let take = rem.min(self.active.as_ref().unwrap().rows_remaining);
             let ap = self.active.as_mut().unwrap();
 
@@ -577,7 +665,7 @@ impl ColumnCursor {
             }
         }
 
-        out_col.validity = combined_bm.filter(|bm| !bm.all_are_valid());
+        out_col.set_arrow_validity(combined_bm.filter(|bm| !bm.all_are_valid()));
         Ok(())
     }
 }

@@ -6,19 +6,18 @@ use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
 use super::scalar::{
-    YamlScalarStyle, YamlScalarValue, decode_double_quoted, decode_plain_scalar,
-    parse_block_scalar_header, resolve_yaml_scalar,
+    classify_plain_token_kind_fast, decode_double_quoted_cow, parse_block_scalar_header,
 };
-use super::{is_anchor_byte, is_flow_indicator};
+use super::{is_anchor_byte, is_flow_indicator, pack_yaml_meta};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
-    CstBuilder, CstNode, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    CstBuilder, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind, TokenKind};
 
 /// Default maximum container nesting depth for the YAML CST parser.
-pub(crate) const DEFAULT_YAML_MAX_DEPTH: usize = 256;
+pub(crate) const DEFAULT_YAML_MAX_DEPTH: usize = 128;
 
 pub(crate) const MAX_TAG_HANDLES_PER_DOC: usize = 64;
 pub(crate) const MAX_TAG_PREFIX_BYTES: usize = 4096;
@@ -42,7 +41,11 @@ pub fn parse_yaml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<Cst
         pos: 0,
         col: 0,
         at_line_start: true,
-        pending: Vec::new(),
+        pending: Vec::with_capacity(16),
+        trail_scratch: Vec::with_capacity(8),
+        la_cache: None,
+        colon_cache: None,
+        last_flow_plain_key: None,
         builder: CstBuilder::new(FormatId::Yaml, src),
         max_depth,
         depth: 0,
@@ -72,11 +75,64 @@ struct PendingProp {
     ended_line: bool,
 }
 
+enum ParseFrame {
+    BlockNode {
+        parent_indent: isize,
+        allow_same_seq: bool,
+        allow_inline_block: bool,
+        props: Vec<PendingProp>,
+    },
+    BlockSeqLoop {
+        seq_col: usize,
+    },
+    BlockMapLoop {
+        map_nid: NodeId,
+        map_col: usize,
+    },
+    ExplicitEntryValue {
+        map_col: usize,
+    },
+    ImplicitEntryValue {
+        map_col: usize,
+    },
+    FlowMapLoop {
+        map_nid: NodeId,
+        eat_eol: bool,
+    },
+    FlowMapAfterEntry {
+        map_nid: NodeId,
+        eat_eol: bool,
+    },
+    FlowSeqLoop {
+        eat_eol: bool,
+    },
+    FlowSeqAfterItem {
+        eat_eol: bool,
+    },
+    FlowPairAfterKey {
+        map_nid: NodeId,
+        entry_nid: NodeId,
+        close_delim: u8,
+        require_colon: bool,
+        is_json_key: bool,
+    },
+    FlowNode {
+        props: Vec<PendingProp>,
+        is_key: bool,
+    },
+    FinishNode,
+    FinishNodeAndLeaveDepth,
+}
+
 struct YamlParser {
     pos: usize,
     col: usize,
     at_line_start: bool,
     pending: Vec<TriviaPiece>,
+    trail_scratch: Vec<TriviaPiece>,
+    la_cache: Option<(usize, Lookahead)>,
+    colon_cache: Option<(usize, bool)>,
+    last_flow_plain_key: Option<(usize, usize)>,
     builder: CstBuilder,
     max_depth: usize,
     depth: usize,
@@ -232,7 +288,7 @@ impl YamlParser {
                 let b = self.src()[self.pos];
                 if self.at_line_start
                     || (matches!(b, b'-' | b'?' | b':') && self.is_sep_after(self.pos + 1))
-                    || self.line_has_block_mapping_colon(self.pos)
+                    || self.line_has_block_mapping_colon_cached(self.pos)
                 {
                     return Err(EditError::SyntaxError);
                 }
@@ -272,8 +328,28 @@ impl YamlParser {
         }
     }
 
-    fn peek_next_content(&self) -> Lookahead {
-        self.peek_content_from(self.pos, self.col, self.at_line_start)
+    #[inline]
+    fn peek_next_content(&mut self) -> Lookahead {
+        if let Some((cached_pos, la)) = self.la_cache
+            && cached_pos == self.pos
+        {
+            return la;
+        }
+        let la = self.peek_content_from(self.pos, self.col, self.at_line_start);
+        self.la_cache = Some((self.pos, la));
+        la
+    }
+
+    #[inline]
+    fn line_has_block_mapping_colon_cached(&mut self, i: usize) -> bool {
+        if let Some((cached_pos, res)) = self.colon_cache
+            && cached_pos == i
+        {
+            return res;
+        }
+        let res = self.line_has_block_mapping_colon(i);
+        self.colon_cache = Some((i, res));
+        res
     }
 
     fn peek_after_current_line(&self) -> Lookahead {
@@ -303,18 +379,43 @@ impl YamlParser {
             || (src[i] == b'#' && (ws || self.at_line_start))
     }
 
-    fn emit_token(
+    #[inline]
+    fn emit_token_with_trail(
         &mut self,
         kind: TokenKind,
         flags: u8,
         start: usize,
         end: usize,
-        tr: &[TriviaPiece],
     ) -> Result<TokenId, EditError> {
-        let lead = core::mem::take(&mut self.pending);
-        Ok(self
-            .builder
-            .push_token(kind, flags, SpanRef::source(start, end - start)?, &lead, tr)?)
+        let tid = self.builder.push_token(
+            kind,
+            flags,
+            SpanRef::source(start, end - start)?,
+            &self.pending,
+            &self.trail_scratch,
+        )?;
+        self.pending.clear();
+        self.trail_scratch.clear();
+        Ok(tid)
+    }
+
+    #[inline]
+    fn emit_token_no_trail(
+        &mut self,
+        kind: TokenKind,
+        flags: u8,
+        start: usize,
+        end: usize,
+    ) -> Result<TokenId, EditError> {
+        let tid = self.builder.push_token(
+            kind,
+            flags,
+            SpanRef::source(start, end - start)?,
+            &self.pending,
+            &[],
+        )?;
+        self.pending.clear();
+        Ok(tid)
     }
 
     fn emit_punct(&mut self, len: usize, allow_eol: bool) -> Result<bool, EditError> {
@@ -322,10 +423,12 @@ impl YamlParser {
         self.pos += len;
         self.col += len;
         self.at_line_start = false;
-        let mut tr = Vec::new();
         let eol = allow_eol && self.is_rest_of_line_empty_or_comment();
+        let mut tr = core::mem::take(&mut self.trail_scratch);
+        tr.clear();
         self.eat_same_line_trailing(eol, &mut tr)?;
-        self.emit_token(TokenKind::PUNCT, 0, start, start + len, &tr)?;
+        self.trail_scratch = tr;
+        self.emit_token_with_trail(TokenKind::PUNCT, 0, start, start + len)?;
         Ok(eol)
     }
 
@@ -341,11 +444,15 @@ impl YamlParser {
         self.builder.start_node(SyntaxKind::SCALAR, 0, 0)?;
         self.emit_props(props)?;
         let p = self.pos;
-        let mut tr = Vec::new();
         if eat_eol {
+            let mut tr = core::mem::take(&mut self.trail_scratch);
+            tr.clear();
             self.eat_same_line_trailing(true, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(TokenKind::NULL, 0, p, p)?;
+        } else {
+            self.emit_token_no_trail(TokenKind::NULL, 0, p, p)?;
         }
-        self.emit_token(TokenKind::NULL, 0, p, p, &tr)?;
         self.builder.finish_node()?;
         Ok(())
     }
@@ -381,7 +488,7 @@ impl YamlParser {
         }
         self.eat_leading_trivia(false)?;
         let eof = self.pos;
-        self.emit_token(TokenKind::EOF, 0, eof, eof, &[])?;
+        self.emit_token_no_trail(TokenKind::EOF, 0, eof, eof)?;
         self.builder.finish_node()?;
         Ok(())
     }
@@ -461,9 +568,11 @@ impl YamlParser {
         }
         validate_directive(&src[start..end], seen_yaml, seen_tags)?;
         (self.col, self.pos, self.at_line_start) = (self.col + end - start, end, false);
-        let mut tr = Vec::new();
+        let mut tr = core::mem::take(&mut self.trail_scratch);
+        tr.clear();
         self.eat_same_line_trailing(true, &mut tr)?;
-        self.emit_token(TokenKind::DIRECTIVE, 0, start, end, &tr)?;
+        self.trail_scratch = tr;
+        self.emit_token_with_trail(TokenKind::DIRECTIVE, 0, start, end)?;
         self.builder.finish_node()?;
         Ok(())
     }
@@ -560,153 +669,91 @@ impl YamlParser {
         Ok(props)
     }
 
-    fn parse_block_node(
+    fn open_flow_mapping(
         &mut self,
-        parent_indent: isize,
-        allow_same_seq: bool,
-        allow_inline_block: bool,
-        mut props: Vec<PendingProp>,
-    ) -> Result<(), EditError> {
-        let la = self.peek_next_content();
-        if la.eof
-            || self.is_doc_marker_at(la.pos, la.col, b"---")
-            || self.is_doc_marker_at(la.pos, la.col, b"...")
-        {
-            return self.emit_empty_null(props, false);
-        }
-        let b = self.src()[la.pos];
-        let is_seq = b == b'-' && self.is_sep_after(la.pos + 1);
-        let min_col = if is_seq && allow_same_seq {
-            parent_indent
-        } else {
-            parent_indent + 1
-        };
-        if (la.col as isize) < min_col {
-            return self.emit_empty_null(props, false);
-        }
-        let inline_same_line = !self.at_line_start && !self.has_newline_before(la.pos);
-        if is_seq {
-            if inline_same_line && !allow_inline_block {
-                return Err(EditError::SyntaxError);
-            }
-            let off = if parent_indent >= 0 {
-                (la.col as isize - parent_indent).max(0) as u16
-            } else {
-                0
-            };
-            return self.parse_block_sequence(la.col, off, props);
-        }
-        if self.line_has_block_mapping_colon(la.pos) || (b == b'?' && self.is_sep_after(la.pos + 1))
-        {
-            if inline_same_line && !allow_inline_block {
-                return Err(EditError::SyntaxError);
-            }
-            return self.parse_block_mapping(la.col, props);
-        }
-        if props.is_empty() && matches!(b, b'&' | b'!') {
-            props = self.eat_node_properties(false, parent_indent)?;
-            if props.last().is_some_and(|p| p.ended_line) {
-                return self.parse_block_node(parent_indent, allow_same_seq, false, props);
-            }
-            let la_after = self.peek_next_content();
-            if la_after.eof
-                || self.is_doc_marker_at(la_after.pos, la_after.col, b"---")
-                || self.is_doc_marker_at(la_after.pos, la_after.col, b"...")
-                || (la_after.col as isize) <= parent_indent
-            {
-                return self.emit_empty_null(props, false);
-            }
-        }
-        self.eat_leading_trivia(false)?;
-        match self.peek() {
-            None => self.emit_empty_null(props, false),
-            Some(b'{') => self.parse_flow_mapping(props, true),
-            Some(b'[') => self.parse_flow_sequence(props, true),
-            Some(b'*') => {
-                if !props.is_empty() {
-                    return Err(EditError::SyntaxError);
-                }
-                self.parse_alias(false, true)
-            }
-            Some(b'|' | b'>') => self.parse_block_scalar(parent_indent, props),
-            Some(b'\'') => self.parse_quoted_node(parent_indent, false, true, false, props),
-            Some(b'"') => self.parse_quoted_node(parent_indent, false, true, true, props),
-            Some(_) => self
-                .parse_plain_scalar_node(parent_indent, false, false, true, props)
-                .map(|_| ()),
-        }
-    }
-
-    fn parse_block_sequence(
-        &mut self,
-        seq_col: usize,
-        seq_off: u16,
         props: Vec<PendingProp>,
+        eat_eol: bool,
+        stack: &mut Vec<ParseFrame>,
     ) -> Result<(), EditError> {
         self.enter_depth()?;
-        let meta = CstNode::pack_yaml_meta(seq_col.min(u16::MAX as usize) as u16, seq_off);
-        self.builder.start_node(SyntaxKind::SEQUENCE, 0, meta)?;
+        let map_nid = self
+            .builder
+            .start_node(SyntaxKind::MAPPING, node_flags::FLOW, 0)?;
         self.emit_props(props)?;
-        loop {
-            let la = self.peek_next_content();
-            if la.eof
-                || la.col != seq_col
-                || self.is_doc_marker_at(la.pos, la.col, b"---")
-                || self.is_doc_marker_at(la.pos, la.col, b"...")
-                || self.src()[la.pos] != b'-'
-                || !self.is_sep_after(la.pos + 1)
-            {
-                break;
-            }
-            self.eat_leading_trivia(false)?;
-            self.builder.start_node(SyntaxKind::ITEM, 0, 0)?;
-            let eol = self.emit_punct(1, true)?;
-            self.parse_block_node(seq_col as isize, false, !eol, Vec::new())?;
-            self.builder.finish_node()?;
-        }
-        self.builder.finish_node()?;
-        self.depth -= 1;
+        self.emit_punct(1, true)?;
+        stack.push(ParseFrame::FlowMapLoop { map_nid, eat_eol });
         Ok(())
     }
 
-    fn parse_block_mapping(
+    fn open_flow_sequence(
+        &mut self,
+        props: Vec<PendingProp>,
+        eat_eol: bool,
+        stack: &mut Vec<ParseFrame>,
+    ) -> Result<(), EditError> {
+        self.enter_depth()?;
+        self.builder
+            .start_node(SyntaxKind::SEQUENCE, node_flags::FLOW, 0)?;
+        self.emit_props(props)?;
+        self.emit_punct(1, true)?;
+        stack.push(ParseFrame::FlowSeqLoop { eat_eol });
+        Ok(())
+    }
+
+    fn start_flow_pair_body(
+        &mut self,
+        map_nid: NodeId,
+        entry_nid: NodeId,
+        close_delim: u8,
+        require_colon: bool,
+        stack: &mut Vec<ParseFrame>,
+    ) -> Result<(), EditError> {
+        let mut has_q = false;
+        if self.peek() == Some(b'?') && self.is_flow_sep_after(self.pos + 1) {
+            self.emit_punct(1, true)?;
+            self.eat_leading_trivia(true)?;
+            has_q = true;
+        }
+        let kprops = if matches!(self.peek(), Some(b'&' | b'!')) {
+            let p = self.eat_node_properties(true, -1)?;
+            self.eat_leading_trivia(true)?;
+            p
+        } else {
+            Vec::new()
+        };
+        let is_json_key = matches!(self.peek(), Some(b'"' | b'\'' | b'{' | b'['));
+        stack.push(ParseFrame::FlowPairAfterKey {
+            map_nid,
+            entry_nid,
+            close_delim,
+            require_colon,
+            is_json_key,
+        });
+        match self.peek() {
+            Some(b':') if self.is_flow_sep_after(self.pos + 1) => {
+                self.last_flow_plain_key = None;
+                self.emit_empty_null(kprops, false)?;
+            }
+            Some(b',') if !has_q && kprops.is_empty() => return Err(EditError::SyntaxError),
+            Some(b) if b == b',' || b == close_delim => {
+                self.last_flow_plain_key = None;
+                self.emit_empty_null(kprops, false)?;
+            }
+            _ => {
+                stack.push(ParseFrame::FlowNode {
+                    props: kprops,
+                    is_key: true,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn push_block_mapping_value(
         &mut self,
         map_col: usize,
-        props: Vec<PendingProp>,
+        stack: &mut Vec<ParseFrame>,
     ) -> Result<(), EditError> {
-        self.enter_depth()?;
-        let meta = CstNode::pack_yaml_meta(map_col.min(u16::MAX as usize) as u16, 0);
-        let map_nid = self.builder.start_node(SyntaxKind::MAPPING, 0, meta)?;
-        self.emit_props(props)?;
-        let mut has_merge = false;
-        loop {
-            let la = self.peek_next_content();
-            if la.eof
-                || la.col != map_col
-                || self.is_doc_marker_at(la.pos, la.col, b"---")
-                || self.is_doc_marker_at(la.pos, la.col, b"...")
-            {
-                break;
-            }
-            let is_explicit = self.src()[la.pos] == b'?' && self.is_sep_after(la.pos + 1);
-            if !is_explicit && !self.line_has_block_mapping_colon(la.pos) {
-                break;
-            }
-            if is_explicit {
-                self.parse_explicit_block_entry(map_col)?;
-            } else if self.parse_implicit_block_entry(map_col)? {
-                has_merge = true;
-            }
-        }
-        if has_merge {
-            self.builder.set_node_flags(map_nid, node_flags::MERGED_MAP);
-        }
-        self.builder.finish_node()?;
-        self.depth -= 1;
-        Ok(())
-    }
-
-    fn parse_block_mapping_value(&mut self, map_col: usize) -> Result<(), EditError> {
         let c_start = self.pos;
         self.pos += 1;
         self.col += 1;
@@ -722,298 +769,464 @@ impl YamlParser {
                         && self.src()[la.pos] == b'-'
                         && self.is_sep_after(la.pos + 1)))
         };
-        let mut c_tr = Vec::new();
+        let mut tr = core::mem::take(&mut self.trail_scratch);
+        tr.clear();
         if eol && !has_nested {
-            self.eat_same_line_trailing(false, &mut c_tr)?;
-            self.emit_token(TokenKind::PUNCT, 0, c_start, c_start + 1, &c_tr)?;
+            self.eat_same_line_trailing(false, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(TokenKind::PUNCT, 0, c_start, c_start + 1)?;
             self.emit_empty_null(Vec::new(), true)
         } else {
-            self.eat_same_line_trailing(has_nested, &mut c_tr)?;
-            self.emit_token(TokenKind::PUNCT, 0, c_start, c_start + 1, &c_tr)?;
-            self.parse_block_node(map_col as isize, true, false, Vec::new())
+            self.eat_same_line_trailing(has_nested, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(TokenKind::PUNCT, 0, c_start, c_start + 1)?;
+            stack.push(ParseFrame::BlockNode {
+                parent_indent: map_col as isize,
+                allow_same_seq: true,
+                allow_inline_block: false,
+                props: Vec::new(),
+            });
+            Ok(())
         }
     }
 
-    fn parse_explicit_block_entry(&mut self, map_col: usize) -> Result<(), EditError> {
-        self.eat_leading_trivia(false)?;
-        self.builder.start_node(SyntaxKind::ENTRY, 0, 0)?;
-        self.emit_punct(1, true)?;
-        self.parse_block_node(map_col as isize, true, false, Vec::new())?;
-        let la = self.peek_next_content();
-        if !la.eof
-            && la.col == map_col
-            && self.src()[la.pos] == b':'
-            && self.is_sep_after(la.pos + 1)
-        {
-            self.eat_leading_trivia(false)?;
-            self.parse_block_mapping_value(map_col)?;
-        } else {
-            self.emit_empty_null(Vec::new(), false)?;
-        }
-        self.builder.finish_node()?;
-        Ok(())
-    }
-
-    fn parse_implicit_block_entry(&mut self, map_col: usize) -> Result<bool, EditError> {
-        self.eat_leading_trivia(false)?;
-        let entry_nid = self.builder.start_node(SyntaxKind::ENTRY, 0, 0)?;
-        let props = if matches!(self.peek(), Some(b'&' | b'!')) {
-            self.eat_node_properties(false, map_col as isize)?
-        } else {
-            Vec::new()
-        };
-        let is_merge = match self.peek() {
-            Some(b':') if self.is_sep_after(self.pos + 1) => {
-                self.emit_empty_null(props, false)?;
-                false
-            }
-            Some(b'\'') => {
-                self.parse_quoted_node(map_col as isize, false, false, false, props)?;
-                false
-            }
-            Some(b'"') => {
-                self.parse_quoted_node(map_col as isize, false, false, true, props)?;
-                false
-            }
-            Some(b'{') => {
-                self.parse_flow_mapping(props, false)?;
-                false
-            }
-            Some(b'[') => {
-                self.parse_flow_sequence(props, false)?;
-                false
-            }
-            Some(b'*') => {
-                if !props.is_empty() {
-                    return Err(EditError::SyntaxError);
-                }
-                self.parse_alias(false, false)?;
-                false
-            }
-            _ => {
-                let no_props = props.is_empty();
-                let raw_span =
-                    self.parse_plain_scalar_node(map_col as isize, false, true, false, props)?;
-                no_props && &self.src()[raw_span.0..raw_span.1] == b"<<"
-            }
-        };
-        if is_merge {
-            self.builder
-                .set_node_kind(entry_nid, SyntaxKind::YAML_MERGE_KEY);
-        }
-        self.eat_leading_trivia(false)?;
-        if self.peek() != Some(b':') || !self.is_sep_after(self.pos + 1) {
-            return Err(EditError::SyntaxError);
-        }
-        self.parse_block_mapping_value(map_col)?;
-        self.builder.finish_node()?;
-        Ok(is_merge)
-    }
-
-    fn parse_flow_mapping(
+    /// Iterative explicit-heap-stack YAML node parser (zero native Rust recursion).
+    fn parse_block_node(
         &mut self,
+        parent_indent: isize,
+        allow_same_seq: bool,
+        allow_inline_block: bool,
         props: Vec<PendingProp>,
-        eat_eol: bool,
     ) -> Result<(), EditError> {
-        self.enter_depth()?;
-        let map_nid = self
-            .builder
-            .start_node(SyntaxKind::MAPPING, node_flags::FLOW, 0)?;
-        self.emit_props(props)?;
-        self.emit_punct(1, true)?;
-        let mut has_merge = false;
-        loop {
-            self.eat_leading_trivia(true)?;
-            match self.peek() {
-                Some(b'}') => break,
-                None => return Err(EditError::SyntaxError),
-                _ => {}
+        let mut stack = Vec::with_capacity(32);
+        stack.push(ParseFrame::BlockNode {
+            parent_indent,
+            allow_same_seq,
+            allow_inline_block,
+            props,
+        });
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                ParseFrame::FinishNode => {
+                    self.builder.finish_node()?;
+                }
+                ParseFrame::FinishNodeAndLeaveDepth => {
+                    self.builder.finish_node()?;
+                    self.depth -= 1;
+                }
+                ParseFrame::BlockNode {
+                    parent_indent,
+                    allow_same_seq,
+                    allow_inline_block,
+                    mut props,
+                } => {
+                    let la = self.peek_next_content();
+                    if la.eof
+                        || self.is_doc_marker_at(la.pos, la.col, b"---")
+                        || self.is_doc_marker_at(la.pos, la.col, b"...")
+                    {
+                        self.emit_empty_null(props, false)?;
+                        continue;
+                    }
+                    let b = self.src()[la.pos];
+                    let is_seq = b == b'-' && self.is_sep_after(la.pos + 1);
+                    let min_col = if is_seq && allow_same_seq {
+                        parent_indent
+                    } else {
+                        parent_indent + 1
+                    };
+                    if (la.col as isize) < min_col {
+                        self.emit_empty_null(props, false)?;
+                        continue;
+                    }
+                    let inline_same_line = !self.at_line_start && !self.has_newline_before(la.pos);
+                    if is_seq {
+                        if inline_same_line && !allow_inline_block {
+                            return Err(EditError::SyntaxError);
+                        }
+                        let off = if parent_indent >= 0 {
+                            (la.col as isize - parent_indent).max(0) as u16
+                        } else {
+                            0
+                        };
+                        self.enter_depth()?;
+                        let meta = pack_yaml_meta(la.col.min(u16::MAX as usize) as u16, off);
+                        self.builder.start_node(SyntaxKind::SEQUENCE, 0, meta)?;
+                        self.emit_props(props)?;
+                        stack.push(ParseFrame::BlockSeqLoop { seq_col: la.col });
+                        continue;
+                    }
+                    if self.line_has_block_mapping_colon_cached(la.pos)
+                        || (b == b'?' && self.is_sep_after(la.pos + 1))
+                    {
+                        if inline_same_line && !allow_inline_block {
+                            return Err(EditError::SyntaxError);
+                        }
+                        self.enter_depth()?;
+                        let meta = pack_yaml_meta(la.col.min(u16::MAX as usize) as u16, 0);
+                        let map_nid = self.builder.start_node(SyntaxKind::MAPPING, 0, meta)?;
+                        self.emit_props(props)?;
+                        stack.push(ParseFrame::BlockMapLoop {
+                            map_nid,
+                            map_col: la.col,
+                        });
+                        continue;
+                    }
+                    if props.is_empty() && matches!(b, b'&' | b'!') {
+                        props = self.eat_node_properties(false, parent_indent)?;
+                        if props.last().is_some_and(|p| p.ended_line) {
+                            stack.push(ParseFrame::BlockNode {
+                                parent_indent,
+                                allow_same_seq,
+                                allow_inline_block: false,
+                                props,
+                            });
+                            continue;
+                        }
+                        let la_after = self.peek_next_content();
+                        if la_after.eof
+                            || self.is_doc_marker_at(la_after.pos, la_after.col, b"---")
+                            || self.is_doc_marker_at(la_after.pos, la_after.col, b"...")
+                            || (la_after.col as isize) <= parent_indent
+                        {
+                            self.emit_empty_null(props, false)?;
+                            continue;
+                        }
+                    }
+                    self.eat_leading_trivia(false)?;
+                    match self.peek() {
+                        None => self.emit_empty_null(props, false)?,
+                        Some(b'{') => self.open_flow_mapping(props, true, &mut stack)?,
+                        Some(b'[') => self.open_flow_sequence(props, true, &mut stack)?,
+                        Some(b'*') => {
+                            if !props.is_empty() {
+                                return Err(EditError::SyntaxError);
+                            }
+                            self.parse_alias(false, true)?;
+                        }
+                        Some(b'|' | b'>') => self.parse_block_scalar(parent_indent, props)?,
+                        Some(b'\'') => {
+                            self.parse_quoted_node(parent_indent, false, true, false, props)?;
+                        }
+                        Some(b'"') => {
+                            self.parse_quoted_node(parent_indent, false, true, true, props)?;
+                        }
+                        Some(_) => {
+                            self.parse_plain_scalar_node(parent_indent, false, false, true, props)?;
+                        }
+                    }
+                }
+                ParseFrame::BlockSeqLoop { seq_col } => {
+                    let la = self.peek_next_content();
+                    if la.eof
+                        || la.col != seq_col
+                        || self.is_doc_marker_at(la.pos, la.col, b"---")
+                        || self.is_doc_marker_at(la.pos, la.col, b"...")
+                        || self.src()[la.pos] != b'-'
+                        || !self.is_sep_after(la.pos + 1)
+                    {
+                        self.builder.finish_node()?;
+                        self.depth -= 1;
+                        continue;
+                    }
+                    self.eat_leading_trivia(false)?;
+                    self.builder.start_node(SyntaxKind::ITEM, 0, 0)?;
+                    let eol = self.emit_punct(1, true)?;
+                    stack.push(ParseFrame::BlockSeqLoop { seq_col });
+                    stack.push(ParseFrame::FinishNode);
+                    stack.push(ParseFrame::BlockNode {
+                        parent_indent: seq_col as isize,
+                        allow_same_seq: false,
+                        allow_inline_block: !eol,
+                        props: Vec::new(),
+                    });
+                }
+                ParseFrame::BlockMapLoop { map_nid, map_col } => {
+                    let la = self.peek_next_content();
+                    if la.eof
+                        || la.col != map_col
+                        || self.is_doc_marker_at(la.pos, la.col, b"---")
+                        || self.is_doc_marker_at(la.pos, la.col, b"...")
+                    {
+                        self.builder.finish_node()?;
+                        self.depth -= 1;
+                        continue;
+                    }
+                    let is_explicit = self.src()[la.pos] == b'?' && self.is_sep_after(la.pos + 1);
+                    if !is_explicit && !self.line_has_block_mapping_colon_cached(la.pos) {
+                        self.builder.finish_node()?;
+                        self.depth -= 1;
+                        continue;
+                    }
+                    stack.push(ParseFrame::BlockMapLoop { map_nid, map_col });
+                    if is_explicit {
+                        self.eat_leading_trivia(false)?;
+                        self.builder.start_node(SyntaxKind::ENTRY, 0, 0)?;
+                        self.emit_punct(1, true)?;
+                        stack.push(ParseFrame::FinishNode);
+                        stack.push(ParseFrame::ExplicitEntryValue { map_col });
+                        stack.push(ParseFrame::BlockNode {
+                            parent_indent: map_col as isize,
+                            allow_same_seq: true,
+                            allow_inline_block: false,
+                            props: Vec::new(),
+                        });
+                    } else {
+                        self.eat_leading_trivia(false)?;
+                        let entry_nid = self.builder.start_node(SyntaxKind::ENTRY, 0, 0)?;
+                        let props = if matches!(self.peek(), Some(b'&' | b'!')) {
+                            self.eat_node_properties(false, map_col as isize)?
+                        } else {
+                            Vec::new()
+                        };
+                        stack.push(ParseFrame::FinishNode);
+                        stack.push(ParseFrame::ImplicitEntryValue { map_col });
+                        let is_merge = match self.peek() {
+                            Some(b':') if self.is_sep_after(self.pos + 1) => {
+                                self.emit_empty_null(props, false)?;
+                                false
+                            }
+                            Some(b'\'') => {
+                                self.parse_quoted_node(
+                                    map_col as isize,
+                                    false,
+                                    false,
+                                    false,
+                                    props,
+                                )?;
+                                false
+                            }
+                            Some(b'"') => {
+                                self.parse_quoted_node(
+                                    map_col as isize,
+                                    false,
+                                    false,
+                                    true,
+                                    props,
+                                )?;
+                                false
+                            }
+                            Some(b'{') => {
+                                self.open_flow_mapping(props, false, &mut stack)?;
+                                false
+                            }
+                            Some(b'[') => {
+                                self.open_flow_sequence(props, false, &mut stack)?;
+                                false
+                            }
+                            Some(b'*') => {
+                                if !props.is_empty() {
+                                    return Err(EditError::SyntaxError);
+                                }
+                                self.parse_alias(false, false)?;
+                                false
+                            }
+                            _ => {
+                                let no_props = props.is_empty();
+                                let raw_span = self.parse_plain_scalar_node(
+                                    map_col as isize,
+                                    false,
+                                    true,
+                                    false,
+                                    props,
+                                )?;
+                                no_props && &self.src()[raw_span.0..raw_span.1] == b"<<"
+                            }
+                        };
+                        if is_merge {
+                            self.builder
+                                .set_node_kind(entry_nid, SyntaxKind::YAML_MERGE_KEY);
+                            self.builder.set_node_flags(map_nid, node_flags::MERGED_MAP);
+                        }
+                    }
+                }
+                ParseFrame::ExplicitEntryValue { map_col } => {
+                    let la = self.peek_next_content();
+                    if !la.eof
+                        && la.col == map_col
+                        && self.src()[la.pos] == b':'
+                        && self.is_sep_after(la.pos + 1)
+                    {
+                        self.eat_leading_trivia(false)?;
+                        self.push_block_mapping_value(map_col, &mut stack)?;
+                    } else {
+                        self.emit_empty_null(Vec::new(), false)?;
+                    }
+                }
+                ParseFrame::ImplicitEntryValue { map_col } => {
+                    self.eat_leading_trivia(false)?;
+                    if self.peek() != Some(b':') || !self.is_sep_after(self.pos + 1) {
+                        return Err(EditError::SyntaxError);
+                    }
+                    self.push_block_mapping_value(map_col, &mut stack)?;
+                }
+                ParseFrame::FlowMapLoop { map_nid, eat_eol } => {
+                    self.eat_leading_trivia(true)?;
+                    match self.peek() {
+                        Some(b'}') => {
+                            if !self.emit_punct(1, eat_eol)? && eat_eol {
+                                return Err(EditError::SyntaxError);
+                            }
+                            self.builder.finish_node()?;
+                            self.depth -= 1;
+                        }
+                        None => return Err(EditError::SyntaxError),
+                        _ => {
+                            let entry_nid =
+                                self.builder
+                                    .start_node(SyntaxKind::ENTRY, node_flags::FLOW, 0)?;
+                            stack.push(ParseFrame::FlowMapAfterEntry { map_nid, eat_eol });
+                            self.start_flow_pair_body(map_nid, entry_nid, b'}', false, &mut stack)?;
+                        }
+                    }
+                }
+                ParseFrame::FlowMapAfterEntry { map_nid, eat_eol } => {
+                    self.eat_leading_trivia(true)?;
+                    if self.peek() == Some(b',') {
+                        self.emit_punct(1, true)?;
+                    } else if self.peek() != Some(b'}') {
+                        return Err(EditError::SyntaxError);
+                    }
+                    self.builder.finish_node()?;
+                    stack.push(ParseFrame::FlowMapLoop { map_nid, eat_eol });
+                }
+                ParseFrame::FlowSeqLoop { eat_eol } => {
+                    self.eat_leading_trivia(true)?;
+                    match self.peek() {
+                        Some(b']') => {
+                            if !self.emit_punct(1, eat_eol)? && eat_eol {
+                                return Err(EditError::SyntaxError);
+                            }
+                            self.builder.finish_node()?;
+                            self.depth -= 1;
+                        }
+                        None => return Err(EditError::SyntaxError),
+                        _ => {
+                            self.builder
+                                .start_node(SyntaxKind::ITEM, node_flags::FLOW, 0)?;
+                            stack.push(ParseFrame::FlowSeqAfterItem { eat_eol });
+                            if self.flow_item_is_single_pair() {
+                                self.enter_depth()?;
+                                let map_nid = self.builder.start_node(
+                                    SyntaxKind::MAPPING,
+                                    node_flags::FLOW,
+                                    0,
+                                )?;
+                                let entry_nid = self.builder.start_node(
+                                    SyntaxKind::ENTRY,
+                                    node_flags::FLOW,
+                                    0,
+                                )?;
+                                stack.push(ParseFrame::FinishNodeAndLeaveDepth);
+                                stack.push(ParseFrame::FinishNode);
+                                self.start_flow_pair_body(
+                                    map_nid, entry_nid, b']', true, &mut stack,
+                                )?;
+                            } else {
+                                let ip = if matches!(self.peek(), Some(b'&' | b'!')) {
+                                    self.eat_node_properties(true, -1)?
+                                } else {
+                                    Vec::new()
+                                };
+                                stack.push(ParseFrame::FlowNode {
+                                    props: ip,
+                                    is_key: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                ParseFrame::FlowSeqAfterItem { eat_eol } => {
+                    self.eat_leading_trivia(true)?;
+                    if self.peek() == Some(b',') {
+                        self.emit_punct(1, true)?;
+                    } else if self.peek() != Some(b']') {
+                        return Err(EditError::SyntaxError);
+                    }
+                    self.builder.finish_node()?;
+                    stack.push(ParseFrame::FlowSeqLoop { eat_eol });
+                }
+                ParseFrame::FlowPairAfterKey {
+                    map_nid,
+                    entry_nid,
+                    close_delim,
+                    require_colon,
+                    is_json_key,
+                } => {
+                    let is_merge = !is_json_key
+                        && self
+                            .last_flow_plain_key
+                            .take()
+                            .is_some_and(|(s, e)| &self.src()[s..e] == b"<<");
+                    if is_merge {
+                        self.builder
+                            .set_node_kind(entry_nid, SyntaxKind::YAML_MERGE_KEY);
+                        self.builder
+                            .set_node_flags(map_nid, node_flags::FLOW | node_flags::MERGED_MAP);
+                    }
+                    self.eat_leading_trivia(true)?;
+                    if self.peek() == Some(b':')
+                        && (is_json_key || self.is_flow_sep_after(self.pos + 1))
+                    {
+                        self.emit_punct(1, true)?;
+                        self.eat_leading_trivia(true)?;
+                        if self.peek().is_some_and(|b| b == b',' || b == close_delim) {
+                            self.emit_empty_null(Vec::new(), false)?;
+                        } else {
+                            let vp = if matches!(self.peek(), Some(b'&' | b'!')) {
+                                self.eat_node_properties(true, -1)?
+                            } else {
+                                Vec::new()
+                            };
+                            stack.push(ParseFrame::FlowNode {
+                                props: vp,
+                                is_key: false,
+                            });
+                        }
+                    } else if require_colon {
+                        return Err(EditError::SyntaxError);
+                    } else {
+                        self.emit_empty_null(Vec::new(), false)?;
+                    }
+                }
+                ParseFrame::FlowNode { props, is_key } => {
+                    self.last_flow_plain_key = None;
+                    self.eat_leading_trivia(true)?;
+                    match self.peek() {
+                        Some(b'{') => self.open_flow_mapping(props, false, &mut stack)?,
+                        Some(b'[') => self.open_flow_sequence(props, false, &mut stack)?,
+                        Some(b'*') => {
+                            if !props.is_empty() {
+                                return Err(EditError::SyntaxError);
+                            }
+                            self.parse_alias(true, false)?;
+                        }
+                        Some(b'\'') => {
+                            self.parse_quoted_node(-1, true, false, false, props)?;
+                        }
+                        Some(b'"') => {
+                            self.parse_quoted_node(-1, true, false, true, props)?;
+                        }
+                        Some(b',' | b']' | b'}') | None => {
+                            if props.is_empty() {
+                                return Err(EditError::SyntaxError);
+                            }
+                            self.emit_empty_null(props, false)?;
+                        }
+                        _ => {
+                            let no_props = props.is_empty();
+                            let span =
+                                self.parse_plain_scalar_node(-1, true, is_key, false, props)?;
+                            if is_key && no_props {
+                                self.last_flow_plain_key = Some(span);
+                            }
+                        }
+                    }
+                }
             }
-            let entry_nid = self
-                .builder
-                .start_node(SyntaxKind::ENTRY, node_flags::FLOW, 0)?;
-            if self.parse_flow_pair_body(entry_nid, b'}', false)? {
-                has_merge = true;
-            }
-            self.eat_leading_trivia(true)?;
-            if self.peek() == Some(b',') {
-                self.emit_punct(1, true)?;
-            } else if self.peek() != Some(b'}') {
-                return Err(EditError::SyntaxError);
-            }
-            self.builder.finish_node()?;
         }
-        if !self.emit_punct(1, eat_eol)? && eat_eol {
-            return Err(EditError::SyntaxError);
-        }
-        if has_merge {
-            self.builder
-                .set_node_flags(map_nid, node_flags::FLOW | node_flags::MERGED_MAP);
-        }
-        self.builder.finish_node()?;
-        self.depth -= 1;
         Ok(())
-    }
-
-    fn parse_flow_pair_body(
-        &mut self,
-        entry_nid: NodeId,
-        close_delim: u8,
-        require_colon: bool,
-    ) -> Result<bool, EditError> {
-        let mut has_q = false;
-        if self.peek() == Some(b'?') && self.is_flow_sep_after(self.pos + 1) {
-            self.emit_punct(1, true)?;
-            self.eat_leading_trivia(true)?;
-            has_q = true;
-        }
-        let kprops = if matches!(self.peek(), Some(b'&' | b'!')) {
-            let p = self.eat_node_properties(true, -1)?;
-            self.eat_leading_trivia(true)?;
-            p
-        } else {
-            Vec::new()
-        };
-        let is_json_key = matches!(self.peek(), Some(b'"' | b'\'' | b'{' | b'['));
-        let is_merge = match self.peek() {
-            Some(b':') if self.is_flow_sep_after(self.pos + 1) => {
-                self.emit_empty_null(kprops, false)?;
-                false
-            }
-            Some(b',') if !has_q && kprops.is_empty() => return Err(EditError::SyntaxError),
-            Some(b) if b == b',' || b == close_delim => {
-                self.emit_empty_null(kprops, false)?;
-                false
-            }
-            _ => self
-                .parse_flow_node(kprops, true)?
-                .is_some_and(|(s, e)| &self.src()[s..e] == b"<<"),
-        };
-        if is_merge {
-            self.builder
-                .set_node_kind(entry_nid, SyntaxKind::YAML_MERGE_KEY);
-        }
-        self.eat_leading_trivia(true)?;
-        if self.peek() == Some(b':') && (is_json_key || self.is_flow_sep_after(self.pos + 1)) {
-            self.emit_punct(1, true)?;
-            self.eat_leading_trivia(true)?;
-            if self.peek().is_some_and(|b| b == b',' || b == close_delim) {
-                self.emit_empty_null(Vec::new(), false)?;
-            } else {
-                let vp = if matches!(self.peek(), Some(b'&' | b'!')) {
-                    self.eat_node_properties(true, -1)?
-                } else {
-                    Vec::new()
-                };
-                self.parse_flow_node(vp, false)?;
-            }
-        } else if require_colon {
-            return Err(EditError::SyntaxError);
-        } else {
-            self.emit_empty_null(Vec::new(), false)?;
-        }
-        Ok(is_merge)
-    }
-
-    fn parse_flow_sequence(
-        &mut self,
-        props: Vec<PendingProp>,
-        eat_eol: bool,
-    ) -> Result<(), EditError> {
-        self.enter_depth()?;
-        self.builder
-            .start_node(SyntaxKind::SEQUENCE, node_flags::FLOW, 0)?;
-        self.emit_props(props)?;
-        self.emit_punct(1, true)?;
-        loop {
-            self.eat_leading_trivia(true)?;
-            match self.peek() {
-                Some(b']') => break,
-                None => return Err(EditError::SyntaxError),
-                _ => {}
-            }
-            self.builder
-                .start_node(SyntaxKind::ITEM, node_flags::FLOW, 0)?;
-            if self.flow_item_is_single_pair() {
-                let map_nid = self
-                    .builder
-                    .start_node(SyntaxKind::MAPPING, node_flags::FLOW, 0)?;
-                let en = self
-                    .builder
-                    .start_node(SyntaxKind::ENTRY, node_flags::FLOW, 0)?;
-                if self.parse_flow_pair_body(en, b']', true)? {
-                    self.builder
-                        .set_node_flags(map_nid, node_flags::FLOW | node_flags::MERGED_MAP);
-                }
-                self.builder.finish_node()?;
-                self.builder.finish_node()?;
-            } else {
-                let ip = if matches!(self.peek(), Some(b'&' | b'!')) {
-                    self.eat_node_properties(true, -1)?
-                } else {
-                    Vec::new()
-                };
-                self.parse_flow_node(ip, false)?;
-            }
-            self.eat_leading_trivia(true)?;
-            if self.peek() == Some(b',') {
-                self.emit_punct(1, true)?;
-            } else if self.peek() != Some(b']') {
-                return Err(EditError::SyntaxError);
-            }
-            self.builder.finish_node()?;
-        }
-        if !self.emit_punct(1, eat_eol)? && eat_eol {
-            return Err(EditError::SyntaxError);
-        }
-        self.builder.finish_node()?;
-        self.depth -= 1;
-        Ok(())
-    }
-
-    fn parse_flow_node(
-        &mut self,
-        props: Vec<PendingProp>,
-        is_key: bool,
-    ) -> Result<Option<(usize, usize)>, EditError> {
-        self.eat_leading_trivia(true)?;
-        match self.peek() {
-            Some(b'{') => {
-                self.parse_flow_mapping(props, false)?;
-                Ok(None)
-            }
-            Some(b'[') => {
-                self.parse_flow_sequence(props, false)?;
-                Ok(None)
-            }
-            Some(b'*') => {
-                if !props.is_empty() {
-                    return Err(EditError::SyntaxError);
-                }
-                self.parse_alias(true, false)?;
-                Ok(None)
-            }
-            Some(b'\'') => {
-                self.parse_quoted_node(-1, true, false, false, props)?;
-                Ok(None)
-            }
-            Some(b'"') => {
-                self.parse_quoted_node(-1, true, false, true, props)?;
-                Ok(None)
-            }
-            Some(b',' | b']' | b'}') | None => {
-                if props.is_empty() {
-                    return Err(EditError::SyntaxError);
-                }
-                self.emit_empty_null(props, false)?;
-                Ok(None)
-            }
-            _ => {
-                let no_props = props.is_empty();
-                let span = self.parse_plain_scalar_node(-1, true, is_key, false, props)?;
-                Ok(no_props.then_some(span))
-            }
-        }
     }
 
     fn parse_alias(&mut self, in_flow: bool, eat_eol: bool) -> Result<(), EditError> {
@@ -1034,14 +1247,18 @@ impl YamlParser {
         }
         let end = self.pos;
         self.at_line_start = false;
-        let mut tr = Vec::new();
         if eat_eol {
             if !self.is_rest_of_line_empty_or_comment() {
                 return Err(EditError::SyntaxError);
             }
+            let mut tr = core::mem::take(&mut self.trail_scratch);
+            tr.clear();
             self.eat_same_line_trailing(true, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(TokenKind::ALIAS, 0, start, end)?;
+        } else {
+            self.emit_token_no_trail(TokenKind::ALIAS, 0, start, end)?;
         }
-        self.emit_token(TokenKind::ALIAS, 0, start, end, &tr)?;
         self.builder.finish_node()?;
         Ok(())
     }
@@ -1111,22 +1328,26 @@ impl YamlParser {
         }
         let end = self.pos;
         if double {
-            decode_double_quoted(&self.src()[start..end])?;
+            decode_double_quoted_cow(&self.src()[start..end])?;
         }
         self.at_line_start = false;
-        let mut tr = Vec::new();
-        if eat_eol {
-            if !self.is_rest_of_line_empty_or_comment() {
-                return Err(EditError::SyntaxError);
-            }
-            self.eat_same_line_trailing(true, &mut tr)?;
-        }
         let fl = if double {
             token_flags::DOUBLE_QUOTED
         } else {
             token_flags::SINGLE_QUOTED
         };
-        self.emit_token(TokenKind::STRING, fl, start, end, &tr)?;
+        if eat_eol {
+            if !self.is_rest_of_line_empty_or_comment() {
+                return Err(EditError::SyntaxError);
+            }
+            let mut tr = core::mem::take(&mut self.trail_scratch);
+            tr.clear();
+            self.eat_same_line_trailing(true, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(TokenKind::STRING, fl, start, end)?;
+        } else {
+            self.emit_token_no_trail(TokenKind::STRING, fl, start, end)?;
+        }
         self.builder.finish_node()?;
         Ok(())
     }
@@ -1231,13 +1452,7 @@ impl YamlParser {
         } else {
             (self.col, self.at_line_start) = (self.col + end - start, false);
         }
-        self.emit_token(
-            TokenKind::SCALAR,
-            token_flags::BLOCK_SCALAR,
-            start,
-            end,
-            &[],
-        )?;
+        self.emit_token_no_trail(TokenKind::SCALAR, token_flags::BLOCK_SCALAR, start, end)?;
         self.builder.finish_node()?;
         Ok(())
     }
@@ -1359,15 +1574,19 @@ impl YamlParser {
         if last_non_ws == start {
             return Err(EditError::SyntaxError);
         }
-        let kind = classify_plain_token_kind(&self.src()[start..last_non_ws]);
+        let kind = classify_plain_token_kind_fast(&self.src()[start..last_non_ws]);
         self.pos = last_non_ws;
         self.col = cur_col.saturating_sub(cur.saturating_sub(last_non_ws));
         self.at_line_start = false;
-        let mut tr = Vec::new();
         if eat_eol && self.is_rest_of_line_empty_or_comment() {
+            let mut tr = core::mem::take(&mut self.trail_scratch);
+            tr.clear();
             self.eat_same_line_trailing(true, &mut tr)?;
+            self.trail_scratch = tr;
+            self.emit_token_with_trail(kind, 0, start, last_non_ws)?;
+        } else {
+            self.emit_token_no_trail(kind, 0, start, last_non_ws)?;
         }
-        self.emit_token(kind, 0, start, last_non_ws, &tr)?;
         self.builder.finish_node()?;
         Ok((start, last_non_ws))
     }
@@ -1603,15 +1822,4 @@ fn validate_directive(
         _ => {}
     }
     Ok(())
-}
-
-fn classify_plain_token_kind(raw: &[u8]) -> TokenKind {
-    match resolve_yaml_scalar(decode_plain_scalar(raw), YamlScalarStyle::Plain, None) {
-        Ok(YamlScalarValue::Null) => TokenKind::NULL,
-        Ok(YamlScalarValue::Bool(_)) => TokenKind::BOOL,
-        Ok(
-            YamlScalarValue::Int(_, _) | YamlScalarValue::Float(_) | YamlScalarValue::NonFinite(_),
-        ) => TokenKind::NUMBER,
-        _ => TokenKind::SCALAR,
-    }
 }

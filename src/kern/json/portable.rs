@@ -1,4 +1,4 @@
-use super::{JsonKernel, memchr_delim_swar, string_stop_bytes_8};
+use super::{JsonKernel, string_stop_bytes_8};
 
 pub(crate) struct Portable;
 
@@ -93,10 +93,5 @@ impl JsonKernel for Portable {
             }
         }
         p
-    }
-
-    #[inline(always)]
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-        memchr_delim_swar(src, delim)
     }
 }

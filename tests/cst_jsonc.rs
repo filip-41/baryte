@@ -13,7 +13,7 @@ use stury::model::{NodeKind, node_flags as tape_flags};
 use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::verify::{tapes_semantically_equal, verify_commit};
 use stury::ops::edit::{
-    CommitResult, EditError, EditFormat, EditOptions, EditSession, EditStep, EditTarget, FactEdit,
+    CommitResult, EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit,
     FactSelector, InsertSpec, Position, ValueSpec,
 };
 
@@ -26,18 +26,18 @@ fn verify_opts() -> EditOptions {
 
 #[test]
 fn cst_roundtrip_noop_and_minimal_edit() {
-    let inputs: &[(&[u8], EditFormat)] = &[
+    let inputs: &[(&[u8], FormatId)] = &[
         (
             br#"{"a": 1, "b": "hello\u00e9", "c": [true, false, null, 1e2]}"#,
-            EditFormat::Json,
+            FormatId::Json,
         ),
         (
             b"// file header\n{\n  // lead a\n  \"a\": 1, // trail a\n  \"b\":   2,\n  /* block */\n  \"c\": [ 10,  20 ],\n  // footer\n}\n// post-root\n",
-            EditFormat::Jsonc,
+            FormatId::Jsonc,
         ),
         (
             b"{\n  a: 'single',\n  b: 0xDEAD,\n  c: +.5,\n  d: 5.,\n  e: Infinity,\n  f: NaN,\n}\n",
-            EditFormat::Json5,
+            FormatId::Json5,
         ),
     ];
 
@@ -53,7 +53,7 @@ fn cst_roundtrip_noop_and_minimal_edit() {
 
     // Targeted edit touches only the targeted bytes and passes post-commit verification.
     let src = b"// lead\n{\"b\":1, \"a\":\"\\u00e9\\/\", \"n\":1e2}\n";
-    let mut s = EditSession::parse(src, EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src, FormatId::Jsonc).unwrap();
     s.set(EditTarget::Path(&[EditStep::Key("b")]), ValueSpec::Int(2))
         .unwrap();
     let res = s.commit(verify_opts()).unwrap();
@@ -70,7 +70,7 @@ fn cst_roundtrip_noop_and_minimal_edit() {
 #[test]
 fn jsonc_preserves_untargeted_bytes_and_zone3_inline_comma_splice() {
     let src = "{\n  // lead a\n  \"a\": 1, // trail a\n  \"b\":   2,\n  \"c\": [ 10,  20 ],\n}\n";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     s.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(42))
         .unwrap();
     s.insert(
@@ -92,7 +92,7 @@ fn jsonc_preserves_untargeted_bytes_and_zone3_inline_comma_splice() {
 
     // Zone 3 inline-comment comma splicing on tail insert: `,` splices BEFORE `// keep`!
     let src2 = "{\n  \"a\": 1 // keep\n}\n";
-    let mut s2 = EditSession::parse(src2.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s2 = EditSession::parse(src2.as_bytes(), FormatId::Jsonc).unwrap();
     s2.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -112,7 +112,7 @@ fn jsonc_preserves_untargeted_bytes_and_zone3_inline_comma_splice() {
 #[test]
 fn trailing_comma_inheritance_insert_and_delete() {
     // JSON5 trailing comma inherited on tail delete without leaving `,,`.
-    let mut s = EditSession::parse(b"{a: 1, b: 2, c: 3,}", EditFormat::Json5).unwrap();
+    let mut s = EditSession::parse(b"{a: 1, b: 2, c: 3,}", FormatId::Json5).unwrap();
     s.delete(EditTarget::Path(&[EditStep::Key("c")])).unwrap();
     assert_eq!(s.commit(verify_opts()).unwrap().bytes, b"{a: 1, b: 2,}");
 
@@ -120,7 +120,7 @@ fn trailing_comma_inheritance_insert_and_delete() {
     assert_eq!(s.commit(verify_opts()).unwrap().bytes, b"{a: 1,}");
 
     // Inserting into a container with a trailing comma keeps the trailing comma.
-    let mut s2 = EditSession::parse(b"{\n  \"a\": 1,\n}\n", EditFormat::Jsonc).unwrap();
+    let mut s2 = EditSession::parse(b"{\n  \"a\": 1,\n}\n", FormatId::Jsonc).unwrap();
     s2.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -139,7 +139,7 @@ fn trailing_comma_inheritance_insert_and_delete() {
 #[test]
 fn empty_container_insert_delete_only_child_and_compact_layout() {
     // Compact `{}` root stays compact on insert.
-    let mut s = EditSession::parse(b"{}", EditFormat::Json).unwrap();
+    let mut s = EditSession::parse(b"{}", FormatId::Json).unwrap();
     s.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -158,7 +158,7 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
     );
 
     // Compact `{"a":1}` keeps compact comma & colon spacing.
-    let mut sc = EditSession::parse(br#"{"a":1}"#, EditFormat::Json).unwrap();
+    let mut sc = EditSession::parse(br#"{"a":1}"#, FormatId::Json).unwrap();
     sc.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -174,7 +174,7 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
     );
 
     // Multiline empty `{\n  "a": {\n  }\n}\n` inherits multiline indent.
-    let mut sm = EditSession::parse(b"{\n  \"a\": {\n  }\n}\n", EditFormat::Json).unwrap();
+    let mut sm = EditSession::parse(b"{\n  \"a\": {\n  }\n}\n", FormatId::Json).unwrap();
     sm.insert(
         EditTarget::Path(&[EditStep::Key("a")]),
         Position::Last,
@@ -190,7 +190,7 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
     );
 
     // Delete only child -> empty `[]` -> re-insert two items.
-    let mut sa = EditSession::parse(b"[1]", EditFormat::Json).unwrap();
+    let mut sa = EditSession::parse(b"[1]", FormatId::Json).unwrap();
     sa.delete(EditTarget::Path(&[EditStep::Index(0)])).unwrap();
     assert_eq!(sa.commit(verify_opts()).unwrap().bytes, b"[]");
     sa.insert(
@@ -208,7 +208,7 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
     assert_eq!(sa.commit(verify_opts()).unwrap().bytes, b"[10,20]");
 
     // Single-line empty container with block comment `{/* keep */}` preserves comment on insert.
-    let mut sb = EditSession::parse(b"{/* keep */}", EditFormat::Jsonc).unwrap();
+    let mut sb = EditSession::parse(b"{/* keep */}", FormatId::Jsonc).unwrap();
     sb.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -227,7 +227,7 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
     );
 
     // Multiline empty container with footer comment `{\n  // keep\n}\n` preserves comment on insert.
-    let mut sf = EditSession::parse(b"{\n  // keep\n}\n", EditFormat::Jsonc).unwrap();
+    let mut sf = EditSession::parse(b"{\n  // keep\n}\n", FormatId::Jsonc).unwrap();
     sf.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -249,20 +249,20 @@ fn empty_container_insert_delete_only_child_and_compact_layout() {
 #[test]
 fn block_comment_before_comma_delete_and_multiline_array_delete() {
     // Deleting the last item strips `,` while preserving `/* keep */` before the comma!
-    let mut s = EditSession::parse(b"[1 /* keep */, 2]", EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(b"[1 /* keep */, 2]", FormatId::Jsonc).unwrap();
     s.delete(EditTarget::Path(&[EditStep::Index(1)])).unwrap();
     let res = s.commit(verify_opts()).unwrap();
     assert_eq!(core::str::from_utf8(&res.bytes).unwrap(), "[1 /* keep */]");
 
     // Deleting element 0 removes its comma cleanly with no dangling comma.
-    let mut s0 = EditSession::parse(b"[1 /* keep */, 2]", EditFormat::Jsonc).unwrap();
+    let mut s0 = EditSession::parse(b"[1 /* keep */, 2]", FormatId::Jsonc).unwrap();
     s0.delete(EditTarget::Path(&[EditStep::Index(0)])).unwrap();
     let res0 = s0.commit(verify_opts()).unwrap();
     assert_eq!(core::str::from_utf8(&res0.bytes).unwrap(), "[2]");
 
     // Deleting element 0 in multiline JSONC array preserves siblings' inline comments verbatim.
     let arr_src = "{\n  \"list\": [\n    \"a\", // first\n    \"b\", // second\n    \"c\"  // third\n  ]\n}\n";
-    let mut sm = EditSession::parse(arr_src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sm = EditSession::parse(arr_src.as_bytes(), FormatId::Jsonc).unwrap();
     sm.delete(EditTarget::Path(&[
         EditStep::Key("list"),
         EditStep::Index(0),
@@ -278,7 +278,7 @@ fn block_comment_before_comma_delete_and_multiline_array_delete() {
 fn four_zone_banner_footer_and_detached_vs_attached_comment_policies() {
     // Zone 1 banner + Zone 4 footer preserved when deleting item.
     let bf = "{ // zone1 banner\n  \"a\": 1,\n  \"b\": 2\n  // zone4 footer\n}\n";
-    let mut s = EditSession::parse(bf.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(bf.as_bytes(), FormatId::Jsonc).unwrap();
     s.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     let got = core::str::from_utf8(&s.commit(verify_opts()).unwrap().bytes)
         .unwrap()
@@ -291,7 +291,7 @@ fn four_zone_banner_footer_and_detached_vs_attached_comment_policies() {
     let src = "{\n  \"a\": 1,\n  // detached\n\n  // attached\n  \"b\": 2\n}\n";
 
     // PreserveDetached (default): keeps `// detached`, deletes `// attached` and `"b"`.
-    let mut sp = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sp = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     sp.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     let res_p = sp.commit(verify_opts()).unwrap();
     let got_p = core::str::from_utf8(&res_p.bytes).unwrap();
@@ -300,7 +300,7 @@ fn four_zone_banner_footer_and_detached_vs_attached_comment_policies() {
     assert!(!got_p.contains("\"b\""), "{got_p}");
 
     // DeleteAttached via EditOptions::comment_policy strips both detached and attached!
-    let mut sd = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sd = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     sd.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     let res_d = sd
         .commit(EditOptions {
@@ -315,7 +315,7 @@ fn four_zone_banner_footer_and_detached_vs_attached_comment_policies() {
     assert_eq!(got_d, "{\n  \"a\": 1\n}\n");
 
     // DeleteAttached via explicit delete_with_policy also strips both.
-    let mut sd2 = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sd2 = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     sd2.delete_with_policy(
         EditTarget::Path(&[EditStep::Key("b")]),
         CommentPolicy::DeleteAttached,
@@ -332,7 +332,7 @@ fn json5_style_inheritance_hex_case_del_escape_and_u2028_terminator() {
     // Single-quoted strings, unquoted keys, and hex integer prefix/case inheritance.
     let mut s = EditSession::parse(
         b"{a: 'hello', u: 0xFF, p: 0XFF, l: 0xab, neg: -0xFF, d: \"double\"}",
-        EditFormat::Json5,
+        FormatId::Json5,
     )
     .unwrap();
     s.set(
@@ -362,8 +362,7 @@ fn json5_style_inheritance_hex_case_del_escape_and_u2028_terminator() {
     );
 
     // Inserting into single-quoted unquoted-key JSON5 object inherits unquoted key & single quotes!
-    let mut s2 =
-        EditSession::parse(b"{\n  a: 'one',\n  b: 'two',\n}\n", EditFormat::Json5).unwrap();
+    let mut s2 = EditSession::parse(b"{\n  a: 'one',\n  b: 'two',\n}\n", FormatId::Json5).unwrap();
     s2.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -379,7 +378,7 @@ fn json5_style_inheritance_hex_case_del_escape_and_u2028_terminator() {
     );
 
     // DEL byte (0x7F) escapes to `\u007f` in keys and values.
-    let mut sd = EditSession::parse(br#"{"a":"x"}"#, EditFormat::Json).unwrap();
+    let mut sd = EditSession::parse(br#"{"a":"x"}"#, FormatId::Json).unwrap();
     sd.set(
         EditTarget::Path(&[EditStep::Key("a")]),
         ValueSpec::String("v\x7fw".into()),
@@ -405,7 +404,7 @@ fn json5_style_inheritance_hex_case_del_escape_and_u2028_terminator() {
 
     // JSON5 U+2028 line-comment terminator before comma: deleting `a` cleanly drops comma.
     let u2028 = "{a: 1 // ls\u{2028}, b: 2}";
-    let mut su = EditSession::parse(u2028.as_bytes(), EditFormat::Json5).unwrap();
+    let mut su = EditSession::parse(u2028.as_bytes(), FormatId::Json5).unwrap();
     su.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     let res_u = su.commit(verify_opts()).unwrap();
     let got_u = core::str::from_utf8(&res_u.bytes).unwrap();
@@ -415,7 +414,7 @@ fn json5_style_inheritance_hex_case_del_escape_and_u2028_terminator() {
 #[test]
 fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
     let src = "{\n  // drop me\n  \"a\": 1, /* inline */\n  \"b\": 2,\n}\n";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     s.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(99))
         .unwrap();
     let res = s
@@ -432,7 +431,7 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
 
     // JSON5 -> strict JSON normalizes unquoted keys, single quotes, hex, leading/trailing dots, `+`.
     let j5 = "{a: 'hi', h: 0x10, f: +.5, t: 5., /* c */}\n";
-    let mut s5 = EditSession::parse(j5.as_bytes(), EditFormat::Json5).unwrap();
+    let mut s5 = EditSession::parse(j5.as_bytes(), FormatId::Json5).unwrap();
     let res5 = s5
         .commit(EditOptions {
             target_format: Some(FormatId::Json),
@@ -454,7 +453,7 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
     );
 
     // JSON5 with Infinity cannot convert to strict JSON -> FormatImpossible refusal.
-    let mut sinf = EditSession::parse(b"{x: Infinity}", EditFormat::Json5).unwrap();
+    let mut sinf = EditSession::parse(b"{x: Infinity}", FormatId::Json5).unwrap();
     let err = sinf
         .commit(EditOptions {
             target_format: Some(FormatId::Json),
@@ -467,7 +466,7 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
 
 #[test]
 fn format_impossible_refusals_and_malformed_raw_rejected() {
-    let mut s = EditSession::parse(br#"{"x": 1, "r": 2}"#, EditFormat::Json).unwrap();
+    let mut s = EditSession::parse(br#"{"x": 1, "r": 2}"#, FormatId::Json).unwrap();
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         let err = s
             .set(
@@ -518,7 +517,7 @@ fn utf16_le_be_bom_crlf_and_surrogate_pair_end_to_end() {
             SourceEncoding::Utf16Le { has_bom: false } => Some(enc),
             _ => None, // auto-detect BOM!
         };
-        let mut s = EditSession::parse_encoded(&encoded, passed_enc, EditFormat::Jsonc).unwrap();
+        let mut s = EditSession::parse_encoded(&encoded, passed_enc, FormatId::Jsonc).unwrap();
         s.set(
             EditTarget::Path(&[EditStep::Key("val")]),
             ValueSpec::Int(42),
@@ -560,14 +559,19 @@ fn wide_object_over_100_keys_exercises_container_hash_index_invalidation() {
     }
     raw.push('}');
 
-    let mut s = EditSession::parse(raw.as_bytes(), EditFormat::Json).unwrap();
-    // Lookup builds the lazy ContainerHashIndex on the 120-key root object.
+    let mut s = EditSession::parse(raw.as_bytes(), FormatId::Json).unwrap();
+    let root_obj = stury::formats::json::cst::root_value_node(s.tree()).unwrap();
+    // 1st lookup uses linear scan (deferred ContainerHashIndex).
+    assert!(s.resolve(EditTarget::Path(&[EditStep::Key("k50")])).is_ok());
+    assert!(!s.tree().has_container_index(root_obj));
+    // 2nd lookup on the same container builds the lazy ContainerHashIndex on the 120-key object.
+    assert!(s.resolve(EditTarget::Path(&[EditStep::Key("k60")])).is_ok());
+    assert!(s.tree().has_container_index(root_obj));
     s.set(
         EditTarget::Path(&[EditStep::Key("k50")]),
         ValueSpec::Int(5000),
     )
     .unwrap();
-    let root_obj = stury::formats::json::cst::root_value_node(s.tree()).unwrap();
 
     // Rename `k50` -> `renamed_50`, invalidating the cached ContainerHashIndex.
     s.rename(EditTarget::Path(&[EditStep::Key("k50")]), "renamed_50")
@@ -602,7 +606,7 @@ fn wide_object_over_100_keys_exercises_container_hash_index_invalidation() {
 fn facts_reorder_move_flow_block_and_tape_node_target() {
     // Facts (head, inline, footer) + delete_fact + TapeNode target resolution.
     let src = "{\n  \"a\": 1,\n  \"b\": 2\n}\n";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     s.set_fact(
         EditTarget::Path(&[EditStep::Key("a")]),
         FactEdit::HeadComment("head note".into()),
@@ -624,13 +628,16 @@ fn facts_reorder_move_flow_block_and_tape_node_target() {
     assert!(got.contains("// inline note"), "{got}");
     assert!(got.contains("// foot note"), "{got}");
 
-    // `project_tape` populates comments in `TreeFacts` and `TapeNode(2)` targets `"a"`'s value (`1`).
-    {
+    // `project_tape` populates comments in `TreeFacts` and `prov[2]` targets `"a"`'s value (`1`).
+    let a_val_prov = {
         let (tape, facts, prov) = s.project_tape().unwrap();
         assert_eq!(tape.nodes().len(), prov.len());
         assert!(facts.unwrap().mask().contains(FactMask::COMMENT));
-    }
-    s.set(EditTarget::TapeNode(2), ValueSpec::Int(77)).unwrap();
+        prov[2]
+    };
+    let a_val_cid = s.resolve_provenance(a_val_prov).unwrap();
+    s.set(EditTarget::Node(a_val_cid), ValueSpec::Int(77))
+        .unwrap();
     s.delete_fact(
         EditTarget::Path(&[EditStep::Key("a")]),
         FactSelector::InlineComment,
@@ -644,7 +651,7 @@ fn facts_reorder_move_flow_block_and_tape_node_target() {
     // Reorder + move_node + flow_to_block + block_to_flow.
     let mut sr = EditSession::parse(
         b"{\"src\": {\"x\": 1, \"y\": 2}, \"dst\": {\"z\": 3}}",
-        EditFormat::Jsonc,
+        FormatId::Jsonc,
     )
     .unwrap();
     sr.reorder(EditTarget::Path(&[EditStep::Key("src")]), &[1, 0])
@@ -682,8 +689,7 @@ fn facts_reorder_move_flow_block_and_tape_node_target() {
 #[test]
 fn reorder_comments_shared_close_line_escaped_keys_and_positions() {
     // Multi-item single-line flow array with comments reorders cleanly and keeps all comments.
-    let mut s =
-        EditSession::parse(b"[1, /* first */ 2, /* second */ 3]", EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(b"[1, /* first */ 2, /* second */ 3]", FormatId::Jsonc).unwrap();
     s.reorder(EditTarget::Path(&[]), &[2, 0, 1]).unwrap();
     let res = s.commit(verify_opts()).unwrap();
     let got = core::str::from_utf8(&res.bytes).unwrap();
@@ -693,7 +699,7 @@ fn reorder_comments_shared_close_line_escaped_keys_and_positions() {
     );
 
     // Multiline tail insert when closing `}` shares the last item's line stays before `}`.
-    let mut sm = EditSession::parse(b"{\n  a: 1, }", EditFormat::Json5).unwrap();
+    let mut sm = EditSession::parse(b"{\n  a: 1, }", FormatId::Json5).unwrap();
     sm.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -709,7 +715,7 @@ fn reorder_comments_shared_close_line_escaped_keys_and_positions() {
     assert!(got_m.contains("b: 2"), "{got_m}");
 
     // Escaped key lookup + Position::First / At / Before / After + EditTarget::Node.
-    let mut se = EditSession::parse(br#"{"\u0061": 1, "c": 3}"#, EditFormat::Json).unwrap();
+    let mut se = EditSession::parse(br#"{"\u0061": 1, "c": 3}"#, FormatId::Json).unwrap();
     let a_cid = se
         .resolve(EditTarget::Path(&[EditStep::Key("a")]))
         .expect("decoded escaped key lookup");
@@ -740,30 +746,30 @@ fn reorder_comments_shared_close_line_escaped_keys_and_positions() {
 
     // Syntax error rejections across dialects.
     assert_eq!(
-        EditSession::parse(b"// no comments\n{}", EditFormat::Json).unwrap_err(),
+        EditSession::parse(b"// no comments\n{}", FormatId::Json).unwrap_err(),
         EditError::SyntaxError
     );
     assert_eq!(
-        EditSession::parse(b"[1,]", EditFormat::Json).unwrap_err(),
+        EditSession::parse(b"[1,]", FormatId::Json).unwrap_err(),
         EditError::SyntaxError
     );
     assert_eq!(
-        EditSession::parse(b"/* unterminated", EditFormat::Jsonc).unwrap_err(),
+        EditSession::parse(b"/* unterminated", FormatId::Jsonc).unwrap_err(),
         EditError::SyntaxError
     );
     assert_eq!(
-        EditSession::parse(b"{} {}", EditFormat::Json).unwrap_err(),
+        EditSession::parse(b"{} {}", FormatId::Json).unwrap_err(),
         EditError::SyntaxError
     );
     assert_eq!(
-        EditSession::parse(b"   ", EditFormat::Json).unwrap_err(),
+        EditSession::parse(b"   ", FormatId::Json).unwrap_err(),
         EditError::SyntaxError
     );
 }
 
 #[test]
 fn set_and_replace_raw_on_inserted_member_and_item_node_ids() {
-    let mut s = EditSession::parse(b"{\n  \"a\": 1,\n}\n", EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(b"{\n  \"a\": 1,\n}\n", FormatId::Jsonc).unwrap();
     let member_id = s
         .insert(
             EditTarget::Path(&[]),
@@ -818,7 +824,7 @@ fn set_and_replace_raw_on_inserted_member_and_item_node_ids() {
 #[test]
 fn projected_tape_synthetic_bool_null_pure_ascii_int_fast_and_punct_comments() {
     // Synthetic Bool and Null tokens must route through the tape arena with exact raw bytes.
-    let mut s = EditSession::parse(br#"{"a": 1}"#, EditFormat::Json).unwrap();
+    let mut s = EditSession::parse(br#"{"a": 1}"#, FormatId::Json).unwrap();
     s.set(
         EditTarget::Path(&[EditStep::Key("a")]),
         ValueSpec::Bool(true),
@@ -904,7 +910,7 @@ fn projected_tape_synthetic_bool_null_pure_ascii_int_fast_and_punct_comments() {
 fn strict_json_conversion_control_bytes_lone_surrogates_and_live_tree() {
     // JSON5 double-quoted string with raw tab (0x09), raw NUL (0x00), and DEL (0x7F).
     let raw_ctrl = b"{\"s\": \"a\tb\x00c\x7fd\"}";
-    let mut s = EditSession::parse(raw_ctrl, EditFormat::Json5).unwrap();
+    let mut s = EditSession::parse(raw_ctrl, FormatId::Json5).unwrap();
     let res = s
         .commit(EditOptions {
             target_format: Some(FormatId::Json),
@@ -921,7 +927,7 @@ fn strict_json_conversion_control_bytes_lone_surrogates_and_live_tree() {
 
     // Lone high/low surrogates in JSON5 strings are rejected with UnspellableValue.
     for bad in [br#"{"s": "\uD800"}"#.as_slice(), br#"{"s": "\uDC00"}"#] {
-        let mut sl = EditSession::parse(bad, EditFormat::Json5).unwrap();
+        let mut sl = EditSession::parse(bad, FormatId::Json5).unwrap();
         let err = sl
             .commit(EditOptions {
                 target_format: Some(FormatId::Json),
@@ -932,7 +938,7 @@ fn strict_json_conversion_control_bytes_lone_surrogates_and_live_tree() {
     }
 
     // Deleting a container with a trailing comma must not affect strict-JSON conversion.
-    let mut sd = EditSession::parse(b"{dead: [1, 2,], live: [3, 4,]}", EditFormat::Json5).unwrap();
+    let mut sd = EditSession::parse(b"{dead: [1, 2,], live: [3, 4,]}", FormatId::Json5).unwrap();
     sd.delete(EditTarget::Path(&[EditStep::Key("dead")]))
         .unwrap();
     let res_d = sd
@@ -952,7 +958,7 @@ fn strict_json_conversion_control_bytes_lone_surrogates_and_live_tree() {
 fn hoisted_detached_comments_four_edge_scenarios() {
     // 1. Multiple deletes hoisting detached comments onto the same anchor token (`}`).
     let src1 = "{\n  // d1\n\n  \"a\": 1,\n  // d2\n\n  \"b\": 2\n  // footer\n}\n";
-    let mut s1 = EditSession::parse(src1.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s1 = EditSession::parse(src1.as_bytes(), FormatId::Jsonc).unwrap();
     s1.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     s1.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     let r1 = s1
@@ -968,7 +974,7 @@ fn hoisted_detached_comments_four_edge_scenarios() {
 
     // 2. `set_fact` replacing anchor trivia before `commit(DeleteAttached)` never corrupts the new footer.
     let src2 = "{\n  \"a\": 1,\n  // detached\n\n  \"b\": 2\n}\n";
-    let mut s2 = EditSession::parse(src2.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s2 = EditSession::parse(src2.as_bytes(), FormatId::Jsonc).unwrap();
     s2.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     s2.set_fact(
         EditTarget::Path(&[]),
@@ -988,7 +994,7 @@ fn hoisted_detached_comments_four_edge_scenarios() {
 
     // 3. Anchor deletion: `a` hoists onto `b`, then `b` is deleted (both PreserveDetached and DeleteAttached).
     let src3 = "{\n  // d1\n\n  \"a\": 1,\n  // d2\n\n  \"b\": 2,\n  \"c\": 3\n}\n";
-    let mut s3a = EditSession::parse(src3.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s3a = EditSession::parse(src3.as_bytes(), FormatId::Jsonc).unwrap();
     s3a.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     s3a.delete_with_policy(
         EditTarget::Path(&[EditStep::Key("b")]),
@@ -1007,7 +1013,7 @@ fn hoisted_detached_comments_four_edge_scenarios() {
         "{\n  \"c\": 3\n}\n"
     );
 
-    let mut s3b = EditSession::parse(src3.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s3b = EditSession::parse(src3.as_bytes(), FormatId::Jsonc).unwrap();
     s3b.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     s3b.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     let r3b = s3b
@@ -1023,7 +1029,7 @@ fn hoisted_detached_comments_four_edge_scenarios() {
     );
 
     // 4. Consecutive PreserveDetached -> DeleteAttached commits never double-slice or corrupt trivia.
-    let mut s4 = EditSession::parse(src2.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s4 = EditSession::parse(src2.as_bytes(), FormatId::Jsonc).unwrap();
     s4.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     let r4_keep = s4.commit(verify_opts()).unwrap();
     assert!(
@@ -1043,7 +1049,7 @@ fn hoisted_detached_comments_four_edge_scenarios() {
 
 #[test]
 fn stale_node_and_token_targets_rejected_with_not_found() {
-    let mut s = EditSession::parse(br#"{"a": 1, "b": 2}"#, EditFormat::Json).unwrap();
+    let mut s = EditSession::parse(br#"{"a": 1, "b": 2}"#, FormatId::Json).unwrap();
     let a_val = s.resolve(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     let a_nid = a_val.as_node().unwrap();
     assert!(is_node_reachable_from_root(s.tree(), a_nid));
@@ -1079,11 +1085,11 @@ fn stale_node_and_token_targets_rejected_with_not_found() {
 fn json5_ident_unicode_escape_validation() {
     for bad in [b"{\\uD800: 1}".as_slice(), b"{\\u0020: 1}", b"{\\u0030: 1}"] {
         assert_eq!(
-            EditSession::parse(bad, EditFormat::Json5).unwrap_err(),
+            EditSession::parse(bad, FormatId::Json5).unwrap_err(),
             EditError::SyntaxError
         );
     }
-    let mut ok1 = EditSession::parse(b"{\\u0061: 1, a\\u0030: 2}", EditFormat::Json5).unwrap();
+    let mut ok1 = EditSession::parse(b"{\\u0061: 1, a\\u0030: 2}", FormatId::Json5).unwrap();
     ok1.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(10))
         .unwrap();
     ok1.set(EditTarget::Path(&[EditStep::Key("a0")]), ValueSpec::Int(20))
@@ -1099,13 +1105,13 @@ fn duplicate_key_lookup_always_resolves_first_in_document_order() {
     for (src, fmt, expect) in [
         (
             br#"{"\u0061": 1, "a": 2}"#.as_slice(),
-            EditFormat::Json,
+            FormatId::Json,
             r#"{"\u0061": 99, "a": 2}"#,
         ),
-        (b"{a: 1, \"a\": 2}", EditFormat::Json5, "{a: 99, \"a\": 2}"),
+        (b"{a: 1, \"a\": 2}", FormatId::Json5, "{a: 99, \"a\": 2}"),
         (
             b"{'a': 1, \"a\": 2}",
-            EditFormat::Json5,
+            FormatId::Json5,
             "{'a': 99, \"a\": 2}",
         ),
     ] {
@@ -1124,7 +1130,7 @@ fn duplicate_key_lookup_always_resolves_first_in_document_order() {
         wide.push_str(&format!(r#", "k{i}": {i}"#));
     }
     wide.push_str(r#", "a": 2}"#);
-    let mut sw = EditSession::parse(wide.as_bytes(), EditFormat::Json).unwrap();
+    let mut sw = EditSession::parse(wide.as_bytes(), FormatId::Json).unwrap();
     sw.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(77))
         .unwrap();
     let got = core::str::from_utf8(&sw.commit(verify_opts()).unwrap().bytes)
@@ -1139,7 +1145,7 @@ fn fact_edits_validate_collection_nested_indent_and_json5_line_terminators() {
     // FooterComment on a scalar is rejected with InvalidTarget.
     let mut s = EditSession::parse(
         b"{\n  \"a\": 1,\n  \"nested\": {\n    \"x\": 2\n  }\n}\n",
-        EditFormat::Json5,
+        FormatId::Json5,
     )
     .unwrap();
     assert_eq!(
@@ -1190,7 +1196,7 @@ fn fact_edits_validate_collection_nested_indent_and_json5_line_terminators() {
 fn flow_to_block_nested_indent_and_block_to_flow_interior_trivia() {
     // flow_to_block on nested container uses `container_base_indent`.
     let src = "{\n  \"nested\": {\"a\": 1, \"b\": [2, 3]}\n}\n";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     s.flow_to_block(EditTarget::Path(&[EditStep::Key("nested")]), 2, false)
         .unwrap();
     let res = s.commit(verify_opts()).unwrap();
@@ -1201,7 +1207,7 @@ fn flow_to_block_nested_indent_and_block_to_flow_interior_trivia() {
 
     // block_to_flow collapses interior newlines and `//` comments around `:`, values, and `,`.
     let messy = "{\n  \"a\" // key\n  : // colon\n    1 // val\n  ,\n  \"b\": 2\n}\n";
-    let mut sb = EditSession::parse(messy.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sb = EditSession::parse(messy.as_bytes(), FormatId::Jsonc).unwrap();
     sb.block_to_flow(EditTarget::Path(&[])).unwrap();
     let flat = sb.commit(verify_opts()).unwrap();
     let fs = core::str::from_utf8(&flat.bytes).unwrap();
@@ -1213,7 +1219,7 @@ fn flow_to_block_nested_indent_and_block_to_flow_interior_trivia() {
 
     // Line comment containing `*/` refuses block_to_flow with LayoutConflict.
     let conflict = "{\n  \"a\": // bad */ comment\n    1\n}\n";
-    let mut sc = EditSession::parse(conflict.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut sc = EditSession::parse(conflict.as_bytes(), FormatId::Jsonc).unwrap();
     assert_eq!(
         sc.block_to_flow(EditTarget::Path(&[])),
         Err(EditError::LayoutConflict)
@@ -1223,7 +1229,7 @@ fn flow_to_block_nested_indent_and_block_to_flow_interior_trivia() {
 #[test]
 fn move_node_preserves_comments_policy_spacing_and_atomicity() {
     let src = "{\n  \"src\": {\n    // keep detached\n\n    // head x\n    \"x\": 1, // inline x\n    \"y\": 2\n  },\n  \"dst\": {\n    \"z\": 3\n  }\n}\n";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Jsonc).unwrap();
     s.move_node(
         EditTarget::Path(&[EditStep::Key("src"), EditStep::Key("x")]),
         EditTarget::Path(&[EditStep::Key("dst")]),
@@ -1237,7 +1243,7 @@ fn move_node_preserves_comments_policy_spacing_and_atomicity() {
     assert!(got.contains("\"x\": 1 // inline x"), "{got}");
 
     // Same-container move (forward and backward) in compact single-line and trailing-comma objects.
-    let mut sc = EditSession::parse(br#"{"a":1,"b":2,"c":3}"#, EditFormat::Json).unwrap();
+    let mut sc = EditSession::parse(br#"{"a":1,"b":2,"c":3}"#, FormatId::Json).unwrap();
     sc.move_node(
         EditTarget::Path(&[EditStep::Key("a")]),
         EditTarget::Path(&[]),
@@ -1250,7 +1256,7 @@ fn move_node_preserves_comments_policy_spacing_and_atomicity() {
     );
 
     // Moving a container into its own descendant fails atomically without dropping it.
-    let mut scyc = EditSession::parse(br#"{"a": {"b": {}}}"#, EditFormat::Json).unwrap();
+    let mut scyc = EditSession::parse(br#"{"a": {"b": {}}}"#, FormatId::Json).unwrap();
     assert_eq!(
         scyc.move_node(
             EditTarget::Path(&[EditStep::Key("a")]),
@@ -1265,7 +1271,7 @@ fn move_node_preserves_comments_policy_spacing_and_atomicity() {
 #[test]
 fn insert_raw_strips_stray_comma_and_preserves_comments() {
     // Stray trailing comma in InsertSpec::Raw is stripped in a no-trailing-comma container.
-    let mut s = EditSession::parse(br#"{"a": 1}"#, EditFormat::Jsonc).unwrap();
+    let mut s = EditSession::parse(br#"{"a": 1}"#, FormatId::Jsonc).unwrap();
     s.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -1281,7 +1287,7 @@ fn insert_raw_strips_stray_comma_and_preserves_comments() {
     );
 
     // Multiline object raw member with `//` comments and stray comma.
-    let mut sm = EditSession::parse(b"{\n  \"a\": 1\n}\n", EditFormat::Jsonc).unwrap();
+    let mut sm = EditSession::parse(b"{\n  \"a\": 1\n}\n", FormatId::Jsonc).unwrap();
     sm.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -1297,7 +1303,7 @@ fn insert_raw_strips_stray_comma_and_preserves_comments() {
     );
 
     // Array InsertSpec::Raw also strips stray trailing comma and preserves comments.
-    let mut sa = EditSession::parse(b"[1]", EditFormat::Jsonc).unwrap();
+    let mut sa = EditSession::parse(b"[1]", FormatId::Jsonc).unwrap();
     sa.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -1316,14 +1322,14 @@ fn insert_raw_strips_stray_comma_and_preserves_comments() {
 #[test]
 fn reorder_scalar_rejection_compact_trailing_comma_and_shared_close_line() {
     // 1. Scalar target rejected with InvalidTarget.
-    let mut ss = EditSession::parse(br#"{"a": 1}"#, EditFormat::Json).unwrap();
+    let mut ss = EditSession::parse(br#"{"a": 1}"#, FormatId::Json).unwrap();
     assert_eq!(
         ss.reorder(EditTarget::Path(&[EditStep::Key("a")]), &[]),
         Err(EditError::InvalidTarget)
     );
 
     // 2. Compact single-line preserves compact comma spacing.
-    let mut sc = EditSession::parse(br#"{"a":1,"b":2}"#, EditFormat::Json).unwrap();
+    let mut sc = EditSession::parse(br#"{"a":1,"b":2}"#, FormatId::Json).unwrap();
     sc.reorder(EditTarget::Path(&[]), &[1, 0]).unwrap();
     assert_eq!(
         core::str::from_utf8(&sc.commit(verify_opts()).unwrap().bytes).unwrap(),
@@ -1331,7 +1337,7 @@ fn reorder_scalar_rejection_compact_trailing_comma_and_shared_close_line() {
     );
 
     // 3. Single-line trailing comma keeps spacing between items and none after final comma.
-    let mut st = EditSession::parse(br#"{"a": 1, "b": 2,}"#, EditFormat::Jsonc).unwrap();
+    let mut st = EditSession::parse(br#"{"a": 1, "b": 2,}"#, FormatId::Jsonc).unwrap();
     st.reorder(EditTarget::Path(&[]), &[1, 0]).unwrap();
     assert_eq!(
         core::str::from_utf8(&st.commit(verify_opts()).unwrap().bytes).unwrap(),
@@ -1339,7 +1345,7 @@ fn reorder_scalar_rejection_compact_trailing_comma_and_shared_close_line() {
     );
 
     // 4. Multiline where last item shares `}`'s line inserts newline before next item.
-    let mut sm = EditSession::parse(b"{\n  \"a\": 1,\n  \"b\": 2 }", EditFormat::Json).unwrap();
+    let mut sm = EditSession::parse(b"{\n  \"a\": 1,\n  \"b\": 2 }", FormatId::Json).unwrap();
     sm.reorder(EditTarget::Path(&[]), &[1, 0]).unwrap();
     assert_eq!(
         core::str::from_utf8(&sm.commit(verify_opts()).unwrap().bytes).unwrap(),
@@ -1352,7 +1358,7 @@ fn json5_hex_over_u128_max_and_exact_verifier_numbers_and_cross_spec_edits() {
     // Arbitrary-length JSON5 hex (> u128::MAX) converts and projects cleanly.
     let hex_src =
         b"{big: 0x100000000000000000000000000000000, neg: -0x100000000000000000000000000000001}";
-    let mut s = EditSession::parse(hex_src, EditFormat::Json5).unwrap();
+    let mut s = EditSession::parse(hex_src, FormatId::Json5).unwrap();
     let res = s
         .commit(EditOptions {
             target_format: Some(FormatId::Json),

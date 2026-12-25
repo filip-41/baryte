@@ -4,8 +4,9 @@
 //! [`crate::model::columnar::VectorBatch`]es, with zero external dependencies and full
 //! `no_std + alloc` / WebAssembly / Miri compatibility.
 
-mod parse_num;
+mod decode;
 mod reader;
+mod scan;
 mod sniffer;
 
 use alloc::string::String;
@@ -777,11 +778,18 @@ mod tests {
             }
         }
         drop(batch);
+        assert!(
+            budget.used.load(Ordering::SeqCst) > 0,
+            "pooled slabs should remain accounted until worker state and source drop"
+        );
+        drop(st);
+        drop(src);
         assert_eq!(budget.used.load(Ordering::SeqCst), 0);
 
-        // Inline-only projection (`[0, 1]`) allocates ZERO TrackedBufs even with a 0-byte budget!
-        let zero_budget = Arc::new(TestBudget {
-            limit: 0,
+        // Inline-only projection (`[0, 1]`) allocates ZERO TrackedBufs; slab pool accounts only
+        // for the chunk slab(s) and rejects zero-byte budgets.
+        let slab_only_budget = Arc::new(TestBudget {
+            limit: 128,
             used: AtomicUsize::new(0),
         });
         let src_inline = CsvReadAtSource::new(
@@ -797,7 +805,7 @@ mod tests {
             &NeverCancel,
         )
         .unwrap()
-        .with_budget(Arc::clone(&zero_budget) as Arc<dyn BudgetAccount>);
+        .with_budget(Arc::clone(&slab_only_budget) as Arc<dyn BudgetAccount>);
         let mut st_in = src_inline.new_worker_state();
         let mut b_in = src_inline.new_batch();
         while let Some(mut m) = src_inline.claim_morsel() {
@@ -808,8 +816,39 @@ mod tests {
                 assert!(b_in.buffers.is_empty());
             }
         }
+        assert_eq!(slab_only_budget.used.load(Ordering::SeqCst), 128);
+        drop((b_in, st_in, src_inline));
+        assert_eq!(slab_only_budget.used.load(Ordering::SeqCst), 0);
 
-        // Tiny budget rejects out-of-line >12B strings with OutOfMemory.
+        // Zero-byte budget rejects both slab acquisition and out-of-line >12B strings with OOM.
+        let zero_budget = Arc::new(TestBudget {
+            limit: 0,
+            used: AtomicUsize::new(0),
+        });
+        let src_slab_oom = CsvReadAtSource::new(
+            Arc::clone(&reader),
+            sniffed.clone(),
+            CsvOptions {
+                chunk_size: 128,
+                ..CsvOptions::default()
+            },
+            Some(&[0, 1]),
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&zero_budget) as Arc<dyn BudgetAccount>);
+        let mut st_so = src_slab_oom.new_worker_state();
+        let mut b_so = src_slab_oom.new_batch();
+        let mut m_so = src_slab_oom.claim_morsel().unwrap();
+        assert_eq!(
+            src_slab_oom.next_batch(&mut m_so, &mut st_so, &mut b_so, &NeverCancel),
+            Err(CsvError::OutOfMemory)
+        );
+        drop((b_so, st_so, src_slab_oom));
+        assert_eq!(zero_budget.used.load(Ordering::SeqCst), 0);
+
         let src_oom = CsvReadAtSource::new(
             reader,
             sniffed,
@@ -1083,7 +1122,7 @@ mod tests {
         let src = CsvReadAtSource::new(
             reader,
             schema,
-            opts,
+            opts.clone(),
             None,
             Vec::new(),
             &InlineExecutor,
@@ -1099,5 +1138,50 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, CsvError::OutOfMemory);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
+
+        // Successful tail extension keeps its budget reservation alive on `CsvReadAtWorkerState`
+        // while `chunk_buf` holds the extended window, and releases it on drop.
+        let mut big_row = Vec::with_capacity(280 * 1024);
+        big_row.extend_from_slice(b"a,b\n");
+        big_row.extend_from_slice(b"1,\"");
+        big_row.resize(272 * 1024, b'y');
+        big_row.extend_from_slice(b"\"\n");
+        let ext_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(big_row));
+        let ext_budget = Arc::new(TightBudget {
+            limit: 64 * 1024,
+            used: AtomicUsize::new(0),
+        });
+        let ext_schema = sniff_csv_read_at(ext_reader.as_ref(), &opts).unwrap();
+        let ext_src = CsvReadAtSource::new(
+            ext_reader,
+            ext_schema,
+            opts,
+            Some(&[0]),
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&ext_budget) as Arc<dyn BudgetAccount>);
+        let mut ext_st = ext_src.new_worker_state();
+        let mut ext_batch = ext_src.new_batch();
+        let mut ext_m = ext_src.claim_morsel().unwrap();
+        assert!(
+            ext_src
+                .next_batch(&mut ext_m, &mut ext_st, &mut ext_batch, &NeverCancel)
+                .unwrap()
+        );
+        assert!(
+            ext_budget.used.load(Ordering::Acquire) >= 12 * 1024,
+            "tail extension budget must remain reserved while chunk_buf holds extended bytes"
+        );
+        drop(ext_batch);
+        assert!(
+            ext_budget.used.load(Ordering::Acquire) >= 12 * 1024,
+            "tail extension budget must stay alive on worker state until next chunk or drop"
+        );
+        drop(ext_st);
+        drop(ext_src);
+        assert_eq!(ext_budget.used.load(Ordering::Acquire), 0);
     }
 }

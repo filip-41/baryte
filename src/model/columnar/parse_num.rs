@@ -234,6 +234,7 @@ pub(crate) fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
 ///
 /// Validates Gregorian month lengths and leap years exactly and converts via Howard Hinnant's
 /// `days_from_civil` algorithm.
+#[cfg(feature = "fmt-csv")]
 #[inline]
 #[must_use]
 pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
@@ -286,6 +287,7 @@ pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
 }
 
 /// Parses a CSV boolean literal (`true`/`false`, ASCII case-insensitive, or `1`/`0`).
+#[cfg(feature = "fmt-csv")]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
@@ -318,6 +320,7 @@ pub(crate) fn parse_bool(bytes: &[u8]) -> Option<bool> {
 
 /// Parses strictly word-form boolean literals (`true`/`false`, ASCII case-insensitive) for schema
 /// sniffing so integer `0`/`1` columns are inferred as `Int64` rather than `Bool`.
+#[cfg(feature = "fmt-csv")]
 #[inline]
 #[must_use]
 pub(crate) fn parse_bool_word(bytes: &[u8]) -> Option<bool> {
@@ -416,6 +419,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "fmt-csv")]
     #[test]
     fn date32_leap_years_and_epoch() {
         assert_eq!(parse_date32_ymd(b"1970-01-01"), Some(0));
@@ -431,6 +435,7 @@ mod tests {
         assert_eq!(parse_date32_ymd(b"2024-4-10"), None);
     }
 
+    #[cfg(feature = "fmt-csv")]
     #[test]
     fn bool_parsing() {
         assert_eq!(parse_bool(b"true"), Some(true));

@@ -6,8 +6,8 @@
 use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, QuotingPolicy, YamlProjectionLimits, YamlScalarStyle, decode_block_scalar,
     decode_double_quoted, decode_single_quoted, document_nodes, format_yaml_string, needs_quoting,
-    parse_yaml_cst, project_yaml_document_tape, project_yaml_document_tape_with_limits,
-    project_yaml_tape, project_yaml_tape_with_policy,
+    parse_yaml_cst, parse_yaml_cst_with_depth, project_yaml_document_tape,
+    project_yaml_document_tape_with_limits, project_yaml_tape, project_yaml_tape_with_policy,
 };
 use stury::model::NodeKind;
 use stury::model::cst::{
@@ -17,8 +17,8 @@ use stury::model::cst::{
 use stury::model::facts::{FactKind, FactMask, FactStyle};
 use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::{
-    EditError, EditFormat, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
-    InsertSpec, Position, ValueSpec,
+    EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector, InsertSpec,
+    Position, ValueSpec,
 };
 
 fn verify_opts() -> EditOptions {
@@ -435,7 +435,7 @@ fn yaml11_safe_default_quoting_vs_yaml12_strict() {
 
     // Editing a plain value to a YAML 1.1 trap upgrades it to quoted automatically!
     let mut s =
-        EditSession::parse(b"mode: auto\nversion: v1\ntime: now\n", EditFormat::Yaml).unwrap();
+        EditSession::parse(b"mode: auto\nversion: v1\ntime: now\n", FormatId::Yaml).unwrap();
     s.set(
         EditTarget::Path(&[EditStep::Key("mode")]),
         ValueSpec::String("on".into()),
@@ -487,7 +487,7 @@ anchored: &a !custom old
 empty_val: # keep inline
 empty_bare:
 ";
-    let mut s = EditSession::parse(src.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut s = EditSession::parse(src.as_bytes(), FormatId::Yaml).unwrap();
     s.set(
         EditTarget::Path(&[EditStep::Key("name")]),
         ValueSpec::String("bob".into()),
@@ -521,8 +521,7 @@ empty_bare:
     );
 
     // `insert` into block, flow, and empty `{}` / `[]` inside block parent + root `{}`.
-    let mut si =
-        EditSession::parse(b"cfg: {}\nitems: []\nflow: {a: 1}\n", EditFormat::Yaml).unwrap();
+    let mut si = EditSession::parse(b"cfg: {}\nitems: []\nflow: {a: 1}\n", FormatId::Yaml).unwrap();
     si.insert(
         EditTarget::Path(&[EditStep::Key("cfg")]),
         Position::Last,
@@ -554,7 +553,7 @@ empty_bare:
     );
 
     // Root `{}` stays flow on insert.
-    let mut sr = EditSession::parse(b"{}", EditFormat::Yaml).unwrap();
+    let mut sr = EditSession::parse(b"{}", FormatId::Yaml).unwrap();
     sr.insert(
         EditTarget::Path(&[]),
         Position::Last,
@@ -567,7 +566,7 @@ empty_bare:
     assert_eq!(sr.commit(verify_opts()).unwrap().bytes, b"{x: 1}");
 
     // `rename`, `replace_raw`, `reorder` on block and compact nested mappings.
-    let mut sm = EditSession::parse(b"- a: 1\n  b: 2\n  c: 3\n", EditFormat::Yaml).unwrap();
+    let mut sm = EditSession::parse(b"- a: 1\n  b: 2\n  c: 3\n", FormatId::Yaml).unwrap();
     sm.rename(
         EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]),
         "alpha",
@@ -587,7 +586,7 @@ empty_bare:
     );
 
     // Delete first entry of compact `- a: 1\n  b: 2\n` -> `- b: 2\n`.
-    let mut sc = EditSession::parse(b"- a: 1\n  b: 2\n", EditFormat::Yaml).unwrap();
+    let mut sc = EditSession::parse(b"- a: 1\n  b: 2\n", FormatId::Yaml).unwrap();
     sc.delete(EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]))
         .unwrap();
     assert_eq!(sc.commit(verify_opts()).unwrap().bytes, b"- b: 2\n");
@@ -607,7 +606,7 @@ b: 2
 c: 3
 ";
     // PreserveDetached keeps detached comments, removes attached comments.
-    let mut sp = EditSession::parse(src.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sp = EditSession::parse(src.as_bytes(), FormatId::Yaml).unwrap();
     sp.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     let rp = sp.commit(verify_opts()).unwrap();
     let gp = std::str::from_utf8(&rp.bytes).unwrap();
@@ -617,7 +616,7 @@ c: 3
     assert!(gp.contains("b: 2\nc: 3\n"), "{gp}");
 
     // Commit-time DeleteAttached strips previously hoisted detached comments cleanly.
-    let mut sd = EditSession::parse(src.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sd = EditSession::parse(src.as_bytes(), FormatId::Yaml).unwrap();
     sd.delete(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     sd.delete(EditTarget::Path(&[EditStep::Key("b")])).unwrap();
     let rd = sd
@@ -633,7 +632,7 @@ c: 3
     assert_eq!(gd, "c: 3\n");
 
     // Empty-block guard refuses deleting the only entry of a nested block mapping.
-    let mut se = EditSession::parse(b"parent:\n  only: 1\nnext: 2\n", EditFormat::Yaml).unwrap();
+    let mut se = EditSession::parse(b"parent:\n  only: 1\nnext: 2\n", FormatId::Yaml).unwrap();
     assert_eq!(
         se.delete(EditTarget::Path(&[
             EditStep::Key("parent"),
@@ -644,7 +643,7 @@ c: 3
     );
 
     // Deleting the only entry of a root block mapping turns it into `{}` cleanly.
-    let mut sroot = EditSession::parse(b"only: 1\n", EditFormat::Yaml).unwrap();
+    let mut sroot = EditSession::parse(b"only: 1\n", FormatId::Yaml).unwrap();
     sroot
         .delete(EditTarget::Path(&[EditStep::Key("only")]))
         .unwrap();
@@ -669,7 +668,7 @@ outer:
   inner:
     existing: true
 ";
-    let mut sp = EditSession::parse(src_pos.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sp = EditSession::parse(src_pos.as_bytes(), FormatId::Yaml).unwrap();
     sp.move_node(
         EditTarget::Path(&[EditStep::Key("svc")]),
         EditTarget::Path(&[EditStep::Key("outer"), EditStep::Key("inner")]),
@@ -697,7 +696,7 @@ outer:
     );
 
     // Negative Δ-indent (-4): move col 4 entry back up to root col 0!
-    let mut sn = EditSession::parse(rp.bytes.as_slice(), EditFormat::Yaml).unwrap();
+    let mut sn = EditSession::parse(rp.bytes.as_slice(), FormatId::Yaml).unwrap();
     sn.move_node(
         EditTarget::Path(&[
             EditStep::Key("outer"),
@@ -716,7 +715,7 @@ outer:
 #[test]
 fn flow_block_conversion_and_layout_conflict_guard() {
     // Flow -> Block
-    let mut sf = EditSession::parse(b"cfg: {a: 1, b: [2, 3]}\n", EditFormat::Yaml).unwrap();
+    let mut sf = EditSession::parse(b"cfg: {a: 1, b: [2, 3]}\n", FormatId::Yaml).unwrap();
     sf.flow_to_block(EditTarget::Path(&[EditStep::Key("cfg")]), 2, false)
         .unwrap();
     let rf = sf.commit(verify_opts()).unwrap();
@@ -726,7 +725,7 @@ fn flow_block_conversion_and_layout_conflict_guard() {
     );
 
     // Tab indentation in block YAML is refused with LayoutConflict.
-    let mut st = EditSession::parse(b"{a: 1}", EditFormat::Yaml).unwrap();
+    let mut st = EditSession::parse(b"{a: 1}", FormatId::Yaml).unwrap();
     assert_eq!(
         st.flow_to_block(EditTarget::Path(&[]), 2, true)
             .unwrap_err(),
@@ -735,7 +734,7 @@ fn flow_block_conversion_and_layout_conflict_guard() {
 
     // Block -> Flow (including literal block scalar converted to double-quoted string).
     let blk = "cfg:\n  a: 1\n  msg: |-\n    hello\n    world\n  list:\n    - x\n    - y\n";
-    let mut sb = EditSession::parse(blk.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sb = EditSession::parse(blk.as_bytes(), FormatId::Yaml).unwrap();
     sb.block_to_flow(EditTarget::Path(&[EditStep::Key("cfg")]))
         .unwrap();
     let rb = sb.commit(verify_opts()).unwrap();
@@ -746,7 +745,7 @@ fn flow_block_conversion_and_layout_conflict_guard() {
 
     // Block -> Flow MUST reject with LayoutConflict when internal `#` comments would be lost.
     let blk_comment = "cfg:\n  # important comment\n  a: 1\n  b: 2\n";
-    let mut sc = EditSession::parse(blk_comment.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sc = EditSession::parse(blk_comment.as_bytes(), FormatId::Yaml).unwrap();
     assert_eq!(
         sc.block_to_flow(EditTarget::Path(&[EditStep::Key("cfg")]))
             .unwrap_err(),
@@ -828,7 +827,7 @@ f: [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]
 #[test]
 fn fact_mutations_tape_provenance_utf16_detached_not_found_and_json_export() {
     // Fact mutations: HeadComment, InlineComment, FooterComment, YamlTag, YamlAnchor.
-    let mut sf = EditSession::parse(b"a: 1\nb: 2\n", EditFormat::Yaml).unwrap();
+    let mut sf = EditSession::parse(b"a: 1\nb: 2\n", FormatId::Yaml).unwrap();
     sf.set_fact(
         EditTarget::Path(&[EditStep::Key("a")]),
         FactEdit::HeadComment("section a".into()),
@@ -897,15 +896,18 @@ fn fact_mutations_tape_provenance_utf16_detached_not_found_and_json_export() {
         );
     }
 
-    // TapeNode targeting + detached node `NotFound` check.
-    let mut sd = EditSession::parse(b"k1: 10\nk2: 20\n", EditFormat::Yaml).unwrap();
+    // Provenance targeting + detached node `NotFound` check.
+    let mut sd = EditSession::parse(b"k1: 10\nk2: 20\n", FormatId::Yaml).unwrap();
     let k1_cid = sd
         .resolve(EditTarget::Path(&[EditStep::Key("k1")]))
         .unwrap();
     let k1_nid = k1_cid.as_node().unwrap();
     assert!(is_node_reachable_from_root(sd.tree(), k1_nid));
     // Tape node index 2 is value `10` (0=Object, 1=Key("k1"), 2=Number(10)).
-    sd.set(EditTarget::TapeNode(2), ValueSpec::Int(11)).unwrap();
+    let val_prov = sd.project_tape().unwrap().2[2];
+    let val_cid = sd.resolve_provenance(val_prov).unwrap();
+    sd.set(EditTarget::Node(val_cid), ValueSpec::Int(11))
+        .unwrap();
     sd.delete(EditTarget::Node(k1_cid)).unwrap();
     assert!(!is_node_reachable_from_root(sd.tree(), k1_nid));
     assert_eq!(
@@ -923,7 +925,7 @@ fn fact_mutations_tape_provenance_utf16_detached_not_found_and_json_export() {
     let utf8_src = "emoji: \"😀\"\ncount: 1\n";
     let enc = SourceEncoding::Utf16Le { has_bom: true };
     let raw16 = SourceBuf::encode_from_utf8(utf8_src.as_bytes(), enc).unwrap();
-    let mut s16 = EditSession::parse_encoded(&raw16, None, EditFormat::Yaml).unwrap();
+    let mut s16 = EditSession::parse_encoded(&raw16, None, FormatId::Yaml).unwrap();
     s16.set(
         EditTarget::Path(&[EditStep::Key("count")]),
         ValueSpec::Int(2),
@@ -957,7 +959,7 @@ fn syntax_errors_rejected_cleanly() {
     ];
     for &bad in bad_inputs {
         assert!(
-            EditSession::parse(bad, EditFormat::Yaml).is_err(),
+            EditSession::parse(bad, FormatId::Yaml).is_err(),
             "expected syntax error for {:?}",
             String::from_utf8_lossy(bad)
         );
@@ -972,7 +974,7 @@ fn syntax_errors_rejected_cleanly() {
     assert!(project_yaml_tape(&bad_merge).is_err());
 
     // Detached node passed to Position::Before returns NotFound.
-    let mut s = EditSession::parse(b"a: 1\nb: 2\n", EditFormat::Yaml).unwrap();
+    let mut s = EditSession::parse(b"a: 1\nb: 2\n", FormatId::Yaml).unwrap();
     let a = s.resolve(EditTarget::Path(&[EditStep::Key("a")])).unwrap();
     s.delete(EditTarget::Node(a)).unwrap();
     assert_eq!(
@@ -994,7 +996,7 @@ fn syntax_errors_rejected_cleanly() {
 fn edge_cases_block_scalar_replace_zero_indent_seq_wide_map_and_positions() {
     // Replacing a literal block scalar with an int keeps newline before sibling, and replacing
     // a block scalar with a multiline string preserves literal `|` style.
-    let mut sb = EditSession::parse(b"msg: |\n  old\nnext: 1\n", EditFormat::Yaml).unwrap();
+    let mut sb = EditSession::parse(b"msg: |\n  old\nnext: 1\n", FormatId::Yaml).unwrap();
     sb.set(
         EditTarget::Path(&[EditStep::Key("msg")]),
         ValueSpec::String("line1\nline2\n".into()),
@@ -1015,7 +1017,7 @@ fn edge_cases_block_scalar_replace_zero_indent_seq_wide_map_and_positions() {
     );
 
     // Scalar <-> container replacement preserves anchor and inline comment cleanly.
-    let mut sc = EditSession::parse(b"a: &anc 1\nb: # keep\n  k: 2\n", EditFormat::Yaml).unwrap();
+    let mut sc = EditSession::parse(b"a: &anc 1\nb: # keep\n  k: 2\n", FormatId::Yaml).unwrap();
     sc.set(
         EditTarget::Path(&[EditStep::Key("a")]),
         ValueSpec::Object(vec![("x".into(), ValueSpec::Int(10))]),
@@ -1031,7 +1033,7 @@ fn edge_cases_block_scalar_replace_zero_indent_seq_wide_map_and_positions() {
 
     // Zero-indented block sequence inside mapping: insert + move_node with Δ-indent +2.
     let zsrc = "items:\n- one\n- two\nbox:\n  keep: true\n";
-    let mut sz = EditSession::parse(zsrc.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sz = EditSession::parse(zsrc.as_bytes(), FormatId::Yaml).unwrap();
     let one = sz
         .resolve(EditTarget::Path(&[
             EditStep::Key("items"),
@@ -1068,7 +1070,7 @@ outer:
     ]
     stay: true
 ";
-    let mut sm = EditSession::parse(msrc.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sm = EditSession::parse(msrc.as_bytes(), FormatId::Yaml).unwrap();
     sm.move_node(
         EditTarget::Path(&[
             EditStep::Key("outer"),
@@ -1099,7 +1101,7 @@ outer:
     for i in 0..80 {
         wide.push_str(&format!("k{i}: {i}\n"));
     }
-    let mut sw = EditSession::parse(wide.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sw = EditSession::parse(wide.as_bytes(), FormatId::Yaml).unwrap();
     sw.set(
         EditTarget::Path(&[EditStep::Key("k75")]),
         ValueSpec::Int(750),
@@ -1126,7 +1128,7 @@ outer:
 
     // Multiline flow -> block preserves banner + item comments cleanly.
     let mf = "cfg: { # banner\n  # item a\n  a: 1, # inline a\n  b: 2\n}\n";
-    let mut sf = EditSession::parse(mf.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sf = EditSession::parse(mf.as_bytes(), FormatId::Yaml).unwrap();
     sf.flow_to_block(EditTarget::Path(&[EditStep::Key("cfg")]), 2, false)
         .unwrap();
     let rf = sf.commit(verify_opts()).unwrap();
@@ -1223,7 +1225,7 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
     for _ in 0..300 {
         nested_spec = ValueSpec::Array(vec![nested_spec]);
     }
-    let mut s_deep = EditSession::parse(b"a: 1\n", EditFormat::Yaml).unwrap();
+    let mut s_deep = EditSession::parse(b"a: 1\n", FormatId::Yaml).unwrap();
     assert!(
         s_deep
             .set(EditTarget::Path(&[EditStep::Key("a")]), nested_spec)
@@ -1258,7 +1260,7 @@ fn alias_merge_bombs_stack_depth_and_tag_expansion_guards() {
         b"%TAG !a! x\n%TAG !a! y\n---\na: 1\n",
     ] {
         assert_eq!(
-            EditSession::parse(bad_dir, EditFormat::Yaml).unwrap_err(),
+            EditSession::parse(bad_dir, FormatId::Yaml).unwrap_err(),
             EditError::SyntaxError,
             "expected syntax error for {:?}",
             String::from_utf8_lossy(bad_dir)
@@ -1310,7 +1312,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
         b"a: 1\n... junk\n",
     ] {
         assert_eq!(
-            EditSession::parse(garbage, EditFormat::Yaml).unwrap_err(),
+            EditSession::parse(garbage, FormatId::Yaml).unwrap_err(),
             EditError::SyntaxError,
             "expected SyntaxError for {:?}",
             String::from_utf8_lossy(garbage)
@@ -1318,7 +1320,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
     }
 
     // `validate_raw_value` / `replace_raw` rejects multi-document raw inputs.
-    let mut s_raw = EditSession::parse(b"a: 1\n", EditFormat::Yaml).unwrap();
+    let mut s_raw = EditSession::parse(b"a: 1\n", FormatId::Yaml).unwrap();
     assert_eq!(
         s_raw
             .replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "1\n---\n2")
@@ -1327,7 +1329,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
     );
 
     // Compact `- a: 1\n  b: 2\n` same-container `move_node` (both directions) & Raw `First`.
-    let mut sm1 = EditSession::parse(b"- a: 1\n  b: 2\n", EditFormat::Yaml).unwrap();
+    let mut sm1 = EditSession::parse(b"- a: 1\n  b: 2\n", FormatId::Yaml).unwrap();
     sm1.move_node(
         EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]),
         EditTarget::Path(&[EditStep::Index(0)]),
@@ -1339,7 +1341,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
         b"- b: 2\n  a: 1\n"
     );
 
-    let mut sm2 = EditSession::parse(b"- a: 1\n  b: 2\n", EditFormat::Yaml).unwrap();
+    let mut sm2 = EditSession::parse(b"- a: 1\n  b: 2\n", FormatId::Yaml).unwrap();
     sm2.move_node(
         EditTarget::Path(&[EditStep::Index(0), EditStep::Key("b")]),
         EditTarget::Path(&[EditStep::Index(0)]),
@@ -1351,7 +1353,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
         b"- b: 2\n  a: 1\n"
     );
 
-    let mut sr = EditSession::parse(b"- a: 1\n  b: 2\n", EditFormat::Yaml).unwrap();
+    let mut sr = EditSession::parse(b"- a: 1\n  b: 2\n", FormatId::Yaml).unwrap();
     sr.insert(
         EditTarget::Path(&[EditStep::Index(0)]),
         Position::First,
@@ -1364,11 +1366,8 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
     );
 
     // `replace_raw` with multiline block map & block scalar inside nested block.
-    let mut s_blk = EditSession::parse(
-        b"outer:\n  cfg: 1\n  msg: old\n  next: 2\n",
-        EditFormat::Yaml,
-    )
-    .unwrap();
+    let mut s_blk =
+        EditSession::parse(b"outer:\n  cfg: 1\n  msg: old\n  next: 2\n", FormatId::Yaml).unwrap();
     s_blk
         .replace_raw(
             EditTarget::Path(&[EditStep::Key("outer"), EditStep::Key("cfg")]),
@@ -1388,7 +1387,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
     );
 
     // Block raw inside flow container refused with LayoutConflict.
-    let mut s_fl = EditSession::parse(b"{a: 1}", EditFormat::Yaml).unwrap();
+    let mut s_fl = EditSession::parse(b"{a: 1}", FormatId::Yaml).unwrap();
     assert_eq!(
         s_fl.replace_raw(EditTarget::Path(&[EditStep::Key("a")]), "x: 1\ny: 2")
             .unwrap_err(),
@@ -1400,7 +1399,7 @@ fn col0_block_scalar_strict_doc_boundaries_compact_moves_and_raw_block_replace()
 fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
     // FooterComment on nested block preserves sibling indent & attached comments.
     let nested = "outer:\n  inner:\n    a: 1\n  # sib note\n  sibling: 2\n";
-    let mut sf = EditSession::parse(nested.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut sf = EditSession::parse(nested.as_bytes(), FormatId::Yaml).unwrap();
     sf.set_fact(
         EditTarget::Path(&[EditStep::Key("outer"), EditStep::Key("inner")]),
         FactEdit::FooterComment("end inner".into()),
@@ -1419,7 +1418,7 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
     assert_eq!(sf.commit(verify_opts()).unwrap().bytes, nested.as_bytes());
 
     // HeadComment preserves detached banner and handles compact `- a: 1` cleanly.
-    let mut sh = EditSession::parse(b"# banner\n\n# old\na: 1\n", EditFormat::Yaml).unwrap();
+    let mut sh = EditSession::parse(b"# banner\n\n# old\na: 1\n", FormatId::Yaml).unwrap();
     sh.set_fact(
         EditTarget::Path(&[EditStep::Key("a")]),
         FactEdit::HeadComment("new head".into()),
@@ -1430,7 +1429,7 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
         "# banner\n\n# new head\na: 1\n"
     );
 
-    let mut shc = EditSession::parse(b"- a: 1\n  b: 2\n", EditFormat::Yaml).unwrap();
+    let mut shc = EditSession::parse(b"- a: 1\n  b: 2\n", FormatId::Yaml).unwrap();
     shc.set_fact(
         EditTarget::Path(&[EditStep::Index(0), EditStep::Key("a")]),
         FactEdit::HeadComment("first key".into()),
@@ -1442,7 +1441,7 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
     );
 
     // YamlAnchor/YamlTag on empty-null and multi-decoration block container.
-    let mut sd = EditSession::parse(b"a:\ncfg: !!map &anc\n  k: 1\n", EditFormat::Yaml).unwrap();
+    let mut sd = EditSession::parse(b"a:\ncfg: !!map &anc\n  k: 1\n", FormatId::Yaml).unwrap();
     sd.set_fact(
         EditTarget::Path(&[EditStep::Key("a")]),
         FactEdit::YamlAnchor("x".into()),
@@ -1459,11 +1458,8 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
     );
 
     // InlineComment on block scalar & nested single-line flow entry.
-    let mut si = EditSession::parse(
-        b"msg: |\n  hi\nouter:\n  f: {a: 1, b: 2}\n",
-        EditFormat::Yaml,
-    )
-    .unwrap();
+    let mut si =
+        EditSession::parse(b"msg: |\n  hi\nouter:\n  f: {a: 1, b: 2}\n", FormatId::Yaml).unwrap();
     si.set_fact(
         EditTarget::Path(&[EditStep::Key("msg")]),
         FactEdit::InlineComment("header note".into()),
@@ -1494,7 +1490,7 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
     );
 
     // `flow_to_block` rejects flow-inside-flow and preserves Zone 4 footer comments.
-    let mut sf_in_fl = EditSession::parse(b"{a: [1, 2]}", EditFormat::Yaml).unwrap();
+    let mut sf_in_fl = EditSession::parse(b"{a: [1, 2]}", FormatId::Yaml).unwrap();
     assert_eq!(
         sf_in_fl
             .flow_to_block(EditTarget::Path(&[EditStep::Key("a")]), 2, false)
@@ -1502,7 +1498,7 @@ fn fact_soundness_flow_guards_and_alias_unshare_workflow() {
         EditError::LayoutConflict
     );
     let z4 = b"cfg: {\n  a: 1,\n  # zone4 footer\n}\nnext: 2\n";
-    let mut sz4 = EditSession::parse(z4, EditFormat::Yaml).unwrap();
+    let mut sz4 = EditSession::parse(z4, FormatId::Yaml).unwrap();
     sz4.flow_to_block(EditTarget::Path(&[EditStep::Key("cfg")]), 2, false)
         .unwrap();
     let rz4 = sz4.commit(verify_opts()).unwrap();
@@ -1522,7 +1518,7 @@ merged:
   z: 3
 ";
     // Default (`edit_anchors = false`) refuses editing anchor, alias, inherited TapeNode, and anchor deletion.
-    let mut s_refuse = EditSession::parse(shared.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut s_refuse = EditSession::parse(shared.as_bytes(), FormatId::Yaml).unwrap();
     assert_eq!(
         s_refuse
             .set(
@@ -1550,22 +1546,22 @@ merged:
             .unwrap_err(),
         EditError::AliasUnshare
     );
-    let inherited_idx = {
+    let inherited_prov = {
         let (tape, _, prov) = s_refuse.project_tape().unwrap();
         let merged = find_tape_member_val(&tape, 0, "merged").unwrap();
         let mx = find_tape_member_val(&tape, merged, "x").unwrap();
         assert!(matches!(prov[mx], TapeProvenance::YamlInherited { .. }));
-        mx as u32
+        prov[mx]
     };
     assert_eq!(
         s_refuse
-            .set(EditTarget::TapeNode(inherited_idx), ValueSpec::Int(77))
+            .resolve_provenance_for_edit(inherited_prov)
             .unwrap_err(),
         EditError::AliasUnshare
     );
 
     // `edit_anchors = true`: mutating anchored `base.x` unshares `copy` & `merged` cleanly.
-    let mut s_anc = EditSession::parse(shared.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut s_anc = EditSession::parse(shared.as_bytes(), FormatId::Yaml).unwrap();
     s_anc.set_edit_anchors(true);
     s_anc
         .set(
@@ -1604,7 +1600,7 @@ merged:
     );
 
     // `edit_anchors = true`: mutating through alias (`copy.x`) and inherited `TapeNode` leaves `&base` intact.
-    let mut s_alias = EditSession::parse(shared.as_bytes(), EditFormat::Yaml).unwrap();
+    let mut s_alias = EditSession::parse(shared.as_bytes(), FormatId::Yaml).unwrap();
     s_alias.set_edit_anchors(true);
     s_alias
         .set(
@@ -1612,13 +1608,14 @@ merged:
             ValueSpec::Int(42),
         )
         .unwrap();
-    let inh2 = {
-        let (tape, _, _) = s_alias.project_tape().unwrap();
+    let inh2_prov = {
+        let (tape, _, prov) = s_alias.project_tape().unwrap();
         let m = find_tape_member_val(&tape, 0, "merged").unwrap();
-        find_tape_member_val(&tape, m, "y").unwrap() as u32
+        prov[find_tape_member_val(&tape, m, "y").unwrap()]
     };
+    let inh2_cid = s_alias.resolve_provenance_for_edit(inh2_prov).unwrap();
     s_alias
-        .set(EditTarget::TapeNode(inh2), ValueSpec::Int(88))
+        .set(EditTarget::Node(inh2_cid), ValueSpec::Int(88))
         .unwrap();
     let r_al = s_alias
         .commit(EditOptions {
@@ -1700,7 +1697,7 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
         b"a:\n\tplain\n",
     ] {
         assert_eq!(
-            EditSession::parse(bad, EditFormat::Yaml).unwrap_err(),
+            EditSession::parse(bad, FormatId::Yaml).unwrap_err(),
             EditError::SyntaxError,
             "expected SyntaxError for {:?}",
             String::from_utf8_lossy(bad)
@@ -1786,7 +1783,7 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
     assert!(f1.is_some_and(|f| f.mask().contains(FactMask::COMMENT)));
 
     // First-match key lookup on `a: 1\n"a": 2\n` targets `a: 1`, NOT `"a": 2`.
-    let mut s_dup = EditSession::parse(b"a: 1\n\"a\": 2\n", EditFormat::Yaml).unwrap();
+    let mut s_dup = EditSession::parse(b"a: 1\n\"a\": 2\n", FormatId::Yaml).unwrap();
     s_dup
         .set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(9))
         .unwrap();
@@ -1798,7 +1795,7 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
     // Synthetic Bool/Null project cleanly and non-string YAML keys convert to JSON with verify: true.
     #[cfg(feature = "fmt-json")]
     {
-        let mut s_ns = EditSession::parse(b"1: one\ntrue: t\nflag: 0\n", EditFormat::Yaml).unwrap();
+        let mut s_ns = EditSession::parse(b"1: one\ntrue: t\nflag: 0\n", FormatId::Yaml).unwrap();
         s_ns.set(
             EditTarget::Path(&[EditStep::Key("flag")]),
             ValueSpec::Bool(true),
@@ -1816,7 +1813,7 @@ fn scalar_projector_lookup_and_cross_spec_edge_cases() {
 }
 
 #[test]
-fn fuzz_regressions_yaml_parser_and_edits() {
+fn yaml_parser_and_edit_edge_cases() {
     // 1. Parser grammar rejections caught by ASan fuzzing: C0 control bytes, unseparated tags,
     // inline block containers after `:` / `---`, `ns-plain-first` indicators, undeclared named
     // tag handle on containers, and outdented continuation properties.
@@ -1828,7 +1825,7 @@ fn fuzz_regressions_yaml_parser_and_edits() {
         b" 0: &b\r\r!",
     ] {
         assert_eq!(
-            EditSession::parse(bad, EditFormat::Yaml).unwrap_err(),
+            EditSession::parse(bad, FormatId::Yaml).unwrap_err(),
             EditError::SyntaxError,
             "expected SyntaxError for {:?}",
             String::from_utf8_lossy(bad)
@@ -1863,18 +1860,18 @@ fn fuzz_regressions_yaml_parser_and_edits() {
         (b"-\n#R", ValueSpec::String("quoted".into())),
         (b"|\r\r\r\r'\r\r\r!2\r\r\r---\n1\n", ValueSpec::Null),
     ] {
-        let mut s = EditSession::parse(src, EditFormat::Yaml).unwrap();
+        let mut s = EditSession::parse(src, FormatId::Yaml).unwrap();
         let target = if src.starts_with(b"-") && !src.starts_with(b"---") {
             EditTarget::Path(&[EditStep::Index(0)])
         } else {
-            EditTarget::TapeNode(0)
+            EditTarget::Path(&[])
         };
         s.set(target, val).unwrap();
         assert!(s.commit(verify_opts()).is_ok());
     }
 
     // Core Schema tag incompatibility rejected instead of producing invalid YAML.
-    let mut s_tag = EditSession::parse(b"a: !!null \n", EditFormat::Yaml).unwrap();
+    let mut s_tag = EditSession::parse(b"a: !!null \n", FormatId::Yaml).unwrap();
     assert_eq!(
         s_tag
             .set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(42))
@@ -1883,9 +1880,9 @@ fn fuzz_regressions_yaml_parser_and_edits() {
     );
 
     // 4. `HeadComment` on bare `---` inserts newline before `#`.
-    let mut s_dm = EditSession::parse(b"---", EditFormat::Yaml).unwrap();
+    let mut s_dm = EditSession::parse(b"---", FormatId::Yaml).unwrap();
     s_dm.set_fact(
-        EditTarget::TapeNode(0),
+        EditTarget::Path(&[]),
         FactEdit::HeadComment("line1\nline2".into()),
     )
     .unwrap();
@@ -1895,8 +1892,7 @@ fn fuzz_regressions_yaml_parser_and_edits() {
     // 5. Adding a second decoration on an indented decorated block mapping preserves indent;
     // adding + deleting a decoration on `a: #30;` preserves space after `:`; undelimited
     // single-pair flow mapping `[2, : ]` rejects decoration with LayoutConflict.
-    let mut s_dec2 =
-        EditSession::parse(b"p:\n &top:\n ~ src:\n~ src:\n", EditFormat::Yaml).unwrap();
+    let mut s_dec2 = EditSession::parse(b"p:\n &top:\n ~ src:\n~ src:\n", FormatId::Yaml).unwrap();
     s_dec2
         .set_fact(
             EditTarget::Path(&[EditStep::Key("p")]),
@@ -1905,7 +1901,7 @@ fn fuzz_regressions_yaml_parser_and_edits() {
         .unwrap();
     assert!(s_dec2.commit(verify_opts()).is_ok());
 
-    let mut s_col = EditSession::parse(b"a: #30;", EditFormat::Yaml).unwrap();
+    let mut s_col = EditSession::parse(b"a: #30;", FormatId::Yaml).unwrap();
     s_col
         .set_fact(
             EditTarget::Path(&[EditStep::Key("a")]),
@@ -1920,7 +1916,7 @@ fn fuzz_regressions_yaml_parser_and_edits() {
         .unwrap();
     assert_eq!(s_col.commit(verify_opts()).unwrap().bytes, b"a: #30;");
 
-    let mut s_sp = EditSession::parse(b"[2, : ]\n", EditFormat::Yaml).unwrap();
+    let mut s_sp = EditSession::parse(b"[2, : ]\n", FormatId::Yaml).unwrap();
     assert_eq!(
         s_sp.set_fact(
             EditTarget::Path(&[EditStep::Index(1)]),
@@ -1932,44 +1928,40 @@ fn fuzz_regressions_yaml_parser_and_edits() {
 
     // 6. `rename` on block-scalar explicit key preserves newline before `---`; `reorder` guards
     // literal U+FEFF token from landing at byte 0 as a stream BOM.
-    let mut s_ren = EditSession::parse(b"? |\n---\n", EditFormat::Yaml).unwrap();
+    let mut s_ren = EditSession::parse(b"? |\n---\n", FormatId::Yaml).unwrap();
     s_ren
         .rename(EditTarget::Path(&[EditStep::Key("")]), "null")
         .unwrap();
     assert!(s_ren.commit(verify_opts()).is_ok());
 
     let bom_key = "a: 1\n\u{feff}  k: 2\n";
-    let mut s_bom = EditSession::parse(bom_key.as_bytes(), EditFormat::Yaml).unwrap();
-    s_bom.reorder(EditTarget::TapeNode(0), &[1, 0]).unwrap();
+    let mut s_bom = EditSession::parse(bom_key.as_bytes(), FormatId::Yaml).unwrap();
+    s_bom.reorder(EditTarget::Path(&[]), &[1, 0]).unwrap();
     assert!(s_bom.commit(verify_opts()).is_ok());
 
     // 7. `flow_to_block`: preserves EOF clip block scalar without adding newline, shifts decorated
     // multiline scalars (`&anc\nval`) and `-` continuation lines, and rejects decorated map + key.
-    let mut s_bs = EditSession::parse(b"a: >\n \n  ,", EditFormat::Yaml).unwrap();
-    s_bs.flow_to_block(EditTarget::TapeNode(0), 2, false)
-        .unwrap();
+    let mut s_bs = EditSession::parse(b"a: >\n \n  ,", FormatId::Yaml).unwrap();
+    s_bs.flow_to_block(EditTarget::Path(&[]), 2, false).unwrap();
     assert_eq!(s_bs.commit(verify_opts()).unwrap().bytes, b"a: >\n \n  ,");
 
-    let mut s_f2b = EditSession::parse(b"[b...\n-\n0e, &a\nval]\n", EditFormat::Yaml).unwrap();
+    let mut s_f2b = EditSession::parse(b"[b...\n-\n0e, &a\nval]\n", FormatId::Yaml).unwrap();
     s_f2b
-        .flow_to_block(EditTarget::TapeNode(0), 2, false)
+        .flow_to_block(EditTarget::Path(&[]), 2, false)
         .unwrap();
     assert!(s_f2b.commit(verify_opts()).is_ok());
 
-    let mut s_amb = EditSession::parse(b"!!int\n{&a 1: 2}\n", EditFormat::Yaml).unwrap();
+    let mut s_amb = EditSession::parse(b"!!int\n{&a 1: 2}\n", FormatId::Yaml).unwrap();
     assert_eq!(
         s_amb
-            .flow_to_block(EditTarget::TapeNode(0), 2, false)
+            .flow_to_block(EditTarget::Path(&[]), 2, false)
             .unwrap_err(),
         EditError::LayoutConflict
     );
 
     // 8. `move_node` with leading blank lines into a compact sequence slot preserves indent shift.
-    let mut s_mv = EditSession::parse(
-        b" - -- 5\n\n\n - -  - - 5\n\n\n - -  - - ",
-        EditFormat::Yaml,
-    )
-    .unwrap();
+    let mut s_mv =
+        EditSession::parse(b" - -- 5\n\n\n - -  - - 5\n\n\n - -  - - ", FormatId::Yaml).unwrap();
     s_mv.move_node(
         EditTarget::Path(&[EditStep::Index(2)]),
         EditTarget::Path(&[EditStep::Index(1), EditStep::Index(0), EditStep::Index(0)]),
@@ -1977,4 +1969,206 @@ fn fuzz_regressions_yaml_parser_and_edits() {
     )
     .unwrap();
     assert!(s_mv.commit(verify_opts()).is_ok());
+}
+
+#[test]
+fn yaml_explicit_heap_stack_deep_nesting_no_stack_overflow() {
+    // Default depth cap (128) cleanly rejects 135-deep flow and block nesting without stack overflow.
+    let mut deep_flow_135 = String::new();
+    for _ in 0..135 {
+        deep_flow_135.push('[');
+    }
+    deep_flow_135.push('1');
+    for _ in 0..135 {
+        deep_flow_135.push(']');
+    }
+    assert_eq!(
+        parse_yaml_cst(SourceBuf::from_utf8(deep_flow_135.into_bytes()).unwrap()).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // Explicit heap stacks in both YamlParser and YamlProjector handle 400-deep nesting cleanly
+    // without overflowing debug or 1 MiB Wasm native stacks.
+    let depth = 400;
+    let mut deep_flow = String::with_capacity(depth * 2 + 1);
+    for _ in 0..depth {
+        deep_flow.push('[');
+    }
+    deep_flow.push('7');
+    for _ in 0..depth {
+        deep_flow.push(']');
+    }
+    let flow_bytes = deep_flow.into_bytes();
+    let tree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(flow_bytes.clone()).unwrap(), 500)
+        .expect("400-deep flow YAML parses on heap stack");
+    assert_eq!(tree.render(), flow_bytes);
+    let limits = YamlProjectionLimits {
+        max_depth: 500,
+        ..YamlProjectionLimits::default()
+    };
+    let (tape, _, prov) =
+        project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, limits)
+            .expect("400-deep flow YAML projects on heap stack");
+    assert_eq!(tape.nodes().len(), depth + 1);
+    assert_eq!(prov.len(), depth + 1);
+    assert_eq!(tape.raw_bytes(tape.nodes()[depth]), Some(b"7".as_slice()));
+
+    // 400-deep block mapping also parses and projects iteratively without native recursion.
+    let mut deep_block = String::new();
+    for i in 0..depth {
+        for _ in 0..i {
+            deep_block.push(' ');
+        }
+        deep_block.push_str("a:\n");
+    }
+    for _ in 0..depth {
+        deep_block.push(' ');
+    }
+    deep_block.push_str("42\n");
+    let block_bytes = deep_block.into_bytes();
+    let btree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(block_bytes.clone()).unwrap(), 500)
+        .expect("400-deep block YAML parses on heap stack");
+    assert_eq!(btree.render(), block_bytes);
+    let (btape, _, bprov) =
+        project_yaml_document_tape_with_limits(&btree, 0, DuplicateKeyPolicy::Last, limits)
+            .expect("400-deep block YAML projects on heap stack");
+    assert_eq!(btape.nodes().len(), depth * 2 + 1);
+    assert_eq!(bprov.len(), depth * 2 + 1);
+    assert_eq!(
+        btape.raw_bytes(btape.nodes()[depth * 2]),
+        Some(b"42".as_slice())
+    );
+}
+
+#[test]
+fn yaml_same_mapping_anchor_merge_and_shadowing() {
+    // Same-mapping anchor defined before `<<: *alias` resolves cleanly in document order.
+    let same_map = b"base: &b {x: 1, y: 2}\n<<: *b\ny: 20\n";
+    let tree = parse_yaml_cst(SourceBuf::from_utf8(same_map.to_vec()).unwrap()).unwrap();
+    let (tape, _, _) = project_yaml_tape(&tree).unwrap();
+    assert_eq!(tape.container_len(0), Some(3));
+    let x_idx = find_tape_member_val(&tape, 0, "x").unwrap();
+    let y_idx = find_tape_member_val(&tape, 0, "y").unwrap();
+    assert_eq!(tape.raw_bytes(tape.nodes()[x_idx]), Some(b"1".as_slice()));
+    assert_eq!(tape.raw_bytes(tape.nodes()[y_idx]), Some(b"20".as_slice()));
+
+    // Same-mapping anchor shadowing an outer anchor must resolve the inner anchor, not outer.
+    let shadowed = b"outer: &b {x: 999}\nmap:\n  inner: &b {x: 1}\n  <<: *b\n";
+    let stree = parse_yaml_cst(SourceBuf::from_utf8(shadowed.to_vec()).unwrap()).unwrap();
+    let (stape, _, _) = project_yaml_tape(&stree).unwrap();
+    let map_idx = find_tape_member_val(&stape, 0, "map").unwrap();
+    let sx_idx = find_tape_member_val(&stape, map_idx, "x").unwrap();
+    assert_eq!(
+        stape.raw_bytes(stape.nodes()[sx_idx]),
+        Some(b"1".as_slice())
+    );
+
+    // Merge placed before a shadowing anchor still sees the outer anchor in document order,
+    // and multiple `<<` keys deduplicate merged keys across merges.
+    let multi = b"outer: &b {x: 999, z: 3}\nmap:\n  <<: *b\n  inner: &b {x: 1, w: 4}\n  <<: *b\n";
+    let mtree = parse_yaml_cst(SourceBuf::from_utf8(multi.to_vec()).unwrap()).unwrap();
+    let (mtape, _, _) = project_yaml_tape(&mtree).unwrap();
+    let mmap = find_tape_member_val(&mtape, 0, "map").unwrap();
+    assert_eq!(
+        mtape.raw_bytes(mtape.nodes()[find_tape_member_val(&mtape, mmap, "x").unwrap()]),
+        Some(b"999".as_slice())
+    );
+    assert_eq!(
+        mtape.raw_bytes(mtape.nodes()[find_tape_member_val(&mtape, mmap, "z").unwrap()]),
+        Some(b"3".as_slice())
+    );
+    assert_eq!(
+        mtape.raw_bytes(mtape.nodes()[find_tape_member_val(&mtape, mmap, "w").unwrap()]),
+        Some(b"4".as_slice())
+    );
+
+    // DuplicateKeyPolicy::Refuse still rejects duplicate direct keys in merged mappings.
+    let dup_refuse = b"base: &b {x: 1}\n<<: *b\nk: 1\nk: 2\n";
+    let dtree = parse_yaml_cst(SourceBuf::from_utf8(dup_refuse.to_vec()).unwrap()).unwrap();
+    assert_eq!(
+        project_yaml_document_tape(&dtree, 0, DuplicateKeyPolicy::Refuse).unwrap_err(),
+        EditError::SyntaxError
+    );
+}
+
+#[test]
+fn yaml_exact_max_depth_consistency_between_parser_and_projector() {
+    // Helper generating `n` nested flow sequences around a leaf scalar.
+    let make_flow_seq = |n: usize| -> Vec<u8> {
+        let mut s = String::with_capacity(n * 2 + 1);
+        for _ in 0..n {
+            s.push('[');
+        }
+        s.push('1');
+        for _ in 0..n {
+            s.push(']');
+        }
+        s.into_bytes()
+    };
+
+    // Exact default max_depth (128) containers parse AND project cleanly; 129 fails both.
+    let ok_128 = make_flow_seq(128);
+    let tree_128 = parse_yaml_cst(SourceBuf::from_utf8(ok_128).unwrap())
+        .expect("128 nested containers must parse at default max_depth=128");
+    let (tape_128, _, _) = project_yaml_tape(&tree_128)
+        .expect("128 nested containers must project at default max_depth=128");
+    assert_eq!(tape_128.nodes().len(), 129);
+
+    let fail_129 = make_flow_seq(129);
+    assert_eq!(
+        parse_yaml_cst(SourceBuf::from_utf8(fail_129.clone()).unwrap()).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+    let tree_129 = parse_yaml_cst_with_depth(SourceBuf::from_utf8(fail_129).unwrap(), 130).unwrap();
+    assert_eq!(
+        project_yaml_tape(&tree_129).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // Explicit `max_depth = 4` across flow map, block map, and flow-sequence single-pair implicit
+    // mappings (`[a: [b: 1]]` has 4 containers: seq -> implicit map -> seq -> implicit map).
+    let limits_4 = YamlProjectionLimits {
+        max_depth: 4,
+        ..YamlProjectionLimits::default()
+    };
+    for ok_src in [
+        b"{a: {b: {c: {d: 1}}}}".as_slice(),
+        b"a:\n  b:\n    c:\n      d: 1\n",
+        b"[a: [b: 1]]",
+    ] {
+        let tree = parse_yaml_cst_with_depth(SourceBuf::from_utf8(ok_src.to_vec()).unwrap(), 4)
+            .expect("exact max_depth=4 document must parse");
+        project_yaml_document_tape_with_limits(&tree, 0, DuplicateKeyPolicy::Last, limits_4)
+            .expect("exact max_depth=4 document must project");
+    }
+
+    for over_src in [
+        b"{a: {b: {c: {d: {e: 1}}}}}".as_slice(),
+        b"a:\n  b:\n    c:\n      d:\n        e: 1\n",
+        b"[a: [b: [1]]]",
+        b"[a: [b: [c: 1]]]",
+    ] {
+        assert_eq!(
+            parse_yaml_cst_with_depth(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 4)
+                .unwrap_err(),
+            EditError::Limit(CstLimitError::NodeLimitExceeded),
+            "depth > 4 must fail parser for {:?}",
+            String::from_utf8_lossy(over_src)
+        );
+        let parsed_loose =
+            parse_yaml_cst_with_depth(SourceBuf::from_utf8(over_src.to_vec()).unwrap(), 16)
+                .unwrap();
+        assert_eq!(
+            project_yaml_document_tape_with_limits(
+                &parsed_loose,
+                0,
+                DuplicateKeyPolicy::Last,
+                limits_4
+            )
+            .unwrap_err(),
+            EditError::Limit(CstLimitError::NodeLimitExceeded),
+            "depth > 4 must fail projector for {:?}",
+            String::from_utf8_lossy(over_src)
+        );
+    }
 }

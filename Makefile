@@ -51,7 +51,7 @@ miri:
 	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 
 asan:
-	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test cst_jsonc --test cst_yaml --test cst_xml -Zbuild-std --target $(HOST_TARGET)
+	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml -Zbuild-std --target $(HOST_TARGET)
 
 fuzz-smoke:
 	cargo +nightly fuzz run json_parallel -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
@@ -59,6 +59,7 @@ fuzz-smoke:
 	cargo +nightly fuzz run csv_parse -- -max_total_time=15 -max_len=4096
 	cargo +nightly fuzz run parquet_parse -- -max_total_time=15 -max_len=4096
 	cargo +nightly fuzz run cst_roundtrip_and_edit -- -dict=fuzz/dicts/cst.dict -max_total_time=15 -max_len=8192
+	cargo +nightly fuzz run ndjson_project -- -dict=fuzz/dicts/json.dict -max_total_time=15 -max_len=4096
 
 clean:
 	cargo clean

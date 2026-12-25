@@ -69,7 +69,11 @@ impl<'a> MorselBytes<'a> {
     }
 }
 
-pub(super) fn read_footer(reader: &dyn ReadAt) -> Result<FileMetaData, ParquetError> {
+pub(super) fn read_footer(
+    reader: &dyn ReadAt,
+    projection: Option<&[usize]>,
+    need_stats: bool,
+) -> Result<FileMetaData, ParquetError> {
     let file_len = reader.len();
     if file_len < 12 {
         return Err(ParquetError::Corrupt(
@@ -91,7 +95,8 @@ pub(super) fn read_footer(reader: &dyn ReadAt) -> Result<FileMetaData, ParquetEr
             return Err(ParquetError::Corrupt("invalid Parquet footer length"));
         }
         let footer_start = full.len() - 8 - footer_len;
-        return CompactReader::new(&full[footer_start..full.len() - 8]).read_file_metadata();
+        return CompactReader::new(&full[footer_start..full.len() - 8])
+            .read_file_metadata_projected(projection, need_stats);
     }
 
     // Single 64 KiB tail read via ReadAt.
@@ -130,7 +135,8 @@ pub(super) fn read_footer(reader: &dyn ReadAt) -> Result<FileMetaData, ParquetEr
 
     if footer_len <= tail_len - 8 {
         let start = tail_len - 8 - footer_len;
-        CompactReader::new(&tail[start..tail_len - 8]).read_file_metadata()
+        CompactReader::new(&tail[start..tail_len - 8])
+            .read_file_metadata_projected(projection, need_stats)
     } else {
         // Footer larger than 65,528 bytes: issue one targeted ReadAt for the full footer.
         let mut full_footer = Vec::new();
@@ -140,7 +146,7 @@ pub(super) fn read_footer(reader: &dyn ReadAt) -> Result<FileMetaData, ParquetEr
         full_footer.resize(footer_len, 0);
         let footer_off = file_len - 8 - footer_len as u64;
         reader.read_exact_at(footer_off, &mut full_footer)?;
-        CompactReader::new(&full_footer).read_file_metadata()
+        CompactReader::new(&full_footer).read_file_metadata_projected(projection, need_stats)
     }
 }
 

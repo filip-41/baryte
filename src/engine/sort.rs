@@ -102,7 +102,7 @@ pub(crate) fn cmp_scalars(
     key: &SortKey,
     mode: CmpMode,
 ) -> Ordering {
-    match (a.is_null(), b.is_null()) {
+    match (a.is_null_or_absent(), b.is_null_or_absent()) {
         (true, true) => return Ordering::Equal,
         (true, false) => {
             return if mode == CmpMode::JqTotalOrder || key.nulls_first {
@@ -151,14 +151,17 @@ pub(crate) fn cmp_scalars(
 #[inline]
 const fn scalar_type_rank(s: &ScalarValue) -> u8 {
     match s {
-        ScalarValue::Null => 0,
+        ScalarValue::Null | ScalarValue::Absent => 0,
         ScalarValue::Bool(_) => 1,
         ScalarValue::Int32(_)
         | ScalarValue::Int64(_)
         | ScalarValue::Int128(_)
+        | ScalarValue::Decimal128 { .. }
         | ScalarValue::Float64(_) => 2,
         ScalarValue::Utf8(_) => 3,
         ScalarValue::Binary(_) => 4,
+        ScalarValue::Date32(_) | ScalarValue::Timestamp64 { .. } => 5,
+        ScalarValue::Variant(_) => 6,
     }
 }
 
@@ -203,7 +206,7 @@ pub(crate) fn col_row_is_null(col: &ColumnVector, row: usize) -> bool {
         return true;
     }
     match &col.data {
-        ColumnData::Constant { value, .. } => value.is_null(),
+        ColumnData::Constant { value, .. } => value.is_null_or_absent(),
         ColumnData::Dictionary { keys, values } => col_row_is_null(values, keys[row] as usize),
         _ => false,
     }
@@ -227,6 +230,11 @@ fn cmp_col_non_null(
             cmp_col_non_null(values, bufs, keys[r_a] as usize, keys[r_b] as usize)
         }
         ColumnData::Constant { .. } => Ordering::Equal,
+        ColumnData::Variant(p) => {
+            let la = p.slice_row_scalar(r_a, bufs);
+            let rb = p.slice_row_scalar(r_b, bufs);
+            cmp_scalars(&la, &rb, &SortKey::asc(0), CmpMode::JqTotalOrder)
+        }
     }
 }
 
@@ -393,7 +401,7 @@ pub(crate) fn is_dense_sorted(
     }
     let primary = &keys[0];
     let col = &batch.columns[primary.col];
-    if col.validity.is_some() {
+    if !col.is_fast_all_valid() {
         return false;
     }
     let desc = primary.descending;
@@ -468,7 +476,7 @@ pub(crate) fn is_dense_sorted_parallel(
     }
     let primary = &keys[0];
     let col = &batch.columns[primary.col];
-    if col.validity.is_some() {
+    if !col.is_fast_all_valid() {
         return false;
     }
     let desc = primary.descending;
@@ -506,7 +514,7 @@ pub(crate) fn sort_dense_indices(
         let mut non_null: Vec<(u64, u32)> = Vec::with_capacity(n);
         let mut nulls: Vec<u32> = Vec::new();
 
-        if primary_col.validity.is_none()
+        if primary_col.is_fast_all_valid()
             && !matches!(primary_col.data, ColumnData::Dictionary { .. })
         {
             let desc = primary.descending;
@@ -666,7 +674,7 @@ pub(crate) fn concat_to_owned_batch_parallel(
         b.sel.is_none()
             && b.columns.len() == schema.len()
             && b.columns.iter().zip(&first.columns).all(|(c, f)| {
-                c.validity.is_none()
+                c.is_fast_all_valid()
                     && core::mem::discriminant(&c.data) == core::mem::discriminant(&f.data)
                     && matches!(
                         c.data,
@@ -756,11 +764,7 @@ pub(crate) fn concat_to_owned_batch_parallel(
             )),
             _ => unreachable!(),
         };
-        columns.push(ColumnVector {
-            logical_type: ty.clone(),
-            data,
-            validity: None,
-        });
+        columns.push(ColumnVector::new(ty.clone(), data));
     }
 
     VectorBatch {
@@ -769,6 +773,7 @@ pub(crate) fn concat_to_owned_batch_parallel(
         sel: None,
         raw_len: total_rows,
         batch_seq: 0,
+        outlier_mask: None,
     }
 }
 
@@ -815,7 +820,7 @@ pub(crate) fn concat_to_owned_batch(
     }
 
     for (c_idx, bm_opt) in out_valids.into_iter().enumerate() {
-        out.columns[c_idx].validity = bm_opt.filter(|bm| !bm.all_are_valid());
+        out.columns[c_idx].set_arrow_validity(bm_opt.filter(|bm| !bm.all_are_valid()));
     }
     if !str_arena.is_empty() {
         out.buffers.push(BufferBacking::from_vec(str_arena));
@@ -865,7 +870,7 @@ fn append_col_rows(
     };
 
     // Fast path: flat non-null contiguous copy without selection vector.
-    if sel.is_none() && src.validity.is_none() {
+    if sel.is_none() && src.is_fast_all_valid() {
         match (&src.data, &mut dst.data) {
             (ColumnData::FlatI32(s), ColumnData::FlatI32(d)) => {
                 d.extend_from_slice(&s[..raw_len]);
@@ -916,6 +921,10 @@ pub(crate) fn push_default_slot(data: &mut ColumnData) {
         ColumnData::StringView(v) => v.push(StringView::EMPTY),
         ColumnData::Constant { len, .. } => *len += 1,
         ColumnData::Dictionary { keys, .. } => keys.push(0),
+        ColumnData::Variant(d) => {
+            d.tags.push(crate::model::columnar::UNION_TAG_NON_VALUE);
+            d.offsets.push(0);
+        }
     }
 }
 
@@ -993,9 +1002,15 @@ pub(crate) fn push_scalar_into_col_data_with_buf_idx(
     buf_idx: u32,
 ) {
     match (val, dst) {
-        (ScalarValue::Int32(x), ColumnData::FlatI32(d)) => d.push(*x),
-        (ScalarValue::Int64(x), ColumnData::FlatI64(d)) => d.push(*x),
-        (ScalarValue::Int128(x), ColumnData::FlatI128(d)) => d.push(*x),
+        (ScalarValue::Int32(x) | ScalarValue::Date32(x), ColumnData::FlatI32(d)) => d.push(*x),
+        (
+            ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. },
+            ColumnData::FlatI64(d),
+        ) => d.push(*x),
+        (
+            ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. },
+            ColumnData::FlatI128(d),
+        ) => d.push(*x),
         (ScalarValue::Float64(x), ColumnData::FlatF64(d)) => d.push(*x),
         (ScalarValue::Bool(x), ColumnData::FlatBool(d)) => d.push(u8::from(*x)),
         (ScalarValue::Utf8(s), ColumnData::StringView(d)) => {
@@ -1034,7 +1049,7 @@ pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Vec<OwnedBatch> {
 
     let all_flat_non_null = batch.sel.is_none()
         && batch.columns.iter().all(|c| {
-            c.validity.is_none()
+            c.is_fast_all_valid()
                 && matches!(
                     c.data,
                     ColumnData::FlatI32(_)
@@ -1060,11 +1075,7 @@ pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Vec<OwnedBatch> {
                     ColumnData::FlatBool(v) => ColumnData::FlatBool(v[lo..hi].to_vec()),
                     _ => unreachable!(),
                 };
-                cols.push(ColumnVector {
-                    logical_type: col.logical_type.clone(),
-                    data,
-                    validity: None,
-                });
+                cols.push(ColumnVector::new(col.logical_type.clone(), data));
             }
             out_batches.push(VectorBatch {
                 columns: cols,
@@ -1072,6 +1083,7 @@ pub(crate) fn split_dense_owned_batch(batch: OwnedBatch) -> Vec<OwnedBatch> {
                 sel: None,
                 raw_len: hi - lo,
                 batch_seq: seq as u64,
+                outlier_mask: None,
             });
         }
         return out_batches;
@@ -1115,7 +1127,7 @@ pub(crate) fn gather_to_owned_batches(batch: &VectorBatch<'_>, indices: &[u32]) 
                     );
                 }
             }
-            out.columns[c_idx].validity = bm.filter(|b| !b.all_are_valid());
+            out.columns[c_idx].set_arrow_validity(bm.filter(|b| !b.all_are_valid()));
         }
         if !str_arena.is_empty() {
             out.buffers.push(BufferBacking::from_vec(str_arena));
@@ -1145,7 +1157,10 @@ fn estimate_sort_bytes(batches: &[VectorBatch<'_>], schema: &[LogicalType]) -> u
                     16
                 }
             }
-            LogicalType::Utf8 | LogicalType::Binary | LogicalType::Dict { .. } => 16,
+            LogicalType::Utf8
+            | LogicalType::Binary
+            | LogicalType::Dict { .. }
+            | LogicalType::Variant => 16,
             LogicalType::Null => 0,
         })
         .sum();
@@ -1481,7 +1496,7 @@ impl TopKCollector {
                 }
             }
             for (c_idx, bm_opt) in valids.into_iter().enumerate() {
-                batch.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
+                batch.columns[c_idx].set_arrow_validity(bm_opt.filter(|b| !b.all_are_valid()));
             }
             if !str_arena.is_empty() {
                 if let Some(acct) = budget {
@@ -1561,7 +1576,7 @@ mod tests {
                 v.push(i);
             }
         }
-        batch.columns[0].validity = Some(bm);
+        batch.columns[0].set_arrow_validity(Some(bm));
         batch.raw_len = 200;
 
         let keys = [

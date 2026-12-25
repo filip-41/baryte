@@ -7,6 +7,7 @@
 //! O(1)-amortized sliding window evaluation, and per-operator profiling.
 
 mod budget;
+mod coalesce;
 mod filter;
 mod hash_agg;
 mod pipeline;
@@ -14,6 +15,7 @@ mod profile;
 mod project;
 mod sort;
 mod source;
+pub mod vm;
 mod window;
 
 use alloc::sync::Arc;
@@ -24,6 +26,7 @@ use crate::ir::EvalDialect;
 use crate::model::columnar::LogicalType;
 
 pub use budget::{BUDGET_CHUNK_BYTES, BudgetChunker, BudgetGuard, BudgetPool};
+pub use coalesce::CoalesceBatches;
 pub use filter::{apply_filter, eval_expr};
 pub use hash_agg::{aggregate_batches, aggregate_output_schema};
 pub use pipeline::{Pipeline, Sink};
@@ -35,6 +38,8 @@ pub use source::ParquetMorselSource;
 pub use source::{BatchSliceSource, MorselSource};
 #[cfg(feature = "fmt-csv")]
 pub use source::{CsvMorselSource, CsvReadAtMorselSource};
+#[cfg(feature = "fmt-json")]
+pub use source::{NdjsonMorselSource, NdjsonReadAtMorselSource};
 pub use window::{eval_window, window_output_schema};
 
 /// Error returned during vectorized query planning or execution.

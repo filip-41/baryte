@@ -25,6 +25,7 @@ use crate::formats::json::common::{CANCEL_CHECK_INTERVAL, ParseOptions, is_ws};
 use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::parser::{parse_with_gaps, parse_with_tier, validate_ndjson_chunk};
 use crate::host::{CancelToken, Executor, SyncLock};
+use crate::io::{RecordFraming, snap_chunk_end as io_snap_chunk_end};
 use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
 use crate::model::{DemandSink, ParseError, ParseErrorKind, ValidateSink};
 
@@ -35,7 +36,7 @@ use crate::model::{DemandSink, ParseError, ParseErrorKind, ValidateSink};
 /// across all active workers.
 pub const DEFAULT_STREAM_CHUNK_SIZE: usize = 1 << 20;
 
-const RFC7464_RS: u8 = 0x1E;
+pub(crate) const RFC7464_RS: u8 = 0x1E;
 const WAVE_CHUNKS_PER_WORKER: usize = 4;
 const UNBOUNDED_VALIDATE_CHUNKS_PER_WORKER: usize = 12;
 
@@ -196,14 +197,14 @@ pub trait StreamVisitor<'src>: Sync {
 // --- Framing & Prefilter Helpers --------------------------------------------
 
 #[inline]
-fn is_all_ws(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_ws(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| is_ws(b))
 }
 
 /// Fast pre-check for RFC 7464 Section 2.2: a top-level JSON number with no trailing whitespace
 /// before `0x1E`/EOF is indistinguishable from a truncated number and must be rejected.
 #[inline]
-fn looks_like_rfc7464_cut_number(rec: &[u8]) -> bool {
+pub(crate) fn looks_like_rfc7464_cut_number(rec: &[u8]) -> bool {
     let Some(&last) = rec.last() else {
         return false;
     };
@@ -249,7 +250,11 @@ fn slice_contains_needle(haystack: &[u8], needle: &[u8], tier: IsaTier) -> bool 
 /// Returns `true` iff `prefilter` allows skipping `rec` without parsing it.
 /// Enforces the mandatory backslash-absence gate `!(has_any_needle || has_backslash)`.
 #[inline]
-fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier) -> bool {
+pub(crate) fn prefilter_should_skip(
+    rec: &[u8],
+    prefilter: PrefilterMode<'_>,
+    tier: IsaTier,
+) -> bool {
     let PrefilterMode::RelaxedSkip { needles } = prefilter else {
         return false;
     };
@@ -265,26 +270,16 @@ fn prefilter_should_skip(rec: &[u8], prefilter: PrefilterMode<'_>, tier: IsaTier
 }
 
 #[inline]
-fn snap_chunk_end(
+pub(crate) fn snap_chunk_end(
     src: &[u8],
     start: usize,
     chunk_size: usize,
     framing: Framing,
-    tier: IsaTier,
 ) -> usize {
-    let raw = start.saturating_add(chunk_size);
-    if raw >= src.len() {
-        return src.len();
-    }
+    let target = start.saturating_add(chunk_size);
     match framing {
-        Framing::Ndjson => match memchr_delim_with_tier(&src[raw - 1..], b'\n', tier) {
-            Some(rel) => (raw - 1) + rel + 1,
-            None => src.len(),
-        },
-        Framing::Rfc7464 => match memchr_delim_with_tier(&src[raw..], RFC7464_RS, tier) {
-            Some(rel) => raw + rel,
-            None => src.len(),
-        },
+        Framing::Ndjson => io_snap_chunk_end(src, target, RecordFraming::Newline),
+        Framing::Rfc7464 => io_snap_chunk_end(src, target, RecordFraming::RecordSeparator),
         Framing::Concatenated => src.len(),
     }
 }
@@ -546,7 +541,6 @@ struct DelimitedConfig<'a> {
     framing: Framing,
     start_off: usize,
     opts: StreamOptions<'a>,
-    tier: IsaTier,
     fast_ndjson_validate: bool,
 }
 
@@ -627,7 +621,7 @@ where
             let end = if cfg.fast_ndjson_validate && req_workers == 1 {
                 src.len()
             } else {
-                snap_chunk_end(src, pos, chunk_size, cfg.framing, cfg.tier)
+                snap_chunk_end(src, pos, chunk_size, cfg.framing)
             };
             let rem = cfg.opts.limit.map(|lim| lim.saturating_sub(stats.emitted));
             let outcome = run_chunk(seq, pos, end, rem, &mut gaps, &mut prev_end);
@@ -658,7 +652,7 @@ where
         wave_spans.clear();
         let mut cut_pos = wave_start;
         while cut_pos < src.len() && wave_spans.len() < wave_cap {
-            let cut_end = snap_chunk_end(src, cut_pos, chunk_size, cfg.framing, cfg.tier);
+            let cut_end = snap_chunk_end(src, cut_pos, chunk_size, cfg.framing);
             wave_spans.push((cut_pos, cut_end));
             cut_pos = cut_end;
         }
@@ -739,7 +733,7 @@ where
 }
 
 #[inline]
-fn stream_start_offset(
+pub(crate) fn stream_start_offset(
     src: &[u8],
     framing: Framing,
     opts: StreamOptions<'_>,
@@ -774,7 +768,7 @@ fn stream_start_offset(
 }
 
 #[inline]
-fn per_record_parse_options(opts: StreamOptions<'_>) -> ParseOptions {
+pub(crate) fn per_record_parse_options(opts: StreamOptions<'_>) -> ParseOptions {
     ParseOptions {
         max_depth: opts.parse.max_depth,
         allow_bom: false,
@@ -807,7 +801,6 @@ pub fn process_stream_with_tier<'src, V: StreamVisitor<'src>>(
         framing,
         start_off,
         opts,
-        tier,
         fast_ndjson_validate: false,
     };
     run_delimited_stream(
@@ -919,7 +912,6 @@ pub fn validate_stream_with_tier(
             framing: Framing::Ndjson,
             start_off,
             opts,
-            tier,
             fast_ndjson_validate: true,
         };
         return run_delimited_stream(

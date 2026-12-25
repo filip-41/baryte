@@ -92,6 +92,7 @@ fn column_uses_string_buffers(col: &crate::model::columnar::ColumnVector) -> boo
         crate::model::columnar::ColumnData::Dictionary { values, .. } => {
             column_uses_string_buffers(values)
         }
+        crate::model::columnar::ColumnData::Variant(_) => true,
         _ => false,
     }
 }
@@ -149,12 +150,22 @@ pub fn apply_project<'src>(
         buffers.clear();
     }
 
+    let outlier_mask = match (&batch.outlier_mask, &batch.sel) {
+        (Some(bm), Some(sel)) => {
+            let c = bm.compact_by_sel(sel);
+            (c.count_valid() > 0).then_some(c)
+        }
+        (Some(bm), None) => Some(bm.clone()),
+        (None, _) => None,
+    };
+
     let mut out = VectorBatch {
         columns,
         buffers,
         sel: None,
         raw_len: batch.len(),
         batch_seq: batch.batch_seq,
+        outlier_mask,
     };
     if out_uses_bufs && !out.buffers.is_empty() {
         out.compact_dead_buffers();

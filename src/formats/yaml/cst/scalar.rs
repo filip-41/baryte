@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -54,52 +55,54 @@ pub(crate) enum YamlNumStyle {
     Octal,
 }
 
-/// Decoded YAML 1.2 Core Schema scalar value.
+/// Decoded YAML 1.2 Core Schema scalar value (borrows from CST source on fast paths).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum YamlScalarValue {
+pub(crate) enum YamlScalarValue<'a> {
     /// Null (`null`, `~`, or empty).
     Null,
     /// Boolean (`true` / `false`).
     Bool(bool),
     /// Canonical signed decimal integer bytes with source numeric style hint.
-    Int(Vec<u8>, YamlNumStyle),
+    Int(Cow<'a, [u8]>, YamlNumStyle),
     /// Canonical finite JSON-compatible decimal float bytes.
-    Float(Vec<u8>),
+    Float(Cow<'a, [u8]>),
     /// Non-finite IEEE-754 float (`.inf`, `-.inf`, `.nan`).
     NonFinite(f64),
     /// Decoded UTF-8 string bytes.
-    String(Vec<u8>),
+    String(Cow<'a, [u8]>),
 }
 
 /// Resolved YAML mapping key for semantic equality (`1` and `"1"` differ; `0x10` and `16` match).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum ResolvedKey {
+pub(crate) enum ResolvedKey<'a> {
     /// Null key (`null`, `~`, empty).
     Null,
     /// Boolean key (`true`, `false`).
     Bool(bool),
     /// Canonical signed decimal integer key.
-    Int(Vec<u8>),
+    Int(Cow<'a, [u8]>),
     /// Canonical float key (normalized decimal, or `"inf"` / `"-inf"` / `"nan"`).
-    Float(Vec<u8>),
+    Float(Cow<'a, [u8]>),
     /// UTF-8 string key.
-    String(Vec<u8>),
+    String(Cow<'a, [u8]>),
     /// Non-scalar complex key canonicalized by structure.
     Complex(Vec<u8>),
 }
 
-impl ResolvedKey {
+impl<'a> ResolvedKey<'a> {
     /// Converts a resolved [`YamlScalarValue`] into a [`ResolvedKey`].
     #[must_use]
-    pub(crate) fn from_scalar(val: &YamlScalarValue) -> Self {
+    pub(crate) fn from_scalar(val: &YamlScalarValue<'a>) -> Self {
         match val {
             YamlScalarValue::Null => Self::Null,
             YamlScalarValue::Bool(b) => Self::Bool(*b),
             YamlScalarValue::Int(d, _) => Self::Int(d.clone()),
-            YamlScalarValue::Float(d) => Self::Float(canonical_float_key(d)),
-            YamlScalarValue::NonFinite(f) if f.is_nan() => Self::Float(b"nan".to_vec()),
-            YamlScalarValue::NonFinite(f) if f.is_sign_negative() => Self::Float(b"-inf".to_vec()),
-            YamlScalarValue::NonFinite(_) => Self::Float(b"inf".to_vec()),
+            YamlScalarValue::Float(d) => Self::Float(Cow::Owned(canonical_float_key(d))),
+            YamlScalarValue::NonFinite(f) if f.is_nan() => Self::Float(Cow::Borrowed(b"nan")),
+            YamlScalarValue::NonFinite(f) if f.is_sign_negative() => {
+                Self::Float(Cow::Borrowed(b"-inf"))
+            }
+            YamlScalarValue::NonFinite(_) => Self::Float(Cow::Borrowed(b"inf")),
             YamlScalarValue::String(s) => Self::String(s.clone()),
         }
     }
@@ -111,6 +114,12 @@ pub struct DecodedBlockScalar {
     /// Decoded UTF-8 scalar bytes.
     pub bytes: Vec<u8>,
     /// Byte range `(lo, hi)` of an inline `# comment` on the `|` / `>` header line, if present.
+    pub header_comment: Option<(usize, usize)>,
+}
+
+/// Zero-copy-capable decoded YAML scalar result for internal projection hot paths.
+pub(crate) struct DecodedScalarCow<'a> {
+    pub bytes: Cow<'a, [u8]>,
     pub header_comment: Option<(usize, usize)>,
 }
 
@@ -130,11 +139,13 @@ pub(super) struct BlockScalarHeader {
     pub header_comment: Option<(usize, usize)>,
 }
 
-/// Decodes a YAML 1.2 plain scalar (folding multiline breaks per §6.5).
+/// Decodes a YAML 1.2 plain scalar (folding multiline breaks per §6.5), borrowing directly on
+/// single-line scalars.
+#[inline]
 #[must_use]
-pub(crate) fn decode_plain_scalar(raw: &[u8]) -> Vec<u8> {
-    if !raw.contains(&b'\n') && !raw.contains(&b'\r') {
-        return raw.to_vec();
+pub(crate) fn decode_plain_scalar_cow(raw: &[u8]) -> Cow<'_, [u8]> {
+    if !raw.iter().any(|&b| b == b'\n' || b == b'\r') {
+        return Cow::Borrowed(raw);
     }
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
@@ -149,15 +160,19 @@ pub(crate) fn decode_plain_scalar(raw: &[u8]) -> Vec<u8> {
     while matches!(out.last(), Some(b' ' | b'\t')) {
         out.pop();
     }
-    out
+    Cow::Owned(out)
 }
 
-/// Decodes a YAML 1.2 single-quoted scalar (`'...'`, unescaping `''` -> `'` and folding lines).
-pub fn decode_single_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+/// Decodes a YAML 1.2 single-quoted scalar (`'...'`), borrowing directly when unescaped and
+/// single-line.
+pub(crate) fn decode_single_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EditError> {
     let inner = raw
         .strip_prefix(b"'")
         .and_then(|s| s.strip_suffix(b"'"))
         .ok_or(EditError::SyntaxError)?;
+    if !inner.iter().any(|&b| matches!(b, b'\'' | b'\n' | b'\r')) {
+        return Ok(Cow::Borrowed(inner));
+    }
     let mut out = Vec::with_capacity(inner.len());
     let mut i = 0;
     while i < inner.len() {
@@ -174,16 +189,24 @@ pub fn decode_single_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
             }
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
 }
 
-/// Decodes a YAML 1.2 double-quoted scalar (`"..."`) supporting all YAML 1.2 escapes and
-/// multiline line folding / escaped line breaks.
-pub fn decode_double_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+/// Decodes a YAML 1.2 single-quoted scalar (`'...'`, unescaping `''` -> `'` and folding lines).
+pub fn decode_single_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+    decode_single_quoted_cow(raw).map(Cow::into_owned)
+}
+
+/// Decodes a YAML 1.2 double-quoted scalar (`"..."`), borrowing directly when unescaped and
+/// single-line.
+pub(crate) fn decode_double_quoted_cow(raw: &[u8]) -> Result<Cow<'_, [u8]>, EditError> {
     let inner = raw
         .strip_prefix(b"\"")
         .and_then(|s| s.strip_suffix(b"\""))
         .ok_or(EditError::SyntaxError)?;
+    if !inner.iter().any(|&b| matches!(b, b'\\' | b'\n' | b'\r')) {
+        return Ok(Cow::Borrowed(inner));
+    }
     let (mut out, mut i, mut escaped_end, mut cbuf) =
         (Vec::with_capacity(inner.len()), 0, 0usize, [0u8; 4]);
     while i < inner.len() {
@@ -237,7 +260,13 @@ pub fn decode_double_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
             }
         }
     }
-    Ok(out)
+    Ok(Cow::Owned(out))
+}
+
+/// Decodes a YAML 1.2 double-quoted scalar (`"..."`) supporting all YAML 1.2 escapes and
+/// multiline line folding / escaped line breaks.
+pub fn decode_double_quoted(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+    decode_double_quoted_cow(raw).map(Cow::into_owned)
 }
 
 /// Parses a YAML 1.2 block scalar header (`|`/`>`, indent `1..=9`, chomping `-`/`+`, optional
@@ -399,40 +428,41 @@ pub fn decode_block_scalar(
     })
 }
 
-/// Resolves a decoded YAML scalar using YAML 1.2 Core Schema rules and an optional resolved tag.
-pub(crate) fn resolve_yaml_scalar(
-    decoded: Vec<u8>,
+/// Resolves a decoded YAML scalar using YAML 1.2 Core Schema rules and an optional resolved tag,
+/// preserving zero-copy borrows whenever possible.
+pub(crate) fn resolve_yaml_scalar<'a>(
+    decoded: Cow<'a, [u8]>,
     style: YamlScalarStyle,
     resolved_tag: Option<&str>,
-) -> Result<YamlScalarValue, EditError> {
+) -> Result<YamlScalarValue<'a>, EditError> {
     if let Some(tag) = resolved_tag {
         return match tag {
             "!" | "!!str" | "tag:yaml.org,2002:str" => Ok(YamlScalarValue::String(decoded)),
             "!!null" | "tag:yaml.org,2002:null" => {
                 if decoded.is_empty()
-                    || matches!(decoded.as_slice(), b"~" | b"null" | b"Null" | b"NULL")
+                    || matches!(decoded.as_ref(), b"~" | b"null" | b"Null" | b"NULL")
                 {
                     Ok(YamlScalarValue::Null)
                 } else {
                     Err(EditError::SyntaxError)
                 }
             }
-            "!!bool" | "tag:yaml.org,2002:bool" => match decoded.as_slice() {
+            "!!bool" | "tag:yaml.org,2002:bool" => match decoded.as_ref() {
                 b"true" | b"True" | b"TRUE" => Ok(YamlScalarValue::Bool(true)),
                 b"false" | b"False" | b"FALSE" => Ok(YamlScalarValue::Bool(false)),
                 _ => Err(EditError::SyntaxError),
             },
-            "!!int" | "tag:yaml.org,2002:int" => parse_core_int(&decoded)
-                .map(|(d, st)| YamlScalarValue::Int(d, st))
+            "!!int" | "tag:yaml.org,2002:int" => parse_core_int_owned(&decoded)
+                .map(|(d, st)| YamlScalarValue::Int(Cow::Owned(d), st))
                 .ok_or(EditError::SyntaxError),
             "!!float" | "tag:yaml.org,2002:float" => {
                 if let Some(f) = parse_core_nonfinite(&decoded) {
                     Ok(YamlScalarValue::NonFinite(f))
-                } else if let Some(f) = parse_core_float(&decoded) {
-                    Ok(YamlScalarValue::Float(f))
-                } else if let Some((mut d, _)) = parse_core_int(&decoded) {
+                } else if let Some(f) = parse_core_float_owned(&decoded) {
+                    Ok(YamlScalarValue::Float(Cow::Owned(f)))
+                } else if let Some((mut d, _)) = parse_core_int_owned(&decoded) {
                     d.extend_from_slice(b".0");
-                    Ok(YamlScalarValue::Float(d))
+                    Ok(YamlScalarValue::Float(Cow::Owned(d)))
                 } else {
                     Err(EditError::SyntaxError)
                 }
@@ -446,23 +476,189 @@ pub(crate) fn resolve_yaml_scalar(
     Ok(classify_core_plain(decoded))
 }
 
-fn classify_core_plain(decoded: Vec<u8>) -> YamlScalarValue {
-    match decoded.as_slice() {
-        b"" | b"~" | b"null" | b"Null" | b"NULL" => return YamlScalarValue::Null,
-        b"true" | b"True" | b"TRUE" => return YamlScalarValue::Bool(true),
-        b"false" | b"False" | b"FALSE" => return YamlScalarValue::Bool(false),
-        _ => {}
+/// Fast 1-byte-rejected YAML 1.2 Core Schema plain-token classifier used during CST parsing
+/// without allocating a `Vec<u8>`.
+#[inline]
+#[must_use]
+pub(crate) fn classify_plain_token_kind_fast(raw: &[u8]) -> TokenKind {
+    let Some(&first) = raw.first() else {
+        return TokenKind::NULL;
+    };
+    match first {
+        b'~' if raw.len() == 1 => TokenKind::NULL,
+        b'n' | b'N' if matches!(raw, b"null" | b"Null" | b"NULL") => TokenKind::NULL,
+        b't' | b'T' if matches!(raw, b"true" | b"True" | b"TRUE") => TokenKind::BOOL,
+        b'f' | b'F' if matches!(raw, b"false" | b"False" | b"FALSE") => TokenKind::BOOL,
+        b'0'..=b'9' | b'+' | b'-' | b'.' => {
+            if raw.iter().any(|&b| b == b'\n' || b == b'\r') {
+                return TokenKind::SCALAR;
+            }
+            if parse_core_nonfinite(raw).is_some() || is_core_int_or_float(raw) {
+                TokenKind::NUMBER
+            } else {
+                TokenKind::SCALAR
+            }
+        }
+        _ => TokenKind::SCALAR,
     }
-    if let Some(f) = parse_core_nonfinite(&decoded) {
+}
+
+#[inline]
+fn is_core_int_or_float(s: &[u8]) -> bool {
+    if let Some(oct) = s.strip_prefix(b"0o") {
+        let trimmed = trim_leading_zeros(oct);
+        return !oct.is_empty()
+            && oct.iter().all(|b| matches!(b, b'0'..=b'7'))
+            && trimmed.len() <= MAX_RADIX_INT_DIGITS;
+    }
+    if let Some(hex) = s.strip_prefix(b"0x") {
+        let trimmed = trim_leading_zeros(hex);
+        return !hex.is_empty()
+            && hex.iter().all(u8::is_ascii_hexdigit)
+            && trimmed.len() <= MAX_RADIX_INT_DIGITS;
+    }
+    let Some((_, body)) = split_sign(s) else {
+        return false;
+    };
+    if body.is_empty() {
+        return false;
+    }
+    if body.iter().all(u8::is_ascii_digit) {
+        return true;
+    }
+    parse_core_float_valid(body)
+}
+
+fn parse_core_float_valid(body: &[u8]) -> bool {
+    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
+    let mantissa = e_pos.map_or(body, |p| &body[..p]);
+    let dot_pos = mantissa.iter().position(|&b| b == b'.');
+    if dot_pos.is_none() && e_pos.is_none() {
+        return false;
+    }
+    let (int_p, frac_p) = dot_pos.map_or((mantissa, None), |p| {
+        (&mantissa[..p], Some(&mantissa[p + 1..]))
+    });
+    if (int_p.is_empty() && frac_p.is_none_or(<[u8]>::is_empty))
+        || !int_p.iter().all(u8::is_ascii_digit)
+        || frac_p.is_some_and(|f| !f.iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    if let Some(p) = e_pos {
+        let ep = &body[p + 1..];
+        let digits = ep
+            .strip_prefix(b"+")
+            .or_else(|| ep.strip_prefix(b"-"))
+            .unwrap_or(ep);
+        if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn classify_core_plain<'a>(decoded: Cow<'a, [u8]>) -> YamlScalarValue<'a> {
+    let s = decoded.as_ref();
+    let Some(&first) = s.first() else {
+        return YamlScalarValue::Null;
+    };
+    // 1-byte leading-char fast rejection: ~90% of plain YAML scalars cannot be Null/Bool/Num.
+    match first {
+        b'~' => {
+            if s.len() == 1 {
+                return YamlScalarValue::Null;
+            }
+            return YamlScalarValue::String(decoded);
+        }
+        b'n' | b'N' => {
+            if matches!(s, b"null" | b"Null" | b"NULL") {
+                return YamlScalarValue::Null;
+            }
+            return YamlScalarValue::String(decoded);
+        }
+        b't' | b'T' => {
+            if matches!(s, b"true" | b"True" | b"TRUE") {
+                return YamlScalarValue::Bool(true);
+            }
+            return YamlScalarValue::String(decoded);
+        }
+        b'f' | b'F' => {
+            if matches!(s, b"false" | b"False" | b"FALSE") {
+                return YamlScalarValue::Bool(false);
+            }
+            return YamlScalarValue::String(decoded);
+        }
+        b'0'..=b'9' | b'+' | b'-' | b'.' => {}
+        _ => return YamlScalarValue::String(decoded),
+    }
+    if let Some(f) = parse_core_nonfinite(s) {
         return YamlScalarValue::NonFinite(f);
     }
-    if let Some((d, st)) = parse_core_int(&decoded) {
-        return YamlScalarValue::Int(d, st);
+    if let Some((is_canon, st)) = check_core_int_canonical(s) {
+        if is_canon {
+            return YamlScalarValue::Int(decoded, st);
+        }
+        if let Some((d, st)) = parse_core_int_owned(s) {
+            return YamlScalarValue::Int(Cow::Owned(d), st);
+        }
     }
-    if let Some(f) = parse_core_float(&decoded) {
-        return YamlScalarValue::Float(f);
+    if let Some(is_canon) = check_core_float_canonical(s) {
+        if is_canon {
+            return YamlScalarValue::Float(decoded);
+        }
+        if let Some(f) = parse_core_float_owned(s) {
+            return YamlScalarValue::Float(Cow::Owned(f));
+        }
     }
     YamlScalarValue::String(decoded)
+}
+
+#[inline]
+fn check_core_int_canonical(s: &[u8]) -> Option<(bool, YamlNumStyle)> {
+    if s.starts_with(b"0o") {
+        let oct = &s[2..];
+        let trimmed = trim_leading_zeros(oct);
+        return (!oct.is_empty()
+            && oct.iter().all(|b| matches!(b, b'0'..=b'7'))
+            && trimmed.len() <= MAX_RADIX_INT_DIGITS)
+            .then_some((false, YamlNumStyle::Octal));
+    }
+    if s.starts_with(b"0x") {
+        let hex = &s[2..];
+        let trimmed = trim_leading_zeros(hex);
+        return (!hex.is_empty()
+            && hex.iter().all(u8::is_ascii_hexdigit)
+            && trimmed.len() <= MAX_RADIX_INT_DIGITS)
+            .then_some((false, YamlNumStyle::Hex));
+    }
+    let (neg, body) = split_sign(s)?;
+    if body.is_empty() || !body.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let canon =
+        !s.starts_with(b"+") && (body.len() == 1 || body[0] != b'0') && !(neg && body == b"0");
+    Some((canon, YamlNumStyle::Decimal))
+}
+
+#[inline]
+fn check_core_float_canonical(s: &[u8]) -> Option<bool> {
+    let (_, body) = split_sign(s)?;
+    if !parse_core_float_valid(body) {
+        return None;
+    }
+    let e_pos = body.iter().position(|&b| matches!(b, b'e' | b'E'));
+    let mantissa = e_pos.map_or(body, |p| &body[..p]);
+    let dot_pos = mantissa.iter().position(|&b| b == b'.');
+    let (int_p, frac_p) = dot_pos.map_or((mantissa, None), |p| {
+        (&mantissa[..p], Some(&mantissa[p + 1..]))
+    });
+    let canon = !s.starts_with(b"+")
+        && !int_p.is_empty()
+        && (int_p.len() == 1 || int_p[0] != b'0')
+        && frac_p.is_none_or(|f| !f.is_empty());
+    Some(canon)
 }
 
 fn parse_core_nonfinite(s: &[u8]) -> Option<f64> {
@@ -474,7 +670,7 @@ fn parse_core_nonfinite(s: &[u8]) -> Option<f64> {
     }
 }
 
-fn parse_core_int(s: &[u8]) -> Option<(Vec<u8>, YamlNumStyle)> {
+fn parse_core_int_owned(s: &[u8]) -> Option<(Vec<u8>, YamlNumStyle)> {
     if let Some(oct) = s.strip_prefix(b"0o") {
         if oct.is_empty() || !oct.iter().all(|b| matches!(b, b'0'..=b'7')) {
             return None;
@@ -504,7 +700,7 @@ fn parse_core_int(s: &[u8]) -> Option<(Vec<u8>, YamlNumStyle)> {
     Some((out, YamlNumStyle::Decimal))
 }
 
-fn parse_core_float(s: &[u8]) -> Option<Vec<u8>> {
+fn parse_core_float_owned(s: &[u8]) -> Option<Vec<u8>> {
     let (neg, body) = split_sign(s)?;
     if body.is_empty() {
         return None;
@@ -658,7 +854,10 @@ pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -
         }
     }
     if s.chars().any(|ch| !is_yaml_printable_char(ch))
-        || !matches!(classify_core_plain(b.to_vec()), YamlScalarValue::String(_))
+        || !matches!(
+            classify_core_plain(Cow::Borrowed(b)),
+            YamlScalarValue::String(_)
+        )
     {
         return true;
     }

@@ -18,8 +18,6 @@ pub enum EditTarget<'a> {
     Node(ChildId),
     /// Logical path from the document root value.
     Path(&'a [EditStep<'a>]),
-    /// Preorder node index into the projected [`crate::model::TreeTape`].
-    TapeNode(u32),
 }
 
 /// Returns `true` if `nid` is live and reachable from `tree.root()` via parent links and active
@@ -38,10 +36,26 @@ pub(crate) enum ResolveMode<'a> {
     },
 }
 
+pub(crate) fn resolve_provenance_read(
+    tree: &CstTree,
+    entry: TapeProvenance,
+) -> Result<ChildId, EditError> {
+    match entry {
+        TapeProvenance::Direct(cid) => {
+            if !tree.is_child_reachable_from_root(cid) {
+                return Err(EditError::NotFound);
+            }
+            Ok(cid)
+        }
+        TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => {
+            Err(EditError::AliasUnshare)
+        }
+    }
+}
+
 pub(crate) fn resolve_target_with_driver(
     tree: &mut CstTree,
     driver: &dyn CstEditDriver,
-    cached_prov: &mut Option<Vec<TapeProvenance>>,
     target: EditTarget<'_>,
     mut mode: ResolveMode<'_>,
 ) -> Result<ChildId, EditError> {
@@ -51,41 +65,6 @@ pub(crate) fn resolve_target_with_driver(
                 return Err(EditError::NotFound);
             }
             Ok(cid)
-        }
-        EditTarget::TapeNode(idx) => {
-            let prov = match cached_prov {
-                Some(p) => p.as_slice(),
-                None => {
-                    let (_, _, p) = driver.project_tape(tree)?;
-                    cached_prov.insert(p).as_slice()
-                }
-            };
-            let entry = prov.get(idx as usize).copied().ok_or(EditError::NotFound)?;
-            match mode {
-                ResolveMode::Read => match entry {
-                    TapeProvenance::Direct(cid) => {
-                        if !tree.is_child_reachable_from_root(cid) {
-                            return Err(EditError::NotFound);
-                        }
-                        Ok(cid)
-                    }
-                    TapeProvenance::XmlVirtualArray { parent, first_elem } => {
-                        if !tree.is_node_reachable_from_root(parent)
-                            || !tree.is_node_reachable_from_root(first_elem)
-                        {
-                            return Err(EditError::NotFound);
-                        }
-                        Ok(ChildId::node(first_elem)?)
-                    }
-                    TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => {
-                        Err(EditError::AliasUnshare)
-                    }
-                },
-                ResolveMode::Mutate {
-                    allow_unshare,
-                    unshared,
-                } => driver.resolve_provenance_mut(tree, entry, allow_unshare, unshared),
-            }
         }
         EditTarget::Path(steps) => {
             let mut cur = driver

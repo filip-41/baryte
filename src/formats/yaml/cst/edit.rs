@@ -23,7 +23,7 @@ use super::facts::{
     guard_yaml_root_bom, is_empty_null_scalar, mutate_yaml_comment, mutate_yaml_decoration,
     next_token_needs_nl, reconcile_prev_sep_trivia, style_from_flags,
 };
-use super::format::{convert_yaml_to_json, format_block_to_flow, format_flow_to_block};
+use super::format::{format_block_to_flow, format_flow_to_block};
 use super::parse::parse_yaml_cst;
 use super::project::{decode_scalar_token, project_yaml_tape};
 use super::scalar::{
@@ -33,7 +33,8 @@ use super::{
     YamlCstAdapter, detect_token_style, entry_colon_token, entry_key_node, entry_value_node,
     extract_same_line_comments, flow_open_punct_index, is_block_container, is_compact_in_seq_item,
     is_delimited_flow_container, is_flow_container, item_dash_token, node_base_indent_col,
-    node_decorations, node_tag_token, root_value_node, scalar_payload_token, subtree_has_comments,
+    node_decorations, node_tag_token, pack_yaml_meta, root_value_node, scalar_payload_token,
+    subtree_has_comments,
 };
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
@@ -49,12 +50,12 @@ use crate::model::cst::helpers::{
 use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
-    ChildId, CstNode, CstTree, IndexKeyKind, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags,
+    ChildId, CstTree, IndexKeyKind, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags,
     token_flags,
 };
 use crate::model::cst::trivia::{CommentPolicy, classify_item_leading, is_multiline_interior};
-use crate::model::cst::{FormatId, SyntaxKind, TokenKind};
-use crate::model::facts::{FactMask, TreeFacts};
+use crate::model::cst::{SyntaxKind, TokenKind};
+use crate::model::facts::TreeFacts;
 
 impl CstEditDriver for YamlCstAdapter {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> {
@@ -94,9 +95,7 @@ impl CstEditDriver for YamlCstAdapter {
                 entry_value_node(tree, en).ok_or(EditError::InvalidTarget)
             }
             (SyntaxKind::SEQUENCE, EditStep::Index(i)) => {
-                let &ci = DelimitedFlow::item_indices(tree, cur)
-                    .get(i)
-                    .ok_or(EditError::NotFound)?;
+                let ci = DelimitedFlow::nth_item_index(tree, cur, i).ok_or(EditError::NotFound)?;
                 let item = tree.children_of(cur)[ci]
                     .as_node()
                     .ok_or(EditError::InvalidTarget)?;
@@ -212,7 +211,6 @@ impl CstEditDriver for YamlCstAdapter {
                 let val = entry_value_node(tree, new_en).ok_or(EditError::InvalidTarget)?;
                 Ok(ChildId::node(val)?)
             }
-            TapeProvenance::XmlVirtualArray { .. } => Err(EditError::InvalidTarget),
         }
     }
 
@@ -956,17 +954,6 @@ impl CstEditDriver for YamlCstAdapter {
             _ => Ok(()),
         }
     }
-
-    fn convert_to(
-        &self,
-        tree: &CstTree,
-        target_format: FormatId,
-    ) -> Result<(Vec<u8>, FactMask), EditError> {
-        match target_format {
-            FormatId::Json | FormatId::Jsonc | FormatId::Json5 => convert_yaml_to_json(tree),
-            _ => Err(EditError::InvalidTarget),
-        }
-    }
 }
 
 impl YamlCstAdapter {
@@ -1100,7 +1087,7 @@ impl YamlCstAdapter {
         ed.set_node_kind_flags(c_nid, ckind, 0);
         ed.set_node_meta(
             c_nid,
-            CstNode::pack_yaml_meta(
+            pack_yaml_meta(
                 child_col.min(u16::MAX as usize) as u16,
                 if ckind == SyntaxKind::SEQUENCE {
                     step.min(u16::MAX as usize) as u16

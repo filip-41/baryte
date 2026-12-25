@@ -4,7 +4,6 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -12,9 +11,7 @@ use super::build::{
     BuildCtx, ValueBuilder, build_entry_outer_trivia, collect_trivia_bytes, format_key_token,
     format_scalar_spec, import_raw_entry, node_replacement_slot, replace_raw_node,
 };
-use super::format::{
-    append_missing_nl, convert_cst_to_strict_json, format_block_to_flow, format_flow_to_block,
-};
+use super::format::{append_missing_nl, format_block_to_flow, format_flow_to_block};
 use super::{
     JsonCstAdapter, JsonDialect, KeyStyle, container_base_indent, decode_json_string_or_ident,
     entry_value_node, member_key_token, parse_json_cst, project_json_tape, root_value_node,
@@ -32,14 +29,14 @@ use crate::model::cst::helpers::{
 use crate::model::cst::layout::{DelimitedFlow, EditError, QuoteStyle};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
-    ChildId, CstTree, IndexKeyKind, NodeId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, IndexKeyKind, NodeId, TriviaKind, node_flags, token_flags,
 };
 use crate::model::cst::trivia::{
-    CommentPolicy, classify_inline_trailing, classify_item_leading, is_multiline_interior,
-    leading_indent_bytes,
+    CommentEditor, CommentPolicy, CommentStyle, classify_inline_trailing, classify_item_leading,
+    is_multiline_interior, leading_indent_bytes,
 };
-use crate::model::cst::{FormatId, SyntaxKind, TokenKind};
-use crate::model::facts::{FactMask, TreeFacts};
+use crate::model::cst::{SyntaxKind, TokenKind};
+use crate::model::facts::TreeFacts;
 
 impl CstEditDriver for JsonCstAdapter {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> {
@@ -81,9 +78,7 @@ impl CstEditDriver for JsonCstAdapter {
                 entry_value_node(tree, m).ok_or(EditError::InvalidTarget)
             }
             EditStep::Index(i) if kind == SyntaxKind::ARRAY => {
-                let &ci = DelimitedFlow::item_indices(tree, cur)
-                    .get(i)
-                    .ok_or(EditError::NotFound)?;
+                let ci = DelimitedFlow::nth_item_index(tree, cur, i).ok_or(EditError::NotFound)?;
                 let item = tree.children_of(cur)[ci]
                     .as_node()
                     .ok_or(EditError::InvalidTarget)?;
@@ -168,13 +163,8 @@ impl CstEditDriver for JsonCstAdapter {
             .syntax_kind();
         let insert_idx = resolve_flow_insert_index(tree, c_nid, pos)?;
         let ctx = BuildCtx::for_container(tree, c_nid, *self);
-        let items = DelimitedFlow::item_indices(tree, c_nid);
-        let prev_item = items
-            .iter()
-            .copied()
-            .rev()
-            .find(|&i| i < insert_idx)
-            .and_then(|i| tree.children_of(c_nid)[i].as_node());
+        let was_empty = DelimitedFlow::first_item_index(tree, c_nid).is_none();
+        let prev_item = DelimitedFlow::prev_item_before(tree, c_nid, insert_idx);
         let prev_had_comma =
             prev_item.is_some_and(|p| DelimitedFlow::item_comma_token(tree, p).is_some());
 
@@ -217,7 +207,7 @@ impl CstEditDriver for JsonCstAdapter {
         {
             append_missing_nl(&mut ed, lo, lt, ctx.nl)?;
         }
-        pad_single_line_footer_comment(&mut ed, c_nid, items.is_empty(), ctx.multiline)?;
+        pad_single_line_footer_comment(&mut ed, c_nid, was_empty, ctx.multiline)?;
         DelimitedFlow::insert_item(
             &mut ed,
             c_nid,
@@ -245,15 +235,10 @@ impl CstEditDriver for JsonCstAdapter {
         policy: CommentPolicy,
     ) -> Result<DeleteOutcome, EditError> {
         let (container, child_idx, entry_nid) = resolve_entry_in_container(tree, target)?;
-        let items = DelimitedFlow::item_indices(tree, container);
-        let was_last_with_comma = items.last().copied() == Some(child_idx)
+        let was_last_with_comma = DelimitedFlow::last_item_index(tree, container)
+            == Some(child_idx)
             && DelimitedFlow::item_comma_token(tree, entry_nid).is_some();
-        let prev_item = items
-            .iter()
-            .copied()
-            .rev()
-            .find(|&i| i < child_idx)
-            .and_then(|i| tree.children_of(container)[i].as_node());
+        let prev_item = DelimitedFlow::prev_item_before(tree, container, child_idx);
         let deleted_first_token = tree.first_token(entry_nid);
         let hoisted = compute_hoisted_comment(tree, container, child_idx, entry_nid, policy);
 
@@ -319,9 +304,8 @@ impl CstEditDriver for JsonCstAdapter {
         let nl = detect_newline_with_ancestors(tree, c_nid);
         let comma_ws = Self::detect_comma_space(tree, c_nid);
         let close_shared_line = multiline
-            && DelimitedFlow::item_indices(tree, c_nid)
-                .last()
-                .and_then(|&i| tree.children_of(c_nid)[i].as_node())
+            && DelimitedFlow::last_item_index(tree, c_nid)
+                .and_then(|i| tree.children_of(c_nid)[i].as_node())
                 .and_then(|it| tree.last_token(it))
                 .is_some_and(|lt| {
                     !tree
@@ -410,30 +394,12 @@ impl CstEditDriver for JsonCstAdapter {
         };
         self.flow_to_block(tree, ChildId::node(rv)?, indent, tab)
     }
-
-    fn convert_to(
-        &self,
-        tree: &CstTree,
-        target_format: FormatId,
-    ) -> Result<(Vec<u8>, FactMask), EditError> {
-        match (self.dialect(), target_format) {
-            (_, FormatId::Json) => convert_cst_to_strict_json(tree),
-            (JsonDialect::Json, FormatId::Jsonc | FormatId::Json5)
-            | (JsonDialect::Jsonc, FormatId::Json5) => Ok((tree.render(), FactMask::NONE)),
-            _ => Err(EditError::InvalidTarget),
-        }
-    }
 }
 
 #[inline]
 fn is_json_container(tree: &CstTree, nid: NodeId) -> bool {
     tree.node(nid)
         .is_some_and(|n| matches!(n.syntax_kind(), SyntaxKind::OBJECT | SyntaxKind::ARRAY))
-}
-
-#[inline]
-fn has_line_terminator(s: &str) -> bool {
-    s.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 fn decoded_member_key<'a>(
@@ -482,35 +448,32 @@ fn resolve_flow_insert_index(
     if !is_json_container(tree, container) || kids.len() < 2 {
         return Err(EditError::InvalidTarget);
     }
-    let items = DelimitedFlow::item_indices(tree, container);
-    resolve_position_in_slots(tree, &items, 1, kids.len() - 1, pos, |t, a| {
-        let (c, idx, _) = resolve_entry_in_container(t, a)?;
-        if c != container {
-            return Err(EditError::InvalidTarget);
+    // O(1) zero-alloc fast paths for First/Last/Before/After on wide containers.
+    match pos {
+        Position::First => Ok(1),
+        Position::Last => Ok(kids.len() - 1),
+        Position::Before(_) | Position::After(_) => {
+            resolve_position_in_slots(tree, &[], 1, kids.len() - 1, pos, |t, a| {
+                let (c, idx, _) = resolve_entry_in_container(t, a)?;
+                if c != container {
+                    return Err(EditError::InvalidTarget);
+                }
+                Ok(idx)
+            })
         }
-        Ok(idx)
-    })
+        Position::At(i) => {
+            let items = DelimitedFlow::item_indices(tree, container);
+            resolve_position_in_slots(tree, &items, 1, kids.len() - 1, Position::At(i), |_, _| {
+                Err(EditError::InvalidTarget)
+            })
+        }
+    }
 }
 
 fn lift_or_node(tree: &CstTree, cid: ChildId) -> Result<NodeId, EditError> {
     resolve_entry_in_container(tree, cid)
         .map(|(_, _, e)| e)
         .or_else(|_| cid.as_node().ok_or(EditError::InvalidTarget))
-}
-
-fn make_comment_piece(
-    ed: &mut BatchEditor<'_>,
-    text: &str,
-    block: bool,
-) -> Result<TriviaPiece, EditError> {
-    if block {
-        if text.contains("*/") {
-            return Err(EditError::UnspellableValue);
-        }
-        Ok(ed.make_synth_trivia(TriviaKind::BlockComment, format!("/* {text} */").as_bytes())?)
-    } else {
-        Ok(ed.make_synth_trivia(TriviaKind::LineComment, format!("// {text}").as_bytes())?)
-    }
 }
 
 fn mutate_comment_fact(
@@ -529,54 +492,23 @@ fn mutate_comment_fact(
                 detect_newline_with_ancestors(tree, owner),
                 leading_indent_bytes(tree, nid),
             );
-            let mut ed = BatchEditor::new(tree);
-            let mut lead = Vec::new();
-            if let Some(text) = body {
-                push_indent_trivia(&mut ed, &ind, &mut lead)?;
-                lead.push(make_comment_piece(
-                    &mut ed,
-                    text,
-                    has_line_terminator(text),
-                )?);
-                lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-            }
-            push_indent_trivia(&mut ed, &ind, &mut lead)?;
-            ed.replace_trivia_in(owner, tok, Some(lead), None);
-            ed.commit()?;
+            CommentEditor::mutate_head(
+                tree,
+                owner,
+                tok,
+                CommentStyle::C_STYLE,
+                &ind,
+                nl,
+                false,
+                body,
+            )
         }
         FactSelector::InlineComment => {
             let nid = lift_or_node(tree, cid)?;
             let (owner, tok) = tree
                 .last_token_with_owner(nid)
                 .ok_or(EditError::InvalidTarget)?;
-            let old_tr = tree.trailing_trivia(tok).to_vec();
-            let nl_pos = old_tr.iter().position(|p| p.kind() == TriviaKind::Newline);
-            let mut ed = BatchEditor::new(tree);
-            let tr = if let Some(text) = body {
-                let mut v = vec![
-                    ed.make_synth_trivia(TriviaKind::Space, b" ")?,
-                    make_comment_piece(
-                        &mut ed,
-                        text,
-                        nl_pos.is_none() || has_line_terminator(text),
-                    )?,
-                ];
-                if let Some(p) = nl_pos {
-                    v.extend_from_slice(&old_tr[p..]);
-                } else {
-                    v.extend(old_tr.into_iter().filter(|p| p.kind().is_horizontal_ws()));
-                }
-                v
-            } else if let Some(p) = nl_pos {
-                old_tr[p..].to_vec()
-            } else {
-                old_tr
-                    .into_iter()
-                    .filter(|p| !p.kind().is_comment())
-                    .collect()
-            };
-            ed.replace_trivia_in(owner, tok, None, Some(tr));
-            ed.commit()?;
+            CommentEditor::mutate_inline(tree, owner, tok, CommentStyle::C_STYLE, body)
         }
         FactSelector::FooterComment => {
             let c_nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
@@ -597,37 +529,24 @@ fn mutate_comment_fact(
                 JsonCstAdapter::detect_child_indent(tree, c_nid),
                 container_base_indent(tree, c_nid),
             );
-            let mut ed = BatchEditor::new(tree);
-            let mut lead = Vec::new();
-            if let Some(text) = body {
-                if !ml || has_line_terminator(text) {
-                    lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                    lead.push(make_comment_piece(&mut ed, text, true)?);
-                    if ml {
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                        push_indent_trivia(&mut ed, &o_ind, &mut lead)?;
-                    }
-                } else {
-                    push_indent_trivia(&mut ed, &c_ind, &mut lead)?;
-                    lead.push(make_comment_piece(&mut ed, text, false)?);
-                    lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    push_indent_trivia(&mut ed, &o_ind, &mut lead)?;
-                }
-            } else if ml {
-                push_indent_trivia(&mut ed, &o_ind, &mut lead)?;
-            }
-            ed.replace_trivia_in(c_nid, ct, Some(lead), None);
-            ed.commit()?;
+            CommentEditor::mutate_footer(
+                tree,
+                c_nid,
+                ct,
+                CommentStyle::C_STYLE,
+                ml,
+                nl,
+                &c_ind,
+                &o_ind,
+                body,
+            )
         }
         FactSelector::YamlTag
         | FactSelector::YamlAnchor
         | FactSelector::XmlAttr(_)
         | FactSelector::XmlNs(_)
-        | FactSelector::XmlPi(_) => {
-            return Err(EditError::UnspellableValue);
-        }
+        | FactSelector::XmlPi(_) => Err(EditError::UnspellableValue),
     }
-    Ok(())
 }
 
 fn pad_single_line_footer_comment(
@@ -690,9 +609,8 @@ fn harmonize_single_line_commas(
     new_entry: NodeId,
     comma_ws: &[u8],
 ) -> Result<(), EditError> {
-    let last_item = DelimitedFlow::item_indices(tree, c_nid)
-        .last()
-        .and_then(|&i| tree.children_of(c_nid)[i].as_node());
+    let last_item = DelimitedFlow::last_item_index(tree, c_nid)
+        .and_then(|i| tree.children_of(c_nid)[i].as_node());
     let (mut ed, mut dirty) = (BatchEditor::new(tree), false);
     if let Some(p) = prev_new_comma {
         dirty |= set_comma_ws(&mut ed, p, true, comma_ws)?;
@@ -843,22 +761,11 @@ fn move_json_entry(
         return Err(EditError::LayoutConflict);
     }
 
-    let src_items = DelimitedFlow::item_indices(tree, src_c);
     let src_was_last_with_comma =
-        src_items.last().copied() == Some(src_idx) && skip_comma.is_some();
-    let src_prev = src_items
-        .iter()
-        .copied()
-        .rev()
-        .find(|&i| i < src_idx)
-        .and_then(|i| tree.children_of(src_c)[i].as_node());
-    let dst_items = DelimitedFlow::item_indices(tree, dst_nid);
-    let dst_prev = dst_items
-        .iter()
-        .copied()
-        .rev()
-        .find(|&i| i < insert_idx)
-        .and_then(|i| tree.children_of(dst_nid)[i].as_node());
+        DelimitedFlow::last_item_index(tree, src_c) == Some(src_idx) && skip_comma.is_some();
+    let src_prev = DelimitedFlow::prev_item_before(tree, src_c, src_idx);
+    let dst_was_empty = DelimitedFlow::first_item_index(tree, dst_nid).is_none();
+    let dst_prev = DelimitedFlow::prev_item_before(tree, dst_nid, insert_idx);
     let dst_prev_had_comma =
         dst_prev.is_some_and(|p| DelimitedFlow::item_comma_token(tree, p).is_some());
     let keep_trailing = allow_tr && DelimitedFlow::detect_trailing_comma(tree, dst_nid);
@@ -899,7 +806,7 @@ fn move_json_entry(
         {
             append_missing_nl(&mut ed, lo, lt, dst_nl)?;
         }
-        pad_single_line_footer_comment(&mut ed, dst_nid, dst_items.is_empty(), dst_ml)?;
+        pad_single_line_footer_comment(&mut ed, dst_nid, dst_was_empty, dst_ml)?;
         DelimitedFlow::insert_item(&mut ed, dst_nid, insert_idx, cloned, allow_tr)?;
         ed.commit()?;
         if !dst_ml {

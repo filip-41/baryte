@@ -9,12 +9,12 @@ use stury::formats::yaml::cst::{
 };
 use stury::model::cst::{
     ChildId, CommentPolicy, CstTree, FormatId, NodeId, ScalarEdit, SourceBuf, SourceEncoding,
-    SyntaxKind, apply_edits,
+    SyntaxKind, TapeProvenance, apply_edits,
 };
 use stury::model::{NodeKind, TreeTape};
 use stury::ops::edit::{
-    EditError, EditFormat, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector,
-    InsertSpec, Position, ValueSpec,
+    EditError, EditOptions, EditSession, EditStep, EditTarget, FactEdit, FactSelector, InsertSpec,
+    Position, ValueSpec,
 };
 
 const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
@@ -27,13 +27,13 @@ const FUZZ_YAML_LIMITS: YamlProjectionLimits = YamlProjectionLimits {
     max_expanded_tag_bytes: 256 * 1024,
 };
 
-fn parse_for_format(buf: SourceBuf, fmt: EditFormat) -> Result<CstTree, EditError> {
+fn parse_for_format(buf: SourceBuf, fmt: FormatId) -> Result<CstTree, EditError> {
     match fmt {
-        EditFormat::Json => parse_json_cst(buf, JsonDialect::Json),
-        EditFormat::Jsonc => parse_json_cst(buf, JsonDialect::Jsonc),
-        EditFormat::Json5 => parse_json_cst(buf, JsonDialect::Json5),
-        EditFormat::Yaml => parse_yaml_cst(buf),
-        EditFormat::Xml => parse_xml_cst(buf),
+        FormatId::Json => parse_json_cst(buf, JsonDialect::Json),
+        FormatId::Jsonc => parse_json_cst(buf, JsonDialect::Jsonc),
+        FormatId::Json5 => parse_json_cst(buf, JsonDialect::Json5),
+        FormatId::Yaml => parse_yaml_cst(buf),
+        FormatId::Xml => parse_xml_cst(buf),
     }
 }
 
@@ -56,12 +56,12 @@ fn collect_cst_nodes(tree: &CstTree, max_nodes: usize) -> Vec<NodeId> {
 }
 
 /// Counts direct semantic entries/items/elements inside a container node for `reorder`.
-fn container_entry_count(tree: &CstTree, nid: NodeId, fmt: EditFormat) -> usize {
+fn container_entry_count(tree: &CstTree, nid: NodeId, fmt: FormatId) -> usize {
     let Some(node) = tree.node(nid) else {
         return 0;
     };
     match fmt {
-        EditFormat::Xml => {
+        FormatId::Xml => {
             if node.syntax_kind() != SyntaxKind::XML_ELEMENT {
                 return 0;
             }
@@ -207,33 +207,33 @@ fn make_key_name(sel: u8) -> &'static str {
     }
 }
 
-fn make_raw_fragment(fmt: EditFormat, sel: u8) -> &'static str {
+fn make_raw_fragment(fmt: FormatId, sel: u8) -> &'static str {
     match fmt {
-        EditFormat::Json => match sel & 3 {
+        FormatId::Json => match sel & 3 {
             0 => "123",
             1 => "\"raw\"",
             2 => "[1, 2]",
             _ => "{\"r\": true}",
         },
-        EditFormat::Jsonc => match sel & 3 {
+        FormatId::Jsonc => match sel & 3 {
             0 => "42 /* c */",
             1 => "[1, 2,]",
             2 => "{\"a\": 1,}",
             _ => "\"ok\"",
         },
-        EditFormat::Json5 => match sel & 3 {
+        FormatId::Json5 => match sel & 3 {
             0 => "0xFF",
             1 => "'single'",
             2 => "{k: 1,}",
             _ => "Infinity",
         },
-        EditFormat::Yaml => match sel & 3 {
+        FormatId::Yaml => match sel & 3 {
             0 => "42",
             1 => "'quoted'",
             2 => "[1, 2]",
             _ => "{a: 1, b: true}",
         },
-        EditFormat::Xml => match sel & 3 {
+        FormatId::Xml => match sel & 3 {
             0 => "<added>ok</added>",
             1 => "<empty a=\"1\"/>",
             2 => "plain text",
@@ -254,9 +254,9 @@ fn make_position(sel: u8, anchor: Option<ChildId>) -> Position {
     }
 }
 
-fn make_fact_edit(fmt: EditFormat, sel: u8) -> FactEdit {
+fn make_fact_edit(fmt: FormatId, sel: u8) -> FactEdit {
     match fmt {
-        EditFormat::Xml => match sel & 7 {
+        FormatId::Xml => match sel & 7 {
             0 => FactEdit::HeadComment(String::from(" head note ")),
             1 => FactEdit::InlineComment(String::from(" inline note ")),
             2 => FactEdit::FooterComment(String::from(" footer note ")),
@@ -281,7 +281,7 @@ fn make_fact_edit(fmt: EditFormat, sel: u8) -> FactEdit {
                 data: String::from("k=v"),
             },
         },
-        EditFormat::Yaml => match sel & 7 {
+        FormatId::Yaml => match sel & 7 {
             0 => FactEdit::HeadComment(String::from("head comment")),
             1 => FactEdit::InlineComment(String::from("inline comment")),
             2 => FactEdit::FooterComment(String::from("footer comment")),
@@ -299,9 +299,9 @@ fn make_fact_edit(fmt: EditFormat, sel: u8) -> FactEdit {
     }
 }
 
-fn make_fact_selector(fmt: EditFormat, sel: u8) -> FactSelector {
+fn make_fact_selector(fmt: FormatId, sel: u8) -> FactSelector {
     match fmt {
-        EditFormat::Xml => match sel & 7 {
+        FormatId::Xml => match sel & 7 {
             0 => FactSelector::HeadComment,
             1 => FactSelector::InlineComment,
             2 => FactSelector::FooterComment,
@@ -311,7 +311,7 @@ fn make_fact_selector(fmt: EditFormat, sel: u8) -> FactSelector {
             6 => FactSelector::XmlNs(String::new()),
             _ => FactSelector::XmlPi(String::from("stury-pi")),
         },
-        EditFormat::Yaml => match sel & 7 {
+        FormatId::Yaml => match sel & 7 {
             0 => FactSelector::HeadComment,
             1 => FactSelector::InlineComment,
             2 => FactSelector::FooterComment,
@@ -336,7 +336,7 @@ struct FuzzOpParams {
 
 fn apply_single_op(
     session: &mut EditSession,
-    fmt: EditFormat,
+    fmt: FormatId,
     target: EditTarget<'_>,
     dst_target: EditTarget<'_>,
     params: FuzzOpParams,
@@ -433,11 +433,11 @@ fuzz_target!(|data: &[u8]| {
     let raw = &data[4..];
 
     let fmt = match b0 & 7 {
-        0 => EditFormat::Json,
-        1 | 2 => EditFormat::Jsonc,
-        3 => EditFormat::Json5,
-        4 | 5 => EditFormat::Yaml,
-        _ => EditFormat::Xml,
+        0 => FormatId::Json,
+        1 | 2 => FormatId::Jsonc,
+        3 => FormatId::Json5,
+        4 | 5 => FormatId::Yaml,
+        _ => FormatId::Xml,
     };
 
     // Exercise native UTF-8 and encoded UTF-8-BOM / UTF-16LE / UTF-16BE decoding + OffsetMap.
@@ -501,24 +501,23 @@ fuzz_target!(|data: &[u8]| {
     );
 
     // Law 2: Tape/Facts projection safety (no panic, stack overflow, or OOM).
-    let mut initial_tape_len = 0usize;
+    let mut initial_prov: Vec<TapeProvenance> = Vec::new();
     let mut derived_path: Vec<OwnedStep> = Vec::new();
     let initial_proj_ok = match fmt {
-        EditFormat::Json | EditFormat::Jsonc | EditFormat::Json5 => match project_json_tape(&tree)
-        {
+        FormatId::Json | FormatId::Jsonc | FormatId::Json5 => match project_json_tape(&tree) {
             Ok((tape, _facts, prov)) => {
                 assert_eq!(
                     tape.nodes().len(),
                     prov.len(),
                     "Law 2: JSON tape/provenance length mismatch"
                 );
-                initial_tape_len = tape.nodes().len();
                 derived_path = derive_tape_path(&tape, b2);
+                initial_prov = prov;
                 true
             }
             Err(_) => false,
         },
-        EditFormat::Yaml => {
+        FormatId::Yaml => {
             let dup = match b3 & 3 {
                 0 => DuplicateKeyPolicy::Last,
                 1 => DuplicateKeyPolicy::First,
@@ -546,8 +545,8 @@ fuzz_target!(|data: &[u8]| {
             ) {
                 Ok((tape, _facts, prov)) => {
                     assert_eq!(tape.nodes().len(), prov.len());
-                    initial_tape_len = tape.nodes().len();
                     derived_path = derive_tape_path(&tape, b2);
+                    initial_prov = prov;
                     // Tight limits succeeded, so default limits must also succeed cleanly.
                     let (t_def, _, p_def) = project_yaml_tape(&tree)
                         .expect("default YAML limits must succeed when tight limits succeeded");
@@ -565,15 +564,15 @@ fuzz_target!(|data: &[u8]| {
                 Err(_) => false,
             }
         }
-        EditFormat::Xml => match project_xml_tape(&tree) {
+        FormatId::Xml => match project_xml_tape(&tree) {
             Ok((tape, _facts, prov)) => {
                 assert_eq!(
                     tape.nodes().len(),
                     prov.len(),
                     "Law 2: XML tape/provenance length mismatch"
                 );
-                initial_tape_len = tape.nodes().len();
                 derived_path = derive_tape_path(&tape, b2);
+                initial_prov = prov;
                 true
             }
             Err(_) => false,
@@ -618,12 +617,16 @@ fuzz_target!(|data: &[u8]| {
         ChildId::node(nid).expect("CST node id within range")
     };
 
-    // Choose target addressing mode: Path, TapeNode, or direct CST Node.
+    // Choose target addressing mode: Path, TapeProvenance -> Node, or direct CST Node.
     let target_mode = (b1 >> 6) & 3;
     let target: EditTarget<'_> = match target_mode {
         0 if !step_refs.is_empty() => EditTarget::Path(&step_refs),
-        1 if initial_tape_len > 0 => {
-            EditTarget::TapeNode(((b2 as usize) % initial_tape_len) as u32)
+        1 if !initial_prov.is_empty() => {
+            let p = initial_prov[(b2 as usize) % initial_prov.len()];
+            match session.resolve_provenance_for_edit(p) {
+                Ok(cid) => EditTarget::Node(cid),
+                Err(_) => EditTarget::Node(pick_node(b2)),
+            }
         }
         2 => EditTarget::Path(&[]),
         _ => EditTarget::Node(pick_node(b2)),
@@ -675,8 +678,12 @@ fuzz_target!(|data: &[u8]| {
                     anchor_cid,
                 },
             );
-            let second_target = if initial_tape_len > 0 && (b3 & 1) == 0 {
-                EditTarget::TapeNode(((b3 as usize) % initial_tape_len) as u32)
+            let second_target = if !initial_prov.is_empty() && (b3 & 1) == 0 {
+                let p = initial_prov[(b3 as usize) % initial_prov.len()];
+                match session.resolve_provenance_for_edit(p) {
+                    Ok(cid) => EditTarget::Node(cid),
+                    Err(_) => EditTarget::Node(pick_node(b3)),
+                }
             } else {
                 EditTarget::Node(pick_node(b3))
             };
@@ -696,7 +703,7 @@ fuzz_target!(|data: &[u8]| {
         13 => {
             // Cross-spec conversion commit (e.g., JSONC/JSON5/YAML/XML -> strict JSON).
             opts.target_format = Some(match fmt {
-                EditFormat::Json => FormatId::Jsonc,
+                FormatId::Json => FormatId::Jsonc,
                 _ => FormatId::Json,
             });
         }
@@ -714,14 +721,11 @@ fuzz_target!(|data: &[u8]| {
     }
 
     // Only skip commit if YAML initial projection failed (to avoid stalling on alias bombs inside verify).
-    if fmt == EditFormat::Yaml && !initial_proj_ok {
+    if fmt == FormatId::Yaml && !initial_proj_ok {
         return;
     }
 
-    let eff_fmt = opts
-        .target_format
-        .and_then(EditFormat::from_format_id)
-        .unwrap_or(fmt);
+    let eff_fmt = opts.target_format.unwrap_or(fmt);
 
     let commit_res = session.commit(opts);
     if initial_proj_ok && commit_res == Err(EditError::InvalidResult) {
@@ -734,8 +738,8 @@ fuzz_target!(|data: &[u8]| {
             eff_fmt,
         );
         let reparsed_proj = reparsed.as_ref().map(|t| match eff_fmt {
-            EditFormat::Yaml => project_yaml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
-            EditFormat::Xml => project_xml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
+            FormatId::Yaml => project_yaml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
+            FormatId::Xml => project_xml_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
             _ => project_json_tape(t).map(|(tp, _, _)| tp.nodes().to_vec()),
         });
         panic!(

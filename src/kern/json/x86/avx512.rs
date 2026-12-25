@@ -7,7 +7,7 @@ use super::{X86V3, X86V4};
 use crate::kern::json::{
     BlockMasks, ChunkSummary, ESC_D, ESC_HEX, ESC_LETTER, ESC_LUT_HI, ESC_LUT_LO, ESC_U,
     EscapedState, JsonKernel, ScanEscaped64, Utf8Scan, escaped_mask, eval_u_escape_masks,
-    finish_escaped_block, memchr_tail,
+    finish_escaped_block,
 };
 
 impl JsonKernel for X86V4 {
@@ -199,28 +199,6 @@ impl JsonKernel for X86V4 {
                 _mm512_cmpneq_epi8_mask(_mm512_loadu_si512(a.cast()), _mm512_loadu_si512(b.cast()));
             (neq & mask) == 0
         }
-    }
-
-    #[inline]
-    #[target_feature(
-        enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq,avx512f,avx512cd,avx512bw,avx512vl,avx512dq,avx512vbmi,vpclmulqdq"
-    )]
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-        let vd = _mm512_set1_epi8(delim as i8);
-        let len = src.len();
-        let ptr = src.as_ptr();
-        let mut i = 0usize;
-        // SAFETY: Strictly bounded `i + 64 <= len`; scalar tail avoids masked over-reads.
-        unsafe {
-            while i + 64 <= len {
-                let m = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(ptr.add(i).cast()), vd);
-                if m != 0 {
-                    return Some(i + m.trailing_zeros() as usize);
-                }
-                i += 64;
-            }
-        }
-        memchr_tail(src, i, delim)
     }
 
     #[inline]

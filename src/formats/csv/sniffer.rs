@@ -16,8 +16,10 @@ use alloc::vec::Vec;
 use crate::host::ReadAt;
 use crate::model::columnar::LogicalType;
 
-use super::parse_num::{parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast};
 use super::{CsvColumn, CsvError, CsvOptions, CsvSchema};
+use crate::model::columnar::parse_num::{
+    parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
+};
 
 const SNIFF_SAMPLE_BYTES: usize = 32 * 1024;
 const MAX_SNIFF_ROW0_BYTES: usize = 16 * 1024 * 1024;

@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::layout::{XmlAttrList, XmlElement};
 use super::ns::EffectiveNsScope;
 use super::parse::{parse_xml_cst, parse_xml_cst_with_depth};
 use super::{
@@ -20,7 +21,7 @@ use crate::model::cst::helpers::{
     clone_subtree, clone_trivia, detect_newline_with_ancestors, push_indent_trivia,
     shift_interior_lines,
 };
-use crate::model::cst::layout::{EditError, QuoteStyle, XmlAttrList, XmlElement};
+use crate::model::cst::layout::{EditError, QuoteStyle};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,

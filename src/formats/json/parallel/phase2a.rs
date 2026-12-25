@@ -6,13 +6,12 @@ use core::mem::MaybeUninit;
 use crate::kern::json::BlockMasks;
 use crate::model::parallel::{ChunkTapeWriter, DepthPeak};
 use crate::model::{
-    ChildCount, INLINE_DEPTH, MAX_SCALAR_LEN, Node, NodeKind, NodeRole, ParseError, ParseErrorKind,
-    node_flags,
+    ChildCount, INLINE_DEPTH, MAX_SCALAR_LEN, Node, NodeKind, NodeRole, ParseErrorKind, node_flags,
 };
 
 use super::boundary::{
     NumDfaState, find_close_quote_in_chunk, find_str_chunk_resume, is_scalar_byte_outside,
-    node_flags_from_str_bits, num_dfa_run_slice, scan_literal_at, scan_number_at,
+    node_flags_from_str_bits, num_dfa_run_slice, scan_number_at, scan_unquoted_scalar_at,
     validate_string_span_fast,
 };
 use super::{ChunkPlan, ChunkResult, PdaState, SkelEvent};
@@ -773,14 +772,9 @@ fn resolve_chunk_head(
         while tok_start > prev_start && is_scalar_byte_outside(src[tok_start - 1]) {
             tok_start -= 1;
         }
-        let first = src[tok_start];
-        let end_opt = if first == b'-' || first.wrapping_sub(b'0') < 10 {
-            scan_number_at(src, tok_start).ok().map(|(e, _)| e)
-        } else if first == b't' || first == b'f' || first == b'n' {
-            scan_literal_at(src, tok_start).ok().map(|(e, _)| e)
-        } else {
-            None
-        };
+        let end_opt = scan_unquoted_scalar_at(src, tok_start)
+            .ok()
+            .map(|(e, _, _)| e);
         return match end_opt {
             Some(tok_end) if tok_end >= s_c => (tok_end < e_c).then_some(tok_end),
             Some(_) => Some(s_c),
@@ -1341,8 +1335,15 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                     word_bits = mask_word::<STR_IN>(&masks[b_idx])
                                         & (!0u64 << ((v_next - s_c) & 63));
                                 }
-                            } else if vb == b'-' || vb.wrapping_sub(b'0') < 10 {
-                                let Ok((tok_end, nflags)) = scan_number_at(src, v_pos) else {
+                            } else if vb == b'-'
+                                || vb.wrapping_sub(b'0') < 10
+                                || vb == b't'
+                                || vb == b'f'
+                                || vb == b'n'
+                            {
+                                let Ok((tok_end, kind, flags)) =
+                                    scan_unquoted_scalar_at(src, v_pos)
+                                else {
                                     break;
                                 };
                                 if tok_end >= e_c || is_scalar_byte_outside(src[tok_end]) {
@@ -1353,27 +1354,9 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                     writer.write(
                                         v_pos as u64,
                                         (tok_end - v_pos) as u32,
-                                        NodeKind::Number,
+                                        kind,
                                         NodeRole::Value,
-                                        nflags,
-                                    );
-                                }
-                                seek_if_crossed!(tok_end);
-                            } else if vb == b't' || vb == b'f' || vb == b'n' {
-                                let Ok((tok_end, lkind)) = scan_literal_at(src, v_pos) else {
-                                    break;
-                                };
-                                if tok_end >= e_c || is_scalar_byte_outside(src[tok_end]) {
-                                    break;
-                                }
-                                word_bits &= word_bits - 1;
-                                if BUILD {
-                                    writer.write(
-                                        v_pos as u64,
-                                        (tok_end - v_pos) as u32,
-                                        lkind,
-                                        NodeRole::Value,
-                                        0,
+                                        flags,
                                     );
                                 }
                                 seek_if_crossed!(tok_end);
@@ -1715,15 +1698,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     return;
                 }
 
-                let scan_res = if is_num_start {
-                    scan_number_at(src, pos).map(|(end, fl)| (end, NodeKind::Number, fl))
-                } else if ch == b't' || ch == b'f' || ch == b'n' {
-                    scan_literal_at(src, pos).map(|(end, k)| (end, k, 0u16))
-                } else {
-                    Err(ParseError::new(pos, ParseErrorKind::UnexpectedByte))
-                };
-
-                let (tok_end, kind, flags) = match scan_res {
+                let (tok_end, kind, flags) = match scan_unquoted_scalar_at(src, pos) {
                     Ok(v) => v,
                     Err(err) => {
                         if needs_head_check {

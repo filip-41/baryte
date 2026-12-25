@@ -14,17 +14,20 @@ use super::scalar::{QuotingPolicy, YamlScalarStyle, format_double_quoted, needs_
 use super::{
     detect_token_style, entry_colon_token, entry_key_node, entry_value_node,
     extract_same_line_comments, flow_open_punct_index, is_block_container, item_dash_token,
-    node_anchor_token, node_base_indent_col, node_decorations, scalar_payload_token,
-    subtree_has_comments,
+    node_anchor_token, node_base_indent_col, node_decorations, pack_yaml_meta,
+    scalar_payload_token, subtree_has_comments,
 };
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::helpers::{clone_subtree, detect_newline_with_ancestors, emit_tape_json};
-use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
+use crate::model::cst::helpers::{
+    clone_subtree, detect_newline_with_ancestors, format_quoted_string,
+};
+use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock, QuoteStyle};
 use crate::model::cst::tree::{
-    ChildId, CstNode, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
 use crate::model::facts::FactMask;
+use crate::model::{NodeKind, TreeTape};
 
 /// Converts a YAML flow collection (`{...}` / `[...]`) subtree into indented block layout,
 /// preserving anchors, tags, and comments (including Zone 4 footer comments).
@@ -352,7 +355,7 @@ fn build_block_from_node(
         children.push(ChildId::node(new_en)?);
     }
 
-    let meta = CstNode::pack_yaml_meta(
+    let meta = pack_yaml_meta(
         col.min(u16::MAX as usize) as u16,
         if kind == SyntaxKind::SEQUENCE {
             step.min(u16::MAX as usize) as u16
@@ -692,6 +695,146 @@ pub(super) fn build_flow_from_node(
 pub fn convert_yaml_to_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask), EditError> {
     let (tape, facts, _) = project_yaml_tape(tree)?;
     let mut out = Vec::with_capacity(tree.source().len());
-    emit_tape_json(&tape, &mut out)?;
+    emit_yaml_tape_json(&tape, &mut out)?;
     Ok((out, facts.map_or(FactMask::NONE, |f| f.mask())))
+}
+
+/// Iteratively serializes a YAML-projected [`TreeTape`] into strict RFC 8259 JSON bytes.
+fn emit_yaml_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EditError> {
+    if tape.nodes().is_empty() {
+        return Ok(());
+    }
+    enum Frame {
+        Array { cur: usize, rem: usize, first: bool },
+        Object { cur: usize, rem: usize, first: bool },
+        Value(usize),
+    }
+    let mut stack = vec![Frame::Value(0)];
+    let mut buf = Vec::new();
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Array { cur, rem, first } => {
+                if rem == 0 {
+                    out.push(b']');
+                    continue;
+                }
+                if !first {
+                    out.extend_from_slice(b", ");
+                }
+                let node = *tape.nodes().get(cur).ok_or(EditError::InvalidTarget)?;
+                let next = if node.is_container() {
+                    cur + node.n() as usize
+                } else {
+                    cur + 1
+                };
+                stack.push(Frame::Array {
+                    cur: next,
+                    rem: rem - 1,
+                    first: false,
+                });
+                stack.push(Frame::Value(cur));
+            }
+            Frame::Object { cur, rem, first } => {
+                if rem == 0 {
+                    out.push(b'}');
+                    continue;
+                }
+                if !first {
+                    out.extend_from_slice(b", ");
+                }
+                let kn = *tape.nodes().get(cur).ok_or(EditError::InvalidTarget)?;
+                match kn.kind() {
+                    Some(NodeKind::String) => {
+                        if !matches!(tape.decode_string(kn, &mut buf), Some(Ok(()))) {
+                            return Err(EditError::SyntaxError);
+                        }
+                        format_quoted_string(
+                            core::str::from_utf8(&buf).map_err(|_| EditError::SyntaxError)?,
+                            QuoteStyle::Double,
+                            out,
+                        );
+                    }
+                    Some(NodeKind::Number) => {
+                        let s = core::str::from_utf8(
+                            tape.raw_bytes(kn).ok_or(EditError::InvalidTarget)?,
+                        )
+                        .map_err(|_| EditError::SyntaxError)?;
+                        format_quoted_string(s, QuoteStyle::Double, out);
+                    }
+                    Some(NodeKind::True) => format_quoted_string("true", QuoteStyle::Double, out),
+                    Some(NodeKind::False) => format_quoted_string("false", QuoteStyle::Double, out),
+                    Some(NodeKind::Null) => format_quoted_string("null", QuoteStyle::Double, out),
+                    _ => return Err(EditError::UnspellableValue),
+                }
+                out.extend_from_slice(b": ");
+                let val_idx = cur + 1;
+                let vn = *tape.nodes().get(val_idx).ok_or(EditError::InvalidTarget)?;
+                let next = if vn.is_container() {
+                    val_idx + vn.n() as usize
+                } else {
+                    val_idx + 1
+                };
+                stack.push(Frame::Object {
+                    cur: next,
+                    rem: rem - 1,
+                    first: false,
+                });
+                stack.push(Frame::Value(val_idx));
+            }
+            Frame::Value(idx) => {
+                let node = *tape.nodes().get(idx).ok_or(EditError::InvalidTarget)?;
+                match node.kind().ok_or(EditError::InvalidTarget)? {
+                    NodeKind::Null => out.extend_from_slice(b"null"),
+                    NodeKind::True => out.extend_from_slice(b"true"),
+                    NodeKind::False => out.extend_from_slice(b"false"),
+                    NodeKind::Number => {
+                        out.extend_from_slice(
+                            tape.raw_bytes(node).ok_or(EditError::InvalidTarget)?,
+                        );
+                    }
+                    NodeKind::Float => {
+                        let f = f64::from_bits(node.lo());
+                        if !f.is_finite() {
+                            return Err(EditError::UnspellableValue);
+                        }
+                        out.extend_from_slice(alloc::format!("{f}").as_bytes());
+                    }
+                    NodeKind::String => {
+                        if !matches!(tape.decode_string(node, &mut buf), Some(Ok(()))) {
+                            return Err(EditError::SyntaxError);
+                        }
+                        format_quoted_string(
+                            core::str::from_utf8(&buf).map_err(|_| EditError::SyntaxError)?,
+                            QuoteStyle::Double,
+                            out,
+                        );
+                    }
+                    NodeKind::Array => {
+                        let len = tape
+                            .container_len(idx as u32)
+                            .ok_or(EditError::InvalidTarget)?;
+                        out.push(b'[');
+                        stack.push(Frame::Array {
+                            cur: idx + 1,
+                            rem: len as usize,
+                            first: true,
+                        });
+                    }
+                    NodeKind::Object => {
+                        let len = tape
+                            .container_len(idx as u32)
+                            .ok_or(EditError::InvalidTarget)?;
+                        out.push(b'{');
+                        stack.push(Frame::Object {
+                            cur: idx + 1,
+                            rem: len as usize,
+                            first: true,
+                        });
+                    }
+                    _ => return Err(EditError::UnspellableValue),
+                }
+            }
+        }
+    }
+    Ok(())
 }

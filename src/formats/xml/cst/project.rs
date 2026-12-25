@@ -1,20 +1,24 @@
-//! XML 1.0 + Namespaces `TreeTape`, `TreeFacts`, and `TapeProvenance` projector with
-//! repeated-element virtual arrays.
+//! XML 1.0 + Namespaces document-order Markup `TreeTape` projector and on-demand XML-to-JSON
+//! serializer.
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
+use super::layout::XmlElement;
 use super::ns::NsScopeStack;
 use super::{
     MAX_XML_DEPTH, attr_name_bytes, attr_raw_value_bytes, attr_value_token, decode_xml_attr,
-    decode_xml_cdata_into, decode_xml_text_into, element_attrs, element_open_name_token,
-    element_tag_name, root_element, split_pi_token,
+    decode_xml_cdata_into, decode_xml_text_into, element_open_name_token, root_element,
+    split_pi_token,
 };
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::layout::{EditError, XmlElement};
-use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId};
+use crate::model::cst::helpers::format_quoted_string;
+use crate::model::cst::layout::{EditError, QuoteStyle};
+use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::{CstLimitError, SyntaxKind};
 use crate::model::facts::{
     FactKind, FactSpan, NamespaceId, NamespaceTable, NsBinding, NsScope, PrefixId, TreeFacts,
@@ -24,13 +28,13 @@ use crate::model::{
     DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags as tape_flags,
 };
 
-/// Projects an XML [`CstTree`] into a [`TreeTape`], optional [`TreeFacts`], and
-/// [`TapeProvenance`] vector.
+/// Projects an XML [`CstTree`] into a canonical document-order Markup [`TreeTape`], optional
+/// [`TreeFacts`], and [`TapeProvenance`] vector.
 ///
-/// The document projects as a 1-member object `{ "<root>": <value> }`. Sibling child elements
-/// sharing the same raw tag name project in document order as a [`NodeKind::Array`] with
-/// [`TapeProvenance::XmlVirtualArray`] provenance, while each array element maps back to its
-/// concrete [`SyntaxKind::XML_ELEMENT`] CST node.
+/// The root node (`nodes[0]`) is the document's root [`NodeKind::Element`]. Every element lays out
+/// its tag name (`String(Key)`), attributes (`(String(Key), Attr(Value))`), and interleaved child
+/// [`NodeKind::Element`], [`NodeKind::Text`], [`NodeKind::Comment`], and
+/// `(String(Key), Pi(Value))` nodes in exact document order.
 pub fn project_xml_tape(
     tree: &CstTree,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
@@ -42,35 +46,19 @@ pub fn project_xml_tape(
         tree,
         sink,
         regs,
-        facts: TreeFacts::new(),
-        prov: Vec::new(),
+        facts: TreeFacts::with_seed(tree.index_seed()),
+        prov: Vec::with_capacity(tree.nodes().len()),
         ns: NsScopeStack::new(),
         pending_scopes: Vec::new(),
+        scratch: Vec::new(),
         depth: 0,
     };
 
-    // Document wrapper object (`{ "<root>": ... }`).
-    let doc_lo = tree
-        .first_token(doc_nid)
-        .and_then(|t| tree.token(t))
-        .map_or(0, |t| u64::from(t.span.offset()));
     proj.record_document_facts(doc_nid);
-    proj.prov
-        .push(TapeProvenance::Direct(ChildId::node(doc_nid)?));
-    let open = proj
-        .sink
-        .on_open(proj.regs, doc_lo, NodeKind::Object, NodeRole::Value);
-    proj.check_act(open)?;
-
-    let root_name_tok = element_open_name_token(tree, root_elem).ok_or(EditError::InvalidTarget)?;
-    proj.emit_token_key(root_name_tok)?;
     proj.emit_element(root_elem)?;
 
-    let close_off = tree.source().len() as u64;
-    let close = proj.sink.on_close(proj.regs, close_off, NodeKind::Object);
-    proj.check_act(close)?;
     proj.sink.finish_regs(proj.regs);
-
+    let close_off = tree.source().len() as u64;
     proj.finalize_namespaces();
     let tape = proj
         .sink
@@ -84,6 +72,8 @@ pub fn project_xml_tape(
     ))
 }
 
+type ProjectedAttr<'a> = (NodeId, &'a [u8], Cow<'a, [u8]>);
+
 struct XmlProjector<'a> {
     tree: &'a CstTree,
     sink: TapeSink<'a>,
@@ -92,6 +82,7 @@ struct XmlProjector<'a> {
     prov: Vec<TapeProvenance>,
     ns: NsScopeStack,
     pending_scopes: Vec<(u32, u32, Vec<NsBinding>)>,
+    scratch: Vec<u8>,
     depth: usize,
 }
 
@@ -101,6 +92,7 @@ impl<'a> XmlProjector<'a> {
         self.prov.len() as u32
     }
 
+    #[inline]
     fn check_act(
         &mut self,
         res: (<TapeSink<'a> as DemandSink>::Regs, SinkAction),
@@ -126,6 +118,7 @@ impl<'a> XmlProjector<'a> {
         self.facts.namespaces_mut().recompute_parents();
     }
 
+    #[inline]
     fn span_for_token_slice(&mut self, tid: TokenId, rel: usize, len: usize) -> Option<FactSpan> {
         let tok = self.tree.token(tid)?;
         let bytes = self.tree.token_bytes(tid).get(rel..rel + len)?;
@@ -139,7 +132,11 @@ impl<'a> XmlProjector<'a> {
         }
     }
 
-    fn record_token_comments(&mut self, tid: TokenId, tape_idx: u32) {
+    #[inline]
+    fn record_token_comments_as_facts(&mut self, tid: TokenId, tape_idx: u32) {
+        if !self.tree.token(tid).is_some_and(|t| t.has_comment()) {
+            return;
+        }
         for &p in self
             .tree
             .leading_trivia(tid)
@@ -160,11 +157,68 @@ impl<'a> XmlProjector<'a> {
         }
     }
 
-    fn record_pi_node(&mut self, pi_nid: NodeId, tape_idx: u32) {
+    #[inline]
+    fn emit_trivia_comments(
+        &mut self,
+        tid: TokenId,
+        trailing: bool,
+        owner_node: NodeId,
+    ) -> Result<(), EditError> {
+        if !self.tree.token(tid).is_some_and(|t| t.has_comment()) {
+            return Ok(());
+        }
+        let trivia = if trailing {
+            self.tree.trailing_trivia(tid)
+        } else {
+            self.tree.leading_trivia(tid)
+        };
+        for &p in trivia {
+            if p.kind().is_comment() {
+                self.emit_comment_piece(p, owner_node)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn emit_comment_piece(&mut self, p: TriviaPiece, owner_node: NodeId) -> Result<(), EditError> {
+        let tape_idx = self.next_idx();
+        let raw = self.tree.trivia_bytes(p);
+        let fl = if raw.is_ascii() {
+            tape_flags::PURE_ASCII
+        } else {
+            0
+        };
+        let span = if p.is_synth() {
+            self.facts.push_arena(raw)
+        } else {
+            Some(FactSpan::source(u64::from(p.offset()), p.len()))
+        };
+        if let Some(s) = span {
+            self.facts.push(tape_idx, FactKind::Comment(s));
+        }
+        self.prov
+            .push(TapeProvenance::Direct(ChildId::node(owner_node)?));
+        let res = if p.is_synth() {
+            self.sink
+                .on_scalar_bytes(self.regs, raw, NodeKind::Comment, NodeRole::Value, fl)
+        } else {
+            self.sink.on_scalar(
+                self.regs,
+                u64::from(p.offset()),
+                p.len(),
+                NodeKind::Comment,
+                NodeRole::Value,
+                fl,
+            )
+        };
+        self.check_act(res)
+    }
+
+    fn record_pi_fact(&mut self, pi_nid: NodeId, tape_idx: u32) {
         let Some(tid) = self.tree.first_token(pi_nid) else {
             return;
         };
-        self.record_token_comments(tid, tape_idx);
         let raw = self.tree.token_bytes(tid);
         let Some((target, data)) = split_pi_token(raw) else {
             return;
@@ -188,18 +242,58 @@ impl<'a> XmlProjector<'a> {
     fn record_document_facts(&mut self, doc_nid: NodeId) {
         for &c in self.tree.children_of(doc_nid) {
             if let Some(tid) = c.as_token() {
-                self.record_token_comments(tid, 0);
-            } else if let Some(nid) = c.as_node()
-                && self
-                    .tree
-                    .node(nid)
-                    .is_some_and(|n| n.syntax_kind() == SyntaxKind::XML_PI)
-            {
-                self.record_pi_node(nid, 0);
+                self.record_token_comments_as_facts(tid, 0);
+            } else if let Some(nid) = c.as_node() {
+                match self.tree.node(nid).map(|n| n.syntax_kind()) {
+                    Some(SyntaxKind::XML_PI) => {
+                        if let Some(tid) = self.tree.first_token(nid) {
+                            self.record_token_comments_as_facts(tid, 0);
+                        }
+                        self.record_pi_fact(nid, 0);
+                    }
+                    Some(SyntaxKind::XML_ELEMENT) => {
+                        // Record prolog comments attached to root `<` and epilog comments attached
+                        // to root `>`/`/>` against node 0.
+                        if let Some(ft) = self.tree.first_token(nid)
+                            && self.tree.token(ft).is_some_and(|t| t.has_comment())
+                        {
+                            for &p in self.tree.leading_trivia(ft) {
+                                if p.kind().is_comment() {
+                                    let span = if p.is_synth() {
+                                        self.facts.push_arena(self.tree.trivia_bytes(p))
+                                    } else {
+                                        Some(FactSpan::source(u64::from(p.offset()), p.len()))
+                                    };
+                                    if let Some(s) = span {
+                                        self.facts.push(0, FactKind::Comment(s));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(lt) = self.tree.last_token(nid)
+                            && self.tree.token(lt).is_some_and(|t| t.has_comment())
+                        {
+                            for &p in self.tree.trailing_trivia(lt) {
+                                if p.kind().is_comment() {
+                                    let span = if p.is_synth() {
+                                        self.facts.push_arena(self.tree.trivia_bytes(p))
+                                    } else {
+                                        Some(FactSpan::source(u64::from(p.offset()), p.len()))
+                                    };
+                                    if let Some(s) = span {
+                                        self.facts.push(0, FactKind::Comment(s));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
     }
 
+    #[inline]
     fn emit_token_key(&mut self, name_tok: TokenId) -> Result<(), EditError> {
         let tok = *self.tree.token(name_tok).ok_or(EditError::InvalidTarget)?;
         let raw = self.tree.token_bytes(name_tok);
@@ -226,19 +320,6 @@ impl<'a> XmlProjector<'a> {
         self.check_act(res)
     }
 
-    fn emit_text_key(&mut self, elem_nid: NodeId) -> Result<(), EditError> {
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-        let res = self.sink.on_scalar_bytes(
-            self.regs,
-            b"#text",
-            NodeKind::String,
-            NodeRole::Key,
-            tape_flags::PURE_ASCII,
-        );
-        self.check_act(res)
-    }
-
     fn emit_element(&mut self, elem_nid: NodeId) -> Result<(), EditError> {
         if self.depth >= MAX_XML_DEPTH {
             return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
@@ -250,377 +331,483 @@ impl<'a> XmlProjector<'a> {
     }
 
     fn emit_element_inner(&mut self, elem_nid: NodeId) -> Result<(), EditError> {
-        let tape_idx = self.next_idx();
-        let tag_name = element_tag_name(self.tree, elem_nid).ok_or(EditError::InvalidTarget)?;
+        let elem_tape_idx = self.next_idx();
+        let tag_nid = XmlElement::tag_node(self.tree, elem_nid).ok_or(EditError::InvalidTarget)?;
+        let tag_name_tok =
+            element_open_name_token(self.tree, elem_nid).ok_or(EditError::InvalidTarget)?;
+        let tag_name = self.tree.token_bytes(tag_name_tok);
+        let elem_lo = self
+            .tree
+            .first_token(elem_nid)
+            .and_then(|t| self.tree.token(t))
+            .map_or(0, |t| u64::from(t.span.offset()));
 
-        // Collect attributes, push namespace scope, and record XmlAttr/Namespace facts.
-        let attr_nids = element_attrs(self.tree, elem_nid);
-        let mut attr_pairs: Vec<(&[u8], Vec<u8>)> = Vec::with_capacity(attr_nids.len());
-        for &anid in &attr_nids {
-            let an = attr_name_bytes(self.tree, anid).ok_or(EditError::InvalidTarget)?;
-            let raw_v = attr_raw_value_bytes(self.tree, anid).ok_or(EditError::InvalidTarget)?;
-            attr_pairs.push((an, decode_xml_attr(raw_v)?));
-        }
-        let attr_refs: Vec<(&[u8], &[u8])> =
-            attr_pairs.iter().map(|(n, v)| (*n, v.as_slice())).collect();
-        self.ns.push_and_validate_tag(tag_name, &attr_refs)?;
+        // Open `NodeKind::Element` and emit its tag QName as `String(Key)`.
+        self.prov
+            .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
+        let open = self
+            .sink
+            .on_open(self.regs, elem_lo, NodeKind::Element, NodeRole::Value);
+        self.check_act(open)?;
+        self.emit_token_key(tag_name_tok)?;
 
-        let mut ns_bindings = Vec::new();
-        for (&anid, (an, decoded)) in attr_nids.iter().zip(attr_pairs.iter()) {
-            if let Some(decl_pfx) = NamespaceTable::xmlns_prefix(an) {
-                let pfx_id = self.facts.namespaces_mut().intern_prefix(decl_pfx);
-                let uri_id = self.facts.namespaces_mut().intern_uri(decoded);
-                ns_bindings.push(NsBinding {
-                    prefix: pfx_id,
-                    uri: uri_id,
-                });
-                continue;
-            }
-            let (a_pfx, _) = NamespaceTable::split_qname(an);
-            let (prefix_id, ns_id) = if a_pfx.is_empty() {
-                (PrefixId::NONE, NamespaceId::EMPTY)
-            } else {
-                let p_id = self.facts.namespaces_mut().intern_prefix(a_pfx);
-                let u_id = self
-                    .ns
-                    .resolve_prefix(a_pfx)
-                    .map_or(NamespaceId::EMPTY, |u| {
-                        self.facts.namespaces_mut().intern_uri(u)
-                    });
-                (p_id, u_id)
-            };
-            let name_tok = self
-                .tree
-                .first_token(anid)
-                .ok_or(EditError::InvalidTarget)?;
-            let val_tok = attr_value_token(self.tree, anid).ok_or(EditError::InvalidTarget)?;
-            let raw_v = attr_raw_value_bytes(self.tree, anid).ok_or(EditError::InvalidTarget)?;
-            let name_span = self
-                .span_for_token_slice(name_tok, 0, an.len())
-                .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))?;
-            let val_span = if decoded.as_slice() == raw_v {
-                self.span_for_token_slice(val_tok, 1, raw_v.len())
-            } else {
-                self.facts.push_arena(decoded)
-            }
-            .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))?;
-            self.facts.push(
-                tape_idx,
-                FactKind::XmlAttr(XmlAttr {
-                    name: name_span,
-                    value: val_span,
-                    prefix: prefix_id,
-                    ns: ns_id,
-                    has_value: true,
-                }),
-            );
-        }
-
-        // Record comments on open/empty/close tags and direct PI/CDATA facts.
-        for &c in self.tree.children_of(elem_nid) {
-            let Some(cnid) = c.as_node() else { continue };
-            match self.tree.node(cnid).map(|n| n.syntax_kind()) {
-                Some(
-                    SyntaxKind::XML_OPEN_TAG
-                    | SyntaxKind::XML_EMPTY_TAG
-                    | SyntaxKind::XML_CLOSE_TAG,
-                ) => {
-                    for &tc in self.tree.children_of(cnid) {
-                        if let Some(tid) = tc.as_token() {
-                            self.record_token_comments(tid, tape_idx);
-                        }
-                    }
-                }
-                Some(SyntaxKind::XML_PI) => self.record_pi_node(cnid, tape_idx),
-                Some(SyntaxKind::XML_CDATA) => {
-                    if let Some(tid) = self.tree.first_token(cnid) {
-                        self.record_token_comments(tid, tape_idx);
-                        let raw_len = self.tree.token_bytes(tid).len();
-                        if raw_len >= 12
-                            && let Some(span) = self.span_for_token_slice(tid, 9, raw_len - 12)
-                        {
-                            self.facts.push(tape_idx, FactKind::XmlCdata(span));
-                        }
-                    }
-                }
-                Some(SyntaxKind::XML_TEXT) => {
-                    if let Some(tid) = self.tree.first_token(cnid) {
-                        self.record_token_comments(tid, tape_idx);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let has_child_elems = XmlElement::child_elements(self.tree, elem_nid)
-            .next()
-            .is_some();
-        let emit_res = if has_child_elems {
-            self.emit_element_object(elem_nid)
-        } else {
-            self.emit_element_scalar(elem_nid)
-        };
-        let end_idx = self.next_idx();
-        self.ns.pop();
-        if !ns_bindings.is_empty() {
-            self.pending_scopes.push((tape_idx, end_idx, ns_bindings));
-        }
-        emit_res
-    }
-
-    fn emit_element_scalar(&mut self, elem_nid: NodeId) -> Result<(), EditError> {
-        let mut text_nodes: Vec<(NodeId, SyntaxKind)> = Vec::new();
-        for &c in self.tree.children_of(elem_nid) {
-            if let Some(nid) = c.as_node()
-                && let Some(kind) = self.tree.node(nid).map(|n| n.syntax_kind())
-                && matches!(kind, SyntaxKind::XML_TEXT | SyntaxKind::XML_CDATA)
+        // Collect attributes with zero-copy `Cow` decoding and validate W3C Namespaces 1.0.
+        let mut attr_items: Vec<ProjectedAttr<'a>> = Vec::new();
+        for &c in self.tree.children_of(tag_nid) {
+            if let Some(anid) = c.as_node()
+                && self
+                    .tree
+                    .node(anid)
+                    .is_some_and(|n| n.syntax_kind() == SyntaxKind::XML_ATTR)
             {
-                text_nodes.push((nid, kind));
+                let an = attr_name_bytes(self.tree, anid).ok_or(EditError::InvalidTarget)?;
+                let raw_v =
+                    attr_raw_value_bytes(self.tree, anid).ok_or(EditError::InvalidTarget)?;
+                attr_items.push((anid, an, decode_xml_attr(raw_v)?));
             }
         }
+        let mut ns_bindings = Vec::new();
+        if attr_items.is_empty() {
+            self.ns.push_and_validate_tag_parsed(tag_name, &[])?;
+        } else {
+            let attr_refs: Vec<(&[u8], &[u8])> = attr_items
+                .iter()
+                .map(|(_, n, v)| (*n, v.as_ref()))
+                .collect();
+            self.ns.push_and_validate_tag_parsed(tag_name, &attr_refs)?;
 
-        if text_nodes.is_empty() {
-            let off = self
-                .tree
-                .first_token(elem_nid)
-                .and_then(|t| self.tree.token(t))
-                .map_or(0, |t| u64::from(t.span.offset()));
-            self.prov
-                .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-            let res = self
-                .sink
-                .on_scalar(self.regs, off, 0, NodeKind::Null, NodeRole::Value, 0);
-            return self.check_act(res);
-        }
+            for (anid, an, decoded) in &attr_items {
+                if an.starts_with(b"xmlns")
+                    && let Some(decl_pfx) = NamespaceTable::xmlns_prefix(an)
+                {
+                    let pfx_id = self.facts.namespaces_mut().intern_prefix(decl_pfx);
+                    let uri_id = self.facts.namespaces_mut().intern_uri(decoded.as_ref());
+                    ns_bindings.push(NsBinding {
+                        prefix: pfx_id,
+                        uri: uri_id,
+                    });
+                    continue;
+                }
+                let (prefix_id, ns_id) = if an.contains(&b':') {
+                    let (a_pfx, _) = NamespaceTable::split_qname(an);
+                    let p_id = self.facts.namespaces_mut().intern_prefix(a_pfx);
+                    let u_id = self
+                        .ns
+                        .resolve_prefix(a_pfx)
+                        .map_or(NamespaceId::EMPTY, |u| {
+                            self.facts.namespaces_mut().intern_uri(u)
+                        });
+                    (p_id, u_id)
+                } else {
+                    (PrefixId::NONE, NamespaceId::EMPTY)
+                };
+                let name_tok = self
+                    .tree
+                    .first_token(*anid)
+                    .ok_or(EditError::InvalidTarget)?;
+                let val_tok = attr_value_token(self.tree, *anid).ok_or(EditError::InvalidTarget)?;
+                let val_tok_rec = *self.tree.token(val_tok).ok_or(EditError::InvalidTarget)?;
+                let raw_v =
+                    attr_raw_value_bytes(self.tree, *anid).ok_or(EditError::InvalidTarget)?;
+                let name_span = self
+                    .span_for_token_slice(name_tok, 0, an.len())
+                    .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))?;
+                let val_span = if matches!(decoded, Cow::Borrowed(_)) {
+                    self.span_for_token_slice(val_tok, 1, raw_v.len())
+                } else {
+                    self.facts.push_arena(decoded.as_ref())
+                }
+                .ok_or(EditError::Limit(CstLimitError::NodeLimitExceeded))?;
+                self.facts.push(
+                    elem_tape_idx,
+                    FactKind::XmlAttr(XmlAttr {
+                        name: name_span,
+                        value: val_span,
+                        prefix: prefix_id,
+                        ns: ns_id,
+                        has_value: true,
+                    }),
+                );
 
-        // Fast zero-copy path for a single source-backed text node needing no decoding.
-        if text_nodes.len() == 1 && text_nodes[0].1 == SyntaxKind::XML_TEXT {
-            let tid = self
-                .tree
-                .first_token(text_nodes[0].0)
-                .ok_or(EditError::InvalidTarget)?;
-            let tok = *self.tree.token(tid).ok_or(EditError::InvalidTarget)?;
-            let raw = self.tree.token_bytes(tid);
-            if !tok.span.is_synth() && !raw.contains(&b'&') && !raw.contains(&b'\r') {
-                let fl = if raw.is_ascii() {
+                // Emit attribute pair `(String(Key), Attr(Value))` directly into the Markup tape.
+                self.emit_token_key(name_tok)?;
+                let val_bytes = decoded.as_ref();
+                let fl = if val_bytes.is_ascii() {
                     tape_flags::PURE_ASCII
                 } else {
                     0
                 };
                 self.prov
-                    .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-                let res = self.sink.on_scalar(
-                    self.regs,
-                    u64::from(tok.span.offset()),
-                    raw.len() as u32,
-                    NodeKind::String,
-                    NodeRole::Value,
-                    fl,
-                );
-                return self.check_act(res);
+                    .push(TapeProvenance::Direct(ChildId::node(*anid)?));
+                let res = if !val_tok_rec.span.is_synth() && matches!(decoded, Cow::Borrowed(_)) {
+                    self.sink.on_scalar(
+                        self.regs,
+                        u64::from(val_tok_rec.span.offset()) + 1,
+                        raw_v.len() as u32,
+                        NodeKind::Attr,
+                        NodeRole::Value,
+                        fl,
+                    )
+                } else {
+                    self.sink.on_scalar_bytes(
+                        self.regs,
+                        val_bytes,
+                        NodeKind::Attr,
+                        NodeRole::Value,
+                        fl,
+                    )
+                };
+                self.check_act(res)?;
             }
         }
 
-        let mut decoded = Vec::new();
-        for (nid, kind) in text_nodes {
-            let tid = self.tree.first_token(nid).ok_or(EditError::InvalidTarget)?;
-            let raw = self.tree.token_bytes(tid);
-            if kind == SyntaxKind::XML_CDATA {
-                let inner = raw
-                    .strip_prefix(b"<![CDATA[")
-                    .and_then(|s| s.strip_suffix(b"]]>"))
-                    .ok_or(EditError::SyntaxError)?;
-                decode_xml_cdata_into(inner, &mut decoded);
-            } else {
-                decode_xml_text_into(raw, &mut decoded)?;
-            }
-        }
-        let fl = if decoded.is_ascii() {
-            tape_flags::PURE_ASCII
-        } else {
-            0
-        };
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-        let res =
-            self.sink
-                .on_scalar_bytes(self.regs, &decoded, NodeKind::String, NodeRole::Value, fl);
-        self.check_act(res)
-    }
-
-    fn emit_element_object(&mut self, elem_nid: NodeId) -> Result<(), EditError> {
-        let lo = self
-            .tree
-            .first_token(elem_nid)
-            .and_then(|t| self.tree.token(t))
-            .map_or(0, |t| u64::from(t.span.offset()));
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-        let open = self
-            .sink
-            .on_open(self.regs, lo, NodeKind::Object, NodeRole::Value);
-        self.check_act(open)?;
-
-        // Group sibling elements by raw tag name (preserving order of first appearance) and
-        // merge contiguous mixed-content text/CDATA runs under `#text`.
-        enum EntryOrder {
-            ElementGroup(usize),
-            TextRuns,
-        }
-        let mut group_idx: BTreeMap<&[u8], usize> = BTreeMap::new();
-        let mut elem_groups: Vec<Vec<NodeId>> = Vec::new();
-        let mut text_runs: Vec<(NodeId, Vec<u8>)> = Vec::new();
-        let mut order: Vec<EntryOrder> = Vec::new();
-        let mut in_text_run = false;
-
-        for &c in self.tree.children_of(elem_nid) {
-            let Some(cnid) = c.as_node() else { continue };
-            match self.tree.node(cnid).map(|n| n.syntax_kind()) {
-                Some(SyntaxKind::XML_ELEMENT) => {
-                    in_text_run = false;
-                    let name = element_tag_name(self.tree, cnid).ok_or(EditError::InvalidTarget)?;
-                    if let Some(&pos) = group_idx.get(name) {
-                        elem_groups[pos].push(cnid);
-                    } else {
-                        let idx = elem_groups.len();
-                        group_idx.insert(name, idx);
-                        elem_groups.push(alloc::vec![cnid]);
-                        order.push(EntryOrder::ElementGroup(idx));
-                    }
-                }
-                Some(SyntaxKind::XML_TEXT) => {
-                    let tid = self
-                        .tree
-                        .first_token(cnid)
-                        .ok_or(EditError::InvalidTarget)?;
-                    let raw = self.tree.token_bytes(tid);
-                    if !in_text_run {
-                        if text_runs.is_empty() {
-                            order.push(EntryOrder::TextRuns);
-                        }
-                        text_runs.push((cnid, Vec::new()));
-                        in_text_run = true;
-                    }
-                    if let Some((_, run)) = text_runs.last_mut() {
-                        decode_xml_text_into(raw, run)?;
-                    }
-                }
-                Some(SyntaxKind::XML_CDATA) => {
-                    let tid = self
-                        .tree
-                        .first_token(cnid)
-                        .ok_or(EditError::InvalidTarget)?;
-                    let raw = self.tree.token_bytes(tid);
-                    let inner = raw
-                        .strip_prefix(b"<![CDATA[")
-                        .and_then(|s| s.strip_suffix(b"]]>"))
-                        .ok_or(EditError::SyntaxError)?;
-                    if !in_text_run {
-                        if text_runs.is_empty() {
-                            order.push(EntryOrder::TextRuns);
-                        }
-                        text_runs.push((cnid, Vec::new()));
-                        in_text_run = true;
-                    }
-                    if let Some((_, run)) = text_runs.last_mut() {
-                        decode_xml_cdata_into(inner, run);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        for entry in order {
-            match entry {
-                EntryOrder::ElementGroup(idx) => {
-                    let group = &elem_groups[idx];
-                    let first = group[0];
-                    let name_tok = element_open_name_token(self.tree, first)
-                        .ok_or(EditError::InvalidTarget)?;
-                    self.emit_token_key(name_tok)?;
-                    if group.len() == 1 {
-                        self.emit_element(first)?;
-                    } else {
-                        let arr_lo = self
+        // Emit interleaved body children in exact document order!
+        let emit_res: Result<(), EditError> = (|| {
+            for &c in self.tree.children_of(elem_nid) {
+                let Some(cnid) = c.as_node() else { continue };
+                match self.tree.node(cnid).map(|n| n.syntax_kind()) {
+                    Some(SyntaxKind::XML_OPEN_TAG) => {
+                        if let Some(gt) = self
                             .tree
-                            .first_token(first)
-                            .and_then(|t| self.tree.token(t))
-                            .map_or(lo, |t| u64::from(t.span.offset()));
-                        self.prov.push(TapeProvenance::XmlVirtualArray {
-                            parent: elem_nid,
-                            first_elem: first,
-                        });
-                        let a_open =
-                            self.sink
-                                .on_open(self.regs, arr_lo, NodeKind::Array, NodeRole::Value);
-                        self.check_act(a_open)?;
-                        for &member in group {
-                            self.emit_element(member)?;
-                        }
-                        let a_close_off = group
+                            .children_of(cnid)
                             .last()
-                            .and_then(|&last| self.tree.last_token(last))
-                            .and_then(|t| self.tree.token(t))
-                            .map_or(arr_lo, |t| t.span.end() as u64);
-                        let a_close = self.sink.on_close(self.regs, a_close_off, NodeKind::Array);
-                        self.check_act(a_close)?;
+                            .and_then(|t| t.as_token())
+                        {
+                            self.emit_trivia_comments(gt, true, elem_nid)?;
+                        }
                     }
-                }
-                EntryOrder::TextRuns => {
-                    self.emit_text_key(elem_nid)?;
-                    if text_runs.len() == 1 {
-                        let (tnid, ref bytes) = text_runs[0];
-                        let fl = if bytes.is_ascii() {
-                            tape_flags::PURE_ASCII
-                        } else {
-                            0
-                        };
-                        self.prov.push(TapeProvenance::Direct(ChildId::node(tnid)?));
-                        let res = self.sink.on_scalar_bytes(
-                            self.regs,
-                            bytes,
-                            NodeKind::String,
-                            NodeRole::Value,
-                            fl,
-                        );
-                        self.check_act(res)?;
-                    } else {
-                        self.prov
-                            .push(TapeProvenance::Direct(ChildId::node(elem_nid)?));
-                        let a_open =
-                            self.sink
-                                .on_open(self.regs, lo, NodeKind::Array, NodeRole::Value);
-                        self.check_act(a_open)?;
-                        for (tnid, bytes) in &text_runs {
-                            let fl = if bytes.is_ascii() {
+                    Some(SyntaxKind::XML_EMPTY_TAG) => {}
+                    Some(SyntaxKind::XML_CLOSE_TAG) => {
+                        if let Some(clt) = self.tree.first_token(cnid) {
+                            self.emit_trivia_comments(clt, false, elem_nid)?;
+                        }
+                    }
+                    Some(SyntaxKind::XML_ELEMENT) => {
+                        if let Some(ft) = self.tree.first_token(cnid) {
+                            self.emit_trivia_comments(ft, false, elem_nid)?;
+                        }
+                        self.emit_element(cnid)?;
+                        if let Some(lt) = self.tree.last_token(cnid) {
+                            self.emit_trivia_comments(lt, true, elem_nid)?;
+                        }
+                    }
+                    Some(SyntaxKind::XML_TEXT) => {
+                        let tid = self
+                            .tree
+                            .first_token(cnid)
+                            .ok_or(EditError::InvalidTarget)?;
+                        self.emit_trivia_comments(tid, false, elem_nid)?;
+                        let tok = *self.tree.token(tid).ok_or(EditError::InvalidTarget)?;
+                        let raw = self.tree.token_bytes(tid);
+                        self.prov.push(TapeProvenance::Direct(ChildId::node(cnid)?));
+                        let res = if !tok.span.is_synth()
+                            && !raw.contains(&b'&')
+                            && !raw.contains(&b'\r')
+                        {
+                            let fl = if raw.is_ascii() {
                                 tape_flags::PURE_ASCII
                             } else {
                                 0
                             };
-                            self.prov
-                                .push(TapeProvenance::Direct(ChildId::node(*tnid)?));
-                            let res = self.sink.on_scalar_bytes(
+                            self.sink.on_scalar(
                                 self.regs,
-                                bytes,
-                                NodeKind::String,
+                                u64::from(tok.span.offset()),
+                                raw.len() as u32,
+                                NodeKind::Text,
                                 NodeRole::Value,
                                 fl,
-                            );
-                            self.check_act(res)?;
-                        }
-                        let a_close = self.sink.on_close(self.regs, lo, NodeKind::Array);
-                        self.check_act(a_close)?;
+                            )
+                        } else {
+                            self.scratch.clear();
+                            decode_xml_text_into(raw, &mut self.scratch)?;
+                            let fl = if self.scratch.is_ascii() {
+                                tape_flags::PURE_ASCII
+                            } else {
+                                0
+                            };
+                            self.sink.on_scalar_bytes(
+                                self.regs,
+                                &self.scratch,
+                                NodeKind::Text,
+                                NodeRole::Value,
+                                fl,
+                            )
+                        };
+                        self.check_act(res)?;
+                        self.emit_trivia_comments(tid, true, elem_nid)?;
                     }
+                    Some(SyntaxKind::XML_CDATA) => {
+                        let tid = self
+                            .tree
+                            .first_token(cnid)
+                            .ok_or(EditError::InvalidTarget)?;
+                        self.emit_trivia_comments(tid, false, elem_nid)?;
+                        let raw = self.tree.token_bytes(tid);
+                        let inner = raw
+                            .strip_prefix(b"<![CDATA[")
+                            .and_then(|s| s.strip_suffix(b"]]>"))
+                            .ok_or(EditError::SyntaxError)?;
+                        let text_idx = self.next_idx();
+                        if raw.len() >= 12
+                            && let Some(span) = self.span_for_token_slice(tid, 9, raw.len() - 12)
+                        {
+                            self.facts.push(text_idx, FactKind::XmlCdata(span));
+                        }
+                        self.scratch.clear();
+                        decode_xml_cdata_into(inner, &mut self.scratch);
+                        let fl = if self.scratch.is_ascii() {
+                            tape_flags::PURE_ASCII
+                        } else {
+                            0
+                        };
+                        self.prov.push(TapeProvenance::Direct(ChildId::node(cnid)?));
+                        let res = self.sink.on_scalar_bytes(
+                            self.regs,
+                            &self.scratch,
+                            NodeKind::Text,
+                            NodeRole::Value,
+                            fl,
+                        );
+                        self.check_act(res)?;
+                        self.emit_trivia_comments(tid, true, elem_nid)?;
+                    }
+                    Some(SyntaxKind::XML_PI) => {
+                        let tid = self
+                            .tree
+                            .first_token(cnid)
+                            .ok_or(EditError::InvalidTarget)?;
+                        self.emit_trivia_comments(tid, false, elem_nid)?;
+                        let tok = *self.tree.token(tid).ok_or(EditError::InvalidTarget)?;
+                        let raw = self.tree.token_bytes(tid);
+                        let (target, data) = split_pi_token(raw).ok_or(EditError::SyntaxError)?;
+                        let t_rel = target.as_ptr() as usize - raw.as_ptr() as usize;
+                        let d_rel = data.as_ptr() as usize - raw.as_ptr() as usize;
+
+                        // Emit `(String(Key) = target, Pi(Value) = data)`.
+                        let t_fl = if target.is_ascii() {
+                            tape_flags::PURE_ASCII
+                        } else {
+                            0
+                        };
+                        self.prov.push(TapeProvenance::Direct(ChildId::node(cnid)?));
+                        let t_res = if tok.span.is_synth() {
+                            self.sink.on_scalar_bytes(
+                                self.regs,
+                                target,
+                                NodeKind::String,
+                                NodeRole::Key,
+                                t_fl,
+                            )
+                        } else {
+                            self.sink.on_scalar(
+                                self.regs,
+                                u64::from(tok.span.offset()) + t_rel as u64,
+                                target.len() as u32,
+                                NodeKind::String,
+                                NodeRole::Key,
+                                t_fl,
+                            )
+                        };
+                        self.check_act(t_res)?;
+
+                        let pi_idx = self.next_idx();
+                        self.record_pi_fact(cnid, pi_idx);
+                        let d_fl = if data.is_ascii() {
+                            tape_flags::PURE_ASCII
+                        } else {
+                            0
+                        };
+                        self.prov.push(TapeProvenance::Direct(ChildId::node(cnid)?));
+                        let d_res = if tok.span.is_synth() {
+                            self.sink.on_scalar_bytes(
+                                self.regs,
+                                data,
+                                NodeKind::Pi,
+                                NodeRole::Value,
+                                d_fl,
+                            )
+                        } else {
+                            self.sink.on_scalar(
+                                self.regs,
+                                u64::from(tok.span.offset()) + d_rel as u64,
+                                data.len() as u32,
+                                NodeKind::Pi,
+                                NodeRole::Value,
+                                d_fl,
+                            )
+                        };
+                        self.check_act(d_res)?;
+                        self.emit_trivia_comments(tid, true, elem_nid)?;
+                    }
+                    _ => {}
+                }
+            }
+            let close_off = self
+                .tree
+                .last_token(elem_nid)
+                .and_then(|t| self.tree.token(t))
+                .map_or(elem_lo, |t| t.span.end() as u64);
+            let close = self.sink.on_close(self.regs, close_off, NodeKind::Element);
+            self.check_act(close)
+        })();
+
+        let end_idx = self.next_idx();
+        self.ns.pop();
+        if !ns_bindings.is_empty() {
+            self.pending_scopes
+                .push((elem_tape_idx, end_idx, ns_bindings));
+        }
+        emit_res
+    }
+}
+
+/// On-demand XML-as-JSON view: serializes a document-order Markup [`TreeTape`] into strict
+/// RFC 8259 JSON bytes (`{ "<root>": ... }`), grouping repeated sibling elements into JSON arrays
+/// and mixed-content text runs under `"#text"` without modifying the canonical XML [`TreeTape`].
+pub fn xml_tape_to_json_bytes(tape: &TreeTape<'_>) -> Result<Vec<u8>, EditError> {
+    let nodes = tape.nodes();
+    let root = nodes.first().copied().ok_or(EditError::InvalidTarget)?;
+    if root.kind() != Some(NodeKind::Element) {
+        return Err(EditError::InvalidTarget);
+    }
+    let root_name = tape
+        .raw_bytes(*nodes.get(1).ok_or(EditError::InvalidTarget)?)
+        .ok_or(EditError::InvalidTarget)?;
+    let root_str = core::str::from_utf8(root_name).map_err(|_| EditError::SyntaxError)?;
+    let mut out = Vec::with_capacity(tape.src().len());
+    out.push(b'{');
+    format_quoted_string(root_str, QuoteStyle::Double, &mut out);
+    out.extend_from_slice(b": ");
+    emit_markup_elem_as_json(tape, 0, &mut out, 0)?;
+    out.push(b'}');
+    Ok(out)
+}
+
+fn emit_markup_elem_as_json(
+    tape: &TreeTape<'_>,
+    elem_idx: usize,
+    out: &mut Vec<u8>,
+    depth: usize,
+) -> Result<(), EditError> {
+    if depth >= MAX_XML_DEPTH {
+        return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+    }
+    let nodes = tape.nodes();
+    let elem = *nodes.get(elem_idx).ok_or(EditError::InvalidTarget)?;
+    let end = elem_idx + elem.n() as usize;
+
+    enum Entry<'a> {
+        Group(&'a [u8], Vec<usize>),
+        TextRuns,
+    }
+    let mut group_idx: BTreeMap<&[u8], usize> = BTreeMap::new();
+    let mut entries: Vec<Entry<'_>> = Vec::new();
+    let mut text_runs: Vec<Vec<u8>> = Vec::new();
+    let mut has_child_elem = false;
+    let mut in_text_run = false;
+
+    let mut cur = elem_idx + 2;
+    while cur < end {
+        let node = nodes[cur];
+        match node.kind() {
+            Some(NodeKind::String) if node.role() == Some(NodeRole::Key) => {
+                // Skip `(String(Key), Attr(Value))` and `(String(Key), Pi(Value))`.
+                cur += 2;
+            }
+            Some(NodeKind::Comment) => {
+                cur += 1;
+            }
+            Some(NodeKind::Element) => {
+                has_child_elem = true;
+                in_text_run = false;
+                let cname = tape
+                    .raw_bytes(*nodes.get(cur + 1).ok_or(EditError::InvalidTarget)?)
+                    .ok_or(EditError::InvalidTarget)?;
+                if let Some(&pos) = group_idx.get(cname) {
+                    if let Entry::Group(_, list) = &mut entries[pos] {
+                        list.push(cur);
+                    }
+                } else {
+                    let pos = entries.len();
+                    group_idx.insert(cname, pos);
+                    entries.push(Entry::Group(cname, vec![cur]));
+                }
+                cur += node.n() as usize;
+            }
+            Some(NodeKind::Text) => {
+                let raw = tape.raw_bytes(node).ok_or(EditError::InvalidTarget)?;
+                if !in_text_run {
+                    if text_runs.is_empty() {
+                        entries.push(Entry::TextRuns);
+                    }
+                    text_runs.push(Vec::new());
+                    in_text_run = true;
+                }
+                if let Some(run) = text_runs.last_mut() {
+                    run.extend_from_slice(raw);
+                }
+                cur += 1;
+            }
+            _ => cur += 1,
+        }
+    }
+
+    if !has_child_elem {
+        if text_runs.is_empty() {
+            out.extend_from_slice(b"null");
+        } else {
+            let s = core::str::from_utf8(&text_runs[0]).map_err(|_| EditError::SyntaxError)?;
+            format_quoted_string(s, QuoteStyle::Double, out);
+        }
+        return Ok(());
+    }
+
+    out.push(b'{');
+    let mut first = true;
+    for entry in entries {
+        if !first {
+            out.extend_from_slice(b", ");
+        }
+        first = false;
+        match entry {
+            Entry::Group(name, indices) => {
+                let s = core::str::from_utf8(name).map_err(|_| EditError::SyntaxError)?;
+                format_quoted_string(s, QuoteStyle::Double, out);
+                out.extend_from_slice(b": ");
+                if indices.len() == 1 {
+                    emit_markup_elem_as_json(tape, indices[0], out, depth + 1)?;
+                } else {
+                    out.push(b'[');
+                    for (i, &child_idx) in indices.iter().enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(b", ");
+                        }
+                        emit_markup_elem_as_json(tape, child_idx, out, depth + 1)?;
+                    }
+                    out.push(b']');
+                }
+            }
+            Entry::TextRuns => {
+                format_quoted_string("#text", QuoteStyle::Double, out);
+                out.extend_from_slice(b": ");
+                if text_runs.len() == 1 {
+                    let s =
+                        core::str::from_utf8(&text_runs[0]).map_err(|_| EditError::SyntaxError)?;
+                    format_quoted_string(s, QuoteStyle::Double, out);
+                } else {
+                    out.push(b'[');
+                    for (i, run) in text_runs.iter().enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(b", ");
+                        }
+                        let s = core::str::from_utf8(run).map_err(|_| EditError::SyntaxError)?;
+                        format_quoted_string(s, QuoteStyle::Double, out);
+                    }
+                    out.push(b']');
                 }
             }
         }
-
-        let close_off = self
-            .tree
-            .last_token(elem_nid)
-            .and_then(|t| self.tree.token(t))
-            .map_or(lo, |t| t.span.end() as u64);
-        let close = self.sink.on_close(self.regs, close_off, NodeKind::Object);
-        self.check_act(close)
     }
+    out.push(b'}');
+    Ok(())
 }

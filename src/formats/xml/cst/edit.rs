@@ -19,9 +19,9 @@ use super::facts::{
     set_xml_pi_fact,
 };
 use super::format::{
-    compact_element_flow, convert_xml_to_json, has_text_or_cdata, reflow_element_block,
-    strip_element_interior_tag_ws,
+    compact_element_flow, has_text_or_cdata, reflow_element_block, strip_element_interior_tag_ws,
 };
+use super::layout::{XmlAttrList, XmlElement};
 use super::ns::{
     EffectiveNsScope, compute_ns_fixup_decls, effective_scope_at, expand_element_in_tree,
     expand_element_with_parent_scope, extract_element_attrs, snapshot_subtree_ns_needs,
@@ -43,14 +43,14 @@ use crate::model::cst::helpers::{
     apply_hoisted_comment, clone_subtree, compute_hoisted_comment, detect_newline_with_ancestors,
     push_indent_trivia, resolve_position_in_slots, validate_permutation,
 };
-use crate::model::cst::layout::{EditError, XmlAttrList, XmlElement};
+use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, IndexKeyKind, NodeId, TriviaKind};
 use crate::model::cst::trivia::{
     CommentPolicy, classify_item_leading, is_multiline_interior, leading_indent_bytes,
 };
-use crate::model::cst::{CstLimitError, FormatId, SyntaxKind, TokenKind};
-use crate::model::facts::{FactMask, NamespaceTable, TreeFacts};
+use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
+use crate::model::facts::{NamespaceTable, TreeFacts};
 
 impl CstEditDriver for XmlCstAdapter {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> {
@@ -58,8 +58,7 @@ impl CstEditDriver for XmlCstAdapter {
     }
 
     fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError> {
-        let src = SourceBuf::from_utf8(bytes.to_vec()).map_err(|_| EditError::InvalidResult)?;
-        parse_xml_cst(src).map_err(|_| EditError::InvalidResult)?;
+        core::str::from_utf8(bytes).map_err(|_| EditError::InvalidResult)?;
         Ok(())
     }
 
@@ -149,32 +148,6 @@ impl CstEditDriver for XmlCstAdapter {
                 sibs.get(i).map(|&(_, nid)| nid).ok_or(EditError::NotFound)
             }
             _ => Err(EditError::NotFound),
-        }
-    }
-
-    fn resolve_provenance_mut(
-        &self,
-        tree: &mut CstTree,
-        prov: TapeProvenance,
-        _allow_unshare: bool,
-        _unshared: &mut Vec<crate::model::cst::driver::UnshareEvent>,
-    ) -> Result<ChildId, EditError> {
-        match prov {
-            TapeProvenance::Direct(cid) => {
-                if !tree.is_child_reachable_from_root(cid) {
-                    return Err(EditError::NotFound);
-                }
-                Ok(cid)
-            }
-            TapeProvenance::XmlVirtualArray { parent, first_elem } => {
-                if !tree.is_node_reachable_from_root(parent)
-                    || !tree.is_node_reachable_from_root(first_elem)
-                {
-                    return Err(EditError::NotFound);
-                }
-                Ok(ChildId::node(first_elem)?)
-            }
-            _ => Err(EditError::InvalidTarget),
         }
     }
 
@@ -557,17 +530,6 @@ impl CstEditDriver for XmlCstAdapter {
             return Ok(());
         };
         self.flow_to_block(tree, ChildId::node(re)?, indent, tab)
-    }
-
-    fn convert_to(
-        &self,
-        tree: &CstTree,
-        target_format: FormatId,
-    ) -> Result<(Vec<u8>, FactMask), EditError> {
-        match target_format {
-            FormatId::Json => convert_xml_to_json(tree),
-            _ => Err(EditError::InvalidTarget),
-        }
     }
 }
 

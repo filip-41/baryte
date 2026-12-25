@@ -5,8 +5,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::variant::DenseUnionData;
 use super::{
     BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, StringView, TrackedBuf,
+    ValidityBitmap,
 };
 
 /// Maximum byte length of a single packed buffer created by [`VectorBatch::compact_dead_buffers`],
@@ -16,8 +18,8 @@ const MAX_PACK_BUF_BYTES: usize = 1 << 30;
 /// Owned `'static` [`VectorBatch`] suitable for cross-thread pipelines and streaming sources.
 pub type OwnedBatch = VectorBatch<'static>;
 
-/// A 2,048-row-scale columnar batch carrying typed columns, shared backing buffers, and an
-/// optional selection vector.
+/// A 2,048-row-scale columnar batch carrying typed columns, shared backing buffers, an optional
+/// selection vector, and an elidable per-row `outlier_mask`.
 #[derive(Debug, Clone)]
 pub struct VectorBatch<'src> {
     /// Typed column vectors in schema order.
@@ -30,6 +32,9 @@ pub struct VectorBatch<'src> {
     pub raw_len: usize,
     /// Monotonic batch sequence number for deterministic order preservation.
     pub batch_seq: u64,
+    /// Elidable per-row outlier bitset (`1` = outlier row requiring VM fallback, `None` = 0 B
+    /// overhead when all rows conform to the columnar fast path).
+    pub outlier_mask: Option<ValidityBitmap>,
 }
 
 const _: () = {
@@ -65,50 +70,100 @@ fn count_live_view_bytes(col: &ColumnVector, sel: Option<&[u32]>, raw_len: usize
             live
         }
         ColumnData::Dictionary { values, .. } => count_live_view_bytes(values, None, values.len()),
+        ColumnData::Variant(d) => d
+            .children
+            .iter()
+            .map(|c| count_live_view_bytes(c, None, c.len()))
+            .fold(0usize, usize::saturating_add),
         _ => 0,
     }
 }
 
-fn flush_pack_buf<'src>(
-    cur_buf: &mut Vec<u8>,
-    new_bufs: &mut Vec<BufferBacking<'src>>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-    remaining_reserved: &mut usize,
-) {
-    if cur_buf.is_empty() {
-        return;
-    }
-    let flushed = core::mem::take(cur_buf);
-    if let Some(acct) = budget {
-        let len = flushed.len();
-        *remaining_reserved = remaining_reserved.saturating_sub(len);
-        new_bufs.push(BufferBacking::from_tracked(Arc::new(
-            TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
-        )));
-    } else {
-        new_bufs.push(BufferBacking::from_vec(flushed));
-    }
+struct PackCtx<'a, 'src> {
+    old_bufs: &'a [BufferBacking<'src>],
+    new_bufs: Vec<BufferBacking<'src>>,
+    cur_buf: Vec<u8>,
+    budget: Option<&'a Arc<dyn BudgetAccount>>,
+    remaining_reserved: usize,
 }
 
-fn pack_one_view<'src>(
-    sv: StringView,
-    old_bufs: &[BufferBacking<'_>],
-    new_bufs: &mut Vec<BufferBacking<'src>>,
-    cur_buf: &mut Vec<u8>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-    remaining_reserved: &mut usize,
-) -> StringView {
-    if sv.is_inline() {
-        return sv;
+impl<'src> PackCtx<'_, 'src> {
+    fn flush(&mut self) {
+        if self.cur_buf.is_empty() {
+            return;
+        }
+        let flushed = core::mem::take(&mut self.cur_buf);
+        if let Some(acct) = self.budget {
+            let len = flushed.len();
+            self.remaining_reserved = self.remaining_reserved.saturating_sub(len);
+            self.new_bufs.push(BufferBacking::from_tracked(Arc::new(
+                TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
+            )));
+        } else {
+            self.new_bufs.push(BufferBacking::from_vec(flushed));
+        }
     }
-    let bytes = sv.as_bytes(old_bufs);
-    if !cur_buf.is_empty() && cur_buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES {
-        flush_pack_buf(cur_buf, new_bufs, budget, remaining_reserved);
+
+    fn pack_one(&mut self, sv: StringView) -> StringView {
+        if sv.is_inline() {
+            return sv;
+        }
+        let bytes = sv.as_bytes(self.old_bufs);
+        if !self.cur_buf.is_empty()
+            && self.cur_buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES
+        {
+            self.flush();
+        }
+        let buf_idx =
+            u32::try_from(self.new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
+        let offset =
+            u32::try_from(self.cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
+        self.cur_buf.extend_from_slice(bytes);
+        sv.with_loc(buf_idx, offset)
     }
-    let buf_idx = u32::try_from(new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
-    let offset = u32::try_from(cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
-    cur_buf.extend_from_slice(bytes);
-    sv.with_loc(buf_idx, offset)
+
+    fn rewrite_column(&mut self, col: &mut ColumnVector, sel: Option<&[u32]>, raw_len: usize) {
+        let state = col.state().clone();
+        match &mut col.data {
+            ColumnData::StringView(views) => {
+                if let Some(indices) = sel {
+                    let mut active = vec![false; views.len()];
+                    for &r in indices {
+                        if let Some(slot) = active.get_mut(r as usize) {
+                            *slot = true;
+                        }
+                    }
+                    for (idx, sv) in views.iter_mut().enumerate() {
+                        *sv = if active[idx] && state.is_valid(idx) {
+                            self.pack_one(*sv)
+                        } else {
+                            StringView::EMPTY
+                        };
+                    }
+                } else {
+                    for (idx, sv) in views.iter_mut().enumerate() {
+                        *sv = if idx < raw_len && state.is_valid(idx) {
+                            self.pack_one(*sv)
+                        } else {
+                            StringView::EMPTY
+                        };
+                    }
+                }
+            }
+            ColumnData::Dictionary { values, .. } => {
+                let vlen = values.len();
+                self.rewrite_column(values, None, vlen);
+            }
+            ColumnData::Variant(d) => {
+                let d: &mut DenseUnionData = d;
+                for child in &mut d.children {
+                    let clen = child.len();
+                    self.rewrite_column(child, None, clen);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn clear_non_inline_views(col: &mut ColumnVector) {
@@ -120,79 +175,11 @@ fn clear_non_inline_views(col: &mut ColumnVector) {
                 }
             }
         }
-        ColumnData::Dictionary { values, .. } => {
-            clear_non_inline_views(values);
-        }
-        _ => {}
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn rewrite_column_views<'src>(
-    col: &mut ColumnVector,
-    sel: Option<&[u32]>,
-    raw_len: usize,
-    old_bufs: &[BufferBacking<'_>],
-    new_bufs: &mut Vec<BufferBacking<'src>>,
-    cur_buf: &mut Vec<u8>,
-    budget: Option<&Arc<dyn BudgetAccount>>,
-    remaining_reserved: &mut usize,
-) {
-    let validity = col.validity.as_ref();
-    match &mut col.data {
-        ColumnData::StringView(views) => {
-            if let Some(indices) = sel {
-                let mut active = vec![false; views.len()];
-                for &r in indices {
-                    if let Some(slot) = active.get_mut(r as usize) {
-                        *slot = true;
-                    }
-                }
-                for (idx, sv) in views.iter_mut().enumerate() {
-                    let valid = validity.is_none_or(|bm| bm.is_valid(idx));
-                    if active[idx] && valid {
-                        *sv = pack_one_view(
-                            *sv,
-                            old_bufs,
-                            new_bufs,
-                            cur_buf,
-                            budget,
-                            remaining_reserved,
-                        );
-                    } else {
-                        *sv = StringView::EMPTY;
-                    }
-                }
-            } else {
-                for (idx, sv) in views.iter_mut().enumerate() {
-                    let valid = idx < raw_len && validity.is_none_or(|bm| bm.is_valid(idx));
-                    if valid {
-                        *sv = pack_one_view(
-                            *sv,
-                            old_bufs,
-                            new_bufs,
-                            cur_buf,
-                            budget,
-                            remaining_reserved,
-                        );
-                    } else {
-                        *sv = StringView::EMPTY;
-                    }
-                }
+        ColumnData::Dictionary { values, .. } => clear_non_inline_views(values),
+        ColumnData::Variant(d) => {
+            for c in &mut d.children {
+                clear_non_inline_views(c);
             }
-        }
-        ColumnData::Dictionary { values, .. } => {
-            let vlen = values.len();
-            rewrite_column_views(
-                values,
-                None,
-                vlen,
-                old_bufs,
-                new_bufs,
-                cur_buf,
-                budget,
-                remaining_reserved,
-            );
         }
         _ => {}
     }
@@ -213,11 +200,12 @@ impl<'src> VectorBatch<'src> {
             sel: None,
             raw_len: 0,
             batch_seq: 0,
+            outlier_mask: None,
         }
     }
 
-    /// Resets row data, selection vector, and backing buffers while preserving allocated `Vec`
-    /// capacities for zero-allocation worker-local batch reuse.
+    /// Resets row data, selection vector, outlier mask, and backing buffers while preserving
+    /// allocated `Vec` capacities for zero-allocation worker-local batch reuse.
     pub fn clear_for_reuse(&mut self) {
         for col in &mut self.columns {
             col.clear_for_reuse();
@@ -225,6 +213,39 @@ impl<'src> VectorBatch<'src> {
         self.buffers.clear();
         self.sel = None;
         self.raw_len = 0;
+        self.outlier_mask = None;
+    }
+
+    /// Returns `true` if any row in this batch is marked as an outlier (`outlier_mask` allocated
+    /// and contains at least one set bit).
+    #[inline]
+    #[must_use]
+    pub fn has_outliers(&self) -> bool {
+        self.outlier_mask
+            .as_ref()
+            .is_some_and(|bm| bm.count_valid() > 0)
+    }
+
+    /// Returns `true` if physical row `row` is marked as an outlier.
+    #[inline]
+    #[must_use]
+    pub fn is_outlier(&self, row: usize) -> bool {
+        self.outlier_mask
+            .as_ref()
+            .is_some_and(|bm| row < bm.len() && bm.is_valid(row))
+    }
+
+    /// Marks physical row `row` as an outlier, lazily allocating `outlier_mask` on first call.
+    #[inline]
+    pub fn mark_outlier(&mut self, row: usize) {
+        let target_len = self.raw_len.max(row + 1);
+        let bm = self
+            .outlier_mask
+            .get_or_insert_with(|| ValidityBitmap::all_null(target_len));
+        while bm.len() < target_len {
+            bm.push(false);
+        }
+        bm.set_valid(row);
     }
 
     /// Returns the number of active rows (`sel.len()` if a selection vector is active, else
@@ -265,6 +286,10 @@ impl<'src> VectorBatch<'src> {
         if let Some(sel) = self.sel.take() {
             for col in &mut self.columns {
                 col.compact_by_sel(&sel);
+            }
+            if let Some(bm) = &self.outlier_mask {
+                let c = bm.compact_by_sel(&sel);
+                self.outlier_mask = (c.count_valid() > 0).then_some(c);
             }
             self.raw_len = sel.len();
         }
@@ -344,33 +369,24 @@ impl<'src> VectorBatch<'src> {
             remaining_reserved = live_bytes;
         }
 
-        let mut new_bufs: Vec<BufferBacking<'src>> = Vec::new();
-        let mut cur_buf = Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES));
+        let mut ctx = PackCtx {
+            old_bufs: &self.buffers,
+            new_bufs: Vec::new(),
+            cur_buf: Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES)),
+            budget: eff_budget,
+            remaining_reserved,
+        };
         let raw_len = self.raw_len;
         for col in &mut self.columns {
-            rewrite_column_views(
-                col,
-                sel_slice,
-                raw_len,
-                &self.buffers,
-                &mut new_bufs,
-                &mut cur_buf,
-                eff_budget,
-                &mut remaining_reserved,
-            );
+            ctx.rewrite_column(col, sel_slice, raw_len);
         }
-        flush_pack_buf(
-            &mut cur_buf,
-            &mut new_bufs,
-            eff_budget,
-            &mut remaining_reserved,
-        );
+        ctx.flush();
         if let Some(acct) = eff_budget
-            && remaining_reserved > 0
+            && ctx.remaining_reserved > 0
         {
-            acct.release(remaining_reserved);
+            acct.release(ctx.remaining_reserved);
         }
-        self.buffers = new_bufs;
+        self.buffers = ctx.new_bufs;
         true
     }
 
@@ -406,6 +422,7 @@ impl<'src> VectorBatch<'src> {
             sel: self.sel,
             raw_len: self.raw_len,
             batch_seq: self.batch_seq,
+            outlier_mask: self.outlier_mask,
         })
     }
 
@@ -424,6 +441,7 @@ impl<'src> VectorBatch<'src> {
             sel: self.sel,
             raw_len: self.raw_len,
             batch_seq: self.batch_seq,
+            outlier_mask: self.outlier_mask,
         }
     }
 }
@@ -453,7 +471,7 @@ mod tests {
         }
         let mut bm = ValidityBitmap::all_valid(8);
         bm.set_null(5);
-        batch.columns[0].validity = Some(bm);
+        batch.columns[0].set_arrow_validity(Some(bm));
         batch.raw_len = 8;
         assert_eq!(batch.len(), 8);
 
@@ -470,7 +488,7 @@ mod tests {
         assert_eq!(batch.raw_len(), 1);
         assert_eq!(batch.len(), 1);
         // Null row 5 was dropped, so column 0 recovers the all-valid fast path.
-        assert!(batch.columns[0].validity.is_none());
+        assert!(batch.columns[0].is_fast_all_valid());
         assert_eq!(
             batch.columns[0].slice_row_scalar(0, &batch.buffers),
             ScalarValue::Int64(30)

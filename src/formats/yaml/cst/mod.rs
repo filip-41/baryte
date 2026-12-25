@@ -15,7 +15,7 @@ mod scalar;
 use alloc::vec::Vec;
 
 use crate::model::cst::driver::CstEditDriver;
-use crate::model::cst::layout::{EditError, IndentedBlock};
+use crate::model::cst::layout::{BlockIndentInfo, EditError, IndentedBlock};
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{
     ChildId, CstToken, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
@@ -148,6 +148,13 @@ impl YamlCstAdapter {
         }
         2
     }
+}
+
+/// Packs YAML block indent `indent_col` and `seq_indent_offset` into a `CstNode::meta` value.
+#[inline]
+#[must_use]
+pub(crate) const fn pack_yaml_meta(indent_col: u16, seq_indent_offset: u16) -> u32 {
+    BlockIndentInfo::pack(indent_col, seq_indent_offset)
 }
 
 #[inline]

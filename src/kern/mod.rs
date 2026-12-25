@@ -4,6 +4,7 @@
 pub(crate) mod csv;
 #[cfg_attr(not(feature = "fmt-json"), allow(dead_code))]
 pub(crate) mod json;
+pub mod utf8;
 
 #[cfg(feature = "fmt-json")]
 pub(crate) use json::memchr_delim_with_tier;

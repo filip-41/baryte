@@ -15,8 +15,9 @@ mod phase2b;
 
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
+use core::ops::Range;
 
-use crate::formats::json::common::ParseOptions;
+use crate::formats::json::common::{ParseOptions, is_ws};
 use crate::formats::json::parser::{build_with_tier, validate_with_tier};
 use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor};
@@ -531,6 +532,168 @@ pub fn build_parallel_with_tier_and_chunk<'src>(
     .map(|opt| opt.unwrap())
 }
 
+/// Splits a top-level JSON array (`[elem_0, elem_1, ...]`) into contiguous element-aligned byte
+/// ranges of approximately `target_chunk_bytes` each using SIMD structural masks.
+///
+/// Each returned `Range<usize>` covers one or more complete top-level elements separated by `,`
+/// (with no leading `[` or `,` and no trailing `,` or `]`), allowing `DemandSink` or
+/// `ColumnarProjectSink` workers to process multi-GB root JSON arrays in parallel.
+///
+/// Returns:
+/// - `Some(vec![])` for a valid empty root array (`[]`, optional BOM/whitespace).
+/// - `Some(ranges)` for a non-empty root array with matched closing `]` and no trailing tokens.
+/// - `None` if `src` is not a root JSON array, is unclosed, has mismatched root brackets, has a
+///   leading/double/trailing comma at depth 1, or has trailing non-whitespace bytes after `]`.
+#[must_use]
+pub fn split_root_array_ranges(src: &[u8], target_chunk_bytes: usize) -> Option<Vec<Range<usize>>> {
+    let doc_start = if src.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        3
+    } else {
+        0
+    };
+    let mut pos = doc_start;
+    while pos < src.len() && is_ws(src[pos]) {
+        pos += 1;
+    }
+    if pos >= src.len() || src[pos] != b'[' {
+        return None;
+    }
+    pos += 1;
+    while pos < src.len() && is_ws(src[pos]) {
+        pos += 1;
+    }
+    if pos >= src.len() {
+        return None;
+    }
+    if src[pos] == b']' {
+        if src[pos + 1..].iter().all(|&b| is_ws(b)) {
+            return Some(Vec::new());
+        }
+        return None;
+    }
+
+    const WIN_BLOCKS: usize = 64;
+    const WIN_BYTES: usize = WIN_BLOCKS * 64;
+
+    let tier = detect_tier().clamp_supported();
+    let eff_target = target_chunk_bytes.max(1);
+    let mut masks = [const { MaybeUninit::<BlockMasks>::uninit() }; WIN_BLOCKS];
+    let mut bs_ctrl = [0u64; 1];
+
+    let mut ranges = Vec::new();
+    let mut depth = 1usize;
+    let mut chunk_start = pos;
+    let mut need_chunk_start = true;
+    let mut expect_elem = true;
+    let mut win_start = pos;
+    let mut esc_in = 0u64;
+    let mut win_in_str = false;
+
+    while win_start < src.len() {
+        let win_end = (win_start + WIN_BYTES).min(src.len());
+        let win_len = win_end - win_start;
+        let n_blk = win_len.div_ceil(64);
+        bs_ctrl[0] = 0;
+
+        let sum = scan_parallel_chunk_with_tier::<false>(
+            tier,
+            src,
+            win_start,
+            win_end,
+            doc_start,
+            win_end == src.len(),
+            esc_in,
+            &mut masks[..n_blk],
+            &mut bs_ctrl,
+        );
+
+        for (b_idx, slot) in masks[..n_blk].iter().enumerate() {
+            // SAFETY: `scan_parallel_chunk_with_tier` initialized `masks[..n_blk]`.
+            let bm = unsafe { slot.assume_init() };
+            let blk_abs = win_start + (b_idx << 6);
+            let mut tok = if win_in_str { bm.tok1 } else { bm.tok0 };
+
+            while tok != 0 {
+                let bit = tok.trailing_zeros() as usize;
+                tok &= tok - 1;
+                let p = blk_abs + bit;
+                if p >= win_end {
+                    break;
+                }
+                let ch = src[p];
+                match ch {
+                    b'{' | b'[' => {
+                        if depth == 1 && expect_elem {
+                            expect_elem = false;
+                            if need_chunk_start {
+                                chunk_start = p;
+                                need_chunk_start = false;
+                            }
+                        }
+                        depth += 1;
+                    }
+                    b'}' | b']' => {
+                        if depth == 1 {
+                            if ch != b']' || expect_elem {
+                                return None;
+                            }
+                            let mut end = p;
+                            while end > chunk_start && is_ws(src[end - 1]) {
+                                end -= 1;
+                            }
+                            if end > chunk_start {
+                                ranges.push(chunk_start..end);
+                            }
+                            if src[p + 1..].iter().all(|&b| is_ws(b)) {
+                                return Some(ranges);
+                            }
+                            return None;
+                        }
+                        depth -= 1;
+                    }
+                    b',' if depth == 1 => {
+                        if expect_elem {
+                            return None;
+                        }
+                        let mut end = p;
+                        while end > chunk_start && is_ws(src[end - 1]) {
+                            end -= 1;
+                        }
+                        if end == chunk_start {
+                            return None;
+                        }
+                        if p - chunk_start >= eff_target {
+                            ranges.push(chunk_start..end);
+                            need_chunk_start = true;
+                        }
+                        expect_elem = true;
+                    }
+                    _ => {
+                        if depth == 1 && expect_elem {
+                            expect_elem = false;
+                            if need_chunk_start {
+                                chunk_start = p;
+                                need_chunk_start = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        win_in_str ^= (sum.flags & SUM_QUOTE_PARITY_0) != 0;
+        let rs = sum.r_suffix as usize;
+        esc_in = if rs == win_len {
+            esc_in ^ ((rs & 1) as u64)
+        } else {
+            (rs & 1) as u64
+        };
+        win_start = win_end;
+    }
+
+    None
+}
+
 /// Prefix state carried across Phase 1B waves.
 struct Phase1bCarry {
     esc_in: u8,
@@ -906,5 +1069,112 @@ fn par_core<'src, const BUILD: bool>(
         Ok(Some(tape))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::json::validate;
+    use alloc::string::String;
+    use alloc::vec;
+
+    #[test]
+    fn split_root_array_ranges_handles_nested_strings_escapes_and_non_arrays() {
+        // Empty arrays (with whitespace and BOM).
+        assert_eq!(split_root_array_ranges(b"[]", 64), Some(Vec::new()));
+        assert_eq!(
+            split_root_array_ranges(b"\xEF\xBB\xBF  [ \n\t ]  ", 64),
+            Some(Vec::new())
+        );
+
+        // Non-array roots & malformed arrays return None.
+        for bad in [
+            b"".as_slice(),
+            b"   ",
+            b"{}",
+            b"{\"a\":[1,2]}",
+            b"\"[1,2]\"",
+            b"42",
+            b"true",
+            b"[1, 2",
+            b"[1, 2]", // wait: tested below as valid!
+            b"[1, 2,]",
+            b"[,1]",
+            b"[1,,2]",
+            b"[1, 2] trailing",
+            b"[1, 2}",
+        ] {
+            if bad == b"[1, 2]" {
+                continue;
+            }
+            assert_eq!(
+                split_root_array_ranges(bad, 1),
+                None,
+                "expected None for {:?}",
+                core::str::from_utf8(bad)
+            );
+        }
+
+        // Single-element split (`target = 1`) with nested arrays/objects, strings containing
+        // brackets/commas/escaped quotes, and UTF-8.
+        let doc = br#" [
+            {"id": 1, "s": "a,b[c]{d}\"e\\"},
+            [10, [20, 30], "x,y"],
+            "plain,string",
+            true,
+            null,
+            -42.5e2
+        ] "#;
+        let single = split_root_array_ranges(doc, 1).expect("valid root array");
+        let pieces: Vec<&[u8]> = single.iter().map(|r| &doc[r.clone()]).collect();
+        assert_eq!(
+            pieces,
+            vec![
+                br#"{"id": 1, "s": "a,b[c]{d}\"e\\"}"#.as_slice(),
+                br#"[10, [20, 30], "x,y"]"#.as_slice(),
+                br#""plain,string""#.as_slice(),
+                b"true".as_slice(),
+                b"null".as_slice(),
+                b"-42.5e2".as_slice(),
+            ]
+        );
+
+        // Coarser target groups multiple elements per chunk and each wrapped chunk is valid JSON.
+        let grouped = split_root_array_ranges(doc, 45).expect("valid grouped split");
+        assert!(grouped.len() >= 2 && grouped.len() < single.len());
+        let mut reconstructed = Vec::new();
+        reconstructed.push(b'[');
+        for (i, r) in grouped.iter().enumerate() {
+            let mut wrapped = Vec::with_capacity(r.len() + 2);
+            wrapped.push(b'[');
+            wrapped.extend_from_slice(&doc[r.clone()]);
+            wrapped.push(b']');
+            validate(&wrapped).expect("wrapped chunk must be valid JSON array");
+            if i > 0 {
+                reconstructed.push(b',');
+            }
+            reconstructed.extend_from_slice(&doc[r.clone()]);
+        }
+        reconstructed.push(b']');
+        validate(&reconstructed).expect("reconstructed array must be valid JSON");
+    }
+
+    #[test]
+    fn split_root_array_ranges_handles_multi_4k_window_escape_boundaries() {
+        // Place `\"` and `\\"` right across the 4096-byte SIMD scan window boundary!
+        for pad in [4088usize, 4089, 4090, 4091, 4092, 4093, 4094, 4095, 4096] {
+            let mut s = String::with_capacity(pad + 256);
+            s.push_str("[{\"a\":\"");
+            for _ in 0..pad {
+                s.push('x');
+            }
+            s.push_str("\\\",[1,2]\\\"\\\\\"},{\"b\":[1,2,3]},{\"c\":\"ok\"}]");
+            let bytes = s.as_bytes();
+            let ranges = split_root_array_ranges(bytes, 1).expect("valid multi-window array");
+            assert_eq!(ranges.len(), 3, "expected 3 elements at pad={pad}");
+            assert_eq!(&bytes[ranges[1].clone()], br#"{"b":[1,2,3]}"#);
+            assert_eq!(&bytes[ranges[2].clone()], br#"{"c":"ok"}"#);
+        }
     }
 }

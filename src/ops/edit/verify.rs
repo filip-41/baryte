@@ -60,6 +60,28 @@ pub fn verify_commit(
     let (edited_tape, _, _) = src_driver
         .project_tape(tree)
         .map_err(|_| EditError::InvalidResult)?;
+    #[cfg(feature = "fmt-xml")]
+    if cross_spec
+        && tree.format() == FormatId::Xml
+        && matches!(
+            effective_format,
+            FormatId::Json | FormatId::Jsonc | FormatId::Json5
+        )
+    {
+        let expected_json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
+            .map_err(|_| EditError::InvalidResult)?;
+        let exp_src = SourceBuf::from_utf8(expected_json).map_err(|_| EditError::InvalidResult)?;
+        let exp_tree = eff_driver
+            .parse(exp_src)
+            .map_err(|_| EditError::InvalidResult)?;
+        let (exp_tape, _, _) = eff_driver
+            .project_tape(&exp_tree)
+            .map_err(|_| EditError::InvalidResult)?;
+        if !tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true) {
+            return Err(EditError::InvalidResult);
+        }
+        return Ok(());
+    }
     let allow_key_coercion = cross_spec
         && matches!(
             effective_format,
@@ -120,6 +142,45 @@ fn tapes_semantically_equal_mode(
                 let (fa, fb) = (f64::from_bits(na.lo()), f64::from_bits(nb.lo()));
                 if !(fa == fb || (fa.is_nan() && fb.is_nan())) {
                     return false;
+                }
+            }
+            (NodeKind::Attr, NodeKind::Attr)
+            | (NodeKind::Text, NodeKind::Text)
+            | (NodeKind::Comment, NodeKind::Comment)
+            | (NodeKind::Pi, NodeKind::Pi) => {
+                let (Some(ra), Some(rb)) = (a.raw_bytes(na), b.raw_bytes(nb)) else {
+                    return false;
+                };
+                if ra != rb {
+                    return false;
+                }
+            }
+            (NodeKind::Element, NodeKind::Element) => {
+                let (Some(la), Some(lb)) = (a.container_len(ia as u32), b.container_len(ib as u32))
+                else {
+                    return false;
+                };
+                if la != lb {
+                    return false;
+                }
+                // Element layout: tag-name `String(Key)` at `idx + 1`, followed by `la` ordered
+                // children (`(Key, Attr)` pairs, `(Key, Pi)` pairs, `Element`, `Text`, `Comment`).
+                stack.push((ia + 1, ib + 1));
+                let (mut ca, mut cb) = (ia + 2, ib + 2);
+                for _ in 0..la {
+                    let a_key = a.nodes().get(ca).and_then(|n| n.role()) == Some(NodeRole::Key);
+                    let b_key = b.nodes().get(cb).and_then(|n| n.role()) == Some(NodeRole::Key);
+                    if a_key != b_key {
+                        return false;
+                    }
+                    if a_key {
+                        stack.push((ca, cb));
+                        ca += 1;
+                        cb += 1;
+                    }
+                    stack.push((ca, cb));
+                    ca = next_sibling(a, ca);
+                    cb = next_sibling(b, cb);
                 }
             }
             (NodeKind::Array, NodeKind::Array) | (NodeKind::Object, NodeKind::Object) => {

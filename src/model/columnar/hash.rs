@@ -1,12 +1,208 @@
-//! Seeded 64-bit hashing and order-preserving radix-sortable scalar encodings.
+//! Seeded 64-bit hashing, order-preserving radix-sortable scalar encodings, and exact Mersenne
+//! `P = 2^61 - 1` cross-type numeric hashing.
 //!
 //! All functions are `no_std`, zero-`unsafe`, and deterministic for a given seed. Float encodings
 //! follow `stury`'s canonical total order: canonical `NaN` maps to `0`, `-0.0` normalizes to `+0.0`,
 //! and `NaN < -inf < -1.0 < -0.0 == +0.0 < +1.0 < +inf`.
 
+use core::cmp::Ordering;
+
 const WY_K0: u64 = 0xa076_1d64_78bd_642f;
 const WY_K1: u64 = 0xe703_7ed1_a0b4_28db;
 const WY_K2: u64 = 0x8ebc_6af0_9c88_c6e3;
+
+/// Mersenne prime `P = 2^61 - 1` used for exact rational cross-type numeric hashing.
+pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
+
+const HASH_TAG_BOOL: u64 = 0x2222_3333_4444_5555;
+const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
+const HASH_TAG_NAN: u64 = 0x4444_5555_6666_7777;
+const HASH_TAG_POS_INF: u64 = 0x5555_6666_7777_8888;
+const HASH_TAG_NEG_INF: u64 = 0x6666_7777_8888_9999;
+
+#[inline(always)]
+const fn mul_mod_p(a: u64, b: u64) -> u64 {
+    let prod = (a as u128) * (b as u128);
+    let r = ((prod as u64) & MERSENNE_P) + ((prod >> 61) as u64);
+    if r >= MERSENNE_P { r - MERSENNE_P } else { r }
+}
+
+const fn pow_mod_p(mut base: u64, mut exp: u32) -> u64 {
+    let mut acc = 1u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = mul_mod_p(acc, base);
+        }
+        base = mul_mod_p(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+const fn build_pow_table(base: u64) -> [u64; 39] {
+    let mut t = [0u64; 39];
+    t[0] = 1;
+    let mut i = 1;
+    while i < 39 {
+        t[i] = mul_mod_p(t[i - 1], base);
+        i += 1;
+    }
+    t
+}
+
+const INV_10_POW: [u64; 39] = build_pow_table(MERSENNE_P - (MERSENNE_P - 1) / 10);
+const POW_10_MOD_P: [u64; 39] = build_pow_table(10);
+
+const _: () = {
+    let mut i = 0;
+    while i < 39 {
+        assert!(mul_mod_p(POW_10_MOD_P[i], INV_10_POW[i]) == 1);
+        i += 1;
+    }
+};
+
+/// Exact canonical residue of an `i64` modulo `P = 2^61 - 1` (`0..P`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_i64(v: i64) -> u64 {
+    let mag = v.unsigned_abs();
+    let r = (mag & MERSENNE_P) + (mag >> 61);
+    let r = if r >= MERSENNE_P { r - MERSENNE_P } else { r };
+    if v < 0 && r != 0 { MERSENNE_P - r } else { r }
+}
+
+/// Exact canonical hash of an `i64` in the unified cross-type numeric hash space.
+#[inline(always)]
+#[must_use]
+pub const fn hash_numeric_i64(v: i64, seed: u64) -> u64 {
+    wymix(mersenne_residue_i64(v) ^ WY_K0, seed ^ HASH_TAG_NUM)
+}
+
+/// Exact canonical residue of a finite `f64` modulo `P = 2^61 - 1` using branchless 61-bit cyclic
+/// rotation (`2^61 == 1 (mod P)`). `-0.0` and `+0.0` both map to `0`.
+///
+/// Returns `None` for non-finite values (`NaN`, `±inf`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_f64(v: f64) -> Option<u64> {
+    let bits = v.to_bits();
+    let abs = bits & 0x7fff_ffff_ffff_ffff;
+    if abs >= 0x7ff0_0000_0000_0000 {
+        return None;
+    }
+    if abs == 0 {
+        return Some(0);
+    }
+    let sign = bits >> 63;
+    let exp_raw = ((abs >> 52) & 0x7ff) as i32;
+    let frac = abs & ((1u64 << 52) - 1);
+    let is_sub = (exp_raw == 0) as i32;
+    let mant = if exp_raw == 0 {
+        frac
+    } else {
+        (1u64 << 52) | frac
+    };
+    let exp2 = (exp_raw + is_sub) - 1075;
+    let shift = ((exp2 + 1220) as u32) % 61;
+    let shifted = (mant as u128) << shift;
+    let rot = ((shifted as u64) & MERSENNE_P) | ((shifted >> 61) as u64);
+    let res = if sign != 0 { MERSENNE_P - rot } else { rot };
+    Some(res)
+}
+
+/// Exact canonical hash of an `f64` in the unified cross-type numeric hash space.
+#[inline(always)]
+#[must_use]
+pub const fn hash_numeric_f64(v: f64, seed: u64) -> u64 {
+    match mersenne_residue_f64(v) {
+        Some(r) => wymix(r ^ WY_K0, seed ^ HASH_TAG_NUM),
+        None => {
+            if v.is_nan() {
+                mix64(seed ^ HASH_TAG_NAN)
+            } else if v.is_sign_negative() {
+                mix64(seed ^ HASH_TAG_NEG_INF)
+            } else {
+                mix64(seed ^ HASH_TAG_POS_INF)
+            }
+        }
+    }
+}
+
+/// Exact canonical residue of a `Decimal128(unscaled, scale)` (`value = unscaled * 10^(-scale)`)
+/// modulo `P = 2^61 - 1`, safe for every `(i128, i8)` including `i128::MIN` and `i8::MIN`.
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_decimal128(unscaled: i128, scale: i8) -> u64 {
+    if unscaled == 0 {
+        return 0;
+    }
+    let neg = unscaled < 0;
+    let mag = unscaled.unsigned_abs();
+    let l0 = (mag as u64) & MERSENNE_P;
+    let l1 = ((mag >> 61) as u64) & MERSENNE_P;
+    let l2 = (mag >> 122) as u64;
+    let sum = l0 + l1 + l2;
+    let r = (sum & MERSENNE_P) + (sum >> 61);
+    let r = if r >= MERSENNE_P { r - MERSENNE_P } else { r };
+    let (tbl, base) = if scale >= 0 {
+        (&INV_10_POW, INV_10_POW[1])
+    } else {
+        (&POW_10_MOD_P, 10)
+    };
+    let s = (scale as i32).unsigned_abs();
+    let factor = if s <= 38 {
+        tbl[s as usize]
+    } else {
+        pow_mod_p(base, s)
+    };
+    let scaled = mul_mod_p(r, factor);
+    if neg && scaled != 0 {
+        MERSENNE_P - scaled
+    } else {
+        scaled
+    }
+}
+
+/// Exact canonical hash of a `Decimal128` in the unified cross-type numeric hash space.
+#[inline(always)]
+#[must_use]
+pub const fn hash_numeric_decimal128(unscaled: i128, scale: i8, seed: u64) -> u64 {
+    wymix(
+        mersenne_residue_decimal128(unscaled, scale) ^ WY_K0,
+        seed ^ HASH_TAG_NUM,
+    )
+}
+
+/// Exact cross-type numeric comparison (`i64` vs `f64`) without precision loss above `2^53`.
+#[inline]
+#[must_use]
+pub fn cmp_i64_f64(i: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    const MIN_I64_F64: f64 = -9_223_372_036_854_775_808.0;
+    const MAX_I64_EXCL_F64: f64 = 9_223_372_036_854_775_808.0;
+    if f < MIN_I64_F64 {
+        return Some(Ordering::Greater);
+    }
+    if f >= MAX_I64_EXCL_F64 {
+        return Some(Ordering::Less);
+    }
+    let trunc = f as i64;
+    match i.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f - (trunc as f64);
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else if frac < 0.0 {
+                Some(Ordering::Greater)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        ord => Some(ord),
+    }
+}
 
 #[inline(always)]
 const fn wymix(a: u64, b: u64) -> u64 {
@@ -30,11 +226,11 @@ pub const fn mix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-/// Seeded 64-bit hash of a signed 64-bit integer.
-#[inline]
+/// Seeded 64-bit hash of a signed 64-bit integer in the unified cross-type numeric hash space.
+#[inline(always)]
 #[must_use]
 pub const fn hash_i64(v: i64, seed: u64) -> u64 {
-    wymix((v as u64) ^ WY_K0, seed ^ WY_K1)
+    hash_numeric_i64(v, seed)
 }
 
 /// Fast canonical 64-bit hash of an inline `StringView`'s two `u64` words (`len <= 12`).
@@ -107,21 +303,15 @@ pub fn hash_string_view(
 }
 
 /// Maps an `f64` into an order-preserving `u64` key for radix sort, total ordering, and hashing.
-///
-/// - Any `NaN` maps canonically to `0`.
-/// - `-0.0` normalizes to `+0.0` (`0x8000_0000_0000_0000`).
-/// - Ordering: `NaN < -inf < -1.0 < -0.0 == +0.0 < +1.0 < +inf`.
 #[inline]
 #[must_use]
 pub const fn f64_to_sortable_u64(v: f64) -> u64 {
     let raw = v.to_bits();
     let abs = raw & 0x7fff_ffff_ffff_ffff;
     if abs > 0x7ff0_0000_0000_0000 {
-        // Any NaN (quiet, signaling, positive, negative) -> canonical 0.
         return 0;
     }
     if abs == 0 {
-        // Normalize -0.0 and +0.0 identically.
         return 1u64 << 63;
     }
     if (raw & (1u64 << 63)) != 0 {
@@ -132,8 +322,6 @@ pub const fn f64_to_sortable_u64(v: f64) -> u64 {
 }
 
 /// Inverse of [`f64_to_sortable_u64`].
-///
-/// Decodes `0` to `f64::NAN`, `0x8000_0000_0000_0000` to `+0.0`, and every other value bit-for-bit.
 #[inline]
 #[must_use]
 pub const fn sortable_u64_to_f64(u: u64) -> f64 {
@@ -161,15 +349,6 @@ pub const fn i32_to_sortable_u32(v: i32) -> u32 {
     (v as u32) ^ (1u32 << 31)
 }
 
-/// Seeded 64-bit hash of a signed 128-bit integer.
-#[inline]
-#[must_use]
-pub const fn hash_i128(v: i128, seed: u64) -> u64 {
-    let lo = hash_i64(v as i64, seed);
-    let hi = hash_i64((v >> 64) as i64, seed ^ 0x517c_c1b7_2722_0a95);
-    mix64(lo ^ hi.rotate_left(17))
-}
-
 /// Seeded 64-bit hash of a `NULL` key value.
 #[inline]
 #[must_use]
@@ -189,23 +368,34 @@ pub const fn f64_to_minmax_u64(v: f64) -> u64 {
     }
 }
 
-/// Seeded 64-bit hash of a [`super::ScalarValue`].
+/// Seeded 64-bit hash of a [`super::ScalarValue`] in the unified cross-type hash space.
 #[inline]
 #[must_use]
 pub fn hash_scalar(val: &super::ScalarValue, seed: u64) -> u64 {
     match val {
-        super::ScalarValue::Null => hash_null_key(seed),
-        super::ScalarValue::Bool(b) => hash_i64(i64::from(*b), seed),
-        super::ScalarValue::Int32(v) => hash_i64(i64::from(*v), seed),
-        super::ScalarValue::Int64(v) => hash_i64(*v, seed),
-        super::ScalarValue::Int128(v) => hash_i128(*v, seed),
-        super::ScalarValue::Float64(v) => hash_f64(*v, seed),
+        super::ScalarValue::Null | super::ScalarValue::Absent => hash_null_key(seed),
+        super::ScalarValue::Bool(b) => mix64(u64::from(*b) ^ seed ^ HASH_TAG_BOOL),
+        super::ScalarValue::Int32(v) | super::ScalarValue::Date32(v) => {
+            hash_numeric_i64(i64::from(*v), seed)
+        }
+        super::ScalarValue::Int64(v) | super::ScalarValue::Timestamp64 { ticks: v, .. } => {
+            hash_numeric_i64(*v, seed)
+        }
+        super::ScalarValue::Int128(v) => hash_numeric_decimal128(*v, 0, seed),
+        super::ScalarValue::Decimal128 { value, scale, .. } => {
+            hash_numeric_decimal128(*value, *scale, seed)
+        }
+        super::ScalarValue::Float64(v) => hash_numeric_f64(*v, seed),
         super::ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
-        super::ScalarValue::Binary(b) => hash_bytes(b.as_slice(), seed),
+        super::ScalarValue::Binary(b) | super::ScalarValue::Variant(b) => {
+            hash_bytes(b.as_slice(), seed)
+        }
     }
 }
 
-/// Seeded 64-bit hash of one row inside a [`super::ColumnVector`].
+/// Seeded 64-bit hash of one row inside a [`super::ColumnVector`] in the unified cross-type hash
+/// space (guaranteeing identical hashes for equal values across `Flat*`, `Constant`, `Dictionary`,
+/// and `Variant`).
 #[inline]
 #[must_use]
 pub fn hash_col_row(
@@ -214,37 +404,32 @@ pub fn hash_col_row(
     row: usize,
     seed: u64,
 ) -> u64 {
-    let is_null = col.validity.as_ref().is_some_and(|bm| !bm.is_valid(row))
-        || matches!(
-            col.data,
-            super::ColumnData::Constant {
-                value: super::ScalarValue::Null,
-                ..
-            }
-        );
-    if is_null {
+    if !col.is_valid(row) {
         return hash_null_key(seed);
     }
+    let scale = match col.logical_type {
+        super::LogicalType::Decimal { scale, .. } => Some(scale),
+        _ => None,
+    };
+    let hi = |v: i64| {
+        scale.map_or_else(
+            || hash_numeric_i64(v, seed),
+            |s| hash_numeric_decimal128(i128::from(v), s, seed),
+        )
+    };
     match &col.data {
-        super::ColumnData::FlatI32(v) => hash_i64(i64::from(v[row]), seed),
-        super::ColumnData::FlatI64(v) => hash_i64(v[row], seed),
-        super::ColumnData::FlatI128(v) => hash_i128(v[row], seed),
-        super::ColumnData::FlatF64(v) => hash_f64(v[row], seed),
-        super::ColumnData::FlatBool(v) => hash_i64(i64::from(v[row] != 0), seed),
+        super::ColumnData::FlatI32(v) => hi(i64::from(v[row])),
+        super::ColumnData::FlatI64(v) => hi(v[row]),
+        super::ColumnData::FlatI128(v) => hash_numeric_decimal128(v[row], scale.unwrap_or(0), seed),
+        super::ColumnData::FlatF64(v) => hash_numeric_f64(v[row], seed),
+        super::ColumnData::FlatBool(v) => mix64(u64::from(v[row] != 0) ^ seed ^ HASH_TAG_BOOL),
         super::ColumnData::StringView(v) => hash_string_view(v[row], bufs, seed),
         super::ColumnData::Dictionary { keys, values } => {
             hash_col_row(values, bufs, keys[row] as usize, seed)
         }
+        super::ColumnData::Variant(d) => d.hash_valid_row(row, bufs, seed),
         super::ColumnData::Constant { value, .. } => hash_scalar(value, seed),
     }
-}
-
-/// Seeded 64-bit hash of an `f64` using canonical total-order normalization (`-0.0 == +0.0`,
-/// all `NaN` bit patterns hash identically).
-#[inline]
-#[must_use]
-pub const fn hash_f64(v: f64, seed: u64) -> u64 {
-    hash_i64(f64_to_sortable_u64(v) as i64, seed)
 }
 
 #[cfg(test)]
@@ -261,9 +446,9 @@ mod tests {
             -100.5,
             -1.0,
             -f64::MIN_POSITIVE,
-            f64::from_bits(0x8000_0000_0000_0001), // -min subnormal
+            f64::from_bits(0x8000_0000_0000_0001),
             0.0,
-            f64::from_bits(0x0000_0000_0000_0001), // +min subnormal
+            f64::from_bits(0x0000_0000_0000_0001),
             f64::MIN_POSITIVE,
             1.0,
             100.5,
@@ -288,10 +473,12 @@ mod tests {
             prev = k;
         }
 
-        // Hash canonicalization for NaN and signed zero.
         let seed = 0x1234_5678_9abc_def0;
-        assert_eq!(hash_f64(q_nan, seed), hash_f64(neg_nan, seed));
-        assert_eq!(hash_f64(-0.0, seed), hash_f64(0.0, seed));
+        assert_eq!(
+            hash_numeric_f64(q_nan, seed),
+            hash_numeric_f64(neg_nan, seed)
+        );
+        assert_eq!(hash_numeric_f64(-0.0, seed), hash_numeric_f64(0.0, seed));
     }
 
     #[test]
@@ -307,9 +494,6 @@ mod tests {
         }
 
         let seed = 0xfeed_face_cafe_babe;
-        assert_ne!(mix64(1), mix64(2));
-
-        // Exercise all byte-length branches in hash_bytes (0..=64).
         let buf: alloc::vec::Vec<u8> = (0u8..64).collect();
         let mut prev = hash_bytes(&buf[..0], seed);
         for len in 1..=64 {

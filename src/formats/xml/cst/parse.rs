@@ -7,8 +7,7 @@ use alloc::vec::Vec;
 
 use super::ns::NsScopeStack;
 use super::{
-    MAX_XML_DEPTH, decode_xml_attr, decode_xml_ref, is_valid_ncname, is_valid_qname, is_xml_char,
-    is_xml_ws,
+    MAX_XML_DEPTH, decode_xml_attr, decode_xml_ref, is_valid_ncname, is_xml_char, is_xml_ws,
 };
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::{SourceBuf, SourceEncoding, SpanRef};
@@ -32,14 +31,42 @@ pub fn parse_xml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<CstT
         source_encoding,
         has_raw_utf8_bom: false,
         ns: NsScopeStack::new(),
-        open_stack: Vec::new(),
+        open_stack: Vec::with_capacity(32),
+        trail_scratch: Vec::with_capacity(8),
+        close_lead_scratch: Vec::with_capacity(4),
+        gt_lead_scratch: Vec::with_capacity(4),
+        attr_trivia_buf: Vec::with_capacity(16),
+        attr_decoded_buf: Vec::with_capacity(64),
+        parsed_attrs: Vec::with_capacity(8),
     };
     parser.parse_document()
 }
 
+#[derive(Clone, Copy)]
 struct OpenElem {
-    name: Vec<u8>,
+    name_lo: usize,
+    name_hi: usize,
     preserve_space: bool,
+}
+
+struct ParsedAttrSpan {
+    lead_lo: usize,
+    lead_hi: usize,
+    name_lo: usize,
+    name_hi: usize,
+    eq_lead_lo: usize,
+    eq_lead_hi: usize,
+    eq_pos: usize,
+    eq_trail_lo: usize,
+    eq_trail_hi: usize,
+    val_lo: usize,
+    val_hi: usize,
+    single_quoted: bool,
+    // If `dec_in_buf` is true, decoded bytes live in `attr_decoded_buf[dec_lo..dec_hi]`;
+    // otherwise decoded bytes are zero-copy `src[dec_lo..dec_hi]`.
+    dec_lo: usize,
+    dec_hi: usize,
+    dec_in_buf: bool,
 }
 
 struct XmlParser {
@@ -50,6 +77,12 @@ struct XmlParser {
     has_raw_utf8_bom: bool,
     ns: NsScopeStack,
     open_stack: Vec<OpenElem>,
+    trail_scratch: Vec<TriviaPiece>,
+    close_lead_scratch: Vec<TriviaPiece>,
+    gt_lead_scratch: Vec<TriviaPiece>,
+    attr_trivia_buf: Vec<TriviaPiece>,
+    attr_decoded_buf: Vec<u8>,
+    parsed_attrs: Vec<ParsedAttrSpan>,
 }
 
 impl XmlParser {
@@ -135,22 +168,20 @@ impl XmlParser {
         let start = self.pos;
         let end = self.find_pi_end(start + 5)?;
         let decl_body = &self.bytes()[start + 5..end - 2];
-        let decl_str = core::str::from_utf8(decl_body).map_err(|_| EditError::SyntaxError)?;
-        if !decl_str.chars().all(is_xml_char) {
-            return Err(EditError::SyntaxError);
-        }
+        validate_xml_chars_slice(decl_body)?;
         validate_xml_decl_body(decl_body, self.source_encoding, self.has_raw_utf8_bom)?;
         self.pos = end;
-        let trail = self.scan_same_line_trailing()?;
-        let lead = core::mem::take(pending_lead);
+        self.scan_same_line_trailing_into()?;
         self.b.start_node(SyntaxKind::XML_PI, 0, 0)?;
         self.b.push_token(
             TokenKind::DIRECTIVE,
             0,
             SpanRef::source(start, end - start)?,
-            &lead,
-            &trail,
+            pending_lead,
+            &self.trail_scratch,
         )?;
+        pending_lead.clear();
+        self.trail_scratch.clear();
         self.b.finish_node()?;
         Ok(())
     }
@@ -205,26 +236,22 @@ impl XmlParser {
         } else {
             return Err(EditError::SyntaxError);
         };
-        let body = core::str::from_utf8(&self.bytes()[t_end..end - 2])
-            .map_err(|_| EditError::SyntaxError)?;
-        if !body.chars().all(is_xml_char) {
-            return Err(EditError::SyntaxError);
-        }
+        validate_xml_chars_slice(&self.bytes()[t_end..end - 2])?;
         self.pos = end;
-        let trail = if preserve_space {
-            Vec::new()
-        } else {
-            self.scan_same_line_trailing()?
-        };
-        let lead = core::mem::take(pending_lead);
+        self.trail_scratch.clear();
+        if !preserve_space {
+            self.scan_same_line_trailing_into()?;
+        }
         self.b.start_node(SyntaxKind::XML_PI, 0, 0)?;
         self.b.push_token(
             TokenKind::PI,
             0,
             SpanRef::source(start, end - start)?,
-            &lead,
-            &trail,
+            pending_lead,
+            &self.trail_scratch,
         )?;
+        pending_lead.clear();
+        self.trail_scratch.clear();
         self.b.finish_node()?;
         Ok(())
     }
@@ -243,32 +270,26 @@ impl XmlParser {
         if name_end == name_start {
             return Err(EditError::SyntaxError);
         }
-        let tag_name = self.bytes()[name_start..name_end].to_vec();
         self.pos = name_end;
 
-        struct ParsedAttr {
-            lead: Vec<TriviaPiece>,
-            name_lo: usize,
-            name_hi: usize,
-            eq_lead: Vec<TriviaPiece>,
-            eq_pos: usize,
-            eq_trail: Vec<TriviaPiece>,
-            val_lo: usize,
-            val_hi: usize,
-            single_quoted: bool,
-            decoded: Vec<u8>,
-        }
-        let mut parsed_attrs: Vec<ParsedAttr> = Vec::new();
-        let close_lead;
+        self.parsed_attrs.clear();
+        self.attr_trivia_buf.clear();
+        self.attr_decoded_buf.clear();
+        self.close_lead_scratch.clear();
 
         loop {
-            let mut ws = Vec::new();
-            self.scan_ws_trivia(&mut ws)?;
+            let ws_lo = self.attr_trivia_buf.len();
+            let mut tmp = core::mem::take(&mut self.attr_trivia_buf);
+            self.scan_ws_trivia(&mut tmp)?;
+            let ws_hi = tmp.len();
+            self.attr_trivia_buf = tmp;
             if self.starts_with(b">") || self.starts_with(b"/>") {
-                close_lead = ws;
+                self.close_lead_scratch
+                    .extend_from_slice(&self.attr_trivia_buf[ws_lo..ws_hi]);
+                self.attr_trivia_buf.truncate(ws_lo);
                 break;
             }
-            if ws.is_empty() {
+            if ws_hi == ws_lo {
                 // XML 1.0 requires whitespace before every attribute.
                 return Err(EditError::SyntaxError);
             }
@@ -278,34 +299,53 @@ impl XmlParser {
                 return Err(EditError::SyntaxError);
             }
             self.pos = a_hi;
-            let mut eq_lead = Vec::new();
-            self.scan_ws_trivia(&mut eq_lead)?;
+            let eq_lead_lo = self.attr_trivia_buf.len();
+            let mut tmp = core::mem::take(&mut self.attr_trivia_buf);
+            self.scan_ws_trivia(&mut tmp)?;
+            let eq_lead_hi = tmp.len();
+            self.attr_trivia_buf = tmp;
             if self.peek() != Some(b'=') {
                 return Err(EditError::SyntaxError);
             }
             let eq_pos = self.pos;
             self.pos += 1;
-            let mut eq_trail = Vec::new();
-            self.scan_ws_trivia(&mut eq_trail)?;
+            let eq_trail_lo = self.attr_trivia_buf.len();
+            let mut tmp = core::mem::take(&mut self.attr_trivia_buf);
+            self.scan_ws_trivia(&mut tmp)?;
+            let eq_trail_hi = tmp.len();
+            self.attr_trivia_buf = tmp;
             let quote = match self.peek() {
                 Some(q @ (b'"' | b'\'')) => q,
                 _ => return Err(EditError::SyntaxError),
             };
             let val_lo = self.pos;
             let val_hi = self.scan_attr_value_end(val_lo, quote)?;
-            let decoded = decode_xml_attr(&self.bytes()[val_lo + 1..val_hi - 1])?;
+            let (dec_lo, dec_hi, dec_in_buf) =
+                match decode_xml_attr(&self.bytes()[val_lo + 1..val_hi - 1])? {
+                    alloc::borrow::Cow::Borrowed(_) => (val_lo + 1, val_hi - 1, false),
+                    alloc::borrow::Cow::Owned(v) => {
+                        let dlo = self.attr_decoded_buf.len();
+                        self.attr_decoded_buf.extend_from_slice(&v);
+                        (dlo, self.attr_decoded_buf.len(), true)
+                    }
+                };
             self.pos = val_hi;
-            parsed_attrs.push(ParsedAttr {
-                lead: ws,
+            self.parsed_attrs.push(ParsedAttrSpan {
+                lead_lo: ws_lo,
+                lead_hi: ws_hi,
                 name_lo: a_lo,
                 name_hi: a_hi,
-                eq_lead,
+                eq_lead_lo,
+                eq_lead_hi,
                 eq_pos,
-                eq_trail,
+                eq_trail_lo,
+                eq_trail_hi,
                 val_lo,
                 val_hi,
                 single_quoted: quote == b'\'',
-                decoded,
+                dec_lo,
+                dec_hi,
+                dec_in_buf,
             });
         }
 
@@ -314,22 +354,56 @@ impl XmlParser {
         let close_len = if is_empty { 2 } else { 1 };
         self.pos += close_len;
 
-        // Validate W3C Namespaces 1.0 (element QName, attr QNames, raw & expanded-QName dup attrs).
-        let src = self.b.source_bytes();
-        let mut attr_refs: Vec<(&[u8], &[u8])> = Vec::with_capacity(parsed_attrs.len());
+        // Validate W3C Namespaces 1.0 (element & attr QNames already validated inline in scan_name_end).
         let mut xml_space_override: Option<bool> = None;
-        for a in &parsed_attrs {
-            let name = &src[a.name_lo..a.name_hi];
-            if name == b"xml:space" {
-                if a.decoded == b"preserve" {
-                    xml_space_override = Some(true);
-                } else if a.decoded == b"default" {
-                    xml_space_override = Some(false);
+        {
+            let src = self.b.source_bytes();
+            let dec_buf = &self.attr_decoded_buf;
+            let mut stack_refs: [(&[u8], &[u8]); 8] = [(b"", b""); 8];
+            let n_attrs = self.parsed_attrs.len();
+            if n_attrs <= 8 {
+                for (idx, a) in self.parsed_attrs.iter().enumerate() {
+                    let name = &src[a.name_lo..a.name_hi];
+                    let val = if a.dec_in_buf {
+                        &dec_buf[a.dec_lo..a.dec_hi]
+                    } else {
+                        &src[a.dec_lo..a.dec_hi]
+                    };
+                    if name == b"xml:space" {
+                        if val == b"preserve" {
+                            xml_space_override = Some(true);
+                        } else if val == b"default" {
+                            xml_space_override = Some(false);
+                        }
+                    }
+                    stack_refs[idx] = (name, val);
                 }
+                self.ns.push_and_validate_tag_parsed(
+                    &src[name_start..name_end],
+                    &stack_refs[..n_attrs],
+                )?;
+            } else {
+                let mut attr_refs: Vec<(&[u8], &[u8])> = Vec::with_capacity(n_attrs);
+                for a in &self.parsed_attrs {
+                    let name = &src[a.name_lo..a.name_hi];
+                    let val = if a.dec_in_buf {
+                        &dec_buf[a.dec_lo..a.dec_hi]
+                    } else {
+                        &src[a.dec_lo..a.dec_hi]
+                    };
+                    if name == b"xml:space" {
+                        if val == b"preserve" {
+                            xml_space_override = Some(true);
+                        } else if val == b"default" {
+                            xml_space_override = Some(false);
+                        }
+                    }
+                    attr_refs.push((name, val));
+                }
+                self.ns
+                    .push_and_validate_tag_parsed(&src[name_start..name_end], &attr_refs)?;
             }
-            attr_refs.push((name, a.decoded.as_slice()));
         }
-        self.ns.push_and_validate_tag(&tag_name, &attr_refs)?;
 
         let parent_preserve = self.open_stack.last().is_some_and(|f| f.preserve_space);
         let elem_preserve = xml_space_override.unwrap_or(parent_preserve);
@@ -339,19 +413,16 @@ impl XmlParser {
             0
         };
 
-        let close_trail = if is_empty {
-            if parent_preserve {
-                Vec::new()
-            } else {
-                self.scan_same_line_trailing()?
-            }
-        } else if elem_preserve {
-            Vec::new()
+        self.trail_scratch.clear();
+        let skip_trail = if is_empty {
+            parent_preserve
         } else {
-            self.scan_same_line_trailing()?
+            elem_preserve
         };
+        if !skip_trail {
+            self.scan_same_line_trailing_into()?;
+        }
 
-        let elem_lead = core::mem::take(pending_lead);
         self.b.start_node(SyntaxKind::XML_ELEMENT, elem_flags, 0)?;
         let tag_kind = if is_empty {
             SyntaxKind::XML_EMPTY_TAG
@@ -363,9 +434,10 @@ impl XmlParser {
             TokenKind::PUNCT,
             0,
             SpanRef::source(lt_pos, 1)?,
-            &elem_lead,
+            pending_lead,
             &[],
         )?;
+        pending_lead.clear();
         self.b.push_token(
             TokenKind::IDENT,
             0,
@@ -373,21 +445,21 @@ impl XmlParser {
             &[],
             &[],
         )?;
-        for a in parsed_attrs {
+        for a in &self.parsed_attrs {
             self.b.start_node(SyntaxKind::XML_ATTR, 0, 0)?;
             self.b.push_token(
                 TokenKind::IDENT,
                 0,
                 SpanRef::source(a.name_lo, a.name_hi - a.name_lo)?,
-                &a.lead,
+                &self.attr_trivia_buf[a.lead_lo..a.lead_hi],
                 &[],
             )?;
             self.b.push_token(
                 TokenKind::PUNCT,
                 0,
                 SpanRef::source(a.eq_pos, 1)?,
-                &a.eq_lead,
-                &a.eq_trail,
+                &self.attr_trivia_buf[a.eq_lead_lo..a.eq_lead_hi],
+                &self.attr_trivia_buf[a.eq_trail_lo..a.eq_trail_hi],
             )?;
             let qf = if a.single_quoted {
                 token_flags::SINGLE_QUOTED
@@ -407,9 +479,11 @@ impl XmlParser {
             TokenKind::PUNCT,
             0,
             SpanRef::source(close_pos, close_len)?,
-            &close_lead,
-            &close_trail,
+            &self.close_lead_scratch,
+            &self.trail_scratch,
         )?;
+        self.close_lead_scratch.clear();
+        self.trail_scratch.clear();
         self.b.finish_node()?;
 
         if is_empty {
@@ -417,7 +491,8 @@ impl XmlParser {
             self.ns.pop();
         } else {
             self.open_stack.push(OpenElem {
-                name: tag_name,
+                name_lo: name_start,
+                name_hi: name_end,
                 preserve_space: elem_preserve,
             });
         }
@@ -442,15 +517,15 @@ impl XmlParser {
                 return Ok(());
             }
             self.pos = text_end;
-            let lead = core::mem::take(pending_lead);
             self.b.start_node(SyntaxKind::XML_TEXT, 0, 0)?;
             self.b.push_token(
                 TokenKind::TEXT,
                 0,
                 SpanRef::source(start, text_end - start)?,
-                &lead,
+                pending_lead,
                 &[],
             )?;
+            pending_lead.clear();
             self.b.finish_node()?;
             return Ok(());
         }
@@ -491,12 +566,14 @@ impl XmlParser {
             return Err(EditError::SyntaxError);
         }
         let open = self.open_stack.pop().ok_or(EditError::SyntaxError)?;
-        if &self.bytes()[name_start..name_end] != open.name.as_slice() {
+        if self.bytes()[name_start..name_end] != self.bytes()[open.name_lo..open.name_hi] {
             return Err(EditError::SyntaxError);
         }
         self.pos = name_end;
-        let mut gt_lead = Vec::new();
+        let mut gt_lead = core::mem::take(&mut self.gt_lead_scratch);
+        gt_lead.clear();
         self.scan_ws_trivia(&mut gt_lead)?;
+        self.gt_lead_scratch = gt_lead;
         if self.peek() != Some(b'>') {
             return Err(EditError::SyntaxError);
         }
@@ -504,20 +581,19 @@ impl XmlParser {
         self.pos += 1;
 
         let parent_preserve = self.open_stack.last().is_some_and(|f| f.preserve_space);
-        let trail = if parent_preserve {
-            Vec::new()
-        } else {
-            self.scan_same_line_trailing()?
-        };
-        let lead = core::mem::take(pending_lead);
+        self.trail_scratch.clear();
+        if !parent_preserve {
+            self.scan_same_line_trailing_into()?;
+        }
         self.b.start_node(SyntaxKind::XML_CLOSE_TAG, 0, 0)?;
         self.b.push_token(
             TokenKind::PUNCT,
             0,
             SpanRef::source(open_pos, 2)?,
-            &lead,
+            pending_lead,
             &[],
         )?;
+        pending_lead.clear();
         self.b.push_token(
             TokenKind::IDENT,
             0,
@@ -529,9 +605,11 @@ impl XmlParser {
             TokenKind::PUNCT,
             0,
             SpanRef::source(gt_pos, 1)?,
-            &gt_lead,
-            &trail,
+            &self.gt_lead_scratch,
+            &self.trail_scratch,
         )?;
+        self.gt_lead_scratch.clear();
+        self.trail_scratch.clear();
         self.b.finish_node()?;
         self.b.finish_node()?; // close XML_ELEMENT
         self.ns.pop();
@@ -546,94 +624,94 @@ impl XmlParser {
             .position(|w| w == b"]]>")
             .ok_or(EditError::SyntaxError)?;
         let inner_end = inner_start + rel;
-        let inner_str = core::str::from_utf8(&self.bytes()[inner_start..inner_end])
-            .map_err(|_| EditError::SyntaxError)?;
-        if !inner_str.chars().all(is_xml_char) {
-            return Err(EditError::SyntaxError);
-        }
+        validate_xml_chars_slice(&self.bytes()[inner_start..inner_end])?;
         let end = inner_end + 3;
         self.pos = end;
-        let lead = core::mem::take(pending_lead);
         self.b.start_node(SyntaxKind::XML_CDATA, 0, 0)?;
         self.b.push_token(
             TokenKind::CDATA,
             0,
             SpanRef::source(start, end - start)?,
-            &lead,
+            pending_lead,
             &[],
         )?;
+        pending_lead.clear();
         self.b.finish_node()?;
         Ok(())
     }
 
-    /// Scans same-line trailing trivia (horizontal whitespace, same-line comments, and up to one
-    /// line break) ONLY when no non-whitespace character data appears on the line before `<`.
-    fn scan_same_line_trailing(&mut self) -> Result<Vec<TriviaPiece>, EditError> {
+    /// Scans same-line trailing trivia into `self.trail_scratch` ONLY when no non-whitespace
+    /// character data appears on the line before `<`.
+    fn scan_same_line_trailing_into(&mut self) -> Result<(), EditError> {
         let save = self.pos;
-        let mut pieces = Vec::new();
+        let mut pieces = core::mem::take(&mut self.trail_scratch);
+        pieces.clear();
         let mut saw_comment = false;
-        loop {
-            let ws_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b == b' ' || b == b'\t' {
-                    self.pos += 1;
-                } else {
-                    break;
+        let res = (|| -> Result<(), EditError> {
+            loop {
+                let ws_start = self.pos;
+                while let Some(b) = self.peek() {
+                    if b == b' ' || b == b'\t' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
                 }
-            }
-            if self.pos > ws_start {
-                push_hws_pieces(self.bytes(), ws_start, self.pos, &mut pieces)?;
-            }
-            if self.starts_with(b"\r\n") {
-                pieces.push(TriviaPiece::new(TriviaKind::Newline, false, self.pos, 2)?);
-                self.pos += 2;
-                return Ok(pieces);
-            }
-            if matches!(self.peek(), Some(b'\n' | b'\r')) {
-                pieces.push(TriviaPiece::new(TriviaKind::Newline, false, self.pos, 1)?);
-                self.pos += 1;
-                return Ok(pieces);
-            }
-            if self.starts_with(b"<!--") {
-                let c_end = self.scan_comment_end()?;
-                if self.bytes()[self.pos..c_end]
-                    .iter()
-                    .any(|&b| b == b'\n' || b == b'\r')
-                {
-                    // Multi-line comment: keep in leading trivia of the next token unless we
-                    // already consumed an inline comment earlier on this line.
+                if self.pos > ws_start {
+                    push_hws_pieces(self.bytes(), ws_start, self.pos, &mut pieces)?;
+                }
+                if self.starts_with(b"\r\n") {
+                    pieces.push(TriviaPiece::new(TriviaKind::Newline, false, self.pos, 2)?);
+                    self.pos += 2;
+                    return Ok(());
+                }
+                if matches!(self.peek(), Some(b'\n' | b'\r')) {
+                    pieces.push(TriviaPiece::new(TriviaKind::Newline, false, self.pos, 1)?);
+                    self.pos += 1;
+                    return Ok(());
+                }
+                if self.starts_with(b"<!--") {
+                    let c_end = self.scan_comment_end()?;
+                    if self.bytes()[self.pos..c_end]
+                        .iter()
+                        .any(|&b| b == b'\n' || b == b'\r')
+                    {
+                        if saw_comment {
+                            return Ok(());
+                        }
+                        self.pos = save;
+                        pieces.clear();
+                        return Ok(());
+                    }
+                    TriviaPiece::push_split(
+                        &mut pieces,
+                        TriviaKind::BlockComment,
+                        false,
+                        self.pos,
+                        c_end - self.pos,
+                    )?;
+                    self.pos = c_end;
+                    saw_comment = true;
+                    continue;
+                }
+                if self.peek() == Some(b'<') || self.pos >= self.bytes().len() {
                     if saw_comment {
-                        return Ok(pieces);
+                        while let Some(last) = pieces.pop_if(|p| p.kind().is_horizontal_ws()) {
+                            self.pos = last.offset() as usize;
+                        }
+                        return Ok(());
                     }
                     self.pos = save;
-                    return Ok(Vec::new());
-                }
-                TriviaPiece::push_split(
-                    &mut pieces,
-                    TriviaKind::BlockComment,
-                    false,
-                    self.pos,
-                    c_end - self.pos,
-                )?;
-                self.pos = c_end;
-                saw_comment = true;
-                continue;
-            }
-            if self.peek() == Some(b'<') || self.pos >= self.bytes().len() {
-                if saw_comment {
-                    // Trim trailing horizontal ws right before next `<` so next token owns it.
-                    while let Some(last) = pieces.pop_if(|p| p.kind().is_horizontal_ws()) {
-                        self.pos = last.offset() as usize;
-                    }
-                    return Ok(pieces);
+                    pieces.clear();
+                    return Ok(());
                 }
                 self.pos = save;
-                return Ok(Vec::new());
+                pieces.clear();
+                return Ok(());
             }
-            // Non-whitespace text on the same line -> rewind completely so text keeps its spaces.
-            self.pos = save;
-            return Ok(Vec::new());
-        }
+        })();
+        self.trail_scratch = pieces;
+        res
     }
 
     fn scan_ws_trivia(&mut self, out: &mut Vec<TriviaPiece>) -> Result<(), EditError> {
@@ -687,11 +765,7 @@ impl XmlParser {
         if bytes.get(end_dash + 2) != Some(&b'>') {
             return Err(EditError::SyntaxError);
         }
-        let body = core::str::from_utf8(&bytes[body_start..end_dash])
-            .map_err(|_| EditError::SyntaxError)?;
-        if !body.chars().all(is_xml_char) {
-            return Err(EditError::SyntaxError);
-        }
+        validate_xml_chars_slice(&bytes[body_start..end_dash])?;
         Ok(end_dash + 3)
     }
 
@@ -703,17 +777,29 @@ impl XmlParser {
         Ok(from + rel + 2)
     }
 
+    /// Scans and validates an XML 1.0 QName (`NCName` or `NCName:NCName`) in one pass with an
+    /// ASCII fast path (calling Unicode checks only on bytes `>= 0x80`).
     fn scan_name_end(&self, start: usize) -> Result<usize, EditError> {
         let bytes = self.bytes();
         let mut i = start;
-        let mut first = true;
+        let mut expect_start = true;
+        let mut saw_colon = false;
         while i < bytes.len() {
             let b = bytes[i];
             if b < 0x80 {
-                let ok = if first {
-                    b.is_ascii_alphabetic() || b == b'_' || b == b':'
+                if b == b':' {
+                    if expect_start || saw_colon {
+                        return Err(EditError::SyntaxError);
+                    }
+                    saw_colon = true;
+                    expect_start = true;
+                    i += 1;
+                    continue;
+                }
+                let ok = if expect_start {
+                    b.is_ascii_alphabetic() || b == b'_'
                 } else {
-                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+                    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
                 };
                 if !ok {
                     break;
@@ -725,7 +811,7 @@ impl XmlParser {
                 let s = core::str::from_utf8(bytes.get(i..end).ok_or(EditError::SyntaxError)?)
                     .map_err(|_| EditError::SyntaxError)?;
                 let ch = s.chars().next().ok_or(EditError::SyntaxError)?;
-                let ok = if first {
+                let ok = if expect_start {
                     super::is_ncname_start_char(ch)
                 } else {
                     super::is_ncname_char(ch)
@@ -735,14 +821,11 @@ impl XmlParser {
                 }
                 i = end;
             }
-            first = false;
+            expect_start = false;
         }
-        if i > start {
-            let name =
-                core::str::from_utf8(&bytes[start..i]).map_err(|_| EditError::SyntaxError)?;
-            if !is_valid_qname(name) {
-                return Err(EditError::SyntaxError);
-            }
+        // Reject trailing `:` (e.g. `<a:/>`).
+        if saw_colon && expect_start {
+            return Err(EditError::SyntaxError);
         }
         Ok(i)
     }
@@ -750,25 +833,28 @@ impl XmlParser {
     fn scan_attr_value_end(&self, quote_pos: usize, quote: u8) -> Result<usize, EditError> {
         let bytes = self.bytes();
         let mut i = quote_pos + 1;
+        let mut has_non_ascii = false;
         while i < bytes.len() {
             let b = bytes[i];
             if b == quote {
-                let inner = core::str::from_utf8(&bytes[quote_pos + 1..i])
-                    .map_err(|_| EditError::SyntaxError)?;
-                if !inner.chars().all(is_xml_char) {
-                    return Err(EditError::SyntaxError);
+                if has_non_ascii {
+                    validate_xml_chars_unicode(&bytes[quote_pos + 1..i])?;
                 }
                 return Ok(i + 1);
             }
-            if b == b'<' {
+            if b >= 0x80 {
+                has_non_ascii = true;
+                i += 1;
+            } else if b == b'<' {
                 return Err(EditError::SyntaxError);
-            }
-            if b == b'&' {
+            } else if b == b'&' {
                 let (_, len) = decode_xml_ref(&bytes[i..])?;
                 i += len;
-                continue;
+            } else if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+                return Err(EditError::SyntaxError);
+            } else {
+                i += 1;
             }
-            i += 1;
         }
         Err(EditError::SyntaxError)
     }
@@ -776,26 +862,55 @@ impl XmlParser {
     fn scan_text_end(&self, start: usize) -> Result<usize, EditError> {
         let bytes = self.bytes();
         let mut i = start;
+        let mut has_non_ascii = false;
         while i < bytes.len() {
-            match bytes[i] {
-                b'<' => break,
-                b']' if bytes[i..].starts_with(b"]]>") => {
-                    return Err(EditError::SyntaxError);
-                }
-                b'&' => {
-                    let (_, len) = decode_xml_ref(&bytes[i..])?;
-                    i += len;
-                    continue;
-                }
-                _ => i += 1,
+            let b = bytes[i];
+            if b >= 0x80 {
+                has_non_ascii = true;
+                i += 1;
+            } else if b == b'<' {
+                break;
+            } else if b == b']' && bytes[i..].starts_with(b"]]>") {
+                return Err(EditError::SyntaxError);
+            } else if b == b'&' {
+                let (_, len) = decode_xml_ref(&bytes[i..])?;
+                i += len;
+            } else if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+                return Err(EditError::SyntaxError);
+            } else {
+                i += 1;
             }
         }
-        let text = core::str::from_utf8(&bytes[start..i]).map_err(|_| EditError::SyntaxError)?;
-        if !text.chars().all(is_xml_char) {
-            return Err(EditError::SyntaxError);
+        if has_non_ascii {
+            validate_xml_chars_unicode(&bytes[start..i])?;
         }
         Ok(i)
     }
+}
+
+#[inline]
+fn validate_xml_chars_slice(bytes: &[u8]) -> Result<(), EditError> {
+    let mut has_non_ascii = false;
+    for &b in bytes {
+        if b >= 0x80 {
+            has_non_ascii = true;
+        } else if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            return Err(EditError::SyntaxError);
+        }
+    }
+    if has_non_ascii {
+        validate_xml_chars_unicode(bytes)?;
+    }
+    Ok(())
+}
+
+#[cold]
+fn validate_xml_chars_unicode(bytes: &[u8]) -> Result<(), EditError> {
+    let s = core::str::from_utf8(bytes).map_err(|_| EditError::SyntaxError)?;
+    if !s.chars().all(is_xml_char) {
+        return Err(EditError::SyntaxError);
+    }
+    Ok(())
 }
 
 fn push_hws_pieces(

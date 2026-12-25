@@ -73,7 +73,9 @@ impl StagedChunk {
                 ColumnData::FlatF64(v) => reserve_capped(v, target),
                 ColumnData::FlatBool(v) => reserve_capped(v, target),
                 ColumnData::StringView(v) => reserve_capped(v, target),
-                ColumnData::Constant { .. } | ColumnData::Dictionary { .. } => {}
+                ColumnData::Constant { .. }
+                | ColumnData::Dictionary { .. }
+                | ColumnData::Variant(_) => {}
             }
         }
     }
@@ -140,7 +142,7 @@ impl StagedBucket {
                 let dst_valid = &mut active.valids[c_idx];
 
                 // Fast path: flat non-null source column and no nulls seen so far in this chunk.
-                if src_col.validity.is_none() && dst_valid.is_none() {
+                if src_col.is_fast_all_valid() && dst_valid.is_none() {
                     let copied = match (&src_col.data, dst_data) {
                         (ColumnData::FlatI64(s), ColumnData::FlatI64(d)) => {
                             gather_push(s, d, head);
@@ -265,7 +267,7 @@ impl WindowPartitionCollector {
         // Fast path: single non-null FlatI64 partition key with dense (unselected) batch.
         let used_fast = if let Some(p_col) = self.single_i64_part_col
             && batch.sel.is_none()
-            && batch.columns[p_col].validity.is_none()
+            && batch.columns[p_col].is_fast_all_valid()
             && let ColumnData::FlatI64(vals) = &batch.columns[p_col].data
         {
             for (dst, &k) in self.bucket_ids_scratch.iter_mut().zip(&vals[..active]) {
@@ -414,7 +416,7 @@ fn materialize_bucket_owned(
     }
 
     for (c_idx, bm_opt) in out_valids.into_iter().enumerate() {
-        out.columns[c_idx].validity = bm_opt.filter(|b| !b.all_are_valid());
+        out.columns[c_idx].set_arrow_validity(bm_opt.filter(|b| !b.all_are_valid()));
     }
     out.raw_len = row_cursor;
     out
@@ -558,9 +560,7 @@ fn eval_materialized_bucket(
     }
 
     let single_i64_part_col = if spec.partition_by.len() == 1
-        && bucket_batch.columns[spec.partition_by[0]]
-            .validity
-            .is_none()
+        && bucket_batch.columns[spec.partition_by[0]].is_fast_all_valid()
         && matches!(
             bucket_batch.columns[spec.partition_by[0]].data,
             ColumnData::FlatI64(_)

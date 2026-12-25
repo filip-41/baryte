@@ -9,8 +9,9 @@ use crate::model::columnar::{
     ScanPredicate, StringView, TrackedBuf, ValidityBitmap, eval_column_predicate,
 };
 
+use crate::io::compress::{BlockDecompressor, Codec};
+
 use super::super::ParquetError;
-use super::super::compress::decompress_page;
 use super::super::encoding::{
     DeltaBinaryPackedDecoder, DeltaLengthByteArrayState, PlainDecoder, RleDecoder,
 };
@@ -59,6 +60,7 @@ pub(super) enum ActivePageValues {
         values_start: usize,
         byte_pos: usize,
         bit_pos: usize,
+        needs_utf8_check: bool,
     },
     RleDict {
         bit_width: u8,
@@ -90,11 +92,129 @@ pub(super) struct SavedRleState {
 #[derive(Debug)]
 pub(super) struct ActivePage {
     pub(super) page_buf: PageStorage,
-    pub(super) def_all_valid: bool,
-    pub(super) def_buf: Vec<u8>,
+    /// Bit-packed definition-level bitmap (`None` when every row in the page is valid).
+    pub(super) def_bitmap: Option<ValidityBitmap>,
     pub(super) def_pos: usize,
     pub(super) rows_remaining: usize,
     pub(super) values: ActivePageValues,
+}
+
+fn decompress_page(
+    decompressor: &mut BlockDecompressor,
+    codec: CompressionCodec,
+    src: &[u8],
+    expected_uncompressed_len: usize,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<(), ParquetError> {
+    let io_codec = match codec {
+        CompressionCodec::Uncompressed => Codec::Uncompressed,
+        CompressionCodec::Snappy => Codec::Snappy,
+        CompressionCodec::Lz4Raw => Codec::Lz4Raw,
+        CompressionCodec::Gzip => Codec::Gzip,
+        CompressionCodec::Zstd => Codec::Zstd,
+        CompressionCodec::Lzo => {
+            return Err(ParquetError::Unsupported("LZO compression is unsupported"));
+        }
+        CompressionCodec::Brotli => {
+            return Err(ParquetError::Unsupported(
+                "BROTLI compression is unsupported",
+            ));
+        }
+        CompressionCodec::Lz4 => {
+            return Err(ParquetError::Unsupported(
+                "legacy Hadoop LZ4 framing is unsupported (use LZ4_RAW)",
+            ));
+        }
+    };
+    decompressor
+        .decompress_block(io_codec, src, expected_uncompressed_len, out, max_bytes)
+        .map_err(Into::into)
+}
+
+/// Counts valid (`1`) bits in `bm[start..start + len]` using word-level popcount.
+#[inline]
+fn count_bitmap_valid_range(bm: &ValidityBitmap, start: usize, len: usize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let words = bm.words();
+    let end = start + len;
+    let first_word = start >> 6;
+    let last_word = (end - 1) >> 6;
+    let start_bit = start & 63;
+    let end_bit = end & 63;
+    let first_mask = !0u64 << start_bit;
+    let last_mask = if end_bit == 0 {
+        !0u64
+    } else {
+        (1u64 << end_bit) - 1
+    };
+    if first_word == last_word {
+        return (words[first_word] & first_mask & last_mask).count_ones() as usize;
+    }
+    let mut total = (words[first_word] & first_mask).count_ones() as usize;
+    for &w in &words[first_word + 1..last_word] {
+        total += w.count_ones() as usize;
+    }
+    total += (words[last_word] & last_mask).count_ones() as usize;
+    total
+}
+
+/// Extracts `len` bits starting at `start` from `bm` using word-level shifts, returning
+/// `(Option<ValidityBitmap>, valid_count)` with `None` when all `len` rows are valid.
+fn extract_bitmap_slice(
+    bm: &ValidityBitmap,
+    start: usize,
+    len: usize,
+) -> (Option<ValidityBitmap>, usize) {
+    if len == 0 {
+        return (None, 0);
+    }
+    let words = bm.words();
+    let n_out = len.div_ceil(64);
+    let mut out_words = Vec::with_capacity(n_out);
+    let base_word = start >> 6;
+    let bit_off = start & 63;
+    let mut valid_count = 0usize;
+
+    if bit_off == 0 {
+        for i in 0..n_out {
+            let mut w = words[base_word + i];
+            if i + 1 == n_out {
+                let rem = len & 63;
+                if rem != 0 {
+                    w &= (1u64 << rem) - 1;
+                }
+            }
+            valid_count += w.count_ones() as usize;
+            out_words.push(w);
+        }
+    } else {
+        let inv = 64 - bit_off;
+        for i in 0..n_out {
+            let lo = words[base_word + i] >> bit_off;
+            let hi = words.get(base_word + i + 1).map_or(0, |&next| next << inv);
+            let mut w = lo | hi;
+            if i + 1 == n_out {
+                let rem = len & 63;
+                if rem != 0 {
+                    w &= (1u64 << rem) - 1;
+                }
+            }
+            valid_count += w.count_ones() as usize;
+            out_words.push(w);
+        }
+    }
+
+    if valid_count == len {
+        (None, len)
+    } else {
+        (
+            Some(ValidityBitmap::from_words(out_words, len)),
+            valid_count,
+        )
+    }
 }
 
 fn wrap_tracked(
@@ -244,6 +364,7 @@ pub(super) fn decode_dictionary_page(
     compressed_payload: &[u8],
     col_preds: &[&ScanPredicate],
     decompress_scratch: &mut Vec<u8>,
+    decompressor: &mut BlockDecompressor,
     budget: &Option<Arc<dyn BudgetAccount>>,
     max_page_bytes: usize,
 ) -> Result<DictionaryState, ParquetError> {
@@ -269,6 +390,7 @@ pub(super) fn decode_dictionary_page(
         if needs_owned_backing {
             let mut buf = Vec::new();
             decompress_page(
+                decompressor,
                 codec,
                 compressed_payload,
                 uncomp_len,
@@ -283,6 +405,7 @@ pub(super) fn decode_dictionary_page(
             (None, None)
         } else {
             decompress_page(
+                decompressor,
                 codec,
                 compressed_payload,
                 uncomp_len,
@@ -303,7 +426,16 @@ pub(super) fn decode_dictionary_page(
     let mut dict_vec = ColumnVector::new_empty(meta.logical_type.clone(), 0);
     try_reserve_col_vec(&mut dict_vec, num_values)?;
     let mut plain = PlainDecoder::new(bytes);
-    decode_plain_non_null(meta, &mut plain, num_values, 0, 0, &mut dict_vec)?;
+    let dict_needs_utf8 = meta.logical_type == LogicalType::Utf8 && !bytes.is_ascii();
+    decode_plain_non_null(
+        meta,
+        &mut plain,
+        num_values,
+        0,
+        0,
+        dict_needs_utf8,
+        &mut dict_vec,
+    )?;
 
     // Restore scratch buffer for reuse.
     if let Some(owned) = dict_bytes_owned {
@@ -336,7 +468,9 @@ fn try_reserve_col_vec(col: &mut ColumnVector, n: usize) -> Result<(), ParquetEr
         ColumnData::FlatI128(v) => v.try_reserve_exact(n),
         ColumnData::FlatF64(v) => v.try_reserve_exact(n),
         ColumnData::StringView(v) => v.try_reserve_exact(n),
-        ColumnData::Constant { .. } | ColumnData::Dictionary { .. } => Ok(()),
+        ColumnData::Constant { .. } | ColumnData::Dictionary { .. } | ColumnData::Variant(_) => {
+            Ok(())
+        }
     }
     .map_err(|_| ParquetError::OutOfMemory)
 }
@@ -393,12 +527,14 @@ fn build_dict_filter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_data_page(
     meta: &ColumnMeta,
     codec: CompressionCodec,
     desc: &DataPageDesc,
     view: &MorselBytes<'_>,
     decompress_scratch: &mut Vec<u8>,
+    decompressor: &mut BlockDecompressor,
     budget: &Option<Arc<dyn BudgetAccount>>,
     max_page_bytes: usize,
 ) -> Result<ActivePage, ParquetError> {
@@ -443,7 +579,14 @@ pub(super) fn open_data_page(
                         .map_err(|_| ParquetError::OutOfMemory)?;
                     uncomp.extend_from_slice(raw_payload);
                 } else {
-                    decompress_page(codec, raw_payload, uncomp_len, &mut uncomp, max_page_bytes)?;
+                    decompress_page(
+                        decompressor,
+                        codec,
+                        raw_payload,
+                        uncomp_len,
+                        &mut uncomp,
+                        max_page_bytes,
+                    )?;
                 }
                 let mut pos = 0usize;
                 let mut v1_def = None;
@@ -514,7 +657,14 @@ pub(super) fn open_data_page(
                     core::mem::take(decompress_scratch)
                 };
                 if h2.is_compressed && codec != CompressionCodec::Uncompressed {
-                    decompress_page(codec, val_src, uncomp_val_len, &mut val_buf, max_page_bytes)?;
+                    decompress_page(
+                        decompressor,
+                        codec,
+                        val_src,
+                        uncomp_val_len,
+                        &mut val_buf,
+                        max_page_bytes,
+                    )?;
                 } else {
                     if val_src.len() != uncomp_val_len {
                         return Err(ParquetError::Corrupt("uncompressed V2 values len mismatch"));
@@ -535,11 +685,10 @@ pub(super) fn open_data_page(
             _ => return Err(ParquetError::Corrupt("expected DATA_PAGE or DATA_PAGE_V2")),
         };
 
-    // Decode definition levels only if not all-valid (constant RLE fast path keeps all-valid V1
-    // pages at zero allocation; non-constant pages stream through a fixed 256-entry stack chunk).
-    let mut def_buf = Vec::new();
-    let mut final_all_valid = def_all_valid;
-    if !final_all_valid {
+    // Decode definition levels directly into a bit-packed `ValidityBitmap` (8× less RAM than
+    // `Vec<u8>`) when not all-valid; constant all-valid V1 pages allocate zero bytes.
+    let mut def_bitmap: Option<ValidityBitmap> = None;
+    if !def_all_valid {
         let def_bytes: &[u8] = if let Some(v2) = &v2_def_levels {
             v2.as_slice()
         } else if let Some((s, e)) = v1_def_range {
@@ -549,17 +698,20 @@ pub(super) fn open_data_page(
         };
         let mut rle = RleDecoder::new(def_bytes, 1)?;
         if let Some(c) = rle.try_take_constant(num_rows)? {
-            if c != 0 {
-                final_all_valid = true;
-            } else {
-                def_buf
-                    .try_reserve_exact(num_rows)
+            if c == 0 {
+                let n_words = num_rows.div_ceil(64);
+                let mut words = Vec::new();
+                words
+                    .try_reserve_exact(n_words)
                     .map_err(|_| ParquetError::OutOfMemory)?;
-                def_buf.resize(num_rows, 0);
+                words.resize(n_words, 0);
+                def_bitmap = Some(ValidityBitmap::from_words(words, num_rows));
             }
         } else {
-            def_buf
-                .try_reserve_exact(num_rows)
+            let n_words = num_rows.div_ceil(64);
+            let mut words = Vec::new();
+            words
+                .try_reserve_exact(n_words)
                 .map_err(|_| ParquetError::OutOfMemory)?;
             let mut chunk = [0u32; 256];
             let mut any_null = false;
@@ -567,29 +719,48 @@ pub(super) fn open_data_page(
             while rem > 0 {
                 let take = rem.min(chunk.len());
                 rle.read_u32(&mut chunk[..take])?;
-                for &v in &chunk[..take] {
-                    let b = u8::from(v != 0);
-                    if b == 0 {
+                let mut off = 0usize;
+                while off < take {
+                    let bits = (take - off).min(64);
+                    let mut w = 0u64;
+                    for b in 0..bits {
+                        if chunk[off + b] != 0 {
+                            w |= 1u64 << b;
+                        }
+                    }
+                    let expected_full = if bits == 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << bits) - 1
+                    };
+                    if w != expected_full {
                         any_null = true;
                     }
-                    def_buf.push(b);
+                    words.push(w);
+                    off += bits;
                 }
                 rem -= take;
             }
-            if !any_null {
-                def_buf.clear();
-                final_all_valid = true;
+            if any_null {
+                def_bitmap = Some(ValidityBitmap::from_words(words, num_rows));
             }
         }
     }
 
     let values_slice = &page_buf.as_slice()[values_start..];
     let values = match encoding {
-        Encoding::Plain => ActivePageValues::Plain {
-            values_start,
-            byte_pos: 0,
-            bit_pos: 0,
-        },
+        Encoding::Plain => {
+            // Pure-ASCII PLAIN BYTE_ARRAY / FIXED_LEN_BYTE_ARRAY pages guarantee every string
+            // value is valid UTF-8 in one vectorized pass (eliminating per-cell UTF-8 calls).
+            let needs_utf8_check =
+                meta.logical_type == LogicalType::Utf8 && !values_slice.is_ascii();
+            ActivePageValues::Plain {
+                values_start,
+                byte_pos: 0,
+                bit_pos: 0,
+                needs_utf8_check,
+            }
+        }
         Encoding::RleDictionary | Encoding::PlainDictionary => {
             if values_slice.is_empty() {
                 ActivePageValues::RleDict {
@@ -664,8 +835,12 @@ pub(super) fn open_data_page(
                     "DELTA_LENGTH_BYTE_ARRAY is only supported for BYTE_ARRAY",
                 ));
             }
-            let st =
-                DeltaLengthByteArrayState::new(page_buf.as_slice(), values_start, max_page_bytes)?;
+            let st = DeltaLengthByteArrayState::new(
+                page_buf.as_slice(),
+                values_start,
+                max_page_bytes,
+                meta.logical_type == LogicalType::Utf8,
+            )?;
             ActivePageValues::DeltaLengthByteArray(st)
         }
         Encoding::DeltaByteArray => {
@@ -687,8 +862,7 @@ pub(super) fn open_data_page(
 
     Ok(ActivePage {
         page_buf,
-        def_all_valid: final_all_valid,
-        def_buf,
+        def_bitmap,
         def_pos: 0,
         rows_remaining: num_rows,
         values,
@@ -700,27 +874,18 @@ pub(super) fn read_page_validity(
     n: usize,
     out: &mut Option<ValidityBitmap>,
 ) -> Result<usize, ParquetError> {
-    if ap.def_all_valid {
+    let Some(bm) = &ap.def_bitmap else {
         *out = None;
         return Ok(n);
-    }
-    let slice = ap
-        .def_buf
-        .get(ap.def_pos..ap.def_pos + n)
+    };
+    let end = ap
+        .def_pos
+        .checked_add(n)
+        .filter(|&e| e <= bm.len())
         .ok_or(ParquetError::Corrupt("def levels exhausted"))?;
-    ap.def_pos += n;
-    let mut valid_count = 0usize;
-    let mut bm = ValidityBitmap::with_capacity(n);
-    for &b in slice {
-        let v = b != 0;
-        bm.push(v);
-        valid_count += usize::from(v);
-    }
-    if valid_count == n {
-        *out = None;
-    } else {
-        *out = Some(bm);
-    }
+    let (slice_bm, valid_count) = extract_bitmap_slice(bm, ap.def_pos, n);
+    ap.def_pos = end;
+    *out = slice_bm;
     Ok(valid_count)
 }
 
@@ -728,15 +893,17 @@ fn skip_page_validity_and_count_valid(
     ap: &mut ActivePage,
     n: usize,
 ) -> Result<usize, ParquetError> {
-    if ap.def_all_valid {
+    let Some(bm) = &ap.def_bitmap else {
         return Ok(n);
-    }
-    let slice = ap
-        .def_buf
-        .get(ap.def_pos..ap.def_pos + n)
+    };
+    let end = ap
+        .def_pos
+        .checked_add(n)
+        .filter(|&e| e <= bm.len())
         .ok_or(ParquetError::Corrupt("def levels exhausted on skip"))?;
-    ap.def_pos += n;
-    Ok(slice.iter().filter(|&&b| b != 0).count())
+    let valid = count_bitmap_valid_range(bm, ap.def_pos, n);
+    ap.def_pos = end;
+    Ok(valid)
 }
 
 fn ensure_rle_decoded(
@@ -783,13 +950,9 @@ pub(super) fn ensure_rle_dict_decoded(
 }
 
 fn count_total_non_null_in_page(ap: &ActivePage) -> usize {
-    if ap.def_all_valid {
-        ap.rows_remaining
-    } else {
-        ap.def_buf[ap.def_pos..ap.def_pos + ap.rows_remaining]
-            .iter()
-            .filter(|&&b| b != 0)
-            .count()
+    match &ap.def_bitmap {
+        None => ap.rows_remaining,
+        Some(bm) => count_bitmap_valid_range(bm, ap.def_pos, ap.rows_remaining),
     }
 }
 
@@ -801,11 +964,9 @@ pub(super) fn read_rle_dict_codes(
     if out.is_empty() {
         return Ok(());
     }
-    let remaining_after = if ap.def_all_valid {
-        ap.rows_remaining
-    } else {
-        let tail = &ap.def_buf[ap.def_pos..];
-        out.len() + tail.iter().filter(|&&b| b != 0).count()
+    let remaining_after = match &ap.def_bitmap {
+        None => ap.rows_remaining,
+        Some(bm) => out.len() + count_bitmap_valid_range(bm, ap.def_pos, bm.len() - ap.def_pos),
     };
     let page_bytes = ap.page_buf.as_slice();
     let ActivePageValues::RleDict {
@@ -854,6 +1015,7 @@ pub(super) fn skip_rows_in_page(
             values_start,
             byte_pos,
             bit_pos,
+            ..
         } => {
             let mut dec = PlainDecoder::new(&page_bytes[*values_start + *byte_pos..]);
             match meta.physical_type {
@@ -951,6 +1113,7 @@ fn decode_plain_non_null(
     n: usize,
     base_offset: usize,
     buf_idx: u32,
+    check_utf8: bool,
     out_col: &mut ColumnVector,
 ) -> Result<(), ParquetError> {
     if n == 0 {
@@ -998,11 +1161,11 @@ fn decode_plain_non_null(
         },
         ColumnData::StringView(v) => match meta.physical_type {
             PhysicalType::ByteArray => {
-                let _ = dec.read_byte_array_views(n, base_offset, buf_idx, v)?;
+                let _ = dec.read_byte_array_views(n, base_offset, buf_idx, check_utf8, v)?;
             }
             PhysicalType::FixedLenByteArray => {
                 let tl = require_flba_len(meta, None)?;
-                let _ = dec.read_fixed_len_views(n, tl, base_offset, buf_idx, v)?;
+                let _ = dec.read_fixed_len_views(n, tl, base_offset, buf_idx, check_utf8, v)?;
             }
             _ => {
                 return Err(ParquetError::Corrupt(
@@ -1011,8 +1174,10 @@ fn decode_plain_non_null(
             }
         },
         ColumnData::Constant { len, .. } => *len += n,
-        ColumnData::Dictionary { .. } => {
-            return Err(ParquetError::Corrupt("unexpected Dictionary target vector"));
+        ColumnData::Dictionary { .. } | ColumnData::Variant(_) => {
+            return Err(ParquetError::Corrupt(
+                "unexpected Dictionary/Variant target vector",
+            ));
         }
     }
     Ok(())
@@ -1052,7 +1217,7 @@ pub(super) fn gather_from_dict(
                 }
             }
         }
-        out_col.validity = (!bm.all_are_valid()).then_some(bm);
+        out_col.set_arrow_validity((!bm.all_are_valid()).then_some(bm));
     }
 
     macro_rules! gather_typed {
@@ -1164,6 +1329,7 @@ pub(super) fn decode_page_values_chunk(
             values_start,
             byte_pos,
             bit_pos,
+            needs_utf8_check,
         } => {
             let buf_idx = if needs_buf_idx && valid_count > 0 {
                 let PageStorage::Shared(arc) = &ap.page_buf else {
@@ -1179,12 +1345,20 @@ pub(super) fn decode_page_values_chunk(
             if meta.physical_type == PhysicalType::Boolean {
                 let mut dec = PlainDecoder::new(&page_bytes[*values_start..]);
                 dec.skip_bools(*bit_pos)?;
-                decode_plain_non_null(meta, &mut dec, valid_count, 0, 0, out_col)?;
+                decode_plain_non_null(meta, &mut dec, valid_count, 0, 0, false, out_col)?;
                 *bit_pos += valid_count;
             } else {
                 let base_off = *values_start + *byte_pos;
                 let mut dec = PlainDecoder::new(&page_bytes[base_off..]);
-                decode_plain_non_null(meta, &mut dec, valid_count, base_off, buf_idx, out_col)?;
+                decode_plain_non_null(
+                    meta,
+                    &mut dec,
+                    valid_count,
+                    base_off,
+                    buf_idx,
+                    *needs_utf8_check,
+                    out_col,
+                )?;
                 *byte_pos += dec.byte_pos();
             }
         }
@@ -1203,10 +1377,12 @@ pub(super) fn decode_page_values_chunk(
                     ));
                 }
                 let dict_len = dict.values.len();
-                let remaining_after = if ap.def_all_valid {
-                    ap.rows_remaining
-                } else {
-                    valid_count + ap.def_buf[ap.def_pos..].iter().filter(|&&b| b != 0).count()
+                let remaining_after = match &ap.def_bitmap {
+                    None => ap.rows_remaining,
+                    Some(bm) => {
+                        valid_count
+                            + count_bitmap_valid_range(bm, ap.def_pos, bm.len() - ap.def_pos)
+                    }
                 };
                 let page_bytes = ap.page_buf.as_slice();
                 ensure_rle_dict_decoded(
@@ -1232,10 +1408,12 @@ pub(super) fn decode_page_values_chunk(
             ..
         } => {
             if valid_count > 0 {
-                let remaining_after = if ap.def_all_valid {
-                    ap.rows_remaining
-                } else {
-                    valid_count + ap.def_buf[ap.def_pos..].iter().filter(|&&b| b != 0).count()
+                let remaining_after = match &ap.def_bitmap {
+                    None => ap.rows_remaining,
+                    Some(bm) => {
+                        valid_count
+                            + count_bitmap_valid_range(bm, ap.def_pos, bm.len() - ap.def_pos)
+                    }
                 };
                 let page_bytes = ap.page_buf.as_slice();
                 ensure_rle_decoded(
@@ -1340,7 +1518,7 @@ pub(super) fn decode_page_values_chunk(
             ColumnData::Constant { len, .. } => {
                 *len = start_len + total_rows;
             }
-            ColumnData::Dictionary { .. } => {}
+            ColumnData::Dictionary { .. } | ColumnData::Variant(_) => {}
         }
     }
     Ok(())
@@ -1405,7 +1583,7 @@ mod tests {
         );
         let mut plain = PlainDecoder::new(&[0u8; 16]);
         assert!(matches!(
-            decode_plain_non_null(&zero_dec, &mut plain, 2, 0, 0, &mut col),
+            decode_plain_non_null(&zero_dec, &mut plain, 2, 0, 0, false, &mut col),
             Err(ParquetError::Corrupt(_))
         ));
     }

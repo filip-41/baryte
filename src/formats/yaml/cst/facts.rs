@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::format;
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -26,7 +26,8 @@ use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::trivia::{
-    classify_inline_trailing, classify_item_leading, is_multiline_interior, leading_indent_bytes,
+    CommentEditor, CommentStyle, classify_inline_trailing, classify_item_leading,
+    is_multiline_interior, leading_indent_bytes,
 };
 use crate::model::cst::{SyntaxKind, TokenKind};
 
@@ -100,7 +101,8 @@ pub(super) fn check_scalar_tag_compat(
     } else {
         return Ok(());
     };
-    resolve_yaml_scalar(decoded, style, Some(norm)).map_err(|_| EditError::UnspellableValue)?;
+    resolve_yaml_scalar(Cow::Owned(decoded), style, Some(norm))
+        .map_err(|_| EditError::UnspellableValue)?;
     Ok(())
 }
 
@@ -164,15 +166,8 @@ fn push_comment_lines(
     nl: &[u8],
     out: &mut Vec<TriviaPiece>,
 ) -> Result<(), EditError> {
-    for line in text.split('\n') {
-        push_spaces_trivia(ed, col, flow, out)?;
-        out.push(ed.make_synth_trivia(
-            TriviaKind::LineComment,
-            format!("# {}", line.strip_suffix('\r').unwrap_or(line)).as_bytes(),
-        )?);
-        out.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-    }
-    Ok(())
+    let ind = vec![b' '; col];
+    CommentEditor::push_comment_lines(ed, CommentStyle::HASH_LINE, text, &ind, !flow, nl, out)
 }
 
 /// Splits `lead` of a token following a block container at `col` into `footer_end_idx` so that
@@ -287,9 +282,12 @@ pub(super) fn mutate_yaml_comment(
                         if idx > 0 {
                             push_spaces_trivia(&mut ed, ind, false, &mut lead)?;
                         }
-                        lead.push(ed.make_synth_trivia(
-                            TriviaKind::LineComment,
-                            format!("# {}", line.strip_suffix('\r').unwrap_or(line)).as_bytes(),
+                        let clean = line.strip_suffix('\r').unwrap_or(line);
+                        lead.push(CommentEditor::make_piece(
+                            &mut ed,
+                            CommentStyle::HASH_LINE,
+                            clean,
+                            false,
                         )?);
                         lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
                     }
@@ -406,9 +404,12 @@ pub(super) fn mutate_yaml_comment(
             let mut tr = Vec::new();
             if let Some(text) = body {
                 tr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                tr.push(
-                    ed.make_synth_trivia(TriviaKind::LineComment, format!("# {text}").as_bytes())?,
-                );
+                tr.push(CommentEditor::make_piece(
+                    &mut ed,
+                    CommentStyle::HASH_LINE,
+                    text,
+                    false,
+                )?);
                 if sp.first_newline < old_tr.len() {
                     tr.extend_from_slice(&old_tr[sp.first_newline..]);
                 } else {

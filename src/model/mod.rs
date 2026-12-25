@@ -5,6 +5,9 @@ pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
 pub mod facts;
+pub mod value;
+
+pub use value::{ValueArena, ValueHandle, ValueTag};
 
 macro_rules! ref_getters {
     ($($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
@@ -115,14 +118,42 @@ pub enum NodeKind {
     Timestamp64 = 12,
     /// Inline 64-bit scaled decimal (`i64` in [`Node::lo`]; [`Node::n`] packs `prec | ((scale as u8) << 8)`).
     Decimal64 = 13,
+    /// Ordered markup element container (`<tag ...>...</tag>`).
+    ///
+    /// First child is a [`NodeRole::Key`] [`NodeKind::String`] holding the raw tag QName,
+    /// followed by zero or more `(String(Key), Attr(Value))` attribute pairs and interleaved
+    /// child [`Element`](Self::Element), [`Text`](Self::Text), [`Comment`](Self::Comment), and
+    /// `(String(Key), Pi(Value))` nodes in exact document order.
+    Element = 14,
+    /// Markup attribute value span (preceded by a [`NodeRole::Key`] name string).
+    Attr = 15,
+    /// Markup character data text span (including decoded entities and CDATA).
+    Text = 16,
+    /// Markup comment span (`<!-- ... -->`).
+    Comment = 17,
+    /// Markup processing instruction payload span (preceded by a [`NodeRole::Key`] target string).
+    Pi = 18,
 }
 
 impl NodeKind {
-    /// Returns `true` for [`Array`](Self::Array) and [`Object`](Self::Object).
+    /// Returns `true` for [`Array`](Self::Array), [`Object`](Self::Object), and
+    /// [`Element`](Self::Element).
     #[inline]
     #[must_use]
     pub const fn is_container(self) -> bool {
-        matches!(self, Self::Array | Self::Object)
+        matches!(self, Self::Array | Self::Object | Self::Element)
+    }
+
+    /// Returns `true` for ordered markup node kinds ([`Element`](Self::Element),
+    /// [`Attr`](Self::Attr), [`Text`](Self::Text), [`Comment`](Self::Comment),
+    /// [`Pi`](Self::Pi)).
+    #[inline]
+    #[must_use]
+    pub const fn is_markup(self) -> bool {
+        matches!(
+            self,
+            Self::Element | Self::Attr | Self::Text | Self::Comment | Self::Pi
+        )
     }
 
     /// Returns `true` for scalar kinds whose value is stored inline in [`Node::lo`] rather than
@@ -282,6 +313,11 @@ impl Node {
             11 => Some(NodeKind::Date32),
             12 => Some(NodeKind::Timestamp64),
             13 => Some(NodeKind::Decimal64),
+            14 => Some(NodeKind::Element),
+            15 => Some(NodeKind::Attr),
+            16 => Some(NodeKind::Text),
+            17 => Some(NodeKind::Comment),
+            18 => Some(NodeKind::Pi),
             _ => None,
         }
     }
@@ -297,7 +333,8 @@ impl Node {
         }
     }
 
-    /// Returns `true` if this node is an [`Array`](NodeKind::Array) or [`Object`](NodeKind::Object).
+    /// Returns `true` if this node is an [`Array`](NodeKind::Array), [`Object`](NodeKind::Object),
+    /// or [`Element`](NodeKind::Element).
     #[inline]
     #[must_use]
     pub const fn is_container(self) -> bool {
@@ -625,6 +662,19 @@ impl fmt::Display for SourceError {
 }
 
 impl core::error::Error for SourceError {}
+
+impl From<ParseError> for SourceError {
+    fn from(err: ParseError) -> Self {
+        let kind = match err.kind {
+            ParseErrorKind::Cancelled => SourceErrorKind::Cancelled,
+            ParseErrorKind::OutOfMemory | ParseErrorKind::BudgetExceeded => {
+                SourceErrorKind::OutOfMemory
+            }
+            _ => SourceErrorKind::Corrupt,
+        };
+        Self::new("json", kind, alloc::format!("{err}"))
+    }
+}
 
 /// Streaming event consumer driven directly by parsers without allocating a [`TreeTape`].
 ///

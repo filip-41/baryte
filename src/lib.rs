@@ -46,6 +46,7 @@ extern crate alloc;
 pub mod engine;
 pub mod formats;
 pub mod host;
+pub mod io;
 pub mod ir;
 pub mod kern;
 pub mod model;

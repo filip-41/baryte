@@ -51,6 +51,8 @@ pub mod token_flags {
     pub const DIRTY: u8 = 1 << 3;
     /// Token was synthesized after initial parse.
     pub const SYNTHETIC: u8 = 1 << 4;
+    /// At least one leading or trailing trivia piece on this token is a comment.
+    pub const HAS_COMMENT: u8 = 1 << 5;
 }
 
 macro_rules! define_ids {
@@ -139,7 +141,7 @@ pub struct CstNode {
     pub kind: u16,
     /// Bitflags (see [`node_flags`]).
     pub flags: u16,
-    /// Format metadata (YAML `n_old | (seq_indent_offset << 16)`, XML `ns_scope_id`).
+    /// Format-defined 32-bit metadata slot (e.g. block indent info or scope id).
     pub meta: u32,
     /// Epoch-0 byte offset of the earliest byte covered by this subtree at parse time.
     pub origin_lo: u32,
@@ -148,22 +150,11 @@ pub struct CstNode {
 const _: () = assert!(size_of::<CstNode>() == 24 && align_of::<CstNode>() == 4);
 
 impl CstNode {
-    /// Packs YAML block indent `n_old` and `seq_indent_offset` into [`Self::meta`].
-    #[inline]
-    #[must_use]
-    pub const fn pack_yaml_meta(indent_col: u16, seq_indent_offset: u16) -> u32 {
-        (indent_col as u32) | ((seq_indent_offset as u32) << 16)
-    }
-
     const_getters!(
         /// Returns this node's [`SyntaxKind`].
         fn syntax_kind(&self) -> SyntaxKind = SyntaxKind(self.kind);
         /// Returns `true` if all bits in `flag` are set in [`Self::flags`].
         fn has_flag(&self, flag: u16) -> bool = (self.flags & flag) == flag;
-        /// Extracts YAML block base column `n_old`.
-        fn yaml_indent_col(&self) -> u16 = (self.meta & 0xFFFF) as u16;
-        /// Extracts YAML sequence dash indentation offset.
-        fn yaml_seq_indent_offset(&self) -> u16 = (self.meta >> 16) as u16;
     );
 }
 
@@ -194,6 +185,8 @@ impl CstToken {
         fn token_kind(&self) -> TokenKind = TokenKind(self.kind);
         /// Returns `true` if all bits in `flag` are set in [`Self::flags`].
         fn has_flag(&self, flag: u8) -> bool = (self.flags & flag) == flag;
+        /// Returns `true` when any leading or trailing trivia piece on this token is a comment.
+        fn has_comment(&self) -> bool = (self.flags & token_flags::HAS_COMMENT) != 0;
         /// Returns `true` when trivia counts are stored out of line in [`CstTree::trivia_overflow`].
         fn has_trivia_overflow(&self) -> bool =
             self.leading_len == TRIVIA_OVERFLOW_SENTINEL || self.trailing_len == TRIVIA_OVERFLOW_SENTINEL;
@@ -452,6 +445,12 @@ impl ContainerHashIndex {
     }
 }
 
+#[derive(Debug, Clone)]
+enum ContainerIndexEntry {
+    SeenOnce,
+    Built(ContainerHashIndex),
+}
+
 /// Dual-slab lossless Concrete Syntax Tree owning epoch-0 source, synthetic edits, slabs, and
 /// lazy wide-container hash indices.
 #[derive(Debug, Clone)]
@@ -466,7 +465,7 @@ pub struct CstTree {
     pub(crate) trivia_overflow: Vec<TriviaOverflow>,
     pub(crate) root: NodeId,
     index_seed: u64,
-    container_indices: Vec<(NodeId, IndexKeyKind, ContainerHashIndex)>,
+    container_indices: Vec<(NodeId, IndexKeyKind, ContainerIndexEntry)>,
 }
 
 impl CstTree {
@@ -489,6 +488,8 @@ impl CstTree {
         fn trivia_overflow -> &[TriviaOverflow] = |s| &s.trivia_overflow;
         /// Root branch [`NodeId`].
         fn root -> NodeId = |s| s.root;
+        /// Hash seed used for container side-indices and downstream projection hash tables.
+        fn index_seed -> u64 = |s| s.index_seed;
     );
 
     /// Seeds the lazy container hash side-index from a caller-provided [`Rng`].
@@ -590,7 +591,30 @@ impl CstTree {
         self.trivia_slice(id, true)
     }
 
+    #[inline]
     fn edge_token_with_owner(&self, id: NodeId, last: bool) -> Option<(NodeId, TokenId)> {
+        // Fast path: straight leftmost/rightmost descent with zero heap allocations.
+        let mut cur = id;
+        loop {
+            let kids = self.children_of(cur);
+            let Some(&child) = (if last { kids.last() } else { kids.first() }) else {
+                break;
+            };
+            if let Some(tid) = child.as_token() {
+                return Some((cur, tid));
+            }
+            if let Some(child_nid) = child.as_node() {
+                cur = child_nid;
+                continue;
+            }
+            break;
+        }
+        // Fallback when the edge branch is empty and backtracking is required.
+        self.edge_token_with_owner_slow(id, last)
+    }
+
+    #[cold]
+    fn edge_token_with_owner_slow(&self, id: NodeId, last: bool) -> Option<(NodeId, TokenId)> {
         let mut stack = vec![(id, 0usize)];
         while let Some((nid, offset)) = stack.last_mut() {
             let kids = self.children_of(*nid);
@@ -783,20 +807,41 @@ impl CstTree {
                 key_of(self, self.children_of(container)[i]).is_some_and(|k| k.as_ref() == key)
             });
         }
-        let idx_table = match self
+        match self
             .container_indices
             .iter()
             .position(|(n, k, _)| *n == container && *k == key_kind)
         {
-            Some(pos) => self.container_indices.swap_remove(pos).2,
-            None => ContainerHashIndex::build_by(child_len, self.index_seed, |i| {
-                key_of(self, self.children_of(container)[i])
-            }),
-        };
-        let found = idx_table.find_by(key, |i| key_of(self, self.children_of(container)[i]));
-        self.container_indices
-            .push((container, key_kind, idx_table));
-        found
+            None => {
+                // First lookup on a wide container uses a zero-alloc linear scan; build the hash
+                // side-index only when a second lookup targets the same `(container, key_kind)`.
+                let found = (0..child_len).find(|&i| {
+                    key_of(self, self.children_of(container)[i]).is_some_and(|k| k.as_ref() == key)
+                });
+                self.container_indices
+                    .push((container, key_kind, ContainerIndexEntry::SeenOnce));
+                found
+            }
+            Some(pos) => {
+                let entry = self.container_indices.swap_remove(pos).2;
+                let idx_table = match entry {
+                    ContainerIndexEntry::SeenOnce => {
+                        ContainerHashIndex::build_by(child_len, self.index_seed, |i| {
+                            key_of(self, self.children_of(container)[i])
+                        })
+                    }
+                    ContainerIndexEntry::Built(table) => table,
+                };
+                let found =
+                    idx_table.find_by(key, |i| key_of(self, self.children_of(container)[i]));
+                self.container_indices.push((
+                    container,
+                    key_kind,
+                    ContainerIndexEntry::Built(idx_table),
+                ));
+                found
+            }
+        }
     }
 
     /// Returns `true` if `container` has any built lazy hash side-index.
@@ -805,7 +850,7 @@ impl CstTree {
     pub fn has_container_index(&self, container: NodeId) -> bool {
         self.container_indices
             .iter()
-            .any(|(n, _, _)| *n == container)
+            .any(|(n, _, e)| *n == container && matches!(e, ContainerIndexEntry::Built(_)))
     }
 
     #[inline]
@@ -817,6 +862,7 @@ impl CstTree {
         self.container_indices.retain(|(n, _, _)| *n != container);
     }
 
+    #[inline]
     pub(crate) fn push_trivia_slice(
         &mut self,
         leading: &[TriviaPiece],
@@ -824,6 +870,9 @@ impl CstTree {
     ) -> Result<(u32, u8, u8), CstLimitError> {
         let start =
             u32::try_from(self.trivia.len()).map_err(|_| CstLimitError::TriviaLimitExceeded)?;
+        if leading.is_empty() && trailing.is_empty() {
+            return Ok((start, 0, 0));
+        }
         let total = leading
             .len()
             .checked_add(trailing.len())
@@ -836,8 +885,12 @@ impl CstTree {
         {
             return Err(CstLimitError::TriviaLimitExceeded);
         }
-        self.trivia.extend_from_slice(leading);
-        self.trivia.extend_from_slice(trailing);
+        if !leading.is_empty() {
+            self.trivia.extend_from_slice(leading);
+        }
+        if !trailing.is_empty() {
+            self.trivia.extend_from_slice(trailing);
+        }
         if leading.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
             || trailing.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
         {
@@ -854,6 +907,7 @@ impl CstTree {
         }
     }
 
+    #[inline]
     pub(crate) fn push_node_raw(&mut self, node: CstNode) -> Result<NodeId, CstLimitError> {
         if self.nodes.len() >= ChildId::IS_TOKEN as usize {
             return Err(CstLimitError::NodeLimitExceeded);
@@ -863,16 +917,22 @@ impl CstTree {
         Ok(id)
     }
 
+    #[inline]
     pub(crate) fn push_token_raw(
         &mut self,
         kind: TokenKind,
-        flags: u8,
+        mut flags: u8,
         span: SpanRef,
         leading: &[TriviaPiece],
         trailing: &[TriviaPiece],
     ) -> Result<TokenId, CstLimitError> {
         if self.tokens.len() >= ChildId::IS_TOKEN as usize {
             return Err(CstLimitError::TokenLimitExceeded);
+        }
+        if leading.iter().any(|p| p.kind().is_comment())
+            || trailing.iter().any(|p| p.kind().is_comment())
+        {
+            flags |= token_flags::HAS_COMMENT;
         }
         let (trivia_start, leading_len, trailing_len) =
             self.push_trivia_slice(leading, trailing)?;
@@ -1060,15 +1120,20 @@ impl CstBuilder {
     #[must_use]
     pub fn new(format: FormatId, source: SourceBuf) -> Self {
         let len = source.len();
+        let (node_div, tok_div, child_div, triv_div) = match format {
+            FormatId::Json | FormatId::Jsonc | FormatId::Json5 => (14, 7, 5, 5),
+            FormatId::Yaml => (10, 6, 4, 5),
+            FormatId::Xml => (10, 5, 4, 6),
+        };
         Self {
             tree: CstTree {
                 format,
                 source,
                 synth: SyntheticArena::new(),
-                nodes: Vec::with_capacity((len / 12).max(16)),
-                tokens: Vec::with_capacity((len / 6).max(16)),
-                children: Vec::with_capacity((len / 4).max(32)),
-                trivia: Vec::with_capacity((len / 8).max(16)),
+                nodes: Vec::with_capacity((len / node_div).max(16)),
+                tokens: Vec::with_capacity((len / tok_div).max(16)),
+                children: Vec::with_capacity((len / child_div).max(32)),
+                trivia: Vec::with_capacity((len / triv_div).max(16)),
                 trivia_overflow: Vec::new(),
                 root: NodeId::NONE,
                 index_seed: DEFAULT_INDEX_SEED,
@@ -1087,6 +1152,7 @@ impl CstBuilder {
     }
 
     /// Opens a branch node on the builder stack.
+    #[inline]
     pub fn start_node(
         &mut self,
         kind: SyntaxKind,
@@ -1136,6 +1202,7 @@ impl CstBuilder {
     }
 
     /// Appends a leaf token to the currently open branch node.
+    #[inline]
     pub fn push_token(
         &mut self,
         kind: TokenKind,
@@ -1160,6 +1227,7 @@ impl CstBuilder {
     }
 
     /// Closes the innermost open branch node, copying its children into the child slab.
+    #[inline]
     pub fn finish_node(&mut self) -> Result<NodeId, CstLimitError> {
         let frame = self.open.pop().ok_or(CstLimitError::UnbalancedTree)?;
         let child_start = u32::try_from(self.tree.children.len())
@@ -1355,11 +1423,13 @@ mod tests {
             tree.find_child_indexed(root, IndexKeyKind::RawKey, b"\"k0\"", extractor),
             Some(1)
         );
-        assert!(tree.has_container_index(root));
+        // 1st lookup is a zero-alloc linear scan; index builds lazily on the 2nd lookup.
+        assert!(!tree.has_container_index(root));
         assert_eq!(
             tree.find_child_indexed(root, IndexKeyKind::RawKey, b"\"k79\"", extractor),
             Some(80)
         );
+        assert!(tree.has_container_index(root));
         assert_eq!(
             tree.find_child_indexed(root, IndexKeyKind::RawKey, b"\"missing\"", extractor),
             None

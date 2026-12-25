@@ -755,21 +755,17 @@ impl GroupAggCol {
         out_bufs: &mut Vec<BufferBacking<'static>>,
     ) -> ColumnVector {
         match self {
-            Self::Count(v) => ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(v),
-                validity: None,
-            },
-            Self::SumI128 { sum, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatI128(sum),
-                validity: has_vec_to_bitmap(&has),
-            },
-            Self::SumF64 { sum, has } => ColumnVector {
-                logical_type: LogicalType::Float64,
-                data: ColumnData::FlatF64(sum),
-                validity: has_vec_to_bitmap(&has),
-            },
+            Self::Count(v) => ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(v)),
+            Self::SumI128 { sum, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatI128(sum),
+                has_vec_to_bitmap(&has),
+            ),
+            Self::SumF64 { sum, has } => ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(sum),
+                has_vec_to_bitmap(&has),
+            ),
             Self::AvgI128 { sum, cnt } => {
                 let mut out = Vec::with_capacity(sum.len());
                 let mut bm = ValidityBitmap::all_valid(sum.len());
@@ -783,11 +779,11 @@ impl GroupAggCol {
                         out.push(s as f64 / c as f64);
                     }
                 }
-                ColumnVector {
-                    logical_type: LogicalType::Float64,
-                    data: ColumnData::FlatF64(out),
-                    validity: any_null.then_some(bm),
-                }
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(out),
+                    any_null.then_some(bm),
+                )
             }
             Self::AvgF64 { sum, cnt } => {
                 let mut out = Vec::with_capacity(sum.len());
@@ -802,37 +798,37 @@ impl GroupAggCol {
                         out.push(s / c as f64);
                     }
                 }
-                ColumnVector {
-                    logical_type: LogicalType::Float64,
-                    data: ColumnData::FlatF64(out),
-                    validity: any_null.then_some(bm),
-                }
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(out),
+                    any_null.then_some(bm),
+                )
             }
-            Self::MinI32 { val, has } | Self::MaxI32 { val, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatI32(val),
-                validity: has_vec_to_bitmap(&has),
-            },
-            Self::MinI64 { val, has } | Self::MaxI64 { val, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatI64(val),
-                validity: has_vec_to_bitmap(&has),
-            },
-            Self::MinI128 { val, has } | Self::MaxI128 { val, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatI128(val),
-                validity: has_vec_to_bitmap(&has),
-            },
-            Self::MinF64 { val, has } | Self::MaxF64 { val, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatF64(val),
-                validity: has_vec_to_bitmap(&has),
-            },
-            Self::MinBool { val, has } | Self::MaxBool { val, has } => ColumnVector {
-                logical_type: out_ty,
-                data: ColumnData::FlatBool(val),
-                validity: has_vec_to_bitmap(&has),
-            },
+            Self::MinI32 { val, has } | Self::MaxI32 { val, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatI32(val),
+                has_vec_to_bitmap(&has),
+            ),
+            Self::MinI64 { val, has } | Self::MaxI64 { val, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatI64(val),
+                has_vec_to_bitmap(&has),
+            ),
+            Self::MinI128 { val, has } | Self::MaxI128 { val, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatI128(val),
+                has_vec_to_bitmap(&has),
+            ),
+            Self::MinF64 { val, has } | Self::MaxF64 { val, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatF64(val),
+                has_vec_to_bitmap(&has),
+            ),
+            Self::MinBool { val, has } | Self::MaxBool { val, has } => ColumnVector::with_validity(
+                out_ty,
+                ColumnData::FlatBool(val),
+                has_vec_to_bitmap(&has),
+            ),
             Self::MinBytes(v) | Self::MaxBytes(v) => {
                 let n = v.len();
                 let mut views = Vec::with_capacity(n);
@@ -861,11 +857,11 @@ impl GroupAggCol {
                 if !arena.is_empty() {
                     out_bufs.push(BufferBacking::from_vec(arena));
                 }
-                ColumnVector {
-                    logical_type: out_ty,
-                    data: ColumnData::StringView(views),
-                    validity: any_null.then_some(bm),
-                }
+                ColumnVector::with_validity(
+                    out_ty,
+                    ColumnData::StringView(views),
+                    any_null.then_some(bm),
+                )
             }
         }
     }
@@ -931,7 +927,7 @@ impl GroupAggStates {
             && self.ops.len() == 2
             && matches!(self.ops[0], AggOp::CountStar)
             && let AggOp::Sum(c_idx) = self.ops[1]
-            && batch.columns[c_idx].validity.is_none()
+            && batch.columns[c_idx].is_fast_all_valid()
             && let ColumnData::FlatF64(vals) = &batch.columns[c_idx].data
         {
             let (first, rest) = self.cols.split_at_mut(1);
@@ -957,7 +953,7 @@ impl GroupAggStates {
                 }
                 (AggOp::Count(c_idx), GroupAggCol::Count(counts)) => {
                     let col = &batch.columns[c_idx];
-                    if col.validity.is_none()
+                    if col.is_fast_all_valid()
                         && !matches!(
                             col.data,
                             ColumnData::Constant { .. } | ColumnData::Dictionary { .. }
@@ -977,7 +973,7 @@ impl GroupAggStates {
                 }
                 (AggOp::Sum(c_idx), GroupAggCol::SumI128 { sum, has }) => {
                     let col = &batch.columns[c_idx];
-                    if sel.is_none() && col.validity.is_none() {
+                    if sel.is_none() && col.is_fast_all_valid() {
                         match &col.data {
                             ColumnData::FlatI64(vals) => {
                                 for i in 0..n {
@@ -1012,7 +1008,7 @@ impl GroupAggStates {
                 (AggOp::Sum(c_idx), GroupAggCol::SumF64 { sum, has }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(vals) = &col.data
                     {
                         for i in 0..n {
@@ -1035,7 +1031,7 @@ impl GroupAggStates {
                 }
                 (AggOp::Avg(c_idx), GroupAggCol::AvgI128 { sum, cnt }) => {
                     let col = &batch.columns[c_idx];
-                    if sel.is_none() && col.validity.is_none() {
+                    if sel.is_none() && col.is_fast_all_valid() {
                         match &col.data {
                             ColumnData::FlatI64(vals) => {
                                 for i in 0..n {
@@ -1070,7 +1066,7 @@ impl GroupAggStates {
                 (AggOp::Avg(c_idx), GroupAggCol::AvgF64 { sum, cnt }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(vals) = &col.data
                     {
                         for i in 0..n {
@@ -1094,7 +1090,7 @@ impl GroupAggStates {
                 (AggOp::Min(c_idx), GroupAggCol::MinI64 { val, has }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI64(vals) = &col.data
                     {
                         for i in 0..n {
@@ -1122,7 +1118,7 @@ impl GroupAggStates {
                 (AggOp::Max(c_idx), GroupAggCol::MaxI64 { val, has }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI64(vals) = &col.data
                     {
                         for i in 0..n {
@@ -1210,7 +1206,7 @@ impl GroupAggStates {
                 (AggOp::Min(c_idx), GroupAggCol::MinF64 { val, has }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(vals) = &col.data
                     {
                         for i in 0..n {
@@ -1242,7 +1238,7 @@ impl GroupAggStates {
                 (AggOp::Max(c_idx), GroupAggCol::MaxF64 { val, has }) => {
                     let col = &batch.columns[c_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(vals) = &col.data
                     {
                         for i in 0..n {

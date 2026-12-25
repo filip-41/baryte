@@ -92,7 +92,7 @@ impl StagedKeyCol {
                 vals: Vec::new(),
                 is_null: None,
             },
-            LogicalType::Utf8 | LogicalType::Binary => Self::Bytes {
+            LogicalType::Utf8 | LogicalType::Binary | LogicalType::Variant => Self::Bytes {
                 views: Vec::new(),
                 is_null: None,
             },
@@ -820,7 +820,7 @@ pub(super) fn scatter_batch_to_partitions(
     // 1. Compute 64-bit hashes for the batch in a tight hoisted loop.
     if spec.group_by.len() == 1 && sel.is_none() {
         let col = &batch.columns[spec.group_by[0]];
-        if col.validity.is_none() {
+        if col.is_fast_all_valid() {
             match &col.data {
                 ColumnData::FlatI64(vals) => {
                     for &k in &vals[..n] {
@@ -882,7 +882,7 @@ pub(super) fn scatter_batch_to_partitions(
     // 3. Scatter grouping key columns (hoisted match outside the row loop!).
     for (k_i, &c_idx) in spec.group_by.iter().enumerate() {
         let col = &batch.columns[c_idx];
-        if sel.is_none() && col.validity.is_none() {
+        if sel.is_none() && col.is_fast_all_valid() {
             match &col.data {
                 ColumnData::FlatI64(vals) => {
                     for i in 0..n {
@@ -926,7 +926,7 @@ pub(super) fn scatter_batch_to_partitions(
             AggOp::Count(c) | AggOp::Sum(c) | AggOp::Avg(c) | AggOp::Min(c) | AggOp::Max(c) => c,
         };
         let col = &batch.columns[col_idx];
-        if sel.is_none() && col.validity.is_none() {
+        if sel.is_none() && col.is_fast_all_valid() {
             match (&col.data, &partitions[0].raw_aggs[a_i]) {
                 (ColumnData::FlatF64(vals), StagedAggInput::F64 { .. }) => {
                     for i in 0..n {

@@ -1,5 +1,5 @@
 //! Shared structural edit errors, refusal taxonomy, and container layout engines for delimited
-//! flow collections, indented YAML blocks, XML elements, and XML attribute lists.
+//! flow collections and indented block collections.
 
 #![forbid(unsafe_code)]
 
@@ -9,16 +9,15 @@ use core::fmt;
 
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    apply_hoisted_comment, compute_hoisted_comment, detect_newline_with_ancestors,
-    push_indent_trivia, shift_interior_lines, validate_permutation,
+    apply_hoisted_comment, compute_hoisted_comment, shift_interior_lines, validate_permutation,
 };
 use crate::model::cst::tree::{
-    ChildId, CstNode, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::trivia::{
     CommentPolicy, classify_inline_trailing, is_multiline_interior, leading_indent_bytes,
 };
-use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
+use crate::model::cst::{CstLimitError, TokenKind};
 
 /// High-level refusal category explaining why a structural edit was rejected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,9 +139,12 @@ impl DelimitedFlow {
         (tok.token_kind() == TokenKind::PUNCT && tree.token_bytes(last) == b",").then_some(last)
     }
 
-    /// Indices of all member/entry/item branch children in `container`.
-    #[must_use]
-    pub fn item_indices(tree: &CstTree, container: NodeId) -> Vec<usize> {
+    /// Lazily iterates indices of all member/entry/item branch children in `container`.
+    #[inline]
+    pub fn iter_item_indices(
+        tree: &CstTree,
+        container: NodeId,
+    ) -> impl DoubleEndedIterator<Item = usize> + '_ {
         tree.children_of(container)
             .iter()
             .enumerate()
@@ -152,15 +154,68 @@ impl DelimitedFlow {
                     .is_entry_or_item()
                     .then_some(i)
             })
-            .collect()
+    }
+
+    /// Indices of all member/entry/item branch children in `container`.
+    #[must_use]
+    pub fn item_indices(tree: &CstTree, container: NodeId) -> Vec<usize> {
+        Self::iter_item_indices(tree, container).collect()
+    }
+
+    /// Returns the child index of the first item in `container` in O(1), with zero allocation.
+    #[inline]
+    #[must_use]
+    pub fn first_item_index(tree: &CstTree, container: NodeId) -> Option<usize> {
+        Self::iter_item_indices(tree, container).next()
+    }
+
+    /// Returns the child index of the last item in `container` in O(1), with zero allocation.
+    #[inline]
+    #[must_use]
+    pub fn last_item_index(tree: &CstTree, container: NodeId) -> Option<usize> {
+        Self::iter_item_indices(tree, container).next_back()
+    }
+
+    /// Returns the child index of the `n`-th item in `container`, with zero allocation.
+    #[inline]
+    #[must_use]
+    pub fn nth_item_index(tree: &CstTree, container: NodeId, n: usize) -> Option<usize> {
+        Self::iter_item_indices(tree, container).nth(n)
+    }
+
+    /// Returns the item [`NodeId`] immediately preceding `idx`, with zero allocation.
+    #[inline]
+    #[must_use]
+    pub fn prev_item_before(tree: &CstTree, container: NodeId, idx: usize) -> Option<NodeId> {
+        let kids = tree.children_of(container);
+        kids[..idx.min(kids.len())].iter().rev().find_map(|c| {
+            let nid = c.as_node()?;
+            tree.node(nid)?
+                .syntax_kind()
+                .is_entry_or_item()
+                .then_some(nid)
+        })
+    }
+
+    /// Returns `true` if any item child exists at index `>= idx`, with zero allocation.
+    #[inline]
+    #[must_use]
+    pub fn has_item_at_or_after(tree: &CstTree, container: NodeId, idx: usize) -> bool {
+        let kids = tree.children_of(container);
+        kids.get(idx..).is_some_and(|slice| {
+            slice.iter().any(|c| {
+                c.as_node()
+                    .and_then(|n| tree.node(n))
+                    .is_some_and(|n| n.syntax_kind().is_entry_or_item())
+            })
+        })
     }
 
     /// Returns `true` if the final item in `container` carries a trailing comma.
     #[must_use]
     pub fn detect_trailing_comma(tree: &CstTree, container: NodeId) -> bool {
-        Self::item_indices(tree, container)
-            .last()
-            .and_then(|&i| tree.children_of(container)[i].as_node())
+        Self::last_item_index(tree, container)
+            .and_then(|i| tree.children_of(container)[i].as_node())
             .is_some_and(|n| Self::item_comma_token(tree, n).is_some())
     }
 
@@ -235,19 +290,14 @@ impl DelimitedFlow {
         allow_trailing_comma: bool,
     ) -> Result<(), EditError> {
         let multiline = is_multiline_interior(editor.tree(), container);
-        let items = Self::item_indices(editor.tree(), container);
         let trailing =
             allow_trailing_comma && Self::detect_trailing_comma(editor.tree(), container);
-        let prev = items
-            .iter()
-            .copied()
-            .rev()
-            .find(|&i| i < insert_idx)
-            .and_then(|i| editor.tree().children_of(container)[i].as_node());
+        let prev = Self::prev_item_before(editor.tree(), container, insert_idx);
+        let has_after = Self::has_item_at_or_after(editor.tree(), container, insert_idx);
         if let Some(p) = prev {
             Self::splice_comma_before_zone3(editor, p, multiline)?;
         }
-        if trailing || items.iter().any(|&i| i >= insert_idx) {
+        if trailing || has_after {
             Self::splice_comma_before_zone3(editor, new_item, multiline)?;
         }
         editor.splice_children(
@@ -275,15 +325,9 @@ impl DelimitedFlow {
         let multiline = is_multiline_interior(editor.tree(), container);
         hoist_detached_comments(editor, container, child_idx, target, policy);
 
-        let items = Self::item_indices(editor.tree(), container);
-        let is_last = items.last().copied() == Some(child_idx);
+        let is_last = Self::last_item_index(editor.tree(), container) == Some(child_idx);
         let had_comma = Self::item_comma_token(editor.tree(), target).is_some();
-        let prev = items
-            .iter()
-            .copied()
-            .rev()
-            .find(|&i| i < child_idx)
-            .and_then(|i| editor.tree().children_of(container)[i].as_node());
+        let prev = Self::prev_item_before(editor.tree(), container, child_idx);
         editor.splice_children(container, child_idx..child_idx + 1, Vec::new());
         if is_last
             && !had_comma
@@ -370,20 +414,39 @@ impl DelimitedFlow {
     }
 }
 
-/// Indentation parameters for a YAML block collection (`n_old` and sequence dash offset).
+/// Indentation parameters for an indented block collection (`indent_col` and item indicator offset).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockIndentInfo {
     /// Base indentation column (`n_old`).
     pub indent_col: u16,
-    /// Relative column offset of sequence `-` indicators.
+    /// Relative column offset of sequence indicators.
     pub seq_indent_offset: u16,
 }
 
-/// Shared layout operations for YAML indented block collections.
+impl BlockIndentInfo {
+    /// Packs `indent_col` and `seq_indent_offset` into a 32-bit [`crate::model::cst::CstNode::meta`] value.
+    #[inline]
+    #[must_use]
+    pub const fn pack(indent_col: u16, seq_indent_offset: u16) -> u32 {
+        (indent_col as u32) | ((seq_indent_offset as u32) << 16)
+    }
+
+    /// Unpacks a 32-bit [`crate::model::cst::CstNode::meta`] value into [`BlockIndentInfo`].
+    #[inline]
+    #[must_use]
+    pub const fn from_meta(meta: u32) -> Self {
+        Self {
+            indent_col: (meta & 0xFFFF) as u16,
+            seq_indent_offset: (meta >> 16) as u16,
+        }
+    }
+}
+
+/// Shared layout operations for indented block collections.
 pub struct IndentedBlock;
 
 impl IndentedBlock {
-    /// Reads YAML block indent metadata from `container`, falling back to first-child indent.
+    /// Reads block indent metadata from `container`, falling back to first-child indent.
     #[must_use]
     pub fn detect_indent_info(tree: &CstTree, container: NodeId) -> BlockIndentInfo {
         let Some(node) = tree.node(container) else {
@@ -393,10 +456,7 @@ impl IndentedBlock {
             };
         };
         if node.meta != 0 {
-            return BlockIndentInfo {
-                indent_col: node.yaml_indent_col(),
-                seq_indent_offset: node.yaml_seq_indent_offset(),
-            };
+            return BlockIndentInfo::from_meta(node.meta);
         }
         let col = tree
             .children_of(container)
@@ -488,12 +548,10 @@ impl IndentedBlock {
                 };
                 let flow = in_flow || n.has_flag(node_flags::FLOW);
                 if !flow && n.syntax_kind().is_collection() {
-                    let shifted = n.yaml_indent_col() as isize + delta;
+                    let info = BlockIndentInfo::from_meta(n.meta);
+                    let shifted = info.indent_col as isize + delta;
                     let col = u16::try_from(shifted).map_err(|_| EditError::LayoutConflict)?;
-                    metas.push((
-                        nid,
-                        CstNode::pack_yaml_meta(col, n.yaml_seq_indent_offset()),
-                    ));
+                    metas.push((nid, BlockIndentInfo::pack(col, info.seq_indent_offset)));
                 }
                 for &c in tree.children_of(nid).iter().rev() {
                     stack.push((nid, c, flow));
@@ -659,145 +717,7 @@ impl IndentedBlock {
     }
 }
 
-/// Shared layout operations for XML elements (`<tag>...</tag>` and `<tag/>`).
-pub struct XmlElement;
-
-impl XmlElement {
-    /// Returns the `XML_OPEN_TAG` or `XML_EMPTY_TAG` child of `elem`.
-    #[must_use]
-    pub fn tag_node(tree: &CstTree, elem: NodeId) -> Option<NodeId> {
-        tree.children_of(elem).iter().find_map(|c| {
-            let nid = c.as_node()?;
-            matches!(
-                tree.node(nid)?.syntax_kind(),
-                SyntaxKind::XML_OPEN_TAG | SyntaxKind::XML_EMPTY_TAG
-            )
-            .then_some(nid)
-        })
-    }
-
-    /// Returns `true` if `elem` is self-closing (`<tag .../>`).
-    #[must_use]
-    pub fn is_self_closing(tree: &CstTree, elem: NodeId) -> bool {
-        Self::tag_node(tree, elem)
-            .and_then(|t| tree.node(t))
-            .is_some_and(|n| n.syntax_kind() == SyntaxKind::XML_EMPTY_TAG)
-    }
-
-    /// Returns `Some(true)` if `elem` declares `xml:space="preserve"`, `Some(false)` if it
-    /// declares `xml:space="default"`, or `None` if it carries no recognized `xml:space` override.
-    #[must_use]
-    pub fn explicit_xml_space(tree: &CstTree, elem: NodeId) -> Option<bool> {
-        let tag = Self::tag_node(tree, elem)?;
-        let (_, attr) = XmlAttrList::find_attr(tree, tag, b"xml:space")?;
-        let val_tok = tree.last_token(attr)?;
-        let raw = tree.token_bytes(val_tok);
-        if raw.len() < 2 || raw[0] != raw[raw.len() - 1] || !matches!(raw[0], b'"' | b'\'') {
-            return None;
-        }
-        match &raw[1..raw.len() - 1] {
-            b"preserve" => Some(true),
-            b"default" => Some(false),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` if the effective `xml:space` state at `elem` is `"preserve"`.
-    ///
-    /// Resolves from the nearest element (starting at `elem`) declaring an explicit `xml:space`
-    /// attribute (`"preserve"` vs `"default"`), falling back to [`node_flags::XML_SPACE_PRESERVE`]
-    /// when no explicit attribute override is present.
-    #[must_use]
-    pub fn has_xml_space_preserve(tree: &CstTree, mut elem: NodeId) -> bool {
-        let mut saw_flag = false;
-        while let Some(n) = tree.node(elem) {
-            if let Some(explicit) = Self::explicit_xml_space(tree, elem) {
-                return explicit;
-            }
-            if n.has_flag(node_flags::XML_SPACE_PRESERVE) {
-                saw_flag = true;
-            }
-            let p = NodeId(n.parent);
-            if p.is_none() {
-                break;
-            }
-            elem = p;
-        }
-        saw_flag
-    }
-
-    /// Iterates direct `XML_ELEMENT` children yielding `(child_idx, NodeId)`.
-    pub fn child_elements(
-        tree: &CstTree,
-        elem: NodeId,
-    ) -> impl Iterator<Item = (usize, NodeId)> + '_ {
-        tree.children_of(elem)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| {
-                let nid = c.as_node()?;
-                (tree.node(nid)?.syntax_kind() == SyntaxKind::XML_ELEMENT).then_some((i, nid))
-            })
-    }
-
-    /// Expands `<tag .../>` into `<tag ...></tag>` and returns the new `XML_CLOSE_TAG` [`NodeId`].
-    pub fn expand_self_closing(
-        editor: &mut BatchEditor<'_>,
-        elem: NodeId,
-        tag_name: &[u8],
-        multiline: bool,
-    ) -> Result<NodeId, EditError> {
-        let tag_nid = Self::tag_node(editor.tree(), elem).ok_or(EditError::InvalidTarget)?;
-        let tag_node = *editor
-            .tree()
-            .node(tag_nid)
-            .ok_or(EditError::InvalidTarget)?;
-        if tag_node.syntax_kind() != SyntaxKind::XML_EMPTY_TAG {
-            return Err(EditError::InvalidTarget);
-        }
-        let end_tok = editor
-            .tree()
-            .children_of(tag_nid)
-            .last()
-            .and_then(|c| c.as_token())
-            .ok_or(EditError::InvalidTarget)?;
-        let orig_tr = editor.tree().trailing_trivia(end_tok).to_vec();
-        let nl = detect_newline_with_ancestors(editor.tree(), elem);
-        let indent = leading_indent_bytes(editor.tree(), elem);
-
-        editor.replace_token_bytes_in(tag_nid, end_tok, b">".to_vec());
-        let open_tr = if multiline {
-            vec![editor.make_synth_trivia(TriviaKind::Newline, nl)?]
-        } else {
-            Vec::new()
-        };
-        editor.replace_trivia_in(tag_nid, end_tok, None, Some(open_tr));
-        editor.set_node_kind_flags(tag_nid, SyntaxKind::XML_OPEN_TAG, tag_node.flags);
-
-        let mut close_lead = Vec::new();
-        if multiline && !indent.is_empty() {
-            push_indent_trivia(editor, &indent, &mut close_lead)?;
-        }
-        let t0 = editor.alloc_synth_token(TokenKind::PUNCT, 0, b"</", &close_lead, &[])?;
-        let t1 = editor.alloc_synth_token(TokenKind::IDENT, 0, tag_name, &[], &[])?;
-        let t2 = editor.alloc_synth_token(TokenKind::PUNCT, 0, b">", &[], &orig_tr)?;
-        let close = editor.alloc_synth_node(
-            SyntaxKind::XML_CLOSE_TAG,
-            0,
-            0,
-            &[
-                ChildId::token(t0)?,
-                ChildId::token(t1)?,
-                ChildId::token(t2)?,
-            ],
-        )?;
-        let end = editor.tree().children_of(elem).len();
-        editor.splice_children(elem, end..end, vec![ChildId::node(close)?]);
-        Ok(close)
-    }
-}
-
-/// Attribute value quote style inherited across sibling XML attributes.
+/// String or attribute quote style inherited across siblings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuoteStyle {
     /// Double-quoted (`"..."`).
@@ -816,89 +736,6 @@ impl QuoteStyle {
             Self::Double => b'"',
             Self::Single => b'\'',
         }
-    }
-}
-
-/// Shared layout operations for XML tag attribute lists.
-pub struct XmlAttrList;
-
-impl XmlAttrList {
-    /// Inherits quote style (`'` vs `"`) from the last existing `XML_ATTR` inside `tag_node`.
-    #[must_use]
-    pub fn detect_quote_style(tree: &CstTree, tag_node: NodeId) -> QuoteStyle {
-        let single = tree
-            .children_of(tag_node)
-            .iter()
-            .rev()
-            .find_map(|c| {
-                let nid = c.as_node()?;
-                (tree.node(nid)?.syntax_kind() == SyntaxKind::XML_ATTR).then_some(nid)
-            })
-            .and_then(|nid| tree.token(tree.last_token(nid)?))
-            .is_some_and(|t| t.has_flag(token_flags::SINGLE_QUOTED));
-        if single {
-            QuoteStyle::Single
-        } else {
-            QuoteStyle::Double
-        }
-    }
-
-    /// Returns inter-attribute separator trivia (from the last `XML_ATTR`'s leading trivia, or
-    /// `" "` if none exist).
-    pub fn detect_separator(
-        editor: &mut BatchEditor<'_>,
-        tag_node: NodeId,
-    ) -> Result<Vec<TriviaPiece>, EditError> {
-        let existing = editor
-            .tree()
-            .children_of(tag_node)
-            .iter()
-            .rev()
-            .find_map(|c| {
-                let nid = c.as_node()?;
-                (editor.tree().node(nid)?.syntax_kind() == SyntaxKind::XML_ATTR).then_some(nid)
-            })
-            .and_then(|nid| editor.tree().first_token(nid))
-            .map(|tid| editor.tree().leading_trivia(tid).to_vec())
-            .filter(|v| !v.is_empty());
-        match existing {
-            Some(v) => Ok(v),
-            None => Ok(vec![editor.make_synth_trivia(TriviaKind::Space, b" ")?]),
-        }
-    }
-
-    /// Finds an attribute by raw name inside `tag_node`.
-    #[must_use]
-    pub fn find_attr(tree: &CstTree, tag_node: NodeId, name: &[u8]) -> Option<(usize, NodeId)> {
-        tree.children_of(tag_node)
-            .iter()
-            .enumerate()
-            .find_map(|(i, c)| {
-                let nid = c.as_node()?;
-                (tree.node(nid)?.syntax_kind() == SyntaxKind::XML_ATTR
-                    && tree.token_bytes(tree.first_token(nid)?) == name)
-                    .then_some((i, nid))
-            })
-    }
-
-    /// Deletes the attribute at `child_idx` inside `tag_node`.
-    pub fn delete_attr(
-        editor: &mut BatchEditor<'_>,
-        tag_node: NodeId,
-        child_idx: usize,
-    ) -> Result<(), EditError> {
-        let ok = editor
-            .tree()
-            .children_of(tag_node)
-            .get(child_idx)
-            .and_then(|c| c.as_node())
-            .and_then(|n| editor.tree().node(n))
-            .is_some_and(|n| n.syntax_kind() == SyntaxKind::XML_ATTR);
-        if !ok {
-            return Err(EditError::NotFound);
-        }
-        editor.splice_children(tag_node, child_idx..child_idx + 1, Vec::new());
-        Ok(())
     }
 }
 
@@ -958,9 +795,9 @@ fn hoist_detached_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::cst::FormatId;
     use crate::model::cst::source::{SourceBuf, SpanRef};
     use crate::model::cst::tree::CstBuilder;
+    use crate::model::cst::{FormatId, SyntaxKind};
 
     #[test]
     fn delimited_flow_zone3_comma_splice_and_last_delete() {
@@ -1081,7 +918,7 @@ mod tests {
         let src = SourceBuf::from_utf8(raw.clone()).unwrap();
         let mut b = CstBuilder::new(FormatId::Yaml, src);
         let map = b
-            .start_node(SyntaxKind::MAPPING, 0, CstNode::pack_yaml_meta(2, 0))
+            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0))
             .unwrap();
         b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
         b.push_token(
@@ -1167,113 +1004,14 @@ mod tests {
             core::str::from_utf8(&tree.render()).unwrap(),
             "a: 1\nb: [\n  2\n ]\n"
         );
-        assert_eq!(tree.node(map).unwrap().yaml_indent_col(), 0);
+        assert_eq!(
+            BlockIndentInfo::from_meta(tree.node(map).unwrap().meta).indent_col,
+            0
+        );
     }
 
     #[test]
-    fn xml_attr_list_and_self_closing_expansion() {
-        let raw = b"<item id='1' name='a'/>".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        let elem = b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        let tag = b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(1, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(6, 2).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 5, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(8, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            token_flags::SINGLE_QUOTED,
-            SpanRef::source(9, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(13, 4).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Space, false, 12, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(17, 1).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::STRING,
-            token_flags::SINGLE_QUOTED,
-            SpanRef::source(18, 3).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(21, 2).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
-
-        assert_eq!(
-            XmlAttrList::detect_quote_style(&tree, tag),
-            QuoteStyle::Single
-        );
-        assert!(XmlElement::is_self_closing(&tree, elem));
-        let (idx, _) = XmlAttrList::find_attr(&tree, tag, b"id").unwrap();
-
-        let mut ed = BatchEditor::new(&mut tree);
-        XmlAttrList::delete_attr(&mut ed, tag, idx).unwrap();
-        XmlElement::expand_self_closing(&mut ed, elem, b"item", false).unwrap();
-        ed.commit().unwrap();
-        assert_eq!(
-            core::str::from_utf8(&tree.render()).unwrap(),
-            "<item name='a'></item>"
-        );
-        assert!(!XmlElement::is_self_closing(&tree, elem));
+    fn refusal_group_taxonomy_checks() {
         assert_eq!(
             EditError::AliasUnshare.refusal_group(),
             Some(RefusalGroup::AliasUnshare)
@@ -1389,13 +1127,13 @@ mod tests {
     }
 
     #[test]
-    fn indented_block_empty_guard_and_xml_space_preserve() {
+    fn indented_block_empty_guard() {
         let raw = b"a: 1\n".to_vec();
         let src = SourceBuf::from_utf8(raw).unwrap();
         let mut b = CstBuilder::new(FormatId::Yaml, src);
         b.start_node(SyntaxKind::YAML_DOCUMENT, 0, 0).unwrap();
         let nested = b
-            .start_node(SyntaxKind::MAPPING, 0, CstNode::pack_yaml_meta(0, 0))
+            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0))
             .unwrap();
         b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
         b.push_token(
@@ -1430,19 +1168,6 @@ mod tests {
             IndentedBlock::check_non_empty_block(&tree, nested, 1),
             Err(EditError::LayoutConflict)
         );
-
-        let xsrc = SourceBuf::from_utf8(b"<a><b/></a>".to_vec()).unwrap();
-        let mut xb = CstBuilder::new(FormatId::Xml, xsrc);
-        let parent = xb
-            .start_node(SyntaxKind::XML_ELEMENT, node_flags::XML_SPACE_PRESERVE, 0)
-            .unwrap();
-        let child = xb.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        xb.finish_node().unwrap();
-        xb.finish_node().unwrap();
-        let xtree = xb.finish().unwrap();
-        assert!(XmlElement::has_xml_space_preserve(&xtree, parent));
-        assert!(XmlElement::has_xml_space_preserve(&xtree, child));
-        assert_eq!(XmlElement::child_elements(&xtree, parent).count(), 1);
     }
 
     #[test]
@@ -1452,7 +1177,7 @@ mod tests {
         let src = SourceBuf::from_utf8(raw.clone()).unwrap();
         let mut b = CstBuilder::new(FormatId::Yaml, src);
         let map = b
-            .start_node(SyntaxKind::MAPPING, 0, CstNode::pack_yaml_meta(2, 0))
+            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(2, 0))
             .unwrap();
         b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
         // Leading trivia: `  # c1\n\n  # c2\n  ` before `k`
@@ -1576,7 +1301,10 @@ mod tests {
             core::str::from_utf8(&tree.render()).unwrap(),
             "    # c1\n\n    # c2\n    k: |\n      line1\n\n      line2\n\n    m: 1\n"
         );
-        assert_eq!(tree.node(map).unwrap().yaml_indent_col(), 4);
+        assert_eq!(
+            BlockIndentInfo::from_meta(tree.node(map).unwrap().meta).indent_col,
+            4
+        );
 
         // Shifting back by -4 succeeds cleanly down to column 0 (blank lines do not fail!).
         {
@@ -1588,7 +1316,10 @@ mod tests {
             core::str::from_utf8(&tree.render()).unwrap(),
             "# c1\n\n# c2\nk: |\n  line1\n\n  line2\n\nm: 1\n"
         );
-        assert_eq!(tree.node(map).unwrap().yaml_indent_col(), 0);
+        assert_eq!(
+            BlockIndentInfo::from_meta(tree.node(map).unwrap().meta).indent_col,
+            0
+        );
     }
 
     #[test]
@@ -1598,7 +1329,7 @@ mod tests {
         let mut b = CstBuilder::new(FormatId::Yaml, src);
         b.start_node(SyntaxKind::YAML_DOCUMENT, 0, 0).unwrap();
         let map = b
-            .start_node(SyntaxKind::MAPPING, 0, CstNode::pack_yaml_meta(0, 0))
+            .start_node(SyntaxKind::MAPPING, 0, BlockIndentInfo::pack(0, 0))
             .unwrap();
         b.start_node(SyntaxKind::ENTRY, 0, 0).unwrap();
         b.push_token(
@@ -1671,74 +1402,5 @@ mod tests {
             core::str::from_utf8(&tree.render()).unwrap(),
             "a: 1\n# detached\n\n"
         );
-    }
-
-    #[test]
-    fn xml_expand_self_closing_inherits_parent_crlf_and_tab_indent() {
-        let raw = b"<root>\r\n\t<item/>\r\n</root>".to_vec();
-        let src = SourceBuf::from_utf8(raw.clone()).unwrap();
-        let mut b = CstBuilder::new(FormatId::Xml, src);
-        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_OPEN_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(0, 6).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 6, 2).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        let item = b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
-        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(9, 1).unwrap(),
-            &[TriviaPiece::new(TriviaKind::Tab, false, 8, 1).unwrap()],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::IDENT,
-            0,
-            SpanRef::source(10, 4).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(14, 2).unwrap(),
-            &[],
-            &[TriviaPiece::new(TriviaKind::Newline, false, 16, 2).unwrap()],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        b.start_node(SyntaxKind::XML_CLOSE_TAG, 0, 0).unwrap();
-        b.push_token(
-            TokenKind::PUNCT,
-            0,
-            SpanRef::source(18, 7).unwrap(),
-            &[],
-            &[],
-        )
-        .unwrap();
-        b.finish_node().unwrap();
-        b.finish_node().unwrap();
-        let mut tree = b.finish().unwrap();
-        assert_eq!(tree.render(), raw);
-
-        let mut ed = BatchEditor::new(&mut tree);
-        let close = XmlElement::expand_self_closing(&mut ed, item, b"item", true).unwrap();
-        ed.commit().unwrap();
-        assert_eq!(
-            core::str::from_utf8(&tree.render()).unwrap(),
-            "<root>\r\n\t<item>\r\n\t</item>\r\n</root>"
-        );
-        let close_tok = tree.first_token(close).unwrap();
-        assert_eq!(tree.leading_trivia(close_tok)[0].kind(), TriviaKind::Tab);
     }
 }

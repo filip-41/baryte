@@ -12,63 +12,20 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::TreeTape;
-use crate::model::cst::FormatId;
 use crate::model::cst::driver::{CstEditDriver, DeleteOutcome, HoistedComment, MutationKind};
-use crate::model::cst::editor::{BatchEditor, TapeProvenance, TextEdit};
+use crate::model::cst::editor::{BatchEditor, TapeProvenance, TextEdit, apply_edits};
 use crate::model::cst::layout::ScalarEdit;
 use crate::model::cst::source::{SourceBuf, SourceEncoding};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::trivia::CommentPolicy;
 use crate::model::facts::{FactMask, TreeFacts};
 
+pub use crate::model::cst::FormatId;
 pub use crate::model::cst::driver::{
     FactEdit, FactSelector, InsertSpec, Position, UnshareEvent, ValueSpec,
 };
 pub use crate::model::cst::layout::EditError;
 pub use path::{EditStep, EditTarget};
-
-/// Document format supported by [`EditSession`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EditFormat {
-    /// Strict RFC 8259 JSON.
-    Json,
-    /// JSON with comments and optional trailing commas.
-    Jsonc,
-    /// JSON5 superset.
-    Json5,
-    /// YAML 1.2 (block and flow collections).
-    Yaml,
-    /// XML 1.0 + Namespaces.
-    Xml,
-}
-
-impl EditFormat {
-    /// Corresponding CST [`FormatId`].
-    #[inline]
-    #[must_use]
-    pub const fn format_id(self) -> FormatId {
-        match self {
-            Self::Json => FormatId::Json,
-            Self::Jsonc => FormatId::Jsonc,
-            Self::Json5 => FormatId::Json5,
-            Self::Yaml => FormatId::Yaml,
-            Self::Xml => FormatId::Xml,
-        }
-    }
-
-    /// Maps a [`FormatId`] back to [`EditFormat`], if supported.
-    #[inline]
-    #[must_use]
-    pub const fn from_format_id(id: FormatId) -> Option<Self> {
-        match id {
-            FormatId::Json => Some(Self::Json),
-            FormatId::Jsonc => Some(Self::Jsonc),
-            FormatId::Json5 => Some(Self::Json5),
-            FormatId::Yaml => Some(Self::Yaml),
-            FormatId::Xml => Some(Self::Xml),
-        }
-    }
-}
 
 /// Resolves the active [`CstEditDriver`] for `format`.
 pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEditDriver, EditError> {
@@ -85,6 +42,29 @@ pub(crate) fn driver_for_format(format: FormatId) -> Result<&'static dyn CstEdit
         #[cfg(feature = "fmt-xml")]
         FormatId::Xml => Ok(crate::formats::xml::cst::xml_driver()),
         #[cfg(not(all(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")))]
+        _ => Err(EditError::InvalidTarget),
+    }
+}
+
+/// Converts a live CST into `target_format` bytes, returning dropped semantic facts.
+fn convert_tree_to_format(
+    tree: &CstTree,
+    target_format: FormatId,
+) -> Result<(Vec<u8>, FactMask), EditError> {
+    match (tree.format(), target_format) {
+        #[cfg(feature = "fmt-json")]
+        (FormatId::Json | FormatId::Jsonc | FormatId::Json5, FormatId::Json) => {
+            crate::formats::json::cst::convert_cst_to_strict_json(tree)
+        }
+        #[cfg(feature = "fmt-json")]
+        (FormatId::Json, FormatId::Jsonc | FormatId::Json5)
+        | (FormatId::Jsonc, FormatId::Json5) => Ok((tree.render(), FactMask::NONE)),
+        #[cfg(feature = "fmt-yaml")]
+        (FormatId::Yaml, FormatId::Json | FormatId::Jsonc | FormatId::Json5) => {
+            crate::formats::yaml::cst::convert_yaml_to_json(tree)
+        }
+        #[cfg(feature = "fmt-xml")]
+        (FormatId::Xml, FormatId::Json) => crate::formats::xml::cst::convert_xml_to_json(tree),
         _ => Err(EditError::InvalidTarget),
     }
 }
@@ -151,19 +131,18 @@ impl CommitResult {
 /// Stateful, format-aware, byte-preserving document editor built directly over [`CstTree`].
 #[derive(Debug, Clone)]
 pub struct EditSession {
-    format: EditFormat,
+    format: FormatId,
     driver: &'static dyn CstEditDriver,
     tree: CstTree,
     comment_policy: CommentPolicy,
     edit_anchors: bool,
     pending_unshared: Vec<UnshareEvent>,
     hoisted_detached: Vec<HoistedComment>,
-    cached_provenance: Option<Vec<TapeProvenance>>,
 }
 
 impl EditSession {
     /// Parses UTF-8 bytes without BOM into an [`EditSession`].
-    pub fn parse(src: &[u8], format: EditFormat) -> Result<Self, EditError> {
+    pub fn parse(src: &[u8], format: FormatId) -> Result<Self, EditError> {
         Self::from_source_buf(SourceBuf::from_utf8(src.to_vec())?, format)
     }
 
@@ -171,14 +150,14 @@ impl EditSession {
     pub fn parse_encoded(
         raw: &[u8],
         encoding: Option<SourceEncoding>,
-        format: EditFormat,
+        format: FormatId,
     ) -> Result<Self, EditError> {
         let enc = encoding.unwrap_or_else(|| SourceBuf::detect_encoding(raw));
         Self::from_source_buf(SourceBuf::from_encoded(raw, enc)?, format)
     }
 
-    fn from_source_buf(buf: SourceBuf, format: EditFormat) -> Result<Self, EditError> {
-        let driver = driver_for_format(format.format_id())?;
+    fn from_source_buf(buf: SourceBuf, format: FormatId) -> Result<Self, EditError> {
+        let driver = driver_for_format(format)?;
         Ok(Self {
             format,
             driver,
@@ -187,7 +166,6 @@ impl EditSession {
             edit_anchors: false,
             pending_unshared: Vec::new(),
             hoisted_detached: Vec::new(),
-            cached_provenance: None,
         })
     }
 
@@ -198,10 +176,10 @@ impl EditSession {
         &self.tree
     }
 
-    /// Returns the session's [`EditFormat`].
+    /// Returns the session's [`FormatId`].
     #[inline]
     #[must_use]
-    pub const fn format(&self) -> EditFormat {
+    pub const fn format(&self) -> FormatId {
         self.format
     }
 
@@ -222,7 +200,6 @@ impl EditSession {
         path::resolve_target_with_driver(
             &mut self.tree,
             self.driver,
-            &mut self.cached_provenance,
             target,
             path::ResolveMode::Read,
         )
@@ -235,22 +212,38 @@ impl EditSession {
         self.driver.project_tape(&self.tree)
     }
 
+    /// Resolves a [`TapeProvenance`] handle from [`Self::project_tape`] to a live CST [`ChildId`]
+    /// for read-only inspection (refuses YAML aliases/inherited merge keys with
+    /// [`EditError::AliasUnshare`]).
+    pub fn resolve_provenance(&self, entry: TapeProvenance) -> Result<ChildId, EditError> {
+        path::resolve_provenance_read(&self.tree, entry)
+    }
+
+    /// Resolves a [`TapeProvenance`] handle from [`Self::project_tape`] to a live mutable CST
+    /// [`ChildId`], automatically unsharing YAML aliases or merge-inherited keys when
+    /// [`Self::set_edit_anchors`] is enabled.
+    pub fn resolve_provenance_for_edit(
+        &mut self,
+        entry: TapeProvenance,
+    ) -> Result<ChildId, EditError> {
+        self.driver.resolve_provenance_mut(
+            &mut self.tree,
+            entry,
+            self.edit_anchors,
+            &mut self.pending_unshared,
+        )
+    }
+
     fn resolve_for_mutation(&mut self, target: EditTarget<'_>) -> Result<ChildId, EditError> {
-        let prev_len = self.pending_unshared.len();
-        let res = path::resolve_target_with_driver(
+        path::resolve_target_with_driver(
             &mut self.tree,
             self.driver,
-            &mut self.cached_provenance,
             target,
             path::ResolveMode::Mutate {
                 allow_unshare: self.edit_anchors,
                 unshared: &mut self.pending_unshared,
             },
-        );
-        if self.pending_unshared.len() != prev_len {
-            self.cached_provenance = None;
-        }
-        res
+        )
     }
 
     fn mutate_target<R>(
@@ -267,9 +260,7 @@ impl EditSession {
             self.edit_anchors,
             &mut self.pending_unshared,
         )?;
-        let out = op(self.driver, &mut self.tree, cid)?;
-        self.cached_provenance = None;
-        Ok(out)
+        op(self.driver, &mut self.tree, cid)
     }
 
     /// Replaces the value at `target` with `value`, preserving surrounding whitespace and comments.
@@ -404,7 +395,6 @@ impl EditSession {
         let pol = self.comment_policy;
         let outcome = self.driver.move_node(&mut self.tree, sc, dc, pos, pol)?;
         self.record_delete_outcome(outcome, pol, true);
-        self.cached_provenance = None;
         Ok(())
     }
 
@@ -459,25 +449,15 @@ impl EditSession {
         let hoisted = core::mem::take(&mut self.hoisted_detached);
         if opts.comment_policy == CommentPolicy::DeleteAttached && !hoisted.is_empty() {
             strip_hoisted_comments(&mut self.tree, &hoisted)?;
-            self.cached_provenance = None;
         }
         if opts.reflow && (opts.indent.is_some() || opts.tab) {
             self.driver
                 .reflow_root(&mut self.tree, opts.indent.unwrap_or(2), opts.tab)?;
-            self.cached_provenance = None;
         }
-        let target_fmt = opts
-            .target_format
-            .unwrap_or_else(|| self.format.format_id());
-        if EditFormat::from_format_id(target_fmt).is_none() {
-            return Err(EditError::InvalidTarget);
-        }
-        let (cross_spec, encoding) = (
-            target_fmt != self.format.format_id(),
-            self.tree.source().encoding(),
-        );
+        let target_fmt = opts.target_format.unwrap_or(self.format);
+        let (cross_spec, encoding) = (target_fmt != self.format, self.tree.source().encoding());
         let (bytes, edits, extra_dropped) = if cross_spec {
-            let (bytes, dropped) = self.driver.convert_to(&self.tree, target_fmt)?;
+            let (bytes, dropped) = convert_tree_to_format(&self.tree, target_fmt)?;
             let edits = if bytes == self.tree.source().as_bytes() {
                 Vec::new()
             } else {
@@ -495,7 +475,9 @@ impl EditSession {
                 FactMask::NONE,
             )
         } else {
-            (self.tree.render(), self.tree.render_edits(), FactMask::NONE)
+            let edits = self.tree.render_edits();
+            let bytes = apply_edits(self.tree.source().as_bytes(), &edits);
+            (bytes, edits, FactMask::NONE)
         };
         let result = CommitResult {
             bytes,
@@ -562,7 +544,7 @@ mod tests {
     #[test]
     fn edit_session_basic_roundtrip_and_strict_conversion() {
         let raw = b"{\n  \"a\": 1, // keep\n  \"b\": 'hi'\n}\n";
-        let mut s = EditSession::parse(raw, EditFormat::Json5).expect("parse");
+        let mut s = EditSession::parse(raw, FormatId::Json5).expect("parse");
         s.set(EditTarget::Path(&[EditStep::Key("a")]), ValueSpec::Int(42))
             .expect("set");
         s.insert(

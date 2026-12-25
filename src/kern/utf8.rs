@@ -1,0 +1,692 @@
+//! SIMD-accelerated UTF-8 validation across all supported [`IsaTier`]s.
+//!
+//! Uses the Keiser-Lemire byte-transition lookup algorithm with a pure-ASCII 64-byte fast skip
+//! across ARM64 NEON, x86-64 SSE4.2 (`X86V2`), AVX2 (`X86V3`/`X86V4`), WebAssembly SIMD128, and
+//! a portable SWAR/scalar fallback. Tails shorter than 64 bytes are stack-copied or validated
+//! via `core::str::from_utf8` so no SIMD load ever reads past `bytes.len()`.
+
+use crate::kern::{IsaTier, detect_tier};
+
+/// Keiser-Lemire lookup table indexed by `prev >> 4`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) static KL_BEFORE_HIGH: [u8; 16] =
+    [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
+/// Keiser-Lemire lookup table indexed by `prev & 0x0F`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) static KL_BEFORE_LOW: [u8; 16] = [
+    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203,
+];
+/// Keiser-Lemire lookup table indexed by `cur >> 4`.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) static KL_OWN_HIGH: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
+/// Final-lane upper limits (`[.., 0xEF, 0xDF, 0xBF]`) detecting truncated trailing UTF-8 sequences.
+#[cfg(any(
+    target_arch = "aarch64",
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+))]
+pub(crate) static KL_OPEN_LIMIT: [u8; 16] = [
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF,
+];
+
+/// Fast inline pure-ASCII check for short slices (`< 64 B`) using 8-byte SWAR loads.
+#[inline(always)]
+fn is_ascii_short(bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    while i + 8 <= len {
+        // SAFETY: `i + 8 <= len` guards the unaligned 8-byte load within `bytes`.
+        let w = unsafe { ptr.add(i).cast::<u64>().read_unaligned() };
+        if (w & 0x8080_8080_8080_8080) != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    let mut acc = 0u8;
+    while i < len {
+        // SAFETY: `i < len`.
+        acc |= unsafe { *ptr.add(i) };
+        i += 1;
+    }
+    acc < 0x80
+}
+
+#[inline]
+fn validate_utf8_portable(bytes: &[u8]) -> bool {
+    core::str::from_utf8(bytes).is_ok()
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon_impl {
+    use core::arch::aarch64::*;
+
+    use super::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
+
+    #[inline]
+    #[target_feature(enable = "neon")]
+    unsafe fn kl_step_16(
+        prev: uint8x16_t,
+        prev_lead: uint8x16_t,
+        v: uint8x16_t,
+        bh: uint8x16_t,
+        bl: uint8x16_t,
+        oh: uint8x16_t,
+    ) -> (uint8x16_t, uint8x16_t) {
+        let p1 = vextq_u8::<15>(prev, v);
+        let cur_lead = vorrq_u8(
+            vqsubq_u8(v, vdupq_n_u8(0xE0 - 0x80)),
+            vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
+        );
+        let ext = vextq_u8::<14>(prev_lead, cur_lead);
+        let mask_0f = vdupq_n_u8(0x0F);
+        let pairs = vandq_u8(
+            vandq_u8(
+                vqtbl1q_u8(bh, vshrq_n_u8::<4>(p1)),
+                vqtbl1q_u8(bl, vandq_u8(p1, mask_0f)),
+            ),
+            vqtbl1q_u8(oh, vshrq_n_u8::<4>(v)),
+        );
+        #[cfg(all(target_feature = "sha3", not(miri)))]
+        // SAFETY: `+sha3` is compile-time enabled in this `cfg` branch.
+        let err = unsafe { vbcaxq_u8(pairs, ext, vdupq_n_u8(0x7F)) };
+        #[cfg(not(all(target_feature = "sha3", not(miri))))]
+        let err = veorq_u8(vandq_u8(ext, vdupq_n_u8(0x80)), pairs);
+        (err, cur_lead)
+    }
+
+    #[cfg_attr(target_feature = "neon", inline)]
+    #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
+    pub(super) unsafe fn validate_utf8_neon(bytes: &[u8]) -> bool {
+        let mut p = bytes.as_ptr();
+        let len = bytes.len();
+        // SAFETY: Static 16-byte LUTs and NEON support verified by caller; all loads bounded by `end`.
+        unsafe {
+            let end = p.add(len);
+            let bh = vld1q_u8(KL_BEFORE_HIGH.as_ptr());
+            let bl = vld1q_u8(KL_BEFORE_LOW.as_ptr());
+            let oh = vld1q_u8(KL_OWN_HIGH.as_ptr());
+            let lim = vld1q_u8(KL_OPEN_LIMIT.as_ptr());
+            let zero = vdupq_n_u8(0);
+
+            let mut pr = zero;
+            let mut pl = zero;
+            let mut err = zero;
+            let mut high = false;
+
+            if len >= 64 {
+                let end64 = end.sub(64);
+                while p <= end64 {
+                    let v0 = vld1q_u8(p);
+                    let v1 = vld1q_u8(p.add(16));
+                    let v2 = vld1q_u8(p.add(32));
+                    let v3 = vld1q_u8(p.add(48));
+                    let v_or = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
+                    let is_ascii =
+                        (vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpmaxq_u8(v_or, v_or)))
+                            & 0x8080_8080_8080_8080)
+                            == 0;
+                    if is_ascii {
+                        if high {
+                            err = vorrq_u8(err, vqsubq_u8(pr, lim));
+                            pr = zero;
+                            pl = zero;
+                            high = false;
+                        }
+                    } else {
+                        let (e0, l0) = kl_step_16(pr, pl, v0, bh, bl, oh);
+                        let (e1, l1) = kl_step_16(v0, l0, v1, bh, bl, oh);
+                        let (e2, l2) = kl_step_16(v1, l1, v2, bh, bl, oh);
+                        let (e3, l3) = kl_step_16(v2, l2, v3, bh, bl, oh);
+                        err = vorrq_u8(err, vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)));
+                        pr = v3;
+                        pl = l3;
+                        high = true;
+                    }
+                    p = p.add(64);
+                }
+            }
+
+            let rem = end.offset_from(p) as usize;
+            if rem > 0 {
+                let mut tail = [0u8; 64];
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
+                let t0 = vld1q_u8(tail.as_ptr());
+                let t1 = vld1q_u8(tail.as_ptr().add(16));
+                let t2 = vld1q_u8(tail.as_ptr().add(32));
+                let t3 = vld1q_u8(tail.as_ptr().add(48));
+                let t_or = vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3));
+                let tail_ascii = (vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpmaxq_u8(t_or, t_or)))
+                    & 0x8080_8080_8080_8080)
+                    == 0;
+                if tail_ascii {
+                    if high {
+                        err = vorrq_u8(err, vqsubq_u8(pr, lim));
+                    }
+                } else {
+                    let (e0, l0) = kl_step_16(pr, pl, t0, bh, bl, oh);
+                    let (e1, l1) = kl_step_16(t0, l0, t1, bh, bl, oh);
+                    let (e2, l2) = kl_step_16(t1, l1, t2, bh, bl, oh);
+                    let (e3, _) = kl_step_16(t2, l2, t3, bh, bl, oh);
+                    err = vorrq_u8(
+                        err,
+                        vorrq_u8(
+                            vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)),
+                            vqsubq_u8(t3, lim),
+                        ),
+                    );
+                }
+            } else if high {
+                err = vorrq_u8(err, vqsubq_u8(pr, lim));
+            }
+
+            vmaxvq_u8(err) == 0
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86_impl {
+    use core::arch::x86_64::*;
+
+    use super::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    unsafe fn kl_step_16_sse(
+        prev: __m128i,
+        prev_lead: __m128i,
+        v: __m128i,
+        bh: __m128i,
+        bl: __m128i,
+        oh: __m128i,
+    ) -> (__m128i, __m128i) {
+        let p1 = _mm_alignr_epi8(v, prev, 15);
+        let cur_lead = _mm_or_si128(
+            _mm_subs_epu8(v, _mm_set1_epi8((0xE0u8 - 0x80u8) as i8)),
+            _mm_subs_epu8(p1, _mm_set1_epi8((0xF0u8 - 0x80u8) as i8)),
+        );
+        let must = _mm_and_si128(
+            _mm_alignr_epi8(cur_lead, prev_lead, 14),
+            _mm_set1_epi8(0x80u8 as i8),
+        );
+        let mask_0f = _mm_set1_epi8(0x0F);
+        let p1_hi = _mm_and_si128(_mm_srli_epi16(p1, 4), mask_0f);
+        let p1_lo = _mm_and_si128(p1, mask_0f);
+        let v_hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_0f);
+        let pairs = _mm_and_si128(
+            _mm_and_si128(_mm_shuffle_epi8(bh, p1_hi), _mm_shuffle_epi8(bl, p1_lo)),
+            _mm_shuffle_epi8(oh, v_hi),
+        );
+        (_mm_xor_si128(must, pairs), cur_lead)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    pub(super) unsafe fn validate_utf8_sse(bytes: &[u8]) -> bool {
+        let mut p = bytes.as_ptr();
+        let len = bytes.len();
+        // SAFETY: Static 16-byte LUTs and SSE4.2 support verified by caller; loads bounded by `end`.
+        unsafe {
+            let end = p.add(len);
+            let bh = _mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast());
+            let bl = _mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast());
+            let oh = _mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast());
+            let lim = _mm_loadu_si128(KL_OPEN_LIMIT.as_ptr().cast());
+            let zero = _mm_setzero_si128();
+
+            let mut pr = zero;
+            let mut pl = zero;
+            let mut err = zero;
+            let mut high = false;
+
+            while end.offset_from(p) >= 64 {
+                let v0 = _mm_loadu_si128(p.cast());
+                let v1 = _mm_loadu_si128(p.add(16).cast());
+                let v2 = _mm_loadu_si128(p.add(32).cast());
+                let v3 = _mm_loadu_si128(p.add(48).cast());
+                let v_or = _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3));
+                if _mm_movemask_epi8(v_or) == 0 {
+                    if high {
+                        err = _mm_or_si128(err, _mm_subs_epu8(pr, lim));
+                        pr = zero;
+                        pl = zero;
+                        high = false;
+                    }
+                } else {
+                    let (e0, l0) = kl_step_16_sse(pr, pl, v0, bh, bl, oh);
+                    let (e1, l1) = kl_step_16_sse(v0, l0, v1, bh, bl, oh);
+                    let (e2, l2) = kl_step_16_sse(v1, l1, v2, bh, bl, oh);
+                    let (e3, l3) = kl_step_16_sse(v2, l2, v3, bh, bl, oh);
+                    err = _mm_or_si128(
+                        err,
+                        _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3)),
+                    );
+                    pr = v3;
+                    pl = l3;
+                    high = true;
+                }
+                p = p.add(64);
+            }
+
+            let rem = end.offset_from(p) as usize;
+            if rem > 0 {
+                let mut tail = [0u8; 64];
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
+                let t0 = _mm_loadu_si128(tail.as_ptr().cast());
+                let t1 = _mm_loadu_si128(tail.as_ptr().add(16).cast());
+                let t2 = _mm_loadu_si128(tail.as_ptr().add(32).cast());
+                let t3 = _mm_loadu_si128(tail.as_ptr().add(48).cast());
+                let t_or = _mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3));
+                if _mm_movemask_epi8(t_or) == 0 {
+                    if high {
+                        err = _mm_or_si128(err, _mm_subs_epu8(pr, lim));
+                    }
+                } else {
+                    let (e0, l0) = kl_step_16_sse(pr, pl, t0, bh, bl, oh);
+                    let (e1, l1) = kl_step_16_sse(t0, l0, t1, bh, bl, oh);
+                    let (e2, l2) = kl_step_16_sse(t1, l1, t2, bh, bl, oh);
+                    let (e3, _) = kl_step_16_sse(t2, l2, t3, bh, bl, oh);
+                    err = _mm_or_si128(
+                        err,
+                        _mm_or_si128(
+                            _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3)),
+                            _mm_subs_epu8(t3, lim),
+                        ),
+                    );
+                }
+            } else if high {
+                err = _mm_or_si128(err, _mm_subs_epu8(pr, lim));
+            }
+
+            _mm_testz_si128(err, err) != 0
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    unsafe fn kl_step_32_avx2(
+        prev: __m256i,
+        prev_lead: __m256i,
+        v: __m256i,
+        bh: __m256i,
+        bl: __m256i,
+        oh: __m256i,
+    ) -> (__m256i, __m256i) {
+        let prev_hi_v_lo = _mm256_permute2x128_si256::<0x21>(prev, v);
+        let p1 = _mm256_alignr_epi8::<15>(v, prev_hi_v_lo);
+        let cur_lead = _mm256_or_si256(
+            _mm256_subs_epu8(v, _mm256_set1_epi8((0xE0u8 - 0x80u8) as i8)),
+            _mm256_subs_epu8(p1, _mm256_set1_epi8((0xF0u8 - 0x80u8) as i8)),
+        );
+        let lead_join = _mm256_permute2x128_si256::<0x21>(prev_lead, cur_lead);
+        let must = _mm256_and_si256(
+            _mm256_alignr_epi8::<14>(cur_lead, lead_join),
+            _mm256_set1_epi8(0x80u8 as i8),
+        );
+        let mask_0f = _mm256_set1_epi8(0x0F);
+        let p1_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(p1), mask_0f);
+        let p1_lo = _mm256_and_si256(p1, mask_0f);
+        let v_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f);
+        let pairs = _mm256_and_si256(
+            _mm256_and_si256(
+                _mm256_shuffle_epi8(bh, p1_hi),
+                _mm256_shuffle_epi8(bl, p1_lo),
+            ),
+            _mm256_shuffle_epi8(oh, v_hi),
+        );
+        (_mm256_xor_si256(must, pairs), cur_lead)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    pub(super) unsafe fn validate_utf8_avx2(bytes: &[u8]) -> bool {
+        let mut p = bytes.as_ptr();
+        let len = bytes.len();
+        // SAFETY: Static 16-byte LUTs and AVX2 support verified by caller; loads bounded by `end`.
+        unsafe {
+            let end = p.add(len);
+            let bh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast()));
+            let bl = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast()));
+            let oh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast()));
+            let lim = _mm_loadu_si128(KL_OPEN_LIMIT.as_ptr().cast());
+            let zero = _mm256_setzero_si256();
+
+            let mut pr = zero;
+            let mut pl = zero;
+            let mut err = zero;
+            let mut high = false;
+
+            while end.offset_from(p) >= 64 {
+                let v0 = _mm256_loadu_si256(p.cast());
+                let v1 = _mm256_loadu_si256(p.add(32).cast());
+                if _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0 {
+                    if high {
+                        let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim);
+                        err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
+                        pr = zero;
+                        pl = zero;
+                        high = false;
+                    }
+                } else {
+                    let (e0, l0) = kl_step_32_avx2(pr, pl, v0, bh, bl, oh);
+                    let (e1, l1) = kl_step_32_avx2(v0, l0, v1, bh, bl, oh);
+                    err = _mm256_or_si256(err, _mm256_or_si256(e0, e1));
+                    pr = v1;
+                    pl = l1;
+                    high = true;
+                }
+                p = p.add(64);
+            }
+
+            let rem = end.offset_from(p) as usize;
+            if rem > 0 {
+                let mut tail = [0u8; 64];
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
+                let t0 = _mm256_loadu_si256(tail.as_ptr().cast());
+                let t1 = _mm256_loadu_si256(tail.as_ptr().add(32).cast());
+                if _mm256_movemask_epi8(_mm256_or_si256(t0, t1)) == 0 {
+                    if high {
+                        let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim);
+                        err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
+                    }
+                } else {
+                    let (e0, l0) = kl_step_32_avx2(pr, pl, t0, bh, bl, oh);
+                    let (e1, _) = kl_step_32_avx2(t0, l0, t1, bh, bl, oh);
+                    let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(t1), lim);
+                    err = _mm256_or_si256(
+                        err,
+                        _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_zextsi128_si256(open)),
+                    );
+                }
+            } else if high {
+                let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim);
+                err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
+            }
+
+            _mm256_testz_si256(err, err) != 0
+        }
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_impl {
+    use core::arch::wasm32::*;
+
+    use super::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
+
+    #[inline(always)]
+    fn kl_step_16_wasm(
+        prev: v128,
+        prev_lead: v128,
+        v: v128,
+        bh: v128,
+        bl: v128,
+        oh: v128,
+    ) -> (v128, v128) {
+        let p1 = u8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(
+            prev, v,
+        );
+        let cur_lead = v128_or(
+            u8x16_sub_sat(v, u8x16_splat(0xE0 - 0x80)),
+            u8x16_sub_sat(p1, u8x16_splat(0xF0 - 0x80)),
+        );
+        let ext = u8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(
+            prev_lead, cur_lead,
+        );
+        let mask_0f = u8x16_splat(0x0F);
+        let pairs = v128_and(
+            v128_and(
+                i8x16_swizzle(bh, u8x16_shr(p1, 4)),
+                i8x16_swizzle(bl, v128_and(p1, mask_0f)),
+            ),
+            i8x16_swizzle(oh, u8x16_shr(v, 4)),
+        );
+        (v128_xor(v128_and(ext, u8x16_splat(0x80)), pairs), cur_lead)
+    }
+
+    #[inline]
+    pub(super) fn validate_utf8_wasm(bytes: &[u8]) -> bool {
+        let mut p = bytes.as_ptr();
+        let len = bytes.len();
+        // SAFETY: Static 16-byte LUTs and `+simd128` enabled; every 64-byte load is bounds-checked.
+        unsafe {
+            let end = p.add(len);
+            let bh = v128_load(KL_BEFORE_HIGH.as_ptr().cast());
+            let bl = v128_load(KL_BEFORE_LOW.as_ptr().cast());
+            let oh = v128_load(KL_OWN_HIGH.as_ptr().cast());
+            let lim = v128_load(KL_OPEN_LIMIT.as_ptr().cast());
+            let zero = u8x16_splat(0);
+
+            let mut pr = zero;
+            let mut pl = zero;
+            let mut err = zero;
+            let mut high = false;
+
+            while end.offset_from(p) >= 64 {
+                let v0 = v128_load(p.cast());
+                let v1 = v128_load(p.add(16).cast());
+                let v2 = v128_load(p.add(32).cast());
+                let v3 = v128_load(p.add(48).cast());
+                let v_or = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+                if u8x16_bitmask(v_or) == 0 {
+                    if high {
+                        err = v128_or(err, u8x16_sub_sat(pr, lim));
+                        pr = zero;
+                        pl = zero;
+                        high = false;
+                    }
+                } else {
+                    let (e0, l0) = kl_step_16_wasm(pr, pl, v0, bh, bl, oh);
+                    let (e1, l1) = kl_step_16_wasm(v0, l0, v1, bh, bl, oh);
+                    let (e2, l2) = kl_step_16_wasm(v1, l1, v2, bh, bl, oh);
+                    let (e3, l3) = kl_step_16_wasm(v2, l2, v3, bh, bl, oh);
+                    err = v128_or(err, v128_or(v128_or(e0, e1), v128_or(e2, e3)));
+                    pr = v3;
+                    pl = l3;
+                    high = true;
+                }
+                p = p.add(64);
+            }
+
+            let rem = end.offset_from(p) as usize;
+            if rem > 0 {
+                let mut tail = [0u8; 64];
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
+                let t0 = v128_load(tail.as_ptr().cast());
+                let t1 = v128_load(tail.as_ptr().add(16).cast());
+                let t2 = v128_load(tail.as_ptr().add(32).cast());
+                let t3 = v128_load(tail.as_ptr().add(48).cast());
+                let t_or = v128_or(v128_or(t0, t1), v128_or(t2, t3));
+                if u8x16_bitmask(t_or) == 0 {
+                    if high {
+                        err = v128_or(err, u8x16_sub_sat(pr, lim));
+                    }
+                } else {
+                    let (e0, l0) = kl_step_16_wasm(pr, pl, t0, bh, bl, oh);
+                    let (e1, l1) = kl_step_16_wasm(t0, l0, t1, bh, bl, oh);
+                    let (e2, l2) = kl_step_16_wasm(t1, l1, t2, bh, bl, oh);
+                    let (e3, _) = kl_step_16_wasm(t2, l2, t3, bh, bl, oh);
+                    err = v128_or(
+                        err,
+                        v128_or(
+                            v128_or(v128_or(e0, e1), v128_or(e2, e3)),
+                            u8x16_sub_sat(t3, lim),
+                        ),
+                    );
+                }
+            } else if high {
+                err = v128_or(err, u8x16_sub_sat(pr, lim));
+            }
+
+            !v128_any_true(err)
+        }
+    }
+}
+
+/// Returns `true` iff `bytes` is valid UTF-8, dispatching to the given [`IsaTier`] (clamped to
+/// CPU capabilities).
+#[inline]
+#[must_use]
+pub fn validate_utf8_with_tier(bytes: &[u8], tier: IsaTier) -> bool {
+    if bytes.len() < 64 {
+        return is_ascii_short(bytes) || validate_utf8_portable(bytes);
+    }
+    let tier = tier.clamp_supported();
+    #[cfg(target_arch = "aarch64")]
+    if tier == IsaTier::Arm64Neon {
+        // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+        return unsafe { neon_impl::validate_utf8_neon(bytes) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        IsaTier::X86V4 | IsaTier::X86V3 => {
+            // SAFETY: `tier` was clamped to CPU-supported capabilities above (`X86V4` implies `X86V3`).
+            return unsafe { x86_impl::validate_utf8_avx2(bytes) };
+        }
+        IsaTier::X86V2 => {
+            // SAFETY: `tier` was clamped to CPU-supported capabilities above.
+            return unsafe { x86_impl::validate_utf8_sse(bytes) };
+        }
+        _ => {}
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if tier == IsaTier::WasmSimd128 {
+        return wasm_impl::validate_utf8_wasm(bytes);
+    }
+    let _ = tier;
+    validate_utf8_portable(bytes)
+}
+
+/// Returns `true` iff `bytes` is valid UTF-8 using the highest CPU-supported [`IsaTier`].
+#[inline]
+#[must_use]
+pub fn validate_utf8(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return is_ascii_short(bytes) || validate_utf8_portable(bytes);
+    }
+    validate_utf8_with_tier(bytes, detect_tier())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn validate_utf8_all_tiers_valid_and_boundary_lengths() {
+        let samples: &[&[u8]] = &[
+            b"",
+            b"hello world",
+            "café naïve résumé 日本語 🦀".as_bytes(),
+            "αβγδεζηθικλμνξοπρστυφχψω🎉🚀🔥✨".as_bytes(),
+            "\u{007F}\u{0080}\u{07FF}\u{0800}\u{D7FF}\u{E000}\u{FFFF}\u{10000}\u{10FFFF}"
+                .as_bytes(),
+        ];
+
+        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+            for &sample in samples {
+                for pad in [
+                    0usize, 1, 7, 15, 16, 31, 32, 60, 61, 62, 63, 64, 65, 127, 128, 130,
+                ] {
+                    let mut buf = vec![b'a'; pad];
+                    buf.extend_from_slice(sample);
+                    assert_eq!(
+                        validate_utf8_with_tier(&buf, tier),
+                        core::str::from_utf8(&buf).is_ok(),
+                        "valid mismatch tier={tier:?} pad={pad} len={}",
+                        buf.len()
+                    );
+                    assert!(validate_utf8_with_tier(&buf, tier));
+                }
+            }
+
+            // Pure ASCII across every length 0..=260.
+            for len in 0..=260 {
+                let buf = vec![b'x'; len];
+                assert!(
+                    validate_utf8_with_tier(&buf, tier),
+                    "ascii failed tier={tier:?} len={len}"
+                );
+            }
+
+            // Multi-byte UTF-8 alternating with 64-byte ASCII runs (exercises ASCII-after-high).
+            let mut mixed = Vec::new();
+            mixed.extend_from_slice(&[b'a'; 62]);
+            mixed.extend_from_slice("é".as_bytes()); // ends exactly at byte 64
+            mixed.extend_from_slice(&[b'b'; 64]); // pure ASCII block after high block
+            mixed.extend_from_slice(&[b'c'; 63]);
+            mixed.extend_from_slice("🦀".as_bytes()); // straddles 64 B boundary
+            mixed.extend_from_slice(&[b'd'; 64]);
+            assert!(validate_utf8_with_tier(&mixed, tier));
+        }
+    }
+
+    #[test]
+    fn validate_utf8_all_tiers_rejects_invalid_and_truncated_sequences() {
+        let bad_seqs: &[&[u8]] = &[
+            &[0x80],
+            &[0xBF],
+            &[0xC0, 0xAF],             // overlong 2-byte
+            &[0xC1, 0xBF],             // overlong 2-byte
+            &[0xE0, 0x80, 0x80],       // overlong 3-byte
+            &[0xE0, 0x9F, 0xBF],       // overlong 3-byte
+            &[0xED, 0xA0, 0x80],       // UTF-16 high surrogate U+D800
+            &[0xED, 0xBF, 0xBF],       // UTF-16 low surrogate U+DFFF
+            &[0xF0, 0x80, 0x80, 0x80], // overlong 4-byte
+            &[0xF0, 0x8F, 0xBF, 0xBF], // overlong 4-byte
+            &[0xF4, 0x90, 0x80, 0x80], // > U+10FFFF
+            &[0xF5, 0x80, 0x80, 0x80], // invalid lead
+            &[0xFF],                   // invalid byte
+            &[0xC2, b'a'],             // missing continuation
+            &[0xE2, 0x82, b'a'],       // missing continuation
+            &[0xF0, 0x9F, 0x98, b'a'], // missing continuation
+            // Truncated valid lead prefixes at end of buffer:
+            &[0xC3],
+            &[0xE0, 0xA0],
+            &[0xED, 0x9F],
+            &[0xF0, 0x9F, 0x98],
+        ];
+
+        for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
+            for &bad in bad_seqs {
+                // Standalone + placed at every critical boundary offset + at exact EOF (64/128 B).
+                assert!(!validate_utf8_with_tier(bad, tier));
+                for &at in &[0usize, 1, 15, 31, 61, 62, 63, 64, 65, 126, 127, 128] {
+                    // Case A: bad sequence followed by ASCII tail.
+                    let mut buf = vec![b'a'; at + bad.len() + 64];
+                    buf[at..at + bad.len()].copy_from_slice(bad);
+                    assert_eq!(
+                        validate_utf8_with_tier(&buf, tier),
+                        core::str::from_utf8(&buf).is_ok(),
+                        "tier={tier:?} bad={bad:?} at={at} (with tail)"
+                    );
+                    assert!(!validate_utf8_with_tier(&buf, tier));
+
+                    // Case B: bad sequence right at EOF (exercises truncated-at-64-byte-boundary).
+                    let mut eof_buf = vec![b'a'; at];
+                    eof_buf.extend_from_slice(bad);
+                    assert_eq!(
+                        validate_utf8_with_tier(&eof_buf, tier),
+                        core::str::from_utf8(&eof_buf).is_ok(),
+                        "tier={tier:?} bad={bad:?} at={at} (at EOF)"
+                    );
+                    assert!(!validate_utf8_with_tier(&eof_buf, tier));
+                }
+            }
+        }
+    }
+}

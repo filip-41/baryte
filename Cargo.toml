@@ -37,6 +37,7 @@ fmt-parquet-zstd-c = ["std", "fmt-parquet", "dep:zstd"]
 engine-vec = []
 
 [dependencies]
+memchr = { version = "2", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
 ruzstd = { version = "0.8", default-features = false, optional = true }
 

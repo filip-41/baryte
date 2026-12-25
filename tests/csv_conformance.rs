@@ -649,3 +649,268 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
 
     let _ = fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingReadAt {
+        data: Vec<u8>,
+        bytes_read: AtomicUsize,
+    }
+
+    impl ReadAt for CountingReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            self.bytes_read.fetch_add(buf.len(), Ordering::Relaxed);
+            let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            let slice = self.data.get(start..end).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(slice);
+            Ok(())
+        }
+    }
+
+    // Build a ~1.1 MiB clean multi-chunk CSV (25,000 rows).
+    let mut csv = String::with_capacity(1_200_000);
+    csv.push_str("id,tag,note,score\n");
+    for i in 0..25_000i64 {
+        csv.push_str(&format!(
+            "{i},tag_{:02},clean_payload_row_{i:06},{}.5\n",
+            i % 64,
+            i % 1000
+        ));
+    }
+    let file_len = csv.len();
+    assert!(file_len > 900_000);
+
+    let counter = Arc::new(CountingReadAt {
+        data: csv.as_bytes().to_vec(),
+        bytes_read: AtomicUsize::new(0),
+    });
+    let reader: Arc<dyn ReadAt> = Arc::clone(&counter) as Arc<dyn ReadAt>;
+    let opts = CsvOptions {
+        chunk_size: 128 * 1024,
+        ..CsvOptions::default()
+    };
+    let schema = sniff_csv_read_at(reader.as_ref(), &opts).unwrap();
+
+    // Reset counter after sniff so we measure pure scan I/O of `CsvReadAtSource`.
+    counter.bytes_read.store(0, Ordering::SeqCst);
+
+    let pool4 = ThreadPoolExecutor::new(4);
+    let src = CsvReadAtSource::new(
+        Arc::clone(&reader),
+        schema.clone(),
+        opts.clone(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    // `new()` itself performs zero file reads on multi-chunk inputs!
+    assert_eq!(
+        counter.bytes_read.load(Ordering::SeqCst),
+        0,
+        "CsvReadAtSource::new must not pre-read the file"
+    );
+    assert!(src.num_morsels() >= 6);
+
+    let (_, batches) = read_csv_read_at_batches(
+        Arc::clone(&reader),
+        opts.clone(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let total_rows: usize = batches.iter().map(VectorBatch::len).sum();
+    assert_eq!(total_rows, 25_000);
+
+    // Total bytes read across sniff (~32 KiB) + single-pass parallel scan (~1× file_len + tiny
+    // boundary lookahead strips) must be far below 1.1× file_len (old 2-pass was >2.0×).
+    let bytes_read = counter.bytes_read.load(Ordering::SeqCst);
+    assert!(
+        bytes_read < file_len + file_len / 10,
+        "expected ~1x file bytes read (file_len={file_len}), got {bytes_read} ({:.2}x)",
+        bytes_read as f64 / file_len as f64
+    );
+
+    // Out-of-order single-thread draining (morsel N-1 before morsel 0) must stay deadlock-free
+    // and produce exact parity with ~1x I/O.
+    let counter_ooo = Arc::new(CountingReadAt {
+        data: csv.as_bytes().to_vec(),
+        bytes_read: AtomicUsize::new(0),
+    });
+    let src_ooo = CsvReadAtSource::new(
+        Arc::clone(&counter_ooo) as Arc<dyn ReadAt>,
+        schema,
+        opts,
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut morsels = Vec::new();
+    while let Some(m) = src_ooo.claim_morsel() {
+        morsels.push(m);
+    }
+    morsels.reverse();
+    let mut st = src_ooo.new_worker_state();
+    let mut batch = src_ooo.new_batch();
+    let mut ooo_rows = 0usize;
+    for mut m in morsels {
+        while src_ooo
+            .next_batch(&mut m, &mut st, &mut batch, &NeverCancel)
+            .unwrap()
+        {
+            ooo_rows += batch.len();
+        }
+    }
+    assert_eq!(ooo_rows, 25_000);
+    let ooo_bytes = counter_ooo.bytes_read.load(Ordering::SeqCst);
+    assert!(
+        ooo_bytes < file_len + file_len / 10,
+        "out-of-order drain should still read ~1x file bytes, got {ooo_bytes} vs {file_len}"
+    );
+
+    // Concurrent reverse-order draining exercises `resolve_entry_in_quote` vs `load_raw_chunk`
+    // CAS contention with budgeted slabs and must release exact budget on drop.
+    struct AtomicBudget {
+        used: AtomicUsize,
+    }
+    impl stury::model::columnar::BudgetAccount for AtomicBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+            true
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+    let race_budget = Arc::new(AtomicBudget {
+        used: AtomicUsize::new(0),
+    });
+    {
+        let src_race =
+            Arc::new(
+                CsvReadAtSource::new(
+                    Arc::clone(&counter_ooo) as Arc<dyn ReadAt>,
+                    sniff_csv_read_at(counter_ooo.as_ref(), &CsvOptions::default()).unwrap(),
+                    CsvOptions {
+                        chunk_size: 128 * 1024,
+                        ..CsvOptions::default()
+                    },
+                    None,
+                    Vec::new(),
+                    &pool4,
+                    &NeverCancel,
+                )
+                .unwrap()
+                .with_budget(
+                    Arc::clone(&race_budget) as Arc<dyn stury::model::columnar::BudgetAccount>
+                ),
+            );
+        let mut all_morsels = Vec::new();
+        while let Some(m) = src_race.claim_morsel() {
+            all_morsels.push(m);
+        }
+        all_morsels.reverse();
+        let queue = std::sync::Mutex::new(all_morsels);
+        let total = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let mut ws = src_race.new_worker_state();
+                    let mut b = src_race.new_batch();
+                    loop {
+                        let next = queue.lock().unwrap().pop();
+                        let Some(mut m) = next else { break };
+                        while src_race
+                            .next_batch(&mut m, &mut ws, &mut b, &NeverCancel)
+                            .unwrap()
+                        {
+                            total.fetch_add(b.len(), Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(total.load(Ordering::Acquire), 25_000);
+    }
+    assert_eq!(race_budget.used.load(Ordering::Acquire), 0);
+
+    // Speculative hit error must return directly without performing tail lookahead I/O past chunk.
+    struct MaxOffsetReadAt {
+        data: Vec<u8>,
+        max_end: AtomicUsize,
+    }
+    impl ReadAt for MaxOffsetReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            self.max_end.fetch_max(e, Ordering::SeqCst);
+            buf.copy_from_slice(self.data.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+    // Insert a malformed column-count row inside chunk 1 (at ~128..256 B) with chunk 2 trailing.
+    let err_chunk_size = 128usize;
+    let mut bad_bytes = b"a,b\n".to_vec();
+    while bad_bytes.len() < err_chunk_size + 16 {
+        bad_bytes.extend_from_slice(b"1,2\n");
+    }
+    bad_bytes.extend_from_slice(b"1,2,EXTRA_COL\n");
+    while bad_bytes.len() < err_chunk_size * 3 + 64 {
+        bad_bytes.extend_from_slice(b"3,4\n");
+    }
+    let err_reader = Arc::new(MaxOffsetReadAt {
+        data: bad_bytes,
+        max_end: AtomicUsize::new(0),
+    });
+    let err_opts = CsvOptions {
+        chunk_size: err_chunk_size,
+        reject_errors: true,
+        ..CsvOptions::default()
+    };
+    let err_schema = sniff_csv_read_at(err_reader.as_ref(), &err_opts).unwrap();
+    let chunk1_end = err_schema.data_start + err_chunk_size * 2;
+    err_reader.max_end.store(0, Ordering::SeqCst);
+    let err_src = CsvReadAtSource::new(
+        Arc::clone(&err_reader) as Arc<dyn ReadAt>,
+        err_schema,
+        err_opts,
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let _m0 = err_src.claim_morsel().unwrap();
+    let mut m1 = err_src.claim_morsel().unwrap();
+    let mut ws = err_src.new_worker_state();
+    let mut b = err_src.new_batch();
+    // Claiming chunk 1 before chunk 0 enters the speculative decode path and hits ColumnCountMismatch.
+    let err = err_src
+        .next_batch(&mut m1, &mut ws, &mut b, &NeverCancel)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        stury::formats::csv::CsvError::ColumnCountMismatch { .. }
+    ));
+    assert!(
+        err_reader.max_end.load(Ordering::SeqCst) <= chunk1_end,
+        "speculative hit error should not read tail past chunk 1 ({} > {})",
+        err_reader.max_end.load(Ordering::SeqCst),
+        chunk1_end
+    );
+}

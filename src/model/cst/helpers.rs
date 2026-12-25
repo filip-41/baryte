@@ -17,11 +17,11 @@ use crate::model::cst::tree::CstToken;
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 use crate::model::cst::tree::node_flags;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece};
-use crate::model::cst::trivia::{CommentPolicy, classify_item_leading, detect_newline_style_opt};
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+use crate::model::cst::trivia::detect_newline_style_opt;
+use crate::model::cst::trivia::{CommentPolicy, classify_item_leading};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 use crate::model::cst::{SyntaxKind, TokenKind};
-#[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::{NodeKind, TreeTape};
 
 /// Shifts leading spaces on every non-blank line after the first line break (`\r\n`, `\n`, or `\r`)
 /// in `raw` by `delta`. When `clamp_min` is `Some(min_col)`, shifted indents are clamped to
@@ -493,147 +493,7 @@ pub(crate) fn format_quoted_string(s: &str, quote: QuoteStyle, out: &mut Vec<u8>
     out.push(q);
 }
 
-/// Iteratively serializes a [`TreeTape`] into strict RFC 8259 JSON bytes without recursion.
-#[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
-pub(crate) fn emit_tape_json(tape: &TreeTape<'_>, out: &mut Vec<u8>) -> Result<(), EditError> {
-    if tape.nodes().is_empty() {
-        return Ok(());
-    }
-    enum Frame {
-        Array { cur: usize, rem: usize, first: bool },
-        Object { cur: usize, rem: usize, first: bool },
-        Value(usize),
-    }
-    let mut stack = vec![Frame::Value(0)];
-    let mut buf = Vec::new();
-    while let Some(frame) = stack.pop() {
-        match frame {
-            Frame::Array { cur, rem, first } => {
-                if rem == 0 {
-                    out.push(b']');
-                    continue;
-                }
-                if !first {
-                    out.extend_from_slice(b", ");
-                }
-                let node = *tape.nodes().get(cur).ok_or(EditError::InvalidTarget)?;
-                let next = if node.is_container() {
-                    cur + node.n() as usize
-                } else {
-                    cur + 1
-                };
-                stack.push(Frame::Array {
-                    cur: next,
-                    rem: rem - 1,
-                    first: false,
-                });
-                stack.push(Frame::Value(cur));
-            }
-            Frame::Object { cur, rem, first } => {
-                if rem == 0 {
-                    out.push(b'}');
-                    continue;
-                }
-                if !first {
-                    out.extend_from_slice(b", ");
-                }
-                let kn = *tape.nodes().get(cur).ok_or(EditError::InvalidTarget)?;
-                match kn.kind() {
-                    Some(NodeKind::String) => {
-                        if !matches!(tape.decode_string(kn, &mut buf), Some(Ok(()))) {
-                            return Err(EditError::SyntaxError);
-                        }
-                        format_quoted_string(
-                            core::str::from_utf8(&buf).map_err(|_| EditError::SyntaxError)?,
-                            QuoteStyle::Double,
-                            out,
-                        );
-                    }
-                    Some(NodeKind::Number) => {
-                        let s = core::str::from_utf8(
-                            tape.raw_bytes(kn).ok_or(EditError::InvalidTarget)?,
-                        )
-                        .map_err(|_| EditError::SyntaxError)?;
-                        format_quoted_string(s, QuoteStyle::Double, out);
-                    }
-                    Some(NodeKind::True) => format_quoted_string("true", QuoteStyle::Double, out),
-                    Some(NodeKind::False) => format_quoted_string("false", QuoteStyle::Double, out),
-                    Some(NodeKind::Null) => format_quoted_string("null", QuoteStyle::Double, out),
-                    _ => return Err(EditError::UnspellableValue),
-                }
-                out.extend_from_slice(b": ");
-                let val_idx = cur + 1;
-                let vn = *tape.nodes().get(val_idx).ok_or(EditError::InvalidTarget)?;
-                let next = if vn.is_container() {
-                    val_idx + vn.n() as usize
-                } else {
-                    val_idx + 1
-                };
-                stack.push(Frame::Object {
-                    cur: next,
-                    rem: rem - 1,
-                    first: false,
-                });
-                stack.push(Frame::Value(val_idx));
-            }
-            Frame::Value(idx) => {
-                let node = *tape.nodes().get(idx).ok_or(EditError::InvalidTarget)?;
-                match node.kind().ok_or(EditError::InvalidTarget)? {
-                    NodeKind::Null => out.extend_from_slice(b"null"),
-                    NodeKind::True => out.extend_from_slice(b"true"),
-                    NodeKind::False => out.extend_from_slice(b"false"),
-                    NodeKind::Number => {
-                        out.extend_from_slice(
-                            tape.raw_bytes(node).ok_or(EditError::InvalidTarget)?,
-                        );
-                    }
-                    NodeKind::Float => {
-                        let f = f64::from_bits(node.lo());
-                        if !f.is_finite() {
-                            return Err(EditError::UnspellableValue);
-                        }
-                        out.extend_from_slice(alloc::format!("{f}").as_bytes());
-                    }
-                    NodeKind::String => {
-                        if !matches!(tape.decode_string(node, &mut buf), Some(Ok(()))) {
-                            return Err(EditError::SyntaxError);
-                        }
-                        format_quoted_string(
-                            core::str::from_utf8(&buf).map_err(|_| EditError::SyntaxError)?,
-                            QuoteStyle::Double,
-                            out,
-                        );
-                    }
-                    NodeKind::Array => {
-                        let len = tape
-                            .container_len(idx as u32)
-                            .ok_or(EditError::InvalidTarget)?;
-                        out.push(b'[');
-                        stack.push(Frame::Array {
-                            cur: idx + 1,
-                            rem: len as usize,
-                            first: true,
-                        });
-                    }
-                    NodeKind::Object => {
-                        let len = tape
-                            .container_len(idx as u32)
-                            .ok_or(EditError::InvalidTarget)?;
-                        out.push(b'{');
-                        stack.push(Frame::Object {
-                            cur: idx + 1,
-                            rem: len as usize,
-                            first: true,
-                        });
-                    }
-                    _ => return Err(EditError::UnspellableValue),
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) fn detect_newline_with_ancestors(tree: &CstTree, mut cur: NodeId) -> &'static [u8] {
     while !cur.is_none() {
         if let Some(nl) = detect_newline_style_opt(tree, cur) {

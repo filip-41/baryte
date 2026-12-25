@@ -249,7 +249,7 @@ impl Int64AggTable {
         }
 
         // Tight non-null flat i64 / i32 loop.
-        if sel.is_none() && col.validity.is_none() {
+        if sel.is_none() && col.is_fast_all_valid() {
             match &col.data {
                 ColumnData::FlatI64(vals) => {
                     for &k in &vals[..n] {
@@ -327,16 +327,12 @@ impl Int64AggTable {
             None
         };
         let key_col = match self.key_type {
-            LogicalType::Int32 | LogicalType::Date32 => ColumnVector {
-                logical_type: self.key_type,
-                data: ColumnData::FlatI32(self.keys.into_iter().map(|v| v as i32).collect()),
-                validity: key_bm,
-            },
-            other => ColumnVector {
-                logical_type: other,
-                data: ColumnData::FlatI64(self.keys),
-                validity: key_bm,
-            },
+            LogicalType::Int32 | LogicalType::Date32 => ColumnVector::with_validity(
+                self.key_type,
+                ColumnData::FlatI32(self.keys.into_iter().map(|v| v as i32).collect()),
+                key_bm,
+            ),
+            other => ColumnVector::with_validity(other, ColumnData::FlatI64(self.keys), key_bm),
         };
         let mut columns = Vec::with_capacity(1 + self.aggs.cols.len());
         columns.push(key_col);
@@ -349,6 +345,7 @@ impl Int64AggTable {
             sel: None,
             raw_len: n,
             batch_seq: 0,
+            outlier_mask: None,
         };
         super::super::sort::split_dense_owned_batch(full)
     }
@@ -386,7 +383,9 @@ impl KeyArenaCol {
             }
             LogicalType::Float64 => Self::F64(Vec::new(), Vec::new()),
             LogicalType::Bool => Self::Bool(Vec::new(), Vec::new()),
-            LogicalType::Utf8 | LogicalType::Binary => Self::Bytes(Vec::new(), Vec::new()),
+            LogicalType::Utf8 | LogicalType::Binary | LogicalType::Variant => {
+                Self::Bytes(Vec::new(), Vec::new())
+            }
             LogicalType::Null | LogicalType::Dict { .. } => Self::Null(0),
         }
     }
@@ -730,48 +729,37 @@ impl KeyArenaCol {
 
     fn into_column(self, ty: LogicalType) -> ColumnVector {
         match self {
-            Self::I32(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::FlatI32(v),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::I64(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::FlatI64(v),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::I128(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::FlatI128(v),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::F64(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::FlatF64(
+            Self::I32(v, n) => {
+                ColumnVector::with_validity(ty, ColumnData::FlatI32(v), null_flags_to_bitmap(&n))
+            }
+            Self::I64(v, n) => {
+                ColumnVector::with_validity(ty, ColumnData::FlatI64(v), null_flags_to_bitmap(&n))
+            }
+            Self::I128(v, n) => {
+                ColumnVector::with_validity(ty, ColumnData::FlatI128(v), null_flags_to_bitmap(&n))
+            }
+            Self::F64(v, n) => ColumnVector::with_validity(
+                ty,
+                ColumnData::FlatF64(
                     v.into_iter()
                         .map(crate::model::columnar::hash::sortable_u64_to_f64)
                         .collect(),
                 ),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::Bool(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::FlatBool(v),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::Bytes(v, n) => ColumnVector {
-                logical_type: ty,
-                data: ColumnData::StringView(v),
-                validity: null_flags_to_bitmap(&n),
-            },
-            Self::Null(len) => ColumnVector {
-                logical_type: LogicalType::Null,
-                data: ColumnData::Constant {
+                null_flags_to_bitmap(&n),
+            ),
+            Self::Bool(v, n) => {
+                ColumnVector::with_validity(ty, ColumnData::FlatBool(v), null_flags_to_bitmap(&n))
+            }
+            Self::Bytes(v, n) => {
+                ColumnVector::with_validity(ty, ColumnData::StringView(v), null_flags_to_bitmap(&n))
+            }
+            Self::Null(len) => ColumnVector::new(
+                LogicalType::Null,
+                ColumnData::Constant {
                     value: ScalarValue::Null,
                     len,
                 },
-                validity: None,
-            },
+            ),
         }
     }
 }
@@ -1130,6 +1118,7 @@ impl GeneralAggTable {
             sel: None,
             raw_len: n,
             batch_seq: 0,
+            outlier_mask: None,
         };
         super::super::sort::split_dense_owned_batch(full)
     }
@@ -1379,8 +1368,8 @@ impl StringAggTable {
         // Dictionary fast path: resolve each dictionary code at most once per batch.
         if let ColumnData::Dictionary { keys, values } = &col.data {
             if sel.is_none()
-                && col.validity.is_none()
-                && values.validity.is_none()
+                && col.is_fast_all_valid()
+                && values.is_fast_all_valid()
                 && let ColumnData::StringView(views) = &values.data
             {
                 let dlen = views.len();
@@ -1452,7 +1441,7 @@ impl StringAggTable {
 
         // Tight non-null flat StringView loop.
         if sel.is_none()
-            && col.validity.is_none()
+            && col.is_fast_all_valid()
             && let ColumnData::StringView(views) = &col.data
         {
             let seed = self.seed;
@@ -1602,11 +1591,8 @@ impl StringAggTable {
         } else {
             None
         };
-        let key_col = ColumnVector {
-            logical_type: self.key_type,
-            data: ColumnData::StringView(self.keys),
-            validity: key_bm,
-        };
+        let key_col =
+            ColumnVector::with_validity(self.key_type, ColumnData::StringView(self.keys), key_bm);
         let mut columns = Vec::with_capacity(1 + self.aggs.cols.len());
         columns.push(key_col);
         for (agg_col, ty) in self.aggs.cols.into_iter().zip(out_schema[1..].iter()) {
@@ -1618,6 +1604,7 @@ impl StringAggTable {
             sel: None,
             raw_len: n,
             batch_seq: 0,
+            outlier_mask: None,
         };
         super::super::sort::split_dense_owned_batch(full)
     }

@@ -534,13 +534,28 @@ impl<'a> CompactReader<'a> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn read_file_metadata(&mut self) -> Result<FileMetaData, ParquetError> {
+        self.read_file_metadata_projected(None, true)
+    }
+
+    /// Reads `FileMetaData`, skipping unprojected `ColumnChunk` structs (pushing empty placeholders
+    /// to preserve column indexing) and skipping `Statistics` when `need_stats == false`.
+    pub(crate) fn read_file_metadata_projected(
+        &mut self,
+        projection: Option<&[usize]>,
+        need_stats: bool,
+    ) -> Result<FileMetaData, ParquetError> {
         let (mut last, mut fm) = (0i16, FileMetaData::default());
         while let Some((fid, ft)) = self.read_field_header(&mut last)? {
             match (fid, ft) {
                 (2, CT_LIST) => fm.schema = self.read_list(CT_STRUCT, Self::read_schema_element)?,
                 (3, CT_I64) => fm.num_rows = self.read_zigzag_i64()?,
-                (4, CT_LIST) => fm.row_groups = self.read_list(CT_STRUCT, Self::read_row_group)?,
+                (4, CT_LIST) => {
+                    fm.row_groups = self.read_list(CT_STRUCT, |r| {
+                        r.read_row_group_projected(projection, need_stats)
+                    })?;
+                }
                 _ => self.skip_value(ft, false, 0)?,
             }
         }
@@ -652,11 +667,33 @@ impl<'a> CompactReader<'a> {
         Ok(out)
     }
 
-    fn read_row_group(&mut self) -> Result<RowGroup, ParquetError> {
+    fn read_row_group_projected(
+        &mut self,
+        projection: Option<&[usize]>,
+        need_stats: bool,
+    ) -> Result<RowGroup, ParquetError> {
         let (mut last, mut rg) = (0i16, RowGroup::default());
         while let Some((fid, ft)) = self.read_field_header(&mut last)? {
             match (fid, ft) {
-                (1, CT_LIST) => rg.columns = self.read_list(CT_STRUCT, Self::read_column_chunk)?,
+                (1, CT_LIST) => {
+                    let (et, len) = self.read_list_header()?;
+                    if et != CT_STRUCT {
+                        return Err(ParquetError::Corrupt("unexpected Thrift list element type"));
+                    }
+                    let mut cols = Vec::new();
+                    cols.try_reserve_exact(len.min(4096))
+                        .map_err(|_| ParquetError::OutOfMemory)?;
+                    for col_idx in 0..len {
+                        let keep = projection.is_none_or(|p| p.contains(&col_idx));
+                        if keep {
+                            cols.push(self.read_column_chunk_projected(need_stats)?);
+                        } else {
+                            self.skip_value(CT_STRUCT, true, 1)?;
+                            cols.push(ColumnChunk::default());
+                        }
+                    }
+                    rg.columns = cols;
+                }
                 (3, CT_I64) => rg.num_rows = self.read_zigzag_i64()?,
                 _ => self.skip_value(ft, false, 0)?,
             }
@@ -664,12 +701,17 @@ impl<'a> CompactReader<'a> {
         Ok(rg)
     }
 
-    fn read_column_chunk(&mut self) -> Result<ColumnChunk, ParquetError> {
+    fn read_column_chunk_projected(
+        &mut self,
+        need_stats: bool,
+    ) -> Result<ColumnChunk, ParquetError> {
         let (mut last, mut cc) = (0i16, ColumnChunk::default());
         while let Some((fid, ft)) = self.read_field_header(&mut last)? {
             match (fid, ft) {
                 (1, CT_BINARY) => cc.file_path = Some(self.read_string()?),
-                (3, CT_STRUCT) => cc.meta_data = Some(self.read_column_metadata()?),
+                (3, CT_STRUCT) => {
+                    cc.meta_data = Some(self.read_column_metadata_projected(need_stats)?)
+                }
                 (4, CT_I64) => cc.offset_index_offset = Some(self.read_zigzag_i64()?),
                 (5, CT_I32) => cc.offset_index_length = Some(self.read_zigzag_i32()?),
                 (6, CT_I64) => cc.column_index_offset = Some(self.read_zigzag_i64()?),
@@ -680,7 +722,10 @@ impl<'a> CompactReader<'a> {
         Ok(cc)
     }
 
-    fn read_column_metadata(&mut self) -> Result<ColumnMetaData, ParquetError> {
+    fn read_column_metadata_projected(
+        &mut self,
+        need_stats: bool,
+    ) -> Result<ColumnMetaData, ParquetError> {
         let mut last = 0i16;
         let (mut physical_type, mut codec) = (None, None);
         let (mut total_compressed_size, mut data_page_offset) = (0i64, 0i64);
@@ -694,7 +739,7 @@ impl<'a> CompactReader<'a> {
                 (7, CT_I64) => total_compressed_size = self.read_zigzag_i64()?,
                 (9, CT_I64) => data_page_offset = self.read_zigzag_i64()?,
                 (11, CT_I64) => dictionary_page_offset = Some(self.read_zigzag_i64()?),
-                (12, CT_STRUCT) => statistics = Some(self.read_statistics()?),
+                (12, CT_STRUCT) if need_stats => statistics = Some(self.read_statistics()?),
                 _ => self.skip_value(ft, false, 0)?,
             }
         }

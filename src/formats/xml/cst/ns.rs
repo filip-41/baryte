@@ -7,11 +7,12 @@ use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::layout::XmlElement;
 use super::{
     MAX_XML_DEPTH, attr_name_bytes, attr_raw_value_bytes, decode_xml_attr, element_attrs,
     element_tag_name, is_valid_ncname, is_valid_qname,
 };
-use crate::model::cst::layout::{EditError, XmlElement};
+use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{CstTree, NodeId};
 use crate::model::cst::{CstLimitError, SyntaxKind};
 use crate::model::facts::{NamespaceTable, XML_NAMESPACE_URI};
@@ -24,13 +25,17 @@ pub(crate) const XMLNS_URI: &[u8] = b"http://www.w3.org/2000/xmlns/";
 
 #[derive(Debug, Clone, Default)]
 struct NsFrame {
+    depth: usize,
     default_ns: Option<Option<Vec<u8>>>,
     bindings: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Lexical XML 1.0 namespace scope stack used during parsing and subtree validation.
+///
+/// Tracks element nesting `cur_depth` so elements without `xmlns` declarations push nothing.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NsScopeStack {
+    cur_depth: usize,
     frames: Vec<NsFrame>,
 }
 
@@ -38,13 +43,20 @@ impl NsScopeStack {
     #[inline]
     #[must_use]
     pub(crate) const fn new() -> Self {
-        Self { frames: Vec::new() }
+        Self {
+            cur_depth: 0,
+            frames: Vec::new(),
+        }
     }
 
     /// Initializes a stack seeded with an existing [`EffectiveNsScope`].
     #[must_use]
     pub(crate) fn from_effective(scope: &EffectiveNsScope) -> Self {
+        if scope.default_ns.is_none() && scope.prefixes.is_empty() {
+            return Self::new();
+        }
         let mut frame = NsFrame {
+            depth: 0,
             default_ns: scope.default_ns.clone().map(Some),
             bindings: Vec::with_capacity(scope.prefixes.len()),
         };
@@ -52,11 +64,13 @@ impl NsScopeStack {
             frame.bindings.push((p.clone(), u.clone()));
         }
         Self {
+            cur_depth: 0,
             frames: vec![frame],
         }
     }
 
     /// Resolves a non-empty namespace prefix (`xml` always maps to [`XML_URI`]).
+    #[inline]
     #[must_use]
     pub(crate) fn resolve_prefix(&self, prefix: &[u8]) -> Option<&[u8]> {
         if prefix == b"xml" {
@@ -72,87 +86,209 @@ impl NsScopeStack {
         None
     }
 
-    /// Pushes a new scope frame, validates all `xmlns` declarations, element QName, attribute
-    /// QNames, raw duplicate attributes, and §6.3 expanded-QName duplicate attributes (strictly
-    /// preserving §6.2 element-vs-attribute defaulting asymmetry).
+    /// Pushes a new scope frame, validating all `xmlns` declarations, element QName, attribute
+    /// QNames, raw duplicate attributes, and §6.3 expanded-QName duplicate attributes.
     pub(crate) fn push_and_validate_tag(
         &mut self,
         tag_name: &[u8],
         attrs: &[(&[u8], &[u8])],
     ) -> Result<(), EditError> {
-        let mut frame = NsFrame::default();
+        self.push_and_validate_tag_inner(tag_name, attrs, true)
+    }
+
+    /// Fast-path variant for callers (`XmlParser`, `XmlProjector`) that already validated QName
+    /// syntax on every element and attribute name during lexing.
+    #[inline]
+    pub(crate) fn push_and_validate_tag_parsed(
+        &mut self,
+        tag_name: &[u8],
+        attrs: &[(&[u8], &[u8])],
+    ) -> Result<(), EditError> {
+        self.push_and_validate_tag_inner(tag_name, attrs, false)
+    }
+
+    fn push_and_validate_tag_inner(
+        &mut self,
+        tag_name: &[u8],
+        attrs: &[(&[u8], &[u8])],
+        validate_qnames: bool,
+    ) -> Result<(), EditError> {
+        self.cur_depth += 1;
+        let depth = self.cur_depth;
+
+        // Fast path: tag with zero attributes and no `xmlns` declarations.
+        if attrs.is_empty() {
+            if let Err(e) = self.validate_tag_name_only(tag_name, validate_qnames) {
+                self.cur_depth -= 1;
+                return Err(e);
+            }
+            return Ok(());
+        }
+
+        let mut frame: Option<NsFrame> = None;
+        let mut non_xmlns_count = 0usize;
         // 1. Check raw duplicate attribute names and collect/validate namespace declarations.
         for (i, &(name, val)) in attrs.iter().enumerate() {
             if attrs[..i].iter().any(|&(prev, _)| prev == name) {
+                self.cur_depth -= 1;
                 return Err(EditError::SyntaxError);
             }
-            if let Some(decl_prefix) = NamespaceTable::xmlns_prefix(name) {
-                validate_ns_decl_bytes(decl_prefix, val)?;
-                if decl_prefix.is_empty() {
-                    frame.default_ns = Some((!val.is_empty()).then(|| val.to_vec()));
-                } else if decl_prefix != b"xml" {
-                    frame.bindings.push((decl_prefix.to_vec(), val.to_vec()));
+            if name.starts_with(b"xmlns") {
+                if let Some(decl_prefix) = NamespaceTable::xmlns_prefix(name) {
+                    if let Err(e) = validate_ns_decl_bytes(decl_prefix, val) {
+                        self.cur_depth -= 1;
+                        return Err(e);
+                    }
+                    let f = frame.get_or_insert_with(|| NsFrame {
+                        depth,
+                        default_ns: None,
+                        bindings: Vec::new(),
+                    });
+                    if decl_prefix.is_empty() {
+                        f.default_ns = Some((!val.is_empty()).then(|| val.to_vec()));
+                    } else if decl_prefix != b"xml" {
+                        f.bindings.push((decl_prefix.to_vec(), val.to_vec()));
+                    }
+                    continue;
+                } else if name.starts_with(b"xmlns:") {
+                    self.cur_depth -= 1;
+                    return Err(EditError::SyntaxError);
                 }
-            } else if name.starts_with(b"xmlns:") {
-                // Empty prefix after `xmlns:` (e.g. `xmlns:=""`).
-                return Err(EditError::SyntaxError);
             }
+            non_xmlns_count += 1;
         }
-        self.frames.push(frame);
+        let pushed = if let Some(f) = frame {
+            self.frames.push(f);
+            true
+        } else {
+            false
+        };
 
-        // 2. Validate element QName against the newly active scope.
-        let check = self.validate_tag_names(tag_name, attrs);
+        // 2. Validate element QName and attribute QNames / §6.3 expanded-QName uniqueness.
+        let check = self.validate_tag_names(tag_name, attrs, non_xmlns_count, validate_qnames);
         if check.is_err() {
-            self.frames.pop();
+            if pushed {
+                self.frames.pop();
+            }
+            self.cur_depth -= 1;
         }
         check
+    }
+
+    #[inline]
+    fn validate_tag_name_only(
+        &self,
+        tag_name: &[u8],
+        validate_qnames: bool,
+    ) -> Result<(), EditError> {
+        if validate_qnames {
+            let tag_str = core::str::from_utf8(tag_name).map_err(|_| EditError::SyntaxError)?;
+            if !is_valid_qname(tag_str) {
+                return Err(EditError::SyntaxError);
+            }
+        }
+        if tag_name.contains(&b':') {
+            let (e_pfx, _) = NamespaceTable::split_qname(tag_name);
+            if !e_pfx.is_empty() && (e_pfx == b"xmlns" || self.resolve_prefix(e_pfx).is_none()) {
+                return Err(EditError::SyntaxError);
+            }
+        }
+        Ok(())
     }
 
     fn validate_tag_names(
         &self,
         tag_name: &[u8],
         attrs: &[(&[u8], &[u8])],
+        non_xmlns_count: usize,
+        validate_qnames: bool,
     ) -> Result<(), EditError> {
-        let tag_str = core::str::from_utf8(tag_name).map_err(|_| EditError::SyntaxError)?;
-        if !is_valid_qname(tag_str) {
-            return Err(EditError::SyntaxError);
-        }
-        let (e_pfx, _) = NamespaceTable::split_qname(tag_name);
-        if !e_pfx.is_empty() && (e_pfx == b"xmlns" || self.resolve_prefix(e_pfx).is_none()) {
-            return Err(EditError::SyntaxError);
+        self.validate_tag_name_only(tag_name, validate_qnames)?;
+        if non_xmlns_count == 0 {
+            return Ok(());
         }
 
-        // 3. Validate attribute QNames and §6.3 expanded-QName uniqueness.
+        // Fast path for a single non-xmlns attribute: zero `expanded` Vec allocation!
+        if non_xmlns_count == 1 {
+            for &(name, _) in attrs {
+                if name.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(name).is_some() {
+                    continue;
+                }
+                if validate_qnames {
+                    let name_str =
+                        core::str::from_utf8(name).map_err(|_| EditError::SyntaxError)?;
+                    if !is_valid_qname(name_str) {
+                        return Err(EditError::SyntaxError);
+                    }
+                }
+                if name.contains(&b':') {
+                    let (a_pfx, _) = NamespaceTable::split_qname(name);
+                    if a_pfx == b"xmlns" || self.resolve_prefix(a_pfx).is_none() {
+                        return Err(EditError::SyntaxError);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // §6.2: default `xmlns` NEVER applies to unprefixed attributes -> `(None, local)`.
-        let mut expanded: Vec<(Option<&[u8]>, &[u8])> = Vec::with_capacity(attrs.len());
+        // Use a stack-allocated fast buffer for `<= 8` attributes before spilling to heap.
+        let mut stack_exp: [(Option<&[u8]>, &[u8]); 8] = [(None, b""); 8];
+        let mut stack_len = 0usize;
+        let mut heap_exp: Vec<(Option<&[u8]>, &[u8])> = if non_xmlns_count > 8 {
+            Vec::with_capacity(non_xmlns_count)
+        } else {
+            Vec::new()
+        };
+
         for &(name, _) in attrs {
-            if NamespaceTable::xmlns_prefix(name).is_some() {
+            if name.starts_with(b"xmlns") && NamespaceTable::xmlns_prefix(name).is_some() {
                 continue;
             }
-            let name_str = core::str::from_utf8(name).map_err(|_| EditError::SyntaxError)?;
-            if !is_valid_qname(name_str) {
-                return Err(EditError::SyntaxError);
+            if validate_qnames {
+                let name_str = core::str::from_utf8(name).map_err(|_| EditError::SyntaxError)?;
+                if !is_valid_qname(name_str) {
+                    return Err(EditError::SyntaxError);
+                }
             }
-            let (a_pfx, a_local) = NamespaceTable::split_qname(name);
-            let uri = if a_pfx.is_empty() {
-                None
-            } else {
+            let (uri, a_local) = if name.contains(&b':') {
+                let (a_pfx, a_local) = NamespaceTable::split_qname(name);
                 if a_pfx == b"xmlns" {
                     return Err(EditError::SyntaxError);
                 }
-                Some(self.resolve_prefix(a_pfx).ok_or(EditError::SyntaxError)?)
+                (
+                    Some(self.resolve_prefix(a_pfx).ok_or(EditError::SyntaxError)?),
+                    a_local,
+                )
+            } else {
+                (None, name)
             };
-            if expanded.contains(&(uri, a_local)) {
-                return Err(EditError::SyntaxError);
+            if non_xmlns_count <= 8 {
+                if stack_exp[..stack_len].contains(&(uri, a_local)) {
+                    return Err(EditError::SyntaxError);
+                }
+                stack_exp[stack_len] = (uri, a_local);
+                stack_len += 1;
+            } else {
+                if heap_exp.contains(&(uri, a_local)) {
+                    return Err(EditError::SyntaxError);
+                }
+                heap_exp.push((uri, a_local));
             }
-            expanded.push((uri, a_local));
         }
         Ok(())
     }
 
     #[inline]
     pub(crate) fn pop(&mut self) {
-        self.frames.pop();
+        if self
+            .frames
+            .last()
+            .is_some_and(|f| f.depth == self.cur_depth)
+        {
+            self.frames.pop();
+        }
+        self.cur_depth = self.cur_depth.saturating_sub(1);
     }
 }
 
@@ -215,7 +351,7 @@ impl EffectiveNsScope {
                 continue;
             };
             let raw_val = attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?;
-            let decoded = decode_xml_attr(raw_val)?;
+            let decoded = decode_xml_attr(raw_val)?.into_owned();
             if decl_pfx.is_empty() {
                 self.default_ns = (!decoded.is_empty()).then_some(decoded);
             } else if decl_pfx != b"xml" {
@@ -272,7 +408,7 @@ pub(crate) fn expand_element_with_parent_scope(
             && decl_pfx == pfx
         {
             let raw_val = attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?;
-            let decoded = decode_xml_attr(raw_val)?;
+            let decoded = decode_xml_attr(raw_val)?.into_owned();
             let uri = if pfx.is_empty() {
                 (!decoded.is_empty()).then_some(decoded)
             } else {
@@ -312,7 +448,8 @@ pub(crate) fn extract_element_attrs(
             .ok_or(EditError::InvalidTarget)?
             .to_vec();
         let av =
-            decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?)?;
+            decode_xml_attr(attr_raw_value_bytes(tree, attr).ok_or(EditError::InvalidTarget)?)?
+                .into_owned();
         attrs.push((an, av));
     }
     Ok(attrs)

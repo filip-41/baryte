@@ -3,7 +3,7 @@
 //! Reuses `formats::json::common::{validate_escape_ptr, scan_literal_ptr}`,
 //! `formats::json::scan::scan_number_ptr`, and `kern::json::validate_utf8_char_scalar`.
 
-use crate::formats::json::common::{scan_literal_ptr, validate_escape_ptr};
+use crate::formats::json::common::{is_ws, scan_literal_ptr, validate_escape_ptr};
 use crate::formats::json::scan::scan_number_ptr;
 use crate::kern::json::{BlockMasks, Utf8Char, validate_utf8_char_scalar};
 use crate::model::{NodeKind, ParseError, ParseErrorKind, decode_hex4_bytes, node_flags};
@@ -39,10 +39,23 @@ pub(super) const fn node_flags_from_str_bits(bits: u8) -> u16 {
 /// Returns `true` iff `b` is neither JSON whitespace nor a structural delimiter/quote.
 #[inline(always)]
 pub(super) const fn is_scalar_byte_outside(b: u8) -> bool {
-    !matches!(
-        b,
-        b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"'
-    )
+    !is_ws(b) && !matches!(b, b'{' | b'}' | b'[' | b']' | b':' | b',' | b'"')
+}
+
+/// Scans an unquoted JSON scalar (number or `true`/`false`/`null`) starting at `src[start]`.
+#[inline(always)]
+pub(super) fn scan_unquoted_scalar_at(
+    src: &[u8],
+    start: usize,
+) -> Result<(usize, NodeKind, u16), ParseError> {
+    let ch = src[start];
+    if ch == b'-' || ch.wrapping_sub(b'0') < 10 {
+        scan_number_at(src, start).map(|(end, fl)| (end, NodeKind::Number, fl))
+    } else if ch == b't' || ch == b'f' || ch == b'n' {
+        scan_literal_at(src, start).map(|(end, k)| (end, k, 0u16))
+    } else {
+        Err(ParseError::new(start, ParseErrorKind::UnexpectedByte))
+    }
 }
 
 /// Scans an RFC 8259 number starting at `src[start]` via `formats::json::scan::scan_number_ptr`.

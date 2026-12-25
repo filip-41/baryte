@@ -33,8 +33,7 @@ pub fn parse_json_cst_with_depth(
     dialect: JsonDialect,
     max_depth: usize,
 ) -> Result<CstTree, EditError> {
-    let lexemes = lex_json(src.as_bytes(), dialect)?;
-    build_json_cst(src, &lexemes, dialect, max_depth)
+    parse_json_cst_streaming(src, dialect, max_depth)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -73,12 +72,108 @@ impl LexKind {
     }
 }
 
-struct LexToken {
+struct StreamToken {
     kind: LexKind,
     flags: u8,
     span: SpanRef,
-    leading: Vec<TriviaPiece>,
-    trailing: Vec<TriviaPiece>,
+}
+
+/// Zero-token-Vec streaming JSON/JSONC/JSON5 lexer using a 1-token lookahead buffer and 3
+/// reusable trivia scratch `Vec`s.
+struct JsonStreamLexer {
+    dialect: JsonDialect,
+    pos: usize,
+    cur: StreamToken,
+    next: StreamToken,
+    cur_lead: Vec<TriviaPiece>,
+    cur_trail: Vec<TriviaPiece>,
+    next_lead: Vec<TriviaPiece>,
+    gap: Vec<TriviaPiece>,
+}
+
+impl JsonStreamLexer {
+    fn new(b: &[u8], dialect: JsonDialect) -> Result<Self, EditError> {
+        let mut lex = Self {
+            dialect,
+            pos: 0,
+            cur: StreamToken {
+                kind: LexKind::Eof,
+                flags: 0,
+                span: SpanRef::source(0, 0)?,
+            },
+            next: StreamToken {
+                kind: LexKind::Eof,
+                flags: 0,
+                span: SpanRef::source(0, 0)?,
+            },
+            cur_lead: Vec::with_capacity(8),
+            cur_trail: Vec::with_capacity(8),
+            next_lead: Vec::with_capacity(8),
+            gap: Vec::with_capacity(8),
+        };
+        lex.pos = scan_trivia(b, 0, dialect, &mut lex.cur_lead)?;
+        let (t0, end0) = scan_next_token(b, lex.pos, dialect)?;
+        lex.cur = t0;
+        lex.pos = end0;
+        if lex.cur.kind != LexKind::Eof {
+            lex.fill_next(b)?;
+        }
+        Ok(lex)
+    }
+
+    #[inline]
+    fn fill_next(&mut self, b: &[u8]) -> Result<(), EditError> {
+        self.pos = scan_trivia(b, self.pos, self.dialect, &mut self.gap)?;
+        let (tok, end) = scan_next_token(b, self.pos, self.dialect)?;
+        self.pos = end;
+        let split = split_gap(Some(self.cur.kind), tok.kind, &self.gap);
+        if split > 0 {
+            self.cur_trail.extend_from_slice(&self.gap[..split]);
+        }
+        if split < self.gap.len() {
+            self.next_lead.extend_from_slice(&self.gap[split..]);
+        }
+        self.next = tok;
+        Ok(())
+    }
+
+    #[inline]
+    fn push_cur(&self, b: &mut CstBuilder) -> Result<TokenId, EditError> {
+        Ok(b.push_token(
+            self.cur.kind.token_kind(),
+            self.cur.flags,
+            self.cur.span,
+            &self.cur_lead,
+            &self.cur_trail,
+        )?)
+    }
+
+    #[inline]
+    fn push_cur_as(&self, b: &mut CstBuilder, kind: TokenKind) -> Result<TokenId, EditError> {
+        Ok(b.push_token(
+            kind,
+            self.cur.flags,
+            self.cur.span,
+            &self.cur_lead,
+            &self.cur_trail,
+        )?)
+    }
+
+    #[inline]
+    fn advance(&mut self, b: &[u8]) -> Result<(), EditError> {
+        core::mem::swap(&mut self.cur_lead, &mut self.next_lead);
+        self.next_lead.clear();
+        self.cur_trail.clear();
+        self.cur = StreamToken {
+            kind: self.next.kind,
+            flags: self.next.flags,
+            span: self.next.span,
+        };
+        if self.cur.kind != LexKind::Eof {
+            self.fill_next(b)?;
+        }
+        Ok(())
+    }
 }
 
 #[inline]
@@ -265,6 +360,35 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
     };
     let mut i = start + 1;
     while i < b.len() {
+        if quote == b'"' {
+            while i + 8 <= b.len() {
+                let w = u64::from_le_bytes([
+                    b[i],
+                    b[i + 1],
+                    b[i + 2],
+                    b[i + 3],
+                    b[i + 4],
+                    b[i + 5],
+                    b[i + 6],
+                    b[i + 7],
+                ]);
+                let stop = crate::kern::json::string_stop_bytes_8(w);
+                if stop == 0 {
+                    i += 8;
+                    continue;
+                }
+                i += (stop.trailing_zeros() >> 3) as usize;
+                if b[i] >= 0x80 {
+                    // `SourceBuf` already validated UTF-8; skip non-ASCII bytes safely.
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if i >= b.len() {
+                break;
+            }
+        }
         if b[i] == quote {
             return Ok((i + 1, flags));
         }
@@ -446,60 +570,76 @@ fn scan_ident(b: &[u8], start: usize) -> Result<usize, EditError> {
     (i > start).then_some(i).ok_or(EditError::SyntaxError)
 }
 
-fn lex_json(b: &[u8], dialect: JsonDialect) -> Result<Vec<LexToken>, EditError> {
-    let mut tokens: Vec<LexToken> = Vec::with_capacity((b.len() / 6).max(8));
-    let (mut gap, mut i) = (Vec::new(), 0usize);
-    loop {
-        i = scan_trivia(b, i, dialect, &mut gap)?;
-        let (kind, flags, start, end) = if i >= b.len() {
-            (LexKind::Eof, 0, b.len(), b.len())
-        } else {
-            let s = i;
-            let (k, fl, e) = match b[i] {
-                b'{' => (LexKind::LBrace, 0, i + 1),
-                b'}' => (LexKind::RBrace, 0, i + 1),
-                b'[' => (LexKind::LBracket, 0, i + 1),
-                b']' => (LexKind::RBracket, 0, i + 1),
-                b':' => (LexKind::Colon, 0, i + 1),
-                b',' => (LexKind::Comma, 0, i + 1),
-                b'"' | b'\'' => {
-                    let (e, fl) = scan_string(b, i, dialect)?;
-                    (LexKind::String, fl, e)
-                }
-                b'-' | b'0'..=b'9' => (LexKind::Number, 0, scan_number(b, i, dialect)?),
-                b'+' | b'.' if dialect == JsonDialect::Json5 => {
-                    (LexKind::Number, 0, scan_number(b, i, dialect)?)
-                }
-                _ => {
-                    let e = scan_ident(b, i)?;
-                    let k = match &b[s..e] {
-                        b"true" | b"false" => LexKind::Bool,
-                        b"null" => LexKind::Null,
-                        b"Infinity" | b"NaN" if dialect == JsonDialect::Json5 => LexKind::KwNumber,
-                        _ if dialect == JsonDialect::Json5 => LexKind::Ident,
-                        _ => return Err(EditError::SyntaxError),
-                    };
-                    (k, 0, e)
-                }
-            };
-            (k, fl, s, e)
-        };
-        let split = split_gap(tokens.last().map(|t| t.kind), kind, &gap);
-        if let Some(prev) = tokens.last_mut() {
-            prev.trailing.extend_from_slice(&gap[..split]);
+#[inline]
+fn scan_next_token(
+    b: &[u8],
+    i: usize,
+    dialect: JsonDialect,
+) -> Result<(StreamToken, usize), EditError> {
+    if i >= b.len() {
+        return Ok((
+            StreamToken {
+                kind: LexKind::Eof,
+                flags: 0,
+                span: SpanRef::source(b.len(), 0)?,
+            },
+            b.len(),
+        ));
+    }
+    let s = i;
+    let (kind, flags, end) = match b[i] {
+        b'{' => (LexKind::LBrace, 0, i + 1),
+        b'}' => (LexKind::RBrace, 0, i + 1),
+        b'[' => (LexKind::LBracket, 0, i + 1),
+        b']' => (LexKind::RBracket, 0, i + 1),
+        b':' => (LexKind::Colon, 0, i + 1),
+        b',' => (LexKind::Comma, 0, i + 1),
+        b'"' | b'\'' => {
+            let (e, fl) = scan_string(b, i, dialect)?;
+            (LexKind::String, fl, e)
         }
-        tokens.push(LexToken {
+        b'-' | b'0'..=b'9' => (LexKind::Number, 0, scan_number(b, i, dialect)?),
+        b'+' | b'.' if dialect == JsonDialect::Json5 => {
+            (LexKind::Number, 0, scan_number(b, i, dialect)?)
+        }
+        b't' if dialect != JsonDialect::Json5
+            && b[i..].starts_with(b"true")
+            && !is_ident_cont_at(b, i + 4) =>
+        {
+            (LexKind::Bool, 0, i + 4)
+        }
+        b'f' if dialect != JsonDialect::Json5
+            && b[i..].starts_with(b"false")
+            && !is_ident_cont_at(b, i + 5) =>
+        {
+            (LexKind::Bool, 0, i + 5)
+        }
+        b'n' if dialect != JsonDialect::Json5
+            && b[i..].starts_with(b"null")
+            && !is_ident_cont_at(b, i + 4) =>
+        {
+            (LexKind::Null, 0, i + 4)
+        }
+        _ => {
+            let e = scan_ident(b, i)?;
+            let k = match &b[s..e] {
+                b"true" | b"false" => LexKind::Bool,
+                b"null" => LexKind::Null,
+                b"Infinity" | b"NaN" if dialect == JsonDialect::Json5 => LexKind::KwNumber,
+                _ if dialect == JsonDialect::Json5 => LexKind::Ident,
+                _ => return Err(EditError::SyntaxError),
+            };
+            (k, 0, e)
+        }
+    };
+    Ok((
+        StreamToken {
             kind,
             flags,
-            span: SpanRef::source(start, end - start)?,
-            leading: gap[split..].to_vec(),
-            trailing: Vec::new(),
-        });
-        if kind == LexKind::Eof {
-            return Ok(tokens);
-        }
-        i = end;
-    }
+            span: SpanRef::source(s, end - s)?,
+        },
+        end,
+    ))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -522,35 +662,23 @@ fn after_val(stack: &[bool]) -> ParseState {
     }
 }
 
-fn push_lex(b: &mut CstBuilder, tok: &LexToken) -> Result<TokenId, EditError> {
-    Ok(b.push_token(
-        tok.kind.token_kind(),
-        tok.flags,
-        tok.span,
-        &tok.leading,
-        &tok.trailing,
-    )?)
-}
-
-fn build_json_cst(
+fn parse_json_cst_streaming(
     src: SourceBuf,
-    tokens: &[LexToken],
     dialect: JsonDialect,
     max_depth: usize,
 ) -> Result<CstTree, EditError> {
+    let mut lexer = JsonStreamLexer::new(src.as_bytes(), dialect)?;
     let mut b = CstBuilder::new(dialect.format_id(), src);
     b.start_node(SyntaxKind::ROOT, node_flags::FLOW, 0)?;
-    let (mut stack, mut state, mut pos) =
-        (Vec::<bool>::with_capacity(32), ParseState::Value, 0usize);
+    let (mut stack, mut state) = (Vec::<bool>::with_capacity(32), ParseState::Value);
     loop {
-        let tok = tokens.get(pos).ok_or(EditError::SyntaxError)?;
         match state {
-            ParseState::Value => match tok.kind {
+            ParseState::Value => match lexer.cur.kind {
                 LexKind::LBrace | LexKind::LBracket => {
                     if stack.len() >= max_depth {
                         return Err(EditError::SyntaxError);
                     }
-                    let is_obj = tok.kind == LexKind::LBrace;
+                    let is_obj = lexer.cur.kind == LexKind::LBrace;
                     b.start_node(
                         if is_obj {
                             SyntaxKind::OBJECT
@@ -560,8 +688,8 @@ fn build_json_cst(
                         node_flags::FLOW,
                         0,
                     )?;
-                    push_lex(&mut b, tok)?;
-                    pos += 1;
+                    lexer.push_cur(&mut b)?;
+                    lexer.advance(b.source_bytes())?;
                     stack.push(is_obj);
                     state = if is_obj {
                         ParseState::ObjStart
@@ -575,57 +703,56 @@ fn build_json_cst(
                 | LexKind::Bool
                 | LexKind::Null => {
                     b.start_node(SyntaxKind::SCALAR, node_flags::FLOW, 0)?;
-                    push_lex(&mut b, tok)?;
+                    lexer.push_cur(&mut b)?;
                     b.finish_node()?;
-                    pos += 1;
+                    lexer.advance(b.source_bytes())?;
                     state = after_val(&stack);
                 }
                 _ => return Err(EditError::SyntaxError),
             },
             ParseState::ObjStart | ParseState::ObjKey => {
-                if tok.kind == LexKind::RBrace {
+                if lexer.cur.kind == LexKind::RBrace {
                     if state == ParseState::ObjKey && !dialect.allows_trailing_comma() {
                         return Err(EditError::SyntaxError);
                     }
-                    push_lex(&mut b, tok)?;
+                    lexer.push_cur(&mut b)?;
                     b.finish_node()?;
-                    pos += 1;
+                    lexer.advance(b.source_bytes())?;
                     stack.pop();
                     state = after_val(&stack);
-                } else if tok.kind == LexKind::String
+                } else if lexer.cur.kind == LexKind::String
                     || (dialect == JsonDialect::Json5
                         && matches!(
-                            tok.kind,
+                            lexer.cur.kind,
                             LexKind::Ident | LexKind::Bool | LexKind::Null | LexKind::KwNumber
                         ))
                 {
                     b.start_node(SyntaxKind::MEMBER, node_flags::FLOW, 0)?;
-                    let kk = if tok.kind == LexKind::String {
+                    let kk = if lexer.cur.kind == LexKind::String {
                         TokenKind::STRING
                     } else {
                         TokenKind::IDENT
                     };
-                    b.push_token(kk, tok.flags, tok.span, &tok.leading, &tok.trailing)?;
-                    pos += 1;
-                    let colon = tokens.get(pos).ok_or(EditError::SyntaxError)?;
-                    if colon.kind != LexKind::Colon {
+                    lexer.push_cur_as(&mut b, kk)?;
+                    lexer.advance(b.source_bytes())?;
+                    if lexer.cur.kind != LexKind::Colon {
                         return Err(EditError::SyntaxError);
                     }
-                    push_lex(&mut b, colon)?;
-                    pos += 1;
+                    lexer.push_cur(&mut b)?;
+                    lexer.advance(b.source_bytes())?;
                     state = ParseState::Value;
                 } else {
                     return Err(EditError::SyntaxError);
                 }
             }
             ParseState::ArrStart | ParseState::ArrItem => {
-                if tok.kind == LexKind::RBracket {
+                if lexer.cur.kind == LexKind::RBracket {
                     if state == ParseState::ArrItem && !dialect.allows_trailing_comma() {
                         return Err(EditError::SyntaxError);
                     }
-                    push_lex(&mut b, tok)?;
+                    lexer.push_cur(&mut b)?;
                     b.finish_node()?;
-                    pos += 1;
+                    lexer.advance(b.source_bytes())?;
                     stack.pop();
                     state = after_val(&stack);
                 } else {
@@ -635,16 +762,16 @@ fn build_json_cst(
             }
             ParseState::ObjAfter | ParseState::ArrAfter => {
                 let is_obj = state == ParseState::ObjAfter;
-                if tok.kind == LexKind::Comma {
-                    push_lex(&mut b, tok)?;
+                if lexer.cur.kind == LexKind::Comma {
+                    lexer.push_cur(&mut b)?;
                     b.finish_node()?;
-                    pos += 1;
+                    lexer.advance(b.source_bytes())?;
                     state = if is_obj {
                         ParseState::ObjKey
                     } else {
                         ParseState::ArrItem
                     };
-                } else if tok.kind
+                } else if lexer.cur.kind
                     == if is_obj {
                         LexKind::RBrace
                     } else {
@@ -652,9 +779,9 @@ fn build_json_cst(
                     }
                 {
                     b.finish_node()?;
-                    push_lex(&mut b, tok)?;
+                    lexer.push_cur(&mut b)?;
                     b.finish_node()?;
-                    pos += 1;
+                    lexer.advance(b.source_bytes())?;
                     stack.pop();
                     state = after_val(&stack);
                 } else {
@@ -662,10 +789,10 @@ fn build_json_cst(
                 }
             }
             ParseState::Done => {
-                if tok.kind != LexKind::Eof {
+                if lexer.cur.kind != LexKind::Eof {
                     return Err(EditError::SyntaxError);
                 }
-                push_lex(&mut b, tok)?;
+                lexer.push_cur(&mut b)?;
                 b.finish_node()?;
                 return Ok(b.finish()?);
             }
@@ -883,7 +1010,16 @@ struct TapeProjector<'a> {
 }
 
 impl<'a> TapeProjector<'a> {
+    #[inline]
     fn record_comments(&mut self, tid: TokenId, tape_idx: u32) {
+        if !self.tree.token(tid).is_some_and(|t| t.has_comment()) {
+            return;
+        }
+        self.record_comments_cold(tid, tape_idx);
+    }
+
+    #[cold]
+    fn record_comments_cold(&mut self, tid: TokenId, tape_idx: u32) {
         for &p in self
             .tree
             .leading_trivia(tid)
@@ -1042,9 +1178,21 @@ pub fn project_json_tape(
         sink,
         regs,
         facts: TreeFacts::new(),
-        prov: Vec::new(),
+        prov: Vec::with_capacity(tree.nodes().len()),
         scratch: Vec::new(),
     };
+    // Record EOF trailing comments against root node 0 BEFORE the main preorder walk so
+    // `TreeFacts.entries` stays ascending and `TreeFacts::finalize` avoids sorting.
+    if let Some(eof_tid) = tree
+        .children_of(tree.root())
+        .last()
+        .and_then(|c| c.as_token())
+        && tree
+            .token(eof_tid)
+            .is_some_and(|t| t.token_kind() == TokenKind::EOF)
+    {
+        p.record_comments(eof_tid, 0);
+    }
     enum Work {
         Val(NodeId, NodeRole, Option<TokenId>),
         Member(NodeId),
@@ -1166,16 +1314,6 @@ pub fn project_json_tape(
             p.sink.finish_regs(p.regs);
             return Err(EditError::InvalidResult);
         }
-    }
-    if let Some(eof_tid) = tree
-        .children_of(tree.root())
-        .last()
-        .and_then(|c| c.as_token())
-        && tree
-            .token(eof_tid)
-            .is_some_and(|t| t.token_kind() == TokenKind::EOF)
-    {
-        p.record_comments(eof_tid, 0);
     }
     p.sink.finish_regs(p.regs);
     let root_close = tree

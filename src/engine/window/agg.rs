@@ -163,19 +163,17 @@ pub(super) fn eval_op_on_partition(
     match op {
         WindowOp::RowNumber => {
             let vals: Vec<i64> = (1..=n as i64).collect();
-            Ok(ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(vals),
-                validity: None,
-            })
+            Ok(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            ))
         }
         WindowOp::Rank => {
             let vals: Vec<i64> = peer_start.iter().map(|&ps| (ps + 1) as i64).collect();
-            Ok(ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(vals),
-                validity: None,
-            })
+            Ok(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            ))
         }
         WindowOp::DenseRank => {
             let mut vals = Vec::with_capacity(n);
@@ -188,11 +186,10 @@ pub(super) fn eval_op_on_partition(
                 }
                 vals.push(rank);
             }
-            Ok(ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(vals),
-                validity: None,
-            })
+            Ok(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            ))
         }
         WindowOp::Lag {
             col,
@@ -235,11 +232,10 @@ pub(super) fn eval_op_on_partition(
                     vals.push((hi - lo + 1) as i64);
                 }
             }
-            Ok(ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(vals),
-                validity: None,
-            })
+            Ok(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            ))
         }
         WindowOp::Count(col_idx) => {
             let col = &batch.columns[*col_idx];
@@ -260,11 +256,10 @@ pub(super) fn eval_op_on_partition(
                     vals.push(prefix[hi + 1] - prefix[lo]);
                 }
             }
-            Ok(ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(vals),
-                validity: None,
-            })
+            Ok(ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(vals),
+            ))
         }
         WindowOp::Sum(col_idx) => eval_framed_sum(&batch.columns[*col_idx], order, bounds),
         WindowOp::Avg(col_idx) => eval_framed_avg(&batch.columns[*col_idx], order, bounds),
@@ -357,7 +352,7 @@ pub(super) fn eval_lag_lead_slice(
     if !str_arena.is_empty() {
         out_bufs.push(BufferBacking::from_vec(str_arena));
     }
-    dst.validity = bm.filter(|b| !b.all_are_valid());
+    dst.set_arrow_validity(bm.filter(|b| !b.all_are_valid()));
     Ok(dst)
 }
 
@@ -417,11 +412,11 @@ fn eval_framed_sum(
             }
         }
 
-        return Ok(ColumnVector {
-            logical_type: LogicalType::Float64,
-            data: ColumnData::FlatF64(out),
-            validity: any_null.then_some(bm),
-        });
+        return Ok(ColumnVector::with_validity(
+            LogicalType::Float64,
+            ColumnData::FlatF64(out),
+            any_null.then_some(bm),
+        ));
     }
 
     // Exact integer prefix sum (`O(1)` per row).
@@ -467,11 +462,11 @@ fn eval_framed_sum(
         }
     }
 
-    Ok(ColumnVector {
-        logical_type: out_ty,
-        data: ColumnData::FlatI128(out),
-        validity: any_null.then_some(bm),
-    })
+    Ok(ColumnVector::with_validity(
+        out_ty,
+        ColumnData::FlatI128(out),
+        any_null.then_some(bm),
+    ))
 }
 
 /// Exact integer prefix-sum `AVG` or Two-Stack SWAG floating-point `AVG`.
@@ -525,11 +520,11 @@ fn eval_framed_avg(
                     }
                 }
             }
-            Ok(ColumnVector {
-                logical_type: LogicalType::Float64,
-                data: ColumnData::FlatF64(out),
-                validity: any_null.then_some(bm),
-            })
+            Ok(ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(out),
+                any_null.then_some(bm),
+            ))
         }
         ColumnData::FlatF64(vals) => {
             let mut out = Vec::with_capacity(n);
@@ -571,11 +566,11 @@ fn eval_framed_avg(
                 }
             }
 
-            Ok(ColumnVector {
-                logical_type: LogicalType::Float64,
-                data: ColumnData::FlatF64(out),
-                validity: any_null.then_some(bm),
-            })
+            Ok(ColumnVector::with_validity(
+                LogicalType::Float64,
+                ColumnData::FlatF64(out),
+                any_null.then_some(bm),
+            ))
         }
         _ => Err(EngineError::TypeMismatch(
             "window AVG requires a numeric column",
@@ -665,7 +660,7 @@ fn eval_framed_minmax(
     if !str_arena.is_empty() {
         out_bufs.push(BufferBacking::from_vec(str_arena));
     }
-    dst.validity = any_null.then_some(bm);
+    dst.set_arrow_validity(any_null.then_some(bm));
     Ok(dst)
 }
 
@@ -785,11 +780,7 @@ pub(super) fn eval_bounded_f64_sum_direct(
         }
     }
 
-    ColumnVector {
-        logical_type: LogicalType::Float64,
-        data: ColumnData::FlatF64(out),
-        validity: None,
-    }
+    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(out))
 }
 
 /// Fast direct bounded `ROWS BETWEEN prec PRECEDING AND foll FOLLOWING` `MIN`/`MAX` on non-null
@@ -886,9 +877,5 @@ pub(super) fn eval_bounded_f64_minmax_direct(
         }
     }
 
-    ColumnVector {
-        logical_type: LogicalType::Float64,
-        data: ColumnData::FlatF64(out),
-        validity: None,
-    }
+    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(out))
 }

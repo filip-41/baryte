@@ -1617,7 +1617,7 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
                 v.push((i % 100) + 1);
             }
         }
-        b.columns[0].validity = Some(low_bm);
+        b.columns[0].set_arrow_validity(Some(low_bm));
         if !arena.is_empty() {
             b.buffers.push(BufferBacking::from_vec(arena));
         }

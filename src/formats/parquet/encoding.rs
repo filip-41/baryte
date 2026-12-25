@@ -606,11 +606,13 @@ impl<'a> PlainDecoder<'a> {
 
     /// Reads `n` `PLAIN` `BYTE_ARRAY` values into `out` as zero-copy [`StringView`]s referencing
     /// `buf_idx` at `base_offset + self.pos`. Returns `true` if any out-of-line view was emitted.
+    /// When `check_utf8` is `true`, validates every value with SIMD [`crate::kern::utf8::validate_utf8`].
     pub(crate) fn read_byte_array_views(
         &mut self,
         n: usize,
         base_offset: usize,
         buf_idx: u32,
+        check_utf8: bool,
         out: &mut Vec<StringView>,
     ) -> Result<bool, ParquetError> {
         out.reserve(n);
@@ -623,6 +625,11 @@ impl<'a> PlainDecoder<'a> {
                 .checked_add(self.pos)
                 .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
             let bytes = self.take(len)?;
+            if check_utf8 && !crate::kern::utf8::validate_utf8(bytes) {
+                return Err(ParquetError::Corrupt(
+                    "invalid UTF-8 in Parquet BYTE_ARRAY column",
+                ));
+            }
             if let Some(inline) = StringView::try_new_inline(bytes) {
                 out.push(inline);
             } else {
@@ -653,6 +660,7 @@ impl<'a> PlainDecoder<'a> {
         type_len: usize,
         base_offset: usize,
         buf_idx: u32,
+        check_utf8: bool,
         out: &mut Vec<StringView>,
     ) -> Result<bool, ParquetError> {
         out.reserve(n);
@@ -664,6 +672,11 @@ impl<'a> PlainDecoder<'a> {
                     "FIXED_LEN_BYTE_ARRAY offset overflow",
                 ))?;
             let bytes = self.take(type_len)?;
+            if check_utf8 && !crate::kern::utf8::validate_utf8(bytes) {
+                return Err(ParquetError::Corrupt(
+                    "invalid UTF-8 in Parquet FIXED_LEN_BYTE_ARRAY column",
+                ));
+            }
             if let Some(inline) = StringView::try_new_inline(bytes) {
                 out.push(inline);
             } else {
@@ -912,6 +925,8 @@ pub(crate) struct DeltaLengthByteArrayState {
     idx: usize,
     /// Byte offset inside the page backing buffer where the next string payload begins.
     byte_offset: usize,
+    /// When `true`, per-value SIMD UTF-8 validation runs (false for `Binary` or pure-ASCII pages).
+    needs_utf8_check: bool,
 }
 
 impl DeltaLengthByteArrayState {
@@ -921,12 +936,14 @@ impl DeltaLengthByteArrayState {
         page_buf: &[u8],
         values_start: usize,
         max_page_bytes: usize,
+        check_utf8: bool,
     ) -> Result<Self, ParquetError> {
         if values_start >= page_buf.len() {
             return Ok(Self {
                 lengths: Vec::new(),
                 idx: 0,
                 byte_offset: page_buf.len(),
+                needs_utf8_check: false,
             });
         }
         let mut len_dec = DeltaBinaryPackedDecoder::new(&page_buf[values_start..])?;
@@ -952,18 +969,24 @@ impl DeltaLengthByteArrayState {
             lengths.push(len_u32);
         }
         let byte_offset = values_start + len_dec.consumed_bytes();
-        if byte_offset
-            .checked_add(total_bytes)
-            .is_none_or(|end| end > page_buf.len())
-        {
+        let Some(data_end) = byte_offset.checked_add(total_bytes) else {
+            return Err(ParquetError::Corrupt(
+                "DELTA_LENGTH_BYTE_ARRAY bytes truncated",
+            ));
+        };
+        if data_end > page_buf.len() {
             return Err(ParquetError::Corrupt(
                 "DELTA_LENGTH_BYTE_ARRAY bytes truncated",
             ));
         }
+        // Pure-ASCII contiguous payloads guarantee every sub-slice is valid UTF-8 without per-cell
+        // validation; non-ASCII UTF-8 pages validate each value individually to catch split chars.
+        let needs_utf8_check = check_utf8 && !page_buf[byte_offset..data_end].is_ascii();
         Ok(Self {
             lengths,
             idx: 0,
             byte_offset,
+            needs_utf8_check,
         })
     }
 
@@ -986,6 +1009,11 @@ impl DeltaLengthByteArrayState {
             let end = start + len;
             self.byte_offset = end;
             let slice = &page_buf[start..end];
+            if self.needs_utf8_check && !crate::kern::utf8::validate_utf8(slice) {
+                return Err(ParquetError::Corrupt(
+                    "invalid UTF-8 in Parquet DELTA_LENGTH_BYTE_ARRAY column",
+                ));
+            }
             if let Some(inline) = StringView::try_new_inline(slice) {
                 out.push(inline);
             } else {
@@ -1163,7 +1191,7 @@ mod tests {
         encode_uleb(500_000_000, &mut buf);
         encode_zigzag(1, &mut buf);
         assert_eq!(
-            DeltaLengthByteArrayState::new(&buf, 0, 1024 * 1024).unwrap_err(),
+            DeltaLengthByteArrayState::new(&buf, 0, 1024 * 1024, false).unwrap_err(),
             ParquetError::OutOfMemory
         );
     }

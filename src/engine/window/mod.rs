@@ -202,7 +202,7 @@ fn build_partition_batch(
                 copy_non_null_row(col, &combined.buffers, phys, &mut dst.data, &mut base_arena);
             }
         }
-        dst.validity = bm.filter(|b| !b.all_are_valid());
+        dst.set_arrow_validity(bm.filter(|b| !b.all_are_valid()));
         out_cols.push(dst);
     }
     if !base_arena.is_empty() {
@@ -226,6 +226,7 @@ fn build_partition_batch(
         sel: None,
         raw_len: n,
         batch_seq: 0,
+        outlier_mask: None,
     })
 }
 
@@ -337,7 +338,7 @@ pub(super) fn sort_subset_rows(
     if order_by.len() == 1 {
         let key = &order_by[0];
         let col = &batch.columns[key.col];
-        if col.validity.is_none() {
+        if col.is_fast_all_valid() {
             let desc = key.descending;
             match &col.data {
                 ColumnData::FlatI64(vals) => return sort_rows_by_ord_slice(vals, rows, desc),
@@ -482,7 +483,7 @@ fn eval_window_combined(
     };
 
     let single_i64_part_col = if spec.partition_by.len() == 1
-        && combined.columns[spec.partition_by[0]].validity.is_none()
+        && combined.columns[spec.partition_by[0]].is_fast_all_valid()
         && matches!(
             combined.columns[spec.partition_by[0]].data,
             ColumnData::FlatI64(_)
@@ -1004,7 +1005,7 @@ mod tests {
                 }
             }
         }
-        batch.columns[2].validity = Some(val_bm);
+        batch.columns[2].set_arrow_validity(Some(val_bm));
         batch.buffers.push(BufferBacking::from_vec(arena));
         batch.raw_len = 128;
 
@@ -1083,7 +1084,7 @@ mod tests {
         let mut bm1 = ValidityBitmap::all_valid(4);
         bm1.set_null(1);
         bm1.set_null(3);
-        b1.columns[0].validity = Some(bm1);
+        b1.columns[0].set_arrow_validity(Some(bm1));
         if let ColumnData::FlatI64(v) = &mut b1.columns[1].data {
             v.extend_from_slice(&[3, 1, 2, 2]);
         }
@@ -1107,39 +1108,31 @@ mod tests {
         b2.sel = Some(vec![1, 2]);
 
         // Batch 3: Dictionary-encoded Int64 partition key (fallback path).
-        let dict_vals = ColumnVector {
-            logical_type: LogicalType::Int64,
-            data: ColumnData::FlatI64(vec![10, 20, 30]),
-            validity: None,
-        };
+        let dict_vals =
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30]));
         let b3 = VectorBatch {
             columns: vec![
-                ColumnVector {
-                    logical_type: LogicalType::Dict {
+                ColumnVector::new(
+                    LogicalType::Dict {
                         key_bits: 32,
                         value_type: Box::new(LogicalType::Int64),
                     },
-                    data: ColumnData::Dictionary {
+                    ColumnData::Dictionary {
                         keys: vec![0, 2, 1],
                         values: Box::new(dict_vals),
                     },
-                    validity: None,
-                },
-                ColumnVector {
-                    logical_type: LogicalType::Int64,
-                    data: ColumnData::FlatI64(vec![4, 3, 4]),
-                    validity: None,
-                },
-                ColumnVector {
-                    logical_type: LogicalType::Float64,
-                    data: ColumnData::FlatF64(vec![11.0, 12.0, 13.0]),
-                    validity: None,
-                },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![4, 3, 4])),
+                ColumnVector::new(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(vec![11.0, 12.0, 13.0]),
+                ),
             ],
             buffers: Vec::new(),
             sel: None,
             raw_len: 3,
             batch_seq: 3,
+            outlier_mask: None,
         };
 
         let batches = vec![b0, b1, b2, b3];

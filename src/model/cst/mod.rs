@@ -24,7 +24,6 @@ pub use editor::{
 };
 pub use layout::{
     BlockIndentInfo, DelimitedFlow, EditError, IndentedBlock, QuoteStyle, RefusalGroup, ScalarEdit,
-    XmlAttrList, XmlElement,
 };
 pub use source::{OffsetMap, SourceBuf, SourceEncoding, SpanRef, SyntheticArena};
 pub use tree::{
@@ -33,8 +32,9 @@ pub use tree::{
     TriviaPiece, node_flags, token_flags,
 };
 pub use trivia::{
-    CommentPolicy, LeadingSplit, TrailingSplit, classify_inline_trailing, classify_item_leading,
-    detect_indent, detect_newline_style, detect_newline_style_opt, is_multiline_interior,
+    CommentEditor, CommentPolicy, CommentStyle, LeadingSplit, TrailingSplit,
+    classify_inline_trailing, classify_item_leading, detect_indent, detect_newline_style,
+    detect_newline_style_opt, is_multiline_interior,
 };
 
 /// Document format identifier for a [`CstTree`].

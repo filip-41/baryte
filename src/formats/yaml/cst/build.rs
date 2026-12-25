@@ -13,7 +13,7 @@ use super::scalar::{
 };
 use super::{
     YamlCstAdapter, is_block_container, is_flow_container, node_anchor_token, node_base_indent_col,
-    node_tag_token, root_value_node, scalar_payload_token,
+    node_tag_token, pack_yaml_meta, root_value_node, scalar_payload_token,
 };
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::BatchEditor;
@@ -22,7 +22,7 @@ use crate::model::cst::helpers::{
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
 use crate::model::cst::tree::{
-    ChildId, CstNode, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
+    ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::trivia::is_multiline_interior;
 use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
@@ -505,7 +505,7 @@ impl YamlValueBuilder<'_, '_> {
                 Vec::new(),
             )?)?);
         }
-        let meta = CstNode::pack_yaml_meta(self.ctx.indent_col.min(u16::MAX as usize) as u16, 0);
+        let meta = pack_yaml_meta(self.ctx.indent_col.min(u16::MAX as usize) as u16, 0);
         Ok(self
             .ed
             .alloc_synth_node(SyntaxKind::MAPPING, 0, meta, &children)?)
@@ -527,7 +527,7 @@ impl YamlValueBuilder<'_, '_> {
                 Vec::new(),
             )?)?);
         }
-        let meta = CstNode::pack_yaml_meta(
+        let meta = pack_yaml_meta(
             self.ctx.indent_col.min(u16::MAX as usize) as u16,
             self.ctx.indent_step.min(u16::MAX as usize) as u16,
         );

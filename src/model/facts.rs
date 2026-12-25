@@ -9,6 +9,8 @@
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
+use crate::model::columnar::hash::{hash_bytes, mix64};
+
 macro_rules! const_methods {
     ($($(#[$doc:meta])* fn $name:ident($self:ident $(, $arg:ident : $ty:ty)*) -> $ret:ty = $body:expr;)*) => {$(
         $(#[$doc])*
@@ -200,35 +202,112 @@ impl NsScope {
     pub const NO_PARENT: u32 = u32::MAX;
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+const INTERN_LINEAR_LIMIT: usize = 16;
+const INTERN_EMPTY: u32 = u32::MAX;
+const DEFAULT_INTERN_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const URI_SEED_SALT: u64 = 0x517c_c1b7_2722_0a95;
+
+#[derive(Debug, Clone)]
 struct InternPool {
     spans: Vec<(u32, u32)>,
     bytes: Vec<u8>,
+    // Lazily allocated open-addressed hash table mapping hash -> `spans` index when `spans.len() > 16`.
+    index: Vec<u32>,
+    seed: u64,
 }
+
+impl Default for InternPool {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for InternPool {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.spans == other.spans && self.bytes == other.bytes
+    }
+}
+
+impl Eq for InternPool {}
 
 impl InternPool {
     const fn new() -> Self {
+        Self::with_seed(0)
+    }
+
+    const fn with_seed(seed: u64) -> Self {
         Self {
             spans: Vec::new(),
             bytes: Vec::new(),
+            index: Vec::new(),
+            seed: mix64(seed ^ DEFAULT_INTERN_SEED),
         }
     }
 
+    #[inline]
+    fn span_slice(&self, idx: usize) -> &[u8] {
+        let (lo, len) = self.spans[idx];
+        &self.bytes[lo as usize..lo as usize + len as usize]
+    }
+
+    fn rebuild_index(&mut self, min_entries: usize) {
+        let cap = (min_entries.saturating_mul(2)).next_power_of_two().max(64);
+        let mask = cap - 1;
+        let mut table = alloc::vec![INTERN_EMPTY; cap];
+        for i in 0..self.spans.len() {
+            let mut pos = (hash_bytes(self.span_slice(i), self.seed) as usize) & mask;
+            while table[pos] != INTERN_EMPTY {
+                pos = (pos + 1) & mask;
+            }
+            table[pos] = i as u32;
+        }
+        self.index = table;
+    }
+
     fn intern(&mut self, value: &[u8], base_id: u32) -> u32 {
-        for (i, &(lo, len)) in self.spans.iter().enumerate() {
-            if &self.bytes[lo as usize..lo as usize + len as usize] == value {
-                return base_id + i as u32;
+        if self.index.is_empty() {
+            for (i, &(lo, len)) in self.spans.iter().enumerate() {
+                if &self.bytes[lo as usize..lo as usize + len as usize] == value {
+                    return base_id + i as u32;
+                }
+            }
+        } else {
+            let mask = self.index.len() - 1;
+            let mut pos = (hash_bytes(value, self.seed) as usize) & mask;
+            loop {
+                let slot = self.index[pos];
+                if slot == INTERN_EMPTY {
+                    break;
+                }
+                if self.span_slice(slot as usize) == value {
+                    return base_id + slot;
+                }
+                pos = (pos + 1) & mask;
             }
         }
         let lo = u32::try_from(self.bytes.len()).expect("namespace intern pool exceeds 4 GiB");
         let len = u32::try_from(value.len()).expect("namespace intern entry exceeds 4 GiB");
         lo.checked_add(len).expect("namespace intern pool overflow");
-        let id = u32::try_from(self.spans.len())
-            .ok()
-            .and_then(|n| base_id.checked_add(n))
+        let idx = u32::try_from(self.spans.len()).expect("namespace intern count overflow");
+        let id = base_id
+            .checked_add(idx)
             .expect("namespace intern id overflow");
         self.bytes.extend_from_slice(value);
         self.spans.push((lo, len));
+        if self.spans.len() > INTERN_LINEAR_LIMIT {
+            if self.index.is_empty() || self.spans.len().saturating_mul(2) > self.index.len() {
+                self.rebuild_index(self.spans.len());
+            } else {
+                let mask = self.index.len() - 1;
+                let mut pos = (hash_bytes(value, self.seed) as usize) & mask;
+                while self.index[pos] != INTERN_EMPTY {
+                    pos = (pos + 1) & mask;
+                }
+                self.index[pos] = idx;
+            }
+        }
         id
     }
 
@@ -239,7 +318,7 @@ impl InternPool {
 }
 
 /// Interned XML namespace prefixes, URIs, and preorder lexical scopes (zero allocation when empty).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceTable {
     prefixes: InternPool,
     uris: InternPool,
@@ -247,13 +326,26 @@ pub struct NamespaceTable {
     bindings: Vec<NsBinding>,
 }
 
+impl Default for NamespaceTable {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl NamespaceTable {
     /// Creates an empty namespace table with zero heap allocations.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_seed(0)
+    }
+
+    /// Creates an empty namespace table whose interning hash tables are keyed with `seed`.
+    #[must_use]
+    pub const fn with_seed(seed: u64) -> Self {
         Self {
-            prefixes: InternPool::new(),
-            uris: InternPool::new(),
+            prefixes: InternPool::with_seed(seed),
+            uris: InternPool::with_seed(seed ^ URI_SEED_SALT),
             scopes: Vec::new(),
             bindings: Vec::new(),
         }
@@ -583,10 +675,16 @@ impl TreeFacts {
     /// Creates an empty [`TreeFacts`] table with zero heap allocations.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_seed(0)
+    }
+
+    /// Creates an empty [`TreeFacts`] table whose namespace interning tables are keyed with `seed`.
+    #[must_use]
+    pub const fn with_seed(seed: u64) -> Self {
         Self {
             mask: FactMask::NONE,
             entries: Vec::new(),
-            namespaces: NamespaceTable::new(),
+            namespaces: NamespaceTable::with_seed(seed),
             arena: Vec::new(),
             sorted: true,
         }
@@ -857,5 +955,31 @@ mod tests {
         def.namespaces_mut()
             .push_scope(0, 1, NsScope::NO_PARENT, &[]);
         assert!(def.mask().contains(FactMask::XML_NAMESPACE));
+    }
+
+    #[test]
+    fn intern_pool_hash_index_above_threshold() {
+        let mut ns = NamespaceTable::new();
+        let mut ns_seeded = NamespaceTable::with_seed(0xdead_beef_cafe_babe);
+        let mut ids = Vec::new();
+        for i in 0..120u32 {
+            let pfx = alloc::format!("p{i}");
+            let uri = alloc::format!("urn:example:ns:{i}");
+            let pid = ns.intern_prefix(pfx.as_bytes());
+            let uid = ns.intern_uri(uri.as_bytes());
+            assert_eq!(ns_seeded.intern_prefix(pfx.as_bytes()), pid);
+            assert_eq!(ns_seeded.intern_uri(uri.as_bytes()), uid);
+            ids.push((pfx, uri, pid, uid));
+        }
+        assert_eq!(ns, ns_seeded);
+        // Re-interning every entry must hit the hash index and return the exact same IDs.
+        for (pfx, uri, pid, uid) in &ids {
+            assert_eq!(ns.intern_prefix(pfx.as_bytes()), *pid);
+            assert_eq!(ns.intern_uri(uri.as_bytes()), *uid);
+            assert_eq!(ns_seeded.intern_prefix(pfx.as_bytes()), *pid);
+            assert_eq!(ns_seeded.intern_uri(uri.as_bytes()), *uid);
+            assert_eq!(ns.prefix_bytes(*pid), Some(pfx.as_bytes()));
+            assert_eq!(ns.uri_bytes(*uid), Some(uri.as_bytes()));
+        }
     }
 }

@@ -7,7 +7,6 @@
 //! zero-copy [`crate::model::columnar::StringView`] emission backed by shared
 //! [`crate::model::columnar::TrackedBuf`] pages.
 
-mod compress;
 mod encoding;
 mod prune;
 mod reader;
@@ -16,8 +15,9 @@ mod thrift;
 use core::fmt;
 
 use crate::host::IoError;
+use crate::io::compress::CompressError;
 
-pub use compress::DEFAULT_MAX_PAGE_BYTES;
+pub use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
 pub use prune::{ColumnMeta, RowRange};
 pub use reader::{
     ParquetMorsel, ParquetReadOptions, ParquetScanStats, ParquetSource, ParquetWorkerState,
@@ -79,6 +79,17 @@ impl From<IoError> for ParquetError {
         match err {
             IoError::OutOfMemory => Self::OutOfMemory,
             other => Self::Io(other),
+        }
+    }
+}
+
+impl From<CompressError> for ParquetError {
+    #[inline]
+    fn from(err: CompressError) -> Self {
+        match err {
+            CompressError::Corrupt(msg) => Self::Corrupt(msg),
+            CompressError::Unsupported(msg) => Self::Unsupported(msg),
+            CompressError::OutOfMemory => Self::OutOfMemory,
         }
     }
 }

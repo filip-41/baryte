@@ -646,4 +646,128 @@ mod tests {
         assert_eq!(corrupt.role(), None);
         assert_eq!(tape.raw_bytes(corrupt), None);
     }
+
+    #[test]
+    fn tree_tape_ordered_markup_nodes() {
+        let src = br#"<p id="1">hi<!--c--><?pi ok?><b/></p>"#;
+        let mut sink = TapeSink::new(src);
+        let mut regs = sink.init_regs();
+        let (r, act) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            1,
+            1,
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            3,
+            2,
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            7,
+            1,
+            NodeKind::Attr,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            10,
+            2,
+            NodeKind::Text,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            12,
+            8,
+            NodeKind::Comment,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            22,
+            2,
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            25,
+            2,
+            NodeKind::Pi,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_open(regs, 29, NodeKind::Element, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            30,
+            1,
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_close(regs, 33, NodeKind::Element);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_close(regs, 37, NodeKind::Element);
+        assert_eq!(act, SinkAction::Continue);
+        sink.finish_regs(r);
+        let tape = sink.finish(src.len() as u64).expect("markup tape");
+
+        assert_eq!(tape.nodes().len(), 10);
+        assert!(tape.nodes()[0].is_container());
+        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
+        assert_eq!(tape.nodes()[0].n(), 10);
+        assert_eq!(tape.container_len(0), Some(5));
+        assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"p".as_slice()));
+        assert_eq!(tape.raw_bytes(tape.nodes()[2]), Some(b"id".as_slice()));
+        assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Attr));
+        assert_eq!(tape.raw_bytes(tape.nodes()[3]), Some(b"1".as_slice()));
+        assert_eq!(tape.nodes()[4].kind(), Some(NodeKind::Text));
+        assert_eq!(tape.raw_bytes(tape.nodes()[4]), Some(b"hi".as_slice()));
+        assert_eq!(tape.nodes()[5].kind(), Some(NodeKind::Comment));
+        assert_eq!(
+            tape.raw_bytes(tape.nodes()[5]),
+            Some(b"<!--c-->".as_slice())
+        );
+        assert_eq!(tape.raw_bytes(tape.nodes()[6]), Some(b"pi".as_slice()));
+        assert_eq!(tape.nodes()[7].kind(), Some(NodeKind::Pi));
+        assert_eq!(tape.raw_bytes(tape.nodes()[7]), Some(b"ok".as_slice()));
+        assert_eq!(tape.nodes()[8].kind(), Some(NodeKind::Element));
+        assert_eq!(tape.nodes()[8].n(), 2);
+        assert_eq!(tape.container_len(8), Some(0));
+        assert_eq!(tape.raw_bytes(tape.nodes()[9]), Some(b"b".as_slice()));
+    }
 }

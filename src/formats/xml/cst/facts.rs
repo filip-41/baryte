@@ -11,6 +11,7 @@ use super::build::{
     build_xml_pi, ensure_open_tag_newline, expand_if_self_closing, set_or_insert_attr_on_tag,
 };
 use super::format::has_text_or_cdata;
+use super::layout::{XmlAttrList, XmlElement};
 use super::ns::{
     effective_scope_at, extract_element_attrs, validate_ns_decl_bytes,
     validate_subtree_namespaces_override, validate_tag_with_attrs,
@@ -23,10 +24,10 @@ use super::{
 use crate::model::cst::driver::{FactSelector, ValueSpec};
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{detect_newline_with_ancestors, push_indent_trivia};
-use crate::model::cst::layout::{EditError, XmlAttrList, XmlElement};
+use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TriviaKind, TriviaPiece, node_flags};
 use crate::model::cst::trivia::{
-    classify_item_leading, is_multiline_interior, leading_indent_bytes,
+    CommentEditor, CommentStyle, is_multiline_interior, leading_indent_bytes,
 };
 use crate::model::cst::{SyntaxKind, TokenKind};
 use crate::model::facts::NamespaceTable;
@@ -130,7 +131,8 @@ pub(crate) fn rename_attr_node(
     let mut attrs = Vec::new();
     let mut attr_val_decoded = Vec::new();
     for a in element_attrs(tree, elem) {
-        let av = decode_xml_attr(attr_raw_value_bytes(tree, a).ok_or(EditError::InvalidTarget)?)?;
+        let av = decode_xml_attr(attr_raw_value_bytes(tree, a).ok_or(EditError::InvalidTarget)?)?
+            .into_owned();
         let an = if a == attr_nid {
             attr_val_decoded.clone_from(&av);
             new_name.as_bytes().to_vec()
@@ -466,12 +468,7 @@ pub(crate) fn make_xml_comment_piece(
     ed: &mut BatchEditor<'_>,
     body: &str,
 ) -> Result<TriviaPiece, EditError> {
-    let formatted = if body.starts_with(' ') || body.ends_with(' ') {
-        format!("<!--{body}-->")
-    } else {
-        format!("<!-- {body} -->")
-    };
-    Ok(ed.make_synth_trivia(TriviaKind::BlockComment, formatted.as_bytes())?)
+    CommentEditor::make_piece(ed, CommentStyle::XML_BLOCK, body, true)
 }
 
 pub(crate) fn mutate_xml_comment(
@@ -510,10 +507,6 @@ pub(crate) fn mutate_xml_comment(
             let (owner, tok) = tree
                 .first_token_with_owner(target_nid)
                 .ok_or(EditError::InvalidTarget)?;
-            let old_lead = tree.leading_trivia(tok).to_vec();
-            let split = classify_item_leading(&old_lead);
-            let nl = detect_newline_with_ancestors(tree, owner);
-            let ind = leading_indent_bytes(tree, target_nid);
             let parent_mixed = tree
                 .node(target_nid)
                 .map(|n| NodeId(n.parent))
@@ -522,51 +515,46 @@ pub(crate) fn mutate_xml_comment(
                         .is_some_and(|pn| pn.syntax_kind() == SyntaxKind::XML_ELEMENT)
                         && has_text_or_cdata(tree, p)
                 });
-            let mut ed = BatchEditor::new(tree);
-            let mut lead = Vec::new();
             if parent_mixed {
-                for p in old_lead {
-                    if !p.kind().is_comment() {
-                        lead.push(p);
-                    }
-                }
+                let old_lead = tree.leading_trivia(tok).to_vec();
+                let mut ed = BatchEditor::new(tree);
+                let mut lead: Vec<TriviaPiece> = old_lead
+                    .into_iter()
+                    .filter(|p| !p.kind().is_comment())
+                    .collect();
                 if let Some(text) = body {
                     lead.push(make_xml_comment_piece(&mut ed, text)?);
                 }
+                ed.replace_trivia_in(owner, tok, Some(lead), None);
+                ed.commit()?;
             } else {
-                if split.detached_end > 0 {
-                    lead.extend_from_slice(&old_lead[..split.detached_end]);
-                } else if let Some(b) = old_lead
-                    .first()
-                    .copied()
-                    .filter(|p| p.kind() == TriviaKind::Other)
-                {
-                    lead.push(b);
-                }
-                if let Some(text) = body {
-                    push_indent_trivia(&mut ed, &ind, &mut lead)?;
-                    lead.push(make_xml_comment_piece(&mut ed, text)?);
-                    lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                }
-                push_indent_trivia(&mut ed, &ind, &mut lead)?;
+                let nl = detect_newline_with_ancestors(tree, owner);
+                let ind = leading_indent_bytes(tree, target_nid);
+                CommentEditor::mutate_head(
+                    tree,
+                    owner,
+                    tok,
+                    CommentStyle::XML_BLOCK,
+                    &ind,
+                    nl,
+                    true,
+                    body,
+                )?;
             }
-            ed.replace_trivia_in(owner, tok, Some(lead), None);
-            ed.commit()?;
         }
         FactSelector::InlineComment => {
             let nid = resolve_element_node(tree, cid)?;
             let (owner, tok) = tree
                 .last_token_with_owner(nid)
                 .ok_or(EditError::InvalidTarget)?;
-            let old_tr = tree.trailing_trivia(tok).to_vec();
-            let nl_pos = old_tr.iter().position(|p| p.kind() == TriviaKind::Newline);
             let parent_mixed = tree.node(nid).map(|n| NodeId(n.parent)).is_some_and(|p| {
                 tree.node(p)
                     .is_some_and(|pn| pn.syntax_kind() == SyntaxKind::XML_ELEMENT)
                     && has_text_or_cdata(tree, p)
             });
-            let mut ed = BatchEditor::new(tree);
-            let tr = if parent_mixed {
+            if parent_mixed {
+                let old_tr = tree.trailing_trivia(tok).to_vec();
+                let mut ed = BatchEditor::new(tree);
                 let mut v: Vec<TriviaPiece> = old_tr
                     .into_iter()
                     .filter(|p| !p.kind().is_comment())
@@ -574,26 +562,11 @@ pub(crate) fn mutate_xml_comment(
                 if let Some(text) = body {
                     v.insert(0, make_xml_comment_piece(&mut ed, text)?);
                 }
-                v
-            } else if let Some(text) = body {
-                let mut v = vec![
-                    ed.make_synth_trivia(TriviaKind::Space, b" ")?,
-                    make_xml_comment_piece(&mut ed, text)?,
-                ];
-                if let Some(p) = nl_pos {
-                    v.extend_from_slice(&old_tr[p..]);
-                }
-                v
-            } else if let Some(p) = nl_pos {
-                old_tr[p..].to_vec()
+                ed.replace_trivia_in(owner, tok, None, Some(v));
+                ed.commit()?;
             } else {
-                old_tr
-                    .into_iter()
-                    .filter(|p| !p.kind().is_comment())
-                    .collect()
-            };
-            ed.replace_trivia_in(owner, tok, None, Some(tr));
-            ed.commit()?;
+                CommentEditor::mutate_inline(tree, owner, tok, CommentStyle::XML_BLOCK, body)?;
+            }
         }
         FactSelector::FooterComment => {
             let nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
@@ -636,29 +609,36 @@ pub(crate) fn mutate_xml_comment(
                 .first_token(close_tag)
                 .ok_or(EditError::InvalidTarget)?;
             let ml = is_multiline_interior(tree, nid) || body.is_some();
-            let old_lead = tree.leading_trivia(clt).to_vec();
-            let mut ed = BatchEditor::new(tree);
-            let mut lead = Vec::new();
             if has_text_child {
-                for p in old_lead {
-                    if !p.kind().is_comment() {
-                        lead.push(p);
-                    }
-                }
+                let old_lead = tree.leading_trivia(clt).to_vec();
+                let mut ed = BatchEditor::new(tree);
+                let mut lead: Vec<TriviaPiece> = old_lead
+                    .into_iter()
+                    .filter(|p| !p.kind().is_comment())
+                    .collect();
                 if let Some(text) = body {
                     lead.push(make_xml_comment_piece(&mut ed, text)?);
                 }
-            } else if let Some(text) = body {
-                ensure_open_tag_newline(&mut ed, nid, true, nl)?;
-                push_indent_trivia(&mut ed, &c_ind, &mut lead)?;
-                lead.push(make_xml_comment_piece(&mut ed, text)?);
-                lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                push_indent_trivia(&mut ed, &own_ind, &mut lead)?;
-            } else if ml {
-                push_indent_trivia(&mut ed, &own_ind, &mut lead)?;
+                ed.replace_trivia_in(close_tag, clt, Some(lead), None);
+                ed.commit()?;
+            } else {
+                if body.is_some() {
+                    let mut ed = BatchEditor::new(tree);
+                    ensure_open_tag_newline(&mut ed, nid, true, nl)?;
+                    ed.commit()?;
+                }
+                CommentEditor::mutate_footer(
+                    tree,
+                    close_tag,
+                    clt,
+                    CommentStyle::XML_BLOCK,
+                    ml,
+                    nl,
+                    &c_ind,
+                    &own_ind,
+                    body,
+                )?;
             }
-            ed.replace_trivia_in(close_tag, clt, Some(lead), None);
-            ed.commit()?;
         }
         _ => return Err(EditError::UnspellableValue),
     }

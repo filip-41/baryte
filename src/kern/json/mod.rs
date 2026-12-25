@@ -75,22 +75,9 @@ pub(crate) struct ScanEscaped64 {
     pub has_non_ascii: bool,
 }
 
-// Keiser-Lemire SIMD UTF-8 validation LUTs: intersect `before_high(prev >> 4)`,
-// `before_low(prev & 0xF)`, and `own_high(cur >> 4)` to flag invalid lead/continuation transitions,
-// and compare the final 3 lanes against `KL_OPEN_LIMIT` to detect truncated trailing sequences.
+// Reuse Keiser-Lemire SIMD UTF-8 validation LUTs from `crate::kern::utf8`.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) static KL_BEFORE_HIGH: [u8; 16] =
-    [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) static KL_BEFORE_LOW: [u8; 16] = [
-    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203,
-];
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) static KL_OWN_HIGH: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-pub(super) static KL_OPEN_LIMIT: [u8; 16] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF,
-];
+pub(super) use crate::kern::utf8::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
 
 // Nibble-intersection LUTs (`ESC_LUT_LO[b & 0xF] & ESC_LUT_HI[b >> 4]`) classify each byte in
 // one shuffle pair into RFC 8259 simple escapes (`\" \\ \/ \b \f \n \r \t`), `'u'`, hex digits,
@@ -358,12 +345,6 @@ pub(crate) const fn string_stop_bytes_8(w: u64) -> u64 {
 }
 
 #[inline(always)]
-const fn swar_eq_byte_8(w: u64, b: u8) -> u64 {
-    let x = w ^ u64::from_ne_bytes([b; 8]);
-    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
-}
-
-#[inline(always)]
 pub(super) unsafe fn eq_bytes_up_to_64_swar(a: *const u8, b: *const u8, n: usize) -> bool {
     // SAFETY: Caller guarantees `3 <= n <= 64` and 64 readable bytes at `a` and `b`.
     unsafe {
@@ -379,41 +360,6 @@ pub(super) unsafe fn eq_bytes_up_to_64_swar(a: *const u8, b: *const u8, n: usize
         }
         a.add(n - 8).cast::<u64>().read_unaligned() == b.add(n - 8).cast::<u64>().read_unaligned()
     }
-}
-
-#[inline(always)]
-pub(super) fn memchr_tail(src: &[u8], mut i: usize, delim: u8) -> Option<usize> {
-    while i < src.len() {
-        if src[i] == delim {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
-#[inline(always)]
-pub(super) fn memchr_delim_swar(src: &[u8], delim: u8) -> Option<usize> {
-    let mut i = 0usize;
-    let len = src.len();
-    let ptr = src.as_ptr();
-    while i + 16 <= len {
-        // SAFETY: `i + 16 <= len` guards both 8-byte unaligned loads.
-        let (m0, m1) = unsafe {
-            (
-                swar_eq_byte_8(ptr.add(i).cast::<u64>().read_unaligned(), delim),
-                swar_eq_byte_8(ptr.add(i + 8).cast::<u64>().read_unaligned(), delim),
-            )
-        };
-        if m0 != 0 {
-            return Some(i + (m0.trailing_zeros() >> 3) as usize);
-        }
-        if m1 != 0 {
-            return Some(i + 8 + (m1.trailing_zeros() >> 3) as usize);
-        }
-        i += 16;
-    }
-    memchr_tail(src, i, delim)
 }
 
 /// Outcome of validating one multi-byte UTF-8 codepoint starting at `p` (`*p >= 0x80`).
@@ -606,7 +552,10 @@ pub(crate) trait JsonKernel {
     ///
     /// # Safety
     /// Caller must ensure `K`'s ISA tier is supported.
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize>;
+    #[inline(always)]
+    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
+        memchr::memchr(delim, src)
+    }
 
     /// Phase 1A 64-byte structural classification, escape carry, quote parity, Keiser-Lemire
     /// UTF-8 check, and dual 1-slot `TreeTape` node counting for parallel single-document parsing.
@@ -674,11 +623,11 @@ macro_rules! call_tier_kernel {
     }};
 }
 
-/// Finds the first occurrence of `delim` in `src` using an explicit [`IsaTier`].
-#[inline]
+/// Finds the first occurrence of `delim` in `src` using `memchr` (`tier` retained for API parity).
+#[inline(always)]
 #[must_use]
-pub(crate) fn memchr_delim_with_tier(src: &[u8], delim: u8, tier: IsaTier) -> Option<usize> {
-    call_tier_kernel!(tier.clamp_supported(), memchr_delim(src, delim))
+pub(crate) fn memchr_delim_with_tier(src: &[u8], delim: u8, _tier: IsaTier) -> Option<usize> {
+    memchr::memchr(delim, src)
 }
 
 /// Runs Phase 1A structural chunk classification using an explicit [`IsaTier`].

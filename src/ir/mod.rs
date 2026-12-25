@@ -1,19 +1,24 @@
-//! Dialect-neutral intermediate representation for vectorized queries.
+//! Dialect-neutral intermediate representation for vectorized queries, arena-indexed plan DAGs,
+//! and resumable `JqVm` bytecode.
 //!
 //! Defines expressions ([`Expr`]), scan-predicate extraction ([`extract_scan_predicates`]),
-//! evaluation dialects ([`EvalDialect`], [`CmpMode`]), and physical operator plans
-//! ([`AggregateSpec`], [`SortKey`], [`WindowSpec`]).
+//! evaluation dialects ([`EvalDialect`], [`CmpMode`]), arena-indexed plan DAGs
+//! ([`PlanGraph`], [`PlanOp`], [`PlanNodeId`]), operator specs ([`AggregateSpec`],
+//! [`SortKey`], [`WindowSpec`]), and bytecode ([`JqProgram`]).
 //!
 //! This layer depends exclusively on [`crate::model`] and contains no execution or format code.
 
+mod bytecode;
 mod expr;
 mod plan;
 
+pub use bytecode::{Instr, JqProgram, Op, on_backtrack};
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_compatible_conjunct_with;
 pub use expr::{BinaryOp, Expr, UnaryOp, extract_scan_predicates, extract_scan_predicates_for};
 pub use plan::{
-    AggOp, AggregateSpec, FrameBound, FrameKind, SortKey, WindowFrame, WindowOp, WindowSpec,
+    AggOp, AggregateSpec, FrameBound, FrameKind, PlanGraph, PlanNode, PlanNodeId, PlanOp,
+    ScanSourceId, SortKey, WindowFrame, WindowOp, WindowSpec,
 };
 
 /// Evaluation semantics governing boolean logic, null propagation, and division edge cases.

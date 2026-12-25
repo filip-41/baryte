@@ -8,8 +8,7 @@ use super::{
     EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
     PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, eq_bytes_up_to_16_gpr,
     escaped_mask, eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop,
-    finish_escaped_block, load_par_block_ptr, memchr_tail, scan_utf8_string_loop_scalar,
-    string_stop_bytes_8,
+    finish_escaped_block, load_par_block_ptr, scan_utf8_string_loop_scalar, string_stop_bytes_8,
 };
 
 pub(crate) struct Arm64Neon;
@@ -695,6 +694,8 @@ impl JsonKernel for Arm64Neon {
         }
     }
 
+    // Unaligned 64 B NEON `vpmaxq_u8` override: avoids `memchr`'s 16 B alignment prologue
+    // and branch mispredictions on short NDJSON lines on Apple Silicon.
     #[cfg_attr(target_feature = "neon", inline(always))]
     #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
     unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
@@ -723,7 +724,8 @@ impl JsonKernel for Arm64Neon {
                 }
                 p = p.add(16);
             }
-            memchr_tail(src, p.offset_from(base) as usize, delim)
+            let off = p.offset_from(base) as usize;
+            memchr::memchr(delim, &src[off..]).map(|rel| off + rel)
         }
     }
 

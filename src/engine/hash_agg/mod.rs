@@ -27,7 +27,8 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{AggOp, AggregateSpec};
 use crate::model::columnar::{
-    BATCH_SIZE, BufferBacking, ColumnData, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
+    ArrowValidity, BATCH_SIZE, BufferBacking, ColumnData, LogicalType, OwnedBatch, ValidityBitmap,
+    VectorBatch,
 };
 
 use super::budget::{BudgetChunker, BudgetPool};
@@ -154,7 +155,7 @@ impl UngroupedState {
                 (AggOp::Count(col_idx), AggValueState::Count(c)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && !matches!(
                             col.data,
                             ColumnData::Constant { .. } | ColumnData::Dictionary { .. }
@@ -162,7 +163,7 @@ impl UngroupedState {
                     {
                         *c += raw_len as i64;
                     } else if sel.is_none()
-                        && let Some(bm) = &col.validity
+                        && let ArrowValidity::Bitmap(bm) = col.arrow_validity()
                         && !matches!(
                             col.data,
                             ColumnData::Constant { .. } | ColumnData::Dictionary { .. }
@@ -180,7 +181,7 @@ impl UngroupedState {
                 }
                 (AggOp::Sum(col_idx), AggValueState::SumI128 { sum, has_val }) => {
                     let col = &batch.columns[col_idx];
-                    if sel.is_none() && col.validity.is_none() {
+                    if sel.is_none() && col.is_fast_all_valid() {
                         match &col.data {
                             ColumnData::FlatI64(v) => {
                                 let (s, cnt) = sum_i64_4way(&v[..raw_len]);
@@ -214,7 +215,7 @@ impl UngroupedState {
                 (AggOp::Sum(col_idx), AggValueState::SumF64 { sum, has_val }) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(v) = &col.data
                     {
                         let (s, cnt) = sum_f64_4way(&v[..raw_len]);
@@ -236,7 +237,7 @@ impl UngroupedState {
                 }
                 (AggOp::Avg(col_idx), AggValueState::AvgI128 { sum, count }) => {
                     let col = &batch.columns[col_idx];
-                    if sel.is_none() && col.validity.is_none() {
+                    if sel.is_none() && col.is_fast_all_valid() {
                         match &col.data {
                             ColumnData::FlatI64(v) => {
                                 let (s, cnt) = sum_i64_4way(&v[..raw_len]);
@@ -266,7 +267,7 @@ impl UngroupedState {
                 (AggOp::Avg(col_idx), AggValueState::AvgF64 { sum, count }) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(v) = &col.data
                     {
                         let (s, cnt) = sum_f64_4way(&v[..raw_len]);
@@ -287,7 +288,7 @@ impl UngroupedState {
                 (AggOp::Min(col_idx), AggValueState::MinI64(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI64(v) = &col.data
                     {
                         if let Some(m) = min_i64_4way(&v[..raw_len]) {
@@ -307,7 +308,7 @@ impl UngroupedState {
                 (AggOp::Max(col_idx), AggValueState::MaxI64(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI64(v) = &col.data
                     {
                         if let Some(m) = max_i64_4way(&v[..raw_len]) {
@@ -327,7 +328,7 @@ impl UngroupedState {
                 (AggOp::Min(col_idx), AggValueState::MinF64(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(v) = &col.data
                     {
                         if let Some(m) = min_f64_4way(&v[..raw_len]) {
@@ -347,7 +348,7 @@ impl UngroupedState {
                 (AggOp::Max(col_idx), AggValueState::MaxF64(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatF64(v) = &col.data
                     {
                         if let Some(m) = max_f64_4way(&v[..raw_len]) {
@@ -367,7 +368,7 @@ impl UngroupedState {
                 (AggOp::Min(col_idx), AggValueState::MinI32(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI32(v) = &col.data
                     {
                         if let Some(m) = min_i32_4way(&v[..raw_len]) {
@@ -387,7 +388,7 @@ impl UngroupedState {
                 (AggOp::Max(col_idx), AggValueState::MaxI32(acc)) => {
                     let col = &batch.columns[col_idx];
                     if sel.is_none()
-                        && col.validity.is_none()
+                        && col.is_fast_all_valid()
                         && let ColumnData::FlatI32(v) = &col.data
                     {
                         if let Some(m) = max_i32_4way(&v[..raw_len]) {
@@ -489,7 +490,7 @@ impl UngroupedState {
         for (idx, (slot, ty)) in self.slots.iter().zip(out_schema.iter()).enumerate() {
             let val = slot.to_scalar(ty);
             if val.is_null() {
-                batch.columns[idx].validity = Some(ValidityBitmap::all_null(1));
+                batch.columns[idx].set_arrow_validity(Some(ValidityBitmap::all_null(1)));
                 push_default_slot(&mut batch.columns[idx].data);
             } else {
                 push_scalar_into_col_data(&val, &mut batch.columns[idx].data, &mut str_arena);
@@ -1233,8 +1234,8 @@ mod tests {
                 }
             }
         }
-        b.columns[0].validity = k_null.then_some(kbm);
-        b.columns[1].validity = v_null.then_some(vbm);
+        b.columns[0].set_arrow_validity(k_null.then_some(kbm));
+        b.columns[1].set_arrow_validity(v_null.then_some(vbm));
         b.raw_len = n;
         b
     }
@@ -1329,7 +1330,7 @@ mod tests {
         let mut bm = ValidityBitmap::all_valid(6);
         bm.set_null(4);
         bm.set_null(5);
-        b.columns[0].validity = Some(bm);
+        b.columns[0].set_arrow_validity(Some(bm));
         if let ColumnData::FlatI64(v) = &mut b.columns[1].data {
             v.extend_from_slice(&[1, 2, 10, 20, 100, 200]);
         }
@@ -1498,34 +1499,32 @@ mod tests {
         let off_b = arena.len() as u32;
         arena.extend_from_slice(long_b);
 
-        let dict_vals = ColumnVector {
-            logical_type: LogicalType::Utf8,
-            data: ColumnData::StringView(vec![
+        let dict_vals = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView(vec![
                 StringView::new_inline(b"short"),
                 StringView::new_outline(long_a, 0, off_a),
                 StringView::new_outline(long_b, 0, off_b),
             ]),
-            validity: None,
-        };
-        let dict_col = ColumnVector {
-            logical_type: dict_ty,
-            data: ColumnData::Dictionary {
+        );
+        let dict_col = ColumnVector::new(
+            dict_ty,
+            ColumnData::Dictionary {
                 keys: vec![0, 1, 2, 0, 1, 2, 1],
                 values: Box::new(dict_vals),
             },
-            validity: None,
-        };
-        let val_col = ColumnVector {
-            logical_type: LogicalType::Int64,
-            data: ColumnData::FlatI64(vec![10, 20, 30, 40, 50, 60, 70]),
-            validity: None,
-        };
+        );
+        let val_col = ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![10, 20, 30, 40, 50, 60, 70]),
+        );
         let batch = VectorBatch {
             columns: vec![dict_col, val_col],
             buffers: vec![BufferBacking::from_vec(arena)],
             sel: None,
             raw_len: 7,
             batch_seq: 0,
+            outlier_mask: None,
         };
 
         let spec = AggregateSpec {
@@ -1583,36 +1582,31 @@ mod tests {
 
         // Dictionary has 4 entries, but surviving compacted rows only reference codes 1 and 3.
         // Codes 0 and 2 have zero rows and must NOT produce phantom `COUNT(*) = 0` groups.
-        let dict_vals = ColumnVector {
-            logical_type: LogicalType::Utf8,
-            data: ColumnData::StringView(vec![
+        let dict_vals = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView(vec![
                 StringView::new_inline(b"unused_0"),
                 StringView::new_inline(b"used_1"),
                 StringView::new_inline(b"unused_2"),
                 StringView::new_inline(b"used_3"),
             ]),
-            validity: None,
-        };
+        );
         let batch = VectorBatch {
             columns: vec![
-                ColumnVector {
-                    logical_type: dict_ty,
-                    data: ColumnData::Dictionary {
+                ColumnVector::new(
+                    dict_ty,
+                    ColumnData::Dictionary {
                         keys: vec![1, 3, 1],
                         values: Box::new(dict_vals),
                     },
-                    validity: None,
-                },
-                ColumnVector {
-                    logical_type: LogicalType::Int64,
-                    data: ColumnData::FlatI64(vec![10, 20, 30]),
-                    validity: None,
-                },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
             ],
             buffers: Vec::new(),
             sel: None,
             raw_len: 3,
             batch_seq: 0,
+            outlier_mask: None,
         };
 
         let spec = AggregateSpec {

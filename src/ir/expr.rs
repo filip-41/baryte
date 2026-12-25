@@ -304,19 +304,37 @@ fn predicate_scalar_compatible(logical_type: &LogicalType, scalar: &ScalarValue)
         LogicalType::Int32
         | LogicalType::Date32
         | LogicalType::Int64
-        | LogicalType::Timestamp64 { .. }
-        | LogicalType::Decimal { .. } => {
+        | LogicalType::Timestamp64 { .. } => {
             matches!(
                 scalar,
-                ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_)
+                ScalarValue::Int32(_)
+                    | ScalarValue::Int64(_)
+                    | ScalarValue::Int128(_)
+                    | ScalarValue::Date32(_)
+                    | ScalarValue::Timestamp64 { .. }
+                    | ScalarValue::Decimal128 { scale: 0, .. }
             )
         }
-        LogicalType::Float64 => matches!(scalar, ScalarValue::Float64(_) | ScalarValue::Int32(_)),
+        LogicalType::Decimal {
+            scale: col_scale, ..
+        } => match scalar {
+            ScalarValue::Decimal128 { scale, .. } => *scale == *col_scale,
+            ScalarValue::Int32(_) | ScalarValue::Int64(_) | ScalarValue::Int128(_) => {
+                *col_scale == 0
+            }
+            _ => false,
+        },
+        LogicalType::Float64 => {
+            matches!(
+                scalar,
+                ScalarValue::Float64(_) | ScalarValue::Int32(_) | ScalarValue::Int64(_)
+            )
+        }
         LogicalType::Utf8 | LogicalType::Binary => {
             matches!(scalar, ScalarValue::Utf8(_) | ScalarValue::Binary(_))
         }
         LogicalType::Null => true,
-        LogicalType::Dict { .. } => false,
+        LogicalType::Dict { .. } | LogicalType::Variant => false,
     }
 }
 

@@ -258,7 +258,7 @@ pub(super) fn eval_single_partition_parallel(
 
 #[inline]
 fn is_flat_non_null_col(col: &ColumnVector) -> bool {
-    col.validity.is_none()
+    col.is_fast_all_valid()
         && matches!(
             col.data,
             ColumnData::FlatI32(_)
@@ -294,14 +294,10 @@ fn eval_bounded_win_cols(
         let col = match op {
             WindowOp::RowNumber => {
                 let vals: Vec<i64> = ((start + 1) as i64..=(end as i64)).collect();
-                ColumnVector {
-                    logical_type: LogicalType::Int64,
-                    data: ColumnData::FlatI64(vals),
-                    validity: None,
-                }
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals))
             }
             WindowOp::Sum(c)
-                if combined.columns[*c].validity.is_none()
+                if combined.columns[*c].is_fast_all_valid()
                     && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
             {
                 let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
@@ -320,7 +316,7 @@ fn eval_bounded_win_cols(
                 )
             }
             WindowOp::Min(c) | WindowOp::Max(c)
-                if combined.columns[*c].validity.is_none()
+                if combined.columns[*c].is_fast_all_valid()
                     && matches!(combined.columns[*c].data, ColumnData::FlatF64(_)) =>
             {
                 let ColumnData::FlatF64(vals) = &combined.columns[*c].data else {
@@ -453,35 +449,27 @@ pub(super) fn eval_bounded_block_split(
                         let s_lo = start + lo;
                         let s_hi = start + hi;
                         for col in &combined.columns {
-                            cols.push(ColumnVector {
-                                logical_type: unwrap_dict_type(&col.logical_type),
-                                data: copy_flat_col_range(
-                                    &col.data,
-                                    s_lo,
-                                    s_hi,
-                                    pool.as_deref_mut(),
-                                ),
-                                validity: None,
-                            });
+                            cols.push(ColumnVector::new(
+                                unwrap_dict_type(&col.logical_type),
+                                copy_flat_col_range(&col.data, s_lo, s_hi, pool.as_deref_mut()),
+                            ));
                         }
                     }
                     Some(ord) => {
                         let sub_ord = &ord[start + lo..start + hi];
                         for col in &combined.columns {
-                            cols.push(ColumnVector {
-                                logical_type: unwrap_dict_type(&col.logical_type),
-                                data: gather_flat_col_rows(&col.data, sub_ord, pool.as_deref_mut()),
-                                validity: None,
-                            });
+                            cols.push(ColumnVector::new(
+                                unwrap_dict_type(&col.logical_type),
+                                gather_flat_col_rows(&col.data, sub_ord, pool.as_deref_mut()),
+                            ));
                         }
                     }
                 }
                 for wcol in &win_cols {
-                    cols.push(ColumnVector {
-                        logical_type: wcol.logical_type.clone(),
-                        data: copy_flat_col_range(&wcol.data, lo, hi, pool.as_deref_mut()),
-                        validity: None,
-                    });
+                    cols.push(ColumnVector::new(
+                        wcol.logical_type.clone(),
+                        copy_flat_col_range(&wcol.data, lo, hi, pool.as_deref_mut()),
+                    ));
                 }
                 out_batches.push(VectorBatch {
                     columns: cols,
@@ -489,6 +477,7 @@ pub(super) fn eval_bounded_block_split(
                     sel: None,
                     raw_len: chunk_len,
                     batch_seq: 0,
+                    outlier_mask: None,
                 });
             }
             return Ok(out_batches);
@@ -501,11 +490,7 @@ pub(super) fn eval_bounded_block_split(
                 None => copy_flat_col_range(&col.data, start, end, None),
                 Some(ord) => gather_flat_col_rows(&col.data, &ord[start..end], None),
             };
-            out_cols.push(ColumnVector {
-                logical_type: unwrap_dict_type(&col.logical_type),
-                data,
-                validity: None,
-            });
+            out_cols.push(ColumnVector::new(unwrap_dict_type(&col.logical_type), data));
         }
         out_cols.extend(win_cols);
         return Ok(split_dense_owned_batch(VectorBatch {
@@ -514,6 +499,7 @@ pub(super) fn eval_bounded_block_split(
             sel: None,
             raw_len: block_len,
             batch_seq: 0,
+            outlier_mask: None,
         }));
     }
 
@@ -542,7 +528,7 @@ fn eval_bounded_block(
     let mut base_arena = Vec::new();
 
     for col in &combined.columns {
-        if full_order.is_none() && col.validity.is_none() {
+        if full_order.is_none() && col.is_fast_all_valid() {
             let fast_data = match &col.data {
                 ColumnData::FlatI32(v) => Some(ColumnData::FlatI32(v[start..end].to_vec())),
                 ColumnData::FlatI64(v) => Some(ColumnData::FlatI64(v[start..end].to_vec())),
@@ -552,11 +538,7 @@ fn eval_bounded_block(
                 _ => None,
             };
             if let Some(data) = fast_data {
-                out_cols.push(ColumnVector {
-                    logical_type: unwrap_dict_type(&col.logical_type),
-                    data,
-                    validity: None,
-                });
+                out_cols.push(ColumnVector::new(unwrap_dict_type(&col.logical_type), data));
                 continue;
             }
         }
@@ -599,7 +581,7 @@ fn eval_bounded_block(
                 }
             }
         }
-        dst.validity = bm.filter(|b| !b.all_are_valid());
+        dst.set_arrow_validity(bm.filter(|b| !b.all_are_valid()));
         out_cols.push(dst);
     }
     if !base_arena.is_empty() {
@@ -626,6 +608,7 @@ fn eval_bounded_block(
         sel: None,
         raw_len: block_len,
         batch_seq: 0,
+        outlier_mask: None,
     })
 }
 
@@ -873,7 +856,7 @@ fn eval_prefix_block(
                 copy_non_null_row(col, &combined.buffers, phys, &mut dst.data, &mut base_arena);
             }
         }
-        dst.validity = bm.filter(|b| !b.all_are_valid());
+        dst.set_arrow_validity(bm.filter(|b| !b.all_are_valid()));
         out_cols.push(dst);
     }
     if !base_arena.is_empty() {
@@ -882,11 +865,10 @@ fn eval_prefix_block(
 
     for (f_idx, op) in funcs.iter().enumerate() {
         let col = match op {
-            WindowOp::RowNumber => ColumnVector {
-                logical_type: LogicalType::Int64,
-                data: ColumnData::FlatI64(((start + 1) as i64..=(end as i64)).collect()),
-                validity: None,
-            },
+            WindowOp::RowNumber => ColumnVector::new(
+                LogicalType::Int64,
+                ColumnData::FlatI64(((start + 1) as i64..=(end as i64)).collect()),
+            ),
             WindowOp::CountStar => {
                 let mut acc = match init[f_idx] {
                     BlockSummary::Count(c) => c,
@@ -897,11 +879,7 @@ fn eval_prefix_block(
                     acc += 1;
                     out.push(acc);
                 }
-                ColumnVector {
-                    logical_type: LogicalType::Int64,
-                    data: ColumnData::FlatI64(out),
-                    validity: None,
-                }
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(out))
             }
             WindowOp::Count(c) => {
                 let src = &combined.columns[*c];
@@ -916,11 +894,7 @@ fn eval_prefix_block(
                     }
                     out.push(acc);
                 }
-                ColumnVector {
-                    logical_type: LogicalType::Int64,
-                    data: ColumnData::FlatI64(out),
-                    validity: None,
-                }
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(out))
             }
             WindowOp::Sum(c) => {
                 let src = &combined.columns[*c];
@@ -950,11 +924,11 @@ fn eval_prefix_block(
                             out.push(acc);
                         }
                     }
-                    ColumnVector {
-                        logical_type: LogicalType::Float64,
-                        data: ColumnData::FlatF64(out),
-                        validity: any_null.then_some(bm),
-                    }
+                    ColumnVector::with_validity(
+                        LogicalType::Float64,
+                        ColumnData::FlatF64(out),
+                        any_null.then_some(bm),
+                    )
                 } else {
                     let (mut acc, mut cnt) = match init[f_idx] {
                         BlockSummary::SumI128 { sum, count } => (sum, count),
@@ -983,11 +957,11 @@ fn eval_prefix_block(
                             out.push(acc);
                         }
                     }
-                    ColumnVector {
-                        logical_type: out_ty,
-                        data: ColumnData::FlatI128(out),
-                        validity: any_null.then_some(bm),
-                    }
+                    ColumnVector::with_validity(
+                        out_ty,
+                        ColumnData::FlatI128(out),
+                        any_null.then_some(bm),
+                    )
                 }
             }
             WindowOp::Avg(c) => {
@@ -1040,11 +1014,11 @@ fn eval_prefix_block(
                         }
                     }
                 }
-                ColumnVector {
-                    logical_type: LogicalType::Float64,
-                    data: ColumnData::FlatF64(out),
-                    validity: any_null.then_some(bm),
-                }
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(out),
+                    any_null.then_some(bm),
+                )
             }
             WindowOp::Min(c) | WindowOp::Max(c) => {
                 let is_max = matches!(op, WindowOp::Max(_));
@@ -1095,7 +1069,7 @@ fn eval_prefix_block(
                 if !arena.is_empty() {
                     out_bufs.push(BufferBacking::from_vec(arena));
                 }
-                dst.validity = any_null.then_some(bm);
+                dst.set_arrow_validity(any_null.then_some(bm));
                 dst
             }
             WindowOp::Lag {
@@ -1141,5 +1115,6 @@ fn eval_prefix_block(
         sel: None,
         raw_len: block_len,
         batch_seq: 0,
+        outlier_mask: None,
     })
 }

@@ -19,13 +19,6 @@ use crate::model::cst::{CstLimitError, SyntaxKind, TokenKind};
 pub enum TapeProvenance {
     /// Direct 1-to-1 mapping to a CST branch node or leaf token.
     Direct(ChildId),
-    /// Repeated XML sibling elements grouped into a virtual array in the tape model.
-    XmlVirtualArray {
-        /// Enclosing XML parent element.
-        parent: NodeId,
-        /// First repeated child element in document order.
-        first_elem: NodeId,
-    },
     /// Key inherited into a YAML mapping through a `<<` merge key.
     YamlInherited {
         /// Target mapping receiving the merged key.
@@ -256,11 +249,19 @@ impl<'a> BatchEditor<'a> {
                     if self.tree.token(tid).is_some() {
                         let l = lead.unwrap_or_else(|| self.tree.leading_trivia(tid).to_vec());
                         let r = trail.unwrap_or_else(|| self.tree.trailing_trivia(tid).to_vec());
+                        let has_comment = l.iter().any(|p| p.kind().is_comment())
+                            || r.iter().any(|p| p.kind().is_comment());
                         self.tree.push_trivia_slice(&l, &r).map(|(ts, ll, rl)| {
                             if let Some(tok) = self.tree.tokens.get_mut(tid.0 as usize) {
                                 (tok.trivia_start, tok.leading_len, tok.trailing_len) =
                                     (ts, ll, rl);
-                                tok.flags |= token_flags::DIRTY;
+                                tok.flags = (tok.flags & !token_flags::HAS_COMMENT)
+                                    | token_flags::DIRTY
+                                    | if has_comment {
+                                        token_flags::HAS_COMMENT
+                                    } else {
+                                        0
+                                    };
                                 stats.dirty_tokens += 1;
                                 dirty_roots.push(owner);
                             }

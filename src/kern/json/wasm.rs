@@ -1,6 +1,6 @@
 use core::arch::wasm32::*;
 
-use super::{JsonKernel, LEAD_MASK, memchr_tail};
+use super::{JsonKernel, LEAD_MASK};
 
 pub(crate) struct WasmSimd128;
 
@@ -141,35 +141,5 @@ impl JsonKernel for WasmSimd128 {
             }
         }
         p
-    }
-
-    #[inline(always)]
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-        let vd = u8x16_splat(delim);
-        let len = src.len();
-        let ptr = src.as_ptr();
-        let mut i = 0usize;
-        // SAFETY: Loop checks `i + 64 <= len` / `i + 16 <= len` before loading.
-        unsafe {
-            while i + 64 <= len {
-                let m0 = u8x16_eq(v128_load(ptr.add(i).cast()), vd);
-                let m1 = u8x16_eq(v128_load(ptr.add(i + 16).cast()), vd);
-                let m2 = u8x16_eq(v128_load(ptr.add(i + 32).cast()), vd);
-                let m3 = u8x16_eq(v128_load(ptr.add(i + 48).cast()), vd);
-                let any = v128_or(v128_or(m0, m1), v128_or(m2, m3));
-                if v128_any_true(any) {
-                    return Some(i + pack64_wasm(m0, m1, m2, m3).trailing_zeros() as usize);
-                }
-                i += 64;
-            }
-            while i + 16 <= len {
-                let m = u8x16_bitmask(u8x16_eq(v128_load(ptr.add(i).cast()), vd));
-                if m != 0 {
-                    return Some(i + m.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-        }
-        memchr_tail(src, i, delim)
     }
 }

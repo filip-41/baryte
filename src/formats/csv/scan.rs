@@ -1,0 +1,674 @@
+//! SIMD 64-byte CSV field-span scanning, quote-parity boundary snapping, and `ReadAt` tail
+//! lookahead extension.
+
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::host::parallel::{DisjointBuf, parallel_chunks};
+use crate::host::{CancelToken, Executor, ReadAt};
+use crate::kern::csv::{scan_csv_block_clamped, scan_csv_quote_parity_clamped};
+use crate::kern::{ClampedTier, prefix_xor_u64};
+use crate::model::columnar::{BATCH_SIZE, BudgetAccount};
+
+use super::decode::CsvScanPlan;
+use super::{CsvError, CsvOptions, DEFAULT_CHUNK_SIZE};
+
+pub(super) const PAR_CSV_MIN_BYTES: usize = 256 * 1024;
+pub(super) const LOOKAHEAD_STRIP_BYTES: usize = 4096;
+/// Safety ceiling on streaming single-record window extension (64 MiB) so an unclosed quote never
+/// buffers gigabytes into RAM.
+pub(super) const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+pub(super) const SPAN_MISSING: u8 = 1 << 0;
+pub(super) const SPAN_QUOTED: u8 = 1 << 1;
+pub(super) const SPAN_HAS_DOUBLED_QUOTE: u8 = 1 << 2;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct FieldSpan {
+    pub(super) start: usize,
+    pub(super) len: u32,
+    pub(super) flags: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ChunkRange {
+    pub(super) start: usize,
+    pub(super) end: usize,
+    pub(super) has_quotes: bool,
+}
+
+#[inline]
+fn range_has_quotes(
+    start: usize,
+    end: usize,
+    data_start: usize,
+    eff_chunk: usize,
+    q_counts: &[u64],
+) -> bool {
+    if start >= end || q_counts.is_empty() {
+        return false;
+    }
+    let r_lo = (start - data_start) / eff_chunk;
+    let r_hi = ((end - 1 - data_start) / eff_chunk).min(q_counts.len() - 1);
+    q_counts[r_lo..=r_hi].iter().any(|&c| c > 0)
+}
+
+#[inline]
+pub(super) fn find_unquoted_nl_in_slice(
+    buf: &[u8],
+    delim: u8,
+    quote: u8,
+    tier: ClampedTier,
+    prev_in_quote: &mut u64,
+    saw_quote: &mut bool,
+) -> Option<usize> {
+    let mut blk = 0usize;
+    while blk < buf.len() {
+        let mut m = scan_csv_block_clamped(buf, blk, delim, quote, tier);
+        let rem = buf.len() - blk;
+        if rem < 64 {
+            let valid = (1u64 << rem) - 1;
+            m.quote &= valid;
+            m.nl &= valid;
+        }
+        let in_q = if m.quote != 0 {
+            *saw_quote = true;
+            let iq = prefix_xor_u64(m.quote) ^ *prev_in_quote;
+            *prev_in_quote = ((iq as i64) >> 63) as u64;
+            iq
+        } else {
+            *prev_in_quote
+        };
+        let unquoted_nl = m.nl & !in_q;
+        if unquoted_nl != 0 {
+            return Some(blk + unquoted_nl.trailing_zeros() as usize + 1);
+        }
+        blk += 64;
+    }
+    None
+}
+
+pub(super) fn find_next_unquoted_nl_end(
+    src: &[u8],
+    start: usize,
+    delim: u8,
+    quote: u8,
+    init_in_quote: bool,
+    tier: ClampedTier,
+) -> usize {
+    let mut prev_in_quote = if init_in_quote { !0u64 } else { 0u64 };
+    let mut saw_quote = false;
+    find_unquoted_nl_in_slice(
+        &src[start..],
+        delim,
+        quote,
+        tier,
+        &mut prev_in_quote,
+        &mut saw_quote,
+    )
+    .map_or(src.len(), |rel| start + rel)
+}
+
+pub(super) struct StreamBudgetGuard {
+    budget: Option<Arc<dyn BudgetAccount>>,
+    reserved: usize,
+}
+
+impl core::fmt::Debug for StreamBudgetGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamBudgetGuard")
+            .field("has_budget", &self.budget.is_some())
+            .field("reserved", &self.reserved)
+            .finish()
+    }
+}
+
+impl StreamBudgetGuard {
+    #[inline]
+    pub(super) const fn new(budget: Option<Arc<dyn BudgetAccount>>) -> Self {
+        Self {
+            budget,
+            reserved: 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), CsvError> {
+        if bytes > 0
+            && let Some(acct) = &self.budget
+        {
+            if !acct.try_reserve(bytes) {
+                return Err(CsvError::OutOfMemory);
+            }
+            self.reserved = self.reserved.saturating_add(bytes);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn release_bytes(&mut self, bytes: usize) {
+        let amt = bytes.min(self.reserved);
+        if amt > 0 {
+            self.reserved -= amt;
+            if let Some(acct) = &self.budget {
+                acct.release(amt);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn release_all(&mut self) {
+        let amt = core::mem::take(&mut self.reserved);
+        if amt > 0
+            && let Some(acct) = &self.budget
+        {
+            acct.release(amt);
+        }
+    }
+}
+
+impl Drop for StreamBudgetGuard {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn extend_window_to_unquoted_nl_read_at(
+    reader: &dyn ReadAt,
+    file_end: usize,
+    start_pos: usize,
+    delim: u8,
+    quote: u8,
+    init_in_quote: bool,
+    tier: ClampedTier,
+    strip_cap: usize,
+    free_tail_bytes: usize,
+    tail_budget: &mut StreamBudgetGuard,
+    dst: &mut Vec<u8>,
+    cancel: &dyn CancelToken,
+) -> Result<bool, CsvError> {
+    let mut scratch = [0u8; LOOKAHEAD_STRIP_BYTES];
+    let max_strip = strip_cap.clamp(64, LOOKAHEAD_STRIP_BYTES);
+    let mut prev_in_quote = if init_in_quote { !0u64 } else { 0u64 };
+    let mut saw_quote = false;
+    let mut pos = start_pos;
+    let mut extended = 0usize;
+    let mut newly_reserved = 0usize;
+    let orig_len = dst.len();
+    let res: Result<bool, CsvError> = (|| {
+        while pos < file_end {
+            if cancel.is_cancelled() {
+                return Err(CsvError::Cancelled);
+            }
+            let to_read = (file_end - pos).min(max_strip);
+            let buf = &mut scratch[..to_read];
+            reader.read_exact_at(pos as u64, buf)?;
+            let (chunk, done) = match find_unquoted_nl_in_slice(
+                buf,
+                delim,
+                quote,
+                tier,
+                &mut prev_in_quote,
+                &mut saw_quote,
+            ) {
+                Some(rel_end) => (&buf[..rel_end], true),
+                None => (&buf[..], false),
+            };
+            let next_len = dst.len().saturating_add(chunk.len());
+            if next_len > MAX_STREAM_RECORD_BYTES {
+                return Err(CsvError::OutOfMemory);
+            }
+            let prev_ext = extended;
+            extended = extended.saturating_add(chunk.len());
+            let billable =
+                extended.saturating_sub(free_tail_bytes) - prev_ext.saturating_sub(free_tail_bytes);
+            if billable > 0 {
+                tail_budget.reserve(billable)?;
+                newly_reserved = newly_reserved.saturating_add(billable);
+            }
+            dst.try_reserve(chunk.len())
+                .map_err(|_| CsvError::OutOfMemory)?;
+            dst.extend_from_slice(chunk);
+            if done {
+                return Ok(saw_quote);
+            }
+            pos += to_read;
+        }
+        Ok(saw_quote)
+    })();
+    if res.is_err() {
+        dst.truncate(orig_len);
+        dst.shrink_to(orig_len);
+        tail_budget.release_bytes(newly_reserved);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_slice_chunks(
+    src: &[u8],
+    data_start: usize,
+    opts: &CsvOptions,
+    delim: u8,
+    quote: u8,
+    tier: ClampedTier,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+) -> Result<Vec<ChunkRange>, CsvError> {
+    let data_len = src.len() - data_start;
+    if data_len == 0 {
+        return Ok(Vec::new());
+    }
+    let req_chunk = opts.chunk_size.max(64);
+    let use_single_morsel = if req_chunk >= PAR_CSV_MIN_BYTES {
+        data_len < PAR_CSV_MIN_BYTES || exec.parallelism() <= 1
+    } else {
+        data_len <= req_chunk
+    };
+
+    if use_single_morsel {
+        let has_quotes = scan_csv_quote_parity_clamped(&src[data_start..], quote, tier) > 0;
+        return Ok(vec![ChunkRange {
+            start: data_start,
+            end: src.len(),
+            has_quotes,
+        }]);
+    }
+
+    let eff_chunk = if req_chunk == DEFAULT_CHUNK_SIZE && data_len <= req_chunk {
+        data_len
+            .div_ceil(exec.parallelism().max(1))
+            .max(64 * 1024)
+            .next_multiple_of(64)
+    } else {
+        req_chunk
+    };
+    let num_raw = data_len.div_ceil(eff_chunk);
+    let mut q_counts = vec![0u64; num_raw];
+    let disj = DisjointBuf::from_slice(&mut q_counts);
+    let cancelled = parallel_chunks(exec, cancel, num_raw, 1, |c| {
+        let cs = data_start.saturating_add(c.saturating_mul(eff_chunk));
+        let ce = cs.saturating_add(eff_chunk).min(src.len());
+        let cnt = scan_csv_quote_parity_clamped(&src[cs..ce], quote, tier);
+        // SAFETY: Every chunk index `c` in `0..num_raw` is exclusively owned by one call.
+        unsafe {
+            *disj.get_mut(c) = cnt;
+        }
+    });
+    if cancelled {
+        return Err(CsvError::Cancelled);
+    }
+
+    let mut in_quote_at = Vec::with_capacity(num_raw);
+    let mut parity = false;
+    for &cnt in &q_counts {
+        in_quote_at.push(parity);
+        parity ^= (cnt & 1) != 0;
+    }
+
+    let mut snapped = Vec::with_capacity(num_raw);
+    let mut prev_start = data_start;
+    for (c, &in_quote) in in_quote_at.iter().enumerate().skip(1) {
+        let raw_start = data_start.saturating_add(c.saturating_mul(eff_chunk));
+        if raw_start < prev_start {
+            continue;
+        }
+        let next_bound = find_next_unquoted_nl_end(src, raw_start, delim, quote, in_quote, tier);
+        if next_bound > prev_start {
+            let has_quotes =
+                range_has_quotes(prev_start, next_bound, data_start, eff_chunk, &q_counts);
+            snapped.push(ChunkRange {
+                start: prev_start,
+                end: next_bound,
+                has_quotes,
+            });
+            prev_start = next_bound;
+        }
+    }
+    if prev_start < src.len() {
+        let has_quotes = range_has_quotes(prev_start, src.len(), data_start, eff_chunk, &q_counts);
+        snapped.push(ChunkRange {
+            start: prev_start,
+            end: src.len(),
+            has_quotes,
+        });
+    }
+    Ok(snapped)
+}
+
+#[inline(always)]
+fn make_quoted_span(
+    src: &[u8],
+    field_start: usize,
+    field_end: usize,
+    q_in_field: u32,
+    quote: u8,
+    reject_errors: bool,
+) -> Result<FieldSpan, CsvError> {
+    let raw_len = field_end - field_start;
+    if q_in_field == 0 {
+        if raw_len > i32::MAX as usize {
+            return Err(CsvError::ScalarTooLarge {
+                offset: field_start,
+            });
+        }
+        return Ok(FieldSpan {
+            start: field_start,
+            len: raw_len as u32,
+            flags: 0,
+        });
+    }
+
+    if raw_len >= 2 && src[field_start] == quote && src[field_end - 1] == quote {
+        let (inner_start, inner_len) = (field_start + 1, raw_len - 2);
+        if inner_len > i32::MAX as usize {
+            return Err(CsvError::ScalarTooLarge {
+                offset: inner_start,
+            });
+        }
+        if q_in_field == 2 {
+            return Ok(FieldSpan {
+                start: inner_start,
+                len: inner_len as u32,
+                flags: SPAN_QUOTED,
+            });
+        }
+        let inner = &src[inner_start..field_end - 1];
+        let mut k = 0usize;
+        while k < inner.len() {
+            if inner[k] == quote {
+                if k + 1 < inner.len() && inner[k + 1] == quote {
+                    k += 2;
+                    continue;
+                }
+                if reject_errors {
+                    return Err(CsvError::MalformedQuote {
+                        offset: inner_start + k,
+                    });
+                }
+                break;
+            }
+            k += 1;
+        }
+        return Ok(FieldSpan {
+            start: inner_start,
+            len: inner_len as u32,
+            flags: SPAN_QUOTED | SPAN_HAS_DOUBLED_QUOTE,
+        });
+    }
+
+    if reject_errors {
+        return Err(CsvError::MalformedQuote {
+            offset: field_start,
+        });
+    }
+    if raw_len > i32::MAX as usize {
+        return Err(CsvError::ScalarTooLarge {
+            offset: field_start,
+        });
+    }
+    Ok(FieldSpan {
+        start: field_start,
+        len: raw_len as u32,
+        flags: 0,
+    })
+}
+
+impl CsvScanPlan {
+    #[inline(always)]
+    fn store_unquoted_span(
+        &self,
+        row: usize,
+        col: usize,
+        field_start: usize,
+        field_end: usize,
+        spans: &mut [FieldSpan],
+    ) -> Result<(), CsvError> {
+        if col < self.schema.columns.len() {
+            let slot = self.schema_to_slot[col];
+            if slot != u32::MAX {
+                let len = field_end - field_start;
+                if len > i32::MAX as usize {
+                    return Err(CsvError::ScalarTooLarge {
+                        offset: field_start,
+                    });
+                }
+                spans[row * self.num_needed + slot as usize] = FieldSpan {
+                    start: field_start,
+                    len: len as u32,
+                    flags: 0,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn finish_row_spans(
+        &self,
+        row: usize,
+        col: usize,
+        row_start: usize,
+        row_end: usize,
+        spans: &mut [FieldSpan],
+        reject_errors: bool,
+    ) -> Result<(), CsvError> {
+        let expected = self.schema.columns.len();
+        if col == expected {
+            return Ok(());
+        }
+        if reject_errors {
+            return Err(CsvError::ColumnCountMismatch {
+                offset: row_start,
+                expected,
+                found: col,
+            });
+        }
+        if col < expected && self.num_needed > 0 {
+            let base = row * self.num_needed;
+            for &slot in &self.schema_to_slot[col..expected] {
+                if slot != u32::MAX {
+                    spans[base + slot as usize] = FieldSpan {
+                        start: row_end,
+                        len: 0,
+                        flags: SPAN_MISSING,
+                    };
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Quote-free SIMD fast path: zero `prefix_xor`, zero quote checks, zero unescaping.
+    pub(super) fn scan_batch_quote_free(
+        &self,
+        src: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        spans: &mut [FieldSpan],
+    ) -> Result<(usize, usize, usize), CsvError> {
+        let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
+        let reject_errors = self.opts.reject_errors;
+        let batch_start = *cursor;
+        let (mut blk_base, mut field_start, mut row_start) =
+            (batch_start, batch_start, batch_start);
+        let (mut row, mut col) = (0usize, 0usize);
+
+        while blk_base < end {
+            let mut m = scan_csv_block_clamped(src, blk_base, delim, quote, tier);
+            let rem = end - blk_base;
+            if rem < 64 {
+                let valid = (1u64 << rem) - 1;
+                m.delim &= valid;
+                m.nl &= valid;
+            }
+            let mut sep = m.delim | m.nl;
+            while sep != 0 {
+                let bit = sep.trailing_zeros() as usize;
+                sep &= sep - 1;
+                let abs = blk_base + bit;
+                let is_nl = ((m.nl >> bit) & 1) != 0;
+                let field_end = if is_nl && abs > field_start && src[abs - 1] == b'\r' {
+                    abs - 1
+                } else {
+                    abs
+                };
+                self.store_unquoted_span(row, col, field_start, field_end, spans)?;
+                col += 1;
+                field_start = abs + 1;
+                if is_nl {
+                    self.finish_row_spans(row, col, row_start, abs, spans, reject_errors)?;
+                    row += 1;
+                    col = 0;
+                    row_start = abs + 1;
+                    if row == BATCH_SIZE {
+                        *cursor = abs + 1;
+                        return Ok((row, batch_start, abs + 1));
+                    }
+                }
+            }
+            blk_base += 64;
+        }
+
+        if field_start < end || col > 0 {
+            let field_end = if end > field_start && src[end - 1] == b'\r' {
+                end - 1
+            } else {
+                end
+            };
+            self.store_unquoted_span(row, col, field_start, field_end, spans)?;
+            self.finish_row_spans(row, col + 1, row_start, end, spans, reject_errors)?;
+            row += 1;
+        }
+        *cursor = end;
+        Ok((row, batch_start, end))
+    }
+
+    /// Quote-aware SIMD path using 64-byte `prefix_xor_u64` for RFC 4180 quoted fields, embedded
+    /// newlines, and doubled quotes (`""`).
+    pub(super) fn scan_batch_quoted(
+        &self,
+        src: &[u8],
+        cursor: &mut usize,
+        end: usize,
+        spans: &mut [FieldSpan],
+    ) -> Result<(usize, usize, usize), CsvError> {
+        let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
+        let (schema_ncols, num_needed, reject_errors) = (
+            self.schema.columns.len(),
+            self.num_needed,
+            self.opts.reject_errors,
+        );
+        let batch_start = *cursor;
+        let (mut blk_base, mut field_start, mut row_start) =
+            (batch_start, batch_start, batch_start);
+        let (mut prev_in_quote, mut field_q_count) = (0u64, 0u32);
+        let (mut row, mut col) = (0usize, 0usize);
+
+        while blk_base < end {
+            let mut m = scan_csv_block_clamped(src, blk_base, delim, quote, tier);
+            let rem = end - blk_base;
+            if rem < 64 {
+                let valid = (1u64 << rem) - 1;
+                m.quote &= valid;
+                m.delim &= valid;
+                m.nl &= valid;
+            }
+            let in_q = if m.quote != 0 {
+                let iq = prefix_xor_u64(m.quote) ^ prev_in_quote;
+                prev_in_quote = ((iq as i64) >> 63) as u64;
+                iq
+            } else {
+                prev_in_quote
+            };
+
+            let mut sep = (m.delim | m.nl) & !in_q;
+            let mut prev_bit = 0usize;
+            while sep != 0 {
+                let bit = sep.trailing_zeros() as usize;
+                sep &= sep - 1;
+                let abs = blk_base + bit;
+                let is_nl = ((m.nl >> bit) & 1) != 0;
+
+                let q_in_field = if m.quote != 0 {
+                    let range_mask = ((1u64 << bit) - 1) & !((1u64 << prev_bit) - 1);
+                    field_q_count + (m.quote & range_mask).count_ones()
+                } else {
+                    field_q_count
+                };
+                field_q_count = 0;
+                prev_bit = bit + 1;
+
+                let field_end = if is_nl && abs > field_start && src[abs - 1] == b'\r' {
+                    abs - 1
+                } else {
+                    abs
+                };
+                let span = make_quoted_span(
+                    src,
+                    field_start,
+                    field_end,
+                    q_in_field,
+                    quote,
+                    reject_errors,
+                )?;
+                if col < schema_ncols {
+                    let slot = self.schema_to_slot[col];
+                    if slot != u32::MAX {
+                        spans[row * num_needed + slot as usize] = span;
+                    }
+                }
+                col += 1;
+                field_start = abs + 1;
+                if is_nl {
+                    self.finish_row_spans(row, col, row_start, abs, spans, reject_errors)?;
+                    row += 1;
+                    col = 0;
+                    row_start = abs + 1;
+                    if row == BATCH_SIZE {
+                        // Safe invariant: `is_nl` was unquoted so quote parity at `abs + 1` is 0.
+                        *cursor = abs + 1;
+                        return Ok((row, batch_start, abs + 1));
+                    }
+                }
+            }
+            if m.quote != 0 && prev_bit < 64 {
+                field_q_count += (m.quote & !((1u64 << prev_bit) - 1)).count_ones();
+            }
+            blk_base += 64;
+        }
+
+        if prev_in_quote != 0 && reject_errors {
+            return Err(CsvError::UnclosedQuote {
+                offset: field_start,
+            });
+        }
+        if field_start < end || col > 0 {
+            let field_end = if end > field_start && src[end - 1] == b'\r' && prev_in_quote == 0 {
+                end - 1
+            } else {
+                end
+            };
+            let span = make_quoted_span(
+                src,
+                field_start,
+                field_end,
+                field_q_count,
+                quote,
+                reject_errors,
+            )?;
+            if col < schema_ncols {
+                let slot = self.schema_to_slot[col];
+                if slot != u32::MAX {
+                    spans[row * num_needed + slot as usize] = span;
+                }
+            }
+            self.finish_row_spans(row, col + 1, row_start, end, spans, reject_errors)?;
+            row += 1;
+        }
+        *cursor = end;
+        Ok((row, batch_start, end))
+    }
+}

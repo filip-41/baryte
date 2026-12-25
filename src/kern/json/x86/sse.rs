@@ -7,8 +7,7 @@ use crate::kern::json::{
     EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
     PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, eq_bytes_up_to_16_gpr,
     escaped_mask, eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop,
-    finish_escaped_block, load_par_block_ptr, memchr_tail, prefix_xor_portable,
-    scan_utf8_string_loop_scalar,
+    finish_escaped_block, load_par_block_ptr, prefix_xor_portable, scan_utf8_string_loop_scalar,
 };
 
 #[inline]
@@ -562,38 +561,6 @@ impl JsonKernel for X86V2 {
             let diff = _mm_or_si128(_mm_or_si128(d0, d1), _mm_or_si128(d2, d3));
             _mm_testz_si128(diff, diff) != 0
         }
-    }
-
-    #[inline]
-    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-        let vd = _mm_set1_epi8(delim as i8);
-        let len = src.len();
-        let ptr = src.as_ptr();
-        let mut i = 0usize;
-        // SAFETY: Loop checks `i + 64 <= len` / `i + 16 <= len` before loading.
-        unsafe {
-            while i + 64 <= len {
-                let m0 = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast()), vd);
-                let m1 = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 16).cast()), vd);
-                let m2 = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 32).cast()), vd);
-                let m3 = _mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i + 48).cast()), vd);
-                let any = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
-                if _mm_testz_si128(any, any) == 0 {
-                    return Some(i + pack64_sse(m0, m1, m2, m3).trailing_zeros() as usize);
-                }
-                i += 64;
-            }
-            while i + 16 <= len {
-                let m = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128(ptr.add(i).cast()), vd))
-                    as u32;
-                if m != 0 {
-                    return Some(i + m.trailing_zeros() as usize);
-                }
-                i += 16;
-            }
-        }
-        memchr_tail(src, i, delim)
     }
 
     #[inline]

@@ -6,13 +6,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::TreeTape;
-use crate::model::cst::FormatId;
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::trivia::CommentPolicy;
-use crate::model::facts::{FactMask, TreeFacts};
+use crate::model::facts::TreeFacts;
 
 /// Single navigation step inside an edit path.
 ///
@@ -352,11 +351,4 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
 
     /// Reflows the document root with the requested indentation settings.
     fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EditError>;
-
-    /// Converts `tree` into `target_format`, returning rendered bytes and dropped fact kinds.
-    fn convert_to(
-        &self,
-        tree: &CstTree,
-        target_format: FormatId,
-    ) -> Result<(Vec<u8>, FactMask), EditError>;
 }

@@ -1497,3 +1497,198 @@ fn malicious_huge_row_group_num_rows_caps_sub_morsels() {
         "expected Corrupt when forged RowGroup runs out of page data, got {err:?}"
     );
 }
+
+#[test]
+fn invalid_utf8_rejected_in_plain_and_dictionary_string_pages_but_allowed_in_binary() {
+    fn build_byte_array_parquet(
+        is_utf8: bool,
+        dict_entries: Option<&[&[u8]]>,
+        plain_entries: Option<&[&[u8]]>,
+    ) -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        let chunk_start = file.len() as i64;
+        let mut dict_off = None;
+
+        if let Some(entries) = dict_entries {
+            dict_off = Some(file.len() as i64);
+            let mut payload = Vec::new();
+            for &e in entries {
+                payload.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                payload.extend_from_slice(e);
+            }
+            let mut dh = ThriftWriter::new();
+            let mut last = 0i16;
+            dh.field_i32(&mut last, 1, 2); // DICTIONARY_PAGE
+            dh.field_i32(&mut last, 2, payload.len() as i32);
+            dh.field_i32(&mut last, 3, payload.len() as i32);
+            dh.field(&mut last, 7, 12);
+            {
+                let mut dl = 0i16;
+                dh.field_i32(&mut dl, 1, entries.len() as i32);
+                dh.field_i32(&mut dl, 2, 0); // PLAIN
+                dh.stop();
+            }
+            dh.stop();
+            file.extend_from_slice(&dh.0);
+            file.extend_from_slice(&payload);
+        }
+
+        let data_off = file.len() as i64;
+        let num_rows: i64 = if let Some(entries) = plain_entries {
+            let mut payload = Vec::new();
+            for &e in entries {
+                payload.extend_from_slice(&(e.len() as u32).to_le_bytes());
+                payload.extend_from_slice(e);
+            }
+            let mut dph = ThriftWriter::new();
+            let mut last = 0i16;
+            dph.field_i32(&mut last, 1, 0); // DATA_PAGE
+            dph.field_i32(&mut last, 2, payload.len() as i32);
+            dph.field_i32(&mut last, 3, payload.len() as i32);
+            dph.field(&mut last, 5, 12);
+            {
+                let mut dl = 0i16;
+                dph.field_i32(&mut dl, 1, entries.len() as i32);
+                dph.field_i32(&mut dl, 2, 0); // PLAIN
+                dph.field_i32(&mut dl, 3, 3); // RLE
+                dph.field_i32(&mut dl, 4, 3); // RLE
+                dph.stop();
+            }
+            dph.stop();
+            file.extend_from_slice(&dph.0);
+            file.extend_from_slice(&payload);
+            entries.len() as i64
+        } else {
+            // RLE_DICTIONARY data page referencing dict code 0 for 2 rows:
+            // bit_width = 1, RLE repeat count=2 (header = 2<<1 = 4), value = 0
+            let payload = [1u8, 4u8, 0u8];
+            let mut dph = ThriftWriter::new();
+            let mut last = 0i16;
+            dph.field_i32(&mut last, 1, 0); // DATA_PAGE
+            dph.field_i32(&mut last, 2, payload.len() as i32);
+            dph.field_i32(&mut last, 3, payload.len() as i32);
+            dph.field(&mut last, 5, 12);
+            {
+                let mut dl = 0i16;
+                dph.field_i32(&mut dl, 1, 2);
+                dph.field_i32(&mut dl, 2, 8); // RLE_DICTIONARY
+                dph.field_i32(&mut dl, 3, 3); // RLE
+                dph.field_i32(&mut dl, 4, 3); // RLE
+                dph.stop();
+            }
+            dph.stop();
+            file.extend_from_slice(&dph.0);
+            file.extend_from_slice(&payload);
+            2
+        };
+
+        let total = file.len() as i64 - chunk_start;
+        let mut fm = ThriftWriter::new();
+        let mut flast = 0i16;
+        fm.field_i32(&mut flast, 1, 2);
+        fm.field(&mut flast, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, 6); // BYTE_ARRAY
+            fm.field_i32(&mut sl, 3, 0); // REQUIRED
+            fm.field_bytes(&mut sl, 4, b"s");
+            if is_utf8 {
+                fm.field_i32(&mut sl, 6, 0); // ConvertedType::UTF8
+                fm.field(&mut sl, 10, 12); // LogicalType::String
+                {
+                    let mut ll = 0i16;
+                    fm.field(&mut ll, 1, 12);
+                    fm.stop(); // empty StringType struct
+                    fm.stop(); // end LogicalType union
+                }
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut flast, 3, num_rows);
+        fm.field(&mut flast, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, chunk_start);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, 6); // BYTE_ARRAY
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(if dict_off.is_some() { 8 } else { 0 });
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(1);
+                    fm.0.push(b's');
+                    fm.field_i32(&mut ml, 4, 0); // UNCOMPRESSED
+                    fm.field_i64(&mut ml, 5, num_rows);
+                    fm.field_i64(&mut ml, 6, total);
+                    fm.field_i64(&mut ml, 7, total);
+                    fm.field_i64(&mut ml, 9, data_off);
+                    if let Some(doff) = dict_off {
+                        fm.field_i64(&mut ml, 11, doff);
+                    }
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total);
+            fm.field_i64(&mut rgl, 3, num_rows);
+            fm.stop();
+        }
+        fm.stop();
+        let footer_len = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&footer_len.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    let bad_slices: &[&[&[u8]]] = &[
+        &[b"good", &[0xFF, 0xFE]],
+        &[b"good", &[0xED, 0xA0, 0x80]], // UTF-16 surrogate
+        &[&[0xC3], &[0xA9]],             // split multi-byte sequence across adjacent rows
+    ];
+
+    for &entries in bad_slices {
+        // 1. PLAIN STRING page MUST reject invalid UTF-8.
+        let plain_utf8 = build_byte_array_parquet(true, None, Some(entries));
+        let r1: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(plain_utf8));
+        let err1 =
+            read_parquet_batches(r1, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+        assert!(
+            matches!(err1, ParquetError::Corrupt(_)),
+            "PLAIN STRING must reject invalid UTF-8 {entries:?}, got {err1:?}"
+        );
+
+        // 2. DICTIONARY STRING page MUST reject invalid UTF-8 even if the invalid entry is unused.
+        let dict_utf8 = build_byte_array_parquet(true, Some(entries), None);
+        let r2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(dict_utf8));
+        let err2 =
+            read_parquet_batches(r2, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap_err();
+        assert!(
+            matches!(err2, ParquetError::Corrupt(_)),
+            "DICT STRING must reject invalid UTF-8 {entries:?}, got {err2:?}"
+        );
+
+        // 3. Raw BINARY column with the exact same bytes MUST succeed.
+        let plain_bin = build_byte_array_parquet(false, None, Some(entries));
+        let r3: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(plain_bin));
+        let batches =
+            read_parquet_batches(r3, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+        assert_eq!(total_rows(&batches), entries.len());
+    }
+}

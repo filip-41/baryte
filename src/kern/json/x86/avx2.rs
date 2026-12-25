@@ -8,7 +8,7 @@ use crate::kern::json::{
     EscapedState, JsonKernel, KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH, LEAD_MASK,
     PAR_CLS_HI_LUT, PAR_CLS_LO_LUT, ParChunkAcc, ScanEscaped64, Utf8Scan, escaped_mask,
     eval_u_escape_masks, fill_prechunk_utf8_tail, find_utf8_tail_stop, finish_escaped_block,
-    load_par_block_ptr, memchr_tail, scan_utf8_string_loop_scalar,
+    load_par_block_ptr, scan_utf8_string_loop_scalar,
 };
 
 #[inline]
@@ -434,38 +434,6 @@ impl JsonKernel for X86V3 {
             let diff = _mm256_or_si256(d0, d1);
             _mm256_testz_si256(diff, diff) != 0
         }
-    }
-
-    #[inline]
-    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
-    unsafe fn memchr_delim(src: &[u8], delim: u8) -> Option<usize> {
-        let vd = _mm256_set1_epi8(delim as i8);
-        let len = src.len();
-        let ptr = src.as_ptr();
-        let mut i = 0usize;
-        // SAFETY: Loop checks `i + 64 <= len` / `i + 32 <= len` before loading.
-        unsafe {
-            while i + 64 <= len {
-                let m0 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i).cast()), vd);
-                let m1 = _mm256_cmpeq_epi8(_mm256_loadu_si256(ptr.add(i + 32).cast()), vd);
-                let any = _mm256_or_si256(m0, m1);
-                if _mm256_testz_si256(any, any) == 0 {
-                    return Some(i + pack64_avx2(m0, m1).trailing_zeros() as usize);
-                }
-                i += 64;
-            }
-            while i + 32 <= len {
-                let m = _mm256_movemask_epi8(_mm256_cmpeq_epi8(
-                    _mm256_loadu_si256(ptr.add(i).cast()),
-                    vd,
-                )) as u32;
-                if m != 0 {
-                    return Some(i + m.trailing_zeros() as usize);
-                }
-                i += 32;
-            }
-        }
-        memchr_tail(src, i, delim)
     }
 
     #[inline]

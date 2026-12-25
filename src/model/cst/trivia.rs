@@ -2,10 +2,14 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::cst::TokenKind;
+use crate::model::cst::editor::BatchEditor;
+use crate::model::cst::helpers::push_indent_trivia;
+use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece};
 
 /// Controls how item-leading comments (Zone 2) behave when their owning item is deleted.
@@ -255,50 +259,302 @@ pub fn detect_newline_style(tree: &CstTree, container: NodeId) -> &'static [u8] 
 /// trivia or single-line horizontal padding).
 #[must_use]
 pub fn detect_indent(tree: &CstTree, container: NodeId) -> Option<Vec<u8>> {
-    let (_, last_tok) = (tree.first_token(container), tree.last_token(container));
-    let mut direct_firsts = Vec::new();
-    for &child in tree.children_of(container) {
-        if let Some(tok) = child.as_node().and_then(|nid| tree.first_token(nid)) {
-            direct_firsts.push(tok);
-        }
-    }
+    let first_tok = tree.first_token(container);
+    let last_tok = tree.last_token(container);
+    let children = tree.children_of(container);
 
-    let mut direct_hit = None;
-    let mut fallback = None;
+    // O(1) fast path: check direct child branch nodes in order (returns on child #1 in wide containers).
     let mut prev_had_nl = false;
-    visit_interior_tokens(tree, container, |tid, lead, trail| {
-        if lead && Some(tid) != last_tok {
-            let leading = tree.leading_trivia(tid);
-            if leading_starts_at_line_start(leading, prev_had_nl) {
-                let ind = if tree
-                    .token(tid)
-                    .is_some_and(|t| t.token_kind() == TokenKind::INDENT)
-                {
-                    let mut v = extract_line_indent(tree, leading);
-                    v.extend_from_slice(tree.token_bytes(tid));
-                    v
-                } else {
-                    extract_line_indent(tree, leading)
-                };
-                if !ind.is_empty() {
-                    if direct_firsts.contains(&tid) {
-                        direct_hit = Some(ind);
-                        return false;
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(ind);
+    for &child in children {
+        if let Some(nid) = child.as_node() {
+            if let Some(tid) = tree.first_token(nid)
+                && Some(tid) != first_tok
+                && Some(tid) != last_tok
+            {
+                let leading = tree.leading_trivia(tid);
+                if leading_starts_at_line_start(leading, prev_had_nl) {
+                    let ind = token_line_indent(tree, tid, leading);
+                    if !ind.is_empty() {
+                        return Some(ind);
                     }
                 }
             }
+            if let Some(lt) = tree.last_token(nid) {
+                prev_had_nl = token_ends_with_nl(tree, lt, Some(lt) != last_tok);
+            }
+        } else if let Some(tid) = child.as_token() {
+            prev_had_nl = token_ends_with_nl(tree, tid, Some(tid) != last_tok);
         }
-        prev_had_nl = (trail && trivia_ends_with_newline(tree.trailing_trivia(tid)))
-            || tree
-                .token(tid)
-                .is_some_and(|t| t.token_kind() == TokenKind::NEWLINE)
-            || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'));
+    }
+
+    // Fallback: inspect deeper interior tokens (e.g. direct token children or nested multiline spans).
+    let mut fallback = None;
+    let mut prev_nl = false;
+    visit_interior_tokens(tree, container, |tid, lead, trail| {
+        if lead && Some(tid) != last_tok {
+            let leading = tree.leading_trivia(tid);
+            if leading_starts_at_line_start(leading, prev_nl) {
+                let ind = token_line_indent(tree, tid, leading);
+                if !ind.is_empty() {
+                    fallback = Some(ind);
+                    return false;
+                }
+            }
+        }
+        prev_nl = token_ends_with_nl(tree, tid, trail);
         true
     });
-    direct_hit.or(fallback)
+    fallback
+}
+
+#[inline]
+fn token_line_indent(tree: &CstTree, tid: TokenId, leading: &[TriviaPiece]) -> Vec<u8> {
+    if tree
+        .token(tid)
+        .is_some_and(|t| t.token_kind() == TokenKind::INDENT)
+    {
+        let mut v = extract_line_indent(tree, leading);
+        v.extend_from_slice(tree.token_bytes(tid));
+        v
+    } else {
+        extract_line_indent(tree, leading)
+    }
+}
+
+#[inline]
+fn token_ends_with_nl(tree: &CstTree, tid: TokenId, check_trail: bool) -> bool {
+    (check_trail && trivia_ends_with_newline(tree.trailing_trivia(tid)))
+        || tree
+            .token(tid)
+            .is_some_and(|t| t.token_kind() == TokenKind::NEWLINE)
+        || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'))
+}
+
+/// Comment syntax descriptor parameterizing [`CommentEditor`] across formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentStyle {
+    /// Single-line comment prefix (e.g. `Some("// ")` or `Some("# ")`), or `None` if unsupported.
+    pub line_prefix: Option<&'static str>,
+    /// Block comment `(open, close)` delimiters (e.g. `Some(("/* ", " */"))` or `Some(("<!--", "-->"))`).
+    pub block_delims: Option<(&'static str, &'static str)>,
+    /// Optional substring forbidden inside a block comment body (e.g. `Some("*/")` or `Some("--")`).
+    pub block_forbidden: Option<&'static str>,
+    /// Whether `block_delims` should automatically pad spaces around text that does not already
+    /// begin or end with `' '` (used by XML `<!-- body -->`).
+    pub pad_block_spaces: bool,
+}
+
+impl CommentStyle {
+    /// C-style comments (`// ...` and `/* ... */`) for JSONC / JSON5.
+    pub const C_STYLE: Self = Self {
+        line_prefix: Some("// "),
+        block_delims: Some(("/* ", " */")),
+        block_forbidden: Some("*/"),
+        pad_block_spaces: false,
+    };
+
+    /// Hash line comments (`# ...`) for YAML.
+    pub const HASH_LINE: Self = Self {
+        line_prefix: Some("# "),
+        block_delims: None,
+        block_forbidden: None,
+        pad_block_spaces: false,
+    };
+
+    /// XML block comments (`<!-- ... -->`).
+    pub const XML_BLOCK: Self = Self {
+        line_prefix: None,
+        block_delims: Some(("<!--", "-->")),
+        block_forbidden: Some("--"),
+        pad_block_spaces: true,
+    };
+}
+
+/// Format-agnostic 4-zone comment surgery helper shared across JSONC/JSON5, YAML, and XML drivers.
+pub struct CommentEditor;
+
+impl CommentEditor {
+    /// Formats a single comment [`TriviaPiece`] according to `style`.
+    pub fn make_piece(
+        ed: &mut BatchEditor<'_>,
+        style: CommentStyle,
+        text: &str,
+        prefer_block: bool,
+    ) -> Result<TriviaPiece, EditError> {
+        let use_block = prefer_block || style.line_prefix.is_none();
+        if use_block && let Some((open, close)) = style.block_delims {
+            if let Some(forbid) = style.block_forbidden
+                && text.contains(forbid)
+            {
+                return Err(if open == "<!--" {
+                    EditError::BadXmlComment
+                } else {
+                    EditError::UnspellableValue
+                });
+            }
+            let formatted =
+                if style.pad_block_spaces && !text.starts_with(' ') && !text.ends_with(' ') {
+                    format!("{open} {text} {close}")
+                } else {
+                    format!("{open}{text}{close}")
+                };
+            return Ok(ed.make_synth_trivia(TriviaKind::BlockComment, formatted.as_bytes())?);
+        }
+        let pfx = style.line_prefix.ok_or(EditError::UnspellableValue)?;
+        Ok(ed.make_synth_trivia(TriviaKind::LineComment, format!("{pfx}{text}").as_bytes())?)
+    }
+
+    /// Appends one or more indented line comments (splitting `text` on `\n`) with trailing newlines.
+    pub fn push_comment_lines(
+        ed: &mut BatchEditor<'_>,
+        style: CommentStyle,
+        text: &str,
+        indent: &[u8],
+        use_indent_kind: bool,
+        nl: &[u8],
+        out: &mut Vec<TriviaPiece>,
+    ) -> Result<(), EditError> {
+        for line in text.split('\n') {
+            let clean = line.strip_suffix('\r').unwrap_or(line);
+            if !indent.is_empty() {
+                if use_indent_kind {
+                    out.push(ed.make_synth_trivia(TriviaKind::Indent, indent)?);
+                } else {
+                    push_indent_trivia(ed, indent, out)?;
+                }
+            }
+            out.push(Self::make_piece(ed, style, clean, false)?);
+            out.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+        }
+        Ok(())
+    }
+
+    /// Replaces or deletes a Zone 2 head comment on `(owner, tok)`, preserving detached leading
+    /// comments (and any leading `TriviaKind::Other` BOM piece) when `preserve_detached` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutate_head(
+        tree: &mut CstTree,
+        owner: NodeId,
+        tok: TokenId,
+        style: CommentStyle,
+        indent: &[u8],
+        nl: &[u8],
+        preserve_detached: bool,
+        body: Option<&str>,
+    ) -> Result<(), EditError> {
+        let old_lead = tree.leading_trivia(tok).to_vec();
+        let detached_end = if preserve_detached {
+            classify_item_leading(&old_lead).detached_end
+        } else {
+            0
+        };
+        let mut ed = BatchEditor::new(tree);
+        let mut lead = Vec::new();
+        if detached_end > 0 {
+            lead.extend_from_slice(&old_lead[..detached_end]);
+        } else if preserve_detached
+            && let Some(bom) = old_lead
+                .first()
+                .copied()
+                .filter(|p| p.kind() == TriviaKind::Other)
+        {
+            lead.push(bom);
+        }
+        if let Some(text) = body {
+            let prefer_block = style.block_delims.is_some()
+                && (style.line_prefix.is_none() || has_any_line_break(text));
+            push_indent_trivia(&mut ed, indent, &mut lead)?;
+            lead.push(Self::make_piece(&mut ed, style, text, prefer_block)?);
+            lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+        }
+        push_indent_trivia(&mut ed, indent, &mut lead)?;
+        ed.replace_trivia_in(owner, tok, Some(lead), None);
+        ed.commit()?;
+        Ok(())
+    }
+
+    /// Replaces or deletes a Zone 3 same-line trailing inline comment on `(owner, tok)`.
+    pub fn mutate_inline(
+        tree: &mut CstTree,
+        owner: NodeId,
+        tok: TokenId,
+        style: CommentStyle,
+        body: Option<&str>,
+    ) -> Result<(), EditError> {
+        let old_tr = tree.trailing_trivia(tok).to_vec();
+        let nl_pos = old_tr.iter().position(|p| p.kind() == TriviaKind::Newline);
+        let mut ed = BatchEditor::new(tree);
+        let tr = if let Some(text) = body {
+            let prefer_block = style.block_delims.is_some()
+                && (style.line_prefix.is_none() || nl_pos.is_none() || has_any_line_break(text));
+            let mut v = vec![
+                ed.make_synth_trivia(TriviaKind::Space, b" ")?,
+                Self::make_piece(&mut ed, style, text, prefer_block)?,
+            ];
+            if let Some(p) = nl_pos {
+                v.extend_from_slice(&old_tr[p..]);
+            } else if style.line_prefix.is_some() {
+                v.extend(old_tr.into_iter().filter(|p| p.kind().is_horizontal_ws()));
+            }
+            v
+        } else if let Some(p) = nl_pos {
+            old_tr[p..].to_vec()
+        } else {
+            old_tr
+                .into_iter()
+                .filter(|p| !p.kind().is_comment())
+                .collect()
+        };
+        ed.replace_trivia_in(owner, tok, None, Some(tr));
+        ed.commit()?;
+        Ok(())
+    }
+
+    /// Replaces or deletes a Zone 4 footer comment on a container's closing token `(owner, tok)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutate_footer(
+        tree: &mut CstTree,
+        owner: NodeId,
+        close_tok: TokenId,
+        style: CommentStyle,
+        multiline: bool,
+        nl: &[u8],
+        child_indent: &[u8],
+        outer_indent: &[u8],
+        body: Option<&str>,
+    ) -> Result<(), EditError> {
+        let mut ed = BatchEditor::new(tree);
+        let mut lead = Vec::new();
+        if let Some(text) = body {
+            if (!multiline || has_any_line_break(text)) && style.block_delims.is_some() {
+                if style.line_prefix.is_some() {
+                    lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+                } else {
+                    push_indent_trivia(&mut ed, child_indent, &mut lead)?;
+                }
+                lead.push(Self::make_piece(&mut ed, style, text, true)?);
+                if multiline {
+                    lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                    push_indent_trivia(&mut ed, outer_indent, &mut lead)?;
+                }
+            } else {
+                push_indent_trivia(&mut ed, child_indent, &mut lead)?;
+                lead.push(Self::make_piece(&mut ed, style, text, false)?);
+                lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                push_indent_trivia(&mut ed, outer_indent, &mut lead)?;
+            }
+        } else if multiline {
+            push_indent_trivia(&mut ed, outer_indent, &mut lead)?;
+        }
+        ed.replace_trivia_in(owner, close_tok, Some(lead), None);
+        ed.commit()?;
+        Ok(())
+    }
+}
+
+#[inline]
+fn has_any_line_break(s: &str) -> bool {
+    s.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
 #[cfg(test)]

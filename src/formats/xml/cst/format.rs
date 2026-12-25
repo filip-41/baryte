@@ -6,22 +6,23 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::element_close_tag;
-use super::project::project_xml_tape;
+use super::layout::XmlElement;
+use super::project::{project_xml_tape, xml_tape_to_json_bytes};
 use crate::model::cst::SyntaxKind;
 use crate::model::cst::editor::BatchEditor;
-use crate::model::cst::helpers::{emit_tape_json, push_indent_trivia};
-use crate::model::cst::layout::{EditError, XmlElement};
+use crate::model::cst::helpers::push_indent_trivia;
+use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{CstTree, NodeId, TokenId, TriviaKind, TriviaPiece};
 use crate::model::cst::trivia::is_multiline_interior;
 use crate::model::facts::FactMask;
 
-/// Converts an XML [`CstTree`] to strict RFC 8259 JSON via its projected [`TreeTape`](crate::model::TreeTape),
-/// returning the JSON bytes and the [`FactMask`] of XML facts dropped during conversion.
+/// Converts an XML [`CstTree`] to strict RFC 8259 JSON via its document-order Markup
+/// [`TreeTape`](crate::model::TreeTape), returning the JSON bytes and the [`FactMask`] of XML
+/// facts dropped during conversion.
 pub fn convert_xml_to_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask), EditError> {
     let (tape, facts, _) = project_xml_tape(tree)?;
     let dropped = facts.map_or(FactMask::NONE, |f| f.mask());
-    let mut out = Vec::with_capacity(tree.source().len());
-    emit_tape_json(&tape, &mut out)?;
+    let out = xml_tape_to_json_bytes(&tape)?;
     Ok((out, dropped))
 }
 

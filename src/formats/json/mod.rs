@@ -51,8 +51,10 @@ mod ndjson;
 mod numblocks;
 mod parallel;
 mod parser;
+mod project;
 mod scan;
 mod skip;
+mod source;
 mod tier;
 
 pub use common::ParseOptions;
@@ -62,7 +64,7 @@ pub use ndjson::{
 };
 #[doc(hidden)]
 pub use ndjson::{process_stream_with_tier, validate_stream_with_tier};
-pub use parallel::{build_parallel, validate_parallel};
+pub use parallel::{build_parallel, split_root_array_ranges, validate_parallel};
 #[doc(hidden)]
 pub use parallel::{
     build_parallel_with_tier_and_chunk, validate_parallel_with_tier_and_chunk,
@@ -73,6 +75,13 @@ pub use parser::{
 };
 #[doc(hidden)]
 pub use parser::{build_with_tier, parse_with_tier, validate_with_tier};
+pub use project::{
+    ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
+};
+pub use source::{
+    NdjsonMorsel, NdjsonReadAtMorsel, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource,
+    NdjsonWorkerState,
+};
 
 #[cfg(test)]
 mod tests {

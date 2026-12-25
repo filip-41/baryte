@@ -11,13 +11,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, Executor, ReadAt, SyncLock};
+use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
     BATCH_SIZE, BudgetAccount, LogicalType, OwnedBatch, ScanPredicate, ValidityBitmap, VectorBatch,
     eval_column_predicate,
 };
 
+use super::DEFAULT_MAX_PAGE_BYTES;
 use super::ParquetError;
-use super::compress::DEFAULT_MAX_PAGE_BYTES;
 use super::prune::{
     ColumnMeta, RowRange, intersect_row_ranges, prune_column_pages, row_group_may_match,
     split_row_ranges,
@@ -119,6 +120,8 @@ pub struct ParquetMorsel {
 pub struct ParquetWorkerState {
     /// Reusable decompression buffer for fixed-width pages.
     decompress_scratch: Vec<u8>,
+    /// Reusable codec decompressor (caches Zstandard context with `window_log_max(25)`).
+    decompressor: BlockDecompressor,
     /// Reusable dictionary-code scratch buffer for `RLE_DICTIONARY` filter batches.
     code_scratch: Vec<u32>,
     /// Reusable selection vector scratch buffers for predicate evaluation.
@@ -205,7 +208,11 @@ impl ParquetSource {
         reader: Arc<dyn ReadAt>,
         options: ParquetReadOptions,
     ) -> Result<Self, ParquetError> {
-        let file_meta = read_footer(&*reader)?;
+        let file_meta = read_footer(
+            &*reader,
+            options.projection.as_deref(),
+            !options.predicates.is_empty(),
+        )?;
         let (file_schema, leaf_max_rep) = extract_flat_schema(&file_meta.schema)?;
 
         let projection: Vec<usize> = match options.projection {
@@ -464,6 +471,7 @@ impl ParquetSource {
         deferred_dicts.resize_with(self.projection.len(), || None);
         ParquetWorkerState {
             decompress_scratch: Vec::new(),
+            decompressor: BlockDecompressor::new(),
             code_scratch: Vec::new(),
             sel_a: Vec::with_capacity(BATCH_SIZE),
             sel_b: Vec::with_capacity(BATCH_SIZE),
@@ -549,6 +557,7 @@ impl ParquetSource {
                         row_start,
                         &view,
                         &mut state.decompress_scratch,
+                        &mut state.decompressor,
                         &self.budget,
                         self.max_page_bytes,
                     )?;
@@ -556,6 +565,7 @@ impl ParquetSource {
                         batch_rows,
                         &view,
                         &mut state.decompress_scratch,
+                        &mut state.decompressor,
                         &self.budget,
                         self.max_page_bytes,
                         &mut out.columns[p_col],
@@ -586,6 +596,7 @@ impl ParquetSource {
                     row_start,
                     &view,
                     &mut state.decompress_scratch,
+                    &mut state.decompressor,
                     &self.budget,
                     self.max_page_bytes,
                 )?;
@@ -597,6 +608,7 @@ impl ParquetSource {
                     batch_rows,
                     &view,
                     &mut state.decompress_scratch,
+                    &mut state.decompressor,
                     &self.budget,
                     self.max_page_bytes,
                 )? {
@@ -631,6 +643,7 @@ impl ParquetSource {
                         batch_rows,
                         &view,
                         &mut state.decompress_scratch,
+                        &mut state.decompressor,
                         &self.budget,
                         self.max_page_bytes,
                         &mut out.columns[fcol],
@@ -669,6 +682,7 @@ impl ParquetSource {
                         row_start + batch_rows as u64,
                         &view,
                         &mut state.decompress_scratch,
+                        &mut state.decompressor,
                         &self.budget,
                         self.max_page_bytes,
                     )?;
@@ -678,6 +692,7 @@ impl ParquetSource {
                         row_start + batch_rows as u64,
                         &view,
                         &mut state.decompress_scratch,
+                        &mut state.decompressor,
                         &self.budget,
                         self.max_page_bytes,
                     )?;
@@ -713,6 +728,7 @@ impl ParquetSource {
                     row_start,
                     &view,
                     &mut state.decompress_scratch,
+                    &mut state.decompressor,
                     &self.budget,
                     self.max_page_bytes,
                 )?;
@@ -720,6 +736,7 @@ impl ParquetSource {
                     batch_rows,
                     &view,
                     &mut state.decompress_scratch,
+                    &mut state.decompressor,
                     &self.budget,
                     self.max_page_bytes,
                     &mut out.columns[pcol],
@@ -826,6 +843,7 @@ impl ParquetSource {
                 &view,
                 &col_preds,
                 &mut state.decompress_scratch,
+                &mut state.decompressor,
                 &self.budget,
                 self.max_page_bytes,
             )?;

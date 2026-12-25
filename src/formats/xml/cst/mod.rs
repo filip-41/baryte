@@ -1,5 +1,5 @@
-//! Lossless XML 1.0 + Namespaces Concrete Syntax Tree (CST) parser, repeated-element tape
-//! projector, namespace fixup pass, and byte-preserving edit driver.
+//! Lossless XML 1.0 + Namespaces Concrete Syntax Tree (CST) parser, document-order markup
+//! `TreeTape` projector, namespace fixup pass, and byte-preserving edit driver.
 
 #![forbid(unsafe_code)]
 
@@ -7,22 +7,25 @@ mod build;
 mod edit;
 mod facts;
 mod format;
+mod layout;
 mod ns;
 mod parse;
 mod project;
 
+use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::cst::driver::CstEditDriver;
-use crate::model::cst::layout::{EditError, QuoteStyle, XmlElement};
+use crate::model::cst::layout::{EditError, QuoteStyle};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId};
 use crate::model::cst::trivia::{detect_indent, leading_indent_bytes};
 use crate::model::cst::{SyntaxKind, TokenKind};
 
 pub use format::convert_xml_to_json;
+pub use layout::{XmlAttrList, XmlElement};
 pub use parse::{parse_xml_cst, parse_xml_cst_with_depth};
-pub use project::project_xml_tape;
+pub use project::{project_xml_tape, xml_tape_to_json_bytes};
 
 /// Maximum XML element nesting depth enforced across parser, projector, builder, and editor.
 pub const MAX_XML_DEPTH: usize = 256;
@@ -248,8 +251,20 @@ pub(crate) fn decode_xml_cdata_into(inner: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Decodes an XML attribute value (without outer quotes) per XML 1.0 §3.3.3 attribute-value
-/// normalization and reference expansion.
-pub(crate) fn decode_xml_attr(raw: &[u8]) -> Result<Vec<u8>, EditError> {
+/// normalization and reference expansion, borrowing directly when no `&`/`\r`/`\n`/`\t` appears.
+#[inline]
+pub(crate) fn decode_xml_attr(raw: &[u8]) -> Result<Cow<'_, [u8]>, EditError> {
+    if !raw
+        .iter()
+        .any(|&b| matches!(b, b'&' | b'\r' | b'\n' | b'\t'))
+    {
+        return Ok(Cow::Borrowed(raw));
+    }
+    decode_xml_attr_slow(raw).map(Cow::Owned)
+}
+
+#[cold]
+fn decode_xml_attr_slow(raw: &[u8]) -> Result<Vec<u8>, EditError> {
     let mut out = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
@@ -560,7 +575,7 @@ mod tests {
     use crate::model::facts::FactMask;
 
     #[test]
-    fn xml_lib_roundtrip_ns_and_virtual_arrays() {
+    fn xml_lib_roundtrip_ns_and_ordered_markup_tape() {
         let raw = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- prolog -->\n<root xmlns=\"http://d\" xmlns:a=\"http://u\" x=\"1\" a:x=\"2\">\n  <item id='1'>a &amp; b</item>\n  <item id='2'><![CDATA[x < y]]></item>\n</root>\n";
         let tree = parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
         assert_eq!(tree.render(), raw);
@@ -572,10 +587,16 @@ mod tests {
                 .mask()
                 .contains(FactMask::XML_ATTR | FactMask::XML_NAMESPACE | FactMask::XML_CDATA)
         );
+        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
         assert!(
             tape.nodes()
                 .iter()
-                .any(|n| n.kind() == Some(NodeKind::Array))
+                .any(|n| n.kind() == Some(NodeKind::Attr))
+        );
+        assert!(
+            tape.nodes()
+                .iter()
+                .any(|n| n.kind() == Some(NodeKind::Text))
         );
         let (json, dropped) = convert_xml_to_json(&tree).unwrap();
         assert!(dropped.contains(FactMask::XML_ATTR | FactMask::XML_NAMESPACE));

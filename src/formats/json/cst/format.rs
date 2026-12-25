@@ -35,7 +35,7 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask),
             if tree
                 .node(nid)
                 .is_some_and(|n| matches!(n.syntax_kind(), SyntaxKind::OBJECT | SyntaxKind::ARRAY))
-                && let Some(&last_i) = DelimitedFlow::item_indices(tree, nid).last()
+                && let Some(last_i) = DelimitedFlow::last_item_index(tree, nid)
                 && let Some(item_nid) = tree.children_of(nid)[last_i].as_node()
                 && let Some(comma) = DelimitedFlow::item_comma_token(tree, item_nid)
             {

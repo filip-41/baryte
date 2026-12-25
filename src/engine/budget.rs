@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CachePadded, SpillIo};
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, VectorBatch,
+    BudgetAccount, BufferBacking, ColumnVector, LogicalType, VectorBatch,
 };
 
 use super::EngineError;
@@ -406,27 +406,16 @@ pub(crate) fn logical_type_row_width(ty: &LogicalType) -> usize {
                 16
             }
         }
-        LogicalType::Utf8 | LogicalType::Binary | LogicalType::Dict { .. } => 16,
+        LogicalType::Utf8
+        | LogicalType::Binary
+        | LogicalType::Dict { .. }
+        | LogicalType::Variant => 16,
     }
 }
 
-/// Estimates untracked heap bytes held by `col` (data array + optional validity bitmap).
+/// Estimates untracked heap bytes held by `col` (data array + planar state).
 pub(crate) fn estimate_col_bytes(col: &ColumnVector) -> usize {
-    let data_bytes = match &col.data {
-        ColumnData::FlatI32(v) => v.len().saturating_mul(4),
-        ColumnData::FlatI64(v) => v.len().saturating_mul(8),
-        ColumnData::FlatI128(v) => v.len().saturating_mul(16),
-        ColumnData::FlatF64(v) => v.len().saturating_mul(8),
-        ColumnData::FlatBool(v) => v.len(),
-        ColumnData::StringView(v) => v.len().saturating_mul(16),
-        ColumnData::Dictionary { keys, values } => keys
-            .len()
-            .saturating_mul(4)
-            .saturating_add(estimate_col_bytes(values)),
-        ColumnData::Constant { .. } => 0,
-    };
-    let valid_bytes = col.validity.as_ref().map_or(0, |bm| bm.len().div_ceil(8));
-    data_bytes.saturating_add(valid_bytes)
+    col.estimated_bytes()
 }
 
 /// Estimates heap bytes held by `batch` that are NOT already accounted for by a tracked
