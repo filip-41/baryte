@@ -124,7 +124,7 @@ impl VariantMeta {
     }
 
     /// Appends one row's metadata `meta` onto `self` (currently covering `self_rows`).
-    #[inline]
+    #[inline(never)]
     pub fn push_row_meta(&mut self, self_rows: usize, meta: &[u8]) {
         let m = if meta.is_empty() {
             &VARIANT_EMPTY_METADATA[..]

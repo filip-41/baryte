@@ -697,7 +697,6 @@ impl DynamicFilter {
     }
 
     /// Tests whether signed 64-bit integer `key` may match (zero false negatives).
-    #[inline(always)]
     #[must_use]
     pub fn may_match_i64(&self, key: i64) -> bool {
         macro_rules! one {
@@ -710,7 +709,6 @@ impl DynamicFilter {
     }
 
     /// Tests whether a byte/UTF-8 slice may match (zero false negatives).
-    #[inline(always)]
     #[must_use]
     pub fn may_match_bytes(&self, bytes: &[u8]) -> bool {
         match &self.repr {
@@ -952,15 +950,13 @@ impl DynamicFilter {
             return;
         }
         let (bm, seed) = (col.validity(), self.seed);
-        macro_rules! scan {
-            ($r:ident => $cond:expr) => {{
-                for_sel_rows!(sel_in, raw_len, |$r| {
-                    if bm.is_none_or(|v| v.is_valid($r)) && ($cond) {
-                        sel_out.push($r as u32);
-                    }
-                });
-            }};
-        }
+        let mut scan_dyn = |pred: &mut dyn FnMut(usize) -> bool| {
+            for_sel_rows!(sel_in, raw_len, |r| {
+                if bm.is_none_or(|v| v.is_valid(r)) && pred(r) {
+                    sel_out.push(r as u32);
+                }
+            });
+        };
         match (&col.logical_type, &col.data) {
             (
                 LogicalType::Int64 | LogicalType::Decimal { scale: 0, .. },
@@ -970,19 +966,21 @@ impl DynamicFilter {
                 LogicalType::Int32 | LogicalType::Date32 | LogicalType::Decimal { scale: 0, .. },
                 ColumnData::FlatI32(v),
             ) => self.eval_i64_values(v, bm, sel_in, raw_len, sel_out, i64::from),
-            (LogicalType::UInt64, ColumnData::FlatU64(v)) => scan!(r =>
+            (LogicalType::UInt64, ColumnData::FlatU64(v)) => scan_dyn(&mut |r| {
                 i64::try_from(v[r]).map_or_else(
                     |_| self.may_match_hash(hash_numeric_u64(v[r], seed)),
                     |x| self.may_match_i64(x),
                 )
-            ),
+            }),
             (LogicalType::Timestamp64 { unit, .. }, ColumnData::FlatI64(v)) => {
                 let u = *unit;
-                scan!(r => self.may_match_hash(hash_numeric_decimal128(
-                    timestamp_to_nanos(v[r], u),
-                    0,
-                    seed,
-                )));
+                scan_dyn(&mut |r| {
+                    self.may_match_hash(hash_numeric_decimal128(
+                        timestamp_to_nanos(v[r], u),
+                        0,
+                        seed,
+                    ))
+                });
             }
             (
                 LogicalType::Utf8 | LogicalType::Binary,
@@ -990,22 +988,22 @@ impl DynamicFilter {
             ) => {
                 let bufs = buffers.as_slice();
                 if matches!(self.repr, FilterRepr::ExactInList { .. }) {
-                    scan!(r => self.may_match_bytes(views[r].as_bytes(bufs)));
+                    scan_dyn(&mut |r| self.may_match_bytes(views[r].as_bytes(bufs)));
                 } else {
-                    scan!(r => self.may_match_hash(hash_string_view(views[r], bufs, seed)));
+                    scan_dyn(&mut |r| self.may_match_hash(hash_string_view(views[r], bufs, seed)));
                 }
             }
             (_, ColumnData::Dictionary { keys, values }) => {
                 let db = self.eval_dict_bitset(values);
-                scan!(r => {
+                scan_dyn(&mut |r| {
                     let c = keys.get(r);
                     (db[c >> 6] & (1u64 << (c & 63))) != 0
                 });
             }
             _ if matches!(self.repr, FilterRepr::ExactInList { .. }) => {
-                scan!(r => self.may_match_scalar(&col.slice_row_typed_scalar(r)));
+                scan_dyn(&mut |r| self.may_match_scalar(&col.slice_row_typed_scalar(r)));
             }
-            _ => scan!(r => self.may_match_hash(hash_col_row(col, r, seed))),
+            _ => scan_dyn(&mut |r| self.may_match_hash(hash_col_row(col, r, seed))),
         }
         if let Some(g) = gate
             && !self.is_exact()
@@ -1038,7 +1036,9 @@ fn scalars_semantically_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
         (ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
             super::hash::f64_to_sortable_u64(*x) == super::hash::f64_to_sortable_u64(*y)
         }
-        _ => super::predicate::cmp_scalar_exact(a, b)
+        _ => a
+            .as_view()
+            .cmp_exact(b.as_view())
             .map_or_else(|| a == b, |o| o == Ordering::Equal),
     }
 }

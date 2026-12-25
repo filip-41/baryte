@@ -708,36 +708,53 @@ pub mod variant_enc {
         write_offsets_and_slices(out, off_size, fields.iter().map(|&(_, v)| v));
     }
 
-    /// Encodes an owned [`ScalarValue`] into Parquet VARIANT v1 bytes.
-    pub fn encode_scalar(out: &mut Vec<u8>, val: &ScalarValue) {
-        match val {
-            ScalarValue::Null | ScalarValue::Absent => encode_null(out),
-            &ScalarValue::Bool(b) => encode_bool(out, b),
-            &ScalarValue::Int32(v) => encode_i32(out, v),
-            &ScalarValue::Int64(v) => encode_i64(out, v),
-            &ScalarValue::UInt64(v) => match i64::try_from(v) {
+    /// Encodes a borrowed [`crate::model::value_view::ValueView`] into Parquet VARIANT v1 bytes.
+    /// Returns `false` for `List`/`Struct` or overflowing `BigInt`/`Timestamp64` values.
+    #[inline(never)]
+    pub fn encode_value_view(
+        out: &mut Vec<u8>,
+        view: crate::model::value_view::ValueView<'_>,
+    ) -> bool {
+        use crate::model::value_view::ValueView;
+        match view {
+            ValueView::Null | ValueView::Absent => encode_null(out),
+            ValueView::Bool(b) => encode_bool(out, b),
+            ValueView::Int32(v) => encode_i32(out, v),
+            ValueView::Int64(v) => encode_i64(out, v),
+            ValueView::UInt64(v) => match i64::try_from(v) {
                 Ok(n) => encode_i64(out, n),
                 Err(_) => encode_decimal16(out, i128::from(v), 0),
             },
-            &ScalarValue::Int128(v) => encode_decimal16(out, v, 0),
-            &ScalarValue::Decimal128 {
+            ValueView::Int128(v) => encode_decimal16(out, v.get(), 0),
+            ValueView::Decimal128 {
                 value,
                 precision,
                 scale,
-            } => encode_decimal(out, value, precision, scale),
-            &ScalarValue::Date32(d) => encode_date32(out, d),
-            &ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
+            } => encode_decimal(out, value.get(), precision, scale),
+            ValueView::Date32(d) => encode_date32(out, d),
+            ValueView::Timestamp64 { ticks, unit, tz_id } => {
                 if !encode_timestamp64(out, ticks, tz_id, unit) {
-                    encode_null(out);
+                    return false;
                 }
             }
-            &ScalarValue::Float64(f) => encode_f64(out, f),
-            ScalarValue::Utf8(s) => encode_str(out, s.as_bytes()),
-            ScalarValue::Binary(b) => encode_binary(out, b),
-            ScalarValue::Variant(b) => match decode_variant_framed(b) {
+            ValueView::Float64(f) => encode_f64(out, f),
+            ValueView::Utf8(b) => encode_str(out, b),
+            ValueView::Binary(b) => encode_binary(out, b),
+            ValueView::Variant(b) => match decode_variant_framed(b) {
                 Some((_, raw)) if !raw.is_empty() => out.extend_from_slice(raw),
                 _ => encode_null(out),
             },
+            ValueView::BigInt { .. } | ValueView::List(_) | ValueView::Struct(_) => return false,
+        }
+        true
+    }
+
+    /// Encodes an owned [`ScalarValue`] into Parquet VARIANT v1 bytes.
+    pub fn encode_scalar(out: &mut Vec<u8>, val: &ScalarValue) {
+        if encode_value_view(out, val.as_view()) {
+            return;
+        }
+        match val {
             ScalarValue::List(items) => {
                 let encoded: Vec<Vec<u8>> = items
                     .iter()
@@ -750,7 +767,7 @@ pub mod variant_enc {
                 let refs: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
                 encode_array(out, &refs);
             }
-            ScalarValue::Struct(_) => encode_null(out),
+            _ => encode_null(out),
         }
     }
 }

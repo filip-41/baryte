@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, EvalDialect, SortKey};
+use crate::model::columnar::decoded::{eval_ord_cmp_pair, push_where};
 use crate::model::columnar::hash::f64_to_sortable_u64;
 use crate::model::columnar::{
     CmpOp, ColumnData, ColumnVector, LogicalType, ScalarValue, ValidityBitmap, VariantRef,
@@ -12,12 +13,12 @@ use crate::model::columnar::{
 };
 
 use super::super::EngineError;
-use super::super::sort::cmp_scalars;
+use super::super::sort::{cmp_scalars, cmp_value_views};
 use super::super::stdlib::mark_null;
 use super::{
     ErrorMask, ErrorPolicy, EvalErrorCode, NumKind, RowKind, base_logical_type,
     col_row_as_variant_ref, col_row_kind, combine_binary_validity, num_kind, promote_num,
-    row_bytes, to_num_vec,
+    row_bytes,
 };
 
 #[inline(always)]
@@ -53,79 +54,10 @@ fn bool_col<'src>(out: Vec<u8>, val_bm: Option<ValidityBitmap>) -> ColumnVector<
     ColumnVector::with_validity(LogicalType::Bool, ColumnData::FlatBool(out), val_bm)
 }
 
-#[inline(always)]
-fn compact_sel(
-    sel_in: Option<&[u32]>,
-    raw_len: usize,
-    sel_out: &mut Vec<u32>,
-    mut pred: impl FnMut(usize) -> bool,
-) {
-    let max_out = sel_in.map_or(raw_len, <[u32]>::len);
-    if max_out == 0 {
-        return;
-    }
-    sel_out.reserve(max_out);
-    let dst = sel_out.as_mut_ptr();
-    let mut n = 0usize;
-    match sel_in {
-        None => {
-            let full_blocks = raw_len / 64;
-            for blk in 0..full_blocks {
-                let row_base = blk * 64;
-                let mut mask = [0u8; 64];
-                for (j, m) in mask.iter_mut().enumerate() {
-                    *m = u8::from(pred(row_base + j));
-                }
-                for (j, &m) in mask.iter().enumerate() {
-                    // SAFETY: `n < raw_len == max_out <= sel_out.capacity()`.
-                    unsafe {
-                        dst.add(n).write((row_base + j) as u32);
-                    }
-                    n += usize::from(m);
-                }
-            }
-            for r in full_blocks * 64..raw_len {
-                let keep = pred(r);
-                // SAFETY: `n <= r < raw_len == max_out <= sel_out.capacity()`.
-                unsafe {
-                    dst.add(n).write(r as u32);
-                }
-                n += usize::from(keep);
-            }
-        }
-        Some(sel) => {
-            for &r in sel {
-                let keep = pred(r as usize);
-                // SAFETY: `n < sel.len() == max_out <= sel_out.capacity()`.
-                unsafe {
-                    dst.add(n).write(r);
-                }
-                n += usize::from(keep);
-            }
-        }
-    }
-    // SAFETY: Every element in `0..n` was written above and `n <= max_out <= sel_out.capacity()`.
-    unsafe {
-        sel_out.set_len(n);
-    }
-}
-
-#[inline(always)]
-fn compact_ord_pair<T: Copy + PartialOrd>(
-    a: &[T],
-    b: &[T],
-    cmp: CmpOp,
-    sel_in: Option<&[u32]>,
-    raw_len: usize,
-    sel_out: &mut Vec<u32>,
-) {
-    match cmp {
-        CmpOp::Eq => compact_sel(sel_in, raw_len, sel_out, |i| a[i] == b[i]),
-        CmpOp::Ne => compact_sel(sel_in, raw_len, sel_out, |i| a[i] != b[i]),
-        CmpOp::Lt => compact_sel(sel_in, raw_len, sel_out, |i| a[i] < b[i]),
-        CmpOp::Le => compact_sel(sel_in, raw_len, sel_out, |i| a[i] <= b[i]),
-        CmpOp::Gt => compact_sel(sel_in, raw_len, sel_out, |i| a[i] > b[i]),
-        CmpOp::Ge => compact_sel(sel_in, raw_len, sel_out, |i| a[i] >= b[i]),
+#[inline(never)]
+fn cmp_ord_slices<T: Copy + Ord>(a: &[T], b: &[T], cmp: CmpOp, out: &mut [u8]) {
+    for (dst, (&x, &y)) in out.iter_mut().zip(a.iter().zip(b)) {
+        *dst = u8::from(cmp.matches(x.cmp(&y)));
     }
 }
 
@@ -149,29 +81,29 @@ pub(super) fn try_fast_col_col_cmp(
 
     match (&lc.data, &rc.data) {
         (ColumnData::FlatI64(a), ColumnData::FlatI64(b)) => {
-            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            eval_ord_cmp_pair(a, b, cmp, sel_in, raw_len, sel_out);
             true
         }
         (ColumnData::FlatU64(a), ColumnData::FlatU64(b)) => {
-            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            eval_ord_cmp_pair(a, b, cmp, sel_in, raw_len, sel_out);
             true
         }
         (ColumnData::FlatI32(a), ColumnData::FlatI32(b)) => {
-            compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+            eval_ord_cmp_pair(a, b, cmp, sel_in, raw_len, sel_out);
             true
         }
         (ColumnData::FlatF64(a), ColumnData::FlatF64(b)) => {
             if dialect == EvalDialect::Jq2vl {
-                compact_sel(sel_in, raw_len, sel_out, |i| {
+                push_where(sel_in, raw_len, sel_out, |i| {
                     eval_f64_cmp(a[i], b[i], cmp, dialect)
                 });
             } else {
-                compact_ord_pair(a, b, cmp, sel_in, raw_len, sel_out);
+                eval_ord_cmp_pair(a, b, cmp, sel_in, raw_len, sel_out);
             }
             true
         }
         (ColumnData::FlatBool(a), ColumnData::FlatBool(b)) => {
-            compact_sel(sel_in, raw_len, sel_out, |i| {
+            push_where(sel_in, raw_len, sel_out, |i| {
                 cmp.matches((a[i] != 0).cmp(&(b[i] != 0)))
             });
             true
@@ -186,7 +118,7 @@ pub(super) fn try_fast_col_col_cmp(
                 buffers: bb,
             },
         ) => {
-            compact_sel(sel_in, raw_len, sel_out, |i| {
+            push_where(sel_in, raw_len, sel_out, |i| {
                 cmp_sv(&a[i], &b[i], ba, bb, cmp)
             });
             true
@@ -204,6 +136,7 @@ struct CmpCtx<'a, 'b> {
 }
 
 impl CmpCtx<'_, '_> {
+    #[inline(never)]
     fn eval_non_valid(
         &mut self,
         slot: &mut u8,
@@ -236,6 +169,7 @@ impl CmpCtx<'_, '_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn eval_variant<'src>(
         &mut self,
         l: &ColumnVector<'src>,
@@ -345,6 +279,7 @@ pub(super) fn eval_cmp_vectors<'src>(
     };
     let mut out = vec![0u8; len];
 
+    let (ld, rd) = (l.decode(), r.decode());
     macro_rules! fill {
         (|$i:ident| $e:expr) => {
             for $i in 0..len {
@@ -352,25 +287,16 @@ pub(super) fn eval_cmp_vectors<'src>(
             }
         };
     }
-    macro_rules! cmp_int {
-        ($ty:ty) => {{
-            let (a, b) = (to_num_vec!(l, len, $ty, 0), to_num_vec!(r, len, $ty, 0));
-            fill!(|i| cmp.matches(a[i].cmp(&b[i])));
-        }};
-    }
 
     if let Some((lk, rk)) = num_pair {
         if (lk == NumKind::F64) != (rk == NumKind::F64) {
             let flip = lk == NumKind::F64;
-            let (int_col, flt_col) = if flip { (r, l) } else { (l, r) };
-            let sc = match base_logical_type(&int_col.logical_type) {
+            let (int_dec, flt_dec) = if flip { (rd, ld) } else { (ld, rd) };
+            let sc = match int_dec.logical_type {
                 LogicalType::Decimal { scale, .. } => *scale,
                 _ => 0,
             };
-            let (iv, fv) = (
-                to_num_vec!(int_col, len, i128, 0),
-                to_num_vec!(flt_col, len, f64, 0.0),
-            );
+            let (iv, fv) = (int_dec.as_i128_cow(len), flt_dec.as_f64_cow(len));
             fill!(|i| match cmp_decimal_vs_f64(iv[i], sc, fv[i]) {
                 Some(o) => cmp.matches(if flip { o.reverse() } else { o }),
                 None if dialect == EvalDialect::Jq2vl => match cmp {
@@ -387,25 +313,33 @@ pub(super) fn eval_cmp_vectors<'src>(
         } else {
             match promote_num(lk, rk) {
                 NumKind::F64 => {
-                    let (a, b) = (to_num_vec!(l, len, f64, 0.0), to_num_vec!(r, len, f64, 0.0));
+                    let (a, b) = (ld.as_f64_cow(len), rd.as_f64_cow(len));
                     fill!(|i| eval_f64_cmp(a[i], b[i], cmp, dialect));
                 }
-                NumKind::I64 => cmp_int!(i64),
-                NumKind::U64 => cmp_int!(u64),
-                NumKind::I32 => cmp_int!(i32),
-                NumKind::I128 => cmp_int!(i128),
+                NumKind::I64 => {
+                    cmp_ord_slices(&ld.as_i64_cow(len), &rd.as_i64_cow(len), cmp, &mut out)
+                }
+                NumKind::U64 => {
+                    cmp_ord_slices(&ld.as_u64_cow(len), &rd.as_u64_cow(len), cmp, &mut out)
+                }
+                NumKind::I32 => {
+                    cmp_ord_slices(&ld.as_i32_cow(len), &rd.as_i32_cow(len), cmp, &mut out)
+                }
+                NumKind::I128 => {
+                    cmp_ord_slices(&ld.as_i128_cow(len), &rd.as_i128_cow(len), cmp, &mut out)
+                }
             }
         }
     } else if matches!((lt, rt), (LogicalType::Date32, LogicalType::Date32)) {
-        cmp_int!(i32);
+        cmp_ord_slices(&ld.as_i32_cow(len), &rd.as_i32_cow(len), cmp, &mut out);
     } else if let (
         LogicalType::Timestamp64 { unit: ua, .. },
         LogicalType::Timestamp64 { unit: ub, .. },
     ) = (lt, rt)
     {
-        let (a, b) = (to_num_vec!(l, len, i64, 0), to_num_vec!(r, len, i64, 0));
+        let (a, b) = (ld.as_i64_cow(len), rd.as_i64_cow(len));
         if ua == ub {
-            fill!(|i| cmp.matches(a[i].cmp(&b[i])));
+            cmp_ord_slices(&a, &b, cmp, &mut out);
         } else {
             fill!(
                 |i| cmp.matches(timestamp_to_nanos(a[i], *ua).cmp(&timestamp_to_nanos(b[i], *ub)))
@@ -446,9 +380,13 @@ pub(super) fn eval_cmp_vectors<'src>(
                         mark_null(&mut ctx.val_bm, len, i);
                         continue;
                     }
-                    let (la, rb) = (l.slice_row_typed_scalar(i), r.slice_row_typed_scalar(i));
-                    *slot =
-                        u8::from(cmp.matches(cmp_scalars(&la, &rb, &key, CmpMode::JqTotalOrder)));
+                    let ord = if let (Some(lv), Some(rv)) = (ld.row_view(i), rd.row_view(i)) {
+                        cmp_value_views(lv, rv, &key, CmpMode::JqTotalOrder)
+                    } else {
+                        let (la, rb) = (l.slice_row_typed_scalar(i), r.slice_row_typed_scalar(i));
+                        cmp_scalars(&la, &rb, &key, CmpMode::JqTotalOrder)
+                    };
+                    *slot = u8::from(cmp.matches(ord));
                 }
                 return Ok(bool_col(out, ctx.val_bm));
             }

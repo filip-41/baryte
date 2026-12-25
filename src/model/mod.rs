@@ -9,6 +9,8 @@ pub mod facts;
 pub mod format;
 #[cfg(feature = "__columnar")]
 pub mod stream;
+#[cfg(feature = "__columnar")]
+pub mod value_view;
 pub mod write;
 
 macro_rules! ref_getters {

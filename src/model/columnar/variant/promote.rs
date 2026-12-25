@@ -64,56 +64,30 @@ fn append_col_row_bytes(col: &ColumnVector<'_>, row: usize, out: &mut Vec<u8>) {
         variant_enc::encode_null(out);
         return;
     }
-    if let LogicalType::Decimal { precision, scale } = col.logical_type {
-        let dec = match &col.data {
-            ColumnData::FlatI32(v) => Some(i128::from(v[row])),
-            ColumnData::FlatI64(v) => Some(i128::from(v[row])),
-            ColumnData::FlatI128(v) => Some(v[row]),
-            _ => None,
-        };
-        if let Some(d) = dec {
-            variant_enc::encode_decimal(out, d, precision, scale);
-            return;
-        }
-    }
-    match &col.data {
-        ColumnData::FlatBool(v) => variant_enc::encode_bool(out, v[row] != 0),
-        ColumnData::FlatI32(v) => match col.logical_type {
-            LogicalType::Date32 => variant_enc::encode_date32(out, v[row]),
-            _ => variant_enc::encode_i32(out, v[row]),
-        },
-        ColumnData::FlatI64(v) => match col.logical_type {
-            LogicalType::Timestamp64 { unit, tz_id } => {
-                if !variant_enc::encode_timestamp64(out, v[row], tz_id, unit) {
-                    variant_enc::encode_null(out);
-                }
-            }
-            _ => variant_enc::encode_i64(out, v[row]),
-        },
-        ColumnData::FlatU64(v) => match i64::try_from(v[row]) {
-            Ok(n) => variant_enc::encode_i64(out, n),
-            Err(_) => variant_enc::encode_decimal16(out, i128::from(v[row]), 0),
-        },
-        ColumnData::FlatI128(v) => variant_enc::encode_decimal16(out, v[row], 0),
-        ColumnData::FlatF64(v) => variant_enc::encode_f64(out, v[row]),
-        ColumnData::StringView { views, buffers } => {
-            let bytes = views[row].as_bytes(buffers.as_slice());
-            if matches!(col.logical_type, LogicalType::Binary) {
-                variant_enc::encode_binary(out, bytes);
-            } else {
-                variant_enc::encode_str(out, bytes);
-            }
-        }
-        ColumnData::Dictionary { keys, values } => append_col_row_bytes(values, keys.get(row), out),
-        ColumnData::Constant { value, .. } => variant_enc::encode_scalar(out, value),
-        ColumnData::Variant(v) => match v.raw_value(row) {
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    if let super::super::PhysData::Variant(v) = dec.data {
+        match v.raw_value(idx) {
             [] => variant_enc::encode_null(out),
             raw => out.extend_from_slice(raw),
-        },
-        ColumnData::List { .. } | ColumnData::Struct { .. } => {
-            variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
         }
+        return;
     }
+    if let Some(view) = dec.row_view(row) {
+        if !variant_enc::encode_value_view(out, view) {
+            if matches!(
+                view,
+                crate::model::value_view::ValueView::List(_)
+                    | crate::model::value_view::ValueView::Struct(_)
+            ) {
+                variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
+            } else {
+                variant_enc::encode_null(out);
+            }
+        }
+        return;
+    }
+    variant_enc::encode_scalar(out, &col.slice_row_typed_scalar(row));
 }
 
 fn encode_variant_raw_into(enc: &mut VariantSubtreeEncoder, meta: &[u8], raw: &[u8], depth: usize) {

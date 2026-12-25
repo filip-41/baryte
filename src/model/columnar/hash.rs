@@ -434,56 +434,91 @@ mod columnar {
         }
     }
 
-    /// Seeded 64-bit hash of a [`ScalarValue`] in the unified cross-type hash space.
+    /// Seeded 64-bit hash of a [`crate::model::value_view::ValueView`] in the unified
+    /// Mersenne `P = 2^61 - 1` cross-type hash space.
     #[inline]
     #[must_use]
-    pub fn hash_scalar(val: &ScalarValue, seed: u64) -> u64 {
-        hash_scalar_depth(val, seed, 0)
+    pub fn hash_value_view(val: crate::model::value_view::ValueView<'_>, seed: u64) -> u64 {
+        hash_value_view_depth(val, seed, 0)
     }
 
-    fn hash_scalar_depth(val: &ScalarValue, seed: u64, depth: usize) -> u64 {
+    fn hash_value_view_depth(
+        val: crate::model::value_view::ValueView<'_>,
+        seed: u64,
+        depth: usize,
+    ) -> u64 {
+        use crate::model::value_view::ValueView;
         if depth >= MAX_VARIANT_DEPTH {
             return hash_null_key(seed);
         }
         match val {
-            ScalarValue::Null | ScalarValue::Absent => hash_null_key(seed),
-            ScalarValue::Bool(b) => hash_bool(*b, seed),
-            ScalarValue::Int32(v) | ScalarValue::Date32(v) => hash_numeric_i64(i64::from(*v), seed),
-            ScalarValue::Int64(v) => hash_numeric_i64(*v, seed),
-            ScalarValue::UInt64(v) => hash_numeric_u64(*v, seed),
-            ScalarValue::Timestamp64 { ticks, unit, .. } => {
-                hash_numeric_decimal128(timestamp_to_nanos(*ticks, *unit), 0, seed)
+            ValueView::Null | ValueView::Absent => hash_null_key(seed),
+            ValueView::Bool(b) => hash_bool(b, seed),
+            ValueView::Int32(v) | ValueView::Date32(v) => hash_numeric_i64(i64::from(v), seed),
+            ValueView::Int64(v) => hash_numeric_i64(v, seed),
+            ValueView::UInt64(v) => hash_numeric_u64(v, seed),
+            ValueView::Timestamp64 { ticks, unit, .. } => {
+                hash_numeric_decimal128(timestamp_to_nanos(ticks, unit), 0, seed)
             }
-            ScalarValue::Int128(v) => hash_numeric_decimal128(*v, 0, seed),
-            ScalarValue::Decimal128 { value, scale, .. } => {
-                hash_numeric_decimal128(*value, *scale, seed)
+            ValueView::Int128(v) => hash_numeric_decimal128(v.get(), 0, seed),
+            ValueView::Decimal128 { value, scale, .. } => {
+                hash_numeric_decimal128(value.get(), scale, seed)
             }
-            ScalarValue::Float64(v) => hash_numeric_f64(*v, seed),
-            ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
-            ScalarValue::Binary(b) => hash_bytes(b.as_slice(), seed),
-            ScalarValue::Variant(b) => decode_variant_framed(b)
+            ValueView::BigInt { neg, limbs } => {
+                let mut acc = 0u64;
+                let mut pow2_64 = 1u64;
+                for &w in limbs {
+                    let r = mersenne_residue_u64(w);
+                    let term = super::mul_mod_p(r, pow2_64);
+                    acc += term;
+                    if acc >= super::MERSENNE_P {
+                        acc -= super::MERSENNE_P;
+                    }
+                    pow2_64 = super::mul_mod_p(pow2_64, 8);
+                }
+                let res = if neg && acc != 0 {
+                    super::MERSENNE_P - acc
+                } else {
+                    acc
+                };
+                wymix(res ^ WY_K0, seed ^ HASH_TAG_NUM)
+            }
+            ValueView::Float64(v) => hash_numeric_f64(v, seed),
+            ValueView::Utf8(s) | ValueView::Binary(s) => hash_bytes(s, seed),
+            ValueView::Variant(b) => decode_variant_framed(b)
                 .and_then(|(meta, raw)| VariantRef::decode(meta, raw))
-                .map_or_else(|| hash_bytes(b.as_slice(), seed), |v| v.hash(seed)),
-            ScalarValue::List(items) => {
+                .map_or_else(|| hash_bytes(b, seed), |v| v.hash(seed)),
+            ValueView::List(items) => {
                 let mut acc = hash_array_init(items.len(), seed);
                 for (i, it) in items.iter().enumerate() {
-                    acc = hash_array_step(acc, i, hash_scalar_depth(it, seed, depth + 1));
+                    acc = hash_array_step(
+                        acc,
+                        i,
+                        hash_value_view_depth(it.as_view(), seed, depth + 1),
+                    );
                 }
                 acc
             }
-            ScalarValue::Struct(fields) => {
+            ValueView::Struct(fields) => {
                 let mut acc = hash_object_init(fields.len(), seed);
                 for (name, val) in fields {
                     acc = hash_object_step(
                         acc,
                         name.as_bytes(),
-                        hash_scalar_depth(val, seed, depth + 1),
+                        hash_value_view_depth(val.as_view(), seed, depth + 1),
                         seed,
                     );
                 }
                 acc
             }
         }
+    }
+
+    /// Seeded 64-bit hash of a [`ScalarValue`] in the unified cross-type hash space.
+    #[inline]
+    #[must_use]
+    pub fn hash_scalar(val: &ScalarValue, seed: u64) -> u64 {
+        hash_value_view_depth(val.as_view(), seed, 0)
     }
 
     /// Seeded 64-bit hash of one row inside a [`ColumnVector`] in the unified cross-type hash
@@ -528,7 +563,9 @@ mod columnar {
                 hash_col_row_depth(values, keys.get(row), seed, depth)
             }
             ColumnData::Variant(d) => d.hash_valid_row(row, seed),
-            ColumnData::Constant { value, .. } => hash_scalar_depth(value, seed, depth),
+            ColumnData::Constant { value, .. } => {
+                hash_value_view_depth(value.as_view(), seed, depth)
+            }
             ColumnData::List { offsets, values } => {
                 let (s, e) = (offsets[row] as usize, offsets[row + 1] as usize);
                 let mut acc = hash_array_init(e - s, seed);

@@ -4,18 +4,17 @@
 use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as B64_STD;
-
 use crate::engine::eval_ops::decimal_to_f64;
 use crate::host::CancelToken;
-use crate::model::columnar::{TimeUnit, VariantRef, decode_variant_framed};
+use crate::model::columnar::{VariantRef, decode_variant_framed};
+use crate::model::value_view::ValueView;
 use crate::model::write::{
-    AsciiSink, write_date32_bytes, write_f64_json_bytes, write_i64_bytes,
+    AsciiSink, encode_base64_std, write_date32_bytes, write_f64_json_bytes, write_i64_bytes,
     write_json_escaped_str_sink, write_u64_bytes,
 };
 use crate::model::{NodeKind as NK, node_flags};
 
+use super::super::handle_as_view;
 use super::super::store::{MAX_JSON_DEPTH, TapeView, VmStore, tape_next_sibling};
 use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTag as VT};
 use super::{arena_kind, check_work};
@@ -121,51 +120,45 @@ pub(crate) fn format_json_short(h: VH, store: &VmStore<'_>) -> String {
 }
 
 #[inline]
+fn write_b64_json_str(b: &[u8], out: &mut impl JsonOut) {
+    let mut enc = String::with_capacity(b.len().div_ceil(3) * 4);
+    encode_base64_std(b, &mut enc);
+    write_json_str_out(enc.as_bytes(), out);
+}
+
+#[inline]
 fn write_scalar_handle_out(
     h: VH,
     store: &VmStore<'_>,
     out: &mut impl JsonOut,
 ) -> Result<(), String> {
-    match h.tag() {
-        VT::Null | VT::Absent => out.push_str("null"),
-        VT::Bool => out.push_str(if h.as_bool().unwrap_or(false) {
-            "true"
-        } else {
-            "false"
-        }),
-        VT::Int => write_i64_bytes(h.as_i64().unwrap_or(0), out),
-        VT::UInt => write_u64_bytes(h.as_u64().unwrap_or(0), out),
-        VT::Float => write_f64_json_bytes(h.as_f64().unwrap_or(0.0), out),
-        VT::Decimal64 => {
-            let (v, _, s) = h.as_decimal64().unwrap_or((0, 18, 0));
-            write_f64_json_bytes(decimal_to_f64(i128::from(v), s), out);
-        }
-        VT::StrInline | VT::StrSpan => write_json_str_out(store.str_bytes(&h), out),
-        VT::BytesInline | VT::BytesSpan => {
-            write_json_str_out(B64_STD.encode(store.str_bytes(&h)).as_bytes(), out)
-        }
-        VT::ArenaBigInt => match arena_kind(h, store) {
+    if h.tag() == VT::ArenaBigInt {
+        match arena_kind(h, store) {
             Some(ASK::BigInt(bi)) => {
                 out.push_str(&bi.try_to_decimal_string().map_err(String::from)?)
             }
             _ => out.push_ascii(b'0'),
-        },
-        VT::ArenaDecimal128 => match arena_kind(h, store) {
-            Some(&ASK::Decimal128 { value, scale, .. }) => {
-                write_f64_json_bytes(decimal_to_f64(value, scale), out)
-            }
-            _ => out.push_ascii(b'0'),
-        },
-        VT::Date32 => {
+        }
+        return Ok(());
+    }
+    match handle_as_view(&h, store) {
+        Some(ValueView::Null | ValueView::Absent) | None => out.push_str("null"),
+        Some(ValueView::Bool(b)) => out.push_str(if b { "true" } else { "false" }),
+        Some(ValueView::Int64(v)) => write_i64_bytes(v, out),
+        Some(ValueView::UInt64(v)) => write_u64_bytes(v, out),
+        Some(ValueView::Float64(f)) => write_f64_json_bytes(f, out),
+        Some(ValueView::Decimal128 { value, scale, .. }) => {
+            write_f64_json_bytes(decimal_to_f64(value.get(), scale), out)
+        }
+        Some(ValueView::Utf8(b)) => write_json_str_out(b, out),
+        Some(ValueView::Binary(b)) => write_b64_json_str(b, out),
+        Some(ValueView::Date32(d)) => {
             out.push_ascii(b'"');
-            write_date32_bytes(h.as_date32().unwrap_or(0), out);
+            write_date32_bytes(d, out);
             out.push_ascii(b'"');
         }
-        VT::Timestamp64 => {
-            let (t, _, _) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-            write_i64_bytes(t, out);
-        }
-        _ => out.push_str("null"),
+        Some(ValueView::Timestamp64 { ticks, .. }) => write_i64_bytes(ticks, out),
+        Some(_) => out.push_str("null"),
     }
     Ok(())
 }
@@ -516,7 +509,7 @@ fn write_node_iter(
                             out.push_str("null");
                         }
                     }
-                    UnpackedNode::Bytes(b) => write_json_str_out(B64_STD.encode(b).as_bytes(), out),
+                    UnpackedNode::Bytes(b) => write_b64_json_str(b, out),
                     UnpackedNode::Str(k) => write_json_str_out(k.as_bytes(store, &mut tmp), out),
                     UnpackedNode::Decimal16(v, s) => {
                         write_f64_json_bytes(decimal_to_f64(v, s), out)

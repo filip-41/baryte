@@ -6,9 +6,10 @@ use core::cmp::Ordering;
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash::{f64_to_minmax_u64, f64_to_sortable_u64, hash_col_row, mix64};
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, VectorBatch,
-    cmp_decimal_vs_f64, cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
+    ColumnVector, LogicalType, PhysData, ScalarValue, VariantRef, VectorBatch, cmp_decimal_vs_f64,
+    cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
 };
+use crate::model::value_view::ValueView;
 
 /// Computes a 64-bit combined hash across `cols` at physical row `row` of `batch`.
 #[inline]
@@ -147,20 +148,11 @@ pub(crate) fn f64_max(a: f64, b: f64) -> f64 {
 }
 
 #[inline(always)]
-fn unwrap_dict<'a>(mut col: &'a ColumnVector<'a>, mut row: usize) -> (&'a ColumnVector<'a>, usize) {
-    while let ColumnData::Dictionary { keys, values } = &col.data {
-        row = keys.get(row);
-        col = values;
-    }
-    (col, row)
-}
-
-#[inline(always)]
 fn i128_variant_num(x: i128) -> VariantNum {
     i64::try_from(x).map_or(VariantNum::Float(x as f64), VariantNum::Int)
 }
 
-#[inline]
+#[inline(never)]
 pub(crate) fn decode_variant_num(v: VariantRef<'_>) -> Option<VariantNum> {
     match v {
         VariantRef::Int8(x) => Some(VariantNum::Int(i64::from(x))),
@@ -187,27 +179,28 @@ pub(crate) fn decode_variant_num(v: VariantRef<'_>) -> Option<VariantNum> {
 }
 
 /// Extracts a numeric [`VariantNum`] from physical row `row` of `col`.
-#[inline]
+#[inline(never)]
 #[must_use]
 pub(crate) fn extract_variant_num(col: &ColumnVector<'_>, row: usize) -> Option<VariantNum> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::Variant(vc) => vc.value_ref(row).and_then(decode_variant_num),
-        ColumnData::Constant { value, .. } => match value {
-            ScalarValue::Variant(framed) => decode_variant_framed(framed)
-                .and_then(|(m, raw)| VariantRef::decode(m, raw))
-                .and_then(decode_variant_num),
-            ScalarValue::Int32(v) => Some(VariantNum::Int(i64::from(*v))),
-            ScalarValue::Int64(v) => Some(VariantNum::Int(*v)),
-            ScalarValue::UInt64(v) => Some(i128_variant_num(i128::from(*v))),
-            ScalarValue::Int128(v)
-            | ScalarValue::Decimal128 {
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::Variant(vc) => vc.value_ref(idx).and_then(decode_variant_num),
+        PhysData::Constant(ScalarValue::Variant(framed)) => decode_variant_framed(framed)
+            .and_then(|(m, raw)| VariantRef::decode(m, raw))
+            .and_then(decode_variant_num),
+        PhysData::Constant(s) => match s.as_view() {
+            ValueView::Int32(v) => Some(VariantNum::Int(i64::from(v))),
+            ValueView::Int64(v) => Some(VariantNum::Int(v)),
+            ValueView::UInt64(v) => Some(i128_variant_num(i128::from(v))),
+            ValueView::Int128(v)
+            | ValueView::Decimal128 {
                 value: v, scale: 0, ..
-            } => Some(i128_variant_num(*v)),
-            ScalarValue::Decimal128 { value, scale, .. } => {
-                Some(VariantNum::Float(decimal_to_f64(*value, *scale)))
+            } => Some(i128_variant_num(v.get())),
+            ValueView::Decimal128 { value, scale, .. } => {
+                Some(VariantNum::Float(decimal_to_f64(value.get(), scale)))
             }
-            ScalarValue::Float64(v) => Some(VariantNum::Float(*v)),
+            ValueView::Float64(v) => Some(VariantNum::Float(v)),
             _ => None,
         },
         _ => None,
@@ -218,15 +211,16 @@ pub(crate) fn extract_variant_num(col: &ColumnVector<'_>, row: usize) -> Option<
 #[inline]
 #[must_use]
 pub(crate) fn extract_col_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::FlatI64(v) => Some(v[row]),
-        ColumnData::FlatI32(v) => Some(i64::from(v[row])),
-        ColumnData::FlatI128(v) => i64::try_from(v[row]).ok(),
-        ColumnData::Constant { value, .. } => match *value {
-            ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => Some(v),
-            ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i64::from(v)),
-            ScalarValue::Decimal128 { value: v, .. } => i64::try_from(v).ok(),
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::I64(v) => Some(v[idx]),
+        PhysData::I32(v) => Some(i64::from(v[idx])),
+        PhysData::I128(v) => i64::try_from(v[idx]).ok(),
+        PhysData::Constant(s) => match s.as_view() {
+            ValueView::Int64(v) | ValueView::Timestamp64 { ticks: v, .. } => Some(v),
+            ValueView::Int32(v) | ValueView::Date32(v) => Some(i64::from(v)),
+            ValueView::Decimal128 { value: v, .. } => i64::try_from(v.get()).ok(),
             _ => None,
         },
         _ => None,
@@ -237,19 +231,18 @@ pub(crate) fn extract_col_i64(col: &ColumnVector<'_>, row: usize) -> Option<i64>
 #[inline]
 #[must_use]
 pub(crate) fn extract_col_i128(col: &ColumnVector<'_>, row: usize) -> Option<i128> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::FlatI32(v) => Some(i128::from(v[row])),
-        ColumnData::FlatI64(v) => Some(i128::from(v[row])),
-        ColumnData::FlatU64(v) => Some(i128::from(v[row])),
-        ColumnData::FlatI128(v) => Some(v[row]),
-        ColumnData::Constant { value, .. } => match *value {
-            ScalarValue::Int32(x) | ScalarValue::Date32(x) => Some(i128::from(x)),
-            ScalarValue::Int64(x) | ScalarValue::Timestamp64 { ticks: x, .. } => {
-                Some(i128::from(x))
-            }
-            ScalarValue::UInt64(x) => Some(i128::from(x)),
-            ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => Some(x),
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::I32(v) => Some(i128::from(v[idx])),
+        PhysData::I64(v) => Some(i128::from(v[idx])),
+        PhysData::U64(v) => Some(i128::from(v[idx])),
+        PhysData::I128(v) => Some(v[idx]),
+        PhysData::Constant(s) => match s.as_view() {
+            ValueView::Int32(x) | ValueView::Date32(x) => Some(i128::from(x)),
+            ValueView::Int64(x) | ValueView::Timestamp64 { ticks: x, .. } => Some(i128::from(x)),
+            ValueView::UInt64(x) => Some(i128::from(x)),
+            ValueView::Int128(x) | ValueView::Decimal128 { value: x, .. } => Some(x.get()),
             _ => None,
         },
         _ => None,
@@ -260,12 +253,13 @@ pub(crate) fn extract_col_i128(col: &ColumnVector<'_>, row: usize) -> Option<i12
 #[inline]
 #[must_use]
 pub(crate) fn extract_col_f64(col: &ColumnVector<'_>, row: usize) -> Option<f64> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::FlatF64(v) => Some(v[row]),
-        ColumnData::FlatI64(v) => Some(v[row] as f64),
-        ColumnData::FlatU64(v) => Some(v[row] as f64),
-        ColumnData::FlatI32(v) => Some(f64::from(v[row])),
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::F64(v) => Some(v[idx]),
+        PhysData::I64(v) => Some(v[idx] as f64),
+        PhysData::U64(v) => Some(v[idx] as f64),
+        PhysData::I32(v) => Some(f64::from(v[idx])),
         _ => extract_variant_num(col, row).map(|n| match n {
             VariantNum::Int(i) => i as f64,
             VariantNum::Float(f) => f,
@@ -277,13 +271,11 @@ pub(crate) fn extract_col_f64(col: &ColumnVector<'_>, row: usize) -> Option<f64>
 #[inline]
 #[must_use]
 pub(crate) fn extract_col_bool(col: &ColumnVector<'_>, row: usize) -> Option<bool> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::FlatBool(v) => Some(v[row] != 0),
-        ColumnData::Constant {
-            value: ScalarValue::Bool(b),
-            ..
-        } => Some(*b),
+    let dec = col.decode();
+    let idx = dec.encoding.map_row(row);
+    match dec.data {
+        PhysData::Bool(v) => Some(v[idx] != 0),
+        PhysData::Constant(ScalarValue::Bool(b)) => Some(*b),
         _ => None,
     }
 }
@@ -292,16 +284,7 @@ pub(crate) fn extract_col_bool(col: &ColumnVector<'_>, row: usize) -> Option<boo
 #[inline]
 #[must_use]
 pub(crate) fn extract_col_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
-    let (col, row) = unwrap_dict(col, row);
-    match &col.data {
-        ColumnData::StringView { views, buffers } => Some(views[row].as_bytes(buffers.as_slice())),
-        ColumnData::Constant { value, .. } => match value {
-            ScalarValue::Utf8(s) => Some(s.as_bytes()),
-            ScalarValue::Binary(b) => Some(b.as_slice()),
-            _ => None,
-        },
-        _ => None,
-    }
+    col.decode().row_bytes(row)
 }
 
 #[inline]
@@ -323,18 +306,6 @@ pub(crate) fn cmp_framed_variant_minmax(a: &[u8], b: &[u8]) -> Ordering {
     cmp_framed_variant_with(a, b, true)
 }
 
-#[inline]
-fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
-    match *s {
-        ScalarValue::Int32(v) => Some((i128::from(v), 0)),
-        ScalarValue::Int64(v) => Some((i128::from(v), 0)),
-        ScalarValue::UInt64(v) => Some((i128::from(v), 0)),
-        ScalarValue::Int128(v) => Some((v, 0)),
-        ScalarValue::Decimal128 { value, scale, .. } => Some((value, scale)),
-        _ => None,
-    }
-}
-
 /// Effective `nulls_first` flag for a [`SortKey`] under [`CmpMode`].
 #[inline(always)]
 #[must_use]
@@ -345,7 +316,22 @@ pub(crate) const fn effective_nulls_first(key: &SortKey, mode: CmpMode) -> bool 
     }
 }
 
+/// Compares two borrowed [`ValueView`]s under `key` direction/nulls and `cmp_mode`, preserving
+/// both `Sql3vl` (`NaN` highest, declaration-order struct cmp, cross-temporal) and `JqTotalOrder`
+/// (`NaN` lowest, sorted-keys-first struct cmp, `TypeRank`).
+#[inline]
+#[must_use]
+pub(crate) fn cmp_value_views(
+    a: ValueView<'_>,
+    b: ValueView<'_>,
+    key: &SortKey,
+    cmp_mode: CmpMode,
+) -> Ordering {
+    cmp_views_depth(a, b, key, cmp_mode, 0)
+}
+
 /// Compares two [`ScalarValue`]s under `key` direction/nulls and `cmp_mode`.
+#[inline]
 #[must_use]
 pub(crate) fn cmp_scalars(
     a: &ScalarValue,
@@ -353,7 +339,7 @@ pub(crate) fn cmp_scalars(
     key: &SortKey,
     cmp_mode: CmpMode,
 ) -> Ordering {
-    cmp_scalars_depth(a, b, key, cmp_mode, 0)
+    cmp_views_depth(a.as_view(), b.as_view(), key, cmp_mode, 0)
 }
 
 #[inline]
@@ -380,9 +366,9 @@ fn cmp_seq_by<T>(xs: &[T], ys: &[T], mut f: impl FnMut(&T, &T) -> Ordering) -> O
         .unwrap_or_else(|| xs.len().cmp(&ys.len()))
 }
 
-fn cmp_scalars_depth(
-    a: &ScalarValue,
-    b: &ScalarValue,
+fn cmp_views_depth(
+    a: ValueView<'_>,
+    b: ValueView<'_>,
     key: &SortKey,
     cmp_mode: CmpMode,
     depth: usize,
@@ -393,16 +379,16 @@ fn cmp_scalars_depth(
         return ord;
     }
 
-    let raw = match (scalar_as_decimal(a), scalar_as_decimal(b), a, b) {
+    let raw = match (a.as_decimal(), b.as_decimal(), a, b) {
         (Some((vx, sx)), Some((vy, sy)), _, _) => cmp_decimal128_exact(vx, sx, vy, sy),
-        (Some((vx, sx)), _, _, ScalarValue::Float64(fy)) => cmp_dec_f64(vx, sx, *fy, cmp_mode),
-        (_, Some((vy, sy)), ScalarValue::Float64(fx), _) => {
-            cmp_dec_f64(vy, sy, *fx, cmp_mode).reverse()
+        (Some((vx, sx)), _, _, ValueView::Float64(fy)) => cmp_dec_f64(vx, sx, fy, cmp_mode),
+        (_, Some((vy, sy)), ValueView::Float64(fx), _) => {
+            cmp_dec_f64(vy, sy, fx, cmp_mode).reverse()
         }
-        (_, _, ScalarValue::Float64(x), ScalarValue::Float64(y)) => {
-            f64_sort_key(*x, cmp_mode).cmp(&f64_sort_key(*y, cmp_mode))
+        (_, _, ValueView::Float64(x), ValueView::Float64(y)) => {
+            f64_sort_key(x, cmp_mode).cmp(&f64_sort_key(y, cmp_mode))
         }
-        (_, _, ScalarValue::Bool(x), ScalarValue::Bool(y)) => x.cmp(y),
+        (_, _, ValueView::Bool(x), ValueView::Bool(y)) => x.cmp(&y),
         (_, _, x, y)
             if cmp_mode == CmpMode::Sql3vl
                 && temporal_to_nanos(x).is_some()
@@ -410,40 +396,40 @@ fn cmp_scalars_depth(
         {
             temporal_to_nanos(x).cmp(&temporal_to_nanos(y))
         }
-        (_, _, ScalarValue::Date32(x), ScalarValue::Date32(y)) => x.cmp(y),
+        (_, _, ValueView::Date32(x), ValueView::Date32(y)) => x.cmp(&y),
         (
             _,
             _,
-            ScalarValue::Timestamp64 {
+            ValueView::Timestamp64 {
                 ticks: x, unit: ux, ..
             },
-            ScalarValue::Timestamp64 {
+            ValueView::Timestamp64 {
                 ticks: y, unit: uy, ..
             },
-        ) => timestamp_to_nanos(*x, *ux).cmp(&timestamp_to_nanos(*y, *uy)),
-        (_, _, ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x.as_bytes().cmp(y.as_bytes()),
-        (_, _, ScalarValue::Binary(x), ScalarValue::Binary(y)) => x.as_slice().cmp(y.as_slice()),
-        (_, _, ScalarValue::Variant(x), ScalarValue::Variant(y)) => {
+        ) => timestamp_to_nanos(x, ux).cmp(&timestamp_to_nanos(y, uy)),
+        (_, _, ValueView::Utf8(x), ValueView::Utf8(y))
+        | (_, _, ValueView::Binary(x), ValueView::Binary(y)) => x.cmp(y),
+        (_, _, ValueView::Variant(x), ValueView::Variant(y)) => {
             cmp_framed_variant_with(x, y, cmp_mode == CmpMode::Sql3vl)
         }
-        (_, _, ScalarValue::List(xs), ScalarValue::List(ys)) => {
+        (_, _, ValueView::List(xs), ValueView::List(ys)) => {
             if depth >= crate::model::columnar::MAX_VARIANT_DEPTH {
                 Ordering::Equal
             } else {
                 let elem_key = SortKey::asc(0);
                 cmp_seq_by(xs, ys, |x, y| {
-                    cmp_scalars_depth(x, y, &elem_key, cmp_mode, depth + 1)
+                    cmp_views_depth(x.as_view(), y.as_view(), &elem_key, cmp_mode, depth + 1)
                 })
             }
         }
-        (_, _, ScalarValue::Struct(xs), ScalarValue::Struct(ys)) => {
+        (_, _, ValueView::Struct(xs), ValueView::Struct(ys)) => {
             let elem_key = SortKey::asc(0);
             if depth >= crate::model::columnar::MAX_VARIANT_DEPTH {
                 Ordering::Equal
             } else if cmp_mode == CmpMode::Sql3vl {
                 // SQL/DuckDB compares STRUCT fields in declaration order.
                 cmp_seq_by(xs, ys, |(_, va), (_, vb)| {
-                    cmp_scalars_depth(va, vb, &elem_key, cmp_mode, depth + 1)
+                    cmp_views_depth(va.as_view(), vb.as_view(), &elem_key, cmp_mode, depth + 1)
                 })
             } else {
                 let mut sx: alloc::vec::Vec<_> = xs.iter().collect();
@@ -455,41 +441,42 @@ fn cmp_scalars_depth(
                 })
                 .then_with(|| {
                     cmp_seq_by(&sx, &sy, |(_, va), (_, vb)| {
-                        cmp_scalars_depth(va, vb, &elem_key, cmp_mode, depth + 1)
+                        cmp_views_depth(va.as_view(), vb.as_view(), &elem_key, cmp_mode, depth + 1)
                     })
                 })
             }
         }
-        _ => scalar_type_rank(a).cmp(&scalar_type_rank(b)),
+        _ => view_type_rank(a).cmp(&view_type_rank(b)),
     };
     if key.descending { raw.reverse() } else { raw }
 }
 
-const fn temporal_to_nanos(v: &ScalarValue) -> Option<i128> {
-    match *v {
-        ScalarValue::Date32(d) => Some((d as i128) * 86_400_000_000_000),
-        ScalarValue::Timestamp64 { ticks, unit, .. } => Some(timestamp_to_nanos(ticks, unit)),
+const fn temporal_to_nanos(v: ValueView<'_>) -> Option<i128> {
+    match v {
+        ValueView::Date32(d) => Some((d as i128) * 86_400_000_000_000),
+        ValueView::Timestamp64 { ticks, unit, .. } => Some(timestamp_to_nanos(ticks, unit)),
         _ => None,
     }
 }
 
-const fn scalar_type_rank(v: &ScalarValue) -> u8 {
+const fn view_type_rank(v: ValueView<'_>) -> u8 {
     match v {
-        ScalarValue::Null | ScalarValue::Absent => 0,
-        ScalarValue::Bool(_) => 1,
-        ScalarValue::Int32(_)
-        | ScalarValue::Int64(_)
-        | ScalarValue::UInt64(_)
-        | ScalarValue::Int128(_)
-        | ScalarValue::Decimal128 { .. }
-        | ScalarValue::Float64(_) => 2,
-        ScalarValue::Utf8(_) => 3,
-        ScalarValue::Binary(_) => 4,
-        ScalarValue::Date32(_) => 5,
-        ScalarValue::Timestamp64 { .. } => 6,
-        ScalarValue::Variant(_) => 7,
-        ScalarValue::List(_) => 8,
-        ScalarValue::Struct(_) => 9,
+        ValueView::Null | ValueView::Absent => 0,
+        ValueView::Bool(_) => 1,
+        ValueView::Int32(_)
+        | ValueView::Int64(_)
+        | ValueView::UInt64(_)
+        | ValueView::Int128(_)
+        | ValueView::Decimal128 { .. }
+        | ValueView::BigInt { .. }
+        | ValueView::Float64(_) => 2,
+        ValueView::Utf8(_) => 3,
+        ValueView::Binary(_) => 4,
+        ValueView::Date32(_) => 5,
+        ValueView::Timestamp64 { .. } => 6,
+        ValueView::Variant(_) => 7,
+        ValueView::List(_) => 8,
+        ValueView::Struct(_) => 9,
     }
 }
 

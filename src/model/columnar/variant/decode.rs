@@ -5,9 +5,9 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use super::super::hash::{
-    self, cmp_i64_f64, cmp_u64_f64, f64_to_sortable_u64, hash_array_init, hash_array_step,
-    hash_bool, hash_bytes, hash_null_key, hash_numeric_decimal128, hash_numeric_f64,
-    hash_numeric_i64, hash_object_init, hash_object_step,
+    self, f64_to_sortable_u64, hash_array_init, hash_array_step, hash_bool, hash_bytes,
+    hash_null_key, hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_object_init,
+    hash_object_step,
 };
 use super::super::predicate::{self, CmpOp, PredicateOp, cmp_decimal_vs_f64, cmp_decimal128_exact};
 use super::super::{ScalarValue, TimeUnit, timestamp_to_nanos};
@@ -18,6 +18,7 @@ use super::{
     PRIM_TIMESTAMP_NTZ_MICROS, PRIM_TIMESTAMP_NTZ_NANOS, PRIM_TIMESTAMP_UTC_MICROS,
     PRIM_TIMESTAMP_UTC_NANOS, PRIM_TRUE, VariantMetadata, read_le_uint, read_offset_slice,
 };
+use crate::model::value_view::ValueView;
 
 /// Zero-allocation cursor over a Parquet VARIANT v1 array value.
 #[derive(Debug, Clone, Copy)]
@@ -633,39 +634,36 @@ impl<'a> VariantRef<'a> {
         }
     }
 
+    /// Borrows this primitive [`VariantRef`] as a zero-allocation [`ValueView`] (`None` for
+    /// container `Array`/`Object` cursors).
+    #[inline]
+    #[must_use]
+    pub const fn as_value_view(self) -> Option<ValueView<'a>> {
+        Some(match self {
+            Self::Null => ValueView::Null,
+            Self::Bool(b) => ValueView::Bool(b),
+            Self::Int8(v) => ValueView::Int32(v as i32),
+            Self::Int16(v) => ValueView::Int32(v as i32),
+            Self::Int32(v) => ValueView::Int32(v),
+            Self::Int64(v) => ValueView::Int64(v),
+            Self::Float64(f) => ValueView::Float64(f),
+            Self::Decimal4 { value, scale } => ValueView::decimal128(value as i128, 9, scale),
+            Self::Decimal8 { value, scale } => ValueView::decimal128(value as i128, 18, scale),
+            Self::Decimal16 { value, scale } => ValueView::decimal128(value, 38, scale),
+            Self::Date32(d) => ValueView::Date32(d),
+            Self::Timestamp64 { ticks, tz_id, unit } => {
+                ValueView::Timestamp64 { ticks, unit, tz_id }
+            }
+            Self::Str(s) => ValueView::Utf8(s),
+            Self::Binary(b) => ValueView::Binary(b),
+            Self::Array(_) | Self::Object(_) => return None,
+        })
+    }
+
     /// Zero-allocation comparison against a [`ScalarValue`].
     #[must_use]
     pub fn cmp_vs_scalar(&self, rhs: &ScalarValue) -> Option<Ordering> {
-        match (*self, rhs) {
-            (Self::Bool(a), ScalarValue::Bool(b)) => Some(a.cmp(b)),
-            (Self::Str(a), ScalarValue::Utf8(b)) => Some(a.cmp(b.as_bytes())),
-            (Self::Binary(a), ScalarValue::Binary(b)) => Some(a.cmp(b.as_slice())),
-            (Self::Date32(a), ScalarValue::Date32(b)) => Some(a.cmp(b)),
-            (
-                Self::Timestamp64 {
-                    ticks: a, unit: ua, ..
-                },
-                ScalarValue::Timestamp64 {
-                    ticks: b, unit: ub, ..
-                },
-            ) => Some(timestamp_to_nanos(a, ua).cmp(&timestamp_to_nanos(*b, *ub))),
-            (Self::Float64(a), ScalarValue::Float64(b)) => a.partial_cmp(b),
-            (Self::Float64(a), ScalarValue::Int32(b)) => a.partial_cmp(&f64::from(*b)),
-            (Self::Float64(a), ScalarValue::Int64(b)) => cmp_i64_f64(*b, a).map(Ordering::reverse),
-            (Self::Float64(a), ScalarValue::UInt64(b)) => cmp_u64_f64(*b, a).map(Ordering::reverse),
-            (Self::Float64(a), r) => {
-                let (v, s) = predicate::scalar_as_decimal(r)?;
-                cmp_decimal_vs_f64(v, s, a).map(Ordering::reverse)
-            }
-            (v, ScalarValue::Float64(b)) => {
-                let (val, scale) = v.as_decimal()?;
-                cmp_decimal_vs_f64(val, scale, *b)
-            }
-            (v, r) => {
-                let ((va, sa), (vb, sb)) = (v.as_decimal()?, predicate::scalar_as_decimal(r)?);
-                Some(cmp_decimal128_exact(va, sa, vb, sb))
-            }
-        }
+        self.as_value_view()?.cmp_exact(rhs.as_view())
     }
 
     /// Zero-allocation predicate evaluation supporting exact cross-type numeric comparisons.
@@ -704,12 +702,11 @@ impl<'a> VariantRef<'a> {
     #[inline]
     fn eval_cmp_scalar(&self, cmp: CmpOp, target: &ScalarValue) -> bool {
         let lhs_num = matches!(self, Self::Float64(_)) || self.as_decimal().is_some();
-        let rhs_num = matches!(target, ScalarValue::Float64(_))
-            || predicate::scalar_as_decimal(target).is_some();
+        let tv = target.as_view();
         if lhs_num
-            && rhs_num
+            && tv.is_numeric()
             && (matches!(self, Self::Float64(f) if f.is_nan())
-                || matches!(target, ScalarValue::Float64(f) if f.is_nan()))
+                || matches!(tv, ValueView::Float64(f) if f.is_nan()))
         {
             return cmp == CmpOp::Ne;
         }

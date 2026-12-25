@@ -214,20 +214,6 @@ pub(super) enum NumKind {
     F64,
 }
 
-macro_rules! to_num_vec {
-    ($col:expr, $len:expr, $ty:ty, $zero:expr) => {
-        match &$col.data {
-            ColumnData::FlatF64(v) => v.iter().map(|&x| x as $ty).collect::<Vec<$ty>>(),
-            ColumnData::FlatI64(v) => v.iter().map(|&x| x as $ty).collect::<Vec<$ty>>(),
-            ColumnData::FlatU64(v) => v.iter().map(|&x| x as $ty).collect::<Vec<$ty>>(),
-            ColumnData::FlatI32(v) => v.iter().map(|&x| x as $ty).collect::<Vec<$ty>>(),
-            ColumnData::FlatI128(v) => v.iter().map(|&x| x as $ty).collect::<Vec<$ty>>(),
-            _ => vec![$zero; $len],
-        }
-    };
-}
-pub(super) use to_num_vec;
-
 #[inline]
 pub(super) fn propagate_arg_errors(
     err: &ErrorMask,
@@ -272,8 +258,8 @@ pub(super) fn null_const_col<'src>(len: usize) -> ColumnVector<'src> {
     const_col_for_scalar(ScalarValue::Null, len)
 }
 
-#[inline(always)]
-pub(super) fn col_row_kind(col: &ColumnVector<'_>, row: usize) -> RowKind {
+#[inline(never)]
+fn col_row_kind_slow(col: &ColumnVector<'_>, row: usize) -> RowKind {
     if !col.is_valid(row) {
         return if col.is_absent(row) {
             RowKind::Absent
@@ -297,7 +283,7 @@ pub(super) fn col_row_kind(col: &ColumnVector<'_>, row: usize) -> RowKind {
             Some((_, raw)) if !raw.is_empty() && raw != [0x00] => RowKind::Valid,
             _ => RowKind::Null,
         },
-        ColumnData::Dictionary { keys, values } => col_row_kind(values, keys.get(row)),
+        ColumnData::Dictionary { keys, values } => col_row_kind_slow(values, keys.get(row)),
         ColumnData::Variant(vc) => {
             let sv = vc.values[row];
             if sv.is_empty() || sv.inline_bytes() == Some(&[0x00]) {
@@ -308,6 +294,19 @@ pub(super) fn col_row_kind(col: &ColumnVector<'_>, row: usize) -> RowKind {
         }
         _ => RowKind::Valid,
     }
+}
+
+#[inline(always)]
+pub(super) fn col_row_kind(col: &ColumnVector<'_>, row: usize) -> RowKind {
+    if col.is_fast_all_valid()
+        && !matches!(
+            col.data,
+            ColumnData::Constant { .. } | ColumnData::Dictionary { .. } | ColumnData::Variant(_)
+        )
+    {
+        return RowKind::Valid;
+    }
+    col_row_kind_slow(col, row)
 }
 
 #[inline]
@@ -351,7 +350,7 @@ pub(super) fn promote_num(a: NumKind, b: NumKind) -> NumKind {
     }
 }
 
-#[inline]
+#[inline(never)]
 pub(super) fn combine_binary_validity(
     l: &ColumnVector<'_>,
     l_err: &ErrorMask,
@@ -471,66 +470,55 @@ pub(super) fn push_col_row_as_variant(
 }
 
 pub(super) fn col_row_as_variant_ref<'a>(col: &'a ColumnVector<'_>, row: usize) -> VariantRef<'a> {
-    match &col.data {
-        ColumnData::FlatBool(v) => VariantRef::Bool(v[row] != 0),
-        ColumnData::FlatI32(v) => match col.logical_type {
-            LogicalType::Date32 => VariantRef::Date32(v[row]),
-            LogicalType::Decimal { scale, .. } => VariantRef::Decimal4 {
-                value: v[row],
-                scale,
-            },
-            _ => VariantRef::Int32(v[row]),
-        },
-        ColumnData::FlatI64(v) => match col.logical_type {
-            LogicalType::Timestamp64 { unit, tz_id } => VariantRef::Timestamp64 {
-                ticks: v[row],
-                tz_id,
-                unit,
-            },
-            LogicalType::Decimal { scale, .. } => VariantRef::Decimal8 {
-                value: v[row],
-                scale,
-            },
-            _ => VariantRef::Int64(v[row]),
-        },
-        ColumnData::FlatU64(v) => VariantRef::Decimal16 {
-            value: i128::from(v[row]),
+    use crate::model::value_view::ValueView;
+    let dec = col.decode();
+    if let Some(vr) = dec.row_variant_ref(row) {
+        return vr;
+    }
+    match dec.row_view(row) {
+        Some(ValueView::Bool(b)) => VariantRef::Bool(b),
+        Some(ValueView::Int32(v)) => VariantRef::Int32(v),
+        Some(ValueView::Int64(v)) => VariantRef::Int64(v),
+        Some(ValueView::UInt64(v)) => VariantRef::Decimal16 {
+            value: i128::from(v),
             scale: 0,
         },
-        ColumnData::FlatI128(v) => VariantRef::Decimal16 {
-            value: v[row],
-            scale: match col.logical_type {
-                LogicalType::Decimal { scale, .. } => scale,
-                _ => 0,
-            },
+        Some(ValueView::Int128(v)) => VariantRef::Decimal16 {
+            value: v.get(),
+            scale: 0,
         },
-        ColumnData::FlatF64(v) => VariantRef::Float64(v[row]),
-        ColumnData::StringView { views, buffers } => {
-            let b = views[row].as_bytes(buffers);
-            if matches!(col.logical_type, LogicalType::Binary) {
-                VariantRef::Binary(b)
+        Some(ValueView::Decimal128 {
+            value,
+            precision,
+            scale,
+        }) => {
+            if precision <= 9
+                && let Ok(v32) = i32::try_from(value.get())
+            {
+                VariantRef::Decimal4 { value: v32, scale }
+            } else if precision <= 18
+                && let Ok(v64) = i64::try_from(value.get())
+            {
+                VariantRef::Decimal8 { value: v64, scale }
             } else {
-                VariantRef::Str(b)
+                VariantRef::Decimal16 {
+                    value: value.get(),
+                    scale,
+                }
             }
         }
-        ColumnData::Constant {
-            value: ScalarValue::Utf8(s),
-            ..
-        } => VariantRef::Str(s.as_bytes()),
-        ColumnData::Constant {
-            value: ScalarValue::Binary(b),
-            ..
-        } => VariantRef::Binary(b),
-        ColumnData::Constant {
-            value: ScalarValue::Variant(_),
-            ..
+        Some(ValueView::Date32(d)) => VariantRef::Date32(d),
+        Some(ValueView::Timestamp64 { ticks, unit, tz_id }) => {
+            VariantRef::Timestamp64 { ticks, tz_id, unit }
         }
-        | ColumnData::Variant(_) => col.variant_ref_at(row).unwrap_or(VariantRef::Null),
+        Some(ValueView::Float64(f)) => VariantRef::Float64(f),
+        Some(ValueView::Utf8(b)) => VariantRef::Str(b),
+        Some(ValueView::Binary(b)) => VariantRef::Binary(b),
         _ => VariantRef::Null,
     }
 }
 
-#[inline]
+#[inline(never)]
 fn record_row_validity(
     col: &ColumnVector<'_>,
     row: usize,
@@ -557,74 +545,12 @@ fn record_row_validity(
     }
 }
 
-fn gather_dict<'src, T: Copy>(
-    col: &ColumnVector<'_>,
-    keys: &crate::model::columnar::DictKeys,
-    src: &[T],
-    len: usize,
-    zero: T,
-    lt: LogicalType,
-    wrap: impl FnOnce(Vec<T>) -> ColumnData<'src>,
-) -> ColumnVector<'src> {
-    let (mut val_bm, mut abs_bm) = (None, None);
-    let out = (0..len)
-        .map(|i| {
-            if record_row_validity(col, i, false, len, &mut val_bm, &mut abs_bm) {
-                src[keys.get(i)]
-            } else {
-                zero
-            }
-        })
-        .collect();
-    ColumnVector::with_validity_and_absent(lt, wrap(out), val_bm, abs_bm)
-}
-
+#[inline]
 pub(super) fn materialize_flat_if_needed<'src>(
     col: &ColumnVector<'src>,
     len: usize,
 ) -> ColumnVector<'src> {
-    match &col.data {
-        ColumnData::Constant { value, .. } if value.is_null_or_absent() => {
-            const_col_for_scalar(value.clone(), len)
-        }
-        ColumnData::Constant { value, .. } => {
-            let data = match *value {
-                ScalarValue::Bool(b) => ColumnData::FlatBool(vec![u8::from(b); len]),
-                ScalarValue::Int32(v) | ScalarValue::Date32(v) => ColumnData::FlatI32(vec![v; len]),
-                ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => {
-                    ColumnData::FlatI64(vec![v; len])
-                }
-                ScalarValue::UInt64(v) => ColumnData::FlatU64(vec![v; len]),
-                ScalarValue::Int128(v) | ScalarValue::Decimal128 { value: v, .. } => {
-                    ColumnData::FlatI128(vec![v; len])
-                }
-                ScalarValue::Float64(v) => ColumnData::FlatF64(vec![v; len]),
-                _ => return col.clone(),
-            };
-            ColumnVector::with_validity_and_absent(
-                scalar_logical_type(value),
-                data,
-                col.validity().cloned(),
-                col.absent().cloned().map(Box::new),
-            )
-        }
-        ColumnData::Dictionary { keys, values } => {
-            macro_rules! gather_flat {
-                ($($var:ident : $z:expr),+) => {
-                    match &values.data {
-                        $(ColumnData::$var(src) => gather_dict(col, keys, src, len, $z, values.logical_type.clone(), ColumnData::$var),)+
-                        ColumnData::StringView { views, buffers } => gather_dict(
-                            col, keys, views, len, StringView::EMPTY, values.logical_type.clone(),
-                            |views| ColumnData::StringView { views, buffers: buffers.clone() },
-                        ),
-                        _ => col.clone(),
-                    }
-                };
-            }
-            gather_flat!(FlatI32: 0, FlatI64: 0, FlatU64: 0, FlatI128: 0, FlatF64: 0.0, FlatBool: 0)
-        }
-        _ => col.clone(),
-    }
+    crate::model::columnar::decoded::materialize_flat_col(col, len)
 }
 
 /// Reusable per-worker regex cache + scratch for [`apply_filter_arena_cached`].
@@ -1182,7 +1108,8 @@ impl<'src> EvalEnv<'_, 'src> {
         ))
     }
 
-    #[inline]
+    #[inline(never)]
+    #[allow(clippy::type_complexity)]
     fn try_peel(
         &self,
         col: &ColumnVector<'src>,
@@ -1190,7 +1117,7 @@ impl<'src> EvalEnv<'_, 'src> {
         valid_ok: bool,
         preserve_absent: bool,
         policy: &mut ErrorPolicy<'_>,
-        eval_dict: impl FnOnce(
+        eval_dict: &mut dyn FnMut(
             &ColumnVector<'src>,
             usize,
             &ErrorMask,
@@ -1258,7 +1185,7 @@ impl<'src> EvalEnv<'_, 'src> {
                     v.is_fast_all_valid() || (op == UnaryOp::Neg && !v.has_absent()),
                     dialect != EvalDialect::Sql3vl,
                     &mut policy,
-                    |vals, dlen, empty, de| {
+                    &mut |vals, dlen, empty, de| {
                         eval_unary(op, vals, empty, dlen, dialect, ErrorPolicy::Capture(de))
                     },
                 )? {
@@ -1288,7 +1215,7 @@ impl<'src> EvalEnv<'_, 'src> {
                                 sql_valid(dict_col),
                                 dialect != EvalDialect::Sql3vl,
                                 &mut policy,
-                                |vals, dlen, empty, de| {
+                                &mut |vals, dlen, empty, de| {
                                     let c = resize_const_col(const_col, dlen);
                                     let (pl, pr) =
                                         if dict_on_lhs { (vals, &c) } else { (&c, vals) };
@@ -1312,153 +1239,9 @@ impl<'src> EvalEnv<'_, 'src> {
                 arith::eval_binary(op, &l, &le, &r, &re, len, dialect, policy)
             }
             ExprNode::Between(arg, lo, hi, lo_inc, hi_inc) => {
-                let (a, ae) = self.child(arg, cap)?;
-                let (lo_op, hi_op) = (
-                    if lo_inc { BinaryOp::Ge } else { BinaryOp::Gt },
-                    if hi_inc { BinaryOp::Le } else { BinaryOp::Lt },
-                );
-                fn cmp_lit<'a>(
-                    op: BinaryOp,
-                    vals: &ColumnVector<'a>,
-                    lit: &ScalarValue,
-                    dlen: usize,
-                    empty: &ErrorMask,
-                    dialect: EvalDialect,
-                ) -> Result<(ColumnVector<'a>, ErrorMask), EngineError> {
-                    let mut em = ErrorMask::new(dlen);
-                    let c = arith::eval_binary(
-                        op,
-                        vals,
-                        empty,
-                        &const_col_for_scalar(lit.clone(), dlen),
-                        empty,
-                        dlen,
-                        dialect,
-                        ErrorPolicy::Capture(&mut em),
-                    )?;
-                    Ok((c, em))
-                }
-                if let (Some(ExprNode::Lit(lo_i)), Some(ExprNode::Lit(hi_i))) =
-                    (self.arena.node(lo), self.arena.node(hi))
-                    && let (Some(lo_v), Some(hi_v)) = (self.arena.lit(lo_i), self.arena.lit(hi_i))
-                    && let Some(out) = self.try_peel(
-                        &a,
-                        &ae,
-                        a.is_fast_all_valid()
-                            || (!a.has_absent() && dialect == EvalDialect::Sql3vl),
-                        false,
-                        &mut policy,
-                        |vals, dlen, empty, de| {
-                            let (c1, e1) = cmp_lit(lo_op, vals, lo_v, dlen, empty, dialect)?;
-                            let (c2, e2) = cmp_lit(hi_op, vals, hi_v, dlen, empty, dialect)?;
-                            eval_logic_cols(
-                                BinaryOp::And,
-                                &c1,
-                                &e1,
-                                &c2,
-                                &e2,
-                                dialect,
-                                dlen,
-                                ErrorPolicy::Capture(de),
-                            )
-                        },
-                    )?
-                {
-                    return Ok(out);
-                }
-                let (c1, e1) = self.cmp_rhs(lo_op, &a, &ae, lo, cap)?;
-                let (c2, e2) = self.cmp_rhs(hi_op, &a, &ae, hi, true)?;
-                eval_logic_cols(BinaryOp::And, &c1, &e1, &c2, &e2, dialect, len, policy)
+                self.eval_between(arg, lo, hi, lo_inc, hi_inc, cap, policy)
             }
-            ExprNode::InList(arg, start, n) => {
-                let items = self.arena.args(start, n);
-                if items.is_empty() {
-                    return Ok(ColumnVector::new(
-                        LogicalType::Bool,
-                        ColumnData::FlatBool(vec![0; len]),
-                    ));
-                }
-                let (a, ae) = self.child(arg, cap)?;
-                let fold_or =
-                    |eval_item: &mut dyn FnMut(
-                        ExprId,
-                        bool,
-                    ) -> Result<
-                        (ColumnVector<'src>, ErrorMask),
-                        EngineError,
-                    >,
-                     row_len: usize,
-                     capture: bool|
-                     -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
-                        let (mut acc, mut acc_err) = eval_item(items[0], capture)?;
-                        for &id in &items[1..] {
-                            let (eq, ee) = eval_item(id, true)?;
-                            let mut ne = ErrorMask::new(row_len);
-                            acc = eval_logic_cols(
-                                BinaryOp::Or,
-                                &acc,
-                                &acc_err,
-                                &eq,
-                                &ee,
-                                dialect,
-                                row_len,
-                                policy_for(capture, &mut ne),
-                            )?;
-                            acc_err = ne;
-                        }
-                        Ok((acc, acc_err))
-                    };
-                if items
-                    .iter()
-                    .all(|&id| matches!(self.arena.node(id), Some(ExprNode::Lit(_))))
-                    && let Some(out) = self.try_peel(
-                        &a,
-                        &ae,
-                        a.is_fast_all_valid()
-                            || (!a.has_absent() && dialect == EvalDialect::Sql3vl),
-                        false,
-                        &mut policy,
-                        |vals, dlen, empty, de| {
-                            let mut eval_lit = |id: ExprId, _: bool| {
-                                let Some(ExprNode::Lit(li)) = self.arena.node(id) else {
-                                    return Err(EngineError::InvalidPlan(
-                                        "literal index out of bounds",
-                                    ));
-                                };
-                                let val = self.arena.lit(li).ok_or(EngineError::InvalidPlan(
-                                    "literal index out of bounds",
-                                ))?;
-                                let mut ee = ErrorMask::new(dlen);
-                                let eq = arith::eval_binary(
-                                    BinaryOp::Eq,
-                                    vals,
-                                    empty,
-                                    &const_col_for_scalar(val.clone(), dlen),
-                                    empty,
-                                    dlen,
-                                    dialect,
-                                    ErrorPolicy::Capture(&mut ee),
-                                )?;
-                                Ok((eq, ee))
-                            };
-                            let (acc, acc_err) = fold_or(&mut eval_lit, dlen, true)?;
-                            *de = acc_err;
-                            Ok(acc)
-                        },
-                    )?
-                {
-                    return Ok(out);
-                }
-                let mut eval_dyn = |id: ExprId, c: bool| self.cmp_rhs(BinaryOp::Eq, &a, &ae, id, c);
-                let (acc, acc_err) = fold_or(&mut eval_dyn, len, cap)?;
-                if let ErrorPolicy::Capture(dst) = policy {
-                    acc_err
-                        .entries()
-                        .iter()
-                        .for_each(|&(r, c)| dst.set_error(r as usize, c));
-                }
-                Ok(acc)
-            }
+            ExprNode::InList(arg, start, n) => self.eval_in_list(arg, start, n, cap, policy),
             ExprNode::Cast(arg, ty_idx) => {
                 let to = self
                     .arena
@@ -1471,7 +1254,7 @@ impl<'src> EvalEnv<'_, 'src> {
                     true,
                     true,
                     &mut policy,
-                    |vals, dlen, empty, de| {
+                    &mut |vals, dlen, empty, de| {
                         cast::eval_cast(vals, empty, to, dlen, ErrorPolicy::Capture(de))
                     },
                 )? {
@@ -1524,8 +1307,8 @@ impl<'src> EvalEnv<'_, 'src> {
                 eval_bool_rows(
                     len,
                     &mut policy,
-                    |i| le.code_at(i).or_else(|| re.code_at(i)),
-                    |i| {
+                    &mut |i| le.code_at(i).or_else(|| re.code_at(i)),
+                    &mut |i| {
                         let (ls, rs) = (l.slice_row_typed_scalar(i), r.slice_row_typed_scalar(i));
                         let eq = match (ls.is_null_or_absent(), rs.is_null_or_absent()) {
                             (true, true) => true,
@@ -1544,6 +1327,165 @@ impl<'src> EvalEnv<'_, 'src> {
                 "correlated subquery must be decorrelated before execution",
             )),
         }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn eval_between(
+        &self,
+        arg: ExprId,
+        lo: ExprId,
+        hi: ExprId,
+        lo_inc: bool,
+        hi_inc: bool,
+        cap: bool,
+        mut policy: ErrorPolicy<'_>,
+    ) -> Result<ColumnVector<'src>, EngineError> {
+        let (a, ae) = self.child(arg, cap)?;
+        let (lo_op, hi_op) = (
+            if lo_inc { BinaryOp::Ge } else { BinaryOp::Gt },
+            if hi_inc { BinaryOp::Le } else { BinaryOp::Lt },
+        );
+        let dialect = self.dialect;
+        if let (Some(ExprNode::Lit(lo_i)), Some(ExprNode::Lit(hi_i))) =
+            (self.arena.node(lo), self.arena.node(hi))
+            && let (Some(lo_v), Some(hi_v)) = (self.arena.lit(lo_i), self.arena.lit(hi_i))
+            && let Some(out) = self.try_peel(
+                &a,
+                &ae,
+                a.is_fast_all_valid() || (!a.has_absent() && dialect == EvalDialect::Sql3vl),
+                false,
+                &mut policy,
+                &mut |vals, dlen, empty, de| {
+                    let cmp_lit = |op, lit: &ScalarValue| -> Result<_, EngineError> {
+                        let mut em = ErrorMask::new(dlen);
+                        let c = arith::eval_binary(
+                            op,
+                            vals,
+                            empty,
+                            &const_col_for_scalar(lit.clone(), dlen),
+                            empty,
+                            dlen,
+                            dialect,
+                            ErrorPolicy::Capture(&mut em),
+                        )?;
+                        Ok((c, em))
+                    };
+                    let (c1, e1) = cmp_lit(lo_op, lo_v)?;
+                    let (c2, e2) = cmp_lit(hi_op, hi_v)?;
+                    eval_logic_cols(
+                        BinaryOp::And,
+                        &c1,
+                        &e1,
+                        &c2,
+                        &e2,
+                        dialect,
+                        dlen,
+                        ErrorPolicy::Capture(de),
+                    )
+                },
+            )?
+        {
+            return Ok(out);
+        }
+        let (c1, e1) = self.cmp_rhs(lo_op, &a, &ae, lo, cap)?;
+        let (c2, e2) = self.cmp_rhs(hi_op, &a, &ae, hi, true)?;
+        eval_logic_cols(BinaryOp::And, &c1, &e1, &c2, &e2, dialect, self.len, policy)
+    }
+
+    #[inline(never)]
+    fn eval_in_list(
+        &self,
+        arg: ExprId,
+        start: u32,
+        n: u32,
+        cap: bool,
+        mut policy: ErrorPolicy<'_>,
+    ) -> Result<ColumnVector<'src>, EngineError> {
+        let items = self.arena.args(start, n);
+        if items.is_empty() {
+            return Ok(ColumnVector::new(
+                LogicalType::Bool,
+                ColumnData::FlatBool(vec![0; self.len]),
+            ));
+        }
+        let (a, ae) = self.child(arg, cap)?;
+        let dialect = self.dialect;
+        let fold_or =
+            |eval_item: &mut dyn FnMut(
+                ExprId,
+                bool,
+            )
+                -> Result<(ColumnVector<'src>, ErrorMask), EngineError>,
+             row_len: usize,
+             capture: bool|
+             -> Result<(ColumnVector<'src>, ErrorMask), EngineError> {
+                let (mut acc, mut acc_err) = eval_item(items[0], capture)?;
+                for &id in &items[1..] {
+                    let (eq, ee) = eval_item(id, true)?;
+                    let mut ne = ErrorMask::new(row_len);
+                    acc = eval_logic_cols(
+                        BinaryOp::Or,
+                        &acc,
+                        &acc_err,
+                        &eq,
+                        &ee,
+                        dialect,
+                        row_len,
+                        policy_for(capture, &mut ne),
+                    )?;
+                    acc_err = ne;
+                }
+                Ok((acc, acc_err))
+            };
+        if items
+            .iter()
+            .all(|&id| matches!(self.arena.node(id), Some(ExprNode::Lit(_))))
+            && let Some(out) = self.try_peel(
+                &a,
+                &ae,
+                a.is_fast_all_valid() || (!a.has_absent() && dialect == EvalDialect::Sql3vl),
+                false,
+                &mut policy,
+                &mut |vals, dlen, empty, de| {
+                    let mut eval_lit = |id: ExprId, _: bool| {
+                        let Some(ExprNode::Lit(li)) = self.arena.node(id) else {
+                            return Err(EngineError::InvalidPlan("literal index out of bounds"));
+                        };
+                        let val = self
+                            .arena
+                            .lit(li)
+                            .ok_or(EngineError::InvalidPlan("literal index out of bounds"))?;
+                        let mut ee = ErrorMask::new(dlen);
+                        let eq = arith::eval_binary(
+                            BinaryOp::Eq,
+                            vals,
+                            empty,
+                            &const_col_for_scalar(val.clone(), dlen),
+                            empty,
+                            dlen,
+                            dialect,
+                            ErrorPolicy::Capture(&mut ee),
+                        )?;
+                        Ok((eq, ee))
+                    };
+                    let (acc, acc_err) = fold_or(&mut eval_lit, dlen, true)?;
+                    *de = acc_err;
+                    Ok(acc)
+                },
+            )?
+        {
+            return Ok(out);
+        }
+        let mut eval_dyn = |id: ExprId, c: bool| self.cmp_rhs(BinaryOp::Eq, &a, &ae, id, c);
+        let (acc, acc_err) = fold_or(&mut eval_dyn, self.len, cap)?;
+        if let ErrorPolicy::Capture(dst) = policy {
+            acc_err
+                .entries()
+                .iter()
+                .for_each(|&(r, c)| dst.set_error(r as usize, c));
+        }
+        Ok(acc)
     }
 }
 
@@ -1564,29 +1506,12 @@ fn compile_regex_spec(
 }
 
 fn col_row_utf8_bytes<'a>(col: &'a ColumnVector<'_>, row: usize) -> Option<&'a [u8]> {
-    match &col.data {
-        ColumnData::StringView { views, buffers }
-            if matches!(base_logical_type(&col.logical_type), LogicalType::Utf8) =>
-        {
-            Some(views[row].as_bytes(buffers.as_slice()))
-        }
-        ColumnData::Constant {
-            value: ScalarValue::Utf8(s),
-            ..
-        } => Some(s.as_bytes()),
-        ColumnData::Constant {
-            value: ScalarValue::Variant(f),
-            ..
-        } => match decode_variant_framed(f).and_then(|(m, v)| VariantRef::decode(m, v)) {
+    match col.row_view(row) {
+        Some(crate::model::value_view::ValueView::Utf8(b)) => Some(b),
+        _ => match col.decode().row_variant_ref(row) {
             Some(VariantRef::Str(b)) => Some(b),
             _ => None,
         },
-        ColumnData::Dictionary { keys, values } => col_row_utf8_bytes(values, keys.get(row)),
-        ColumnData::Variant(vc) => match vc.value_ref(row) {
-            Some(VariantRef::Str(b)) => Some(b),
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -1649,6 +1574,37 @@ fn eval_regex_match<'src>(
     ))
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn splice_flat_slice<'src, T: Copy>(
+    b_flat: &ColumnVector<'src>,
+    f_flat: &ColumnVector<'src>,
+    ba: &[T],
+    fa: &[T],
+    body_err: &ErrorMask,
+    fb_err: &ErrorMask,
+    len: usize,
+    zero: T,
+    wrap: impl FnOnce(Vec<T>) -> ColumnData<'src>,
+) -> ColumnVector<'src> {
+    let (mut val_bm, mut abs_bm) = (None, None);
+    let out = (0..len)
+        .map(|i| {
+            let (src, err, val) = if body_err.is_error(i) {
+                (f_flat, fb_err.is_error(i), fa[i])
+            } else {
+                (b_flat, false, ba[i])
+            };
+            if record_row_validity(src, i, err, len, &mut val_bm, &mut abs_bm) {
+                val
+            } else {
+                zero
+            }
+        })
+        .collect();
+    ColumnVector::with_validity_and_absent(b_flat.logical_type.clone(), wrap(out), val_bm, abs_bm)
+}
+
 fn splice_try_catch<'src>(
     body: &ColumnVector<'src>,
     fallback: &ColumnVector<'src>,
@@ -1660,50 +1616,113 @@ fn splice_try_catch<'src>(
         materialize_flat_if_needed(body, len),
         materialize_flat_if_needed(fallback, len),
     );
-    macro_rules! splice_slice {
-        ($ba:expr, $fa:expr, $zero:expr, $wrap:expr) => {{
-            let (mut val_bm, mut abs_bm) = (None, None);
-            let out = (0..len)
-                .map(|i| {
-                    let (src, err, val) = if body_err.is_error(i) {
-                        (&f_flat, fb_err.is_error(i), $fa[i])
-                    } else {
-                        (&b_flat, false, $ba[i])
-                    };
-                    if record_row_validity(src, i, err, len, &mut val_bm, &mut abs_bm) {
-                        val
-                    } else {
-                        $zero
-                    }
-                })
-                .collect();
-            return ColumnVector::with_validity_and_absent(
-                b_flat.logical_type.clone(),
-                $wrap(out),
-                val_bm,
-                abs_bm,
-            );
-        }};
-    }
     if b_flat.logical_type == f_flat.logical_type {
-        macro_rules! splice_flat_arms {
-            ($($var:ident : $z:expr),+) => {
-                match (&b_flat.data, &f_flat.data) {
-                    $((ColumnData::$var(ba), ColumnData::$var(fa)) => splice_slice!(ba, fa, $z, ColumnData::$var),)+
-                    (
-                        ColumnData::StringView { views: ba, buffers: b_bufs },
-                        ColumnData::StringView { views: fa, buffers: f_bufs },
-                    ) => {
-                        let mut buffers = b_bufs.clone();
-                        let f_base = StringView::merge_buffer_lists(&mut buffers, f_bufs);
-                        let sfa: Vec<StringView> = fa.iter().map(|&sv| sv.shift_buf_idx(f_base)).collect();
-                        splice_slice!(ba, sfa, StringView::EMPTY, |views| ColumnData::StringView { views, buffers });
-                    }
-                    _ => {}
-                }
-            };
+        match (&b_flat.data, &f_flat.data) {
+            (ColumnData::FlatI32(ba), ColumnData::FlatI32(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0,
+                    ColumnData::FlatI32,
+                );
+            }
+            (ColumnData::FlatI64(ba), ColumnData::FlatI64(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0,
+                    ColumnData::FlatI64,
+                );
+            }
+            (ColumnData::FlatU64(ba), ColumnData::FlatU64(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0,
+                    ColumnData::FlatU64,
+                );
+            }
+            (ColumnData::FlatI128(ba), ColumnData::FlatI128(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0,
+                    ColumnData::FlatI128,
+                );
+            }
+            (ColumnData::FlatF64(ba), ColumnData::FlatF64(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0.0,
+                    ColumnData::FlatF64,
+                );
+            }
+            (ColumnData::FlatBool(ba), ColumnData::FlatBool(fa)) => {
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    fa,
+                    body_err,
+                    fb_err,
+                    len,
+                    0,
+                    ColumnData::FlatBool,
+                );
+            }
+            (
+                ColumnData::StringView {
+                    views: ba,
+                    buffers: b_bufs,
+                },
+                ColumnData::StringView {
+                    views: fa,
+                    buffers: f_bufs,
+                },
+            ) => {
+                let mut buffers = b_bufs.clone();
+                let f_base = StringView::merge_buffer_lists(&mut buffers, f_bufs);
+                let sfa: Vec<StringView> = fa.iter().map(|&sv| sv.shift_buf_idx(f_base)).collect();
+                return splice_flat_slice(
+                    &b_flat,
+                    &f_flat,
+                    ba,
+                    &sfa,
+                    body_err,
+                    fb_err,
+                    len,
+                    StringView::EMPTY,
+                    |views| ColumnData::StringView { views, buffers },
+                );
+            }
+            _ => {}
         }
-        splice_flat_arms!(FlatI32: 0, FlatI64: 0, FlatU64: 0, FlatI128: 0, FlatF64: 0.0, FlatBool: 0);
     }
 
     if body_err.entries().len() == len {
@@ -1792,9 +1811,10 @@ fn decode_logic_chunk(
     ))
 }
 
+#[inline(never)]
 fn eval_logic_chunks<'src>(
     len: usize,
-    mut f: impl FnMut(usize, usize, u64) -> Result<(u64, u64), EngineError>,
+    f: &mut dyn FnMut(usize, usize, u64) -> Result<(u64, u64), EngineError>,
 ) -> Result<ColumnVector<'src>, EngineError> {
     let (mut out, mut val_bm, mut start) = (Vec::with_capacity(len), None, 0);
     while start < len {
@@ -1819,11 +1839,12 @@ fn eval_logic_chunks<'src>(
     ))
 }
 
+#[inline(never)]
 fn eval_bool_rows<'src>(
     len: usize,
     policy: &mut ErrorPolicy<'_>,
-    mut err_at: impl FnMut(usize) -> Option<EvalErrorCode>,
-    mut f: impl FnMut(usize) -> bool,
+    err_at: &mut dyn FnMut(usize) -> Option<EvalErrorCode>,
+    f: &mut dyn FnMut(usize) -> bool,
 ) -> Result<ColumnVector<'src>, EngineError> {
     let (mut out, mut val_bm) = (Vec::with_capacity(len), None);
     for i in 0..len {
@@ -1855,7 +1876,7 @@ fn eval_unary<'src>(
     }
     let logic = dialect.config().logic;
     if op == UnaryOp::Not {
-        return eval_logic_chunks(len, |start, count, mask| {
+        return eval_logic_chunks(len, &mut |start, count, mask| {
             let (lp, em) =
                 decode_logic_chunk(arg, arg_err, start, count, mask, dialect, &mut policy)?;
             let r = lp.not_for(logic);
@@ -1869,24 +1890,20 @@ fn eval_unary<'src>(
             ))
         });
     }
-    eval_bool_rows(
-        len,
-        &mut policy,
-        |i| arg_err.code_at(i),
-        |i| {
-            let rk = col_row_kind(arg, i);
-            match op {
-                UnaryOp::IsPresent => rk != RowKind::Absent,
-                UnaryOp::IsNull => {
-                    rk == RowKind::Null || (logic != LogicMode::Sq4vl && rk == RowKind::Absent)
-                }
-                UnaryOp::IsNotNull => rk == RowKind::Valid,
-                UnaryOp::Neg | UnaryOp::Not => unreachable!(),
+    eval_bool_rows(len, &mut policy, &mut |i| arg_err.code_at(i), &mut |i| {
+        let rk = col_row_kind(arg, i);
+        match op {
+            UnaryOp::IsPresent => rk != RowKind::Absent,
+            UnaryOp::IsNull => {
+                rk == RowKind::Null || (logic != LogicMode::Sq4vl && rk == RowKind::Absent)
             }
-        },
-    )
+            UnaryOp::IsNotNull => rk == RowKind::Valid,
+            UnaryOp::Neg | UnaryOp::Not => unreachable!(),
+        }
+    })
 }
 
+#[inline(never)]
 fn col_as_bool(
     col: &ColumnVector<'_>,
     row: usize,
@@ -1926,7 +1943,7 @@ fn eval_logic_cols<'src>(
 ) -> Result<ColumnVector<'src>, EngineError> {
     let logic = dialect.config().logic;
     let is_and = op == BinaryOp::And;
-    eval_logic_chunks(len, |start, count, mask| {
+    eval_logic_chunks(len, &mut |start, count, mask| {
         let (lp, l_em) = decode_logic_chunk(lhs, l_err, start, count, mask, dialect, &mut policy)?;
         let dom_mask = if is_and {
             match logic {
@@ -2099,7 +2116,7 @@ fn eval_builtin<'src>(
                         && (env.dialect != EvalDialect::Sq || !other_has_absent)),
                 env.dialect != EvalDialect::Sql3vl,
                 &mut policy,
-                |vals, dlen, _, de| {
+                &mut |vals, dlen, _, de| {
                     let peeled_errs = vec![ErrorMask::new(dlen); eval_cols.len()];
                     let peeled_cols: Vec<_> = eval_cols
                         .iter()

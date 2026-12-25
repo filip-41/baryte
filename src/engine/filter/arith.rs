@@ -18,7 +18,7 @@ use super::{
     ErrorMask, ErrorPolicy, EvalErrorCode, NumKind, RowKind, base_logical_type,
     cmp::eval_cmp_vectors, col_row_as_variant_ref, col_row_kind, combine_binary_validity,
     materialize_flat_if_needed, null_const_col, num_kind, promote_num, propagate_arg_errors,
-    push_col_row_as_variant, row_bytes, to_num_vec,
+    push_col_row_as_variant, row_bytes,
 };
 
 const DEC128_BOUND: u128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
@@ -209,6 +209,38 @@ impl BinCtx<'_, '_, '_> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn eval_jq_add_loop<T: Copy>(
+        &mut self,
+        a: &[T],
+        b: &[T],
+        zero: T,
+        jq_add: fn(T, T) -> Option<T>,
+    ) -> Result<Vec<T>, EngineError> {
+        let mut out = vec![zero; self.len];
+        self.abs_bm = None;
+        for i in 0..self.len {
+            if self.policy.is_error(i) {
+                continue;
+            }
+            match (col_row_kind(self.l, i), col_row_kind(self.r, i)) {
+                (RowKind::Valid, RowKind::Valid) => match jq_add(a[i], b[i]) {
+                    Some(v) => out[i] = v,
+                    None => {
+                        self.policy.record(i, EvalErrorCode::Overflow)?;
+                        mark_null(&mut self.val_bm, self.len, i);
+                    }
+                },
+                (lk, rk) => match self.jq_identity_side(i, lk, rk) {
+                    Some(is_l) => out[i] = if is_l { a[i] } else { b[i] },
+                    None => mark_null(&mut self.val_bm, self.len, i),
+                },
+            }
+        }
+        Ok(out)
+    }
+
     #[inline]
     fn eval_num_loop<T: Copy>(
         &mut self,
@@ -216,32 +248,13 @@ impl BinCtx<'_, '_, '_> {
         a: &[T],
         b: &[T],
         zero: T,
-        jq_add: impl Fn(T, T) -> Option<T>,
+        jq_add: fn(T, T) -> Option<T>,
         pair: impl Fn(T, T) -> Result<Option<T>, EvalErrorCode>,
     ) -> Result<Vec<T>, EngineError> {
-        let mut out = vec![zero; self.len];
         if op == BinaryOp::Add && self.dialect == EvalDialect::Jq2vl && self.val_bm.is_some() {
-            self.abs_bm = None;
-            for i in 0..self.len {
-                if self.policy.is_error(i) {
-                    continue;
-                }
-                match (col_row_kind(self.l, i), col_row_kind(self.r, i)) {
-                    (RowKind::Valid, RowKind::Valid) => match jq_add(a[i], b[i]) {
-                        Some(v) => out[i] = v,
-                        None => {
-                            self.policy.record(i, EvalErrorCode::Overflow)?;
-                            mark_null(&mut self.val_bm, self.len, i);
-                        }
-                    },
-                    (lk, rk) => match self.jq_identity_side(i, lk, rk) {
-                        Some(is_l) => out[i] = if is_l { a[i] } else { b[i] },
-                        None => mark_null(&mut self.val_bm, self.len, i),
-                    },
-                }
-            }
-            return Ok(out);
+            return self.eval_jq_add_loop(a, b, zero, jq_add);
         }
+        let mut out = vec![zero; self.len];
         for i in 0..self.len {
             if self.val_bm.as_ref().is_some_and(|bm| !bm.is_valid(i)) {
                 continue;
@@ -258,13 +271,14 @@ impl BinCtx<'_, '_, '_> {
         Ok(out)
     }
 
+    #[inline(never)]
     fn rescale_i128(
         &mut self,
         col: &ColumnVector<'_>,
         shift: i32,
         jq_add: bool,
     ) -> Result<Vec<i128>, EngineError> {
-        let mut out = to_num_vec!(col, self.len, i128, 0);
+        let mut out = col.decode().as_i128_cow(self.len).into_owned();
         if shift == 0 {
             return Ok(out);
         }
@@ -292,7 +306,7 @@ impl BinCtx<'_, '_, '_> {
         Ok(out)
     }
 
-    #[inline]
+    #[inline(never)]
     fn eval_int<'src, T: IntArith>(
         &mut self,
         op: BinaryOp,
@@ -301,14 +315,9 @@ impl BinCtx<'_, '_, '_> {
         lt: LogicalType,
     ) -> Result<ColumnVector<'src>, EngineError> {
         let safe_div = self.dialect.config().num_mode == NumMode::SqSafeDiv;
-        let out = self.eval_num_loop(
-            op,
-            a,
-            b,
-            T::ZERO,
-            |x, y| T::checked(BinaryOp::Add, x, y),
-            |x, y| eval_int_pair(op, x, y, safe_div),
-        )?;
+        let out = self.eval_num_loop(op, a, b, T::ZERO, T::checked_add_op, |x, y| {
+            eval_int_pair(op, x, y, safe_div)
+        })?;
         Ok(self.finish(lt, T::wrap(out)))
     }
 }
@@ -316,6 +325,9 @@ impl BinCtx<'_, '_, '_> {
 trait IntArith: Copy + Eq {
     const ZERO: Self;
     fn checked(op: BinaryOp, a: Self, b: Self) -> Option<Self>;
+    fn checked_add_op(a: Self, b: Self) -> Option<Self> {
+        Self::checked(BinaryOp::Add, a, b)
+    }
     fn wrap<'src>(v: Vec<Self>) -> ColumnData<'src>;
 }
 
@@ -340,15 +352,136 @@ macro_rules! impl_int_arith {
 }
 impl_int_arith!(i32 => FlatI32, i64 => FlatI64, u64 => FlatU64, i128 => FlatI128);
 
-fn to_f64_vec(col: &ColumnVector<'_>, len: usize) -> Vec<f64> {
-    let mut v = to_num_vec!(col, len, f64, 0.0);
+#[inline(never)]
+fn to_f64_cow<'a>(col: &'a ColumnVector<'a>, len: usize) -> alloc::borrow::Cow<'a, [f64]> {
+    let mut cow = col.decode().as_f64_cow(len);
     if let LogicalType::Decimal { scale, .. } = base_logical_type(&col.logical_type)
         && *scale != 0
     {
         let f = libm::pow(10.0, f64::from(*scale));
-        v.iter_mut().for_each(|x| *x /= f);
+        cow.to_mut().iter_mut().for_each(|x| *x /= f);
     }
-    v
+    cow
+}
+
+#[inline(never)]
+fn eval_unary_neg_variant<'src>(
+    m: &ColumnVector<'src>,
+    len: usize,
+    mut val_bm: Option<ValidityBitmap>,
+    abs_bm: Option<Box<ValidityBitmap>>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let (mut out_vc, mut owned, mut buffers, mut raw) = (
+        VariantColumn::with_capacity(len),
+        Vec::new(),
+        BufferBackingList::Empty,
+        Vec::with_capacity(32),
+    );
+    for i in 0..len {
+        let mut emitted = false;
+        if !policy.is_error(i) && val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+            if col_row_kind(m, i) != RowKind::Valid {
+                mark_null(&mut val_bm, len, i);
+            } else {
+                raw.clear();
+                let res = match col_row_as_variant_ref(m, i) {
+                    VariantRef::Null => Ok(false),
+                    VariantRef::Int8(x) => {
+                        variant_enc::encode_i64(&mut raw, -i64::from(x));
+                        Ok(true)
+                    }
+                    VariantRef::Int16(x) => {
+                        variant_enc::encode_i64(&mut raw, -i64::from(x));
+                        Ok(true)
+                    }
+                    VariantRef::Int32(x) => {
+                        variant_enc::encode_i64(&mut raw, -i64::from(x));
+                        Ok(true)
+                    }
+                    VariantRef::Int64(x) => {
+                        x.checked_neg().map_or(Err(EvalErrorCode::Overflow), |v| {
+                            variant_enc::encode_i64(&mut raw, v);
+                            Ok(true)
+                        })
+                    }
+                    VariantRef::Float64(x) => {
+                        variant_enc::encode_f64(&mut raw, -x);
+                        Ok(true)
+                    }
+                    VariantRef::Decimal4 { value, scale } => {
+                        variant_enc::encode_decimal(&mut raw, -i128::from(value), 9, scale);
+                        Ok(true)
+                    }
+                    VariantRef::Decimal8 { value, scale } => {
+                        variant_enc::encode_decimal(&mut raw, -i128::from(value), 18, scale);
+                        Ok(true)
+                    }
+                    VariantRef::Decimal16 { value, scale } => {
+                        value
+                            .checked_neg()
+                            .map_or(Err(EvalErrorCode::Overflow), |v| {
+                                variant_enc::encode_decimal(&mut raw, v, 38, scale);
+                                Ok(true)
+                            })
+                    }
+                    _ => Err(EvalErrorCode::TypeMismatch),
+                };
+                match res {
+                    Ok(true) => {
+                        out_vc.metadata.push_row_meta(i, &VARIANT_EMPTY_METADATA);
+                        out_vc.values.push(append_arena_view(
+                            &raw,
+                            &mut owned,
+                            &mut buffers,
+                            None,
+                        )?);
+                        emitted = true;
+                    }
+                    Ok(false) => mark_null(&mut val_bm, len, i),
+                    Err(code) => {
+                        policy.record(i, code)?;
+                        mark_null(&mut val_bm, len, i);
+                    }
+                }
+            }
+        }
+        if !emitted {
+            out_vc.push_null_row();
+        }
+    }
+    flush_arena_chunk(&mut owned, &mut buffers, None)?;
+    out_vc.buffers = buffers.into_owned();
+    Ok(ColumnVector::with_validity_and_absent(
+        LogicalType::Variant,
+        ColumnData::Variant(Box::new(out_vc)),
+        val_bm,
+        abs_bm,
+    ))
+}
+
+#[inline(never)]
+fn neg_signed_slice<T: Copy>(
+    v: &[T],
+    len: usize,
+    zero: T,
+    checked_neg: fn(T) -> Option<T>,
+    val_bm: &mut Option<ValidityBitmap>,
+    policy: &mut ErrorPolicy<'_>,
+) -> Result<Vec<T>, EngineError> {
+    let mut out = vec![zero; len];
+    for (i, &x) in v[..len].iter().enumerate() {
+        if val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) {
+            match checked_neg(x) {
+                Some(n) => out[i] = n,
+                None => {
+                    policy.record(i, EvalErrorCode::Overflow)?;
+                    mark_null(val_bm, len, i);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(super) fn eval_unary_neg<'src>(
@@ -374,122 +507,78 @@ pub(super) fn eval_unary_neg<'src>(
     propagate_arg_errors(arg_err, len, &mut val_bm, &mut abs_bm, &mut policy)?;
 
     if matches!(base_logical_type(&m.logical_type), LogicalType::Variant) {
-        let (mut out_vc, mut owned, mut buffers, mut raw) = (
-            VariantColumn::with_capacity(len),
-            Vec::new(),
-            BufferBackingList::Empty,
-            Vec::with_capacity(32),
-        );
-        for i in 0..len {
-            let mut emitted = false;
-            if !policy.is_error(i) && val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                if col_row_kind(&m, i) != RowKind::Valid {
-                    mark_null(&mut val_bm, len, i);
-                } else {
-                    raw.clear();
-                    let res = match col_row_as_variant_ref(&m, i) {
-                        VariantRef::Null => Ok(false),
-                        VariantRef::Int8(x) => {
-                            variant_enc::encode_i64(&mut raw, -i64::from(x));
-                            Ok(true)
-                        }
-                        VariantRef::Int16(x) => {
-                            variant_enc::encode_i64(&mut raw, -i64::from(x));
-                            Ok(true)
-                        }
-                        VariantRef::Int32(x) => {
-                            variant_enc::encode_i64(&mut raw, -i64::from(x));
-                            Ok(true)
-                        }
-                        VariantRef::Int64(x) => match x.checked_neg() {
-                            Some(v) => {
-                                variant_enc::encode_i64(&mut raw, v);
-                                Ok(true)
-                            }
-                            None => Err(EvalErrorCode::Overflow),
-                        },
-                        VariantRef::Float64(x) => {
-                            variant_enc::encode_f64(&mut raw, -x);
-                            Ok(true)
-                        }
-                        VariantRef::Decimal4 { value, scale } => {
-                            variant_enc::encode_decimal(&mut raw, -i128::from(value), 9, scale);
-                            Ok(true)
-                        }
-                        VariantRef::Decimal8 { value, scale } => {
-                            variant_enc::encode_decimal(&mut raw, -i128::from(value), 18, scale);
-                            Ok(true)
-                        }
-                        VariantRef::Decimal16 { value, scale } => match value.checked_neg() {
-                            Some(v) => {
-                                variant_enc::encode_decimal(&mut raw, v, 38, scale);
-                                Ok(true)
-                            }
-                            None => Err(EvalErrorCode::Overflow),
-                        },
-                        _ => Err(EvalErrorCode::TypeMismatch),
-                    };
-                    match res {
-                        Ok(true) => {
-                            out_vc.metadata.push_row_meta(i, &VARIANT_EMPTY_METADATA);
-                            out_vc.values.push(append_arena_view(
-                                &raw,
-                                &mut owned,
-                                &mut buffers,
-                                None,
-                            )?);
-                            emitted = true;
-                        }
-                        Ok(false) => mark_null(&mut val_bm, len, i),
-                        Err(code) => {
-                            policy.record(i, code)?;
-                            mark_null(&mut val_bm, len, i);
-                        }
-                    }
-                }
-            }
-            if !emitted {
-                out_vc.push_null_row();
-            }
-        }
-        flush_arena_chunk(&mut owned, &mut buffers, None)?;
-        out_vc.buffers = buffers.into_owned();
-        return Ok(ColumnVector::with_validity_and_absent(
-            LogicalType::Variant,
-            ColumnData::Variant(Box::new(out_vc)),
-            val_bm,
-            abs_bm,
-        ));
+        return eval_unary_neg_variant(&m, len, val_bm, abs_bm, &mut policy);
     }
 
-    macro_rules! neg_signed {
-        ($($var:ident),+) => {
-            match (&m.logical_type, &m.data) {
-                $((LogicalType::Int32 | LogicalType::Int64 | LogicalType::Decimal { .. }, ColumnData::$var(v)) => {
-                    let mut out = vec![0; len];
-                    for i in 0..len {
+    let (out_ty, data) = match (&m.logical_type, &m.data) {
+        (
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::Decimal { .. },
+            ColumnData::FlatI32(v),
+        ) => (
+            m.logical_type.clone(),
+            ColumnData::FlatI32(neg_signed_slice(
+                v,
+                len,
+                0,
+                i32::checked_neg,
+                &mut val_bm,
+                &mut policy,
+            )?),
+        ),
+        (
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::Decimal { .. },
+            ColumnData::FlatI64(v),
+        ) => (
+            m.logical_type.clone(),
+            ColumnData::FlatI64(neg_signed_slice(
+                v,
+                len,
+                0,
+                i64::checked_neg,
+                &mut val_bm,
+                &mut policy,
+            )?),
+        ),
+        (
+            LogicalType::Int32 | LogicalType::Int64 | LogicalType::Decimal { .. },
+            ColumnData::FlatI128(v),
+        ) => (
+            m.logical_type.clone(),
+            ColumnData::FlatI128(neg_signed_slice(
+                v,
+                len,
+                0,
+                i128::checked_neg,
+                &mut val_bm,
+                &mut policy,
+            )?),
+        ),
+        (LogicalType::UInt64, ColumnData::FlatU64(v)) => (
+            LogicalType::Decimal {
+                precision: 38,
+                scale: 0,
+            },
+            ColumnData::FlatI128(
+                (0..len)
+                    .map(|i| {
                         if val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) {
-                            match v[i].checked_neg() {
-                                Some(x) => out[i] = x,
-                                None => { policy.record(i, EvalErrorCode::Overflow)?; mark_null(&mut val_bm, len, i); }
-                            }
+                            -(i128::from(v[i]))
+                        } else {
+                            0
                         }
-                    }
-                    (m.logical_type.clone(), ColumnData::$var(out))
-                })+
-                (LogicalType::UInt64, ColumnData::FlatU64(v)) => (
-                    LogicalType::Decimal { precision: 38, scale: 0 },
-                    ColumnData::FlatI128((0..len).map(|i| if val_bm.as_ref().is_none_or(|bm| bm.is_valid(i)) { -(i128::from(v[i])) } else { 0 }).collect()),
-                ),
-                (LogicalType::Float64, ColumnData::FlatF64(v)) => (LogicalType::Float64, ColumnData::FlatF64(v.iter().map(|&x| -x).collect())),
-                _ => {
-                    policy.record_all(len, EvalErrorCode::TypeMismatch)?;
-                    return Ok(null_const_col(len));
-                }
-            }
-        };
-    }
-    let (out_ty, data) = neg_signed!(FlatI32, FlatI64, FlatI128);
+                    })
+                    .collect(),
+            ),
+        ),
+        (LogicalType::Float64, ColumnData::FlatF64(v)) => (
+            LogicalType::Float64,
+            ColumnData::FlatF64(v.iter().map(|&x| -x).collect()),
+        ),
+        _ => {
+            policy.record_all(len, EvalErrorCode::TypeMismatch)?;
+            return Ok(null_const_col(len));
+        }
+    };
     Ok(ColumnVector::with_validity_and_absent(
         out_ty, data, val_bm, abs_bm,
     ))
@@ -575,81 +664,9 @@ pub(super) fn eval_binary<'src>(
     if matches!(lt_base, LogicalType::Variant) || matches!(rt_base, LogicalType::Variant) {
         return eval_variant_arith(op, &mut ctx);
     }
-    macro_rules! eval_int_promoted {
-        ($var:ident, $ty:ty, $lt:expr) => {
-            match (&l.data, &r.data) {
-                (ColumnData::$var(a), ColumnData::$var(b)) => ctx.eval_int(op, a, b, $lt),
-                _ => ctx.eval_int(
-                    op,
-                    &to_num_vec!(l, len, $ty, 0),
-                    &to_num_vec!(r, len, $ty, 0),
-                    $lt,
-                ),
-            }
-        };
-    }
-
+    let (ld, rd) = (l.decode(), r.decode());
     if let Some((prec, scale, sl, sr)) = decimal_binop_type(op, lt_base, rt_base) {
-        let out_ty = LogicalType::Decimal {
-            precision: prec,
-            scale,
-        };
-        if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
-            let narrow = sl == sr
-                && prec <= 18
-                && !matches!(l.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_))
-                && !matches!(r.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_));
-            if narrow {
-                return if prec <= 9
-                    && matches!(
-                        (&l.data, &r.data),
-                        (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
-                    ) {
-                    eval_int_promoted!(FlatI32, i32, out_ty)
-                } else {
-                    eval_int_promoted!(FlatI64, i64, out_ty)
-                };
-            }
-            let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
-            let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), jq_add)?;
-            let b = ctx.rescale_i128(&r, i32::from(scale) - i32::from(sr), jq_add)?;
-            return ctx.eval_int(op, &a, &b, out_ty);
-        }
-        if op == BinaryOp::Mod {
-            let a = ctx.rescale_i128(&l, i32::from(scale) - i32::from(sl), false)?;
-            let b = ctx.rescale_i128(&r, i32::from(scale) - i32::from(sr), false)?;
-            return ctx.eval_int(op, &a, &b, out_ty);
-        }
-        let safe_div = dialect.config().num_mode == NumMode::SqSafeDiv;
-        let (a, b) = (to_num_vec!(l, len, i128, 0), to_num_vec!(r, len, i128, 0));
-        let out = if op == BinaryOp::Mul {
-            let raw_sc = i16::from(sl) + i16::from(sr);
-            ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
-                if !(-38..=38).contains(&raw_sc) {
-                    return Err(EvalErrorCode::Overflow);
-                }
-                x.checked_mul(y)
-                    .filter(|v| v.unsigned_abs() < DEC128_BOUND)
-                    .map(Some)
-                    .ok_or(EvalErrorCode::Overflow)
-            })?
-        } else {
-            let shift = i32::from(scale) + i32::from(sr) - i32::from(sl);
-            ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
-                if y == 0 {
-                    return if safe_div {
-                        Ok(None)
-                    } else {
-                        Err(EvalErrorCode::DivisionByZero)
-                    };
-                }
-                let mag = div_round_scaled_u128(x.unsigned_abs(), y.unsigned_abs(), shift)
-                    .ok_or(EvalErrorCode::Overflow)?;
-                let signed = i128::try_from(mag).map_err(|_| EvalErrorCode::Overflow)?;
-                Ok(Some(if (x < 0) ^ (y < 0) { -signed } else { signed }))
-            })?
-        };
-        return Ok(ctx.finish(out_ty, ColumnData::FlatI128(out)));
+        return eval_decimal_binary(op, &mut ctx, prec, scale, sl, sr);
     }
 
     let promoted = if let Some((lk, rk)) = num_kind(&l).zip(num_kind(&r)) {
@@ -667,7 +684,7 @@ pub(super) fn eval_binary<'src>(
 
     match promoted {
         NumKind::F64 => {
-            let (a, b) = (to_f64_vec(&l, len), to_f64_vec(&r, len));
+            let (a, b) = (to_f64_cow(&l, len), to_f64_cow(&r, len));
             let out = ctx.eval_num_loop(
                 op,
                 &a,
@@ -678,20 +695,109 @@ pub(super) fn eval_binary<'src>(
             )?;
             Ok(ctx.finish(LogicalType::Float64, ColumnData::FlatF64(out)))
         }
-        NumKind::I64 => eval_int_promoted!(FlatI64, i64, LogicalType::Int64),
-        NumKind::U64 => eval_int_promoted!(FlatU64, u64, LogicalType::UInt64),
-        NumKind::I32 => eval_int_promoted!(FlatI32, i32, LogicalType::Int32),
-        NumKind::I128 => eval_int_promoted!(
-            FlatI128,
-            i128,
-            LogicalType::Decimal {
-                precision: 38,
-                scale: 0,
-            }
-        ),
+        NumKind::I64 => {
+            let (a, b) = (ld.as_i64_cow(len), rd.as_i64_cow(len));
+            ctx.eval_int(op, &a, &b, LogicalType::Int64)
+        }
+        NumKind::U64 => {
+            let (a, b) = (ld.as_u64_cow(len), rd.as_u64_cow(len));
+            ctx.eval_int(op, &a, &b, LogicalType::UInt64)
+        }
+        NumKind::I32 => {
+            let (a, b) = (ld.as_i32_cow(len), rd.as_i32_cow(len));
+            ctx.eval_int(op, &a, &b, LogicalType::Int32)
+        }
+        NumKind::I128 => {
+            let (a, b) = (ld.as_i128_cow(len), rd.as_i128_cow(len));
+            ctx.eval_int(
+                op,
+                &a,
+                &b,
+                LogicalType::Decimal {
+                    precision: 38,
+                    scale: 0,
+                },
+            )
+        }
     }
 }
 
+#[inline(never)]
+fn eval_decimal_binary<'src>(
+    op: BinaryOp,
+    ctx: &mut BinCtx<'_, '_, '_>,
+    prec: u8,
+    scale: i8,
+    sl: i8,
+    sr: i8,
+) -> Result<ColumnVector<'src>, EngineError> {
+    let (l, r, len, dialect) = (ctx.l, ctx.r, ctx.len, ctx.dialect);
+    let (ld, rd) = (l.decode(), r.decode());
+    let out_ty = LogicalType::Decimal {
+        precision: prec,
+        scale,
+    };
+    if matches!(op, BinaryOp::Add | BinaryOp::Sub) {
+        let narrow = sl == sr
+            && prec <= 18
+            && !matches!(l.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_))
+            && !matches!(r.data, ColumnData::FlatI128(_) | ColumnData::FlatU64(_));
+        if narrow {
+            return if prec <= 9
+                && matches!(
+                    (&l.data, &r.data),
+                    (ColumnData::FlatI32(_), ColumnData::FlatI32(_))
+                ) {
+                let (a, b) = (ld.as_i32_cow(len), rd.as_i32_cow(len));
+                ctx.eval_int(op, &a, &b, out_ty)
+            } else {
+                let (a, b) = (ld.as_i64_cow(len), rd.as_i64_cow(len));
+                ctx.eval_int(op, &a, &b, out_ty)
+            };
+        }
+        let jq_add = dialect == EvalDialect::Jq2vl && op == BinaryOp::Add;
+        let a = ctx.rescale_i128(l, i32::from(scale) - i32::from(sl), jq_add)?;
+        let b = ctx.rescale_i128(r, i32::from(scale) - i32::from(sr), jq_add)?;
+        return ctx.eval_int(op, &a, &b, out_ty);
+    }
+    if op == BinaryOp::Mod {
+        let a = ctx.rescale_i128(l, i32::from(scale) - i32::from(sl), false)?;
+        let b = ctx.rescale_i128(r, i32::from(scale) - i32::from(sr), false)?;
+        return ctx.eval_int(op, &a, &b, out_ty);
+    }
+    let safe_div = dialect.config().num_mode == NumMode::SqSafeDiv;
+    let (a, b) = (ld.as_i128_cow(len), rd.as_i128_cow(len));
+    let out = if op == BinaryOp::Mul {
+        let raw_sc = i16::from(sl) + i16::from(sr);
+        ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
+            if !(-38..=38).contains(&raw_sc) {
+                return Err(EvalErrorCode::Overflow);
+            }
+            x.checked_mul(y)
+                .filter(|v| v.unsigned_abs() < DEC128_BOUND)
+                .map(Some)
+                .ok_or(EvalErrorCode::Overflow)
+        })?
+    } else {
+        let shift = i32::from(scale) + i32::from(sr) - i32::from(sl);
+        ctx.eval_num_loop(op, &a, &b, 0i128, i128::checked_add, |x, y| {
+            if y == 0 {
+                return if safe_div {
+                    Ok(None)
+                } else {
+                    Err(EvalErrorCode::DivisionByZero)
+                };
+            }
+            let mag = div_round_scaled_u128(x.unsigned_abs(), y.unsigned_abs(), shift)
+                .ok_or(EvalErrorCode::Overflow)?;
+            let signed = i128::try_from(mag).map_err(|_| EvalErrorCode::Overflow)?;
+            Ok(Some(if (x < 0) ^ (y < 0) { -signed } else { signed }))
+        })?
+    };
+    Ok(ctx.finish(out_ty, ColumnData::FlatI128(out)))
+}
+
+#[inline(never)]
 fn eval_utf8_add<'src>(ctx: &mut BinCtx<'_, '_, '_>) -> Result<ColumnVector<'src>, EngineError> {
     let (mut views, mut owned, mut buffers, mut scratch) = (
         Vec::with_capacity(ctx.len),
@@ -738,6 +844,7 @@ fn eval_utf8_add<'src>(ctx: &mut BinCtx<'_, '_, '_>) -> Result<ColumnVector<'src
     ))
 }
 
+#[inline(never)]
 fn eval_variant_arith<'src>(
     op: BinaryOp,
     ctx: &mut BinCtx<'_, '_, '_>,

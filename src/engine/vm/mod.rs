@@ -28,6 +28,7 @@ use crate::model::columnar::{
     VARIANT_EMPTY_METADATA, ValidityBitmap, VariantColumn, VariantMetadata, VariantMetadataBuilder,
     VectorBatch, decode_variant_framed, pack_variant_view, variant_enc,
 };
+use crate::model::value_view::ValueView;
 
 pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY};
 #[allow(unused_imports)]
@@ -47,14 +48,71 @@ pub use value::{
     FactOverlay, ValueArena, ValueHandle, ValueTag,
 };
 
-/// Shared `VmValue <-> ScalarValue` adapter dispatching cold scalar builtins through
-/// [`crate::engine::stdlib::STDLIB_TABLE`] without duplicating scalar kernels across `jq` and `sq`.
+/// Zero-allocation [`ValueHandle`] -> [`ValueView`] borrow for scalar VM values (returns `None`
+/// for containers, closures, patterns, and unpromoted `TreeNode`/`VariantRef` handles).
+#[inline]
+pub(super) fn handle_as_view<'a>(
+    h: &'a ValueHandle,
+    store: &'a VmStore<'_>,
+) -> Option<ValueView<'a>> {
+    Some(match h.tag() {
+        ValueTag::Null => ValueView::Null,
+        ValueTag::Absent => ValueView::Absent,
+        ValueTag::Bool => ValueView::Bool(h.as_bool().unwrap_or(false)),
+        ValueTag::Int => ValueView::Int64(h.as_i64().unwrap_or(0)),
+        ValueTag::UInt => ValueView::UInt64(h.as_u64().unwrap_or(0)),
+        ValueTag::Float => ValueView::Float64(h.as_f64().unwrap_or(0.0)),
+        ValueTag::Date32 => ValueView::Date32(h.as_date32().unwrap_or(0)),
+        ValueTag::Timestamp64 => {
+            let (ticks, tz_id, unit) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+            ValueView::Timestamp64 { ticks, unit, tz_id }
+        }
+        ValueTag::Decimal64 => {
+            let (v, precision, scale) = h.as_decimal64().unwrap_or((0, 18, 0));
+            ValueView::decimal128(i128::from(v), precision, scale)
+        }
+        ValueTag::StrInline | ValueTag::StrSpan => ValueView::Utf8(store.str_bytes(h)),
+        ValueTag::BytesInline | ValueTag::BytesSpan => ValueView::Binary(store.str_bytes(h)),
+        ValueTag::ArenaDecimal128 => match h
+            .arena_slot()
+            .and_then(|s| store.arena.slot(s))
+            .map(|s| &s.kind)
+        {
+            Some(&ArenaSlotKind::Decimal128 {
+                value,
+                precision,
+                scale,
+            }) => ValueView::decimal128(value, precision, scale),
+            _ => ValueView::Null,
+        },
+        ValueTag::ArenaBigInt => match h
+            .arena_slot()
+            .and_then(|s| store.arena.slot(s))
+            .map(|s| &s.kind)
+        {
+            Some(ArenaSlotKind::BigInt(bi)) => ValueView::BigInt {
+                neg: bi.neg,
+                limbs: bi.limbs.as_slice(),
+            },
+            _ => ValueView::Null,
+        },
+        _ => return None,
+    })
+}
+
+/// Direct zero-roundtrip `ValueHandle -> ValueView` dispatch for scalar stdlib builtins called
+/// from `jq` and `sq`, avoiding heap `ScalarValue` + 1-row `ColumnVector` allocation on all
+/// scalar handles and falling back to [`crate::engine::stdlib::dispatch_builtin`] only for
+/// unboxed complex/unlisted handles.
 pub(super) fn eval_vm_stdlib_builtin(
     builtin: crate::ir::BuiltinId,
     args: &[ValueHandle],
     dialect: crate::ir::EvalDialect,
     store: &mut VmStore<'_>,
 ) -> Result<ValueHandle, alloc::string::String> {
+    if let Some(res) = try_eval_vm_stdlib_direct(builtin, args, store) {
+        return res;
+    }
     let cols: Vec<ColumnVector<'static>> = args
         .iter()
         .map(|&h| crate::engine::filter::const_col_for_scalar(handle_to_scalar(h, store), 1))
@@ -75,6 +133,138 @@ pub(super) fn eval_vm_stdlib_builtin(
     } else {
         Ok(store.from_scalar(&out.slice_row_typed_scalar(0)))
     }
+}
+
+#[inline(never)]
+fn try_eval_vm_stdlib_direct(
+    builtin: crate::ir::BuiltinId,
+    args: &[ValueHandle],
+    store: &mut VmStore<'_>,
+) -> Option<Result<ValueHandle, alloc::string::String>> {
+    use crate::engine::eval_ops::decimal_to_f64;
+    use crate::engine::stdlib::{
+        bytes_to_hex, fnv1a64_bytes, html_escape_str, md5_bytes, sha256_bytes, url_decode_bytes,
+        url_encode_bytes,
+    };
+    use crate::ir::BuiltinId as B;
+    use alloc::string::String;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let mut views = [ValueView::Null; 2];
+    for (i, h) in args.iter().enumerate() {
+        let v = handle_as_view(h, store)?;
+        if v.is_null_or_absent() {
+            return None;
+        }
+        views[i] = v;
+    }
+    let (v0, v1) = (views[0], views[1]);
+    fn bad_ty() -> String {
+        String::from("type mismatch: incompatible operand types")
+    }
+    fn bad_cast() -> String {
+        String::from("type mismatch: invalid cast")
+    }
+    fn req_str<'a>(v: ValueView<'a>) -> Result<&'a str, String> {
+        v.as_str().ok_or_else(bad_ty)
+    }
+    fn req_bytes<'a>(v: ValueView<'a>) -> Result<&'a [u8], String> {
+        v.as_bytes().ok_or_else(bad_ty)
+    }
+    fn req_f64(v: ValueView<'_>) -> Result<f64, String> {
+        match v {
+            ValueView::Float64(f) => Some(f),
+            ValueView::Decimal128 { value, scale, .. } => Some(decimal_to_f64(value.get(), scale)),
+            _ => v.as_i128().map(|n| n as f64),
+        }
+        .ok_or_else(bad_ty)
+    }
+    enum Out {
+        H(ValueHandle),
+        S(Vec<u8>),
+        B(Vec<u8>),
+    }
+    let res: Result<Out, String> = match (builtin, args.len()) {
+        (B::Lower, 1) => req_str(v0).map(|s| Out::S(s.to_lowercase().into_bytes())),
+        (B::Upper, 1) => req_str(v0).map(|s| Out::S(s.to_uppercase().into_bytes())),
+        (B::StrLen, 1) => match v0 {
+            ValueView::Utf8(b) => Ok(Out::H(ValueHandle::from_i64(
+                core::str::from_utf8(b).map_or(b.len(), |s| s.chars().count()) as i64,
+            ))),
+            ValueView::Binary(b) => Ok(Out::H(ValueHandle::from_i64(b.len() as i64))),
+            _ => Err(bad_ty()),
+        },
+        (B::OctetLen, 1) => req_bytes(v0).map(|b| Out::H(ValueHandle::from_i64(b.len() as i64))),
+        (B::StartsWith | B::EndsWith | B::Contains, 2) => match (req_str(v0), req_str(v1)) {
+            (Ok(s), Ok(t)) => Ok(Out::H(ValueHandle::from_bool(match builtin {
+                B::StartsWith => s.starts_with(t),
+                B::EndsWith => s.ends_with(t),
+                _ => s.contains(t),
+            }))),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        (
+            B::Sqrt | B::Sin | B::Cos | B::Tan | B::Exp | B::Ln | B::Log2 | B::Log10 | B::Round,
+            1,
+        ) => req_f64(v0).map(|x| {
+            Out::H(ValueHandle::from_f64(match builtin {
+                B::Sqrt => libm::sqrt(x),
+                B::Sin => libm::sin(x),
+                B::Cos => libm::cos(x),
+                B::Tan => libm::tan(x),
+                B::Exp => libm::exp(x),
+                B::Ln => libm::log(x),
+                B::Log2 => libm::log2(x),
+                B::Log10 => libm::log10(x),
+                _ => libm::round(x),
+            }))
+        }),
+        (B::Pow, 2) => match (req_f64(v0), req_f64(v1)) {
+            (Ok(a), Ok(b)) => Ok(Out::H(ValueHandle::from_f64(libm::pow(a, b)))),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        (B::ToHex, 1) => match v0 {
+            ValueView::Utf8(b) | ValueView::Binary(b) => Ok(Out::S(bytes_to_hex(b).into_bytes())),
+            ValueView::Int64(n) => Ok(Out::S(alloc::format!("{n:x}").into_bytes())),
+            ValueView::Int32(n) => Ok(Out::S(alloc::format!("{n:x}").into_bytes())),
+            _ => Err(bad_ty()),
+        },
+        (B::Base64Encode, 1) => req_bytes(v0).map(|b| Out::S(STANDARD.encode(b).into_bytes())),
+        (B::Base64UrlEncode, 1) => {
+            req_bytes(v0).map(|b| Out::S(URL_SAFE_NO_PAD.encode(b).into_bytes()))
+        }
+        (B::Base64UrlDecode, 1) => req_str(v0).and_then(|s| {
+            URL_SAFE_NO_PAD
+                .decode(s)
+                .or_else(|_| URL_SAFE.decode(s))
+                .map(Out::B)
+                .map_err(|_| bad_cast())
+        }),
+        (B::UrlEncode, 1) => req_bytes(v0).map(|b| Out::S(url_encode_bytes(b))),
+        (B::UrlDecode, 1) => req_str(v0).and_then(|s| {
+            url_decode_bytes(s.as_bytes())
+                .map(Out::S)
+                .ok_or_else(bad_cast)
+        }),
+        (B::HtmlEscape, 1) => {
+            req_str(v0).map(|s| Out::S(html_escape_str(s, "&#x27;").into_bytes()))
+        }
+        (B::Sha256, 1) => {
+            req_bytes(v0).map(|b| Out::S(bytes_to_hex(&sha256_bytes(b)).into_bytes()))
+        }
+        (B::Md5, 1) => req_bytes(v0).map(|b| Out::S(bytes_to_hex(&md5_bytes(b)).into_bytes())),
+        (B::Fnv1a64, 1) => req_bytes(v0).map(|b| Out::H(ValueHandle::from_u64(fnv1a64_bytes(b)))),
+        _ => return None,
+    };
+    Some(res.map(|o| match o {
+        Out::H(h) => h,
+        Out::S(b) => store.alloc_owned_str(&b),
+        Out::B(b) => store.alloc_owned_bytes(&b),
+    }))
 }
 
 #[derive(Default)]
@@ -509,54 +699,29 @@ fn encode_node_variant(
     }
     let mut tmp = Vec::new();
     match jq::unpack_node(node, store) {
-        jq::UnpackedNode::Scalar(h) => match h.tag() {
-            ValueTag::Null | ValueTag::Absent => variant_enc::encode_null(out),
-            ValueTag::Bool => variant_enc::encode_bool(out, h.as_bool().unwrap_or(false)),
-            ValueTag::Int => variant_enc::encode_i64(out, h.as_i64().unwrap_or(0)),
-            ValueTag::UInt => {
-                let v = h.as_u64().unwrap_or(0);
-                if let Ok(iv) = i64::try_from(v) {
-                    variant_enc::encode_i64(out, iv);
+        jq::UnpackedNode::Scalar(h) => {
+            if h.tag() == ValueTag::ArenaBigInt {
+                if let Some(ArenaSlotKind::BigInt(bi)) = h
+                    .arena_slot()
+                    .and_then(|s| store.arena.slot(s))
+                    .map(|s| &s.kind)
+                {
+                    variant_enc::encode_decimal16(
+                        out,
+                        bi.to_i128().ok_or(EngineError::Overflow)?,
+                        0,
+                    );
                 } else {
-                    variant_enc::encode_decimal16(out, i128::from(v), 0);
+                    variant_enc::encode_null(out);
                 }
-            }
-            ValueTag::Float => variant_enc::encode_f64(out, h.as_f64().unwrap_or(0.0)),
-            ValueTag::Date32 => variant_enc::encode_date32(out, h.as_date32().unwrap_or(0)),
-            ValueTag::Timestamp64 => {
-                let (t, tz, u) = h.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
-                if !variant_enc::encode_timestamp64(out, t, tz, u) {
+            } else if let Some(view) = handle_as_view(&h, store) {
+                if !variant_enc::encode_value_view(out, view) {
                     return Err(EngineError::Overflow);
                 }
+            } else {
+                variant_enc::encode_null(out);
             }
-            ValueTag::Decimal64 => {
-                let (v, p, s) = h.as_decimal64().unwrap_or((0, 18, 0));
-                variant_enc::encode_decimal(out, i128::from(v), p, s);
-            }
-            ValueTag::StrInline | ValueTag::StrSpan => {
-                variant_enc::encode_str(out, store.str_bytes(&h))
-            }
-            ValueTag::BytesInline | ValueTag::BytesSpan => {
-                variant_enc::encode_binary(out, store.str_bytes(&h))
-            }
-            _ => match h
-                .arena_slot()
-                .and_then(|s| store.arena.slot(s))
-                .map(|s| &s.kind)
-            {
-                Some(&ArenaSlotKind::Decimal128 {
-                    value,
-                    precision,
-                    scale,
-                }) => variant_enc::encode_decimal(out, value, precision, scale),
-                Some(ArenaSlotKind::BigInt(bi)) => variant_enc::encode_decimal16(
-                    out,
-                    bi.to_i128().ok_or(EngineError::Overflow)?,
-                    0,
-                ),
-                _ => variant_enc::encode_null(out),
-            },
-        },
+        }
         jq::UnpackedNode::Decimal16(v, s) => variant_enc::encode_decimal16(out, v, s),
         jq::UnpackedNode::TreeNum(s, has_fe) => {
             if !has_fe && let Ok(iv) = s.parse::<i64>() {

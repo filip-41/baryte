@@ -27,9 +27,11 @@ use crate::model::{NodeKind, TreeTape};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantArrayRef,
-    VariantObjectRef, VariantRef, VectorBatch, decode_variant_framed,
+    ColumnVector, LogicalType, ScalarValue, TimeUnit, VariantArrayRef, VariantObjectRef,
+    VariantRef, VectorBatch, decode_variant_framed,
 };
+#[cfg(feature = "__columnar")]
+use crate::model::value_view::ValueView;
 
 /// Default maximum row-group byte budget for columnar streaming writers (`64 MiB`).
 pub const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 64 * 1024 * 1024;
@@ -254,7 +256,7 @@ fn put_16digits(x: u64, buf: &mut [u8], pos: usize) {
     put_8digits_jeaiii((x - u64::from(hi) * 100_000_000) as u32, buf, pos + 8);
 }
 
-#[inline]
+#[inline(never)]
 fn format_u64_buf(n: u64, buf: &mut [u8; 20]) -> &[u8] {
     let start = if n < 100_000_000 {
         put_8digits_leading(n as u32, buf, 20)
@@ -270,7 +272,7 @@ fn format_u64_buf(n: u64, buf: &mut [u8; 20]) -> &[u8] {
     &buf[start..]
 }
 
-#[inline]
+#[inline(never)]
 fn format_u128_buf(n: u128, buf: &mut [u8; 40]) -> &[u8] {
     const P16: u128 = 10_000_000_000_000_000;
     if n <= u64::MAX as u128 {
@@ -299,7 +301,6 @@ fn format_u128_buf(n: u128, buf: &mut [u8; 40]) -> &[u8] {
 pub(crate) trait AsciiSink {
     fn push_ascii(&mut self, b: u8);
     fn extend_ascii(&mut self, s: &[u8]);
-    fn push_zeros(&mut self, n: usize);
     fn reserve_extra(&mut self, additional: usize);
 }
 
@@ -311,10 +312,6 @@ impl AsciiSink for Vec<u8> {
     #[inline(always)]
     fn extend_ascii(&mut self, s: &[u8]) {
         self.extend_from_slice(s);
-    }
-    #[inline(always)]
-    fn push_zeros(&mut self, n: usize) {
-        self.resize(self.len() + n, b'0');
     }
     #[inline(always)]
     fn reserve_extra(&mut self, additional: usize) {
@@ -332,10 +329,6 @@ impl AsciiSink for String {
         if let Ok(st) = core::str::from_utf8(s) {
             self.push_str(st);
         }
-    }
-    #[inline(always)]
-    fn push_zeros(&mut self, n: usize) {
-        self.extend(core::iter::repeat_n('0', n));
     }
     #[inline(always)]
     fn reserve_extra(&mut self, additional: usize) {
@@ -374,6 +367,35 @@ struct StackFmtBuf<const N: usize> {
     len: usize,
 }
 
+impl<const N: usize> StackFmtBuf<N> {
+    #[inline(always)]
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+    #[inline(always)]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+    #[inline(always)]
+    fn ext(&mut self, s: &[u8]) {
+        self.buf[self.len..self.len + s.len()].copy_from_slice(s);
+        self.len += s.len();
+    }
+    #[inline(always)]
+    fn zeros(&mut self, n: usize) {
+        self.buf[self.len..self.len + n].fill(b'0');
+        self.len += n;
+    }
+    #[inline(always)]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
 impl<const N: usize> fmt::Write for StackFmtBuf<N> {
     #[inline]
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -390,37 +412,40 @@ impl<const N: usize> fmt::Write for StackFmtBuf<N> {
 }
 
 #[inline]
-fn write_ymd<S: AsciiSink>(y: i64, m: u32, d: u32, out: &mut S) {
+fn put_ymd_buf<const N: usize>(y: i64, m: u32, d: u32, out: &mut StackFmtBuf<N>) {
     if y < 0 {
-        out.push_ascii(b'-');
+        out.push(b'-');
     }
     let ya = y.unsigned_abs();
-    let mut t = [0u8; 10];
     if ya < 10_000 {
         let y32 = ya as u32;
         let hi = (y32 * 5243) >> 19;
-        put_pair(hi as usize, &mut t, 0);
-        put_pair((y32 - hi * 100) as usize, &mut t, 2);
-        t[4] = b'-';
-        put_pair(m as usize, &mut t, 5);
-        t[7] = b'-';
-        put_pair(d as usize, &mut t, 8);
-        out.extend_ascii(&t);
+        let p = out.len;
+        put_pair(hi as usize, &mut out.buf, p);
+        put_pair((y32 - hi * 100) as usize, &mut out.buf, p + 2);
+        out.len += 4;
     } else {
-        write_u64_bytes(ya, out);
-        t[0] = b'-';
-        put_pair(m as usize, &mut t, 1);
-        t[3] = b'-';
-        put_pair(d as usize, &mut t, 4);
-        out.extend_ascii(&t[..6]);
+        let mut b20 = [0u8; 20];
+        out.ext(format_u64_buf(ya, &mut b20));
     }
+    let mut md = [b'-', 0, 0, b'-', 0, 0];
+    put_pair(m as usize, &mut md, 1);
+    put_pair(d as usize, &mut md, 4);
+    out.ext(&md);
+}
+
+#[inline(never)]
+fn format_date32_buf(days: i32, out: &mut StackFmtBuf<32>) {
+    let (y, m, d) = civil_from_days_i64(i64::from(days));
+    put_ymd_buf(y, m, d, out);
 }
 
 /// Appends ISO-8601 `YYYY-MM-DD` for `Date32`.
 #[inline]
 pub(crate) fn write_date32_bytes<S: AsciiSink>(days: i32, out: &mut S) {
-    let (y, m, d) = civil_from_days_i64(i64::from(days));
-    write_ymd(y, m, d, out);
+    let mut sb = StackFmtBuf::<32>::new();
+    format_date32_buf(days, &mut sb);
+    out.extend_ascii(sb.as_slice());
 }
 
 /// Formats a `Date32` day offset since `1970-01-01` as ISO-8601 `YYYY-MM-DD`.
@@ -428,16 +453,8 @@ pub fn format_date32(days: i32, out: &mut String) {
     write_date32_bytes(days, out);
 }
 
-/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64` using unit code
-/// (`0 = s, 1 = ms, 2 = us, 3 = ns`) without requiring columnar feature flags.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn write_timestamp64_raw_bytes<S: AsciiSink>(
-    ticks: i64,
-    unit_code: u8,
-    tz_id: u16,
-    out: &mut S,
-) {
+#[inline(never)]
+fn format_timestamp64_buf(ticks: i64, unit_code: u8, tz_id: u16, out: &mut StackFmtBuf<48>) {
     let (tps, width): (i128, usize) = match unit_code {
         0 => (1, 0),
         1 => (1_000, 3),
@@ -451,28 +468,42 @@ pub(crate) fn write_timestamp64_raw_bytes<S: AsciiSink>(
         secs.rem_euclid(86_400) as u32,
     );
     let (y, mo, d) = civil_from_days_i64(days);
-    write_ymd(y, mo, d, out);
+    put_ymd_buf(y, mo, d, out);
     let mut hms = [b'T', 0, 0, b':', 0, 0, b':', 0, 0];
     put_pair((sod / 3600) as usize, &mut hms, 1);
     put_pair(((sod % 3600) / 60) as usize, &mut hms, 4);
     put_pair((sod % 60) as usize, &mut hms, 7);
-    out.extend_ascii(&hms);
+    out.ext(&hms);
     if frac > 0 && width > 0 {
-        let mut fb = [b'.'; 10];
+        out.push(b'.');
         let hi = frac / 100_000_000;
         let mut d8 = [0u8; 8];
         put_8digits_jeaiii(frac - hi * 100_000_000, &mut d8, 0);
         if width == 9 {
-            fb[1] = b'0' + hi as u8;
-            fb[2..10].copy_from_slice(&d8);
+            out.push(b'0' + hi as u8);
+            out.ext(&d8);
         } else {
-            fb[1..1 + width].copy_from_slice(&d8[8 - width..8]);
+            out.ext(&d8[8 - width..8]);
         }
-        out.extend_ascii(&fb[..1 + width]);
     }
     if tz_id != 0 {
-        out.push_ascii(b'Z');
+        out.push(b'Z');
     }
+}
+
+/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64` using unit code
+/// (`0 = s, 1 = ms, 2 = us, 3 = ns`) without requiring columnar feature flags.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn write_timestamp64_raw_bytes<S: AsciiSink>(
+    ticks: i64,
+    unit_code: u8,
+    tz_id: u16,
+    out: &mut S,
+) {
+    let mut sb = StackFmtBuf::<48>::new();
+    format_timestamp64_buf(ticks, unit_code, tz_id, &mut sb);
+    out.extend_ascii(sb.as_slice());
 }
 
 /// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64`.
@@ -499,34 +530,39 @@ pub fn format_timestamp64(ticks: i64, unit: TimeUnit, tz_id: u16, out: &mut Stri
     write_timestamp64_bytes(ticks, unit, tz_id, out);
 }
 
+#[inline(never)]
+fn format_decimal128_buf(value: i128, scale: i8, out: &mut StackFmtBuf<176>) {
+    if value < 0 {
+        out.push(b'-');
+    }
+    let mut d40 = [0u8; 40];
+    let digits = format_u128_buf(value.unsigned_abs(), &mut d40);
+    if scale == 0 || (value == 0 && scale < 0) {
+        out.ext(digits);
+    } else if scale > 0 {
+        let sc = scale as usize;
+        if digits.len() <= sc {
+            out.ext(b"0.");
+            out.zeros(sc - digits.len());
+            out.ext(digits);
+        } else {
+            let (int_p, frac_p) = digits.split_at(digits.len() - sc);
+            out.ext(int_p);
+            out.push(b'.');
+            out.ext(frac_p);
+        }
+    } else {
+        out.ext(digits);
+        out.zeros(usize::from(scale.unsigned_abs()));
+    }
+}
+
 /// Appends a scaled `i128` decimal value without heap allocation.
 #[inline]
 pub(crate) fn write_decimal128_bytes<S: AsciiSink>(value: i128, scale: i8, out: &mut S) {
-    if scale == 0 || (value == 0 && scale < 0) {
-        write_i128_bytes(value, out);
-        return;
-    }
-    if value < 0 {
-        out.push_ascii(b'-');
-    }
-    let mut buf = [0u8; 40];
-    let digits = format_u128_buf(value.unsigned_abs(), &mut buf);
-    if scale > 0 {
-        let sc = scale as usize;
-        if digits.len() <= sc {
-            out.extend_ascii(b"0.");
-            out.push_zeros(sc - digits.len());
-            out.extend_ascii(digits);
-        } else {
-            let (int_p, frac_p) = digits.split_at(digits.len() - sc);
-            out.extend_ascii(int_p);
-            out.push_ascii(b'.');
-            out.extend_ascii(frac_p);
-        }
-    } else {
-        out.extend_ascii(digits);
-        out.push_zeros(usize::from(scale.unsigned_abs()));
-    }
+    let mut sb = StackFmtBuf::<176>::new();
+    format_decimal128_buf(value, scale, &mut sb);
+    out.extend_ascii(sb.as_slice());
 }
 
 /// Formats a scaled `i128` decimal value without floating-point precision loss.
@@ -534,20 +570,19 @@ pub fn format_decimal128(value: i128, scale: i8, out: &mut String) {
     write_decimal128_bytes(value, scale, out);
 }
 
-/// Tries to format `f` (`abs < 1e9`, `<= 6` fractional digits) with exact shortest round-trip
-/// guarantee (`ulp(abs) <= 2^-23 < 1e-6`).
 #[inline]
-fn try_write_short_decimal<S: AsciiSink>(f: f64, abs: f64, out: &mut S) -> bool {
+fn try_format_short_decimal_buf(f: f64, abs: f64, out: &mut StackFmtBuf<48>) -> bool {
     let scaled = (abs * 1_000_000.0 + 0.5) as u64;
     if (scaled as f64) / 1_000_000.0 != abs {
         return false;
     }
     if f.is_sign_negative() {
-        out.push_ascii(b'-');
+        out.push(b'-');
     }
     let int_p = scaled / 1_000_000;
     let frac_p = (scaled - int_p * 1_000_000) as u32;
-    write_u64_bytes(int_p, out);
+    let mut b20 = [0u8; 20];
+    out.ext(format_u64_buf(int_p, &mut b20));
     if frac_p != 0 {
         let mut d8 = [0u8; 8];
         put_8digits_jeaiii(frac_p, &mut d8, 0);
@@ -556,52 +591,56 @@ fn try_write_short_decimal<S: AsciiSink>(f: f64, abs: f64, out: &mut S) -> bool 
             end -= 1;
         }
         d8[1] = b'.';
-        out.extend_ascii(&d8[1..end]);
+        out.ext(&d8[1..end]);
     }
     true
+}
+
+#[inline(never)]
+fn format_f64_json_buf(f: f64, out: &mut StackFmtBuf<48>) {
+    if !f.is_finite() {
+        out.ext(b"null");
+    } else if f == 0.0 {
+        out.push(b'0');
+    } else {
+        let abs = f.abs();
+        if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
+            let v = f as i64;
+            if v < 0 {
+                out.push(b'-');
+            }
+            let mut b20 = [0u8; 20];
+            out.ext(format_u64_buf(v.unsigned_abs(), &mut b20));
+        } else if (1e-4..1e9).contains(&abs) && try_format_short_decimal_buf(f, abs, out) {
+        } else if !(1e-4..1e21).contains(&abs) {
+            let mut tmp = StackFmtBuf::<40>::new();
+            let _ = write!(tmp, "{f:e}");
+            let b = tmp.as_slice();
+            if let Some(ep) = b.iter().position(|&c| c == b'e') {
+                out.ext(&b[..=ep]);
+                if b.get(ep + 1).is_some_and(|&c| c != b'-') {
+                    out.push(b'+');
+                }
+                out.ext(&b[ep + 1..]);
+            } else {
+                out.ext(b);
+            }
+        } else {
+            let _ = write!(out, "{f}");
+        }
+    }
 }
 
 /// Appends an IEEE-754 `f64` in canonical JSON/jq notation (zero heap alloc).
 #[inline]
 pub(crate) fn write_f64_json_bytes<S: AsciiSink>(f: f64, out: &mut S) {
-    if !f.is_finite() {
-        out.extend_ascii(b"null");
-    } else if f == 0.0 {
-        out.push_ascii(b'0');
-    } else {
-        let abs = f.abs();
-        if abs < 9_007_199_254_740_992.0 && (f as i64) as f64 == f {
-            write_i64_bytes(f as i64, out);
-        } else if (1e-4..1e9).contains(&abs) && try_write_short_decimal(f, abs, out) {
-        } else if !(1e-4..1e21).contains(&abs) {
-            let mut sb = StackFmtBuf {
-                buf: [0u8; 40],
-                len: 0,
-            };
-            let _ = write!(sb, "{f:e}");
-            let b = &sb.buf[..sb.len];
-            if let Some(ep) = b.iter().position(|&c| c == b'e') {
-                out.extend_ascii(&b[..=ep]);
-                if b.get(ep + 1).is_some_and(|&c| c != b'-') {
-                    out.push_ascii(b'+');
-                }
-                out.extend_ascii(&b[ep + 1..]);
-            } else {
-                out.extend_ascii(b);
-            }
-        } else {
-            let mut sb = StackFmtBuf {
-                buf: [0u8; 40],
-                len: 0,
-            };
-            let _ = write!(sb, "{f}");
-            out.extend_ascii(&sb.buf[..sb.len]);
-        }
-    }
+    let mut sb = StackFmtBuf::<48>::new();
+    format_f64_json_buf(f, &mut sb);
+    out.extend_ascii(sb.as_slice());
 }
 
 /// Appends a finite `f64` matching Rust's `Display` (`{f}`) directly into `out` (zero heap alloc).
-#[inline]
+#[inline(never)]
 pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
     if f == 0.0 {
         out.extend_from_slice(if f.is_sign_negative() { b"-0" } else { b"0" });
@@ -612,7 +651,9 @@ pub(crate) fn write_f64_display_bytes(f: f64, out: &mut Vec<u8>) {
         write_i64_bytes(f as i64, out);
         return;
     }
-    if (1e-6..1e9).contains(&abs) && try_write_short_decimal(f, abs, out) {
+    let mut sb = StackFmtBuf::<48>::new();
+    if (1e-6..1e9).contains(&abs) && try_format_short_decimal_buf(f, abs, &mut sb) {
+        out.extend_from_slice(sb.as_slice());
         return;
     }
     struct VecFmt<'a>(&'a mut Vec<u8>);
@@ -701,6 +742,7 @@ pub(crate) fn write_quoted_escaped_str_sink<S: AsciiSink>(
     out.push_ascii(quote);
 }
 
+#[inline(never)]
 fn write_escaped_non_ascii_tail<S: AsciiSink>(tail: &[u8], quote: u8, ascii: bool, out: &mut S) {
     let valid_utf8 = !ascii && crate::kern::utf8::validate_utf8(tail);
     let ascii_str = if ascii {
@@ -2132,30 +2174,50 @@ enum VariantFrame<'a> {
     },
 }
 
+/// Shared scalar JSON emitter over borrowed [`ValueView`], unifying `VariantRef`,
+/// `ColumnVector` row, and `ScalarValue` scalar serialization without duplicating formatting logic.
+/// Returns `Ok(false)` for container/variant values requiring recursive/iterative traversal.
+#[cfg(feature = "__columnar")]
+#[inline(never)]
+fn emit_value_view_scalar(
+    view: ValueView<'_>,
+    sink: &mut JsonSink<'_>,
+) -> Result<bool, WriteError> {
+    match view {
+        ValueView::Null | ValueView::Absent => sink.push_colored(C_NULL, b"null")?,
+        ValueView::Bool(false) => sink.push_colored(C_FALSE, b"false")?,
+        ValueView::Bool(true) => sink.push_colored(C_TRUE, b"true")?,
+        ValueView::Int32(v) => sink.push_i64(i64::from(v))?,
+        ValueView::Int64(v) => sink.push_i64(v)?,
+        ValueView::UInt64(v) => sink.push_u64(v)?,
+        ValueView::Int128(v) => sink.push_i128(v.get())?,
+        ValueView::Decimal128 { value, scale, .. } => sink.push_decimal128(value.get(), scale)?,
+        ValueView::Date32(d) => sink.push_date32(d)?,
+        ValueView::Timestamp64 { ticks, unit, tz_id } => {
+            sink.push_timestamp64(ticks, unit, tz_id)?
+        }
+        ValueView::Float64(f) => sink.push_f64(f)?,
+        ValueView::Utf8(b) => sink.push_json_str(b, C_STR)?,
+        ValueView::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s))?,
+        ValueView::BigInt { .. }
+        | ValueView::Variant(_)
+        | ValueView::List(_)
+        | ValueView::Struct(_) => return Ok(false),
+    }
+    Ok(true)
+}
+
 #[cfg(feature = "__columnar")]
 #[inline]
 fn emit_variant_scalar(vref: VariantRef<'_>, sink: &mut JsonSink<'_>) -> Result<bool, WriteError> {
+    if let Some(view) = vref.as_value_view() {
+        return emit_value_view_scalar(view, sink);
+    }
     match vref {
-        VariantRef::Null => sink.push_colored(C_NULL, b"null")?,
-        VariantRef::Bool(false) => sink.push_colored(C_FALSE, b"false")?,
-        VariantRef::Bool(true) => sink.push_colored(C_TRUE, b"true")?,
-        VariantRef::Int8(v) => sink.push_i64(i64::from(v))?,
-        VariantRef::Int16(v) => sink.push_i64(i64::from(v))?,
-        VariantRef::Int32(v) => sink.push_i64(i64::from(v))?,
-        VariantRef::Int64(v) => sink.push_i64(v)?,
-        VariantRef::Float64(f) => sink.push_f64(f)?,
-        VariantRef::Decimal4 { value, scale } => sink.push_decimal128(i128::from(value), scale)?,
-        VariantRef::Decimal8 { value, scale } => sink.push_decimal128(i128::from(value), scale)?,
-        VariantRef::Decimal16 { value, scale } => sink.push_decimal128(value, scale)?,
-        VariantRef::Date32(d) => sink.push_date32(d)?,
-        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
-            sink.push_timestamp64(ticks, unit, tz_id)?;
-        }
-        VariantRef::Str(b) => sink.push_json_str(b, C_STR)?,
-        VariantRef::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s))?,
         VariantRef::Array(arr) if arr.is_empty() => sink.push_colored(C_ARR, b"[]")?,
         VariantRef::Object(obj) if obj.is_empty() => sink.push_colored(C_OBJ, b"{}")?,
         VariantRef::Array(_) | VariantRef::Object(_) => return Ok(false),
+        _ => unreachable!(),
     }
     Ok(true)
 }
@@ -2304,50 +2366,34 @@ pub(crate) fn write_col_row_json(
     depth: usize,
     sink: &mut JsonSink<'_>,
 ) -> Result<(), WriteError> {
-    if !col.is_valid(row) {
-        return sink.push_colored(C_NULL, b"null");
+    let dec = col.decode();
+    if let Some(view) = dec.row_view(row) {
+        if emit_value_view_scalar(view, sink)? {
+            return Ok(());
+        }
+        if let ValueView::Variant(raw) = view {
+            return write_variant_framed_json(raw, depth, sink);
+        }
     }
-    match &col.data {
-        ColumnData::FlatI32(v) => match col.logical_type {
-            LogicalType::Date32 => sink.push_date32(v[row]),
-            LogicalType::Decimal { scale, .. } => sink.push_decimal128(i128::from(v[row]), scale),
-            _ => sink.push_i64(i64::from(v[row])),
-        },
-        ColumnData::FlatI64(v) => match col.logical_type {
-            LogicalType::Timestamp64 { unit, tz_id } => sink.push_timestamp64(v[row], unit, tz_id),
-            LogicalType::Decimal { scale, .. } => sink.push_decimal128(i128::from(v[row]), scale),
-            _ => sink.push_i64(v[row]),
-        },
-        ColumnData::FlatU64(v) => sink.push_u64(v[row]),
-        ColumnData::FlatI128(v) => match col.logical_type {
-            LogicalType::Decimal { scale, .. } => sink.push_decimal128(v[row], scale),
-            _ => sink.push_i128(v[row]),
-        },
-        ColumnData::FlatF64(v) => sink.push_f64(v[row]),
-        ColumnData::FlatBool(v) => {
-            if v[row] != 0 {
-                sink.push_colored(C_TRUE, b"true")
-            } else {
-                sink.push_colored(C_FALSE, b"false")
-            }
-        }
-        ColumnData::StringView { views, buffers } => {
-            let raw = views[row].as_bytes(buffers.as_slice());
-            if matches!(col.logical_type, LogicalType::Binary) {
-                sink.push_tmp(C_STR, true, |s| encode_base64_std(raw, s))
-            } else {
-                sink.push_json_str(raw, C_STR)
-            }
-        }
-        ColumnData::Dictionary { keys, values } => {
-            write_col_row_json(values, keys.get(row), depth, sink)
-        }
-        ColumnData::Constant { value, .. } => write_scalar_json(value, depth, sink),
-        ColumnData::Variant(vc) => match vc.value_ref(row) {
-            Some(vref) => write_variant_ref_json(vref, depth, sink),
-            None => sink.push_colored(C_NULL, b"null"),
-        },
-        _ => write_scalar_json(&col.slice_row_typed_scalar(row), depth, sink),
+    if let Some(vref) = dec.row_variant_ref(row) {
+        return write_variant_ref_json(vref, depth, sink);
+    }
+    write_scalar_json(&col.slice_row_typed_scalar(row), depth, sink)
+}
+
+#[cfg(feature = "__columnar")]
+#[inline]
+fn write_variant_framed_json(
+    raw: &[u8],
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+) -> Result<(), WriteError> {
+    if let Some((meta, val_bytes)) = decode_variant_framed(raw)
+        && let Some(vref) = VariantRef::decode(meta, val_bytes)
+    {
+        write_variant_ref_json(vref, depth, sink)
+    } else {
+        sink.push_colored(C_NULL, b"null")
     }
 }
 
@@ -2363,31 +2409,11 @@ pub(crate) fn write_scalar_json(
             "JSON nesting depth limit exceeded",
         ));
     }
+    if emit_value_view_scalar(val.as_view(), sink)? {
+        return Ok(());
+    }
     match val {
-        ScalarValue::Null | ScalarValue::Absent => sink.push_colored(C_NULL, b"null"),
-        ScalarValue::Bool(false) => sink.push_colored(C_FALSE, b"false"),
-        ScalarValue::Bool(true) => sink.push_colored(C_TRUE, b"true"),
-        ScalarValue::Int32(v) => sink.push_i64(i64::from(*v)),
-        ScalarValue::Int64(v) => sink.push_i64(*v),
-        ScalarValue::UInt64(v) => sink.push_u64(*v),
-        ScalarValue::Int128(v) => sink.push_i128(*v),
-        ScalarValue::Decimal128 { value, scale, .. } => sink.push_decimal128(*value, *scale),
-        ScalarValue::Date32(d) => sink.push_date32(*d),
-        ScalarValue::Timestamp64 { ticks, tz_id, unit } => {
-            sink.push_timestamp64(*ticks, *unit, *tz_id)
-        }
-        ScalarValue::Float64(f) => sink.push_f64(*f),
-        ScalarValue::Utf8(s) => sink.push_json_str(s.as_bytes(), C_STR),
-        ScalarValue::Binary(b) => sink.push_tmp(C_STR, true, |s| encode_base64_std(b, s)),
-        ScalarValue::Variant(raw) => {
-            if let Some((meta, val_bytes)) = decode_variant_framed(raw)
-                && let Some(vref) = VariantRef::decode(meta, val_bytes)
-            {
-                write_variant_ref_json(vref, depth, sink)
-            } else {
-                sink.push_colored(C_NULL, b"null")
-            }
-        }
+        ScalarValue::Variant(raw) => write_variant_framed_json(raw, depth, sink),
         ScalarValue::List(items) => {
             if items.is_empty() {
                 return sink.push_colored(C_ARR, b"[]");
@@ -2425,6 +2451,7 @@ pub(crate) fn write_scalar_json(
             sink.push_indent(depth)?;
             sink.push_colored(C_OBJ, b"}")
         }
+        _ => unreachable!(),
     }
 }
 
@@ -2640,6 +2667,8 @@ impl FormatBatchWriter for Box<dyn FormatBatchWriter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "__columnar")]
+    use crate::model::columnar::ColumnData;
 
     #[test]
     fn int_formatting_matches_core_fmt() {

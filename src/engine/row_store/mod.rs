@@ -19,6 +19,7 @@ use crate::model::columnar::{
     ValidityBitmap, VariantMeta, VariantRef, VectorBatch, decode_variant_framed,
     frame_variant_into, timestamp_to_nanos, variant_enc,
 };
+use crate::model::value_view::ValueView;
 
 use super::EngineError;
 use super::budget::MemoryReservation;
@@ -852,51 +853,12 @@ impl RowBlockStore {
     }
 
     fn read_row_col_scalar(&self, row: &[u8], id: RowId, c: usize) -> ScalarValue {
-        let off = self.layout.offsets[c];
-        macro_rules! rd {
-            ($ty:ty) => {
-                <$ty>::from_le_bytes(read_le(row, off))
-            };
+        if let Some(v) = self.read_row_col_view(row, c) {
+            return v.to_owned_scalar();
         }
-        match (self.layout.slots[c], &self.layout.types[c]) {
-            (SlotKind::NullOnly, _) => ScalarValue::Null,
-            (SlotKind::Bool, _) => ScalarValue::Bool(row[off] != 0),
-            (SlotKind::I32, LogicalType::Date32) => ScalarValue::Date32(rd!(i32)),
-            (SlotKind::I32, LogicalType::Decimal { precision, scale }) => ScalarValue::Decimal128 {
-                value: i128::from(rd!(i32)),
-                precision: *precision,
-                scale: *scale,
-            },
-            (SlotKind::I32, _) => ScalarValue::Int32(rd!(i32)),
-            (SlotKind::I64, LogicalType::Timestamp64 { unit, tz_id }) => ScalarValue::Timestamp64 {
-                ticks: rd!(i64),
-                tz_id: *tz_id,
-                unit: *unit,
-            },
-            (SlotKind::I64, LogicalType::Decimal { precision, scale }) => ScalarValue::Decimal128 {
-                value: i128::from(rd!(i64)),
-                precision: *precision,
-                scale: *scale,
-            },
-            (SlotKind::I64, _) => ScalarValue::Int64(rd!(i64)),
-            (SlotKind::U64, _) => ScalarValue::UInt64(rd!(u64)),
-            (SlotKind::I128, LogicalType::Decimal { precision, scale }) => {
-                ScalarValue::Decimal128 {
-                    value: rd!(i128),
-                    precision: *precision,
-                    scale: *scale,
-                }
-            }
-            (SlotKind::I128, _) => ScalarValue::Int128(rd!(i128)),
-            (SlotKind::F64, _) => ScalarValue::Float64(rd!(f64)),
-            (SlotKind::VarBytes, LogicalType::Binary) => {
-                ScalarValue::Binary(self.heap_slice(&read_sv(row, off)).to_vec())
-            }
-            (SlotKind::VarBytes, _) => ScalarValue::Utf8(
-                alloc::string::String::from_utf8_lossy(self.heap_slice(&read_sv(row, off)))
-                    .into_owned(),
-            ),
-            (SlotKind::VarVariant, _) => {
+        let off = self.layout.offsets[c];
+        match self.layout.slots[c] {
+            SlotKind::VarVariant => {
                 let sv = read_sv(row, off);
                 let mut framed = Vec::new();
                 frame_variant_into(
@@ -906,9 +868,8 @@ impl RowBlockStore {
                 );
                 ScalarValue::Variant(framed)
             }
-            (SlotKind::VarNested, _) => {
-                self.read_nested_scalar(row, c).unwrap_or(ScalarValue::Null)
-            }
+            SlotKind::VarNested => self.read_nested_scalar(row, c).unwrap_or(ScalarValue::Null),
+            _ => unreachable!(),
         }
     }
 
@@ -1127,6 +1088,65 @@ impl RowBlockStore {
         self.eq_row_vs_batch_mapped(row_id, batch, phys, key_cols, key_cols, &[], true)
     }
 
+    #[inline(never)]
+    fn read_row_col_view<'a>(&'a self, row: &'a [u8], c: usize) -> Option<ValueView<'a>> {
+        let off = self.layout.offsets[c];
+        Some(match self.layout.slots[c] {
+            SlotKind::NullOnly => ValueView::Null,
+            SlotKind::Bool => ValueView::Bool(row[off] != 0),
+            SlotKind::I32 => {
+                let v = i32::from_le_bytes(read_le(row, off));
+                match self.layout.types[c] {
+                    LogicalType::Date32 => ValueView::Date32(v),
+                    LogicalType::Decimal { precision, scale } => {
+                        ValueView::decimal128(i128::from(v), precision, scale)
+                    }
+                    _ => ValueView::Int32(v),
+                }
+            }
+            SlotKind::I64 => {
+                let v = i64::from_le_bytes(read_le(row, off));
+                match self.layout.types[c] {
+                    LogicalType::Timestamp64 { unit, tz_id } => ValueView::Timestamp64 {
+                        ticks: v,
+                        unit,
+                        tz_id,
+                    },
+                    LogicalType::Decimal { precision, scale } => {
+                        ValueView::decimal128(i128::from(v), precision, scale)
+                    }
+                    _ => ValueView::Int64(v),
+                }
+            }
+            SlotKind::U64 => ValueView::UInt64(u64::from_le_bytes(read_le(row, off))),
+            SlotKind::I128 => {
+                let v = i128::from_le_bytes(read_le(row, off));
+                match self.layout.types[c] {
+                    LogicalType::Decimal { precision, scale } => {
+                        ValueView::decimal128(v, precision, scale)
+                    }
+                    _ => ValueView::int128(v),
+                }
+            }
+            SlotKind::F64 => ValueView::Float64(f64::from_le_bytes(read_le(row, off))),
+            SlotKind::VarBytes => {
+                let sv = read_sv(row, off);
+                let b = if sv.is_inline() {
+                    &row[off + 4..off + 4 + sv.len()]
+                } else {
+                    let hoff = sv.offset().unwrap_or(0) as usize;
+                    &self.heap_blocks[sv.buf_idx().unwrap_or(0) as usize][hoff..hoff + sv.len()]
+                };
+                if matches!(self.layout.types[c], LogicalType::Binary) {
+                    ValueView::Binary(b)
+                } else {
+                    ValueView::Utf8(b)
+                }
+            }
+            SlotKind::VarVariant | SlotKind::VarNested => return None,
+        })
+    }
+
     fn eq_valid_col(
         &self,
         row: &[u8],
@@ -1175,6 +1195,14 @@ impl RowBlockStore {
             _ => true,
         };
         if !types_fast_compat {
+            if let (Some(lv), Some(rv)) = (self.read_row_col_view(row, c), col.row_view(phys)) {
+                return super::eval_ops::cmp_value_views(
+                    lv,
+                    rv,
+                    &SortKey::asc(0),
+                    CmpMode::JqTotalOrder,
+                ) == Ordering::Equal;
+            }
             return super::eval_ops::cmp_scalars(
                 &self.read_row_col_scalar(row, id, c),
                 &col.slice_row_typed_scalar(phys),

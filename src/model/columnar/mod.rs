@@ -10,6 +10,8 @@ mod batch;
 #[cfg(feature = "__columnar")]
 mod bitmap;
 #[cfg(feature = "__columnar")]
+pub(crate) mod decoded;
+#[cfg(feature = "__columnar")]
 mod dynamic_filter;
 pub mod encoding;
 pub mod hash;
@@ -46,6 +48,8 @@ use core::ops::Range;
 pub use batch::{BatchSeq, OutlierRows, OwnedBatch, VectorBatch};
 #[cfg(feature = "__columnar")]
 pub use bitmap::ValidityBitmap;
+#[cfg(feature = "__columnar")]
+pub use decoded::{DecodedSlice, EncodingMap, PhysData};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use dynamic_filter::ln_f64;
@@ -755,49 +759,41 @@ impl ScalarValue {
         fn is_null_or_absent -> bool = |s| matches!(s, Self::Null | Self::Absent);
     }
 
+    /// Borrows this scalar as a zero-allocation 24-byte `Copy` [`crate::model::value_view::ValueView`].
+    #[must_use]
+    pub fn as_view(&self) -> crate::model::value_view::ValueView<'_> {
+        use crate::model::value_view::ValueView;
+        match self {
+            Self::Null => ValueView::Null,
+            Self::Absent => ValueView::Absent,
+            &Self::Bool(b) => ValueView::Bool(b),
+            &Self::Int32(v) => ValueView::Int32(v),
+            &Self::Int64(v) => ValueView::Int64(v),
+            &Self::UInt64(v) => ValueView::UInt64(v),
+            &Self::Int128(v) => ValueView::int128(v),
+            &Self::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => ValueView::decimal128(value, precision, scale),
+            &Self::Date32(d) => ValueView::Date32(d),
+            &Self::Timestamp64 { ticks, tz_id, unit } => {
+                ValueView::Timestamp64 { ticks, unit, tz_id }
+            }
+            &Self::Float64(f) => ValueView::Float64(f),
+            Self::Utf8(s) => ValueView::Utf8(s.as_bytes()),
+            Self::Binary(b) => ValueView::Binary(b.as_slice()),
+            Self::Variant(b) => ValueView::Variant(b.as_slice()),
+            Self::List(items) => ValueView::List(items.as_slice()),
+            Self::Struct(fields) => ValueView::Struct(fields.as_slice()),
+        }
+    }
+
     /// Maps this scalar value to its corresponding [`LogicalType`].
     #[inline]
     #[must_use]
     pub fn logical_type(&self) -> LogicalType {
-        match self {
-            Self::Null | Self::Absent => LogicalType::Null,
-            Self::Bool(_) => LogicalType::Bool,
-            Self::Int32(_) => LogicalType::Int32,
-            Self::Date32(_) => LogicalType::Date32,
-            Self::Int64(_) => LogicalType::Int64,
-            Self::UInt64(_) => LogicalType::UInt64,
-            Self::Timestamp64 { unit, tz_id, .. } => LogicalType::Timestamp64 {
-                unit: *unit,
-                tz_id: *tz_id,
-            },
-            Self::Int128(_) => LogicalType::Decimal {
-                precision: 38,
-                scale: 0,
-            },
-            Self::Decimal128 {
-                precision, scale, ..
-            } => LogicalType::Decimal {
-                precision: *precision,
-                scale: *scale,
-            },
-            Self::Float64(_) => LogicalType::Float64,
-            Self::Utf8(_) => LogicalType::Utf8,
-            Self::Binary(_) => LogicalType::Binary,
-            Self::Variant(_) => LogicalType::Variant,
-            Self::List(items) => {
-                let elem_ty = items
-                    .iter()
-                    .find(|x| !x.is_null_or_absent())
-                    .map_or(LogicalType::Null, Self::logical_type);
-                LogicalType::List(Box::new(elem_ty))
-            }
-            Self::Struct(fields) => LogicalType::Struct(
-                fields
-                    .iter()
-                    .map(|(n, fv)| (n.clone(), fv.logical_type()))
-                    .collect(),
-            ),
-        }
+        self.as_view().logical_type()
     }
 }
 

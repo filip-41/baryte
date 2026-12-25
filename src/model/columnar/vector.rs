@@ -343,7 +343,6 @@ fn lift_dict_validity_and_absent(
     (validity, absent)
 }
 
-#[inline]
 fn normalize_data_bitmaps(
     data: &ColumnData<'_>,
     mut validity: Option<ValidityBitmap>,
@@ -772,8 +771,22 @@ impl<'src> ColumnVector<'src> {
         self.set_validity_and_absent(validity, None);
     }
 
-    /// Replaces both `validity` and `absent` bitmaps, normalizing lengths and invariants.
+    /// Borrows this column as a zero-copy [`super::DecodedSlice`].
     #[inline]
+    #[must_use]
+    pub fn decode(&self) -> super::DecodedSlice<'_> {
+        super::DecodedSlice::decode(self)
+    }
+
+    /// Borrows physical row `row` as a zero-allocation [`crate::model::value_view::ValueView`],
+    /// returning `None` only for nested `Struct`/`List` or container `Variant` values.
+    #[inline]
+    #[must_use]
+    pub fn row_view(&self, row: usize) -> Option<crate::model::value_view::ValueView<'_>> {
+        self.decode().row_view(row)
+    }
+
+    /// Replaces both `validity` and `absent` bitmaps, normalizing lengths and invariants.
     pub fn set_validity_and_absent(
         &mut self,
         validity: Option<ValidityBitmap>,
@@ -1065,6 +1078,9 @@ impl<'src> ColumnVector<'src> {
     }
 
     fn row_scalar(&self, row: usize, typed: bool) -> ScalarValue {
+        if typed && let Some(v) = self.row_view(row) {
+            return v.to_owned_scalar();
+        }
         if !self.is_valid(row) {
             return if self.is_absent(row) {
                 ScalarValue::Absent
@@ -1073,37 +1089,10 @@ impl<'src> ColumnVector<'src> {
             };
         }
         match &self.data {
-            ColumnData::FlatI32(v) => match (typed, &self.logical_type) {
-                (true, LogicalType::Date32) => ScalarValue::Date32(v[row]),
-                (true, &LogicalType::Decimal { precision, scale }) => ScalarValue::Decimal128 {
-                    value: i128::from(v[row]),
-                    precision,
-                    scale,
-                },
-                _ => ScalarValue::Int32(v[row]),
-            },
-            ColumnData::FlatI64(v) => match (typed, &self.logical_type) {
-                (true, &LogicalType::Timestamp64 { unit, tz_id }) => ScalarValue::Timestamp64 {
-                    ticks: v[row],
-                    tz_id,
-                    unit,
-                },
-                (true, &LogicalType::Decimal { precision, scale }) => ScalarValue::Decimal128 {
-                    value: i128::from(v[row]),
-                    precision,
-                    scale,
-                },
-                _ => ScalarValue::Int64(v[row]),
-            },
+            ColumnData::FlatI32(v) => ScalarValue::Int32(v[row]),
+            ColumnData::FlatI64(v) => ScalarValue::Int64(v[row]),
             ColumnData::FlatU64(v) => ScalarValue::UInt64(v[row]),
-            ColumnData::FlatI128(v) => match (typed, &self.logical_type) {
-                (true, &LogicalType::Decimal { precision, scale }) => ScalarValue::Decimal128 {
-                    value: v[row],
-                    precision,
-                    scale,
-                },
-                _ => ScalarValue::Int128(v[row]),
-            },
+            ColumnData::FlatI128(v) => ScalarValue::Int128(v[row]),
             ColumnData::FlatF64(v) => ScalarValue::Float64(v[row]),
             ColumnData::FlatBool(v) => ScalarValue::Bool(v[row] != 0),
             ColumnData::StringView { views, buffers } => {

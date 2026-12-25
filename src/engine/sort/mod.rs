@@ -15,12 +15,15 @@ mod topk;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, SortKey};
+#[cfg(test)]
+use crate::model::columnar::LogicalType;
 use crate::model::columnar::{
-    ColumnData, ColumnVector, LogicalType, ScalarValue, VariantRef, VectorBatch,
-    cmp_decimal128_exact, decode_variant_framed, timestamp_to_nanos,
+    ColumnData, ColumnVector, ScalarValue, VariantRef, VectorBatch, decode_variant_framed,
 };
 
-pub(crate) use super::eval_ops::{cmp_scalars, effective_nulls_first, f64_sort_key};
+pub(crate) use super::eval_ops::{
+    cmp_scalars, cmp_value_views, effective_nulls_first, f64_sort_key,
+};
 use super::{EngineError, check_col};
 
 pub(crate) use gather::{
@@ -148,7 +151,7 @@ fn cmp_col_non_null_across(
 }
 
 /// Compares a batch row against a materialized [`ScalarValue`] without allocating.
-#[inline]
+#[inline(never)]
 pub(super) fn cmp_col_row_vs_scalar(
     col: &ColumnVector<'_>,
     row: usize,
@@ -164,74 +167,29 @@ pub(super) fn cmp_col_row_vs_scalar(
     ) {
         return ord;
     }
-    let base = match (&col.logical_type, &col.data, rhs) {
-        (LogicalType::Int32, ColumnData::FlatI32(v), ScalarValue::Int32(y))
-        | (LogicalType::Date32, ColumnData::FlatI32(v), ScalarValue::Date32(y)) => v[row].cmp(y),
-        (LogicalType::Int64, ColumnData::FlatI64(v), ScalarValue::Int64(y)) => v[row].cmp(y),
-        (LogicalType::UInt64, ColumnData::FlatU64(v), ScalarValue::UInt64(y)) => v[row].cmp(y),
-        (LogicalType::Float64, ColumnData::FlatF64(v), ScalarValue::Float64(y)) => {
-            f64_sort_key(v[row], mode).cmp(&f64_sort_key(*y, mode))
+    let dec = col.decode();
+    if let Some(va) = dec.row_variant_ref(row) {
+        let ord_opt = if let ScalarValue::Variant(rhs_framed) = rhs {
+            let vb = decode_variant_framed(rhs_framed)
+                .and_then(|(rm, rv)| VariantRef::decode(rm, rv))
+                .unwrap_or(VariantRef::Null);
+            Some(match mode {
+                CmpMode::Sql3vl => va.cmp_sql_minmax(&vb),
+                CmpMode::JqTotalOrder => va.cmp_jq_total(&vb),
+            })
+        } else if mode == CmpMode::JqTotalOrder {
+            va.cmp_vs_scalar(rhs)
+        } else {
+            None
+        };
+        if let Some(ord) = ord_opt {
+            return if key.descending { ord.reverse() } else { ord };
         }
-        (LogicalType::Bool, ColumnData::FlatBool(v), ScalarValue::Bool(y)) => (v[row] != 0).cmp(y),
-        (LogicalType::Utf8, ColumnData::StringView { views, buffers }, ScalarValue::Utf8(y)) => {
-            views[row].as_bytes(buffers).cmp(y.as_bytes())
-        }
-        (
-            LogicalType::Binary,
-            ColumnData::StringView { views, buffers },
-            ScalarValue::Binary(y),
-        ) => views[row].as_bytes(buffers).cmp(y.as_slice()),
-        (
-            LogicalType::Timestamp64 { unit: ux, .. },
-            ColumnData::FlatI64(v),
-            ScalarValue::Timestamp64 {
-                ticks: y, unit: uy, ..
-            },
-        ) => timestamp_to_nanos(v[row], *ux).cmp(&timestamp_to_nanos(*y, *uy)),
-        (
-            LogicalType::Decimal { scale: sx, .. },
-            ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_),
-            ScalarValue::Decimal128 {
-                value: vy,
-                scale: sy,
-                ..
-            },
-        ) => {
-            let vx = match &col.data {
-                ColumnData::FlatI32(v) => i128::from(v[row]),
-                ColumnData::FlatI64(v) => i128::from(v[row]),
-                ColumnData::FlatI128(v) => v[row],
-                _ => unreachable!(),
-            };
-            cmp_decimal128_exact(vx, *sx, *vy, *sy)
-        }
-        (_, ColumnData::Dictionary { keys, values }, _) => {
-            return cmp_col_row_vs_scalar(values, keys.get(row), rhs, key, mode);
-        }
-        (_, ColumnData::Constant { value, .. }, _) => return cmp_scalars(value, rhs, key, mode),
-        (_, ColumnData::Variant(vc), _) => {
-            let va = vc.value_ref(row).unwrap_or(VariantRef::Null);
-            let ord_opt = if let ScalarValue::Variant(rhs_framed) = rhs {
-                let vb = decode_variant_framed(rhs_framed)
-                    .and_then(|(rm, rv)| VariantRef::decode(rm, rv))
-                    .unwrap_or(VariantRef::Null);
-                Some(match mode {
-                    CmpMode::Sql3vl => va.cmp_sql_minmax(&vb),
-                    CmpMode::JqTotalOrder => va.cmp_jq_total(&vb),
-                })
-            } else if mode == CmpMode::JqTotalOrder {
-                va.cmp_vs_scalar(rhs)
-            } else {
-                None
-            };
-            match ord_opt {
-                Some(ord) => ord,
-                None => return cmp_scalars(&col.slice_row_typed_scalar(row), rhs, key, mode),
-            }
-        }
-        _ => return cmp_scalars(&col.slice_row_typed_scalar(row), rhs, key, mode),
-    };
-    if key.descending { base.reverse() } else { base }
+    }
+    if let Some(lhs_v) = dec.row_view(row) {
+        return cmp_value_views(lhs_v, rhs.as_view(), key, mode);
+    }
+    cmp_scalars(&col.slice_row_typed_scalar(row), rhs, key, mode)
 }
 
 #[inline]
