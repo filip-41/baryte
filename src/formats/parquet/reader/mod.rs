@@ -175,11 +175,45 @@ struct PlannedMorsel {
     offset_indices: Vec<Option<OffsetIndex>>,
 }
 
+/// Pre-parsed Parquet footer metadata and validated flat leaf schema, shareable across opens.
+#[derive(Debug)]
+pub struct ParquetFileMeta {
+    file_meta: FileMetaData,
+    file_schema: Vec<ColumnMeta>,
+    leaf_max_rep: Vec<u8>,
+}
+
+impl ParquetFileMeta {
+    fn read(reader: &dyn ReadAt, footer_proj: Option<&[usize]>) -> Result<Self, ParquetError> {
+        let file_meta = read_footer(reader, footer_proj, true)?;
+        let declared_rows = u64::try_from(file_meta.num_rows)
+            .map_err(|_| ParquetError::Corrupt("negative Parquet file_meta num_rows"))?;
+        let mut rg_rows_sum = 0u64;
+        for rg in &file_meta.row_groups {
+            let r = u64::try_from(rg.num_rows)
+                .map_err(|_| ParquetError::Corrupt("negative Parquet RowGroup num_rows"))?;
+            rg_rows_sum = rg_rows_sum
+                .checked_add(r)
+                .ok_or(ParquetError::Corrupt("Parquet row count overflow"))?;
+        }
+        if declared_rows != rg_rows_sum {
+            return Err(ParquetError::Corrupt(
+                "Parquet file_meta.num_rows does not match sum of row group num_rows",
+            ));
+        }
+        let (file_schema, leaf_max_rep) = extract_flat_schema(&file_meta.schema)?;
+        Ok(Self {
+            file_meta,
+            file_schema,
+            leaf_max_rep,
+        })
+    }
+}
+
 /// `Send + Sync` parallel morsel Apache Parquet reader.
 pub struct ParquetSource {
     reader: Arc<dyn ReadAt>,
-    file_meta: FileMetaData,
-    file_schema: Vec<ColumnMeta>,
+    meta: Arc<ParquetFileMeta>,
     projection: Vec<usize>,
     projected_schema: Vec<ColumnMeta>,
     predicates: Vec<ScanPredicate>,
@@ -197,8 +231,8 @@ pub struct ParquetSource {
 impl core::fmt::Debug for ParquetSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ParquetSource")
-            .field("num_rows", &self.file_meta.num_rows)
-            .field("num_row_groups", &self.file_meta.row_groups.len())
+            .field("num_rows", &self.meta.file_meta.num_rows)
+            .field("num_row_groups", &self.meta.file_meta.row_groups.len())
             .field("num_morsels", &self.morsels.len())
             .field("projected_cols", &self.projected_schema.len())
             .finish()
@@ -239,23 +273,19 @@ impl ParquetSource {
             .projection
             .as_deref()
             .filter(|p| p.iter().all(|&c| c < SAFE_FOOTER_PROJ_LIMIT));
-        let file_meta = read_footer(&*reader, footer_proj, true)?;
-        let declared_rows = u64::try_from(file_meta.num_rows)
-            .map_err(|_| ParquetError::Corrupt("negative Parquet file_meta num_rows"))?;
-        let mut rg_rows_sum = 0u64;
-        for rg in &file_meta.row_groups {
-            let r = u64::try_from(rg.num_rows)
-                .map_err(|_| ParquetError::Corrupt("negative Parquet RowGroup num_rows"))?;
-            rg_rows_sum = rg_rows_sum
-                .checked_add(r)
-                .ok_or(ParquetError::Corrupt("Parquet row count overflow"))?;
-        }
-        if declared_rows != rg_rows_sum {
-            return Err(ParquetError::Corrupt(
-                "Parquet file_meta.num_rows does not match sum of row group num_rows",
-            ));
-        }
-        let (file_schema, leaf_max_rep) = extract_flat_schema(&file_meta.schema)?;
+        let meta = Arc::new(ParquetFileMeta::read(&*reader, footer_proj)?);
+        Self::with_file_meta(reader, meta, options)
+    }
+
+    /// Opens a Parquet file reusing pre-parsed [`ParquetFileMeta`] without re-reading the footer.
+    pub fn with_file_meta(
+        reader: Arc<dyn ReadAt>,
+        meta: Arc<ParquetFileMeta>,
+        options: ParquetReadOptions,
+    ) -> Result<Self, ParquetError> {
+        let file_meta = &meta.file_meta;
+        let file_schema = &meta.file_schema;
+        let leaf_max_rep = &meta.leaf_max_rep;
         let projection: Vec<usize> = options
             .projection
             .unwrap_or_else(|| (0..file_schema.len()).collect());
@@ -298,7 +328,7 @@ impl ParquetSource {
         for (rg_idx, rg) in file_meta.row_groups.iter().enumerate() {
             if rg.num_rows <= 0
                 || (!options.predicates.is_empty()
-                    && !row_group_may_match(rg, &file_schema, &projection, &options.predicates))
+                    && !row_group_may_match(rg, file_schema, &projection, &options.predicates))
             {
                 stats.row_groups_pruned += 1;
                 continue;
@@ -397,8 +427,7 @@ impl ParquetSource {
 
         Ok(Self {
             reader,
-            file_meta,
-            file_schema,
+            meta,
             projection,
             projected_schema,
             predicates: options.predicates,
@@ -414,6 +443,13 @@ impl ParquetSource {
         })
     }
 
+    /// Returns a shared handle to the parsed [`ParquetFileMeta`] for footer-cached re-opens.
+    #[inline]
+    #[must_use]
+    pub fn file_meta(&self) -> Arc<ParquetFileMeta> {
+        Arc::clone(&self.meta)
+    }
+
     /// Returns the projected column metadata.
     #[inline]
     #[must_use]
@@ -424,7 +460,7 @@ impl ParquetSource {
     #[inline]
     #[must_use]
     pub fn file_schema(&self) -> &[ColumnMeta] {
-        &self.file_schema
+        &self.meta.file_schema
     }
     /// Returns the projected [`LogicalType`] schema.
     #[must_use]
@@ -438,13 +474,13 @@ impl ParquetSource {
     #[inline]
     #[must_use]
     pub fn num_rows(&self) -> u64 {
-        u64::try_from(self.file_meta.num_rows).unwrap_or(0)
+        u64::try_from(self.meta.file_meta.num_rows).unwrap_or(0)
     }
     /// Returns the total number of row groups in the Parquet file.
     #[inline]
     #[must_use]
     pub fn num_row_groups(&self) -> usize {
-        self.file_meta.row_groups.len()
+        self.meta.file_meta.row_groups.len()
     }
     /// Returns the number of planned parallel morsels.
     #[inline]
@@ -477,7 +513,7 @@ impl ParquetSource {
     #[inline]
     #[must_use]
     pub fn row_group_num_rows(&self, rg_idx: usize) -> Option<u64> {
-        u64::try_from(self.file_meta.row_groups.get(rg_idx)?.num_rows).ok()
+        u64::try_from(self.meta.file_meta.row_groups.get(rg_idx)?.num_rows).ok()
     }
 
     /// Returns decoded column-chunk statistics for row group `rg_idx` and projected column `proj_col`.
@@ -487,7 +523,7 @@ impl ParquetSource {
         rg_idx: usize,
         proj_col: usize,
     ) -> Option<RowGroupColumnStats> {
-        let rg = self.file_meta.row_groups.get(rg_idx)?;
+        let rg = self.meta.file_meta.row_groups.get(rg_idx)?;
         let row_count = u64::try_from(rg.num_rows).ok()?;
         let &fc = self.projection.get(proj_col)?;
         let stats = rg
@@ -497,7 +533,7 @@ impl ParquetSource {
             .as_ref()?
             .statistics
             .as_ref()?;
-        let (min, max) = extract_min_max(stats, self.file_schema.get(fc)?);
+        let (min, max) = extract_min_max(stats, self.meta.file_schema.get(fc)?);
         let null_count = stats.null_count.and_then(|c| u64::try_from(c).ok());
         Some(RowGroupColumnStats {
             min,
@@ -510,13 +546,13 @@ impl ParquetSource {
     /// Evaluates runtime `predicates` against row group `rg_idx`'s retained statistics.
     #[must_use]
     pub fn row_group_may_match(&self, rg_idx: usize, predicates: &[ScanPredicate]) -> bool {
-        let Some(rg) = self.file_meta.row_groups.get(rg_idx) else {
+        let Some(rg) = self.meta.file_meta.row_groups.get(rg_idx) else {
             return false;
         };
         if predicates.is_empty() {
             rg.num_rows > 0
         } else {
-            row_group_may_match(rg, &self.file_schema, &self.projection, predicates)
+            row_group_may_match(rg, &self.meta.file_schema, &self.projection, predicates)
         }
     }
 
@@ -879,10 +915,10 @@ impl ParquetSource {
         }
         md.tautological_preds.clear();
         if let Some(pred) = md.filter_cache.as_deref() {
-            let rg = &self.file_meta.row_groups[morsel.rg_idx];
+            let rg = &self.meta.file_meta.row_groups[morsel.rg_idx];
             for p in pred.predicates() {
                 let taut =
-                    row_group_between_is_tautology(rg, &self.file_schema, &self.projection, p);
+                    row_group_between_is_tautology(rg, &self.meta.file_schema, &self.projection, p);
                 md.tautological_preds.push(taut);
                 if p.col < ncols && !taut {
                     is_filter[p.col] = true;
@@ -968,7 +1004,7 @@ impl ParquetSource {
         state: &mut ParquetWorkerState,
     ) -> Result<(), ParquetError> {
         let planned = &self.morsels[morsel.morsel_idx];
-        let rg = &self.file_meta.row_groups[morsel.rg_idx];
+        let rg = &self.meta.file_meta.row_groups[morsel.rg_idx];
         let rg_rows = rg.num_rows as u64;
 
         let _ = self.refresh_dyn_state(state);
@@ -1007,7 +1043,9 @@ impl ParquetSource {
         morsel.tautological_preds = self
             .predicates
             .iter()
-            .map(|p| row_group_between_is_tautology(rg, &self.file_schema, &self.projection, p))
+            .map(|p| {
+                row_group_between_is_tautology(rg, &self.meta.file_schema, &self.projection, p)
+            })
             .collect();
 
         if self.reader.as_slice().is_none() {

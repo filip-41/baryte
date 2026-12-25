@@ -5,8 +5,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::kern::ClampedTier;
 use crate::kern::utf8::validate_utf8_with_tier;
+use crate::kern::{ClampedTier, IsaTier};
 use crate::model::columnar::parse_num::{
     parse_bool, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
@@ -20,6 +20,18 @@ use super::scan::{
     FieldSpan, SPAN_HAS_DOUBLED_QUOTE, SPAN_MISSING, SPAN_QUOTED, StreamBudgetGuard,
 };
 use super::{CsvError, CsvOptions, CsvSchema};
+
+#[inline(always)]
+fn is_valid_utf8_cell(cell: &[u8], tier: IsaTier) -> bool {
+    if cell.len() <= 16 {
+        let mut or = 0u8;
+        for &b in cell {
+            or |= b;
+        }
+        return (or & 0x80) == 0 || core::str::from_utf8(cell).is_ok();
+    }
+    validate_utf8_with_tier(cell, tier)
+}
 
 /// Raw-field pre-filter evaluated on scanned CSV byte slices before full column decoding.
 pub trait CsvRawPrefilter: Send + Sync {
@@ -182,6 +194,7 @@ pub(super) struct CsvScanPlan {
     pub(super) str_slots: Vec<usize>,
     pub(super) has_str_cols: bool,
     pub(super) has_utf8_cols: bool,
+    pub(super) skip_chunk_utf8: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -266,7 +279,13 @@ impl CsvScanPlan {
             }
         }
         let has_str_cols = !str_slots.is_empty();
-        let has_utf8_cols = proj_types.iter().any(|t| matches!(t, LogicalType::Utf8));
+        let utf8_proj_cols = proj_types
+            .iter()
+            .filter(|t| matches!(t, LogicalType::Utf8))
+            .count();
+        let has_utf8_cols = utf8_proj_cols > 0;
+        let skip_chunk_utf8 =
+            has_utf8_cols && (!pred_stages.is_empty() || utf8_proj_cols * 2 <= schema_ncols);
 
         Ok(Self {
             schema,
@@ -283,6 +302,7 @@ impl CsvScanPlan {
             str_slots,
             has_str_cols,
             has_utf8_cols,
+            skip_chunk_utf8,
         })
     }
 
@@ -303,10 +323,15 @@ impl CsvScanPlan {
 
     #[inline]
     pub(super) fn validate_chunk_utf8(&self, chunk: &[u8]) -> bool {
-        !self.has_utf8_cols
-            || (self.schema.delimiter < 0x80
-                && self.schema.quote < 0x80
-                && validate_utf8_with_tier(chunk, self.tier.get()))
+        if !self.has_utf8_cols {
+            return true;
+        }
+        if self.skip_chunk_utf8 || !self.raw_prefilters.is_empty() {
+            return false;
+        }
+        self.schema.delimiter < 0x80
+            && self.schema.quote < 0x80
+            && validate_utf8_with_tier(chunk, self.tier.get())
     }
 
     #[must_use]
@@ -859,7 +884,7 @@ impl CsvScanPlan {
                         } else {
                             raw
                         };
-                        if check_utf8 && !validate_utf8_with_tier(cell, tier) {
+                        if check_utf8 && !is_valid_utf8_cell(cell, tier) {
                             if reject_errors {
                                 return Err(CsvError::InvalidUtf8 { offset: span.start });
                             }

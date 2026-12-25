@@ -1348,13 +1348,14 @@ fn enable_cost_based_dynamic_filters(
         let eligible = matches!(spec.kind, JoinKind::Inner | JoinKind::Semi)
             && !spec.left_keys.is_empty()
             && !spec.key_null_eq(0);
-        let enable = eligible
-            && (estimate_cardinality(plan, right, cfg)
-                <= estimate_cardinality(plan, left, cfg) * 0.60
-                || has_selective_filter(plan, right));
+        let left_est = estimate_cardinality(plan, left, cfg);
+        let right_est = estimate_cardinality(plan, right, cfg);
+        let enable =
+            eligible && (right_est <= left_est * 0.60 || has_selective_filter(plan, right));
+        let high_leverage = right_est > 0.0 && (left_est / right_est) >= 25.0;
         spec.dynamic_filter = DynamicFilterPushdown {
             enabled: enable,
-            high_penalty_pushdown: enable && is_scan_backed(plan, left),
+            high_penalty_pushdown: enable && is_scan_backed(plan, left) && high_leverage,
         };
         if enable {
             stats.dynamic_filters_enabled += 1;

@@ -18,6 +18,33 @@ pub(crate) struct CsvBlockMasks {
     pub nl: u64,
 }
 
+/// Bitmasks locating delimiter and newline bytes within one 64-byte quote-free block.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CsvQuoteFreeMasks {
+    /// Positions equal to the configured delimiter byte (for example `b','` or `b'\t'`).
+    pub delim: u64,
+    /// Positions equal to `b'\n'`.
+    pub nl: u64,
+}
+
+#[inline(always)]
+fn scan_block_quote_free_64_portable(blk: &[u8; 64], delim: u8) -> CsvQuoteFreeMasks {
+    let mut m = CsvQuoteFreeMasks::default();
+    let mut i = 0usize;
+    while i < 64 {
+        let b = blk[i];
+        let bit = 1u64 << i;
+        if b == delim {
+            m.delim |= bit;
+        }
+        if b == b'\n' {
+            m.nl |= bit;
+        }
+        i += 1;
+    }
+    m
+}
+
 #[inline(always)]
 fn scan_block_64_portable(blk: &[u8; 64], delim: u8, quote: u8) -> CsvBlockMasks {
     let mut m = CsvBlockMasks::default();
@@ -62,7 +89,7 @@ fn count_quotes_portable(src: &[u8], quote: u8) -> u64 {
 mod neon {
     use core::arch::aarch64::*;
 
-    use super::CsvBlockMasks;
+    use super::{CsvBlockMasks, CsvQuoteFreeMasks};
 
     static BIT_MASK: [u8; 16] = [
         0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40,
@@ -123,6 +150,28 @@ mod neon {
         }
     }
 
+    /// # Safety
+    /// Caller guarantees NEON support and at least 64 readable bytes at `ptr`.
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub(super) unsafe fn scan_block_quote_free_64(ptr: *const u8, delim: u8) -> CsvQuoteFreeMasks {
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`; `BIT_MASK` is a 16-byte static.
+        unsafe {
+            let v = [
+                vld1q_u8(ptr),
+                vld1q_u8(ptr.add(16)),
+                vld1q_u8(ptr.add(32)),
+                vld1q_u8(ptr.add(48)),
+            ];
+            let bits = vld1q_u8(BIT_MASK.as_ptr());
+            let (delim_mask, nl_mask) = pack2(fold_eq4(v, delim, bits), fold_eq4(v, b'\n', bits));
+            CsvQuoteFreeMasks {
+                delim: delim_mask,
+                nl: nl_mask,
+            }
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "neon")]
     unsafe fn sum_u8x16(v: uint8x16_t) -> u64 {
@@ -177,7 +226,7 @@ mod neon {
 mod x86 {
     use core::arch::x86_64::*;
 
-    use super::CsvBlockMasks;
+    use super::{CsvBlockMasks, CsvQuoteFreeMasks};
 
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
@@ -205,6 +254,29 @@ mod x86 {
             ];
             CsvBlockMasks {
                 quote: pack_eq4_sse(v, quote),
+                delim: pack_eq4_sse(v, delim),
+                nl: pack_eq4_sse(v, b'\n'),
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees SSE4.2 support and at least 64 readable bytes at `ptr`.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    pub(super) unsafe fn scan_block_quote_free_64_sse(
+        ptr: *const u8,
+        delim: u8,
+    ) -> CsvQuoteFreeMasks {
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            let v = [
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(ptr.add(16).cast()),
+                _mm_loadu_si128(ptr.add(32).cast()),
+                _mm_loadu_si128(ptr.add(48).cast()),
+            ];
+            CsvQuoteFreeMasks {
                 delim: pack_eq4_sse(v, delim),
                 nl: pack_eq4_sse(v, b'\n'),
             }
@@ -296,6 +368,25 @@ mod x86 {
         }
     }
 
+    /// # Safety
+    /// Caller guarantees AVX2 support and at least 64 readable bytes at `ptr`.
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    pub(super) unsafe fn scan_block_quote_free_64_avx2(
+        ptr: *const u8,
+        delim: u8,
+    ) -> CsvQuoteFreeMasks {
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            let v0 = _mm256_loadu_si256(ptr.cast());
+            let v1 = _mm256_loadu_si256(ptr.add(32).cast());
+            CsvQuoteFreeMasks {
+                delim: pack_eq2_avx2(v0, v1, delim),
+                nl: pack_eq2_avx2(v0, v1, b'\n'),
+            }
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
     unsafe fn sad_sum_avx2(v: __m256i, zero: __m256i) -> u64 {
@@ -367,7 +458,7 @@ mod x86 {
 mod wasm {
     use core::arch::wasm32::*;
 
-    use super::CsvBlockMasks;
+    use super::{CsvBlockMasks, CsvQuoteFreeMasks};
 
     #[inline(always)]
     fn pack_eq4_wasm(v: [v128; 4], needle: u8) -> u64 {
@@ -393,6 +484,25 @@ mod wasm {
             ];
             CsvBlockMasks {
                 quote: pack_eq4_wasm(v, quote),
+                delim: pack_eq4_wasm(v, delim),
+                nl: pack_eq4_wasm(v, b'\n'),
+            }
+        }
+    }
+
+    /// # Safety
+    /// Caller guarantees at least 64 readable bytes at `ptr`.
+    #[inline]
+    pub(super) unsafe fn scan_block_quote_free_64(ptr: *const u8, delim: u8) -> CsvQuoteFreeMasks {
+        // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            let v = [
+                v128_load(ptr.cast()),
+                v128_load(ptr.add(16).cast()),
+                v128_load(ptr.add(32).cast()),
+                v128_load(ptr.add(48).cast()),
+            ];
+            CsvQuoteFreeMasks {
                 delim: pack_eq4_wasm(v, delim),
                 nl: pack_eq4_wasm(v, b'\n'),
             }
@@ -512,6 +622,69 @@ pub(crate) fn scan_csv_block_clamped(
         let mut m = unsafe { scan_block_64_dispatched(buf.as_ptr(), delim, quote, tier) };
         let valid_mask = (1u64 << rem) - 1;
         m.quote &= valid_mask;
+        m.delim &= valid_mask;
+        m.nl &= valid_mask;
+        m
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_block_quote_free_64_dispatched(
+    ptr: *const u8,
+    delim: u8,
+    tier: IsaTier,
+) -> CsvQuoteFreeMasks {
+    #[cfg(target_arch = "aarch64")]
+    if tier == IsaTier::Arm64Neon {
+        // SAFETY: Caller clamped `tier` to supported and guarantees 64 readable bytes at `ptr`.
+        return unsafe { neon::scan_block_quote_free_64(ptr, delim) };
+    }
+    #[cfg(target_arch = "x86_64")]
+    match tier {
+        IsaTier::X86V3 | IsaTier::X86V4 => {
+            // SAFETY: Caller clamped `tier` to supported AVX2+ and guarantees 64 readable bytes.
+            return unsafe { x86::scan_block_quote_free_64_avx2(ptr, delim) };
+        }
+        IsaTier::X86V2 => {
+            // SAFETY: Caller clamped `tier` to supported SSE4.2 and guarantees 64 readable bytes.
+            return unsafe { x86::scan_block_quote_free_64_sse(ptr, delim) };
+        }
+        _ => {}
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if tier == IsaTier::WasmSimd128 {
+        // SAFETY: Compiled with `+simd128` and caller guarantees 64 readable bytes at `ptr`.
+        return unsafe { wasm::scan_block_quote_free_64(ptr, delim) };
+    }
+    let _ = tier;
+    // SAFETY: Caller guarantees 64 readable bytes at `ptr`.
+    scan_block_quote_free_64_portable(unsafe { &*ptr.cast::<[u8; 64]>() }, delim)
+}
+
+/// Classifies up to 64 quote-free bytes of `src` starting at `offset` into delimiter and newline
+/// bitmasks using a pre-clamped [`ClampedTier`] (2-way SIMD, skipping quote classification).
+#[inline(always)]
+#[must_use]
+pub(crate) fn scan_csv_block_quote_free_clamped(
+    src: &[u8],
+    offset: usize,
+    delim: u8,
+    tier: ClampedTier,
+) -> CsvQuoteFreeMasks {
+    if offset >= src.len() {
+        return CsvQuoteFreeMasks::default();
+    }
+    let tier = tier.get();
+    let rem = src.len() - offset;
+    if rem >= 64 {
+        // SAFETY: `offset + 64 <= src.len()` guarantees 64 readable bytes.
+        unsafe { scan_block_quote_free_64_dispatched(src.as_ptr().add(offset), delim, tier) }
+    } else {
+        let mut buf = [0u8; 64];
+        buf[..rem].copy_from_slice(&src[offset..]);
+        // SAFETY: `buf` is a 64-byte stack array.
+        let mut m = unsafe { scan_block_quote_free_64_dispatched(buf.as_ptr(), delim, tier) };
+        let valid_mask = (1u64 << rem) - 1;
         m.delim &= valid_mask;
         m.nl &= valid_mask;
         m
@@ -638,6 +811,17 @@ mod tests {
                         assert_eq!(
                             got, want,
                             "block mismatch tier={tier:?} len={len} off={off} delim={delim} quote={quote}"
+                        );
+                        let got_qf = scan_csv_block_quote_free_clamped(
+                            slice,
+                            off,
+                            delim,
+                            ClampedTier::new(tier),
+                        );
+                        assert_eq!(
+                            (got_qf.delim, got_qf.nl),
+                            (want.delim, want.nl),
+                            "quote-free mismatch tier={tier:?} len={len} off={off} delim={delim}"
                         );
                     }
                 }

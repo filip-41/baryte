@@ -20,8 +20,8 @@ use crate::io::compress::CompressError;
 pub use crate::io::compress::DEFAULT_MAX_DECOMPRESSED_BYTES as DEFAULT_MAX_PAGE_BYTES;
 pub use prune::{ColumnMeta, RowGroupColumnStats, RowRange};
 pub use reader::{
-    ParquetMorsel, ParquetReadOptions, ParquetScanStats, ParquetSource, ParquetWorkerState,
-    read_parquet_batches,
+    ParquetFileMeta, ParquetMorsel, ParquetReadOptions, ParquetScanStats, ParquetSource,
+    ParquetWorkerState, read_parquet_batches,
 };
 pub use thrift::{CompressionCodec, Encoding, PhysicalType};
 

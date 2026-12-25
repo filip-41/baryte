@@ -1033,9 +1033,10 @@ const _: () = {
 
 #[inline]
 const fn join_df_config(spec: &JoinSpec) -> DynamicFilterConfig {
+    let high_penalty = spec.dynamic_filter.high_penalty_pushdown;
     DynamicFilterConfig {
-        high_penalty_pushdown: spec.dynamic_filter.high_penalty_pushdown,
-        probe_build_ratio: 4.0,
+        high_penalty_pushdown: high_penalty,
+        probe_build_ratio: if high_penalty { 25.0 } else { 4.0 },
         deduplicated: true,
         tight_ram: false,
     }

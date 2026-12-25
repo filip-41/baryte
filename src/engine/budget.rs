@@ -160,10 +160,18 @@ impl BudgetPool {
         self.inner.spill.as_ref()
     }
 
+    #[inline]
+    fn is_unbounded(&self) -> bool {
+        self.inner.limit == usize::MAX && self.inner.spill.is_none()
+    }
+
     /// Returns `true` when total reserved memory has reached at least 75% of [`Self::limit`].
     #[inline]
     #[must_use]
     pub fn is_under_pressure(&self) -> bool {
+        if self.is_unbounded() {
+            return false;
+        }
         let limit = self.limit();
         limit == 0 || self.used() >= (limit / 4) * 3 + ((limit % 4) * 3) / 4
     }
@@ -174,6 +182,9 @@ impl BudgetPool {
     #[inline]
     #[must_use]
     pub fn is_spillable_under_pressure(&self) -> bool {
+        if self.is_unbounded() {
+            return false;
+        }
         let avail = self.spillable_headroom();
         avail == 0 || self.spillable_bytes() >= (avail / 4) * 3 + ((avail % 4) * 3) / 4
     }
@@ -212,7 +223,7 @@ impl BudgetPool {
     /// Atomically reserves `bytes` under `pinned` or `spillable` accounting, returning
     /// [`EngineError::OutOfMemory`] if `used + bytes > limit`.
     pub(crate) fn reserve_raw(&self, bytes: usize, spillable: bool) -> Result<(), EngineError> {
-        if bytes == 0 {
+        if bytes == 0 || self.is_unbounded() {
             return Ok(());
         }
         let limit = self.inner.limit;
@@ -236,7 +247,7 @@ impl BudgetPool {
 
     /// Releases `bytes` back to the pool (saturating cleanly at zero).
     pub(crate) fn release_raw(&self, bytes: usize, spillable: bool) {
-        if bytes == 0 {
+        if bytes == 0 || self.is_unbounded() {
             return;
         }
         let bucket = if spillable {
@@ -524,7 +535,7 @@ impl MemoryReservation {
     pub fn into_raw(mut self) -> usize {
         let bytes = core::mem::take(self.used.get_mut())
             .saturating_add(core::mem::take(self.slack.get_mut()));
-        if self.spillable && bytes > 0 {
+        if self.spillable && bytes > 0 && !self.pool.is_unbounded() {
             // Reclassify spillable bytes into pinned since TrackedBuf releases from pinned.
             self.pool
                 .inner
@@ -756,5 +767,17 @@ mod tests {
             overflow_res.set_usage(usize::MAX),
             Err(EngineError::OutOfMemory)
         ));
+
+        let unbounded = Arc::new(BudgetPool::new(usize::MAX, None));
+        assert!(!unbounded.is_under_pressure());
+        assert!(!unbounded.is_spillable_under_pressure());
+        assert!(unbounded.try_reserve(1 << 20));
+        unbounded.release(1 << 20);
+        let mut ur = unbounded.register_default_reservation();
+        ur.track_add(128 * 1024).unwrap();
+        let raw = ur.into_raw();
+        let tb = TrackedBuf::with_budget(alloc::vec![0u8; 64], raw, Arc::clone(&unbounded) as _);
+        drop(tb);
+        assert_eq!(unbounded.used(), 0);
     }
 }

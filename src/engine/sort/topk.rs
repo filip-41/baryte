@@ -6,8 +6,9 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, SortKey};
+use crate::model::columnar::hash::f64_to_sortable_u64;
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, LogicalType, OwnedBatch, ScalarValue, VectorBatch,
+    BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, OwnedBatch, ScalarValue, VectorBatch,
 };
 
 use super::super::EngineError;
@@ -67,6 +68,53 @@ fn topk_entry_bytes(row: &[ScalarValue]) -> usize {
             })
             .fold(0usize, usize::saturating_add),
     )
+}
+
+#[inline(always)]
+fn prefix4_be(b: &[u8]) -> u32 {
+    let mut a = [0u8; 4];
+    let n = b.len().min(4);
+    a[..n].copy_from_slice(&b[..n]);
+    u32::from_be_bytes(a)
+}
+
+#[derive(Clone, Copy)]
+enum SingleKeyCutoff {
+    I64(i64),
+    U64(u64),
+    I32(i32),
+    F64(u64),
+    BytesPrefix4(u32),
+}
+
+#[inline]
+fn extract_single_cutoff(
+    ty: &LogicalType,
+    data: &ColumnData<'_>,
+    worst_val: &ScalarValue,
+) -> Option<SingleKeyCutoff> {
+    match (ty, data, worst_val) {
+        (LogicalType::Int64, ColumnData::FlatI64(_), ScalarValue::Int64(v)) => {
+            Some(SingleKeyCutoff::I64(*v))
+        }
+        (LogicalType::UInt64, ColumnData::FlatU64(_), ScalarValue::UInt64(v)) => {
+            Some(SingleKeyCutoff::U64(*v))
+        }
+        (LogicalType::Int32, ColumnData::FlatI32(_), ScalarValue::Int32(v))
+        | (LogicalType::Date32, ColumnData::FlatI32(_), ScalarValue::Date32(v)) => {
+            Some(SingleKeyCutoff::I32(*v))
+        }
+        (LogicalType::Float64, ColumnData::FlatF64(_), ScalarValue::Float64(v)) => {
+            Some(SingleKeyCutoff::F64(f64_to_sortable_u64(*v)))
+        }
+        (LogicalType::Utf8, ColumnData::StringView { .. }, ScalarValue::Utf8(s)) => {
+            Some(SingleKeyCutoff::BytesPrefix4(prefix4_be(s.as_bytes())))
+        }
+        (LogicalType::Binary, ColumnData::StringView { .. }, ScalarValue::Binary(b)) => {
+            Some(SingleKeyCutoff::BytesPrefix4(prefix4_be(b.as_slice())))
+        }
+        _ => None,
+    }
 }
 
 /// Per-worker bounded binary-heap TopK collector (`ORDER BY ... LIMIT k`).
@@ -154,6 +202,27 @@ impl TopKCollector {
         Ok(())
     }
 
+    #[inline]
+    fn push_row_from_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        phys: usize,
+    ) -> Result<(), EngineError> {
+        let row = batch
+            .columns
+            .iter()
+            .map(|c| c.slice_row_typed_scalar(phys))
+            .collect();
+        self.push_entry(
+            TopKEntry {
+                row,
+                keys: Arc::clone(&self.keys),
+                cmp_mode: self.cmp_mode,
+            },
+            true,
+        )
+    }
+
     /// Consumes a batch into this worker's bounded TopK heap, enforcing any embedded
     /// [`MemoryReservation`].
     pub fn push_batch(&mut self, batch: &VectorBatch<'_>) -> Result<(), EngineError> {
@@ -162,8 +231,138 @@ impl TopKCollector {
         }
         check_sort_keys(&self.keys, batch.columns.len())?;
 
-        for i in 0..batch.len() {
-            let phys = batch.sel.as_ref().map_or(i, |s| s[i] as usize);
+        let n = batch.len();
+        let sel = batch.sel.as_deref();
+
+        // Register-cached single-key non-null reject fast path.
+        if self.keys.len() == 1 {
+            let k0 = self.keys[0];
+            let col = &batch.columns[k0.col];
+            if col.is_fast_all_valid() {
+                let desc = k0.descending;
+                let mut cutoff = (self.heap.len() >= self.limit)
+                    .then(|| self.heap.peek())
+                    .flatten()
+                    .and_then(|w| {
+                        extract_single_cutoff(&col.logical_type, &col.data, &w.row[k0.col])
+                    });
+
+                macro_rules! fast_scalar_loop {
+                    ($vals:expr, $variant:ident, $map:expr) => {{
+                        for i in 0..n {
+                            let phys = sel.map_or(i, |s| s[i] as usize);
+                            if let Some(SingleKeyCutoff::$variant(c)) = cutoff {
+                                let v = ($map)($vals[phys]);
+                                if if desc { v <= c } else { v >= c } {
+                                    continue;
+                                }
+                            } else if self.heap.len() >= self.limit
+                                && let Some(worst) = self.heap.peek()
+                                && cmp_col_row_vs_scalar(
+                                    col,
+                                    phys,
+                                    &worst.row[k0.col],
+                                    &k0,
+                                    self.cmp_mode,
+                                ) != Ordering::Less
+                            {
+                                continue;
+                            }
+                            self.push_row_from_batch(batch, phys)?;
+                            if self.heap.len() >= self.limit {
+                                cutoff = self.heap.peek().and_then(|w| {
+                                    extract_single_cutoff(
+                                        &col.logical_type,
+                                        &col.data,
+                                        &w.row[k0.col],
+                                    )
+                                });
+                            }
+                        }
+                        if let Some(res) = self.reservation.as_mut() {
+                            res.set_usage(self.heap_bytes)?;
+                        }
+                        return Ok(());
+                    }};
+                }
+
+                match (&col.logical_type, &col.data) {
+                    (LogicalType::Int64, ColumnData::FlatI64(vals)) => {
+                        fast_scalar_loop!(vals, I64, |x| x);
+                    }
+                    (LogicalType::UInt64, ColumnData::FlatU64(vals)) => {
+                        fast_scalar_loop!(vals, U64, |x| x);
+                    }
+                    (LogicalType::Int32 | LogicalType::Date32, ColumnData::FlatI32(vals)) => {
+                        fast_scalar_loop!(vals, I32, |x| x);
+                    }
+                    (LogicalType::Float64, ColumnData::FlatF64(vals)) => {
+                        fast_scalar_loop!(vals, F64, f64_to_sortable_u64);
+                    }
+                    (
+                        LogicalType::Utf8 | LogicalType::Binary,
+                        ColumnData::StringView { views, buffers },
+                    ) => {
+                        for i in 0..n {
+                            let phys = sel.map_or(i, |s| s[i] as usize);
+                            if let Some(SingleKeyCutoff::BytesPrefix4(c_p4)) = cutoff {
+                                let sv = views[phys];
+                                let r_p4 = u32::from_be_bytes(sv.prefix());
+                                if if desc { r_p4 < c_p4 } else { r_p4 > c_p4 } {
+                                    continue;
+                                }
+                                if r_p4 == c_p4
+                                    && let Some(worst) = self.heap.peek()
+                                {
+                                    let w_bytes = match &worst.row[k0.col] {
+                                        ScalarValue::Utf8(s) => s.as_bytes(),
+                                        ScalarValue::Binary(b) => b.as_slice(),
+                                        _ => &[],
+                                    };
+                                    let r_bytes = sv.as_bytes(buffers);
+                                    if if desc {
+                                        r_bytes <= w_bytes
+                                    } else {
+                                        r_bytes >= w_bytes
+                                    } {
+                                        continue;
+                                    }
+                                }
+                            } else if self.heap.len() >= self.limit
+                                && let Some(worst) = self.heap.peek()
+                                && cmp_col_row_vs_scalar(
+                                    col,
+                                    phys,
+                                    &worst.row[k0.col],
+                                    &k0,
+                                    self.cmp_mode,
+                                ) != Ordering::Less
+                            {
+                                continue;
+                            }
+                            self.push_row_from_batch(batch, phys)?;
+                            if self.heap.len() >= self.limit {
+                                cutoff = self.heap.peek().and_then(|w| {
+                                    extract_single_cutoff(
+                                        &col.logical_type,
+                                        &col.data,
+                                        &w.row[k0.col],
+                                    )
+                                });
+                            }
+                        }
+                        if let Some(res) = self.reservation.as_mut() {
+                            res.set_usage(self.heap_bytes)?;
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        for i in 0..n {
+            let phys = sel.map_or(i, |s| s[i] as usize);
             if self.heap.len() >= self.limit
                 && let Some(worst) = self.heap.peek()
             {
@@ -186,19 +385,7 @@ impl TopKCollector {
                 }
             }
 
-            let row = batch
-                .columns
-                .iter()
-                .map(|c| c.slice_row_typed_scalar(phys))
-                .collect();
-            self.push_entry(
-                TopKEntry {
-                    row,
-                    keys: Arc::clone(&self.keys),
-                    cmp_mode: self.cmp_mode,
-                },
-                true,
-            )?;
+            self.push_row_from_batch(batch, phys)?;
         }
 
         if let Some(res) = self.reservation.as_mut() {
@@ -280,4 +467,124 @@ pub fn topk_batches(
         collector.push_batch(b)?;
     }
     Ok(collector.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnVector, StringView, ValidityBitmap,
+    };
+
+    #[test]
+    fn topk_single_key_cutoff_matches_full_sort_across_types() {
+        let n = 200usize;
+        let i64s: Vec<i64> = (0..n).map(|i| ((i * 73 + 19) % 137) as i64 - 50).collect();
+        let f64s: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 17 {
+                    f64::NAN
+                } else if i == 33 {
+                    -0.0
+                } else {
+                    ((i * 41 + 7) % 97) as f64 * 0.5 - 20.0
+                }
+            })
+            .collect();
+        let mut arena = Vec::new();
+        let mut views = Vec::with_capacity(n);
+        for i in 0..n {
+            let s = alloc::format!("k{:02}_suffix_{:04}", (i * 13) % 11, (i * 37) % 199);
+            if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
+                views.push(sv);
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(s.as_bytes());
+                views.push(StringView::new_outline(s.as_bytes(), 0, off));
+            }
+        }
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(i64s)),
+                ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(f64s)),
+                ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views,
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                    },
+                ),
+            ],
+            n,
+            0,
+        );
+        // Also prepend a batch containing NULLs to verify NULL worst-cutoff fallback.
+        let mut bm = ValidityBitmap::all_valid(2);
+        bm.set_null(0);
+        let null_batch = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(alloc::vec![0, 5]),
+                    Some(bm.clone()),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Float64,
+                    ColumnData::FlatF64(alloc::vec![0.0, 1.0]),
+                    Some(bm.clone()),
+                ),
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: alloc::vec![StringView::EMPTY, StringView::new_inline(b"k05_a")],
+                        buffers: BufferBackingList::Empty,
+                    },
+                    Some(bm),
+                ),
+            ],
+            2,
+            0,
+        );
+
+        for col in [0usize, 1, 2] {
+            for desc in [false, true] {
+                for nulls_first in [false, true] {
+                    let key = SortKey {
+                        col,
+                        descending: desc,
+                        nulls_first,
+                    };
+                    let got = topk_batches(
+                        &[null_batch.clone(), batch.clone()],
+                        &[key],
+                        7,
+                        CmpMode::Sql3vl,
+                    )
+                    .unwrap();
+                    let mut all_vals: Vec<ScalarValue> = [&null_batch, &batch]
+                        .iter()
+                        .flat_map(|b| {
+                            (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
+                        })
+                        .collect();
+                    all_vals.sort_by(|a, b| cmp_scalars(a, b, &key, CmpMode::Sql3vl));
+                    all_vals.truncate(7);
+                    let got_vals: Vec<ScalarValue> = got
+                        .iter()
+                        .flat_map(|b| {
+                            (0..b.len()).map(|r| b.columns[col].slice_row_typed_scalar(r))
+                        })
+                        .collect();
+                    assert_eq!(got_vals.len(), all_vals.len());
+                    for (g, w) in got_vals.iter().zip(all_vals.iter()) {
+                        assert_eq!(
+                            cmp_scalars(g, w, &key, CmpMode::Sql3vl),
+                            Ordering::Equal,
+                            "TopK mismatch col={col} desc={desc} nf={nulls_first}: got={got_vals:?} want={all_vals:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

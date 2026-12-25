@@ -13,7 +13,7 @@ use crate::model::columnar::{
 
 use super::super::ParquetError;
 use super::super::encoding::{
-    DeltaBinaryPackedDecoder, DeltaLengthByteArrayState, PlainDecoder, RleDecoder,
+    DeltaBinaryPackedDecoder, DeltaLengthByteArrayState, PlainDecoder, RleDecoder, RleStreamState,
 };
 use super::super::prune::ColumnMeta;
 use super::super::thrift::{CompressionCodec, Encoding, PageHeader, PageType, PhysicalType};
@@ -110,12 +110,127 @@ pub(super) enum ActivePageValues {
     DeltaLengthByteArray(DeltaLengthByteArrayState),
 }
 
+const RLE_STREAM_CHUNK: usize = 2048;
+
+/// SIMD-accelerated pure-ASCII (`all bytes < 0x80`) page pre-check.
+#[inline]
+fn is_all_ascii_simd(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on all AArch64 targets.
+        unsafe {
+            use core::arch::aarch64::*;
+            let (ptr, len) = (bytes.as_ptr(), bytes.len());
+            let mut i = 0usize;
+            while i + 64 <= len {
+                let mut acc = vdupq_n_u8(0);
+                let stop = (i + 512).min(len - (len - i) % 64);
+                while i < stop {
+                    let a = vorrq_u8(vld1q_u8(ptr.add(i)), vld1q_u8(ptr.add(i + 16)));
+                    let b = vorrq_u8(vld1q_u8(ptr.add(i + 32)), vld1q_u8(ptr.add(i + 48)));
+                    acc = vorrq_u8(acc, vorrq_u8(a, b));
+                    i += 64;
+                }
+                if vmaxvq_u8(acc) >= 0x80 {
+                    return false;
+                }
+            }
+            return bytes[i..].is_ascii();
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::kern::{IsaTier, detect_tier};
+        match detect_tier() {
+            IsaTier::X86V3 | IsaTier::X86V4 => {
+                #[target_feature(enable = "avx2")]
+                unsafe fn check_avx2(bytes: &[u8]) -> bool {
+                    use core::arch::x86_64::*;
+                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
+                    let mut i = 0usize;
+                    while i + 64 <= len {
+                        let mut acc = _mm256_setzero_si256();
+                        let stop = (i + 512).min(len - (len - i) % 64);
+                        while i < stop {
+                            // SAFETY: `i + 64 <= len` guards both 32-byte unaligned loads.
+                            let (v0, v1) = unsafe {
+                                (
+                                    _mm256_loadu_si256(ptr.add(i).cast()),
+                                    _mm256_loadu_si256(ptr.add(i + 32).cast()),
+                                )
+                            };
+                            acc = _mm256_or_si256(acc, _mm256_or_si256(v0, v1));
+                            i += 64;
+                        }
+                        if _mm256_movemask_epi8(acc) != 0 {
+                            return false;
+                        }
+                    }
+                    bytes[i..].is_ascii()
+                }
+                // SAFETY: `detect_tier()` verified AVX2 support.
+                return unsafe { check_avx2(bytes) };
+            }
+            IsaTier::X86V2 => {
+                // SAFETY: SSE2 is baseline on x86_64.
+                unsafe {
+                    use core::arch::x86_64::*;
+                    let (ptr, len) = (bytes.as_ptr(), bytes.len());
+                    let mut i = 0usize;
+                    while i + 32 <= len {
+                        let mut acc = _mm_setzero_si128();
+                        let stop = (i + 512).min(len - (len - i) % 32);
+                        while i < stop {
+                            let v0 = _mm_loadu_si128(ptr.add(i).cast());
+                            let v1 = _mm_loadu_si128(ptr.add(i + 16).cast());
+                            acc = _mm_or_si128(acc, _mm_or_si128(v0, v1));
+                            i += 32;
+                        }
+                        if _mm_movemask_epi8(acc) != 0 {
+                            return false;
+                        }
+                    }
+                    return bytes[i..].is_ascii();
+                }
+            }
+            _ => {}
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let (ptr, len) = (bytes.as_ptr(), bytes.len());
+        let mut i = 0usize;
+        // SAFETY: Every load is bounds-checked by `i + 32 <= len`.
+        unsafe {
+            while i + 32 <= len {
+                let mut acc = u8x16_splat(0);
+                let stop = (i + 512).min(len - (len - i) % 32);
+                while i < stop {
+                    let v0 = v128_load(ptr.add(i).cast());
+                    let v1 = v128_load(ptr.add(i + 16).cast());
+                    acc = v128_or(acc, v128_or(v0, v1));
+                    i += 32;
+                }
+                if i8x16_bitmask(acc) != 0 {
+                    return false;
+                }
+            }
+        }
+        return bytes[i..].is_ascii();
+    }
+    #[allow(unreachable_code)]
+    bytes.is_ascii()
+}
+
 #[derive(Debug, Clone, Default)]
 pub(super) struct SavedRleState {
     pub(super) initialized: bool,
+    pub(super) decoder: RleStreamState,
+    pub(super) remaining: usize,
     pub(super) buf: Vec<u32>,
     pub(super) buf_pos: usize,
-    pub(super) validated_dict_len: Option<usize>,
+    pub(super) buf_len: usize,
 }
 
 #[derive(Debug)]
@@ -590,7 +705,8 @@ pub(super) fn open_data_page(
             values_start,
             byte_pos: 0,
             bit_pos: 0,
-            needs_utf8_check: meta.logical_type == LogicalType::Utf8 && !values_slice.is_ascii(),
+            needs_utf8_check: meta.logical_type == LogicalType::Utf8
+                && !is_all_ascii_simd(values_slice),
         },
         Encoding::RleDictionary | Encoding::PlainDictionary => {
             let (bit_width, rle_offset, all_null_page) = if values_slice.is_empty() {
@@ -729,6 +845,17 @@ pub(super) fn read_page_validity(
 }
 
 impl SavedRleState {
+    fn ensure_init(&mut self, bit_width: u8, hint: usize) -> Result<(), ParquetError> {
+        if !self.initialized {
+            self.decoder = RleStreamState::new(bit_width)?;
+            self.remaining = hint;
+            self.buf_pos = 0;
+            self.buf_len = 0;
+            self.initialized = true;
+        }
+        Ok(())
+    }
+
     fn take(
         &mut self,
         rle_slice: &[u8],
@@ -738,33 +865,74 @@ impl SavedRleState {
         count: usize,
         err_msg: &'static str,
     ) -> Result<&[u32], ParquetError> {
-        if !self.initialized {
-            let mut dec = RleDecoder::new(rle_slice, bit_width)?;
-            self.buf.clear();
-            self.buf
-                .try_reserve_exact(hint)
-                .map_err(|_| ParquetError::OutOfMemory)?;
-            self.buf.resize(hint, 0);
-            dec.read_u32(&mut self.buf)?;
-            (self.buf_pos, self.initialized, self.validated_dict_len) = (0, true, None);
-        }
-        if let Some(dl) = dict_len
-            && self.validated_dict_len != Some(dl)
-        {
-            if !self.buf.is_empty()
-                && (self.buf.iter().copied().fold(0u32, u32::max) as usize) >= dl
-            {
-                return Err(ParquetError::Corrupt("dictionary index out of bounds"));
+        self.ensure_init(bit_width, hint)?;
+        let avail = self.buf_len - self.buf_pos;
+        if avail < count {
+            let total_avail = avail
+                .checked_add(self.remaining)
+                .ok_or(ParquetError::Corrupt(err_msg))?;
+            if count > total_avail {
+                return Err(ParquetError::Corrupt(err_msg));
             }
-            self.validated_dict_len = Some(dl);
+            if avail > 0 && self.buf_pos > 0 {
+                self.buf.copy_within(self.buf_pos..self.buf_len, 0);
+            }
+            self.buf_pos = 0;
+
+            let target = count.max(RLE_STREAM_CHUNK).min(total_avail);
+            let to_decode = target - avail;
+            if self.buf.len() < target {
+                self.buf
+                    .try_reserve_exact(target - self.buf.len())
+                    .map_err(|_| ParquetError::OutOfMemory)?;
+                self.buf.resize(target, 0);
+            }
+            self.decoder
+                .read_u32(rle_slice, &mut self.buf[avail..target])?;
+            self.buf_len = target;
+            self.remaining -= to_decode;
+            if let Some(dl) = dict_len {
+                let newly = &self.buf[avail..target];
+                if !newly.is_empty() && (newly.iter().copied().fold(0u32, u32::max) as usize) >= dl
+                {
+                    return Err(ParquetError::Corrupt("dictionary index out of bounds"));
+                }
+            }
         }
         let start = self.buf_pos;
-        let end = start
-            .checked_add(count)
-            .filter(|&e| e <= self.buf.len())
-            .ok_or(ParquetError::Corrupt(err_msg))?;
+        let end = start + count;
         self.buf_pos = end;
         Ok(&self.buf[start..end])
+    }
+
+    fn skip(
+        &mut self,
+        rle_slice: &[u8],
+        bit_width: u8,
+        hint: usize,
+        dict_len: Option<usize>,
+        mut count: usize,
+        err_msg: &'static str,
+    ) -> Result<(), ParquetError> {
+        if count == 0 {
+            return Ok(());
+        }
+        if dict_len == Some(0) {
+            return Err(ParquetError::Corrupt("dictionary index out of bounds"));
+        }
+        self.ensure_init(bit_width, hint)?;
+        let avail = self.buf_len - self.buf_pos;
+        let from_buf = avail.min(count);
+        self.buf_pos += from_buf;
+        count -= from_buf;
+        if count > 0 {
+            if count > self.remaining {
+                return Err(ParquetError::Corrupt(err_msg));
+            }
+            self.decoder.skip(rle_slice, count)?;
+            self.remaining -= count;
+        }
+        Ok(())
     }
 }
 
@@ -802,6 +970,38 @@ impl ActivePage {
             ));
         }
         run_state.take(
+            &page_bytes[*rle_offset..],
+            *bit_width,
+            hint,
+            Some(dict_len),
+            count,
+            err_msg,
+        )
+    }
+
+    pub(super) fn skip_rle_dict_codes(
+        &mut self,
+        dict_len: usize,
+        hint: usize,
+        count: usize,
+        err_msg: &'static str,
+    ) -> Result<(), ParquetError> {
+        let page_bytes = self.page_buf.as_slice();
+        let ActivePageValues::RleDict {
+            bit_width,
+            rle_offset,
+            run_state,
+            all_null_page,
+        } = &mut self.values
+        else {
+            return Err(ParquetError::Corrupt("expected RleDict active page"));
+        };
+        if *all_null_page {
+            return Err(ParquetError::Corrupt(
+                "non-null in empty RLE_DICTIONARY page",
+            ));
+        }
+        run_state.skip(
             &page_bytes[*rle_offset..],
             *bit_width,
             hint,
@@ -850,8 +1050,7 @@ pub(super) fn skip_rows_in_page(
     if matches!(ap.values, ActivePageValues::RleDict { .. }) {
         if non_null > 0 {
             let dl = dict_len.ok_or(ParquetError::Corrupt("RLE_DICTIONARY without dictionary"))?;
-            let _ =
-                ap.take_rle_dict_codes(dl, total_before, non_null, "RLE_DICTIONARY skip OOB")?;
+            ap.skip_rle_dict_codes(dl, total_before, non_null, "RLE_DICTIONARY skip OOB")?;
         }
         ap.rows_remaining -= n;
         return Ok(());
@@ -889,7 +1088,7 @@ pub(super) fn skip_rows_in_page(
             values_end,
             run_state,
         } if non_null > 0 => {
-            let _ = run_state.take(
+            run_state.skip(
                 &page_bytes[*values_start..*values_end],
                 1,
                 total_before,

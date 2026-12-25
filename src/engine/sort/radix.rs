@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use crate::host::Executor;
 use crate::ir::{CmpMode, SortKey};
 use crate::model::columnar::hash::{f64_to_sortable_u64, i32_to_sortable_u32, i64_to_sortable_u64};
-use crate::model::columnar::{ColumnData, ColumnVector, VectorBatch};
+use crate::model::columnar::{BufferBacking, ColumnData, ColumnVector, StringView, VectorBatch};
 
 use super::super::EngineError;
 use super::{check_sort_keys, cmp_multi_keys, col_row_is_null, effective_nulls_first};
@@ -127,6 +127,41 @@ fn supports_fixed_radix(col: &ColumnVector<'_>) -> bool {
         | ColumnData::FlatBool(_) => true,
         ColumnData::Dictionary { values, .. } => supports_fixed_radix(values),
         _ => false,
+    }
+}
+
+fn supports_string_radix(col: &ColumnVector<'_>) -> bool {
+    match &col.data {
+        ColumnData::StringView { .. } => true,
+        ColumnData::Dictionary { values, .. } => supports_string_radix(values),
+        _ => false,
+    }
+}
+
+#[inline(always)]
+fn encode_sv_prefix_be(sv: StringView, bufs: &[BufferBacking<'_>]) -> u64 {
+    if sv.is_inline() {
+        let (lo, hi) = sv.words_u64();
+        let p0 = u64::from(((lo >> 32) as u32).swap_bytes());
+        let p1 = u64::from((hi as u32).swap_bytes());
+        (p0 << 32) | p1
+    } else {
+        let b = sv.as_bytes(bufs);
+        u64::from_be_bytes(b[..8].try_into().unwrap())
+    }
+}
+
+#[inline]
+fn try_encode_string_key(col: &ColumnVector<'_>, row: usize, descending: bool) -> Option<u64> {
+    match &col.data {
+        ColumnData::StringView { views, buffers } => {
+            let raw = encode_sv_prefix_be(views[row], buffers);
+            Some(if descending { !raw } else { raw })
+        }
+        ColumnData::Dictionary { keys, values } => {
+            try_encode_string_key(values, keys.get(row), descending)
+        }
+        _ => None,
     }
 }
 
@@ -277,8 +312,182 @@ pub(crate) fn sort_dense_indices(
         return Ok(out);
     }
 
+    if supports_string_radix(primary_col) {
+        let mut non_null: Vec<(u64, u32)> = Vec::with_capacity(n);
+        let mut nulls: Vec<u32> = Vec::new();
+        let desc = primary.descending;
+        if primary_col.is_fast_all_valid()
+            && let ColumnData::StringView { views, buffers } = &primary_col.data
+        {
+            for (i, &sv) in views[..n].iter().enumerate() {
+                let k = encode_sv_prefix_be(sv, buffers);
+                non_null.push((if desc { !k } else { k }, i as u32));
+            }
+        } else {
+            for r in 0..n {
+                if col_row_is_null(primary_col, r) {
+                    nulls.push(r as u32);
+                } else if let Some(k) = try_encode_string_key(primary_col, r, desc) {
+                    non_null.push((k, r as u32));
+                }
+            }
+        }
+
+        radix_sort_pairs(&mut non_null);
+        let rest_keys = &keys[1..];
+        let mut i = 0usize;
+        while i < non_null.len() {
+            let k0 = non_null[i].0;
+            let mut j = i + 1;
+            while j < non_null.len() && non_null[j].0 == k0 {
+                j += 1;
+            }
+            if j - i > 1 {
+                if rest_keys.is_empty()
+                    && let ColumnData::StringView { views, buffers } = &primary_col.data
+                {
+                    let first = views[non_null[i].1 as usize];
+                    let all_same_inline = first.is_inline()
+                        && non_null[i + 1..j]
+                            .iter()
+                            .all(|&(_, idx)| views[idx as usize].words_u64() == first.words_u64());
+                    if !all_same_inline {
+                        if desc {
+                            non_null[i..j].sort_unstable_by(|a, b| {
+                                views[b.1 as usize].cmp_with_buffers(
+                                    &views[a.1 as usize],
+                                    buffers,
+                                    buffers,
+                                )
+                            });
+                        } else {
+                            non_null[i..j].sort_unstable_by(|a, b| {
+                                views[a.1 as usize].cmp_with_buffers(
+                                    &views[b.1 as usize],
+                                    buffers,
+                                    buffers,
+                                )
+                            });
+                        }
+                    }
+                } else {
+                    non_null[i..j].sort_unstable_by(|a, b| {
+                        cmp_multi_keys(batch, a.1 as usize, b.1 as usize, keys, cmp_mode)
+                    });
+                }
+            }
+            i = j;
+        }
+        if !rest_keys.is_empty() && nulls.len() > 1 {
+            nulls.sort_unstable_by(|&a, &b| {
+                cmp_multi_keys(batch, a as usize, b as usize, rest_keys, cmp_mode)
+            });
+        }
+
+        let mut out = Vec::with_capacity(n);
+        if effective_nulls_first(primary, cmp_mode) {
+            out.extend_from_slice(&nulls);
+            out.extend(non_null.iter().map(|&(_, idx)| idx));
+        } else {
+            out.extend(non_null.iter().map(|&(_, idx)| idx));
+            out.extend_from_slice(&nulls);
+        }
+        return Ok(out);
+    }
+
     let mut indices: Vec<u32> = (0..n as u32).collect();
     indices
         .sort_unstable_by(|&a, &b| cmp_multi_keys(batch, a as usize, b as usize, keys, cmp_mode));
     Ok(indices)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::{
+        BufferBacking, BufferBackingList, LogicalType, StringView, ValidityBitmap,
+    };
+
+    #[test]
+    fn string_view_8b_prefix_radix_matches_comparison_sort_all_edges() {
+        let mut arena = Vec::new();
+        let mut views = Vec::new();
+        let mut sec = Vec::new();
+        let mut valid = Vec::new();
+        let samples: &[Option<&[u8]>] = &[
+            Some(b""),
+            Some(b"\0"),
+            Some(b"abc"),
+            Some(b"abc\0"),
+            Some(b"abc\x01"),
+            Some(b"abcdefgh"),
+            Some(b"abcdefgh\0"),
+            Some(b"abcdefghi"),
+            Some(b"abcdefghijkl"),
+            Some(b"abcdefghijklm_tail_b"),
+            Some(b"abcdefghijklm_tail_a"),
+            Some(b"zzzzzzzz_long_string_1"),
+            Some(b"zzzzzzzz_long_string_0"),
+            None,
+        ];
+        // > RADIX_THRESHOLD rows with duplicates, shared 8B prefixes, NUL bytes, and NULLs.
+        for rep in 0..8usize {
+            for (j, s) in samples.iter().enumerate() {
+                sec.push(((rep * 17 + j * 3) % 11) as i64);
+                if let Some(bytes) = s {
+                    valid.push(true);
+                    if let Some(sv) = StringView::try_new_inline(bytes) {
+                        views.push(sv);
+                    } else {
+                        let off = arena.len() as u32;
+                        arena.extend_from_slice(bytes);
+                        views.push(StringView::new_outline(bytes, 0, off));
+                    }
+                } else {
+                    valid.push(false);
+                    views.push(StringView::EMPTY);
+                }
+            }
+        }
+        let n = views.len();
+        let mut bm = ValidityBitmap::with_capacity(n);
+        for &v in &valid {
+            bm.push(v);
+        }
+        let col0 = ColumnVector::with_validity(
+            LogicalType::Binary,
+            ColumnData::StringView {
+                views,
+                buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+            },
+            Some(bm),
+        );
+        let col1 = ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(sec));
+        let batch = VectorBatch::dense(vec![col0, col1], n, 0);
+
+        for mode in [CmpMode::Sql3vl, CmpMode::JqTotalOrder] {
+            for desc in [false, true] {
+                for nulls_first in [false, true] {
+                    let k0 = SortKey {
+                        col: 0,
+                        descending: desc,
+                        nulls_first,
+                    };
+                    for keys in [vec![k0], vec![k0, SortKey::asc(1)]] {
+                        let got = sort_dense_indices(&batch, &keys, mode).unwrap();
+                        assert_eq!(got.len(), n);
+                        for w in got.windows(2) {
+                            let ord =
+                                cmp_multi_keys(&batch, w[0] as usize, w[1] as usize, &keys, mode);
+                            assert_ne!(
+                                ord,
+                                core::cmp::Ordering::Greater,
+                                "out of order for mode={mode:?} desc={desc} nf={nulls_first:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

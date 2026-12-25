@@ -803,6 +803,7 @@ impl TableSource for CsvTableSource {
 #[cfg(feature = "fmt-parquet")]
 pub struct ParquetTableSource {
     reader: Arc<dyn crate::host::ReadAt>,
+    file_meta: Arc<crate::formats::parquet::ParquetFileMeta>,
     table_schema: TableSchema,
     row_count: u64,
 }
@@ -827,6 +828,7 @@ impl ParquetTableSource {
         );
         Ok(Self {
             reader,
+            file_meta: probe.file_meta(),
             table_schema,
             row_count: probe.num_rows(),
         })
@@ -865,9 +867,12 @@ impl TableSource for ParquetTableSource {
             dynamic_filter,
             ..Default::default()
         };
-        let src =
-            crate::formats::parquet::ParquetSource::with_options(Arc::clone(&self.reader), opts)
-                .map_err(SourceError::from)?;
+        let src = crate::formats::parquet::ParquetSource::with_file_meta(
+            Arc::clone(&self.reader),
+            Arc::clone(&self.file_meta),
+            opts,
+        )
+        .map_err(SourceError::from)?;
         Ok(Box::new(crate::formats::parquet::ParquetMorselSource::new(
             src,
         )))

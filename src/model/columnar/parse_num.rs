@@ -114,6 +114,48 @@ pub(crate) fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
     if i >= bytes.len() {
         return None;
     }
+    // Branch-lean exact fast path for short plain decimals (`<= 15` bytes, no exponent):
+    // `<= 15` digits guarantees `m < 10^15 < 2^53` (exact in `f64`) and `frac <= 14 <= 22`
+    // (exact `POW10_F64` divisor), so a single IEEE-754 division is bit-exact.
+    if bytes.len() <= 15 && bytes[i].wrapping_sub(b'0') <= 9 {
+        let mut m = u64::from(bytes[i] - b'0');
+        let mut j = i + 1;
+        while j < bytes.len() {
+            let d = bytes[j].wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            m = m * 10 + u64::from(d);
+            j += 1;
+        }
+        if j == bytes.len() {
+            let v = m as f64;
+            return Some(if neg { -v } else { v });
+        }
+        if bytes[j] == b'.' {
+            j += 1;
+            let frac_start = j;
+            while j < bytes.len() {
+                let d = bytes[j].wrapping_sub(b'0');
+                if d > 9 {
+                    break;
+                }
+                m = m * 10 + u64::from(d);
+                j += 1;
+            }
+            if j == bytes.len() {
+                let frac = j - frac_start;
+                let v = if m == 0 {
+                    0.0
+                } else if frac == 0 {
+                    m as f64
+                } else {
+                    (m as f64) / POW10_F64[frac]
+                };
+                return Some(if neg { -v } else { v });
+            }
+        }
+    }
     // Delegate symbolic floats (`inf`, `Infinity`, `NaN`) directly to std/core `str::parse`.
     if bytes[i].is_ascii_alphabetic() {
         return core::str::from_utf8(bytes).ok()?.parse::<f64>().ok();
@@ -556,6 +598,18 @@ mod tests {
             b"-1e309",
             b"123456789012345e-5",
             b"0.000000000000000012345",
+            b"-0",
+            b"-0.0",
+            b"+0.0",
+            b"5.",
+            b".5",
+            b"123.45",
+            b"-123.45",
+            b"999999999999999",
+            b"-99999999999999",
+            b"1234567890.1234",
+            b"0.0000000000001",
+            b"12.34e2",
             b"inf",
             b"-inf",
         ];

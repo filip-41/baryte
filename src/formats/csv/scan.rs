@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 
 use crate::host::parallel::{DisjointBuf, parallel_chunks};
 use crate::host::{CancelToken, Executor, ReadAt};
-use crate::kern::csv::{scan_csv_block_clamped, scan_csv_quote_parity_clamped};
+use crate::kern::csv::{
+    scan_csv_block_clamped, scan_csv_block_quote_free_clamped, scan_csv_quote_parity_clamped,
+};
 use crate::kern::{ClampedTier, prefix_xor_u64};
 use crate::model::columnar::{BATCH_SIZE, BudgetAccount};
 
@@ -559,7 +561,7 @@ impl CsvScanPlan {
         end: usize,
         spans: &mut [FieldSpan],
     ) -> Result<(usize, usize, usize), CsvError> {
-        let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
+        let (delim, tier) = (self.schema.delimiter, self.tier);
         let reject_errors = self.opts.reject_errors;
         let batch_start = *cursor;
         let (mut blk_base, mut field_start, mut row_start) =
@@ -567,7 +569,7 @@ impl CsvScanPlan {
         let (mut row, mut col) = (0usize, 0usize);
 
         while blk_base < end {
-            let mut m = scan_csv_block_clamped(src, blk_base, delim, quote, tier);
+            let mut m = scan_csv_block_quote_free_clamped(src, blk_base, delim, tier);
             let rem = end - blk_base;
             if rem < 64 {
                 let valid = (1u64 << rem) - 1;

@@ -126,26 +126,21 @@ pub(crate) fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 enum RleRun {
+    #[default]
     Empty,
     /// Repeated scalar value for `rem` remaining entries.
-    Repeat {
-        value: u32,
-        rem: usize,
-    },
+    Repeat { value: u32, rem: usize },
     /// Bit-packed run with `rem_groups` remaining 8-value groups in `data[pos..]`,
     /// plus `buf_pos..buf_len` buffered decoded values in `buf`.
-    BitPacked {
-        rem_groups: usize,
-    },
+    BitPacked { rem_groups: usize },
 }
 
-/// Streaming Parquet Hybrid RLE / Bit-Packed decoder for definition levels, booleans, and
-/// dictionary indices (`bit_width <= 32`).
-#[derive(Debug, Clone)]
-pub(crate) struct RleDecoder<'a> {
-    data: &'a [u8],
+/// Lifetime-free streaming Hybrid RLE / Bit-Packed decoder cursor (`bit_width <= 32`) that borrows
+/// its backing page slice per call, enabling bounded-chunk streaming decode and O(runs) skips.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RleStreamState {
     pos: usize,
     bit_width: u8,
     run: RleRun,
@@ -154,15 +149,13 @@ pub(crate) struct RleDecoder<'a> {
     buf_len: usize,
 }
 
-impl<'a> RleDecoder<'a> {
-    /// Creates a new Hybrid RLE decoder over `data` with element width `bit_width` (`0..=32`).
+impl RleStreamState {
     #[inline]
-    pub(crate) fn new(data: &'a [u8], bit_width: u8) -> Result<Self, ParquetError> {
+    pub(crate) fn new(bit_width: u8) -> Result<Self, ParquetError> {
         if bit_width > 32 {
             return Err(ParquetError::Corrupt("RLE bit_width exceeds 32"));
         }
         Ok(Self {
-            data,
             pos: 0,
             bit_width,
             run: RleRun::Empty,
@@ -190,8 +183,8 @@ impl<'a> RleDecoder<'a> {
         };
     }
 
-    fn load_next_run(&mut self) -> Result<(), ParquetError> {
-        let header = read_uleb128_u64(self.data, &mut self.pos)?;
+    fn load_next_run(&mut self, data: &[u8]) -> Result<(), ParquetError> {
+        let header = read_uleb128_u64(data, &mut self.pos)?;
         let header_u32 =
             u32::try_from(header).map_err(|_| ParquetError::Corrupt("RLE run header overflow"))?;
         if (header_u32 & 1) == 0 {
@@ -201,8 +194,7 @@ impl<'a> RleDecoder<'a> {
                 .pos
                 .checked_add(byte_w)
                 .ok_or(ParquetError::Corrupt("RLE value slice overflow"))?;
-            let bytes = self
-                .data
+            let bytes = data
                 .get(self.pos..end)
                 .ok_or(ParquetError::Corrupt("truncated RLE run value"))?;
             self.pos = end;
@@ -219,11 +211,7 @@ impl<'a> RleDecoder<'a> {
             let needed = groups
                 .checked_mul(usize::from(self.bit_width))
                 .ok_or(ParquetError::Corrupt("RLE bit-packed byte length overflow"))?;
-            if self
-                .pos
-                .checked_add(needed)
-                .is_none_or(|e| e > self.data.len())
-            {
+            if self.pos.checked_add(needed).is_none_or(|e| e > data.len()) {
                 return Err(ParquetError::Corrupt("truncated RLE bit-packed run"));
             }
             self.set_bitpacked(groups);
@@ -231,12 +219,12 @@ impl<'a> RleDecoder<'a> {
         Ok(())
     }
 
-    fn refill_bitpacked_buf(&mut self, rem_groups: usize) {
+    fn refill_bitpacked_buf(&mut self, data: &[u8], rem_groups: usize) {
         let bw = usize::from(self.bit_width);
         let (take_groups, bytes) = if rem_groups >= 4 {
             let bytes = bw * 4;
             unpack32_u32(
-                &self.data[self.pos..self.pos + bytes],
+                &data[self.pos..self.pos + bytes],
                 self.bit_width,
                 &mut self.buf,
             );
@@ -245,7 +233,7 @@ impl<'a> RleDecoder<'a> {
             // 1..=3 trailing groups (8, 16, or 24 values): pad into a 128 B stack buffer.
             let bytes = rem_groups * bw;
             let mut pad = [0u8; 128];
-            pad[..bytes].copy_from_slice(&self.data[self.pos..self.pos + bytes]);
+            pad[..bytes].copy_from_slice(&data[self.pos..self.pos + bytes]);
             unpack32_u32(&pad[..bw * 4], self.bit_width, &mut self.buf);
             (rem_groups, bytes)
         };
@@ -255,9 +243,11 @@ impl<'a> RleDecoder<'a> {
         self.set_bitpacked(rem_groups - take_groups);
     }
 
-    /// If a single RLE repeat run covers all `n` requested values, consumes `n` and returns
-    /// `Some(value)` so callers can take the `Constant` / all-valid / all-null fast path.
-    pub(crate) fn try_take_constant(&mut self, n: usize) -> Result<Option<u32>, ParquetError> {
+    pub(crate) fn try_take_constant(
+        &mut self,
+        data: &[u8],
+        n: usize,
+    ) -> Result<Option<u32>, ParquetError> {
         if n == 0 || self.bit_width == 0 {
             return Ok(Some(0));
         }
@@ -265,10 +255,10 @@ impl<'a> RleDecoder<'a> {
             return Ok(None);
         }
         if matches!(self.run, RleRun::Empty) {
-            if self.pos >= self.data.len() {
+            if self.pos >= data.len() {
                 return Err(ParquetError::Corrupt("unexpected EOF in RLE stream"));
             }
-            self.load_next_run()?;
+            self.load_next_run(data)?;
         }
         if let RleRun::Repeat { value, rem } = self.run
             && rem >= n
@@ -279,8 +269,8 @@ impl<'a> RleDecoder<'a> {
         Ok(None)
     }
 
-    /// Decodes exactly `dst.len()` values into `dst`.
-    pub(crate) fn read_u32(&mut self, dst: &mut [u32]) -> Result<(), ParquetError> {
+    /// Decodes exactly `dst.len()` values from `data` into `dst`.
+    pub(crate) fn read_u32(&mut self, data: &[u8], dst: &mut [u32]) -> Result<(), ParquetError> {
         if self.bit_width == 0 {
             dst.fill(0);
             return Ok(());
@@ -297,7 +287,7 @@ impl<'a> RleDecoder<'a> {
                 continue;
             }
             match self.run {
-                RleRun::Empty => self.load_next_run()?,
+                RleRun::Empty => self.load_next_run(data)?,
                 RleRun::Repeat { value, rem } => {
                     let take = rem.min(total - out_idx);
                     dst[out_idx..out_idx + take].fill(value);
@@ -313,22 +303,84 @@ impl<'a> RleDecoder<'a> {
                         for _ in 0..full_32 {
                             let chunk: &mut [u32; 32] =
                                 (&mut dst[out_idx..out_idx + 32]).try_into().unwrap();
-                            unpack32_u32(
-                                &self.data[self.pos..self.pos + bw * 4],
-                                self.bit_width,
-                                chunk,
-                            );
+                            unpack32_u32(&data[self.pos..self.pos + bw * 4], self.bit_width, chunk);
                             self.pos += bw * 4;
                             out_idx += 32;
                         }
                         self.set_bitpacked(rem_groups - full_32 * 4);
                     } else {
-                        self.refill_bitpacked_buf(rem_groups);
+                        self.refill_bitpacked_buf(data, rem_groups);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Advances past `n` values in `data` in `O(runs)` time without unpacking full bit-packed groups.
+    pub(crate) fn skip(&mut self, data: &[u8], mut n: usize) -> Result<(), ParquetError> {
+        if self.bit_width == 0 || n == 0 {
+            return Ok(());
+        }
+        while n > 0 {
+            if self.buf_pos < self.buf_len {
+                let take = (self.buf_len - self.buf_pos).min(n);
+                self.buf_pos += take;
+                n -= take;
+                continue;
+            }
+            match self.run {
+                RleRun::Empty => self.load_next_run(data)?,
+                RleRun::Repeat { value, rem } => {
+                    let take = rem.min(n);
+                    self.set_repeat(value, rem - take);
+                    n -= take;
+                }
+                RleRun::BitPacked { rem_groups } => {
+                    let full_groups = (n / 8).min(rem_groups);
+                    if full_groups > 0 {
+                        self.pos += full_groups * usize::from(self.bit_width);
+                        self.set_bitpacked(rem_groups - full_groups);
+                        n -= full_groups * 8;
+                    } else {
+                        self.refill_bitpacked_buf(data, rem_groups);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streaming Parquet Hybrid RLE / Bit-Packed decoder for definition levels, booleans, and
+/// dictionary indices (`bit_width <= 32`).
+#[derive(Debug, Clone)]
+pub(crate) struct RleDecoder<'a> {
+    data: &'a [u8],
+    state: RleStreamState,
+}
+
+impl<'a> RleDecoder<'a> {
+    /// Creates a new Hybrid RLE decoder over `data` with element width `bit_width` (`0..=32`).
+    #[inline]
+    pub(crate) fn new(data: &'a [u8], bit_width: u8) -> Result<Self, ParquetError> {
+        Ok(Self {
+            data,
+            state: RleStreamState::new(bit_width)?,
+        })
+    }
+
+    /// If a single RLE repeat run covers all `n` requested values, consumes `n` and returns
+    /// `Some(value)` so callers can take the `Constant` / all-valid / all-null fast path.
+    #[inline]
+    pub(crate) fn try_take_constant(&mut self, n: usize) -> Result<Option<u32>, ParquetError> {
+        self.state.try_take_constant(self.data, n)
+    }
+
+    /// Decodes exactly `dst.len()` values into `dst`.
+    #[inline]
+    pub(crate) fn read_u32(&mut self, dst: &mut [u32]) -> Result<(), ParquetError> {
+        self.state.read_u32(self.data, dst)
     }
 }
 
@@ -530,16 +582,30 @@ impl<'a> PlainDecoder<'a> {
             "invalid UTF-8 in Parquet BYTE_ARRAY column"
         };
         out.reserve(n);
-        for _ in 0..n {
-            let len = match fixed_len {
-                Some(l) => l,
-                None => self.take_u32_le()?,
-            };
-            let start_in_buf = base_offset
-                .checked_add(self.pos)
-                .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
-            let bytes = self.take(len)?;
-            push_string_view(bytes, start_in_buf, buf_idx, check_utf8, utf8_err, out)?;
+        if check_utf8 {
+            for _ in 0..n {
+                let len = match fixed_len {
+                    Some(l) => l,
+                    None => self.take_u32_le()?,
+                };
+                let start_in_buf = base_offset
+                    .checked_add(self.pos)
+                    .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
+                let bytes = self.take(len)?;
+                push_string_view(bytes, start_in_buf, buf_idx, true, utf8_err, out)?;
+            }
+        } else {
+            for _ in 0..n {
+                let len = match fixed_len {
+                    Some(l) => l,
+                    None => self.take_u32_le()?,
+                };
+                let start_in_buf = base_offset
+                    .checked_add(self.pos)
+                    .ok_or(ParquetError::Corrupt("BYTE_ARRAY offset overflow"))?;
+                let bytes = self.take(len)?;
+                push_string_view(bytes, start_in_buf, buf_idx, false, utf8_err, out)?;
+            }
         }
         Ok(())
     }

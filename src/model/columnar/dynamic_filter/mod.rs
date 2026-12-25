@@ -1020,8 +1020,7 @@ fn scalars_semantically_equal(a: &ScalarValue, b: &ScalarValue) -> bool {
 
 #[inline]
 fn want_fuse_tiers(n: usize, config: DynamicFilterConfig) -> (bool, bool) {
-    let want_f16 =
-        config.high_penalty_pushdown && (n <= 4_000_000 || config.probe_build_ratio >= 2.0);
+    let want_f16 = config.high_penalty_pushdown && config.probe_build_ratio >= 25.0;
     let want_f8 = !want_f16 && config.probe_build_ratio >= 10.0 && n <= TIER3_MAX_KEYS;
     (want_f16, want_f8)
 }
@@ -1202,7 +1201,7 @@ mod tests {
             seed,
             DynamicFilterConfig {
                 high_penalty_pushdown: true,
-                probe_build_ratio: 4.0,
+                probe_build_ratio: 25.0,
                 deduplicated: true,
                 tight_ram: false,
             },
@@ -1216,6 +1215,20 @@ mod tests {
             .filter(|&i| t3_16.may_match_i64(i * 13 + 8))
             .count();
         assert!(fps16 <= 5, "BinaryFuse16 FPR too high: {fps16}/20000");
+
+        let t2_low_ratio_hp = DynamicFilter::build_from_i64(
+            0,
+            big.clone(),
+            seed,
+            DynamicFilterConfig {
+                high_penalty_pushdown: true,
+                probe_build_ratio: 4.0,
+                deduplicated: true,
+                tight_ram: false,
+            },
+            None,
+        );
+        assert_eq!(t2_low_ratio_hp.tier(), DynamicFilterTier::Tier2Sbbf256);
 
         let t2_sbbf = DynamicFilter::build_from_i64(
             0,

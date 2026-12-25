@@ -1064,7 +1064,24 @@ pub(super) struct StringAggTable {
     null_group: Option<u32>,
     keys: Vec<StringView>,
     str_arena: Vec<u8>,
+    dict_cache: Vec<u32>,
+    dict_touched: Vec<u16>,
     aggs: GroupAggStates,
+}
+
+#[inline(always)]
+fn eq_outline_arena(arena: &[u8], off: usize, cand_bytes: &[u8]) -> bool {
+    let len = cand_bytes.len();
+    if len <= 16 {
+        let a = &arena[off..off + len];
+        let s = len - 8;
+        u64::from_le_bytes(a[4..12].try_into().unwrap())
+            == u64::from_le_bytes(cand_bytes[4..12].try_into().unwrap())
+            && u64::from_le_bytes(a[s..len].try_into().unwrap())
+                == u64::from_le_bytes(cand_bytes[s..len].try_into().unwrap())
+    } else {
+        arena[off + 4..off + len] == cand_bytes[4..]
+    }
 }
 
 impl StringAggTable {
@@ -1085,6 +1102,8 @@ impl StringAggTable {
             null_group: None,
             keys: Vec::new(),
             str_arena: Vec::new(),
+            dict_cache: Vec::new(),
+            dict_touched: Vec::new(),
             aggs: GroupAggStates::new_grouped(ops, input_schema)?,
         })
     }
@@ -1093,6 +1112,8 @@ impl StringAggTable {
         self.slots.capacity() * core::mem::size_of::<StrSlot>()
             + self.keys.capacity() * 16
             + self.str_arena.capacity()
+            + self.dict_cache.capacity() * 4
+            + self.dict_touched.capacity() * 2
             + self.aggs.estimated_bytes()
     }
 
@@ -1138,7 +1159,6 @@ impl StringAggTable {
     #[inline(always)]
     fn get_or_insert_outline(&mut self, cand_head: u64, cand_bytes: &[u8], hash: u64) -> u32 {
         let mut slot = (hash as usize) & self.mask;
-        let len = cand_bytes.len();
         let hash_hi = (hash >> 32) as u32;
         loop {
             let entry = self.slots[slot];
@@ -1162,17 +1182,7 @@ impl StringAggTable {
                 let view = self.keys[entry.gid as usize];
                 if view.head_u64() == cand_head {
                     let off = view.offset().unwrap_or(0) as usize;
-                    let eq = if len <= 16 {
-                        let a = &self.str_arena[off..off + len];
-                        let s = len - 8;
-                        u64::from_le_bytes(a[4..12].try_into().unwrap())
-                            == u64::from_le_bytes(cand_bytes[4..12].try_into().unwrap())
-                            && u64::from_le_bytes(a[s..len].try_into().unwrap())
-                                == u64::from_le_bytes(cand_bytes[s..len].try_into().unwrap())
-                    } else {
-                        self.str_arena[off + 4..off + len] == cand_bytes[4..]
-                    };
-                    if eq {
+                    if eq_outline_arena(&self.str_arena, off, cand_bytes) {
                         return entry.gid;
                     }
                 }
@@ -1202,6 +1212,241 @@ impl StringAggTable {
         }
     }
 
+    /// `CHUNK = 64` 3-stage software-pipelined MLP probe for dense `StringView` columns:
+    /// Stage 1 hashes + prefetches `slots[slot]`, Stage 2 loads `StrSlot` + prefetches
+    /// `keys[gid]`, Stage 3 verifies inline hits and prefetches `str_arena[off]` for outline
+    /// candidates before verifying arena bytes, delegating misses/collisions/inserts to scalar.
+    fn probe_string_views_mlp(
+        &mut self,
+        col: &ColumnVector<'_>,
+        views: &[StringView],
+        buffers: &[BufferBacking<'_>],
+        pre_hashes: Option<&[u64]>,
+        group_ids: &mut Vec<u32>,
+    ) {
+        const CHUNK: usize = 64;
+        let n = views.len();
+        let all_valid = col.is_fast_all_valid();
+        let mut pos = 0usize;
+        let mut c_hash = [0u64; CHUNK];
+        let mut c_slot = [0usize; CHUNK];
+        let mut c_entry = [StrSlot::EMPTY; CHUNK];
+        let mut c_null = [false; CHUNK];
+        let mut out_g = [0u32; CHUNK];
+        let mut outline_chk = [(0usize, 0u32, 0usize); CHUNK];
+        let mut retry = [0usize; CHUNK];
+
+        while pos < n {
+            if self.slots.len() < 4096 {
+                let end = (pos + CHUNK).min(n);
+                for i in pos..end {
+                    let g = if !all_valid && !col.is_valid(i) {
+                        self.get_or_insert_null()
+                    } else {
+                        let sv = views[i];
+                        if let Some(hs) = pre_hashes {
+                            let h = hs[i];
+                            if sv.is_inline() {
+                                self.get_or_insert_inline(sv, h)
+                            } else {
+                                self.get_or_insert_outline(sv.head_u64(), sv.as_bytes(buffers), h)
+                            }
+                        } else {
+                            self.get_or_insert_view(sv, buffers)
+                        }
+                    };
+                    group_ids.push(g);
+                }
+                pos = end;
+                continue;
+            }
+            let clen = (n - pos).min(CHUNK);
+            let (mask, seed) = (self.mask, self.seed);
+            let slots = self.slots.as_slice();
+            let chunk_views = &views[pos..pos + clen];
+
+            if all_valid {
+                if let Some(hs) = pre_hashes {
+                    let ch = &hs[pos..pos + clen];
+                    for j in 0..clen {
+                        let h = ch[j];
+                        let s = (h as usize) & mask;
+                        c_hash[j] = h;
+                        c_slot[j] = s;
+                        if let Some(p) = slots.get(s) {
+                            prefetch_read(p);
+                        }
+                    }
+                } else {
+                    for j in 0..clen {
+                        let sv = chunk_views[j];
+                        let h = if sv.is_inline() {
+                            let (lo, hi) = sv.words_u64();
+                            hash_inline_words(lo, hi, seed)
+                        } else {
+                            hash_bytes_long(sv.as_bytes(buffers), seed)
+                        };
+                        let s = (h as usize) & mask;
+                        c_hash[j] = h;
+                        c_slot[j] = s;
+                        if let Some(p) = slots.get(s) {
+                            prefetch_read(p);
+                        }
+                    }
+                }
+                let keys = self.keys.as_slice();
+                for j in 0..clen {
+                    let entry = slots[c_slot[j]];
+                    c_entry[j] = entry;
+                    if entry.gid != EMPTY_GROUP_U32
+                        && entry.hash_hi == (c_hash[j] >> 32) as u32
+                        && let Some(p) = keys.get(entry.gid as usize)
+                    {
+                        prefetch_read(p);
+                    }
+                }
+                let str_arena = self.str_arena.as_slice();
+                let mut n_outline = 0usize;
+                let mut n_retry = 0usize;
+                for j in 0..clen {
+                    let entry = c_entry[j];
+                    if entry.gid != EMPTY_GROUP_U32 && entry.hash_hi == (c_hash[j] >> 32) as u32 {
+                        let sv = chunk_views[j];
+                        let stored = keys[entry.gid as usize];
+                        if sv.is_inline() {
+                            if stored.words_u64() == sv.words_u64() {
+                                out_g[j] = entry.gid;
+                                continue;
+                            }
+                        } else if stored.head_u64() == sv.head_u64() {
+                            let off = stored.offset().unwrap_or(0) as usize;
+                            if let Some(p) = str_arena.get(off) {
+                                prefetch_read(p);
+                            }
+                            outline_chk[n_outline] = (j, entry.gid, off);
+                            n_outline += 1;
+                            continue;
+                        }
+                    }
+                    retry[n_retry] = j;
+                    n_retry += 1;
+                }
+                for &(j, gid, off) in &outline_chk[..n_outline] {
+                    if eq_outline_arena(str_arena, off, chunk_views[j].as_bytes(buffers)) {
+                        out_g[j] = gid;
+                    } else {
+                        retry[n_retry] = j;
+                        n_retry += 1;
+                    }
+                }
+                for &j in &retry[..n_retry] {
+                    let sv = chunk_views[j];
+                    let h = c_hash[j];
+                    out_g[j] = if sv.is_inline() {
+                        self.get_or_insert_inline(sv, h)
+                    } else {
+                        self.get_or_insert_outline(sv.head_u64(), sv.as_bytes(buffers), h)
+                    };
+                }
+            } else {
+                for j in 0..clen {
+                    let idx = pos + j;
+                    if !col.is_valid(idx) {
+                        c_null[j] = true;
+                        c_hash[j] = 0;
+                        c_slot[j] = 0;
+                        continue;
+                    }
+                    c_null[j] = false;
+                    let sv = chunk_views[j];
+                    let h = if let Some(hs) = pre_hashes {
+                        hs[idx]
+                    } else if sv.is_inline() {
+                        let (lo, hi) = sv.words_u64();
+                        hash_inline_words(lo, hi, seed)
+                    } else {
+                        hash_bytes_long(sv.as_bytes(buffers), seed)
+                    };
+                    let s = (h as usize) & mask;
+                    c_hash[j] = h;
+                    c_slot[j] = s;
+                    if let Some(p) = slots.get(s) {
+                        prefetch_read(p);
+                    }
+                }
+                let keys = self.keys.as_slice();
+                for j in 0..clen {
+                    if c_null[j] {
+                        c_entry[j] = StrSlot::EMPTY;
+                        continue;
+                    }
+                    let entry = slots[c_slot[j]];
+                    c_entry[j] = entry;
+                    if entry.gid != EMPTY_GROUP_U32
+                        && entry.hash_hi == (c_hash[j] >> 32) as u32
+                        && let Some(p) = keys.get(entry.gid as usize)
+                    {
+                        prefetch_read(p);
+                    }
+                }
+                let str_arena = self.str_arena.as_slice();
+                let mut n_outline = 0usize;
+                let mut n_retry = 0usize;
+                for j in 0..clen {
+                    if c_null[j] {
+                        retry[n_retry] = j;
+                        n_retry += 1;
+                        continue;
+                    }
+                    let entry = c_entry[j];
+                    if entry.gid != EMPTY_GROUP_U32 && entry.hash_hi == (c_hash[j] >> 32) as u32 {
+                        let sv = chunk_views[j];
+                        let stored = keys[entry.gid as usize];
+                        if sv.is_inline() {
+                            if stored.words_u64() == sv.words_u64() {
+                                out_g[j] = entry.gid;
+                                continue;
+                            }
+                        } else if stored.head_u64() == sv.head_u64() {
+                            let off = stored.offset().unwrap_or(0) as usize;
+                            if let Some(p) = str_arena.get(off) {
+                                prefetch_read(p);
+                            }
+                            outline_chk[n_outline] = (j, entry.gid, off);
+                            n_outline += 1;
+                            continue;
+                        }
+                    }
+                    retry[n_retry] = j;
+                    n_retry += 1;
+                }
+                for &(j, gid, off) in &outline_chk[..n_outline] {
+                    if eq_outline_arena(str_arena, off, chunk_views[j].as_bytes(buffers)) {
+                        out_g[j] = gid;
+                    } else {
+                        retry[n_retry] = j;
+                        n_retry += 1;
+                    }
+                }
+                for &j in &retry[..n_retry] {
+                    out_g[j] = if c_null[j] {
+                        self.get_or_insert_null()
+                    } else {
+                        let sv = chunk_views[j];
+                        let h = c_hash[j];
+                        if sv.is_inline() {
+                            self.get_or_insert_inline(sv, h)
+                        } else {
+                            self.get_or_insert_outline(sv.head_u64(), sv.as_bytes(buffers), h)
+                        }
+                    };
+                }
+            }
+            group_ids.extend_from_slice(&out_g[..clen]);
+            pos += clen;
+        }
+    }
+
     pub(super) fn consume_batch(&mut self, batch: &VectorBatch<'_>, group_ids: &mut Vec<u32>) {
         let n = batch.len();
         if n == 0 {
@@ -1217,18 +1462,43 @@ impl StringAggTable {
                 && col.is_fast_all_valid()
                 && values.is_fast_all_valid()
                 && let ColumnData::StringView { views, buffers } = &values.data
-                && views.len() <= 2048
+                && views.len() <= 65_536
             {
-                let mut code_to_gid = [EMPTY_GROUP_U32; 2048];
-                for i in 0..n {
-                    let c = keys.get(i);
-                    let mut gid = code_to_gid[c];
-                    if gid == EMPTY_GROUP_U32 {
-                        gid = self.get_or_insert_view(views[c], buffers);
-                        code_to_gid[c] = gid;
-                    }
-                    group_ids.push(gid);
+                let dict_len = views.len();
+                let mut code_to_gid = core::mem::take(&mut self.dict_cache);
+                if code_to_gid.len() < dict_len {
+                    code_to_gid.resize(dict_len, EMPTY_GROUP_U32);
                 }
+                if dict_len <= 2048 {
+                    for i in 0..n {
+                        let c = keys.get(i);
+                        let mut gid = code_to_gid[c];
+                        if gid == EMPTY_GROUP_U32 {
+                            gid = self.get_or_insert_view(views[c], buffers);
+                            code_to_gid[c] = gid;
+                        }
+                        group_ids.push(gid);
+                    }
+                    code_to_gid[..dict_len].fill(EMPTY_GROUP_U32);
+                } else {
+                    let mut touched = core::mem::take(&mut self.dict_touched);
+                    touched.clear();
+                    for i in 0..n {
+                        let c = keys.get(i);
+                        let mut gid = code_to_gid[c];
+                        if gid == EMPTY_GROUP_U32 {
+                            gid = self.get_or_insert_view(views[c], buffers);
+                            code_to_gid[c] = gid;
+                            touched.push(c as u16);
+                        }
+                        group_ids.push(gid);
+                    }
+                    for &c in &touched {
+                        code_to_gid[c as usize] = EMPTY_GROUP_U32;
+                    }
+                    self.dict_touched = touched;
+                }
+                self.dict_cache = code_to_gid;
                 self.aggs.update_batch(batch, group_ids);
                 return;
             }
@@ -1248,12 +1518,9 @@ impl StringAggTable {
         }
 
         if sel.is_none()
-            && col.is_fast_all_valid()
             && let ColumnData::StringView { views, buffers } = &col.data
         {
-            for &sv in &views[..n] {
-                group_ids.push(self.get_or_insert_view(sv, buffers));
-            }
+            self.probe_string_views_mlp(col, &views[..n], buffers, None, group_ids);
             self.aggs.update_batch(batch, group_ids);
             return;
         }
@@ -1289,6 +1556,20 @@ impl StringAggTable {
             unreachable!("partial batch column 0 must be FlatU64 hashes");
         };
         let key_col = &batch.columns[1];
+        if sel.is_none()
+            && let ColumnData::StringView { views, buffers } = &key_col.data
+        {
+            self.probe_string_views_mlp(
+                key_col,
+                &views[..n],
+                buffers.as_slice(),
+                Some(&hashes[..n]),
+                group_ids,
+            );
+            self.aggs
+                .merge_partial_columns(&batch.columns[2..], None, group_ids);
+            return;
+        }
         for i in 0..n {
             let phys = sel.map_or(i, |s| s[i] as usize);
             let h = hashes[phys];
@@ -1443,5 +1724,111 @@ impl LocalTable {
 
     pub(super) fn into_batches(self, out_schema: &[LogicalType]) -> Vec<OwnedBatch> {
         delegate_local!(self, |t| t.into_batches(out_schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::columnar::DictKeys;
+
+    #[test]
+    fn string_agg_table_mlp_over_4096_slots_and_large_dict_cache() {
+        let input_schema = [LogicalType::Utf8, LogicalType::Int64];
+        let ops = [AggOp::CountStar, AggOp::Sum(1)];
+        let mut t1 = StringAggTable::new(0, LogicalType::Utf8, &ops, &input_schema, 42).unwrap();
+        let mut t2 = StringAggTable::new(0, LogicalType::Utf8, &ops, &input_schema, 42).unwrap();
+        let mut gids = Vec::new();
+
+        // Insert 3,200 distinct keys (exceeds 4,096 slot threshold -> engages 3-stage MLP!)
+        // mixing inline (<= 12 B), short outline (13..=16 B), long outline (> 16 B), and NULL.
+        let mut arena = Vec::new();
+        let mut views = Vec::new();
+        let mut vals = Vec::new();
+        let mut bm = ValidityBitmap::all_valid(6_402);
+        for pass in 0..2usize {
+            for k in 0..3_200usize {
+                let s = match k % 3 {
+                    0 => alloc::format!("k{k:05}"),
+                    1 => alloc::format!("mid_key_{k:06}"),
+                    _ => alloc::format!("long_outline_group_key_{k:06}"),
+                };
+                if let Some(sv) = StringView::try_new_inline(s.as_bytes()) {
+                    views.push(sv);
+                } else {
+                    let off = arena.len() as u32;
+                    arena.extend_from_slice(s.as_bytes());
+                    views.push(StringView::new_outline(s.as_bytes(), 0, off));
+                }
+                vals.push((k + 1 + pass) as i64);
+            }
+            bm.set_null(views.len());
+            views.push(StringView::EMPTY);
+            vals.push(10);
+        }
+        let n = views.len();
+        let batch = VectorBatch::dense(
+            vec![
+                ColumnVector::with_validity(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views,
+                        buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+                    },
+                    Some(bm),
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vals)),
+            ],
+            n,
+            0,
+        );
+        t1.consume_batch(&batch, &mut gids);
+        assert_eq!(t1.num_groups(), 3_201);
+        t2.consume_batch(&batch, &mut gids);
+        let partial = t1.into_partial_batch().unwrap();
+        t2.merge_partial_batch(&partial, &mut gids);
+        assert_eq!(t2.num_groups(), 3_201);
+
+        // Exercise reusable dict_cache with 4,096 dictionary entries (> old 2,048 stack limit).
+        let dict_n = 4_096usize;
+        let mut d_views = Vec::with_capacity(dict_n);
+        for i in 0..dict_n {
+            let s = alloc::format!("d{i:05}");
+            d_views.push(StringView::new_inline(s.as_bytes()));
+        }
+        let dict_vals = Arc::new(ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: d_views,
+                buffers: BufferBackingList::Empty,
+            },
+        ));
+        let dict_schema = [
+            LogicalType::Dict {
+                key_bits: 16,
+                value_type: alloc::boxed::Box::new(LogicalType::Utf8),
+            },
+            LogicalType::Int64,
+        ];
+        let mut td = StringAggTable::new(0, LogicalType::Utf8, &ops, &dict_schema, 99).unwrap();
+        for chunk in 0..2u16 {
+            let keys: Vec<u16> = (0..2048u16).map(|i| chunk * 2048 + i).collect();
+            let db = VectorBatch::dense(
+                vec![
+                    ColumnVector::new(
+                        dict_schema[0].clone(),
+                        ColumnData::Dictionary {
+                            keys: DictKeys::U16(keys),
+                            values: Arc::clone(&dict_vals),
+                        },
+                    ),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1; 2048])),
+                ],
+                2048,
+                0,
+            );
+            td.consume_batch(&db, &mut gids);
+        }
+        assert_eq!(td.num_groups(), dict_n);
     }
 }
