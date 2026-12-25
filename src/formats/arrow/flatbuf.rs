@@ -18,6 +18,14 @@ fn le16(b: &[u8], o: usize) -> u16 {
 fn le32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
+#[inline]
+fn bad(m: &'static str) -> ArrowError {
+    ArrowError::Corrupt(m)
+}
+#[inline]
+fn fits(off: usize, len: usize, max: usize) -> bool {
+    off.checked_add(len).is_some_and(|e| e <= max)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct FbTable<'buf> {
@@ -45,37 +53,31 @@ impl<'buf> FbVerifier<'buf> {
     }
 
     pub(crate) fn root_table(&mut self) -> Result<FbTable<'buf>, ArrowError> {
-        ensure(self.buf.len() >= 8, "truncated FlatBuffer root")?;
+        ensure(self.buf.len() >= 8, "FB root")?;
         self.table_at(le32(self.buf, 0) as usize)
     }
 
     pub(crate) fn table_at(&mut self, pos: usize) -> Result<FbTable<'buf>, ArrowError> {
         self.tables = self.tables.saturating_add(1);
-        ensure(
-            self.tables <= MAX_FB_TABLES && self.depth < MAX_FB_DEPTH,
-            "FB limit",
-        )?;
         let n = self.buf.len();
         ensure(
-            (pos & 3) == 0 && pos.checked_add(4).is_some_and(|e| e <= n),
+            self.tables <= MAX_FB_TABLES
+                && self.depth < MAX_FB_DEPTH
+                && (pos & 3) == 0
+                && fits(pos, 4, n),
             "FB OOB",
         )?;
         let soff = (le32(self.buf, pos) as i32) as isize;
         let vt = (pos as isize)
             .checked_sub(soff)
             .and_then(|v| usize::try_from(v).ok())
-            .ok_or(ArrowError::Corrupt("invalid vtable"))?;
-        ensure(
-            (vt & 1) == 0 && vt.checked_add(4).is_some_and(|e| e <= n),
-            "FB vtable",
-        )?;
+            .filter(|&v| (v & 1) == 0 && fits(v, 4, n))
+            .ok_or(bad("FB vtable"))?;
         let (vlen, olen) = (le16(self.buf, vt) as usize, le16(self.buf, vt + 2) as usize);
-        let ok = vlen >= 4
-            && (vlen & 1) == 0
-            && olen >= 4
-            && vt.checked_add(vlen).is_some_and(|e| e <= n)
-            && pos.checked_add(olen).is_some_and(|e| e <= n);
-        ensure(ok, "invalid FlatBuffer bounds")?;
+        ensure(
+            vlen >= 4 && (vlen & 1) == 0 && olen >= 4 && fits(vt, vlen, n) && fits(pos, olen, n),
+            "FB bounds",
+        )?;
         Ok(FbTable {
             buf: self.buf,
             pos,
@@ -106,12 +108,9 @@ impl<'buf> FbTable<'buf> {
         if foff == 0 {
             return Ok(None);
         }
-        ensure(
-            foff >= 4 && foff.checked_add(sz).is_some_and(|e| e <= self.obj_len),
-            "FB field",
-        )?;
+        ensure(foff >= 4 && fits(foff, sz, self.obj_len), "FB field")?;
         let abs = self.pos + foff;
-        ensure((abs & (align - 1)) == 0, "FlatBuffer field misaligned")?;
+        ensure((abs & (align - 1)) == 0, "FB align")?;
         Ok(Some(abs))
     }
 
@@ -123,31 +122,24 @@ impl<'buf> FbTable<'buf> {
     }
 
     fn uoffset(&self, vt: usize) -> Result<Option<usize>, ArrowError> {
-        let Some(p) = self.field_pos(vt, 4, 4)? else {
-            return Ok(None);
-        };
-        p.checked_add(le32(self.buf, p) as usize)
-            .map(Some)
-            .ok_or(ArrowError::Corrupt("uoffset overflow"))
+        self.field_pos(vt, 4, 4)?
+            .map(|p| p.checked_add(le32(self.buf, p) as usize).ok_or(bad("uoff")))
+            .transpose()
     }
 
     pub(crate) fn get_str(&self, vt: usize) -> Result<Option<&'buf str>, ArrowError> {
         let Some(sp) = self.uoffset(vt)? else {
             return Ok(None);
         };
-        ensure(
-            (sp & 3) == 0 && sp.checked_add(5).is_some_and(|e| e <= self.buf.len()),
-            "FB str",
-        )?;
-        let len = le32(self.buf, sp) as usize;
+        ensure((sp & 3) == 0 && fits(sp, 5, self.buf.len()), "FB str")?;
         let end = sp
             .checked_add(4)
-            .and_then(|s| s.checked_add(len))
+            .and_then(|s| s.checked_add(le32(self.buf, sp) as usize))
             .filter(|&e| e < self.buf.len() && self.buf[e] == 0)
-            .ok_or(ArrowError::Corrupt("invalid FlatBuffer string"))?;
+            .ok_or(bad("FB str"))?;
         core::str::from_utf8(&self.buf[sp + 4..end])
             .map(Some)
-            .map_err(|_| ArrowError::Corrupt("invalid UTF-8"))
+            .map_err(|_| bad("UTF-8"))
     }
 
     pub(crate) fn get_table(
@@ -167,21 +159,14 @@ impl<'buf> FbTable<'buf> {
         let Some(vp) = self.uoffset(vt)? else {
             return Ok(None);
         };
-        ensure(
-            (vp & 3) == 0 && vp.checked_add(4).is_some_and(|e| e <= self.buf.len()),
-            "FB vec",
-        )?;
-        let count = le32(self.buf, vp) as usize;
-        let start = vp + 4;
-        ensure(
-            count == 0 || (start & (align - 1)) == 0,
-            "vector misaligned",
-        )?;
+        ensure((vp & 3) == 0 && fits(vp, 4, self.buf.len()), "FB vec")?;
+        let (count, start) = (le32(self.buf, vp) as usize, vp + 4);
+        ensure(count == 0 || (start & (align - 1)) == 0, "vec align")?;
         let end = count
             .checked_mul(elem)
             .and_then(|n| start.checked_add(n))
             .filter(|&e| e <= self.buf.len())
-            .ok_or(ArrowError::Corrupt("vector OOB"))?;
+            .ok_or(bad("vec OOB"))?;
         Ok(Some((count, &self.buf[start..end])))
     }
 
@@ -198,7 +183,7 @@ impl<'buf> FbTable<'buf> {
         for (i, c) in bytes.chunks_exact(4).enumerate() {
             let p = (base + i * 4)
                 .checked_add(le32(c, 0) as usize)
-                .ok_or(ArrowError::Corrupt("vector table overflow"))?;
+                .ok_or(bad("vec tbl"))?;
             out.push(v.table_at(p)?);
         }
         Ok(out)
@@ -226,16 +211,13 @@ impl FbBuilder {
             table_end: 0,
         }
     }
-
     pub(crate) fn reset(&mut self) {
         (self.head, self.max_align, self.num_slots) = (self.buf.len(), 8, 0);
     }
-
     #[inline]
     pub(crate) fn len(&self) -> u32 {
         (self.buf.len() - self.head) as u32
     }
-
     fn reserve(&mut self, needed: usize) {
         if self.head >= needed {
             return;
@@ -246,7 +228,6 @@ impl FbBuilder {
         next[cap - used..].copy_from_slice(&self.buf[self.head..]);
         (self.buf, self.head) = (next, cap - used);
     }
-
     #[inline]
     pub(crate) fn align(&mut self, size: usize, extra: usize) {
         self.max_align = self.max_align.max(size);
@@ -257,20 +238,17 @@ impl FbBuilder {
             self.buf[self.head..self.head + pad].fill(0);
         }
     }
-
     #[inline]
     pub(crate) fn push(&mut self, src: &[u8]) {
         self.reserve(src.len());
         self.head -= src.len();
         self.buf[self.head..self.head + src.len()].copy_from_slice(src);
     }
-
     #[inline]
     pub(crate) fn push_uoffset(&mut self, target: u32) {
         self.align(4, 0);
         self.push(&((self.len() + 4) - target).to_le_bytes());
     }
-
     pub(crate) fn create_string(&mut self, s: &str) -> u32 {
         let b = s.as_bytes();
         self.align(4, b.len() + 1);
@@ -279,7 +257,6 @@ impl FbBuilder {
         self.push(&(b.len() as u32).to_le_bytes());
         self.len()
     }
-
     pub(crate) fn create_uoffset_vector(&mut self, targets: &[u32]) -> u32 {
         self.align(4, targets.len() * 4);
         for &t in targets.iter().rev() {
@@ -288,31 +265,45 @@ impl FbBuilder {
         self.push(&(targets.len() as u32).to_le_bytes());
         self.len()
     }
-
     pub(crate) fn create_struct_vector(&mut self, raw: &[u8], count: u32, align: usize) -> u32 {
         self.align(align.max(4), raw.len());
         self.push(raw);
         self.push(&count.to_le_bytes());
         self.len()
     }
-
     pub(crate) fn start_table(&mut self, num_slots: usize) {
         self.num_slots = num_slots;
         self.slots[..num_slots].fill(0);
         self.table_end = self.len();
     }
-
     #[inline]
     pub(crate) fn slot(&mut self, s: usize, align: usize, b: &[u8]) {
         self.align(align, 0);
         self.push(b);
         self.slots[s] = self.len();
     }
-
+    #[inline]
+    pub(crate) fn slot_bool(&mut self, s: usize, v: bool) {
+        if v {
+            self.slot(s, 1, &[1]);
+        }
+    }
+    #[inline]
+    pub(crate) fn slot_nz_i64(&mut self, s: usize, v: i64) {
+        if v != 0 {
+            self.slot(s, 8, &v.to_le_bytes());
+        }
+    }
     #[inline]
     pub(crate) fn add_uoffset(&mut self, s: usize, target: u32) {
         self.push_uoffset(target);
         self.slots[s] = self.len();
+    }
+    #[inline]
+    pub(crate) fn opt_uoffset(&mut self, s: usize, target: Option<u32>) {
+        if let Some(t) = target {
+            self.add_uoffset(s, t);
+        }
     }
 
     pub(crate) fn end_table(&mut self) -> u32 {

@@ -66,6 +66,14 @@ macro_rules! define_tags {
             pub(crate) const fn as_bytes(self) -> &'static [u8] {
                 match self { Self::Other => b"", $(Self::$variant => $name,)* }
             }
+
+            #[inline(always)]
+            pub(crate) const fn hash16(self) -> u16 {
+                match self {
+                    Self::Other => 0,
+                    $(Self::$variant => crate::model::hash_name16($name),)*
+                }
+            }
         }
     };
 }
@@ -130,7 +138,7 @@ macro_rules! flag_preds {
 
 impl TagAtom {
     /// Returns the static metadata bitmask for this HTML tag atom.
-    #[inline]
+    #[inline(always)]
     pub(crate) const fn flags(self) -> u32 {
         use TagAtom::*;
         use meta::*;

@@ -2697,3 +2697,537 @@ fn scientific_notation_literals_preserved_in_ods_openformula_and_shared_formula_
     assert_eq!(s.value_at(1, 1), &CellValue::Float(600.000_025));
     assert_eq!(s.value_at(0, 2), &CellValue::Float(40_000.002_525));
 }
+
+fn assert_col_eq(
+    a: &stury::model::columnar::ColumnVector<'_>,
+    b: &stury::model::columnar::ColumnVector<'_>,
+    len: usize,
+) {
+    assert_eq!(a.logical_type, b.logical_type);
+    for row in 0..len {
+        assert_eq!(
+            a.is_valid(row),
+            b.is_valid(row),
+            "validity mismatch at {row}"
+        );
+    }
+    match (&a.data, &b.data) {
+        (ColumnData::FlatI64(va), ColumnData::FlatI64(vb)) => assert_eq!(va, vb),
+        (ColumnData::FlatF64(va), ColumnData::FlatF64(vb)) => {
+            assert_eq!(va.len(), vb.len());
+            for (x, y) in va.iter().zip(vb.iter()) {
+                assert_eq!(x.to_bits(), y.to_bits());
+            }
+        }
+        (
+            ColumnData::StringView {
+                views: va,
+                buffers: ba,
+            },
+            ColumnData::StringView {
+                views: vb,
+                buffers: bb,
+            },
+        ) => {
+            assert_eq!(va.len(), vb.len());
+            for i in 0..va.len() {
+                if a.is_valid(i) {
+                    assert_eq!(va[i].as_bytes(ba.as_slice()), vb[i].as_bytes(bb.as_slice()));
+                }
+            }
+        }
+        (da, db) => assert_eq!(format!("{da:?}"), format!("{db:?}")),
+    }
+}
+
+#[test]
+fn xlsx_streaming_batches_multi_batch_inline_outline_and_headerless_parity() {
+    let sst = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="10" uniqueCount="10">
+  <si><t>id</t></si>
+  <si><t>region</t></si>
+  <si><t>amount</t></si>
+  <si><t>description</t></si>
+  <si><t>north</t></si>
+  <si><t>south</t></si>
+  <si><t>east</t></si>
+  <si><t>west</t></si>
+  <si><t>long-outline-description-alpha-0123456789</t></si>
+  <si><t>long-outline-description-beta-9876543210</t></si>
+</sst>"#;
+
+    let build_dense = |with_header: bool, n_rows: usize| -> Vec<u8> {
+        let mut xml = String::from(
+            r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+        );
+        let mut r = 1usize;
+        if with_header {
+            xml.push_str(r#"<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="s"><v>2</v></c><c r="D1" t="s"><v>3</v></c></row>"#);
+            r += 1;
+        }
+        for i in 0..n_rows {
+            let reg = 4 + (i % 4);
+            let desc = 8 + (i % 2);
+            let amt = (i as f64) * 0.25 + 1.5;
+            xml.push_str(&format!(
+                r#"<row r="{r}"><c r="A{r}"><v>{i}</v></c><c r="B{r}" t="s"><v>{reg}</v></c><c r="C{r}"><v>{amt}</v></c><c r="D{r}" t="s"><v>{desc}</v></c></row>"#
+            ));
+            r += 1;
+        }
+        xml.push_str("</sheetData></worksheet>");
+        minimal_xlsx_with_parts(xml.as_bytes(), Some(sst))
+    };
+
+    for has_header in [true, false] {
+        let xlsx = build_dense(has_header, 2500);
+        let reader = SheetReader::open(&xlsx).unwrap();
+        let opts = SheetReadOptions {
+            has_header,
+            ..Default::default()
+        };
+        let (stream_schema, stream_batches) = reader.read_batches(&opts).unwrap();
+        let ref_sheet = reader.read_sheet(&opts).unwrap();
+        let (ref_schema, ref_batches) =
+            stury::formats::sheet::sheet_to_batches(&ref_sheet, has_header, &opts.limits).unwrap();
+
+        assert_eq!(stream_schema, ref_schema);
+        assert_eq!(stream_batches.len(), 2);
+        assert_eq!(stream_batches.len(), ref_batches.len());
+        assert_eq!(stream_batches[0].len(), 2048);
+        assert_eq!(stream_batches[1].len(), 452);
+
+        for (sb, rb) in stream_batches.iter().zip(ref_batches.iter()) {
+            assert_eq!(sb.len(), rb.len());
+            assert_eq!(sb.columns.len(), rb.columns.len());
+            for (sc, rc) in sb.columns.iter().zip(rb.columns.iter()) {
+                assert_col_eq(sc, rc, sb.len());
+            }
+        }
+    }
+}
+
+#[test]
+fn xlsx_streaming_fallback_edges_and_xml_validation_parity() {
+    let sst = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="4" uniqueCount="4">
+  <si><t>k</t></si>
+  <si><t>v</t></si>
+  <si><t>alpha</t></si>
+  <si><t>beta</t></si>
+</sst>"#;
+
+    let cases: &[&[u8]] = &[
+        // Sparse / missing cell -> falls back to ValidityBitmap null
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>42</v></c></row></sheetData></worksheet>"#,
+        // Int -> Float widening
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>10</v></c></row><row r="3"><c r="A3" t="s"><v>3</v></c><c r="B3"><v>12.5</v></c></row></sheetData></worksheet>"#,
+        // Non-finite numeric cell -> #NUM! fallback
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>NaN</v></c></row></sheetData></worksheet>"#,
+        // Valid trailing OOXML element after </sheetData>
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>7</v></c></row></sheetData><pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>"#,
+    ];
+
+    for ws in cases {
+        let xlsx = minimal_xlsx_with_parts(ws, Some(sst));
+        let reader = SheetReader::open(&xlsx).unwrap();
+        let opts = SheetReadOptions::default();
+        let (s_schema, s_batches) = reader.read_batches(&opts).unwrap();
+        let ref_sheet = reader.read_sheet(&opts).unwrap();
+        let (r_schema, r_batches) =
+            stury::formats::sheet::sheet_to_batches(&ref_sheet, true, &opts.limits).unwrap();
+        assert_eq!(s_schema, r_schema);
+        assert_eq!(s_batches.len(), r_batches.len());
+        for (sb, rb) in s_batches.iter().zip(r_batches.iter()) {
+            for (sc, rc) in sb.columns.iter().zip(rb.columns.iter()) {
+                assert_col_eq(sc, rc, sb.len());
+            }
+        }
+    }
+
+    // Malformed XML in preamble, trailer, and invalid UTF-8 must be rejected.
+    let bad_cases: &[&[u8]] = &[
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet><mismatched></other><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData></worksheet>"#,
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><dangling></worksheet>"#,
+        b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet><sheetData><row r=\"1\"><c r=\"A1\"><v>1\xFF</v></c></row></sheetData></worksheet>",
+    ];
+    for bad in bad_cases {
+        let xlsx = minimal_xlsx_with_parts(bad, None);
+        let reader = SheetReader::open(&xlsx).unwrap();
+        assert!(matches!(
+            reader.read_batches(&SheetReadOptions::default()),
+            Err(SheetError::InvalidXml(_))
+        ));
+    }
+}
+
+#[test]
+fn xlsx_streaming_security_limits_and_crc_enforced() {
+    // 1. Far-corner dense-cell DoS budget.
+    let far_xlsx = minimal_xlsx_with_parts(
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="50000"><c r="Z50000"><v>2</v></c></row></sheetData></worksheet>"#,
+        None,
+    );
+    let tight = SheetLimits {
+        max_dense_cells: 10_000,
+        ..Default::default()
+    };
+    let reader = SheetReader::open_with_limits(&far_xlsx, tight).unwrap();
+    assert!(matches!(
+        reader.read_batches(&SheetReadOptions {
+            limits: tight,
+            ..Default::default()
+        }),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // 2. SST amplification bomb enforces max_uncompressed_bytes in streaming mode.
+    let big_str = "A".repeat(4096);
+    let sst = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>h</t></si><si><t>{big_str}</t></si></sst>"#
+    );
+    let mut ws = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row>"#,
+    );
+    for r in 2..=60 {
+        ws.push_str(&format!(
+            r#"<row r="{r}"><c r="A{r}" t="s"><v>1</v></c></row>"#
+        ));
+    }
+    ws.push_str("</sheetData></worksheet>");
+    let bomb_xlsx = minimal_xlsx_with_parts(ws.as_bytes(), Some(sst.as_bytes()));
+    let mem_lim = SheetLimits {
+        max_uncompressed_bytes: 64 * 1024,
+        ..Default::default()
+    };
+    let reader = SheetReader::open_with_limits(&bomb_xlsx, mem_lim).unwrap();
+    assert!(matches!(
+        reader.read_batches(&SheetReadOptions {
+            limits: mem_lim,
+            ..Default::default()
+        }),
+        Err(SheetError::LimitExceeded(_))
+    ));
+
+    // 3. Corrupted ZIP CRC-32 on worksheet entry is rejected during streaming inflate.
+    let mut good_xlsx = minimal_xlsx_with_parts(
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="A2"><v>2</v></c></row></sheetData></worksheet>"#,
+        None,
+    );
+    let arc = ZipArchive::open(&good_xlsx, &SheetLimits::default()).unwrap();
+    let ws_entry = arc.find_entry("xl/worksheets/sheet1.xml").unwrap();
+    let crc_bytes = ws_entry.crc32.to_le_bytes();
+    // Flip a byte inside the CDFH CRC-32 field for xl/worksheets/sheet1.xml.
+    let needle = b"xl/worksheets/sheet1.xml";
+    let cd_name_pos = good_xlsx
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .unwrap();
+    let cd_crc_pos = cd_name_pos - 30;
+    assert_eq!(&good_xlsx[cd_crc_pos..cd_crc_pos + 4], &crc_bytes);
+    good_xlsx[cd_crc_pos] ^= 0xFF;
+
+    let reader = SheetReader::open(&good_xlsx).unwrap();
+    assert!(matches!(
+        reader.read_batches(&SheetReadOptions::default()),
+        Err(SheetError::InvalidZip(_))
+    ));
+}
+
+fn minimal_xlsx_with_styles(
+    sheet_xml: &[u8],
+    sst_xml: Option<&[u8]>,
+    styles_xml: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut zw = ZipWriter::new();
+    zw.add_deflated(
+        "xl/workbook.xml",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#,
+    )
+    .unwrap();
+    zw.add_deflated(
+        "xl/_rels/workbook.xml.rels",
+        br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+    )
+    .unwrap();
+    if let Some(styles) = styles_xml {
+        zw.add_deflated("xl/styles.xml", styles).unwrap();
+    }
+    if let Some(sst) = sst_xml {
+        zw.add_deflated("xl/sharedStrings.xml", sst).unwrap();
+    }
+    zw.add_deflated("xl/worksheets/sheet1.xml", sheet_xml)
+        .unwrap();
+    zw.finish().unwrap()
+}
+
+fn assert_batches_match_ref(xlsx: &[u8], opts: &SheetReadOptions) {
+    let r1 = SheetReader::open_with_limits(xlsx, opts.limits).unwrap();
+    let (s_schema, s_batches) = r1.read_batches(opts).unwrap();
+    let r2 = SheetReader::open_with_limits(xlsx, opts.limits).unwrap();
+    let ref_sheet = r2.read_sheet(opts).unwrap();
+    let (r_schema, r_batches) =
+        stury::formats::sheet::sheet_to_batches(&ref_sheet, opts.has_header, &opts.limits).unwrap();
+    assert_eq!(s_schema, r_schema);
+    assert_eq!(s_batches.len(), r_batches.len());
+    for (sb, rb) in s_batches.iter().zip(r_batches.iter()) {
+        assert_eq!(sb.len(), rb.len());
+        for (sc, rc) in sb.columns.iter().zip(rb.columns.iter()) {
+            assert_col_eq(sc, rc, sb.len());
+        }
+    }
+}
+
+#[test]
+fn xlsx_streaming_style_spacing_prefixed_attrs_and_malformed_xml_parity() {
+    let date_styles = br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14" applyNumberFormat="1"/></cellXfs>
+</styleSheet>"#;
+    let sst = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1">
+  <si><t>col</t></si>
+</sst>"#;
+
+    // P0 #1: spaced/signed style indices (`s=" 1 "`, `s="+1"`) must not swallow Date32 style.
+    for ws in [
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" s=" 1 "><v>45000</v></c></row></sheetData></worksheet>"#.as_slice(),
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" s="+1"><v>45000</v></c></row></sheetData></worksheet>"#.as_slice(),
+    ] {
+        let xlsx = minimal_xlsx_with_styles(ws, Some(sst), Some(date_styles));
+        let opts = SheetReadOptions::default();
+        assert_batches_match_ref(&xlsx, &opts);
+        let (sch, _) = SheetReader::open(&xlsx).unwrap().read_batches(&opts).unwrap();
+        assert_eq!(sch.columns[0].logical_type, LogicalType::Date32);
+    }
+
+    // P0 #2: namespace-prefixed attributes (`x:t`, `x:s`) must fall back instead of being ignored.
+    let prefixed_bool = minimal_xlsx_with_styles(
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:x"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" x:t="b"><v>1</v></c></row></sheetData></worksheet>"#,
+        Some(sst),
+        None,
+    );
+    assert_batches_match_ref(&prefixed_bool, &SheetReadOptions::default());
+    let (sch_b, _) = SheetReader::open(&prefixed_bool)
+        .unwrap()
+        .read_batches(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(sch_b.columns[0].logical_type, LogicalType::Bool);
+
+    let prefixed_style = minimal_xlsx_with_styles(
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:x="urn:x"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row><row r="2"><c r="A2" x:s="1"><v>45000</v></c></row></sheetData></worksheet>"#,
+        Some(sst),
+        Some(date_styles),
+    );
+    assert_batches_match_ref(&prefixed_style, &SheetReadOptions::default());
+    let (sch_s, _) = SheetReader::open(&prefixed_style)
+        .unwrap()
+        .read_batches(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(sch_s.columns[0].logical_type, LogicalType::Date32);
+
+    // P0 #3: illegal characters (`<`, `"`, `'`, `\x0C`) in open tags must be rejected as InvalidXml.
+    let malformed: &[&[u8]] = &[
+        b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" a<b=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
+        b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" a\"b=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
+        b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" a'b=\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
+        b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\"\x0C><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
+        b"<?xml version=\"1.0\"?><worksheet><sheetData><row r=\"1\" foo=\x0C\"1\"><c r=\"A1\"><v>1</v></c></row></sheetData></worksheet>",
+    ];
+    for bad in malformed {
+        let xlsx = minimal_xlsx_with_parts(bad, None);
+        let r = SheetReader::open(&xlsx).unwrap();
+        assert!(
+            matches!(
+                r.read_batches(&SheetReadOptions::default()),
+                Err(SheetError::InvalidXml(_))
+            ),
+            "expected InvalidXml for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn xlsx_streaming_empty_trailing_coords_neg_zero_and_second_sheetdata_parity() {
+    // P0 #4: empty far-corner trailing row / empty cell must not trigger false LimitExceeded.
+    let tight = SheetLimits {
+        max_dense_cells: 100,
+        ..Default::default()
+    };
+    let opts_tight = SheetReadOptions {
+        has_header: false,
+        limits: tight,
+        ..Default::default()
+    };
+    for ws in [
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="50000"></row></sheetData></worksheet>"#.as_slice(),
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1</v></c></row><row r="2"><c r="Z50000" s="1"></c></row></sheetData></worksheet>"#.as_slice(),
+    ] {
+        let xlsx = minimal_xlsx_with_parts(ws, None);
+        assert_batches_match_ref(&xlsx, &opts_tight);
+    }
+
+    // P1 #6: `-0` integer in Float64 column canonicalizes to `+0.0`, while `-0.0` / `-0e0` stay `-0.0`.
+    let neg_zero = minimal_xlsx_with_parts(
+        br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1"><v>1.5</v></c></row><row r="2"><c r="A2"><v>-0</v></c></row><row r="3"><c r="A3"><v>-0.0</v></c></row><row r="4"><c r="A4"><v>-0e0</v></c></row></sheetData></worksheet>"#,
+        None,
+    );
+    let opts_nohdr = SheetReadOptions {
+        has_header: false,
+        ..Default::default()
+    };
+    assert_batches_match_ref(&neg_zero, &opts_nohdr);
+    let (_, batches) = SheetReader::open(&neg_zero)
+        .unwrap()
+        .read_batches(&opts_nohdr)
+        .unwrap();
+    match &batches[0].columns[0].data {
+        ColumnData::FlatF64(v) => {
+            assert_eq!(v[1].to_bits(), 0.0f64.to_bits());
+            assert_eq!(v[2].to_bits(), (-0.0f64).to_bits());
+            assert_eq!(v[3].to_bits(), (-0.0f64).to_bits());
+        }
+        other => panic!("expected FlatF64, got {other:?}"),
+    }
+
+    // P1 #7: second `<sheetData>` after a > 64 KiB first `<sheetData>` must not be dropped.
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=1500u32 {
+        xml.push_str(&format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#));
+    }
+    xml.push_str(
+        r#"</sheetData><sheetData><row r="1501"><c r="A1501"><v>99999</v></c></row></sheetData></worksheet>"#,
+    );
+    assert!(xml.len() > 65_536);
+    let multi_sd = minimal_xlsx_with_parts(xml.as_bytes(), None);
+    assert_batches_match_ref(&multi_sd, &opts_nohdr);
+    let (_, sd_batches) = SheetReader::open(&multi_sd)
+        .unwrap()
+        .read_batches(&opts_nohdr)
+        .unwrap();
+    let total_rows: usize = sd_batches.iter().map(VectorBatch::len).sum();
+    assert_eq!(total_rows, 1501);
+}
+
+#[test]
+fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check() {
+    // P1 #5a: row-1 fallback on a ~2 MiB sheet + ~1 MiB SST fits inside a 3.5 MiB budget
+    // (proves styles/SST are NOT double-inflated and streaming aborts immediately at row 1).
+    let mut sst = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>h</t></si>"#,
+    );
+    let pad = "S".repeat(1000);
+    for _ in 0..1000 {
+        sst.push_str(&format!("<si><t>{pad}</t></si>"));
+    }
+    sst.push_str("</sst>");
+
+    let mut ws_early = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    // Row 1 uses boolean type to trigger immediate row-1 fallback!
+    ws_early.push_str(r#"<row r="1"><c r="A1" t="b"><v>1</v></c></row>"#);
+    for r in 2..=40_000u32 {
+        ws_early.push_str(&format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#));
+    }
+    ws_early.push_str("</sheetData></worksheet>");
+    assert!(ws_early.len() > 1_500_000);
+
+    let early_xlsx = minimal_xlsx_with_parts(ws_early.as_bytes(), Some(sst.as_bytes()));
+    let lim_early = SheetLimits {
+        max_uncompressed_bytes: 3_600_000,
+        ..Default::default()
+    };
+    let r_early = SheetReader::open_with_limits(&early_xlsx, lim_early).unwrap();
+    let (_, b_early) = r_early
+        .read_batches(&SheetReadOptions {
+            has_header: false,
+            limits: lim_early,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(b_early.iter().map(VectorBatch::len).sum::<usize>(), 40_000);
+
+    // P1 #5b: late fallback after inflating ~2 MiB MUST NOT bypass a 3 MiB decompression budget!
+    let mut ws_late = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>"#,
+    );
+    for r in 1..=39_999u32 {
+        ws_late.push_str(&format!(r#"<row r="{r}"><c r="A{r}"><v>{r}</v></c></row>"#));
+    }
+    // Last row triggers fallback after ~1.8 MiB has already been inflated.
+    ws_late.push_str(
+        r#"<row r="40000"><c r="A40000" t="b"><v>1</v></c></row></sheetData></worksheet>"#,
+    );
+    let late_xlsx = minimal_xlsx_with_parts(ws_late.as_bytes(), None);
+    let lim_late = SheetLimits {
+        max_uncompressed_bytes: 2_600_000,
+        ..Default::default()
+    };
+    let r_late = SheetReader::open_with_limits(&late_xlsx, lim_late).unwrap();
+    let err_late = r_late
+        .read_batches(&SheetReadOptions {
+            has_header: false,
+            limits: lim_late,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err_late, SheetError::LimitExceeded(_)),
+        "late fallback must not bypass max_uncompressed_bytes, got {err_late:?}"
+    );
+
+    // P1 #5c: > 4 MiB preamble (exceeding streaming carry cap) falls back cleanly and parses.
+    let big_comment = "C".repeat(4 * 1024 * 1024 + 1024);
+    let carry_ws = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><!--{big_comment}--><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>"#
+    );
+    let carry_xlsx = minimal_xlsx_with_parts(carry_ws.as_bytes(), None);
+    let opts_nohdr = SheetReadOptions {
+        has_header: false,
+        ..Default::default()
+    };
+    assert_batches_match_ref(&carry_xlsx, &opts_nohdr);
+
+    // P1 #8b: forged STORED entry with raw.len() != uncomp_size rejects upfront without charging budget.
+    let mut zw = ZipWriter::new();
+    let forged_payload = vec![b'X'; 32 * 1024];
+    let ok_payload = vec![b'Y'; 8 * 1024];
+    zw.add_stored("forged.bin", &forged_payload).unwrap();
+    zw.add_stored("ok.bin", &ok_payload).unwrap();
+    let mut zbytes = zw.finish().unwrap();
+    // Mutate CDFH uncomp_size of `forged.bin` from 32 KiB to 4 bytes while comp_size stays 32 KiB.
+    let name_pos = zbytes
+        .windows(10)
+        .rposition(|w| w == b"forged.bin")
+        .unwrap();
+    let uncomp_pos = name_pos - 22;
+    assert_eq!(
+        u32::from_le_bytes(zbytes[uncomp_pos..uncomp_pos + 4].try_into().unwrap()),
+        32 * 1024
+    );
+    zbytes[uncomp_pos..uncomp_pos + 4].copy_from_slice(&4u32.to_le_bytes());
+
+    let arc = ZipArchive::open(
+        &zbytes,
+        &SheetLimits {
+            max_uncompressed_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let err_store = arc.read_entry(&arc.entries()[0]).unwrap_err();
+    assert!(
+        matches!(err_store, SheetError::InvalidZip(_)),
+        "expected InvalidZip for forged STORED size, got {err_store:?}"
+    );
+    // Budget must NOT have been charged by the rejected forged STORED entry, so 8 KiB `ok.bin` succeeds!
+    assert_eq!(arc.read_entry(&arc.entries()[1]).unwrap(), ok_payload);
+}

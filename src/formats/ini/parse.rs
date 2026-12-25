@@ -10,8 +10,7 @@ use crate::model::cst::helpers::eol_len;
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
-    ChildId, CstBuilder, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece as Tp,
-    token_flags as TF,
+    ChildId, CstBuilder, CstTree, NodeId, TokenId, TriviaKind as TrK, token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactSpan, FactStyle, TreeFacts};
@@ -31,10 +30,11 @@ ini_p_helpers!(
     pub(crate) fn is_hws(b: u8) -> bool = matches!(b, b' ' | b'\t');
     fn hex_n(b: &[u8], n: usize) -> Option<u32> = b.get(..n)?.iter().try_fold(0u32, |v, &c| Some((v << 4) | u32::from(match c { b'0'..=b'9' => c - b'0', b'a'..=b'f' => c - b'a' + 10, b'A'..=b'F' => c - b'A' + 10, _ => return None })));
     fn trim_hws(b: &[u8], lo: usize, hi: usize) -> usize = hi - b[lo..hi].iter().rev().take_while(|&&c| is_hws(c)).count();
-    fn push_hws(b: &[u8], i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> = { let mut i = i; while i < b.len() && is_hws(b[i]) { let (s, k) = (i, if b[i] == b'\t' { TrK::Tab } else { TrK::Space }); while i < b.len() && b[i] == b[s] { i += 1; } Tp::push_split(out, k, false, s, i - s)?; } Ok(i) };
-    fn push_eol(b: &[u8], i: usize, out: &mut Vec<Tp>) -> Result<usize, EE> = { if i < b.len() && matches!(b[i], b'\n' | b'\r') { let l = eol_len(b, i); out.push(Tp::new(TrK::Newline, false, i, l)?); return Ok(i + l); } Ok(i) };
-    fn scan_tail(b: &[u8], i: usize, trail: &mut Vec<Tp>) -> Result<usize, EE> = { let i = push_hws(b, i, trail)?; if i < b.len() && matches!(b[i], b';' | b'#') { let ce = b[i..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(b.len(), |d| i + d); Tp::push_split(trail, TrK::LineComment, false, i, ce - i)?; push_eol(b, ce, trail) } else if i < b.len() && !matches!(b[i], b'\n' | b'\r') { Err(EE::SyntaxError) } else { push_eol(b, i, trail) } };
-    fn push_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, l: &[Tp], r: &[Tp]) -> Result<(), EE> = { b.push_token(k, fl, SpanRef::source(lo, hi - lo)?, l, r)?; Ok(()) };
+    fn push_hws(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { let s = b.source_bytes(); let Some(&ch) = s.get(i) else { return Ok(i) }; if !is_hws(ch) { return Ok(i); } let lo = i; i += 1 + s[i + 1..].iter().take_while(|&&c| c == ch).count(); b.push_src_trivia(if ch == b'\t' { TrK::Tab } else { TrK::Space }, lo, i - lo)?; } };
+    fn push_eol(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let s = b.source_bytes(); if i < s.len() && matches!(s[i], b'\n' | b'\r') { let l = eol_len(s, i); b.push_src_trivia(TrK::Newline, i, l)?; return Ok(i + l); } Ok(i) };
+    fn scan_tail(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let i = push_hws(b, i)?; let s = b.source_bytes(); if i < s.len() && matches!(s[i], b';' | b'#') { let ce = s[i..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(s.len(), |d| i + d); b.push_src_trivia(TrK::LineComment, i, ce - i)?; push_eol(b, ce) } else if i < s.len() && !matches!(s[i], b'\n' | b'\r') { Err(EE::SyntaxError) } else { push_eol(b, i) } };
+    fn push_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, tr: (u32, u32, u32)) -> Result<(), EE> = { b.push_token_marked(k, fl, SpanRef::source(lo, hi - lo)?, tr.0, tr.1, tr.2)?; Ok(()) };
+    fn push_leaf(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, t0: u32) -> Result<(), EE> = { let t1 = b.mark_trivia(); b.push_leaf_node_marked(SK::SCALAR, 0, k, fl, SpanRef::source(lo, hi - lo)?, (t0, t0, t1))?; Ok(()) };
     fn scan_name(b: &[u8], lo: usize, stop: fn(u8) -> bool) -> Result<(usize, usize), EE> = { let mut p = lo; while p < b.len() && !stop(b[p]) { if (b[p] < 0x20 && b[p] != b'\t') || b[p] == 0x7F { return Err(EE::SyntaxError); } p += 1; } let hi = trim_hws(b, lo, p); (p < b.len() && hi > lo).then_some((hi, p)).ok_or(EE::SyntaxError) };
     pub(crate) fn section_name_token(t: &CstTree, s: NodeId) -> Option<TokenId> = t.children_of(s).get(1)?.as_token();
     pub(crate) fn member_key_token(t: &CstTree, m: NodeId) -> Option<TokenId> = t.children_of(m).first()?.as_token();
@@ -182,27 +182,27 @@ pub fn parse_ini_cst(src: SourceBuf) -> Result<CstTree, EE> {
 
 /// Parses `src` into a lossless INI [`CstTree`] under `opts`.
 pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<CstTree, EE> {
-    let raw = src.as_bytes().to_vec();
-    let (b, n) = (raw.as_slice(), raw.len());
+    let n = src.len();
     let mut builder = CstBuilder::new(FormatId::Ini, src);
     builder.start_node(SK::ROOT, 0, 0)?;
     builder.start_node(SK::OBJECT, 0, 0)?;
-    let (mut pos, mut lead, mut in_sec, mut count) = (0usize, Vec::new(), false, 0usize);
-    if b.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        lead.push(Tp::new(TrK::Other, false, 0, 3)?);
+    let (mut pos, mut in_sec, mut count, mut l0) = (0usize, false, 0usize, 0u32);
+    if builder.source_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
+        builder.push_src_trivia(TrK::Other, 0, 3)?;
         pos = 3;
     }
-    loop {
+    let (l0, l1) = loop {
         while pos < n {
-            pos = push_hws(b, pos, &mut lead)?;
-            if pos < n && matches!(b[pos], b'\n' | b'\r' | b';' | b'#') {
-                pos = scan_tail(b, pos, &mut lead)?;
+            pos = push_hws(&mut builder, pos)?;
+            if pos < n && matches!(builder.source_bytes()[pos], b'\n' | b'\r' | b';' | b'#') {
+                pos = scan_tail(&mut builder, pos)?;
             } else {
                 break;
             }
         }
+        let l1 = builder.mark_trivia();
         if pos >= n {
-            break;
+            break (l0, l1);
         }
         if opts.max_nodes != 0 {
             count += 1;
@@ -210,92 +210,96 @@ pub fn parse_ini_cst_with_options(src: SourceBuf, opts: IniOptions) -> Result<Cs
                 return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
             }
         }
-        if b[pos] == b'[' {
+        let ch = builder.source_bytes()[pos];
+        if ch == b'[' {
             if in_sec {
                 builder.finish_node()?;
             }
             builder.start_node(SK::MAPPING, 0, 0)?;
             in_sec = true;
-            let (mut o_tr, mut n_tr, mut c_tr) = (Vec::new(), Vec::new(), Vec::new());
-            let name_lo = push_hws(b, pos + 1, &mut o_tr)?;
-            push_tok(&mut builder, TK::PUNCT, 0, pos, pos + 1, &lead, &o_tr)?;
-            lead.clear();
-            let (name_hi, p) = scan_name(b, name_lo, |c| c == b']')?;
-            push_hws(b, name_hi, &mut n_tr)?;
-            push_tok(&mut builder, TK::SCALAR, 0, name_lo, name_hi, &[], &n_tr)?;
-            pos = scan_tail(b, p + 1, &mut c_tr)?;
-            push_tok(&mut builder, TK::PUNCT, 0, p, p + 1, &[], &c_tr)?;
+            let name_lo = push_hws(&mut builder, pos + 1)?;
+            let o1 = builder.mark_trivia();
+            push_tok(&mut builder, TK::PUNCT, 0, pos, pos + 1, (l0, l1, o1))?;
+            let (name_hi, p) = scan_name(builder.source_bytes(), name_lo, |c| c == b']')?;
+            push_hws(&mut builder, name_hi)?;
+            let n1 = builder.mark_trivia();
+            push_tok(&mut builder, TK::SCALAR, 0, name_lo, name_hi, (o1, o1, n1))?;
+            pos = scan_tail(&mut builder, p + 1)?;
+            l0 = builder.mark_trivia();
+            push_tok(&mut builder, TK::PUNCT, 0, p, p + 1, (n1, n1, l0))?;
             continue;
         }
-        if b[pos] < 0x20 || b[pos] == 0x7F {
+        if ch < 0x20 || ch == 0x7F {
             return Err(EE::SyntaxError);
         }
-        let (key_hi, p) = scan_name(b, pos, |c| matches!(c, b'=' | b':'))?;
-        let (mut k_tr, mut s_tr, mut v_tr) = (Vec::new(), Vec::new(), Vec::new());
-        push_hws(b, key_hi, &mut k_tr)?;
-        let val_lo = push_hws(b, p + 1, &mut s_tr)?;
+        let (key_hi, p) = scan_name(builder.source_bytes(), pos, |c| matches!(c, b'=' | b':'))?;
+        push_hws(&mut builder, key_hi)?;
+        let k1 = builder.mark_trivia();
+        let val_lo = push_hws(&mut builder, p + 1)?;
+        let s1 = builder.mark_trivia();
         builder.start_node(SK::MEMBER, 0, 0)?;
-        push_tok(&mut builder, TK::SCALAR, 0, pos, key_hi, &lead, &k_tr)?;
-        lead.clear();
-        push_tok(&mut builder, TK::PUNCT, 0, p, p + 1, &[], &s_tr)?;
-        builder.start_node(SK::SCALAR, 0, 0)?;
-        if val_lo < n && matches!(b[val_lo], b'"' | b'\'') {
-            let (q, mut vp) = (b[val_lo], val_lo + 1);
-            while vp < n && b[vp] != q {
-                if q == b'"' && b[vp] == b'\\' {
-                    vp += decode_esc(b, vp)?.1;
-                } else if (b[vp] < 0x20 && b[vp] != b'\t') || b[vp] == 0x7F {
-                    return Err(EE::SyntaxError);
-                } else {
-                    vp += 1;
+        push_tok(&mut builder, TK::SCALAR, 0, pos, key_hi, (l0, l1, k1))?;
+        push_tok(&mut builder, TK::PUNCT, 0, p, p + 1, (k1, k1, s1))?;
+        let (tk, fl, val_hi) =
+            if val_lo < n && matches!(builder.source_bytes()[val_lo], b'"' | b'\'') {
+                let b = builder.source_bytes();
+                let (q, mut vp) = (b[val_lo], val_lo + 1);
+                while vp < n && b[vp] != q {
+                    if q == b'"' && b[vp] == b'\\' {
+                        vp += decode_esc(b, vp)?.1;
+                    } else if (b[vp] < 0x20 && b[vp] != b'\t') || b[vp] == 0x7F {
+                        return Err(EE::SyntaxError);
+                    } else {
+                        vp += 1;
+                    }
                 }
-            }
-            if vp >= n {
-                return Err(EE::SyntaxError);
-            }
-            pos = scan_tail(b, vp + 1, &mut v_tr)?;
-            let fl = if q == b'"' {
-                TF::DOUBLE_QUOTED
+                if vp >= n {
+                    return Err(EE::SyntaxError);
+                }
+                pos = scan_tail(&mut builder, vp + 1)?;
+                let fl = if q == b'"' {
+                    TF::DOUBLE_QUOTED
+                } else {
+                    TF::SINGLE_QUOTED
+                };
+                (TK::STRING, fl, vp + 1)
             } else {
-                TF::SINGLE_QUOTED
+                let (val_hi, cont, np) = scan_unquoted(&mut builder, val_lo, val_lo > p + 1)?;
+                pos = np;
+                let rv = &builder.source_bytes()[val_lo..val_hi];
+                let (tk, fl) = if cont {
+                    (TK::SCALAR, FLAG_CONT)
+                } else if rv == b"true" || rv == b"false" {
+                    (TK::BOOL, 0)
+                } else if is_ini_number(rv).is_some() {
+                    (TK::NUMBER, 0)
+                } else {
+                    (TK::SCALAR, 0)
+                };
+                (tk, fl, val_hi)
             };
-            push_tok(&mut builder, TK::STRING, fl, val_lo, vp + 1, &[], &v_tr)?;
-        } else {
-            let (val_hi, cont, np) = scan_unquoted(b, val_lo, val_lo > p + 1, &mut v_tr)?;
-            pos = np;
-            let rv = &b[val_lo..val_hi];
-            let (tk, fl) = if cont {
-                (TK::SCALAR, FLAG_CONT)
-            } else if rv == b"true" || rv == b"false" {
-                (TK::BOOL, 0)
-            } else if is_ini_number(rv).is_some() {
-                (TK::NUMBER, 0)
-            } else {
-                (TK::SCALAR, 0)
-            };
-            push_tok(&mut builder, tk, fl, val_lo, val_hi, &[], &v_tr)?;
-        }
+        push_leaf(&mut builder, tk, fl, val_lo, val_hi, s1)?;
         builder.finish_node()?;
-        builder.finish_node()?;
-    }
+        l0 = builder.mark_trivia();
+    };
     if in_sec {
         builder.finish_node()?;
     }
     builder.finish_node()?;
-    push_tok(&mut builder, TK::EOF, 0, n, n, &lead, &[])?;
+    push_tok(&mut builder, TK::EOF, 0, n, n, (l0, l1, l1))?;
     builder.finish_node()?;
     Ok(builder.finish()?)
 }
 
 fn scan_unquoted(
-    b: &[u8],
+    builder: &mut CstBuilder,
     val_lo: usize,
     prec_ws: bool,
-    trail: &mut Vec<Tp>,
 ) -> Result<(usize, bool, usize), EE> {
+    let b = builder.source_bytes();
     let (n, mut line_lo, mut seg_lo, mut p) = (b.len(), val_lo, val_lo, val_lo);
     let (mut cont, mut prior, mut seg_ws) = (false, false, prec_ws);
-    loop {
+    let hi = 'scan: loop {
         while p < n && !matches!(b[p], b'\n' | b'\r') {
             let ch = b[p];
             if matches!(ch, b';' | b'#') {
@@ -310,8 +314,7 @@ fn scan_unquoted(
                         || matches!(b[p + 1], b'\n' | b'\r'))
                 };
                 if is_c {
-                    let hi = trim_hws(b, line_lo, p).max(val_lo);
-                    return Ok((hi, cont, scan_tail(b, hi, trail)?));
+                    break 'scan trim_hws(b, line_lo, p).max(val_lo);
                 }
             } else if (ch < 0x20 && ch != b'\t') || ch == 0x7F {
                 return Err(EE::SyntaxError);
@@ -324,9 +327,9 @@ fn scan_unquoted(
             (seg_lo, seg_ws, p) = (s, s > line_lo, s);
             continue;
         }
-        let hi = trim_hws(b, line_lo, p).max(val_lo);
-        return Ok((hi, cont, scan_tail(b, hi, trail)?));
-    }
+        break trim_hws(b, line_lo, p).max(val_lo);
+    };
+    Ok((hi, cont, scan_tail(builder, hi)?))
 }
 
 struct Proj<'a> {

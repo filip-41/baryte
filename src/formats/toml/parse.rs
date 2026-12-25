@@ -12,14 +12,14 @@ use crate::model::cst::tree::{
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 
-use super::project::validate_toml_semantics;
 use super::scalar::{
     is_bare_key_byte, is_value_terminator, looks_like_datetime, parse_toml_number,
     scan_toml_datetime, scan_toml_string, validate_comment_bytes,
 };
+use super::tape::validate_with_options;
 use super::{
     SK_ARRAY_TABLE_SECTION, SK_HEADER, SK_KEY_PATH, SK_KEY_SEG, SK_TABLE_SECTION, TF_MULTILINE,
-    TF_TEMPORAL, TK_DATETIME, TomlLimits, TomlSpec,
+    TF_TEMPORAL, TK_DATETIME, TomlLimits, TomlParseOptions, TomlSpec,
 };
 
 macro_rules! fwd { ($($i:item)*) => { $($i)* }; }
@@ -28,10 +28,12 @@ fwd! {
     pub fn parse_toml_cst(src: SourceBuf) -> Result<CstTree, EditError> { parse_toml_cst_with_limits(src, TomlSpec::V1_1, TomlLimits::default()) }
     /// Parses a TOML document under `spec` (`V1_0` or `V1_1`) into a lossless [`CstTree`].
     pub fn parse_toml_cst_with_spec(src: SourceBuf, spec: TomlSpec) -> Result<CstTree, EditError> { parse_toml_cst_with_limits(src, spec, TomlLimits::default()) }
-    /// Validates raw UTF-8 bytes as strict TOML 1.1.
+    /// Validates raw UTF-8 bytes as strict TOML 1.1 without building a CST.
     pub fn validate(src: &[u8]) -> Result<(), EditError> { validate_with_spec(src, TomlSpec::V1_1) }
-    /// Validates raw UTF-8 bytes as strict TOML under `spec`.
-    pub fn validate_with_spec(src: &[u8], spec: TomlSpec) -> Result<(), EditError> { parse_toml_cst_with_limits(SourceBuf::from_utf8(src.to_vec())?, spec, TomlLimits::default()).map(|_| ()) }
+    /// Validates raw UTF-8 bytes as strict TOML under `spec` without building a CST.
+    pub fn validate_with_spec(src: &[u8], spec: TomlSpec) -> Result<(), EditError> {
+        validate_with_options(src, &TomlParseOptions { spec, limits: TomlLimits::default() })
+    }
 }
 
 /// Parses a TOML document into a lossless [`CstTree`] enforcing `spec` and `limits`.
@@ -53,7 +55,7 @@ pub fn parse_toml_cst_with_limits(
     };
     p.parse_document()?;
     let tree = p.builder.finish()?;
-    validate_toml_semantics(&tree, spec, limits)?;
+    validate_with_options(tree.source().as_bytes(), &TomlParseOptions { spec, limits })?;
     Ok(tree)
 }
 

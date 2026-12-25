@@ -18,6 +18,7 @@ use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions, WriteRepo
 
 use super::compress::encode_compressed_buffer;
 use super::flatbuf::FbBuilder;
+use super::read::append_cols;
 use super::schema::{IpcBlock, encode_batch_message, encode_footer, encode_schema_message};
 use super::{
     ARROW_MAGIC, ArrowCompression, ArrowDictEncoding, ArrowError, ArrowField, ArrowFormat,
@@ -68,8 +69,19 @@ pub struct ArrowBatchWriter {
     fb: FbBuilder,
     dict_blocks: Vec<IpcBlock>,
     record_blocks: Vec<IpcBlock>,
-    sent_dict_lens: BTreeMap<i64, usize>,
+    sent_dicts: BTreeMap<i64, ColumnVector<'static>>,
     finished: bool,
+}
+
+fn has_dict(fields: &[ArrowField]) -> bool {
+    fields.iter().any(|f| {
+        f.dictionary.is_some()
+            || match &f.data_type {
+                ArrowType::List(c) => has_dict(core::slice::from_ref(c.as_ref())),
+                ArrowType::Struct(cs) => has_dict(cs),
+                _ => false,
+            }
+    })
 }
 
 impl ArrowBatchWriter {
@@ -85,7 +97,7 @@ impl ArrowBatchWriter {
             fb: FbBuilder::new(),
             dict_blocks: Vec::new(),
             record_blocks: Vec::new(),
-            sent_dict_lens: BTreeMap::new(),
+            sent_dicts: BTreeMap::new(),
             finished: false,
         }
     }
@@ -105,7 +117,7 @@ impl ArrowBatchWriter {
         if self.opts.compression != ArrowCompression::None {
             self.features.push(2);
         }
-        if schema.fields.iter().any(|f| f.dictionary.is_some()) {
+        if has_dict(&schema.fields) {
             self.features.push(1);
         }
         if self.opts.format == ArrowFormat::File {
@@ -149,15 +161,10 @@ impl ArrowBatchWriter {
         );
         let mlen = write_meta(out, fb, self.opts.alignment, &mut self.pos)?;
         for b in &bb.bufs {
-            if !b.is_empty() {
-                out.write_all(b)?;
-                self.pos += b.len() as u64;
-            }
             let pad = pad_len(b.len(), self.opts.alignment);
-            if pad > 0 {
-                out.write_all(&ZERO_PAD_64[..pad])?;
-                self.pos += pad as u64;
-            }
+            out.write_all(b)?;
+            out.write_all(&ZERO_PAD_64[..pad])?;
+            self.pos += (b.len() + pad) as u64;
         }
         if self.opts.format == ArrowFormat::File {
             let blk = IpcBlock(blk_off, mlen as i32, body as i64);
@@ -170,30 +177,62 @@ impl ArrowBatchWriter {
         Ok(())
     }
 
-    fn emit_dicts(
+    fn emit_dict_field(
         &mut self,
-        sch: &ArrowSchema,
-        cols: &[ColumnVector<'_>],
+        field: &ArrowField,
+        col: &ColumnVector<'_>,
+        shifts: &mut BTreeMap<i64, u32>,
+        batch_dicts: &mut BTreeMap<i64, ColumnVector<'static>>,
         out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
-        for (field, col) in sch.fields.iter().zip(cols) {
-            let (Some(de), ColumnData::Dictionary { values, .. }) = (&field.dictionary, &col.data)
-            else {
-                continue;
+        if let (Some(de), ColumnData::Dictionary { values, .. }) = (&field.dictionary, &col.data) {
+            let eq = |a: &ColumnVector<'_>, b: &ColumnVector<'_>, n| {
+                (0..n).all(|i| a.slice_row_scalar(i) == b.slice_row_scalar(i))
             };
-            let (new_len, prev) = (values.len(), self.sent_dict_lens.get(&de.id).copied());
-            if prev == Some(new_len) {
-                continue;
+            let owned = (**values).clone().into_owned();
+            if let Some(prev) = batch_dicts.get(&de.id) {
+                return if prev.len() == owned.len() && eq(prev, &owned, owned.len()) {
+                    Ok(())
+                } else {
+                    Err(WriteError::UnsupportedValue(
+                        "conflicting dictionaries for shared dictionary id in batch",
+                    ))
+                };
             }
-            let mut d = (**values).clone();
-            let is_delta = prev.is_some_and(|p| p > 0 && p < new_len);
-            if is_delta {
-                d.compact_by_sel(&(prev.unwrap() as u32..new_len as u32).collect::<Vec<_>>());
-            }
-            self.sent_dict_lens.insert(de.id, new_len);
+            batch_dicts.insert(de.id, owned.clone());
+            let (to_send, is_delta, next_cum) = match self.sent_dicts.get(&de.id) {
+                None => (owned.clone(), false, owned),
+                Some(p) if p.len() == owned.len() && eq(p, &owned, owned.len()) => return Ok(()),
+                Some(p) if owned.len() > p.len() && eq(p, &owned, p.len()) => {
+                    let mut d = owned.clone();
+                    d.compact_by_sel(&(p.len() as u32..owned.len() as u32).collect::<Vec<_>>());
+                    (d, true, owned)
+                }
+                Some(_) if self.opts.format == ArrowFormat::Stream => (owned.clone(), false, owned),
+                Some(p) => {
+                    shifts.insert(
+                        de.id,
+                        u32::try_from(p.len()).map_err(|_| WriteError::UnsupportedValue("dict"))?,
+                    );
+                    let cum = append_cols(p, &owned).map_err(err_to_write)?;
+                    (owned, true, cum)
+                }
+            };
+            self.sent_dicts.insert(de.id, next_cum);
             let mut bb = BatchBufs::default();
-            collect_col(field, &d, false, &mut bb).map_err(err_to_write)?;
-            self.emit_msg(Some((de.id, is_delta)), d.len(), bb, out)?;
+            bb.collect(field, &to_send, false, shifts)
+                .map_err(err_to_write)?;
+            self.emit_msg(Some((de.id, is_delta)), to_send.len(), bb, out)?;
+        } else if let (ArrowType::List(cf), ColumnData::List { values, .. }) =
+            (&field.data_type, &col.data)
+        {
+            self.emit_dict_field(cf, values, shifts, batch_dicts, out)?;
+        } else if let (ArrowType::Struct(cfs), ColumnData::Struct { fields: ccols, .. }) =
+            (&field.data_type, &col.data)
+        {
+            for (cf, (_, cc)) in cfs.iter().zip(ccols) {
+                self.emit_dict_field(cf, cc, shifts, batch_dicts, out)?;
+            }
         }
         Ok(())
     }
@@ -300,10 +339,13 @@ impl FormatBatchWriter for ArrowBatchWriter {
         } else {
             batch
         };
-        self.emit_dicts(&sch, &active.columns, out)?;
+        let (mut shifts, mut batch_dicts) = (BTreeMap::new(), BTreeMap::new());
+        for (f, c) in sch.fields.iter().zip(&active.columns) {
+            self.emit_dict_field(f, c, &mut shifts, &mut batch_dicts, out)?;
+        }
         let mut bb = BatchBufs::default();
         for (f, c) in sch.fields.iter().zip(&active.columns) {
-            collect_col(f, c, true, &mut bb).map_err(err_to_write)?;
+            bb.collect(f, c, true, &shifts).map_err(err_to_write)?;
         }
         self.emit_msg(None, active.raw_len, bb, out)
     }
@@ -338,28 +380,23 @@ impl FormatBatchWriter for ArrowBatchWriter {
 }
 
 fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowField {
-    if let LogicalType::Dict {
-        key_bits,
-        value_type,
-    } = ty
-    {
-        let id = *did;
-        *did += 1;
-        let inner = to_field(name, value_type, view, did);
-        let d = ArrowDictEncoding {
-            id,
-            index_bit_width: if *key_bits <= 16 { 16 } else { 32 },
-            index_signed: true,
-            is_ordered: false,
-        };
-        return ArrowField {
-            name: String::from(name),
-            data_type: inner.data_type,
-            nullable: true,
-            dictionary: Some(d),
-        };
-    }
+    let mut dictionary = None;
     let data_type = match ty {
+        LogicalType::Dict {
+            key_bits,
+            value_type,
+        } => {
+            let id = *did;
+            *did += 1;
+            let bw = if *key_bits <= 16 { 16 } else { 32 };
+            dictionary = Some(ArrowDictEncoding {
+                id,
+                index_bit_width: bw,
+                index_signed: *key_bits > 16,
+                is_ordered: false,
+            });
+            to_field(name, value_type, view, did).data_type
+        }
         LogicalType::Null => ArrowType::Null,
         LogicalType::Bool => ArrowType::Bool,
         LogicalType::Int32 => ArrowType::Int32,
@@ -393,13 +430,12 @@ fn to_field(name: &str, ty: &LogicalType, view: bool, did: &mut i64) -> ArrowFie
         LogicalType::Struct(fs) => {
             ArrowType::Struct(fs.iter().map(|(n, t)| to_field(n, t, view, did)).collect())
         }
-        LogicalType::Dict { .. } => unreachable!(),
     };
     ArrowField {
         name: String::from(name),
         data_type,
         nullable: true,
-        dictionary: None,
+        dictionary,
     }
 }
 
@@ -424,11 +460,6 @@ fn write_meta(
     let w = 8 + fb.len() + pad;
     *pos += w as u64;
     Ok(w)
-}
-
-fn push_node(nodes: &mut Vec<u8>, len: usize, nulls: usize) {
-    nodes.extend_from_slice(&(len as i64).to_le_bytes());
-    nodes.extend_from_slice(&(nulls as i64).to_le_bytes());
 }
 
 fn encode_validity(col: &ColumnVector<'_>) -> (usize, Vec<u8>) {
@@ -487,130 +518,169 @@ fn row_bytes(col: &ColumnVector<'_>, i: usize) -> Vec<u8> {
     }
 }
 
-fn push_sv(sv: StringView, out: &mut Vec<u8>) {
-    let (lo, hi) = sv.words_u64();
-    out.extend_from_slice(&lo.to_le_bytes());
-    out.extend_from_slice(&hi.to_le_bytes());
+fn write_dict_key(bits: i32, sgn: bool, k: u64, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    let max: u64 = match (bits, sgn) {
+        (8, true) => i8::MAX as u64,
+        (8, false) => u64::from(u8::MAX),
+        (16, true) => i16::MAX as u64,
+        (16, false) => u64::from(u16::MAX),
+        (32, true) => i32::MAX as u64,
+        (32, false) => u64::from(u32::MAX),
+        (64, true) => i64::MAX as u64,
+        (64, false) => u64::MAX,
+        _ => return Err(ArrowError::Unsupported("dict index width")),
+    };
+    if k > max {
+        return Err(ArrowError::InvalidArgument("dict key overflow"));
+    }
+    out.extend_from_slice(&k.to_le_bytes()[..(bits / 8) as usize]);
+    Ok(())
 }
 
-fn collect_col(
-    f: &ArrowField,
-    col: &ColumnVector<'_>,
-    allow_dict: bool,
-    bb: &mut BatchBufs,
-) -> Result<(), ArrowError> {
-    let (rows, (nulls, vbuf)) = (col.len(), encode_validity(col));
-    if allow_dict && let Some(de) = &f.dictionary {
-        push_node(&mut bb.nodes, rows, nulls);
-        bb.bufs.push(vbuf);
-        let ColumnData::Dictionary { keys, .. } = &col.data else {
-            return Err(ArrowError::InvalidArgument("expected Dict"));
-        };
-        let mut out = Vec::new();
-        for i in 0..keys.len() {
-            let k = keys.get(i);
-            if de.index_bit_width == 16 {
-                out.extend_from_slice(&(k as i16).to_le_bytes());
-            } else {
-                out.extend_from_slice(&(k as i32).to_le_bytes());
-            }
-        }
-        bb.bufs.push(out);
-        return Ok(());
-    }
-    if matches!(f.data_type, ArrowType::Null) {
-        push_node(&mut bb.nodes, rows, rows);
-        return Ok(());
-    }
-    push_node(&mut bb.nodes, rows, nulls);
-    bb.bufs.push(vbuf);
-    match &f.data_type {
-        ArrowType::Null => unreachable!(),
-        ArrowType::Bool => {
-            let mut bits = alloc::vec![0u8; rows.div_ceil(8)];
-            for i in 0..rows {
-                if matches!(col.slice_row_scalar(i), ScalarValue::Bool(true)) {
-                    bits[i >> 3] |= 1u8 << (i & 7);
-                }
-            }
-            bb.bufs.push(bits);
-        }
-        ArrowType::Utf8 | ArrowType::Binary | ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
-            let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
-            let (mut offs, mut data) = (Vec::new(), Vec::new());
-            for i in 0..=rows {
-                if i > 0 {
-                    data.extend_from_slice(&row_bytes(col, i - 1));
-                }
-                let o = data.len();
-                if lg {
-                    offs.extend_from_slice(&(o as i64).to_le_bytes());
-                } else {
-                    let v = i32::try_from(o).map_err(|_| ArrowError::OutOfMemory)?;
-                    offs.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            bb.bufs.extend([offs, data]);
-        }
-        ArrowType::Utf8View | ArrowType::BinaryView => {
-            let mut vb = Vec::with_capacity(rows * 16);
-            if let ColumnData::StringView { views, buffers } = &col.data {
-                for &sv in views {
-                    push_sv(sv, &mut vb);
-                }
-                bb.bufs.push(vb);
-                bb.var.push(buffers.len() as i64);
-                bb.bufs
-                    .extend(buffers.as_slice().iter().map(|b| b.as_slice().to_vec()));
-            } else {
-                let mut db = Vec::new();
-                for i in 0..rows {
-                    let b = row_bytes(col, i);
-                    let sv = if b.len() <= 12 {
-                        StringView::new_inline(&b)
-                    } else {
-                        let o = db.len() as u32;
-                        db.extend_from_slice(&b);
-                        StringView::new_outline(&b, 0, o)
-                    };
-                    push_sv(sv, &mut vb);
-                }
-                bb.bufs.push(vb);
-                bb.var.push(i64::from(!db.is_empty()));
-                if !db.is_empty() {
-                    bb.bufs.push(db);
-                }
-            }
-        }
-        ArrowType::List(cf) => {
-            let ColumnData::List { offsets, values } = &col.data else {
-                return Err(ArrowError::InvalidArgument("expected List"));
-            };
-            bb.bufs.push(
-                offsets
-                    .iter()
-                    .flat_map(|&o| (o as i32).to_le_bytes())
-                    .collect(),
-            );
-            collect_col(cf, values, true, bb)?;
-        }
-        ArrowType::Struct(cfs) => {
-            let ColumnData::Struct { fields, .. } = &col.data else {
-                return Err(ArrowError::InvalidArgument("expected Struct"));
-            };
-            for (cf, (_, cc)) in cfs.iter().zip(fields) {
-                collect_col(cf, cc, true, bb)?;
-            }
-        }
-        ty => {
-            let mut out = Vec::new();
-            for i in 0..rows {
-                write_fixed(ty, col.slice_row_typed_scalar(i), &mut out);
-            }
-            bb.bufs.push(out);
-        }
-    }
+#[inline]
+fn push_i32(v: usize, out: &mut Vec<u8>) -> Result<(), ArrowError> {
+    out.extend_from_slice(
+        &i32::try_from(v)
+            .map_err(|_| ArrowError::OutOfMemory)?
+            .to_le_bytes(),
+    );
     Ok(())
+}
+
+impl BatchBufs {
+    fn push_node(&mut self, len: usize, nulls: usize) {
+        self.nodes.extend_from_slice(&(len as i64).to_le_bytes());
+        self.nodes.extend_from_slice(&(nulls as i64).to_le_bytes());
+    }
+
+    fn collect(
+        &mut self,
+        f: &ArrowField,
+        col: &ColumnVector<'_>,
+        allow_dict: bool,
+        shifts: &BTreeMap<i64, u32>,
+    ) -> Result<(), ArrowError> {
+        let (rows, (nulls, vbuf)) = (col.len(), encode_validity(col));
+        if allow_dict && let Some(de) = &f.dictionary {
+            self.push_node(rows, nulls);
+            self.bufs.push(vbuf);
+            let ColumnData::Dictionary { keys, .. } = &col.data else {
+                return Err(ArrowError::InvalidArgument("expected Dict"));
+            };
+            let (shift, mut out) = (
+                u64::from(shifts.get(&de.id).copied().unwrap_or(0)),
+                Vec::new(),
+            );
+            for i in 0..keys.len() {
+                let k = if col.is_valid(i) {
+                    (keys.get(i) as u64) + shift
+                } else {
+                    0
+                };
+                write_dict_key(de.index_bit_width, de.index_signed, k, &mut out)?;
+            }
+            self.bufs.push(out);
+            return Ok(());
+        }
+        if matches!(f.data_type, ArrowType::Null) {
+            self.push_node(rows, rows);
+            return Ok(());
+        }
+        self.push_node(rows, nulls);
+        self.bufs.push(vbuf);
+        match &f.data_type {
+            ArrowType::Null => unreachable!(),
+            ArrowType::Bool => {
+                let mut bits = alloc::vec![0u8; rows.div_ceil(8)];
+                for i in 0..rows {
+                    if matches!(col.slice_row_scalar(i), ScalarValue::Bool(true)) {
+                        bits[i >> 3] |= 1u8 << (i & 7);
+                    }
+                }
+                self.bufs.push(bits);
+            }
+            ArrowType::Utf8 | ArrowType::Binary | ArrowType::LargeUtf8 | ArrowType::LargeBinary => {
+                let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
+                let (mut offs, mut data) = (Vec::new(), Vec::new());
+                for i in 0..=rows {
+                    if i > 0 {
+                        data.extend_from_slice(&row_bytes(col, i - 1));
+                    }
+                    if lg {
+                        offs.extend_from_slice(&(data.len() as i64).to_le_bytes());
+                    } else {
+                        push_i32(data.len(), &mut offs)?;
+                    }
+                }
+                self.bufs.extend([offs, data]);
+            }
+            ArrowType::Utf8View | ArrowType::BinaryView => {
+                let mut vb = Vec::with_capacity(rows * 16);
+                let mut push_sv = |sv: StringView| {
+                    let (lo, hi) = sv.words_u64();
+                    vb.extend_from_slice(&lo.to_le_bytes());
+                    vb.extend_from_slice(&hi.to_le_bytes());
+                };
+                let extra: Vec<Vec<u8>> =
+                    if let ColumnData::StringView { views, buffers } = &col.data {
+                        views.iter().for_each(|&sv| push_sv(sv));
+                        buffers
+                            .as_slice()
+                            .iter()
+                            .map(|b| b.as_slice().to_vec())
+                            .collect()
+                    } else {
+                        let mut db = Vec::new();
+                        for i in 0..rows {
+                            let b = row_bytes(col, i);
+                            let sv = if b.len() <= 12 {
+                                StringView::new_inline(&b)
+                            } else {
+                                let o = db.len() as u32;
+                                db.extend_from_slice(&b);
+                                StringView::new_outline(&b, 0, o)
+                            };
+                            push_sv(sv);
+                        }
+                        if db.is_empty() {
+                            Vec::new()
+                        } else {
+                            alloc::vec![db]
+                        }
+                    };
+                self.bufs.push(vb);
+                self.var.push(extra.len() as i64);
+                self.bufs.extend(extra);
+            }
+            ArrowType::List(cf) => {
+                let ColumnData::List { offsets, values } = &col.data else {
+                    return Err(ArrowError::InvalidArgument("expected List"));
+                };
+                let mut ob = Vec::with_capacity(offsets.len() * 4);
+                for &o in offsets {
+                    push_i32(o as usize, &mut ob)?;
+                }
+                self.bufs.push(ob);
+                self.collect(cf, values, true, shifts)?;
+            }
+            ArrowType::Struct(cfs) => {
+                let ColumnData::Struct { fields, .. } = &col.data else {
+                    return Err(ArrowError::InvalidArgument("expected Struct"));
+                };
+                for (cf, (_, cc)) in cfs.iter().zip(fields) {
+                    self.collect(cf, cc, true, shifts)?;
+                }
+            }
+            ty => {
+                let mut out = Vec::new();
+                for i in 0..rows {
+                    write_fixed(ty, col.slice_row_typed_scalar(i), &mut out);
+                }
+                self.bufs.push(out);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn err_to_write(err: ArrowError) -> WriteError {

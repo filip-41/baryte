@@ -18,8 +18,6 @@ pub use decode::{
     parse, parse_stream, parse_stream_with_options, parse_with_options, validate,
     validate_with_options,
 };
-#[cfg(feature = "__columnar")]
-pub use write::scalar_to_bytes;
 pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes, to_bytes_with_options};
 
 /// Default maximum container nesting depth for MessagePack decoding.
@@ -96,19 +94,13 @@ impl fmt::Display for MsgPackError {
             Self::UnexpectedEof(o) => {
                 write!(f, "unexpected end of MessagePack input at offset {o}")
             }
-            Self::ReservedByte(o) => {
-                write!(f, "reserved MessagePack byte 0xC1 at offset {o}")
-            }
-            Self::InvalidUtf8(o) => {
-                write!(f, "invalid UTF-8 in MessagePack string at offset {o}")
-            }
+            Self::ReservedByte(o) => write!(f, "reserved MessagePack byte 0xC1 at offset {o}"),
+            Self::InvalidUtf8(o) => write!(f, "invalid UTF-8 in MessagePack string at offset {o}"),
             Self::InvalidTimestamp(o) => {
                 write!(f, "invalid MessagePack ext -1 timestamp at offset {o}")
             }
             Self::DepthExceeded(o) => write!(f, "MessagePack nesting depth exceeded at offset {o}"),
-            Self::LimitExceeded(o) => {
-                write!(f, "MessagePack size/memory limit exceeded at offset {o}")
-            }
+            Self::LimitExceeded(o) => write!(f, "MessagePack limit exceeded at offset {o}"),
             Self::Parse(e) => write!(f, "MessagePack tape build error: {e}"),
             Self::Io(e) => write!(f, "MessagePack I/O error: {e}"),
         }
@@ -131,14 +123,12 @@ impl From<ParseError> for MsgPackError {
         Self::Parse(e)
     }
 }
-
 impl From<IoError> for MsgPackError {
     #[inline]
     fn from(e: IoError) -> Self {
         Self::Io(e)
     }
 }
-
 impl From<MsgPackError> for SourceError {
     fn from(err: MsgPackError) -> Self {
         let kind = match &err {
@@ -155,38 +145,24 @@ impl From<MsgPackError> for SourceError {
 #[inline]
 pub fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
     match payload.len() {
-        4 => {
-            let sec = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
-            Ok((i64::from(sec), 0))
-        }
+        4 => Ok((
+            i64::from(u32::from_be_bytes(payload.try_into().unwrap())),
+            0,
+        )),
         8 => {
-            let data64 = u64::from_be_bytes([
-                payload[0], payload[1], payload[2], payload[3], payload[4], payload[5], payload[6],
-                payload[7],
-            ]);
-            let nsec = (data64 >> 34) as u32;
+            let d = u64::from_be_bytes(payload.try_into().unwrap());
+            let nsec = (d >> 34) as u32;
             if nsec > 999_999_999 {
                 return Err(MsgPackError::InvalidTimestamp(0));
             }
-            let sec = (data64 & 0x0000_0003_FFFF_FFFF) as i64;
-            Ok((sec, nsec))
+            Ok(((d & 0x0000_0003_FFFF_FFFF) as i64, nsec))
         }
         12 => {
-            let nsec = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let nsec = u32::from_be_bytes(payload[0..4].try_into().unwrap());
             if nsec > 999_999_999 {
                 return Err(MsgPackError::InvalidTimestamp(0));
             }
-            let sec = i64::from_be_bytes([
-                payload[4],
-                payload[5],
-                payload[6],
-                payload[7],
-                payload[8],
-                payload[9],
-                payload[10],
-                payload[11],
-            ]);
-            Ok((sec, nsec))
+            Ok((i64::from_be_bytes(payload[4..12].try_into().unwrap()), nsec))
         }
         _ => Err(MsgPackError::InvalidTimestamp(0)),
     }
@@ -198,16 +174,13 @@ pub fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
 pub fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
     let nsec = nsec.min(999_999_999);
     if sec >= 0 && sec <= i64::from(u32::MAX) && nsec == 0 {
-        // timestamp 32: fixext 4 (`0xD6`, type `-1`)
         out.extend_from_slice(&[0xD6, 0xFF]);
         out.extend_from_slice(&(sec as u32).to_be_bytes());
     } else if sec >= 0 && (sec as u64) <= 0x0000_0003_FFFF_FFFF {
-        // timestamp 64: fixext 8 (`0xD7`, type `-1`)
         let data64 = (u64::from(nsec) << 34) | (sec as u64);
         out.extend_from_slice(&[0xD7, 0xFF]);
         out.extend_from_slice(&data64.to_be_bytes());
     } else {
-        // timestamp 96: ext 8 (`0xC7`, len `12`, type `-1`)
         out.extend_from_slice(&[0xC7, 12, 0xFF]);
         out.extend_from_slice(&nsec.to_be_bytes());
         out.extend_from_slice(&sec.to_be_bytes());
@@ -217,13 +190,11 @@ pub fn encode_timestamp(sec: i64, nsec: u32, out: &mut Vec<u8>) {
 /// Converts `(sec, nsec)` into `(ticks: i64, unit_code: u32, tz_id: u16)` for `Timestamp64`.
 #[inline]
 pub(crate) fn timestamp_to_node_parts(sec: i64, nsec: u32) -> (i64, u32, u16) {
-    let total_ns = i128::from(sec) * 1_000_000_000 + i128::from(nsec);
-    if let Ok(ns) = i64::try_from(total_ns) {
-        return (ns, 3, 1);
+    if let Ok(ns) = i64::try_from(i128::from(sec) * 1_000_000_000 + i128::from(nsec)) {
+        (ns, 3, 1)
+    } else if let Ok(us) = i64::try_from(i128::from(sec) * 1_000_000 + i128::from(nsec / 1_000)) {
+        (us, 2, 1)
+    } else {
+        (sec, 0, 1)
     }
-    let total_us = i128::from(sec) * 1_000_000 + i128::from(nsec / 1_000);
-    if let Ok(us) = i64::try_from(total_us) {
-        return (us, 2, 1);
-    }
-    (sec, 0, 1)
 }

@@ -29,7 +29,7 @@ use crate::model::facts::TreeFacts;
 
 use super::parse::{parse_hcl_cst, validate};
 use super::project::{
-    attr_name_token, attr_value_node, block_type_and_labels, decode_hcl_key, member_key_token,
+    attr_name_token, attr_value_node, block_type_and_labels, decode_hcl_key_cow, member_key_token,
     member_value_node, project_hcl_tape,
 };
 use super::scalar::{format_hcl_scalar, is_hcl_ident, write_hcl_quoted_string};
@@ -487,7 +487,7 @@ blk! {
         for &c in tree.children_of(obj) {
             if let Some(m) = c.as_node().filter(|&n| Some(n) != skip && tree.kind_of(n) == Some(SK::MEMBER))
                 && let Some(kt) = member_key_token(tree, m)
-                && decode_hcl_key(tree, kt)? == key { return Err(EE::BadName); }
+                && decode_hcl_key_cow(tree, kt)? == key { return Err(EE::BadName); }
         }
         Ok(())
     }
@@ -576,6 +576,16 @@ blk! {
             Ok(())
         })
     }
+    fn block_hdr_info(tree: &CstTree, blk: NodeId, want: usize) -> (Option<TokenId>, usize) {
+        let (mut found, mut count) = (None, 0usize);
+        for &c in tree.children_of(blk) {
+            let tok = if let Some(seg) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK_SEG)) { tree.first_token(seg) }
+            else if let Some(t) = c.as_token() { if tree.is_tok_kind(t, TK::PUNCT) && tree.token_bytes(t) == b"{" { break; } Some(t) }
+            else { break; };
+            if let Some(t) = tok { if count == want { found = Some(t); } count += 1; }
+        }
+        (found, count.saturating_sub(1))
+    }
     fn resolve_step_ro(tree: &CstTree, cur: NodeId, step: EditStep<'_>) -> Result<NodeId, EE> {
         match (tree.kind_of(cur).ok_or(EE::InvalidTarget)?, step) {
             (SK::ROOT | SK_BLOCK, EditStep::Key(k)) => {
@@ -586,20 +596,22 @@ blk! {
                 }
                 for &c in tree.children_of(cur) {
                     if let Some(b) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK))
-                        && let Ok((bt, ls)) = block_type_and_labels(tree, b) && bt == k
-                    { return if ls.is_empty() { Ok(b) } else { nth_blk_seg(tree, b, 0).ok_or(EE::InvalidTarget) }; }
+                        && let (Some(bt), nlbl) = block_hdr_info(tree, b, 0) && tree.token_bytes(bt) == k.as_bytes()
+                    { return if nlbl == 0 { Ok(b) } else { nth_blk_seg(tree, b, 0).ok_or(EE::InvalidTarget) }; }
                 }
                 Err(EE::NotFound)
             }
             (SK_BLOCK_SEG, EditStep::Key(k)) => {
-                let seg = tree.node(cur).ok_or(EE::InvalidTarget)?.meta as usize;
-                let anc = tree.parent_of(cur);
-                let (wbt, albls) = block_type_and_labels(tree, anc)?;
+                let (seg, anc) = (tree.node(cur).ok_or(EE::InvalidTarget)?.meta as usize, tree.parent_of(cur));
+                let wbt = tree.token_bytes(block_hdr_info(tree, anc, 0).0.ok_or(EE::InvalidTarget)?);
+                let albls: Vec<_> = (0..seg).map(|i| decode_hcl_key_cow(tree, block_hdr_info(tree, anc, i + 1).0.ok_or(EE::InvalidTarget)?)).collect::<Result<_, _>>()?;
                 for &c in tree.children_of(tree.parent_of(anc)) {
-                    if let Some(b) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK))
-                        && let Ok((bt, ls)) = block_type_and_labels(tree, b)
-                        && bt == wbt && ls.len() > seg && ls[..seg] == albls[..seg] && ls[seg] == k
-                    { return if seg + 1 == ls.len() { Ok(b) } else { nth_blk_seg(tree, b, seg + 1).ok_or(EE::InvalidTarget) }; }
+                    let Some(b) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK_BLOCK)) else { continue };
+                    let (Some(st), nlbl) = block_hdr_info(tree, b, seg + 1) else { continue };
+                    if decode_hcl_key_cow(tree, st).ok().as_deref() == Some(k)
+                        && block_hdr_info(tree, b, 0).0.map(|t| tree.token_bytes(t)) == Some(wbt)
+                        && albls.iter().enumerate().all(|(i, w)| block_hdr_info(tree, b, i + 1).0.and_then(|t| decode_hcl_key_cow(tree, t).ok()).as_deref() == Some(w.as_ref()))
+                    { return if seg + 1 == nlbl { Ok(b) } else { nth_blk_seg(tree, b, seg + 1).ok_or(EE::InvalidTarget) }; }
                 }
                 Err(EE::NotFound)
             }
@@ -612,7 +624,7 @@ blk! {
             (SK::OBJECT, EditStep::Key(k)) => {
                 for &c in tree.children_of(cur) {
                     if let Some(m) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::MEMBER))
-                        && let Some(kt) = member_key_token(tree, m) && decode_hcl_key(tree, kt)? == k
+                        && let Some(kt) = member_key_token(tree, m) && decode_hcl_key_cow(tree, kt)? == k
                     { return member_value_node(tree, m).ok_or(EE::InvalidTarget); }
                 }
                 Err(EE::NotFound)

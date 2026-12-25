@@ -3,10 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::model::format::FormatId;
-
 use CompressionKind as Ck;
 use FormatId as F;
 use SniffConfidence as Sc;
@@ -89,15 +89,15 @@ pub struct SniffResult {
     pub alternatives: Vec<(FormatId, u8)>,
 }
 
-fn res(f: Option<F>, c: Sc, ck: Ck, e: Te, s: u8) -> SniffResult {
+fn res(format: Option<F>, confidence: Sc, compression: Ck, encoding: Te, score: u8) -> SniffResult {
     SniffResult {
-        format: f,
-        confidence: c,
-        compression: ck,
-        encoding: e,
+        format,
+        confidence,
+        compression,
+        encoding,
         is_zip: false,
         ambiguous: false,
-        score: s,
+        score,
         alternatives: Vec::new(),
     }
 }
@@ -123,24 +123,28 @@ impl<R: std::io::Read> PeekReader<R> {
     pub fn new(inner: R) -> Self {
         Self::with_limit(inner, DEFAULT_PEEK_BYTES)
     }
-
     /// Wraps `inner` with a custom peek ceiling clamped to `64..=MAX_PEEK_BYTES`.
     #[must_use]
     pub fn with_limit(inner: R, max_peek: usize) -> Self {
+        let max = max_peek.clamp(64, MAX_PEEK_BYTES);
         Self {
             inner,
             buf: Vec::new(),
             cur: 0,
             eof: false,
-            max: max_peek.clamp(64, MAX_PEEK_BYTES),
+            max,
         }
     }
-
     /// Peeks up to `target` bytes without advancing the read cursor.
     pub fn peek(&mut self, target: usize) -> std::io::Result<&[u8]> {
-        let (want, mut tmp) = (target.min(self.max), [0u8; 4096]);
-        while self.buf.len() < want && !self.eof {
-            let need = (want - self.buf.len()).min(tmp.len());
+        let want = target.min(self.max);
+        if self.cur > 0 && self.buf.len() - self.cur < want {
+            self.buf.drain(..self.cur);
+            self.cur = 0;
+        }
+        let mut tmp = [0u8; 4096];
+        while self.buf.len() - self.cur < want && !self.eof {
+            let need = (want - (self.buf.len() - self.cur)).min(tmp.len());
             match self.inner.read(&mut tmp[..need]) {
                 Ok(0) => self.eof = true,
                 Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
@@ -150,14 +154,11 @@ impl<R: std::io::Read> PeekReader<R> {
         }
         Ok(&self.buf[self.cur..])
     }
-
     /// Peeks without draining `inner` and classifies the stream format.
     pub fn sniff(&mut self) -> std::io::Result<SniffResult> {
-        let lim = self.max;
-        self.peek(lim)?;
+        self.peek(self.max)?;
         Ok(sniff_bytes_with_eof(&self.buf[self.cur..], self.eof))
     }
-
     /// Consumes this wrapper and returns the inner reader.
     #[must_use]
     pub fn into_inner(self) -> R {
@@ -168,6 +169,9 @@ impl<R: std::io::Read> PeekReader<R> {
 #[cfg(feature = "std")]
 impl<R: std::io::Read> std::io::Read for PeekReader<R> {
     fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
         let n = (self.buf.len() - self.cur).min(out.len());
         if n == 0 {
             return if self.eof {
@@ -207,14 +211,13 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
     if buf.len() >= 4 && matches!(&buf[..4], b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08") {
         return sniff_zip(buf);
     }
-    if let Some((enc, utf8)) = detect_utf(buf) {
+    if let Some((enc, utf8)) = detect_utf(buf, eof) {
         let mut r = classify_text(&utf8, eof);
         r.encoding = enc;
         return r;
     }
-    let (tb, enc) = buf
-        .strip_prefix(&[0xEF, 0xBB, 0xBF])
-        .map_or((buf, Te::Utf8), |s| (s, Te::Utf8Bom));
+    let bom = buf.strip_prefix(&[0xEF, 0xBB, 0xBF]);
+    let (tb, enc) = bom.map_or((buf, Te::Utf8), |s| (s, Te::Utf8Bom));
     let clean = match core::str::from_utf8(tb) {
         Ok(s) => Some(s),
         Err(e) if !eof && e.error_len().is_none() => {
@@ -230,12 +233,14 @@ pub fn sniff_bytes_with_eof(buf: &[u8], eof: bool) -> SniffResult {
         r.encoding = enc;
         return r;
     }
-    sniff_binary(buf).unwrap_or_else(|| {
-        if looks_like_brotli(buf) {
-            res(None, Sc::Low, Ck::Brotli, Te::Binary, 35)
+    sniff_binary(buf, eof).unwrap_or_else(|| {
+        let br = looks_like_brotli(buf);
+        let (cf, ck, sc) = if br {
+            (Sc::Low, Ck::Brotli, 35)
         } else {
-            res(None, Sc::Unknown, Ck::None, Te::Binary, 0)
-        }
+            (Sc::Unknown, Ck::None, 0)
+        };
+        res(None, cf, ck, Te::Binary, sc)
     })
 }
 
@@ -258,24 +263,20 @@ fn sniff_magic(b: &[u8], eof: bool) -> Option<F> {
     }
     if b.len() >= 8 && b[..4] == [0xFF; 4] {
         let ml = u32le(b, 4) as i32;
-        let ok_fb = (24..=64 << 20).contains(&ml)
+        let msg = (24..=64 << 20).contains(&ml)
             && b.len() >= 16
             && (u32le(b, 8) & 3) == 0
             && u32le(b, 8) >= 4;
-        if (ml == 0 && eof && b.len() == 8) || ok_fb {
+        if (ml == 0 && eof && b.len() == 8) || msg {
             return Some(F::ArrowIpc);
         }
     }
-    if b.len() >= 4
-        && matches!(&b[..4], b"PAR1" | b"PARE")
-        && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n'))
-    {
+    let par = b.len() >= 4 && matches!(&b[..4], b"PAR1" | b"PARE");
+    if par && !matches!(b.get(4), Some(b',' | b'\t' | b'\r' | b'\n')) {
         return Some(F::Parquet);
     }
-    if b.len() >= 4 && b[..3] == [0xD9, 0xD9, 0xF7] && ((b[3] & 31) <= 27 || (b[3] & 31) == 31) {
-        return Some(F::Cbor);
-    }
-    None
+    (b.len() >= 4 && b[..3] == [0xD9, 0xD9, 0xF7] && ((b[3] & 31) <= 27 || (b[3] & 31) == 31))
+        .then_some(F::Cbor)
 }
 
 fn sniff_comp(b: &[u8]) -> Option<SniffResult> {
@@ -290,22 +291,17 @@ fn sniff_comp(b: &[u8]) -> Option<SniffResult> {
     } else {
         return None;
     };
-    Some(res(
-        None,
-        if sc == 100 { Sc::Definite } else { Sc::High },
-        ck,
-        Te::Binary,
-        sc,
-    ))
+    let cf = if sc == 100 { Sc::Definite } else { Sc::High };
+    Some(res(None, cf, ck, Te::Binary, sc))
 }
 
 fn sniff_zip(b: &[u8]) -> SniffResult {
     let (mut zip, mut p) = (res(None, Sc::Definite, Ck::None, Te::Binary, 100), 0usize);
     zip.is_zip = true;
-    while p + 30 <= b.len() {
-        let Some(rel) = b[p..].windows(4).position(|w| w == b"PK\x03\x04") else {
-            break;
-        };
+    while let Some(rel) = b
+        .get(p..)
+        .and_then(|s| s.windows(4).position(|w| w == b"PK\x03\x04"))
+    {
         p += rel;
         if p + 30 > b.len() {
             break;
@@ -320,19 +316,28 @@ fn sniff_zip(b: &[u8]) -> SniffResult {
             break;
         }
         let name = &b[p + 30..ne];
-        if name.starts_with(b"xl/")
-            || (name == b"[Content_Types].xml"
-                && m == 0
-                && b.get(ds..b.len().min(ds + 4096))
-                    .is_some_and(|d| d.windows(13).any(|w| w == b"spreadsheetml")))
-        {
+        let mut is_xlsx = name.starts_with(b"xl/");
+        if !is_xlsx && name == b"[Content_Types].xml" && ds < b.len() {
+            let has_ss = |d: &[u8]| d.windows(13).any(|w| w == b"spreadsheetml");
+            if m == 0 {
+                is_xlsx = has_ss(&b[ds..b.len().min(ds + 4096)]);
+            }
+            #[cfg(feature = "io-gzip")]
+            if m == 8 {
+                let csz = u32le(b, p + 18) as usize;
+                let end = b
+                    .len()
+                    .min(ds.saturating_add(if csz > 0 { csz } else { 4096 }));
+                let dec = miniz_oxide::inflate::decompress_to_vec_with_limit(&b[ds..end], 8192)
+                    .unwrap_or_else(|e| e.output);
+                is_xlsx = has_ss(&dec);
+            }
+        }
+        if is_xlsx {
             return hit(F::Xlsx, Sc::Definite, Te::Binary, 100);
         }
-        if name == b"mimetype"
-            && m == 0
-            && b.get(ds..)
-                .is_some_and(|d| d.starts_with(b"application/vnd.oasis.opendocument.spreadsheet"))
-        {
+        let ods_mime = b"application/vnd.oasis.opendocument.spreadsheet";
+        if name == b"mimetype" && m == 0 && b.get(ds..).is_some_and(|d| d.starts_with(ods_mime)) {
             return hit(F::Ods, Sc::Definite, Te::Binary, 100);
         }
         p += 4;
@@ -340,7 +345,7 @@ fn sniff_zip(b: &[u8]) -> SniffResult {
     zip
 }
 
-fn detect_utf(b: &[u8]) -> Option<(Te, alloc::string::String)> {
+fn detect_utf(b: &[u8], eof: bool) -> Option<(Te, String)> {
     const BOMS: &[(&[u8], Te, usize, bool)] = &[
         (&[0xFF, 0xFE, 0, 0], Te::Utf32Le, 4, true),
         (&[0, 0, 0xFE, 0xFF], Te::Utf32Be, 4, false),
@@ -348,101 +353,236 @@ fn detect_utf(b: &[u8]) -> Option<(Te, alloc::string::String)> {
         (&[0xFE, 0xFF], Te::Utf16Be, 2, false),
     ];
     let &(bom, enc, w, le) = BOMS.iter().find(|&&(bom, ..)| b.starts_with(bom))?;
-    let (mut o, sl) = (alloc::string::String::new(), &b[bom.len()..]);
-    for c in sl[..sl.len().min(2048) & !(w - 1)].chunks_exact(w) {
-        let cp = match (w, le) {
-            (4, true) => u32le(c, 0),
-            (2, true) => u32::from(u16le(c, 0)),
-            _ => ube(c) as u32,
-        };
+    let sl = &b[bom.len()..];
+    if sl.len() < w || (eof && (sl.len() & (w - 1)) != 0) {
+        return None;
+    }
+    let (lim, mut o, mut i) = (sl.len().min(2048) & !(w - 1), String::new(), 0usize);
+    let rd = |at| match (w, le) {
+        (4, true) => u32le(sl, at),
+        (2, true) => u32::from(u16le(sl, at)),
+        _ => ube(&sl[at..at + w]) as u32,
+    };
+    while i < lim {
+        let mut cp = rd(i);
+        i += w;
         if w == 2 && (0xD800..=0xDFFF).contains(&cp) {
-            continue;
+            if cp >= 0xDC00 || (i >= lim && eof && lim == sl.len()) {
+                return None;
+            }
+            if i >= lim {
+                break;
+            }
+            let lo = rd(i);
+            i += 2;
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return None;
+            }
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+        }
+        if cp < 0x20 && !matches!(cp, 9 | 10 | 12 | 13 | 0x1E) {
+            return None;
         }
         o.push(char::from_u32(cp)?);
     }
-    Some((enc, o))
+    (!o.is_empty()).then_some((enc, o))
 }
 
-fn cbor_ok(b: &[u8]) -> Option<u8> {
-    let mut p = 0;
-    while p < b.len() {
-        let (mt, ai) = (b[p] >> 5, b[p] & 31);
+struct Bin<'a> {
+    b: &'a [u8],
+    p: usize,
+    rem: usize,
+    eof: bool,
+}
+
+impl<'a> Bin<'a> {
+    fn scan(b: &'a [u8], eof: bool, f: fn(&mut Self, u8) -> Result<bool, bool>) -> Option<u8> {
+        let mut s = Self {
+            b,
+            p: 0,
+            rem: 64,
+            eof,
+        };
+        let (mut roots, mut st, mut bare) = (0usize, false, false);
+        while s.p < b.len() && s.rem > 0 {
+            match f(&mut s, 16) {
+                Ok(x) => (roots, st, bare) = (roots + 1, st | x, bare | !x),
+                Err(true) => {
+                    (roots, st) = (roots + 1, true);
+                    break;
+                }
+                Err(false) => return None,
+            }
+        }
+        (roots > 0 && !(roots > 1 && bare)).then_some(if st { 88 } else { 78 })
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], bool> {
+        let end = self.p.checked_add(n).ok_or(false)?;
+        if end > self.b.len() {
+            return Err(!self.eof);
+        }
+        let s = &self.b[self.p..end];
+        self.p = end;
+        Ok(s)
+    }
+
+    fn be(&mut self, nb: usize, inl: u64) -> Result<u64, bool> {
+        if nb == 0 {
+            Ok(inl)
+        } else {
+            Ok(ube(self.take(nb)?))
+        }
+    }
+
+    fn skip(&mut self, n: usize, utf8: bool) -> Result<bool, bool> {
+        let start = self.p;
+        match self.take(n) {
+            Ok(s) if !utf8 || core::str::from_utf8(s).is_ok() => Ok(true),
+            Err(true)
+                if !utf8
+                    || core::str::from_utf8(&self.b[start..])
+                        .err()
+                        .is_none_or(|e| e.error_len().is_none()) =>
+            {
+                Err(true)
+            }
+            _ => Err(false),
+        }
+    }
+
+    fn kids(
+        &mut self,
+        count: u64,
+        is_map: bool,
+        dep: u8,
+        f: fn(&mut Self, u8) -> Result<bool, bool>,
+    ) -> Result<bool, bool> {
+        let slots = if is_map {
+            count.checked_mul(2).ok_or(false)?
+        } else {
+            count
+        };
+        if self.eof && slots > (self.b.len() - self.p) as u64 {
+            return Err(false);
+        }
+        for _ in 0..slots {
+            if self.rem == 0 || (!self.eof && self.p >= self.b.len()) {
+                return Err(true);
+            }
+            f(self, dep - 1)?;
+        }
+        Ok(true)
+    }
+
+    fn lead(&mut self, dep: u8) -> Result<u8, bool> {
+        if dep == 0 || self.rem == 0 {
+            return Err(true);
+        }
+        self.rem -= 1;
+        Ok(self.take(1)?[0])
+    }
+
+    fn cbor(&mut self, dep: u8) -> Result<bool, bool> {
+        let ib = self.lead(dep)?;
+        let (mt, ai) = (ib >> 5, ib & 31);
         if (28..=30).contains(&ai) || (ai == 31 && matches!(mt, 0 | 1 | 6 | 7)) {
-            return None;
+            return Err(false);
         }
         let nb = if (24..=27).contains(&ai) {
-            1usize << (ai - 24)
+            1 << (ai - 24)
         } else {
             0
         };
-        let arg = if nb > 0 {
-            ube(b.get(p + 1..p + 1 + nb)?)
-        } else {
-            u64::from(ai)
-        };
-        p += 1 + nb;
-        if mt == 6 {
-            continue;
+        let arg = self.be(nb, u64::from(ai))?;
+        match mt {
+            0 | 1 => Ok(false),
+            6 => self.cbor(dep - 1).map(|_| true),
+            2 | 3 if ai != 31 => self.skip(usize::try_from(arg).map_err(|_| false)?, mt == 3),
+            2..=5 if ai == 31 => {
+                let mut odd = false;
+                while self.rem > 0 {
+                    let cb = *self.b.get(self.p).ok_or(!self.eof)?;
+                    if cb == 0xFF {
+                        self.p += usize::from(!odd);
+                        return if !odd { Ok(true) } else { Err(false) };
+                    }
+                    if mt <= 3 && ((cb >> 5) != mt || (cb & 31) >= 28) {
+                        return Err(false);
+                    }
+                    self.cbor(dep - 1)?;
+                    odd ^= mt == 5;
+                }
+                Ok(true)
+            }
+            4 | 5 => self.kids(arg, mt == 5, dep, Self::cbor),
+            7 if !(ai == 24 && arg < 32) => Ok((25..=27).contains(&ai)),
+            _ => Err(false),
         }
-        if mt == 7 && ai == 24 && arg < 32 {
-            return None;
-        }
-        if mt == 3 && ai != 31 {
-            core::str::from_utf8(b.get(p..p.checked_add(usize::try_from(arg).ok()?)?)?).ok()?;
-        }
-        return Some(if mt == 4 || mt == 5 { 88 } else { 78 });
     }
-    None
+
+    fn mp(&mut self, dep: u8) -> Result<bool, bool> {
+        let ib = self.lead(dep)?;
+        match ib {
+            0xC1 => Err(false),
+            0x00..=0x7F | 0xE0..=0xFF | 0xC0 | 0xC2 | 0xC3 => Ok(false),
+            0xCA..=0xD3 => {
+                self.take([4, 8, 1, 2, 4, 8, 1, 2, 4, 8][(ib - 0xCA) as usize])?;
+                Ok(matches!(ib, 0xCA | 0xCB))
+            }
+            0xA0..=0xBF | 0xD9..=0xDB | 0xC4..=0xC6 => {
+                let nb = match ib {
+                    0xA0..=0xBF => 0,
+                    0xD9 | 0xC4 => 1,
+                    0xDA | 0xC5 => 2,
+                    _ => 4,
+                };
+                let n = self.be(nb, u64::from(ib & 31))? as usize;
+                self.skip(n, !matches!(ib, 0xC4..=0xC6))
+            }
+            0xC7..=0xC9 | 0xD4..=0xD8 => {
+                let (nb, inl) = if ib >= 0xD4 {
+                    (0, 1u64 << (ib - 0xD4))
+                } else {
+                    (1 << (ib - 0xC7), 0)
+                };
+                let (n, ty) = (self.be(nb, inl)? as usize, self.take(1)?[0] as i8);
+                if ty == -1 && !matches!(n, 4 | 8 | 12) {
+                    return Err(false);
+                }
+                let pay = self.take(n)?;
+                let ns = match (ty, n) {
+                    (-1, 8) => (ube(pay) >> 34) as u32,
+                    (-1, 12) => ube(&pay[..4]) as u32,
+                    _ => 0,
+                };
+                if ns > 999_999_999 {
+                    Err(false)
+                } else {
+                    Ok(true)
+                }
+            }
+            0x80..=0x9F | 0xDC..=0xDF => {
+                let nb = match ib {
+                    0x80..=0x9F => 0,
+                    0xDC | 0xDE => 2,
+                    _ => 4,
+                };
+                let c = self.be(nb, u64::from(ib & 15))?;
+                self.kids(c, matches!(ib, 0x80..=0x8F | 0xDE | 0xDF), dep, Self::mp)
+            }
+        }
+    }
 }
 
-fn mp_ok(b: &[u8]) -> Option<u8> {
-    let ib = b[0];
-    let nb = match ib {
-        0xC1 => return None,
-        0xC4 | 0xC7 | 0xCC | 0xD0 | 0xD9 => 1,
-        0xC5 | 0xC8 | 0xCD | 0xD1 | 0xDA | 0xDC | 0xDE => 2,
-        0xCA | 0xC6 | 0xC9 | 0xCE | 0xD2 | 0xDB | 0xDD | 0xDF => 4,
-        0xCB | 0xCF | 0xD3 => 8,
-        _ => 0,
-    };
-    let v = if nb > 0 {
-        ube(b.get(1..1 + nb)?) as usize
-    } else {
-        0
-    };
-    match ib {
-        0xA0..=0xBF | 0xD9..=0xDB => {
-            let n = if ib <= 0xBF { usize::from(ib & 31) } else { v };
-            core::str::from_utf8(b.get(1 + nb..1 + nb + n)?).ok()?;
-            Some(78)
-        }
-        0xC7..=0xC9 | 0xD4..=0xD8 => {
-            let n = if ib >= 0xD4 { 1 << (ib - 0xD4) } else { v };
-            let ty = *b.get(1 + nb)? as i8;
-            b.get(2 + nb..2 + nb + n)?;
-            (ty != -1 || matches!(n, 4 | 8 | 12)).then_some(88)
-        }
-        0x80..=0x9F | 0xDC..=0xDF => Some(88),
-        _ => Some(78),
-    }
-}
-
-fn sniff_binary(b: &[u8]) -> Option<SniffResult> {
-    match (cbor_ok(b), mp_ok(b)) {
+fn sniff_binary(b: &[u8], eof: bool) -> Option<SniffResult> {
+    match (Bin::scan(b, eof, Bin::cbor), Bin::scan(b, eof, Bin::mp)) {
         (Some(s), None) => Some(hit(F::Cbor, tier(s), Te::Binary, s)),
         (None, Some(s)) => Some(hit(F::MsgPack, tier(s), Te::Binary, s)),
         (Some(sc), Some(sm)) => {
             let amb = sc == sm;
-            let (w, a) = if sm > sc {
-                (F::MsgPack, F::Cbor)
-            } else {
-                (F::Cbor, F::MsgPack)
-            };
-            let (cf, s1, s2) = if amb {
-                (Sc::Medium, 65, 62)
-            } else {
-                (Sc::High, 82, 45)
-            };
+            let (w, a) = [(F::Cbor, F::MsgPack), (F::MsgPack, F::Cbor)][usize::from(sm > sc)];
+            let (cf, s1, s2) = [(Sc::High, 82, 45), (Sc::Medium, 65, 62)][usize::from(amb)];
             let mut r = hit(w, cf, Te::Binary, s1);
             (r.ambiguous, r.alternatives) = (amb, alloc::vec![(a, s2)]);
             Some(r)
@@ -460,10 +600,12 @@ fn looks_like_brotli(b: &[u8]) -> bool {
     if a != 0 && m == 0 && ((w >> 4) & 7) == 1 {
         return false;
     }
-    let p = match (a, m) {
-        (0, _) => 1,
-        (_, 1..) => 4,
-        _ => 7,
+    let p = if a == 0 {
+        1
+    } else if m > 0 {
+        4
+    } else {
+        7
     };
     let q = p + 1 + u32::from(((w >> p) & 1) != 0);
     !(((w >> q) & 3) == 3 && ((w >> (q + 2)) & 1) != 0)
@@ -484,12 +626,22 @@ fn classify_text(text: &str, eof: bool) -> SniffResult {
         return hit(F::Rfc7464, Sc::Definite, Te::Utf8, 100);
     }
     let mut ls = t.lines().map(str::trim).filter(|s| !s.is_empty());
-    if let (Some(a), Some(b)) = (ls.next(), ls.next())
+    if let (Some(a), Some(mut cur)) = (ls.next(), ls.next())
         && matches!(a.as_bytes()[0], b'{' | b'[')
         && scan_json(a, true) == Some(F::Json)
-        && scan_json(b, eof && ls.next().is_none()) == Some(F::Json)
     {
-        return hit(F::Ndjson, Sc::High, Te::Utf8, 96);
+        let mut ok = true;
+        for _ in 0..8 {
+            let next = ls.next();
+            ok &= scan_json(cur, eof || next.is_some()) == Some(F::Json);
+            match next {
+                Some(n) if ok => cur = n,
+                _ => break,
+            }
+        }
+        if ok {
+            return hit(F::Ndjson, Sc::High, Te::Utf8, 96);
+        }
     }
     if let Some(fmt) = scan_json(t, eof) {
         let sc = match fmt {
@@ -501,33 +653,83 @@ fn classify_text(text: &str, eof: bool) -> SniffResult {
         return hit(fmt, tier(sc), Te::Utf8, sc);
     }
     if tb[0] == b'<' {
-        let low = t[..t.len().min(512)].to_ascii_lowercase();
+        let mut cap = t.len().min(512);
+        while !t.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        let low = t[..cap].to_ascii_lowercase();
         let html = [
             "<html", "<head", "<body", "<meta ", "<br>", "<hr>", "<img ", "<input ", "<link ",
         ];
         if low.starts_with("<?xml") {
             return hit(F::Xml, Sc::Definite, Te::Utf8, 100);
-        } else if low.starts_with("<!doctype html") {
+        }
+        if low.starts_with("<!doctype html") {
             return hit(F::Html, Sc::Definite, Te::Utf8, 100);
-        } else if html.iter().any(|p| low.contains(p)) {
+        }
+        if html.iter().any(|p| low.contains(p)) {
             return hit(F::Html, Sc::High, Te::Utf8, 90);
-        } else if low.starts_with("<!doctype ")
-            || (tb.len() >= 3 && (tb[1].is_ascii_alphabetic() || tb[1] == b'_') && t.contains('>'))
-        {
+        }
+        let mut r = t;
+        loop {
+            let rt = r.trim_start();
+            let next = rt
+                .strip_prefix("<!--")
+                .and_then(|s| s.split_once("-->"))
+                .or_else(|| rt.strip_prefix("<?").and_then(|s| s.split_once("?>")));
+            let Some((_, rest)) = next else {
+                break;
+            };
+            r = rest;
+        }
+        let rb = r.trim_start().as_bytes();
+        let xml_el = rb.len() >= 3
+            && rb[0] == b'<'
+            && (rb[1].is_ascii_alphabetic() || rb[1] == b'_')
+            && r.contains('>');
+        if low.starts_with("<!doctype ") || xml_el {
             return hit(F::Xml, Sc::High, Te::Utf8, 90);
         }
     }
     score_lines(t, eof)
 }
 
+fn is_json_num(tok: &str) -> Option<bool> {
+    if matches!(
+        tok,
+        "Infinity" | "+Infinity" | "-Infinity" | "NaN" | "+NaN" | "-NaN"
+    ) {
+        return Some(true);
+    }
+    let plus = tok.strip_prefix('+');
+    let (s, j5) = plus.map_or((tok.strip_prefix('-').unwrap_or(tok), false), |r| (r, true));
+    if let Some(h) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return (!h.is_empty() && h.bytes().all(|c| c.is_ascii_hexdigit())).then_some(true);
+    }
+    let (mant, exp) = s
+        .find(['e', 'E'])
+        .map_or((s, None), |i| (&s[..i], Some(&s[i + 1..])));
+    if let Some(e) = exp.map(|e| e.strip_prefix(['+', '-']).unwrap_or(e))
+        && (e.is_empty() || !e.bytes().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    let (ip, fp) = mant
+        .split_once('.')
+        .map_or((mant, None), |(a, b)| (a, Some(b)));
+    let ok = ip.bytes().all(|c| c.is_ascii_digit())
+        && !(ip.len() > 1 && ip.starts_with('0'))
+        && fp.is_none_or(|f| f.bytes().all(|c| c.is_ascii_digit()))
+        && !(ip.is_empty() && fp.is_none_or(str::is_empty));
+    ok.then_some(j5 || ip.is_empty() || fp == Some(""))
+}
+
 fn scan_json(t: &str, eof: bool) -> Option<F> {
-    let (b, mut i, mut dep, mut comm, mut j5, mut last) =
-        (t.as_bytes(), 0, 0usize, false, false, 0u8);
-    let kind = |j5, c| match (j5, c) {
-        (true, _) => F::Json5,
-        (_, true) => F::Jsonc,
-        _ => F::Json,
-    };
+    let (b, mut i, mut comm, mut j5, mut st, mut comma) =
+        (t.as_bytes(), 0, false, false, 0u8, false);
+    let mut stack: Vec<u8> = Vec::new();
+    let kind =
+        |j5, c| [F::Json, F::Jsonc, F::Json5, F::Json5][usize::from(c) + 2 * usize::from(j5)];
     while i < b.len() {
         while i < b.len() && b[i].is_ascii_whitespace() {
             i += 1;
@@ -545,69 +747,82 @@ fn scan_json(t: &str, eof: bool) -> Option<F> {
             }
             b'/' if b[i..].starts_with(b"/*") => {
                 comm = true;
-                i += 2 + b[i + 2..]
-                    .windows(2)
-                    .position(|w| w == b"*/")
-                    .map_or(b.len() - i - 2, |x| x + 2);
+                let off = b[i + 2..].windows(2).position(|w| w == b"*/");
+                i += 2 + off.map_or(b.len() - i - 2, |x| x + 2);
             }
-            c @ (b'{' | b'[') => {
-                dep += 1;
-                last = c;
-                i += 1;
+            c @ (b'{' | b'[') if st == 0 => {
+                stack.push(c);
+                (comma, st, i) = (false, u8::from(c == b'{'), i + 1);
             }
-            b'}' | b']' if dep > 0 => {
-                j5 |= last == b',';
-                dep -= 1;
-                last = b'v';
-                i += 1;
+            c @ (b'}' | b']') if stack.pop() == Some(if c == b'}' { b'{' } else { b'[' }) => {
+                let es = u8::from(c == b'}');
+                if st != 3 && st != es {
+                    return None;
+                }
+                j5 |= st == es && comma;
+                (comma, st, i) = (false, 3, i + 1);
             }
-            c @ (b',' | b':') if dep > 0 => {
-                last = c;
-                i += 1;
+            b',' if st == 3 && !stack.is_empty() => {
+                (comma, st, i) = (true, u8::from(stack.last() == Some(&b'{')), i + 1);
             }
-            q @ (b'"' | b'\'') => {
+            b':' if st == 2 => (comma, st, i) = (false, 0, i + 1),
+            q @ (b'"' | b'\'') if st <= 1 => {
                 j5 |= q == b'\'';
                 i += 1;
                 while i < b.len() && b[i] != q {
-                    if b[i] < 0x20 {
+                    if b[i] == b'\\' {
+                        j5 |= b.get(i + 1).is_some_and(|c| matches!(c, b'\n' | b'\r'));
+                        i += 2;
+                    } else if b[i] < 0x20 {
                         return None;
+                    } else {
+                        i += 1;
                     }
-                    i += 1 + usize::from(b[i] == b'\\');
                 }
                 if i >= b.len() {
                     return (!eof).then_some(kind(j5, comm));
                 }
-                last = b'v';
-                i += 1;
+                (comma, st, i) = (false, 3 - u8::from(st == 1), i + 1);
             }
             _ => {
                 let s = i;
-                while i < b.len() && !b[i].is_ascii_whitespace() && !b",:}]}/\"'".contains(&b[i]) {
+                while i < b.len() && !b[i].is_ascii_whitespace() && !b",:{}[]/\"'".contains(&b[i]) {
                     i += 1;
                 }
                 let tok = &t[s..i];
-                let unq =
-                    dep > 0 && b[i..].iter().find(|c| !c.is_ascii_whitespace()) == Some(&b':');
-                let sp = matches!(
-                    tok,
-                    "Infinity" | "+Infinity" | "-Infinity" | "NaN" | "+NaN" | "-NaN"
-                );
-                if unq || sp || tok.starts_with("0x") {
-                    j5 = true;
-                } else if tok.parse::<f64>().is_ok() {
-                    j5 |= tok.starts_with('+');
-                } else if !matches!(tok, "true" | "false" | "null") {
+                if tok.is_empty() || st >= 2 {
                     return None;
                 }
-                last = b'v';
+                if st == 1 {
+                    let tb = tok.as_bytes();
+                    let head = tb[0].is_ascii_alphabetic() || matches!(tb[0], b'_' | b'$');
+                    if !head
+                        || !tb
+                            .iter()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+                    {
+                        return None;
+                    }
+                    (j5, comma, st) = (true, false, 2);
+                } else {
+                    if !matches!(tok, "true" | "false" | "null") {
+                        let Some(nj) = is_json_num(tok) else {
+                            let pfx = !eof
+                                && i == b.len()
+                                && ["true", "false", "null"].iter().any(|k| k.starts_with(tok));
+                            return pfx.then_some(kind(j5, comm));
+                        };
+                        j5 |= nj;
+                    }
+                    (comma, st) = (false, 3);
+                }
             }
         }
     }
-    (!eof || (dep == 0 && last == b'v')).then_some(kind(j5, comm))
+    (!eof || (stack.is_empty() && st == 3)).then_some(kind(j5, comm))
 }
 
 fn score_lines(t: &str, eof: bool) -> SniffResult {
-    let mut cands: Vec<(F, u8)> = Vec::new();
     let lines: Vec<&str> = t
         .lines()
         .map(str::trim)
@@ -620,26 +835,7 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
         .copied()
         .find(|s| !s.starts_with('#') && !s.starts_with("//"))
         .unwrap_or("");
-    let mut add = |cond: bool, fmt: F, sc: u8| {
-        if cond {
-            cands.push((fmt, sc));
-        }
-    };
-    let lua = ["return {", "return{", "--[[", "local ", "function "]
-        .iter()
-        .any(|p| f.starts_with(p))
-        || (f.starts_with("--") && (t.contains("return {") || t.contains("local ")));
-    add(lua, F::Lua, 90);
-    add(
-        fnc.strip_suffix('{').is_some_and(|h| !h.contains(':'))
-            && t.contains('=')
-            && t.contains('}'),
-        F::Hcl,
-        90,
-    );
-    let (mut ok, mut flg) = (15u8, 0u8); // ok: 1=toml 2=env 4=ini 8=props; flg: 1=semi 2=bang 4=sec 8=exp
-    let (mut t_kv, mut t_ty, mut e_kv, mut e_up, mut i_kv, mut p_kv, mut p_dot, mut y_ok, mut y_no) =
-        (0u32, 0, 0, 0, 0, 0, 0, 0, 0);
+    let (mut ok, mut flg, mut c) = (15u8, 0u8, [0u32; 9]);
     for &l in &lines {
         if l.starts_with('#') {
             continue;
@@ -655,32 +851,25 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
             _ => (0, 0),
         };
         if b != 0 {
-            ok &= m;
-            flg |= b;
-            y_no += 1;
+            (ok, flg, c[8]) = (ok & m, flg | b, c[8] + 1);
             continue;
         }
         let yv = l.split_once(':').is_some_and(|(k, v)| {
             !k.is_empty() && !k.contains('=') && (v.is_empty() || v.starts_with(' '))
         });
-        if l.starts_with("- ") || l == "-" || yv {
-            y_ok += 1;
-        } else {
-            y_no += 1;
-        }
+        c[7 + usize::from(!(l.starts_with("- ") || l == "-" || yv))] += 1;
         let body = l.strip_prefix("export ").map_or(l, |r| {
-            ok &= 2;
-            flg |= 8;
+            (ok, flg) = (ok & 2, flg | 8);
             r.trim_start()
         });
         if let Some((k, v)) = body.split_once('=').filter(|(k, _)| !k.trim().is_empty()) {
             let kb = k.trim().as_bytes();
-            i_kv += 1;
-            if (kb[0].is_ascii_alphabetic() || kb[0] == b'_')
-                && kb.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
-            {
-                e_kv += 1;
-                e_up += u32::from(kb.iter().all(|c| !c.is_ascii_lowercase()));
+            c[4] += 1;
+            let ek = (kb[0].is_ascii_alphabetic() || kb[0] == b'_')
+                && kb.iter().all(|x| x.is_ascii_alphanumeric() || *x == b'_');
+            if ek {
+                c[2] += 1;
+                c[3] += u32::from(kb.iter().all(|x| !x.is_ascii_lowercase()));
             } else {
                 ok &= !2;
             }
@@ -694,8 +883,7 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
                 || matches!(val, "true" | "false")
                 || val.parse::<i64>().is_ok();
             if ty || val.parse::<f64>().is_ok() || (val.len() >= 10 && val.as_bytes()[4] == b'-') {
-                t_kv += 1;
-                t_ty += u32::from(ty);
+                (c[0], c[1]) = (c[0] + 1, c[1] + u32::from(ty));
             } else {
                 ok &= !1;
             }
@@ -707,69 +895,63 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
             .map(|s| l[..s].trim())
             .filter(|k| !k.is_empty() && !k.contains(' '))
         {
-            p_kv += 1;
-            p_dot += u32::from(pk.contains('.'));
+            (c[5], c[6]) = (c[5] + 1, c[6] + u32::from(pk.contains('.')));
         } else {
             ok &= !8;
         }
     }
-    let sec = (flg & 4) != 0;
-    add(
-        (ok & 1) != 0 && (t_kv > 0 || sec),
-        F::Toml,
-        72 + 10 * u8::from(t_ty > 0) + 8 * u8::from(sec && t_ty > 0),
+    let (sec, yh) = (
+        (flg & 4) != 0,
+        fnc.starts_with("%YAML") || fnc == "---" || fnc.starts_with("--- "),
     );
-    add(
-        (ok & 2) != 0 && e_kv > 0,
-        F::Dotenv,
-        if (flg & 8) != 0 {
-            92
-        } else {
-            70 + 16 * u8::from(e_up == e_kv)
-        },
-    );
-    add(
-        (ok & 4) != 0 && (sec || (flg & 1) != 0) && (i_kv > 0 || sec),
-        F::Ini,
-        80 + 4 * u8::from(sec) + 8 * u8::from(sec && (flg & 1) != 0),
-    );
-    add(
-        (ok & 8) != 0 && p_kv > 0 && ((flg & 2) != 0 || p_dot > 0),
-        F::Properties,
-        78 + 10 * u8::from((flg & 2) != 0),
-    );
-    let y_hdr = fnc.starts_with("%YAML") || fnc == "---" || fnc.starts_with("--- ");
-    let y_body = !t.lines().take(64).any(|r| r.starts_with('\t')) && y_ok > 0 && y_no <= y_ok;
-    add(
-        y_hdr || y_body,
-        F::Yaml,
-        if y_hdr {
-            94
-        } else {
-            66 + 16 * u8::from(y_no == 0)
-        },
-    );
+    let lua = ["return {", "return{", "--[[", "local ", "function "]
+        .iter()
+        .any(|p| f.starts_with(p))
+        || (f.starts_with("--") && (t.contains("return {") || t.contains("local ")));
+    let hcl = fnc.strip_suffix('{').is_some_and(|h| !h.contains(':'))
+        && t.contains('=')
+        && t.contains('}');
+    let st = 72 + 10 * u8::from(c[1] > 0) + 8 * u8::from(sec && c[1] > 0);
+    let se = [70 + 16 * u8::from(c[3] == c[2]), 92][usize::from((flg & 8) != 0)];
+    let si = 80 + 4 * u8::from(sec) + 8 * u8::from(sec && (flg & 1) != 0);
+    let sp = 78 + 10 * u8::from((flg & 2) != 0);
+    let sy = [66 + 16 * u8::from(c[8] == 0), 94][usize::from(yh)];
+    let ini_ok = (ok & 4) != 0 && (sec || (flg & 1) != 0) && (c[4] > 0 || sec);
+    let prop_ok = (ok & 8) != 0 && c[5] > 0 && ((flg & 2) != 0 || c[6] > 0);
+    let y_ok = yh || (!t.lines().take(64).any(|r| r.starts_with('\t')) && c[7] > 0 && c[8] <= c[7]);
+    let rules = [
+        (lua, F::Lua, 90),
+        (hcl, F::Hcl, 90),
+        ((ok & 1) != 0 && (c[0] > 0 || sec), F::Toml, st),
+        ((ok & 2) != 0 && c[2] > 0, F::Dotenv, se),
+        (ini_ok, F::Ini, si),
+        (prop_ok, F::Properties, sp),
+        (y_ok, F::Yaml, sy),
+    ];
+    let mut cands: Vec<(F, u8)> = rules
+        .into_iter()
+        .filter(|r| r.0)
+        .map(|(_, f, s)| (f, s))
+        .collect();
     for (d, fmt) in [(b'\t', F::Tsv), (b',', F::Csv)] {
         let (mut first, mut same) = (0usize, 0usize);
         for &l in lines.iter().take(32) {
-            let (mut c, mut q) = (1usize, false);
+            let (mut n, mut q) = (1usize, false);
             for ch in l.bytes() {
-                if ch == b'"' {
-                    q = !q;
-                } else if !q && ch == d {
-                    c += 1;
-                }
+                q ^= ch == b'"';
+                n += usize::from(!q && ch == d);
             }
             if first == 0 {
-                first = c;
-            } else if c != first {
+                first = n;
+            } else if n != first {
                 same = 0;
                 break;
             }
             same += 1;
         }
-        if (same >= 2 && first >= 2) || (eof && same == 1 && first >= 3 && !t.contains([':', '=']))
-        {
+        let ok_dsv = (same >= 2 && first >= 2)
+            || (eof && same == 1 && first >= 3 && !t.contains([':', '=']));
+        if ok_dsv {
             cands.push((
                 fmt,
                 60 + 14 * u8::from(same >= 2) + 10 * u8::from(same >= 3),
@@ -785,13 +967,12 @@ fn score_lines(t: &str, eof: bool) -> SniffResult {
     let amb = cands
         .get(1)
         .is_some_and(|&(_, s2)| sc.saturating_sub(s2) <= 10);
-    let cf = match (sc, amb) {
-        (85.., false) => Sc::High,
-        (60.., _) => Sc::Medium,
-        _ => Sc::Low,
+    let cf = if sc < 60 {
+        Sc::Low
+    } else {
+        tier(if amb { 84 } else { sc })
     };
     let mut r = hit(best, cf, Te::Utf8, sc);
-    r.ambiguous = amb;
-    r.alternatives = cands[1..].to_vec();
+    (r.ambiguous, r.alternatives) = (amb, cands[1..].to_vec());
     r
 }

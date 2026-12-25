@@ -9,9 +9,10 @@ use stury::formats::hcl::{
 };
 use stury::formats::json::write::JsonWriter;
 use stury::formats::toml::{
-    self, TomlCstAdapter, TomlDateTimeKind, TomlLimits, TomlNumber, TomlSpec, TomlWriter,
-    parse_toml_cst_with_limits, parse_toml_cst_with_spec, parse_toml_datetime, parse_toml_number,
-    project_toml_tape, write_toml,
+    self, TomlCstAdapter, TomlDateTimeKind, TomlLimits, TomlNumber, TomlParseOptions, TomlSpec,
+    TomlWriter, parse_toml_cst_with_limits, parse_toml_cst_with_spec, parse_toml_datetime,
+    parse_toml_number, parse_toml_tape, parse_toml_tape_with_options, project_toml_tape,
+    validate_with_options, write_toml,
 };
 use stury::model::cst::driver::{
     EditStep, FactEdit, FactSelector, InsertSpec, Position, ValueSpec,
@@ -2037,4 +2038,191 @@ fn serde_quote_ascii(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[test]
+fn toml_direct_tape_matches_cst_projection_and_passes_toml_test_v10_v11() {
+    // Differential parity between `parse_toml_tape` and `parse_toml_cst + project_toml_tape`.
+    let cases = [
+        "",
+        "# comment only\n",
+        "a = 1\nb = 0\nc = -42\nd = 3.14\ne = true\nf = false\n",
+        "bare_key = \"hello\\tworld\\n\\\"\\\\\"\n'lit' = 'raw \\n'\n\"\" = \"empty\"\n\"u\\u00E9\" = \"caf\\u00e9\"\n",
+        "ml = \"\"\"\nline1 \\\n  cont\n\"q\" \"\"qq\"\" \"\"\"\"\"\nraw = '''\nhello 'one' ''two''\n'''\n",
+        "d = 2024-02-29\nt = 07:32:00.5\nodt = 1979-05-27T07:32:00Z\nldt = 1979-05-27T07:32:00\n",
+        "a.b.c = 1\na.b.d = 2\n[a.b.e]\nf = 3\n[super.sub]\nx = 1\n[super]\ny = 2\n",
+        "[[fruits]]\nname = \"apple\"\n[fruits.physical]\ncolor = \"red\"\n[[fruits]]\nname = \"banana\"\n",
+        "inline = { a.b = 1, a.c = [1, 2, { x = \"ok\" }], }\n",
+    ];
+    for case in cases {
+        let tree = parse_toml_str(case, TomlSpec::V1_1).expect("cst parse");
+        let (cst_tape, _, _) = project_toml_tape(&tree).expect("cst project");
+        let direct_tape = parse_toml_tape(case.as_bytes()).expect("direct tape");
+        assert_eq!(
+            tape_to_json(&direct_tape),
+            tape_to_json(&cst_tape),
+            "JSON parity mismatch on:\n{case}"
+        );
+        assert_eq!(
+            direct_tape.nodes().len(),
+            cst_tape.nodes().len(),
+            "tape node count mismatch on:\n{case}"
+        );
+        toml::validate(case.as_bytes()).expect("direct validate");
+    }
+
+    // Large table (> 16 keys) triggers hash-index promotion; verify lookup + dup rejection.
+    let mut big = String::new();
+    for i in 0..64 {
+        big.push_str(&format!("k_{i:02} = {i}\n"));
+    }
+    let big_cst = parse_toml_str(&big, TomlSpec::V1_1).expect("big cst");
+    let (big_cst_tape, _, _) = project_toml_tape(&big_cst).expect("big cst project");
+    let big_direct = parse_toml_tape(big.as_bytes()).expect("big direct");
+    assert_eq!(tape_to_json(&big_direct), tape_to_json(&big_cst_tape));
+    let mut big_dup = big.clone();
+    big_dup.push_str("k_00 = 999\n");
+    assert!(parse_toml_tape(big_dup.as_bytes()).is_err());
+    assert!(toml::validate(big_dup.as_bytes()).is_err());
+
+    // Limits parity.
+    assert!(
+        parse_toml_tape_with_options(
+            b"a = [[[[[1]]]]]\n",
+            &TomlParseOptions {
+                spec: TomlSpec::V1_1,
+                limits: TomlLimits {
+                    max_depth: 3,
+                    max_nodes: 0,
+                },
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        validate_with_options(
+            b"a = 1\nb = 2\nc = 3\n",
+            &TomlParseOptions {
+                spec: TomlSpec::V1_1,
+                limits: TomlLimits {
+                    max_depth: 64,
+                    max_nodes: 2,
+                },
+            },
+        )
+        .is_err()
+    );
+
+    // Official `toml-test` V1.0 (208 valid / 509 invalid) & V1.1 (218 valid / 502 invalid)
+    // when the local conformance corpus is present.
+    let corpus = std::path::Path::new(
+        "/Users/filip/Projects/stury/src/formats/toml/test/conformance/toml-test",
+    );
+    if !corpus.exists() {
+        return;
+    }
+    for (manifest, spec) in [
+        ("files-toml-1.0.0", TomlSpec::V1_0),
+        ("files-toml-1.1.0", TomlSpec::V1_1),
+    ] {
+        let list = std::fs::read_to_string(corpus.join(manifest)).expect("read manifest");
+        let opts = TomlParseOptions {
+            spec,
+            limits: TomlLimits::default(),
+        };
+        let (mut valid_ok, mut invalid_ok) = (0usize, 0usize);
+        let mut failures = Vec::new();
+        for line in list.lines().map(str::trim).filter(|l| l.ends_with(".toml")) {
+            let bytes = std::fs::read(corpus.join(line)).expect("read toml case");
+            if line.starts_with("valid/") {
+                let direct_res = parse_toml_tape_with_options(&bytes, &opts);
+                let val_res = validate_with_options(&bytes, &opts);
+                if direct_res.is_err() || val_res.is_err() {
+                    failures.push(format!(
+                        "[{manifest}] VALID rejected: {line} (tape={direct_res:?}, val={val_res:?})"
+                    ));
+                    continue;
+                }
+                let direct_tape = direct_res.unwrap();
+                let cst =
+                    parse_toml_cst_with_spec(SourceBuf::from_utf8(bytes.clone()).unwrap(), spec);
+                match cst.and_then(|t| project_toml_tape(&t).map(|(tp, _, _)| tape_to_json(&tp))) {
+                    Ok(cst_json) => {
+                        let direct_json = tape_to_json(&direct_tape);
+                        if direct_json != cst_json {
+                            failures.push(format!(
+                                "[{manifest}] JSON mismatch on {line}:\ndirect: {direct_json}\ncst:    {cst_json}"
+                            ));
+                            continue;
+                        }
+                    }
+                    Err(e) => {
+                        failures.push(format!("[{manifest}] CST rejected VALID {line}: {e:?}"));
+                        continue;
+                    }
+                }
+                valid_ok += 1;
+            } else if line.starts_with("invalid/") {
+                let direct_res = parse_toml_tape_with_options(&bytes, &opts);
+                let val_res = validate_with_options(&bytes, &opts);
+                if direct_res.is_ok() || val_res.is_ok() {
+                    failures.push(format!(
+                        "[{manifest}] INVALID accepted: {line} (tape_ok={}, val_ok={})",
+                        direct_res.is_ok(),
+                        val_res.is_ok()
+                    ));
+                    continue;
+                }
+                invalid_ok += 1;
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "[{manifest}] {} failures (valid_ok={valid_ok}, invalid_ok={invalid_ok}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+        if spec == TomlSpec::V1_0 {
+            assert_eq!((valid_ok, invalid_ok), (208, 509));
+        } else {
+            assert_eq!((valid_ok, invalid_ok), (218, 502));
+        }
+    }
+}
+
+#[test]
+fn hcl_optimistic_container_rollback_and_wide_object_dup_detection() {
+    // Container literals followed by expression continuations must roll back cleanly to SK_EXPR
+    // and preserve every byte losslessly.
+    let expr_src = "\
+# leading comment
+a = [1, 2][0]
+b = { x = 1, y = 2 }.x
+c = { x = 1 } == { x = 1 }
+d = [[1, 2][0], { k = \"v\" }.k]
+e = { nested = [10, 20][1], plain = [3, 4] }
+";
+    let tree = parse_hcl_str(expr_src).expect("parse expr continuations");
+    assert_eq!(tree.render(), expr_src.as_bytes());
+    let (tape, _, _) = project_hcl_tape(&tree).expect("project expr continuations");
+    let json = tape_to_json(&tape);
+    assert!(json.contains("\"[1, 2][0]\""), "got {json}");
+    assert!(json.contains("\"{ x = 1, y = 2 }.x\""), "got {json}");
+    assert!(json.contains("\"{ x = 1 } == { x = 1 }\""), "got {json}");
+
+    // Wide object (> 16 keys) triggers seeded open-addressed NameIndex; verify both valid parse
+    // and duplicate detection (including escaped key colliding with unquoted key).
+    let mut wide = String::from("m = {\n");
+    for i in 0..40 {
+        wide.push_str(&format!("  k{i} = {i}\n"));
+    }
+    let valid_wide = format!("{wide}}}\n");
+    let wtree = parse_hcl_str(&valid_wide).expect("parse wide object");
+    assert_eq!(wtree.render(), valid_wide.as_bytes());
+
+    let dup_plain = format!("{wide}  k17 = 999\n}}\n");
+    assert!(parse_hcl_str(&dup_plain).is_err());
+
+    let dup_escaped = format!("{wide}  \"k\\u0031\\u0037\" = 999\n}}\n");
+    assert!(parse_hcl_str(&dup_escaped).is_err());
 }

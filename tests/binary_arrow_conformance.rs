@@ -1666,3 +1666,1173 @@ fn error_source_chains() {
     assert!(ae.source().is_some());
     assert!(ArrowError::OutOfMemory.source().is_none());
 }
+
+// =================================================================================================
+// 6. REGRESSION TESTS FOR ARROW IPC, CBOR, MESSAGEPACK, AND FORMAT SNIFFER EDGE CASES
+// =================================================================================================
+
+fn xxh32_seed0_test(d: &[u8]) -> u32 {
+    const P: [u32; 5] = [
+        2_654_435_761,
+        2_246_822_519,
+        3_266_489_917,
+        668_265_263,
+        374_761_393,
+    ];
+    let le32 = |o| u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]]);
+    let (mut i, mut h) = (0usize, P[4]);
+    if d.len() >= 16 {
+        let mut v = [P[0].wrapping_add(P[1]), P[1], 0, 0u32.wrapping_sub(P[0])];
+        while i + 16 <= d.len() {
+            for (k, a) in v.iter_mut().enumerate() {
+                *a = a
+                    .wrapping_add(le32(i + k * 4).wrapping_mul(P[1]))
+                    .rotate_left(13)
+                    .wrapping_mul(P[0]);
+            }
+            i += 16;
+        }
+        h = v[0]
+            .rotate_left(1)
+            .wrapping_add(v[1].rotate_left(7))
+            .wrapping_add(v[2].rotate_left(12))
+            .wrapping_add(v[3].rotate_left(18));
+    }
+    h = h.wrapping_add(d.len() as u32);
+    while i + 4 <= d.len() {
+        h = h
+            .wrapping_add(le32(i).wrapping_mul(P[2]))
+            .rotate_left(17)
+            .wrapping_mul(P[3]);
+        i += 4;
+    }
+    for &b in &d[i..] {
+        h = h
+            .wrapping_add(u32::from(b).wrapping_mul(P[4]))
+            .rotate_left(11)
+            .wrapping_mul(P[0]);
+    }
+    h = (h ^ (h >> 15)).wrapping_mul(P[1]);
+    h = (h ^ (h >> 13)).wrapping_mul(P[2]);
+    h ^ (h >> 16)
+}
+
+/// Locates the `(meta_range, body_range)` of the second encapsulated message (first RecordBatch)
+/// in an Arrow IPC Stream produced by `ArrowBatchWriter`.
+fn find_stream_rb_ranges(stream: &[u8]) -> (std::ops::Range<usize>, std::ops::Range<usize>) {
+    assert_eq!(&stream[0..4], &[0xFF; 4]);
+    let s_mlen = i32::from_le_bytes(stream[4..8].try_into().unwrap()) as usize;
+    let rb_off = 8 + s_mlen;
+    assert_eq!(&stream[rb_off..rb_off + 4], &[0xFF; 4]);
+    let rb_mlen = i32::from_le_bytes(stream[rb_off + 4..rb_off + 8].try_into().unwrap()) as usize;
+    let body_off = rb_off + 8 + rb_mlen;
+    let eos_off = stream.len() - 8;
+    (rb_off + 8..rb_off + 8 + rb_mlen, body_off..eos_off)
+}
+
+/// Replaces the `i64` body of a single compressed buffer in a 1-column non-null Arrow Stream.
+fn replace_single_compressed_body(
+    mut stream: Vec<u8>,
+    new_payload: &[u8],
+    uncomp_len: i64,
+) -> Vec<u8> {
+    let (mrange, brange) = find_stream_rb_ranges(&stream);
+    let old_body_len = brange.len() as i64;
+    let mut new_buf = Vec::with_capacity(8 + new_payload.len());
+    new_buf.extend_from_slice(&uncomp_len.to_le_bytes());
+    new_buf.extend_from_slice(new_payload);
+    let new_unpadded_len = new_buf.len() as i64;
+    while !new_buf.len().is_multiple_of(8) {
+        new_buf.push(0);
+    }
+    let new_body_len = new_buf.len() as i64;
+    // Patch Buffer(0, old_unpadded) first (before bodyLength overwrite, since old_unpadded may == old_body_len),
+    // then patch Message.bodyLength (which equals old_body_len).
+    let meta = &mut stream[mrange.clone()];
+    let mut buf_len_pos = None;
+    for i in (0..=meta.len().saturating_sub(16)).step_by(8) {
+        let off = i64::from_le_bytes(meta[i..i + 8].try_into().unwrap());
+        let len = i64::from_le_bytes(meta[i + 8..i + 16].try_into().unwrap());
+        if off == 0 && len > 0 && len <= old_body_len && len >= old_body_len - 7 {
+            meta[i + 8..i + 16].copy_from_slice(&new_unpadded_len.to_le_bytes());
+            buf_len_pos = Some(i + 8);
+            break;
+        }
+    }
+    assert!(
+        buf_len_pos.is_some(),
+        "failed to locate Buffer entry in metadata"
+    );
+    let mut patched_body = 0usize;
+    for i in (0..=meta.len().saturating_sub(8)).step_by(8) {
+        if Some(i) == buf_len_pos {
+            continue;
+        }
+        let v = i64::from_le_bytes(meta[i..i + 8].try_into().unwrap());
+        if v == old_body_len {
+            meta[i..i + 8].copy_from_slice(&new_body_len.to_le_bytes());
+            patched_body += 1;
+        }
+    }
+    assert!(patched_body >= 1, "failed to locate bodyLength in metadata");
+    let mut out = Vec::new();
+    out.extend_from_slice(&stream[..brange.start]);
+    out.extend_from_slice(&new_buf);
+    out.extend_from_slice(&stream[brange.end..]);
+    out
+}
+
+#[test]
+fn arrow_dependent_lz4_blocks_and_odin_250_rows() {
+    // 1. Self-contained multi-block dependent LZ4 frame (FLG=0x40, B.Indep=0):
+    // Block 1 writes 16 uncompressed bytes (b"0123456789abcdef");
+    // Block 2 is compressed with 0 literals and a match of length 16 at offset 16 (pointing into block 1!).
+    let expected_vals: Vec<i64> = vec![
+        i64::from_le_bytes(*b"01234567"),
+        i64::from_le_bytes(*b"89abcdef"),
+        i64::from_le_bytes(*b"01234567"),
+        i64::from_le_bytes(*b"89abcdef"),
+    ];
+    let batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(expected_vals.clone()),
+        )],
+        sel: None,
+        raw_len: 4,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let base_stream = write_arrow_stream(
+        &["x"],
+        &[LogicalType::Int64],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            compression: ArrowCompression::Lz4Frame,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let mut lz4 = Vec::new();
+    lz4.extend_from_slice(&0x184D_2204u32.to_le_bytes());
+    let flg = 0x4C; // Version=01, B.Indep=0 (dependent!), C.Size=1, C.Checksum=1
+    let bd = 0x40; // 64 KiB block max
+    let mut desc = vec![flg, bd];
+    desc.extend_from_slice(&32u64.to_le_bytes());
+    let hchk = (xxh32_seed0_test(&desc) >> 8) as u8;
+    lz4.extend_from_slice(&desc);
+    lz4.push(hchk);
+    // Block 1: uncompressed 16 bytes
+    lz4.extend_from_slice(&(16u32 | 0x8000_0000).to_le_bytes());
+    lz4.extend_from_slice(b"0123456789abcdef");
+    // Block 2: compressed — token 0x0C (0 literals, match len = 12 + 4 = 16), offset = 16 (into Block 1!)
+    let blk2 = [0x0Cu8, 16, 0];
+    lz4.extend_from_slice(&(blk2.len() as u32).to_le_bytes());
+    lz4.extend_from_slice(&blk2);
+    // EndMark + Content Checksum
+    lz4.extend_from_slice(&0u32.to_le_bytes());
+    lz4.extend_from_slice(&xxh32_seed0_test(b"0123456789abcdef0123456789abcdef").to_le_bytes());
+
+    let dep_stream = replace_single_compressed_body(base_stream, &lz4, 32);
+    let (_, got) = read_arrow_stream(dep_stream.as_slice(), ArrowReadOptions::default()).unwrap();
+    let rows: Vec<i64> = collect_rows(&got)
+        .into_iter()
+        .map(|r| match r[0] {
+            ScalarValue::Int64(v) => v,
+            ref o => panic!("expected Int64, got {o:?}"),
+        })
+        .collect();
+    assert_eq!(rows, expected_vals);
+
+    // 2. Real 250-row Odin `stury --to arrow` output (emits dependent LZ4 blocks FLG=0x4C).
+    let mut big_json = String::from("[");
+    for i in 0..250 {
+        if i > 0 {
+            big_json.push(',');
+        }
+        big_json.push_str(&format!(
+            r#"{{"id":{i},"name":"user_record_payload_{i:04}","score":{}}}"#,
+            i * 3
+        ));
+    }
+    big_json.push(']');
+    let Some(odin_arrow) = run_odin_stury(&["--to", "arrow"], big_json.as_bytes()) else {
+        return;
+    };
+    let (_, bs) = if odin_arrow.starts_with(b"ARROW1\0\0") {
+        read_arrow_file(
+            Arc::new(OwnedReadAt::new(Arc::from(odin_arrow))),
+            ArrowReadOptions::default(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .expect("read_arrow_file failed on 250-row Odin dependent-LZ4 Arrow output")
+    } else {
+        read_arrow_stream(odin_arrow.as_slice(), ArrowReadOptions::default())
+            .expect("read_arrow_stream failed on 250-row Odin dependent-LZ4 Arrow output")
+    };
+    let rows = collect_rows(&bs);
+    assert_eq!(rows.len(), 250);
+    assert_eq!(rows[0][0], ScalarValue::Int64(0));
+    assert_eq!(rows[249][0], ScalarValue::Int64(249));
+}
+
+#[test]
+fn detect_xml_multibyte_char_at_512_boundary() {
+    let two_byte = format!("<{}é>", "a".repeat(510));
+    assert_eq!(sniff_bytes(two_byte.as_bytes()).format, Some(FormatId::Xml));
+    let three_byte = format!("<{}€>", "a".repeat(510));
+    assert_eq!(
+        sniff_bytes(three_byte.as_bytes()).format,
+        Some(FormatId::Xml)
+    );
+}
+
+#[test]
+fn arrow_rejects_oom_bombs_missing_validity_and_length_mismatch() {
+    let make_utf8_stream = |vals: &[Option<&str>]| {
+        let batch = VectorBatch {
+            columns: vec![make_sv_col(vals)],
+            sel: None,
+            raw_len: vals.len(),
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        write_arrow_stream(
+            &["s"],
+            &[LogicalType::Utf8],
+            std::slice::from_ref(&batch),
+            ArrowWriteOptions {
+                use_string_view: false,
+                ..ArrowWriteOptions::default()
+            },
+        )
+        .unwrap()
+    };
+
+    // (a) Utf8 FieldNode.length = 1_000_000_000 with tiny offset buffer -> fails fast without OOM.
+    let mut bomb = make_utf8_stream(&[Some("a"), Some("b"), Some("c"), Some("d")]);
+    let (mr, _) = find_stream_rb_ranges(&bomb);
+    let mut patched = 0;
+    for i in (mr.start..=mr.end - 8).step_by(8) {
+        if i64::from_le_bytes(bomb[i..i + 8].try_into().unwrap()) == 4 {
+            bomb[i..i + 8].copy_from_slice(&1_000_000_000i64.to_le_bytes());
+            patched += 1;
+        }
+    }
+    assert!(patched >= 2);
+    assert!(read_arrow_stream(bomb.as_slice(), ArrowReadOptions::default()).is_err());
+
+    // (b) 0-byte validity buffer with FieldNode{length: i64::MAX, null_count: 1} -> Corrupt, no OOM.
+    let mut val_bomb = make_utf8_stream(&[Some("a"), Some("b"), Some("c"), Some("d")]);
+    let (mr, _) = find_stream_rb_ranges(&val_bomb);
+    // Find FieldNode (length=4, null_count=0) and overwrite with (i64::MAX, 1).
+    let mut fn_hit = false;
+    for i in (mr.start..=mr.end - 16).step_by(8) {
+        let a = i64::from_le_bytes(val_bomb[i..i + 8].try_into().unwrap());
+        let b = i64::from_le_bytes(val_bomb[i + 8..i + 16].try_into().unwrap());
+        if a == 4 && b == 0 {
+            val_bomb[i..i + 8].copy_from_slice(&i64::MAX.to_le_bytes());
+            val_bomb[i + 8..i + 16].copy_from_slice(&1i64.to_le_bytes());
+            fn_hit = true;
+            break;
+        }
+    }
+    assert!(fn_hit);
+    assert!(matches!(
+        read_arrow_stream(val_bomb.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+
+    // (c) 0-byte validity buffer with partial nulls (length=4, null_count=2) -> Corrupt.
+    let mut partial_null = make_utf8_stream(&[Some("a"), Some("b"), Some("c"), Some("d")]);
+    let (mr, _) = find_stream_rb_ranges(&partial_null);
+    for i in (mr.start..=mr.end - 16).step_by(8) {
+        let a = i64::from_le_bytes(partial_null[i..i + 8].try_into().unwrap());
+        let b = i64::from_le_bytes(partial_null[i + 8..i + 16].try_into().unwrap());
+        if a == 4 && b == 0 {
+            partial_null[i + 8..i + 16].copy_from_slice(&2i64.to_le_bytes());
+            break;
+        }
+    }
+    assert!(matches!(
+        read_arrow_stream(partial_null.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+
+    // (d) FieldNode.length != RecordBatch.length (1 vs 4) rejected on both decoded & skipped cols!
+    let batch2 = VectorBatch {
+        columns: vec![
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2, 3, 4])),
+            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 6, 7, 8])),
+        ],
+        sel: None,
+        raw_len: 4,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut mismatch = write_arrow_stream(
+        &["a", "b"],
+        &[LogicalType::Int64, LogicalType::Int64],
+        std::slice::from_ref(&batch2),
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    let (mr, _) = find_stream_rb_ranges(&mismatch);
+    let mut changed_first = false;
+    for i in (mr.start..=mr.end - 16).step_by(8) {
+        let a = i64::from_le_bytes(mismatch[i..i + 8].try_into().unwrap());
+        let b = i64::from_le_bytes(mismatch[i + 8..i + 16].try_into().unwrap());
+        if a == 4 && b == 0 {
+            mismatch[i..i + 8].copy_from_slice(&1i64.to_le_bytes());
+            changed_first = true;
+            break;
+        }
+    }
+    assert!(changed_first);
+    assert!(matches!(
+        read_arrow_stream(mismatch.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+    // Even when projecting only column 1 (skipping column 0), mismatch is still rejected.
+    assert!(matches!(
+        read_arrow_stream(
+            mismatch.as_slice(),
+            ArrowReadOptions {
+                projection: Some(vec![1]),
+                ..ArrowReadOptions::default()
+            }
+        ),
+        Err(ArrowError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn arrow_utf8_rejects_mid_codepoint_offset_split() {
+    // Write two valid rows ["é", ""] -> data = [0xC3, 0xA9], offsets = [0, 2, 2].
+    // Patch offsets[1] from 2 to 1 so row 0 = [0xC3] and row 1 = [0xA9] (mid-codepoint split!).
+    let batch = VectorBatch {
+        columns: vec![make_sv_col(&[Some("é"), Some("")])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut stream = write_arrow_stream(
+        &["u"],
+        &[LogicalType::Utf8],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            use_string_view: false,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let (_, brange) = find_stream_rb_ranges(&stream);
+    let body = &mut stream[brange];
+    let want: [u8; 12] = [0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0];
+    let pos = body.windows(12).position(|w| w == want).unwrap();
+    body[pos + 4..pos + 8].copy_from_slice(&1i32.to_le_bytes());
+    assert!(matches!(
+        read_arrow_stream(stream.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn arrow_utf8_view_null_row_sanitizes_untrusted_view() {
+    let batch = VectorBatch {
+        columns: vec![make_sv_col(&[Some("hello"), None])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut stream = write_arrow_stream(
+        &["v"],
+        &[LogicalType::Utf8],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            use_string_view: true,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let (_, brange) = find_stream_rb_ranges(&stream);
+    // Body layout: 8-byte padded validity bitmap, then two 16-byte StringView structs.
+    // Corrupt row 1 (null) view to len=20, prefix="xxxx", buf_idx=i32::MAX, off=i32::MAX.
+    let v1 = brange.start + 8 + 16;
+    stream[v1..v1 + 4].copy_from_slice(&20i32.to_le_bytes());
+    stream[v1 + 4..v1 + 8].copy_from_slice(b"xxxx");
+    stream[v1 + 8..v1 + 12].copy_from_slice(&i32::MAX.to_le_bytes());
+    stream[v1 + 12..v1 + 16].copy_from_slice(&i32::MAX.to_le_bytes());
+
+    let (_, got) = read_arrow_stream(stream.as_slice(), ArrowReadOptions::default()).unwrap();
+    assert_eq!(
+        collect_rows(&got),
+        vec![
+            vec![ScalarValue::Utf8("hello".into())],
+            vec![ScalarValue::Null],
+        ]
+    );
+    // Ensure sanitized null view is StringView::EMPTY (no untrusted buf_idx/offset) and safe to read.
+    if let ColumnData::StringView { views, buffers } = &got[0].columns[0].data {
+        assert_eq!(views[1].words_u64(), StringView::EMPTY.words_u64());
+        assert_eq!(views[1].as_bytes(buffers.as_slice()), b"");
+    } else {
+        panic!("expected StringView");
+    }
+}
+
+#[test]
+fn arrow_multibatch_dictionary_replacement_and_nested_dictionaries() {
+    let lt_dict = LogicalType::Dict {
+        key_bits: 16,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let mk_dict = |vals: &[&str], keys: &[u32]| {
+        let dv = Arc::new(make_sv_col(
+            &vals.iter().map(|s| Some(*s)).collect::<Vec<_>>(),
+        ));
+        ColumnVector::new(
+            lt_dict.clone(),
+            ColumnData::Dictionary {
+                keys: DictKeys::from_u32_vec(keys.to_vec(), vals.len()),
+                values: dv,
+            },
+        )
+    };
+    let b1 = VectorBatch {
+        columns: vec![mk_dict(&["apple", "banana"], &[0, 1])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let b2 = VectorBatch {
+        columns: vec![mk_dict(&["cherry", "date"], &[0, 1])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 1,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let b3 = VectorBatch {
+        columns: vec![mk_dict(&["elderberry_long_string"], &[0, 0])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 2,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let b4 = VectorBatch {
+        columns: vec![mk_dict(&["fig", "grape", "honeydew_long_value"], &[2, 0])],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 3,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let expected = vec![
+        vec![ScalarValue::Utf8("apple".into())],
+        vec![ScalarValue::Utf8("banana".into())],
+        vec![ScalarValue::Utf8("cherry".into())],
+        vec![ScalarValue::Utf8("date".into())],
+        vec![ScalarValue::Utf8("elderberry_long_string".into())],
+        vec![ScalarValue::Utf8("elderberry_long_string".into())],
+        vec![ScalarValue::Utf8("honeydew_long_value".into())],
+        vec![ScalarValue::Utf8("fig".into())],
+    ];
+    for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
+        let bytes = match fmt {
+            ArrowFormat::File => write_arrow_file(
+                &["fruit"],
+                std::slice::from_ref(&lt_dict),
+                &[b1.clone(), b2.clone(), b3.clone(), b4.clone()],
+                ArrowWriteOptions::default(),
+            )
+            .unwrap(),
+            ArrowFormat::Stream => write_arrow_stream(
+                &["fruit"],
+                std::slice::from_ref(&lt_dict),
+                &[b1.clone(), b2.clone(), b3.clone(), b4.clone()],
+                ArrowWriteOptions::default(),
+            )
+            .unwrap(),
+        };
+        let (_, got) = match fmt {
+            ArrowFormat::File => read_arrow_file(
+                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap(),
+            ArrowFormat::Stream => {
+                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
+            }
+        };
+        assert_eq!(collect_rows(&got), expected, "failed for {fmt:?}");
+    }
+
+    // Nested dictionaries inside List<Dict<Utf8>> and Struct<{tag: Dict<Utf8>, n: Int64}>.
+    let list_ty = LogicalType::List(Box::new(lt_dict.clone()));
+    let struct_ty = LogicalType::Struct(Arc::from([
+        (Box::from("tag"), lt_dict.clone()),
+        (Box::from("n"), LogicalType::Int64),
+    ]));
+    let nb1 = VectorBatch {
+        columns: vec![
+            ColumnVector::new(
+                list_ty.clone(),
+                ColumnData::List {
+                    offsets: vec![0, 2, 3],
+                    values: Box::new(mk_dict(&["x", "y"], &[0, 1, 0])),
+                },
+            ),
+            ColumnVector::new(
+                struct_ty.clone(),
+                ColumnData::Struct {
+                    fields: vec![
+                        (Box::from("tag"), mk_dict(&["red", "blue"], &[0, 1])),
+                        (
+                            Box::from("n"),
+                            ColumnVector::new(
+                                LogicalType::Int64,
+                                ColumnData::FlatI64(vec![10, 20]),
+                            ),
+                        ),
+                    ],
+                    len: 2,
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let nb2 = VectorBatch {
+        columns: vec![
+            ColumnVector::new(
+                list_ty.clone(),
+                ColumnData::List {
+                    offsets: vec![0, 1],
+                    values: Box::new(mk_dict(&["z_replaced"], &[0])),
+                },
+            ),
+            ColumnVector::new(
+                struct_ty.clone(),
+                ColumnData::Struct {
+                    fields: vec![
+                        (Box::from("tag"), mk_dict(&["green"], &[0])),
+                        (
+                            Box::from("n"),
+                            ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![30])),
+                        ),
+                    ],
+                    len: 1,
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 1,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    for fmt in [ArrowFormat::File, ArrowFormat::Stream] {
+        let bytes = match fmt {
+            ArrowFormat::File => write_arrow_file(
+                &["ls", "st"],
+                &[list_ty.clone(), struct_ty.clone()],
+                &[nb1.clone(), nb2.clone()],
+                ArrowWriteOptions::default(),
+            )
+            .unwrap(),
+            ArrowFormat::Stream => write_arrow_stream(
+                &["ls", "st"],
+                &[list_ty.clone(), struct_ty.clone()],
+                &[nb1.clone(), nb2.clone()],
+                ArrowWriteOptions::default(),
+            )
+            .unwrap(),
+        };
+        let (_, got) = match fmt {
+            ArrowFormat::File => read_arrow_file(
+                Arc::new(OwnedReadAt::new(Arc::from(bytes))),
+                ArrowReadOptions::default(),
+                &InlineExecutor,
+                &NeverCancel,
+            )
+            .unwrap(),
+            ArrowFormat::Stream => {
+                read_arrow_stream(bytes.as_slice(), ArrowReadOptions::default()).unwrap()
+            }
+        };
+        assert_eq!(
+            collect_rows(&got),
+            collect_rows(&[nb1.clone(), nb2.clone()]),
+            "nested dict mismatch in {fmt:?}"
+        );
+    }
+}
+
+#[test]
+fn arrow_16bit_dictionary_above_32767_and_8_64bit_dict_indices() {
+    // 40,000 distinct dictionary entries using 16-bit unsigned keys (above i16::MAX = 32,767).
+    let dict_strings: Vec<String> = (0..40_000).map(|i| format!("k{i:05}")).collect();
+    let dict_refs: Vec<Option<&str>> = dict_strings.iter().map(|s| Some(s.as_str())).collect();
+    let dv = Arc::new(make_sv_col(&dict_refs));
+    let keys = vec![0u32, 32_767, 32_768, 35_000, 39_999];
+    let dk = DictKeys::from_u32_vec(keys, 40_000);
+    assert_eq!(dk.key_bits(), 16);
+    let lt = LogicalType::Dict {
+        key_bits: 16,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            lt.clone(),
+            ColumnData::Dictionary {
+                keys: dk,
+                values: dv,
+            },
+        )],
+        sel: None,
+        raw_len: 5,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let fbytes = write_arrow_file(
+        &["big_dict"],
+        &[lt],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    let (_, got) = read_arrow_file(
+        Arc::new(OwnedReadAt::new(Arc::from(fbytes))),
+        ArrowReadOptions::default(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&got),
+        vec![
+            vec![ScalarValue::Utf8("k00000".into())],
+            vec![ScalarValue::Utf8("k32767".into())],
+            vec![ScalarValue::Utf8("k32768".into())],
+            vec![ScalarValue::Utf8("k35000".into())],
+            vec![ScalarValue::Utf8("k39999".into())],
+        ]
+    );
+
+    // Explicit 8-bit and 64-bit signed/unsigned dictionary index schemas.
+    for (bw, signed) in [(8, true), (8, false), (64, true), (64, false)] {
+        let sch = ArrowSchema {
+            big_endian: false,
+            fields: vec![ArrowField {
+                name: "c".into(),
+                data_type: ArrowType::Utf8,
+                nullable: true,
+                dictionary: Some(ArrowDictEncoding {
+                    id: 1,
+                    index_bit_width: bw,
+                    index_signed: signed,
+                    is_ordered: false,
+                }),
+            }],
+        };
+        let dv = Arc::new(make_sv_col(&[Some("zero"), Some("one"), Some("two")]));
+        let b = VectorBatch {
+            columns: vec![ColumnVector::new(
+                LogicalType::Dict {
+                    key_bits: 16,
+                    value_type: Box::new(LogicalType::Utf8),
+                },
+                ColumnData::Dictionary {
+                    keys: DictKeys::from_u32_vec(vec![2, 0, 1], 3),
+                    values: dv,
+                },
+            )],
+            sel: None,
+            raw_len: 3,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let mut buf = Vec::new();
+        let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+            format: ArrowFormat::Stream,
+            ..ArrowWriteOptions::default()
+        });
+        w.begin_arrow_schema(sch, &mut buf).unwrap();
+        w.write_batch(&b, &mut buf).unwrap();
+        w.finish(&mut buf).unwrap();
+        let (_, dec) = read_arrow_stream(buf.as_slice(), ArrowReadOptions::default()).unwrap();
+        assert_eq!(
+            collect_rows(&dec),
+            vec![
+                vec![ScalarValue::Utf8("two".into())],
+                vec![ScalarValue::Utf8("zero".into())],
+                vec![ScalarValue::Utf8("one".into())],
+            ],
+            "dict index ({bw}, signed={signed}) roundtrip failed"
+        );
+    }
+}
+
+#[test]
+fn cbor_rejects_outer_semantic_tag_wrapping_another_tag() {
+    // Tag 2 (positive bignum) wrapping Tag 0 (RFC 3339 date-time) MUST fail.
+    let t2_t0 = hex("c2 c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a");
+    assert!(matches!(
+        cbor::parse(&t2_t0),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+    // Tag 24 (embedded CBOR) wrapping Tag 2 MUST fail.
+    let t24_t2 = hex("d8 18 c2 41 01");
+    assert!(matches!(
+        cbor::parse(&t24_t2),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+    // Tag 0 wrapping Tag 24 MUST fail.
+    let t0_t24 = hex("c0 d8 18 41 00");
+    assert!(matches!(
+        cbor::parse(&t0_t24),
+        Err(CborError::InvalidTagContent(_, _))
+    ));
+}
+
+#[test]
+fn cbor_deterministic_writer_canonicalizes_indefinite_tag4_decimal() {
+    // Indefinite Tag 4 decimal: c4 9f 21 19 6a b3 ff -> canonical definite c4 82 21 19 6a b3.
+    let indef_t4 = hex("c4 9f 21 19 6a b3 ff");
+    let doc = cbor::parse(&indef_t4).unwrap();
+    let det = cbor::to_bytes(&doc.tape, Some(&doc.facts), true).unwrap();
+    assert_eq!(det, hex("c4 82 21 19 6a b3"));
+
+    // Huge indefinite bignum Tag 4 decimal -> canonical definite array + definite bignum bytes.
+    let huge_indef = hex("c4 9f 21 c2 5f 45 01 00 00 00 00 44 00 00 00 00 ff ff");
+    let hdoc = cbor::parse(&huge_indef).unwrap();
+    let hdet = cbor::to_bytes(&hdoc.tape, Some(&hdoc.facts), true).unwrap();
+    assert_eq!(hdet, hex("c4 82 21 c2 49 01 00 00 00 00 00 00 00 00"));
+}
+
+#[test]
+fn detect_binary_structural_validation_cbor_msgpack_png_elf_brotli() {
+    // MsgPack map {"hello":"world"} must classify as MsgPack, NOT CBOR.
+    let mp_map = hex("81 a5 68 65 6c 6c 6f a5 77 6f 72 6c 64");
+    assert_eq!(sniff_bytes(&mp_map).format, Some(FormatId::MsgPack));
+
+    // PNG and ELF headers must NOT misclassify as CBOR or MsgPack.
+    let png =
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00";
+    assert_eq!(sniff_bytes(png).format, None);
+    let elf = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00";
+    assert_eq!(sniff_bytes(elf).format, None);
+
+    // Valid Brotli bitstream (not valid CBOR/MsgPack) must reach Brotli detection.
+    let brotli = &[0x8b, 0x02, 0x80, b'h', b'e', b'l', b'l', b'o', 0x03];
+    let br = sniff_bytes(brotli);
+    assert_eq!(br.format, None);
+    assert_eq!(br.compression, CompressionKind::Brotli);
+}
+
+#[test]
+fn detect_strict_json_and_ndjson_validation() {
+    assert_ne!(
+        sniff_bytes(b"{\"a\":1}\n{\"broken\ngarbage\n").format,
+        Some(FormatId::Ndjson)
+    );
+    assert_ne!(sniff_bytes(b"{]").format, Some(FormatId::Json));
+    assert_ne!(sniff_bytes(b"1 2 3").format, Some(FormatId::Json));
+    assert_ne!(sniff_bytes(b"inf").format, Some(FormatId::Json));
+    assert_ne!(sniff_bytes(b"01").format, Some(FormatId::Json));
+    assert_eq!(sniff_bytes(b".5").format, Some(FormatId::Json5));
+    assert_eq!(sniff_bytes(b"5.").format, Some(FormatId::Json5));
+}
+
+#[test]
+fn detect_peek_reader_refills_after_partial_read_and_empty_read() {
+    struct CountingReader<R> {
+        inner: R,
+        calls: Arc<AtomicUsize>,
+    }
+    impl<R: Read> Read for CountingReader<R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.read(buf)
+        }
+    }
+
+    let payload: Vec<u8> = (0..256u16).map(|i| (i & 0xFF) as u8).collect();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut pr = PeekReader::with_limit(
+        CountingReader {
+            inner: Cursor::new(payload.clone()),
+            calls: Arc::clone(&calls),
+        },
+        256,
+    );
+    // Empty read must not touch inner reader.
+    assert_eq!(pr.read(&mut []).unwrap(), 0);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    assert_eq!(pr.peek(100).unwrap().len(), 100);
+    let mut chunk = [0u8; 80];
+    pr.read_exact(&mut chunk).unwrap();
+    assert_eq!(&chunk, &payload[..80]);
+    // Subsequent peek(60) must refill unread window to 60 bytes (not stale 20).
+    let p2 = pr.peek(60).unwrap();
+    assert_eq!(p2.len(), 60);
+    assert_eq!(p2, &payload[80..140]);
+}
+
+#[test]
+fn msgpack_sort_keys_matches_utf8_order_and_odin() {
+    let raw = hex("82 a1 62 01 a2 61 61 02"); // {"b":1,"aa":2}
+    let doc = msgpack::parse(&raw).unwrap();
+    let sorted = msgpack::to_bytes_with_options(
+        &doc.tape,
+        Some(&doc.facts),
+        MsgPackWriteOptions {
+            sort_keys: true,
+            ..MsgPackWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let expected = hex("82 a2 61 61 02 a1 62 01"); // {"aa":2,"b":1}
+    assert_eq!(sorted, expected);
+
+    // Must match write_scalar(Struct) with sort_keys: true.
+    let mut sc_out = Vec::new();
+    let mut w = MsgPackWriter::new(MsgPackWriteOptions {
+        sort_keys: true,
+        ..MsgPackWriteOptions::default()
+    });
+    w.write_scalar(
+        &ScalarValue::Struct(vec![
+            ("b".into(), ScalarValue::Int64(1)),
+            ("aa".into(), ScalarValue::Int64(2)),
+        ]),
+        &mut sc_out,
+    )
+    .unwrap();
+    assert_eq!(sc_out, expected);
+
+    // Must match Odin `stury -S --to msgpack`.
+    if let Some(odin_sorted) = run_odin_stury(&["-S", "--to", "msgpack"], br#"{"b":1,"aa":2}"#) {
+        assert_eq!(sorted, odin_sorted);
+    }
+}
+
+#[test]
+fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
+    let batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![1, 2, 3, 4]),
+        )],
+        sel: None,
+        raw_len: 4,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    // 1. Corrupt Zstd buffer claiming 256 MiB uncompressed fails fast without OOM.
+    let zstd_base = write_arrow_stream(
+        &["x"],
+        &[LogicalType::Int64],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            compression: ArrowCompression::Zstd,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let zstd_bomb = replace_single_compressed_body(zstd_base, b"not_a_zstd_frame", 256 << 20);
+    assert!(matches!(
+        read_arrow_stream(zstd_bomb.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+
+    // 2. LZ4 bad magic (must NOT fall back to raw LZ4!), DictID flag, and trailing bytes.
+    let lz4_base = write_arrow_stream(
+        &["x"],
+        &[LogicalType::Int64],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            compression: ArrowCompression::Lz4Frame,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    let lz4_bad_magic = replace_single_compressed_body(lz4_base.clone(), &[0x40, 1, 2, 3, 4], 32);
+    assert!(matches!(
+        read_arrow_stream(lz4_bad_magic.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+
+    let mut lz4_dictid = vec![0x04, 0x22, 0x4D, 0x18, 0x61, 0x40, 1, 2, 3, 4, 0];
+    let hchk = (xxh32_seed0_test(&lz4_dictid[4..10]) >> 8) as u8;
+    lz4_dictid[10] = hchk;
+    let s_dictid = replace_single_compressed_body(lz4_base.clone(), &lz4_dictid, 32);
+    assert!(matches!(
+        read_arrow_stream(s_dictid.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Unsupported(_))
+    ));
+
+    // Valid LZ4 frame + extra trailing byte after EndMark -> Corrupt.
+    let mut lz4_trail = vec![0x04, 0x22, 0x4D, 0x18, 0x60, 0x40];
+    lz4_trail.push((xxh32_seed0_test(&lz4_trail[4..6]) >> 8) as u8);
+    lz4_trail.extend_from_slice(&(32u32 | 0x8000_0000).to_le_bytes());
+    lz4_trail.extend_from_slice(&[0u8; 32]);
+    lz4_trail.extend_from_slice(&0u32.to_le_bytes());
+    lz4_trail.push(0x99); // trailing garbage
+    let s_trail = replace_single_compressed_body(lz4_base, &lz4_trail, 32);
+    assert!(matches!(
+        read_arrow_stream(s_trail.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn binary_and_detect_edge_regressions() {
+    // P2-1: CBOR NodeKind::Number (-9223372036854775809) without facts emits exact MT 1 (no float loss).
+    let raw_neg = hex("3b 80 00 00 00 00 00 00 00");
+    let doc_neg = cbor::parse(&raw_neg).unwrap();
+    assert_eq!(cbor::to_bytes(&doc_neg.tape, None, false).unwrap(), raw_neg);
+    // ScalarValue::Int128 in u64 range emits MT 0 even when !deterministic.
+    let mut w = CborWriter::new(CborWriteOptions::default());
+    let mut out = Vec::new();
+    w.write_scalar(&ScalarValue::Int128(i128::from(i64::MAX) + 1), &mut out)
+        .unwrap();
+    assert_eq!(out, hex("1b 80 00 00 00 00 00 00 00"));
+
+    // P2-3: CBOR Tag 24 preserves inner DepthExceeded; Tag 0 enforces uppercase T/Z & 23:59 leap second.
+    let deep_inner = vec![0x81u8; 10];
+    let mut t24_deep = vec![0xD8, 0x18, 0x40 | deep_inner.len() as u8];
+    t24_deep.extend_from_slice(&deep_inner);
+    assert!(matches!(
+        cbor::parse_with_options(
+            &t24_deep,
+            CborOptions {
+                max_depth: 4,
+                ..CborOptions::default()
+            }
+        ),
+        Err(CborError::DepthExceeded(_))
+    ));
+    for bad_ts in [
+        b"2013-03-21t20:04:00Z".as_slice(),
+        b"2013-03-21T20:04:00z",
+        b"2013-03-21 20:04:00Z",
+        b"2016-12-31T12:00:60Z",
+    ] {
+        let mut buf = vec![0xC0, 0x60 | bad_ts.len() as u8];
+        buf.extend_from_slice(bad_ts);
+        assert!(
+            matches!(cbor::parse(&buf), Err(CborError::InvalidTagContent(_, _))),
+            "expected Tag 0 rejection for {:?}",
+            String::from_utf8_lossy(bad_ts)
+        );
+    }
+    // Valid UTC 23:59:60 expressed in +01:00 offset (00:59:60+01:00) must pass.
+    let mut good_leap = vec![0xC0, 0x78, 25];
+    good_leap.extend_from_slice(b"2017-01-01T00:59:60+01:00");
+    assert!(cbor::parse(&good_leap).is_ok());
+
+    // P2-4: detect.rs XML leading comment, UTF-16 surrogate pair, binary FF FE, deflated XLSX.
+    assert_eq!(
+        sniff_bytes(b"<!-- header comment -->\n<root><a/></root>").format,
+        Some(FormatId::Xml)
+    );
+    let mut u16_emoji = vec![0xFF, 0xFE];
+    for unit in "{\"e\":\"😀\"}".encode_utf16() {
+        u16_emoji.extend_from_slice(&unit.to_le_bytes());
+    }
+    let re = sniff_bytes(&u16_emoji);
+    assert_eq!(
+        (re.format, re.encoding),
+        (Some(FormatId::Json), TextEncoding::Utf16Le)
+    );
+
+    // Binary payload starting with FF FE + odd length / control byte must NOT be classified as UTF-16LE.
+    let bin_fffe = &[0xFF, 0xFE, 0x00, 0x01, 0x02];
+    assert_eq!(sniff_bytes(bin_fffe).encoding, TextEncoding::Binary);
+
+    // Deflated [Content_Types].xml in XLSX ZIP archive.
+    // Raw deflate bytes for b"<Types>spreadsheetml</Types>" (stored-block deflate: 01 len ~len data).
+    let ct_xml = b"<Types>spreadsheetml</Types>";
+    let mut deflated = vec![0x01u8];
+    let n = ct_xml.len() as u16;
+    deflated.extend_from_slice(&n.to_le_bytes());
+    deflated.extend_from_slice(&(!n).to_le_bytes());
+    deflated.extend_from_slice(ct_xml);
+    let mut xlsx_def = b"PK\x03\x04".to_vec();
+    xlsx_def.resize(30, 0);
+    xlsx_def[8] = 8; // method = DEFLATE
+    xlsx_def[18..22].copy_from_slice(&(deflated.len() as u32).to_le_bytes());
+    xlsx_def[26] = 19; // "[Content_Types].xml"
+    xlsx_def.extend_from_slice(b"[Content_Types].xml");
+    xlsx_def.extend_from_slice(&deflated);
+    assert_eq!(sniff_bytes(&xlsx_def).format, Some(FormatId::Xlsx));
+}
+
+#[test]
+fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
+    // Deep indefinite CBOR (17 levels) must terminate immediately and classify as CBOR.
+    let mut deep_indef = vec![0x9Fu8; 16];
+    deep_indef.push(0x00);
+    assert_eq!(sniff_bytes(&deep_indef).format, Some(FormatId::Cbor));
+
+    // Streaming peek (eof = false) with huge container count at depth limit must not spin.
+    let mut cbor_huge = vec![0x81u8; 15];
+    cbor_huge.extend_from_slice(&[0x9B, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    assert_eq!(
+        sniff_bytes_with_eof(&cbor_huge, false).format,
+        Some(FormatId::Cbor)
+    );
+    let mut mp_huge = vec![0x91u8; 15];
+    mp_huge.extend_from_slice(&[0xDF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    assert_eq!(
+        sniff_bytes_with_eof(&mp_huge, false).format,
+        Some(FormatId::MsgPack)
+    );
+
+    // Valid 17-deep CBOR and MsgPack documents must be recognized cleanly.
+    let mut cbor_17 = vec![0x81u8; 16];
+    cbor_17.push(0x00);
+    assert_eq!(sniff_bytes(&cbor_17).format, Some(FormatId::Cbor));
+    let mut mp_17 = vec![0x91u8; 16];
+    mp_17.push(0x00);
+    assert_eq!(sniff_bytes(&mp_17).format, Some(FormatId::MsgPack));
+
+    // Forged 10-byte Zstd frame claiming 256 MiB output must be rejected before allocation.
+    let batch = VectorBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![1, 2, 3, 4]),
+        )],
+        sel: None,
+        raw_len: 4,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut stream = write_arrow_stream(
+        &["x"],
+        &[LogicalType::Int64],
+        std::slice::from_ref(&batch),
+        ArrowWriteOptions {
+            compression: ArrowCompression::Zstd,
+            ..ArrowWriteOptions::default()
+        },
+    )
+    .unwrap();
+    // Locate the first Zstd magic in the RecordBatch body and forge a 10-byte 1 KiB window frame
+    // whose preceding 8-byte Arrow uncompressed-length header claims 256 MiB.
+    let magic_pos = stream
+        .windows(4)
+        .position(|w| w == [0x28, 0xB5, 0x2F, 0xFD])
+        .expect("zstd frame in stream");
+    assert!(magic_pos >= 8);
+    let claimed = (256usize << 20) as i64;
+    stream[magic_pos - 8..magic_pos].copy_from_slice(&claimed.to_le_bytes());
+    let forged_frame = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x0D, 0x00, 0x00, 0x00];
+    if magic_pos + forged_frame.len() <= stream.len() {
+        stream[magic_pos..magic_pos + forged_frame.len()].copy_from_slice(&forged_frame);
+    }
+    assert!(matches!(
+        read_arrow_stream(stream.as_slice(), ArrowReadOptions::default()),
+        Err(ArrowError::Corrupt(_))
+    ));
+
+    // Two columns sharing one dictionary id with conflicting batch-local dictionaries must fail.
+    let shared_dict_schema = ArrowSchema {
+        big_endian: false,
+        fields: vec![
+            ArrowField {
+                name: "c1".into(),
+                data_type: ArrowType::Utf8,
+                nullable: true,
+                dictionary: Some(ArrowDictEncoding {
+                    id: 1,
+                    index_bit_width: 32,
+                    index_signed: true,
+                    is_ordered: false,
+                }),
+            },
+            ArrowField {
+                name: "c2".into(),
+                data_type: ArrowType::Utf8,
+                nullable: true,
+                dictionary: Some(ArrowDictEncoding {
+                    id: 1,
+                    index_bit_width: 32,
+                    index_signed: true,
+                    is_ordered: false,
+                }),
+            },
+        ],
+    };
+    let lt_dict = LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Utf8),
+    };
+    let conflict_batch = VectorBatch {
+        columns: vec![
+            ColumnVector::new(
+                lt_dict.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::from_u32_vec(vec![0], 1),
+                    values: Arc::new(make_sv_col(&[Some("alpha")])),
+                },
+            ),
+            ColumnVector::new(
+                lt_dict,
+                ColumnData::Dictionary {
+                    keys: DictKeys::from_u32_vec(vec![0], 1),
+                    values: Arc::new(make_sv_col(&[Some("beta")])),
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut aw = ArrowBatchWriter::new(ArrowWriteOptions::default());
+    let mut out = Vec::new();
+    aw.begin_arrow_schema(shared_dict_schema, &mut out).unwrap();
+    assert!(aw.write_batch(&conflict_batch, &mut out).is_err());
+}

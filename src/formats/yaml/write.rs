@@ -27,8 +27,23 @@ use crate::model::columnar::{
 #[cfg(feature = "__columnar")]
 use crate::model::write::{FormatBatchWriter, write_i128_bytes, write_timestamp64_bytes};
 
-const FLUSH_THRESHOLD: usize = 16 * 1024;
+const FLUSH_THRESHOLD: usize = 64 * 1024;
 const MAX_YAML_WRITE_DEPTH: usize = 512;
+const NL_SPACES: &[u8; 65] = b"\n                                                                ";
+
+#[inline]
+fn is_fast_plain_ascii(b: &[u8], is_key: bool) -> bool {
+    let Some(&c0) = b.first() else { return false };
+    !(is_key && b.len() > 1024)
+        && (c0.is_ascii_alphabetic() || c0 == b'_')
+        && !matches!(
+            (c0 | 0x20, b.len()),
+            (b't', 4) | (b'f', 5) | (b'n', 1 | 2 | 4) | (b'y', 1 | 3) | (b'o', 2 | 3)
+        )
+        && b[1..]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'/'))
+}
 
 /// Policy governing non-native semantic facts encountered when serializing a [`TreeTape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -99,7 +114,7 @@ impl<'a> YamlSink<'a> {
     fn new(out: &'a mut dyn ByteWrite, opts: &YamlWriteOptions) -> Self {
         Self {
             out,
-            buf: Vec::with_capacity(FLUSH_THRESHOLD),
+            buf: Vec::with_capacity(FLUSH_THRESHOLD + 4096),
             written: 0,
             hold_flush: false,
             cfg: YamlFmtCfg {
@@ -109,6 +124,18 @@ impl<'a> YamlSink<'a> {
                 ascii: opts.base.ascii,
                 quoting: opts.quoting,
             },
+        }
+    }
+
+    fn buf_pad(&mut self, nl: bool, cols: usize) {
+        if cols <= 64 {
+            self.buf
+                .extend_from_slice(&NL_SPACES[usize::from(!nl)..=cols]);
+        } else {
+            if nl {
+                self.buf.push(b'\n');
+            }
+            self.buf.resize(self.buf.len() + cols, b' ');
         }
     }
 
@@ -122,7 +149,7 @@ impl<'a> YamlSink<'a> {
     }
 
     fn push_byte(&mut self, b: u8) -> Result<(), WriteError> {
-        self.push_bytes(&[b])
+        self.emit_buf(|buf| buf.push(b))
     }
 
     fn push_bytes(&mut self, s: &[u8]) -> Result<(), WriteError> {
@@ -130,7 +157,8 @@ impl<'a> YamlSink<'a> {
     }
 
     fn push_spaces(&mut self, cols: usize) -> Result<(), WriteError> {
-        self.emit_buf(|b| b.resize(b.len() + cols, b' '))
+        self.buf_pad(false, cols);
+        self.emit_buf(|_| {})
     }
 
     fn push_sep(
@@ -140,7 +168,7 @@ impl<'a> YamlSink<'a> {
         i_sep: &[u8],
         ind: usize,
     ) -> Result<(), WriteError> {
-        self.push_bytes(if blk { b_sep } else { i_sep })?;
+        self.buf.extend_from_slice(if blk { b_sep } else { i_sep });
         if blk { self.push_spaces(ind) } else { Ok(()) }
     }
 
@@ -178,11 +206,10 @@ impl<'a> YamlSink<'a> {
     }
 
     fn emit_f64(&mut self, f: f64) -> Result<(), WriteError> {
-        if f.is_nan() {
-            return self.push_bytes(b".nan");
-        }
-        if f.is_infinite() {
-            return self.push_bytes(if f.is_sign_negative() {
+        if !f.is_finite() {
+            return self.push_bytes(if f.is_nan() {
+                b".nan"
+            } else if f.is_sign_negative() {
                 b"-.inf"
             } else {
                 b".inf"
@@ -235,6 +262,11 @@ impl<'a> YamlSink<'a> {
         content_indent: usize,
         preferred: Option<YamlScalarStyle>,
     ) -> Result<(), WriteError> {
+        if preferred.is_none_or(|st| st == YamlScalarStyle::Plain)
+            && is_fast_plain_ascii(bytes, is_key)
+        {
+            return self.push_bytes(bytes);
+        }
         let Ok(s) = core::str::from_utf8(bytes) else {
             return Err(WriteError::UnsupportedValue("invalid UTF-8 string in YAML"));
         };
@@ -256,12 +288,10 @@ impl<'a> YamlSink<'a> {
                         continue;
                     }
                     let cp = ch as u32;
-                    let (pfx, n) = if cp <= 0xFF {
-                        (b'x', 2)
-                    } else if cp <= 0xFFFF {
-                        (b'u', 4)
-                    } else {
-                        (b'U', 8)
+                    let (pfx, n) = match cp {
+                        0..=0xFF => (b'x', 2),
+                        0x100..=0xFFFF => (b'u', 4),
+                        _ => (b'U', 8),
                     };
                     out.extend_from_slice(&[b'\\', pfx]);
                     for sh in (0..n).rev() {
@@ -305,14 +335,10 @@ impl<'a> YamlSink<'a> {
         if self.buf[start..].len() > 1024 || self.buf[start..].contains(&b'\n') {
             self.buf.splice(start..start, *b"? ");
             if !flow {
-                self.buf.push(b'\n');
-                self.buf.resize(self.buf.len() + indent, b' ');
+                self.buf_pad(true, indent);
             }
         }
-        if !self.hold_flush && self.buf.len() >= FLUSH_THRESHOLD {
-            self.flush_buf()?;
-        }
-        Ok(())
+        self.emit_buf(|_| {})
     }
 }
 
@@ -464,9 +490,10 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
     fn emit_props(
         &mut self,
         node_idx: usize,
-        dec: &NodeDec<'_>,
+        dec: Option<&NodeDec<'_>>,
         trail_sp: bool,
     ) -> Result<bool, WriteError> {
+        let Some(dec) = dec else { return Ok(false) };
         let mut wrote = false;
         if let Some(raw) = dec.anchor {
             let clean = raw.strip_prefix(b"&").unwrap_or(raw);
@@ -521,6 +548,15 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         let Some(&node) = nodes.get(idx) else {
             return self.sink.push_bytes(b"null");
         };
+        if self.facts.is_none() {
+            let nf = flow || self.sink.cfg.compact;
+            match node.kind() {
+                Some(NodeKind::Array) => return self.emit_array(idx, indent, nf, depth, None),
+                Some(NodeKind::Object) => return self.emit_object(idx, indent, nf, depth, None),
+                Some(NodeKind::Document | NodeKind::Element) => {}
+                _ => return self.emit_scalar(node, nf, false, indent, None),
+            }
+        }
         let dec = inspect_facts(self.facts, self.tape.src(), idx);
         if let Some(alias) = dec.alias {
             let clean = alias.strip_prefix(b"*").unwrap_or(alias);
@@ -535,8 +571,8 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         }
         let node_flow = flow || self.sink.cfg.compact || dec.is_flow;
         match node.kind() {
-            Some(NodeKind::Array) => self.emit_array(idx, indent, node_flow, depth, &dec),
-            Some(NodeKind::Object) => self.emit_object(idx, indent, node_flow, depth, &dec),
+            Some(NodeKind::Array) => self.emit_array(idx, indent, node_flow, depth, Some(&dec)),
+            Some(NodeKind::Object) => self.emit_object(idx, indent, node_flow, depth, Some(&dec)),
             Some(NodeKind::Document) => {
                 let (mut cur, end) = (
                     idx + 1,
@@ -565,12 +601,13 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
             }
             Some(NodeKind::Element) => self.emit_element(idx, indent, node_flow, depth),
             _ => {
-                self.emit_props(idx, &dec, true)?;
+                self.emit_props(idx, Some(&dec), true)?;
                 self.emit_scalar(node, node_flow, false, indent, dec.scalar_style)
             }
         }
     }
 
+    #[inline]
     fn emit_scalar(
         &mut self,
         node: Node,
@@ -649,7 +686,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         indent: usize,
         flow: bool,
         depth: usize,
-        dec: &NodeDec<'_>,
+        dec: Option<&NodeDec<'_>>,
     ) -> Result<(), WriteError> {
         let end = idx
             .saturating_add(self.tape.nodes()[idx].n() as usize)
@@ -664,8 +701,8 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         }
         let (mut cur, mut first, child_ind) = (idx + 1, true, indent + self.sink.cfg.indent_step);
         while cur < end {
-            let item_dec = inspect_facts(self.facts, self.tape.src(), cur);
             if flow {
+                let item_dec = inspect_facts(self.facts, self.tape.src(), cur);
                 if !item_dec.comments.is_empty() {
                     self.dropped_extra.insert(FactMask::COMMENT);
                 }
@@ -674,7 +711,12 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
                 }
                 self.emit_node(cur, indent, true, depth + 1)?;
             } else {
-                self.emit_block_lead(first, had_props, indent, &item_dec.comments)?;
+                if self.facts.is_some() {
+                    let item_dec = inspect_facts(self.facts, self.tape.src(), cur);
+                    self.emit_block_lead(first, had_props, indent, &item_dec.comments)?;
+                } else if !first {
+                    self.sink.buf_pad(true, indent);
+                }
                 self.sink
                     .push_sep(self.is_nonempty_block(cur), b"-\n", b"- ", child_ind)?;
                 self.emit_node(cur, child_ind, false, depth + 1)?;
@@ -695,10 +737,40 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         indent: usize,
         flow: bool,
         depth: usize,
-        dec: &NodeDec<'_>,
+        dec: Option<&NodeDec<'_>>,
     ) -> Result<(), WriteError> {
         let nodes = self.tape.nodes();
         let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
+        let child_ind = indent + self.sink.cfg.indent_step;
+        if self.facts.is_none() && !flow && !self.sink.cfg.sort_keys {
+            let (mut ki, mut first) = (idx + 1, true);
+            while ki < end {
+                let vi = self.tape.next_sibling(ki);
+                if vi >= end {
+                    break;
+                }
+                if !first {
+                    self.sink.buf_pad(true, indent);
+                }
+                first = false;
+                if self.emit_key(ki, false, indent, depth, None)? {
+                    self.sink.buf_pad(true, indent);
+                }
+                let (vnode, blk) = (nodes[vi], self.is_nonempty_block(vi));
+                self.sink.push_sep(blk, b":\n", b": ", child_ind)?;
+                if !blk && !vnode.is_container() && depth < MAX_YAML_WRITE_DEPTH {
+                    self.emit_scalar(vnode, false, false, child_ind, None)?;
+                } else {
+                    self.emit_node(vi, child_ind, false, depth + 1)?;
+                }
+                ki = self.tape.next_sibling(vi);
+            }
+            return if first {
+                self.sink.push_bytes(b"{}")
+            } else {
+                Ok(())
+            };
+        }
         let (mut pairs, mut ki) = (Vec::new(), idx + 1);
         while ki < end {
             let vi = self.tape.next_sibling(ki);
@@ -722,7 +794,6 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         if flow {
             self.sink.push_byte(b'{')?;
         }
-        let child_ind = indent + self.sink.cfg.indent_step;
         for (i, &(k_idx, v_idx)) in pairs.iter().enumerate() {
             let kdec = inspect_facts(self.facts, self.tape.src(), k_idx);
             let vdec = inspect_facts(self.facts, self.tape.src(), v_idx);
@@ -733,15 +804,14 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
                 if i > 0 {
                     self.sink.push_bytes(b", ")?;
                 }
-                self.emit_key(k_idx, true, indent, depth, &kdec)?;
+                self.emit_key(k_idx, true, indent, depth, Some(&kdec))?;
                 self.sink.push_bytes(b": ")?;
                 self.emit_node(v_idx, indent, true, depth + 1)?;
                 continue;
             }
             self.emit_block_lead(i == 0, had_props, indent, &kdec.comments)?;
-            if self.emit_key(k_idx, false, indent, depth, &kdec)? {
-                self.sink.push_byte(b'\n')?;
-                self.sink.push_spaces(indent)?;
+            if self.emit_key(k_idx, false, indent, depth, Some(&kdec))? {
+                self.sink.buf_pad(true, indent);
             }
             if self.is_nonempty_block(v_idx) {
                 self.sink.push_bytes(b":\n")?;
@@ -784,9 +854,19 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         flow: bool,
         indent: usize,
         depth: usize,
-        dec: &NodeDec<'_>,
+        dec: Option<&NodeDec<'_>>,
     ) -> Result<bool, WriteError> {
-        if let Some(alias) = dec.alias {
+        let node = self.tape.nodes()[k_idx];
+        if dec.is_none()
+            && node.kind() == Some(NodeKind::String)
+            && (node.flags() & node_flags::NEEDS_DECODE) == 0
+            && let Some(raw) = self.tape.raw_bytes(node)
+            && is_fast_plain_ascii(raw, true)
+        {
+            self.sink.buf.extend_from_slice(raw);
+            return Ok(false);
+        }
+        if let Some(alias) = dec.and_then(|d| d.alias) {
             let clean = alias.strip_prefix(b"*").unwrap_or(alias);
             if !is_valid_yaml_anchor(clean) {
                 return Err(WriteError::UnsupportedValue("invalid YAML alias name"));
@@ -805,7 +885,6 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
             }
             self.dropped_extra.insert(FactMask::YAML_ALIAS);
         }
-        let node = self.tape.nodes()[k_idx];
         if matches!(
             node.kind(),
             Some(NodeKind::Array | NodeKind::Object | NodeKind::Document | NodeKind::Element)
@@ -822,9 +901,9 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         }
         let start = self.sink.buf.len();
         self.sink.hold_flush = true;
-        let res = self
-            .emit_props(k_idx, dec, true)
-            .and_then(|_| self.emit_scalar(node, flow, true, indent, dec.scalar_style));
+        let res = self.emit_props(k_idx, dec, true).and_then(|_| {
+            self.emit_scalar(node, flow, true, indent, dec.and_then(|d| d.scalar_style))
+        });
         self.sink.hold_flush = false;
         res?;
         let slice = &self.sink.buf[start..];
@@ -832,9 +911,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         if explicit {
             self.sink.buf.splice(start..start, *b"? ");
         }
-        if self.sink.buf.len() >= FLUSH_THRESHOLD {
-            self.sink.flush_buf()?;
-        }
+        self.sink.emit_buf(|_| {})?;
         Ok(explicit)
     }
 
@@ -966,21 +1043,22 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         if self.sink.cfg.compact {
             return false;
         }
-        let Some(&node) = self.tape.nodes().get(idx) else {
+        let nodes = self.tape.nodes();
+        let Some(&node) = nodes.get(idx) else {
             return false;
         };
-        if !matches!(node.kind(), Some(NodeKind::Array | NodeKind::Object)) {
+        if !matches!(node.kind(), Some(NodeKind::Array | NodeKind::Object))
+            || idx + 1 >= idx.saturating_add(node.n() as usize).min(nodes.len())
+        {
             return false;
         }
-        let dec = inspect_facts(self.facts, self.tape.src(), idx);
-        !dec.is_flow
-            && !dec
-                .alias
-                .is_some_and(|a| self.can_emit_alias(idx, a.strip_prefix(b"*").unwrap_or(a)))
-            && idx + 1
-                < idx
-                    .saturating_add(node.n() as usize)
-                    .min(self.tape.nodes().len())
+        self.facts.is_none() || {
+            let dec = inspect_facts(self.facts, self.tape.src(), idx);
+            !dec.is_flow
+                && !dec
+                    .alias
+                    .is_some_and(|a| self.can_emit_alias(idx, a.strip_prefix(b"*").unwrap_or(a)))
+        }
     }
 }
 
@@ -1049,31 +1127,28 @@ impl FormatWriter for YamlWriter {
         if self.opts.base.compact && present.contains(FactMask::COMMENT) {
             dropped.insert(FactMask::COMMENT);
         }
-        if self.opts.facts_policy == FactsPolicy::Refuse && !dropped.is_empty() {
+        let refuse = self.opts.facts_policy == FactsPolicy::Refuse;
+        if refuse && !dropped.is_empty() {
             return Err(WriteError::UnsupportedValue(
                 "cannot represent non-YAML facts under strict facts policy",
             ));
         }
-        let refuse = self.opts.facts_policy == FactsPolicy::Refuse;
         self.write_doc(out, |sink| {
             let root_dec = inspect_facts(facts, tape.src(), 0);
             if !sink.cfg.compact && !root_dec.comments.is_empty() {
                 sink.emit_comments(&root_dec.comments, 0, false)?;
             }
-            let (mut em, mut dropped) = (
-                TapeEmitter {
-                    tape,
-                    facts,
-                    sink,
-                    scratch: Vec::new(),
-                    scratch2: Vec::new(),
-                    emitted_anchors: Vec::new(),
-                    dropped_extra: FactMask::NONE,
-                },
-                dropped,
-            );
+            let mut em = TapeEmitter {
+                tape,
+                facts,
+                sink,
+                scratch: Vec::new(),
+                scratch2: Vec::new(),
+                emitted_anchors: Vec::new(),
+                dropped_extra: FactMask::NONE,
+            };
             em.emit_node(0, 0, em.sink.cfg.compact, 0)?;
-            dropped |= em.dropped_extra;
+            let dropped = dropped | em.dropped_extra;
             if refuse && !dropped.is_empty() {
                 return Err(WriteError::UnsupportedValue(
                     "cannot preserve YAML facts under strict facts policy",

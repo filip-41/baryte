@@ -6,6 +6,13 @@
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
+
+use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
+use crate::model::columnar::{
+    BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
+    OwnedBatch, StringView,
+};
 
 use super::dates::{
     excel_serial_to_date32, excel_serial_to_timestamp_us, f64_trunc, parse_iso_date_or_datetime,
@@ -13,12 +20,13 @@ use super::dates::{
 use super::formula::{normalize_formula, shift_formula_refs};
 use super::xml::{
     XmlAttr, XmlEvent, XmlScanner, append_xml_text, attr_opt, attr_str, attr_u32,
-    decode_ooxml_escapes, find_attr, xml_local_name,
+    decode_ooxml_escapes, find_attr, find_bytes, is_xml_ws, xml_local_name,
 };
-use super::zip::ZipArchive;
+use super::zip::{METHOD_STORE, StreamOutcome, ZipArchive, ZipEntry};
 use super::{
-    CellCoord, CellData, CellValue, SheetData, SheetError, SheetFormat, SheetInfo, SheetLimits,
-    WorkbookData, parse_a1,
+    CellCoord, CellData, CellValue, SheetColumn, SheetData, SheetError, SheetFormat, SheetInfo,
+    SheetLimits, SheetSchema, WorkbookData, col_to_letters, make_batch, pack_sv, parse_a1,
+    sheet_to_batches,
 };
 
 /// Date/time format classification for an OOXML cell style (`xf`).
@@ -360,19 +368,6 @@ fn resolve_xl_target(target: &str) -> String {
     parts.join("/")
 }
 
-/// Streams and indexes `xl/sharedStrings.xml` (if present in `archive`).
-pub(crate) fn parse_shared_strings(
-    archive: &ZipArchive<'_>,
-    limits: &SheetLimits,
-) -> Result<Vec<String>, SheetError> {
-    let Some(bytes) = archive
-        .read_entry_by_name_bounded("xl/sharedStrings.xml", limits.max_uncompressed_bytes)?
-    else {
-        return Ok(Vec::new());
-    };
-    parse_shared_strings_bytes(&bytes, limits)
-}
-
 /// Parses raw `xl/sharedStrings.xml` bytes.
 pub(crate) fn parse_shared_strings_bytes(
     bytes: &[u8],
@@ -436,13 +431,26 @@ pub(crate) fn parse_shared_strings_bytes(
 
 fn charge_xlsx_bytes(total: &mut usize, add: usize, limit: usize) -> Result<(), SheetError> {
     *total = total.saturating_add(add);
-    if *total > limit {
-        Err(SheetError::LimitExceeded(
-            "XLSX materialized cell strings/formulas exceed memory budget",
-        ))
-    } else {
-        Ok(())
-    }
+    (*total <= limit)
+        .then_some(())
+        .ok_or(SheetError::LimitExceeded("XLSX strings exceed budget"))
+}
+
+fn shift_shared_bounded(
+    mc: CellCoord,
+    mf: &str,
+    dst: CellCoord,
+    total: &mut usize,
+    limit: usize,
+) -> Result<String, SheetError> {
+    charge_xlsx_bytes(total, mf.len(), limit)?;
+    let shifted = shift_formula_refs(
+        mf,
+        i64::from(dst.row) - i64::from(mc.row),
+        i64::from(dst.col) - i64::from(mc.col),
+    );
+    charge_xlsx_bytes(total, shifted.len().saturating_sub(mf.len()), limit)?;
+    Ok(shifted)
 }
 
 /// Streams one XLSX worksheet XML payload into a [`SheetData`].
@@ -609,22 +617,13 @@ pub(crate) fn parse_worksheet_xml(
                         Some(norm)
                     } else if f_is_shared && let Some(si) = f_si {
                         if let Some((mc, mf)) = shared_formulas.get(&si) {
-                            charge_xlsx_bytes(
-                                total_mat_bytes,
-                                mf.len(),
-                                limits.max_uncompressed_bytes,
-                            )?;
-                            let shifted = shift_formula_refs(
+                            Some(shift_shared_bounded(
+                                *mc,
                                 mf,
-                                i64::from(cell_coord.row) - i64::from(mc.row),
-                                i64::from(cell_coord.col) - i64::from(mc.col),
-                            );
-                            charge_xlsx_bytes(
+                                cell_coord,
                                 total_mat_bytes,
-                                shifted.len().saturating_sub(mf.len()),
                                 limits.max_uncompressed_bytes,
-                            )?;
-                            Some(shifted)
+                            )?)
                         } else {
                             pending_shared.push((cell_coord, si, cell_style));
                             None
@@ -667,15 +666,11 @@ pub(crate) fn parse_worksheet_xml(
 
     for (coord, si, style) in pending_shared {
         if let Some((mc, mf)) = shared_formulas.get(&si) {
-            charge_xlsx_bytes(total_mat_bytes, mf.len(), limits.max_uncompressed_bytes)?;
-            let shifted = shift_formula_refs(
+            let shifted = shift_shared_bounded(
+                *mc,
                 mf,
-                i64::from(coord.row) - i64::from(mc.row),
-                i64::from(coord.col) - i64::from(mc.col),
-            );
-            charge_xlsx_bytes(
+                coord,
                 total_mat_bytes,
-                shifted.len().saturating_sub(mf.len()),
                 limits.max_uncompressed_bytes,
             )?;
             max_row = max_row.max(coord.row.saturating_add(1));
@@ -711,17 +706,13 @@ fn decode_xlsx_cell_value(
     max_mat_bytes: usize,
 ) -> Result<CellValue, SheetError> {
     let t = v_buf.trim();
+    let str_val = |s: String, tot: &mut usize| -> Result<CellValue, SheetError> {
+        charge_xlsx_bytes(tot, s.len(), max_mat_bytes)?;
+        Ok(CellValue::Str(s))
+    };
     match cell_type {
-        "inlineStr" => {
-            let s = decode_ooxml_escapes(is_buf);
-            charge_xlsx_bytes(total_mat_bytes, s.len(), max_mat_bytes)?;
-            Ok(CellValue::Str(s))
-        }
-        "str" => {
-            let s = decode_ooxml_escapes(v_buf);
-            charge_xlsx_bytes(total_mat_bytes, s.len(), max_mat_bytes)?;
-            Ok(CellValue::Str(s))
-        }
+        "inlineStr" => str_val(decode_ooxml_escapes(is_buf), total_mat_bytes),
+        "str" => str_val(decode_ooxml_escapes(v_buf), total_mat_bytes),
         "s" | "b" | "e" | "d" | "" | "n" if t.is_empty() => Ok(CellValue::Empty),
         "s" => {
             let idx = t
@@ -730,22 +721,15 @@ fn decode_xlsx_cell_value(
             let s = sst.get(idx).ok_or(SheetError::InvalidFormat(
                 "shared string index out of bounds",
             ))?;
-            charge_xlsx_bytes(total_mat_bytes, s.len(), max_mat_bytes)?;
-            Ok(CellValue::Str(s.clone()))
+            str_val(s.clone(), total_mat_bytes)
         }
         "b" => Ok(CellValue::Bool(t == "1" || t.eq_ignore_ascii_case("true"))),
         "e" => {
             charge_xlsx_bytes(total_mat_bytes, t.len(), max_mat_bytes)?;
             Ok(CellValue::Error(t.to_string()))
         }
-        "d" => {
-            if let Some(v) = parse_iso_date_or_datetime(t) {
-                Ok(v)
-            } else {
-                charge_xlsx_bytes(total_mat_bytes, t.len(), max_mat_bytes)?;
-                Ok(CellValue::Str(t.to_string()))
-            }
-        }
+        "d" => parse_iso_date_or_datetime(t)
+            .map_or_else(|| str_val(t.to_string(), total_mat_bytes), Ok),
         "" | "n" => {
             let f: f64 = t
                 .parse()
@@ -773,10 +757,7 @@ fn decode_xlsx_cell_value(
             }
             Ok(CellValue::Float(f))
         }
-        _ => {
-            charge_xlsx_bytes(total_mat_bytes, v_buf.len(), max_mat_bytes)?;
-            Ok(CellValue::Str(v_buf.to_string()))
-        }
+        _ => str_val(v_buf.to_string(), total_mat_bytes),
     }
 }
 
@@ -784,12 +765,16 @@ fn load_styles_and_sst(
     archive: &ZipArchive<'_>,
     limits: &SheetLimits,
 ) -> Result<(XlsxStyles, Vec<String>), SheetError> {
-    let styles =
-        match archive.read_entry_by_name_bounded("xl/styles.xml", limits.max_uncompressed_bytes)? {
-            Some(sb) => parse_styles_xml(&sb, limits.max_xml_depth)?,
-            None => XlsxStyles::default(),
-        };
-    Ok((styles, parse_shared_strings(archive, limits)?))
+    let rd = |p| archive.read_entry_by_name_bounded(p, limits.max_uncompressed_bytes);
+    let styles = rd("xl/styles.xml")?.map_or_else(
+        || Ok(XlsxStyles::default()),
+        |b| parse_styles_xml(&b, limits.max_xml_depth),
+    )?;
+    let sst = rd("xl/sharedStrings.xml")?.map_or_else(
+        || Ok(Vec::new()),
+        |b| parse_shared_strings_bytes(&b, limits),
+    )?;
+    Ok((styles, sst))
 }
 
 /// Reads an entire `.xlsx` / `.xlsm` archive into a [`WorkbookData`].
@@ -846,4 +831,471 @@ pub(crate) fn read_xlsx_single_sheet(
         limits,
         &mut total_mat_bytes,
     )
+}
+
+enum SCol {
+    I64(Vec<i64>),
+    F64(Vec<f64>),
+    Str(Vec<StringView>, bool),
+}
+
+fn vec1<T>(x: T) -> Vec<T> {
+    let mut v = Vec::with_capacity(BATCH_SIZE);
+    v.push(x);
+    v
+}
+
+#[inline(always)]
+fn u32_b(b: &[u8]) -> Option<u32> {
+    (!b.is_empty()).then_some(())?;
+    b.iter().try_fold(0u32, |n, &c| {
+        c.is_ascii_digit()
+            .then(|| n.checked_mul(10)?.checked_add(u32::from(c - b'0')))
+            .flatten()
+    })
+}
+
+#[inline(always)]
+fn trim_xml_ws_start(mut b: &[u8]) -> &[u8] {
+    while let Some(&c) = b.first() {
+        if !is_xml_ws(c) {
+            break;
+        }
+        b = &b[1..];
+    }
+    b
+}
+
+#[inline(always)]
+fn trim_xml_ws_end(mut b: &[u8]) -> &[u8] {
+    while let Some(&c) = b.last() {
+        if !is_xml_ws(c) {
+            break;
+        }
+        b = &b[..b.len() - 1];
+    }
+    b
+}
+
+#[inline(always)]
+fn trim_xml_ws(b: &[u8]) -> &[u8] {
+    trim_xml_ws_end(trim_xml_ws_start(b))
+}
+
+#[inline(always)]
+fn open_tag<'a>(
+    s: &'a [u8],
+    tag: &[u8],
+    mut f: impl FnMut(&'a [u8], &'a [u8]) -> Option<()>,
+) -> Option<&'a [u8]> {
+    let s = s.strip_prefix(tag)?;
+    let gt = matches!(s.first(), Some(b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+        .then(|| s.iter().position(|&c| c == b'>'))??;
+    let (mut a, after) = (&s[..gt], &s[gt + 1..]);
+    while {
+        a = trim_xml_ws_start(a);
+        !a.is_empty()
+    } {
+        let eq = a.iter().position(|&c| c == b'=')?;
+        let (an, r) = (trim_xml_ws_end(&a[..eq]), trim_xml_ws_start(&a[eq + 1..]));
+        let q = *r.first().filter(|&&b| b == b'"' || b == b'\'')?;
+        let ve = r[1..].iter().position(|&c| c == q)?;
+        let val = &r[1..1 + ve];
+        if an.is_empty()
+            || an.iter().any(|&c| {
+                matches!(
+                    c,
+                    b' ' | b'\t' | b'\r' | b'\n' | b'\x0C' | b'/' | b'<' | b'"' | b'\'' | b':'
+                )
+            })
+            || val.contains(&b'&')
+        {
+            return None;
+        }
+        f(an, val)?;
+        a = &r[2 + ve..];
+    }
+    Some(after)
+}
+
+fn xml_ok(a: &[u8], b: &[u8], depth: usize) -> bool {
+    let buf = [a, b].concat();
+    XmlScanner::new(&buf, depth).is_ok_and(|mut sc| {
+        while let Ok(ev) = sc.next_event() {
+            if matches!(ev, XmlEvent::Eof) {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+struct Streamer<'a> {
+    sst: &'a [StringView],
+    bk: Option<&'a BufferBacking<'static>>,
+    styles: &'a XlsxStyles,
+    lim: &'a SheetLimits,
+    hdr: bool,
+    headers: Vec<String>,
+    cols: Vec<SCol>,
+    batches: Vec<OwnedBatch>,
+    row: u32,
+    len: usize,
+    mat: usize,
+    phase: u8,
+}
+
+fn swap_v<T>(v: &mut Vec<T>, cap: usize) -> Vec<T> {
+    core::mem::replace(v, Vec::with_capacity(cap))
+}
+
+impl Streamer<'_> {
+    fn check_bounds(&self, r: u32, c: u32, cols: usize) -> Result<(), SheetError> {
+        let dr = u64::from((r + 1).saturating_sub(u32::from(self.hdr)));
+        if r as usize >= self.lim.max_rows
+            || c as usize >= self.lim.max_cols
+            || dr.saturating_mul(cols as u64) > self.lim.max_dense_cells as u64
+        {
+            return Err(SheetError::LimitExceeded("worksheet exceeds limits"));
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, cap: usize) {
+        let columns = self
+            .cols
+            .iter_mut()
+            .map(|c| match c {
+                SCol::I64(v) => {
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(swap_v(v, cap)))
+                }
+                SCol::F64(v) => {
+                    ColumnVector::new(LogicalType::Float64, ColumnData::FlatF64(swap_v(v, cap)))
+                }
+                SCol::Str(v, hs) => ColumnVector::new(
+                    LogicalType::Utf8,
+                    ColumnData::StringView {
+                        views: swap_v(v, cap),
+                        buffers: match (core::mem::take(hs), self.bk) {
+                            (true, Some(sb)) => BufferBackingList::One(sb.clone()),
+                            _ => BufferBackingList::Empty,
+                        },
+                    },
+                ),
+            })
+            .collect();
+        let (len, seq) = (core::mem::take(&mut self.len), self.batches.len() as u64);
+        self.batches.push(make_batch(columns, len, seq, None));
+    }
+
+    #[inline]
+    fn push_cell(
+        &mut self,
+        ci: usize,
+        is_sst: bool,
+        style: Option<u32>,
+        raw: &[u8],
+    ) -> Result<bool, SheetError> {
+        let (t, init) = (raw.trim_ascii(), self.len == 0 && self.batches.is_empty());
+        if is_sst {
+            let Some(&sv) = u32_b(t).and_then(|i| self.sst.get(i as usize)) else {
+                return Ok(false);
+            };
+            charge_xlsx_bytes(&mut self.mat, sv.len(), self.lim.max_uncompressed_bytes)?;
+            if self.hdr && self.row == 0 {
+                let bs = sv.as_bytes(self.bk.map(core::slice::from_ref).unwrap_or(&[]));
+                self.headers
+                    .push(core::str::from_utf8(bs).unwrap_or("").into());
+            } else if let Some(SCol::Str(v, hs)) = self.cols.get_mut(ci) {
+                *hs |= !sv.is_inline();
+                v.push(sv);
+            } else if init {
+                self.cols.push(SCol::Str(vec1(sv), !sv.is_inline()));
+            } else {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
+        if t.is_empty()
+            || (self.hdr && self.row == 0)
+            || self.styles.kind_for(style) != XlsxDateKind::None
+        {
+            return Ok(false);
+        }
+        let num = |b: &[u8]| {
+            parse_f64_fast(b).filter(|x| x.is_finite()).map(|x| {
+                if x.to_bits() == (-0.0f64).to_bits()
+                    && !b.iter().any(|&c| matches!(c, b'.' | b'e' | b'E'))
+                {
+                    0.0
+                } else {
+                    x
+                }
+            })
+        };
+        Ok(match self.cols.get_mut(ci) {
+            None if init => parse_i64_fast(t)
+                .map(|x| SCol::I64(vec1(x)))
+                .or_else(|| num(t).map(|x| SCol::F64(vec1(x))))
+                .map(|c| self.cols.push(c))
+                .is_some(),
+            Some(SCol::I64(v)) => parse_i64_fast(t).map(|x| v.push(x)).is_some(),
+            Some(SCol::F64(v)) => num(t).map(|x| v.push(x)).is_some(),
+            _ => false,
+        })
+    }
+
+    fn parse_rows(&mut self, mut s: &[u8]) -> Result<bool, SheetError> {
+        while {
+            s = trim_xml_ws_start(s);
+            !s.is_empty()
+        } {
+            let mut r0 = self.row;
+            let Some(after) = open_tag(s, b"<row", |k, v| {
+                if k == b"r" {
+                    r0 = u32_b(v)?.checked_sub(1)?;
+                }
+                Some(())
+            }) else {
+                return Ok(false);
+            };
+            if r0 != self.row || r0 as usize >= self.lim.max_rows {
+                return Ok(false);
+            }
+            s = after;
+            let mut col = 0u32;
+            loop {
+                s = trim_xml_ws_start(s);
+                if let Some(a) = s.strip_prefix(b"</row>") {
+                    s = a;
+                    break;
+                }
+                let (mut c, mut is_sst, mut style) = (CellCoord::new(r0, col), false, None);
+                let Some(ci) = open_tag(s, b"<c", |k, v| {
+                    match k {
+                        b"r" if col < 26
+                            && v.first() == Some(&(b'A' + col as u8))
+                            && u32_b(&v[1..]) == Some(r0 + 1) => {}
+                        b"r" => c = parse_a1(core::str::from_utf8(v).ok()?)?,
+                        b"t" if v == b"s" => is_sst = true,
+                        b"t" if !v.is_empty() && v != b"n" => return None,
+                        b"s" => style = Some(u32_b(v)?),
+                        _ => {}
+                    }
+                    Some(())
+                }) else {
+                    return Ok(false);
+                };
+                if c != CellCoord::new(r0, col) || col as usize >= self.lim.max_cols {
+                    return Ok(false);
+                }
+                let Some((val, a)) = ci.strip_prefix(b"<v>").and_then(|v| {
+                    let e = v.iter().position(|&b| b == b'<' || b == b'&')?;
+                    Some((&v[..e], v[e..].strip_prefix(b"</v></c>")?))
+                }) else {
+                    return Ok(false);
+                };
+                if !self.push_cell(col as usize, is_sst, style, val)? {
+                    return Ok(false);
+                }
+                (col, s) = (col + 1, a);
+            }
+            let exp = [self.cols.len(), self.headers.len()][usize::from(self.hdr)];
+            if col == 0 || (self.row > 0 && col as usize != exp) {
+                return Ok(false);
+            }
+            if !(self.hdr && self.row == 0) {
+                self.check_bounds(self.row, col - 1, self.cols.len())?;
+                self.len += 1;
+                if self.len == BATCH_SIZE {
+                    self.flush(BATCH_SIZE);
+                }
+            }
+            self.row += 1;
+        }
+        Ok(true)
+    }
+
+    fn feed_step(&mut self, buf: &[u8], eof: bool) -> Result<Option<usize>, SheetError> {
+        if core::str::from_utf8(buf).is_err_and(|e| e.error_len().is_some() || eof) {
+            return Err(SheetError::InvalidXml("XML payload is not valid UTF-8"));
+        }
+        let mut p = 0;
+        if self.phase == 0 {
+            let Some(sd) = find_bytes(buf, b"<sheetData>") else {
+                return Ok((!eof).then_some(0));
+            };
+            if find_bytes(&buf[..sd], b"sheetData").is_some()
+                || !xml_ok(&buf[..sd], b"</worksheet>", self.lim.max_xml_depth)
+            {
+                return Ok(None);
+            }
+            (p, self.phase) = (sd + 11, 1);
+        }
+        if self.phase == 1 {
+            let (slice, mut rpos) = (&buf[p..], buf.len() - p);
+            while let Some(i) = memchr::memrchr(b'>', &slice[..rpos]) {
+                if i >= 5 && &slice[i - 5..=i] == b"</row>" {
+                    if !self.parse_rows(&slice[..=i])? {
+                        return Ok(None);
+                    }
+                    p += i + 1;
+                    break;
+                }
+                rpos = i;
+            }
+            if let Some(rel) = find_bytes(&buf[p..], b"</sheetData>") {
+                if !self.parse_rows(&buf[p..p + rel])? {
+                    return Ok(None);
+                }
+                (p, self.phase) = (p + rel + 12, 2);
+            } else {
+                return Ok((!eof).then_some(p));
+            }
+        }
+        if self.phase == 2 && eof {
+            let tail = trim_xml_ws(&buf[p..]);
+            let ok = tail == b"</worksheet>"
+                || (find_bytes(tail, b"sheetData").is_none()
+                    && xml_ok(b"<worksheet>", tail, self.lim.max_xml_depth));
+            return Ok(ok.then_some(buf.len()));
+        }
+        Ok(Some(p))
+    }
+}
+
+const MAX_STREAM_CARRY: usize = 4 * 1024 * 1024;
+
+enum StreamBatch {
+    Done(SheetSchema, Vec<OwnedBatch>),
+    Fallback {
+        store_ok: bool,
+        inflated: Option<Vec<u8>>,
+    },
+}
+
+fn try_stream_xlsx_batches(
+    archive: &ZipArchive<'_>,
+    ws: &ZipEntry,
+    info: &SheetInfo,
+    styles: &XlsxStyles,
+    raw_sst: &[String],
+    hdr: bool,
+    lim: &SheetLimits,
+) -> Result<StreamBatch, SheetError> {
+    let (mut sst, mut out) = (Vec::with_capacity(raw_sst.len()), Vec::new());
+    for b in raw_sst.iter().map(String::as_bytes) {
+        if out.len().saturating_add(b.len()) > u32::MAX as usize {
+            return Ok(StreamBatch::Fallback {
+                store_ok: false,
+                inflated: None,
+            });
+        }
+        sst.push(pack_sv(b, &mut out));
+    }
+    let bk = (!out.is_empty()).then(|| BufferBacking::from_vec(out));
+    let mut st = Streamer {
+        sst: &sst,
+        bk: bk.as_ref(),
+        styles,
+        lim,
+        hdr,
+        headers: Vec::new(),
+        cols: Vec::new(),
+        batches: Vec::new(),
+        row: 0,
+        len: 0,
+        mat: 0,
+        phase: 0,
+    };
+    let outcome = archive.stream_entry_with_carry(
+        ws,
+        lim.max_uncompressed_bytes,
+        MAX_STREAM_CARRY,
+        |b, eof| {
+            Ok(match st.feed_step(b, eof)? {
+                Some(used) => ControlFlow::Continue(used),
+                None => ControlFlow::Break(()),
+            })
+        },
+    )?;
+    if let StreamOutcome::Aborted(inflated) = outcome {
+        return Ok(StreamBatch::Fallback {
+            store_ok: ws.method == METHOD_STORE,
+            inflated,
+        });
+    }
+    if st.len > 0 {
+        st.flush(0);
+    }
+    let columns = (0..st.cols.len().max(st.headers.len()))
+        .map(|c| SheetColumn {
+            name: st
+                .headers
+                .get(c)
+                .filter(|h| !h.is_empty())
+                .cloned()
+                .unwrap_or_else(|| col_to_letters(c as u32)),
+            logical_type: st
+                .batches
+                .first()
+                .map_or(LogicalType::Null, |b| b.columns[c].logical_type.clone()),
+        })
+        .collect();
+    Ok(StreamBatch::Done(
+        SheetSchema {
+            sheet_name: info.name.clone(),
+            columns,
+            has_header: hdr,
+        },
+        st.batches,
+    ))
+}
+
+/// Streams a dense rectangular XLSX worksheet directly into [`SheetSchema`] + [`OwnedBatch`]es,
+/// falling back to [`parse_worksheet_xml`] without double-inflating styles or shared strings.
+pub(crate) fn read_xlsx_batches(
+    archive: &ZipArchive<'_>,
+    info: &SheetInfo,
+    date_1904: bool,
+    hdr: bool,
+    lim: &SheetLimits,
+) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
+    let (styles, raw_sst) = load_styles_and_sst(archive, lim)?;
+    let ws = archive
+        .find_entry(&info.path)
+        .ok_or(SheetError::InvalidFormat("missing worksheet XML entry"))?;
+    let (mut store_ok, mut inflated) = (false, None);
+    if lim.max_xml_depth >= 5 {
+        match try_stream_xlsx_batches(archive, ws, info, &styles, &raw_sst, hdr, lim)? {
+            StreamBatch::Done(schema, batches) => return Ok((schema, batches)),
+            StreamBatch::Fallback {
+                store_ok: s,
+                inflated: b,
+            } => {
+                store_ok = s;
+                inflated = b;
+            }
+        }
+    }
+    let owned;
+    let ws_bytes: &[u8] = if let Some(ref buf) = inflated {
+        buf
+    } else if store_ok {
+        archive.raw_entry_bytes(ws)
+    } else {
+        owned = archive.read_entry_bounded(ws, lim.max_uncompressed_bytes)?;
+        &owned
+    };
+    let mut total_mat_bytes = 0usize;
+    let sheet = parse_worksheet_xml(
+        ws_bytes,
+        &info.name,
+        &raw_sst,
+        &styles,
+        date_1904,
+        lim,
+        &mut total_mat_bytes,
+    )?;
+    sheet_to_batches(&sheet, hdr, lim)
 }

@@ -20,8 +20,8 @@ use crate::model::columnar::{LogicalType, TimeUnit};
 use crate::model::{SourceError, SourceErrorKind};
 
 pub use read::{
-    ArrowFileSource, ArrowMorsel, ArrowMorselSource, ArrowReadOptions, ArrowStreamReader,
-    ArrowWorkerState, read_arrow_file, read_arrow_stream,
+    ArrowFileSource, ArrowMorsel, ArrowReadOptions, ArrowStreamReader, ArrowWorkerState,
+    read_arrow_file, read_arrow_stream,
 };
 pub use write::{ArrowBatchWriter, ArrowWriteOptions, write_arrow_file, write_arrow_stream};
 

@@ -27,6 +27,19 @@ use super::{
     DEFAULT_MAX_BUFFER_BYTES, IPC_CONTINUATION, ensure,
 };
 
+#[inline]
+fn bad(m: &'static str) -> ArrowError {
+    ArrowError::Corrupt(m)
+}
+#[inline]
+fn reserve_exact<T>(v: &mut Vec<T>, n: usize) -> Result<(), ArrowError> {
+    v.try_reserve_exact(n).map_err(|_| ArrowError::OutOfMemory)
+}
+#[inline]
+fn to_usize(v: i64, m: &'static str) -> Result<usize, ArrowError> {
+    usize::try_from(v).map_err(|_| bad(m))
+}
+
 /// Options configuring Arrow IPC reading and parallel scanning.
 #[derive(Clone)]
 pub struct ArrowReadOptions {
@@ -59,6 +72,25 @@ pub struct ArrowWorkerState {
     decomp: BlockDecompressor,
 }
 
+fn validate_proj(
+    schema: &ArrowSchema,
+    proj: Option<&[usize]>,
+) -> Result<Vec<LogicalType>, ArrowError> {
+    match proj {
+        Some(p) => p
+            .iter()
+            .map(|&i| {
+                schema
+                    .fields
+                    .get(i)
+                    .map(ArrowField::logical_type)
+                    .ok_or(ArrowError::InvalidArgument("proj OOB"))
+            })
+            .collect(),
+        None => Ok(schema.logical_types()),
+    }
+}
+
 /// Lock-free parallel Arrow IPC File reader over [`ReadAt`] with zero-copy
 /// [`TrackedBuf::from_shared`] buffer slicing when backed by shared in-memory bytes.
 pub struct ArrowFileSource {
@@ -71,9 +103,6 @@ pub struct ArrowFileSource {
     proj_schema: Vec<LogicalType>,
     next: AtomicUsize,
 }
-
-/// Type alias for [`ArrowFileSource`], which directly implements [`MorselSource`].
-pub type ArrowMorselSource = ArrowFileSource;
 
 impl ArrowFileSource {
     /// Opens an Arrow IPC File from any random-access [`ReadAt`] reader.
@@ -107,43 +136,37 @@ impl ArrowFileSource {
             "ARROW1 magic",
         )?;
         let flen = i32::from_le_bytes(tail[0..4].try_into().unwrap());
-        let ok_f =
-            flen > 0 && (flen as u64) <= total - 18 && (flen as usize) <= opts.max_buffer_bytes;
-        ensure(ok_f, "bad Footer")?;
+        ensure(
+            flen > 0 && (flen as u64) <= total - 18 && (flen as usize) <= opts.max_buffer_bytes,
+            "Footer",
+        )?;
         let mut fbuf = vec![0u8; flen as usize];
         rd.read_exact_at(total - 10 - flen as u64, &mut fbuf)?;
-        let (schema, dictionaries, record_batches) = decode_footer(&fbuf)?;
-        let proj_schema = match &opts.projection {
-            Some(p) => {
-                let mut v = Vec::with_capacity(p.len());
-                for &i in p {
-                    let f = schema
-                        .fields
-                        .get(i)
-                        .ok_or(ArrowError::InvalidArgument("proj OOB"))?;
-                    v.push(f.logical_type());
-                }
-                v
-            }
-            None => schema.logical_types(),
-        };
+        let (schema, dictionaries, batches) = decode_footer(&fbuf)?;
+        let proj_schema = validate_proj(&schema, opts.projection.as_deref())?;
         let (mut dicts, mut decomp) = (BTreeMap::new(), BlockDecompressor::new());
-        let mut env = Env {
-            opts: &opts,
-            decomp: &mut decomp,
-        };
         for blk in &dictionaries {
-            let (payload, body) = read_block(rd.as_ref(), sh.as_ref(), *blk, &opts)?;
-            let MessagePayload::DictionaryBatch { id, data, is_delta } = payload else {
-                return Err(ArrowError::Corrupt("expected Dict"));
+            let (MessagePayload::DictionaryBatch { id, data, is_delta }, body) =
+                read_block(rd.as_ref(), sh.as_ref(), *blk, &opts)?
+            else {
+                return Err(bad("expected Dict"));
             };
-            apply_dict(&schema, &data, id, is_delta, &body, &mut dicts, &mut env)?;
+            apply_dict(
+                &schema,
+                &data,
+                id,
+                is_delta,
+                &body,
+                &mut dicts,
+                &opts,
+                &mut decomp,
+            )?;
         }
         Ok(Self {
             reader: rd,
             shared: sh,
             schema,
-            batches: record_batches,
+            batches,
             dicts,
             opts,
             proj_schema,
@@ -180,20 +203,24 @@ impl ArrowFileSource {
         let Some(idx) = m.0.take() else {
             return Ok(false);
         };
-        let (payload, body) = read_block(
+        let (MessagePayload::RecordBatch(rb), body) = read_block(
             self.reader.as_ref(),
             self.shared.as_ref(),
             self.batches[idx],
             &self.opts,
+        )?
+        else {
+            return Err(bad("expected RB"));
+        };
+        *out = decode_rb(
+            &self.schema,
+            &rb,
+            &body,
+            &self.dicts,
+            &self.opts,
+            &mut st.decomp,
+            idx as u64,
         )?;
-        let MessagePayload::RecordBatch(rb) = payload else {
-            return Err(ArrowError::Corrupt("expected RB"));
-        };
-        let mut env = Env {
-            opts: &self.opts,
-            decomp: &mut st.decomp,
-        };
-        *out = decode_rb(&self.schema, &rb, &body, &self.dicts, &mut env, idx as u64)?;
         Ok(true)
     }
 }
@@ -268,19 +295,10 @@ pub struct ArrowStreamReader<R: ByteRead> {
 impl<R: ByteRead> ArrowStreamReader<R> {
     /// Opens an Arrow IPC Stream by reading its initial encapsulated Schema message.
     pub fn try_new(mut reader: R, opts: ArrowReadOptions) -> Result<Self, ArrowError> {
-        let Some((payload, _)) = read_stream_msg(&mut reader, &opts)? else {
-            return Err(ArrowError::Corrupt("empty stream"));
+        let Some((MessagePayload::Schema(schema), _)) = read_stream_msg(&mut reader, &opts)? else {
+            return Err(bad("need Schema"));
         };
-        let MessagePayload::Schema(schema) = payload else {
-            return Err(ArrowError::Corrupt("need Schema"));
-        };
-        if opts
-            .projection
-            .as_ref()
-            .is_some_and(|p| p.iter().any(|&i| i >= schema.fields.len()))
-        {
-            return Err(ArrowError::InvalidArgument("projection OOB"));
-        }
+        let _ = validate_proj(&schema, opts.projection.as_deref())?;
         Ok(Self {
             reader,
             schema,
@@ -291,24 +309,18 @@ impl<R: ByteRead> ArrowStreamReader<R> {
             done: false,
         })
     }
-
     /// Returns the stream's [`ArrowSchema`].
     #[inline]
     #[must_use]
     pub const fn schema(&self) -> &ArrowSchema {
         &self.schema
     }
-
     /// Reads the next [`OwnedBatch`], applying any intervening `DictionaryBatch`es.
     pub fn next_batch(&mut self) -> Result<Option<OwnedBatch>, ArrowError> {
         while !self.done {
             let Some((payload, body)) = read_stream_msg(&mut self.reader, &self.opts)? else {
                 self.done = true;
                 return Ok(None);
-            };
-            let mut env = Env {
-                opts: &self.opts,
-                decomp: &mut self.decomp,
             };
             match payload {
                 MessagePayload::DictionaryBatch { id, data, is_delta } => {
@@ -319,7 +331,8 @@ impl<R: ByteRead> ArrowStreamReader<R> {
                         is_delta,
                         &body,
                         &mut self.dicts,
-                        &mut env,
+                        &self.opts,
+                        &mut self.decomp,
                     )?;
                 }
                 MessagePayload::RecordBatch(rb) => {
@@ -330,11 +343,12 @@ impl<R: ByteRead> ArrowStreamReader<R> {
                         &rb,
                         &body,
                         &self.dicts,
-                        &mut env,
+                        &self.opts,
+                        &mut self.decomp,
                         s,
                     )?));
                 }
-                MessagePayload::Schema(_) => return Err(ArrowError::Corrupt("duplicate Schema")),
+                MessagePayload::Schema(_) => return Err(bad("duplicate Schema")),
             }
         }
         Ok(None)
@@ -354,10 +368,6 @@ pub fn read_arrow_stream<R: ByteRead>(
     Ok((schema, out))
 }
 
-struct Env<'a> {
-    opts: &'a ArrowReadOptions,
-    decomp: &'a mut BlockDecompressor,
-}
 struct Body {
     buf: Arc<TrackedBuf>,
     base: usize,
@@ -372,19 +382,32 @@ impl Body {
     fn backing(&self, o: usize, l: usize) -> BufferBacking<'static> {
         BufferBacking::from_tracked(Arc::clone(&self.buf)).slice(self.base + o..self.base + o + l)
     }
+    fn owned(data: Vec<u8>, opts: &ArrowReadOptions) -> Result<Self, ArrowError> {
+        let len = data.len();
+        let buf = if let Some(a) = &opts.budget
+            && len > 0
+        {
+            if !a.try_reserve(len) {
+                return Err(ArrowError::OutOfMemory);
+            }
+            Arc::new(TrackedBuf::with_budget(data, len, Arc::clone(a)))
+        } else {
+            Arc::new(TrackedBuf::new(data))
+        };
+        Ok(Self { buf, base: 0, len })
+    }
 }
 
-fn wrap_tracked(data: Vec<u8>, opts: &ArrowReadOptions) -> Result<Arc<TrackedBuf>, ArrowError> {
-    if let Some(a) = &opts.budget
-        && !data.is_empty()
-    {
-        let n = data.len();
-        if !a.try_reserve(n) {
-            return Err(ArrowError::OutOfMemory);
-        }
-        return Ok(Arc::new(TrackedBuf::with_budget(data, n, Arc::clone(a))));
+#[inline]
+fn ipc_meta_len(
+    first: u32,
+    next: impl FnOnce() -> Result<i32, ArrowError>,
+) -> Result<(usize, i32), ArrowError> {
+    if first == IPC_CONTINUATION {
+        Ok((8, next()?))
+    } else {
+        Ok((4, first as i32))
     }
-    Ok(Arc::new(TrackedBuf::new(data)))
 }
 
 fn read_block(
@@ -394,22 +417,16 @@ fn read_block(
     opts: &ArrowReadOptions,
 ) -> Result<(MessagePayload, Body), ArrowError> {
     let (off, mlen, blen_blk) = (blk.0 as u64, blk.1 as u64, blk.2 as u64);
-    let body_off = off.checked_add(mlen).ok_or(ArrowError::Corrupt("block"))?;
-    let end = body_off
-        .checked_add(blen_blk)
-        .ok_or(ArrowError::Corrupt("block"))?;
+    let body_off = off.checked_add(mlen).ok_or(bad("block"))?;
+    let end = body_off.checked_add(blen_blk).ok_or(bad("block"))?;
     ensure(
         end <= rd.len() && mlen >= 8 && (mlen as usize) <= opts.max_buffer_bytes,
         "block OOB",
     )?;
     let mut mb = vec![0u8; mlen as usize];
     rd.read_exact_at(off, &mut mb)?;
-    let first = u32::from_le_bytes(mb[0..4].try_into().unwrap());
-    let (fo, sz) = if first == IPC_CONTINUATION {
-        (8usize, i32::from_le_bytes(mb[4..8].try_into().unwrap()))
-    } else {
-        (4usize, first as i32)
-    };
+    let f0 = u32::from_le_bytes(mb[0..4].try_into().unwrap());
+    let (fo, sz) = ipc_meta_len(f0, || Ok(i32::from_le_bytes(mb[4..8].try_into().unwrap())))?;
     ensure(
         sz > 0 && fo.checked_add(sz as usize).is_some_and(|e| e <= mb.len()),
         "bad meta",
@@ -433,17 +450,12 @@ fn read_block(
         }
     } else {
         let mut raw = Vec::new();
-        raw.try_reserve_exact(blen)
-            .map_err(|_| ArrowError::OutOfMemory)?;
+        reserve_exact(&mut raw, blen)?;
         raw.resize(blen, 0);
         if blen > 0 {
             rd.read_exact_at(body_off, &mut raw)?;
         }
-        Body {
-            buf: wrap_tracked(raw, opts)?,
-            base: 0,
-            len: blen,
-        }
+        Body::owned(raw, opts)?
     };
     Ok((payload, body))
 }
@@ -461,10 +473,11 @@ fn read_chunked<R: ByteRead>(
     while rem > 0 {
         let n = r.read(&mut tmp[..rem.min(8192)])?;
         if n == 0 {
-            if eof_ok && out.is_empty() {
-                return Ok(None);
-            }
-            return Err(ArrowError::Io(IoError::UnexpectedEof));
+            return if eof_ok && out.is_empty() {
+                Ok(None)
+            } else {
+                Err(ArrowError::Io(IoError::UnexpectedEof))
+            };
         }
         out.try_reserve(n).map_err(|_| ArrowError::OutOfMemory)?;
         out.extend_from_slice(&tmp[..n]);
@@ -480,36 +493,30 @@ fn read_stream_msg<R: ByteRead>(
     let Some(f4) = read_chunked(r, 4, 4, true)? else {
         return Ok(None);
     };
-    let first = u32::from_le_bytes(f4.try_into().unwrap());
-    let mlen = if first == IPC_CONTINUATION {
-        i32::from_le_bytes(read_chunked(r, 4, 4, false)?.unwrap().try_into().unwrap())
-    } else {
-        first as i32
-    };
+    let f0 = u32::from_le_bytes(f4.try_into().unwrap());
+    let (_, mlen) = ipc_meta_len(f0, || {
+        Ok(i32::from_le_bytes(
+            read_chunked(r, 4, 4, false)?.unwrap().try_into().unwrap(),
+        ))
+    })?;
     if mlen == 0 {
         return Ok(None);
     }
     ensure(mlen > 0, "negative meta len")?;
-    let (payload, body_length) =
-        decode_message(&read_chunked(r, mlen as usize, opts.max_buffer_bytes, false)?.unwrap())?;
+    let meta = read_chunked(r, mlen as usize, opts.max_buffer_bytes, false)?.unwrap();
+    let (payload, body_length) = decode_message(&meta)?;
     let blen = usize::try_from(body_length).map_err(|_| ArrowError::OutOfMemory)?;
     let raw = read_chunked(r, blen, opts.max_buffer_bytes, false)?.unwrap();
-    Ok(Some((
-        payload,
-        Body {
-            buf: wrap_tracked(raw, opts)?,
-            base: 0,
-            len: blen,
-        },
-    )))
+    Ok(Some((payload, Body::owned(raw, opts)?)))
 }
 
-struct Ctx<'a, 'e> {
+struct Ctx<'a> {
     rb: &'a RecordBatchMeta,
     be: bool,
     body: &'a Body,
     dicts: &'a BTreeMap<i64, Arc<ColumnVector<'static>>>,
-    env: &'a mut Env<'e>,
+    opts: &'a ArrowReadOptions,
+    decomp: &'a mut BlockDecompressor,
     ni: usize,
     bi: usize,
     vi: usize,
@@ -527,36 +534,50 @@ macro_rules! end_int {
     }};
 }
 
-impl<'a, 'e> Ctx<'a, 'e> {
+impl<'a> Ctx<'a> {
+    fn new(
+        rb: &'a RecordBatchMeta,
+        be: bool,
+        body: &'a Body,
+        dicts: &'a BTreeMap<i64, Arc<ColumnVector<'static>>>,
+        opts: &'a ArrowReadOptions,
+        decomp: &'a mut BlockDecompressor,
+    ) -> Self {
+        Self {
+            rb,
+            be,
+            body,
+            dicts,
+            opts,
+            decomp,
+            ni: 0,
+            bi: 0,
+            vi: 0,
+            depth: 0,
+        }
+    }
+
     fn next_bk(&mut self) -> Result<Option<BufferBacking<'static>>, ArrowError> {
         let (doff, dlen) = *self
             .rb
             .buffers
             .get(self.bi)
-            .ok_or(ArrowError::Corrupt("Buffer underflow"))?;
+            .ok_or(bad("Buffer underflow"))?;
         self.bi += 1;
         if dlen == 0 {
             return Ok(None);
         }
-        let (off, len) = (
-            usize::try_from(doff).map_err(|_| ArrowError::Corrupt("off"))?,
-            usize::try_from(dlen).map_err(|_| ArrowError::Corrupt("len"))?,
-        );
+        let (off, len) = (to_usize(doff, "off")?, to_usize(dlen, "len")?);
         let raw = off
             .checked_add(len)
             .and_then(|e| self.body.as_slice().get(off..e))
-            .ok_or(ArrowError::Corrupt("buf OOB"))?;
+            .ok_or(bad("buf OOB"))?;
         match self.rb.compression {
             ArrowCompression::None => Ok(Some(self.body.backing(off, len))),
-            c => match decode_compressed_buffer(
-                c,
-                raw,
-                self.env.opts.max_buffer_bytes,
-                self.env.decomp,
-            )? {
+            c => match decode_compressed_buffer(c, raw, self.opts.max_buffer_bytes, self.decomp)? {
                 None => Ok(Some(self.body.backing(off + 8, len - 8))),
                 Some(u) => Ok(Some(
-                    BufferBacking::from_vec_with_budget(u, self.env.opts.budget.as_ref())
+                    BufferBacking::from_vec_with_budget(u, self.opts.budget.as_ref())
                         .ok_or(ArrowError::OutOfMemory)?,
                 )),
             },
@@ -578,11 +599,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
                 | ArrowType::Binary
                 | ArrowType::LargeBinary => 3,
                 ArrowType::Utf8View | ArrowType::BinaryView => {
-                    let k = *self
-                        .rb
-                        .variadic_counts
-                        .get(self.vi)
-                        .ok_or(ArrowError::Corrupt("var"))?;
+                    let k = *self.rb.variadic_counts.get(self.vi).ok_or(bad("var"))?;
                     self.vi += 1;
                     2 + k
                 }
@@ -599,11 +616,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
         if f.dictionary.is_none() {
             match &f.data_type {
                 ArrowType::List(c) => self.skip(c)?,
-                ArrowType::Struct(cs) => {
-                    for c in cs {
-                        self.skip(c)?;
-                    }
-                }
+                ArrowType::Struct(cs) => cs.iter().try_for_each(|c| self.skip(c))?,
                 _ => {}
             }
         }
@@ -613,7 +626,8 @@ impl<'a, 'e> Ctx<'a, 'e> {
 
     fn validity(&mut self, rows: usize, nulls: i64) -> Result<Option<ValidityBitmap>, ArrowError> {
         let Some(bk) = self.next_bk()? else {
-            return Ok((nulls > 0 && rows > 0).then(|| ValidityBitmap::all_null(rows)));
+            ensure(nulls <= 0 || rows == 0, "missing validity")?;
+            return Ok(None);
         };
         if nulls == 0 || rows == 0 {
             return Ok(None);
@@ -649,14 +663,16 @@ impl<'a, 'e> Ctx<'a, 'e> {
         f: &ArrowField,
         allow_dict: bool,
     ) -> Result<ColumnVector<'static>, ArrowError> {
-        let (flen, ncnt) = *self
-            .rb
-            .nodes
-            .get(self.ni)
-            .ok_or(ArrowError::Corrupt("FieldNode"))?;
+        let (flen, ncnt) = *self.rb.nodes.get(self.ni).ok_or(bad("FieldNode"))?;
         self.ni += 1;
         let rows = usize::try_from(flen).map_err(|_| ArrowError::OutOfMemory)?;
         if matches!(f.data_type, ArrowType::Null) && (!allow_dict || f.dictionary.is_none()) {
+            if ncnt != flen {
+                return Err(bad("Null FieldNode null_count"));
+            }
+            if rows.div_ceil(64).saturating_mul(8) > self.opts.max_buffer_bytes {
+                return Err(ArrowError::OutOfMemory);
+            }
             let d = ColumnData::Constant {
                 value: ScalarValue::Null,
                 len: rows,
@@ -666,41 +682,32 @@ impl<'a, 'e> Ctx<'a, 'e> {
         let val = self.validity(rows, ncnt)?;
         if allow_dict && let Some(de) = &f.dictionary {
             let ib = self.next_bk()?;
-            let dv = self
-                .dicts
-                .get(&de.id)
-                .ok_or(ArrowError::Corrupt("missing Dict"))?;
-            let keys = decode_dict_keys(
-                ib.as_ref().map(BufferBacking::as_slice).unwrap_or(&[]),
-                rows,
-                de.index_bit_width,
-                de.index_signed,
-                self.be,
-                val.as_ref(),
-                dv.len(),
-            )?;
+            let dv = self.dicts.get(&de.id).ok_or(bad("missing Dict"))?;
+            let keys = self.dict_keys(ib.as_ref(), rows, de, val.as_ref(), dv.len())?;
             let dk = DictKeys::from_u32_vec(keys, dv.len());
             let lt = LogicalType::Dict {
                 key_bits: dk.key_bits(),
                 value_type: Box::new(dv.logical_type.clone()),
             };
-            let d = ColumnData::Dictionary {
+            let data = ColumnData::Dictionary {
                 keys: dk,
                 values: Arc::clone(dv),
             };
-            return Ok(ColumnVector::with_validity(lt, d, val));
+            return Ok(ColumnVector::with_validity(lt, data, val));
         }
         if let ArrowType::Struct(cs) = &f.data_type {
             let (mut fields, mut sf) = (Vec::with_capacity(cs.len()), Vec::with_capacity(cs.len()));
             for c in cs {
                 let col = self.field(c, true)?;
                 ensure(col.len() == rows, "Struct len")?;
-                sf.push((c.name.clone().into_boxed_str(), col.logical_type.clone()));
-                fields.push((c.name.clone().into_boxed_str(), col));
+                let nm = c.name.clone().into_boxed_str();
+                sf.push((nm.clone(), col.logical_type.clone()));
+                fields.push((nm, col));
             }
+            let data = ColumnData::Struct { fields, len: rows };
             return Ok(ColumnVector::with_validity(
                 LogicalType::Struct(Arc::from(sf)),
-                ColumnData::Struct { fields, len: rows },
+                data,
                 val,
             ));
         }
@@ -711,7 +718,7 @@ impl<'a, 'e> Ctx<'a, 'e> {
                 let data = self.next_bk()?;
                 let lg = matches!(f.data_type, ArrowType::LargeUtf8 | ArrowType::LargeBinary);
                 let u8 = matches!(f.data_type, ArrowType::Utf8 | ArrowType::LargeUtf8);
-                decode_offset_bytes(rows, lg, u8, self.be, val, bk, data)
+                self.offset_bytes(rows, lg, u8, val, bk, data)
             }
             ArrowType::Utf8View | ArrowType::BinaryView => {
                 self.view(rows, val, bk, matches!(f.data_type, ArrowType::Utf8View))
@@ -720,8 +727,9 @@ impl<'a, 'e> Ctx<'a, 'e> {
                 let cc = self.field(child, true)?;
                 let mut offs = vec![0u32];
                 if rows > 0 {
-                    let (raw, mut prev) = (check_fixed(bk.as_ref(), rows + 1, 4)?, 0i32);
-                    offs = raw[..(rows + 1) * 4]
+                    let rp1 = rows.checked_add(1).ok_or(ArrowError::OutOfMemory)?;
+                    let (raw, mut prev) = (check_fixed(bk.as_ref(), rp1, 4)?, 0i32);
+                    offs = raw[..rp1 * 4]
                         .chunks_exact(4)
                         .enumerate()
                         .map(|(i, c)| {
@@ -736,18 +744,15 @@ impl<'a, 'e> Ctx<'a, 'e> {
                         .collect::<Result<Vec<_>, ArrowError>>()?;
                 }
                 let lt = LogicalType::List(Box::new(cc.logical_type.clone()));
-                Ok(ColumnVector::with_validity(
-                    lt,
-                    ColumnData::List {
-                        offsets: offs,
-                        values: Box::new(cc),
-                    },
-                    val,
-                ))
+                let data = ColumnData::List {
+                    offsets: offs,
+                    values: Box::new(cc),
+                };
+                Ok(ColumnVector::with_validity(lt, data, val))
             }
             ty => Ok(ColumnVector::with_validity(
                 ty.logical_type(),
-                decode_prim(ty, bk.as_ref(), rows, self.be)?,
+                self.prim(ty, bk.as_ref(), rows)?,
                 val,
             )),
         }
@@ -760,49 +765,41 @@ impl<'a, 'e> Ctx<'a, 'e> {
         vbk: Option<BufferBacking<'static>>,
         is_utf8: bool,
     ) -> Result<ColumnVector<'static>, ArrowError> {
-        let k = *self
-            .rb
-            .variadic_counts
-            .get(self.vi)
-            .ok_or(ArrowError::Corrupt("var"))?;
+        let k = *self.rb.variadic_counts.get(self.vi).ok_or(bad("var"))?;
         self.vi += 1;
         let mut buffers = BufferBackingList::new();
         for _ in 0..k {
-            let b = self
-                .next_bk()?
-                .unwrap_or_else(|| BufferBacking::from_vec(Vec::new()));
-            let _ = buffers.push(b);
+            let _ = buffers.push(
+                self.next_bk()?
+                    .unwrap_or_else(|| BufferBacking::from_vec(Vec::new())),
+            );
         }
         let raw = check_fixed(vbk.as_ref(), rows, 16)?;
-        let mut views = Vec::with_capacity(rows);
+        let mut views = Vec::new();
+        reserve_exact(&mut views, rows)?;
         for (row, c) in raw[..rows * 16].chunks_exact(16).enumerate() {
-            let lo = u64::from_le_bytes(c[0..8].try_into().unwrap());
-            let hi = u64::from_le_bytes(c[8..16].try_into().unwrap());
-            let sv = StringView::from_words_u64(lo, hi).ok_or(ArrowError::Corrupt("ByteView"))?;
-            if val.as_ref().is_none_or(|bm| bm.is_valid(row)) {
-                let sl = if let Some(inl) = sv.inline_bytes() {
-                    inl
-                } else {
-                    let (bi, off) = (
-                        sv.buf_idx().unwrap() as usize,
-                        sv.offset().unwrap() as usize,
-                    );
-                    let b = buffers
-                        .as_slice()
-                        .get(bi)
-                        .ok_or(ArrowError::Corrupt("View OOB"))?;
-                    let end = off
-                        .checked_add(sv.len())
-                        .ok_or(ArrowError::Corrupt("View OOB"))?;
-                    let sl = b
-                        .as_slice()
-                        .get(off..end)
-                        .ok_or(ArrowError::Corrupt("View OOB"))?;
-                    ensure(sl[..4] == sv.prefix(), "ByteView prefix")?;
-                    sl
-                };
-                ensure(!is_utf8 || validate_utf8(sl), "invalid UTF-8")?;
+            if val.as_ref().is_some_and(|bm| !bm.is_valid(row)) {
+                views.push(StringView::EMPTY);
+                continue;
             }
+            let len = to_usize(i64::from(end_int!(&c[0..4], i32, self.be)), "ByteView")?;
+            let sv = if len <= 12 {
+                ensure(!is_utf8 || validate_utf8(&c[4..4 + len]), "invalid UTF-8")?;
+                StringView::new_inline(&c[4..4 + len])
+            } else {
+                let bi = to_usize(i64::from(end_int!(&c[8..12], i32, self.be)), "View OOB")?;
+                let off = to_usize(i64::from(end_int!(&c[12..16], i32, self.be)), "View OOB")?;
+                let b = buffers.as_slice().get(bi).ok_or(bad("View OOB"))?;
+                let sl = off
+                    .checked_add(len)
+                    .and_then(|e| b.as_slice().get(off..e))
+                    .ok_or(bad("View OOB"))?;
+                ensure(
+                    sl[..4] == c[4..8] && (!is_utf8 || validate_utf8(sl)),
+                    "ByteView",
+                )?;
+                StringView::try_new_outline(sl, bi as u32, off as u32).ok_or(bad("ByteView"))?
+            };
             views.push(sv);
         }
         let lt = if is_utf8 {
@@ -816,45 +813,156 @@ impl<'a, 'e> Ctx<'a, 'e> {
             val,
         ))
     }
-}
 
-fn decode_prim(
-    ty: &ArrowType,
-    bk: Option<&BufferBacking<'static>>,
-    rows: usize,
-    be: bool,
-) -> Result<ColumnData<'static>, ArrowError> {
-    macro_rules! prim {
-        ($sz:expr, $var:ident, $f:expr) => {{
-            let raw = check_fixed(bk, rows, $sz)?;
-            Ok(ColumnData::$var(
-                raw[..rows * $sz].chunks_exact($sz).map($f).collect(),
-            ))
-        }};
+    fn prim(
+        &self,
+        ty: &ArrowType,
+        bk: Option<&BufferBacking<'static>>,
+        rows: usize,
+    ) -> Result<ColumnData<'static>, ArrowError> {
+        let be = self.be;
+        macro_rules! p {
+            ($sz:expr, $var:ident, $f:expr) => {{
+                let raw = check_fixed(bk, rows, $sz)?;
+                Ok(ColumnData::$var(
+                    raw[..rows * $sz].chunks_exact($sz).map($f).collect(),
+                ))
+            }};
+        }
+        match ty {
+            ArrowType::Bool => {
+                let raw = check_fixed(bk, rows.div_ceil(8), 1)?;
+                Ok(ColumnData::FlatBool(
+                    (0..rows).map(|i| (raw[i >> 3] >> (i & 7)) & 1).collect(),
+                ))
+            }
+            ArrowType::Int8 => p!(1, FlatI32, |c| i32::from(c[0] as i8)),
+            ArrowType::Int16 => p!(2, FlatI32, |c| i32::from(end_int!(c, i16, be))),
+            ArrowType::Int32 | ArrowType::Date32 => p!(4, FlatI32, |c| end_int!(c, i32, be)),
+            ArrowType::Int64 | ArrowType::Timestamp { .. } => {
+                p!(8, FlatI64, |c| end_int!(c, i64, be))
+            }
+            ArrowType::UInt8 => p!(1, FlatU64, |c| u64::from(c[0])),
+            ArrowType::UInt16 => p!(2, FlatU64, |c| u64::from(end_int!(c, u16, be))),
+            ArrowType::UInt32 => p!(4, FlatU64, |c| u64::from(end_int!(c, u32, be))),
+            ArrowType::UInt64 => p!(8, FlatU64, |c| end_int!(c, u64, be)),
+            ArrowType::Float32 => p!(4, FlatF64, |c| f64::from(f32::from_bits(end_int!(
+                c, u32, be
+            )))),
+            ArrowType::Float64 => p!(8, FlatF64, |c| f64::from_bits(end_int!(c, u64, be))),
+            ArrowType::Decimal128 { .. } => p!(16, FlatI128, |c| end_int!(c, i128, be)),
+            _ => unreachable!(),
+        }
     }
-    match ty {
-        ArrowType::Bool => {
-            let raw = check_fixed(bk, rows.div_ceil(8), 1)?;
-            Ok(ColumnData::FlatBool(
-                (0..rows).map(|i| (raw[i >> 3] >> (i & 7)) & 1).collect(),
-            ))
+
+    fn dict_keys(
+        &self,
+        ib: Option<&BufferBacking<'static>>,
+        rows: usize,
+        de: &super::ArrowDictEncoding,
+        val: Option<&ValidityBitmap>,
+        dlen: usize,
+    ) -> Result<Vec<u32>, ArrowError> {
+        ensure(matches!(de.index_bit_width, 8 | 16 | 32 | 64), "dict width")?;
+        let (elem, be) = ((de.index_bit_width / 8) as usize, self.be);
+        let raw = check_fixed(ib, rows, elem)?;
+        let mut out = Vec::new();
+        reserve_exact(&mut out, rows)?;
+        for (i, c) in raw[..rows * elem].chunks_exact(elem).enumerate() {
+            if val.is_some_and(|bm| !bm.is_valid(i)) {
+                out.push(0);
+                continue;
+            }
+            let k: i64 = match (elem, de.index_signed) {
+                (1, true) => i64::from(c[0] as i8),
+                (1, false) => i64::from(c[0]),
+                (2, true) => i64::from(end_int!(c, i16, be)),
+                (2, false) => i64::from(end_int!(c, u16, be)),
+                (4, true) => i64::from(end_int!(c, i32, be)),
+                (4, false) => i64::from(end_int!(c, u32, be)),
+                (8, false) => {
+                    i64::try_from(end_int!(c, u64, be)).map_err(|_| bad("dict key OOB"))?
+                }
+                _ => end_int!(c, i64, be),
+            };
+            ensure(k >= 0 && (k as usize) < dlen, "dict key OOB")?;
+            out.push(k as u32);
         }
-        ArrowType::Int8 => prim!(1, FlatI32, |c| i32::from(c[0] as i8)),
-        ArrowType::Int16 => prim!(2, FlatI32, |c| i32::from(end_int!(c, i16, be))),
-        ArrowType::Int32 | ArrowType::Date32 => prim!(4, FlatI32, |c| end_int!(c, i32, be)),
-        ArrowType::Int64 | ArrowType::Timestamp { .. } => {
-            prim!(8, FlatI64, |c| end_int!(c, i64, be))
+        Ok(out)
+    }
+
+    fn offset_bytes(
+        &self,
+        rows: usize,
+        lg: bool,
+        u8: bool,
+        val: Option<ValidityBitmap>,
+        obk: Option<BufferBacking<'static>>,
+        dbk: Option<BufferBacking<'static>>,
+    ) -> Result<ColumnVector<'static>, ArrowError> {
+        let lt = if u8 {
+            LogicalType::Utf8
+        } else {
+            LogicalType::Binary
+        };
+        let (mut views, mut buffers) = (Vec::new(), BufferBackingList::new());
+        if rows > 0 {
+            let (w, rp1, be) = (
+                4 << usize::from(lg),
+                rows.checked_add(1).ok_or(ArrowError::OutOfMemory)?,
+                self.be,
+            );
+            let oraw = check_fixed(obk.as_ref(), rp1, w)?;
+            let rd = |i: usize| {
+                let s = &oraw[i * w..(i + 1) * w];
+                to_usize(
+                    if lg {
+                        end_int!(s, i64, be)
+                    } else {
+                        i64::from(end_int!(s, i32, be))
+                    },
+                    "neg off",
+                )
+            };
+            let db = dbk.unwrap_or_else(|| BufferBacking::from_vec(Vec::new()));
+            let data = db.as_slice();
+            let (mut prev, last) = (rd(0)?, rd(rows)?);
+            ensure(
+                last <= data.len() && prev <= last && (!u8 || validate_utf8(&data[prev..last])),
+                "offs",
+            )?;
+            reserve_exact(&mut views, rows)?;
+            let (single, mut attached) = (data.len() <= MAX_BUFFER_CHUNK_BYTES, false);
+            for r in 0..rows {
+                let next = rd(r + 1)?;
+                ensure(
+                    next >= prev
+                        && next <= last
+                        && (!u8 || next == last || (data[next] & 0xC0) != 0x80),
+                    "offs",
+                )?;
+                let s = &data[prev..next];
+                let sv = if s.len() <= 12 {
+                    StringView::new_inline(s)
+                } else if single {
+                    if !attached {
+                        let _ = buffers.push(db.clone());
+                        attached = true;
+                    }
+                    StringView::try_new_outline(s, 0, prev as u32).ok_or(bad("View"))?
+                } else {
+                    let bi = buffers.push(db.slice(prev..next));
+                    StringView::try_new_outline(s, bi, 0).ok_or(bad("View"))?
+                };
+                views.push(sv);
+                prev = next;
+            }
         }
-        ArrowType::UInt8 => prim!(1, FlatU64, |c| u64::from(c[0])),
-        ArrowType::UInt16 => prim!(2, FlatU64, |c| u64::from(end_int!(c, u16, be))),
-        ArrowType::UInt32 => prim!(4, FlatU64, |c| u64::from(end_int!(c, u32, be))),
-        ArrowType::UInt64 => prim!(8, FlatU64, |c| end_int!(c, u64, be)),
-        ArrowType::Float32 => prim!(4, FlatF64, |c| f64::from(f32::from_bits(end_int!(
-            c, u32, be
-        )))),
-        ArrowType::Float64 => prim!(8, FlatF64, |c| f64::from_bits(end_int!(c, u64, be))),
-        ArrowType::Decimal128 { .. } => prim!(16, FlatI128, |c| end_int!(c, i128, be)),
-        _ => unreachable!(),
+        Ok(ColumnVector::with_validity(
+            lt,
+            ColumnData::StringView { views, buffers },
+            val,
+        ))
     }
 }
 
@@ -868,158 +976,41 @@ fn check_fixed<'a>(
         return Ok(&[]);
     }
     let need = count.checked_mul(elem).ok_or(ArrowError::OutOfMemory)?;
-    let raw = bk
-        .map(BufferBacking::as_slice)
-        .ok_or(ArrowError::Corrupt("missing data"))?;
+    let raw = bk.map(BufferBacking::as_slice).ok_or(bad("missing data"))?;
     ensure(raw.len() >= need, "truncated fixed")?;
     Ok(raw)
 }
 
-fn decode_dict_keys(
-    raw: &[u8],
-    rows: usize,
-    bits: i32,
-    sgn: bool,
-    be: bool,
-    val: Option<&ValidityBitmap>,
-    dlen: usize,
-) -> Result<Vec<u32>, ArrowError> {
-    if rows == 0 {
-        return Ok(Vec::new());
-    }
-    ensure(matches!(bits, 8 | 16 | 32 | 64), "dict width")?;
-    let elem = (bits / 8) as usize;
-    ensure(
-        rows.checked_mul(elem).is_some_and(|n| raw.len() >= n),
-        "dict keys",
-    )?;
-    let mut out = Vec::with_capacity(rows);
-    for (i, c) in raw[..rows * elem].chunks_exact(elem).enumerate() {
-        if !val.is_none_or(|bm| bm.is_valid(i)) {
-            out.push(0);
-            continue;
-        }
-        let k: i64 = match (elem, sgn) {
-            (1, true) => i64::from(c[0] as i8),
-            (1, false) => i64::from(c[0]),
-            (2, true) => i64::from(end_int!(c, i16, be)),
-            (2, false) => i64::from(end_int!(c, u16, be)),
-            (4, true) => i64::from(end_int!(c, i32, be)),
-            (4, false) => i64::from(end_int!(c, u32, be)),
-            _ => end_int!(c, i64, be),
-        };
-        ensure(k >= 0 && (k as usize) < dlen, "dict key OOB")?;
-        out.push(k as u32);
-    }
-    Ok(out)
-}
-
-fn decode_offset_bytes(
-    rows: usize,
-    lg: bool,
-    u8: bool,
-    be: bool,
-    val: Option<ValidityBitmap>,
-    obk: Option<BufferBacking<'static>>,
-    dbk: Option<BufferBacking<'static>>,
-) -> Result<ColumnVector<'static>, ArrowError> {
-    let lt = if u8 {
-        LogicalType::Utf8
-    } else {
-        LogicalType::Binary
-    };
-    let (mut buffers, mut views) = (BufferBackingList::new(), Vec::with_capacity(rows));
-    if rows == 0 {
-        return Ok(ColumnVector::with_validity(
-            lt,
-            ColumnData::StringView { views, buffers },
-            val,
-        ));
-    }
-    let w = if lg { 8 } else { 4 };
-    let oraw = check_fixed(obk.as_ref(), rows + 1, w)?;
-    let rd = |i: usize| -> Result<usize, ArrowError> {
-        let s = &oraw[i * w..(i + 1) * w];
-        let v = if lg {
-            end_int!(s, i64, be)
-        } else {
-            i64::from(end_int!(s, i32, be))
-        };
-        usize::try_from(v).map_err(|_| ArrowError::Corrupt("neg off"))
-    };
-    let db = dbk.unwrap_or_else(|| BufferBacking::from_vec(Vec::new()));
-    let data = db.as_slice();
-    let (mut prev, last) = (rd(0)?, rd(rows)?);
-    ensure(
-        last <= data.len() && prev <= last && (!u8 || validate_utf8(&data[prev..last])),
-        "offs",
-    )?;
-    let (single, mut attached) = (data.len() <= MAX_BUFFER_CHUNK_BYTES, false);
-    for r in 0..rows {
-        let next = rd(r + 1)?;
-        ensure(next >= prev && next <= data.len(), "monotonic offs")?;
-        let s = &data[prev..next];
-        let sv = if s.len() <= 12 {
-            StringView::new_inline(s)
-        } else if single {
-            if !attached {
-                let _ = buffers.push(db.clone());
-                attached = true;
-            }
-            StringView::try_new_outline(s, 0, prev as u32).ok_or(ArrowError::Corrupt("View"))?
-        } else {
-            let bi = buffers.push(db.slice(prev..next));
-            StringView::try_new_outline(s, bi, 0).ok_or(ArrowError::Corrupt("View"))?
-        };
-        views.push(sv);
-        prev = next;
-    }
-    Ok(ColumnVector::with_validity(
-        lt,
-        ColumnData::StringView { views, buffers },
-        val,
-    ))
-}
-
+#[allow(clippy::too_many_arguments)]
 fn decode_rb(
     schema: &ArrowSchema,
     rb: &RecordBatchMeta,
     body: &Body,
     dicts: &BTreeMap<i64, Arc<ColumnVector<'static>>>,
-    env: &mut Env<'_>,
+    opts: &ArrowReadOptions,
+    decomp: &mut BlockDecompressor,
     batch_seq: u64,
 ) -> Result<OwnedBatch, ArrowError> {
-    let proj = env.opts.projection.as_deref();
-    let mut ctx = Ctx {
-        rb,
-        be: schema.big_endian,
-        body,
-        dicts,
-        env,
-        ni: 0,
-        bi: 0,
-        vi: 0,
-        depth: 0,
-    };
+    let proj = opts.projection.as_deref();
+    let mut ctx = Ctx::new(rb, schema.big_endian, body, dicts, opts, decomp);
     let mut dec = Vec::with_capacity(schema.fields.len());
     for (i, f) in schema.fields.iter().enumerate() {
         if proj.is_none_or(|p| p.contains(&i)) {
-            dec.push(Some(ctx.field(f, true)?));
+            let col = ctx.field(f, true)?;
+            ensure(col.len() == rb.length, "FieldNode length mismatch")?;
+            dec.push(Some(col));
         } else {
+            let flen = rb.nodes.get(ctx.ni).ok_or(bad("FieldNode"))?.0;
+            ensure(
+                usize::try_from(flen) == Ok(rb.length),
+                "FieldNode length mismatch",
+            )?;
             ctx.skip(f)?;
             dec.push(None);
         }
     }
     let columns = match proj {
-        Some(p) => p
-            .iter()
-            .map(|&ci| {
-                dec.get(ci)
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .ok_or(ArrowError::InvalidArgument("proj"))
-            })
-            .collect::<Result<Vec<_>, _>>()?,
+        Some(p) => p.iter().map(|&ci| dec[ci].clone().unwrap()).collect(),
         None => dec.into_iter().map(Option::unwrap).collect(),
     };
     Ok(OwnedBatch {
@@ -1046,6 +1037,7 @@ fn find_dict_field(fields: &[ArrowField], id: i64) -> Option<&ArrowField> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_dict(
     schema: &ArrowSchema,
     rb: &RecordBatchMeta,
@@ -1053,21 +1045,12 @@ fn apply_dict(
     is_delta: bool,
     body: &Body,
     dicts: &mut BTreeMap<i64, Arc<ColumnVector<'static>>>,
-    env: &mut Env<'_>,
+    opts: &ArrowReadOptions,
+    decomp: &mut BlockDecompressor,
 ) -> Result<(), ArrowError> {
-    let f = find_dict_field(&schema.fields, id).ok_or(ArrowError::Corrupt("unknown dict ID"))?;
-    let mut ctx = Ctx {
-        rb,
-        be: schema.big_endian,
-        body,
-        dicts,
-        env,
-        ni: 0,
-        bi: 0,
-        vi: 0,
-        depth: 0,
-    };
-    let delta = ctx.field(f, false)?;
+    let f = find_dict_field(&schema.fields, id).ok_or(bad("unknown dict ID"))?;
+    let delta = Ctx::new(rb, schema.big_endian, body, dicts, opts, decomp).field(f, false)?;
+    ensure(delta.len() == rb.length, "Dict FieldNode length mismatch")?;
     let next = if is_delta && let Some(prev) = dicts.get(&id) {
         append_cols(prev, &delta)?
     } else {
@@ -1077,7 +1060,7 @@ fn apply_dict(
     Ok(())
 }
 
-fn append_cols(
+pub(crate) fn append_cols(
     lhs: &ColumnVector<'static>,
     rhs: &ColumnVector<'static>,
 ) -> Result<ColumnVector<'static>, ArrowError> {

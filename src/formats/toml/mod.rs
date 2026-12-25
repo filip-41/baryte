@@ -7,6 +7,7 @@ mod edit;
 mod parse;
 mod project;
 mod scalar;
+mod tape;
 /// Streaming TOML writer implementing [`crate::model::write::FormatWriter`].
 pub mod write;
 
@@ -24,6 +25,7 @@ pub use scalar::{
     TomlDateTime, TomlDateTimeKind, TomlNumber, decode_toml_key, decode_toml_string,
     parse_toml_datetime, parse_toml_number,
 };
+pub use tape::{parse_toml_tape, parse_toml_tape_with_options, validate_with_options};
 pub use write::{TomlWriter, write_toml};
 
 /// TOML-specific CST syntax node kind for a standard `[table]` header and its owned entries.
@@ -83,6 +85,15 @@ impl Default for TomlLimits {
             max_nodes: 0,
         }
     }
+}
+
+/// Options governing direct TOML tape parsing and validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TomlParseOptions {
+    /// TOML specification version (`V1_0` or `V1_1`).
+    pub spec: TomlSpec,
+    /// Depth and node budget limits.
+    pub limits: TomlLimits,
 }
 
 const TOML_DRIVER_V11: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_1);

@@ -316,6 +316,15 @@ impl TriviaPiece {
         }
     }
 
+    #[inline]
+    pub(crate) const fn from_src_parts(kind: TriviaKind, offset: u32, len: u32) -> Self {
+        Self(
+            (((kind as u64) & 0x7) << Self::KIND_SHIFT)
+                | ((offset as u64) << Self::OFFSET_SHIFT)
+                | (len as u64),
+        )
+    }
+
     const_getters!(
         /// `true` if backed by [`SyntheticArena`].
         fn is_synth(self) -> bool = (self.0 & Self::SYNTH_BIT) != 0;
@@ -331,6 +340,8 @@ impl TriviaPiece {
         fn end(self) -> usize = (self.offset() as usize) + (self.len() as usize);
         /// Byte range `offset..end`.
         fn range(self) -> Range<usize> = (self.offset() as usize)..self.end();
+        /// `true` when this piece is a line or block comment.
+        fn is_comment(self) -> bool = ((self.0 >> Self::KIND_SHIFT) & 0x7).wrapping_sub(3) <= 1;
         /// Converts this piece's backing span into a [`SpanRef`].
         fn as_span_ref(self) -> SpanRef = SpanRef::from_trivia_parts(self.is_synth(), self.offset(), self.len());
     );
@@ -488,6 +499,8 @@ macro_rules! pub_tree_fns {
         $(#[$m])* #[inline] #[must_use] pub fn $name(&$s $(, $a: $t)*) -> $r { $b }
     )*};
 }
+
+macro_rules! tree_items { ($($i:item)*) => { $($i)* }; }
 
 impl CstTree {
     crate::model::ref_getters!(
@@ -781,80 +794,12 @@ impl CstTree {
         }
     }
 
-    #[inline]
-    pub(crate) fn push_trivia_slice(
-        &mut self,
-        leading: &[TriviaPiece],
-        trailing: &[TriviaPiece],
-    ) -> Result<(u32, u8, u8), CstLimitError> {
-        let total = leading
-            .len()
-            .checked_add(trailing.len())
-            .ok_or(CstLimitError::TriviaLimitExceeded)?;
-        let (start, _) =
-            checked_u32_range(self.trivia.len(), total, CstLimitError::TriviaLimitExceeded)?;
-        if total == 0 {
-            return Ok((start, 0, 0));
-        }
-        self.trivia.extend_from_slice(leading);
-        self.trivia.extend_from_slice(trailing);
-        if leading.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
-            || trailing.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
-        {
-            let ov = u32::try_from(self.trivia_overflow.len())
-                .map_err(|_| CstLimitError::TriviaLimitExceeded)?;
-            self.trivia_overflow.push(TriviaOverflow {
-                trivia_start: start,
-                leading_len: leading.len() as u32,
-                trailing_len: trailing.len() as u32,
-            });
-            Ok((ov, TRIVIA_OVERFLOW_SENTINEL, TRIVIA_OVERFLOW_SENTINEL))
-        } else {
-            Ok((start, leading.len() as u8, trailing.len() as u8))
-        }
-    }
-
-    #[inline]
-    pub(crate) fn push_node_raw(&mut self, node: CstNode) -> Result<NodeId, CstLimitError> {
-        if self.nodes.len() >= ChildId::IS_TOKEN as usize {
-            return Err(CstLimitError::NodeLimitExceeded);
-        }
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(node);
-        Ok(id)
-    }
-
-    #[inline]
-    pub(crate) fn push_token_raw(
-        &mut self,
-        kind: TokenKind,
-        mut flags: u8,
-        span: SpanRef,
-        leading: &[TriviaPiece],
-        trailing: &[TriviaPiece],
-    ) -> Result<TokenId, CstLimitError> {
-        if self.tokens.len() >= ChildId::IS_TOKEN as usize {
-            return Err(CstLimitError::TokenLimitExceeded);
-        }
-        if leading
-            .iter()
-            .chain(trailing)
-            .any(|p| p.kind().is_comment())
-        {
-            flags |= token_flags::HAS_COMMENT;
-        }
-        let (trivia_start, leading_len, trailing_len) =
-            self.push_trivia_slice(leading, trailing)?;
-        let id = TokenId(self.tokens.len() as u32);
-        self.tokens.push(CstToken {
-            span,
-            trivia_start,
-            kind: kind.0,
-            flags,
-            leading_len,
-            trailing_len,
-        });
-        Ok(id)
+    tree_items! {
+        #[cold] fn push_trivia_overflow(&mut self, trivia_start: u32, leading_len: u32, trailing_len: u32) -> Result<(u32, u8, u8), CstLimitError> { let ov = u32::try_from(self.trivia_overflow.len()).map_err(|_| CstLimitError::TriviaLimitExceeded)?; self.trivia_overflow.push(TriviaOverflow { trivia_start, leading_len, trailing_len }); Ok((ov, TRIVIA_OVERFLOW_SENTINEL, TRIVIA_OVERFLOW_SENTINEL)) }
+        #[inline(always)] fn pack_trivia_meta(&mut self, start: u32, ll: u32, tl: u32) -> Result<(u32, u8, u8), CstLimitError> { if ll >= u32::from(TRIVIA_OVERFLOW_SENTINEL) || tl >= u32::from(TRIVIA_OVERFLOW_SENTINEL) { self.push_trivia_overflow(start, ll, tl) } else { Ok((start, ll as u8, tl as u8)) } }
+        #[inline] pub(crate) fn push_trivia_slice(&mut self, leading: &[TriviaPiece], trailing: &[TriviaPiece]) -> Result<(u32, u8, u8), CstLimitError> { let total = leading.len().checked_add(trailing.len()).ok_or(CstLimitError::TriviaLimitExceeded)?; let (start, _) = checked_u32_range(self.trivia.len(), total, CstLimitError::TriviaLimitExceeded)?; if total == 0 { return Ok((start, 0, 0)); } self.trivia.extend_from_slice(leading); self.trivia.extend_from_slice(trailing); self.pack_trivia_meta(start, leading.len() as u32, trailing.len() as u32) }
+        #[inline] pub(crate) fn push_node_raw(&mut self, node: CstNode) -> Result<NodeId, CstLimitError> { if self.nodes.len() >= ChildId::IS_TOKEN as usize { return Err(CstLimitError::NodeLimitExceeded); } let id = NodeId(self.nodes.len() as u32); self.nodes.push(node); Ok(id) }
+        #[inline(always)] fn push_marked_token_raw(&mut self, kind: TokenKind, mut flags: u8, span: SpanRef, (l0, l1, t1): (u32, u32, u32), check_cm: bool) -> Result<(TokenId, u32), CstLimitError> { if self.tokens.len() >= ChildId::IS_TOKEN as usize { return Err(CstLimitError::TokenLimitExceeded); } else if !(l0 <= l1 && l1 <= t1 && (t1 as usize) <= self.trivia.len()) { return Err(CstLimitError::TriviaLimitExceeded); } else if check_cm && l0 < t1 && self.trivia[l0 as usize..t1 as usize].iter().any(|p| p.is_comment()) { flags |= token_flags::HAS_COMMENT; } let (ll, tl) = (l1 - l0, t1 - l1); let (trivia_start, leading_len, trailing_len) = self.pack_trivia_meta(l0, ll, tl)?; let id = TokenId(self.tokens.len() as u32); self.tokens.push(CstToken { span, trivia_start, kind: kind.0, flags, leading_len, trailing_len }); Ok((id, if ll > 0 { self.trivia[l0 as usize].offset() } else { span.offset() })) }
     }
 
     /// Allocates a detached synthetic branch node.
@@ -900,13 +845,25 @@ impl CstTree {
         trailing: &[TriviaPiece],
     ) -> Result<TokenId, CstLimitError> {
         let span = self.synth.push(bytes)?;
-        self.push_token_raw(
-            kind,
-            flags | token_flags::SYNTHETIC | token_flags::DIRTY,
-            span,
-            leading,
-            trailing,
-        )
+        let total = leading
+            .len()
+            .checked_add(trailing.len())
+            .ok_or(CstLimitError::TriviaLimitExceeded)?;
+        checked_u32_range(self.trivia.len(), total, CstLimitError::TriviaLimitExceeded)?;
+        let l0 = self.trivia.len() as u32;
+        self.trivia.extend_from_slice(leading);
+        let l1 = self.trivia.len() as u32;
+        self.trivia.extend_from_slice(trailing);
+        let t1 = self.trivia.len() as u32;
+        Ok(self
+            .push_marked_token_raw(
+                kind,
+                flags | token_flags::SYNTHETIC | token_flags::DIRTY,
+                span,
+                (l0, l1, t1),
+                true,
+            )?
+            .0)
     }
 
     /// Interns synthetic trivia bytes into [`Self::synth`] and returns its [`TriviaPiece`].
@@ -941,13 +898,12 @@ impl CstTree {
         let Ok(root_child) = ChildId::node(subtree) else {
             return;
         };
-        let (mut em, mut stack) = (
-            BulkSpanEmitter {
-                tree: self,
-                pending: None,
-            },
-            vec![root_child],
-        );
+        let mut stack = Vec::with_capacity(self.children_of(subtree).len().max(16));
+        stack.push(root_child);
+        let mut em = BulkSpanEmitter {
+            tree: self,
+            pending: None,
+        };
         while let Some(cur) = stack.pop() {
             if let Some(nid) = cur.as_node() {
                 if let Some(r) = self.clean_subtree_origin_range(nid) {
@@ -1014,12 +970,16 @@ struct OpenFrame {
     origin_lo: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CstSnapshot([usize; 7], Option<u32>, u32);
+
 /// Linear, single-stack builder for constructing a lossless [`CstTree`].
 #[derive(Debug)]
 pub struct CstBuilder {
     tree: CstTree,
     open: Vec<OpenFrame>,
     pending_children: Vec<ChildId>,
+    last_comment_end: u32,
 }
 
 impl CstBuilder {
@@ -1039,6 +999,7 @@ impl CstBuilder {
             FormatId::Json | FormatId::Jsonc | FormatId::Json5 => (14, 7, 5, 5),
             FormatId::Yaml => (10, 6, 4, 5),
             FormatId::Xml => (10, 5, 4, 6),
+            FormatId::Hcl => (16, 10, 6, 7),
             _ => (12, 6, 4, 5),
         };
         Self {
@@ -1059,6 +1020,7 @@ impl CstBuilder {
             },
             open: Vec::with_capacity(32),
             pending_children: Vec::with_capacity(64),
+            last_comment_end: 0,
         }
     }
 
@@ -1067,6 +1029,32 @@ impl CstBuilder {
     #[must_use]
     pub fn source_bytes(&self) -> &[u8] {
         self.tree.source.as_bytes()
+    }
+    /// Returns the current end offset of the trivia slab for zero-allocation trivia streaming.
+    #[inline]
+    #[must_use]
+    pub fn mark_trivia(&self) -> u32 {
+        self.tree.trivia.len() as u32
+    }
+    /// Appends one [`TriviaPiece`] directly into the trivia slab.
+    #[inline]
+    pub fn push_trivia(&mut self, piece: TriviaPiece) -> Result<(), CstLimitError> {
+        if self.tree.trivia.len() >= u32::MAX as usize {
+            return Err(CstLimitError::TriviaLimitExceeded);
+        }
+        self.tree.trivia.push(piece);
+        if piece.is_comment() {
+            self.last_comment_end = self.tree.trivia.len() as u32;
+        }
+        Ok(())
+    }
+
+    tree_items! {
+        #[inline] #[must_use] #[allow(dead_code)] pub(crate) fn index_seed(&self) -> u64 { self.tree.index_seed }
+        #[inline] #[allow(dead_code)] pub(crate) fn snapshot(&self) -> CstSnapshot { let t = &self.tree; CstSnapshot([t.nodes.len(), t.tokens.len(), t.children.len(), t.trivia.len(), t.trivia_overflow.len(), self.open.len(), self.pending_children.len()], self.open.last().and_then(|f| f.origin_lo), self.last_comment_end) }
+        #[inline] #[allow(dead_code)] pub(crate) fn rollback(&mut self, CstSnapshot(l, lo, lce): CstSnapshot) { let t = &mut self.tree; t.nodes.truncate(l[0]); t.tokens.truncate(l[1]); t.children.truncate(l[2]); t.trivia.truncate(l[3]); t.trivia_overflow.truncate(l[4]); self.open.truncate(l[5]); self.pending_children.truncate(l[6]); self.last_comment_end = lce; if let Some(top) = self.open.last_mut() { top.origin_lo = lo; } }
+        #[inline(always)] #[allow(dead_code)] pub(crate) fn push_src_trivia(&mut self, kind: TriviaKind, offset: usize, len: usize) -> Result<(), CstLimitError> { if len <= TriviaPiece::MAX_LEN && self.tree.trivia.len() < u32::MAX as usize { self.tree.trivia.push(TriviaPiece::from_src_parts(kind, offset as u32, len as u32)); if kind.is_comment() { self.last_comment_end = self.tree.trivia.len() as u32; } return Ok(()); } self.push_src_trivia_cold(kind, offset, len) }
+        #[cold] fn push_src_trivia_cold(&mut self, kind: TriviaKind, offset: usize, len: usize) -> Result<(), CstLimitError> { checked_u32_range(self.tree.trivia.len(), len.div_ceil(TriviaPiece::MAX_LEN).max(1), CstLimitError::TriviaLimitExceeded)?; TriviaPiece::push_split(&mut self.tree.trivia, kind, false, offset, len)?; if kind.is_comment() { self.last_comment_end = self.tree.trivia.len() as u32; } Ok(()) }
     }
 
     /// Updates [`CstNode::kind`] on an already-started node during construction.
@@ -1127,6 +1115,74 @@ impl CstBuilder {
         Ok(id)
     }
 
+    /// Appends a leaf token whose leading (`l0..l1`) and trailing (`l1..t1`) trivia were already
+    /// streamed directly via [`Self::push_trivia`].
+    #[inline]
+    pub fn push_token_marked(
+        &mut self,
+        kind: TokenKind,
+        flags: u8,
+        span: SpanRef,
+        l0: u32,
+        l1: u32,
+        t1: u32,
+    ) -> Result<TokenId, CstLimitError> {
+        if self.open.is_empty() {
+            return Err(CstLimitError::UnbalancedTree);
+        }
+        let cm = self.last_comment_end > l0;
+        let (id, lo) = self
+            .tree
+            .push_marked_token_raw(kind, flags, span, (l0, l1, t1), cm)?;
+        self.pending_children.push(ChildId::token(id)?);
+        if let Some(f) = self.open.last_mut()
+            && f.origin_lo.is_none()
+        {
+            f.origin_lo = Some(lo);
+        }
+        Ok(id)
+    }
+
+    /// Appends a single-token branch node directly into the slabs without pushing/popping the stack.
+    #[inline]
+    pub fn push_leaf_node_marked(
+        &mut self,
+        nk: SyntaxKind,
+        meta: u32,
+        tk: TokenKind,
+        tf: u8,
+        span: SpanRef,
+        trivia: (u32, u32, u32),
+    ) -> Result<(NodeId, TokenId), CstLimitError> {
+        let Some(parent) = self.open.last().map(|f| f.node_id.0) else {
+            return Err(CstLimitError::UnbalancedTree);
+        };
+        let (child_start, _) = checked_u32_range(
+            self.tree.children.len(),
+            1,
+            CstLimitError::ChildLimitExceeded,
+        )?;
+        let cm = self.last_comment_end > trivia.0;
+        let (tid, origin_lo) = self.tree.push_marked_token_raw(tk, tf, span, trivia, cm)?;
+        let nid = self.tree.push_node_raw(CstNode {
+            parent,
+            child_start,
+            child_len: 1,
+            kind: nk.0,
+            flags: 0,
+            meta,
+            origin_lo,
+        })?;
+        self.tree.children.push(ChildId::token(tid)?);
+        self.pending_children.push(ChildId::node(nid)?);
+        if let Some(f) = self.open.last_mut()
+            && f.origin_lo.is_none()
+        {
+            f.origin_lo = Some(origin_lo);
+        }
+        Ok((nid, tid))
+    }
+
     /// Appends a leaf token to the currently open branch node.
     #[inline]
     pub fn push_token(
@@ -1140,16 +1196,24 @@ impl CstBuilder {
         if self.open.is_empty() {
             return Err(CstLimitError::UnbalancedTree);
         }
-        let id = self
-            .tree
-            .push_token_raw(kind, flags, span, leading, trailing)?;
-        self.pending_children.push(ChildId::token(id)?);
-        if let Some(frame) = self.open.last_mut()
-            && frame.origin_lo.is_none()
-        {
-            frame.origin_lo = Some(leading.first().map_or(span.offset(), |p| p.offset()));
+        let total = leading
+            .len()
+            .checked_add(trailing.len())
+            .ok_or(CstLimitError::TriviaLimitExceeded)?;
+        checked_u32_range(
+            self.tree.trivia.len(),
+            total,
+            CstLimitError::TriviaLimitExceeded,
+        )?;
+        let l0 = self.mark_trivia();
+        self.tree.trivia.extend_from_slice(leading);
+        let l1 = self.mark_trivia();
+        self.tree.trivia.extend_from_slice(trailing);
+        let t1 = self.mark_trivia();
+        if leading.iter().chain(trailing).any(|p| p.is_comment()) {
+            self.last_comment_end = t1;
         }
-        Ok(id)
+        self.push_token_marked(kind, flags, span, l0, l1, t1)
     }
 
     /// Closes the innermost open branch node, copying its children into the child slab.
@@ -1162,7 +1226,14 @@ impl CstBuilder {
             slice.len(),
             CstLimitError::ChildLimitExceeded,
         )?;
-        self.tree.children.extend_from_slice(slice);
+        if slice.len() <= 8 {
+            self.tree.children.reserve(slice.len());
+            for &c in slice {
+                self.tree.children.push(c);
+            }
+        } else {
+            self.tree.children.extend_from_slice(slice);
+        }
         self.pending_children.truncate(frame.pending_start);
         let node = &mut self.tree.nodes[frame.node_id.0 as usize];
         (node.child_start, node.child_len, node.origin_lo) =
@@ -1461,5 +1532,47 @@ mod tests {
         det.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
         det.finish_node().unwrap();
         assert_eq!(det.finish().unwrap().index_seed(), 0x1234_5678_9abc_def0);
+    }
+
+    #[test]
+    fn builder_trivia_streaming_leaf_and_rollback() {
+        let raw = b"# c\n42\n".to_vec();
+        let mut b = CstBuilder::new(FormatId::Hcl, SourceBuf::from_utf8(raw.clone()).unwrap());
+        b.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
+        let l0 = b.mark_trivia();
+        b.push_trivia(TriviaPiece::new(TriviaKind::LineComment, false, 0, 3).unwrap())
+            .unwrap();
+        b.push_trivia(TriviaPiece::new(TriviaKind::Newline, false, 3, 1).unwrap())
+            .unwrap();
+        let l1 = b.mark_trivia();
+        let snap = b.snapshot();
+        b.push_token_marked(
+            TokenKind::NUMBER,
+            0,
+            SpanRef::source(4, 2).unwrap(),
+            l0,
+            l1,
+            l1,
+        )
+        .unwrap();
+        b.rollback(snap);
+        b.push_trivia(TriviaPiece::new(TriviaKind::Newline, false, 6, 1).unwrap())
+            .unwrap();
+        let t1 = b.mark_trivia();
+        let (nid, tid) = b
+            .push_leaf_node_marked(
+                SyntaxKind::SCALAR,
+                7,
+                TokenKind::NUMBER,
+                0,
+                SpanRef::source(4, 2).unwrap(),
+                (l0, l1, t1),
+            )
+            .unwrap();
+        b.finish_node().unwrap();
+        let tree = b.finish().unwrap();
+        assert!(tree.token(tid).unwrap().has_comment());
+        assert_eq!(tree.node(nid).unwrap().meta, 7);
+        assert_eq!(tree.render(), raw);
     }
 }

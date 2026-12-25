@@ -9,9 +9,11 @@
 
 use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
+#[cfg(all(not(target_family = "wasm"), not(miri)))]
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::ops::ControlFlow;
 
 use super::{SheetError, SheetLimits};
 
@@ -72,6 +74,15 @@ pub struct ZipEntry {
     pub lfh_extra: Vec<u8>,
     /// Preserved non-ZIP64 extra field bytes from Central Directory header.
     pub cd_extra: Vec<u8>,
+}
+
+/// Outcome of streaming a ZIP entry via [`ZipArchive::stream_entry_with_carry`].
+pub(crate) enum StreamOutcome {
+    /// Entry was fully streamed, size-checked, and CRC-32 verified.
+    Completed,
+    /// Callback requested early stop or carry buffer reached its cap; contains already inflated
+    /// bytes when the backend decoded the full entry upfront.
+    Aborted(Option<Vec<u8>>),
 }
 
 /// Validated zero-copy ZIP / ZIP64 archive reader with cumulative decompression-bomb accounting.
@@ -168,19 +179,13 @@ impl<'a> ZipArchive<'a> {
             }
 
             let cd_extra_raw = &src[extra_start..comment_start];
-            let (nu, nc, no, nd) = (
-                uncomp_size == 0xFFFF_FFFF,
-                comp_size == 0xFFFF_FFFF,
-                local_offset == 0xFFFF_FFFF,
-                disk_start == 0xFFFF,
-            );
-            if nu || nc || no || nd {
+            if uncomp_size == 0xFFFF_FFFF
+                || comp_size == 0xFFFF_FFFF
+                || local_offset == 0xFFFF_FFFF
+                || disk_start == 0xFFFF
+            {
                 parse_cd_zip64_extra(
                     cd_extra_raw,
-                    nu,
-                    nc,
-                    no,
-                    nd,
                     &mut uncomp_size,
                     &mut comp_size,
                     &mut local_offset,
@@ -295,8 +300,8 @@ impl<'a> ZipArchive<'a> {
         self.read_entry_bounded(entry, self.max_uncompressed_bytes)
     }
 
-    /// Reads `entry` under an explicit cumulative budget cap (clamped to `self`'s open limit).
-    pub(crate) fn read_entry_bounded(
+    #[cfg(any(target_family = "wasm", miri))]
+    fn inflate_entry_miniz(
         &self,
         entry: &ZipEntry,
         budget_cap: usize,
@@ -306,50 +311,180 @@ impl<'a> ZipArchive<'a> {
         let remaining = limit.saturating_sub(already);
         if entry.uncomp_size > remaining as u64 {
             return Err(SheetError::LimitExceeded(
-                "ZIP uncompressed size exceeds cumulative decompression budget",
+                "ZIP exceeds decompression budget",
+            ));
+        }
+        let cap = usize::try_from(entry.uncomp_size)
+            .map_err(|_| SheetError::LimitExceeded("ZIP entry size overflow"))?
+            .min(remaining);
+        let raw = self.raw_entry_bytes(entry);
+        let out = miniz_oxide::inflate::decompress_to_vec_with_limit(raw, cap).map_err(|_| {
+            self.cumulative_inflated
+                .set(already.saturating_add(raw.len()));
+            SheetError::InvalidZip("raw DEFLATE failed")
+        })?;
+        self.cumulative_inflated
+            .set(already.saturating_add(out.len()));
+        if out.len() as u64 != entry.uncomp_size {
+            return Err(SheetError::InvalidZip("ZIP entry size mismatches header"));
+        }
+        if crc32_ieee(&out) != entry.crc32 {
+            return Err(SheetError::InvalidZip("ZIP entry CRC-32 mismatch"));
+        }
+        Ok(out)
+    }
+
+    /// Streams an entry's uncompressed bytes into `on_buf(buf, is_eof)`, carrying any unconsumed
+    /// trailing bytes up to `max_carry` across 64 KiB inflate chunks while verifying budget and
+    /// CRC-32. Returning `ControlFlow::Break(())` aborts streaming immediately.
+    pub(crate) fn stream_entry_with_carry<F>(
+        &self,
+        entry: &ZipEntry,
+        budget_cap: usize,
+        max_carry: usize,
+        mut on_buf: F,
+    ) -> Result<StreamOutcome, SheetError>
+    where
+        F: FnMut(&[u8], bool) -> Result<ControlFlow<(), usize>, SheetError>,
+    {
+        #[cfg(any(target_family = "wasm", miri))]
+        let _ = max_carry;
+        #[cfg(any(target_family = "wasm", miri))]
+        if entry.method == METHOD_DEFLATE {
+            let out = self.inflate_entry_miniz(entry, budget_cap)?;
+            return Ok(match on_buf(&out, true)? {
+                ControlFlow::Continue(_) => StreamOutcome::Completed,
+                ControlFlow::Break(()) => StreamOutcome::Aborted(Some(out)),
+            });
+        }
+        let limit = self.max_uncompressed_bytes.min(budget_cap);
+        let already = self.cumulative_inflated.get();
+        let remaining = limit.saturating_sub(already);
+        if entry.uncomp_size > remaining as u64 {
+            return Err(SheetError::LimitExceeded(
+                "ZIP exceeds decompression budget",
             ));
         }
         let raw = self.raw_entry_bytes(entry);
-        let mut inflated = 0usize;
-        let out = match entry.method {
+        let (total, crc, tail) = match entry.method {
             METHOD_STORE => {
                 if raw.len() as u64 != entry.uncomp_size {
                     return Err(SheetError::InvalidZip(
-                        "STORED entry compressed and uncompressed sizes differ",
+                        "STORED entry size mismatches header",
                     ));
                 }
-                if raw.len() > remaining {
-                    return Err(SheetError::LimitExceeded(
-                        "ZIP uncompressed size exceeds cumulative decompression budget",
-                    ));
-                }
-                inflated = raw.len();
                 self.cumulative_inflated
-                    .set(already.saturating_add(inflated));
-                raw.to_vec()
+                    .set(already.saturating_add(raw.len()));
+                (raw.len(), crc32_ieee(raw), Vec::new())
             }
+            #[cfg(all(not(target_family = "wasm"), not(miri)))]
             METHOD_DEFLATE => {
-                let expected = usize::try_from(entry.uncomp_size)
-                    .map_err(|_| SheetError::LimitExceeded("ZIP entry size overflow"))?;
-                let res = inflate_raw_bounded(raw, expected, remaining, &mut inflated);
-                self.cumulative_inflated
-                    .set(already.saturating_add(inflated));
-                res?
+                let cap = usize::try_from(entry.uncomp_size)
+                    .map_err(|_| SheetError::LimitExceeded("ZIP entry size overflow"))?
+                    .min(remaining);
+                let mut inf = zlib_rs::Inflate::new(false, 15);
+                let mut buf = vec![0u8; 65_536.min(cap.max(1)).min(max_carry.max(1))];
+                let (mut in_pos, mut total, mut carry, mut crc) = (0, 0, 0, 0u32);
+                loop {
+                    if carry == buf.len() && total < cap {
+                        if carry >= max_carry {
+                            return Ok(StreamOutcome::Aborted(None));
+                        }
+                        let nl = buf.len().saturating_mul(2).min(cap).min(max_carry);
+                        buf.try_reserve(nl - buf.len())
+                            .map_err(|_| SheetError::OutOfMemory)?;
+                        buf.resize(nl, 0);
+                    }
+                    let (bi, bo) = (inf.total_in() as usize, inf.total_out() as usize);
+                    let avail = (cap - total).min(buf.len() - carry);
+                    let mut probe = [0u8; 1];
+                    let (dst, probing) = if avail == 0 {
+                        (&mut probe[..], true)
+                    } else {
+                        (&mut buf[carry..carry + avail], false)
+                    };
+                    let status = inf
+                        .decompress(&raw[in_pos..], dst, zlib_rs::InflateFlush::NoFlush)
+                        .map_err(|_| SheetError::InvalidZip("raw DEFLATE failed"))?;
+                    let (prod, cons) =
+                        (inf.total_out() as usize - bo, inf.total_in() as usize - bi);
+                    in_pos += cons;
+                    if prod > 0 {
+                        self.cumulative_inflated
+                            .set(self.cumulative_inflated.get().saturating_add(prod));
+                        if probing {
+                            return Err(SheetError::InvalidZip("DEFLATE exceeded declared size"));
+                        }
+                        crc = zlib_rs::crc32::crc32(crc, &buf[carry..carry + prod]);
+                        total += prod;
+                        let filled = carry + prod;
+                        match on_buf(&buf[..filled], false)? {
+                            ControlFlow::Continue(u) => {
+                                let used = u.min(filled);
+                                carry = filled - used;
+                                if carry > 0 && used > 0 {
+                                    buf.copy_within(used..filled, 0);
+                                }
+                            }
+                            ControlFlow::Break(()) => return Ok(StreamOutcome::Aborted(None)),
+                        }
+                    }
+                    if status == zlib_rs::Status::StreamEnd {
+                        break;
+                    }
+                    if (prod == 0 && cons == 0)
+                        || (status == zlib_rs::Status::BufError && in_pos >= raw.len())
+                    {
+                        return Err(SheetError::InvalidZip("truncated DEFLATE"));
+                    }
+                }
+                buf.truncate(carry);
+                (total, crc, buf)
             }
             _ => {
                 return Err(SheetError::Unsupported(
-                    "unsupported ZIP compression method (only STORED and DEFLATE are supported)",
+                    "unsupported ZIP compression method",
                 ));
             }
         };
-        if out.len() as u64 != entry.uncomp_size {
-            return Err(SheetError::InvalidZip(
-                "ZIP entry actual uncompressed size mismatches header",
-            ));
+        if total as u64 != entry.uncomp_size {
+            return Err(SheetError::InvalidZip("ZIP entry size mismatches header"));
         }
-        if crc32_ieee(&out) != entry.crc32 {
-            return Err(SheetError::InvalidZip("ZIP entry CRC-32 checksum mismatch"));
+        if crc != entry.crc32 {
+            return Err(SheetError::InvalidZip("ZIP entry CRC-32 mismatch"));
         }
+        Ok(
+            match on_buf(
+                if entry.method == METHOD_STORE {
+                    raw
+                } else {
+                    &tail
+                },
+                true,
+            )? {
+                ControlFlow::Continue(_) => StreamOutcome::Completed,
+                ControlFlow::Break(()) => StreamOutcome::Aborted(None),
+            },
+        )
+    }
+
+    /// Reads `entry` under an explicit cumulative budget cap (clamped to `self`'s open limit).
+    pub(crate) fn read_entry_bounded(
+        &self,
+        entry: &ZipEntry,
+        budget_cap: usize,
+    ) -> Result<Vec<u8>, SheetError> {
+        #[cfg(any(target_family = "wasm", miri))]
+        if entry.method == METHOD_DEFLATE {
+            return self.inflate_entry_miniz(entry, budget_cap);
+        }
+        let mut out = Vec::new();
+        let _ = self.stream_entry_with_carry(entry, budget_cap, 65_536, |chunk, _| {
+            out.try_reserve(chunk.len())
+                .map_err(|_| SheetError::OutOfMemory)?;
+            out.extend_from_slice(chunk);
+            Ok(ControlFlow::Continue(chunk.len()))
+        })?;
         Ok(out)
     }
 
@@ -465,41 +600,33 @@ fn next_extra_field(extra: &[u8], pos: &mut usize) -> Option<(u16, usize, usize)
     Some((id, data_off, sz))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn parse_cd_zip64_extra(
     extra: &[u8],
-    need_uncomp: bool,
-    need_comp: bool,
-    need_off: bool,
-    need_disk: bool,
     uncomp: &mut u64,
     comp: &mut u64,
     local_off: &mut u64,
     disk_start: &mut u32,
 ) -> Result<(), SheetError> {
-    let need_bytes = (usize::from(need_uncomp) + usize::from(need_comp) + usize::from(need_off))
-        * 8
-        + usize::from(need_disk) * 4;
+    let (nu, nc, no, nd) = (
+        *uncomp == 0xFFFF_FFFF,
+        *comp == 0xFFFF_FFFF,
+        *local_off == 0xFFFF_FFFF,
+        *disk_start == 0xFFFF,
+    );
+    let need = (usize::from(nu) + usize::from(nc) + usize::from(no)) * 8 + usize::from(nd) * 4;
     let mut pos = 0usize;
-    while let Some((id, data_off, sz)) = next_extra_field(extra, &mut pos) {
+    while let Some((id, mut c, sz)) = next_extra_field(extra, &mut pos) {
         if id == EXTRA_ZIP64 {
-            if sz < need_bytes {
+            if sz < need {
                 return Err(SheetError::InvalidZip("truncated ZIP64 extra field"));
             }
-            let mut c = data_off;
-            if need_uncomp {
-                *uncomp = rd_u64(extra, c);
-                c += 8;
+            for (flag, dst) in [(nu, uncomp), (nc, comp), (no, local_off)] {
+                if flag {
+                    *dst = rd_u64(extra, c);
+                    c += 8;
+                }
             }
-            if need_comp {
-                *comp = rd_u64(extra, c);
-                c += 8;
-            }
-            if need_off {
-                *local_off = rd_u64(extra, c);
-                c += 8;
-            }
-            if need_disk {
+            if nd {
                 *disk_start = rd_u32(extra, c);
             }
             return Ok(());
@@ -518,84 +645,6 @@ fn strip_zip64_extra(extra: &[u8]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Raw DEFLATE decompression bounded by `max_bytes` using streaming `zlib-rs` on native targets
-/// (avoiding upfront allocation from untrusted headers) and `miniz_oxide` on WebAssembly / Miri.
-fn inflate_raw_bounded(
-    src: &[u8],
-    expected_len: usize,
-    max_bytes: usize,
-    inflated_out: &mut usize,
-) -> Result<Vec<u8>, SheetError> {
-    if expected_len > max_bytes {
-        return Err(SheetError::LimitExceeded(
-            "DEFLATE output exceeds decompression budget",
-        ));
-    }
-    let limit = expected_len.min(max_bytes);
-    #[cfg(all(not(target_family = "wasm"), not(miri)))]
-    {
-        let mut inf = zlib_rs::Inflate::new(false, 15);
-        let init_cap = src.len().saturating_mul(4).clamp(256, 65_536).min(limit);
-        let mut out = Vec::new();
-        if init_cap > 0 {
-            out.try_reserve(init_cap)
-                .map_err(|_| SheetError::OutOfMemory)?;
-        }
-        let mut chunk = vec![0u8; 16_384.min(limit.max(1))];
-        let mut in_pos = 0usize;
-        loop {
-            let before_in = inf.total_in() as usize;
-            let before_out = inf.total_out() as usize;
-            let avail_out = (limit - out.len()).min(chunk.len());
-            let (dst, probing) = if avail_out == 0 {
-                (&mut chunk[..1], true)
-            } else {
-                (&mut chunk[..avail_out], false)
-            };
-            let status = inf
-                .decompress(&src[in_pos..], dst, zlib_rs::InflateFlush::NoFlush)
-                .map_err(|_| SheetError::InvalidZip("raw DEFLATE decompression failed"))?;
-            let produced = (inf.total_out() as usize) - before_out;
-            let consumed = (inf.total_in() as usize) - before_in;
-            in_pos += consumed;
-            if produced > 0 {
-                *inflated_out = inflated_out.saturating_add(produced);
-                if probing {
-                    return Err(SheetError::InvalidZip(
-                        "raw DEFLATE output exceeded declared uncompressed size",
-                    ));
-                }
-                out.try_reserve(produced)
-                    .map_err(|_| SheetError::OutOfMemory)?;
-                out.extend_from_slice(&dst[..produced]);
-            }
-            match status {
-                zlib_rs::Status::StreamEnd => return Ok(out),
-                zlib_rs::Status::Ok if produced == 0 && consumed == 0 => {
-                    return Err(SheetError::InvalidZip("truncated raw DEFLATE stream"));
-                }
-                zlib_rs::Status::BufError if in_pos >= src.len() => {
-                    return Err(SheetError::InvalidZip("truncated raw DEFLATE stream"));
-                }
-                _ => {}
-            }
-        }
-    }
-    #[cfg(any(target_family = "wasm", miri))]
-    {
-        match miniz_oxide::inflate::decompress_to_vec_with_limit(src, limit) {
-            Ok(out) => {
-                *inflated_out = out.len();
-                Ok(out)
-            }
-            Err(_) => {
-                *inflated_out = src.len();
-                Err(SheetError::InvalidZip("raw DEFLATE decompression failed"))
-            }
-        }
-    }
 }
 
 /// Raw DEFLATE compression using `zlib-rs` on native targets and `miniz_oxide` on Wasm / Miri.
@@ -796,38 +845,31 @@ impl ZipWriter {
     pub fn finish(mut self) -> Result<Vec<u8>, SheetError> {
         let cd_offset = self.buf.len() as u64;
         for e in &self.entries {
-            let (nu, nc, no) = (
-                e.uncomp_size >= 0xFFFF_FFFF,
-                e.comp_size >= 0xFFFF_FFFF,
-                e.local_offset >= 0xFFFF_FFFF,
-            );
+            let z64 = [
+                (e.uncomp_size >= 0xFFFF_FFFF, e.uncomp_size),
+                (e.comp_size >= 0xFFFF_FFFF, e.comp_size),
+                (e.local_offset >= 0xFFFF_FFFF, e.local_offset),
+            ];
+            let zcnt = z64.iter().filter(|x| x.0).count() as u16;
             let mut cd_extra = e.cd_extra.clone();
-            if nu || nc || no {
+            if zcnt > 0 {
                 push_u16(&mut cd_extra, EXTRA_ZIP64);
-                push_u16(
-                    &mut cd_extra,
-                    (u16::from(nu) + u16::from(nc) + u16::from(no)) * 8,
-                );
-                if nu {
-                    push_u64(&mut cd_extra, e.uncomp_size);
-                }
-                if nc {
-                    push_u64(&mut cd_extra, e.comp_size);
-                }
-                if no {
-                    push_u64(&mut cd_extra, e.local_offset);
+                push_u16(&mut cd_extra, zcnt * 8);
+                for (need, val) in z64 {
+                    if need {
+                        push_u64(&mut cd_extra, val);
+                    }
                 }
             }
-            let ver = if nu || nc || no {
+            let ver = if zcnt > 0 {
                 e.version_needed.max(45)
             } else {
                 e.version_needed
             };
             let name_len = u16::try_from(e.name.len())
                 .map_err(|_| SheetError::InvalidZip("ZIP entry name exceeds 65535 bytes"))?;
-            let extra_len = u16::try_from(cd_extra.len()).map_err(|_| {
-                SheetError::InvalidZip("ZIP central directory extra field exceeds 65535 bytes")
-            })?;
+            let extra_len = u16::try_from(cd_extra.len())
+                .map_err(|_| SheetError::InvalidZip("ZIP extra field exceeds 65535 bytes"))?;
             push_u32(&mut self.buf, SIG_CDFH);
             push_u16(&mut self.buf, e.version_made_by);
             push_common_hdr(
@@ -841,14 +883,17 @@ impl ZipWriter {
             );
             push_u32(&mut self.buf, 0);
             push_u16(&mut self.buf, e.internal_attrs);
-            push_u32(&mut self.buf, e.external_attrs);
-            push_u32(&mut self.buf, e.local_offset.min(0xFFFF_FFFF) as u32);
+            for v in [e.external_attrs, e.local_offset.min(0xFFFF_FFFF) as u32] {
+                push_u32(&mut self.buf, v);
+            }
             self.buf.extend_from_slice(e.name.as_bytes());
             self.buf.extend_from_slice(&cd_extra);
         }
 
-        let cd_size = (self.buf.len() as u64) - cd_offset;
-        let count = self.entries.len() as u64;
+        let (cd_size, count) = (
+            (self.buf.len() as u64) - cd_offset,
+            self.entries.len() as u64,
+        );
         if count >= 0xFFFF || cd_size >= 0xFFFF_FFFF || cd_offset >= 0xFFFF_FFFF {
             let eocd64_off = self.buf.len() as u64;
             push_u32(&mut self.buf, SIG_EOCD64);
@@ -857,19 +902,26 @@ impl ZipWriter {
             for v in [0, count, count, cd_size, cd_offset] {
                 push_u64(&mut self.buf, v);
             }
-            push_u32(&mut self.buf, SIG_LOC64);
-            push_u32(&mut self.buf, 0);
+            for v in [SIG_LOC64, 0] {
+                push_u32(&mut self.buf, v);
+            }
             push_u64(&mut self.buf, eocd64_off);
             push_u32(&mut self.buf, 1);
         }
 
-        push_u32(&mut self.buf, SIG_EOCD);
-        push_u32(&mut self.buf, 0);
+        for v in [SIG_EOCD, 0] {
+            push_u32(&mut self.buf, v);
+        }
         let c16 = count.min(0xFFFF) as u16;
-        push_u16(&mut self.buf, c16);
-        push_u16(&mut self.buf, c16);
-        push_u32(&mut self.buf, cd_size.min(0xFFFF_FFFF) as u32);
-        push_u32(&mut self.buf, cd_offset.min(0xFFFF_FFFF) as u32);
+        for v in [c16, c16] {
+            push_u16(&mut self.buf, v);
+        }
+        for v in [
+            cd_size.min(0xFFFF_FFFF) as u32,
+            cd_offset.min(0xFFFF_FFFF) as u32,
+        ] {
+            push_u32(&mut self.buf, v);
+        }
         push_u16(&mut self.buf, 0);
         Ok(self.buf)
     }
@@ -878,22 +930,21 @@ impl ZipWriter {
 fn push_common_hdr(
     buf: &mut Vec<u8>,
     e: &ZipEntry,
-    ver_needed: u16,
+    ver: u16,
     comp32: u32,
     uncomp32: u32,
     name_len: u16,
     extra_len: u16,
 ) {
-    push_u16(buf, ver_needed);
-    push_u16(buf, e.flags);
-    push_u16(buf, e.method);
-    push_u16(buf, e.mod_time);
-    push_u16(buf, e.mod_date);
-    push_u32(buf, e.crc32);
-    push_u32(buf, comp32);
-    push_u32(buf, uncomp32);
-    push_u16(buf, name_len);
-    push_u16(buf, extra_len);
+    for v in [ver, e.flags, e.method, e.mod_time, e.mod_date] {
+        push_u16(buf, v);
+    }
+    for v in [e.crc32, comp32, uncomp32] {
+        push_u32(buf, v);
+    }
+    for v in [name_len, extra_len] {
+        push_u16(buf, v);
+    }
 }
 
 #[inline]

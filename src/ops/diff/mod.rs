@@ -12,6 +12,7 @@ pub mod merge;
 pub mod patch;
 /// Sub-quadratic semantic and cross-format diff with RFC 6902 JSON Patch serialization.
 pub mod semantic;
+mod tape;
 
 use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -266,6 +267,8 @@ pub struct DiffOptions<'a> {
     pub seed: u64,
     /// Optional upper bound on emitted operations.
     pub max_ops: Option<usize>,
+    /// Populate [`DiffOp::Replace::old_value`] (set `false` to skip materializing old values).
+    pub include_old_values: bool,
 }
 
 impl Default for DiffOptions<'_> {
@@ -278,6 +281,7 @@ impl Default for DiffOptions<'_> {
             max_depth: DEFAULT_MAX_DEPTH,
             seed: 0,
             max_ops: None,
+            include_old_values: true,
         }
     }
 }
@@ -663,25 +667,25 @@ pub(crate) fn parse_rfc6901_index(seg: &str) -> Option<usize> {
 
 // Canonical numeric equality, iterative semantic equality, and content hashing
 
-const HASH_TAG_NULL: u64 = 0x1111_2222_3333_4444;
-const HASH_TAG_BOOL: u64 = 0x2222_3333_4444_5555;
-const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
+pub(crate) const HASH_TAG_NULL: u64 = 0x1111_2222_3333_4444;
+pub(crate) const HASH_TAG_BOOL: u64 = 0x2222_3333_4444_5555;
+pub(crate) const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
 const HASH_TAG_NAN: u64 = 0x4444_5555_6666_7777;
 const HASH_TAG_POS_INF: u64 = 0x5555_6666_7777_8888;
 const HASH_TAG_NEG_INF: u64 = 0x6666_7777_8888_9999;
-const HASH_TAG_STR: u64 = 0x7777_8888_9999_aaaa;
+pub(crate) const HASH_TAG_STR: u64 = 0x7777_8888_9999_aaaa;
 const HASH_TAG_BYTES: u64 = 0x8888_9999_aaaa_bbbb;
-const HASH_TAG_ARR: u64 = 0x9999_aaaa_bbbb_cccc;
-const HASH_TAG_OBJ: u64 = 0xaaaa_bbbb_cccc_dddd;
+pub(crate) const HASH_TAG_ARR: u64 = 0x9999_aaaa_bbbb_cccc;
+pub(crate) const HASH_TAG_OBJ: u64 = 0xaaaa_bbbb_cccc_dddd;
 const MERSENNE_P: u64 = (1u64 << 61) - 1;
 
 #[inline]
-const fn mersenne_u64(v: u64) -> u64 {
+pub(crate) const fn mersenne_u64(v: u64) -> u64 {
     let r = (v & MERSENNE_P) + (v >> 61);
     if r >= MERSENNE_P { r - MERSENNE_P } else { r }
 }
 #[inline]
-const fn mersenne_i64(v: i64) -> u64 {
+pub(crate) const fn mersenne_i64(v: i64) -> u64 {
     let r = mersenne_u64(v.unsigned_abs());
     if v < 0 && r != 0 { MERSENNE_P - r } else { r }
 }

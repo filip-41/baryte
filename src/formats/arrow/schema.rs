@@ -18,17 +18,19 @@ pub(crate) const HDR_SCHEMA: u8 = 1;
 pub(crate) const HDR_DICTIONARY_BATCH: u8 = 2;
 pub(crate) const HDR_RECORD_BATCH: u8 = 3;
 
+#[inline]
+fn bad(m: &'static str) -> ArrowError {
+    ArrowError::Corrupt(m)
+}
+#[inline]
+fn unsup(m: &'static str) -> ArrowError {
+    ArrowError::Unsupported(m)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct IpcBlock(pub(crate) i64, pub(crate) i32, pub(crate) i64);
 
 impl IpcBlock {
-    pub(crate) fn decode(r: &[u8]) -> Self {
-        Self(
-            i64::from_le_bytes(r[0..8].try_into().unwrap()),
-            i32::from_le_bytes(r[8..12].try_into().unwrap()),
-            i64::from_le_bytes(r[16..24].try_into().unwrap()),
-        )
-    }
     pub(crate) fn encode(self) -> [u8; 24] {
         let mut o = [0u8; 24];
         o[0..8].copy_from_slice(&self.0.to_le_bytes());
@@ -63,9 +65,7 @@ pub(crate) fn decode_footer(
 ) -> Result<(ArrowSchema, Vec<IpcBlock>, Vec<IpcBlock>), ArrowError> {
     let mut v = FbVerifier::new(buf);
     let root = v.root_table()?;
-    let sch_t = root
-        .get_table(&mut v, 6)?
-        .ok_or(ArrowError::Corrupt("Footer Schema"))?;
+    let sch_t = root.get_table(&mut v, 6)?.ok_or(bad("Footer Schema"))?;
     let schema = decode_schema(&mut v, sch_t)?;
     let blocks = |vt| -> Result<Vec<IpcBlock>, ArrowError> {
         let Some((c, b)) = root.get_struct_bytes(vt, 24, 8)? else {
@@ -73,7 +73,11 @@ pub(crate) fn decode_footer(
         };
         let mut out = Vec::with_capacity(c.min(4096));
         for ch in b.chunks_exact(24) {
-            let blk = IpcBlock::decode(ch);
+            let blk = IpcBlock(
+                i64::from_le_bytes(ch[0..8].try_into().unwrap()),
+                i32::from_le_bytes(ch[8..12].try_into().unwrap()),
+                i64::from_le_bytes(ch[16..24].try_into().unwrap()),
+            );
             ensure(blk.0 >= 0 && blk.1 > 0 && blk.2 >= 0, "Block")?;
             out.push(blk);
         }
@@ -86,35 +90,31 @@ pub(crate) fn decode_message(buf: &[u8]) -> Result<(MessagePayload, u64), ArrowE
     let mut v = FbVerifier::new(buf);
     let root = v.root_table()?;
     let hdr_type = root.get_u8(6, 0)?;
-    let hdr = root
-        .get_table(&mut v, 8)?
-        .ok_or(ArrowError::Corrupt("Message header"))?;
-    let body_length =
-        u64::try_from(root.get_i64(10, 0)?).map_err(|_| ArrowError::Corrupt("len"))?;
+    let hdr = root.get_table(&mut v, 8)?.ok_or(bad("Message header"))?;
+    let blen = u64::try_from(root.get_i64(10, 0)?).map_err(|_| bad("len"))?;
     let payload = match hdr_type {
         HDR_SCHEMA => MessagePayload::Schema(decode_schema(&mut v, hdr)?),
-        HDR_RECORD_BATCH => MessagePayload::RecordBatch(decode_rb(&mut v, hdr, body_length)?),
+        HDR_RECORD_BATCH => MessagePayload::RecordBatch(decode_rb(&mut v, hdr, blen)?),
         HDR_DICTIONARY_BATCH => {
-            let dt = hdr
-                .get_table(&mut v, 6)?
-                .ok_or(ArrowError::Corrupt("Dict data"))?;
+            let dt = hdr.get_table(&mut v, 6)?.ok_or(bad("Dict data"))?;
             MessagePayload::DictionaryBatch {
                 id: hdr.get_i64(4, 0)?,
-                data: decode_rb(&mut v, dt, body_length)?,
+                data: decode_rb(&mut v, dt, blen)?,
                 is_delta: hdr.get_bool(8, false)?,
             }
         }
-        _ => return Err(ArrowError::Unsupported("unsupported Arrow MessageHeader")),
+        _ => return Err(unsup("MessageHeader")),
     };
-    Ok((payload, body_length))
+    Ok((payload, blen))
 }
 
 fn decode_schema<'b>(v: &mut FbVerifier<'b>, tbl: FbTable<'b>) -> Result<ArrowSchema, ArrowError> {
     let big_endian = tbl.get_i16(4, 0)? != 0;
-    let mut fields = Vec::new();
-    for ft in tbl.get_vector_tables(v, 6)? {
-        fields.push(decode_field(v, ft)?);
-    }
+    let fields = tbl
+        .get_vector_tables(v, 6)?
+        .into_iter()
+        .map(|ft| decode_field(v, ft))
+        .collect::<Result<_, _>>()?;
     Ok(ArrowSchema { fields, big_endian })
 }
 
@@ -135,26 +135,27 @@ fn decode_field_inner<'b>(
         tbl.get_bool(6, false)?,
     );
     let (tag, ttbl) = (tbl.get_u8(8, 0)?, tbl.get_table(v, 10)?);
-    let dictionary = match tbl.get_table(v, 12)? {
-        None => None,
-        Some(dt) => {
+    let dictionary = tbl
+        .get_table(v, 12)?
+        .map(|dt| {
             let (bw, sgn) = match dt.get_table(v, 6)? {
-                Some(it) => (it.get_i32(4, 32)?, it.get_bool(6, true)?),
+                Some(it) => (it.get_i32(4, 32)?, it.get_bool(6, false)?),
                 None => (32, true),
             };
-            Some(ArrowDictEncoding {
+            Ok::<_, ArrowError>(ArrowDictEncoding {
                 id: dt.get_i64(4, 0)?,
                 index_bit_width: bw,
                 index_signed: sgn,
                 is_ordered: dt.get_bool(8, false)?,
             })
-        }
-    };
-    let mut children = Vec::new();
-    for ct in tbl.get_vector_tables(v, 14)? {
-        children.push(decode_field(v, ct)?);
-    }
-    let req = || ttbl.ok_or(ArrowError::Corrupt("missing type table"));
+        })
+        .transpose()?;
+    let children = tbl
+        .get_vector_tables(v, 14)?
+        .into_iter()
+        .map(|ct| decode_field(v, ct))
+        .collect::<Result<Vec<_>, _>>()?;
+    let req = || ttbl.ok_or(bad("missing type table"));
     let data_type = match tag {
         1 => ArrowType::Null,
         6 => ArrowType::Bool,
@@ -173,29 +174,26 @@ fn decode_field_inner<'b>(
             (16, false) => ArrowType::UInt16,
             (32, false) => ArrowType::UInt32,
             (64, false) => ArrowType::UInt64,
-            _ => return Err(ArrowError::Unsupported("unsupported Int width")),
+            _ => return Err(unsup("Int width")),
         },
         3 => match req()?.get_i16(4, 0)? {
             1 => ArrowType::Float32,
             2 => ArrowType::Float64,
-            _ => return Err(ArrowError::Unsupported("unsupported Float")),
+            _ => return Err(unsup("Float")),
         },
-        8 => {
-            if req()?.get_i16(4, 1)? == 0 {
-                ArrowType::Date32
-            } else {
-                return Err(ArrowError::Unsupported("only Date32"));
-            }
-        }
+        8 if req()?.get_i16(4, 1)? == 0 => ArrowType::Date32,
+        8 => return Err(unsup("Date32 only")),
         10 => {
             let tt = req()?;
-            let unit = match tt.get_i16(4, 0)? {
-                0 => TimeUnit::Second,
-                1 => TimeUnit::Millisecond,
-                2 => TimeUnit::Microsecond,
-                3 => TimeUnit::Nanosecond,
-                _ => return Err(ArrowError::Corrupt("invalid Timestamp unit")),
-            };
+            const U: [TimeUnit; 4] = [
+                TimeUnit::Second,
+                TimeUnit::Millisecond,
+                TimeUnit::Microsecond,
+                TimeUnit::Nanosecond,
+            ];
+            let unit = *U
+                .get(usize::try_from(tt.get_i16(4, 0)?).unwrap_or(9))
+                .ok_or(bad("Timestamp unit"))?;
             ArrowType::Timestamp {
                 unit,
                 timezone: tt.get_str(6)?.filter(|s| !s.is_empty()).map(String::from),
@@ -205,7 +203,7 @@ fn decode_field_inner<'b>(
             let tt = req()?;
             let (p, s, bw) = (tt.get_i32(4, 0)?, tt.get_i32(6, 0)?, tt.get_i32(8, 128)?);
             if bw != 128 || !(1..=38).contains(&p) || !(-128..=127).contains(&s) {
-                return Err(ArrowError::Unsupported("only Decimal128(1..=38)"));
+                return Err(unsup("Decimal128(1..=38)"));
             }
             ArrowType::Decimal128 {
                 precision: p as u8,
@@ -213,13 +211,10 @@ fn decode_field_inner<'b>(
             }
         }
         12 => ArrowType::List(Box::new(
-            children
-                .into_iter()
-                .next()
-                .ok_or(ArrowError::Corrupt("List child"))?,
+            children.into_iter().next().ok_or(bad("List child"))?,
         )),
         13 => ArrowType::Struct(children),
-        _ => return Err(ArrowError::Unsupported("unsupported Arrow Field Type")),
+        _ => return Err(unsup("Field Type")),
     };
     Ok(ArrowField {
         name,
@@ -239,9 +234,11 @@ fn decode_pairs(
     };
     let mut out = Vec::with_capacity(c.min(4096));
     for ch in b.chunks_exact(16) {
-        let a = i64::from_le_bytes(ch[0..8].try_into().unwrap());
-        let d = i64::from_le_bytes(ch[8..16].try_into().unwrap());
-        ensure(ok(a, d), "invalid RecordBatch struct")?;
+        let (a, d) = (
+            i64::from_le_bytes(ch[0..8].try_into().unwrap()),
+            i64::from_le_bytes(ch[8..16].try_into().unwrap()),
+        );
+        ensure(ok(a, d), "RB struct")?;
         out.push((a, d));
     }
     Ok(out)
@@ -252,7 +249,7 @@ fn decode_rb<'b>(
     tbl: FbTable<'b>,
     blen: u64,
 ) -> Result<RecordBatchMeta, ArrowError> {
-    let length = usize::try_from(tbl.get_i64(4, 0)?).map_err(|_| ArrowError::Corrupt("RB len"))?;
+    let length = usize::try_from(tbl.get_i64(4, 0)?).map_err(|_| bad("RB len"))?;
     let nodes = decode_pairs(tbl, 6, |l, nc| l >= 0 && nc >= -1 && nc <= l)?;
     let buffers = decode_pairs(tbl, 8, |o, l| {
         o >= 0 && l >= 0 && (o as u64).checked_add(l as u64).is_some_and(|e| e <= blen)
@@ -261,22 +258,24 @@ fn decode_rb<'b>(
         None => ArrowCompression::None,
         Some(ct) => {
             if ct.get_i8(6, 0)? != 0 {
-                return Err(ArrowError::Unsupported("only BUFFER method"));
+                return Err(unsup("BUFFER method"));
             }
             match ct.get_i8(4, 0)? {
                 0 => ArrowCompression::Lz4Frame,
                 1 => ArrowCompression::Zstd,
-                _ => return Err(ArrowError::Unsupported("unknown BodyCompression codec")),
+                _ => return Err(unsup("BodyCompression codec")),
             }
         }
     };
-    let mut variadic_counts = Vec::new();
-    if let Some((_, b)) = tbl.get_struct_bytes(12, 8, 8)? {
-        for c in b.chunks_exact(8) {
-            let n = i64::from_le_bytes(c.try_into().unwrap());
-            variadic_counts.push(usize::try_from(n).map_err(|_| ArrowError::Corrupt("variadic"))?);
-        }
-    }
+    let variadic_counts = match tbl.get_struct_bytes(12, 8, 8)? {
+        Some((_, b)) => b
+            .chunks_exact(8)
+            .map(|c| {
+                usize::try_from(i64::from_le_bytes(c.try_into().unwrap())).map_err(|_| bad("var"))
+            })
+            .collect::<Result<_, _>>()?,
+        None => Vec::new(),
+    };
     Ok(RecordBatchMeta {
         length,
         nodes,
@@ -291,6 +290,13 @@ fn push_i64_vec(fb: &mut FbBuilder, vals: &[i64]) -> u32 {
     fb.create_struct_vector(&raw, vals.len() as u32, 8)
 }
 
+fn build_int_table(fb: &mut FbBuilder, bw: i32, sgn: bool) -> u32 {
+    fb.start_table(2);
+    fb.slot(0, 4, &bw.to_le_bytes());
+    fb.slot_bool(1, sgn);
+    fb.end_table()
+}
+
 pub(crate) fn build_schema_table(fb: &mut FbBuilder, sch: &ArrowSchema, feats: &[i64]) -> u32 {
     let offs: Vec<u32> = sch.fields.iter().map(|f| build_field(fb, f)).collect();
     let fvec = fb.create_uoffset_vector(&offs);
@@ -300,9 +306,7 @@ pub(crate) fn build_schema_table(fb: &mut FbBuilder, sch: &ArrowSchema, feats: &
         fb.slot(0, 2, &1i16.to_le_bytes());
     }
     fb.add_uoffset(1, fvec);
-    if let Some(fv) = feat {
-        fb.add_uoffset(3, fv);
-    }
+    fb.opt_uoffset(3, feat);
     fb.end_table()
 }
 
@@ -311,66 +315,46 @@ fn build_field(fb: &mut FbBuilder, f: &ArrowField) -> u32 {
     let (tag, type_off, child_offs) = build_type(fb, &f.data_type);
     let cvec = fb.create_uoffset_vector(&child_offs);
     let dict = f.dictionary.as_ref().map(|d| {
-        fb.start_table(2);
-        fb.slot(0, 4, &d.index_bit_width.to_le_bytes());
-        if d.index_signed {
-            fb.slot(1, 1, &[1]);
-        }
-        let idx = fb.end_table();
+        let idx = build_int_table(fb, d.index_bit_width, d.index_signed);
         fb.start_table(4);
-        if d.id != 0 {
-            fb.slot(0, 8, &d.id.to_le_bytes());
-        }
+        fb.slot_nz_i64(0, d.id);
         fb.add_uoffset(1, idx);
-        if d.is_ordered {
-            fb.slot(2, 1, &[1]);
-        }
+        fb.slot_bool(2, d.is_ordered);
         fb.end_table()
     });
     fb.start_table(7);
     fb.add_uoffset(0, name_off);
-    if f.nullable {
-        fb.slot(1, 1, &[1]);
-    }
+    fb.slot_bool(1, f.nullable);
     fb.slot(2, 1, &[tag]);
     fb.add_uoffset(3, type_off);
-    if let Some(d) = dict {
-        fb.add_uoffset(4, d);
-    }
+    fb.opt_uoffset(4, dict);
     fb.add_uoffset(5, cvec);
     fb.end_table()
 }
 
 fn build_type(fb: &mut FbBuilder, ty: &ArrowType) -> (u8, u32, Vec<u32>) {
-    let empty = |fb: &mut FbBuilder, tag, ch| {
+    let empty = |tag, ch, fb: &mut FbBuilder| {
         fb.start_table(0);
         (tag, fb.end_table(), ch)
     };
-    let int_t = |fb: &mut FbBuilder, bw: i32, sgn: bool| {
-        fb.start_table(2);
-        fb.slot(0, 4, &bw.to_le_bytes());
-        if sgn {
-            fb.slot(1, 1, &[1]);
-        }
-        (2, fb.end_table(), Vec::new())
-    };
+    let int = |fb: &mut FbBuilder, bw, sgn| (2, build_int_table(fb, bw, sgn), Vec::new());
     match ty {
-        ArrowType::Null => empty(fb, 1, Vec::new()),
-        ArrowType::Bool => empty(fb, 6, Vec::new()),
-        ArrowType::Binary => empty(fb, 4, Vec::new()),
-        ArrowType::Utf8 => empty(fb, 5, Vec::new()),
-        ArrowType::LargeBinary => empty(fb, 19, Vec::new()),
-        ArrowType::LargeUtf8 => empty(fb, 20, Vec::new()),
-        ArrowType::BinaryView => empty(fb, 23, Vec::new()),
-        ArrowType::Utf8View => empty(fb, 24, Vec::new()),
-        ArrowType::Int8 => int_t(fb, 8, true),
-        ArrowType::Int16 => int_t(fb, 16, true),
-        ArrowType::Int32 => int_t(fb, 32, true),
-        ArrowType::Int64 => int_t(fb, 64, true),
-        ArrowType::UInt8 => int_t(fb, 8, false),
-        ArrowType::UInt16 => int_t(fb, 16, false),
-        ArrowType::UInt32 => int_t(fb, 32, false),
-        ArrowType::UInt64 => int_t(fb, 64, false),
+        ArrowType::Null => empty(1, Vec::new(), fb),
+        ArrowType::Bool => empty(6, Vec::new(), fb),
+        ArrowType::Binary => empty(4, Vec::new(), fb),
+        ArrowType::Utf8 => empty(5, Vec::new(), fb),
+        ArrowType::LargeBinary => empty(19, Vec::new(), fb),
+        ArrowType::LargeUtf8 => empty(20, Vec::new(), fb),
+        ArrowType::BinaryView => empty(23, Vec::new(), fb),
+        ArrowType::Utf8View => empty(24, Vec::new(), fb),
+        ArrowType::Int8 => int(fb, 8, true),
+        ArrowType::Int16 => int(fb, 16, true),
+        ArrowType::Int32 => int(fb, 32, true),
+        ArrowType::Int64 => int(fb, 64, true),
+        ArrowType::UInt8 => int(fb, 8, false),
+        ArrowType::UInt16 => int(fb, 16, false),
+        ArrowType::UInt32 => int(fb, 32, false),
+        ArrowType::UInt64 => int(fb, 64, false),
         ArrowType::Float32 | ArrowType::Float64 | ArrowType::Date32 => {
             let (tag, v): (u8, i16) = match ty {
                 ArrowType::Float32 => (3, 1),
@@ -385,9 +369,7 @@ fn build_type(fb: &mut FbBuilder, ty: &ArrowType) -> (u8, u32, Vec<u32>) {
             let tz = timezone.as_deref().map(|s| fb.create_string(s));
             fb.start_table(2);
             fb.slot(0, 2, &(*unit as i16).to_le_bytes());
-            if let Some(o) = tz {
-                fb.add_uoffset(1, o);
-            }
+            fb.opt_uoffset(1, tz);
             (10, fb.end_table(), Vec::new())
         }
         ArrowType::Decimal128 { precision, scale } => {
@@ -397,14 +379,8 @@ fn build_type(fb: &mut FbBuilder, ty: &ArrowType) -> (u8, u32, Vec<u32>) {
             fb.slot(2, 4, &128i32.to_le_bytes());
             (7, fb.end_table(), Vec::new())
         }
-        ArrowType::List(c) => {
-            let o = build_field(fb, c);
-            empty(fb, 12, alloc::vec![o])
-        }
-        ArrowType::Struct(cs) => {
-            let os = cs.iter().map(|c| build_field(fb, c)).collect();
-            empty(fb, 13, os)
-        }
+        ArrowType::List(c) => empty(12, alloc::vec![build_field(fb, c)], fb),
+        ArrowType::Struct(cs) => empty(13, cs.iter().map(|c| build_field(fb, c)).collect(), fb),
     }
 }
 
@@ -413,9 +389,7 @@ fn wrap_msg(fb: &mut FbBuilder, ht: u8, hoff: u32, blen: i64) -> &[u8] {
     fb.slot(0, 2, &METADATA_V5.to_le_bytes());
     fb.slot(1, 1, &[ht]);
     fb.add_uoffset(2, hoff);
-    if blen != 0 {
-        fb.slot(3, 8, &blen.to_le_bytes());
-    }
+    fb.slot_nz_i64(3, blen);
     let r = fb.end_table();
     fb.finish(r)
 }
@@ -451,29 +425,19 @@ pub(crate) fn encode_batch_message<'a>(
     });
     let vv = (!var.is_empty()).then(|| push_i64_vec(fb, var));
     fb.start_table(5);
-    if length != 0 {
-        fb.slot(0, 8, &length.to_le_bytes());
-    }
+    fb.slot_nz_i64(0, length);
     fb.add_uoffset(1, nvec);
     fb.add_uoffset(2, bvec);
-    if let Some(c) = co {
-        fb.add_uoffset(3, c);
-    }
-    if let Some(v) = vv {
-        fb.add_uoffset(4, v);
-    }
+    fb.opt_uoffset(3, co);
+    fb.opt_uoffset(4, vv);
     let rb = fb.end_table();
     match dict {
         None => wrap_msg(fb, HDR_RECORD_BATCH, rb, blen),
         Some((id, is_delta)) => {
             fb.start_table(3);
-            if id != 0 {
-                fb.slot(0, 8, &id.to_le_bytes());
-            }
+            fb.slot_nz_i64(0, id);
             fb.add_uoffset(1, rb);
-            if is_delta {
-                fb.slot(2, 1, &[1]);
-            }
+            fb.slot_bool(2, is_delta);
             let db = fb.end_table();
             wrap_msg(fb, HDR_DICTIONARY_BATCH, db, blen)
         }

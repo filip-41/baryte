@@ -536,29 +536,23 @@ impl<'a> SheetReader<'a> {
     /// Opens an `.xlsx`, `.xlsm`, or `.ods` workbook with explicit [`SheetLimits`].
     pub fn open_with_limits(bytes: &'a [u8], limits: SheetLimits) -> Result<Self, SheetError> {
         let archive = ZipArchive::open(bytes, &limits)?;
-        if archive.find_entry("xl/workbook.xml").is_some() {
-            let (date_1904, sheets) = parse_workbook_meta(&archive, &limits)?;
-            Ok(Self {
-                archive,
-                format: SheetFormat::Xlsx,
-                date_1904,
-                sheets,
-                limits,
-            })
+        let (format, date_1904, sheets) = if archive.find_entry("xl/workbook.xml").is_some() {
+            let (d, s) = parse_workbook_meta(&archive, &limits)?;
+            (SheetFormat::Xlsx, d, s)
         } else if archive.find_entry("content.xml").is_some() {
-            let sheets = list_ods_sheets(&archive, &limits)?;
-            Ok(Self {
-                archive,
-                format: SheetFormat::Ods,
-                date_1904: false,
-                sheets,
-                limits,
-            })
+            (SheetFormat::Ods, false, list_ods_sheets(&archive, &limits)?)
         } else {
-            Err(SheetError::InvalidFormat(
+            return Err(SheetError::InvalidFormat(
                 "ZIP archive is neither XLSX nor ODS",
-            ))
-        }
+            ));
+        };
+        Ok(Self {
+            archive,
+            format,
+            date_1904,
+            sheets,
+            limits,
+        })
     }
 
     /// Detected container format (`Xlsx` or `Ods`).
@@ -645,6 +639,17 @@ impl<'a> SheetReader<'a> {
         &self,
         opts: &SheetReadOptions,
     ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
+        if self.format == SheetFormat::Xlsx && !opts.evaluate_formulas {
+            let idx = self.resolve_sheet(&opts.sheet)?;
+            let d1904 = opts.date_1904_override.unwrap_or(self.date_1904);
+            return xlsx::read_xlsx_batches(
+                &self.archive,
+                &self.sheets[idx],
+                d1904,
+                opts.has_header,
+                &opts.limits,
+            );
+        }
         let sheet = self.read_sheet(opts)?;
         sheet_to_batches(&sheet, opts.has_header, &opts.limits)
     }
@@ -755,14 +760,9 @@ impl SheetTableSource {
         let proj_batches = self
             .batches
             .iter()
-            .map(|b| VectorBatch {
-                columns: projection.iter().map(|&i| b.columns[i].clone()).collect(),
-                sel: b.sel.clone(),
-                raw_len: b.raw_len,
-                batch_seq: b.batch_seq,
-                batch_sub_seq: b.batch_sub_seq,
-                outlier_mask: None,
-                outlier_rows: None,
+            .map(|b| {
+                let cols = projection.iter().map(|&i| b.columns[i].clone()).collect();
+                make_batch(cols, b.raw_len, b.batch_seq, b.sel.clone())
             })
             .collect();
         Ok(Self::new(
@@ -854,21 +854,6 @@ pub fn sheet_to_batches(
         ));
     }
 
-    let col_names: Vec<String> = (0..ncols)
-        .map(|c| {
-            let s = if has_header && sheet.num_rows > 0 {
-                cell_value_as_header(sheet.value_at(0, c as u32))
-            } else {
-                String::new()
-            };
-            if s.is_empty() {
-                col_to_letters(c as u32)
-            } else {
-                s
-            }
-        })
-        .collect();
-
     let mut col_types = vec![LogicalType::Null; ncols];
     for (&coord, cd) in &sheet.cells {
         if coord.row >= data_start_row && (coord.col as usize) < ncols {
@@ -877,10 +862,17 @@ pub fn sheet_to_batches(
         }
     }
 
-    let columns = col_names
-        .into_iter()
-        .zip(col_types.iter().cloned())
-        .map(|(name, logical_type)| SheetColumn { name, logical_type })
+    let columns = col_types
+        .iter()
+        .enumerate()
+        .map(|(c, logical_type)| SheetColumn {
+            name: if has_header && sheet.num_rows > 0 {
+                header_name(sheet, c as u32)
+            } else {
+                col_to_letters(c as u32)
+            },
+            logical_type: logical_type.clone(),
+        })
         .collect();
     let schema = SheetSchema {
         sheet_name: sheet.name.clone(),
@@ -910,20 +902,34 @@ pub fn sheet_to_batches(
                 )
             })
             .collect();
-        batches.push(VectorBatch {
-            columns: vecs,
-            sel: None,
-            raw_len: chunk_len,
-            batch_seq,
-            batch_sub_seq: 0,
-            outlier_mask: None,
-            outlier_rows: None,
-        });
+        batches.push(make_batch(vecs, chunk_len, batch_seq, None));
         batch_seq += 1;
         row_off += chunk_len;
     }
 
     Ok((schema, batches))
+}
+
+pub(crate) fn make_batch(
+    columns: Vec<ColumnVector<'static>>,
+    raw_len: usize,
+    batch_seq: u64,
+    sel: Option<Vec<u32>>,
+) -> OwnedBatch {
+    VectorBatch {
+        columns,
+        sel,
+        raw_len,
+        batch_seq,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    }
+}
+
+fn header_name(sheet: &SheetData, col: u32) -> String {
+    let s = cell_value_as_header(sheet.value_at(0, col));
+    if s.is_empty() { col_to_letters(col) } else { s }
 }
 
 fn cell_value_as_header(v: &CellValue) -> String {
@@ -1070,20 +1076,14 @@ fn build_column_vector(
                         .set_null(i);
                 } else {
                     let text = cell_value_as_header(v);
-                    let bytes = text.as_bytes();
-                    if let Some(inline) = StringView::try_new_inline(bytes) {
-                        views.push(inline);
-                    } else {
-                        let off = slab.len() as u32;
-                        slab.extend_from_slice(bytes);
-                        views.push(StringView::new_outline(bytes, 0, off));
-                    }
+                    views.push(pack_sv(text.as_bytes(), &mut slab));
                 }
             }
-            let mut buffers = BufferBackingList::Empty;
-            if !slab.is_empty() {
-                let _ = buffers.push(BufferBacking::from_vec(slab));
-            }
+            let buffers = if slab.is_empty() {
+                BufferBackingList::Empty
+            } else {
+                BufferBackingList::One(BufferBacking::from_vec(slab))
+            };
             ColumnVector::with_validity(
                 LogicalType::Utf8,
                 ColumnData::StringView { views, buffers },
@@ -1091,6 +1091,14 @@ fn build_column_vector(
             )
         }
     }
+}
+
+pub(crate) fn pack_sv(b: &[u8], slab: &mut Vec<u8>) -> StringView {
+    StringView::try_new_inline(b).unwrap_or_else(|| {
+        let off = slab.len() as u32;
+        slab.extend_from_slice(b);
+        StringView::new_outline(b, 0, off)
+    })
 }
 
 struct TapeEmitter<'a> {
@@ -1119,13 +1127,13 @@ impl<'a> TapeEmitter<'a> {
         }
     }
 
-    fn open(&mut self, kind: NodeKind) -> Result<(), SheetError> {
-        let r = self.sink.on_open(self.regs, 0, kind, NodeRole::Value);
+    fn open(&mut self, k: NodeKind) -> Result<(), SheetError> {
+        let r = self.sink.on_open(self.regs, 0, k, NodeRole::Value);
         self.step(r)
     }
 
-    fn close(&mut self, kind: NodeKind) -> Result<(), SheetError> {
-        let r = self.sink.on_close(self.regs, 0, kind);
+    fn close(&mut self, k: NodeKind) -> Result<(), SheetError> {
+        let r = self.sink.on_close(self.regs, 0, k);
         self.step(r)
     }
 
@@ -1134,10 +1142,6 @@ impl<'a> TapeEmitter<'a> {
             .sink
             .on_scalar_bytes(self.regs, s.as_bytes(), NodeKind::String, role, 0);
         self.step(r)
-    }
-
-    fn key(&mut self, name: &str) -> Result<(), SheetError> {
-        self.bytes(name, NodeRole::Key)
     }
 
     fn scalar(&mut self, data: u64, aux: u32, kind: NodeKind) -> Result<(), SheetError> {
@@ -1194,17 +1198,12 @@ pub fn workbook_to_tree_tape(
     let mut em = TapeEmitter::new();
     em.open(NodeKind::Object)?;
     for sh in &wb.sheets {
-        em.key(&sh.name)?;
+        em.bytes(&sh.name, NodeRole::Key)?;
         em.open(NodeKind::Array)?;
         let ncols = sh.num_cols;
         let data_start = u32::from(has_header && sh.num_rows > 0);
         let headers: Vec<String> = if has_header && sh.num_rows > 0 {
-            (0..ncols)
-                .map(|c| {
-                    let h = cell_value_as_header(sh.value_at(0, c));
-                    if h.is_empty() { col_to_letters(c) } else { h }
-                })
-                .collect()
+            (0..ncols).map(|c| header_name(sh, c)).collect()
         } else {
             Vec::new()
         };
@@ -1217,7 +1216,7 @@ pub fn workbook_to_tree_tape(
             em.open(kind)?;
             for c in 0..ncols {
                 if has_header {
-                    em.key(&headers[c as usize])?;
+                    em.bytes(&headers[c as usize], NodeRole::Key)?;
                 }
                 em.cell(sh.value_at(r, c))?;
             }

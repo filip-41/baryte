@@ -19,58 +19,35 @@ pub(crate) enum TextMode {
     Plaintext,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RawAttr {
-    pub(crate) name: Vec<u8>,
-    pub(crate) value: Vec<u8>,
-    pub(crate) name_src: Option<(usize, usize)>,
-    pub(crate) value_src: Option<(usize, usize)>,
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TokSpan {
+    Src(usize, usize),
+    Scratch(usize, usize),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct StartTag {
-    pub(crate) atom: TagAtom,
-    pub(crate) name: Vec<u8>,
-    pub(crate) name_src: Option<(usize, usize)>,
-    pub(crate) attrs: Vec<RawAttr>,
-    pub(crate) self_closing: bool,
-}
-
-/// Text payload (zero-copy source span when `src_span.is_some()`, owned `data` otherwise).
-#[derive(Debug, Clone)]
-pub(crate) struct TextTok {
-    pub(crate) data: Vec<u8>,
-    pub(crate) src_span: Option<(usize, usize)>,
-}
-
-impl TextTok {
-    #[inline]
-    pub(crate) const fn borrowed(lo: usize, len: usize) -> Self {
-        Self {
-            data: Vec::new(),
-            src_span: Some((lo, len)),
+impl TokSpan {
+    #[inline(always)]
+    pub(crate) fn as_bytes<'a>(self, src: &'a [u8], scratch: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Src(lo, len) => &src[lo..lo + len],
+            Self::Scratch(lo, len) => &scratch[lo..lo + len],
         }
     }
 
-    #[inline]
-    pub(crate) const fn owned(data: Vec<u8>) -> Self {
-        Self {
-            data,
-            src_span: None,
+    #[inline(always)]
+    pub(crate) const fn src_span(self) -> Option<(usize, usize)> {
+        match self {
+            Self::Src(lo, len) => Some((lo, len)),
+            Self::Scratch(..) => None,
         }
     }
 
-    #[inline]
-    pub(crate) fn as_bytes<'a>(&'a self, src: &'a [u8]) -> &'a [u8] {
-        match self.src_span {
-            Some((lo, len)) => &src[lo..lo + len],
-            None => &self.data,
-        }
-    }
-
-    /// Splits leading HTML whitespace from the remainder. Returns `(leading_ws, remainder)`.
-    pub(crate) fn split_leading_ws(self, src: &[u8]) -> (Option<Self>, Option<Self>) {
-        let bytes = self.as_bytes(src);
+    pub(crate) fn split_leading_ws(
+        self,
+        src: &[u8],
+        scratch: &[u8],
+    ) -> (Option<Self>, Option<Self>) {
+        let bytes = self.as_bytes(src, scratch);
         let ws = bytes
             .iter()
             .position(|&b| !is_html_ws(b))
@@ -81,38 +58,63 @@ impl TextTok {
         if ws == bytes.len() {
             return (Some(self), None);
         }
-        match self.src_span {
-            Some((lo, len)) => (
-                Some(Self::borrowed(lo, ws)),
-                Some(Self::borrowed(lo + ws, len - ws)),
-            ),
-            None => (
-                Some(Self::owned(self.data[..ws].to_vec())),
-                Some(Self::owned(self.data[ws..].to_vec())),
+        match self {
+            Self::Src(lo, len) => (Some(Self::Src(lo, ws)), Some(Self::Src(lo + ws, len - ws))),
+            Self::Scratch(lo, len) => (
+                Some(Self::Scratch(lo, ws)),
+                Some(Self::Scratch(lo + ws, len - ws)),
             ),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct DoctypeToken {
-    pub(crate) name: Option<Vec<u8>>,
-    pub(crate) public_id: Option<Vec<u8>>,
-    pub(crate) system_id: Option<Vec<u8>>,
-    pub(crate) force_quirks: bool,
-    pub(crate) raw_inner: TextTok,
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RawAttr {
+    pub(crate) name: TokSpan,
+    pub(crate) value: TokSpan,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartTag {
+    pub(crate) atom: TagAtom,
+    pub(crate) name: TokSpan,
+    pub(crate) self_closing: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DoctypeToken {
+    pub(crate) name: Option<TokSpan>,
+    pub(crate) public_id: Option<TokSpan>,
+    pub(crate) system_id: Option<TokSpan>,
+    pub(crate) force_quirks: bool,
+    pub(crate) raw_inner: TokSpan,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) enum Token {
     Doctype(DoctypeToken),
     StartTag(StartTag),
-    EndTag(TagAtom, Vec<u8>),
-    Text(TextTok),
-    Comment(TextTok),
-    Pi(Vec<u8>, Vec<u8>),
+    EndTag(TagAtom, TokSpan),
+    Text(TokSpan),
+    Comment(TokSpan),
+    Pi(TokSpan, TokSpan),
     Eof,
 }
+
+const NAME_CLASS: [u8; 256] = {
+    let (mut t, mut b) = ([0u8; 256], 0usize);
+    while b < 256 {
+        t[b] = match b as u8 {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0C | b'/' | b'>' => 1,
+            b'=' => 2,
+            0 | b'A'..=b'Z' => 4,
+            b':' => 8,
+            _ => 0,
+        };
+        b += 1;
+    }
+    t
+};
 
 pub(crate) struct Tokenizer<'a> {
     src: &'a [u8],
@@ -120,7 +122,12 @@ pub(crate) struct Tokenizer<'a> {
     pub(crate) mode: TextMode,
     pub(crate) allow_cdata: bool,
     pub(crate) spec_mode: SpecMode,
+    pub(crate) src_has_nul: bool,
+    pub(crate) src_has_cr: bool,
+    pub(crate) any_attr_colon: bool,
     last_start_tag: Vec<u8>,
+    pub(crate) scratch: Vec<u8>,
+    pub(crate) attrs: Vec<RawAttr>,
 }
 
 #[inline(always)]
@@ -147,16 +154,13 @@ fn push_replacement(out: &mut Vec<u8>) {
     out.extend_from_slice("\u{FFFD}".as_bytes());
 }
 
-pub(crate) fn normalize_text_bytes(slice: &[u8], replace_nul: bool) -> Vec<u8> {
-    let (mut out, mut i) = (Vec::with_capacity(slice.len()), 0);
+pub(crate) fn normalize_into(out: &mut Vec<u8>, slice: &[u8], replace_nul: bool) {
+    let mut i = 0;
     while i < slice.len() {
         match slice[i] {
-            b'\r' => {
-                out.push(b'\n');
-                i += 1 + usize::from(slice.get(i + 1) == Some(&b'\n'));
-            }
+            b'\r' => consume_cr(slice, &mut i, out),
             0 if replace_nul => {
-                push_replacement(&mut out);
+                push_replacement(out);
                 i += 1;
             }
             c => {
@@ -165,19 +169,50 @@ pub(crate) fn normalize_text_bytes(slice: &[u8], replace_nul: bool) -> Vec<u8> {
             }
         }
     }
-    out
+}
+
+#[inline]
+fn consume_cr(src: &[u8], pos: &mut usize, out: &mut Vec<u8>) {
+    out.push(b'\n');
+    *pos += 1 + usize::from(src.get(*pos + 1) == Some(&b'\n'));
+}
+
+#[inline]
+fn consume_ref(src: &[u8], pos: &mut usize, out: &mut Vec<u8>, in_attr: bool) {
+    let r = decode_char_ref(&src[*pos..], in_attr);
+    out.extend_from_slice(if r.len > 0 {
+        &r.buf[..r.len]
+    } else {
+        &src[*pos..*pos + r.consumed]
+    });
+    *pos += r.consumed;
 }
 
 impl<'a> Tokenizer<'a> {
     pub(crate) fn new(src: &'a [u8], spec_mode: SpecMode) -> Self {
+        let (src_has_cr, src_has_nul) = match memchr::memchr2(b'\r', 0, src) {
+            None => (false, false),
+            Some(p) if src[p] == b'\r' => (true, memchr::memchr(0, &src[p + 1..]).is_some()),
+            Some(p) => (memchr::memchr(b'\r', &src[p + 1..]).is_some(), true),
+        };
         Self {
             src,
             pos: usize::from(src.starts_with(&[0xEF, 0xBB, 0xBF])) * 3,
             mode: TextMode::Data,
             allow_cdata: false,
             spec_mode,
+            src_has_nul,
+            src_has_cr,
+            any_attr_colon: false,
             last_start_tag: Vec::new(),
+            scratch: Vec::new(),
+            attrs: Vec::with_capacity(8),
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn bytes(&self, span: TokSpan) -> &[u8] {
+        span.as_bytes(self.src, &self.scratch)
     }
 
     pub(crate) fn set_last_start_tag(&mut self, lower_name: &[u8]) {
@@ -185,100 +220,99 @@ impl<'a> Tokenizer<'a> {
         self.last_start_tag.extend_from_slice(lower_name);
     }
 
-    #[inline]
+    #[inline(always)]
     fn skip_ws(&mut self) {
         while self.pos < self.src.len() && is_html_ws(self.src[self.pos]) {
             self.pos += 1;
         }
     }
 
-    #[inline]
-    fn consume_cr_into(&mut self, out: &mut Vec<u8>) {
-        out.push(b'\n');
-        self.pos += 1 + usize::from(self.src.get(self.pos + 1) == Some(&b'\n'));
-    }
-
-    #[inline]
-    fn consume_ref_into(&mut self, out: &mut Vec<u8>, in_attr: bool) {
-        let r = decode_char_ref(&self.src[self.pos..], in_attr);
-        let bytes = if r.len > 0 {
-            &r.buf[..r.len]
-        } else {
-            &self.src[self.pos..self.pos + r.consumed]
-        };
-        out.extend_from_slice(bytes);
-        self.pos += r.consumed;
-    }
-
-    fn text_tok_from_slice(&self, start: usize, end: usize, replace_nul: bool) -> TextTok {
+    fn text_tok_from_slice(&mut self, start: usize, end: usize, replace_nul: bool) -> TokSpan {
         let slice = &self.src[start..end];
-        let clean = if replace_nul {
-            memchr::memchr2(b'\r', 0, slice).is_none()
-        } else {
-            memchr::memchr(b'\r', slice).is_none()
+        let clean = match (self.src_has_cr, replace_nul && self.src_has_nul) {
+            (false, false) => true,
+            (true, true) => memchr::memchr2(b'\r', 0, slice).is_none(),
+            (true, false) => memchr::memchr(b'\r', slice).is_none(),
+            (false, true) => memchr::memchr(0, slice).is_none(),
         };
         if clean {
-            TextTok::borrowed(start, end - start)
+            TokSpan::Src(start, end - start)
         } else {
-            TextTok::owned(normalize_text_bytes(slice, replace_nul))
+            let lo = self.scratch.len();
+            normalize_into(&mut self.scratch, slice, replace_nul);
+            TokSpan::Scratch(lo, self.scratch.len() - lo)
         }
     }
 
-    fn scan_delimited_text(
-        &mut self,
-        delim: u8,
-        in_attr: bool,
-        replace_nul: bool,
-    ) -> (Vec<u8>, Option<(usize, usize)>, bool) {
-        let start = self.pos;
-        let stop = memchr::memchr3(delim, b'&', b'\r', &self.src[start..])
-            .map_or(self.src.len(), |off| start + off);
-        let at_delim = stop < self.src.len() && self.src[stop] == delim;
-        if (at_delim || (!in_attr && stop == self.src.len()))
-            && (!replace_nul || memchr::memchr(0, &self.src[start..stop]).is_none())
+    #[inline(always)]
+    fn scan_delimited_text<const IN_ATTR: bool>(&mut self, delim: u8) -> (TokSpan, bool) {
+        let (bytes, start) = (self.src, self.pos);
+        let stop = if self.src_has_cr {
+            memchr::memchr3(delim, b'&', b'\r', &bytes[start..]).map_or(bytes.len(), |o| start + o)
+        } else if IN_ATTR {
+            let (mut p, lim) = (start, (start + 16).min(bytes.len()));
+            while p < lim && bytes[p] != delim && bytes[p] != b'&' {
+                p += 1;
+            }
+            if p < lim || p == bytes.len() {
+                p
+            } else {
+                memchr::memchr2(delim, b'&', &bytes[p..]).map_or(bytes.len(), |o| p + o)
+            }
+        } else if bytes.get(start + 1) == Some(&b'<') && bytes[start] != b'&' {
+            start + 1
+        } else {
+            memchr::memchr2(b'<', b'&', &bytes[start..]).map_or(bytes.len(), |o| start + o)
+        };
+        let at_delim = stop < bytes.len() && bytes[stop] == delim;
+        if (at_delim || (!IN_ATTR && stop == bytes.len()))
+            && (!(IN_ATTR && self.src_has_nul) || memchr::memchr(0, &bytes[start..stop]).is_none())
         {
-            self.pos = stop + usize::from(in_attr && at_delim);
-            return (Vec::new(), Some((start, stop - start)), at_delim);
+            self.pos = stop + usize::from(IN_ATTR && at_delim);
+            return (TokSpan::Src(start, stop - start), at_delim);
         }
-
-        let mut out = Vec::new();
+        let lo = self.scratch.len();
         while self.pos < self.src.len() {
             let s = self.pos;
             match self.src[s] {
                 c if c == delim => {
-                    self.pos += usize::from(in_attr);
-                    return (out, None, true);
+                    self.pos += usize::from(IN_ATTR);
+                    return (TokSpan::Scratch(lo, self.scratch.len() - lo), true);
                 }
-                b'&' => self.consume_ref_into(&mut out, in_attr),
-                b'\r' => self.consume_cr_into(&mut out),
-                0 if replace_nul => {
-                    push_replacement(&mut out);
+                b'&' => consume_ref(self.src, &mut self.pos, &mut self.scratch, IN_ATTR),
+                b'\r' => consume_cr(self.src, &mut self.pos, &mut self.scratch),
+                0 if IN_ATTR => {
+                    push_replacement(&mut self.scratch);
                     self.pos += 1;
                 }
                 _ => {
                     let nxt = memchr::memchr3(delim, b'&', b'\r', &self.src[s..])
-                        .map_or(self.src.len(), |off| s + off);
-                    let end = if replace_nul {
+                        .map_or(self.src.len(), |o| s + o);
+                    let end = if IN_ATTR && self.src_has_nul {
                         memchr::memchr(0, &self.src[s..nxt]).map_or(nxt, |o| s + o)
                     } else {
                         nxt
                     };
-                    out.extend_from_slice(&self.src[s..end]);
+                    self.scratch.extend_from_slice(&self.src[s..end]);
                     self.pos = end;
                 }
             }
         }
-        (out, None, false)
+        (TokSpan::Scratch(lo, self.scratch.len() - lo), false)
     }
 
     pub(crate) fn next_token(&mut self) -> Token {
+        self.scratch.clear();
         loop {
             if self.pos >= self.src.len() {
                 return Token::Eof;
             }
             match self.mode {
                 TextMode::Data => {
-                    if let Some(tok) = self.next_data_token() {
+                    if self.src[self.pos] != b'<' {
+                        return Token::Text(self.scan_delimited_text::<false>(b'<').0);
+                    }
+                    if let Some(tok) = self.scan_tag_open() {
                         return tok;
                     }
                 }
@@ -294,26 +328,19 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    fn next_data_token(&mut self) -> Option<Token> {
-        if self.src[self.pos] == b'<' {
-            return self.scan_tag_open();
-        }
-        let (data, src_span, _) = self.scan_delimited_text(b'<', false, false);
-        Some(Token::Text(TextTok { data, src_span }))
-    }
-
+    #[inline]
     fn scan_tag_open(&mut self) -> Option<Token> {
         let start = self.pos;
         match self.src.get(start + 1).copied() {
-            Some(b'!') => {
-                self.pos += 2;
-                Some(self.scan_markup_decl_open())
+            Some(b) if b.is_ascii_alphabetic() => {
+                self.pos = start + 1;
+                Some(self.scan_tag::<false>())
             }
             Some(b'/') => {
-                self.pos += 2;
+                self.pos = start + 2;
                 match self.src.get(self.pos).copied() {
-                    None => Some(Token::Text(TextTok::owned(b"</".to_vec()))),
-                    Some(b) if b.is_ascii_alphabetic() => Some(self.scan_tag(true)),
+                    Some(b) if b.is_ascii_alphabetic() => Some(self.scan_tag::<true>()),
+                    None => Some(Token::Text(TokSpan::Src(start, 2))),
                     Some(b'>') => {
                         self.pos += 1;
                         None
@@ -321,179 +348,178 @@ impl<'a> Tokenizer<'a> {
                     Some(_) => Some(self.scan_bogus_comment()),
                 }
             }
+            Some(b'!') => {
+                self.pos = start + 2;
+                Some(self.scan_markup_decl_open())
+            }
             Some(b'?') => {
-                self.pos += 2;
+                self.pos = start + 2;
                 Some(self.scan_question_mark())
             }
-            Some(b) if b.is_ascii_alphabetic() => {
-                self.pos += 1;
-                Some(self.scan_tag(false))
-            }
             _ => {
-                self.pos += 1;
-                Some(Token::Text(TextTok::borrowed(start, 1)))
+                self.pos = start + 1;
+                Some(Token::Text(TokSpan::Src(start, 1)))
             }
         }
     }
 
-    fn scan_lower_name(&mut self, stop_eq: bool) -> (Vec<u8>, Option<(usize, usize)>) {
-        let start = self.pos;
-        let mut needs_buf = false;
-        if stop_eq && self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            needs_buf |= b.is_ascii_uppercase() || b == 0;
-            self.pos += 1;
+    #[inline(always)]
+    fn scan_lower_name<const STOP_EQ: bool>(&mut self) -> TokSpan {
+        let (bytes, start, mut p, mut flags) = (self.src, self.pos, self.pos, 0u8);
+        let stop_mask = if STOP_EQ { 3 } else { 1 };
+        if STOP_EQ && p < bytes.len() {
+            flags |= NAME_CLASS[bytes[p] as usize];
+            p += 1;
         }
-        while self.pos < self.src.len() {
-            let b = self.src[self.pos];
-            if is_tag_delimiter(b) || (stop_eq && b == b'=') {
+        while p < bytes.len() {
+            let c = NAME_CLASS[bytes[p] as usize];
+            if (c & stop_mask) != 0 {
                 break;
             }
-            needs_buf |= b.is_ascii_uppercase() || b == 0;
-            self.pos += 1;
+            flags |= c;
+            p += 1;
         }
-        let end = self.pos;
-        if !needs_buf {
-            return (self.src[start..end].to_vec(), Some((start, end - start)));
+        self.pos = p;
+        if STOP_EQ && (flags & 8) != 0 {
+            self.any_attr_colon = true;
         }
-        let mut v = Vec::with_capacity(end - start);
-        for &b in &self.src[start..end] {
+        if (flags & 4) == 0 {
+            return TokSpan::Src(start, p - start);
+        }
+        let lo = self.scratch.len();
+        self.scratch.reserve(p - start);
+        for &b in &bytes[start..p] {
             if b == 0 {
-                push_replacement(&mut v);
+                push_replacement(&mut self.scratch);
             } else {
-                v.push(b.to_ascii_lowercase());
+                self.scratch.push(b.to_ascii_lowercase());
             }
         }
-        (v, None)
+        TokSpan::Scratch(lo, self.scratch.len() - lo)
     }
 
-    fn scan_tag(&mut self, is_end: bool) -> Token {
-        let (name, name_src) = self.scan_lower_name(false);
-        let atom = TagAtom::from_lower(&name);
-        let (mut attrs, mut seen, mut self_closing) =
-            (Vec::<RawAttr>::new(), NameIndex::default(), false);
-        loop {
-            self.skip_ws();
-            if self.pos >= self.src.len() {
-                return Token::Eof;
-            }
-            match self.src[self.pos] {
-                b'>' => {
-                    self.pos += 1;
-                    break;
+    fn scan_tag<const IS_END: bool>(&mut self) -> Token {
+        let name = self.scan_lower_name::<false>();
+        let atom = TagAtom::from_lower(name.as_bytes(self.src, &self.scratch));
+        if !IS_END {
+            self.attrs.clear();
+        }
+        let mut self_closing = false;
+        if self.src.get(self.pos) == Some(&b'>') {
+            self.pos += 1;
+        } else {
+            let mut seen = None::<NameIndex>;
+            loop {
+                self.skip_ws();
+                if self.pos >= self.src.len() {
+                    return Token::Eof;
                 }
-                b'/' => {
-                    self.pos += 1;
-                    if self.src.get(self.pos) == Some(&b'>') {
+                match self.src[self.pos] {
+                    b'>' => {
                         self.pos += 1;
-                        self_closing = true;
                         break;
                     }
-                }
-                _ => {
-                    let Some(a) = self.scan_attribute() else {
-                        return Token::Eof;
-                    };
-                    if !is_end
-                        && seen
-                            .insert_if_absent(attrs.len() as u32, &a.name, |i| {
-                                &attrs[i as usize].name
-                            })
-                            .unwrap_or(false)
-                    {
-                        attrs.push(a);
+                    b'/' => {
+                        self.pos += 1;
+                        if self.src.get(self.pos) == Some(&b'>') {
+                            self.pos += 1;
+                            self_closing = true;
+                            break;
+                        }
+                    }
+                    _ => {
+                        let Some(a) = self.scan_attribute() else {
+                            return Token::Eof;
+                        };
+                        if !IS_END {
+                            let (src, scratch, attrs) = (self.src, &self.scratch, &self.attrs);
+                            let key = a.name.as_bytes(src, scratch);
+                            let unique = attrs.is_empty()
+                                || if attrs.len() < 16 && seen.is_none() {
+                                    !attrs.iter().any(|p| p.name.as_bytes(src, scratch) == key)
+                                } else {
+                                    seen.get_or_insert_with(|| {
+                                        NameIndex::with_initial_count(attrs.len())
+                                    })
+                                    .insert_if_absent(attrs.len() as u32, key, |i| {
+                                        attrs[i as usize].name.as_bytes(src, scratch)
+                                    })
+                                    .unwrap_or(false)
+                                };
+                            if unique {
+                                self.attrs.push(a);
+                            }
+                        }
                     }
                 }
             }
         }
-        if is_end {
+        if IS_END {
             Token::EndTag(atom, name)
         } else {
-            self.set_last_start_tag(&name);
             Token::StartTag(StartTag {
                 atom,
                 name,
-                name_src,
-                attrs,
                 self_closing,
             })
         }
     }
 
+    #[inline(always)]
     fn scan_attribute(&mut self) -> Option<RawAttr> {
-        let (name, name_src) = self.scan_lower_name(true);
-        self.skip_ws();
-        if self.pos >= self.src.len() {
-            return None;
-        }
-        let empty_attr = |name, name_src, pos| RawAttr {
-            name,
-            value: Vec::new(),
-            name_src,
-            value_src: Some((pos, 0)),
-        };
-        if self.src[self.pos] != b'=' {
-            return Some(empty_attr(name, name_src, self.pos));
+        let name = self.scan_lower_name::<true>();
+        let bytes = self.src;
+        let attr = |value| Some(RawAttr { name, value });
+        if *bytes.get(self.pos)? != b'=' {
+            self.skip_ws();
+            if *bytes.get(self.pos)? != b'=' {
+                return attr(TokSpan::Src(self.pos, 0));
+            }
         }
         self.pos += 1;
-        self.skip_ws();
-        let &b = self.src.get(self.pos)?;
+        let mut b = *bytes.get(self.pos)?;
+        if is_html_ws(b) {
+            self.skip_ws();
+            b = *bytes.get(self.pos)?;
+        }
         if b == b'"' || b == b'\'' {
             self.pos += 1;
-            let (val, value_src, closed) = self.scan_delimited_text(b, true, true);
-            if !closed {
-                return None;
-            }
-            let value = value_src.map_or(val, |(lo, len)| self.src[lo..lo + len].to_vec());
-            return Some(RawAttr {
-                name,
-                value,
-                name_src,
-                value_src,
-            });
+            let (value, closed) = self.scan_delimited_text::<true>(b);
+            return closed.then_some(RawAttr { name, value });
         }
         if b == b'>' {
-            return Some(empty_attr(name, name_src, self.pos));
+            return attr(TokSpan::Src(self.pos, 0));
         }
         let vstart = self.pos;
         let (mut scan, mut has_special) = (vstart, false);
-        while scan < self.src.len() && !is_html_ws(self.src[scan]) && self.src[scan] != b'>' {
-            has_special |= self.src[scan] == b'&' || self.src[scan] == 0;
+        while scan < bytes.len() && !is_html_ws(bytes[scan]) && bytes[scan] != b'>' {
+            has_special |= bytes[scan] == b'&' || bytes[scan] == 0;
             scan += 1;
         }
-        if scan >= self.src.len() {
-            self.pos = self.src.len();
+        if scan >= bytes.len() {
+            self.pos = bytes.len();
             return None;
         }
         if !has_special {
             self.pos = scan;
-            return Some(RawAttr {
-                name,
-                value: self.src[vstart..scan].to_vec(),
-                name_src,
-                value_src: Some((vstart, scan - vstart)),
-            });
+            return attr(TokSpan::Src(vstart, scan - vstart));
         }
-        let mut val = Vec::with_capacity(scan - vstart);
+        let lo = self.scratch.len();
+        self.scratch.reserve(scan - vstart);
         while self.pos < scan {
             match self.src[self.pos] {
-                b'&' => self.consume_ref_into(&mut val, true),
+                b'&' => consume_ref(self.src, &mut self.pos, &mut self.scratch, true),
                 0 => {
-                    push_replacement(&mut val);
+                    push_replacement(&mut self.scratch);
                     self.pos += 1;
                 }
                 c => {
-                    val.push(c);
+                    self.scratch.push(c);
                     self.pos += 1;
                 }
             }
         }
-        Some(RawAttr {
-            name,
-            value: val,
-            name_src,
-            value_src: None,
-        })
+        attr(TokSpan::Scratch(lo, self.scratch.len() - lo))
     }
 
     fn scan_markup_decl_open(&mut self) -> Token {
@@ -522,7 +548,7 @@ impl<'a> Tokenizer<'a> {
         } {
             let p = self.pos;
             self.pos += skip;
-            return Token::Comment(TextTok::borrowed(p, 0));
+            return Token::Comment(TokSpan::Src(p, 0));
         }
         let (start, mut cur) = (self.pos, self.pos);
         while let Some(off) = memchr::memchr(b'-', &self.src[cur..]) {
@@ -590,9 +616,13 @@ impl<'a> Tokenizer<'a> {
             cur += off;
             if self.src.get(cur + 1) == Some(&b'>') {
                 self.pos = cur + 2;
+                let t_lo = self.scratch.len();
+                normalize_into(&mut self.scratch, &self.src[start..t_end], true);
+                let d_lo = self.scratch.len();
+                normalize_into(&mut self.scratch, &self.src[d_start..cur], true);
                 return Token::Pi(
-                    normalize_text_bytes(target, true),
-                    normalize_text_bytes(&self.src[d_start..cur], true),
+                    TokSpan::Scratch(t_lo, d_lo - t_lo),
+                    TokSpan::Scratch(d_lo, self.scratch.len() - d_lo),
                 );
             }
             cur += 1;
@@ -625,7 +655,7 @@ impl<'a> Tokenizer<'a> {
             public_id: None,
             system_id: None,
             force_quirks: false,
-            raw_inner: TextTok::borrowed(raw_start, 0),
+            raw_inner: TokSpan::Src(raw_start, 0),
         };
         let finish_dt = |s: &mut Self, mut dt: DoctypeToken, end: usize| {
             dt.raw_inner = s.text_tok_from_slice(raw_start, end, true);
@@ -637,20 +667,20 @@ impl<'a> Tokenizer<'a> {
             dt.force_quirks = true;
             return finish_dt(self, dt, self.pos);
         }
-        let mut name = Vec::new();
+        let n_lo = self.scratch.len();
         while self.pos < self.src.len()
             && !is_html_ws(self.src[self.pos])
             && self.src[self.pos] != b'>'
         {
             let b = self.src[self.pos];
             if b == 0 {
-                push_replacement(&mut name);
+                push_replacement(&mut self.scratch);
             } else {
-                name.push(b.to_ascii_lowercase());
+                self.scratch.push(b.to_ascii_lowercase());
             }
             self.pos += 1;
         }
-        dt.name = Some(name);
+        dt.name = Some(TokSpan::Scratch(n_lo, self.scratch.len() - n_lo));
         self.skip_ws();
         if self.pos >= self.src.len() || self.src[self.pos] == b'>' {
             dt.force_quirks = self.pos >= self.src.len();
@@ -691,27 +721,27 @@ impl<'a> Tokenizer<'a> {
         finish_dt(self, dt, end)
     }
 
-    fn scan_doctype_quoted(&mut self) -> Option<Vec<u8>> {
+    fn scan_doctype_quoted(&mut self) -> Option<TokSpan> {
         let &q = self.src.get(self.pos)?;
         if q != b'"' && q != b'\'' {
             return None;
         }
         self.pos += 1;
-        let mut out = Vec::new();
+        let lo = self.scratch.len();
         while self.pos < self.src.len() {
             match self.src[self.pos] {
                 b if b == q => {
                     self.pos += 1;
-                    return Some(out);
+                    return Some(TokSpan::Scratch(lo, self.scratch.len() - lo));
                 }
                 b'>' => return None,
                 0 => {
-                    push_replacement(&mut out);
+                    push_replacement(&mut self.scratch);
                     self.pos += 1;
                 }
-                b'\r' => self.consume_cr_into(&mut out),
+                b'\r' => consume_cr(self.src, &mut self.pos, &mut self.scratch),
                 b => {
-                    out.push(b);
+                    self.scratch.push(b);
                     self.pos += 1;
                 }
             }
@@ -724,11 +754,11 @@ impl<'a> Tokenizer<'a> {
         if self.src[self.pos] == b'<' && self.is_matching_end_tag_at(self.pos) {
             self.mode = TextMode::Data;
             self.pos += 2;
-            return self.scan_tag(true);
+            return self.scan_tag::<true>();
         }
-        let start = self.pos;
-        let (mut out, mut used_buf, mut script_esc, mut script_dbl, mut clean_start) =
-            (Vec::new(), false, false, false, start);
+        let (start, lo) = (self.pos, self.scratch.len());
+        let (mut used_buf, mut script_esc, mut script_dbl, mut clean_start) =
+            (false, false, false, start);
 
         while self.pos < self.src.len() {
             let next_off = if decode_entities {
@@ -739,11 +769,14 @@ impl<'a> Tokenizer<'a> {
                 memchr::memchr2(b'<', b'\r', &self.src[self.pos..])
             };
             let scan_end = next_off.map_or(self.src.len(), |o| self.pos + o);
-            if let Some(nul_off) = memchr::memchr(0, &self.src[self.pos..scan_end]) {
+            if self.src_has_nul
+                && let Some(nul_off) = memchr::memchr(0, &self.src[self.pos..scan_end])
+            {
                 let nul_pos = self.pos + nul_off;
                 used_buf = true;
-                out.extend_from_slice(&self.src[clean_start..nul_pos]);
-                push_replacement(&mut out);
+                self.scratch
+                    .extend_from_slice(&self.src[clean_start..nul_pos]);
+                push_replacement(&mut self.scratch);
                 self.pos = nul_pos + 1;
                 clean_start = self.pos;
                 continue;
@@ -755,14 +788,16 @@ impl<'a> Tokenizer<'a> {
             match self.src[self.pos] {
                 b'\r' => {
                     used_buf = true;
-                    out.extend_from_slice(&self.src[clean_start..self.pos]);
-                    self.consume_cr_into(&mut out);
+                    self.scratch
+                        .extend_from_slice(&self.src[clean_start..self.pos]);
+                    consume_cr(self.src, &mut self.pos, &mut self.scratch);
                     clean_start = self.pos;
                 }
                 b'&' if decode_entities => {
                     used_buf = true;
-                    out.extend_from_slice(&self.src[clean_start..self.pos]);
-                    self.consume_ref_into(&mut out, false);
+                    self.scratch
+                        .extend_from_slice(&self.src[clean_start..self.pos]);
+                    consume_ref(self.src, &mut self.pos, &mut self.scratch, false);
                     clean_start = self.pos;
                 }
                 b'-' if is_script && (script_esc || script_dbl) => {
@@ -804,10 +839,11 @@ impl<'a> Tokenizer<'a> {
             }
         }
         if !used_buf {
-            Token::Text(TextTok::borrowed(start, self.pos - start))
+            Token::Text(TokSpan::Src(start, self.pos - start))
         } else {
-            out.extend_from_slice(&self.src[clean_start..self.pos]);
-            Token::Text(TextTok::owned(out))
+            self.scratch
+                .extend_from_slice(&self.src[clean_start..self.pos]);
+            Token::Text(TokSpan::Scratch(lo, self.scratch.len() - lo))
         }
     }
 

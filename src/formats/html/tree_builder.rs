@@ -12,7 +12,7 @@ use super::atoms::{
     adjust_svg_tag_name, is_mathml_text_integration_point, is_special_foreign, meta,
 };
 use super::tokenizer::{
-    DoctypeToken, RawAttr, StartTag, TextMode, TextTok, Token, Tokenizer, is_html_ws,
+    DoctypeToken, RawAttr, StartTag, TextMode, TokSpan, Token, Tokenizer, is_html_ws,
 };
 use super::{HtmlError, HtmlParseOptions, QuirksMode, SpecMode};
 
@@ -76,11 +76,11 @@ const fn is_table_ignorable_end(a: TagAtom) -> bool {
 }
 
 #[inline(always)]
-fn is_hidden_input(t: &StartTag) -> bool {
+fn is_hidden_input(t: StartTag, tok: &Tokenizer<'_>) -> bool {
     t.atom == TagAtom::Input
-        && t.attrs
-            .iter()
-            .any(|a| a.name == b"type" && a.value.eq_ignore_ascii_case(b"hidden"))
+        && tok.attrs.iter().any(|a| {
+            tok.bytes(a.name) == b"type" && tok.bytes(a.value).eq_ignore_ascii_case(b"hidden")
+        })
 }
 
 #[inline(always)]
@@ -263,11 +263,17 @@ impl<'a> TreeBuilder<'a> {
 
     fn run(&mut self) -> Result<(), HtmlError> {
         loop {
-            self.tok.allow_cdata = self.adjusted_current_ns_atom().0 != Namespace::Html;
+            let fast = self.mode == Mode::InBody
+                && self.stack.last().is_some_and(|e| e.ns == Namespace::Html);
+            self.tok.allow_cdata = !fast && self.adjusted_current_ns_atom().0 != Namespace::Html;
             let token = self.tok.next_token();
-            let is_eof = matches!(token, Token::Eof);
-            self.process_token(token)?;
-            if is_eof {
+            if fast {
+                self.mode_in_body(token)?;
+            } else {
+                self.process_token(token)?;
+            }
+            if matches!(token, Token::Eof) {
+                self.arena.any_attr_colon |= self.tok.any_attr_colon;
                 return Ok(());
             }
         }
@@ -279,8 +285,8 @@ impl<'a> TreeBuilder<'a> {
     }
 
     #[inline]
-    fn is_ws_text(&self, t: &TextTok) -> bool {
-        t.as_bytes(self.src).iter().all(|&b| is_html_ws(b))
+    fn is_ws_text(&self, t: TokSpan) -> bool {
+        self.tok.bytes(t).iter().all(|&b| is_html_ws(b))
     }
 
     #[inline]
@@ -381,6 +387,7 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
+    #[inline(always)]
     fn push_stack(
         &mut self,
         node: u32,
@@ -616,6 +623,7 @@ impl<'a> TreeBuilder<'a> {
     // Node Insertion & Foster Parenting
     // -------------------------------------------------------------------------
 
+    #[inline(always)]
     fn appropriate_insertion_place(&self, override_target: Option<u32>) -> (u32, u32) {
         let target = override_target.unwrap_or_else(|| self.stack.last().map_or(0, |e| e.node));
         if self.foster_parenting
@@ -653,76 +661,74 @@ impl<'a> TreeBuilder<'a> {
         (target, NONE)
     }
 
-    fn intern_span(
-        &mut self,
-        bytes: &[u8],
-        src_span: Option<(usize, usize)>,
-    ) -> Result<StrSpan, HtmlError> {
-        match src_span {
-            Some((lo, len)) if lo.checked_add(len).is_some_and(|e| e <= u32::MAX as usize) => {
+    #[inline(always)]
+    fn intern_tok_span(&mut self, span: TokSpan) -> Result<StrSpan, HtmlError> {
+        match span {
+            TokSpan::Src(lo, len)
+                if len < (1 << 29)
+                    && lo.checked_add(len).is_some_and(|e| e <= u32::MAX as usize) =>
+            {
                 Ok(StrSpan::src(lo, len))
             }
-            _ => self.arena.push_utf8(bytes),
+            _ => self.arena.push_utf8(self.tok.bytes(span)),
         }
     }
 
-    fn intern_raw_attr(&mut self, ra: &RawAttr, ns: Namespace) -> Result<StagingAttr, HtmlError> {
+    #[inline(always)]
+    fn intern_raw_attr(&mut self, ra: RawAttr, ns: Namespace) -> Result<StagingAttr, HtmlError> {
         let (name, attr_ns) = if ns == Namespace::Html {
-            (self.intern_span(&ra.name, ra.name_src)?, AttrNs::None)
-        } else if let Some((adj, ans)) = adjust_foreign_attr(&ra.name) {
+            (self.intern_tok_span(ra.name)?, AttrNs::None)
+        } else if let Some((adj, ans)) = adjust_foreign_attr(self.tok.bytes(ra.name)) {
+            self.arena.any_attr_colon = true;
             (self.arena.push_utf8(adj.as_bytes())?, ans)
         } else {
+            let rn = self.tok.bytes(ra.name);
             let adj = if ns == Namespace::Svg {
-                adjust_svg_attr_name(&ra.name)
+                adjust_svg_attr_name(rn)
             } else {
-                adjust_mathml_attr_name(&ra.name)
+                adjust_mathml_attr_name(rn)
             };
             let span = match adj {
                 Some(s) => self.arena.push_utf8(s.as_bytes())?,
-                None => self.intern_span(&ra.name, ra.name_src)?,
+                None => self.intern_tok_span(ra.name)?,
             };
             (span, AttrNs::None)
         };
-        let value = self.intern_span(&ra.value, ra.value_src)?;
         Ok(StagingAttr {
-            name,
-            value,
-            ns: attr_ns,
+            name: name.with_ns(attr_ns),
+            value: self.intern_tok_span(ra.value)?,
         })
     }
 
-    fn intern_attrs(
-        &mut self,
-        raw_attrs: &[RawAttr],
-        ns: Namespace,
-    ) -> Result<(u32, u16), HtmlError> {
-        if raw_attrs.is_empty() {
+    fn intern_tok_attrs(&mut self, ns: Namespace) -> Result<(u32, u16), HtmlError> {
+        let count = self.tok.attrs.len().min(u16::MAX as usize);
+        if count == 0 {
             return Ok((0, 0));
         }
-        let count = raw_attrs.len().min(u16::MAX as usize);
         let lo = self.arena.attrs.len();
         if lo.checked_add(count).is_none_or(|e| e > u32::MAX as usize) {
             return Err(HtmlError::NodeLimitExceeded);
         }
-        if self.arena.attrs.try_reserve(count).is_err() {
+        if self.arena.attrs.capacity() - lo < count && self.arena.attrs.try_reserve(count).is_err()
+        {
             return Err(HtmlError::OutOfMemory);
         }
-        for ra in &raw_attrs[..count] {
-            let attr = self.intern_raw_attr(ra, ns)?;
+        for i in 0..count {
+            let attr = self.intern_raw_attr(self.tok.attrs[i], ns)?;
             self.arena.attrs.push(attr);
         }
         Ok((lo as u32, count as u16))
     }
 
-    fn insert_tag(&mut self, t: &StartTag, ns: Namespace, push: bool) -> Result<u32, HtmlError> {
+    fn insert_tag(&mut self, t: StartTag, ns: Namespace, push: bool) -> Result<u32, HtmlError> {
         let name_span = if ns == Namespace::Svg
-            && let Some(adj) = adjust_svg_tag_name(&t.name)
+            && let Some(adj) = adjust_svg_tag_name(self.tok.bytes(t.name))
         {
             self.arena.push_utf8(adj.as_bytes())?
         } else {
-            self.intern_span(&t.name, t.name_src)?
+            self.intern_tok_span(t.name)?
         };
-        let (attr_lo, attr_len) = self.intern_attrs(&t.attrs, ns)?;
+        let (attr_lo, attr_len) = self.intern_tok_attrs(ns)?;
         let nid = self.attach_node(
             StagingKind::Element {
                 atom: t.atom,
@@ -754,12 +760,13 @@ impl<'a> TreeBuilder<'a> {
     }
 
     #[inline]
-    fn insert_html(&mut self, t: &StartTag, push: bool) -> Result<u32, HtmlError> {
+    fn insert_html(&mut self, t: StartTag, push: bool) -> Result<u32, HtmlError> {
         self.insert_tag(t, Namespace::Html, push)
     }
 
-    fn insert_raw(&mut self, t: &StartTag, tm: TextMode) -> Result<(), HtmlError> {
+    fn insert_raw(&mut self, t: StartTag, tm: TextMode) -> Result<(), HtmlError> {
         let nid = self.insert_html(t, true)?;
+        self.tok.set_last_start_tag(t.atom.as_bytes());
         self.tok.mode = tm;
         self.orig_mode = self.mode;
         self.text_mode_folded = (!self.last_pushed).then_some(nid);
@@ -767,6 +774,7 @@ impl<'a> TreeBuilder<'a> {
         Ok(())
     }
 
+    #[inline(always)]
     fn attach_node(
         &mut self,
         kind: StagingKind,
@@ -799,38 +807,43 @@ impl<'a> TreeBuilder<'a> {
 
     fn insert_comment(
         &mut self,
-        c: &TextTok,
+        c: TokSpan,
         parent_override: Option<u32>,
     ) -> Result<(), HtmlError> {
-        let span = self.intern_span(&c.data, c.src_span)?;
+        let span = self.intern_tok_span(c)?;
         self.attach_node(StagingKind::Comment(span), parent_override)
             .map(|_| ())
     }
 
     fn insert_pi(
         &mut self,
-        target: &[u8],
-        data: &[u8],
+        target: TokSpan,
+        data: TokSpan,
         parent_override: Option<u32>,
     ) -> Result<(), HtmlError> {
-        let (t, d) = (self.arena.push_utf8(target)?, self.arena.push_utf8(data)?);
+        let (t, d) = (
+            self.arena.push_utf8(self.tok.bytes(target))?,
+            self.arena.push_utf8(self.tok.bytes(data))?,
+        );
         self.attach_node(StagingKind::Pi(t, d), parent_override)
             .map(|_| ())
     }
 
-    fn strip_lf<'b>(&mut self, t: &'b TextTok) -> (&'b [u8], Option<(usize, usize)>)
-    where
-        'a: 'b,
-    {
-        let (bytes, span) = (t.as_bytes(self.src), t.src_span);
-        if core::mem::replace(&mut self.skip_leading_lf, false) && bytes.starts_with(b"\n") {
-            (&bytes[1..], span.map(|(lo, len)| (lo + 1, len - 1)))
+    #[inline]
+    fn strip_lf(&mut self, t: TokSpan) -> TokSpan {
+        if core::mem::replace(&mut self.skip_leading_lf, false)
+            && self.tok.bytes(t).starts_with(b"\n")
+        {
+            match t {
+                TokSpan::Src(lo, len) => TokSpan::Src(lo + 1, len - 1),
+                TokSpan::Scratch(lo, len) => TokSpan::Scratch(lo + 1, len - 1),
+            }
         } else {
-            (bytes, span)
+            t
         }
     }
 
-    fn insert_fmt(&mut self, t: &StartTag, atom: TagAtom) -> Result<(), HtmlError> {
+    fn insert_fmt(&mut self, t: StartTag, atom: TagAtom) -> Result<(), HtmlError> {
         let nid = self.insert_html(t, true)?;
         if self.last_pushed {
             self.push_afe(nid, atom);
@@ -838,43 +851,50 @@ impl<'a> TreeBuilder<'a> {
         Ok(())
     }
 
-    fn insert_text(
-        &mut self,
-        text: &[u8],
-        src_span: Option<(usize, usize)>,
-    ) -> Result<(), HtmlError> {
-        if text.is_empty() {
-            return Ok(());
+    #[inline(always)]
+    fn insert_text_span(&mut self, span: TokSpan) -> Result<(), HtmlError> {
+        let bytes = span.as_bytes(self.src, &self.tok.scratch);
+        if !bytes.is_empty()
+            && let (p, b) = self.appropriate_insertion_place(None)
+            && (p != 0 || self.fragment_root.is_some())
+        {
+            self.arena.append_text(p, b, bytes, span.src_span())?;
         }
-        let (parent, before) = self.appropriate_insertion_place(None);
-        if parent == 0 && self.fragment_root.is_none() {
-            return Ok(());
-        }
-        self.arena.append_text(parent, before, text, src_span)
+        Ok(())
     }
 
-    fn insert_text_strip_nul(
+    fn insert_filtered_text(
         &mut self,
-        text: &[u8],
-        src_span: Option<(usize, usize)>,
+        span: TokSpan,
+        keep: fn(u8) -> bool,
     ) -> Result<(), HtmlError> {
-        if memchr::memchr(0, text).is_none() {
-            return self.insert_text(text, src_span);
-        }
-        let clean: Vec<u8> = text.iter().copied().filter(|&b| b != 0).collect();
-        self.insert_text(&clean, None)
-    }
-
-    fn insert_ws_only(&mut self, t: TextTok) -> Result<(), HtmlError> {
-        let ws: Vec<u8> = t
-            .as_bytes(self.src)
+        let buf: Vec<u8> = self
+            .tok
+            .bytes(span)
             .iter()
             .copied()
-            .filter(|&b| is_html_ws(b))
+            .filter(|&b| keep(b))
             .collect();
-        self.insert_text(&ws, None)
+        if !buf.is_empty()
+            && let (p, b) = self.appropriate_insertion_place(None)
+            && (p != 0 || self.fragment_root.is_some())
+        {
+            self.arena.append_text(p, b, &buf, None)?;
+        }
+        Ok(())
     }
 
+    fn insert_text_strip_nul(&mut self, span: TokSpan) -> Result<(), HtmlError> {
+        let bytes = span.as_bytes(self.src, &self.tok.scratch);
+        if (!self.tok.src_has_nul && span.src_span().is_some())
+            || memchr::memchr(0, bytes).is_none()
+        {
+            return self.insert_text_span(span);
+        }
+        self.insert_filtered_text(span, |b| b != 0)
+    }
+
+    #[inline(always)]
     fn handle_trivia(
         &mut self,
         token: Token,
@@ -882,11 +902,11 @@ impl<'a> TreeBuilder<'a> {
     ) -> Result<Option<Token>, HtmlError> {
         match token {
             Token::Comment(c) => {
-                self.insert_comment(&c, parent_override)?;
+                self.insert_comment(c, parent_override)?;
                 Ok(None)
             }
             Token::Pi(target, data) => {
-                self.insert_pi(&target, &data, parent_override)?;
+                self.insert_pi(target, data, parent_override)?;
                 Ok(None)
             }
             Token::Doctype(_) => Ok(None),
@@ -1002,10 +1022,17 @@ impl<'a> TreeBuilder<'a> {
             || matches!(e, AfeEntry::Elem(node, ..) if self.stack.iter().rev().any(|s| s.node == node))
     }
 
+    #[inline(always)]
     fn reconstruct_afe(&mut self) -> Result<(), HtmlError> {
-        let Some(&last) = self.afe.last() else {
+        if self.afe.is_empty() {
             return Ok(());
-        };
+        }
+        self.reconstruct_afe_slow()
+    }
+
+    #[cold]
+    fn reconstruct_afe_slow(&mut self) -> Result<(), HtmlError> {
+        let last = *self.afe.last().expect("non-empty afe");
         if self.is_afe_stop(last) {
             return Ok(());
         }
@@ -1061,7 +1088,7 @@ impl<'a> TreeBuilder<'a> {
                     _ => None,
                 });
             let Some(Some((mut fmt_afe_pos, fmt_node, fmt_hash))) = found else {
-                self.any_other_end_tag(subject, subject.as_bytes());
+                self.any_other_end_tag(subject, TokSpan::Src(0, 0));
                 return Ok(());
             };
             let Some(fmt_stack_pos) = self.stack.iter().rposition(|e| e.node == fmt_node) else {
@@ -1184,35 +1211,43 @@ impl<'a> TreeBuilder<'a> {
         };
         match token {
             Token::Text(t) => {
-                let bytes = t.as_bytes(self.src);
-                self.frameset_ok &= bytes.iter().all(|&b| b == 0 || is_html_ws(b));
-                if memchr::memchr(0, bytes).is_some() {
+                let bytes = self.tok.bytes(t);
+                if self.frameset_ok {
+                    self.frameset_ok &= bytes.iter().all(|&b| b == 0 || is_html_ws(b));
+                }
+                if (self.tok.src_has_nul || t.src_span().is_none())
+                    && memchr::memchr(0, bytes).is_some()
+                {
                     self.frameset_ok = false;
-                    let rep = super::tokenizer::normalize_text_bytes(bytes, true);
-                    self.insert_text(&rep, None)?;
+                    let mut rep = Vec::with_capacity(bytes.len());
+                    super::tokenizer::normalize_into(&mut rep, bytes, true);
+                    let (p, b) = self.appropriate_insertion_place(None);
+                    self.arena.append_text(p, b, &rep, None)?;
                 } else {
-                    self.insert_text(bytes, t.src_span)?;
+                    self.insert_text_span(t)?;
                 }
             }
             Token::StartTag(t) => {
-                let font_break = t.atom == TagAtom::Font
-                    && t.attrs
-                        .iter()
-                        .any(|a| matches!(a.name.as_slice(), b"color" | b"face" | b"size"));
+                let font_break =
+                    t.atom == TagAtom::Font
+                        && self.tok.attrs.iter().any(|a| {
+                            matches!(self.tok.bytes(a.name), b"color" | b"face" | b"size")
+                        });
                 if (t.atom.flags() & meta::FOREIGN_BREAKOUT) != 0 || font_break {
                     self.pop_to_html_or_integration();
                     return self.process_in_mode(self.mode, Token::StartTag(t));
                 }
                 let ns = self.adjusted_current_ns_atom().0;
-                self.insert_tag(&t, ns, !t.self_closing)?;
+                self.insert_tag(t, ns, !t.self_closing)?;
             }
             Token::EndTag(atom, name) => {
                 if matches!(atom, TagAtom::Br | TagAtom::P) {
                     self.pop_to_html_or_integration();
                     return self.process_in_mode(self.mode, Token::EndTag(atom, name));
                 }
+                let nb = self.tok.bytes(name);
                 for i in (0..self.stack.len()).rev() {
-                    if self.elem_matches(self.stack[i], atom, &name, true) {
+                    if self.elem_matches(self.stack[i], atom, nb, true) {
                         self.stack.truncate(i);
                         return Ok(());
                     }
@@ -1260,12 +1295,12 @@ impl<'a> TreeBuilder<'a> {
 
     fn mode_initial(&mut self, token: Token) -> Result<(), HtmlError> {
         match token {
-            Token::Text(t) if self.is_ws_text(&t) => Ok(()),
-            Token::Comment(c) => self.insert_comment(&c, Some(0)),
-            Token::Pi(target, data) => self.insert_pi(&target, &data, Some(0)),
+            Token::Text(t) if self.is_ws_text(t) => Ok(()),
+            Token::Comment(c) => self.insert_comment(c, Some(0)),
+            Token::Pi(target, data) => self.insert_pi(target, data, Some(0)),
             Token::Doctype(dt) => {
-                self.quirks_mode = classify_doctype_quirks(&dt);
-                let text = self.intern_span(&dt.raw_inner.data, dt.raw_inner.src_span)?;
+                self.quirks_mode = classify_doctype_quirks(&dt, &self.tok);
+                let text = self.intern_tok_span(dt.raw_inner)?;
                 self.attach_node(StagingKind::Doctype(text), Some(0))?;
                 self.mode = Mode::BeforeHtml;
                 Ok(())
@@ -1278,10 +1313,10 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn split_ws_text(&mut self, t: TextTok, emit_ws: bool) -> Result<Option<Token>, HtmlError> {
-        let (ws, rest) = t.split_leading_ws(self.src);
+    fn split_ws_text(&mut self, t: TokSpan, emit_ws: bool) -> Result<Option<Token>, HtmlError> {
+        let (ws, rest) = t.split_leading_ws(self.src, &self.tok.scratch);
         if emit_ws && let Some(w) = ws {
-            self.insert_text(w.as_bytes(self.src), w.src_span)?;
+            self.insert_text_span(w)?;
         }
         Ok(rest.map(Token::Text))
     }
@@ -1302,10 +1337,10 @@ impl<'a> TreeBuilder<'a> {
                 None => return Ok(()),
             },
             Token::StartTag(t) if !before_html && t.atom == Html => {
-                return self.merge_into_html(&t.attrs);
+                return self.merge_into_html();
             }
             Token::StartTag(t) if t.atom == target => {
-                let nid = self.insert_html(&t, true)?;
+                let nid = self.insert_html(t, true)?;
                 if !before_html {
                     self.head_elem = nid;
                 }
@@ -1342,26 +1377,26 @@ impl<'a> TreeBuilder<'a> {
                 Ok(())
             }
             Token::StartTag(t) => match t.atom {
-                Html => self.merge_into_html(&t.attrs),
-                Base | Basefont | Bgsound | Link | Meta => self.insert_html(&t, false).map(|_| ()),
+                Html => self.merge_into_html(),
+                Base | Basefont | Bgsound | Link | Meta => self.insert_html(t, false).map(|_| ()),
                 Title | Noframes | Style | Script => {
                     let tm = match t.atom {
                         Title => TextMode::Rcdata,
                         Script => TextMode::ScriptData,
                         _ => TextMode::Rawtext,
                     };
-                    self.insert_raw(&t, tm)
+                    self.insert_raw(t, tm)
                 }
-                Noscript if self.opts.scripting => self.insert_raw(&t, TextMode::Rawtext),
+                Noscript if self.opts.scripting => self.insert_raw(t, TextMode::Rawtext),
                 Noscript => {
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     if self.last_pushed {
                         self.mode = Mode::InHeadNoscript;
                     }
                     Ok(())
                 }
                 Template => {
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     if self.last_pushed {
                         self.afe.push(AfeEntry::Marker);
                         self.frameset_ok = false;
@@ -1400,9 +1435,9 @@ impl<'a> TreeBuilder<'a> {
             return Ok(());
         };
         match token {
-            Token::StartTag(t) if t.atom == Html => self.merge_into_html(&t.attrs),
-            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_head(Token::Text(t)),
-            Token::StartTag(ref t)
+            Token::StartTag(t) if t.atom == Html => self.merge_into_html(),
+            Token::Text(t) if self.is_ws_text(t) => self.mode_in_head(Token::Text(t)),
+            Token::StartTag(t)
                 if matches!(t.atom, Basefont | Bgsound | Link | Meta | Noframes | Style) =>
             {
                 self.mode_in_head(token)
@@ -1433,15 +1468,15 @@ impl<'a> TreeBuilder<'a> {
                 None => return Ok(()),
             },
             Token::StartTag(t) => match t.atom {
-                Html => return self.merge_into_html(&t.attrs),
+                Html => return self.merge_into_html(),
                 Body => {
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     self.frameset_ok = false;
                     self.mode = Mode::InBody;
                     return Ok(());
                 }
                 Frameset => {
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     self.mode = Mode::InFrameset;
                     return Ok(());
                 }
@@ -1471,11 +1506,13 @@ impl<'a> TreeBuilder<'a> {
     fn mode_text(&mut self, token: Token) -> Result<(), HtmlError> {
         match token {
             Token::Text(t) => {
-                let (bytes, span) = self.strip_lf(&t);
+                let span = self.strip_lf(t);
                 if let Some(folded_parent) = self.text_mode_folded {
-                    self.arena.append_text(folded_parent, NONE, bytes, span)
+                    let bytes = span.as_bytes(self.src, &self.tok.scratch);
+                    self.arena
+                        .append_text(folded_parent, NONE, bytes, span.src_span())
                 } else {
-                    self.insert_text(bytes, span)
+                    self.insert_text_span(span)
                 }
             }
             Token::Eof | Token::EndTag(..) => {
@@ -1501,15 +1538,19 @@ impl<'a> TreeBuilder<'a> {
         };
         match token {
             Token::Text(t) => {
-                let (bytes, span) = self.strip_lf(&t);
-                if bytes.iter().all(|&b| b == 0) {
+                let span = self.strip_lf(t);
+                let bytes = self.tok.bytes(span);
+                if bytes.is_empty()
+                    || ((self.tok.src_has_nul || span.src_span().is_none())
+                        && bytes.iter().all(|&b| b == 0))
+                {
                     return Ok(());
                 }
-                if bytes.iter().any(|&b| b != 0 && !is_html_ws(b)) {
+                if self.frameset_ok && bytes.iter().any(|&b| b != 0 && !is_html_ws(b)) {
                     self.frameset_ok = false;
                 }
                 self.reconstruct_afe()?;
-                self.insert_text_strip_nul(bytes, span)
+                self.insert_text_strip_nul(span)
             }
             Token::Eof => {
                 if !self.template_modes.is_empty() {
@@ -1532,7 +1573,7 @@ impl<'a> TreeBuilder<'a> {
     fn in_body_start(&mut self, mut t: StartTag) -> Result<(), HtmlError> {
         use TagAtom::*;
         match t.atom {
-            Html => self.merge_into_html(&t.attrs),
+            Html => self.merge_into_html(),
             a if is_head_start_tag(a) => self.mode_in_head(Token::StartTag(t)),
             Body => {
                 if self.stack.len() > 1
@@ -1541,7 +1582,7 @@ impl<'a> TreeBuilder<'a> {
                     && !self.has_on_stack(Template)
                 {
                     self.frameset_ok = false;
-                    self.merge_into_elem(self.stack[1].node, &t.attrs)?;
+                    self.merge_into_elem(self.stack[1].node)?;
                 }
                 Ok(())
             }
@@ -1549,7 +1590,7 @@ impl<'a> TreeBuilder<'a> {
                 if self.frameset_ok && self.stack.len() > 1 && self.stack[1].atom == Body {
                     self.arena.remove_from_parent(self.stack[1].node);
                     self.stack.truncate(1);
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     self.mode = Mode::InFrameset;
                 }
                 Ok(())
@@ -1560,7 +1601,7 @@ impl<'a> TreeBuilder<'a> {
                     return Ok(());
                 }
                 self.close_p_in_button_scope();
-                let nid = self.insert_html(&t, true)?;
+                let nid = self.insert_html(t, true)?;
                 if !in_tmpl {
                     self.form_elem = nid;
                 }
@@ -1587,12 +1628,12 @@ impl<'a> TreeBuilder<'a> {
                     }
                 }
                 self.close_p_in_button_scope();
-                self.insert_html(&t, true).map(|_| ())
+                self.insert_html(t, true).map(|_| ())
             }
             Button => {
                 self.close_in_scope(Button, None);
                 self.reconstruct_afe()?;
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 self.frameset_ok = false;
                 Ok(())
             }
@@ -1618,7 +1659,7 @@ impl<'a> TreeBuilder<'a> {
                     self.remove_stack_node(a_node);
                 }
                 self.reconstruct_afe()?;
-                self.insert_fmt(&t, A)
+                self.insert_fmt(t, A)
             }
             a if a.is_formatting() => {
                 self.reconstruct_afe()?;
@@ -1626,11 +1667,11 @@ impl<'a> TreeBuilder<'a> {
                     self.run_adoption_agency(Nobr)?;
                     self.reconstruct_afe()?;
                 }
-                self.insert_fmt(&t, a)
+                self.insert_fmt(t, a)
             }
             Applet | Marquee | Object => {
                 self.reconstruct_afe()?;
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 if self.last_pushed {
                     self.afe.push(AfeEntry::Marker);
                 }
@@ -1641,7 +1682,7 @@ impl<'a> TreeBuilder<'a> {
                 if self.quirks_mode != QuirksMode::Quirks {
                     self.close_p_in_button_scope();
                 }
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 self.frameset_ok = false;
                 if self.last_pushed {
                     self.mode = Mode::InTable;
@@ -1650,18 +1691,20 @@ impl<'a> TreeBuilder<'a> {
             }
             Area | Br | Embed | Img | Keygen | Wbr | Input | Image => {
                 self.reconstruct_afe()?;
-                let hidden = is_hidden_input(&t);
+                let hidden = is_hidden_input(t, &self.tok);
                 if t.atom == Image {
-                    (t.atom, t.name, t.name_src) = (Img, b"img".to_vec(), None);
+                    let lo = self.tok.scratch.len();
+                    self.tok.scratch.extend_from_slice(b"img");
+                    (t.atom, t.name) = (Img, TokSpan::Scratch(lo, 3));
                 }
-                self.insert_html(&t, false)?;
+                self.insert_html(t, false)?;
                 self.frameset_ok &= hidden;
                 Ok(())
             }
-            Param | Source | Track => self.insert_html(&t, false).map(|_| ()),
+            Param | Source | Track => self.insert_html(t, false).map(|_| ()),
             Hr => {
                 self.close_p_in_button_scope();
-                self.insert_html(&t, false)?;
+                self.insert_html(t, false)?;
                 self.frameset_ok = false;
                 Ok(())
             }
@@ -1681,16 +1724,16 @@ impl<'a> TreeBuilder<'a> {
                 } else {
                     TextMode::Rawtext
                 };
-                self.insert_raw(&t, tm)
+                self.insert_raw(t, tm)
             }
-            Noscript if self.opts.scripting => self.insert_raw(&t, TextMode::Rawtext),
+            Noscript if self.opts.scripting => self.insert_raw(t, TextMode::Rawtext),
             Select => {
                 if self.opts.spec_mode == SpecMode::Living2026 && self.close_in_scope(Select, None)
                 {
                     return Ok(());
                 }
                 self.reconstruct_afe()?;
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 self.frameset_ok = false;
                 if self.opts.spec_mode == SpecMode::Html5LibLegacy && self.last_pushed {
                     self.mode = if matches!(
@@ -1725,13 +1768,13 @@ impl<'a> TreeBuilder<'a> {
                     }
                 }
                 self.reconstruct_afe()?;
-                self.insert_html(&t, true).map(|_| ())
+                self.insert_html(t, true).map(|_| ())
             }
             Rb | Rtc | Rp | Rt => {
                 if self.in_scope(Ruby) {
                     self.generate_implied_end_tags(matches!(t.atom, Rp | Rt).then_some(Rtc));
                 }
-                self.insert_html(&t, true).map(|_| ())
+                self.insert_html(t, true).map(|_| ())
             }
             Math | Svg => {
                 self.reconstruct_afe()?;
@@ -1740,7 +1783,7 @@ impl<'a> TreeBuilder<'a> {
                 } else {
                     Namespace::MathMl
                 };
-                self.insert_tag(&t, ns, !t.self_closing).map(|_| ())
+                self.insert_tag(t, ns, !t.self_closing).map(|_| ())
             }
             a if is_table_struct_tag(a) || matches!(a, Frame | Head) => Ok(()),
             a if (a.flags() & meta::P_CLOSER) != 0 => {
@@ -1753,7 +1796,7 @@ impl<'a> TreeBuilder<'a> {
                 {
                     self.stack.pop();
                 }
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 if matches!(a, Pre | Listing) {
                     self.skip_leading_lf = true;
                     self.frameset_ok = false;
@@ -1764,12 +1807,12 @@ impl<'a> TreeBuilder<'a> {
             }
             _ => {
                 self.reconstruct_afe()?;
-                self.insert_html(&t, true).map(|_| ())
+                self.insert_html(t, true).map(|_| ())
             }
         }
     }
 
-    fn in_body_end(&mut self, atom: TagAtom, name: Vec<u8>) -> Result<(), HtmlError> {
+    fn in_body_end(&mut self, atom: TagAtom, name: TokSpan) -> Result<(), HtmlError> {
         use TagAtom::*;
         match atom {
             Template => self.mode_in_head(Token::EndTag(atom, name)),
@@ -1850,16 +1893,17 @@ impl<'a> TreeBuilder<'a> {
                 Ok(())
             }
             _ => {
-                self.any_other_end_tag(atom, &name);
+                self.any_other_end_tag(atom, name);
                 Ok(())
             }
         }
     }
 
-    fn any_other_end_tag(&mut self, atom: TagAtom, name: &[u8]) {
+    fn any_other_end_tag(&mut self, atom: TagAtom, name: TokSpan) {
+        let nb = name.as_bytes(self.src, &self.tok.scratch);
         for i in (0..self.stack.len()).rev() {
             let e = self.stack[i];
-            if e.ns == Namespace::Html && self.elem_matches(e, atom, name, false) {
+            if e.ns == Namespace::Html && self.elem_matches(e, atom, nb, false) {
                 self.generate_implied_end_tags(Some(atom));
                 self.stack.truncate(i.min(self.stack.len()));
                 return;
@@ -1901,7 +1945,7 @@ impl<'a> TreeBuilder<'a> {
                         Colgroup => Mode::InColumnGroup,
                         _ => Mode::InTableBody,
                     };
-                    self.insert_html(&t, true)?;
+                    self.insert_html(t, true)?;
                     if self.last_pushed {
                         if t.atom == Caption {
                             self.afe.push(AfeEntry::Marker);
@@ -1923,7 +1967,7 @@ impl<'a> TreeBuilder<'a> {
                         return self.process_in_mode(next, Token::StartTag(t));
                     }
                     if t.atom == Col {
-                        self.insert_html(&t, false)?;
+                        self.insert_html(t, false)?;
                     }
                     Ok(())
                 }
@@ -1936,10 +1980,10 @@ impl<'a> TreeBuilder<'a> {
                     Ok(())
                 }
                 Style | Script | Template => self.mode_in_head(Token::StartTag(t)),
-                Input if is_hidden_input(&t) => self.insert_html(&t, false).map(|_| ()),
+                Input if is_hidden_input(t, &self.tok) => self.insert_html(t, false).map(|_| ()),
                 Form => {
                     if self.form_elem == NONE && !self.has_on_stack(Template) {
-                        self.form_elem = self.insert_html(&t, false)?;
+                        self.form_elem = self.insert_html(t, false)?;
                     }
                     Ok(())
                 }
@@ -1961,7 +2005,7 @@ impl<'a> TreeBuilder<'a> {
 
     fn mode_in_table_text(&mut self, token: Token) -> Result<(), HtmlError> {
         if let Token::Text(t) = token {
-            for &b in t.as_bytes(self.src) {
+            for &b in t.as_bytes(self.src, &self.tok.scratch) {
                 if b != 0 {
                     self.pending_table_has_non_ws |= !is_html_ws(b);
                     self.pending_table_text.push(b);
@@ -1973,9 +2017,17 @@ impl<'a> TreeBuilder<'a> {
         let non_ws = core::mem::replace(&mut self.pending_table_has_non_ws, false);
         if !pending.is_empty() {
             if non_ws {
-                self.foster_in_body(Token::Text(TextTok::owned(pending)))?;
+                self.foster_parenting = true;
+                self.frameset_ok = false;
+                let r = self.reconstruct_afe().and_then(|()| {
+                    let (p, b) = self.appropriate_insertion_place(None);
+                    self.arena.append_text(p, b, &pending, None)
+                });
+                self.foster_parenting = false;
+                r?;
             } else {
-                self.insert_text(&pending, None)?;
+                let (p, b) = self.appropriate_insertion_place(None);
+                self.arena.append_text(p, b, &pending, None)?;
             }
         }
         self.mode = self.orig_mode;
@@ -2015,8 +2067,8 @@ impl<'a> TreeBuilder<'a> {
                 None => return Ok(()),
             },
             Token::EndTag(Col, _) => return Ok(()),
-            Token::StartTag(t) if t.atom == Html => return self.merge_into_html(&t.attrs),
-            Token::StartTag(t) if t.atom == Col => return self.insert_html(&t, false).map(|_| ()),
+            Token::StartTag(t) if t.atom == Html => return self.merge_into_html(),
+            Token::StartTag(t) if t.atom == Col => return self.insert_html(t, false).map(|_| ()),
             Token::EndTag(Colgroup, _) => {
                 if self.pop_if(Colgroup) {
                     self.mode = Mode::InTable;
@@ -2071,7 +2123,7 @@ impl<'a> TreeBuilder<'a> {
         match token {
             Token::StartTag(t) if t.atom == Tr => {
                 self.clear_stack_until(|a| is_table_section(a) || matches!(a, Template | Html));
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 if self.last_pushed {
                     self.mode = Mode::InRow;
                 }
@@ -2110,7 +2162,7 @@ impl<'a> TreeBuilder<'a> {
         match token {
             Token::StartTag(t) if matches!(t.atom, Th | Td) => {
                 self.clear_stack_until(|a| matches!(a, Tr | Template | Html));
-                self.insert_html(&t, true)?;
+                self.insert_html(t, true)?;
                 if self.last_pushed {
                     self.mode = Mode::InCell;
                     self.afe.push(AfeEntry::Marker);
@@ -2190,17 +2242,17 @@ impl<'a> TreeBuilder<'a> {
             return Ok(());
         };
         match token {
-            Token::Text(t) => self.insert_text_strip_nul(t.as_bytes(self.src), t.src_span),
+            Token::Text(t) => self.insert_text_strip_nul(t),
             Token::StartTag(t) => match t.atom {
-                Html => self.merge_into_html(&t.attrs),
+                Html => self.merge_into_html(),
                 Option => {
                     self.pop_if(Option);
-                    self.insert_html(&t, true).map(|_| ())
+                    self.insert_html(t, true).map(|_| ())
                 }
                 Optgroup | Hr => {
                     self.pop_if(Option);
                     self.pop_if(Optgroup);
-                    self.insert_html(&t, t.atom == Optgroup).map(|_| ())
+                    self.insert_html(t, t.atom == Optgroup).map(|_| ())
                 }
                 Select | Input | Keygen | Textarea => {
                     let reprocess = t.atom != Select;
@@ -2300,9 +2352,9 @@ impl<'a> TreeBuilder<'a> {
             return Ok(());
         };
         match token {
-            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_body(Token::Text(t)),
+            Token::Text(t) if self.is_ws_text(t) => self.mode_in_body(Token::Text(t)),
             Token::Eof => Ok(()),
-            Token::StartTag(t) if t.atom == Html => self.merge_into_html(&t.attrs),
+            Token::StartTag(t) if t.atom == Html => self.merge_into_html(),
             Token::EndTag(Html, _) => {
                 if self.fragment_root.is_none() {
                     self.mode = Mode::AfterAfterBody;
@@ -2322,12 +2374,12 @@ impl<'a> TreeBuilder<'a> {
             return Ok(());
         };
         match token {
-            Token::Text(t) => self.insert_ws_only(t),
+            Token::Text(t) => self.insert_filtered_text(t, is_html_ws),
             Token::StartTag(t) => match t.atom {
-                Html => self.merge_into_html(&t.attrs),
+                Html => self.merge_into_html(),
                 Noframes => self.mode_in_head(Token::StartTag(t)),
-                Frameset if !after => self.insert_html(&t, true).map(|_| ()),
-                Frame if !after => self.insert_html(&t, false).map(|_| ()),
+                Frameset if !after => self.insert_html(t, true).map(|_| ()),
+                Frame if !after => self.insert_html(t, false).map(|_| ()),
                 _ => Ok(()),
             },
             Token::EndTag(Frameset, _) if !after => {
@@ -2354,11 +2406,11 @@ impl<'a> TreeBuilder<'a> {
         };
         match token {
             Token::Eof => Ok(()),
-            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(&t.attrs),
+            Token::StartTag(t) if t.atom == TagAtom::Html => self.merge_into_html(),
             Token::StartTag(t) if is_frameset && t.atom == TagAtom::Noframes => {
                 self.mode_in_head(Token::StartTag(t))
             }
-            Token::Text(t) if self.is_ws_text(&t) => self.mode_in_body(Token::Text(t)),
+            Token::Text(t) if self.is_ws_text(t) => self.mode_in_body(Token::Text(t)),
             other if !is_frameset => {
                 self.mode = Mode::InBody;
                 self.mode_in_body(other)
@@ -2367,29 +2419,32 @@ impl<'a> TreeBuilder<'a> {
         }
     }
 
-    fn merge_into_elem(&mut self, elem_id: u32, attrs: &[RawAttr]) -> Result<(), HtmlError> {
-        let mut extra = Vec::with_capacity(attrs.len());
-        for ra in attrs {
-            extra.push(self.intern_raw_attr(ra, Namespace::Html)?);
+    fn merge_into_elem(&mut self, elem_id: u32) -> Result<(), HtmlError> {
+        let mut extra = Vec::with_capacity(self.tok.attrs.len());
+        for i in 0..self.tok.attrs.len() {
+            extra.push(self.intern_raw_attr(self.tok.attrs[i], Namespace::Html)?);
         }
         self.arena.merge_attrs_onto(elem_id, &extra, self.src)
     }
 
-    fn merge_into_html(&mut self, attrs: &[RawAttr]) -> Result<(), HtmlError> {
+    fn merge_into_html(&mut self) -> Result<(), HtmlError> {
         if !self.has_on_stack(TagAtom::Template)
             && let Some(first) = self.stack.first()
         {
-            return self.merge_into_elem(first.node, attrs);
+            return self.merge_into_elem(first.node);
         }
         Ok(())
     }
 }
 
-fn classify_doctype_quirks(dt: &DoctypeToken) -> QuirksMode {
-    if dt.force_quirks || dt.name.as_deref() != Some(b"html".as_slice()) {
+fn classify_doctype_quirks(dt: &DoctypeToken, tok: &Tokenizer<'_>) -> QuirksMode {
+    if dt.force_quirks || dt.name.map(|s| tok.bytes(s)) != Some(b"html".as_slice()) {
         return QuirksMode::Quirks;
     }
-    let (pub_id, sys_id) = (dt.public_id.as_deref(), dt.system_id.as_deref());
+    let (pub_id, sys_id) = (
+        dt.public_id.map(|s| tok.bytes(s)),
+        dt.system_id.map(|s| tok.bytes(s)),
+    );
     if pub_id.is_none() && sys_id.is_none() {
         return QuirksMode::NoQuirks;
     }

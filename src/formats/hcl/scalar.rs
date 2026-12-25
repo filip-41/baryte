@@ -46,7 +46,7 @@ fns!(
     #[must_use] pub fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
     #[inline] pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> = if src.get(i) == Some(&b'\n') { Some(i + 1) } else if src.get(i..i + 2) == Some(b"\r\n") { Some(i + 2) } else { None };
     /// Iteratively scans an HCL2 double-quoted string starting at `src[start]`, returning `(end, has_tpl)`.
-    pub(crate) fn scan_hcl_quoted(src: &[u8], start: usize, max_d: usize) -> Result<(usize, bool), EE> = { if src.get(start) != Some(&b'"') { return Err(EE::SyntaxError); } let (e, _, ht) = run_str_scan(src, start + 1, StrFrame::Quoted(false, src.len()), max_d)?; Ok((e, ht)) };
+    #[inline] pub(crate) fn scan_hcl_quoted(src: &[u8], start: usize, max_d: usize) -> Result<(usize, bool), EE> = { if src.get(start) != Some(&b'"') { return Err(EE::SyntaxError); } let (mut i, lim) = (start + 1, src.len()); while i < lim { for &b in &src[i..] { if STR_SAFE[b as usize] == 0 { break; } i += 1; } if i >= lim { return Err(EE::SyntaxError); } match src[i] { b'"' => return Ok((i + 1, false)), b'\\' => i = decode_hcl_escape(src, i)?.1, b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => i += 3, b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => { let (e, _, ht) = run_str_scan(src, i, StrFrame::Quoted(false, lim), max_d)?; return Ok((e, ht)); } b'$' | b'%' => i += 1, _ => return Err(EE::SyntaxError) } } Err(EE::SyntaxError) };
     /// Iteratively scans an HCL2 heredoc starting at `src[start]`, returning `(close_hi, indented, has_tpl)`.
     pub(crate) fn scan_hcl_heredoc(src: &[u8], start: usize, max_d: usize) -> Result<(usize, bool, bool), EE> = run_str_scan(src, start, open_heredoc_frame(src, start, src.len())?, max_d);
     /// Iteratively finds the closing `}` of a `${...}` / `%{...}` template starting just after `${` / `%{`.
@@ -73,7 +73,30 @@ fns!(
     };
 );
 
+const IDENT_CONT: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0);
+    while i < 256 {
+        t[i] = if i >= 0x80 {
+            2
+        } else {
+            is_ident_cont_ascii(i as u8) as u8
+        };
+        i += 1;
+    }
+    t
+};
+const STR_SAFE: [u8; 256] = {
+    let (mut t, mut i) = ([0u8; 256], 0);
+    while i < 256 {
+        let b = i as u8;
+        t[i] = (b == b'\t' || (b >= 0x20 && !matches!(b, b'"' | b'\\' | b'$' | b'%'))) as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Scans an HCL2 identifier starting at `src[start]`, returning its exclusive end offset.
+#[inline]
 pub(crate) fn scan_ident_end(src: &[u8], start: usize) -> Result<Option<usize>, EE> {
     let Some(&b) = src.get(start) else {
         return Ok(None);
@@ -91,13 +114,18 @@ pub(crate) fn scan_ident_end(src: &[u8], start: usize) -> Result<Option<usize>, 
         }
         i += ch.len_utf8();
     }
+    for &c in &src[i..] {
+        if IDENT_CONT[c as usize] != 1 {
+            break;
+        }
+        i += 1;
+    }
     while i < src.len() {
-        let c = src[i];
-        if c < 0x80 {
-            if !is_ident_cont_ascii(c) {
-                break;
-            }
+        let cls = IDENT_CONT[src[i] as usize];
+        if cls == 1 {
             i += 1;
+        } else if cls == 0 {
+            break;
         } else {
             let ch = next_utf8_char(src, i).ok_or(EE::SyntaxError)?;
             if !(ch.is_alphabetic() || ch.is_numeric()) {

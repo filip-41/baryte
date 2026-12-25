@@ -319,6 +319,12 @@ pub fn parse_toml_number(raw: &[u8]) -> Result<TomlNumber, EE> {
         };
         return Ok(TomlNumber::Int(iv, None));
     }
+    if !raw.contains(&b'_') {
+        let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?;
+        return Ok(TomlNumber::Float(
+            s.parse::<f64>().map_err(|_| EE::SyntaxError)?,
+        ));
+    }
     let mut clean = String::with_capacity(raw.len());
     if sign < 0 {
         clean.push('-');

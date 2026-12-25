@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
@@ -188,10 +189,13 @@ fns! {
     pub(crate) fn attr_value_node(t: &CstTree, n: NodeId) -> Option<NodeId> { t.children_of(n).iter().find_map(|c| c.as_node()) }
     pub(crate) fn member_key_token(t: &CstTree, n: NodeId) -> Option<TokenId> { t.children_of(n).first()?.as_token() }
     pub(crate) fn member_value_node(t: &CstTree, n: NodeId) -> Option<NodeId> { t.children_of(n).iter().find_map(|c| c.as_node()) }
-    pub(crate) fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
+    pub(crate) fn decode_hcl_key_cow<'a>(tree: &'a CstTree, tid: TokenId) -> Result<Cow<'a, str>, EditError> {
         let raw = tree.token_bytes(tid);
-        if tree.is_tok_kind(tid, TK::STRING) { Ok(decode_hcl_string(raw)?.into_owned()) }
-        else { Ok(String::from(core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?)) }
+        if tree.is_tok_kind(tid, TK::STRING) { decode_hcl_string(raw) }
+        else { Ok(Cow::Borrowed(core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?)) }
+    }
+    pub(crate) fn decode_hcl_key(tree: &CstTree, tid: TokenId) -> Result<String, EditError> {
+        decode_hcl_key_cow(tree, tid).map(Cow::into_owned)
     }
 }
 

@@ -214,6 +214,7 @@ fuzz_target!(|data: &[u8]| {
         max_depth: 32,
         seed: u64::from(b1),
         max_ops: None,
+        include_old_values: (b0 & 64) != 0,
     };
 
     if let Ok(ops) = diff_values(&a, &b, &diff_opts) {

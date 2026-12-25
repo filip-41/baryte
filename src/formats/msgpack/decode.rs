@@ -12,15 +12,19 @@ use super::{
     MsgPackDocument, MsgPackError, MsgPackOptions, decode_timestamp, timestamp_to_node_parts,
 };
 
+#[inline]
+fn need(ok: bool, e: MsgPackError) -> Result<(), MsgPackError> {
+    if ok { Ok(()) } else { Err(e) }
+}
+
 /// Validates a single MessagePack document with default [`MsgPackOptions`].
 pub fn validate(src: &[u8]) -> Result<(), MsgPackError> {
-    validate_with_options(src, MsgPackOptions::default())
+    parse_with_options(src, MsgPackOptions::default()).map(|_| ())
 }
 
 /// Validates a single MessagePack document with explicit [`MsgPackOptions`].
 pub fn validate_with_options(src: &[u8], opts: MsgPackOptions) -> Result<(), MsgPackError> {
-    let _ = parse_with_options(src, opts)?;
-    Ok(())
+    parse_with_options(src, opts).map(|_| ())
 }
 
 /// Parses a single MessagePack document into a [`MsgPackDocument`] with default options.
@@ -33,14 +37,10 @@ pub fn parse_with_options(
     src: &[u8],
     opts: MsgPackOptions,
 ) -> Result<MsgPackDocument<'_>, MsgPackError> {
-    if src.is_empty() {
-        return Err(MsgPackError::Empty);
-    }
+    need(!src.is_empty(), MsgPackError::Empty)?;
     let mut dec = Decoder::new(src, opts);
     let end = dec.decode_one(0)?;
-    if end != src.len() {
-        return Err(MsgPackError::TrailingBytes(end as u64));
-    }
+    need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
     dec.finish(end as u64)
 }
 
@@ -54,8 +54,7 @@ pub fn parse_stream_with_options(
     src: &[u8],
     opts: MsgPackOptions,
 ) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    let mut docs = Vec::new();
-    let mut pos = 0usize;
+    let (mut docs, mut pos) = (Vec::new(), 0usize);
     while pos < src.len() {
         let mut dec = Decoder::new(src, opts);
         let next = dec.decode_one(pos)?;
@@ -75,50 +74,37 @@ fn take_bytes(src: &[u8], pos: usize, n: usize) -> Result<&[u8], MsgPackError> {
 }
 
 #[inline]
-fn read_u16_be(src: &[u8], pos: usize) -> Result<u16, MsgPackError> {
-    let b = take_bytes(src, pos, 2)?;
-    Ok(u16::from_be_bytes([b[0], b[1]]))
-}
-
-#[inline]
-fn read_u32_be(src: &[u8], pos: usize) -> Result<u32, MsgPackError> {
-    let b = take_bytes(src, pos, 4)?;
-    Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-}
-
-#[inline]
-fn read_u64_be(src: &[u8], pos: usize) -> Result<u64, MsgPackError> {
-    let b = take_bytes(src, pos, 8)?;
-    Ok(u64::from_be_bytes([
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-    ]))
+fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackError> {
+    Ok(take_bytes(src, pos, n)?
+        .iter()
+        .fold(0u64, |a, &b| (a << 8) | u64::from(b)))
 }
 
 #[derive(Clone, Copy)]
-enum Frame {
-    Array {
-        remaining: u64,
-    },
-    Map {
-        remaining_slots: u64,
-        expect_key: bool,
-    },
+struct Frame {
+    is_map: bool,
+    rem: u64,
+    key: bool,
 }
 
 struct Decoder<'src> {
     src: &'src [u8],
     opts: MsgPackOptions,
     sink: TapeSink<'src>,
+    regs: <TapeSink<'src> as DemandSink>::Regs,
     facts: TreeFacts,
     node_count: u32,
 }
 
 impl<'src> Decoder<'src> {
     fn new(src: &'src [u8], opts: MsgPackOptions) -> Self {
+        let mut sink = TapeSink::new(src);
+        let regs = sink.init_regs();
         Self {
             src,
             opts,
-            sink: TapeSink::new(src),
+            sink,
+            regs,
             facts: TreeFacts::new(),
             node_count: 0,
         }
@@ -133,358 +119,254 @@ impl<'src> Decoder<'src> {
         })
     }
 
-    fn sink_err(&self, pos: usize) -> MsgPackError {
-        if let Some(kind) = self.sink.failure_kind() {
-            MsgPackError::Parse(crate::model::ParseError::new(pos, kind))
-        } else {
-            MsgPackError::LimitExceeded(pos as u64)
+    fn step(
+        &mut self,
+        res: (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+        pos: usize,
+        inc: bool,
+    ) -> Result<(), MsgPackError> {
+        self.regs = res.0;
+        if res.1 != SinkAction::Continue {
+            return Err(self
+                .sink
+                .failure_kind()
+                .map_or(MsgPackError::LimitExceeded(pos as u64), |k| {
+                    MsgPackError::Parse(crate::model::ParseError::new(pos, k))
+                }));
         }
+        self.node_count += u32::from(inc);
+        Ok(())
+    }
+
+    fn emit_typed(
+        &mut self,
+        lo: u64,
+        meta: u32,
+        k: NodeKind,
+        role: NodeRole,
+        pos: usize,
+    ) -> Result<(), MsgPackError> {
+        let r = self.sink.on_typed_scalar(self.regs, lo, meta, k, role, 0);
+        self.step(r, pos, true)
+    }
+
+    fn emit_slice(
+        &mut self,
+        start: usize,
+        len: usize,
+        k: NodeKind,
+        role: NodeRole,
+        fl: u16,
+        pos: usize,
+    ) -> Result<(), MsgPackError> {
+        let r = self
+            .sink
+            .on_scalar(self.regs, start as u64, len as u32, k, role, fl);
+        self.step(r, pos, true)
     }
 
     fn decode_one(&mut self, start_pos: usize) -> Result<usize, MsgPackError> {
-        let mut regs = self.sink.init_regs();
-        let mut stack: Vec<Frame> = Vec::with_capacity(16);
-        let mut pos = start_pos;
-        let mut root_done = false;
-
+        let (mut stack, mut pos, mut root_done) =
+            (Vec::<Frame>::with_capacity(16), start_pos, false);
         loop {
-            while let Some(&top) = stack.last() {
-                match top {
-                    Frame::Array { remaining: 0 } => {
-                        stack.pop();
-                        let (r, act) = self.sink.on_close(regs, pos as u64, NodeKind::Array);
-                        regs = r;
-                        if act != SinkAction::Continue {
-                            return Err(self.sink_err(pos));
-                        }
-                    }
-                    Frame::Map {
-                        remaining_slots: 0, ..
-                    } => {
-                        stack.pop();
-                        let (r, act) = self.sink.on_close(regs, pos as u64, NodeKind::Object);
-                        regs = r;
-                        if act != SinkAction::Continue {
-                            return Err(self.sink_err(pos));
-                        }
-                    }
-                    _ => break,
-                }
+            while let Some(&top) = stack.last()
+                && top.rem == 0
+            {
+                stack.pop();
+                let k = if top.is_map {
+                    NodeKind::Object
+                } else {
+                    NodeKind::Array
+                };
+                let r = self.sink.on_close(self.regs, pos as u64, k);
+                self.step(r, pos, false)?;
             }
             if stack.is_empty() && root_done {
-                self.sink.finish_regs(regs);
+                self.sink.finish_regs(self.regs);
                 return Ok(pos);
             }
-
-            let Some(&b) = self.src.get(pos) else {
-                return Err(MsgPackError::UnexpectedEof(pos as u64));
-            };
+            let &b = self
+                .src
+                .get(pos)
+                .ok_or(MsgPackError::UnexpectedEof(pos as u64))?;
             let item_start = pos;
-
             let role = match stack.last_mut() {
                 None => {
                     root_done = true;
                     NodeRole::Value
                 }
-                Some(Frame::Array { remaining }) => {
-                    *remaining -= 1;
-                    NodeRole::Value
-                }
-                Some(Frame::Map {
-                    remaining_slots,
-                    expect_key,
-                }) => {
-                    *remaining_slots -= 1;
-                    let r = if *expect_key {
+                Some(f) => {
+                    f.rem -= 1;
+                    let r = if f.is_map && f.key {
                         NodeRole::Key
                     } else {
                         NodeRole::Value
                     };
-                    *expect_key = !*expect_key;
+                    f.key ^= f.is_map;
                     r
                 }
             };
-
-            let node_idx = self.node_count;
-
             match b {
-                // pos fixint (0x00..=0x7F) & neg fixint (0xE0..=0xFF)
                 0x00..=0x7F | 0xE0..=0xFF => {
-                    let val = i64::from(b as i8);
                     pos += 1;
-                    let (r, act) =
-                        self.sink
-                            .on_typed_scalar(regs, val as u64, 0, NodeKind::Int, role, 0);
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
+                    self.emit_typed(
+                        i64::from(b as i8) as u64,
+                        0,
+                        NodeKind::Int,
+                        role,
+                        item_start,
+                    )?;
                 }
-                // fixmap (0x80..=0x8F) | map16 (0xDE) | map32 (0xDF)
-                0x80..=0x8F | 0xDE | 0xDF => {
-                    if stack.len() >= self.opts.max_depth {
-                        return Err(MsgPackError::DepthExceeded(pos as u64));
-                    }
-                    let (pairs, hlen) = match b {
-                        0x80..=0x8F => (u64::from(b & 0x0F), 1usize),
-                        0xDE => (u64::from(read_u16_be(self.src, pos + 1)?), 3),
-                        _ => (u64::from(read_u32_be(self.src, pos + 1)?), 5),
+                0x80..=0x9F | 0xDC..=0xDF => {
+                    need(
+                        stack.len() < self.opts.max_depth,
+                        MsgPackError::DepthExceeded(pos as u64),
+                    )?;
+                    let is_map = matches!(b, 0x80..=0x8F | 0xDE | 0xDF);
+                    let (count, hlen) = match b {
+                        0x80..=0x9F => (u64::from(b & 0x0F), 1usize),
+                        0xDC | 0xDE => (read_be(self.src, pos + 1, 2)?, 3),
+                        _ => (read_be(self.src, pos + 1, 4)?, 5),
                     };
                     pos += hlen;
-                    let slots = pairs
-                        .checked_mul(2)
-                        .ok_or(MsgPackError::LimitExceeded(item_start as u64))?;
-                    let rem = (self.src.len() - pos) as u64;
-                    if slots > rem {
-                        return Err(MsgPackError::UnexpectedEof(item_start as u64));
-                    }
-                    let (r, act) = self.sink.on_open(
-                        regs,
-                        item_start as u64,
-                        NodeKind::Object,
-                        NodeRole::Value,
-                    );
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
-                    stack.push(Frame::Map {
-                        remaining_slots: slots,
-                        expect_key: true,
+                    let n = if is_map {
+                        count
+                            .checked_mul(2)
+                            .ok_or(MsgPackError::LimitExceeded(item_start as u64))?
+                    } else {
+                        count
+                    };
+                    need(
+                        n <= (self.src.len() - pos) as u64,
+                        MsgPackError::UnexpectedEof(item_start as u64),
+                    )?;
+                    let k = if is_map {
+                        NodeKind::Object
+                    } else {
+                        NodeKind::Array
+                    };
+                    let r = self
+                        .sink
+                        .on_open(self.regs, item_start as u64, k, NodeRole::Value);
+                    self.step(r, item_start, true)?;
+                    stack.push(Frame {
+                        is_map,
+                        rem: n,
+                        key: true,
                     });
                 }
-                // fixarray (0x90..=0x9F) | array16 (0xDC) | array32 (0xDD)
-                0x90..=0x9F | 0xDC | 0xDD => {
-                    if stack.len() >= self.opts.max_depth {
-                        return Err(MsgPackError::DepthExceeded(pos as u64));
-                    }
-                    let (len, hlen) = match b {
-                        0x90..=0x9F => (u64::from(b & 0x0F), 1usize),
-                        0xDC => (u64::from(read_u16_be(self.src, pos + 1)?), 3),
-                        _ => (u64::from(read_u32_be(self.src, pos + 1)?), 5),
-                    };
-                    pos += hlen;
-                    let rem = (self.src.len() - pos) as u64;
-                    if len > rem {
-                        return Err(MsgPackError::UnexpectedEof(item_start as u64));
-                    }
-                    let (r, act) = self.sink.on_open(
-                        regs,
-                        item_start as u64,
-                        NodeKind::Array,
-                        NodeRole::Value,
-                    );
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
-                    stack.push(Frame::Array { remaining: len });
-                }
-                // fixstr (0xA0..=0xBF) | str8 (0xD9) | str16 (0xDA) | str32 (0xDB)
-                0xA0..=0xBF | 0xD9..=0xDB => {
+                0xA0..=0xBF | 0xD9..=0xDB | 0xC4..=0xC6 => {
+                    let is_str = !matches!(b, 0xC4..=0xC6);
                     let (len, hlen) = match b {
                         0xA0..=0xBF => (usize::from(b & 0x1F), 1usize),
-                        0xD9 => (usize::from(take_bytes(self.src, pos + 1, 1)?[0]), 2),
-                        0xDA => (usize::from(read_u16_be(self.src, pos + 1)?), 3),
-                        _ => (read_u32_be(self.src, pos + 1)? as usize, 5),
+                        0xD9 | 0xC4 => (read_be(self.src, pos + 1, 1)? as usize, 2),
+                        0xDA | 0xC5 => (read_be(self.src, pos + 1, 2)? as usize, 3),
+                        _ => (read_be(self.src, pos + 1, 4)? as usize, 5),
                     };
-                    if len > self.opts.max_bytes {
-                        return Err(MsgPackError::LimitExceeded(item_start as u64));
-                    }
+                    need(
+                        len <= self.opts.max_bytes,
+                        MsgPackError::LimitExceeded(item_start as u64),
+                    )?;
                     let start = pos + hlen;
                     let bytes = take_bytes(self.src, start, len)?;
-                    if self.opts.strict_utf8 && !validate_utf8(bytes) {
-                        return Err(MsgPackError::InvalidUtf8(start as u64));
-                    }
-                    let flags = if bytes.is_ascii() {
-                        node_flags::PURE_ASCII
+                    need(
+                        !is_str || !self.opts.strict_utf8 || validate_utf8(bytes),
+                        MsgPackError::InvalidUtf8(start as u64),
+                    )?;
+                    let (k, fl) = if is_str {
+                        (
+                            NodeKind::String,
+                            if bytes.is_ascii() {
+                                node_flags::PURE_ASCII
+                            } else {
+                                0
+                            },
+                        )
                     } else {
-                        0
+                        (NodeKind::Bytes, 0)
                     };
                     pos = start + len;
-                    let (r, act) = self.sink.on_scalar(
-                        regs,
-                        start as u64,
-                        len as u32,
-                        NodeKind::String,
-                        role,
-                        flags,
-                    );
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
+                    self.emit_slice(start, len, k, role, fl, item_start)?;
                 }
-                // nil / false / true
                 0xC0 | 0xC2 | 0xC3 => {
-                    let kind = match b {
+                    pos += 1;
+                    let k = match b {
                         0xC0 => NodeKind::Null,
                         0xC2 => NodeKind::False,
                         _ => NodeKind::True,
                     };
-                    pos += 1;
-                    let (r, act) = self.sink.on_typed_scalar(regs, 0, 0, kind, role, 0);
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
+                    self.emit_typed(0, 0, k, role, item_start)?;
                 }
-                // permanently reserved unused byte
                 0xC1 => return Err(MsgPackError::ReservedByte(pos as u64)),
-                // bin8 / bin16 / bin32
-                0xC4..=0xC6 => {
-                    let (len, hlen) = match b {
-                        0xC4 => (usize::from(take_bytes(self.src, pos + 1, 1)?[0]), 2usize),
-                        0xC5 => (usize::from(read_u16_be(self.src, pos + 1)?), 3),
-                        _ => (read_u32_be(self.src, pos + 1)? as usize, 5),
-                    };
-                    if len > self.opts.max_bytes {
-                        return Err(MsgPackError::LimitExceeded(item_start as u64));
-                    }
-                    let start = pos + hlen;
-                    let _ = take_bytes(self.src, start, len)?;
-                    pos = start + len;
-                    let (r, act) = self.sink.on_scalar(
-                        regs,
-                        start as u64,
-                        len as u32,
-                        NodeKind::Bytes,
-                        role,
-                        0,
-                    );
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
-                }
-                // ext8 / ext16 / ext32 / fixext1..16
                 0xC7..=0xC9 | 0xD4..=0xD8 => {
                     let (len, ty_off) = match b {
-                        0xC7 => (usize::from(take_bytes(self.src, pos + 1, 1)?[0]), pos + 2),
-                        0xC8 => (usize::from(read_u16_be(self.src, pos + 1)?), pos + 3),
-                        0xC9 => (read_u32_be(self.src, pos + 1)? as usize, pos + 5),
-                        0xD4 => (1usize, pos + 1),
-                        0xD5 => (2usize, pos + 1),
-                        0xD6 => (4usize, pos + 1),
-                        0xD7 => (8usize, pos + 1),
-                        _ => (16usize, pos + 1),
+                        0xC7 => (read_be(self.src, pos + 1, 1)? as usize, pos + 2),
+                        0xC8 => (read_be(self.src, pos + 1, 2)? as usize, pos + 3),
+                        0xC9 => (read_be(self.src, pos + 1, 4)? as usize, pos + 5),
+                        _ => (1usize << (b - 0xD4), pos + 1),
                     };
-                    if len > self.opts.max_bytes {
-                        return Err(MsgPackError::LimitExceeded(item_start as u64));
-                    }
+                    need(
+                        len <= self.opts.max_bytes,
+                        MsgPackError::LimitExceeded(item_start as u64),
+                    )?;
                     let ext_type = take_bytes(self.src, ty_off, 1)?[0] as i8;
-                    let data_start = ty_off + 1;
-                    let payload = take_bytes(self.src, data_start, len)?;
-                    pos = data_start + len;
-                    let span = FactSpan::source(data_start as u64, len as u32);
-                    self.facts.push(
-                        node_idx,
-                        FactKind::MsgPackExt {
-                            ext_type,
-                            data: span,
-                        },
-                    );
-
+                    let ds = ty_off + 1;
+                    let payload = take_bytes(self.src, ds, len)?;
+                    pos = ds + len;
+                    let sp = FactSpan::source(ds as u64, len as u32);
+                    self.facts
+                        .push(self.node_count, FactKind::MsgPackExt { ext_type, data: sp });
                     if ext_type == -1 && self.opts.validate_timestamps {
                         let (sec, nsec) = decode_timestamp(payload)
                             .map_err(|_| MsgPackError::InvalidTimestamp(item_start as u64))?;
-                        let (ticks, unit, tz_id) = timestamp_to_node_parts(sec, nsec);
-                        let meta = u32::from(tz_id) | (unit << 16);
-                        let (r, act) = self.sink.on_typed_scalar(
-                            regs,
+                        let (ticks, unit, tz) = timestamp_to_node_parts(sec, nsec);
+                        self.emit_typed(
                             ticks as u64,
-                            meta,
+                            u32::from(tz) | (unit << 16),
                             NodeKind::Timestamp64,
                             role,
-                            0,
-                        );
-                        regs = r;
-                        if act != SinkAction::Continue {
-                            return Err(self.sink_err(item_start));
-                        }
+                            item_start,
+                        )?;
                     } else {
-                        let (r, act) = self.sink.on_scalar(
-                            regs,
-                            data_start as u64,
-                            len as u32,
-                            NodeKind::Bytes,
-                            role,
-                            0,
-                        );
-                        regs = r;
-                        if act != SinkAction::Continue {
-                            return Err(self.sink_err(item_start));
-                        }
+                        self.emit_slice(ds, len, NodeKind::Bytes, role, 0, item_start)?;
                     }
-                    self.node_count += 1;
                 }
-                // float32 / float64
                 0xCA | 0xCB => {
-                    let bits = if b == 0xCA {
-                        let f = f32::from_bits(read_u32_be(self.src, pos + 1)?);
-                        pos += 5;
-                        f64::from(f).to_bits()
+                    let (nb, bits) = if b == 0xCA {
+                        (
+                            4,
+                            f64::from(f32::from_bits(read_be(self.src, pos + 1, 4)? as u32))
+                                .to_bits(),
+                        )
                     } else {
-                        let d = read_u64_be(self.src, pos + 1)?;
-                        pos += 9;
-                        d
+                        (8, read_be(self.src, pos + 1, 8)?)
                     };
-                    let (r, act) =
-                        self.sink
-                            .on_typed_scalar(regs, bits, 0, NodeKind::Float, role, 0);
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
+                    pos += 1 + nb;
+                    self.emit_typed(bits, 0, NodeKind::Float, role, item_start)?;
                 }
-                // uint8 / uint16 / uint32 / uint64
-                0xCC..=0xCF => {
-                    let (v, hlen) = match b {
-                        0xCC => (u64::from(take_bytes(self.src, pos + 1, 1)?[0]), 2usize),
-                        0xCD => (u64::from(read_u16_be(self.src, pos + 1)?), 3),
-                        0xCE => (u64::from(read_u32_be(self.src, pos + 1)?), 5),
-                        _ => (read_u64_be(self.src, pos + 1)?, 9),
-                    };
-                    pos += hlen;
-                    let kind = if v <= i64::MAX as u64 {
-                        NodeKind::Int
+                0xCC..=0xD3 => {
+                    let nb = 1usize << ((b - 0xCC) & 3);
+                    let raw = read_be(self.src, pos + 1, nb)?;
+                    pos += 1 + nb;
+                    let (v, k) = if b <= 0xCF {
+                        (
+                            raw,
+                            if raw <= i64::MAX as u64 {
+                                NodeKind::Int
+                            } else {
+                                NodeKind::Uint
+                            },
+                        )
                     } else {
-                        NodeKind::Uint
+                        let s = match nb {
+                            1 => i64::from(raw as i8),
+                            2 => i64::from(raw as i16),
+                            4 => i64::from(raw as i32),
+                            _ => raw as i64,
+                        };
+                        (s as u64, NodeKind::Int)
                     };
-                    let (r, act) = self.sink.on_typed_scalar(regs, v, 0, kind, role, 0);
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
-                }
-                // int8 / int16 / int32 / int64
-                0xD0..=0xD3 => {
-                    let (v, hlen) = match b {
-                        0xD0 => (
-                            i64::from(take_bytes(self.src, pos + 1, 1)?[0] as i8),
-                            2usize,
-                        ),
-                        0xD1 => (i64::from(read_u16_be(self.src, pos + 1)? as i16), 3),
-                        0xD2 => (i64::from(read_u32_be(self.src, pos + 1)? as i32), 5),
-                        _ => (read_u64_be(self.src, pos + 1)? as i64, 9),
-                    };
-                    pos += hlen;
-                    let (r, act) =
-                        self.sink
-                            .on_typed_scalar(regs, v as u64, 0, NodeKind::Int, role, 0);
-                    regs = r;
-                    if act != SinkAction::Continue {
-                        return Err(self.sink_err(item_start));
-                    }
-                    self.node_count += 1;
+                    self.emit_typed(v, 0, k, role, item_start)?;
                 }
             }
         }

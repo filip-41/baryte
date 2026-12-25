@@ -657,6 +657,7 @@ pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -
     {
         return true;
     }
+    let mut non_ascii = false;
     for (i, &c) in b.iter().enumerate() {
         if c < 0x20
             || c == 0x7F
@@ -666,11 +667,12 @@ pub fn needs_quoting(s: &str, flow: bool, is_key: bool, policy: QuotingPolicy) -
         {
             return true;
         }
+        non_ascii |= c >= 0x80;
     }
     const Y11_TRAPS: &[&str] = &[
         "y", "n", "yes", "no", "on", "off", "true", "false", "null", "=", "<<",
     ];
-    s.chars().any(|ch| !is_yaml_printable_char(ch))
+    (non_ascii && s.chars().any(|ch| !is_yaml_printable_char(ch)))
         || !matches!(
             classify_core_plain(Cow::Borrowed(b)),
             YamlScalarValue::String(_)

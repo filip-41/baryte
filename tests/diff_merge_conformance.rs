@@ -2433,3 +2433,166 @@ fn cst_move_enforces_patch_max_depth_on_fast_and_fallback_paths() {
         Err(PatchError::DepthExceeded)
     );
 }
+
+#[test]
+fn diff_tapes_matches_diff_values_across_formats_and_options() {
+    fn assert_tape_value_parity(
+        ta: &stury::model::TreeTape<'_>,
+        tb: &stury::model::TreeTape<'_>,
+        opts: &DiffOptions<'_>,
+        label: &str,
+    ) -> Vec<DiffOp> {
+        let va = DiffValue::from_tape(ta, 0);
+        let vb = DiffValue::from_tape(tb, 0);
+        let tape_ops = diff_tapes(ta, tb, opts).unwrap_or_else(|e| panic!("{label}: tape err {e}"));
+        let val_ops =
+            diff_values(&va, &vb, opts).unwrap_or_else(|e| panic!("{label}: val err {e}"));
+        assert_eq!(
+            tape_ops, val_ops,
+            "{label}: diff_tapes diverged from diff_values"
+        );
+        if opts.max_ops.is_none() {
+            let patched = apply_patch_value(&va, &tape_ops)
+                .unwrap_or_else(|e| panic!("{label}: patch apply failed: {e}"));
+            assert!(
+                patched.semantically_eq(&vb),
+                "{label}: patched != target\npatched={patched:?}\ntarget={vb:?}"
+            );
+        }
+        tape_ops
+    }
+
+    // 1. Nested JSON: large (>16 keys) objects, escaped strings, reordered keys, moves, identical subtrees.
+    let mut big_a = String::from(r#"{"same":{"x":[1,2,3],"u":"caf\u00e9\n"},"esc\"k":"v1","#);
+    let mut big_b = String::from(r#"{"same":{"u":"café\n","x":[1,2,3]},"esc\"k":"v2","#);
+    for i in 0..24 {
+        big_a.push_str(&format!(r#""k{i}":{i},"#));
+    }
+    for i in (0..24).rev() {
+        let v = if i == 19 { 999 } else { i };
+        big_b.push_str(&format!(r#""k{i}":{v},"#));
+    }
+    big_a.push_str(r#""box_a":{"moved":[10,20,30]},"box_b":{},"arr":[1,2,3,4,5]}"#);
+    big_b.push_str(r#""box_a":{},"box_b":{"moved":[10,20,30]},"arr":[4,1,2,99,5,3]}"#);
+    let ta = json::build(big_a.as_bytes()).unwrap();
+    let tb = json::build(big_b.as_bytes()).unwrap();
+    for detect_moves in [true, false] {
+        for include_old_values in [true, false] {
+            let opts = DiffOptions {
+                detect_moves,
+                include_old_values,
+                ..DiffOptions::default()
+            };
+            let ops = assert_tape_value_parity(
+                &ta,
+                &tb,
+                &opts,
+                &format!("nested_json(moves={detect_moves},old={include_old_values})"),
+            );
+            let mut saw_replace = false;
+            for op in &ops {
+                if let DiffOp::Replace { old_value, .. } = op {
+                    saw_replace = true;
+                    assert_eq!(old_value.is_some(), include_old_values);
+                }
+            }
+            assert!(saw_replace, "expected at least one Replace op");
+        }
+    }
+
+    // 2. Duplicate object keys (small <=16 and large >16, last-wins).
+    let dup_a = json::build(br#"{"a":1,"b":2,"a":3,"c":4}"#).unwrap();
+    let dup_b = json::build(br#"{"b":2,"a":3,"c":5,"c":4}"#).unwrap();
+    let dup_ops = assert_tape_value_parity(&dup_a, &dup_b, &DiffOptions::default(), "dup_small_eq");
+    assert!(dup_ops.is_empty());
+
+    let mut ldup_a = String::from("{");
+    let mut ldup_b = String::from("{");
+    for i in 0..20 {
+        ldup_a.push_str(&format!(r#""k{i}":{i},"#));
+        ldup_b.push_str(&format!(r#""k{i}":{i},"#));
+    }
+    ldup_a.push_str(r#""k0":100,"k5":200,"drop":1}"#);
+    ldup_b.push_str(r#""k0":100,"k5":201,"add":2}"#);
+    assert_tape_value_parity(
+        &json::build(ldup_a.as_bytes()).unwrap(),
+        &json::build(ldup_b.as_bytes()).unwrap(),
+        &DiffOptions::default(),
+        "dup_large",
+    );
+
+    // 3. Keyed arrays (reorders, edits, inserts, deletes, moves on/off).
+    let ka = json::build(
+        br#"{"rows":[{"id":1,"v":"a"},{"id":2,"v":"b"},{"id":3,"v":"c"},{"id":4,"v":"d"}]}"#,
+    )
+    .unwrap();
+    let kb = json::build(
+        br#"{"rows":[{"id":3,"v":"c"},{"id":1,"v":"a2"},{"id":5,"v":"e"},{"id":2,"v":"b"}]}"#,
+    )
+    .unwrap();
+    for detect_moves in [true, false] {
+        let opts = DiffOptions {
+            array_key: Some("id"),
+            detect_moves,
+            ..DiffOptions::default()
+        };
+        assert_tape_value_parity(&ka, &kb, &opts, &format!("keyed(moves={detect_moves})"));
+    }
+
+    // 4. Cross-format JSON <-> YAML & special numbers (NaN, Inf, -0.0, 1 == 1.0 == 1e0, i64::MIN, u64::MAX).
+    let ys_a = EditSession::parse(
+        b"nan: .nan\ninf: .inf\nninf: -.inf\nzero: -0.0\none: 1.0\nhundred: 1e2\nimin: -9223372036854775808\numax: 18446744073709551615\nchanged: old\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    let (ya, _, _) = ys_a.project_tape().unwrap();
+    let ys_b = EditSession::parse(
+        b"nan: .nan\ninf: .inf\nninf: -.inf\nzero: 0\none: 1\nhundred: 100\nimin: -9223372036854775808\numax: 18446744073709551615\nchanged: new\n",
+        FormatId::Yaml,
+    )
+    .unwrap();
+    let (yb, _, _) = ys_b.project_tape().unwrap();
+    let yops = assert_tape_value_parity(&ya, &yb, &DiffOptions::default(), "yaml_special_nums");
+    assert_eq!(yops.len(), 1);
+    let j_cross = json::build(
+        br#"{"zero":0.0,"one":1e0,"hundred":100.0,"imin":-9223372036854775808,"umax":18446744073709551615,"changed":"new"}"#,
+    )
+    .unwrap();
+    assert_tape_value_parity(&ya, &j_cross, &DiffOptions::default(), "yaml_to_json");
+
+    // 5. XML tapes (fallback path parity).
+    let xs_a = EditSession::parse(
+        b"<root><item id=\"1\">a</item><item id=\"2\">b</item></root>",
+        FormatId::Xml,
+    )
+    .unwrap();
+    let (xa, _, _) = xs_a.project_tape().unwrap();
+    let xs_b = EditSession::parse(
+        b"<root><item id=\"1\">a2</item><item id=\"3\">c</item></root>",
+        FormatId::Xml,
+    )
+    .unwrap();
+    let (xb, _, _) = xs_b.project_tape().unwrap();
+    assert_tape_value_parity(&xa, &xb, &DiffOptions::default(), "xml_tapes");
+
+    // 6. max_ops and max_depth parity.
+    assert_tape_value_parity(
+        &ta,
+        &tb,
+        &DiffOptions {
+            max_ops: Some(3),
+            ..DiffOptions::default()
+        },
+        "max_ops",
+    );
+    let deep = json::build(br#"[[[[1]]]]"#).unwrap();
+    let deep2 = json::build(br#"[[[[2]]]]"#).unwrap();
+    let d_opts = DiffOptions {
+        max_depth: 2,
+        ..DiffOptions::default()
+    };
+    assert_eq!(
+        diff_tapes(&deep, &deep2, &d_opts),
+        Err(DiffError::DepthExceeded)
+    );
+}

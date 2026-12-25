@@ -280,12 +280,12 @@ impl<'a> XmlScanner<'a> {
 }
 
 #[inline]
-const fn is_xml_ws(b: u8) -> bool {
+pub(crate) const fn is_xml_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n')
 }
 
 #[inline]
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let (&first, mut off) = (needle.first()?, 0usize);
     while off + needle.len() <= haystack.len() {
         let pos = off + memchr::memchr(first, &haystack[off..])?;
