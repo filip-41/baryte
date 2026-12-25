@@ -8,7 +8,7 @@ mod parse;
 /// Streaming Java `.properties` [`crate::model::write::FormatWriter`] implementation.
 pub mod write;
 
-use crate::model::cst::driver::CstEditDriver;
+use crate::model::cst::driver::{CstEditDriver, define_kv_format_adapter};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::{CstTree, NodeId};
@@ -39,53 +39,16 @@ impl Default for PropertiesOptions {
     }
 }
 
-/// Validates `src` as strict UTF-8 Java `.properties` using default [`PropertiesOptions`].
-pub fn validate(src: &[u8]) -> Result<(), EditError> {
-    validate_with_options(src, PropertiesOptions::default())
-}
-
-/// Validates `src` as strict UTF-8 Java `.properties` under `opts`.
-pub fn validate_with_options(src: &[u8], opts: PropertiesOptions) -> Result<(), EditError> {
-    let tree = parse_properties_cst_with_options(SourceBuf::from_utf8(src.to_vec())?, opts)?;
-    project_properties_tape_with_options(&tree, opts).map(|_| ())
-}
-
-/// Returns the root object [`NodeId`] inside a `.properties` CST.
-#[must_use]
-pub fn root_value_node(tree: &CstTree) -> Option<NodeId> {
-    tree.children_of(tree.root())
-        .iter()
-        .find_map(|c| c.as_node())
-}
-
-/// Java `.properties` format CST adapter implementing byte-preserving edits and tape projection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PropertiesCstAdapter {
-    options: PropertiesOptions,
-}
-
-const PROPERTIES_DRIVER: PropertiesCstAdapter = PropertiesCstAdapter::new(PropertiesOptions {
-    duplicates: Duplicates::Last,
-    max_nodes: 0,
-});
-
-#[inline]
-#[allow(dead_code)]
-pub(crate) fn properties_driver() -> &'static dyn CstEditDriver {
-    &PROPERTIES_DRIVER
-}
-
-impl PropertiesCstAdapter {
-    /// Creates a `.properties` CST adapter configured with `options`.
-    #[inline]
-    #[must_use]
-    pub const fn new(options: PropertiesOptions) -> Self {
-        Self { options }
-    }
-    /// Returns this adapter's [`PropertiesOptions`].
-    #[inline]
-    #[must_use]
-    pub const fn options(self) -> PropertiesOptions {
-        self.options
-    }
-}
+define_kv_format_adapter!(
+    PropertiesCstAdapter,
+    PropertiesOptions,
+    PROPERTIES_DRIVER,
+    properties_driver,
+    PropertiesOptions {
+        duplicates: Duplicates::Last,
+        max_nodes: 0
+    },
+    parse_properties_cst_with_options,
+    project_properties_tape_with_options,
+    root_value_node
+);

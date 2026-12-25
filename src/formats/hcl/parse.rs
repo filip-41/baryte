@@ -8,7 +8,7 @@ use alloc::borrow::Cow;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::columnar::hash::hash_bytes;
+use crate::model::cst::helpers::{LINEAR_NAME_LIMIT, NameIndex};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
@@ -25,7 +25,6 @@ use super::{
     TF_TEMPLATE,
 };
 
-const LINEAR_NAME_LIMIT: usize = 16;
 const ATTR_TAG: u32 = u32::MAX;
 
 macro_rules! fwd { ($($i:item)*) => { $($i)* }; }
@@ -36,13 +35,7 @@ fwd! {
     pub fn validate(src: &[u8]) -> Result<(), EditError> { parse_hcl_cst(SourceBuf::from_utf8(src.to_vec())?).map(|_| ()) }
     #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, u8, bool);
     impl KeyEntry {
-        #[inline] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
-    }
-    struct NameIndex(Vec<u32>);
-    impl NameIndex {
-        fn build(entries: &[KeyEntry], start: usize, src: &[u8], arena: &[u8], seed: u64) -> Self { let mut idx = Self(vec![u32::MAX; ((entries.len() - start) * 4).next_power_of_two().max(64)]); for (i, &e) in entries.iter().enumerate().skip(start) { idx.insert_slot(i as u32, e.bytes(src, arena), seed); } idx }
-        #[inline] fn insert_slot(&mut self, ei: u32, key: &[u8], seed: u64) { let mask = self.0.len() - 1; let mut pos = (hash_bytes(key, seed) as usize) & mask; while self.0[pos] != u32::MAX { pos = (pos + 1) & mask; } self.0[pos] = ei; }
-        #[inline] fn find(&self, entries: &[KeyEntry], key: &[u8], src: &[u8], arena: &[u8], seed: u64) -> Option<u32> { let (mask, first) = (self.0.len() - 1, key.first().copied().unwrap_or(0)); let mut pos = (hash_bytes(key, seed) as usize) & mask; while self.0[pos] != u32::MAX { let e = entries[self.0[pos] as usize]; if e.1 as usize == key.len() && e.3 == first && e.bytes(src, arena) == key { return Some(e.2); } pos = (pos + 1) & mask; } None }
+        #[inline(always)] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
     }
     #[derive(Clone, Copy)] struct ExprSnap(usize, usize, u32, u32, CstSnapshot);
 }
@@ -50,10 +43,8 @@ fwd! {
 /// Parses an HCL2 document into a lossless [`CstTree`] enforcing `limits`.
 pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<CstTree, EditError> {
     let builder = CstBuilder::new(FormatId::Hcl, src);
-    let seed = builder.index_seed();
     let mut p = HclParser {
         builder,
-        seed,
         pos: 0,
         limits,
         node_count: 0,
@@ -81,7 +72,6 @@ enum ParseFrame {
 
 struct HclParser {
     builder: CstBuilder,
-    seed: u64,
     pos: usize,
     limits: HclLimits,
     node_count: usize,
@@ -98,8 +88,8 @@ impl HclParser {
         #[inline] fn push_tok(&mut self, tk: TK, tf: u8, (s, len): (usize, usize), (l0, l1, t1): (u32, u32, u32)) -> Result<(), EditError> { self.builder.push_token_marked(tk, tf, SpanRef::source(s, len)?, l0, l1, t1)?; Ok(()) }
         #[inline] fn push_punct(&mut self, s: usize, len: usize, l0: u32, l1: u32, t1: u32) -> Result<(), EditError> { self.push_tok(TK::PUNCT, 0, (s, len), (l0, l1, t1)) }
         #[inline] fn push_leaf(&mut self, nk: SK, meta: u32, tk: TK, tf: u8, (s, len): (usize, usize), tr: (u32, u32, u32)) -> Result<(), EditError> { self.builder.push_leaf_node_marked(nk, meta, tk, tf, SpanRef::source(s, len)?, tr)?; Ok(()) }
-        #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { let src = self.builder.source_bytes(); if let Some(i) = idx { return i.find(&self.name_entries, key, src, &self.key_arena, self.seed); } let first = key.first().copied().unwrap_or(0); self.name_entries[start..].iter().find_map(|&e| (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.key_arena) == key).then_some(e.2)) }
-        #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { let (ei, src) = (self.name_entries.len() as u32, self.builder.source_bytes()); self.name_entries.push(e); let n = self.name_entries.len() - start; if let Some(i) = idx.as_mut() { if n * 2 > i.0.len() { *i = NameIndex::build(&self.name_entries, start, src, &self.key_arena, self.seed); } else { i.insert_slot(ei, e.bytes(src, &self.key_arena), self.seed); } } else if n > LINEAR_NAME_LIMIT { *idx = Some(NameIndex::build(&self.name_entries, start, src, &self.key_arena, self.seed)); } }
+        #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { let src = self.builder.source_bytes(); if let Some(i) = idx { return i.find(key, |ei| self.name_entries[ei as usize].bytes(src, &self.key_arena)).map(|ei| self.name_entries[ei as usize].2); } let first = key.first().copied().unwrap_or(0); self.name_entries[start..].iter().find_map(|&e| (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.key_arena) == key).then_some(e.2)) }
+        #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { let (ei, src) = (self.name_entries.len() as u32, self.builder.source_bytes()); self.name_entries.push(e); let n = self.name_entries.len() - start; if let Some(i) = idx.as_mut() { if n * 2 > i.len() { *i = NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena)); } else { i.insert_slot(ei, e.bytes(src, &self.key_arena)); } } else if n > LINEAR_NAME_LIMIT { *idx = Some(NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena))); } }
         #[inline] fn push_src_name(&mut self, start: usize, idx: &mut Option<NameIndex>, s: usize, e: usize, tag: u32) { self.push_name(start, idx, KeyEntry(s as u32, (e - s) as u32, tag, self.src()[s], false)); }
         #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap, se: bool, ab: bool, depth: usize) -> Result<(), EditError> { self.builder.rollback(bsnap); (self.pos, self.node_count) = (sp, nc); let end = self.scan_general_expr(se, depth)?; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_leaf(SK_EXPR, 0, TK::SCALAR, 0, (sp, end - sp), (l0, l1, t1)) }
         fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap) -> Result<(), EditError> { let cp = self.pos; if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, se, ab, depth); } self.pos = cp + 1; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_punct(cp, 1, l0, l1, t1)?; self.builder.finish_node()?; Ok(()) }

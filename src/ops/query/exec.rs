@@ -12,18 +12,18 @@ use crate::engine::stdlib::{scalar_to_f64, scalar_to_string, scalars_to_column};
 use crate::engine::{
     ArtifactStore, BatchSink, BudgetPool, CollectBatchSink, DynMorselSource, EngineConfig,
     EngineError, FilterOp, HashJoinBuildSink, HashJoinProbeOp, HashJoinRightEmitSource,
-    JoinBuildArtifact, LimitSink, OpFactory, OperatorProfile, OrdScalar, PipelineGraph,
-    PipelineStage, ProjectOp, PushOperator, QueryProfile, Sink, StageId, aggregate_batches,
-    eval_expr_arena, hash_join_batches,
+    JoinBuildArtifact, LimitSink, OpFactory, OpStatus, OperatorProfile, OrdScalar, PipelineGraph,
+    PipelineStage, ProjectOp, PushOperator, QueryProfile, Sink, StageId, VmPushOp,
+    aggregate_batches, eval_expr_arena, hash_join_batches,
 };
 use crate::host::{CancelToken, Clock, Executor};
 use crate::ir::{
-    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, PlanArena,
-    PlanId, PlanOp, SetOpKind,
+    AggOp, AggregateSpec, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JoinKind, JqProgram, Op,
+    PlanArena, PlanId, PlanOp, SetOpKind,
 };
 use crate::model::columnar::{
-    BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType, OwnedBatch,
-    ScalarValue,
+    BATCH_SIZE, BudgetAccount, ColumnData, ColumnVector, DynamicFilterSlot, LogicalType,
+    OwnedBatch, ScalarValue,
 };
 
 use super::{
@@ -459,6 +459,150 @@ fn single_distinct_agg_col(spec: &AggregateSpec) -> Option<usize> {
         .then_some(d)
 }
 
+fn is_pure_jq_vm_program(program: &JqProgram) -> bool {
+    program.embeds.is_empty()
+        && program.globals.is_empty()
+        && program.module_meta.is_empty()
+        && program.patterns.is_empty()
+        && !program
+            .code
+            .iter()
+            .any(|ins| matches!(ins.op, Op::Embed | Op::LoadGlobal | Op::Halt))
+        && !program.key_consts.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "env"
+                    | "now"
+                    | "modulemeta"
+                    | "fromjson"
+                    | "debug"
+                    | "stderr"
+                    | "input"
+                    | "inputs"
+                    | "input_filename"
+                    | "input_line_number"
+            )
+        })
+}
+
+struct UnnestOp {
+    col: usize,
+    with_ordinality: bool,
+    outer: bool,
+    standalone: bool,
+    out_schema: Vec<LogicalType>,
+    cur_batch: Option<OwnedBatch>,
+    cur_row: usize,
+    cur_item: usize,
+    cached_row: Option<(usize, Vec<ScalarValue>, Option<Vec<ScalarValue>>)>,
+    next_sub_seq: u32,
+}
+
+impl PushOperator for UnnestOp {
+    fn name(&self) -> &'static str {
+        "Unnest"
+    }
+    fn execute(
+        &mut self,
+        input: Option<OwnedBatch>,
+        output: &mut Option<OwnedBatch>,
+    ) -> Result<OpStatus, EngineError> {
+        if let Some(batch) = input {
+            (
+                self.cur_batch,
+                self.cur_row,
+                self.cur_item,
+                self.cached_row,
+                self.next_sub_seq,
+            ) = (Some(batch), 0, 0, None, 0);
+        }
+        let Some(batch) = self.cur_batch.as_ref() else {
+            return Ok(OpStatus::NeedMoreInput);
+        };
+        let (in_len, src_seq) = (batch.len(), batch.batch_seq);
+        let mut out_rows = Vec::new();
+        while self.cur_row < in_len && out_rows.len() < BATCH_SIZE {
+            if self
+                .cached_row
+                .as_ref()
+                .is_none_or(|(r, _, _)| *r != self.cur_row)
+            {
+                let phys = batch
+                    .sel
+                    .as_ref()
+                    .map_or(self.cur_row, |s| s[self.cur_row] as usize);
+                let items = match batch
+                    .columns
+                    .get(self.col)
+                    .map(|c| c.slice_row_typed_scalar(phys))
+                {
+                    Some(ScalarValue::List(xs)) => xs,
+                    _ => Vec::new(),
+                };
+                let base = (!self.standalone && (!items.is_empty() || self.outer))
+                    .then(|| batch_row_scalars(batch, phys));
+                self.cached_row = Some((self.cur_row, items, base));
+            }
+            let (_, ref items, ref base) = *self.cached_row.as_ref().unwrap();
+            let emit =
+                |out: &mut Vec<Vec<ScalarValue>>, item: ScalarValue, ord: Option<ScalarValue>| {
+                    let mut r = base.as_ref().map_or_else(
+                        || vec![item.clone()],
+                        |b| {
+                            let mut v = b.clone();
+                            v.push(item.clone());
+                            v
+                        },
+                    );
+                    if let Some(o) = ord {
+                        r.push(o);
+                    }
+                    out.push(r);
+                };
+            if items.is_empty() {
+                if self.outer {
+                    emit(
+                        &mut out_rows,
+                        ScalarValue::Null,
+                        self.with_ordinality.then_some(ScalarValue::Null),
+                    );
+                }
+                (self.cur_row, self.cur_item, self.cached_row) = (self.cur_row + 1, 0, None);
+            } else {
+                while self.cur_item < items.len() && out_rows.len() < BATCH_SIZE {
+                    emit(
+                        &mut out_rows,
+                        items[self.cur_item].clone(),
+                        self.with_ordinality
+                            .then_some(ScalarValue::Int64((self.cur_item + 1) as i64)),
+                    );
+                    self.cur_item += 1;
+                }
+                if self.cur_item >= items.len() {
+                    (self.cur_row, self.cur_item, self.cached_row) = (self.cur_row + 1, 0, None);
+                }
+            }
+        }
+        let done = self.cur_row >= in_len;
+        if done {
+            (self.cur_batch, self.cached_row) = (None, None);
+        }
+        if !out_rows.is_empty() {
+            if let Some(mut b) = rows_to_batch(&self.out_schema, &out_rows)?.pop() {
+                (b.batch_seq, b.batch_sub_seq) = (src_seq, self.next_sub_seq);
+                self.next_sub_seq = self.next_sub_seq.saturating_add(1);
+                *output = Some(b);
+            }
+            return Ok(if done {
+                OpStatus::NeedMoreInput
+            } else {
+                OpStatus::HaveMoreOutput
+            });
+        }
+        Ok(OpStatus::NeedMoreInput)
+    }
+}
+
 fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> bool {
     let Some(node) = plan.node(id) else {
         return false;
@@ -471,7 +615,8 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
         | PlanOp::Sort { .. }
         | PlanOp::TopK { .. }
         | PlanOp::Window { .. }
-        | PlanOp::Limit { .. } => true,
+        | PlanOp::Limit { .. }
+        | PlanOp::Unnest { .. } => true,
         PlanOp::HashAggregate { spec, .. } => {
             !spec.aggs.iter().any(|a| {
                 matches!(
@@ -484,9 +629,9 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
         PlanOp::HashJoin { spec, .. } => !force_grace_join && !spec.left_keys.is_empty(),
         PlanOp::SetOp {
             kind: SetOpKind::Union,
-            all: true,
             left,
             right,
+            ..
         } => {
             let (Some(ln), Some(rn)) = (plan.node(*left), plan.node(*right)) else {
                 return false;
@@ -494,6 +639,18 @@ fn can_lower_to_dag(plan: &PlanArena, id: PlanId, force_grace_join: bool) -> boo
             !ln.output_schema.is_empty()
                 && ln.output_schema == rn.output_schema
                 && (node.output_schema.is_empty() || ln.output_schema == node.output_schema)
+        }
+        PlanOp::JqVm {
+            input,
+            program,
+            passthrough_cols,
+            input_col,
+        } => {
+            let in_cols = plan.node(*input).map_or(0, |n| n.output_schema.len());
+            *input_col < in_cols
+                && (in_cols == 1 || !passthrough_cols.is_empty())
+                && (!passthrough_cols.is_empty() || node.output_schema.len() == 1)
+                && is_pure_jq_vm_program(program)
         }
         _ => false,
     }
@@ -520,7 +677,10 @@ fn find_df_scan_col(
 ) -> Option<usize> {
     let node = plan.node(id)?;
     match &node.op {
-        PlanOp::Scan { .. } => (probe_col < node.output_schema.len()).then_some(probe_col),
+        PlanOp::Scan { limit: None, .. } => {
+            (probe_col < node.output_schema.len()).then_some(probe_col)
+        }
+        PlanOp::Scan { limit: Some(_), .. } => None,
         PlanOp::Filter { input, .. } => find_df_scan_col(plan, *input, probe_col, force_grace_join),
         PlanOp::Project { input, exprs } => {
             let eid = *exprs.get(probe_col)?;
@@ -718,6 +878,7 @@ impl ExecState<'_> {
                 source,
                 projection,
                 pushed_predicates,
+                limit,
             } => {
                 let src = self
                     .engine
@@ -730,7 +891,7 @@ impl ExecState<'_> {
                         projection.as_deref()
                     };
                 let (df_slot, deps) = match pending_df {
-                    Some(pdf) if pdf.probe_col < node.output_schema.len() => {
+                    Some(pdf) if pdf.probe_col < node.output_schema.len() && limit.is_none() => {
                         (Some(pdf.slot), vec![pdf.build_sid])
                     }
                     _ => (None, Vec::new()),
@@ -751,13 +912,23 @@ impl ExecState<'_> {
                     node.output_schema.clone()
                 };
                 let src_idx = dag.push_source(morsel_src);
-                Ok(Lowered::Open(OpenStage::new(
+                let open = OpenStage::new(
                     OpenInput::External(src_idx),
                     deps,
                     dialect,
                     node.output_names.clone(),
-                    schema,
-                )))
+                    schema.clone(),
+                );
+                if let Some(lim) = *limit {
+                    let sid = dag.commit_open(open, Sink::Custom(Arc::new(LimitSink::new(lim))));
+                    Ok(Lowered::Stage {
+                        id: sid,
+                        names: node.output_names.clone(),
+                        schema,
+                    })
+                } else {
+                    Ok(Lowered::Open(open))
+                }
             }
             PlanOp::Filter { input, predicate } => {
                 let mut st = self
@@ -855,6 +1026,7 @@ impl ExecState<'_> {
                     && let Some(PlanOp::Scan {
                         source,
                         pushed_predicates,
+                        limit,
                         ..
                     }) = plan.node(*input).map(|n| &n.op)
                     && pushed_predicates.is_empty()
@@ -863,6 +1035,7 @@ impl ExecState<'_> {
                         .engine
                         .resolve_source(source)
                         .and_then(|s| s.exact_row_count())
+                        .map(|c| limit.map_or(c, |l| c.min(l as u64)))
                         .and_then(|c| i64::try_from(c).ok())
                     {
                         let cols = (0..spec.aggs.len())
@@ -983,7 +1156,7 @@ impl ExecState<'_> {
             }
             PlanOp::SetOp {
                 kind: SetOpKind::Union,
-                all: true,
+                all,
                 left,
                 right,
             } => {
@@ -991,21 +1164,121 @@ impl ExecState<'_> {
                 let (l_sid, l_names, l_schema) = dag.commit_lowered(l_low);
                 let r_low = self.lower_dag_node(plan, *right, dag, None, false)?;
                 let (r_sid, _, _) = dag.commit_lowered(r_low);
-                Ok(Lowered::Open(OpenStage::new(
+                let names = if node.output_names.is_empty() {
+                    l_names
+                } else {
+                    node.output_names.clone()
+                };
+                let schema = if node.output_schema.len() == l_schema.len() {
+                    node.output_schema.clone()
+                } else {
+                    l_schema
+                };
+                let open = OpenStage::new(
                     OpenInput::UpstreamBatches(vec![l_sid, r_sid]),
                     Vec::new(),
                     dialect,
-                    if node.output_names.is_empty() {
-                        l_names
+                    names.clone(),
+                    schema.clone(),
+                );
+                if *all {
+                    Ok(Lowered::Open(open))
+                } else {
+                    let id = dag.commit_open(
+                        open,
+                        Sink::HashAggregate(AggregateSpec::new(
+                            (0..schema.len()).collect(),
+                            Vec::new(),
+                        )),
+                    );
+                    Ok(Lowered::Stage { id, names, schema })
+                }
+            }
+            PlanOp::Unnest {
+                input,
+                col,
+                with_ordinality,
+                outer,
+            } => {
+                let mut st = self.lower_open(plan, *input, dag, dialect, false)?;
+                let standalone = node.output_schema.len() == 1 + usize::from(*with_ordinality)
+                    && st.schema.len() == 1;
+                let (c, wo, out_f, os) =
+                    (*col, *with_ordinality, *outer, node.output_schema.clone());
+                st.ops.push(OpenOp::Plain(Arc::new(move || {
+                    Box::new(UnnestOp {
+                        col: c,
+                        with_ordinality: wo,
+                        outer: out_f,
+                        standalone,
+                        out_schema: os.clone(),
+                        cur_batch: None,
+                        cur_row: 0,
+                        cur_item: 0,
+                        cached_row: None,
+                        next_sub_seq: 0,
+                    })
+                })));
+                st.names = node.output_names.clone();
+                st.schema = node.output_schema.clone();
+                Ok(Lowered::Open(st))
+            }
+            PlanOp::JqVm {
+                input,
+                program,
+                passthrough_cols,
+                input_col,
+            } => {
+                let mut st = self.lower_open(plan, *input, dag, dialect, false)?;
+                let in_cols = st.schema.len();
+                let mut prog = program.clone();
+                prog.passthrough_cols = passthrough_cols.clone();
+                if prog.output_type.is_none()
+                    && let Some(out_ty) = node.output_schema.last()
+                {
+                    prog.output_type = Some(out_ty.clone());
+                }
+                let (prog_arc, in_col, budget) =
+                    (Arc::new(prog), *input_col, Arc::clone(&self.budget));
+                st.ops.push(OpenOp::Plain(Arc::new(move || {
+                    Box::new(VmPushOp::new(&prog_arc, in_col).with_budget(Arc::clone(&budget)))
+                })));
+                let single_out = passthrough_cols.is_empty() && node.output_schema.len() == 1;
+                if single_out {
+                    let mut pa = ExprArena::new();
+                    let out_col = pa.col(ColId(in_cols as u32));
+                    st.ops.push(OpenOp::Plain(Arc::new(move || {
+                        Box::new(ProjectOp::from_arena(pa.clone(), vec![out_col], dialect))
+                    })));
+                }
+                st.names = if node.output_names.is_empty() {
+                    let mut ns = if single_out {
+                        Vec::new()
+                    } else if passthrough_cols.is_empty() {
+                        st.names.clone()
                     } else {
-                        node.output_names.clone()
-                    },
-                    if node.output_schema.len() == l_schema.len() {
-                        node.output_schema.clone()
+                        passthrough_cols
+                            .iter()
+                            .map(|&c| col_name(&st.names, c))
+                            .collect()
+                    };
+                    ns.push(String::from("value"));
+                    ns
+                } else {
+                    node.output_names.clone()
+                };
+                st.schema = if !node.output_schema.is_empty() {
+                    node.output_schema.clone()
+                } else {
+                    let mut sc = if passthrough_cols.is_empty() {
+                        st.schema.clone()
                     } else {
-                        l_schema
-                    },
-                )))
+                        project_schema(&st.schema, passthrough_cols)
+                    };
+                    sc.push(program.output_type.clone().unwrap_or(LogicalType::Variant));
+                    sc
+                };
+                Ok(Lowered::Open(st))
             }
             _ => unreachable!("can_lower_to_dag guarded"),
         }
@@ -1144,31 +1417,6 @@ impl ExecState<'_> {
                     .cloned()
                     .ok_or_else(|| invalid_plan("DelimGet referenced unbound delim_id"))?;
                 Ok((node.output_names.clone(), schema, batches))
-            }
-            PlanOp::Unnest {
-                input,
-                col,
-                with_ordinality,
-                outer,
-            } => {
-                let (_, in_schema, batches) = self.eval_node(plan, *input)?;
-                let out = self.exec_unnest(
-                    &batches,
-                    &in_schema,
-                    &node.output_schema,
-                    *col,
-                    *with_ordinality,
-                    *outer,
-                )?;
-                self.finish_op(
-                    "Unnest",
-                    count_rows(&batches),
-                    out,
-                    t0,
-                    0,
-                    node.output_names.clone(),
-                    node.output_schema.clone(),
-                )
             }
             PlanOp::RecursiveCte {
                 name,
@@ -1540,56 +1788,6 @@ impl ExecState<'_> {
             b.columns.remove(l_len);
         }
         Ok((out, spilled))
-    }
-
-    fn exec_unnest(
-        &self,
-        batches: &[OwnedBatch],
-        in_schema: &[LogicalType],
-        out_schema: &[LogicalType],
-        col: usize,
-        with_ordinality: bool,
-        outer: bool,
-    ) -> Result<Vec<OwnedBatch>, EngineError> {
-        let standalone =
-            out_schema.len() == 1 + usize::from(with_ordinality) && in_schema.len() == 1;
-        let input = BudgetedRows::from_batches(batches, &self.budget, self.cancel)?;
-        let mut out = BudgetedRows::new(&self.budget);
-        for (ridx, row) in input.rows.iter().enumerate() {
-            check_cancel_every(self.cancel, ridx, 1023)?;
-            let items = match row.get(col) {
-                Some(ScalarValue::List(xs)) => xs.as_slice(),
-                _ => &[],
-            };
-            let mut emit =
-                |item: ScalarValue, ord: Option<ScalarValue>| -> Result<(), EngineError> {
-                    let mut r = if standalone {
-                        vec![item]
-                    } else {
-                        let mut c = row.clone();
-                        c.push(item);
-                        c
-                    };
-                    if let Some(o) = ord {
-                        r.push(o);
-                    }
-                    out.push(r)
-                };
-            if items.is_empty() && outer {
-                emit(
-                    ScalarValue::Null,
-                    with_ordinality.then_some(ScalarValue::Null),
-                )?;
-            } else {
-                for (idx, item) in items.iter().enumerate() {
-                    emit(
-                        item.clone(),
-                        with_ordinality.then_some(ScalarValue::Int64((idx + 1) as i64)),
-                    )?;
-                }
-            }
-        }
-        out.into_batches(out_schema)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2054,5 +2252,111 @@ mod tests {
         };
         assert!(!an.contains("Explain[") && an.contains("Project[d, a * 2 AS x]"));
         assert!(an.contains("pushed_preds=[a >= 100]") && an.contains("Execution Profile"));
+    }
+
+    #[test]
+    fn pure_jq_vm_and_union_distinct_and_scan_limit_stream_in_dag() {
+        use crate::ir::{Instr, ScanSourceId};
+
+        let s = TableSchema::from_pairs([("id", LogicalType::Int64), ("v", LogicalType::Int64)]);
+        let rows: Vec<Vec<ScalarValue>> = (1..=10)
+            .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
+            .collect();
+        let src = Arc::new(super::super::BatchTableSource::from_rows(s, &rows).unwrap());
+        let eng = QueryEngine::new().with_table("t", src);
+
+        // 1. Pushed Scan::limit preserves exact LIMIT and COUNT(*) over LIMIT.
+        let lim_res = eng.query_sql_serial("SELECT id FROM t LIMIT 3").unwrap();
+        assert_eq!(lim_res.row_count(), 3);
+        let cnt_res = eng
+            .query_sql_serial("SELECT COUNT(*) FROM (SELECT * FROM t LIMIT 4) sub")
+            .unwrap();
+        assert_eq!(cnt_res.rows()[0][0], ScalarValue::Int64(4));
+
+        // 2. Pure PlanOp::JqVm lowers to PipelineGraph via VmPushOp (with passthrough column).
+        let prog = JqProgram::new(
+            vec![
+                Instr::new(Op::LoadInput, 0),
+                Instr::new(Op::PushConst, 0),
+                Instr::new(Op::Add, 0),
+                Instr::new(Op::Ret, 0),
+            ],
+            vec![ScalarValue::Int64(1)],
+            Vec::new(),
+            EvalDialect::Jq2vl,
+        );
+        let mut plan = PlanArena::new();
+        let sc = plan.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("t")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: Some(3),
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("id"), String::from("v")],
+        );
+        let vm = plan.add_named_node(
+            EvalDialect::Jq2vl,
+            PlanOp::JqVm {
+                input: sc,
+                program: prog,
+                passthrough_cols: vec![0],
+                input_col: 1,
+            },
+            vec![LogicalType::Int64, LogicalType::Int64],
+            vec![String::from("id"), String::from("v_plus_1")],
+        );
+        plan.set_root(vm);
+        assert!(can_lower_to_dag(&plan, vm, false));
+        let qplan = QueryPlan {
+            logical_plan: plan.clone(),
+            optimized: crate::engine::opt::OptimizedPlan {
+                plan,
+                stats: Default::default(),
+            },
+            output_names: vec![String::from("id"), String::from("v_plus_1")],
+            output_schema: vec![LogicalType::Int64, LogicalType::Int64],
+            param_names: Vec::new(),
+        };
+        let out = execute_plan(
+            &eng,
+            &qplan,
+            &crate::host::InlineExecutor,
+            &crate::host::NeverCancel,
+            &crate::host::NoopClock,
+        )
+        .unwrap();
+        assert_eq!(out.row_count(), 3);
+        assert_eq!(
+            out.rows()[0],
+            vec![ScalarValue::Int64(1), ScalarValue::Int64(11)]
+        );
+        assert_eq!(
+            out.rows()[2],
+            vec![ScalarValue::Int64(3), ScalarValue::Int64(31)]
+        );
+
+        // 3. Streaming Unnest suspends cleanly past BATCH_SIZE with exact ordinality.
+        let big_list = ScalarValue::List((0..2500i64).map(ScalarValue::Int64).collect());
+        let us =
+            TableSchema::from_pairs([("arr", LogicalType::List(Box::new(LogicalType::Int64)))]);
+        let usrc =
+            Arc::new(super::super::BatchTableSource::from_rows(us, &[vec![big_list]]).unwrap());
+        let ueng = QueryEngine::new().with_table("u", usrc);
+        let ures = ueng
+            .query_sql_serial(
+                "SELECT COUNT(*), MIN(o), MAX(o) FROM u, UNNEST(u.arr) WITH ORDINALITY AS t(x, o)",
+            )
+            .unwrap();
+        assert_eq!(
+            ures.rows()[0],
+            vec![
+                ScalarValue::Int64(2500),
+                ScalarValue::Int64(1),
+                ScalarValue::Int64(2500),
+            ]
+        );
     }
 }

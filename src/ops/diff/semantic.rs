@@ -12,14 +12,15 @@ use alloc::{
 };
 
 use super::{
-    DiffError, DiffOp, DiffOptions, DiffValue, IndexTable, PatchError, decode_pointer,
+    DiffError, DiffOp, DiffOptions, DiffValue, IndexTable, KeyedIndex, PatchError, decode_pointer,
     encode_pointer, from_tape_depth, parse_json_value, parse_rfc6901_index, write_diff_value_fmt,
     write_json_str,
 };
-use crate::model::{TreeTape, columnar::hash::mix64};
+use crate::model::TreeTape;
 
 const MAX_MYERS_WORK: usize = 1 << 22;
 const SMALL_ARRAY_CUTOFF: usize = 64;
+const MAX_FORWARD_MYERS_D: usize = 256;
 const MAX_PATIENCE_SPLITS: usize = 32;
 const MAX_HIST_SPLITS: usize = 16;
 const HIST_BUCKET_CAP: usize = 64;
@@ -44,17 +45,13 @@ pub fn diff_tapes(
     };
     match (a.nodes().is_empty(), b.nodes().is_empty()) {
         (true, true) => Ok(Vec::new()),
-        (true, false) => {
-            let value = rd(b)?;
-            let add = DiffOp::Add {
+        (true, false) => Ok((opts.max_ops != Some(0))
+            .then_some(DiffOp::Add {
                 path: String::new(),
-                value,
-            };
-            Ok((opts.max_ops != Some(0))
-                .then_some(add)
-                .into_iter()
-                .collect())
-        }
+                value: rd(b)?,
+            })
+            .into_iter()
+            .collect()),
         (false, true) => diff_values(&rd(a)?, &DiffValue::Null, opts),
         (false, false) => match super::tape::diff_tapes_fast(a, b, opts)? {
             Some(ops) => Ok(ops),
@@ -69,8 +66,12 @@ pub fn diff_values(
     b: &DiffValue,
     opts: &DiffOptions<'_>,
 ) -> Result<Vec<DiffOp>, DiffError> {
-    let vb = ValueBackend(diff_seed(opts), core::marker::PhantomData);
-    DiffCtx::run(vb, a, b, opts)
+    DiffCtx::run(
+        ValueBackend(diff_seed(opts), core::marker::PhantomData),
+        a,
+        b,
+        opts,
+    )
 }
 
 /// Computes a sequential structural diff transforming [`ScalarValue`](crate::model::columnar::ScalarValue) `a` into `b`.
@@ -91,13 +92,13 @@ pub fn diff_to_json_patch(ops: &[DiffOp]) -> Result<String, DiffError> {
         if i > 0 {
             out.push(b',');
         }
-        let (name, path, from, value): (&[u8], &str, Option<&str>, Option<&DiffValue>) = match op {
-            DiffOp::Add { path, value } => (b"add", path, None, Some(value)),
-            DiffOp::Remove { path } => (b"remove", path, None, None),
-            DiffOp::Replace { path, value, .. } => (b"replace", path, None, Some(value)),
-            DiffOp::Move { from, path } => (b"move", path, Some(from), None),
-            DiffOp::Copy { from, path } => (b"copy", path, Some(from), None),
-            DiffOp::Test { path, value } => (b"test", path, None, Some(value)),
+        let (name, from, value): (&[u8], Option<&str>, Option<&DiffValue>) = match op {
+            DiffOp::Add { value, .. } => (b"add", None, Some(value)),
+            DiffOp::Remove { .. } => (b"remove", None, None),
+            DiffOp::Replace { value, .. } => (b"replace", None, Some(value)),
+            DiffOp::Move { from, .. } => (b"move", Some(from), None),
+            DiffOp::Copy { from, .. } => (b"copy", Some(from), None),
+            DiffOp::Test { value, .. } => (b"test", None, Some(value)),
         };
         out.extend_from_slice(b"{\"op\":\"");
         out.extend_from_slice(name);
@@ -107,7 +108,7 @@ pub fn diff_to_json_patch(ops: &[DiffOp]) -> Result<String, DiffError> {
             write_json_str(f, &mut out);
         }
         out.extend_from_slice(b",\"path\":");
-        write_json_str(path, &mut out);
+        write_json_str(op.path(), &mut out);
         if let Some(v) = value {
             out.extend_from_slice(b",\"value\":");
             write_diff_value_fmt(v, &mut out, 0, true)?;
@@ -121,15 +122,14 @@ pub fn diff_to_json_patch(ops: &[DiffOp]) -> Result<String, DiffError> {
 /// Parses an RFC 6902 JSON Patch byte slice into a sequence of [`DiffOp`]s.
 pub fn parse_json_patch(json: &[u8]) -> Result<Vec<DiffOp>, PatchError> {
     let bad = |message: String| PatchError::InvalidPatchJson { message };
-    let mut root = parse_json_value(json)?;
-    let DiffValue::Array(items) = &mut root else {
+    let DiffValue::Array(ref mut items) = parse_json_value(json)? else {
         return Err(bad("RFC 6902 patch root must be a JSON array".into()));
     };
     items
         .drain(..)
         .enumerate()
         .map(|(idx, mut item)| {
-            let DiffValue::Object(fields) = &mut item else {
+            let DiffValue::Object(ref mut fields) = item else {
                 return Err(bad(format!("patch entry {idx} must be a JSON object")));
             };
             let (mut op_name, mut path, mut from, mut value) = (None, None, None, None);
@@ -145,44 +145,38 @@ pub fn parse_json_patch(json: &[u8]) -> Result<Vec<DiffOp>, PatchError> {
                     _ => {}
                 }
             }
-            let need = |v: Option<String>, f: &str| {
-                v.ok_or_else(|| bad(format!("patch entry {idx} missing {f:?}")))
+            let need = |opt: Option<String>, f: &str| {
+                opt.ok_or_else(|| bad(format!("patch entry {idx} missing {f:?}")))
             };
             let (op, path) = (need(op_name, "op")?, need(path, "path")?);
-            let _ = decode_pointer(&path)?;
-            let req = |opt: Option<String>, f: &str| -> Result<String, PatchError> {
-                let s =
-                    opt.ok_or_else(|| bad(format!("patch entry {idx} {op:?} missing {f:?}")))?;
-                let _ = decode_pointer(&s)?;
-                Ok(s)
-            };
-            let req_v =
-                || value.ok_or_else(|| bad(format!("patch entry {idx} {op:?} missing \"value\"")));
-            Ok(match op.as_str() {
-                "add" => DiffOp::Add {
+            decode_pointer(&path)?;
+            let req_v = || value.ok_or_else(|| bad(format!("patch entry {idx} missing \"value\"")));
+            match op.as_str() {
+                "add" => Ok(DiffOp::Add {
                     path,
                     value: req_v()?,
-                },
-                "remove" => DiffOp::Remove { path },
-                "replace" => DiffOp::Replace {
+                }),
+                "remove" => Ok(DiffOp::Remove { path }),
+                "replace" => Ok(DiffOp::Replace {
                     path,
                     old_value: None,
                     value: req_v()?,
-                },
-                "move" => DiffOp::Move {
-                    from: req(from, "from")?,
-                    path,
-                },
-                "copy" => DiffOp::Copy {
-                    from: req(from, "from")?,
-                    path,
-                },
-                "test" => DiffOp::Test {
+                }),
+                "test" => Ok(DiffOp::Test {
                     path,
                     value: req_v()?,
-                },
-                other => return Err(bad(format!("patch entry {idx}: unknown op {other:?}"))),
-            })
+                }),
+                "move" | "copy" => {
+                    let from = need(from, "from")?;
+                    decode_pointer(&from)?;
+                    Ok(if op == "move" {
+                        DiffOp::Move { from, path }
+                    } else {
+                        DiffOp::Copy { from, path }
+                    })
+                }
+                other => Err(bad(format!("patch entry {idx}: unknown op {other:?}"))),
+            }
         })
         .collect()
 }
@@ -247,11 +241,10 @@ impl<'a, B: DiffBackend> DiffCtx<'a, B> {
             collapse_cross_moves(&mut c.raw_ops, |&o, &n| c.b.eq((false, o), (true, n)));
         }
         let b = &c.b;
-        let cap = opts.max_ops.unwrap_or(usize::MAX);
         c.raw_ops
             .into_iter()
             .filter(|ro| !ro.dead)
-            .take(cap)
+            .take(opts.max_ops.unwrap_or(usize::MAX))
             .map(|ro| {
                 let path = encode_pointer(&ro.path);
                 Ok(match ro.data {
@@ -281,17 +274,16 @@ impl<'a, B: DiffBackend> DiffCtx<'a, B> {
             .is_some_and(|c| self.raw_ops.len() >= c.saturating_mul(mul))
     }
     fn push_raw(&mut self, extra: Option<String>, data: RawData<B::Node>, hash: u64) {
-        if self.at_op_limit() {
-            return;
+        if !self.at_op_limit() {
+            let mut path = self.path.clone();
+            path.extend(extra);
+            self.raw_ops.push(RawOp {
+                path,
+                data,
+                hash,
+                dead: false,
+            });
         }
-        let mut path = self.path.clone();
-        path.extend(extra);
-        self.raw_ops.push(RawOp {
-            path,
-            data,
-            hash,
-            dead: false,
-        });
     }
     pub(crate) fn push_replace(&mut self, a: B::Node, b: B::Node) {
         let ov = self.opts.include_old_values.then_some(a);
@@ -363,24 +355,19 @@ impl<'a, B: DiffBackend> DiffCtx<'a, B> {
         let hy: Vec<u64> = ys.iter().map(|&n| self.b.hash(true, n)).collect();
         let sv = Seq(&self.b, xs, ys, &hx, &hy);
         let mut align = SeqAlign::new(xs.len(), ys.len());
-        let (x0, x1, y0, y1) = sv.trim(
-            (0, xs.len(), 0, ys.len()),
-            &mut self.work,
-            Some(&mut align),
-            false,
-        );
+        let (x0, x1, y0, y1) = sv.trim((0, xs.len(), 0, ys.len()), &mut self.work, &mut align);
         if x0 < x1 && y0 < y1 {
             let (nx, ny, cap) = (x1 - x0, y1 - y0, self.opts.max_myers_edits.max(1));
             let small = nx <= SMALL_ARRAY_CUTOFF && ny <= SMALL_ARRAY_CUTOFF;
             let lim = if small { nx + ny } else { cap };
             if !((small || nx.abs_diff(ny) <= cap)
-                && myers_align_span(sv, (x0, x1, y0, y1), lim, &mut self.work, &mut align))
+                && myers_align_span(&sv, (x0, x1, y0, y1), lim, &mut self.work, &mut align))
             {
-                patience_histogram_align(sv, (x0, x1, y0, y1), &mut self.work, &mut align);
+                patience_histogram_align(&sv, (x0, x1, y0, y1), &mut self.work, &mut align);
             }
         }
         if self.opts.detect_moves {
-            pair_intra_array_moves(sv, &mut align);
+            pair_intra_array_moves(&sv, &mut align);
         }
         self.emit_array_from_align(xs, ys, &align, depth, false)
     }
@@ -405,62 +392,47 @@ impl<'a, B: DiffBackend> DiffCtx<'a, B> {
             }
             return Ok(());
         }
-        let mut live = LiveSeq::new(xs.len(), ys.len());
+        let mut live = LiveSeq::new(xs.len(), align.move_src.iter().any(Option::is_some));
         for (j, &y_val) in ys.iter().enumerate() {
             let matched = if let Some(ti) = align.pair_x[j] {
                 loop {
-                    let cur = live.at(j);
-                    if cur == ti as i32 {
+                    let cur = live.head().unwrap();
+                    if cur == ti {
                         break;
                     }
-                    if cur >= 0 && align.move_src[cur as usize].is_some() {
-                        let tp = live.pos_of(ti);
-                        self.emit_move(format!("{tp}"), format!("{j}"));
-                        live.move_item(tp, j);
+                    if align.move_src[cur].is_some() {
+                        self.emit_move(format!("{}", live.pos_of(j, ti)), format!("{j}"));
                         break;
                     }
-                    self.push_leaf(format!("{j}"), false, xs[cur as usize]);
-                    live.remove_at(j);
+                    self.push_leaf(format!("{j}"), false, xs[cur]);
+                    live.kill(cur);
                 }
-                Some(ti)
+                Some((ti, align.exact[j]))
             } else if let Some(si) = align.move_dst[j] {
-                let pos = live.pos_of(si);
+                let pos = live.pos_of(j, si);
                 if pos != j {
                     self.emit_move(format!("{pos}"), format!("{j}"));
-                    live.move_item(pos, j);
                 }
-                Some(si)
+                Some((si, align.exact[j]))
+            } else if !is_keyed
+                && let Some(cur) = live.head()
+                && (align.pair_y[cur], align.move_src[cur]) == (None, None)
+            {
+                Some((cur, false))
             } else {
-                let cur = if !is_keyed && j < live.total {
-                    live.at(j)
-                } else {
-                    NIL
-                };
-                if cur >= 0
-                    && (align.pair_y[cur as usize], align.move_src[cur as usize]) == (None, None)
-                {
-                    live.finalize_at(j);
-                    self.diff_child(format!("{j}"), xs[cur as usize], y_val, depth)?;
-                    continue;
-                }
                 self.push_leaf(format!("{j}"), true, y_val);
-                let u = live.nodes.len() as i32;
-                live.nodes.push(TreapNode::new(NIL, u));
-                live.insert_node(j, u);
-                live.total += 1;
                 None
             };
-            if let Some(i) = matched {
-                live.finalize_at(j);
-                if !align.exact[j] {
+            if let Some((i, exact)) = matched {
+                live.kill(i);
+                if !exact {
                     self.diff_child(format!("{j}"), xs[i], y_val, depth)?;
                 }
             }
         }
-        while live.total > ys.len() {
-            let ylen = ys.len();
-            self.push_leaf(format!("{ylen}"), false, xs[live.at(ylen) as usize]);
-            live.remove_at(ylen);
+        while let Some(cur) = live.head() {
+            self.push_leaf(format!("{}", ys.len()), false, xs[cur]);
+            live.kill(cur);
         }
         Ok(())
     }
@@ -519,7 +491,7 @@ impl<'a> DiffBackend for ValueBackend<'a> {
     }
 }
 
-// Sequence Alignment: Primary-Key, Linear-Space Myers, Patience/Histogram, LIS
+// Sequence Alignment: Primary-Key, Bounded Forward Myers, Patience/Histogram, LIS
 
 struct SeqAlign {
     pair_y: Vec<Option<usize>>,
@@ -546,16 +518,10 @@ impl SeqAlign {
 }
 
 struct Seq<'a, B: DiffBackend>(&'a B, &'a [B::Node], &'a [B::Node], &'a [u64], &'a [u64]);
-impl<B: DiffBackend> Clone for Seq<'_, B> {
-    fn clone(&self) -> Self {
-        *self
-    }
-}
-impl<B: DiffBackend> Copy for Seq<'_, B> {}
 
 impl<B: DiffBackend> Seq<'_, B> {
     #[inline]
-    fn eq(self, i: usize, j: usize, work: &mut usize, hash_only: bool) -> bool {
+    fn eq(&self, i: usize, j: usize, work: &mut usize, hash_only: bool) -> bool {
         if *work == 0 {
             return false;
         }
@@ -563,92 +529,20 @@ impl<B: DiffBackend> Seq<'_, B> {
         self.3[i] == self.4[j] && (hash_only || self.0.eq((false, self.1[i]), (true, self.2[j])))
     }
     fn trim(
-        self,
+        &self,
         (mut x0, mut x1, mut y0, mut y1): Span,
         work: &mut usize,
-        mut align: Option<&mut SeqAlign>,
-        hash_only: bool,
+        align: &mut SeqAlign,
     ) -> Span {
-        while x0 < x1 && y0 < y1 && self.eq(x0, y0, work, hash_only) {
-            if let Some(a) = align.as_deref_mut() {
-                a.anchor(x0, y0, true);
-            }
+        while x0 < x1 && y0 < y1 && self.eq(x0, y0, work, false) {
+            align.anchor(x0, y0, true);
             (x0, y0) = (x0 + 1, y0 + 1);
         }
-        while x0 < x1 && y0 < y1 && self.eq(x1 - 1, y1 - 1, work, hash_only) {
+        while x0 < x1 && y0 < y1 && self.eq(x1 - 1, y1 - 1, work, false) {
             (x1, y1) = (x1 - 1, y1 - 1);
-            if let Some(a) = align.as_deref_mut() {
-                a.anchor(x1, y1, true);
-            }
+            align.anchor(x1, y1, true);
         }
         (x0, x1, y0, y1)
-    }
-    fn mid_snake(
-        self,
-        ((sx0, sy0), (x0, x1, y0, y1), (budget, at)): ((usize, usize), Span, (usize, usize)),
-        (f, b): (&mut [usize], &mut [usize]),
-        work: &mut usize,
-    ) -> Option<(usize, usize)> {
-        let (n, m) = (x1 - x0, y1 - y0);
-        let delta = n as isize - m as isize;
-        if delta.unsigned_abs() > budget || budget < 2 {
-            return None;
-        }
-        let odd = (delta & 1) != 0;
-        let most = (budget + usize::from(odd)) / 2;
-        (f[at + 1], b[at + 1]) = (0, 0);
-        for d in 0..=most {
-            if *work == 0 {
-                return None;
-            }
-            let d_i = d as isize;
-            for dir in 0..2 {
-                let (arr, other) = if dir == 0 {
-                    (&mut *f, &*b)
-                } else {
-                    (&mut *b, &*f)
-                };
-                let mut k = -d_i;
-                while k <= d_i {
-                    let idx = (at as isize + k) as usize;
-                    let mut u = if k == -d_i || (k != d_i && arr[idx - 1] < arr[idx + 1]) {
-                        arr[idx + 1]
-                    } else {
-                        arr[idx - 1] + 1
-                    };
-                    let mut v = (u as isize - k) as usize;
-                    let (su, sv0) = (u, v);
-                    while u < n && v < m {
-                        let (xi, yi) = if dir == 0 {
-                            (sx0 + x0 + u, sy0 + y0 + v)
-                        } else {
-                            (sx0 + x1 - 1 - u, sy0 + y1 - 1 - v)
-                        };
-                        if !self.eq(xi, yi, work, true) {
-                            break;
-                        }
-                        (u, v) = (u + 1, v + 1);
-                    }
-                    if *work == 0 {
-                        return None;
-                    }
-                    arr[idx] = u;
-                    let lim = d_i - isize::from(dir == 0);
-                    if odd == (dir == 0)
-                        && (delta - lim..=delta + lim).contains(&k)
-                        && u + other[(at as isize + delta - k) as usize] >= n
-                    {
-                        return Some(if dir == 0 {
-                            (x0 + su, y0 + sv0)
-                        } else {
-                            (x1 - u, y1 - v)
-                        });
-                    }
-                    k += 2;
-                }
-            }
-        }
-        None
     }
 }
 
@@ -659,25 +553,23 @@ fn try_keyed_align<B: DiffBackend>(
     key: &str,
     detect_moves: bool,
 ) -> Option<SeqAlign> {
-    let index = |right: bool, items: &[B::Node]| {
-        let mut keys = Vec::<(B::Node, u64)>::with_capacity(items.len());
-        let mut tbl = IndexTable::new(items.len(), 0);
-        for (idx, &it) in items.iter().enumerate() {
-            let kv = b.key_field(right, it, key)?;
-            let h = b.hash(right, kv);
-            if !tbl.insert_unique(idx, h, |p| b.eq((right, keys[p].0), (right, kv))) {
-                return None;
-            }
-            keys.push((kv, h));
-        }
-        Some((keys, tbl))
+    let build = |right: bool, items: &[B::Node]| {
+        KeyedIndex::build_with(
+            items,
+            |&it| {
+                b.key_field(right, it, key)
+                    .map(|kv| (kv, b.hash(right, kv)))
+            },
+            |l, r| b.eq((right, l), (right, r)),
+        )
     };
-    let ((kx, tx), (ky, _)) = (index(false, xs)?, index(true, ys)?);
-    let matched: Vec<_> = ky
+    let (ix, iy) = (build(false, xs)?, build(true, ys)?);
+    let matched: Vec<_> = iy
+        .keys
         .iter()
         .enumerate()
         .filter_map(|(j, &(kv, h))| {
-            tx.get(h, |p| b.eq((false, kx[p].0), (true, kv)))
+            ix.find_with(h, |k| b.eq((false, k), (true, kv)))
                 .map(|i| (i, j))
         })
         .collect();
@@ -688,10 +580,10 @@ fn try_keyed_align<B: DiffBackend>(
         in_lis[pos] = true;
     }
     for (idx, &(i, j)) in matched.iter().enumerate() {
+        let eq = b.eq((false, xs[i]), (true, ys[j]));
         if in_lis[idx] {
-            align.anchor(i, j, b.eq((false, xs[i]), (true, ys[j])));
+            align.anchor(i, j, eq);
         } else if detect_moves {
-            let eq = b.eq((false, xs[i]), (true, ys[j]));
             (align.move_src[i], align.move_dst[j], align.exact[j]) = (Some(j), Some(i), eq);
         }
     }
@@ -722,68 +614,83 @@ fn lis_indices(seq: &[usize]) -> Vec<usize> {
 }
 
 fn myers_align_span<B: DiffBackend>(
-    sv: Seq<'_, B>,
+    sv: &Seq<'_, B>,
     (sx0, sx1, sy0, sy1): Span,
     edit_cap: usize,
     work: &mut usize,
     align: &mut SeqAlign,
 ) -> bool {
     let (nx, ny) = (sx1 - sx0, sy1 - sy0);
-    if *work == 0 || nx.abs_diff(ny) > edit_cap {
+    let max_d = edit_cap.min(nx + ny).min(MAX_FORWARD_MYERS_D);
+    if *work == 0 || nx.abs_diff(ny) > max_d {
         return false;
     }
     if nx == 0 || ny == 0 {
         return true;
     }
-    let max_d = edit_cap.min(nx + ny);
-    let room = max_d.div_ceil(2) + 2;
-    let (mut fwd, mut bwd) = (vec![0usize; 2 * room + 1], vec![0usize; 2 * room + 1]);
-    let (mut rem, mut add) = (vec![false; nx], vec![false; ny]);
-    let (mut stack, mut edits) = (vec![(0usize, nx, 0usize, ny)], 0usize);
-    while let Some((x0, x1, y0, y1)) = stack.pop() {
-        let (tx0, tx1, ty0, ty1) =
-            sv.trim((sx0 + x0, sx0 + x1, sy0 + y0, sy0 + y1), work, None, true);
-        let (x0, x1, y0, y1) = (tx0 - sx0, tx1 - sx0, ty0 - sy0, ty1 - sy0);
-        if *work == 0 {
-            return false;
+    let off = max_d + 1;
+    let (mut v, mut trace, mut found) = (vec![0u32; 2 * max_d + 3], Vec::new(), None);
+    'outer: for d in 0..=max_d {
+        if d > 0 {
+            trace.extend_from_slice(&v[off - (d - 1)..=off + (d - 1)]);
         }
-        if x0 == x1 || y0 == y1 {
-            edits += if x0 == x1 {
-                add[y0..y1].fill(true);
-                y1 - y0
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (off as isize + k) as usize;
+            let mut x = if d == 0 {
+                0
+            } else if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1] as usize
             } else {
-                rem[x0..x1].fill(true);
-                x1 - x0
+                v[idx - 1] as usize + 1
             };
-            if edits > max_d {
+            let mut y = (x as isize - k) as usize;
+            while x < nx && y < ny && sv.eq(sx0 + x, sy0 + y, work, true) {
+                (x, y) = (x + 1, y + 1);
+            }
+            if *work == 0 {
                 return false;
             }
-        } else {
-            let budget = (max_d - edits).min((x1 - x0) + (y1 - y0));
-            let args = ((sx0, sy0), (x0, x1, y0, y1), (budget, room));
-            let Some((mx, my)) = sv.mid_snake(args, (&mut fwd, &mut bwd), work) else {
-                return false;
-            };
-            stack.push((mx, x1, my, y1));
-            stack.push((x0, mx, y0, my));
+            v[idx] = x as u32;
+            if x >= nx && y >= ny {
+                found = Some(d);
+                break 'outer;
+            }
+            k += 2;
         }
     }
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < nx && j < ny {
-        if !rem[i] && !add[j] {
-            if sv.0.eq((false, sv.1[sx0 + i]), (true, sv.2[sy0 + j])) {
-                align.anchor(sx0 + i, sy0 + j, true);
-            }
-            (i, j) = (i + 1, j + 1);
+    let Some(ed) = found else { return false };
+    let (mut x, mut y) = (nx, ny);
+    for step in (0..=ed).rev() {
+        let (px, py) = if step == 0 {
+            (0, 0)
         } else {
-            (i, j) = (i + usize::from(rem[i]), j + usize::from(!rem[i]));
+            let prev = &trace[(step - 1) * (step - 1)..step * step];
+            let (mid, s_i, k) = ((step - 1) as isize, step as isize, x as isize - y as isize);
+            let pk = if k == -s_i
+                || (k != s_i && prev[(mid + k - 1) as usize] < prev[(mid + k + 1) as usize])
+            {
+                k + 1
+            } else {
+                k - 1
+            };
+            let px = prev[(mid + pk) as usize] as usize;
+            (px, (px as isize - pk) as usize)
+        };
+        while x > px && y > py {
+            (x, y) = (x - 1, y - 1);
+            if sv.0.eq((false, sv.1[sx0 + x]), (true, sv.2[sy0 + y])) {
+                align.anchor(sx0 + x, sy0 + y, true);
+            }
         }
+        (x, y) = (px, py);
     }
     true
 }
 
 fn patience_histogram_align<B: DiffBackend>(
-    sv: Seq<'_, B>,
+    sv: &Seq<'_, B>,
     init: Span,
     work: &mut usize,
     align: &mut SeqAlign,
@@ -791,7 +698,7 @@ fn patience_histogram_align<B: DiffBackend>(
     let mut spans = vec![(init.0, init.1, init.2, init.3, 0usize, 0usize)];
     let (mut next_x, mut next_y) = (vec![-1i32; sv.1.len()], vec![-1i32; sv.2.len()]);
     while let Some((sx0, sx1, sy0, sy1, pat_depth, hist_depth)) = spans.pop() {
-        let (sx0, sx1, sy0, sy1) = sv.trim((sx0, sx1, sy0, sy1), work, Some(align), false);
+        let (sx0, sx1, sy0, sy1) = sv.trim((sx0, sx1, sy0, sy1), work, align);
         let (nx, ny) = (sx1 - sx0, sy1 - sy0);
         if *work == 0 || nx == 0 || ny == 0 {
             continue;
@@ -804,55 +711,47 @@ fn patience_histogram_align<B: DiffBackend>(
         if *work == 0 {
             return;
         }
-
-        // Group `xs[sx0..sx1]` and `ys[sy0..sy1]` via shared `IndexTable`.
-        let mut tbl = IndexTable::new(nx, 0);
-        let mut bkt: Vec<(i32, i32, u32, u32)> = Vec::with_capacity(nx);
+        let (mut tbl, mut bkt) = (
+            IndexTable::new(nx, 0),
+            Vec::<(i32, i32, u32, u32)>::with_capacity(nx),
+        );
         for p in (sx0..sx1).rev() {
-            let hp = sv.3[p];
-            if let Some(bi) = tbl.get(hp, |bi| {
+            if let Some(bi) = tbl.get(sv.3[p], |bi| {
                 sv.0.eq((false, sv.1[bkt[bi].0 as usize]), (false, sv.1[p]))
             }) {
                 (next_x[p], bkt[bi].0, bkt[bi].2) = (bkt[bi].0, p as i32, bkt[bi].2 + 1);
             } else {
-                let bi = bkt.len();
+                tbl.insert_unique(bkt.len(), sv.3[p], |_| false);
                 bkt.push((p as i32, -1, 1, 0));
                 next_x[p] = -1;
-                tbl.insert_unique(bi, hp, |_| false);
             }
         }
-        let mut y_bkt = vec![usize::MAX; ny];
         for q in (sy0..sy1).rev() {
             if let Some(bi) = tbl.get(sv.4[q], |bi| {
                 sv.0.eq((false, sv.1[bkt[bi].0 as usize]), (true, sv.2[q]))
             }) {
-                (next_y[q], bkt[bi].1, bkt[bi].3, y_bkt[q - sy0]) =
-                    (bkt[bi].1, q as i32, bkt[bi].3 + 1, bi);
+                (next_y[q], bkt[bi].1, bkt[bi].3) = (bkt[bi].1, q as i32, bkt[bi].3 + 1);
             }
         }
-
-        let (mut cx, mut cy) = (Vec::new(), Vec::new());
-        for q in sy0..sy1 {
-            let bi = y_bkt[q - sy0];
-            if bi != usize::MAX && bkt[bi].2 == 1 && bkt[bi].3 == 1 {
-                cx.push(bkt[bi].0 as usize);
-                cy.push(q);
-            }
-        }
-        let is_pat = !cx.is_empty();
+        let mut uniq: Vec<(usize, usize)> = bkt
+            .iter()
+            .filter(|b| b.2 == 1 && b.3 == 1)
+            .map(|b| (b.1 as usize, b.0 as usize))
+            .collect();
+        let is_pat = !uniq.is_empty();
         let anchors: Vec<(usize, usize)> = if is_pat {
-            lis_indices(&cx)
+            uniq.sort_unstable_by_key(|&(y, _)| y);
+            let xs_u: Vec<usize> = uniq.iter().map(|&(_, x)| x).collect();
+            lis_indices(&xs_u)
                 .into_iter()
-                .map(|k| (cx[k], cy[k]))
+                .map(|k| (uniq[k].1, uniq[k].0))
                 .collect()
-        } else if hist_depth < MAX_HIST_SPLITS {
-            let Some(&b) = bkt
+        } else if hist_depth < MAX_HIST_SPLITS
+            && let Some(&b) = bkt
                 .iter()
                 .filter(|b| b.3 > 0 && (b.2 as usize) <= HIST_BUCKET_CAP)
                 .min_by_key(|b| b.2 + b.3)
-            else {
-                continue;
-            };
+        {
             let (mut px, mut py, mut pts) = (b.0, b.1, Vec::new());
             while px >= 0 && py >= 0 {
                 pts.push((px as usize, py as usize));
@@ -862,9 +761,10 @@ fn patience_histogram_align<B: DiffBackend>(
         } else {
             continue;
         };
-
-        let next_hist = hist_depth + usize::from(!is_pat);
-        let push_ok = !is_pat || pat_depth + 1 < MAX_PATIENCE_SPLITS;
+        let (next_hist, push_ok) = (
+            hist_depth + usize::from(!is_pat),
+            !is_pat || pat_depth + 1 < MAX_PATIENCE_SPLITS,
+        );
         let (mut px, mut py, base_len) = (sx0, sy0, spans.len());
         for (ax, ay) in anchors {
             align.anchor(ax, ay, true);
@@ -880,254 +780,87 @@ fn patience_histogram_align<B: DiffBackend>(
     }
 }
 
-fn pair_intra_array_moves<B: DiffBackend>(sv: Seq<'_, B>, align: &mut SeqAlign) {
-    let (nx, ny) = (sv.1.len(), sv.2.len());
+fn pair_intra_array_moves<B: DiffBackend>(sv: &Seq<'_, B>, align: &mut SeqAlign) {
     let unmatched = align.pair_y.iter().filter(|p| p.is_none()).count();
     if unmatched == 0 {
         return;
     }
-    let mut tbl = IndexTable::new(unmatched, nx);
-    for i in 0..nx {
-        if align.pair_y[i].is_none() {
-            tbl.insert_fifo(i, sv.3[i], |r| sv.0.eq((false, sv.1[r]), (false, sv.1[i])));
-        }
+    let mut tbl = IndexTable::new(unmatched, sv.1.len());
+    for i in (0..sv.1.len()).filter(|&i| align.pair_y[i].is_none()) {
+        tbl.insert_fifo(i, sv.3[i], |r| sv.0.eq((false, sv.1[r]), (false, sv.1[i])));
     }
-    for j in 0..ny {
-        if align.pair_x[j].is_none()
-            && let Some(i) = tbl.pop_fifo(sv.4[j], |r| sv.0.eq((false, sv.1[r]), (true, sv.2[j])))
-        {
+    for j in (0..sv.2.len()).filter(|&j| align.pair_x[j].is_none()) {
+        if let Some(i) = tbl.pop_fifo(sv.4[j], |r| sv.0.eq((false, sv.1[r]), (true, sv.2[j]))) {
             (align.move_src[i], align.move_dst[j], align.exact[j]) = (Some(j), Some(i), true);
         }
     }
 }
 
-// Live array index tracker: O(log N) iterative implicit treap (reusable scratch)
-
-const NIL: i32 = -1;
-
-#[derive(Clone, Copy)]
-struct TreapNode {
-    ch: [i32; 2],
-    parent: i32,
-    size: i32,
-    id: i32,
-    prio: u32,
-}
-
-impl TreapNode {
-    #[inline]
-    const fn new(id: i32, idx: i32) -> Self {
-        let prio = (mix64((idx as u64).wrapping_add(0x9e37_79b9_7f4a_7c15)) >> 32) as u32;
-        Self {
-            ch: [NIL, NIL],
-            parent: NIL,
-            size: 1,
-            id,
-            prio,
-        }
-    }
-}
+// Live array index tracker: O(1) amortized head + O(log N) Fenwick tree for moves
 
 struct LiveSeq {
-    nodes: Vec<TreapNode>,
-    node_of: Vec<i32>,
-    root: i32,
-    total: usize,
-    l_buf: Vec<(i32, usize)>,
-    r_buf: Vec<(i32, usize)>,
+    alive: Vec<bool>,
+    cursor: usize,
+    bit: Vec<i32>,
 }
 
 impl LiveSeq {
-    fn new(n: usize, extra_cap: usize) -> Self {
-        let (mut nodes, mut node_of, mut root, mut last) =
-            (Vec::with_capacity(n + extra_cap), vec![NIL; n], NIL, NIL);
-        for (i, slot) in node_of.iter_mut().enumerate() {
-            let u = i as i32;
-            *slot = u;
-            nodes.push(TreapNode::new(u, u));
-            let mut prev = NIL;
-            while last >= 0 && nodes[last as usize].prio < nodes[u as usize].prio {
-                treap_pull(&mut nodes, last);
-                (prev, last) = (last, nodes[last as usize].parent);
-            }
-            nodes[u as usize].ch[0] = prev;
-            if prev >= 0 {
-                nodes[prev as usize].parent = u;
-            }
-            nodes[u as usize].parent = last;
-            if last >= 0 {
-                nodes[last as usize].ch[1] = u;
-            } else {
-                root = u;
-            }
-            last = u;
-        }
-        while last >= 0 {
-            treap_pull(&mut nodes, last);
-            last = nodes[last as usize].parent;
-        }
-        let (l_buf, r_buf) = (Vec::with_capacity(64), Vec::with_capacity(64));
+    fn new(n: usize, has_moves: bool) -> Self {
+        let bit = if has_moves {
+            (0..=n).map(|k| (k & k.wrapping_neg()) as i32).collect()
+        } else {
+            Vec::new()
+        };
         Self {
-            nodes,
-            node_of,
-            root,
-            total: n,
-            l_buf,
-            r_buf,
+            alive: vec![true; n],
+            cursor: 0,
+            bit,
         }
     }
     #[inline]
-    fn at(&self, pos: usize) -> i32 {
-        self.nodes[self.at_node(pos) as usize].id
-    }
-    fn at_node(&self, pos: usize) -> i32 {
-        let (mut cur, mut rem) = (self.root, pos as i32);
-        while cur >= 0 {
-            let lsz = treap_sz(&self.nodes, self.nodes[cur as usize].ch[0]);
-            if rem == lsz {
-                return cur;
-            }
-            let side = usize::from(rem > lsz);
-            rem -= if side == 1 { lsz + 1 } else { 0 };
-            cur = self.nodes[cur as usize].ch[side];
+    fn head(&mut self) -> Option<usize> {
+        while self.cursor < self.alive.len() && !self.alive[self.cursor] {
+            self.cursor += 1;
         }
-        NIL
+        (self.cursor < self.alive.len()).then_some(self.cursor)
     }
-    fn pos_of(&self, id: usize) -> usize {
-        let mut u = self.node_of[id];
-        if u < 0 {
-            return self.total;
-        }
-        let mut pos = treap_sz(&self.nodes, self.nodes[u as usize].ch[0]) as usize;
-        while self.nodes[u as usize].parent >= 0 {
-            let p = self.nodes[u as usize].parent;
-            if self.nodes[p as usize].ch[1] == u {
-                pos += treap_sz(&self.nodes, self.nodes[p as usize].ch[0]) as usize + 1;
-            }
-            u = p;
-        }
-        pos
-    }
-    fn finalize_at(&mut self, pos: usize) {
-        let u = self.at_node(pos) as usize;
-        if self.nodes[u].id >= 0 {
-            self.node_of[self.nodes[u].id as usize] = NIL;
-        }
-        self.nodes[u].id = NIL;
-    }
-    fn remove_at(&mut self, pos: usize) {
-        self.total -= 1;
-        let mid = self.extract(pos);
-        if mid >= 0 && self.nodes[mid as usize].id >= 0 {
-            self.node_of[self.nodes[mid as usize].id as usize] = NIL;
+    #[inline]
+    fn kill(&mut self, i: usize) {
+        self.alive[i] = false;
+        let mut k = i + 1;
+        while k < self.bit.len() {
+            self.bit[k] -= 1;
+            k += k & k.wrapping_neg();
         }
     }
-    fn insert_node(&mut self, pos: usize, node: i32) {
-        let (l, r) = self.split(self.root, pos);
-        let ml = self.merge(l, node);
-        self.root = self.merge(ml, r);
-    }
-    fn move_item(&mut self, from_pos: usize, to_pos: usize) {
-        let mid = self.extract(from_pos);
-        self.insert_node(to_pos, mid);
-    }
-    fn split(&mut self, root: i32, k: usize) -> (i32, i32) {
-        self.l_buf.clear();
-        self.r_buf.clear();
-        let (mut cur, mut rem) = (root, k as i32);
-        while cur >= 0 {
-            let lsz = treap_sz(&self.nodes, self.nodes[cur as usize].ch[0]);
-            if rem <= lsz {
-                self.r_buf.push((cur, 0));
-                cur = self.nodes[cur as usize].ch[0];
-            } else {
-                rem -= lsz + 1;
-                self.l_buf.push((cur, 1));
-                cur = self.nodes[cur as usize].ch[1];
-            }
+    #[inline]
+    fn pos_of(&self, prefix_len: usize, id: usize) -> usize {
+        let (mut s, mut k) = (prefix_len, id);
+        while k > 0 {
+            s += self.bit[k] as usize;
+            k &= k - 1;
         }
-        (
-            relink_chain(&mut self.nodes, &self.l_buf, NIL),
-            relink_chain(&mut self.nodes, &self.r_buf, NIL),
-        )
+        s
     }
-    fn merge(&mut self, mut a: i32, mut b: i32) -> i32 {
-        self.l_buf.clear();
-        while a >= 0 && b >= 0 {
-            if self.nodes[a as usize].prio >= self.nodes[b as usize].prio {
-                self.l_buf.push((a, 1));
-                a = self.nodes[a as usize].ch[1];
-            } else {
-                self.l_buf.push((b, 0));
-                b = self.nodes[b as usize].ch[0];
-            }
-        }
-        relink_chain(&mut self.nodes, &self.l_buf, if a >= 0 { a } else { b })
-    }
-    fn extract(&mut self, pos: usize) -> i32 {
-        let (left, rest) = self.split(self.root, pos);
-        let (mid, right) = self.split(rest, 1);
-        self.root = self.merge(left, right);
-        if mid >= 0 {
-            let n = &mut self.nodes[mid as usize];
-            (n.parent, n.ch, n.size) = (NIL, [NIL, NIL], 1);
-        }
-        mid
-    }
-}
-
-#[inline]
-fn treap_sz(nodes: &[TreapNode], u: i32) -> i32 {
-    if u >= 0 { nodes[u as usize].size } else { 0 }
-}
-#[inline]
-fn treap_pull(nodes: &mut [TreapNode], u: i32) {
-    nodes[u as usize].size =
-        1 + treap_sz(nodes, nodes[u as usize].ch[0]) + treap_sz(nodes, nodes[u as usize].ch[1]);
-}
-
-fn relink_chain(nodes: &mut [TreapNode], chain: &[(i32, usize)], mut child: i32) -> i32 {
-    for &(u, side) in chain.iter().rev() {
-        nodes[u as usize].ch[side] = child;
-        if child >= 0 {
-            nodes[child as usize].parent = u;
-        }
-        treap_pull(nodes, u);
-        child = u;
-    }
-    if child >= 0 {
-        nodes[child as usize].parent = NIL;
-    }
-    child
 }
 
 // Safe cross-container move collapsing
 
-fn path_is_prefix(prefix: &[String], full: &[String]) -> bool {
-    full.len() >= prefix.len() && full[..prefix.len()] == *prefix
-}
-
-fn move_from<V>(op: &RawOp<V>) -> Option<&[String]> {
-    match &op.data {
-        RawData::Move(f) => Some(f),
-        _ => None,
-    }
-}
-
 fn op_touches_or_shifts<V>(op: &RawOp<V>, target: &[String]) -> bool {
-    let overlaps = |p: &[String]| path_is_prefix(p, target) || path_is_prefix(target, p);
-    if op.dead {
-        return false;
-    }
-    if overlaps(&op.path) || move_from(op).is_some_and(overlaps) {
-        return true;
-    }
-    !matches!(op.data, RawData::Replace(_, _))
-        && (0..target.len()).any(|d| {
-            let hits = |p: &[String]| p.len() == d + 1 && path_is_prefix(&target[..d], p);
-            parse_rfc6901_index(&target[d]).is_some()
-                && (hits(&op.path) || move_from(op).is_some_and(hits))
-        })
+    let overlaps = |p: &[String]| target.starts_with(p) || p.starts_with(target);
+    let from = match &op.data {
+        RawData::Move(f) => Some(f.as_slice()),
+        _ => None,
+    };
+    !op.dead
+        && (overlaps(&op.path)
+            || from.is_some_and(overlaps)
+            || (!matches!(op.data, RawData::Replace(_, _))
+                && (0..target.len()).any(|d| {
+                    let hits = |p: &[String]| p.len() == d + 1 && p.starts_with(&target[..d]);
+                    parse_rfc6901_index(&target[d]).is_some()
+                        && (hits(&op.path) || from.is_some_and(hits))
+                })))
 }
 
 fn collapse_cross_moves<V>(raw_ops: &mut [RawOp<V>], mut eq: impl FnMut(&V, &V) -> bool) {
@@ -1153,26 +886,22 @@ fn collapse_cross_moves<V>(raw_ops: &mut [RawOp<V>], mut eq: impl FnMut(&V, &V) 
             let RawData::Remove(ref old_v) = raw_ops[r].data else {
                 return None;
             };
-            if raw_ops[r].dead
-                || !eq(old_v, new_v)
-                || path_is_prefix(&raw_ops[r].path, &raw_ops[a].path)
+            if raw_ops[r].dead || !eq(old_v, new_v) || raw_ops[a].path.starts_with(&raw_ops[r].path)
             {
                 return None;
             }
-            let range = if r < a { (r + 1)..a } else { a..r };
-            raw_ops[range]
+            raw_ops[if r < a { (r + 1)..a } else { a..r }]
                 .iter()
                 .all(|op| {
                     !op_touches_or_shifts(op, &raw_ops[r].path)
                         && !op_touches_or_shifts(&raw_ops[r], &op.path)
-                        && !move_from(op).is_some_and(|f| op_touches_or_shifts(&raw_ops[r], f))
+                        && !matches!(&op.data, RawData::Move(f) if op_touches_or_shifts(&raw_ops[r], f))
                 })
                 .then_some((ci, r))
         });
         if let Some((ci, r)) = chosen {
             cands.remove(ci);
-            let from = raw_ops[r].path.clone();
-            (raw_ops[r].dead, raw_ops[a].data) = (true, RawData::Move(from));
+            (raw_ops[r].dead, raw_ops[a].data) = (true, RawData::Move(raw_ops[r].path.clone()));
         }
     }
 }

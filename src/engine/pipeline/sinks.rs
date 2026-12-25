@@ -12,8 +12,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::{ByteWrite, CancelToken, Executor, SyncLock};
 use crate::ir::{AggregateSpec, CmpMode, SortKey, WindowSpec};
-use crate::model::columnar::{BudgetAccount, LogicalType, OwnedBatch, VectorBatch};
-use crate::model::write::{FormatBatchWriter, WriteReport};
+use crate::model::columnar::{BatchSeq, BudgetAccount, LogicalType, OwnedBatch, VectorBatch};
+use crate::model::write::{BatchChunkBuilder, EncodedChunk, FormatBatchWriter, WriteReport};
 
 use super::super::EngineError;
 use super::super::budget::{
@@ -90,6 +90,22 @@ impl<W: FormatBatchWriter, O: ByteWrite> WriterBatchSink<W, O> {
         (self.writer, self.out)
     }
 
+    /// Converts this sink into a bounded-RAM parallel streaming [`PipelineSink`] that encodes
+    /// chunks on worker threads and commits them in deterministic [`BatchSeq`] order.
+    #[must_use]
+    pub fn into_parallel_sink(self) -> Arc<dyn PipelineSink>
+    where
+        W: 'static,
+        O: 'static,
+    {
+        Arc::new(ParallelWriteSink(Arc::new(OrderedStream::new(
+            0,
+            None,
+            (usize::MAX, 0),
+            self,
+        ))))
+    }
+
     fn ensure_started(&mut self, batch_schema: Option<&[LogicalType]>) -> Result<(), EngineError> {
         if self.started {
             return Ok(());
@@ -135,6 +151,284 @@ impl<W: FormatBatchWriter, O: ByteWrite> BatchSink for WriterBatchSink<W, O> {
     }
 }
 
+struct OrderedState<T> {
+    frontiers: Vec<u64>,
+    claimed: usize,
+    tie: u64,
+    map: BTreeMap<(BatchSeq, u64), (T, usize)>,
+    bytes: usize,
+    res: Option<MemoryReservation>,
+}
+
+/// Bounded-RAM deterministic [`BatchSeq`] reorder queue owning output sink `O` (lock order:
+/// always `out` -> `state`, ensuring ready items emit strictly in order without blocking `state`).
+pub(super) struct OrderedStream<T, O> {
+    state: SyncLock<OrderedState<T>>,
+    pub(super) out: SyncLock<O>,
+    caps: (usize, usize),
+}
+
+impl<T, O> OrderedStream<T, O> {
+    pub(super) fn new(
+        workers: usize,
+        res: Option<MemoryReservation>,
+        caps: (usize, usize),
+        out: O,
+    ) -> Self {
+        Self {
+            state: SyncLock::new(OrderedState {
+                frontiers: alloc::vec![0; workers],
+                claimed: 0,
+                tie: 0,
+                map: BTreeMap::new(),
+                bytes: 0,
+                res,
+            }),
+            out: SyncLock::new(out),
+            caps,
+        }
+    }
+
+    fn claim(&self, workers: usize) -> usize {
+        self.state.with(|s| {
+            if s.frontiers.is_empty() {
+                s.frontiers.resize(workers.max(1), 0);
+            }
+            let w = s.claimed;
+            s.claimed += 1;
+            if w >= s.frontiers.len() {
+                s.frontiers.push(0);
+            }
+            w
+        })
+    }
+
+    fn drain_ready(
+        &self,
+        mut emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.out.with(|o| -> Result<(), EngineError> {
+            while let Some(it) = self.state.with(|s| {
+                let wm = s.frontiers.iter().copied().min().unwrap_or(u64::MAX);
+                s.map
+                    .first_key_value()
+                    .is_some_and(|(k, _)| k.0.0 < wm)
+                    .then(|| {
+                        let (_, (it, est)) = s.map.pop_first().unwrap();
+                        s.bytes = s.bytes.saturating_sub(est);
+                        if let Some(r) = s.res.as_mut() {
+                            let _ = r.set_usage(s.bytes);
+                        }
+                        it
+                    })
+            }) {
+                emit(o, it)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn step(
+        &self,
+        wid: usize,
+        mut item: Option<(BatchSeq, u64, T, usize)>,
+        cancel: Option<&dyn CancelToken>,
+        mut emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        let nf = item.as_ref().map_or(u64::MAX, |x| x.1);
+        loop {
+            let (ready, over) = self.state.with(|s| -> Result<_, EngineError> {
+                if let Some((seq, f, val, est)) = item.take() {
+                    let next_bytes = s.bytes.saturating_add(est);
+                    if let Some(r) = s.res.as_mut() {
+                        r.set_usage(next_bytes)?;
+                    }
+                    s.bytes = next_bytes;
+                    s.tie += 1;
+                    s.map.insert((seq, s.tie), (val, est));
+                    s.frontiers[wid] = f;
+                } else if nf == u64::MAX {
+                    s.frontiers[wid] = u64::MAX;
+                }
+                let wm = s.frontiers.iter().copied().min().unwrap_or(u64::MAX);
+                let cap = if self.caps.1 == 0 {
+                    s.frontiers.len().saturating_mul(2).max(8)
+                } else {
+                    self.caps.1
+                };
+                let ready = s.map.first_key_value().is_some_and(|(k, _)| k.0.0 < wm);
+                let over = cancel.is_some_and(|c| !c.is_cancelled())
+                    && nf < u64::MAX
+                    && nf > wm
+                    && (s.bytes >= self.caps.0 || s.map.len() >= cap);
+                Ok((ready, over))
+            })?;
+            if ready {
+                self.drain_ready(&mut emit)?;
+            }
+            if !over {
+                return Ok(());
+            }
+            (0..64).for_each(|_| core::hint::spin_loop());
+        }
+    }
+
+    pub(super) fn drain_all(
+        &self,
+        emit: impl FnMut(&mut O, T) -> Result<(), EngineError>,
+    ) -> Result<(), EngineError> {
+        self.state.with(|s| s.frontiers.clear());
+        self.drain_ready(emit)
+    }
+}
+
+enum WriteItem {
+    Chunk(EncodedChunk),
+    Batch(OwnedBatch),
+}
+
+fn commit_write<W: FormatBatchWriter, O: ByteWrite>(
+    w: &mut WriterBatchSink<W, O>,
+    item: WriteItem,
+) -> Result<(), EngineError> {
+    match item {
+        WriteItem::Chunk(ch) => {
+            w.rows_written += ch.rows as u64;
+            Ok(w.writer.commit_chunk(ch, &mut w.out)?)
+        }
+        WriteItem::Batch(b) => w.push_batch(b),
+    }
+}
+
+type WriteStream<W, O> = OrderedStream<WriteItem, WriterBatchSink<W, O>>;
+
+fn put_write<W: FormatBatchWriter, O: ByteWrite>(
+    st: &WriteStream<W, O>,
+    wid: usize,
+    it: Option<(BatchSeq, u64, WriteItem)>,
+    c: Option<&dyn CancelToken>,
+) -> Result<(), EngineError> {
+    st.step(wid, it.map(|(s, f, v)| (s, f, v, 0)), c, commit_write)
+}
+
+struct ParallelWriteSink<W: FormatBatchWriter, O: ByteWrite>(Arc<WriteStream<W, O>>);
+
+struct ParallelWriteWorker<W: FormatBatchWriter, O: ByteWrite> {
+    stream: Arc<WriteStream<W, O>>,
+    builder: Option<Box<dyn BatchChunkBuilder>>,
+    wid: usize,
+    seq: Option<(BatchSeq, u64)>,
+}
+
+impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> WorkerSink
+    for ParallelWriteWorker<W, O>
+{
+    fn consume_borrowed(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        ctx: &SinkContext<'_>,
+    ) -> Result<bool, EngineError> {
+        if batch.is_empty() {
+            return Ok(false);
+        }
+        let c = Some(ctx.stage_cancel as &dyn CancelToken);
+        let Some(ref mut b) = self.builder else {
+            let o = take_to_owned_batch(batch.clone(), Some(ctx.budget_acct))?;
+            let (s, bs) = (o.seq(), o.batch_seq);
+            put_write(
+                &self.stream,
+                self.wid,
+                Some((s, bs, WriteItem::Batch(o))),
+                c,
+            )?;
+            return Ok(false);
+        };
+        let ns = batch.batch_seq;
+        if let Some((fs, ls)) = self.seq
+            && ns != ls
+            && ns != ls.saturating_add(1)
+        {
+            if let Some(ch) = b.finish_chunk()? {
+                let it = Some((fs, ls, WriteItem::Chunk(ch)));
+                put_write(&self.stream, self.wid, it, c)?;
+            }
+            self.seq = None;
+        }
+        let (mut s0, mut done) = (self.seq.map_or_else(|| batch.seq(), |x| x.0), Vec::new());
+        b.push_batch(batch, &mut done)?;
+        for ch in done {
+            let it = Some((s0, ns, WriteItem::Chunk(ch)));
+            put_write(&self.stream, self.wid, it, c)?;
+            s0 = batch.seq();
+        }
+        self.seq = Some((s0, ns));
+        Ok(false)
+    }
+    fn finish_worker(&mut self, _: &SinkContext<'_>) -> Result<(), EngineError> {
+        if let (Some((fs, ls)), Some(b)) = (self.seq.take(), self.builder.as_mut())
+            && let Some(ch) = b.finish_chunk()?
+        {
+            let it = Some((fs, ls, WriteItem::Chunk(ch)));
+            put_write(&self.stream, self.wid, it, None)?;
+        }
+        put_write(&self.stream, self.wid, None, None)
+    }
+    fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+        self
+    }
+}
+
+impl<W: FormatBatchWriter + 'static, O: ByteWrite + 'static> PipelineSink
+    for ParallelWriteSink<W, O>
+{
+    fn name(&self) -> &'static str {
+        "ParallelWrite"
+    }
+    fn prepare_stage(&self) {
+        self.0.state.with(|s| {
+            s.frontiers.clear();
+            s.claimed = 0;
+        });
+        let _ = self.0.drain_all(|_, _| Ok(()));
+    }
+    fn output_schema(&self, _: &[LogicalType]) -> Option<Vec<LogicalType>> {
+        Some(Vec::new())
+    }
+    fn new_worker(
+        &self,
+        schema: &[LogicalType],
+        ctx: &SinkContext<'_>,
+    ) -> Result<Box<dyn WorkerSink>, EngineError> {
+        let builder = self.0.out.with(|w| -> Result<_, EngineError> {
+            w.ensure_started(Some(schema))?;
+            Ok(w.writer.new_chunk_builder())
+        })?;
+        Ok(Box::new(ParallelWriteWorker {
+            stream: Arc::clone(&self.0),
+            builder,
+            wid: self.0.claim(ctx.workers),
+            seq: None,
+        }))
+    }
+    fn skip_worker(&self, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
+        put_write(&self.0, self.0.claim(ctx.workers), None, None)
+    }
+    fn finalize(
+        &self,
+        _: Vec<Box<dyn WorkerSink>>,
+        schema: &[LogicalType],
+        _: &SinkContext<'_>,
+        _: &dyn Executor,
+        _: &dyn CancelToken,
+        _: &mut dyn BatchSink,
+    ) -> Result<Option<StageArtifact>, EngineError> {
+        self.0.out.with(|w| w.ensure_started(Some(schema)))?;
+        self.0.drain_all(commit_write)?;
+        self.0.out.with(|w| w.finish())?;
+        Ok(None)
+    }
+}
+
 /// Shared per-stage context passed into [`PipelineSink`] workers and finalization.
 pub struct SinkContext<'a> {
     /// Dialect comparison mode for the stage.
@@ -171,6 +465,11 @@ pub trait WorkerSink: Send {
         self.consume_borrowed(&batch, ctx)
     }
 
+    /// Optional hook invoked on the worker thread after its final batch (still in parallel).
+    fn finish_worker(&mut self, _ctx: &SinkContext<'_>) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Upcasts into `Box<dyn Any + Send>` for type-safe downcasting in [`PipelineSink::finalize`].
     fn into_any(self: Box<Self>) -> Box<dyn Any + Send>;
 }
@@ -203,12 +502,21 @@ pub trait PipelineSink: Send + Sync {
     fn is_immediately_finished(&self) -> bool {
         false
     }
+    /// Returns `true` when the sink is the built-in pass-through [`Sink::Collect`] that can
+    /// stream directly into a [`BatchSink`] via a bounded reorder window.
+    fn is_passthrough_collect(&self) -> bool {
+        false
+    }
     /// Constructs one worker-local [`WorkerSink`] accumulator for `schema`.
     fn new_worker(
         &self,
         schema: &[LogicalType],
         ctx: &SinkContext<'_>,
     ) -> Result<Box<dyn WorkerSink>, EngineError>;
+    /// Optional hook invoked when a worker exits without ever constructing a [`WorkerSink`].
+    fn skip_worker(&self, _ctx: &SinkContext<'_>) -> Result<(), EngineError> {
+        Ok(())
+    }
     /// Finalizes all worker accumulators, streaming output batches into `out_sink` and optionally
     /// returning a custom [`StageArtifact`].
     fn finalize(
@@ -626,6 +934,14 @@ impl PipelineSink for Sink {
         }
     }
 
+    fn is_passthrough_collect(&self) -> bool {
+        match self {
+            Self::Collect => true,
+            Self::Custom(c) => c.is_passthrough_collect(),
+            _ => false,
+        }
+    }
+
     fn validate_schema(&self, schema: &[LogicalType]) -> Result<(), EngineError> {
         match self {
             Self::HashAggregate(spec) => {
@@ -846,5 +1162,19 @@ impl PipelineSink for Sink {
             }
         }
         Ok(None)
+    }
+
+    fn skip_worker(&self, ctx: &SinkContext<'_>) -> Result<(), EngineError> {
+        if let Self::Custom(c) = self {
+            return c.skip_worker(ctx);
+        }
+        Ok(())
+    }
+
+    fn cutoff_seq(&self) -> Option<Arc<AtomicU64>> {
+        if let Self::Custom(c) = self {
+            return c.cutoff_seq();
+        }
+        None
     }
 }

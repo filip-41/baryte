@@ -54,12 +54,12 @@ pub use dynamic_filter::{
     SelectivityGate, TIER1_MAX_DENSE_SPAN, TIER1_MAX_KEYS, TIER2_MAX_KEYS, TIER3_MAX_KEYS,
     apply_dynamic_filters_to_batch, eval_between_is_tautology, intersect_dict_bitset,
 };
-#[cfg(feature = "__columnar")]
 pub use hash::{
-    MERSENNE_P, cmp_i64_f64, cmp_u64_f64, hash_numeric_decimal128, hash_numeric_f64,
-    hash_numeric_i64, hash_numeric_u64, mersenne_residue_decimal128, mersenne_residue_f64,
-    mersenne_residue_i64, mersenne_residue_u64,
+    DEFAULT_HASH_SEED, MERSENNE_P, cmp_i64_f64, cmp_u64_f64, mersenne_residue_decimal128,
+    mersenne_residue_f64, mersenne_residue_i64, mersenne_residue_u64,
 };
+#[cfg(feature = "__columnar")]
+pub use hash::{hash_numeric_decimal128, hash_numeric_f64, hash_numeric_i64, hash_numeric_u64};
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]
 pub(crate) use morsel::impl_format_morsel_source;
@@ -67,8 +67,8 @@ pub(crate) use morsel::impl_format_morsel_source;
 pub use morsel::{BatchSliceSource, DynMorselCursor, DynMorselSource, MorselSource};
 #[cfg(feature = "__columnar")]
 pub use predicate::{
-    CmpOp, ColumnPredicate, DynamicFilterSlot, PredicateOp, ScanPredicate, eval_column_predicate,
-    eval_stats_may_match,
+    CmpOp, ColumnPredicate, ColumnStats, DynamicFilterSlot, IndexStats, PredicateOp, ScanPredicate,
+    TableStats, eval_column_predicate, eval_stats_may_match,
 };
 #[cfg(feature = "__columnar")]
 #[allow(unused_imports)]

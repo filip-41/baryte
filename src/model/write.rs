@@ -408,20 +408,21 @@ pub fn format_date32(days: i32, out: &mut String) {
     write_date32_bytes(days, out);
 }
 
-/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64`.
-#[cfg(feature = "__columnar")]
+/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64` using unit code
+/// (`0 = s, 1 = ms, 2 = us, 3 = ns`) without requiring columnar feature flags.
+#[allow(dead_code)]
 #[inline]
-pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
+pub(crate) fn write_timestamp64_raw_bytes<S: AsciiSink>(
     ticks: i64,
-    unit: TimeUnit,
+    unit_code: u8,
     tz_id: u16,
     out: &mut S,
 ) {
-    let (tps, width): (i128, usize) = match unit {
-        TimeUnit::Second => (1, 0),
-        TimeUnit::Millisecond => (1_000, 3),
-        TimeUnit::Microsecond => (1_000_000, 6),
-        TimeUnit::Nanosecond => (1_000_000_000, 9),
+    let (tps, width): (i128, usize) = match unit_code {
+        0 => (1, 0),
+        1 => (1_000, 3),
+        2 => (1_000_000, 6),
+        _ => (1_000_000_000, 9),
     };
     let t = i128::from(ticks);
     let (secs, frac) = (t.div_euclid(tps), t.rem_euclid(tps) as u32);
@@ -452,6 +453,24 @@ pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
     if tz_id != 0 {
         out.push_ascii(b'Z');
     }
+}
+
+/// Appends ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]` for `Timestamp64`.
+#[cfg(feature = "__columnar")]
+#[inline]
+pub(crate) fn write_timestamp64_bytes<S: AsciiSink>(
+    ticks: i64,
+    unit: TimeUnit,
+    tz_id: u16,
+    out: &mut S,
+) {
+    let code = match unit {
+        TimeUnit::Second => 0,
+        TimeUnit::Millisecond => 1,
+        TimeUnit::Microsecond => 2,
+        TimeUnit::Nanosecond => 3,
+    };
+    write_timestamp64_raw_bytes(ticks, code, tz_id, out);
 }
 
 /// Formats a `Timestamp64` tick count as ISO-8601 `YYYY-MM-DDTHH:MM:SS[.frac][Z]`.
@@ -710,6 +729,7 @@ pub fn write_json_escaped_str(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
     write_quoted_escaped_str_sink(s, b'"', ascii, out);
 }
 
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn write_json_escaped_str_sink<S: AsciiSink>(s: &[u8], ascii: bool, out: &mut S) {
     write_quoted_escaped_str_sink(s, b'"', ascii, out);
@@ -803,16 +823,23 @@ pub(crate) struct JsonSink<'a> {
 
 #[allow(dead_code)]
 impl<'a> JsonSink<'a> {
-    pub(crate) fn new(
+    pub(crate) fn with_buffers(
         out: &'a mut dyn ByteWrite,
         opts: &WriteOptions,
         color: Option<&'a ColorPalette>,
         spaced: bool,
+        mut buf: Vec<u8>,
+        mut tmp: String,
     ) -> Self {
+        buf.clear();
+        tmp.clear();
+        if !spaced && buf.capacity() < JSON_FLUSH_THRESHOLD {
+            buf.reserve(JSON_FLUSH_THRESHOLD - buf.capacity());
+        }
         Self {
             out,
-            buf: Vec::with_capacity(if spaced { 0 } else { JSON_FLUSH_THRESHOLD }),
-            tmp: String::new(),
+            buf,
+            tmp,
             written: 0,
             color,
             compact: opts.compact || spaced,
@@ -822,6 +849,19 @@ impl<'a> JsonSink<'a> {
             sort_keys: opts.sort_keys,
             ascii: opts.ascii,
         }
+    }
+
+    pub(crate) fn into_buffers(self) -> (Vec<u8>, String) {
+        (self.buf, self.tmp)
+    }
+
+    pub(crate) fn new(
+        out: &'a mut dyn ByteWrite,
+        opts: &WriteOptions,
+        color: Option<&'a ColorPalette>,
+        spaced: bool,
+    ) -> Self {
+        Self::with_buffers(out, opts, color, spaced, Vec::new(), String::new())
     }
 
     pub(crate) fn compact_to(out: &'a mut dyn ByteWrite, spaced: bool) -> Self {
@@ -1218,7 +1258,7 @@ impl KeyDedupTable {
         Self {
             slots: Vec::new(),
             epoch: 0,
-            seed: crate::model::columnar::hash::runtime_hash_seed(0x5752_4954),
+            seed: crate::model::columnar::hash::DEFAULT_HASH_SEED ^ 0x5752_4954,
         }
     }
 
@@ -1532,11 +1572,130 @@ pub(crate) fn write_tape_json(
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+fn write_tape_json_fast_rec(
+    tape: &TreeTape<'_>,
+    idx: usize,
+    depth: usize,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+    scratch2: &mut Vec<u8>,
+    dedup: &mut KeyDedupTable,
+) -> Result<(), WriteError> {
+    if emit_tape_scalar(tape, idx, false, sink, scratch)? {
+        return Ok(());
+    }
+    let nodes = tape.nodes();
+    let node = nodes[idx];
+    if depth >= 16 {
+        return write_tape_json_iter(tape, idx, depth, sink, scratch, scratch2, dedup, false);
+    }
+    match node.kind() {
+        Some(NodeKind::Array) => {
+            let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+            let mut cur = idx + 1;
+            if cur >= end {
+                return sink.push_colored(C_ARR, b"[]");
+            }
+            sink.push_colored(C_ARR, b"[")?;
+            let mut first = true;
+            while cur < end {
+                if !first {
+                    sink.push_colored(C_ARR, sink.comma())?;
+                }
+                first = false;
+                sink.push_indent(depth + 1)?;
+                write_tape_json_fast_rec(tape, cur, depth + 1, sink, scratch, scratch2, dedup)?;
+                cur = tape.next_sibling(cur);
+            }
+            sink.push_indent(depth)?;
+            sink.push_colored(C_ARR, b"]")
+        }
+        Some(NodeKind::Object) => {
+            let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+            let mut ki = idx + 1;
+            if ki >= end {
+                return sink.push_colored(C_OBJ, b"{}");
+            }
+            if !dedup.is_unique_object(tape, idx, end, scratch, scratch2) {
+                return write_tape_json_iter(
+                    tape, idx, depth, sink, scratch, scratch2, dedup, false,
+                );
+            }
+            sink.push_colored(C_OBJ, b"{")?;
+            let mut first = true;
+            while ki < end {
+                let vi = tape.next_sibling(ki);
+                if vi >= end {
+                    break;
+                }
+                if !first {
+                    sink.push_colored(C_OBJ, sink.comma())?;
+                }
+                first = false;
+                sink.push_indent(depth + 1)?;
+                sink.push_json_str(tape_key_bytes(tape, nodes[ki], scratch), C_FIELD)?;
+                sink.push_colored(C_OBJ, sink.colon())?;
+                write_tape_json_fast_rec(tape, vi, depth + 1, sink, scratch, scratch2, dedup)?;
+                ki = tape.next_sibling(vi);
+            }
+            sink.push_indent(depth)?;
+            sink.push_colored(C_OBJ, b"}")
+        }
+        _ => write_tape_json_iter(tape, idx, depth, sink, scratch, scratch2, dedup, false),
+    }
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 fn write_tape_json_at_inner(
     tape: &TreeTape<'_>,
     root_idx: usize,
     sink: &mut JsonSink<'_>,
     scratch: &mut Vec<u8>,
+    strict: bool,
+) -> Result<(), WriteError> {
+    let nodes = tape.nodes();
+    if nodes.get(root_idx).is_none() {
+        return if strict {
+            Ok(())
+        } else {
+            sink.push_colored(C_NULL, b"null")
+        };
+    }
+    let mut dedup = KeyDedupTable::new();
+    let mut scratch2: Vec<u8> = Vec::new();
+    if !strict && !sink.sort_keys {
+        return write_tape_json_fast_rec(
+            tape,
+            root_idx,
+            0,
+            sink,
+            scratch,
+            &mut scratch2,
+            &mut dedup,
+        );
+    }
+    write_tape_json_iter(
+        tape,
+        root_idx,
+        0,
+        sink,
+        scratch,
+        &mut scratch2,
+        &mut dedup,
+        strict,
+    )
+}
+
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+#[allow(clippy::too_many_arguments)]
+fn write_tape_json_iter(
+    tape: &TreeTape<'_>,
+    root_idx: usize,
+    start_depth: usize,
+    sink: &mut JsonSink<'_>,
+    scratch: &mut Vec<u8>,
+    scratch2: &mut Vec<u8>,
+    dedup: &mut KeyDedupTable,
     strict: bool,
 ) -> Result<(), WriteError> {
     let nodes = tape.nodes();
@@ -1548,8 +1707,6 @@ fn write_tape_json_at_inner(
         };
     };
     let mut stack: Vec<TapeAct<'_>> = Vec::with_capacity(32);
-    let mut dedup = KeyDedupTable::new();
-    let mut scratch2: Vec<u8> = Vec::new();
     if strict && matches!(root.kind(), Some(NodeKind::Document | NodeKind::Element)) {
         let root_elem = if root.kind() == Some(NodeKind::Element) {
             root_idx
@@ -1562,12 +1719,12 @@ fn write_tape_json_at_inner(
             .ok_or(WriteError::BadOption("target"))?;
         sink.push_colored(C_OBJ, b"{")?;
         stack.extend([
-            TapeAct::Close(C_OBJ, b"}", 0),
-            TapeAct::Elem(root_elem, 1),
-            TapeAct::Key(Cow::Borrowed(name), 1, true),
+            TapeAct::Close(C_OBJ, b"}", start_depth),
+            TapeAct::Elem(root_elem, start_depth + 1),
+            TapeAct::Key(Cow::Borrowed(name), start_depth + 1, true),
         ]);
     } else {
-        stack.push(TapeAct::Val(root_idx, 0));
+        stack.push(TapeAct::Val(root_idx, start_depth));
     }
 
     while let Some(act) = stack.pop() {
@@ -1688,7 +1845,7 @@ fn write_tape_json_at_inner(
                                 stack.push(TapeAct::Obj(idx + 1, end, depth + 1, true));
                             }
                         } else if !sink.sort_keys
-                            && dedup.is_unique_object(tape, idx, end, scratch, &mut scratch2)
+                            && dedup.is_unique_object(tape, idx, end, scratch, scratch2)
                         {
                             if tape.next_sibling(idx + 1) >= end {
                                 sink.push_colored(C_OBJ, b"{}")?;
@@ -1703,14 +1860,14 @@ fn write_tape_json_at_inner(
                             }
                         } else {
                             let mut pairs =
-                                dedup.collect_dedup_pairs(tape, idx, end, scratch, &mut scratch2);
+                                dedup.collect_dedup_pairs(tape, idx, end, scratch, scratch2);
                             if pairs.is_empty() {
                                 sink.push_colored(C_OBJ, b"{}")?;
                             } else {
                                 if sink.sort_keys {
                                     pairs.sort_by(|&(ka, _), &(kb, _)| {
                                         tape_key_bytes(tape, nodes[ka], scratch)
-                                            .cmp(tape_key_bytes(tape, nodes[kb], &mut scratch2))
+                                            .cmp(tape_key_bytes(tape, nodes[kb], scratch2))
                                     });
                                 }
                                 sink.push_colored(C_OBJ, b"{")?;
@@ -2063,6 +2220,7 @@ pub(crate) fn write_variant_ref_json(
 /// Writes physical row `row` of `col` directly as JSON into `sink` without allocating a
 /// per-cell [`ScalarValue`].
 #[cfg(feature = "__columnar")]
+#[allow(dead_code)]
 pub(crate) fn write_col_row_json(
     col: &ColumnVector<'_>,
     row: usize,
@@ -2225,6 +2383,29 @@ pub fn present_facts(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask
     mask
 }
 
+/// Fast-path wrapper around [`present_facts`] that skips scanning non-markup tapes when no
+/// [`TreeFacts`] or namespace scopes are attached.
+#[allow(dead_code)]
+#[inline]
+pub(crate) fn present_facts_fast(tape: &TreeTape<'_>, facts: Option<&TreeFacts>) -> FactMask {
+    let has_markup_root = matches!(
+        tape.nodes().first().and_then(|n| n.kind()),
+        Some(
+            NodeKind::Document
+                | NodeKind::Element
+                | NodeKind::Attr
+                | NodeKind::Pi
+                | NodeKind::Doctype
+                | NodeKind::Comment
+        )
+    );
+    if facts.is_none() && tape.ns_scopes().is_none() && !has_markup_root {
+        FactMask::NONE
+    } else {
+        present_facts(tape, facts)
+    }
+}
+
 /// Streaming tree / scalar format writer targeting any [`ByteWrite`].
 pub trait FormatWriter: Send {
     /// Target format produced by this writer.
@@ -2279,6 +2460,28 @@ impl FormatWriter for Box<dyn FormatWriter> {
     }
 }
 
+/// Opaque worker-encoded payload committed in order by [`FormatBatchWriter::commit_chunk`].
+#[cfg(feature = "__columnar")]
+pub struct EncodedChunk {
+    /// Logical rows encoded in this chunk.
+    pub rows: usize,
+    /// Format-specific encoded payload (e.g. compressed Parquet row-group pages and stats).
+    pub payload: Box<dyn core::any::Any + Send>,
+}
+
+/// Worker-local builder accumulating borrowed [`VectorBatch`]es into [`EncodedChunk`]s in parallel.
+#[cfg(feature = "__columnar")]
+pub trait BatchChunkBuilder: Send {
+    /// Appends active rows of `batch`, pushing any completed chunks into `done`.
+    fn push_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        done: &mut Vec<EncodedChunk>,
+    ) -> Result<(), WriteError>;
+    /// Encodes remaining buffered rows into an [`EncodedChunk`], resetting this builder.
+    fn finish_chunk(&mut self) -> Result<Option<EncodedChunk>, WriteError>;
+}
+
 /// Streaming columnar [`VectorBatch`] writer emitting directly to [`ByteWrite`] in bounded RAM.
 #[cfg(feature = "__columnar")]
 pub trait FormatBatchWriter: Send {
@@ -2302,6 +2505,18 @@ pub trait FormatBatchWriter: Send {
 
     /// Emits any trailing framing/footer bytes and returns the cumulative [`WriteReport`].
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError>;
+
+    /// Creates a worker-local [`BatchChunkBuilder`] for parallel chunk encoding + ordered commits.
+    fn new_chunk_builder(&self) -> Option<Box<dyn BatchChunkBuilder>> {
+        None
+    }
+
+    /// Commits a worker-encoded [`EncodedChunk`] sequentially to `out` in deterministic order.
+    fn commit_chunk(&mut self, _: EncodedChunk, _: &mut dyn ByteWrite) -> Result<(), WriteError> {
+        Err(WriteError::BadOption(
+            "writer does not support parallel chunk commits",
+        ))
+    }
 }
 
 #[cfg(feature = "__columnar")]
@@ -2330,6 +2545,18 @@ impl FormatBatchWriter for Box<dyn FormatBatchWriter> {
     #[inline]
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
         (**self).finish(out)
+    }
+    #[inline]
+    fn new_chunk_builder(&self) -> Option<Box<dyn BatchChunkBuilder>> {
+        (**self).new_chunk_builder()
+    }
+    #[inline]
+    fn commit_chunk(
+        &mut self,
+        chunk: EncodedChunk,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), WriteError> {
+        (**self).commit_chunk(chunk, out)
     }
 }
 

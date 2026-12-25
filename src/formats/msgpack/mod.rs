@@ -15,8 +15,8 @@ use crate::model::facts::TreeFacts;
 use crate::model::{ParseError, SourceError, SourceErrorKind, TreeTape};
 
 pub use decode::{
-    parse, parse_stream, parse_stream_with_options, parse_with_options, validate,
-    validate_with_options,
+    parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
+    parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
 pub use write::{MsgPackWriteOptions, MsgPackWriter, to_bytes, to_bytes_with_options};
 
@@ -144,28 +144,22 @@ impl From<MsgPackError> for SourceError {
 /// `(epoch_seconds, nanoseconds)` while validating `nsec <= 999_999_999`.
 #[inline]
 pub fn decode_timestamp(payload: &[u8]) -> Result<(i64, u32), MsgPackError> {
-    match payload.len() {
-        4 => Ok((
-            i64::from(u32::from_be_bytes(payload.try_into().unwrap())),
-            0,
-        )),
-        8 => {
-            let d = u64::from_be_bytes(payload.try_into().unwrap());
-            let nsec = (d >> 34) as u32;
-            if nsec > 999_999_999 {
-                return Err(MsgPackError::InvalidTimestamp(0));
-            }
-            Ok(((d & 0x0000_0003_FFFF_FFFF) as i64, nsec))
+    let (sec, nsec) = match payload {
+        [a, b, c, d] => (i64::from(u32::from_be_bytes([*a, *b, *c, *d])), 0),
+        p if p.len() == 8 => {
+            let d = u64::from_be_bytes(p.try_into().unwrap());
+            ((d & 0x0000_0003_FFFF_FFFF) as i64, (d >> 34) as u32)
         }
-        12 => {
-            let nsec = u32::from_be_bytes(payload[0..4].try_into().unwrap());
-            if nsec > 999_999_999 {
-                return Err(MsgPackError::InvalidTimestamp(0));
-            }
-            Ok((i64::from_be_bytes(payload[4..12].try_into().unwrap()), nsec))
-        }
-        _ => Err(MsgPackError::InvalidTimestamp(0)),
+        p if p.len() == 12 => (
+            i64::from_be_bytes(p[4..12].try_into().unwrap()),
+            u32::from_be_bytes(p[0..4].try_into().unwrap()),
+        ),
+        _ => return Err(MsgPackError::InvalidTimestamp(0)),
+    };
+    if nsec > 999_999_999 {
+        return Err(MsgPackError::InvalidTimestamp(0));
     }
+    Ok((sec, nsec))
 }
 
 /// Encodes `(epoch_seconds, nanoseconds)` into its shortest canonical MessagePack Timestamp

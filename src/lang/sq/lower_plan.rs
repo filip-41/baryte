@@ -145,6 +145,7 @@ impl PlanLowerer<'_> {
             source,
             projection: None,
             pushed_predicates: Vec::new(),
+            limit: None,
         };
         self.add(op, sc)
     }

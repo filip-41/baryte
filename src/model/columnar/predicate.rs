@@ -1,6 +1,7 @@
 //! Format-agnostic pushdown predicates, row-group/page statistics pruning, and tight column
 //! predicate evaluation.
 
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -74,6 +75,10 @@ pub enum PredicateOp {
     IsNull,
     /// Matches rows whose column value is non-null.
     IsNotNull,
+    /// UTF-8 / byte prefix match (`LIKE 'foo%'` / `starts_with(col, prefix)`).
+    Prefix(String),
+    /// Disjunction of single-column predicates evaluated on the same column.
+    Or(Vec<PredicateOp>),
 }
 
 /// Column index paired with a [`PredicateOp`] for scan pushdown.
@@ -83,6 +88,43 @@ pub struct ScanPredicate {
     pub col: usize,
     /// Predicate operation evaluated on `col`.
     pub op: PredicateOp,
+}
+
+/// Per-column statistical summary for cardinality estimation and pruning.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ColumnStats {
+    /// Estimated number of distinct non-null values (`None` when unknown).
+    pub ndv: Option<u64>,
+    /// Number of null values (`None` when unknown).
+    pub null_count: Option<u64>,
+    /// Observed minimum non-null value.
+    pub min: Option<ScalarValue>,
+    /// Observed maximum non-null value.
+    pub max: Option<ScalarValue>,
+}
+
+/// Logical index descriptor attached to [`TableStats`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexStats {
+    /// Index name.
+    pub name: String,
+    /// Ordered zero-based column indices covered by this index.
+    pub cols: Vec<usize>,
+    /// `true` when the index enforces uniqueness over `cols`.
+    pub unique: bool,
+}
+
+/// Table-level statistical and physical-layout metadata supplied to the query optimizer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableStats {
+    /// Estimated or exact total row count.
+    pub row_count: u64,
+    /// Per-column statistics indexed by zero-based column ordinal.
+    pub columns: Vec<ColumnStats>,
+    /// Leading column ordinals by which the table is physically sorted.
+    pub sorted_prefix: Vec<usize>,
+    /// Secondary or primary indexes available on the table.
+    pub indexes: Vec<IndexStats>,
 }
 
 /// Conjunctive set of [`ScanPredicate`]s published dynamically across pipeline stages.
@@ -390,10 +432,29 @@ fn temporal_family_mismatch(a: &ScalarValue, b: &ScalarValue) -> bool {
     (is_d(a) != is_d(b)) || (is_ts(a) != is_ts(b))
 }
 
+/// Computes the smallest byte slice strictly greater than every slice starting with `prefix`
+/// (`None` when `prefix` is empty or consists solely of `0xFF` bytes).
+fn prefix_exclusive_upper(prefix: &[u8]) -> Option<Vec<u8>> {
+    let pos = prefix.iter().rposition(|&b| b < u8::MAX)?;
+    let mut hi = prefix[..=pos].to_vec();
+    hi[pos] += 1;
+    Some(hi)
+}
+
 /// Sound SQL three-valued logic (3VL) row-group / page-index statistics pruning test.
 #[must_use]
 pub fn eval_stats_may_match(
     pred: &ScanPredicate,
+    min: &ScalarValue,
+    max: &ScalarValue,
+    null_count: u64,
+    row_count: u64,
+) -> bool {
+    eval_stats_op_may_match(&pred.op, min, max, null_count, row_count)
+}
+
+fn eval_stats_op_may_match(
+    op: &PredicateOp,
     min: &ScalarValue,
     max: &ScalarValue,
     null_count: u64,
@@ -412,7 +473,7 @@ pub fn eval_stats_may_match(
             _ => true,
         }
     };
-    match &pred.op {
+    match op {
         PredicateOp::IsNull => null_count > 0,
         PredicateOp::IsNotNull => null_count < row_count,
         PredicateOp::Cmp(op, target) => {
@@ -482,6 +543,22 @@ pub fn eval_stats_may_match(
                 .filter(|v| !v.is_null_or_absent())
                 .any(|item| !min_max_ok || in_range(item))
         }
+        PredicateOp::Prefix(prefix) => {
+            if null_count >= row_count {
+                return false;
+            }
+            if !min_max_ok {
+                return true;
+            }
+            let (Some(min_b), Some(max_b)) = (scalar_as_bytes(min), scalar_as_bytes(max)) else {
+                return true;
+            };
+            let p = prefix.as_bytes();
+            max_b >= p && prefix_exclusive_upper(p).is_none_or(|hi| min_b < hi.as_slice())
+        }
+        PredicateOp::Or(ops) => ops
+            .iter()
+            .any(|sub| eval_stats_op_may_match(sub, min, max, null_count, row_count)),
     }
 }
 
@@ -1310,6 +1387,12 @@ fn eval_string_view_slice(
                 });
             }
         }
+        PredicateOp::Prefix(prefix) => {
+            let p = prefix.as_bytes();
+            eval_rows(col, sel_in, raw_len, sel_out, |i| {
+                views[i].as_bytes(buffers).starts_with(p)
+            });
+        }
         _ => {}
     }
 }
@@ -1326,6 +1409,9 @@ pub(super) fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Option<Order
 }
 
 fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
+    if let PredicateOp::Or(ops) = op {
+        return ops.iter().any(|sub| eval_constant_scalar(value, sub));
+    }
     if value.is_null() {
         return matches!(op, PredicateOp::IsNull);
     }
@@ -1360,6 +1446,10 @@ fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
         PredicateOp::InList(list) => list
             .iter()
             .any(|item| cmp_scalar_exact(value, item) == Some(Ordering::Equal)),
+        PredicateOp::Prefix(prefix) => {
+            scalar_as_bytes(value).is_some_and(|b| b.starts_with(prefix.as_bytes()))
+        }
+        PredicateOp::Or(_) => unreachable!(),
     }
 }
 
@@ -1383,6 +1473,28 @@ pub fn eval_column_predicate(
 ) {
     sel_out.clear();
     if raw_len == 0 {
+        return;
+    }
+
+    if let PredicateOp::Or(ops) = op {
+        match ops.as_slice() {
+            [] => {}
+            [only] => eval_column_predicate(col, only, sel_in, raw_len, sel_out),
+            many => {
+                let mut bits = vec![0u64; raw_len.div_ceil(64)];
+                let mut tmp = Vec::new();
+                for sub in many {
+                    eval_column_predicate(col, sub, sel_in, raw_len, &mut tmp);
+                    for &r in &tmp {
+                        let idx = r as usize;
+                        bits[idx >> 6] |= 1u64 << (idx & 63);
+                    }
+                }
+                push_where(sel_in, raw_len, sel_out, |r| {
+                    ((bits[r >> 6] >> (r & 63)) & 1) != 0
+                });
+            }
+        }
         return;
     }
 
@@ -1491,7 +1603,6 @@ mod tests {
     use super::*;
     use crate::model::columnar::{LogicalType, ValidityBitmap};
     use alloc::boxed::Box;
-    use alloc::string::String;
     use alloc::sync::Arc;
 
     #[test]
@@ -1576,6 +1687,109 @@ mod tests {
             0,
             100
         ));
+        let (smin, smax) = (
+            ScalarValue::Utf8(String::from("aaa")),
+            ScalarValue::Utf8(String::from("fon")),
+        );
+        assert!(!may(
+            PredicateOp::Prefix(String::from("foo")),
+            &smin,
+            &smax,
+            0,
+            10
+        ));
+        assert!(!may(
+            PredicateOp::Prefix(String::from("foo")),
+            &ScalarValue::Utf8(String::from("fop")),
+            &ScalarValue::Utf8(String::from("zzz")),
+            0,
+            10
+        ));
+        assert!(may(
+            PredicateOp::Prefix(String::from("foo")),
+            &ScalarValue::Utf8(String::from("aaa")),
+            &ScalarValue::Utf8(String::from("zzz")),
+            0,
+            10
+        ));
+        assert!(may(PredicateOp::Prefix(String::new()), &smin, &smax, 0, 10));
+        assert!(!may(PredicateOp::Or(vec![]), &min, &max, 0, 10));
+        assert!(may(
+            PredicateOp::Or(vec![
+                PredicateOp::IsNull,
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(15)),
+            ]),
+            &ScalarValue::Null,
+            &ScalarValue::Null,
+            10,
+            10
+        ));
+        assert!(!may(
+            PredicateOp::Or(vec![
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1)),
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(99)),
+            ]),
+            &min,
+            &max,
+            0,
+            10
+        ));
+    }
+
+    #[test]
+    fn prefix_and_or_column_predicate_eval() {
+        use super::super::BufferBackingList;
+        let strs = ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"foo"),
+                    StringView::new_inline(b"foobar"),
+                    StringView::new_inline(b"fop"),
+                    StringView::new_inline(b"bar"),
+                ],
+                buffers: BufferBackingList::Empty,
+            },
+        );
+        let mut out = Vec::new();
+        eval_column_predicate(
+            &strs,
+            &PredicateOp::Prefix(String::from("foo")),
+            None,
+            4,
+            &mut out,
+        );
+        assert_eq!(out, vec![0, 1]);
+        eval_column_predicate(
+            &strs,
+            &PredicateOp::Or(vec![
+                PredicateOp::Prefix(String::from("foo")),
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("foobar"))),
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("bar"))),
+            ]),
+            Some(&[3, 1, 0]),
+            4,
+            &mut out,
+        );
+        assert_eq!(out, vec![3, 1, 0]);
+        let mut bm = ValidityBitmap::all_valid(3);
+        bm.set_null(1);
+        let ints = ColumnVector::with_validity(
+            LogicalType::Int64,
+            ColumnData::FlatI64(vec![10, 0, 30]),
+            Some(bm),
+        );
+        eval_column_predicate(
+            &ints,
+            &PredicateOp::Or(vec![
+                PredicateOp::IsNull,
+                PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(30)),
+            ]),
+            None,
+            3,
+            &mut out,
+        );
+        assert_eq!(out, vec![1, 2]);
     }
 
     #[test]

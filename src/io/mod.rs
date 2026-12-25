@@ -1,9 +1,12 @@
 //! Layer-4 `no_std + alloc` streaming I/O primitives: reusable [`SlabPool`], chunk boundary
-//! snapping ([`snap_chunk_end`]), block decompression ([`compress`]), and pull-based chunked
-//! text transcoding ([`stream`]).
+//! snapping ([`snap_chunk_end`]), IEEE CRC-32 ([`checksum`]), block decompression ([`compress`]),
+//! pull-based chunked text transcoding ([`stream`]), and streaming ZIP/ZIP64 ([`zip`]).
 
+pub mod checksum;
 pub mod compress;
 pub mod stream;
+#[cfg(feature = "io-gzip")]
+pub mod zip;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

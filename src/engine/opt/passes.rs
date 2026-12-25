@@ -3,6 +3,7 @@
 //! DPhyp / AdaptiveLinDP join ordering, and cost-based `DynamicFilterPushdown` enabling).
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::ir::{
@@ -10,7 +11,7 @@ use crate::ir::{
     ExprNode, JoinKind, JoinSpec, PlanArena, PlanId, PlanOp, ScanSourceId, UnaryOp, WindowOp,
     try_lower_arena_conjunct_with,
 };
-use crate::model::columnar::{LogicalType, ScalarValue};
+use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, eval_stats_may_match};
 
 use super::{OptStats, OptimizerConfig};
 use crate::engine::EngineError;
@@ -33,15 +34,17 @@ pub fn run_relational_passes(
     } else {
         r3
     };
-    let r5 = if config.enable_join_reorder {
-        reorder_joins_dphyp(plan, r4, config, stats)?
+    let r5 = pushdown_scan_limits(plan, r4);
+    let r6 = if config.enable_join_reorder {
+        reorder_joins_dphyp(plan, r5, config, stats)?
     } else {
-        r4
+        r5
     };
-    let r6 = prune_unused_scan_columns(plan, r5, stats);
-    let r7 = simplify_projects(plan, r6)?;
-    enable_cost_based_dynamic_filters(plan, r7, config, stats);
-    plan.set_root(r7);
+    let r7 = prune_unused_scan_columns(plan, r6, stats);
+    let r8 = simplify_projects(plan, r7)?;
+    let r9 = pushdown_scan_limits(plan, r8);
+    enable_cost_based_dynamic_filters(plan, r9, config, stats);
+    plan.set_root(r9);
     Ok(())
 }
 
@@ -581,6 +584,7 @@ fn push_conjuncts_into(
             source,
             projection,
             mut pushed_predicates,
+            limit: None,
         } => {
             let mut residual = Vec::new();
             for &c in conjuncts {
@@ -601,6 +605,7 @@ fn push_conjuncts_into(
                     source,
                     projection,
                     pushed_predicates,
+                    limit: None,
                 };
             }
             wrap_filter(plan, target, &residual, dialect)
@@ -824,7 +829,9 @@ fn transfer_scan_key_preds(
         let n = p.node(id)?;
         match &n.op {
             PlanOp::Scan {
-                pushed_predicates, ..
+                pushed_predicates,
+                limit: None,
+                ..
             } => Some((n.output_schema.clone(), pushed_predicates.clone())),
             _ => None,
         }
@@ -841,7 +848,9 @@ fn transfer_scan_key_preds(
         for p in src_preds.iter().filter(|p| p.col == src_k) {
             if let Some(n) = plan.node_mut(dst)
                 && let PlanOp::Scan {
-                    pushed_predicates, ..
+                    pushed_predicates,
+                    limit: None,
+                    ..
                 } = &mut n.op
             {
                 let mut c = p.clone();
@@ -920,6 +929,92 @@ fn wrap_filter(
     ))
 }
 
+fn lookup_source_map<'a, V>(source: &ScanSourceId, map: &'a BTreeMap<String, V>) -> Option<&'a V> {
+    match source {
+        ScanSourceId::Named(s) => map
+            .get(s.as_str())
+            .or_else(|| map.get(s.to_ascii_lowercase().as_str())),
+        ScanSourceId::Input(_) => map.get("input"),
+    }
+}
+
+fn pushdown_scan_limits(plan: &mut PlanArena, root: PlanId) -> PlanId {
+    fn count_refs(plan: &PlanArena, id: PlanId, counts: &mut [u32]) {
+        if let Some(c) = counts.get_mut(id.0 as usize) {
+            *c = c.saturating_add(1);
+            if *c > 1 {
+                return;
+            }
+        }
+        if let Some(n) = plan.node(id) {
+            n.op.for_each_child(|ch| count_refs(plan, ch, counts));
+        }
+    }
+    fn push(plan: &mut PlanArena, id: PlanId, cap: usize, refs: &[u32]) -> bool {
+        if refs.get(id.0 as usize).copied().unwrap_or(2) != 1 {
+            return false;
+        }
+        match plan.node(id).map(|n| &n.op) {
+            Some(PlanOp::Scan {
+                pushed_predicates, ..
+            }) if pushed_predicates.is_empty() => {
+                if let Some(n) = plan.node_mut(id)
+                    && let PlanOp::Scan { limit, .. } = &mut n.op
+                {
+                    *limit = Some(limit.map_or(cap, |p| p.min(cap)));
+                    return true;
+                }
+                false
+            }
+            Some(PlanOp::Project { input, .. }) => {
+                let inp = *input;
+                push(plan, inp, cap, refs)
+            }
+            _ => false,
+        }
+    }
+    fn rewrite(plan: &mut PlanArena, id: PlanId, refs: &[u32]) -> PlanId {
+        let Some(node) = plan.node(id).cloned() else {
+            return id;
+        };
+        if let PlanOp::Limit {
+            input,
+            limit: Some(n),
+            offset,
+        } = node.op
+        {
+            let ni = rewrite(plan, input, refs);
+            if refs.get(id.0 as usize).copied().unwrap_or(2) == 1
+                && push(plan, ni, offset.saturating_add(n), refs)
+                && offset == 0
+            {
+                return ni;
+            }
+            if ni != input
+                && let Some(s) = plan.node_mut(id)
+            {
+                s.op = PlanOp::Limit {
+                    input: ni,
+                    limit: Some(n),
+                    offset,
+                };
+            }
+            return id;
+        }
+        let mapped = node
+            .op
+            .try_map_children(&mut |c| Ok::<_, ()>(rewrite(plan, c, refs)))
+            .unwrap();
+        if let Some(s) = plan.node_mut(id) {
+            s.op = mapped;
+        }
+        id
+    }
+    let mut refs = alloc::vec![0u32; plan.len()];
+    count_refs(plan, root, &mut refs);
+    rewrite(plan, root, &refs)
+}
+
 fn estimate_cardinality(plan: &PlanArena, id: PlanId, cfg: &OptimizerConfig) -> f64 {
     let Some(node) = plan.node(id) else {
         return 1_000.0;
@@ -927,26 +1022,60 @@ fn estimate_cardinality(plan: &PlanArena, id: PlanId, cfg: &OptimizerConfig) -> 
     match &node.op {
         PlanOp::Scan {
             source,
+            projection,
             pushed_predicates,
-            ..
+            limit,
         } => {
-            let base = match source {
-                ScanSourceId::Named(s) => cfg
-                    .source_row_estimates
-                    .get(s.as_str())
-                    .or_else(|| {
-                        cfg.source_row_estimates
-                            .get(s.to_ascii_lowercase().as_str())
-                    })
-                    .copied()
-                    .unwrap_or(10_000),
-                ScanSourceId::Input(_) => cfg
-                    .source_row_estimates
-                    .get("input")
-                    .copied()
-                    .unwrap_or(10_000),
-            } as f64;
-            (base * libm::pow(0.25, pushed_predicates.len() as f64)).max(1.0)
+            let tstats = lookup_source_map(source, &cfg.table_stats);
+            let base = tstats.map_or_else(
+                || {
+                    lookup_source_map(source, &cfg.source_row_estimates)
+                        .copied()
+                        .unwrap_or(10_000) as f64
+                },
+                |ts| ts.row_count as f64,
+            );
+            let sel: f64 = pushed_predicates
+                .iter()
+                .map(|pred| {
+                    let orig = projection
+                        .as_ref()
+                        .and_then(|p| p.get(pred.col).copied())
+                        .unwrap_or(pred.col);
+                    tstats
+                        .and_then(|ts| ts.columns.get(orig).map(|cs| (ts.row_count, cs)))
+                        .map_or(0.25, |(rc, cs)| {
+                            if let (Some(min), Some(max)) = (&cs.min, &cs.max)
+                                && !eval_stats_may_match(
+                                    pred,
+                                    min,
+                                    max,
+                                    cs.null_count.unwrap_or(0),
+                                    rc,
+                                )
+                            {
+                                return 0.0;
+                            }
+                            match &pred.op {
+                                PredicateOp::IsNull if rc > 0 => {
+                                    cs.null_count.map_or(0.1, |nc| nc as f64 / rc as f64)
+                                }
+                                PredicateOp::IsNotNull if rc > 0 => cs
+                                    .null_count
+                                    .map_or(0.9, |nc| rc.saturating_sub(nc) as f64 / rc as f64),
+                                PredicateOp::Cmp(CmpOp::Eq, _) => {
+                                    cs.ndv.map_or(0.25, |ndv| 1.0 / ndv.max(1) as f64)
+                                }
+                                PredicateOp::InList(vs) => cs.ndv.map_or(0.25, |ndv| {
+                                    (vs.len() as f64 / ndv.max(1) as f64).min(1.0)
+                                }),
+                                _ => 0.25,
+                            }
+                        })
+                })
+                .product();
+            let est = (base * sel).max(1.0);
+            limit.map_or(est, |l| est.min(l as f64))
         }
         PlanOp::Values { rows } => rows.len().max(1) as f64,
         PlanOp::Filter { input, .. } => (estimate_cardinality(plan, *input, cfg) * 0.25).max(1.0),
@@ -1154,6 +1283,7 @@ fn apply_pruning(
             source,
             projection: None,
             mut pushed_predicates,
+            limit,
         } => {
             let mut need = live.get(&id).cloned().unwrap_or_default();
             for sp in &pushed_predicates {
@@ -1181,6 +1311,7 @@ fn apply_pruning(
                         source,
                         projection: Some(kept),
                         pushed_predicates,
+                        limit,
                     };
                     n.output_schema = new_schema;
                     n.output_names = new_names;
@@ -1572,8 +1703,10 @@ fn has_selective_filter(plan: &PlanArena, id: PlanId) -> bool {
     match plan.node(id).map(|n| &n.op) {
         Some(PlanOp::Filter { .. } | PlanOp::Limit { .. } | PlanOp::TopK { .. }) => true,
         Some(PlanOp::Scan {
-            pushed_predicates, ..
-        }) => !pushed_predicates.is_empty(),
+            pushed_predicates,
+            limit,
+            ..
+        }) => !pushed_predicates.is_empty() || limit.is_some(),
         Some(PlanOp::Project { input, .. }) => has_selective_filter(plan, *input),
         _ => false,
     }
@@ -1624,7 +1757,6 @@ fn collect_expr_cols(arena: &ExprArena, id: ExprId) -> BTreeSet<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::string::String;
     use alloc::vec;
 
     fn make_join_plan(
@@ -1639,6 +1771,7 @@ mod tests {
                 source: ScanSourceId::Named(String::from("l")),
                 projection: None,
                 pushed_predicates: Vec::new(),
+                limit: None,
             },
             vec![left_ty.clone()],
             vec![String::from("a")],
@@ -1649,6 +1782,7 @@ mod tests {
                 source: ScanSourceId::Named(String::from("r")),
                 projection: None,
                 pushed_predicates: Vec::new(),
+                limit: None,
             },
             vec![right_ty.clone()],
             vec![String::from("b")],
@@ -1752,6 +1886,7 @@ mod tests {
                 source: ScanSourceId::Named(String::from("events")),
                 projection: None,
                 pushed_predicates: Vec::new(),
+                limit: None,
             },
             vec![LogicalType::Int64, LogicalType::Utf8, LogicalType::Float64],
             vec![String::from("id"), String::from("tag"), String::from("val")],
@@ -1775,5 +1910,122 @@ mod tests {
         };
         assert_eq!(projection.as_deref(), Some(&[][..]));
         assert!(plan.node(scan).unwrap().output_schema.is_empty());
+    }
+
+    #[test]
+    fn scan_limit_pushdown_and_table_stats_join_reorder() {
+        use crate::model::columnar::{ColumnStats, IndexStats, TableStats};
+
+        // 1. Limit(Project(Scan)) with offset=0 pushes limit into Scan and drops Limit.
+        let mut p = PlanArena::new();
+        let sc = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("t")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let c0 = p.exprs_mut().col(ColId(0));
+        let one = p.exprs_mut().lit_expr(ScalarValue::Int64(1));
+        let add = p.exprs_mut().binary(BinaryOp::Add, c0, one);
+        let pr = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Project {
+                input: sc,
+                exprs: vec![add],
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("x")],
+        );
+        let lim = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Limit {
+                input: pr,
+                limit: Some(5),
+                offset: 0,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("x")],
+        );
+        p.set_root(lim);
+        let mut stats = OptStats::default();
+        run_relational_passes(&mut p, &OptimizerConfig::default(), &mut stats).unwrap();
+        assert_eq!(p.root(), Some(pr));
+        assert!(matches!(
+            p.node(sc).unwrap().op,
+            PlanOp::Scan { limit: Some(5), .. }
+        ));
+
+        // 2. Limit(Scan) with offset > 0 pushes cap = offset + limit and preserves Limit.
+        let mut p2 = PlanArena::new();
+        let sc2 = p2.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named(String::from("t")),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        let lim2 = p2.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Limit {
+                input: sc2,
+                limit: Some(5),
+                offset: 10,
+            },
+            vec![LogicalType::Int64],
+            vec![String::from("a")],
+        );
+        p2.set_root(lim2);
+        run_relational_passes(&mut p2, &OptimizerConfig::default(), &mut stats).unwrap();
+        assert_eq!(p2.root(), Some(lim2));
+        assert!(matches!(
+            p2.node(sc2).unwrap().op,
+            PlanOp::Scan {
+                limit: Some(15),
+                ..
+            }
+        ));
+
+        // 3. TableStats drives join reorder (swaps small-left / large-right).
+        let (mut jp, _l, _r) = make_join_plan(LogicalType::Int64, LogicalType::Int64, |a| {
+            a.lit_expr(ScalarValue::Bool(true))
+        });
+        let mut cfg = OptimizerConfig::default();
+        cfg.table_stats.insert(
+            String::from("l"),
+            TableStats {
+                row_count: 100,
+                columns: vec![ColumnStats {
+                    ndv: Some(50),
+                    null_count: Some(0),
+                    min: Some(ScalarValue::Int64(1)),
+                    max: Some(ScalarValue::Int64(100)),
+                }],
+                sorted_prefix: vec![0],
+                indexes: vec![IndexStats {
+                    name: String::from("pk_l"),
+                    cols: vec![0],
+                    unique: true,
+                }],
+            },
+        );
+        cfg.table_stats.insert(
+            String::from("r"),
+            TableStats {
+                row_count: 100_000,
+                ..TableStats::default()
+            },
+        );
+        let mut jstats = OptStats::default();
+        run_relational_passes(&mut jp, &cfg, &mut jstats).unwrap();
+        assert_eq!(jstats.joins_reordered, 1);
     }
 }

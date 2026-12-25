@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::host::{CancelToken, Clock, Executor, SyncLock};
 use crate::ir::{EvalDialect, Expr, ExprArena, ExprId, extract_scan_predicates};
@@ -15,14 +15,16 @@ use crate::model::columnar::{
     ScanPredicate, VectorBatch,
 };
 
-use super::super::budget::{BudgetPool, CombinedCancel, StageCancel};
+use super::super::budget::{
+    BudgetPool, CombinedCancel, StageCancel, estimate_batch_untracked_bytes,
+};
 use super::super::filter::apply_filter_arena;
 use super::super::profile::{OperatorProfile, QueryProfile};
 use super::super::project::{apply_project_arena, project_schema_arena};
 use super::super::{EngineConfig, EngineError};
 use super::StageId;
 use super::ops::{ArtifactOpFactory, ArtifactSourceFactory, OpFactory, OpStatus, PushOperator};
-use super::sinks::{PipelineSink, Sink, SinkContext, WorkerSink};
+use super::sinks::{OrderedStream, PipelineSink, Sink, SinkContext, WorkerSink};
 use super::spool::{
     ArtifactStore, BatchSink, BatchSpool, CollectBatchSink, CountingSink, MultiSpoolSource,
     SpillableBudgetAccount, SpoolBatchSink, StageArtifact, push_all_batches, take_to_owned_batch,
@@ -641,11 +643,14 @@ impl OpChain<'_, '_> {
     }
 }
 
+type StreamCollect<'a> = OrderedStream<OwnedBatch, CountingSink<'a>>;
+
 struct StageExec<'a> {
     stage: &'a PipelineStage,
     sink_ctx: SinkContext<'a>,
     artifacts: &'a ArtifactStore,
     resolved_schema: SyncLock<Option<Vec<LogicalType>>>,
+    error_aborted: AtomicBool,
     cancel: &'a dyn CancelToken,
     clock: &'a dyn Clock,
 }
@@ -685,6 +690,20 @@ fn execute_stage_into_sink<'src>(
     if stage.sink.is_immediately_finished() {
         stage_cancel.cancel();
     }
+    let mut out_slot = Some(out_sink);
+    let stream_bridge: Option<StreamCollect<'_>> =
+        (stage.sink.is_passthrough_collect() && stage.op_factories.is_empty()).then(|| {
+            let cap = (8 * 1024 * 1024).min(budget.limit() / 4).max(256 * 1024);
+            OrderedStream::new(
+                workers,
+                Some(budget.register_reservation(0)),
+                (cap, (workers * 3).clamp(16, 64)),
+                CountingSink {
+                    inner: out_slot.take().expect("out_sink"),
+                    rows_out: 0,
+                },
+            )
+        });
     let exec_ctx = StageExec {
         stage,
         sink_ctx: SinkContext {
@@ -698,33 +717,40 @@ fn execute_stage_into_sink<'src>(
         },
         artifacts,
         resolved_schema: SyncLock::new(None),
+        error_aborted: AtomicBool::new(false),
         cancel,
         clock,
     };
 
     let collected: SyncLock<Vec<(usize, WorkerResult)>> =
         SyncLock::new(Vec::with_capacity(workers));
-    let first_err: SyncLock<Option<EngineError>> = SyncLock::new(None);
-    let run_one =
-        |wid: usize| match run_stage_worker(&exec_ctx, source, scan_schema, &post_proj_schema) {
-            Ok(res) => collected.with(|all| all.push((wid, res))),
-            Err(EngineError::Cancelled)
-                if stage_cancel.is_cancelled() && !cancel.is_cancelled() => {}
-            Err(e) => {
-                stage_cancel.cancel();
-                first_err.with(|slot| {
-                    if slot.is_none() {
-                        *slot = Some(e);
-                    }
-                });
-            }
-        };
+    let first_err: SyncLock<Option<(usize, EngineError)>> = SyncLock::new(None);
+    let run_one = |wid: usize| match run_stage_worker(
+        &exec_ctx,
+        wid,
+        stream_bridge.as_ref(),
+        source,
+        scan_schema,
+        &post_proj_schema,
+    ) {
+        Ok(res) => collected.with(|all| all.push((wid, res))),
+        Err(EngineError::Cancelled) if stage_cancel.is_cancelled() && !cancel.is_cancelled() => {}
+        Err(e) => {
+            exec_ctx.error_aborted.store(true, Ordering::Release);
+            stage_cancel.cancel();
+            first_err.with(|slot| {
+                if slot.as_ref().is_none_or(|(prev_wid, _)| wid < *prev_wid) {
+                    *slot = Some((wid, e));
+                }
+            });
+        }
+    };
     if workers <= 1 {
         run_one(0);
     } else {
         exec.run_parallel(workers, &|wid, _| run_one(wid));
     }
-    if let Some(err) = first_err.into_inner() {
+    if let Some((_, err)) = first_err.into_inner() {
         return Err(err);
     }
     if cancel.is_cancelled() {
@@ -765,21 +791,29 @@ fn execute_stage_into_sink<'src>(
         .or_else(|| stage.output_schema.clone())
         .unwrap_or(post_proj_schema);
     let tf_start = clock.now_ns();
-    let mut counting = CountingSink {
-        inner: out_sink,
-        rows_out: 0,
+    let (custom_artifact, rows_out) = if let Some(st) = stream_bridge {
+        st.drain_all(|o, b| o.push_batch(b))?;
+        let mut out = st.out.into_inner();
+        out.finish()?;
+        (None, out.rows_out)
+    } else {
+        let mut counting = CountingSink {
+            inner: out_slot.take().expect("out_sink"),
+            rows_out: 0,
+        };
+        let art = stage.sink.finalize(
+            sink_accs,
+            &final_schema,
+            &exec_ctx.sink_ctx,
+            exec,
+            cancel,
+            &mut counting,
+        )?;
+        counting.finish()?;
+        (art, counting.rows_out)
     };
-    let custom_artifact = stage.sink.finalize(
-        sink_accs,
-        &final_schema,
-        &exec_ctx.sink_ctx,
-        exec,
-        cancel,
-        &mut counting,
-    )?;
-    counting.finish()?;
     profs[3].time_ns += clock.now_ns().saturating_sub(tf_start);
-    profs[3].rows_out = counting.rows_out;
+    profs[3].rows_out = rows_out;
     profs[3].peak_mem_bytes = budget.peak();
     profs[3].spilled_bytes = spilled.load(Ordering::Relaxed);
 
@@ -807,6 +841,8 @@ fn execute_stage_into_sink<'src>(
 
 fn run_stage_worker<'src>(
     ctx: &StageExec<'_>,
+    wid: usize,
+    stream_collect: Option<&StreamCollect<'_>>,
     source: &dyn DynMorselSource<'src>,
     scan_schema: &[LogicalType],
     post_proj_schema: &[LogicalType],
@@ -839,7 +875,7 @@ fn run_stage_worker<'src>(
     };
     let mut bridge = WorkerSinkBridge {
         ctx,
-        acc: (!has_factories)
+        acc: (!has_factories && stream_collect.is_none())
             .then(|| stage.sink.new_worker(post_proj_schema, &ctx.sink_ctx))
             .transpose()?,
         sink_prof: OperatorProfile::new(stage.sink.name()),
@@ -880,7 +916,34 @@ fn run_stage_worker<'src>(
             } else {
                 None
             };
-            if !has_factories {
+            if let Some(st) = stream_collect {
+                let ts0 = ctx.clock.now_ns();
+                let taken = projected_opt.unwrap_or_else(|| {
+                    core::mem::replace(batch, VectorBatch::new_with_schema(scan_schema, BATCH_SIZE))
+                });
+                bridge.sink_prof.rows_in += taken.len() as u64;
+                bridge.sink_prof.batches += 1;
+                let owned = take_to_owned_batch(taken, Some(ctx.sink_ctx.budget_acct))?;
+                if !owned.is_empty() {
+                    if ctx.sink_ctx.workers <= 1 {
+                        st.out.with(|o| o.push_batch(owned))?;
+                    } else {
+                        let (s, bs, e) = (
+                            owned.seq(),
+                            owned.batch_seq,
+                            estimate_batch_untracked_bytes(&owned),
+                        );
+                        st.step(
+                            wid,
+                            Some((s, bs, owned, e)),
+                            Some(&combined_cancel),
+                            |o, b| o.push_batch(b),
+                        )?;
+                    }
+                }
+                bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
+                Ok(false)
+            } else if !has_factories {
                 bridge.consume_borrowed(projected_opt.as_ref().unwrap_or(batch))
             } else {
                 let mut chain = OpChain {
@@ -902,12 +965,24 @@ fn run_stage_worker<'src>(
     let stop = match scan_res {
         Ok(s) => s,
         Err(EngineError::Cancelled)
-            if ctx.sink_ctx.stage_cancel.is_cancelled() && !ctx.cancel.is_cancelled() =>
+            if ctx.sink_ctx.stage_cancel.is_cancelled()
+                && !ctx.cancel.is_cancelled()
+                && !ctx.error_aborted.load(Ordering::Acquire) =>
         {
             ScanStop::OperatorStopped
         }
         Err(e) => return Err(e),
     };
+    if ctx.error_aborted.load(Ordering::Acquire) {
+        return Err(EngineError::Cancelled);
+    }
+    if let Some(st) = stream_collect
+        && ctx.sink_ctx.workers > 1
+    {
+        let ts0 = ctx.clock.now_ns();
+        st.step(wid, None, None, |o, b| o.push_batch(b))?;
+        bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
+    }
     if has_factories && stop != ScanStop::OperatorStopped {
         let mut chain = OpChain {
             ops: &mut worker_ops,
@@ -917,6 +992,13 @@ fn run_stage_worker<'src>(
             clock: ctx.clock,
         };
         let _ = chain.finish_all()?;
+    }
+    if let Some(acc) = bridge.acc.as_deref_mut() {
+        let ts0 = ctx.clock.now_ns();
+        acc.finish_worker(&ctx.sink_ctx)?;
+        bridge.sink_prof.time_ns += ctx.clock.now_ns().saturating_sub(ts0);
+    } else if stream_collect.is_none() {
+        stage.sink.skip_worker(&ctx.sink_ctx)?;
     }
     Ok(WorkerResult {
         sink: bridge.acc,

@@ -15,8 +15,8 @@ use crate::model::facts::TreeFacts;
 use crate::model::{ParseError, SourceError, SourceErrorKind, TreeTape};
 
 pub use decode::{
-    parse, parse_stream, parse_stream_with_options, parse_with_options, validate,
-    validate_with_options,
+    parse, parse_stream, parse_stream_each, parse_stream_each_with_options,
+    parse_stream_with_options, parse_with_options, validate, validate_with_options,
 };
 pub use write::{CborWriteOptions, CborWriter, to_bytes, to_bytes_with_options};
 
@@ -169,16 +169,14 @@ pub const fn f16_to_f64_bits(h: u16) -> u64 {
         ((h >> 10) & 0x1F) as u64,
         (h & 0x03FF) as u32,
     );
-    if exp == 0 {
-        if mant == 0 {
-            return sign;
+    match exp {
+        0 if mant == 0 => sign,
+        0 => {
+            let s = mant.leading_zeros() - 21;
+            sign | ((1009 - s as u64) << 52) | ((((mant << s) & 0x03FF) as u64) << 42)
         }
-        let s = mant.leading_zeros() - 21;
-        sign | ((1009 - s as u64) << 52) | ((((mant << s) & 0x03FF) as u64) << 42)
-    } else if exp == 31 {
-        sign | 0x7FF0_0000_0000_0000 | ((mant as u64) << 42)
-    } else {
-        sign | ((exp + 1008) << 52) | ((mant as u64) << 42)
+        31 => sign | 0x7FF0_0000_0000_0000 | ((mant as u64) << 42),
+        _ => sign | ((exp + 1008) << 52) | ((mant as u64) << 42),
     }
 }
 
@@ -186,15 +184,15 @@ pub const fn f16_to_f64_bits(h: u16) -> u64 {
 #[inline]
 #[must_use]
 pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
-    let sign = ((d_bits >> 63) as u16) << 15;
-    let (exp, mant) = (
+    let (sign, exp, mant) = (
+        ((d_bits >> 63) as u16) << 15,
         ((d_bits >> 52) & 0x7FF) as i32,
         d_bits & 0x000F_FFFF_FFFF_FFFF,
     );
+    let ub = exp - 1023;
     if exp == 0x7FF {
         return if mant == 0 { sign | 0x7C00 } else { 0x7E00 };
     }
-    let ub = exp - 1023;
     if ub > 15 {
         return sign | 0x7C00;
     }
@@ -204,7 +202,7 @@ pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
     let (sig, sh, mut he) = if ub < -14 {
         ((1u64 << 52) | mant, (28 - ub) as u32, 0u16)
     } else {
-        (mant, 42u32, (ub + 15) as u16)
+        (mant, 42, (ub + 15) as u16)
     };
     let (mut hm, rem, half) = (
         (sig >> sh) as u16,
@@ -214,8 +212,7 @@ pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
     if rem > half || (rem == half && (hm & 1) != 0) {
         hm += 1;
         if he > 0 && hm == 0x0400 {
-            hm = 0;
-            he += 1;
+            (hm, he) = (0, he + 1);
         }
     }
     if he >= 31 {
@@ -228,21 +225,18 @@ pub const fn f64_to_f16_rne(d_bits: u64) -> u16 {
 /// Appends `val` in its shortest bit-preserving RFC 8949 §4.2.1 deterministic CBOR float encoding.
 #[inline]
 pub fn encode_cbor_float_deterministic(val: f64, out: &mut Vec<u8>) {
+    let (db, h, f) = (val.to_bits(), f64_to_f16_rne(val.to_bits()), val as f32);
     if val.is_nan() {
-        return out.extend_from_slice(&[0xF9, 0x7E, 0x00]);
-    }
-    let (db, h) = (val.to_bits(), f64_to_f16_rne(val.to_bits()));
-    if f16_to_f64_bits(h) == db {
-        out.push(0xF9);
-        return out.extend_from_slice(&h.to_be_bytes());
-    }
-    let f = val as f32;
-    if (f as f64).to_bits() == db {
+        out.extend_from_slice(&[0xF9, 0x7E, 0x00]);
+    } else if f16_to_f64_bits(h) == db {
+        out.extend_from_slice(&[0xF9, (h >> 8) as u8, h as u8]);
+    } else if (f as f64).to_bits() == db {
         out.push(0xFA);
-        return out.extend_from_slice(&f.to_bits().to_be_bytes());
+        out.extend_from_slice(&f.to_bits().to_be_bytes());
+    } else {
+        out.push(0xFB);
+        out.extend_from_slice(&db.to_be_bytes());
     }
-    out.push(0xFB);
-    out.extend_from_slice(&db.to_be_bytes());
 }
 
 #[inline]
@@ -305,7 +299,7 @@ pub(crate) fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
         return None;
     }
     let (adj_s, adj_ns) = if s == 60 {
-        (59i64, 999_999_999u32)
+        (59i64, 999_999_999)
     } else {
         (i64::from(s), nanos)
     };
@@ -320,19 +314,14 @@ pub(crate) fn parse_rfc3339_timestamp64(b: &[u8]) -> Option<(i64, u32, u16)> {
 /// Converts `(epoch_secs, nanos)` into `(ticks: i64, unit_code: u32, tz_id: u16)` for `Timestamp64`.
 #[inline]
 pub(crate) fn epoch_to_timestamp64(sec: i128, nsec: u32) -> Option<(i64, u32, u16)> {
-    if let Ok(v) = i64::try_from(
-        sec.checked_mul(1_000_000_000)?
-            .checked_add(i128::from(nsec))?,
-    ) {
-        Some((v, 3, 1))
-    } else if let Ok(v) = i64::try_from(
-        sec.checked_mul(1_000_000)?
-            .checked_add(i128::from(nsec / 1_000))?,
-    ) {
-        Some((v, 2, 1))
-    } else {
-        i64::try_from(sec).ok().map(|s| (s, 0, 1))
-    }
+    let try_scale = |mul: i128, add: u32, u: u32| {
+        i64::try_from(sec.checked_mul(mul)?.checked_add(i128::from(add))?)
+            .ok()
+            .map(|v| (v, u, 1))
+    };
+    try_scale(1_000_000_000, nsec, 3)
+        .or_else(|| try_scale(1_000_000, nsec / 1_000, 2))
+        .or_else(|| i64::try_from(sec).ok().map(|s| (s, 0, 1)))
 }
 
 /// Formats an unsigned big-endian byte slice (optionally negated as `-1 - mag` for CBOR Tag 3).
@@ -353,20 +342,19 @@ pub(crate) fn format_be_bignum_decimal(mag: &[u8], neg: bool, out: &mut Vec<u8>)
         }
     }
     if neg {
-        let mut c = 1u32;
-        for l in limbs.iter_mut().rev() {
+        let c = limbs.iter_mut().rev().fold(1u32, |c, l| {
             let sum = *l + c;
-            (*l, c) = (sum % 1_000_000_000, sum / 1_000_000_000);
-        }
+            *l = sum % 1_000_000_000;
+            sum / 1_000_000_000
+        });
         if c != 0 {
             limbs.insert(0, c);
         }
         out.push(b'-');
     }
-    for (i, &l) in limbs.iter().enumerate() {
-        if i == 0 {
-            crate::model::write::write_u64_bytes(u64::from(l), out);
-        } else {
+    if let Some((&first, rest)) = limbs.split_first() {
+        crate::model::write::write_u64_bytes(u64::from(first), out);
+        for &l in rest {
             out.extend_from_slice(alloc::format!("{l:09}").as_bytes());
         }
     }

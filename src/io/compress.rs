@@ -543,35 +543,6 @@ pub(crate) fn decompress_lz4_raw(
     Ok(())
 }
 
-/// Computes IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) for RFC 1952 Gzip trailer verification.
-#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
-fn crc32_ieee(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut tbl = [0u32; 256];
-        let mut i = 0usize;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut j = 0;
-            while j < 8 {
-                c = if (c & 1) != 0 {
-                    0xEDB8_8320 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                j += 1;
-            }
-            tbl[i] = c;
-            i += 1;
-        }
-        tbl
-    };
-    let mut crc = !0u32;
-    for &b in data {
-        crc = TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
-
 #[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 fn strip_gzip_wrapper(src: &[u8]) -> Result<(&[u8], u32, u32), CompressError> {
     if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 || (src[3] & 0xE0) != 0 {
@@ -628,7 +599,7 @@ fn decompress_gzip_portable(
     if decoded.len() != expected_len || (decoded.len() as u32) != expected_isize {
         return Err(CompressError::Corrupt("Gzip decompressed length mismatch"));
     }
-    if crc32_ieee(&decoded) != expected_crc {
+    if crate::io::checksum::crc32_ieee(&decoded) != expected_crc {
         return Err(CompressError::Corrupt("Gzip CRC32 mismatch"));
     }
     *out = decoded;
@@ -1182,7 +1153,7 @@ mod tests {
         assert_eq!(strip_gzip_wrapper(&gz).unwrap().0, b"DEFLATE");
 
         let payload = b"hello";
-        let crc = crc32_ieee(payload);
+        let crc = crate::io::checksum::crc32_ieee(payload);
         let mut valid_gz = vec![0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255];
         valid_gz.push(0x01);
         valid_gz.extend_from_slice(&(payload.len() as u16).to_le_bytes());

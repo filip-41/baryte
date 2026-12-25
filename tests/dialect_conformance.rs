@@ -1792,6 +1792,7 @@ fn ir_plan_graph_dag_construction() {
             source: ScanSourceId::Input(0),
             projection: Some(vec![0, 1]),
             pushed_predicates: Vec::new(),
+            limit: None,
         },
         vec![LogicalType::Int64, LogicalType::Utf8],
     );
@@ -3274,6 +3275,7 @@ fn dual_arena_builtins_path_get_and_multi_chunk_logic_planes() {
             source: ScanSourceId::Input(0),
             projection: None,
             pushed_predicates: Vec::new(),
+            limit: None,
         },
         in_schema,
     );

@@ -2251,6 +2251,7 @@ fn scaled_decimal_mul_div_mod_cast_utf8_tz_variant_and_jq2vl_div() {
                 source: ScanSourceId::Named("t".into()),
                 projection: None,
                 pushed_predicates: Vec::new(),
+                limit: None,
             },
             vec![LogicalType::Utf8, LogicalType::Utf8, LogicalType::Int64],
             vec!["grp".into(), "cat".into(), "val".into()],
@@ -2636,5 +2637,190 @@ fn unary_neg_constant_variant_null_yields_null() {
     for r in 0..3 {
         assert!(!added.is_valid(r));
         assert_eq!(added.slice_row_typed_scalar(r), ScalarValue::Null);
+    }
+}
+
+#[test]
+fn parallel_write_sink_and_streaming_collect_order_parity() {
+    use stury::engine::{BatchSink, PipelineGraph, Sink, WriterBatchSink};
+    use stury::formats::csv::write::CsvBatchWriter;
+    use stury::formats::parquet::write::{ParquetBatchWriter, ParquetWriteOptions};
+    use stury::formats::parquet::{CompressionCodec, read_parquet_batches};
+    use stury::host::{ByteWrite, IoError, OwnedReadAt};
+    use stury::model::columnar::LogicalType;
+    use stury::model::format::FormatId;
+    use stury::model::write::WriteOptions;
+
+    #[derive(Clone, Default)]
+    struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl ByteWrite for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> Result<usize, IoError> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn write_all(&mut self, buf: &[u8]) -> Result<(), IoError> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&mut self) -> Result<(), IoError> {
+            Ok(())
+        }
+    }
+
+    // Build a multi-morsel CSV (~600 KiB, 12,000 rows) so 4 workers process morsels concurrently.
+    let mut csv = String::from("id,cat,tag,val\n");
+    for i in 0..12_000i64 {
+        let tag = ["alpha", "beta", "gamma", "delta", "epsilon"][(i % 5) as usize];
+        use std::fmt::Write as _;
+        let _ = writeln!(csv, "{i},{},{tag},{:.2}", i % 17, (i as f64) * 0.25);
+    }
+    let csv_bytes = csv.into_bytes();
+    let csv_schema = sniff_csv(&csv_bytes, &CsvOptions::default()).unwrap();
+    let col_names: Vec<String> = csv_schema.columns.iter().map(|c| c.name.clone()).collect();
+    let schema: Vec<LogicalType> = csv_schema
+        .columns
+        .iter()
+        .map(|c| c.logical_type.clone())
+        .collect();
+    let clock = MonotonicClock::new();
+    let pool4 = ThreadPoolExecutor::new(4);
+
+    // 1. ParallelWriteSink with ParquetBatchWriter (chunk-builder path): 1t vs 4t exact row order!
+    let mut pq_1t = Vec::new();
+    let mut pq_4t = Vec::new();
+    for (is_4t, dst) in [(false, &mut pq_1t), (true, &mut pq_4t)] {
+        let exec: &dyn Executor = if is_4t { &pool4 } else { &InlineExecutor };
+        let src = CsvSource::new(
+            &csv_bytes,
+            csv_schema.clone(),
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            exec,
+            &NeverCancel,
+        )
+        .unwrap();
+        let buf = SharedBuf::default();
+        let writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+            row_group_rows: 2_000,
+            page_rows: 1_000,
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap();
+        let sink = WriterBatchSink::new(writer, buf.clone(), col_names.clone(), schema.clone())
+            .into_parallel_sink();
+        let pipe = PipelineGraph::new().with_sink(Sink::Custom(sink));
+        let _ = pipe.execute(&src, exec, &NeverCancel, &clock).unwrap();
+        *dst = buf.0.lock().unwrap().clone();
+    }
+
+    for (label, bytes) in [("1t", &pq_1t), ("4t", &pq_4t)] {
+        let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(bytes.clone().into()));
+        let batches =
+            read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+        let rows = collect_rows(&batches);
+        assert_eq!(rows.len(), 12_000, "parquet {label} row count");
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(
+                row[0],
+                ScalarValue::Int64(i as i64),
+                "parquet {label} order row {i}"
+            );
+            assert_eq!(row[1], ScalarValue::Int64((i % 17) as i64));
+        }
+    }
+
+    // 2. Streaming Sink::Collect via execute_dag_into_sink (4t) into WriterBatchSink preserves order.
+    let src_collect = CsvSource::new(
+        &csv_bytes,
+        csv_schema.clone(),
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let collect_buf = SharedBuf::default();
+    let mut collect_sink = WriterBatchSink::new(
+        ParquetBatchWriter::with_options(ParquetWriteOptions {
+            row_group_rows: 3_000,
+            page_rows: 1_000,
+            compression: CompressionCodec::Snappy,
+            ..ParquetWriteOptions::default()
+        })
+        .unwrap(),
+        collect_buf.clone(),
+        col_names.clone(),
+        schema.clone(),
+    );
+    PipelineGraph::new()
+        .with_sink(Sink::Collect)
+        .execute_dag_into_sink(
+            &[&src_collect],
+            &pool4,
+            &NeverCancel,
+            &clock,
+            &mut collect_sink,
+        )
+        .unwrap();
+    collect_sink.finish().unwrap();
+    assert_eq!(collect_sink.rows_written(), 12_000);
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(
+        collect_buf.0.lock().unwrap().clone().into(),
+    ));
+    let rows = collect_rows(
+        &read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap(),
+    );
+    assert_eq!(rows.len(), 12_000);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(
+            row[0],
+            ScalarValue::Int64(i as i64),
+            "stream collect row {i}"
+        );
+    }
+
+    // 3. ParallelWriteSink fallback for non-chunked writer (CsvBatchWriter) under 4t preserves order.
+    let src_csv = CsvSource::new(
+        &csv_bytes,
+        csv_schema,
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &pool4,
+        &NeverCancel,
+    )
+    .unwrap();
+    let csv_out = SharedBuf::default();
+    let csv_sink = WriterBatchSink::new(
+        CsvBatchWriter::new(FormatId::Csv, WriteOptions::default()).unwrap(),
+        csv_out.clone(),
+        col_names,
+        schema,
+    )
+    .into_parallel_sink();
+    PipelineGraph::new()
+        .with_sink(Sink::Custom(csv_sink))
+        .execute(&src_csv, &pool4, &NeverCancel, &clock)
+        .unwrap();
+    let out_str = String::from_utf8(csv_out.0.lock().unwrap().clone()).unwrap();
+    let lines: Vec<&str> = out_str.lines().collect();
+    assert_eq!(lines.len(), 12_001);
+    assert_eq!(lines[0], "id,cat,tag,val");
+    assert!(lines[1].starts_with("0,0,alpha,"));
+    assert!(lines[12_000].starts_with("11999,"));
+
+    // 4. Optional DuckDB read-back check on 4t parallel Parquet output.
+    if duckdb_bin().is_some() {
+        let tmp = TempFileGuard::new("parallel_write_4t", "parquet");
+        std::fs::write(tmp.path(), &pq_4t).unwrap();
+        let p = tmp.path().to_str().unwrap();
+        let res = run_duckdb(&format!(
+            "SELECT COUNT(*), MIN(id), MAX(id), SUM(id) FROM read_parquet('{p}');"
+        ));
+        let expected_sum: i64 = (0..12_000i64).sum();
+        assert_eq!(res.trim(), format!("12000,0,11999,{expected_sum}"));
     }
 }

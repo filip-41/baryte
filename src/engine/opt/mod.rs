@@ -20,10 +20,10 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 
 use crate::ir::{
-    AggOp, BinaryOp, ColId, ExprArena, ExprId, ExprNode, JoinSpec, PlanArena, PlanId, PlanOp,
-    ScanSourceId, SortKey, UnaryOp, WindowOp,
+    AggOp, BinaryOp, ColId, EvalDialect, ExprArena, ExprId, ExprNode, ExprTypeInfo, JoinSpec,
+    PlanArena, PlanId, PlanOp, ScanSourceId, SortKey, UnaryOp, WindowOp,
 };
-use crate::model::columnar::{PredicateOp, ScalarValue, ScanPredicate};
+use crate::model::columnar::{LogicalType, PredicateOp, ScalarValue, ScanPredicate, TableStats};
 use crate::model::write::format_scalar_json;
 
 use super::EngineError;
@@ -49,6 +49,9 @@ pub struct OptimizerConfig {
     /// Optional estimated row counts keyed by source name for join ordering and cost-based
     /// dynamic-filter enabling.
     pub source_row_estimates: BTreeMap<String, usize>,
+    /// Optional rich per-table statistics (`row_count`, column `ndv`/`min`/`max`/`null_count`,
+    /// `sorted_prefix`, `indexes`) keyed by source name.
+    pub table_stats: BTreeMap<String, TableStats>,
 }
 
 impl Default for OptimizerConfig {
@@ -61,6 +64,7 @@ impl Default for OptimizerConfig {
             enable_join_reorder: true,
             pivot_static_limit: 20,
             source_row_estimates: BTreeMap::new(),
+            table_stats: BTreeMap::new(),
         }
     }
 }
@@ -94,6 +98,70 @@ pub struct OptimizedPlan {
     pub stats: OptStats,
 }
 
+/// Populates resolved [`ExprTypeInfo`] entries on `plan`'s [`ExprArena`] (and join residual
+/// arenas) for every reachable expression subtree.
+pub fn typecheck_plan(plan: &mut PlanArena) {
+    fn tc(arena: &mut ExprArena, root: ExprId, schema: &[LogicalType], dialect: EvalDialect) {
+        let mut order = Vec::new();
+        arena.visit_expr(root, &mut |eid, _| order.push(eid));
+        for eid in order.into_iter().rev() {
+            let info = super::project::infer_expr_type_info(schema, arena, eid, dialect)
+                .unwrap_or_else(|_| {
+                    ExprTypeInfo::new(LogicalType::Variant, true, dialect != EvalDialect::Sql3vl)
+                });
+            arena.set_expr_type(eid, info);
+        }
+    }
+    fn sc(p: &PlanArena, pid: PlanId) -> &[LogicalType] {
+        p.node(pid).map_or(&[][..], |x| x.output_schema.as_slice())
+    }
+    plan.exprs_mut().clear_expr_types();
+    for i in 0..plan.len() {
+        let id = PlanId(i as u32);
+        let Some(node) = plan.node(id).cloned() else {
+            continue;
+        };
+        match node.op {
+            PlanOp::Filter { input, predicate } => {
+                let s = sc(plan, input).to_vec();
+                tc(plan.exprs_mut(), predicate, &s, node.dialect);
+            }
+            PlanOp::Project { input, exprs } => {
+                let s = sc(plan, input).to_vec();
+                for e in exprs {
+                    tc(plan.exprs_mut(), e, &s, node.dialect);
+                }
+            }
+            PlanOp::Values { rows } => {
+                for e in rows.into_iter().flatten() {
+                    tc(plan.exprs_mut(), e, &[], node.dialect);
+                }
+            }
+            PlanOp::DependentJoin {
+                left,
+                right,
+                residual: Some(r),
+                ..
+            } => {
+                let s = [sc(plan, left), sc(plan, right)].concat();
+                tc(plan.exprs_mut(), r, &s, node.dialect);
+            }
+            PlanOp::HashJoin { left, right, .. } | PlanOp::DelimJoin { left, right, .. } => {
+                let s = [sc(plan, left), sc(plan, right)].concat();
+                if let Some(n) = plan.node_mut(id)
+                    && let PlanOp::HashJoin { spec, .. } | PlanOp::DelimJoin { spec, .. } =
+                        &mut n.op
+                    && let Some((ra, rid)) = &mut spec.residual
+                {
+                    ra.clear_expr_types();
+                    tc(ra, *rid, &s, spec.dialect);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Runs the 3-stage deterministic multi-dialect optimizer on `plan`.
 pub fn optimize_plan(
     mut plan: PlanArena,
@@ -103,12 +171,14 @@ pub fn optimize_plan(
     if config.enable_decorrelation {
         stats.subqueries_unnested = decorrelate::decorrelate_plan(&mut plan)?;
     }
+    typecheck_plan(&mut plan);
     if config.enable_aegraph {
         stats.aegraph_rewrites = aegraph::optimize_exprs_aegraph(&mut plan);
     }
     if config.enable_passes {
         passes::run_relational_passes(&mut plan, config, &mut stats)?;
     }
+    typecheck_plan(&mut plan);
     Ok(OptimizedPlan { plan, stats })
 }
 
@@ -182,9 +252,8 @@ fn scalar_s(v: &ScalarValue) -> String {
         }
     }
 }
-fn pred_s(p: &ScanPredicate, ns: &[String]) -> String {
-    let c = col(ns, p.col);
-    match &p.op {
+fn pred_op_s(c: &str, op: &PredicateOp) -> String {
+    match op {
         PredicateOp::Cmp(op, v) => {
             let s = ["=", "!=", "<", "<=", ">", ">="][*op as usize];
             format!("{c} {s} {}", scalar_s(v))
@@ -195,7 +264,18 @@ fn pred_s(p: &ScanPredicate, ns: &[String]) -> String {
         PredicateOp::InList(vs) => format!("{c} IN ({})", jmap(vs, scalar_s)),
         PredicateOp::IsNull => format!("{c} IS NULL"),
         PredicateOp::IsNotNull => format!("{c} IS NOT NULL"),
+        PredicateOp::Prefix(p) => format!("{c} LIKE '{}%'", p.replace('\'', "''")),
+        PredicateOp::Or(ops) => format!(
+            "({})",
+            ops.iter()
+                .map(|sub| pred_op_s(c, sub))
+                .collect::<Vec<_>>()
+                .join(" OR ")
+        ),
     }
+}
+fn pred_s(p: &ScanPredicate, ns: &[String]) -> String {
+    pred_op_s(&col(ns, p.col), &p.op)
 }
 const fn bin_info(op: BinaryOp) -> (u8, &'static str, bool) {
     use BinaryOp as B;
@@ -365,6 +445,7 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             source,
             projection: pr,
             pushed_predicates: pp,
+            limit,
         } => {
             let ns = &n.output_names;
             let mut s = match source {
@@ -376,6 +457,9 @@ fn fmt_node(p: &PlanArena, id: PlanId, depth: usize, out: &mut String) {
             }
             if !pp.is_empty() {
                 let _ = write!(s, " pushed_preds=[{}]", jmap(pp, |x| pred_s(x, ns)));
+            }
+            if let Some(lim) = limit {
+                let _ = write!(s, " limit={lim}");
             }
             s
         }
@@ -526,6 +610,7 @@ mod tests {
             source,
             projection,
             pushed_predicates,
+            limit: None,
         };
         let sc = add(&mut p, op, &["dept", "amt"]);
         let e = p.exprs_mut();
@@ -579,5 +664,48 @@ mod tests {
         };
         let opt = format_optimized_plan(&OptimizedPlan { plan: p, stats });
         assert!(opt.contains("-- stats: predicates_pushed=2\n"));
+    }
+
+    #[test]
+    fn typecheck_plan_populates_expr_types_and_enables_aegraph_bool_fold() {
+        let mut p = PlanArena::new();
+        let sc = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Scan {
+                source: ScanSourceId::Named("flags".into()),
+                projection: None,
+                pushed_predicates: Vec::new(),
+                limit: None,
+            },
+            vec![LogicalType::Bool],
+            vec!["flag".into()],
+        );
+        let c0 = p.exprs_mut().col(ColId(0));
+        let n1 = p.exprs_mut().unary(UnaryOp::Not, c0);
+        let n2 = p.exprs_mut().unary(UnaryOp::Not, n1);
+        let flt = p.add_named_node(
+            EvalDialect::Sql3vl,
+            PlanOp::Filter {
+                input: sc,
+                predicate: n2,
+            },
+            vec![LogicalType::Bool],
+            vec!["flag".into()],
+        );
+        p.set_root(flt);
+        let opt = optimize_plan(p, &OptimizerConfig::default()).unwrap();
+        let PlanOp::Filter { predicate, .. } = opt.plan.node(opt.plan.root().unwrap()).unwrap().op
+        else {
+            panic!("expected Filter");
+        };
+        // `NOT (NOT bool_col)` folds to `bool_col` because `typecheck_plan` typed `Col(0)` as Bool.
+        assert_eq!(
+            opt.plan.exprs().node(predicate),
+            Some(ExprNode::Col(ColId(0)))
+        );
+        assert_eq!(
+            opt.plan.exprs().expr_type(predicate).map(|t| &t.ty),
+            Some(&LogicalType::Bool)
+        );
     }
 }

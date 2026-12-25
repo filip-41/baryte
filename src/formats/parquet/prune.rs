@@ -148,6 +148,13 @@ fn eval_optional_stats(
         return false;
     }
     match &pred.op {
+        PredicateOp::Or(ops) => ops.iter().any(|sub| {
+            let sub_pred = ScanPredicate {
+                col: pred.col,
+                op: sub.clone(),
+            };
+            eval_optional_stats(&sub_pred, col, min, max, null_count, row_count)
+        }),
         PredicateOp::IsNull | PredicateOp::IsNotNull => {
             let Some(nc) = null_count else {
                 return true;

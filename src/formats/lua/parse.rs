@@ -6,7 +6,9 @@ use alloc::{borrow::Cow, vec, vec::Vec};
 
 use super::{LuaOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::helpers::eol_len;
+use crate::model::cst::helpers::{
+    CstTapeProjector, dedup_entries_by_key, eol_len, hex_nibble, record_token_comments_to_facts,
+};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
@@ -14,12 +16,9 @@ use crate::model::cst::tree::{
     node_flags as NF, token_flags as TF,
 };
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
-use crate::model::facts::{FactKind, FactSpan, FactStyle, TreeFacts};
-use crate::model::format::Duplicates;
+use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::write::{write_f64_json_bytes, write_i64_bytes, write_u64_bytes};
-use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape, node_flags,
-};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 
 pub(crate) const FLAG_LONG_STR: u8 = TF::BLOCK_SCALAR;
 const MAX_ALIAS_NODES: usize = 1_000_000;
@@ -64,7 +63,7 @@ lua_p_helpers!(
     pub(crate) fn is_ident_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
     pub(crate) fn is_ident_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || b == b'_';
     pub(crate) fn is_lua_ws(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C);
-    fn hex_val(b: u8) -> Option<u8> = match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
+    fn hex_val(b: u8) -> Option<u8> = { let d = hex_nibble(b); (d < 16).then_some(d) };
     pub(crate) fn is_lua_keyword(s: &[u8]) -> bool = LUA_KEYWORDS.binary_search(&s).is_ok();
     pub(crate) fn is_valid_ident(s: &str) -> bool = { let b = s.as_bytes(); !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_cont(c)) && !is_lua_keyword(b) };
     pub(crate) fn match_long_open(b: &[u8], pos: usize) -> Option<(usize, usize)> = { if b.get(pos) != Some(&b'[') { return None; } let eq = b[pos + 1..].iter().take_while(|&&c| c == b'=').count(); (b.get(pos + 1 + eq) == Some(&b'[')).then_some((eq, eq + 2)) };
@@ -74,8 +73,6 @@ lua_p_helpers!(
     pub(crate) fn member_key_token(tree: &CstTree, mn: NodeId) -> Option<TokenId> = { let kids = tree.children_of(mn); let t0 = kids.first()?.as_token()?; if tree.is_tok_kind(t0, TK::PUNCT) && tree.token_bytes(t0) == b"[" { kids.get(1)?.as_token() } else { Some(t0) } };
     pub(crate) fn entry_val_node(tree: &CstTree, en: NodeId) -> Option<NodeId> = tree.children_of(en).iter().find_map(|c| c.as_node());
     fn entry_delim_token(tree: &CstTree, en: NodeId) -> Option<TokenId> = tree.last_child_token(en).filter(|&t| tree.is_tok_kind(t, TK::PUNCT) && matches!(tree.token_bytes(t), b"," | b";"));
-    fn record_comments(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, ti: u32) -> () = { if !tree.token(tid).is_some_and(|t| t.has_comment()) { return; } for &p in tree.leading_trivia(tid).iter().chain(tree.trailing_trivia(tid)) { if p.kind().is_comment() && let Some(sp) = if p.is_synth() { facts.push_arena(tree.trivia_bytes(p)) } else { Some(FactSpan::source(u64::from(p.offset()), p.len())) } { facts.push(ti, FactKind::Comment(sp)); } } };
-    fn filter_dups<'t>(entries: Vec<TableEntry<'t>>, dups: Duplicates) -> Result<Vec<TableEntry<'t>>, EE> = { if dups == Duplicates::All { return Ok(entries); } let mut out: Vec<TableEntry<'t>> = Vec::with_capacity(entries.len()); for item in entries { if let Some(slot) = out.iter_mut().find(|e| e.0.as_ref() == item.0.as_ref()) { if dups == Duplicates::Refuse { return Err(EE::SyntaxError); } else if dups == Duplicates::Last { *slot = item; } } else { out.push(item); } } Ok(out) };
 );
 
 /// Parsed Lua numeric literal value.
@@ -913,18 +910,7 @@ pub fn project_lua_tape_with_options(
             env.push((tree.token_bytes(id_tok), vn));
         }
     }
-    let mut sink = TapeSink::new(tree.source().as_bytes());
-    let (mut regs, mut facts, mut prov) = (
-        sink.init_regs(),
-        TreeFacts::new(),
-        Vec::with_capacity(tree.nodes().len()),
-    );
-    if let Some(eof) = tree
-        .last_child_token(tree.root())
-        .filter(|&t| tree.is_tok_kind(t, TK::EOF))
-    {
-        record_comments(tree, &mut facts, eof, 0);
-    }
+    let mut p = CstTapeProjector::new(tree, tree.nodes().len());
     enum Work<'t> {
         Val(NodeId, NR, Option<TokenId>, usize, usize),
         Keyed(TableEntry<'t>, usize, usize),
@@ -944,14 +930,14 @@ pub fn project_lua_tape_with_options(
         ($bytes:expr) => {{
             if !env.is_empty() {
                 alias_bytes = alias_bytes.saturating_add($bytes);
-                let fact_bytes = facts
+                let fact_bytes = p
+                    .facts
                     .entries()
                     .len()
                     .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
-                if prov.len() >= node_cap
+                if p.prov.len() >= node_cap
                     || alias_bytes.saturating_add(fact_bytes) > MAX_ALIAS_BYTES
                 {
-                    sink.finish_regs(regs);
                     return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                 }
             }
@@ -963,29 +949,25 @@ pub fn project_lua_tape_with_options(
             if !env.is_empty() {
                 let est = (tree.leading_trivia(_t).len() + tree.trailing_trivia(_t).len())
                     .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
-                let fact_bytes = facts
+                let fact_bytes = p
+                    .facts
                     .entries()
                     .len()
                     .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
                 if alias_bytes.saturating_add(fact_bytes).saturating_add(est) > MAX_ALIAS_BYTES {
-                    sink.finish_regs(regs);
                     return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                 }
             }
-            record_comments(tree, &mut facts, _t, $idx);
+            record_token_comments_to_facts(tree, &mut p.facts, _t, $idx);
         }};
     }
     let mut stack: Vec<Work<'_>> = vec![Work::Val(root_val, NR::Value, None, 0, env.len())];
     while let Some(item) = stack.pop() {
-        let act = match item {
-            Work::Close(nid, nk) => {
-                let (r, a) = sink.on_close(regs, tok_off(tree.last_token(nid)), nk);
-                regs = r;
-                a
-            }
+        match item {
+            Work::Close(nid, nk) => p.close(tok_off(tree.last_token(nid)), nk)?,
             Work::Keyed((kb, mn_opt, ktok, vn, delim), depth, scope_limit) => {
                 charge_alias!(kb.len().max(16));
-                let ki = prov.len() as u32;
+                let ki = p.prov.len() as u32;
                 if let Some(mn) = mn_opt
                     && let Some(ft) = tree.first_token(mn)
                     && Some(ft) != ktok
@@ -995,27 +977,15 @@ pub fn project_lua_tape_with_options(
                 if let Some(kt) = ktok {
                     rec_comments!(kt, ki);
                 }
-                let (r, a) = sink.on_scalar_bytes(
-                    regs,
-                    &kb,
-                    NK::String,
-                    NR::Key,
-                    if kb.is_ascii() {
-                        node_flags::PURE_ASCII
-                    } else {
-                        0
-                    },
-                );
-                regs = r;
-                prov.push(TapeProvenance::Direct(match ktok {
+                let cid = match ktok {
                     Some(kt) => ChildId::token(kt)?,
                     None => ChildId::node(vn)?,
-                }));
+                };
+                p.str_val(None, &kb, NR::Key, 0, cid)?;
                 stack.push(Work::Val(vn, NR::Value, delim, depth, scope_limit));
-                a
             }
             Work::Val(nid, role, delim, depth, scope_limit) => {
-                let ti = prov.len() as u32;
+                let ti = p.prov.len() as u32;
                 match tree.kind_of(nid) {
                     Some(SK::OBJECT) => {
                         charge_alias!(16);
@@ -1032,9 +1002,7 @@ pub fn project_lua_tape_with_options(
                         if let Some(dt) = delim {
                             rec_comments!(dt, ti);
                         }
-                        let (r, a) = sink.on_open(regs, tok_off(tree.first_token(nid)), nk, role);
-                        regs = r;
-                        prov.push(TapeProvenance::Direct(ChildId::node(nid)?));
+                        p.open(tok_off(tree.first_token(nid)), nk, ChildId::node(nid)?)?;
                         stack.push(Work::Close(nid, nk));
                         if is_arr {
                             for &c in tree.children_of(nid).iter().rev() {
@@ -1078,11 +1046,14 @@ pub fn project_lua_tape_with_options(
                                     ));
                                 }
                             }
-                            for entry in filter_dups(entries, opts.duplicates)?.into_iter().rev() {
+                            for entry in
+                                dedup_entries_by_key(entries, opts.duplicates, |e| e.0.as_ref())?
+                                    .into_iter()
+                                    .rev()
+                            {
                                 stack.push(Work::Keyed(entry, depth + 1, scope_limit));
                             }
                         }
-                        a
                     }
                     Some(SK::SCALAR) => {
                         let tid = tree.first_token(nid).ok_or(EE::InvalidTarget)?;
@@ -1092,7 +1063,6 @@ pub fn project_lua_tape_with_options(
                         );
                         if tok.token_kind() == TK::IDENT {
                             if opts.max_depth != 0 && depth >= opts.max_depth {
-                                sink.finish_regs(regs);
                                 return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                             }
                             let Some((idx, &(_, target))) = env[..scope_limit]
@@ -1101,7 +1071,6 @@ pub fn project_lua_tape_with_options(
                                 .rev()
                                 .find(|(_, (n, _))| *n == raw)
                             else {
-                                sink.finish_regs(regs);
                                 return Err(EE::SyntaxError);
                             };
                             rec_comments!(tid, ti);
@@ -1113,7 +1082,8 @@ pub fn project_lua_tape_with_options(
                         if let Some(dt) = delim {
                             rec_comments!(dt, ti);
                         }
-                        let (r, a) = match tok.token_kind() {
+                        let cid = ChildId::node(nid)?;
+                        match tok.token_kind() {
                             TK::STRING => {
                                 let st = if tok.has_flag(FLAG_LONG_STR) {
                                     FactStyle::Literal
@@ -1122,20 +1092,10 @@ pub fn project_lua_tape_with_options(
                                 } else {
                                     FactStyle::Double
                                 };
-                                facts.push(ti, FactKind::Style(st));
+                                p.facts.push(ti, FactKind::Style(st));
                                 let dec = decode_lua_string(raw, tok.flags)?;
                                 charge_alias!(dec.len());
-                                sink.on_scalar_bytes(
-                                    regs,
-                                    &dec,
-                                    NK::String,
-                                    role,
-                                    if dec.is_ascii() {
-                                        node_flags::PURE_ASCII
-                                    } else {
-                                        0
-                                    },
-                                )
+                                p.str_val(None, &dec, role, 0, cid)?;
                             }
                             TK::NUMBER => {
                                 let body = raw
@@ -1143,60 +1103,44 @@ pub fn project_lua_tape_with_options(
                                     .or_else(|| raw.strip_prefix(b"+"))
                                     .unwrap_or(raw);
                                 if body.starts_with(b"0x") || body.starts_with(b"0X") {
-                                    facts.push(ti, FactKind::Style(FactStyle::Hex));
+                                    p.facts.push(ti, FactKind::Style(FactStyle::Hex));
                                 }
                                 match parse_lua_number(raw)? {
                                     LuaNumber::Int(v) => {
-                                        sink.on_typed_scalar(regs, v as u64, 0, NK::Int, role, 0)
+                                        p.emit_typed(v as u64, 0, NK::Int, role, 0, cid)?
                                     }
                                     LuaNumber::Uint(v) => {
-                                        sink.on_typed_scalar(regs, v, 0, NK::Uint, role, 0)
+                                        p.emit_typed(v, 0, NK::Uint, role, 0, cid)?
                                     }
-                                    LuaNumber::Float(f) => sink.on_typed_scalar(
-                                        regs,
-                                        f.to_bits(),
-                                        0,
-                                        NK::Float,
-                                        role,
-                                        0,
-                                    ),
-                                }
+                                    LuaNumber::Float(f) => {
+                                        p.emit_typed(f.to_bits(), 0, NK::Float, role, 0, cid)?
+                                    }
+                                };
                             }
-                            TK::BOOL => sink.on_scalar_bytes(
-                                regs,
-                                raw,
-                                if raw == b"true" { NK::True } else { NK::False },
-                                role,
-                                0,
-                            ),
-                            TK::NULL => sink.on_scalar_bytes(regs, raw, NK::Null, role, 0),
+                            TK::BOOL => {
+                                p.emit(
+                                    None,
+                                    raw,
+                                    if raw == b"true" { NK::True } else { NK::False },
+                                    role,
+                                    0,
+                                    cid,
+                                )?;
+                            }
+                            TK::NULL => {
+                                p.emit(None, raw, NK::Null, role, 0, cid)?;
+                            }
                             _ => return Err(EE::InvalidTarget),
-                        };
-                        regs = r;
-                        prov.push(TapeProvenance::Direct(ChildId::node(nid)?));
-                        a
+                        }
                     }
                     _ => return Err(EE::InvalidTarget),
                 }
             }
-        };
-        if act != SinkAction::Continue {
-            sink.finish_regs(regs);
-            return Err(EE::InvalidResult);
         }
     }
-    sink.finish_regs(regs);
     let rc = tree
         .last_token(root_val)
         .and_then(|t| tree.token(t))
         .map_or(0, |t| t.span.end() as u64);
-    let tape = sink.finish(rc).map_err(|_| EE::InvalidResult)?;
-    Ok((
-        tape,
-        (!facts.is_empty()).then(|| {
-            facts.finalize();
-            facts
-        }),
-        prov,
-    ))
+    p.finish(rc)
 }

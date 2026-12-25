@@ -590,7 +590,7 @@ pub enum SetOpKind {
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum PlanOp {
-    /// Format-agnostic scan with optional projection and pushed predicates.
+    /// Format-agnostic scan with optional projection, pushed predicates, and row limit.
     Scan {
         /// Logical scan target.
         source: ScanSourceId,
@@ -598,6 +598,8 @@ pub enum PlanOp {
         projection: Option<Vec<usize>>,
         /// Pushed single-column scan predicates.
         pushed_predicates: Vec<ScanPredicate>,
+        /// Optional pushed row limit (`LIMIT n` when safe to apply at scan time).
+        limit: Option<usize>,
     },
     /// Inline constant or expression row set (`VALUES (...), (...)`).
     Values {

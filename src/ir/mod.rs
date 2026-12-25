@@ -7,16 +7,14 @@ pub mod auto;
     feature = "lang-jq",
     feature = "lang-sql",
     feature = "lang-sq",
-    feature = "engine-vec",
-    feature = "ops-query"
+    feature = "engine-vec"
 ))]
 mod bytecode;
 #[cfg(any(
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
-    feature = "lang-sq",
-    feature = "ops-query"
+    feature = "lang-sq"
 ))]
 mod expr;
 #[cfg(any(feature = "engine-nav", feature = "lang-nav"))]
@@ -25,8 +23,7 @@ pub mod nav;
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
-    feature = "lang-sq",
-    feature = "ops-query"
+    feature = "lang-sq"
 ))]
 mod plan;
 
@@ -34,8 +31,7 @@ mod plan;
     feature = "lang-jq",
     feature = "lang-sql",
     feature = "lang-sq",
-    feature = "engine-vec",
-    feature = "ops-query"
+    feature = "engine-vec"
 ))]
 pub use bytecode::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
@@ -46,9 +42,9 @@ pub use bytecode::{
     feature = "lang-jq",
     feature = "lang-sql",
     feature = "lang-sq",
-    feature = "engine-vec",
-    feature = "ops-query"
+    feature = "engine-vec"
 ))]
+#[allow(unused_imports)]
 pub(crate) use bytecode::{
     SqFastCheckSpec, SqFastMsgPart, SqGroupSpec, SqPrimType, SqSortDir, SqSpecs, SqStructPat,
     SqTypeSpec, SqWindowSpec,
@@ -59,19 +55,18 @@ pub(crate) use expr::try_lower_arena_conjunct_with;
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
-    feature = "lang-sq",
-    feature = "ops-query"
+    feature = "lang-sq"
 ))]
 pub use expr::{
-    BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, SubqueryExpr, SubqueryKind,
-    SymId, UnaryOp, extract_scan_predicates, extract_scan_predicates_for,
+    BinaryOp, BuiltinId, ColId, Expr, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo,
+    SubqueryExpr, SubqueryKind, SymId, UnaryOp, extract_scan_predicates,
+    extract_scan_predicates_for, unify_logical_types,
 };
 #[cfg(any(
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
-    feature = "lang-sq",
-    feature = "ops-query"
+    feature = "lang-sq"
 ))]
 pub use plan::{
     AggOp, AggregateSpec, DynamicFilterPushdown, FrameBound, FrameExclude, FrameInterval,

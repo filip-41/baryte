@@ -239,7 +239,9 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     }
 
     fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError>;
-    fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError>;
+    fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError> {
+        self.set(tree, target, ValueSpec::Raw(raw.into()))
+    }
     fn insert(
         &self,
         tree: &mut CstTree,
@@ -262,12 +264,14 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     ) -> Result<(), EditError>;
     fn move_node(
         &self,
-        tree: &mut CstTree,
-        src: ChildId,
-        dst_container: ChildId,
-        pos: Position,
-        policy: CommentPolicy,
-    ) -> Result<DeleteOutcome, EditError>;
+        _tree: &mut CstTree,
+        _src: ChildId,
+        _dst_container: ChildId,
+        _pos: Position,
+        _policy: CommentPolicy,
+    ) -> Result<DeleteOutcome, EditError> {
+        Err(EditError::LayoutConflict)
+    }
     fn set_fact(
         &self,
         tree: &mut CstTree,
@@ -282,11 +286,255 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
     ) -> Result<(), EditError>;
     fn flow_to_block(
         &self,
-        tree: &mut CstTree,
-        target: ChildId,
-        indent: usize,
-        tab: bool,
-    ) -> Result<(), EditError>;
-    fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EditError>;
-    fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EditError>;
+        _tree: &mut CstTree,
+        _target: ChildId,
+        _indent: usize,
+        _tab: bool,
+    ) -> Result<(), EditError> {
+        Ok(())
+    }
+    fn block_to_flow(&self, _tree: &mut CstTree, _target: ChildId) -> Result<(), EditError> {
+        Err(EditError::LayoutConflict)
+    }
+    fn reflow_root(
+        &self,
+        _tree: &mut CstTree,
+        _indent: usize,
+        _tab: bool,
+    ) -> Result<(), EditError> {
+        Ok(())
+    }
 }
+
+/// Default-implemented path- and fact-level convenience helpers over any [`CstEditDriver`].
+#[allow(dead_code)]
+pub(crate) trait CstEditDriverExt: CstEditDriver {
+    fn resolve_path_mut(
+        &self,
+        tree: &mut CstTree,
+        path: &[EditStep<'_>],
+    ) -> Result<NodeId, EditError> {
+        let mut cur = self.root_value_node(tree).ok_or(EditError::InvalidTarget)?;
+        for &step in path {
+            cur = self.resolve_step(tree, cur, step)?;
+        }
+        Ok(cur)
+    }
+    fn set_path(&self, t: &mut CstTree, p: &[EditStep<'_>], v: ValueSpec) -> Result<(), EditError> {
+        let n = self.resolve_path_mut(t, p)?;
+        self.set(t, ChildId::node(n)?, v)
+    }
+    fn insert_at(
+        &self,
+        t: &mut CstTree,
+        p: &[EditStep<'_>],
+        pos: Position,
+        s: InsertSpec,
+    ) -> Result<NodeId, EditError> {
+        let c = self.resolve_path_mut(t, p)?;
+        self.insert(t, ChildId::node(c)?, pos, s)
+    }
+    fn delete_path(
+        &self,
+        t: &mut CstTree,
+        p: &[EditStep<'_>],
+        pol: CommentPolicy,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path_mut(t, p)?;
+        self.delete(t, ChildId::node(n)?, pol).map(|_| ())
+    }
+    fn rename_path(&self, t: &mut CstTree, p: &[EditStep<'_>], k: &str) -> Result<(), EditError> {
+        let n = self.resolve_path_mut(t, p)?;
+        self.rename(t, ChildId::node(n)?, k)
+    }
+    fn set_fact_at(
+        &self,
+        t: &mut CstTree,
+        p: &[EditStep<'_>],
+        f: FactEdit,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path_mut(t, p)?;
+        self.set_fact(t, ChildId::node(n)?, f)
+    }
+    fn delete_fact_at(
+        &self,
+        t: &mut CstTree,
+        p: &[EditStep<'_>],
+        s: FactSelector,
+    ) -> Result<(), EditError> {
+        let n = self.resolve_path_mut(t, p)?;
+        self.delete_fact(t, ChildId::node(n)?, s)
+    }
+}
+
+impl<T: CstEditDriver + ?Sized> CstEditDriverExt for T {}
+
+#[allow(unused_macros)]
+macro_rules! impl_path_cst_adapter {
+    ($ty:ident, $resolve_ro:expr) => {
+        impl $ty {
+            /// Parses `src` into a lossless [`CstTree`].
+            pub fn parse_tree(self, src: SourceBuf) -> Result<CstTree, EditError> {
+                CstEditDriver::parse(&self, src)
+            }
+            /// Projects `tree` into a [`TreeTape`], optional [`TreeFacts`], and [`TapeProvenance`].
+            pub fn project<'t>(
+                self,
+                tree: &'t CstTree,
+            ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
+                CstEditDriver::project_tape(&self, tree)
+            }
+            /// Resolves a logical path (`&[EditStep]`) from the document root to a live CST [`NodeId`].
+            pub fn resolve_path(
+                self,
+                tree: &CstTree,
+                path: &[EditStep<'_>],
+            ) -> Result<NodeId, EditError> {
+                path.iter()
+                    .try_fold(tree.root(), |c, &s| ($resolve_ro)(self, tree, c, s))
+            }
+            /// Replaces the value at `path` with `value`, preserving untargeted bytes and comments.
+            pub fn set_path(
+                self,
+                tree: &mut CstTree,
+                path: &[EditStep<'_>],
+                value: ValueSpec,
+            ) -> Result<(), EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::set_path(&self, tree, path, value)
+            }
+            /// Inserts a member or item into the container at `container_path`.
+            pub fn insert_at(
+                self,
+                tree: &mut CstTree,
+                container_path: &[EditStep<'_>],
+                pos: Position,
+                spec: InsertSpec,
+            ) -> Result<NodeId, EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::insert_at(
+                    &self,
+                    tree,
+                    container_path,
+                    pos,
+                    spec,
+                )
+            }
+            /// Deletes the target at `path`.
+            pub fn delete_path(
+                self,
+                tree: &mut CstTree,
+                path: &[EditStep<'_>],
+                policy: CommentPolicy,
+            ) -> Result<(), EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::delete_path(&self, tree, path, policy)
+            }
+            /// Renames the leaf key at `path`.
+            pub fn rename_path(
+                self,
+                tree: &mut CstTree,
+                path: &[EditStep<'_>],
+                new_key: &str,
+            ) -> Result<(), EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::rename_path(
+                    &self, tree, path, new_key,
+                )
+            }
+            /// Sets a comment fact on `path`.
+            pub fn set_fact_at(
+                self,
+                tree: &mut CstTree,
+                path: &[EditStep<'_>],
+                fact: FactEdit,
+            ) -> Result<(), EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::set_fact_at(&self, tree, path, fact)
+            }
+            /// Deletes a comment fact from `path`.
+            pub fn delete_fact_at(
+                self,
+                tree: &mut CstTree,
+                path: &[EditStep<'_>],
+                sel: FactSelector,
+            ) -> Result<(), EditError> {
+                $crate::model::cst::driver::CstEditDriverExt::delete_fact_at(&self, tree, path, sel)
+            }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use impl_path_cst_adapter;
+
+#[allow(unused_macros)]
+macro_rules! impl_kv_cst_adapter {
+    ($ty:ident $(, $mv:ident)?) => {
+        impl $ty {
+            /// Parses `src` into a lossless [`CstTree`].
+            pub fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> { CstEditDriver::parse(self, src) }
+            /// Validates raw bytes under this adapter's options.
+            pub fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError> { CstEditDriver::validate_bytes(self, bytes) }
+            /// Projects a [`TreeTape`], optional [`TreeFacts`], and provenance map from `tree`.
+            pub fn project_tape<'t>(&self, tree: &'t CstTree) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> { CstEditDriver::project_tape(self, tree) }
+            /// Resolves a key/index path from the root value node.
+            pub fn resolve_path(&self, tree: &mut CstTree, path: &[EditStep<'_>]) -> Result<NodeId, EditError> { $crate::model::cst::driver::CstEditDriverExt::resolve_path_mut(self, tree, path) }
+            /// Replaces the value at `target` with `value`, preserving untargeted bytes and EOL.
+            pub fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError> { CstEditDriver::set(self, tree, target, value) }
+            /// Replaces the value at `target` with a validated raw syntax fragment.
+            pub fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError> { CstEditDriver::replace_raw(self, tree, target, raw) }
+            /// Inserts a member or item into `container` at `pos`.
+            pub fn insert(&self, tree: &mut CstTree, container: ChildId, pos: Position, spec: InsertSpec) -> Result<NodeId, EditError> { CstEditDriver::insert(self, tree, container, pos, spec) }
+            /// Deletes the entry at `target`, applying `policy` to leading comments.
+            pub fn delete(&self, tree: &mut CstTree, target: ChildId, policy: CommentPolicy) -> Result<(), EditError> { CstEditDriver::delete(self, tree, target, policy).map(|_| ()) }
+            /// Renames the key at `target`.
+            pub fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EditError> { CstEditDriver::rename(self, tree, target, new_key) }
+            /// Reorders direct members of `container` according to `new_order`.
+            pub fn reorder(&self, tree: &mut CstTree, container: ChildId, new_order: &[usize]) -> Result<(), EditError> { CstEditDriver::reorder(self, tree, container, new_order) }
+            $(
+                /// Moves an entry from `src` into `dst` at `pos`, applying `policy` to comments.
+                pub fn $mv(&self, tree: &mut CstTree, src: ChildId, dst: ChildId, pos: Position, policy: CommentPolicy) -> Result<(), EditError> { CstEditDriver::move_node(self, tree, src, dst, pos, policy).map(|_| ()) }
+            )?
+            /// Sets a comment fact on `target`.
+            pub fn set_fact(&self, tree: &mut CstTree, target: ChildId, fact: FactEdit) -> Result<(), EditError> { CstEditDriver::set_fact(self, tree, target, fact) }
+            /// Removes a comment fact from `target`.
+            pub fn delete_fact(&self, tree: &mut CstTree, target: ChildId, selector: FactSelector) -> Result<(), EditError> { CstEditDriver::delete_fact(self, tree, target, selector) }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use impl_kv_cst_adapter;
+
+#[allow(unused_macros)]
+macro_rules! define_kv_format_adapter {
+    ($adapter:ident, $opts:ty, $driver_const:ident, $driver_fn:ident, $default_opts:expr, $parse_fn:ident, $project_fn:ident $(, $root_fn:ident)?) => {
+        /// Validates `src` using default options.
+        pub fn validate(src: &[u8]) -> Result<(), EditError> { validate_with_options(src, <$opts>::default()) }
+        /// Validates `src` under `opts`.
+        pub fn validate_with_options(src: &[u8], opts: $opts) -> Result<(), EditError> {
+            let tree = $parse_fn(SourceBuf::from_utf8(src.to_vec())?, opts)?;
+            $project_fn(&tree, opts).map(|_| ())
+        }
+        $(
+            /// Returns the root object [`NodeId`] inside this CST.
+            #[must_use]
+            pub fn $root_fn(tree: &CstTree) -> Option<NodeId> {
+                tree.children_of(tree.root()).iter().find_map(|c| c.as_node())
+            }
+        )?
+        /// Format CST adapter implementing byte-preserving edits and tape projection.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+        pub struct $adapter { options: $opts }
+        const $driver_const: $adapter = $adapter::new($default_opts);
+        #[inline]
+        #[allow(dead_code)]
+        pub(crate) fn $driver_fn() -> &'static dyn CstEditDriver { &$driver_const }
+        impl $adapter {
+            /// Creates a CST adapter configured with `options`.
+            #[inline]
+            #[must_use]
+            pub const fn new(options: $opts) -> Self { Self { options } }
+            /// Returns this adapter's options.
+            #[inline]
+            #[must_use]
+            pub const fn options(self) -> $opts { self.options }
+        }
+    };
+}
+#[allow(unused_imports)]
+pub(crate) use define_kv_format_adapter;

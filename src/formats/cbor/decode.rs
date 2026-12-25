@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, node_flags};
+use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags};
 
 use super::{
     CborDocument, CborError, CborOptions, epoch_to_timestamp64, f16_to_f64_bits,
@@ -14,6 +14,7 @@ use super::{
 };
 
 const MAX_TAG_EMBED_DEPTH: u8 = 16;
+type StrSpan = Option<(usize, usize)>;
 
 #[inline]
 fn need(ok: bool, e: CborError) -> Result<(), CborError> {
@@ -42,8 +43,11 @@ pub fn parse(src: &[u8]) -> Result<CborDocument<'_>, CborError> {
 /// Parses a single RFC 8949 CBOR document into a [`CborDocument`] with explicit [`CborOptions`].
 pub fn parse_with_options(src: &[u8], opts: CborOptions) -> Result<CborDocument<'_>, CborError> {
     need(!src.is_empty(), CborError::Empty)?;
-    let mut dec = Decoder::new(src, opts, 0);
-    let end = dec.decode_one(0)?;
+    let (mut dec, mut stack) = (
+        Decoder::new(src, opts, 0, src.len() >> 4),
+        Vec::with_capacity(16),
+    );
+    let end = dec.decode_one(0, &mut stack)?;
     need(end == src.len(), CborError::TrailingBytes(end as u64))?;
     dec.finish(end as u64)
 }
@@ -58,33 +62,70 @@ pub fn parse_stream_with_options(
     src: &[u8],
     opts: CborOptions,
 ) -> Result<Vec<CborDocument<'_>>, CborError> {
-    let (mut docs, mut pos) = (Vec::new(), 0usize);
+    let (mut docs, mut stack, mut pos) = (Vec::new(), Vec::with_capacity(16), 0usize);
     while pos < src.len() {
-        let mut dec = Decoder::new(src, opts, 0);
-        let next = dec.decode_one(pos)?;
+        let mut dec = Decoder::new(src, opts, 0, ((src.len() - pos) >> 4).min(32));
+        let next = dec.decode_one(pos, &mut stack)?;
         docs.push(dec.finish(next as u64)?);
         pos = next;
     }
     Ok(docs)
 }
 
-#[inline]
+/// Streams an RFC 8742 CBOR sequence record-by-record into a reused tape buffer, invoking
+/// `on_doc` with each decoded `(&TreeTape, Option<&TreeFacts>)` without retaining documents.
+pub fn parse_stream_each<E: From<CborError>>(
+    src: &[u8],
+    on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+) -> Result<(), E> {
+    parse_stream_each_with_options(src, CborOptions::default(), on_doc)
+}
+
+/// Streams an RFC 8742 CBOR sequence record-by-record with explicit [`CborOptions`].
+pub fn parse_stream_each_with_options<E: From<CborError>>(
+    src: &[u8],
+    opts: CborOptions,
+    mut on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut dec = Decoder::new(src, opts, 0, (src.len() >> 4).min(256));
+    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
+    while pos < src.len() {
+        dec.reset();
+        let next = dec.decode_one(pos, &mut stack)?;
+        let tape = dec
+            .sink
+            .finish_in_place(next as u64)
+            .map_err(CborError::from)?;
+        let facts = (!dec.facts.is_empty()).then(|| {
+            dec.facts.finalize();
+            &dec.facts
+        });
+        on_doc(tape, facts)?;
+        pos = next;
+    }
+    Ok(())
+}
+
+#[inline(always)]
 pub(crate) fn read_head(src: &[u8], pos: usize) -> Result<(u8, u8, u64, usize), CborError> {
     let &ib = src.get(pos).ok_or(CborError::UnexpectedEof(pos as u64))?;
     let (mt, ai) = (ib >> 5, ib & 0x1F);
-    let (arg, len) = match ai {
-        0..=23 => (u64::from(ai), 1),
-        24..=27 => {
-            let nb = 1usize << (ai - 24);
-            let s = src
-                .get(pos + 1..pos + 1 + nb)
-                .ok_or(CborError::UnexpectedEof(pos as u64))?;
-            (s.iter().fold(0u64, |a, &b| (a << 8) | u64::from(b)), 1 + nb)
-        }
-        31 => (0, 1),
+    let nb = match ai {
+        0..=23 => return Ok((mt, ai, u64::from(ai), 1)),
+        24..=27 => 1usize << (ai - 24),
+        31 => return Ok((mt, ai, 0, 1)),
         _ => return Err(CborError::InvalidHeader(pos as u64)),
     };
-    Ok((mt, ai, arg, len))
+    let s = src
+        .get(pos + 1..pos + 1 + nb)
+        .ok_or(CborError::UnexpectedEof(pos as u64))?;
+    let arg = match nb {
+        1 => u64::from(s[0]),
+        2 => u64::from(u16::from_be_bytes([s[0], s[1]])),
+        4 => u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+        _ => u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+    };
+    Ok((mt, ai, arg, 1 + nb))
 }
 
 #[derive(Clone, Copy)]
@@ -108,8 +149,8 @@ struct Decoder<'src> {
 }
 
 impl<'src> Decoder<'src> {
-    fn new(src: &'src [u8], opts: CborOptions, embed_depth: u8) -> Self {
-        let mut sink = TapeSink::new(src);
+    fn new(src: &'src [u8], opts: CborOptions, embed_depth: u8, cap: usize) -> Self {
+        let mut sink = TapeSink::with_capacity(src, cap);
         let regs = sink.init_regs();
         Self {
             src,
@@ -117,12 +158,23 @@ impl<'src> Decoder<'src> {
             sink,
             regs,
             facts: TreeFacts::new(),
-            tags: Vec::with_capacity(4),
+            tags: Vec::new(),
             node_count: 0,
             allocated_bytes: 0,
             embed_depth,
             scratch: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.sink.reset();
+        self.regs = self.sink.init_regs();
+        if !self.facts.is_empty() {
+            self.facts = TreeFacts::new();
+        }
+        self.tags.clear();
+        (self.node_count, self.allocated_bytes) = (0, 0);
     }
 
     fn finish(mut self, end: u64) -> Result<CborDocument<'src>, CborError> {
@@ -134,14 +186,24 @@ impl<'src> Decoder<'src> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
+    fn flush_tags(&mut self) {
+        for &t in &self.tags {
+            self.facts.push(self.node_count, FactKind::CborTag(t));
+        }
+        self.tags.clear();
+    }
+
+    #[inline(always)]
     fn step(
         &mut self,
-        res: (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+        (regs, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
         pos: usize,
         inc: bool,
     ) -> Result<(), CborError> {
-        self.regs = res.0;
-        if res.1 != SinkAction::Continue {
+        self.regs = regs;
+        if act != SinkAction::Continue {
             return Err(self
                 .sink
                 .failure_kind()
@@ -150,14 +212,15 @@ impl<'src> Decoder<'src> {
                 }));
         }
         if inc {
-            for &t in &self.tags {
-                self.facts.push(self.node_count, FactKind::CborTag(t));
+            if !self.tags.is_empty() {
+                self.flush_tags();
             }
             self.node_count += 1;
         }
         Ok(())
     }
 
+    #[inline(always)]
     fn emit_typed(
         &mut self,
         lo: u64,
@@ -172,47 +235,28 @@ impl<'src> Decoder<'src> {
         self.step(r, pos, true)
     }
 
+    #[inline(always)]
     fn emit_span(
         &mut self,
-        sp: Option<(usize, usize)>,
+        sp: StrSpan,
         kind: NodeKind,
         role: NodeRole,
         ascii: bool,
         pos: usize,
     ) -> Result<(), CborError> {
+        let fl = if ascii { node_flags::PURE_ASCII } else { 0 };
         let r = match sp {
-            Some((o, l)) => {
-                let f = if ascii && self.src[o..o + l].is_ascii() {
-                    node_flags::PURE_ASCII
-                } else {
-                    0
-                };
-                self.sink
-                    .on_scalar(self.regs, o as u64, l as u32, kind, role, f)
-            }
-            None => {
-                let f = if ascii && self.scratch.is_ascii() {
-                    node_flags::PURE_ASCII
-                } else {
-                    0
-                };
-                self.sink
-                    .on_scalar_bytes(self.regs, &self.scratch, kind, role, f)
-            }
+            Some((o, l)) => self
+                .sink
+                .on_scalar(self.regs, o as u64, l as u32, kind, role, fl),
+            None => self
+                .sink
+                .on_scalar_bytes(self.regs, &self.scratch, kind, role, fl),
         };
         self.step(r, pos, true)
     }
 
-    fn close(&mut self, is_map: bool, pos: usize) -> Result<(), CborError> {
-        let k = if is_map {
-            NodeKind::Object
-        } else {
-            NodeKind::Array
-        };
-        let r = self.sink.on_close(self.regs, pos as u64, k);
-        self.step(r, pos, false)
-    }
-
+    #[inline(always)]
     fn read_str(
         &mut self,
         pos: usize,
@@ -220,57 +264,53 @@ impl<'src> Decoder<'src> {
         ai: u8,
         arg: u64,
         hlen: usize,
-    ) -> Result<(usize, Option<(usize, usize)>), CborError> {
-        let mut cur = pos + usize::from(ai == 31);
-        let mut empty_run = 0usize;
-        if ai == 31 {
-            self.scratch.clear();
+    ) -> Result<(usize, StrSpan, bool), CborError> {
+        if ai != 31 {
+            let clen = usize::try_from(arg).map_err(|_| CborError::LimitExceeded(pos as u64))?;
+            let cs = pos + hlen;
+            need(
+                clen <= self.src.len() - cs,
+                CborError::UnexpectedEof(pos as u64),
+            )?;
+            need(
+                clen <= self.opts.max_bytes,
+                CborError::LimitExceeded(pos as u64),
+            )?;
+            let sl = &self.src[cs..cs + clen];
+            let ascii = mt == 3 && sl.is_ascii();
+            need(
+                mt != 3 || ascii || !self.opts.strict_utf8 || validate_utf8(sl),
+                CborError::InvalidUtf8(cs as u64),
+            )?;
+            return Ok((cs + clen, Some((cs, clen)), ascii));
         }
+        let (mut cur, mut empty, mut ascii) = (pos + 1, 0usize, mt == 3);
+        self.scratch.clear();
         loop {
-            if ai == 31
-                && *self
-                    .src
-                    .get(cur)
-                    .ok_or(CborError::UnexpectedEof(cur as u64))?
-                    == 0xFF
+            if *self
+                .src
+                .get(cur)
+                .ok_or(CborError::UnexpectedEof(cur as u64))?
+                == 0xFF
             {
-                return Ok((cur + 1, None));
+                return Ok((cur + 1, None, ascii));
             }
-            let (cmt, cai, carg, chlen) = if ai == 31 {
-                read_head(self.src, cur)?
-            } else {
-                (mt, ai, arg, hlen)
-            };
+            let (cmt, cai, carg, chlen) = read_head(self.src, cur)?;
             need(
                 cmt == mt && cai != 31,
                 CborError::InvalidIndefiniteChunk(cur as u64),
             )?;
-            let clen = usize::try_from(carg).map_err(|_| CborError::LimitExceeded(cur as u64))?;
-            let cs = cur + chlen;
-            need(
-                clen <= self.src.len() - cs,
-                CborError::UnexpectedEof(cur as u64),
-            )?;
-            let sl = &self.src[cs..cs + clen];
-            need(
-                mt != 3 || !self.opts.strict_utf8 || validate_utf8(sl),
-                CborError::InvalidUtf8(cs as u64),
-            )?;
-            if ai != 31 {
-                need(
-                    clen <= self.opts.max_bytes,
-                    CborError::LimitExceeded(cur as u64),
-                )?;
-                return Ok((cs + clen, Some((cs, clen))));
-            }
+            let (next, sp, ca) = self.read_str(cur, mt, cai, carg, chlen)?;
+            let (cs, clen) = sp.unwrap();
+            ascii &= ca;
             if clen == 0 {
-                empty_run += 1;
+                empty += 1;
                 need(
-                    empty_run <= self.opts.max_empty_chunks,
+                    empty <= self.opts.max_empty_chunks,
                     CborError::ExcessiveEmptyChunks(cur as u64),
                 )?;
             } else {
-                empty_run = 0;
+                empty = 0;
                 self.allocated_bytes = self
                     .allocated_bytes
                     .checked_add(clen)
@@ -279,21 +319,23 @@ impl<'src> Decoder<'src> {
                 self.scratch
                     .try_reserve(clen)
                     .map_err(|_| CborError::LimitExceeded(cur as u64))?;
-                self.scratch.extend_from_slice(sl);
+                self.scratch.extend_from_slice(&self.src[cs..cs + clen]);
             }
-            cur = cs + clen;
+            cur = next;
         }
     }
 
-    fn decode_one(&mut self, start_pos: usize) -> Result<usize, CborError> {
-        let (mut stack, mut pos, mut root_done) =
-            (Vec::<Frame>::with_capacity(16), start_pos, false);
+    fn decode_one(&mut self, start_pos: usize, stack: &mut Vec<Frame>) -> Result<usize, CborError> {
+        stack.clear();
+        let (mut pos, mut root_done) = (start_pos, false);
         loop {
             while let Some(&top) = stack.last()
                 && top.rem == Some(0)
             {
                 stack.pop();
-                self.close(top.is_map, pos)?;
+                let k = [NodeKind::Array, NodeKind::Object][usize::from(top.is_map)];
+                let r = self.sink.on_close(self.regs, pos as u64, k);
+                self.step(r, pos, false)?;
             }
             if stack.is_empty() && root_done {
                 self.sink.finish_regs(self.regs);
@@ -311,31 +353,12 @@ impl<'src> Decoder<'src> {
                     .ok_or(CborError::UnexpectedBreak(pos as u64))?;
                 stack.pop();
                 pos += 1;
-                self.close(top.is_map, pos)?;
+                let k = [NodeKind::Array, NodeKind::Object][usize::from(top.is_map)];
+                let r = self.sink.on_close(self.regs, pos as u64, k);
+                self.step(r, pos, false)?;
                 continue;
             }
-            self.tags.clear();
             let item_start = pos;
-            loop {
-                let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
-                if mt != 6 {
-                    break;
-                }
-                need(ai != 31, CborError::InvalidHeader(pos as u64))?;
-                need(
-                    self.tags.len() < self.opts.max_tag_chain,
-                    CborError::TagChainExceeded(pos as u64),
-                )?;
-                self.tags.push(arg);
-                pos += hlen;
-                need(pos < self.src.len(), CborError::UnexpectedEof(pos as u64))?;
-            }
-            if self.opts.validate_tags && self.tags.len() > 1 {
-                let nested = self.tags[..self.tags.len() - 1]
-                    .iter()
-                    .any(|t| matches!(t, 0 | 1 | 2 | 3 | 4 | 24));
-                need(!nested, bad_tag(item_start, "semantic tag cannot wrap tag"))?;
-            }
             let role = match stack.last_mut() {
                 None => {
                     root_done = true;
@@ -345,64 +368,71 @@ impl<'src> Decoder<'src> {
                     if let Some(r) = &mut f.rem {
                         *r -= 1;
                     }
-                    let r = if f.is_map && f.key {
-                        NodeRole::Key
-                    } else {
-                        NodeRole::Value
-                    };
+                    let r = [NodeRole::Value, NodeRole::Key][usize::from(f.is_map && f.key)];
                     f.key ^= f.is_map;
                     r
                 }
             };
-            if self.opts.validate_tags
-                && let Some(tag) = self.tags.last().copied()
-                && matches!(tag, 0 | 1 | 2 | 3 | 4 | 24)
-            {
-                pos = match tag {
-                    0 => {
-                        let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
-                        need(mt == 3, bad_tag(pos, "tag 0 requires text"))?;
-                        let (end, sp) = self.read_str(pos, mt, ai, arg, hlen)?;
-                        let b = sp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]);
-                        let (t, u, tz) =
-                            parse_rfc3339_timestamp64(b).ok_or(bad_tag(pos, "RFC 3339"))?;
-                        self.emit_typed(
-                            t as u64,
-                            u32::from(tz) | (u << 16),
-                            NodeKind::Timestamp64,
-                            role,
-                            pos,
-                        )?;
-                        end
+            if (lead >> 5) == 6 {
+                self.tags.clear();
+                loop {
+                    let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
+                    if mt != 6 {
+                        break;
                     }
-                    1 => self.decode_tag1(pos, role)?,
-                    2 | 3 => self.decode_tag_bignum(pos, tag == 3, role)?,
-                    4 => self.decode_tag4(pos, role)?,
-                    _ => self.decode_tag24(pos, role, stack.len())?,
-                };
-                continue;
+                    need(ai != 31, CborError::InvalidHeader(pos as u64))?;
+                    need(
+                        self.tags.len() < self.opts.max_tag_chain,
+                        CborError::TagChainExceeded(pos as u64),
+                    )?;
+                    self.tags.push(arg);
+                    pos += hlen;
+                    need(pos < self.src.len(), CborError::UnexpectedEof(pos as u64))?;
+                }
+                if self.opts.validate_tags {
+                    if self.tags.len() > 1
+                        && self.tags[..self.tags.len() - 1]
+                            .iter()
+                            .any(|t| matches!(t, 0 | 1 | 2 | 3 | 4 | 24))
+                    {
+                        return Err(bad_tag(item_start, "semantic tag cannot wrap tag"));
+                    }
+                    if let Some(end) = match self.tags.last().copied() {
+                        Some(0) => {
+                            let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
+                            need(mt == 3, bad_tag(pos, "tag 0 requires text"))?;
+                            let (end, sp, _) = self.read_str(pos, mt, ai, arg, hlen)?;
+                            let b =
+                                sp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]);
+                            let (t, u, tz) =
+                                parse_rfc3339_timestamp64(b).ok_or(bad_tag(pos, "RFC 3339"))?;
+                            let meta = u32::from(tz) | (u << 16);
+                            self.emit_typed(t as u64, meta, NodeKind::Timestamp64, role, pos)?;
+                            Some(end)
+                        }
+                        Some(1) => Some(self.decode_tag1(pos, role)?),
+                        Some(t @ (2 | 3)) => Some(self.decode_tag_bignum(pos, t == 3, role)?),
+                        Some(4) => Some(self.decode_tag4(pos, role)?),
+                        Some(24) => Some(self.decode_tag24(pos, role, stack.len())?),
+                        _ => None,
+                    } {
+                        pos = end;
+                        continue;
+                    }
+                }
             }
             let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
             match mt {
                 0 if ai != 31 => {
                     pos += hlen;
-                    let k = if arg <= i64::MAX as u64 {
-                        NodeKind::Int
-                    } else {
-                        NodeKind::Uint
-                    };
+                    let k = [NodeKind::Uint, NodeKind::Int][usize::from(arg <= i64::MAX as u64)];
                     self.emit_typed(arg, 0, k, role, item_start)?;
                 }
                 1 if ai != 31 => {
                     pos += hlen;
                     if arg <= i64::MAX as u64 {
-                        self.emit_typed(
-                            (-1i64).wrapping_sub(arg as i64) as u64,
-                            0,
-                            NodeKind::Int,
-                            role,
-                            item_start,
-                        )?;
+                        let v = (-1i64).wrapping_sub(arg as i64) as u64;
+                        self.emit_typed(v, 0, NodeKind::Int, role, item_start)?;
                     } else {
                         let be = arg.to_be_bytes();
                         if let Some(sp) = self.facts.push_arena(strip_leading_zeros(&be)) {
@@ -414,14 +444,10 @@ impl<'src> Decoder<'src> {
                     }
                 }
                 2 | 3 => {
-                    let (end, sp) = self.read_str(pos, mt, ai, arg, hlen)?;
+                    let (end, sp, ascii) = self.read_str(pos, mt, ai, arg, hlen)?;
                     pos = end;
-                    let k = if mt == 2 {
-                        NodeKind::Bytes
-                    } else {
-                        NodeKind::String
-                    };
-                    self.emit_span(sp, k, role, mt == 3, item_start)?;
+                    let k = [NodeKind::Bytes, NodeKind::String][usize::from(mt == 3)];
+                    self.emit_span(sp, k, role, ascii, item_start)?;
                 }
                 4 | 5 => {
                     need(
@@ -446,11 +472,7 @@ impl<'src> Decoder<'src> {
                         pos += hlen;
                         Some(n)
                     };
-                    let k = if is_map {
-                        NodeKind::Object
-                    } else {
-                        NodeKind::Array
-                    };
+                    let k = [NodeKind::Array, NodeKind::Object][usize::from(is_map)];
                     let r = self
                         .sink
                         .on_open(self.regs, item_start as u64, k, NodeRole::Value);
@@ -500,43 +522,36 @@ impl<'src> Decoder<'src> {
                 )?;
                 let (mut w, mut fr) = (f as i128, f - (f as i128) as f64);
                 if fr < 0.0 {
-                    w -= 1;
-                    fr += 1.0;
+                    (w, fr) = (w - 1, fr + 1.0);
                 }
                 let mut ns = ((fr * 1_000_000_000.0) + 0.5) as i64;
                 if ns >= 1_000_000_000 {
-                    w += 1;
-                    ns -= 1_000_000_000;
+                    (w, ns) = (w + 1, ns - 1_000_000_000);
                 }
                 (w, ns.max(0) as u32)
             }
             _ => return Err(bad_tag(pos, "tag 1 requires number")),
         };
         let (t, u, tz) = epoch_to_timestamp64(sec, nsec).ok_or(bad_tag(pos, "tag 1 overflow"))?;
-        self.emit_typed(
-            t as u64,
-            u32::from(tz) | (u << 16),
-            NodeKind::Timestamp64,
-            role,
-            pos,
-        )?;
+        let meta = u32::from(tz) | (u << 16);
+        self.emit_typed(t as u64, meta, NodeKind::Timestamp64, role, pos)?;
         Ok(pos + hlen)
     }
 
-    fn decode_tag_bignum(
+    fn read_bignum_dec(
         &mut self,
         pos: usize,
         neg: bool,
-        role: NodeRole,
-    ) -> Result<usize, CborError> {
+        msg: &'static str,
+        out: &mut Vec<u8>,
+    ) -> Result<(usize, FactSpan), CborError> {
         let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
-        need(mt == 2, bad_tag(pos, "tag 2/3 requires bytes"))?;
-        let (end, sp) = self.read_str(pos, mt, ai, arg, hlen)?;
+        need(mt == 2, bad_tag(pos, msg))?;
+        let (end, sp, _) = self.read_str(pos, mt, ai, arg, hlen)?;
         let raw = sp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]);
         let stripped = strip_leading_zeros(raw);
         need(stripped.len() <= 4096, CborError::LimitExceeded(pos as u64))?;
-        let mut dec = Vec::new();
-        format_be_bignum_decimal(stripped, neg, &mut dec);
+        format_be_bignum_decimal(stripped, neg, out);
         let fsp = match sp {
             Some((s, _)) => FactSpan::source(
                 (s + raw.len() - stripped.len()) as u64,
@@ -547,6 +562,17 @@ impl<'src> Decoder<'src> {
                 .push_arena(stripped)
                 .ok_or(CborError::LimitExceeded(pos as u64))?,
         };
+        Ok((end, fsp))
+    }
+
+    fn decode_tag_bignum(
+        &mut self,
+        pos: usize,
+        neg: bool,
+        role: NodeRole,
+    ) -> Result<usize, CborError> {
+        let mut dec = Vec::new();
+        let (end, fsp) = self.read_bignum_dec(pos, neg, "tag 2/3 requires bytes", &mut dec)?;
         self.facts.push(self.node_count, FactKind::RawBigInt(fsp));
         let r = self
             .sink
@@ -590,19 +616,10 @@ impl<'src> Decoder<'src> {
                 }
             }
             6 if mai != 31 && (marg == 2 || marg == 3) => {
-                cur += mhlen;
-                let (bmt, bai, barg, bhlen) = read_head(self.src, cur)?;
-                need(bmt == 2, bad_tag(cur, "tag 4 bignum"))?;
-                let (bend, bsp) = self.read_str(cur, bmt, bai, barg, bhlen)?;
-                cur = bend;
-                let mag = strip_leading_zeros(
-                    bsp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]),
-                );
-                need(mag.len() <= 4096, CborError::LimitExceeded(cur as u64))?;
-                format_be_bignum_decimal(mag, marg == 3, &mut dec);
-                core::str::from_utf8(&dec)
-                    .ok()
-                    .and_then(|t| t.parse::<i64>().ok())
+                cur = self
+                    .read_bignum_dec(cur + mhlen, marg == 3, "tag 4 bignum", &mut dec)?
+                    .0;
+                core::str::from_utf8(&dec).ok().and_then(|t| t.parse().ok())
             }
             _ => return Err(bad_tag(cur, "tag 4 mantissa")),
         };
@@ -613,14 +630,12 @@ impl<'src> Decoder<'src> {
             )?;
             cur += 1;
         }
-        self.facts.push(
-            self.node_count,
-            FactKind::RawDecimal(FactSpan::source(pos as u64, (cur - pos) as u32)),
-        );
+        let span = FactSpan::source(pos as u64, (cur - pos) as u32);
+        self.facts.push(self.node_count, FactKind::RawDecimal(span));
         if let (Some(m), Ok(sc)) = (mant, i8::try_from(-exp)) {
             self.emit_typed(
                 m as u64,
-                18u32 | (u32::from(sc as u8) << 8),
+                18 | (u32::from(sc as u8) << 8),
                 NodeKind::Decimal64,
                 role,
                 pos,
@@ -650,30 +665,26 @@ impl<'src> Decoder<'src> {
     ) -> Result<usize, CborError> {
         let (mt, ai, arg, hlen) = read_head(self.src, pos)?;
         need(mt == 2, bad_tag(pos, "tag 24 requires bytes"))?;
-        let (end, sp) = self.read_str(pos, mt, ai, arg, hlen)?;
-        let ok_dep = self.embed_depth < MAX_TAG_EMBED_DEPTH && self.opts.max_depth > cur_depth + 1;
-        need(ok_dep, CborError::DepthExceeded(pos as u64))?;
+        let (end, sp, _) = self.read_str(pos, mt, ai, arg, hlen)?;
+        need(
+            self.embed_depth < MAX_TAG_EMBED_DEPTH && self.opts.max_depth > cur_depth + 1,
+            CborError::DepthExceeded(pos as u64),
+        )?;
         let sub = sp.map_or(self.scratch.as_slice(), |(s, l)| &self.src[s..s + l]);
         need(!sub.is_empty(), bad_tag(pos, "invalid embedded CBOR"))?;
         let sub_opts = CborOptions {
             max_depth: self.opts.max_depth - (cur_depth + 1),
             ..self.opts
         };
-        let sub_end = Decoder::new(sub, sub_opts, self.embed_depth + 1)
-            .decode_one(0)
-            .map_err(|e| {
-                let keep = matches!(
-                    e,
-                    CborError::DepthExceeded(_)
-                        | CborError::LimitExceeded(_)
-                        | CborError::TagChainExceeded(_)
-                        | CborError::ExcessiveEmptyChunks(_)
-                );
-                if keep {
-                    e
-                } else {
-                    bad_tag(pos, "invalid embedded CBOR")
-                }
+        let mut sub_stack = Vec::new();
+        let sub_end = Decoder::new(sub, sub_opts, self.embed_depth + 1, sub.len() >> 4)
+            .decode_one(0, &mut sub_stack)
+            .map_err(|e| match e {
+                CborError::DepthExceeded(_)
+                | CborError::LimitExceeded(_)
+                | CborError::TagChainExceeded(_)
+                | CborError::ExcessiveEmptyChunks(_) => e,
+                _ => bad_tag(pos, "invalid embedded CBOR"),
             })?;
         need(sub_end == sub.len(), bad_tag(pos, "invalid embedded CBOR"))?;
         self.emit_span(sp, NodeKind::Bytes, role, false, pos)?;

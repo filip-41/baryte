@@ -9,6 +9,9 @@ use alloc::{vec, vec::Vec};
 
 use crate::model::DEFAULT_MAX_DEPTH;
 use crate::model::cst::driver::ValueSpec;
+use crate::model::cst::helpers::{
+    decode_unicode_escape, next_utf8_char, parse_hex_u32, write_escaped_u_str, write_u_escape,
+};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::token_flags as TF;
 use crate::model::cst::{CstLimitError, TokenKind as TK};
@@ -40,8 +43,6 @@ const fn is_ident_cont_ascii(b: u8) -> bool {
 }
 
 fns!(
-    /// Decodes one UTF-8 scalar value at `src[i..]` in O(1) time (inspecting at most 4 bytes).
-    #[inline] pub(crate) fn next_utf8_char(src: &[u8], i: usize) -> Option<char> = match core::str::from_utf8(&src[i..(i + 4).min(src.len())]) { Ok(s) => s.chars().next(), Err(e) if e.valid_up_to() > 0 => core::str::from_utf8(&src[i..i + e.valid_up_to()]).ok()?.chars().next(), Err(_) => None };
     /// Returns `true` if `s` is a valid non-empty HCL2 identifier.
     #[must_use] pub fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
     #[inline] pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> = if src.get(i) == Some(&b'\n') { Some(i + 1) } else if src.get(i..i + 2) == Some(b"\r\n") { Some(i + 2) } else { None };
@@ -55,8 +56,6 @@ fns!(
     pub(crate) fn parse_hcl_number(raw: &[u8]) -> Result<HclNumber, EE> = { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; if !s.contains(['.', 'e', 'E']) && let Ok(v) = s.parse::<i64>() { return Ok(HclNumber::Int(v)); } Ok(HclNumber::Float(s.parse::<f64>().map_err(|_| EE::SyntaxError)?)) };
     /// Writes an HCL2 double-quoted plain string literal into `out`, escaping quotes, backslashes, controls, and `${`/`%{` when `escape_templates` is `true`.
     pub(crate) fn write_hcl_quoted_string(s: &[u8], ascii: bool, escape_templates: bool, out: &mut Vec<u8>) = { out.push(b'"'); write_hcl_lit(s, ascii, escape_templates, out); out.push(b'"'); };
-    fn write_u_esc(cp: u32, out: &mut Vec<u8>) = { const H: &[u8; 16] = b"0123456789abcdef"; let (p, n) = if cp <= 0xFFFF { (b'u', 4) } else { (b'U', 8) }; out.extend_from_slice(&[b'\\', p]); for sh in (0..n).rev() { out.push(H[((cp >> (sh * 4)) & 0xF) as usize]); } };
-    fn parse_hex_u32(src: &[u8], s: usize, n: usize) -> Result<u32, EE> = { let mut v = 0u32; for &b in src.get(s..s + n).ok_or(EE::SyntaxError)? { let d = match b { b'0'..=b'9' => b - b'0', b'a'..=b'f' => b - b'a' + 10, b'A'..=b'F' => b - b'A' + 10, _ => return Err(EE::SyntaxError) }; v = (v << 4) | u32::from(d); } Ok(v) };
     fn leading_ws(line: &str, lim: usize) -> (usize, usize, bool) = { let (mut c, mut b) = (0, 0); for ch in line.chars() { if !ch.is_whitespace() { return (c, b, false); } else if lim == 0 || c < lim { b += ch.len_utf8(); } c += 1; } (c, b, true) };
     /// Formats a primitive [`ValueSpec`] as an HCL2 CST token.
     pub(crate) fn format_hcl_scalar(val: &ValueSpec) -> Result<(TK, u8, Vec<u8>), EE> = {
@@ -146,28 +145,12 @@ pub(crate) fn decode_hcl_escape(src: &[u8], i: usize) -> Result<(char, usize), E
         b'"' => Ok(('"', i + 2)),
         b'\\' => Ok(('\\', i + 2)),
         b'u' => {
-            let u1 = parse_hex_u32(src, i + 2, 4)?;
-            if (0xD800..=0xDBFF).contains(&u1) {
-                if src.get(i + 6..i + 8) != Some(b"\\u") {
-                    return Err(EE::SyntaxError);
-                }
-                let u2 = parse_hex_u32(src, i + 8, 4)?;
-                if !(0xDC00..=0xDFFF).contains(&u2) {
-                    return Err(EE::SyntaxError);
-                }
-                Ok((
-                    char::from_u32(0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00))
-                        .ok_or(EE::SyntaxError)?,
-                    i + 12,
-                ))
-            } else if (0xDC00..=0xDFFF).contains(&u1) {
-                Err(EE::SyntaxError)
-            } else {
-                Ok((char::from_u32(u1).ok_or(EE::SyntaxError)?, i + 6))
-            }
+            let (ch, step) = decode_unicode_escape(src, i)?;
+            Ok((ch, i + step))
         }
         b'U' => Ok((
-            char::from_u32(parse_hex_u32(src, i + 2, 8)?).ok_or(EE::SyntaxError)?,
+            char::from_u32(parse_hex_u32(&src[i + 2..], 8).ok_or(EE::SyntaxError)?)
+                .ok_or(EE::SyntaxError)?,
             i + 10,
         )),
         _ => Err(EE::SyntaxError),
@@ -535,35 +518,7 @@ pub fn decode_hcl_heredoc(raw: &[u8]) -> Result<String, EE> {
 }
 
 fn write_hcl_lit(s: &[u8], ascii: bool, esc_tpl: bool, out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < s.len() {
-        match s[i] {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b @ (b'$' | b'%') if esc_tpl && s.get(i + 1) == Some(&b'{') => {
-                out.push(b);
-                out.push(b);
-            }
-            b @ (0x00..=0x1F | 0x7F) => write_u_esc(u32::from(b), out),
-            b @ 0x20..=0x7E => out.push(b),
-            b => {
-                if let Some(ch) = next_utf8_char(s, i) {
-                    if ascii {
-                        write_u_esc(ch as u32, out);
-                    } else {
-                        out.extend_from_slice(&s[i..i + ch.len_utf8()]);
-                    }
-                    i += ch.len_utf8();
-                    continue;
-                }
-                write_u_esc(u32::from(b), out);
-            }
-        }
-        i += 1;
-    }
+    write_escaped_u_str(s, ascii, false, esc_tpl, out);
 }
 
 /// Writes an HCL2 double-quoted string containing live `${...}` / `%{...}` templates, emitting
@@ -596,7 +551,7 @@ pub(crate) fn write_hcl_template_string(s: &[u8], ascii: bool, out: &mut Vec<u8>
                 .map_or(s.len(), |r| i + r);
             if n < s.len() && n > i && s[n - 1] == s[n] {
                 write_hcl_lit(&s[i..n - 1], ascii, true, out);
-                write_u_esc(u32::from(s[n - 1]), out);
+                write_u_escape(u32::from(s[n - 1]), false, out);
             } else {
                 write_hcl_lit(&s[i..n], ascii, true, out);
             }

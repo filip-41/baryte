@@ -6,13 +6,12 @@ use alloc::{borrow::Cow, string::String, vec, vec::Vec};
 
 use super::{
     DiffError, DiffOp, DiffOptions, DiffValue, HASH_TAG_ARR, HASH_TAG_BOOL, HASH_TAG_NULL,
-    HASH_TAG_NUM, HASH_TAG_OBJ, HASH_TAG_STR, IndexTable, from_tape_depth, mersenne_i64,
-    mersenne_u64,
+    HASH_TAG_NUM, HASH_TAG_OBJ, HASH_TAG_STR, IndexTable, from_tape_depth,
     semantic::{ArrPair, DiffBackend, DiffCtx, diff_seed},
 };
 use crate::model::{
     Node, NodeKind, SPAN_OFFSET_MASK, TreeTape,
-    columnar::hash::{hash_bytes, mix64},
+    columnar::hash::{hash_bytes, mersenne_residue_i64, mersenne_residue_u64, mix64},
     node_flags,
 };
 
@@ -131,7 +130,9 @@ impl<'a> Tv<'a> {
                         a.wrapping_mul(10).wrapping_add(i64::from(b - b'0'))
                     });
                     mix64(
-                        mersenne_i64(if neg { v.wrapping_neg() } else { v }) ^ seed ^ HASH_TAG_NUM,
+                        mersenne_residue_i64(if neg { v.wrapping_neg() } else { v })
+                            ^ seed
+                            ^ HASH_TAG_NUM,
                     )
                 } else {
                     self.dv(idx).content_hash(seed)
@@ -139,8 +140,8 @@ impl<'a> Tv<'a> {
             }
             Some(Null) => mix64(seed ^ HASH_TAG_NULL),
             Some(False | True) => mix64(u64::from(n.kind() == Some(True)) ^ seed ^ HASH_TAG_BOOL),
-            Some(Int) => mix64(mersenne_i64(n.lo() as i64) ^ seed ^ HASH_TAG_NUM),
-            Some(Uint) => mix64(mersenne_u64(n.lo()) ^ seed ^ HASH_TAG_NUM),
+            Some(Int) => mix64(mersenne_residue_i64(n.lo() as i64) ^ seed ^ HASH_TAG_NUM),
+            Some(Uint) => mix64(mersenne_residue_u64(n.lo()) ^ seed ^ HASH_TAG_NUM),
             _ => self.dv(idx).content_hash(seed),
         }
     }

@@ -580,21 +580,12 @@ fn expr_may_error(arena: &ExprArena, id: ExprId) -> bool {
 }
 
 fn expr_is_known_bool(arena: &ExprArena, id: ExprId) -> bool {
-    match arena.node(id) {
-        Some(ExprNode::Binary(op, _, _)) => {
-            op.to_cmp_op().is_some() || matches!(op, BinaryOp::And | BinaryOp::Or)
-        }
-        Some(
-            ExprNode::Unary(
-                UnaryOp::Not | UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsPresent,
-                _,
-            )
-            | ExprNode::Between(..)
-            | ExprNode::InList(..)
-            | ExprNode::IsDistinctFrom(..),
-        ) => true,
-        Some(ExprNode::Cast(_, ti)) => arena.logical_type(ti) == Some(&LogicalType::Bool),
-        Some(ExprNode::Lit(li)) => matches!(arena.lit(li), Some(ScalarValue::Bool(_))),
-        _ => false,
+    if let Some(info) = arena.expr_type(id) {
+        return info.ty.unwrap_dict() == &LogicalType::Bool;
     }
+    arena
+        .infer_expr_type(id, &[], EvalDialect::Sql3vl)
+        .ty
+        .unwrap_dict()
+        == &LogicalType::Bool
 }

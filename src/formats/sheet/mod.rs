@@ -1,19 +1,5 @@
 //! Streaming `.xlsx`/`.xlsm` (OOXML) and `.ods` (OpenDocument) spreadsheet reader, formula
-//! engine, and surgical archive writeback.
-//!
-//! Pure `no_std + alloc`, `#![forbid(unsafe_code)]`, with zero cross-format imports:
-//! - [`crate::formats::sheet::zip`] — streaming ZIP / ZIP64 reader & writer with CRC-32
-//!   verification, cumulative decompression-bomb budget, zip-slip protection, and verbatim
-//!   raw-entry passthrough copy.
-//! - [`crate::formats::sheet::SheetReader`] — streaming `.xlsx`/`.xlsm` and `.ods` reader emitting
-//!   both Arrow [`crate::model::columnar::OwnedBatch`]es via
-//!   [`crate::formats::sheet::SheetTableSource`] ([`crate::model::columnar::MorselSource`]) and
-//!   flat preorder [`crate::model::TreeTape`]s.
-//! - [`crate::formats::sheet::formula`] — Excel/ODS formula parser, dependency DAG builder, cycle
-//!   detector, and topological dirty-cell recalculator.
-//! - [`crate::formats::sheet::write`] — surgical OOXML/ODS writeback (preserving untouched ZIP
-//!   entries verbatim and sanitizing stale `xl/calcChain.xml`) plus fresh `.xlsx`/`.ods` workbook
-//!   writers.
+//! engine, and surgical archive writeback (`no_std + alloc`, `#![forbid(unsafe_code)]`).
 
 #![forbid(unsafe_code)]
 
@@ -26,8 +12,81 @@ mod ods;
 pub mod write;
 mod xlsx;
 mod xml;
-/// Zero-dependency streaming ZIP / ZIP64 archive reader and writer.
-pub mod zip;
+
+/// Streaming ZIP / ZIP64 archive reader and writer backed by [`crate::io::zip`].
+pub mod zip {
+    use alloc::vec::Vec;
+
+    pub use crate::io::zip::{METHOD_DEFLATE, METHOD_STORE, ZipEntry, crc32_ieee};
+
+    use super::{SheetError, SheetLimits};
+
+    /// Validated zero-copy ZIP / ZIP64 archive reader with spreadsheet error mapping.
+    pub struct ZipArchive<'a>(pub(crate) crate::io::zip::ZipArchive<'a>);
+
+    impl<'a> core::ops::Deref for ZipArchive<'a> {
+        type Target = crate::io::zip::ZipArchive<'a>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl<'a> ZipArchive<'a> {
+        /// Opens and validates a ZIP or ZIP64 archive in `src` under `limits`.
+        pub fn open(src: &'a [u8], limits: &SheetLimits) -> Result<Self, SheetError> {
+            Ok(Self(crate::io::zip::ZipArchive::open(
+                src,
+                limits.zip_limits(),
+            )?))
+        }
+        /// Reads, decompresses, and CRC-32-verifies `entry` under the archive budget.
+        pub fn read_entry(&self, entry: &ZipEntry) -> Result<Vec<u8>, SheetError> {
+            Ok(self.0.read_entry(entry)?)
+        }
+        /// Reads an entry by path name, returning `Ok(None)` if absent.
+        pub fn read_entry_by_name(&self, name: &str) -> Result<Option<Vec<u8>>, SheetError> {
+            Ok(self.0.read_entry_by_name(name)?)
+        }
+    }
+
+    /// Streaming ZIP / ZIP64 archive writer with spreadsheet error mapping.
+    #[derive(Default)]
+    pub struct ZipWriter(crate::io::zip::ZipWriter);
+
+    impl ZipWriter {
+        /// Creates a new empty [`ZipWriter`].
+        #[must_use]
+        pub fn new() -> Self {
+            Self::default()
+        }
+        /// Creates a new [`ZipWriter`] with pre-allocated output capacity.
+        #[must_use]
+        pub fn with_capacity(cap: usize) -> Self {
+            Self(crate::io::zip::ZipWriter::with_capacity(cap))
+        }
+        /// Appends an uncompressed (`STORED`) entry.
+        pub fn add_stored(&mut self, name: &str, data: &[u8]) -> Result<(), SheetError> {
+            Ok(self.0.add_stored(name, data)?)
+        }
+        /// Appends a raw-DEFLATE compressed entry.
+        pub fn add_deflated(&mut self, name: &str, data: &[u8]) -> Result<(), SheetError> {
+            Ok(self.0.add_deflated(name, data)?)
+        }
+        /// Copies an untouched entry from `archive` byte-for-byte.
+        pub fn copy_raw_entry(
+            &mut self,
+            archive: &ZipArchive<'_>,
+            e: &ZipEntry,
+        ) -> Result<(), SheetError> {
+            Ok(self.0.copy_raw_entry(&archive.0, e)?)
+        }
+        /// Finalizes the ZIP archive and returns the finished bytes.
+        pub fn finish(self) -> Result<Vec<u8>, SheetError> {
+            Ok(self.0.finish()?)
+        }
+    }
+}
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -40,6 +99,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::host::{CancelToken, IoError};
 use crate::io::compress::CompressError;
+use crate::io::zip::{ZipArchive as IoZipArchive, ZipError, ZipLimits};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
     MorselSource, OwnedBatch, ScalarValue, ScanPredicate, StringView, TimeUnit, ValidityBitmap,
@@ -54,12 +114,12 @@ use dates::{MICROS_PER_DAY, format_date32_iso, format_timestamp_us_iso};
 use formula::recalculate_workbook;
 use ods::{list_ods_sheets, read_ods_workbook};
 use xlsx::{parse_workbook_meta, read_xlsx_single_sheet, read_xlsx_workbook};
-use zip::ZipArchive;
 
 pub use formula::{BinaryOp, CellRef, Expr, RecalcReport, UnaryOp, eval_expr, parse_formula};
 pub use write::{
-    CellEdit, PatchOptions, SheetTarget, batches_to_workbook, patch_ods, patch_workbook,
-    patch_xlsx, write_ods_batches, write_ods_workbook, write_xlsx_batches, write_xlsx_workbook,
+    CellEdit, PatchOptions, SheetBatchWriter, SheetTarget, batches_to_workbook, patch_ods,
+    patch_workbook, patch_xlsx, write_ods_batches, write_ods_workbook, write_xlsx_batches,
+    write_xlsx_workbook,
 };
 
 /// Default cumulative decompression budget (`256 MiB`).
@@ -166,6 +226,18 @@ impl From<ParseError> for SheetError {
     }
 }
 
+impl From<ZipError> for SheetError {
+    #[inline]
+    fn from(err: ZipError) -> Self {
+        match err {
+            ZipError::Invalid(m) => Self::InvalidZip(m),
+            ZipError::LimitExceeded(m) => Self::LimitExceeded(m),
+            ZipError::Unsupported(m) => Self::Unsupported(m),
+            ZipError::OutOfMemory => Self::OutOfMemory,
+        }
+    }
+}
+
 impl From<SheetError> for SourceError {
     fn from(err: SheetError) -> Self {
         let kind = match &err {
@@ -174,12 +246,7 @@ impl From<SheetError> for SourceError {
             SheetError::Io(e) => SourceErrorKind::Io(*e),
             SheetError::SheetNotFound(_) => SourceErrorKind::InvalidArgument,
             SheetError::Unsupported(_) => SourceErrorKind::Unsupported,
-            SheetError::InvalidZip(_)
-            | SheetError::InvalidXml(_)
-            | SheetError::InvalidFormat(_)
-            | SheetError::Formula(_)
-            | SheetError::Compress(_)
-            | SheetError::Parse(_) => SourceErrorKind::Corrupt,
+            _ => SourceErrorKind::Corrupt,
         };
         Self::new("sheet", kind, format!("{err}"))
     }
@@ -213,6 +280,16 @@ pub struct SheetLimits {
     pub max_formula_depth: usize,
     /// Maximum dense grid cells (`rows * cols`) materialized by batch or tree-tape projection.
     pub max_dense_cells: usize,
+}
+
+impl SheetLimits {
+    #[inline]
+    pub(crate) const fn zip_limits(&self) -> ZipLimits {
+        ZipLimits {
+            max_uncompressed_bytes: self.max_uncompressed_bytes,
+            max_entries: self.max_entries,
+        }
+    }
 }
 
 impl Default for SheetLimits {
@@ -249,8 +326,7 @@ pub struct SheetReadOptions {
     pub sheet: SheetSelector,
     /// Treat row 0 as column header names (default: `true`).
     pub has_header: bool,
-    /// Re-evaluate formulas through the dependency DAG instead of trusting cached XML values
-    /// (default: `false`; set `true` to force formula evaluation on read).
+    /// Re-evaluate formulas through the dependency DAG instead of trusting cached XML values.
     pub evaluate_formulas: bool,
     /// Optional override for XLSX 1904 date epoch (`None` uses `workbook.xml`'s `date1904`).
     pub date_1904_override: Option<bool>,
@@ -288,12 +364,10 @@ impl CellCoord {
     }
 }
 
-/// Converts a zero-based column index (`0` -> `"A"`, `25` -> `"Z"`, `26` -> `"AA"`) to Excel
-/// column letters.
+/// Converts a zero-based column index (`0` -> `"A"`, `26` -> `"AA"`) to Excel column letters.
 #[must_use]
 pub fn col_to_letters(mut col: u32) -> String {
-    let mut buf = [0u8; 8];
-    let mut len = 0usize;
+    let (mut buf, mut len) = ([0u8; 8], 0usize);
     loop {
         buf[len] = b'A' + (col % 26) as u8;
         len += 1;
@@ -306,7 +380,7 @@ pub fn col_to_letters(mut col: u32) -> String {
     String::from_utf8(buf[..len].to_vec()).unwrap_or_default()
 }
 
-/// Parses Excel column letters (`"A"` -> `0`, `"Z"` -> `25`, `"AA"` -> `26`, `"XFD"` -> `16383`).
+/// Parses Excel column letters (`"A"` -> `0`, `"XFD"` -> `16383`).
 #[must_use]
 pub fn letters_to_col(letters: &str) -> Option<u32> {
     if letters.is_empty() || letters.len() > 3 {
@@ -323,7 +397,7 @@ pub fn letters_to_col(letters: &str) -> Option<u32> {
     acc.checked_sub(1)
 }
 
-/// Parses an Excel A1 reference (`"A1"`, `"$B$12"`, `"XFD1048576"`) into a zero-based [`CellCoord`].
+/// Parses an Excel A1 reference (`"A1"`, `"$B$12"`, `"XFD1048576"`) into a [`CellCoord`].
 #[must_use]
 pub fn parse_a1(s: &str) -> Option<CellCoord> {
     formula::parse_cell_ref_token(s, None).map(|c| CellCoord::new(c.row, c.col))
@@ -506,21 +580,21 @@ pub struct SheetSchema {
 
 /// Detects whether a ZIP byte slice is an `.xlsx`/`.xlsm` or `.ods` workbook.
 pub fn detect_format(bytes: &[u8], limits: &SheetLimits) -> Result<SheetFormat, SheetError> {
-    let archive = ZipArchive::open(bytes, limits)?;
+    let archive = IoZipArchive::open(bytes, limits.zip_limits())?;
     if archive.find_entry("xl/workbook.xml").is_some() {
-        return Ok(SheetFormat::Xlsx);
+        Ok(SheetFormat::Xlsx)
+    } else if archive.find_entry("content.xml").is_some() {
+        Ok(SheetFormat::Ods)
+    } else {
+        Err(SheetError::InvalidFormat(
+            "ZIP archive is neither XLSX (missing xl/workbook.xml) nor ODS (missing content.xml)",
+        ))
     }
-    if archive.find_entry("content.xml").is_some() {
-        return Ok(SheetFormat::Ods);
-    }
-    Err(SheetError::InvalidFormat(
-        "ZIP archive is neither XLSX (missing xl/workbook.xml) nor ODS (missing content.xml)",
-    ))
 }
 
 /// Streaming reader for `.xlsx`, `.xlsm`, and `.ods` workbooks.
 pub struct SheetReader<'a> {
-    archive: ZipArchive<'a>,
+    archive: IoZipArchive<'a>,
     format: SheetFormat,
     date_1904: bool,
     sheets: Vec<SheetInfo>,
@@ -535,7 +609,7 @@ impl<'a> SheetReader<'a> {
 
     /// Opens an `.xlsx`, `.xlsm`, or `.ods` workbook with explicit [`SheetLimits`].
     pub fn open_with_limits(bytes: &'a [u8], limits: SheetLimits) -> Result<Self, SheetError> {
-        let archive = ZipArchive::open(bytes, &limits)?;
+        let archive = IoZipArchive::open(bytes, limits.zip_limits())?;
         let (format, date_1904, sheets) = if archive.find_entry("xl/workbook.xml").is_some() {
             let (d, s) = parse_workbook_meta(&archive, &limits)?;
             (SheetFormat::Xlsx, d, s)
@@ -617,20 +691,19 @@ impl<'a> SheetReader<'a> {
     pub fn read_sheet(&self, opts: &SheetReadOptions) -> Result<SheetData, SheetError> {
         let idx = self.resolve_sheet(&opts.sheet)?;
         if opts.evaluate_formulas {
-            let mut wb = self.read_workbook(opts)?;
-            return Ok(wb.sheets.swap_remove(idx));
+            return Ok(self.read_workbook(opts)?.sheets.swap_remove(idx));
         }
         match self.format {
-            SheetFormat::Xlsx => {
-                let d1904 = opts.date_1904_override.unwrap_or(self.date_1904);
-                read_xlsx_single_sheet(&self.archive, &self.sheets[idx], d1904, &opts.limits)
-            }
-            SheetFormat::Ods => {
-                let mut wb = read_ods_workbook(&self.archive, Some(idx), &opts.limits)?;
-                wb.sheets
-                    .pop()
-                    .ok_or_else(|| SheetError::SheetNotFound(format!("index {idx}")))
-            }
+            SheetFormat::Xlsx => read_xlsx_single_sheet(
+                &self.archive,
+                &self.sheets[idx],
+                opts.date_1904_override.unwrap_or(self.date_1904),
+                &opts.limits,
+            ),
+            SheetFormat::Ods => read_ods_workbook(&self.archive, Some(idx), &opts.limits)?
+                .sheets
+                .pop()
+                .ok_or_else(|| SheetError::SheetNotFound(format!("index {idx}"))),
         }
     }
 
@@ -641,11 +714,10 @@ impl<'a> SheetReader<'a> {
     ) -> Result<(SheetSchema, Vec<OwnedBatch>), SheetError> {
         if self.format == SheetFormat::Xlsx && !opts.evaluate_formulas {
             let idx = self.resolve_sheet(&opts.sheet)?;
-            let d1904 = opts.date_1904_override.unwrap_or(self.date_1904);
             return xlsx::read_xlsx_batches(
                 &self.archive,
                 &self.sheets[idx],
-                d1904,
+                opts.date_1904_override.unwrap_or(self.date_1904),
                 opts.has_header,
                 &opts.limits,
             );
@@ -654,19 +726,13 @@ impl<'a> SheetReader<'a> {
         sheet_to_batches(&sheet, opts.has_header, &opts.limits)
     }
 
-    /// Builds a [`SheetTableSource`] (implementing [`MorselSource`] / `DynMorselSource`) over the
-    /// selected worksheet.
+    /// Builds a [`SheetTableSource`] over the selected worksheet.
     pub fn to_table_source(&self, opts: &SheetReadOptions) -> Result<SheetTableSource, SheetError> {
         let (schema, batches) = self.read_batches(opts)?;
         Ok(SheetTableSource::new(schema, batches))
     }
 
     /// Projects the workbook into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`).
-    ///
-    /// When `opts.has_header` is `true`, each row is projected as an `Object` keyed by header name
-    /// (falling back to Excel column letters for empty headers); otherwise each row is projected
-    /// as an `Array` of typed scalars (`Date32`, `Timestamp64`, `Int`, `Float`, `Bool`, `Null`,
-    /// `String`).
     pub fn to_tree_tape(&self, opts: &SheetReadOptions) -> Result<TreeTape<'static>, SheetError> {
         let wb = self.read_workbook(opts)?;
         workbook_to_tree_tape(&wb, opts.has_header, &opts.limits)
@@ -722,7 +788,7 @@ impl SheetTableSource {
         self
     }
 
-    /// Returns the resolved [`SheetSchema`] (column names and Arrow [`LogicalType`]s).
+    /// Returns the resolved [`SheetSchema`].
     #[inline]
     #[must_use]
     pub fn sheet_schema(&self) -> &SheetSchema {
@@ -745,16 +811,14 @@ impl SheetTableSource {
 
     /// Returns a projected [`SheetTableSource`] retaining only the requested zero-based columns.
     pub fn project(&self, projection: &[usize]) -> Result<Self, SheetError> {
-        let cols: Vec<_> = projection
+        let columns: Vec<_> = projection
             .iter()
             .map(|&idx| {
                 self.schema
                     .columns
                     .get(idx)
                     .cloned()
-                    .ok_or(SheetError::InvalidFormat(
-                        "projection column index out of bounds",
-                    ))
+                    .ok_or(SheetError::InvalidFormat("projection column out of bounds"))
             })
             .collect::<Result<_, _>>()?;
         let proj_batches = self
@@ -768,7 +832,7 @@ impl SheetTableSource {
         Ok(Self::new(
             SheetSchema {
                 sheet_name: self.schema.sheet_name.clone(),
-                columns: cols,
+                columns,
                 has_header: self.schema.has_header,
             },
             proj_batches,
@@ -784,18 +848,15 @@ impl MorselSource<'static> for SheetTableSource {
     fn schema(&self) -> &[LogicalType] {
         &self.logical_schema
     }
-
     #[inline]
     fn suggested_parallelism(&self) -> usize {
         self.batches.len().max(1)
     }
-
     #[inline]
     fn claim_morsel(&self) -> Option<Self::Morsel> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed);
         (idx < self.batches.len()).then_some(Some(idx))
     }
-
     #[inline]
     fn new_worker_state(&self) -> Self::WorkerState {}
 
@@ -837,8 +898,7 @@ impl MorselSource<'static> for SheetTableSource {
     }
 }
 
-/// Converts a [`SheetData`] into an inferred [`SheetSchema`] and chunked Arrow [`OwnedBatch`]es,
-/// enforcing `limits.max_dense_cells` against sparse-to-dense OOM bombs.
+/// Converts a [`SheetData`] into an inferred [`SheetSchema`] and chunked Arrow [`OwnedBatch`]es.
 pub fn sheet_to_batches(
     sheet: &SheetData,
     has_header: bool,
@@ -847,13 +907,11 @@ pub fn sheet_to_batches(
     let ncols = sheet.num_cols as usize;
     let data_start_row = u32::from(has_header && sheet.num_rows > 0);
     let data_rows = sheet.num_rows.saturating_sub(data_start_row) as usize;
-    let dense_cells = (data_rows as u64).saturating_mul(ncols as u64);
-    if dense_cells > limits.max_dense_cells as u64 {
+    if (data_rows as u64).saturating_mul(ncols as u64) > limits.max_dense_cells as u64 {
         return Err(SheetError::LimitExceeded(
             "dense worksheet grid exceeds max_dense_cells budget",
         ));
     }
-
     let mut col_types = vec![LogicalType::Null; ncols];
     for (&coord, cd) in &sheet.cells {
         if coord.row >= data_start_row && (coord.col as usize) < ncols {
@@ -861,7 +919,6 @@ pub fn sheet_to_batches(
                 merge_logical_type(&col_types[coord.col as usize], &cd.value);
         }
     }
-
     let columns = col_types
         .iter()
         .enumerate()
@@ -879,14 +936,10 @@ pub fn sheet_to_batches(
         columns,
         has_header,
     };
-
     if data_rows == 0 || ncols == 0 {
         return Ok((schema, Vec::new()));
     }
-
-    let mut batches = Vec::new();
-    let mut batch_seq = 0u64;
-    let mut row_off = 0usize;
+    let (mut batches, mut row_off) = (Vec::new(), 0usize);
     while row_off < data_rows {
         let chunk_len = (data_rows - row_off).min(BATCH_SIZE);
         let vecs = col_types
@@ -902,11 +955,9 @@ pub fn sheet_to_batches(
                 )
             })
             .collect();
-        batches.push(make_batch(vecs, chunk_len, batch_seq, None));
-        batch_seq += 1;
+        batches.push(make_batch(vecs, chunk_len, batches.len() as u64, None));
         row_off += chunk_len;
     }
-
     Ok((schema, batches))
 }
 
@@ -927,22 +978,26 @@ pub(crate) fn make_batch(
     }
 }
 
-fn header_name(sheet: &SheetData, col: u32) -> String {
-    let s = cell_value_as_header(sheet.value_at(0, col));
-    if s.is_empty() { col_to_letters(col) } else { s }
-}
-
-fn cell_value_as_header(v: &CellValue) -> String {
+pub(crate) fn format_cell_value(v: &CellValue, upper_bool: bool) -> String {
     match v {
         CellValue::Empty => String::new(),
-        CellValue::Bool(true) => String::from("true"),
-        CellValue::Bool(false) => String::from("false"),
+        CellValue::Bool(b) => String::from(match (*b, upper_bool) {
+            (true, true) => "TRUE",
+            (false, true) => "FALSE",
+            (true, false) => "true",
+            (false, false) => "false",
+        }),
         CellValue::Int(i) => format!("{i}"),
         CellValue::Float(f) => format!("{f}"),
         CellValue::Str(s) | CellValue::Error(s) => s.clone(),
         CellValue::Date(d) => format_date32_iso(*d),
         CellValue::Timestamp(us) => format_timestamp_us_iso(*us),
     }
+}
+
+fn header_name(sheet: &SheetData, col: u32) -> String {
+    let s = format_cell_value(sheet.value_at(0, col), false);
+    if s.is_empty() { col_to_letters(col) } else { s }
 }
 
 fn merge_logical_type(cur: &LogicalType, val: &CellValue) -> LogicalType {
@@ -958,11 +1013,8 @@ fn merge_logical_type(cur: &LogicalType, val: &CellValue) -> LogicalType {
         },
         CellValue::Str(_) | CellValue::Error(_) => LogicalType::Utf8,
     };
-    if *cur == LogicalType::Null {
+    if *cur == LogicalType::Null || *cur == incoming {
         return incoming;
-    }
-    if *cur == incoming {
-        return cur.clone();
     }
     match (cur, &incoming) {
         (LogicalType::Int64, LogicalType::Float64) | (LogicalType::Float64, LogicalType::Int64) => {
@@ -1007,6 +1059,11 @@ fn build_column_vector(
     ty: &LogicalType,
 ) -> ColumnVector<'static> {
     let s = (sheet, start_row, len, col);
+    macro_rules! flat {
+        ($def:expr, $t:expr, $wrap:expr, $f:expr) => {
+            build_flat_vec(s, $def, $t, $wrap, $f)
+        };
+    }
     match ty {
         LogicalType::Null => ColumnVector::new(
             LogicalType::Null,
@@ -1015,30 +1072,15 @@ fn build_column_vector(
                 len,
             },
         ),
-        LogicalType::Bool => {
-            build_flat_vec(
-                s,
-                0u8,
-                LogicalType::Bool,
-                ColumnData::FlatBool,
-                |c| match c {
-                    CellValue::Bool(b) => Some(u8::from(*b)),
-                    _ => None,
-                },
-            )
-        }
-        LogicalType::Int64 => build_flat_vec(
-            s,
-            0i64,
-            LogicalType::Int64,
-            ColumnData::FlatI64,
-            |c| match c {
-                CellValue::Int(x) => Some(*x),
-                _ => None,
-            },
-        ),
-        LogicalType::Float64 => build_flat_vec(
-            s,
+        LogicalType::Bool => flat!(0u8, LogicalType::Bool, ColumnData::FlatBool, |c| match c {
+            CellValue::Bool(b) => Some(u8::from(*b)),
+            _ => None,
+        }),
+        LogicalType::Int64 => flat!(0i64, LogicalType::Int64, ColumnData::FlatI64, |c| match c {
+            CellValue::Int(x) => Some(*x),
+            _ => None,
+        }),
+        LogicalType::Float64 => flat!(
             0.0,
             LogicalType::Float64,
             ColumnData::FlatF64,
@@ -1046,20 +1088,19 @@ fn build_column_vector(
                 CellValue::Float(x) => Some(*x),
                 CellValue::Int(x) => Some(*x as f64),
                 _ => None,
-            },
+            }
         ),
-        LogicalType::Date32 => build_flat_vec(
-            s,
+        LogicalType::Date32 => flat!(
             0i32,
             LogicalType::Date32,
             ColumnData::FlatI32,
             |c| match c {
                 CellValue::Date(x) => Some(*x),
                 _ => None,
-            },
+            }
         ),
         LogicalType::Timestamp64 { .. } => {
-            build_flat_vec(s, 0i64, ty.clone(), ColumnData::FlatI64, |c| match c {
+            flat!(0i64, ty.clone(), ColumnData::FlatI64, |c| match c {
                 CellValue::Timestamp(us) => Some(*us),
                 CellValue::Date(d) => Some(i64::from(*d) * MICROS_PER_DAY),
                 _ => None,
@@ -1075,8 +1116,7 @@ fn build_column_vector(
                         .get_or_insert_with(|| ValidityBitmap::all_valid(len))
                         .set_null(i);
                 } else {
-                    let text = cell_value_as_header(v);
-                    views.push(pack_sv(text.as_bytes(), &mut slab));
+                    views.push(pack_sv(format_cell_value(v, false).as_bytes(), &mut slab));
                 }
             }
             let buffers = if slab.is_empty() {
@@ -1101,82 +1141,7 @@ pub(crate) fn pack_sv(b: &[u8], slab: &mut Vec<u8>) -> StringView {
     })
 }
 
-struct TapeEmitter<'a> {
-    sink: TapeSink<'a>,
-    regs: <TapeSink<'a> as DemandSink>::Regs,
-}
-
-impl<'a> TapeEmitter<'a> {
-    fn new() -> Self {
-        let mut sink = TapeSink::new(&[]);
-        let regs = sink.init_regs();
-        Self { sink, regs }
-    }
-
-    #[inline]
-    fn step(
-        &mut self,
-        res: (<TapeSink<'a> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), SheetError> {
-        self.regs = res.0;
-        if res.1 == SinkAction::Continue {
-            Ok(())
-        } else {
-            self.sink.finish_regs(self.regs);
-            Err(SheetError::OutOfMemory)
-        }
-    }
-
-    fn open(&mut self, k: NodeKind) -> Result<(), SheetError> {
-        let r = self.sink.on_open(self.regs, 0, k, NodeRole::Value);
-        self.step(r)
-    }
-
-    fn close(&mut self, k: NodeKind) -> Result<(), SheetError> {
-        let r = self.sink.on_close(self.regs, 0, k);
-        self.step(r)
-    }
-
-    fn bytes(&mut self, s: &str, role: NodeRole) -> Result<(), SheetError> {
-        let r = self
-            .sink
-            .on_scalar_bytes(self.regs, s.as_bytes(), NodeKind::String, role, 0);
-        self.step(r)
-    }
-
-    fn scalar(&mut self, data: u64, aux: u32, kind: NodeKind) -> Result<(), SheetError> {
-        let r = self
-            .sink
-            .on_typed_scalar(self.regs, data, aux, kind, NodeRole::Value, 0);
-        self.step(r)
-    }
-
-    fn cell(&mut self, val: &CellValue) -> Result<(), SheetError> {
-        match val {
-            CellValue::Empty => self.scalar(0, 0, NodeKind::Null),
-            CellValue::Bool(b) => {
-                self.scalar(0, 0, if *b { NodeKind::True } else { NodeKind::False })
-            }
-            CellValue::Int(i) => self.scalar(*i as u64, 0, NodeKind::Int),
-            CellValue::Float(f) => self.scalar(f.to_bits(), 0, NodeKind::Float),
-            CellValue::Date(d) => self.scalar(i64::from(*d) as u64, 0, NodeKind::Date32),
-            CellValue::Timestamp(us) => self.scalar(
-                *us as u64,
-                (TimeUnit::Microsecond as u32) << 16,
-                NodeKind::Timestamp64,
-            ),
-            CellValue::Str(s) | CellValue::Error(s) => self.bytes(s, NodeRole::Value),
-        }
-    }
-
-    fn finish(mut self) -> Result<TreeTape<'a>, SheetError> {
-        self.sink.finish_regs(self.regs);
-        Ok(self.sink.finish(0)?)
-    }
-}
-
-/// Projects a [`WorkbookData`] into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`),
-/// enforcing `limits.max_dense_cells` against sparse-to-dense OOM/CPU bombs.
+/// Projects a [`WorkbookData`] into a flat preorder [`TreeTape`] (`{ "<sheet>": [ <rows...> ] }`).
 pub fn workbook_to_tree_tape(
     wb: &WorkbookData,
     has_header: bool,
@@ -1185,9 +1150,9 @@ pub fn workbook_to_tree_tape(
     let mut total_cells = 0u64;
     for sh in &wb.sheets {
         let data_start = u32::from(has_header && sh.num_rows > 0);
-        let sheet_cells = u64::from(sh.num_rows.saturating_sub(data_start))
+        let cells = u64::from(sh.num_rows.saturating_sub(data_start))
             .saturating_mul(u64::from(sh.num_cols));
-        total_cells = total_cells.saturating_add(sheet_cells);
+        total_cells = total_cells.saturating_add(cells);
         if total_cells > limits.max_dense_cells as u64 {
             return Err(SheetError::LimitExceeded(
                 "workbook dense grid exceeds max_dense_cells budget",
@@ -1195,35 +1160,87 @@ pub fn workbook_to_tree_tape(
         }
     }
 
-    let mut em = TapeEmitter::new();
+    struct Em(TapeSink<'static>, <TapeSink<'static> as DemandSink>::Regs);
+    impl Em {
+        fn ok(
+            &mut self,
+            r: (<TapeSink<'static> as DemandSink>::Regs, SinkAction),
+        ) -> Result<(), SheetError> {
+            self.1 = r.0;
+            if r.1 == SinkAction::Continue {
+                Ok(())
+            } else {
+                self.0.finish_regs(self.1);
+                Err(SheetError::OutOfMemory)
+            }
+        }
+        fn open(&mut self, k: NodeKind) -> Result<(), SheetError> {
+            let r = self.0.on_open(self.1, 0, k, NodeRole::Value);
+            self.ok(r)
+        }
+        fn close(&mut self, k: NodeKind) -> Result<(), SheetError> {
+            let r = self.0.on_close(self.1, 0, k);
+            self.ok(r)
+        }
+        fn text(&mut self, s: &str, role: NodeRole) -> Result<(), SheetError> {
+            let r = self
+                .0
+                .on_scalar_bytes(self.1, s.as_bytes(), NodeKind::String, role, 0);
+            self.ok(r)
+        }
+        fn scalar(&mut self, d: u64, aux: u32, k: NodeKind) -> Result<(), SheetError> {
+            let r = self
+                .0
+                .on_typed_scalar(self.1, d, aux, k, NodeRole::Value, 0);
+            self.ok(r)
+        }
+    }
+
+    let mut sink = TapeSink::new(&[]);
+    let regs = sink.init_regs();
+    let mut em = Em(sink, regs);
     em.open(NodeKind::Object)?;
     for sh in &wb.sheets {
-        em.bytes(&sh.name, NodeRole::Key)?;
+        em.text(&sh.name, NodeRole::Key)?;
         em.open(NodeKind::Array)?;
-        let ncols = sh.num_cols;
         let data_start = u32::from(has_header && sh.num_rows > 0);
         let headers: Vec<String> = if has_header && sh.num_rows > 0 {
-            (0..ncols).map(|c| header_name(sh, c)).collect()
+            (0..sh.num_cols).map(|c| header_name(sh, c)).collect()
         } else {
             Vec::new()
         };
-        for r in data_start..sh.num_rows {
-            let kind = if has_header {
-                NodeKind::Object
-            } else {
-                NodeKind::Array
-            };
-            em.open(kind)?;
-            for c in 0..ncols {
+        let row_kind = if has_header {
+            NodeKind::Object
+        } else {
+            NodeKind::Array
+        };
+        for row in data_start..sh.num_rows {
+            em.open(row_kind)?;
+            for col in 0..sh.num_cols {
                 if has_header {
-                    em.bytes(&headers[c as usize], NodeRole::Key)?;
+                    em.text(&headers[col as usize], NodeRole::Key)?;
                 }
-                em.cell(sh.value_at(r, c))?;
+                match sh.value_at(row, col) {
+                    CellValue::Empty => em.scalar(0, 0, NodeKind::Null)?,
+                    CellValue::Bool(b) => {
+                        em.scalar(0, 0, if *b { NodeKind::True } else { NodeKind::False })?;
+                    }
+                    CellValue::Int(i) => em.scalar(*i as u64, 0, NodeKind::Int)?,
+                    CellValue::Float(f) => em.scalar(f.to_bits(), 0, NodeKind::Float)?,
+                    CellValue::Date(d) => em.scalar(i64::from(*d) as u64, 0, NodeKind::Date32)?,
+                    CellValue::Timestamp(us) => em.scalar(
+                        *us as u64,
+                        (TimeUnit::Microsecond as u32) << 16,
+                        NodeKind::Timestamp64,
+                    )?,
+                    CellValue::Str(s) | CellValue::Error(s) => em.text(s, NodeRole::Value)?,
+                }
             }
-            em.close(kind)?;
+            em.close(row_kind)?;
         }
         em.close(NodeKind::Array)?;
     }
     em.close(NodeKind::Object)?;
-    em.finish()
+    em.0.finish_regs(em.1);
+    Ok(em.0.finish(0)?)
 }

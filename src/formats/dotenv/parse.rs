@@ -6,18 +6,17 @@ use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 
 use super::{DotenvOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::helpers::eol_len;
+use crate::model::cst::helpers::{
+    CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex, decode_unicode_escape, is_hws, push_eol_trivia,
+    push_hws_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok, push_utf8_bom_trivia,
+};
 use crate::model::cst::layout::EditError as EE;
-use crate::model::cst::source::{SourceBuf, SpanRef};
-use crate::model::cst::tree::{
-    ChildId, CstBuilder, CstTree, NodeId, TokenId, TriviaKind as TrK, token_flags as TF,
-};
+use crate::model::cst::source::SourceBuf;
+use crate::model::cst::tree::{ChildId, CstBuilder, CstTree, NodeId, TokenId, token_flags as TF};
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
-use crate::model::facts::{FactKind, FactSpan, FactStyle, TreeFacts};
+use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::format::Duplicates;
-use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape, node_flags,
-};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 
 pub(crate) const FLAG_BACKTICK: u8 = TF::BLOCK_SCALAR;
 const MAX_EXPAND_DEPTH: usize = 32;
@@ -27,22 +26,13 @@ macro_rules! env_p_helpers {
     ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) -> $r:ty = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) -> $r { $b } )*};
 }
 env_p_helpers!(
-    pub(crate) fn is_hws(b: u8) -> bool = matches!(b, b' ' | b'\t');
     pub(crate) fn is_key_start(b: u8) -> bool = b.is_ascii_alphabetic() || b == b'_';
     pub(crate) fn is_key_cont(b: u8) -> bool = b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
     pub(crate) fn is_valid_key(key: &str) -> bool = { let b = key.as_bytes(); !b.is_empty() && is_key_start(b[0]) && b[1..].iter().all(|&c| is_key_cont(c)) };
-    fn hex4(b: &[u8]) -> Option<u32> = b.get(..4)?.iter().try_fold(0u32, |v, &c| Some((v << 4) | u32::from(match c { b'0'..=b'9' => c - b'0', b'a'..=b'f' => c - b'a' + 10, b'A'..=b'F' => c - b'A' + 10, _ => return None })));
-    fn push_hws(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let mut i = i; loop { let s = b.source_bytes(); let Some(&ch) = s.get(i) else { return Ok(i) }; if !is_hws(ch) { return Ok(i); } let lo = i; i += 1 + s[i + 1..].iter().take_while(|&&c| c == ch).count(); b.push_src_trivia(if ch == b'\t' { TrK::Tab } else { TrK::Space }, lo, i - lo)?; } };
-    fn push_eol(b: &mut CstBuilder, i: usize) -> Result<usize, EE> = { let s = b.source_bytes(); if i < s.len() && matches!(s[i], b'\n' | b'\r') { let l = eol_len(s, i); b.push_src_trivia(TrK::Newline, i, l)?; return Ok(i + l); } Ok(i) };
-    fn scan_comment(b: &mut CstBuilder, p: usize) -> Result<usize, EE> = { let s = b.source_bytes(); let ce = s[p..].iter().position(|&c| matches!(c, b'\n' | b'\r')).map_or(s.len(), |d| p + d); b.push_src_trivia(TrK::LineComment, p, ce - p)?; push_eol(b, ce) };
     fn push_checked(out: &mut Vec<u8>, chunk: &[u8], budget: &mut usize) -> Result<(), EE> = { if chunk.len() > *budget { return Err(EE::Limit(CstLimitError::NodeLimitExceeded)); } *budget -= chunk.len(); out.extend_from_slice(chunk); Ok(()) };
-    fn push_tok(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, tr: (u32, u32, u32)) -> Result<(), EE> = { b.push_token_marked(k, fl, SpanRef::source(lo, hi - lo)?, tr.0, tr.1, tr.2)?; Ok(()) };
-    fn push_leaf(b: &mut CstBuilder, k: TK, fl: u8, lo: usize, hi: usize, t0: u32) -> Result<(), EE> = { let t1 = b.mark_trivia(); b.push_leaf_node_marked(SK::SCALAR, 0, k, fl, SpanRef::source(lo, hi - lo)?, (t0, t0, t1))?; Ok(()) };
     pub(crate) fn member_has_export(t: &CstTree, m: NodeId) -> bool = t.children_of(m).first().and_then(|c| c.as_token()).is_some_and(|tk| t.is_tok_kind(tk, TK::DIRECTIVE));
     pub(crate) fn member_key_token(t: &CstTree, m: NodeId) -> Option<TokenId> = t.children_of(m).get(usize::from(member_has_export(t, m)))?.as_token();
     pub(crate) fn member_val_node(t: &CstTree, m: NodeId) -> Option<NodeId> = t.children_of(m).get(2 + usize::from(member_has_export(t, m)))?.as_node();
-    fn record_comments(tree: &CstTree, facts: &mut TreeFacts, tid: TokenId, ti: u32) -> () = { if !tree.token(tid).is_some_and(|t| t.has_comment()) { return; } for &p in tree.leading_trivia(tid).iter().chain(tree.trailing_trivia(tid)) { if p.kind().is_comment() && let Some(sp) = if p.is_synth() { facts.push_arena(tree.trivia_bytes(p)) } else { Some(FactSpan::source(u64::from(p.offset()), p.len())) } { facts.push(ti, FactKind::Comment(sp)); } } };
-    fn emit_str<'a>(sink: &mut TapeSink<'a>, regs: <TapeSink<'a> as DemandSink>::Regs, off: Option<u64>, b: &[u8], role: NR) -> Result<<TapeSink<'a> as DemandSink>::Regs, EE> = { let fl = if b.is_ascii() { node_flags::PURE_ASCII } else { 0 }; let (r, a) = match off { Some(o) => sink.on_scalar(regs, o, b.len() as u32, NK::String, role, fl), None => sink.on_scalar_bytes(regs, b, NK::String, role, fl) }; (a == SinkAction::Continue).then_some(r).ok_or(EE::InvalidResult) };
 );
 
 fn decode_esc(b: &[u8], i: usize) -> Result<(char, usize), EE> {
@@ -54,19 +44,7 @@ fn decode_esc(b: &[u8], i: usize) -> Result<(char, usize), EE> {
         b'b' => Ok(('\u{0008}', 2)),
         b'v' => Ok(('\u{000B}', 2)),
         b'0' => Ok(('\0', 2)),
-        b'u' => {
-            let hi = hex4(&b[i + 2..]).ok_or(EE::SyntaxError)?;
-            if !(0xD800..=0xDBFF).contains(&hi) {
-                return Ok((char::from_u32(hi).ok_or(EE::SyntaxError)?, 6));
-            }
-            let lo = (b.get(i + 6..i + 8) == Some(b"\\u"))
-                .then(|| hex4(&b[i + 8..]))
-                .flatten()
-                .filter(|v| (0xDC00..=0xDFFF).contains(v))
-                .ok_or(EE::SyntaxError)?;
-            let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
-            Ok((char::from_u32(cp).ok_or(EE::SyntaxError)?, 12))
-        }
+        b'u' => decode_unicode_escape(b, i),
         c if c < 0x80 => Ok((char::from(c), 2)),
         _ => {
             let c = core::str::from_utf8(&b[i + 1..])
@@ -244,17 +222,13 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
     let mut builder = CstBuilder::new(FormatId::Dotenv, src);
     builder.start_node(SK::ROOT, 0, 0)?;
     builder.start_node(SK::OBJECT, 0, 0)?;
-    let (mut pos, mut count, mut l0) = (0usize, 0usize, 0u32);
-    if builder.source_bytes().starts_with(&[0xEF, 0xBB, 0xBF]) {
-        builder.push_src_trivia(TrK::Other, 0, 3)?;
-        pos = 3;
-    }
+    let (mut pos, mut count, mut l0) = (push_utf8_bom_trivia(&mut builder)?, 0usize, 0u32);
     let (l0, l1) = loop {
         while pos < n {
-            pos = push_hws(&mut builder, pos)?;
+            pos = push_hws_trivia(&mut builder, pos)?;
             match builder.source_bytes().get(pos) {
-                Some(b'\n' | b'\r') => pos = push_eol(&mut builder, pos)?,
-                Some(b'#') => pos = scan_comment(&mut builder, pos)?,
+                Some(b'\n' | b'\r') => pos = push_eol_trivia(&mut builder, pos)?,
+                Some(b'#') => pos = push_line_comment_trivia(&mut builder, pos)?,
                 _ => break,
             }
         }
@@ -273,9 +247,9 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
         if b[pos..].starts_with(b"export") && b.get(pos + 6).is_some_and(|&c| is_hws(c)) {
             let next = pos + 6 + b[pos + 6..].iter().take_while(|&&c| is_hws(c)).count();
             if next < n && b[next] != b'=' {
-                let _ = push_hws(&mut builder, pos + 6)?;
+                let _ = push_hws_trivia(&mut builder, pos + 6)?;
                 let e1 = builder.mark_trivia();
-                push_tok(&mut builder, TK::DIRECTIVE, 0, pos, pos + 6, (l0, l1, e1))?;
+                push_src_tok(&mut builder, TK::DIRECTIVE, 0, pos, pos + 6, (l0, l1, e1))?;
                 (l0, l1, pos) = (e1, e1, next);
             }
         }
@@ -286,16 +260,16 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
         let key_lo = pos;
         pos += 1 + b[pos + 1..].iter().take_while(|&&c| is_key_cont(c)).count();
         let key_hi = pos;
-        pos = push_hws(&mut builder, pos)?;
+        pos = push_hws_trivia(&mut builder, pos)?;
         let k1 = builder.mark_trivia();
         if pos >= n || builder.source_bytes()[pos] != b'=' {
             return Err(EE::SyntaxError);
         }
         let eq_pos = pos;
-        let val_lo = push_hws(&mut builder, eq_pos + 1)?;
+        let val_lo = push_hws_trivia(&mut builder, eq_pos + 1)?;
         let eq1 = builder.mark_trivia();
-        push_tok(&mut builder, TK::IDENT, 0, key_lo, key_hi, (l0, l1, k1))?;
-        push_tok(
+        push_src_tok(&mut builder, TK::IDENT, 0, key_lo, key_hi, (l0, l1, k1))?;
+        push_src_tok(
             &mut builder,
             TK::PUNCT,
             0,
@@ -305,7 +279,7 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
         )?;
         let (tk, fl, val_hi) =
             if val_lo >= n || matches!(builder.source_bytes()[val_lo], b'\n' | b'\r') {
-                pos = push_eol(&mut builder, val_lo)?;
+                pos = push_eol_trivia(&mut builder, val_lo)?;
                 (TK::SCALAR, 0, val_lo)
             } else if matches!(builder.source_bytes()[val_lo], b'"' | b'\'' | b'`') {
                 let b = builder.source_bytes();
@@ -320,13 +294,13 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
                 if vp >= n {
                     return Err(EE::SyntaxError);
                 }
-                let after = push_hws(&mut builder, vp + 1)?;
+                let after = push_hws_trivia(&mut builder, vp + 1)?;
                 pos = if after < n && builder.source_bytes()[after] == b'#' {
-                    scan_comment(&mut builder, after)?
+                    push_line_comment_trivia(&mut builder, after)?
                 } else if after < n && !matches!(builder.source_bytes()[after], b'\n' | b'\r') {
                     return Err(EE::SyntaxError);
                 } else {
-                    push_eol(&mut builder, after)?
+                    push_eol_trivia(&mut builder, after)?
                 };
                 let fl = match q {
                     b'"' => TF::DOUBLE_QUOTED,
@@ -335,7 +309,7 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
                 };
                 (TK::STRING, fl, vp + 1)
             } else if builder.source_bytes()[val_lo] == b'#' && val_lo > eq_pos + 1 {
-                pos = scan_comment(&mut builder, val_lo)?;
+                pos = push_line_comment_trivia(&mut builder, val_lo)?;
                 (TK::SCALAR, 0, val_lo)
             } else {
                 let b = builder.source_bytes();
@@ -351,19 +325,19 @@ pub fn parse_dotenv_cst_with_options(src: SourceBuf, opts: DotenvOptions) -> Res
                 while hi > val_lo && is_hws(b[hi - 1]) {
                     hi -= 1;
                 }
-                push_hws(&mut builder, hi)?;
+                push_hws_trivia(&mut builder, hi)?;
                 pos = match c_at {
-                    Some(cp) => scan_comment(&mut builder, cp)?,
-                    None => push_eol(&mut builder, vp)?,
+                    Some(cp) => push_line_comment_trivia(&mut builder, cp)?,
+                    None => push_eol_trivia(&mut builder, vp)?,
                 };
                 (TK::SCALAR, 0, hi)
             };
-        push_leaf(&mut builder, tk, fl, val_lo, val_hi, eq1)?;
+        push_src_leaf(&mut builder, tk, fl, val_lo, val_hi, eq1)?;
         builder.finish_node()?;
         l0 = builder.mark_trivia();
     };
     builder.finish_node()?;
-    push_tok(&mut builder, TK::EOF, 0, n, n, (l0, l1, l1))?;
+    push_src_tok(&mut builder, TK::EOF, 0, n, n, (l0, l1, l1))?;
     builder.finish_node()?;
     Ok(builder.finish()?)
 }
@@ -381,10 +355,11 @@ pub fn project_dotenv_tape_with_options(
     opts: DotenvOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let root_obj = root_value_node(tree).ok_or(EE::InvalidTarget)?;
-    let (mut env, mut expanded, mut keys, mut kept, mut budget) = (
+    let (mut env, mut expanded, mut keys, mut key_idx, mut kept, mut budget) = (
         BTreeMap::<String, String>::new(),
         BTreeMap::<NodeId, Vec<u8>>::new(),
         Vec::<&[u8]>::new(),
+        None::<NameIndex>,
         Vec::<NodeId>::new(),
         MAX_EXPAND_BYTES,
     );
@@ -394,7 +369,13 @@ pub fn project_dotenv_tape_with_options(
         };
         let kb = tree.token_bytes(member_key_token(tree, mn).ok_or(EE::InvalidTarget)?);
         let dup_pos = (opts.duplicates != Duplicates::All)
-            .then(|| keys.iter().position(|&ek| ek == kb))
+            .then(|| {
+                if let Some(ref ni) = key_idx {
+                    ni.find(kb, |i| keys[i as usize]).map(|i| i as usize)
+                } else {
+                    keys.iter().position(|&ek| ek == kb)
+                }
+            })
             .flatten();
         if dup_pos.is_some() && opts.duplicates == Duplicates::Refuse {
             return Err(EE::SyntaxError);
@@ -438,7 +419,17 @@ pub fn project_dotenv_tape_with_options(
         match dup_pos {
             None => {
                 if opts.duplicates != Duplicates::All {
+                    let ei = keys.len() as u32;
                     keys.push(kb);
+                    if let Some(ref mut ni) = key_idx {
+                        if keys.len() * 2 > ni.len() {
+                            *ni = NameIndex::build(0, keys.len(), |i| keys[i as usize]);
+                        } else {
+                            ni.insert_slot(ei, kb);
+                        }
+                    } else if keys.len() > LINEAR_NAME_LIMIT {
+                        key_idx = Some(NameIndex::build(0, keys.len(), |i| keys[i as usize]));
+                    }
                 }
                 kept.push(mn);
                 if let Some(vb) = exp_val {
@@ -455,88 +446,47 @@ pub fn project_dotenv_tape_with_options(
             Some(_) => {}
         }
     }
-    let src = tree.source().as_bytes();
-    let mut sink = TapeSink::new(src);
-    let (mut regs, mut facts, mut prov) = (
-        sink.init_regs(),
-        TreeFacts::new(),
-        Vec::with_capacity(kept.len() * 2 + 1),
-    );
-    if let Some(eof) = tree
-        .last_child_token(tree.root())
-        .filter(|&t| tree.is_tok_kind(t, TK::EOF))
-    {
-        record_comments(tree, &mut facts, eof, 0);
+    let end = tree.source().as_bytes().len() as u64;
+    let mut p = CstTapeProjector::new(tree, kept.len() * 2 + 1);
+    p.open(0, NK::Object, ChildId::node(root_obj)?)?;
+    for mn in kept {
+        let (ft, kt) = (
+            tree.first_token(mn).ok_or(EE::InvalidTarget)?,
+            member_key_token(tree, mn).ok_or(EE::InvalidTarget)?,
+        );
+        let ktok = tree.token(kt).ok_or(EE::InvalidTarget)?;
+        let ki = p.prov.len() as u32;
+        p.comments(ft, ki);
+        if ft != kt {
+            p.comments(kt, ki);
+        }
+        let koff = (!ktok.span.is_synth()).then_some(u64::from(ktok.span.offset()));
+        p.str_val(koff, tree.token_bytes(kt), NR::Key, 0, ChildId::token(kt)?)?;
+        let vn = member_val_node(tree, mn).ok_or(EE::InvalidTarget)?;
+        let vt = tree.first_token(vn).ok_or(EE::InvalidTarget)?;
+        let vtok = tree.token(vt).ok_or(EE::InvalidTarget)?;
+        let vi = p.prov.len() as u32;
+        p.comments(vt, vi);
+        let st = if vtok.has_flag(TF::SINGLE_QUOTED) {
+            FactStyle::Single
+        } else if vtok.has_flag(TF::DOUBLE_QUOTED) {
+            FactStyle::Double
+        } else if vtok.has_flag(FLAG_BACKTICK) {
+            FactStyle::Literal
+        } else {
+            FactStyle::Plain
+        };
+        p.facts.push(vi, FactKind::Style(st));
+        if let Some(exp) = expanded.get(&mn) {
+            p.str_val(None, exp, NR::Value, 0, ChildId::node(vn)?)?;
+        } else {
+            let dec = decode_dotenv_value(tree.token_bytes(vt), vtok.flags)?;
+            let q = (vtok.flags & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED | FLAG_BACKTICK)) != 0;
+            let off = (!vtok.span.is_synth() && matches!(dec, Cow::Borrowed(_)))
+                .then_some(u64::from(vtok.span.offset()) + u64::from(q));
+            p.str_val(off, &dec, NR::Value, 0, ChildId::node(vn)?)?;
+        }
     }
-    let run = (|| -> Result<(), EE> {
-        let (r, a) = sink.on_open(regs, 0, NK::Object, NR::Value);
-        regs = r;
-        if a != SinkAction::Continue {
-            return Err(EE::InvalidResult);
-        }
-        prov.push(TapeProvenance::Direct(ChildId::node(root_obj)?));
-        for mn in kept {
-            let (ft, kt) = (
-                tree.first_token(mn).ok_or(EE::InvalidTarget)?,
-                member_key_token(tree, mn).ok_or(EE::InvalidTarget)?,
-            );
-            let ktok = tree.token(kt).ok_or(EE::InvalidTarget)?;
-            let ki = prov.len() as u32;
-            record_comments(tree, &mut facts, ft, ki);
-            if ft != kt {
-                record_comments(tree, &mut facts, kt, ki);
-            }
-            regs = emit_str(
-                &mut sink,
-                regs,
-                (!ktok.span.is_synth()).then_some(u64::from(ktok.span.offset())),
-                tree.token_bytes(kt),
-                NR::Key,
-            )?;
-            prov.push(TapeProvenance::Direct(ChildId::token(kt)?));
-            let vn = member_val_node(tree, mn).ok_or(EE::InvalidTarget)?;
-            let vt = tree.first_token(vn).ok_or(EE::InvalidTarget)?;
-            let vtok = tree.token(vt).ok_or(EE::InvalidTarget)?;
-            let vi = prov.len() as u32;
-            record_comments(tree, &mut facts, vt, vi);
-            let st = if vtok.has_flag(TF::SINGLE_QUOTED) {
-                FactStyle::Single
-            } else if vtok.has_flag(TF::DOUBLE_QUOTED) {
-                FactStyle::Double
-            } else if vtok.has_flag(FLAG_BACKTICK) {
-                FactStyle::Literal
-            } else {
-                FactStyle::Plain
-            };
-            facts.push(vi, FactKind::Style(st));
-            regs = if let Some(exp) = expanded.get(&mn) {
-                emit_str(&mut sink, regs, None, exp, NR::Value)?
-            } else {
-                let dec = decode_dotenv_value(tree.token_bytes(vt), vtok.flags)?;
-                let q = (vtok.flags & (TF::SINGLE_QUOTED | TF::DOUBLE_QUOTED | FLAG_BACKTICK)) != 0;
-                let off = (!vtok.span.is_synth() && matches!(dec, Cow::Borrowed(_)))
-                    .then_some(u64::from(vtok.span.offset()) + u64::from(q));
-                emit_str(&mut sink, regs, off, &dec, NR::Value)?
-            };
-            prov.push(TapeProvenance::Direct(ChildId::node(vn)?));
-        }
-        let (r, a) = sink.on_close(regs, src.len() as u64, NK::Object);
-        regs = r;
-        (a == SinkAction::Continue)
-            .then_some(())
-            .ok_or(EE::InvalidResult)
-    })();
-    sink.finish_regs(regs);
-    run?;
-    let tape = sink
-        .finish(src.len() as u64)
-        .map_err(|_| EE::InvalidResult)?;
-    Ok((
-        tape,
-        (!facts.is_empty()).then(|| {
-            facts.finalize();
-            facts
-        }),
-        prov,
-    ))
+    p.close(end, NK::Object)?;
+    p.finish(end)
 }

@@ -8,21 +8,19 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::model::cst::editor::TapeProvenance;
+use crate::model::cst::helpers::CstTapeProjector;
 use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece, token_flags as TF};
+use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, token_flags as TF};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
-use crate::model::facts::{FactKind as FK, FactSpan, FactStyle as FS, TreeFacts};
-use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
-    node_flags as tape_flags,
-};
+use crate::model::facts::{FactKind as FK, FactStyle as FS, TreeFacts};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 
 use super::scalar::{
     TomlDateTimeKind, TomlNumber, decode_toml_key, decode_toml_string, parse_toml_datetime,
     parse_toml_number,
 };
 use super::tape::{
-    DomArena, F_KEY_ASCII, K_AOT, K_ARRAY, K_SCALAR_CST, K_TABLE, KeyRef, MODE_DOTTED, MODE_HEADER,
+    DomArena, K_AOT, K_ARRAY, K_SCALAR_CST, K_TABLE, KeyRef, MODE_DOTTED, MODE_HEADER,
     MODE_IMPLICIT, MODE_MASK, MODE_SEALED, NIL,
 };
 use super::{
@@ -214,44 +212,35 @@ fns! {
         for_each_key_tok(tree, kp, |t| { out.push(decode_toml_key(tree.token_bytes(t), spec)?.into_owned()); Ok(()) })?;
         (!out.is_empty()).then_some(out).ok_or(EditError::SyntaxError)
     }
-    fn record_comments(tree: &CstTree, facts: &mut TreeFacts, pieces: &[TriviaPiece], node_idx: u32) {
-        for &p in pieces {
-            if p.kind().is_comment() {
-                if !p.is_synth() { facts.push(node_idx, FK::Comment(FactSpan::source(u64::from(p.offset()), p.len()))); }
-                else if let Some(sp) = facts.push_arena(tree.trivia_bytes(p)) { facts.push(node_idx, FK::Comment(sp)); }
-            }
-        }
-    }
 }
 
 struct Projector<'t, 'a> {
-    tree: &'t CstTree,
+    p: CstTapeProjector<'t>,
     spec: TomlSpec,
     arena: &'a DomArena<'static>,
     meta: &'a [CstMeta],
-    sink: TapeSink<'t>,
-    regs: <TapeSink<'t> as DemandSink>::Regs,
-    facts: TreeFacts,
-    prov: Vec<TapeProvenance>,
-    idx: u32,
 }
 
 impl<'t, 'a> Projector<'t, 'a> {
-    fns! {
-        fn step(&mut self, res: (<TapeSink<'t> as DemandSink>::Regs, SinkAction)) -> Result<(), EditError> { self.regs = res.0; (res.1 != SinkAction::Abort).then_some(()).ok_or(EditError::InvalidResult) }
-        fn open_node(&mut self, nk: NK, cst: NodeId, st: Option<FS>) -> Result<u32, EditError> {
-            let oi = self.idx; let r = self.sink.on_open(self.regs, 0, nk, NR::Value); self.step(r)?;
-            self.prov.push(TapeProvenance::Direct(ChildId::node(cst)?));
-            if let Some(s) = st { self.facts.push(oi, FK::Style(s)); }
-            self.idx += 1; Ok(oi)
+    fn open_tbl(&mut self, tid: u32, is_root: bool) -> Result<(), EditError> {
+        let (mode, cst) = (
+            self.arena.nodes[tid as usize].flags & MODE_MASK,
+            self.meta[tid as usize].cst,
+        );
+        let st = (!is_root).then_some(match mode {
+            MODE_SEALED => FS::Flow,
+            MODE_DOTTED => FS::Dotted,
+            MODE_IMPLICIT => FS::Implicit,
+            _ => FS::Block,
+        });
+        let oi = self.p.open_styled(0, NK::Object, cst, st)?;
+        if !is_root
+            && mode == MODE_HEADER
+            && let Some(ft) = self.p.tree.first_token(cst)
+        {
+            self.p.trivia_comments(self.p.tree.leading_trivia(ft), oi);
         }
-        fn open_tbl(&mut self, tid: u32, is_root: bool) -> Result<(), EditError> {
-            let (mode, cst) = (self.arena.nodes[tid as usize].flags & MODE_MASK, self.meta[tid as usize].cst);
-            let st = (!is_root).then_some(match mode { MODE_SEALED => FS::Flow, MODE_DOTTED => FS::Dotted, MODE_IMPLICIT => FS::Implicit, _ => FS::Block });
-            let oi = self.open_node(NK::Object, cst, st)?;
-            if !is_root && mode == MODE_HEADER && let Some(ft) = self.tree.first_token(cst) { record_comments(self.tree, &mut self.facts, self.tree.leading_trivia(ft), oi); }
-            Ok(())
-        }
+        Ok(())
     }
 
     fn emit_root(&mut self) -> Result<(), EditError> {
@@ -266,46 +255,30 @@ impl<'t, 'a> Projector<'t, 'a> {
                     NK::Array
                 };
                 st.pop();
-                let r = self.sink.on_close(self.regs, 0, nk);
-                self.step(r)?;
+                self.p.close(0, nk)?;
                 continue;
             }
             let n = self.arena.nodes[cur as usize];
             *next = n.next;
             if self.arena.nodes[cid as usize].kind == K_TABLE {
-                let kidx = self.idx;
-                let kf = if (n.flags & F_KEY_ASCII) != 0 {
-                    tape_flags::PURE_ASCII
-                } else {
-                    0
-                };
-                let kb = self.arena.key_bytes(cur);
-                let r = self
-                    .sink
-                    .on_scalar_bytes(self.regs, kb, NK::String, NR::Key, kf);
-                self.step(r)?;
                 let m = self.meta[cur as usize];
                 let own = m.owner.unwrap_or(self.meta[cid as usize].cst);
-                self.prov.push(TapeProvenance::Direct(ChildId::node(own)?));
-                self.idx += 1;
+                let kidx = self.p.str_val(
+                    None,
+                    self.arena.key_bytes(cur),
+                    NR::Key,
+                    0,
+                    ChildId::node(own)?,
+                )?;
                 if let Some(en) = m.owner
-                    && self.tree.kind_of(en) == Some(SK::ENTRY)
+                    && self.p.tree.kind_of(en) == Some(SK::ENTRY)
                 {
-                    if let Some(ft) = self.tree.first_token(en) {
-                        record_comments(
-                            self.tree,
-                            &mut self.facts,
-                            self.tree.leading_trivia(ft),
-                            kidx,
-                        );
+                    if let Some(ft) = self.p.tree.first_token(en) {
+                        self.p.trivia_comments(self.p.tree.leading_trivia(ft), kidx);
                     }
-                    if let Some(lt) = self.tree.last_token(en) {
-                        record_comments(
-                            self.tree,
-                            &mut self.facts,
-                            self.tree.trailing_trivia(lt),
-                            self.idx,
-                        );
+                    if let Some(lt) = self.p.tree.last_token(en) {
+                        let vi = self.p.prov.len() as u32;
+                        self.p.trivia_comments(self.p.tree.trailing_trivia(lt), vi);
                     }
                 }
             }
@@ -316,11 +289,11 @@ impl<'t, 'a> Projector<'t, 'a> {
                     st.push((cur, n.first));
                 }
                 K_AOT => {
-                    self.open_node(NK::Array, cst, Some(FS::Block))?;
+                    self.p.open_styled(0, NK::Array, cst, Some(FS::Block))?;
                     st.push((cur, n.first));
                 }
                 K_ARRAY => {
-                    self.open_node(NK::Array, cst, Some(FS::Flow))?;
+                    self.p.open_styled(0, NK::Array, cst, Some(FS::Flow))?;
                     st.push((cur, n.first));
                 }
                 K_SCALAR_CST => self.emit_scalar(cst, TokenId(n.val as u32))?,
@@ -331,24 +304,33 @@ impl<'t, 'a> Projector<'t, 'a> {
     }
 
     fn emit_scalar(&mut self, cst: NodeId, token: TokenId) -> Result<(), EditError> {
-        let tok = self.tree.token(token).ok_or(EditError::InvalidTarget)?;
-        let (raw, idx) = (self.tree.token_bytes(token), self.idx);
-        let res = match tok.token_kind() {
+        let tok = self.p.tree.token(token).ok_or(EditError::InvalidTarget)?;
+        let (raw, idx, cid) = (
+            self.p.tree.token_bytes(token),
+            self.p.prov.len() as u32,
+            ChildId::node(cst)?,
+        );
+        match tok.token_kind() {
             TK::BOOL => {
-                let k = if raw == b"true" { NK::True } else { NK::False };
-                self.sink.on_scalar(self.regs, 0, 0, k, NR::Value, 0)
+                self.p.emit(
+                    Some(0),
+                    &[],
+                    if raw == b"true" { NK::True } else { NK::False },
+                    NR::Value,
+                    0,
+                    cid,
+                )?;
             }
             TK::NUMBER => match parse_toml_number(raw)? {
                 TomlNumber::Int(v, st) => {
                     if let Some(s) = st {
-                        self.facts.push(idx, FK::Style(s));
+                        self.p.facts.push(idx, FK::Style(s));
                     }
-                    self.sink
-                        .on_typed_scalar(self.regs, v as u64, 0, NK::Int, NR::Value, 0)
+                    self.p.emit_typed(v as u64, 0, NK::Int, NR::Value, 0, cid)?;
                 }
                 TomlNumber::Float(f) => {
-                    self.sink
-                        .on_typed_scalar(self.regs, f.to_bits(), 0, NK::Float, NR::Value, 0)
+                    self.p
+                        .emit_typed(f.to_bits(), 0, NK::Float, NR::Value, 0, cid)?;
                 }
             },
             TK::STRING => {
@@ -358,56 +340,44 @@ impl<'t, 'a> Projector<'t, 'a> {
                     (false, true) => FS::MultilineDouble,
                     (false, false) => FS::Double,
                 };
-                self.facts.push(idx, FK::Style(st));
+                self.p.facts.push(idx, FK::Style(st));
                 let dec = decode_toml_string(raw, self.spec)?;
-                let fl = if dec.is_ascii() {
-                    tape_flags::PURE_ASCII
-                } else {
-                    0
-                };
-                self.sink
-                    .on_scalar_bytes(self.regs, dec.as_bytes(), NK::String, NR::Value, fl)
+                self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
             }
             TK_DATETIME if tok.has_flag(TF_TEMPORAL) => {
                 let dt = parse_toml_datetime(raw, self.spec)?;
-                self.facts.push(idx, FK::Style(FS::Plain));
+                self.p.facts.push(idx, FK::Style(FS::Plain));
                 match dt.kind {
                     TomlDateTimeKind::LocalDate => {
-                        let d = i64::from(dt.days) as u64;
-                        self.sink
-                            .on_typed_scalar(self.regs, d, 0, NK::Date32, NR::Value, 0)
+                        self.p.emit_typed(
+                            i64::from(dt.days) as u64,
+                            0,
+                            NK::Date32,
+                            NR::Value,
+                            0,
+                            cid,
+                        )?;
                     }
                     TomlDateTimeKind::OffsetDateTime | TomlDateTimeKind::LocalDateTime => {
                         let meta = (u32::from(dt.unit) << 16) | u32::from(dt.tz_id);
-                        self.sink.on_typed_scalar(
-                            self.regs,
+                        self.p.emit_typed(
                             dt.ticks as u64,
                             meta,
                             NK::Timestamp64,
                             NR::Value,
                             0,
-                        )
+                            cid,
+                        )?;
                     }
-                    TomlDateTimeKind::LocalTime => self.sink.on_scalar_bytes(
-                        self.regs,
-                        raw,
-                        NK::String,
-                        NR::Value,
-                        tape_flags::PURE_ASCII,
-                    ),
+                    TomlDateTimeKind::LocalTime => {
+                        self.p.str_val(None, raw, NR::Value, 0, cid)?;
+                    }
                 }
             }
             _ => return Err(EditError::SyntaxError),
-        };
-        self.step(res)?;
-        record_comments(
-            self.tree,
-            &mut self.facts,
-            self.tree.leading_trivia(token),
-            idx,
-        );
-        self.prov.push(TapeProvenance::Direct(ChildId::node(cst)?));
-        self.idx += 1;
+        }
+        self.p
+            .trivia_comments(self.p.tree.leading_trivia(token), idx);
         Ok(())
     }
 }
@@ -421,43 +391,24 @@ pub fn project_toml_tape(
     } else {
         TomlSpec::V1_0
     };
-    let root_meta = CstMeta {
-        cst: tree.root(),
-        owner: None,
-    };
     let (arena, meta) = CstDomBuilder {
         tree,
         spec,
         arena: DomArena::new(&[], TomlLimits::default()),
-        meta: vec![root_meta],
+        meta: vec![CstMeta {
+            cst: tree.root(),
+            owner: None,
+        }],
         key_buf: Vec::with_capacity(4),
         seal_scratch: Vec::new(),
     }
     .build()?;
-    let src = tree.source().as_bytes();
-    let mut sink = TapeSink::new(src);
-    let regs = sink.init_regs();
-    let (facts, prov) = (TreeFacts::new(), Vec::new());
-    let mut p = Projector {
-        tree,
+    let mut proj = Projector {
+        p: CstTapeProjector::new(tree, tree.nodes().len()),
         spec,
         arena: &arena,
         meta: &meta,
-        sink,
-        regs,
-        facts,
-        prov,
-        idx: 0,
     };
-    p.emit_root()?;
-    if let Some(eof) = tree.last_child_token(tree.root()) {
-        record_comments(tree, &mut p.facts, tree.leading_trivia(eof), 0);
-    }
-    p.sink.finish_regs(p.regs);
-    let tape = p
-        .sink
-        .finish(src.len() as u64)
-        .map_err(|_| EditError::InvalidResult)?;
-    p.facts.finalize();
-    Ok((tape, (!p.facts.is_empty()).then_some(p.facts), p.prov))
+    proj.emit_root()?;
+    proj.p.finish(tree.source().as_bytes().len() as u64)
 }

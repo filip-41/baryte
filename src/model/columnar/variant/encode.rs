@@ -3,7 +3,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::super::hash::{hash_bytes, runtime_hash_seed};
+use super::super::hash::{DEFAULT_HASH_SEED, hash_bytes};
 use super::super::{ScalarValue, TimeUnit};
 use super::{
     BASIC_ARRAY, BASIC_OBJECT, BASIC_PRIMITIVE, BASIC_SHORT_STRING, MAX_VARIANT_DEPTH, PRIM_BINARY,
@@ -51,11 +51,11 @@ impl Default for VariantMetadataBuilder {
 }
 
 impl VariantMetadataBuilder {
-    /// Creates an empty metadata builder with a runtime-seeded hash table.
+    /// Creates an empty metadata builder with a deterministic default hash seed.
     #[inline]
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(0x517c_c1b7_2722_0a95))
+    pub const fn new() -> Self {
+        Self::with_seed(DEFAULT_HASH_SEED)
     }
 
     /// Creates an empty metadata builder using an explicit 64-bit hash `seed`.
@@ -196,10 +196,10 @@ impl Default for VariantSubtreeEncoder {
 }
 
 impl VariantSubtreeEncoder {
-    /// Creates an empty reusable streaming subtree encoder.
+    /// Creates an empty reusable streaming subtree encoder with a deterministic default hash seed.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(0x9e37_79b9_7f4a_7c15))
+    pub const fn new() -> Self {
+        Self::with_seed(DEFAULT_HASH_SEED)
     }
 
     /// Creates an empty reusable streaming subtree encoder with an explicit metadata hash `seed`.

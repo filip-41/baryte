@@ -9,7 +9,74 @@ use core::fmt::Write as _;
 
 use super::EvalDialect;
 use super::plan::{FrameInterval, PlanId};
-use crate::model::columnar::{CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate};
+use crate::model::columnar::{
+    CmpOp, LogicalType, PredicateOp, ScalarValue, ScanPredicate, TimeUnit,
+};
+
+/// Resolved static type and nullability metadata for an [`ExprNode`] inside [`ExprArena`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExprTypeInfo {
+    /// Resolved logical output type.
+    pub ty: LogicalType,
+    /// `true` when the expression may evaluate to `NULL`.
+    pub nullable: bool,
+    /// `true` when the expression may evaluate to `ABSENT`.
+    pub can_absent: bool,
+}
+
+impl ExprTypeInfo {
+    /// Creates an [`ExprTypeInfo`] with explicit nullability and absence flags.
+    #[inline]
+    #[must_use]
+    pub const fn new(ty: LogicalType, nullable: bool, can_absent: bool) -> Self {
+        Self {
+            ty,
+            nullable,
+            can_absent,
+        }
+    }
+}
+
+/// Error returned by strict static expression type inference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprTypeError {
+    /// Column index out of bounds for the input schema `(index, num_columns)`.
+    ColumnOutOfBounds(usize, usize),
+    /// Incompatible operand types.
+    TypeMismatch(&'static str),
+    /// Out-of-bounds arena or pool index.
+    InvalidPlan(&'static str),
+}
+
+/// Unifies two logical types into their narrowest common supertype.
+#[must_use]
+pub fn unify_logical_types(a: &LogicalType, b: &LogicalType) -> LogicalType {
+    use LogicalType as T;
+    let (a, b) = (a.unwrap_dict(), b.unwrap_dict());
+    if matches!(a, T::Null) {
+        return b.clone();
+    }
+    if matches!(b, T::Null) || a == b {
+        return a.clone();
+    }
+    match (a, b) {
+        (T::Int32, T::Int64) | (T::Int64, T::Int32) => T::Int64,
+        (x, T::Float64) | (T::Float64, x) if x.is_numeric() => T::Float64,
+        (T::Decimal { scale: s1, .. }, T::Decimal { scale: s2, .. }) => T::Decimal {
+            precision: 38,
+            scale: (*s1).max(*s2),
+        },
+        (T::Int32 | T::Int64 | T::UInt64, T::Decimal { scale, .. })
+        | (T::Decimal { scale, .. }, T::Int32 | T::Int64 | T::UInt64) => T::Decimal {
+            precision: 38,
+            scale: *scale,
+        },
+        (T::Date32, ts @ T::Timestamp64 { .. }) | (ts @ T::Timestamp64 { .. }, T::Date32) => {
+            ts.clone()
+        }
+        _ => T::Variant,
+    }
+}
 
 /// Interned zero-based column identifier inside [`ExprArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -76,6 +143,55 @@ macro_rules! define_builtins {
             #[must_use]
             pub const fn is_deterministic(self) -> bool {
                 true
+            }
+
+            /// Infers the return [`LogicalType`] of this built-in from argument types and arena IDs.
+            #[must_use]
+            pub fn infer_return_type(
+                self,
+                arg_types: &[LogicalType],
+                arena: &ExprArena,
+                arg_ids: &[ExprId],
+            ) -> LogicalType {
+                use LogicalType as T;
+                if let Some(fixed) = self.fixed_return_type() {
+                    return fixed;
+                }
+                let at = |i: usize| arg_types.get(i).map(T::unwrap_dict);
+                match self {
+                    Self::Abs | Self::NullIf => at(0).cloned().unwrap_or(T::Float64),
+                    Self::Sign if matches!(at(0), Some(T::Int32 | T::Int64 | T::UInt64)) => T::Int64,
+                    Self::Mod if matches!(at(0), Some(T::Int32 | T::Int64))
+                        && matches!(at(1), Some(T::Int32 | T::Int64)) => T::Int64,
+                    Self::Extract => {
+                        let epoch = arg_ids.first().and_then(|&id| match arena.node(id)? {
+                            ExprNode::Lit(i) => arena.lit(i),
+                            _ => None,
+                        }).is_some_and(|v| matches!(v, ScalarValue::Utf8(s) if s.eq_ignore_ascii_case("epoch")));
+                        if epoch { T::Float64 } else { T::Int64 }
+                    }
+                    Self::DateTrunc | Self::DateAdd | Self::IntervalAdd | Self::IntervalSub => {
+                        let ti = match self {
+                            Self::DateTrunc => 1,
+                            Self::DateAdd if arg_types.len() == 3 => 2,
+                            _ => 0,
+                        };
+                        let subday = matches!(self, Self::IntervalAdd | Self::IntervalSub)
+                            && arg_ids.get(1).and_then(|&id| match arena.node(id)? {
+                                ExprNode::Interval(iv) => arena.interval(iv),
+                                _ => None,
+                            }).is_some_and(|iv| iv.nanos != 0);
+                        if at(ti) == Some(&T::Date32) && !subday {
+                            T::Date32
+                        } else {
+                            T::Timestamp64 { unit: TimeUnit::Microsecond, tz_id: 0 }
+                        }
+                    }
+                    Self::Coalesce | Self::IfNull | Self::Greatest | Self::Least => {
+                        arg_types.iter().fold(T::Null, |a, t| unify_logical_types(&a, t))
+                    }
+                    _ => T::Float64,
+                }
             }
         }
     };
@@ -617,6 +733,7 @@ pub enum ExprNode {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ExprArena {
     nodes: Vec<ExprNode>,
+    expr_types: Vec<ExprTypeInfo>,
     arg_pool: Vec<ExprId>,
     sym_pool: Vec<SymId>,
     syms: Vec<String>,
@@ -645,6 +762,7 @@ impl ExprArena {
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            expr_types: Vec::new(),
             arg_pool: Vec::new(),
             sym_pool: Vec::new(),
             syms: Vec::new(),
@@ -662,6 +780,28 @@ impl ExprArena {
         fn is_empty -> bool = |s| s.nodes.is_empty();
         /// Returns all expression nodes stored in this arena.
         fn nodes -> &[ExprNode] = |s| &s.nodes;
+        /// Returns resolved static [`ExprTypeInfo`] entries populated by typechecking.
+        fn expr_types -> &[ExprTypeInfo] = |s| &s.expr_types;
+    }
+    /// Returns the resolved [`ExprTypeInfo`] for `id`, if populated by typechecking.
+    #[inline]
+    #[must_use]
+    pub fn expr_type(&self, id: ExprId) -> Option<&ExprTypeInfo> {
+        self.expr_types.get(id.0 as usize)
+    }
+    /// Stores resolved [`ExprTypeInfo`] for `id`, growing the side-table as needed.
+    pub fn set_expr_type(&mut self, id: ExprId, info: ExprTypeInfo) {
+        let idx = id.0 as usize;
+        if idx >= self.expr_types.len() {
+            self.expr_types
+                .resize(idx + 1, ExprTypeInfo::new(LogicalType::Variant, true, true));
+        }
+        self.expr_types[idx] = info;
+    }
+    /// Clears all cached [`ExprTypeInfo`] entries.
+    #[inline]
+    pub fn clear_expr_types(&mut self) {
+        self.expr_types.clear();
     }
     /// Replaces the [`ExprNode`] stored at `id` in place.
     pub fn set_node(&mut self, id: ExprId, node: ExprNode) {
@@ -1160,6 +1300,282 @@ impl ExprArena {
             },
         }
     }
+    /// Strict static type and nullability inference for `expr` against `input_schema` and
+    /// `dialect`, delegating builtin, `CASE`, and decimal-arithmetic rules to caller hooks.
+    pub fn infer_expr_type_with(
+        &self,
+        expr: ExprId,
+        input_schema: &[LogicalType],
+        dialect: EvalDialect,
+        on_call: &mut impl FnMut(
+            BuiltinId,
+            &[LogicalType],
+            &[ExprId],
+        ) -> Result<LogicalType, ExprTypeError>,
+        on_case: &mut impl FnMut(&[LogicalType]) -> LogicalType,
+        on_decimal_binop: &mut impl FnMut(BinaryOp, &LogicalType, &LogicalType) -> Option<(u8, i8)>,
+    ) -> Result<ExprTypeInfo, ExprTypeError> {
+        use LogicalType as T;
+        macro_rules! rec {
+            ($e:expr) => {
+                self.infer_expr_type_with(
+                    $e,
+                    input_schema,
+                    dialect,
+                    on_call,
+                    on_case,
+                    on_decimal_binop,
+                )
+            };
+        }
+        let node = self
+            .node(expr)
+            .ok_or(ExprTypeError::InvalidPlan("ExprId out of bounds"))?;
+        let (may_abs, is_sq) = (dialect != EvalDialect::Sql3vl, dialect == EvalDialect::Sq);
+        let bool_info = |n: bool, a: bool| {
+            Ok(ExprTypeInfo::new(
+                T::Bool,
+                dialect != EvalDialect::Jq2vl && n,
+                is_sq && a,
+            ))
+        };
+        match node {
+            ExprNode::Col(ColId(c)) => {
+                let idx = c as usize;
+                let ty = input_schema
+                    .get(idx)
+                    .cloned()
+                    .ok_or(ExprTypeError::ColumnOutOfBounds(idx, input_schema.len()))?;
+                Ok(ExprTypeInfo::new(ty, true, may_abs))
+            }
+            ExprNode::Lit(i) => {
+                let v = self
+                    .lit(i)
+                    .ok_or(ExprTypeError::InvalidPlan("literal index out of bounds"))?;
+                Ok(ExprTypeInfo::new(
+                    v.logical_type(),
+                    v.is_null(),
+                    v.is_absent(),
+                ))
+            }
+            ExprNode::Cast(arg, ti) => {
+                let a = rec!(arg)?;
+                let ty = self
+                    .logical_type(ti)
+                    .cloned()
+                    .ok_or(ExprTypeError::InvalidPlan("type index out of bounds"))?;
+                Ok(ExprTypeInfo::new(ty, a.nullable, a.can_absent))
+            }
+            ExprNode::Between(arg, lo, hi, _, _) => {
+                let (a, l, h) = (rec!(arg)?, rec!(lo)?, rec!(hi)?);
+                bool_info(
+                    a.nullable || l.nullable || h.nullable,
+                    a.can_absent || l.can_absent || h.can_absent,
+                )
+            }
+            ExprNode::InList(arg, s, len) => {
+                let a = rec!(arg)?;
+                let (mut n, mut ab) = (a.nullable, a.can_absent);
+                for &item in self.args(s, len) {
+                    let it = rec!(item)?;
+                    n |= it.nullable;
+                    ab |= it.can_absent;
+                }
+                bool_info(n, ab)
+            }
+            ExprNode::Unary(op, arg) => {
+                let a = rec!(arg)?;
+                match op {
+                    UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsPresent => {
+                        Ok(ExprTypeInfo::new(T::Bool, false, false))
+                    }
+                    UnaryOp::Not => Ok(ExprTypeInfo::new(
+                        T::Bool,
+                        dialect == EvalDialect::Sql3vl && a.nullable,
+                        false,
+                    )),
+                    UnaryOp::Neg => {
+                        let ty = match a.ty.unwrap_dict() {
+                            T::UInt64 => T::Decimal {
+                                precision: 38,
+                                scale: 0,
+                            },
+                            other => other.clone(),
+                        };
+                        Ok(ExprTypeInfo::new(ty, a.nullable, a.can_absent))
+                    }
+                }
+            }
+            ExprNode::TryCatch(body, fallback) => {
+                let ft = rec!(fallback)?;
+                match rec!(body) {
+                    Ok(bt) => {
+                        let ty = if bt.ty == ft.ty {
+                            bt.ty
+                        } else if matches!(bt.ty, T::Null) {
+                            ft.ty
+                        } else {
+                            T::Variant
+                        };
+                        Ok(ExprTypeInfo::new(
+                            ty,
+                            bt.nullable || ft.nullable,
+                            bt.can_absent || ft.can_absent,
+                        ))
+                    }
+                    Err(ExprTypeError::TypeMismatch(_)) => Ok(ft),
+                    Err(e) => Err(e),
+                }
+            }
+            ExprNode::Call(bi, s, n) => {
+                let args = self.args(s, n);
+                let (mut tys, mut any_n, mut any_a, mut all_na) =
+                    (Vec::with_capacity(args.len()), false, false, true);
+                for &a in args {
+                    let info = rec!(a)?;
+                    (any_n, any_a, all_na) = (
+                        any_n | info.nullable,
+                        any_a | info.can_absent,
+                        all_na & (info.nullable || info.can_absent),
+                    );
+                    tys.push(info.ty);
+                }
+                let ty = on_call(bi, &tys, args)?;
+                let (nl, ab) = match bi {
+                    BuiltinId::Coalesce | BuiltinId::IfNull => (
+                        args.is_empty() || (all_na && any_n),
+                        !args.is_empty() && all_na && any_a,
+                    ),
+                    BuiltinId::Pi | BuiltinId::TypeOf => (false, false),
+                    _ => (true, may_abs && any_a),
+                };
+                Ok(ExprTypeInfo::new(ty, nl, ab))
+            }
+            ExprNode::Case(s, pairs, el) => {
+                let mut tys = Vec::with_capacity(pairs as usize + 1);
+                let (mut nl, mut ab) = (el.is_none(), false);
+                for eid in self
+                    .args(s, pairs * 2)
+                    .chunks_exact(2)
+                    .map(|c| c[1])
+                    .chain(el)
+                {
+                    let vi = rec!(eid)?;
+                    (nl, ab) = (nl | vi.nullable, ab | vi.can_absent);
+                    tys.push(vi.ty);
+                }
+                Ok(ExprTypeInfo::new(on_case(&tys), nl, ab))
+            }
+            ExprNode::IsDistinctFrom(..) => Ok(ExprTypeInfo::new(T::Bool, false, false)),
+            ExprNode::Interval(_) => Ok(ExprTypeInfo::new(T::Null, false, false)),
+            ExprNode::Param(_) => Ok(ExprTypeInfo::new(T::Null, true, false)),
+            ExprNode::OuterCol(..) | ExprNode::Subquery(_) => {
+                Ok(ExprTypeInfo::new(T::Variant, true, may_abs))
+            }
+            ExprNode::PathGet(base, s, n) => {
+                let mut cur = rec!(base)?.ty.unwrap_dict().clone();
+                for &sym in self.path(s, n) {
+                    let name = self
+                        .sym(sym)
+                        .ok_or(ExprTypeError::InvalidPlan("SymId out of bounds"))?;
+                    cur = match cur {
+                        T::Struct(fs) => fs
+                            .iter()
+                            .find(|(k, _)| k.as_ref() == name)
+                            .map_or(T::Null, |(_, t)| t.clone()),
+                        T::Variant | T::Null => return Ok(ExprTypeInfo::new(cur, true, may_abs)),
+                        _ => {
+                            return Err(ExprTypeError::TypeMismatch(
+                                "PathGet requires Struct or Variant",
+                            ));
+                        }
+                    };
+                }
+                Ok(ExprTypeInfo::new(cur, true, may_abs))
+            }
+            ExprNode::Binary(op, lhs, rhs) => {
+                let (li, ri) = (rec!(lhs)?, rec!(rhs)?);
+                let (nl, ab) = (li.nullable || ri.nullable, li.can_absent || ri.can_absent);
+                if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::RegexMatch) {
+                    return Ok(ExprTypeInfo::new(
+                        T::Bool,
+                        dialect == EvalDialect::Sql3vl && nl,
+                        is_sq && ab,
+                    ));
+                }
+                if op.to_cmp_op().is_some() {
+                    return bool_info(nl, ab);
+                }
+                let (lt, rt) = (li.ty.unwrap_dict(), ri.ty.unwrap_dict());
+                let ty = if matches!(lt, T::Null) || matches!(rt, T::Null) {
+                    T::Null
+                } else if matches!(lt, T::Variant) || matches!(rt, T::Variant) {
+                    T::Variant
+                } else if matches!(op, BinaryOp::Add) && matches!((lt, rt), (T::Utf8, T::Utf8)) {
+                    T::Utf8
+                } else if let Some((precision, scale)) = on_decimal_binop(op, lt, rt) {
+                    T::Decimal { precision, scale }
+                } else {
+                    let rank = |t: &T| match t {
+                        T::Int32
+                        | T::Decimal {
+                            precision: 0..=9, ..
+                        } => Some(0u8),
+                        T::Int64
+                        | T::Decimal {
+                            precision: 10..=18, ..
+                        } => Some(1),
+                        T::UInt64 => Some(2),
+                        T::Decimal { .. } => Some(3),
+                        T::Float64 => Some(4),
+                        _ => None,
+                    };
+                    let (Some(lr), Some(rr)) = (rank(lt), rank(rt)) else {
+                        return Err(ExprTypeError::TypeMismatch(
+                            "arithmetic expression requires numeric operands",
+                        ));
+                    };
+                    match lr.max(rr) {
+                        4 => T::Float64,
+                        2 if lr == 2 && rr == 2 => T::UInt64,
+                        2 | 3 => T::Decimal {
+                            precision: 38,
+                            scale: 0,
+                        },
+                        1 => T::Int64,
+                        _ => T::Int32,
+                    }
+                };
+                Ok(ExprTypeInfo::new(ty, nl, ab))
+            }
+        }
+    }
+
+    /// Best-effort static type inference falling back to [`LogicalType::Variant`] for unresolved
+    /// or polymorphic expressions.
+    #[must_use]
+    pub fn infer_expr_type(
+        &self,
+        expr: ExprId,
+        input_schema: &[LogicalType],
+        dialect: EvalDialect,
+    ) -> ExprTypeInfo {
+        self.infer_expr_type_with(
+            expr,
+            input_schema,
+            dialect,
+            &mut |bi, arg_tys, arg_ids| Ok(bi.infer_return_type(arg_tys, self, arg_ids)),
+            &mut |tys| {
+                tys.iter()
+                    .fold(LogicalType::Null, |acc, t| unify_logical_types(&acc, t))
+            },
+            &mut |_, _, _| None,
+        )
+        .unwrap_or_else(|_| {
+            ExprTypeInfo::new(LogicalType::Variant, true, dialect != EvalDialect::Sql3vl)
+        })
+    }
+
     /// Lowers a boxed [`Expr`] tree into flat [`ExprNode`] entries in this arena.
     pub fn lower_expr(&mut self, expr: &Expr) -> ExprId {
         match expr {
@@ -1319,6 +1735,32 @@ fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredica
         })
     };
     match arena.node(id)? {
+        ExprNode::Binary(BinaryOp::Or, lhs, rhs) => {
+            let mut branches = Vec::new();
+            let mut col = None;
+            let mut stack = alloc::vec![rhs, lhs];
+            while let Some(cur) = stack.pop() {
+                if let Some(ExprNode::Binary(BinaryOp::Or, l, r)) = arena.node(cur) {
+                    stack.push(r);
+                    stack.push(l);
+                    continue;
+                }
+                let p = try_lower_arena_conjunct(arena, cur)?;
+                if matches!(p.op, PredicateOp::IsNull | PredicateOp::Or(_)) {
+                    return None;
+                }
+                match col {
+                    None => col = Some(p.col),
+                    Some(c) if c != p.col => return None,
+                    _ => {}
+                }
+                branches.push(p.op);
+            }
+            Some(ScanPredicate {
+                col: col?,
+                op: PredicateOp::Or(branches),
+            })
+        }
         ExprNode::Binary(op, lhs, rhs) => match (arena.node(lhs)?, arena.node(rhs)?) {
             (ExprNode::Col(col), ExprNode::Lit(li)) => pred(
                 col,
@@ -1330,6 +1772,27 @@ fn try_lower_arena_conjunct(arena: &ExprArena, id: ExprId) -> Option<ScanPredica
             ),
             _ => None,
         },
+        ExprNode::Call(bi @ (BuiltinId::StartsWith | BuiltinId::Like), s, 2) => {
+            let args = arena.args(s, 2);
+            let (ExprNode::Col(col), ExprNode::Lit(li)) =
+                (arena.node(args[0])?, arena.node(args[1])?)
+            else {
+                return None;
+            };
+            let ScalarValue::Utf8(pat) = arena.lit(li)? else {
+                return None;
+            };
+            let pfx = if bi == BuiltinId::StartsWith {
+                pat.as_str()
+            } else {
+                let p = pat.strip_suffix('%')?;
+                if p.contains(['%', '_']) {
+                    return None;
+                }
+                p
+            };
+            pred(col, PredicateOp::Prefix(String::from(pfx)))
+        }
         ExprNode::Between(arg, lo, hi, lo_inclusive, hi_inclusive) => {
             let (ExprNode::Col(col), ExprNode::Lit(li), ExprNode::Lit(hi_i)) =
                 (arena.node(arg)?, arena.node(lo)?, arena.node(hi)?)
@@ -1420,9 +1883,8 @@ fn predicate_scalar_compatible(logical_type: &LogicalType, scalar: &ScalarValue)
                     | ScalarValue::UInt64(_)
             )
         }
-        LogicalType::Utf8 | LogicalType::Binary => {
-            matches!(scalar, ScalarValue::Utf8(_) | ScalarValue::Binary(_))
-        }
+        LogicalType::Utf8 => matches!(scalar, ScalarValue::Utf8(_)),
+        LogicalType::Binary => matches!(scalar, ScalarValue::Binary(_)),
         LogicalType::Null => true,
         LogicalType::Dict { .. }
         | LogicalType::Variant
@@ -1454,6 +1916,40 @@ fn predicate_safe_for_dialect(op: &PredicateOp, dialect: EvalDialect) -> bool {
             EvalDialect::Sq => false,
             EvalDialect::Jq2vl => vals.iter().all(|v| !v.is_null_or_absent()),
         },
+        PredicateOp::Prefix(_) => matches!(dialect, EvalDialect::Sql3vl | EvalDialect::Jq2vl),
+        PredicateOp::Or(ops) => {
+            !ops.is_empty()
+                && ops
+                    .iter()
+                    .all(|sub| predicate_safe_for_dialect(sub, dialect))
+        }
+    }
+}
+
+fn predicate_op_compatible(col_ty: &LogicalType, op: &PredicateOp, inside_or: bool) -> bool {
+    match op {
+        PredicateOp::IsNull => !inside_or,
+        PredicateOp::IsNotNull => true,
+        PredicateOp::Cmp(cmp, val) => {
+            if inside_or
+                && col_ty.unwrap_dict() == &LogicalType::Float64
+                && matches!(cmp, CmpOp::Ne | CmpOp::Gt | CmpOp::Ge)
+            {
+                return false;
+            }
+            predicate_scalar_compatible(col_ty, val)
+        }
+        PredicateOp::Between { lo, hi, .. } => {
+            predicate_scalar_compatible(col_ty, lo) && predicate_scalar_compatible(col_ty, hi)
+        }
+        PredicateOp::InList(vals) => vals.iter().all(|v| predicate_scalar_compatible(col_ty, v)),
+        PredicateOp::Prefix(_) => matches!(col_ty.unwrap_dict(), LogicalType::Utf8),
+        PredicateOp::Or(ops) => {
+            !ops.is_empty()
+                && ops
+                    .iter()
+                    .all(|sub| predicate_op_compatible(col_ty, sub, true))
+        }
     }
 }
 
@@ -1466,15 +1962,7 @@ fn validate_pred_for_col<'a>(
         return None;
     }
     let col_ty = col_type(pred.col)?;
-    let compat = match &pred.op {
-        PredicateOp::IsNull | PredicateOp::IsNotNull => true,
-        PredicateOp::Cmp(_, val) => predicate_scalar_compatible(col_ty, val),
-        PredicateOp::Between { lo, hi, .. } => {
-            predicate_scalar_compatible(col_ty, lo) && predicate_scalar_compatible(col_ty, hi)
-        }
-        PredicateOp::InList(vals) => vals.iter().all(|v| predicate_scalar_compatible(col_ty, v)),
-    };
-    compat.then_some(pred)
+    predicate_op_compatible(col_ty, &pred.op, false).then_some(pred)
 }
 
 /// Lowers a single non-`And` arena conjunct into a [`ScanPredicate`] validated against a
@@ -1632,14 +2120,33 @@ mod tests {
 
     #[test]
     fn non_pushable_expressions_stay_residual() {
-        let or_expr = Expr::binary(
+        // Cross-column OR stays residual; same-column OR lowers into `PredicateOp::Or`.
+        let cross_or = Expr::binary(
+            BinaryOp::Or,
+            Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(1))),
+            Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(2))),
+        );
+        let (preds, residual) = extract_scan_predicates(&cross_or);
+        assert!(preds.is_empty());
+        assert_eq!(residual, Some(cross_or));
+
+        let same_or = Expr::binary(
             BinaryOp::Or,
             Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(1))),
             Expr::binary(BinaryOp::Eq, Expr::col(0), Expr::lit(ScalarValue::Int64(2))),
         );
-        let (preds, residual) = extract_scan_predicates(&or_expr);
-        assert!(preds.is_empty());
-        assert_eq!(residual, Some(or_expr));
+        let (or_preds, or_res) = extract_scan_predicates(&same_or);
+        assert!(or_res.is_none());
+        assert_eq!(
+            or_preds,
+            vec![ScanPredicate {
+                col: 0,
+                op: PredicateOp::Or(vec![
+                    PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(1)),
+                    PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2)),
+                ]),
+            }]
+        );
 
         let dyn_in = Expr::in_list(
             Expr::col(0),
@@ -1710,5 +2217,45 @@ mod tests {
         let (nn_preds, nn_res) = extract_scan_predicates_for(&not_null, &schema, EvalDialect::Sq);
         assert_eq!(nn_preds.len(), 1);
         assert!(nn_res.is_none());
+    }
+
+    #[test]
+    fn prefix_and_or_scan_predicate_extraction_and_type_inference() {
+        let mut a = ExprArena::new();
+        let c0 = a.col(ColId(0));
+        let p_like = a.lit_expr(ScalarValue::Utf8(String::from("abc%")));
+        let p_wild = a.lit_expr(ScalarValue::Utf8(String::from("a_c%")));
+        let p_sw = a.lit_expr(ScalarValue::Utf8(String::from("xyz")));
+        let like_ok = a.call(BuiltinId::Like, &[c0, p_like]);
+        let like_bad = a.call(BuiltinId::Like, &[c0, p_wild]);
+        let sw_ok = a.call(BuiltinId::StartsWith, &[c0, p_sw]);
+        let both = a.binary(BinaryOp::And, like_ok, sw_ok);
+        let schema = [LogicalType::Utf8];
+        let (preds, res) =
+            a.extract_scan_predicates_arena(both, Some(&schema), EvalDialect::Sql3vl);
+        assert!(res.is_none());
+        assert_eq!(
+            preds,
+            vec![
+                ScanPredicate {
+                    col: 0,
+                    op: PredicateOp::Prefix(String::from("abc")),
+                },
+                ScanPredicate {
+                    col: 0,
+                    op: PredicateOp::Prefix(String::from("xyz")),
+                },
+            ]
+        );
+        let (bad_preds, bad_res) =
+            a.extract_scan_predicates_arena(like_bad, Some(&schema), EvalDialect::Sql3vl);
+        assert!(bad_preds.is_empty());
+        assert_eq!(bad_res, Some(like_bad));
+
+        let is_null = a.unary(UnaryOp::IsNull, c0);
+        let t_null = a.infer_expr_type(is_null, &schema, EvalDialect::Sql3vl);
+        assert_eq!(t_null, ExprTypeInfo::new(LogicalType::Bool, false, false));
+        let t_sw = a.infer_expr_type(sw_ok, &schema, EvalDialect::Sql3vl);
+        assert_eq!(t_sw.ty, LogicalType::Bool);
     }
 }

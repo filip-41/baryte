@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "__columnar")]
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -12,8 +12,8 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::{FormatId, RecordFraming};
 use crate::model::write::{
-    ColorPalette, FormatWriter, JsonSink, WriteError, WriteOptions, WriteReport, present_facts,
-    write_tape_json,
+    ColorPalette, FormatWriter, JsonSink, WriteError, WriteOptions, WriteReport,
+    present_facts_fast, write_tape_json,
 };
 use crate::model::{NodeKind, TreeTape, node_flags};
 
@@ -89,6 +89,13 @@ fn write_raw_bytes(
     sink.push_bytes(raw)
 }
 
+#[derive(Debug, Clone, Default)]
+struct JsonWriterScratch {
+    buf: Vec<u8>,
+    tmp: String,
+    scratch: Vec<u8>,
+}
+
 /// Streaming JSON / NDJSON / RFC 7464 document writer implementing [`FormatWriter`].
 #[derive(Debug, Clone)]
 pub struct JsonWriter {
@@ -96,6 +103,7 @@ pub struct JsonWriter {
     opts: WriteOptions,
     palette: Option<ColorPalette>,
     bytes_written: u64,
+    scratch: Option<Box<JsonWriterScratch>>,
 }
 
 impl JsonWriter {
@@ -107,6 +115,7 @@ impl JsonWriter {
             opts,
             palette,
             bytes_written: 0,
+            scratch: None,
         })
     }
 
@@ -114,13 +123,24 @@ impl JsonWriter {
         &mut self,
         out: &mut dyn ByteWrite,
         dropped_facts: FactMask,
-        body: impl FnOnce(&WriteOptions, &mut JsonSink<'_>) -> Result<(), WriteError>,
+        body: impl FnOnce(&WriteOptions, &mut JsonSink<'_>, &mut Vec<u8>) -> Result<(), WriteError>,
     ) -> Result<WriteReport, WriteError> {
-        let mut sink = JsonSink::new(out, &self.opts, self.palette.as_ref(), false);
-        write_record_framed(self.format, &self.opts, &mut sink, |s| body(&self.opts, s))?;
-        self.bytes_written += sink.written;
+        let sc = self
+            .scratch
+            .get_or_insert_with(|| Box::new(JsonWriterScratch::default()));
+        let buf = core::mem::take(&mut sc.buf);
+        let tmp = core::mem::take(&mut sc.tmp);
+        let mut sink =
+            JsonSink::with_buffers(out, &self.opts, self.palette.as_ref(), false, buf, tmp);
+        let res = write_record_framed(self.format, &self.opts, &mut sink, |s| {
+            body(&self.opts, s, &mut sc.scratch)
+        });
+        let written = sink.written;
+        (sc.buf, sc.tmp) = sink.into_buffers();
+        res?;
+        self.bytes_written += written;
         Ok(WriteReport {
-            bytes_written: sink.written,
+            bytes_written: written,
             dropped_facts,
         })
     }
@@ -138,9 +158,9 @@ impl FormatWriter for JsonWriter {
         facts: Option<&TreeFacts>,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let dropped = present_facts(tape, facts) - self.format.caps().native_facts;
-        self.emit_doc(out, dropped, |opts, sink| {
-            let mut scratch = Vec::new();
+        let dropped = present_facts_fast(tape, facts) - self.format.caps().native_facts;
+        self.emit_doc(out, dropped, |opts, sink, scratch| {
+            scratch.clear();
             if opts.raw_output
                 && tape
                     .nodes()
@@ -151,12 +171,12 @@ impl FormatWriter for JsonWriter {
                 let raw = if (node.flags() & node_flags::NEEDS_DECODE) == 0 {
                     tape.raw_bytes(node).unwrap_or(&[])
                 } else {
-                    let _ = tape.decode_string(node, &mut scratch);
+                    let _ = tape.decode_string(node, scratch);
                     scratch.as_slice()
                 };
                 write_raw_bytes(raw, opts, sink)
             } else {
-                write_tape_json(tape, sink, &mut scratch, false)
+                write_tape_json(tape, sink, scratch, false)
             }
         })
     }
@@ -167,7 +187,7 @@ impl FormatWriter for JsonWriter {
         value: &ScalarValue,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        self.emit_doc(out, FactMask::NONE, |opts, sink| {
+        self.emit_doc(out, FactMask::NONE, |opts, sink, _| {
             if opts.raw_output
                 && let ScalarValue::Utf8(s) = value
             {

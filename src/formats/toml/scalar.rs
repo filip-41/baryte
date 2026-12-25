@@ -10,6 +10,8 @@ use alloc::vec::Vec;
 
 use crate::model::cst::TokenKind as TK;
 use crate::model::cst::driver::ValueSpec;
+pub(crate) use crate::model::cst::helpers::next_utf8_char;
+use crate::model::cst::helpers::{hex_nibble, parse_hex_u32, write_escaped_u_str};
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::{CstToken, token_flags as TF};
 use crate::model::facts::FactStyle;
@@ -73,7 +75,6 @@ const_fns!(
     #[inline] #[must_use] pub const fn is_value_terminator(b: u8) -> bool = matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'#' | b',' | b']' | b'}');
     /// Returns `true` if `b` is a permitted unescaped ASCII byte inside TOML comments/strings.
     #[inline] #[must_use] pub const fn is_plain_toml_ascii(b: u8) -> bool = (b >= 0x20 && b != 0x7F) || b == b'\t';
-    #[inline] const fn hex_val(b: u8) -> Option<u8> = match b { b'0'..=b'9' => Some(b - b'0'), b'a'..=b'f' => Some(b - b'a' + 10), b'A'..=b'F' => Some(b - b'A' + 10), _ => None };
     #[inline] const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 = { let y = if month <= 2 { year - 1 } else { year }; let era = if y >= 0 { y } else { y - 399 } / 400; let (yoe, m) = ((y - era * 400) as u64, month as u64); let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1; era * 146_097 + ((yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64) - 719_468 };
     #[inline] const fn days_in_month(y: u32, m: u32) -> u32 = { let leap = (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400); match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => 28 + leap as u32, _ => 0 } };
 );
@@ -81,8 +82,6 @@ const_fns!(
 fns!(
     /// Returns `true` if `s` is a valid non-empty TOML bare key.
     #[inline] #[must_use] pub fn is_valid_bare_key(s: &str) -> bool = !s.is_empty() && s.bytes().all(is_bare_key_byte);
-    /// Decodes one UTF-8 scalar value at `src[i..]` in O(1) time (inspecting at most 4 bytes).
-    #[inline] pub(crate) fn next_utf8_char(src: &[u8], i: usize) -> Option<char> = match core::str::from_utf8(&src[i..(i + 4).min(src.len())]) { Ok(s) => s.chars().next(), Err(e) if e.valid_up_to() > 0 => core::str::from_utf8(&src[i..i + e.valid_up_to()]).ok()?.chars().next(), Err(_) => None };
     /// Validates a TOML comment body (excluding `#`), forbidding bare `\r` and ASCII controls != `\t`.
     pub(crate) fn validate_comment_bytes(b: &[u8]) -> Result<(), EE> = if core::str::from_utf8(b).is_err() || b.iter().any(|&x| x < 0x80 && !is_plain_toml_ascii(x)) { Err(EE::SyntaxError) } else { Ok(()) };
     /// Decodes a TOML key token (bare key, single-quoted key, or double-quoted key).
@@ -91,9 +90,8 @@ fns!(
     pub fn parse_toml_datetime(raw: &[u8], spec: TomlSpec) -> Result<TomlDateTime, EE> = { let (end, dt) = scan_toml_datetime(raw, 0, spec)?; (end == raw.len()).then_some(dt).ok_or(EE::SyntaxError) };
     #[inline] pub(crate) fn looks_like_datetime(src: &[u8], s: usize) -> bool = { let r = &src[s..]; (r.len() >= 5 && r[2] == b':' && r[0..2].iter().all(u8::is_ascii_digit) && r[3..5].iter().all(u8::is_ascii_digit)) || (r.len() >= 10 && r[4] == b'-' && r[7] == b'-' && r[0..4].iter().all(u8::is_ascii_digit)) };
     #[inline] pub(crate) fn can_single_quote(s: &str, ascii: bool) -> bool = s.bytes().all(|b| if b >= 0x80 { !ascii } else { b != b'\'' && is_plain_toml_ascii(b) });
-    fn parse_hex_scalar(src: &[u8], s: usize, n: usize) -> Result<char, EE> = { let mut v = 0u32; for &b in src.get(s..s + n).ok_or(EE::SyntaxError)? { v = (v << 4) | u32::from(hex_val(b).ok_or(EE::SyntaxError)?); } char::from_u32(v).ok_or(EE::SyntaxError) };
+    fn parse_hex_scalar(src: &[u8], s: usize, n: usize) -> Result<char, EE> = char::from_u32(parse_hex_u32(src.get(s..).ok_or(EE::SyntaxError)?, n).ok_or(EE::SyntaxError)?).ok_or(EE::SyntaxError);
     fn parse_u32(s: &[u8]) -> Option<u32> = { let mut v = 0u32; for &b in s { if !b.is_ascii_digit() { return None; } v = v * 10 + u32::from(b - b'0'); } Some(v) };
-    fn write_u_esc(cp: u32, out: &mut Vec<u8>) = { const H: &[u8; 16] = b"0123456789ABCDEF"; let (p, n) = if cp <= 0xFFFF { (b'u', 4) } else { (b'U', 8) }; out.extend_from_slice(&[b'\\', p]); for sh in (0..n).rev() { out.push(H[((cp >> (sh * 4)) & 0xF) as usize]); } };
     /// Formats a TOML `f64` value (always includes `.0` or exponent, or `inf`/`-inf`/`nan`).
     pub(crate) fn write_toml_f64(f: f64, out: &mut Vec<u8>) = if f.is_nan() { out.extend_from_slice(b"nan"); } else if f.is_infinite() { out.extend_from_slice(if f.is_sign_negative() { b"-inf" } else { b"inf" }); } else { let s = out.len(); write_f64_display_bytes(f, out); if !out[s..].iter().any(|&b| matches!(b, b'.' | b'e' | b'E')) { out.extend_from_slice(b".0"); } };
     /// Formats a TOML key segment, emitting bare when valid or inheriting quoting style.
@@ -374,7 +372,7 @@ fn parse_radix(digits: &[u8], base: u64) -> Result<u64, EE> {
             continue;
         }
         prev = false;
-        let d = u64::from(hex_val(b).ok_or(EE::SyntaxError)?);
+        let d = u64::from(hex_nibble(b));
         if d >= base {
             return Err(EE::SyntaxError);
         }
@@ -553,33 +551,7 @@ fn parse_time(rem: &[u8], spec: TomlSpec) -> Result<(usize, u32, u32, u32, u32, 
 /// Formats a TOML basic double-quoted string into `out`.
 pub(crate) fn write_toml_basic_string(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
     out.push(b'"');
-    let mut i = 0;
-    while i < s.len() {
-        match s[i] {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            0x0C => out.extend_from_slice(b"\\f"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b @ (0x00..=0x1F | 0x7F) => write_u_esc(u32::from(b), out),
-            b @ 0x20..=0x7E => out.push(b),
-            b => {
-                if let Some(ch) = next_utf8_char(s, i) {
-                    if ascii {
-                        write_u_esc(ch as u32, out);
-                    } else {
-                        out.extend_from_slice(&s[i..i + ch.len_utf8()]);
-                    }
-                    i += ch.len_utf8();
-                    continue;
-                }
-                write_u_esc(u32::from(b), out);
-            }
-        }
-        i += 1;
-    }
+    write_escaped_u_str(s, ascii, true, false, out);
     out.push(b'"');
 }
 

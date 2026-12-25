@@ -13,9 +13,7 @@ use crate::model::columnar::{LogicalType, ScalarValue, TimeUnit};
 
 use super::super::SqlError;
 use super::super::ast::*;
-use super::types::{
-    infer_sql_builtin_type, is_string_vs_number, scalar_type, unify_types, unwrap_dict,
-};
+use super::types::{is_string_vs_number, scalar_type, unify_types, unwrap_dict};
 use super::{AliasedExpr, Binder, BoundCol, Scope, sem};
 
 impl<'a> Binder<'a> {
@@ -307,7 +305,7 @@ impl<'a> Binder<'a> {
                     bound.push(id);
                     tys.push(ty);
                 }
-                let out_ty = infer_sql_builtin_type(bi, &tys, args);
+                let out_ty = bi.infer_return_type(&tys, plan.exprs(), &bound);
                 if matches!(bi, BuiltinId::Coalesce | BuiltinId::IfNull)
                     && !matches!(out_ty, LogicalType::Variant | LogicalType::Null)
                 {

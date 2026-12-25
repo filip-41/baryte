@@ -2,12 +2,11 @@
 
 use alloc::vec::Vec;
 
-use crate::ir::{BinaryOp, EvalDialect, Expr, ExprArena, ExprId, ExprNode, UnaryOp};
+use crate::ir::{EvalDialect, Expr, ExprArena, ExprId, ExprNode, ExprTypeError, ExprTypeInfo};
 use crate::model::columnar::{ColumnVector, LogicalType, OutlierRows, ValidityBitmap, VectorBatch};
 
-use super::eval_ops::scalar_logical_type;
+use super::EngineError;
 use super::filter::{decimal_binop_type, eval_expr_arena, eval_expr_arena_capturing};
-use super::{EngineError, unwrap_dict_type};
 
 /// Computes the output schema produced by applying `exprs` to an `input_schema`.
 pub fn project_schema(
@@ -27,163 +26,45 @@ pub fn project_schema_arena(
 ) -> Result<Vec<LogicalType>, EngineError> {
     exprs
         .iter()
-        .map(|&e| infer_arena_expr_type(input_schema, arena, e))
+        .map(|&e| {
+            infer_expr_type_info(input_schema, arena, e, EvalDialect::Sql3vl).map(|info| info.ty)
+        })
         .collect()
 }
 
-fn infer_arena_expr_type(
+pub(crate) fn infer_expr_type_info(
     input_schema: &[LogicalType],
     arena: &ExprArena,
     expr: ExprId,
-) -> Result<LogicalType, EngineError> {
-    let node = arena
-        .node(expr)
-        .ok_or(EngineError::InvalidPlan("ExprId out of bounds"))?;
-    match node {
-        ExprNode::Col(col_id) => {
-            let idx = col_id.0 as usize;
-            input_schema
-                .get(idx)
-                .cloned()
-                .ok_or(EngineError::ColumnOutOfBounds {
-                    index: idx,
-                    num_columns: input_schema.len(),
-                })
-        }
-        ExprNode::Lit(lit_idx) => {
-            let v = arena
-                .lit(lit_idx)
-                .ok_or(EngineError::InvalidPlan("literal index out of bounds"))?;
-            Ok(scalar_logical_type(v))
-        }
-        ExprNode::Cast(_, ty_idx) => arena
-            .logical_type(ty_idx)
-            .cloned()
-            .ok_or(EngineError::InvalidPlan("type index out of bounds")),
-        ExprNode::Between(..) | ExprNode::InList(..) => Ok(LogicalType::Bool),
-        ExprNode::Unary(op, arg) => match op {
-            UnaryOp::IsNull | UnaryOp::IsNotNull | UnaryOp::IsPresent | UnaryOp::Not => {
-                Ok(LogicalType::Bool)
-            }
-            UnaryOp::Neg => {
-                match unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, arg)?) {
-                    LogicalType::UInt64 => Ok(LogicalType::Decimal {
-                        precision: 38,
-                        scale: 0,
-                    }),
-                    ty => Ok(ty),
-                }
-            }
-        },
-        ExprNode::TryCatch(body, fallback) => {
-            let ft = infer_arena_expr_type(input_schema, arena, fallback)?;
-            match infer_arena_expr_type(input_schema, arena, body) {
-                Ok(bt) if bt == ft => Ok(bt),
-                Ok(LogicalType::Null) | Err(EngineError::TypeMismatch(_)) => Ok(ft),
-                Ok(_) => Ok(LogicalType::Variant),
-                Err(e) => Err(e),
-            }
-        }
-        ExprNode::Call(builtin, start, n) => {
-            let args = arena.args(start, n);
-            let mut arg_types = Vec::with_capacity(args.len());
-            for &a in args {
-                arg_types.push(infer_arena_expr_type(input_schema, arena, a)?);
-            }
-            super::stdlib::infer_builtin_type(builtin, &arg_types, arena, args)
-        }
-        ExprNode::Case(start, pair_count, else_expr) => {
-            let pairs = arena.args(start, pair_count * 2);
-            let mut val_types = Vec::with_capacity(pair_count as usize + 1);
-            for ch in pairs.chunks_exact(2) {
-                val_types.push(infer_arena_expr_type(input_schema, arena, ch[1])?);
-            }
-            if let Some(eid) = else_expr {
-                val_types.push(infer_arena_expr_type(input_schema, arena, eid)?);
-            }
-            Ok(super::stdlib::common_type(&val_types))
-        }
-        ExprNode::IsDistinctFrom(..) => Ok(LogicalType::Bool),
-        ExprNode::Interval(_) | ExprNode::Param(_) => Ok(LogicalType::Null),
-        ExprNode::OuterCol(..) | ExprNode::Subquery(_) => Ok(LogicalType::Variant),
-        ExprNode::PathGet(base, start, n) => {
-            let mut cur = unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, base)?);
-            for &sym in arena.path(start, n) {
-                let name = arena
-                    .sym(sym)
-                    .ok_or(EngineError::InvalidPlan("SymId out of bounds"))?;
-                cur = match cur {
-                    LogicalType::Struct(fields) => fields
-                        .iter()
-                        .find(|(k, _)| k.as_ref() == name)
-                        .map_or(LogicalType::Null, |(_, ty)| ty.clone()),
-                    LogicalType::Variant => return Ok(LogicalType::Variant),
-                    LogicalType::Null => return Ok(LogicalType::Null),
-                    _ => {
-                        return Err(EngineError::TypeMismatch(
-                            "PathGet requires Struct or Variant",
-                        ));
+    dialect: EvalDialect,
+) -> Result<ExprTypeInfo, EngineError> {
+    arena
+        .infer_expr_type_with(
+            expr,
+            input_schema,
+            dialect,
+            &mut |builtin, arg_types, args| {
+                super::stdlib::infer_builtin_type(builtin, arg_types, arena, args).map_err(|e| {
+                    match e {
+                        EngineError::ColumnOutOfBounds { index, num_columns } => {
+                            ExprTypeError::ColumnOutOfBounds(index, num_columns)
+                        }
+                        EngineError::TypeMismatch(m) => ExprTypeError::TypeMismatch(m),
+                        EngineError::InvalidPlan(m) => ExprTypeError::InvalidPlan(m),
+                        _ => ExprTypeError::InvalidPlan("builtin type inference failed"),
                     }
-                };
+                })
+            },
+            &mut super::stdlib::common_type,
+            &mut |op, lt, rt| decimal_binop_type(op, lt, rt).map(|(p, s, _, _)| (p, s)),
+        )
+        .map_err(|e| match e {
+            ExprTypeError::ColumnOutOfBounds(index, num_columns) => {
+                EngineError::ColumnOutOfBounds { index, num_columns }
             }
-            Ok(cur)
-        }
-        ExprNode::Binary(op, lhs, rhs) => {
-            if op.to_cmp_op().is_some() || matches!(op, BinaryOp::And | BinaryOp::Or) {
-                return Ok(LogicalType::Bool);
-            }
-            let lt = unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, lhs)?);
-            let rt = unwrap_dict_type(&infer_arena_expr_type(input_schema, arena, rhs)?);
-            if matches!(lt, LogicalType::Null) || matches!(rt, LogicalType::Null) {
-                return Ok(LogicalType::Null);
-            }
-            if matches!(lt, LogicalType::Variant) || matches!(rt, LogicalType::Variant) {
-                return Ok(LogicalType::Variant);
-            }
-            if matches!(op, BinaryOp::Add)
-                && matches!(lt, LogicalType::Utf8)
-                && matches!(rt, LogicalType::Utf8)
-            {
-                return Ok(LogicalType::Utf8);
-            }
-            if let Some((precision, scale, _, _)) = decimal_binop_type(op, &lt, &rt) {
-                return Ok(LogicalType::Decimal { precision, scale });
-            }
-            let rank = |t: &LogicalType| match t {
-                LogicalType::Int32
-                | LogicalType::Decimal {
-                    precision: 0..=9, ..
-                } => Some(0u8),
-                LogicalType::Int64
-                | LogicalType::Decimal {
-                    precision: 10..=18, ..
-                } => Some(1),
-                LogicalType::UInt64 => Some(2),
-                LogicalType::Decimal { .. } => Some(3),
-                LogicalType::Float64 => Some(4),
-                _ => None,
-            };
-            let (Some(lr), Some(rr)) = (rank(&lt), rank(&rt)) else {
-                return Err(EngineError::TypeMismatch(
-                    "arithmetic expression requires numeric operands",
-                ));
-            };
-            Ok(match lr.max(rr) {
-                4 => LogicalType::Float64,
-                3 => LogicalType::Decimal {
-                    precision: 38,
-                    scale: 0,
-                },
-                2 if lr == 2 && rr == 2 => LogicalType::UInt64,
-                2 => LogicalType::Decimal {
-                    precision: 38,
-                    scale: 0,
-                },
-                1 => LogicalType::Int64,
-                _ => LogicalType::Int32,
-            })
-        }
-    }
+            ExprTypeError::TypeMismatch(m) => EngineError::TypeMismatch(m),
+            ExprTypeError::InvalidPlan(m) => EngineError::InvalidPlan(m),
+        })
 }
 
 pub(crate) fn compact_outliers_by_sel<'src>(
@@ -389,6 +270,7 @@ fn eval_project_expr<'src>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::{BinaryOp, UnaryOp};
     use crate::model::columnar::{ColumnData, ScalarValue};
     use alloc::vec;
 

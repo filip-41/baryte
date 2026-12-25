@@ -12,8 +12,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ir::{
-    BinaryOp, ColId, EvalDialect, ExprArena, ExprId, ExprNode, JqBinOp, JqProgram, PlanArena,
-    PlanId, PlanOp, ScanSourceId, UnaryOp,
+    BinaryOp, ColId, EvalDialect, ExprArena, ExprId, JqBinOp, JqProgram, PlanArena, PlanId, PlanOp,
+    ScanSourceId, UnaryOp,
 };
 use crate::model::columnar::{LogicalType, ScalarValue};
 
@@ -155,6 +155,7 @@ impl ColumnarPrefix {
                 source: ScanSourceId::Input(0),
                 projection: scan_projection,
                 pushed_predicates: Vec::new(),
+                limit: None,
             },
             scan_types.clone(),
             scan_names.clone(),
@@ -217,7 +218,11 @@ impl ColumnarPrefix {
                                     ColId(col_remap.get(c as usize).copied().unwrap_or(c as usize)
                                         as u32)
                                 });
-                        out_types.push(infer_arena_expr_type(plan.exprs(), id, &cur_types));
+                        out_types.push(
+                            plan.exprs()
+                                .infer_expr_type(id, &cur_types, EvalDialect::Jq2vl)
+                                .ty,
+                        );
                         ids.push(id);
                     }
                     cur = plan.add_named_node(
@@ -634,41 +639,4 @@ fn has_unsupported_onig_feature(pat: &str) -> bool {
         i += 1;
     }
     false
-}
-
-fn infer_arena_expr_type(arena: &ExprArena, id: ExprId, schema: &[LogicalType]) -> LogicalType {
-    match arena.node(id) {
-        Some(ExprNode::Col(ColId(c))) => schema
-            .get(c as usize)
-            .cloned()
-            .unwrap_or(LogicalType::Variant),
-        Some(ExprNode::Lit(li)) => match arena.lit(li) {
-            Some(ScalarValue::Bool(_)) => LogicalType::Bool,
-            Some(ScalarValue::Int64(_)) => LogicalType::Int64,
-            Some(ScalarValue::Float64(_)) => LogicalType::Float64,
-            Some(ScalarValue::Utf8(_)) => LogicalType::Utf8,
-            _ => LogicalType::Variant,
-        },
-        Some(ExprNode::Binary(op, lhs, rhs)) => {
-            if op.to_cmp_op().is_some()
-                || matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::RegexMatch)
-            {
-                LogicalType::Bool
-            } else {
-                let (lt, rt) = (
-                    infer_arena_expr_type(arena, lhs, schema),
-                    infer_arena_expr_type(arena, rhs, schema),
-                );
-                if lt == LogicalType::Float64 || rt == LogicalType::Float64 {
-                    LogicalType::Float64
-                } else if lt == rt {
-                    lt
-                } else {
-                    LogicalType::Variant
-                }
-            }
-        }
-        Some(ExprNode::Unary(UnaryOp::Neg, arg)) => infer_arena_expr_type(arena, arg, schema),
-        _ => LogicalType::Variant,
-    }
 }

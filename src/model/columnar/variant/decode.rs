@@ -671,6 +671,9 @@ impl<'a> VariantRef<'a> {
     /// Zero-allocation predicate evaluation supporting exact cross-type numeric comparisons.
     #[must_use]
     pub fn eval_predicate(&self, op: &PredicateOp) -> bool {
+        if let PredicateOp::Or(ops) = op {
+            return ops.iter().any(|sub| self.eval_predicate(sub));
+        }
         if self.is_null() {
             return matches!(op, PredicateOp::IsNull);
         }
@@ -690,6 +693,11 @@ impl<'a> VariantRef<'a> {
             PredicateOp::InList(list) => list
                 .iter()
                 .any(|item| self.eval_cmp_scalar(CmpOp::Eq, item)),
+            PredicateOp::Prefix(prefix) => match self {
+                Self::Str(b) | Self::Binary(b) => b.starts_with(prefix.as_bytes()),
+                _ => false,
+            },
+            PredicateOp::Or(_) => unreachable!(),
         }
     }
 

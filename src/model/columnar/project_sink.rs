@@ -6,7 +6,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-use super::hash::{hash_bytes, mix64, runtime_hash_seed};
+use super::hash::{DEFAULT_HASH_SEED, hash_bytes, mix64};
 use super::parse_num::{
     parse_date32_ymd, parse_decimal128_exact, parse_f64_fast, parse_i64_fast,
     parse_timestamp64_iso8601, scale_decimal128_exact,
@@ -242,7 +242,7 @@ fn emit_trie_node(
 }
 
 impl ProjectionPlan {
-    /// Compiles dotted paths into a DFS-preorder projection trie with a runtime-seeded edge hash.
+    /// Compiles dotted paths into a DFS-preorder projection trie with a deterministic edge hash.
     pub fn compile(
         paths: &[(&[&str], ColSpec)],
         dups: Duplicates,
@@ -252,7 +252,7 @@ impl ProjectionPlan {
             paths,
             dups,
             drift_mode,
-            runtime_hash_seed(paths.len() as u64 ^ 0x9e37_79b9_7f4a_7c15),
+            mix64(DEFAULT_HASH_SEED ^ (paths.len() as u64)),
         )
     }
 

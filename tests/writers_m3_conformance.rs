@@ -2579,3 +2579,117 @@ fn parquet_rejects_mismatched_column_payloads_and_duckdb_isnan_stats() {
         );
     }
 }
+
+#[test]
+fn parquet_chunk_builder_multi_rg_roundtrip_and_duckdb_oracle() {
+    use stury::model::write::EncodedChunk;
+
+    let col_names = [
+        "c_bool",
+        "c_i32",
+        "c_i64",
+        "c_u64",
+        "c_f32",
+        "c_f64",
+        "c_utf8",
+        "c_bin",
+        "c_date",
+        "c_ts",
+        "c_dec32",
+        "c_dec64",
+        "c_dec128",
+        "c_dict",
+        "c_var",
+        "c_allnull",
+    ];
+    let b0 = build_all_types_batch(0, 140);
+    let b1 = build_all_types_batch(140, 160);
+    let b2 = build_all_types_batch(300, 100);
+    let schema: Vec<LogicalType> = b0.columns.iter().map(|c| c.logical_type.clone()).collect();
+
+    let mut out = Vec::new();
+    let mut writer = ParquetBatchWriter::with_options(ParquetWriteOptions {
+        row_group_rows: 100,
+        page_rows: 40,
+        compression: CompressionCodec::Snappy,
+        dictionary_encoding: true,
+        write_page_index: true,
+        float32_columns: vec![4],
+        ..ParquetWriteOptions::default()
+    })
+    .unwrap();
+    // Before begin/schema init, chunk builder is unavailable.
+    assert!(writer.new_chunk_builder().is_none());
+    writer.begin(&col_names, &schema, &mut out).unwrap();
+
+    // Two independent worker-local chunk builders encode b0 and b2 out-of-order; b1 goes through write_batch.
+    let mut cb0 = writer.new_chunk_builder().expect("chunk builder");
+    let mut cb2 = writer.new_chunk_builder().expect("chunk builder");
+    let (mut chunks0, mut chunks2) = (Vec::new(), Vec::new());
+    cb0.push_batch(&b0, &mut chunks0).unwrap();
+    if let Some(tail) = cb0.finish_chunk().unwrap() {
+        chunks0.push(tail);
+    }
+    assert!(cb0.finish_chunk().unwrap().is_none());
+    cb2.push_batch(&b2, &mut chunks2).unwrap();
+    if let Some(tail) = cb2.finish_chunk().unwrap() {
+        chunks2.push(tail);
+    }
+
+    for ch in chunks0 {
+        writer.commit_chunk(ch, &mut out).unwrap();
+    }
+    writer.write_batch(&b1, &mut out).unwrap();
+    for ch in chunks2 {
+        writer.commit_chunk(ch, &mut out).unwrap();
+    }
+
+    // Wrong payload type must return BadOption.
+    let bogus = EncodedChunk {
+        rows: 1,
+        payload: Box::new(42u32),
+    };
+    assert!(matches!(
+        writer.commit_chunk(bogus, &mut out),
+        Err(WriteError::BadOption(_))
+    ));
+
+    let report = writer.finish(&mut out).unwrap();
+    assert_eq!(report.bytes_written as usize, out.len());
+
+    // Committing after finish must fail.
+    let bogus2 = EncodedChunk {
+        rows: 1,
+        payload: Box::new(0u8),
+    };
+    assert!(matches!(
+        writer.commit_chunk(bogus2, &mut out),
+        Err(WriteError::BadOption(_))
+    ));
+
+    // Read back with stury-rs ParquetSource and verify all 400 rows in exact order.
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::new(out.clone().into()));
+    let source = ParquetSource::new(Arc::clone(&reader), None, Vec::new(), None).unwrap();
+    assert_eq!(source.num_rows(), 400);
+    assert!(source.num_row_groups() >= 4);
+    let batches =
+        read_parquet_batches(reader, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
+    let rows = collect_rows(&batches);
+    assert_eq!(rows.len(), 400);
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row[2], ScalarValue::Int64(i as i64 * 100_000 - 50_000_000));
+        let want_dict = ["alpha", "beta", "gamma", "delta", "epsilon"][i % 5];
+        assert_eq!(row[13], ScalarValue::Utf8(String::from(want_dict)));
+    }
+
+    if duckdb_bin().is_some() {
+        let tmp = TempParquet::new("chunk_builder_multi_rg");
+        std::fs::write(tmp.path(), &out).unwrap();
+        let p = tmp.path().to_str().unwrap();
+        let res = run_duckdb(&format!(
+            "SELECT COUNT(*), COUNT(c_i32), SUM(c_i64), COUNT(DISTINCT c_dict) FROM read_parquet('{p}');"
+        ));
+        let expected_sum: i64 = (0..400i64).map(|i| i * 100_000 - 50_000_000).sum();
+        assert_eq!(res.trim(), format!("400,200,{expected_sum},5"));
+    }
+}

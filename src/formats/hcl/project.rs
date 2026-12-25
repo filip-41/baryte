@@ -6,26 +6,20 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeSet;
 use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::model::cst::editor::TapeProvenance;
+use crate::model::cst::helpers::{CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex};
 use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
+use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId};
 use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
-use crate::model::facts::{FactKind as FK, FactSpan, FactStyle as FS, TreeFacts};
-use crate::model::{
-    DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
-    node_flags as tape_flags,
-};
+use crate::model::facts::{FactKind as FK, FactStyle as FS, TreeFacts};
+use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
 
 use super::scalar::{HclNumber, decode_hcl_heredoc, decode_hcl_string, parse_hcl_number};
-use super::{
-    SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC, TAPE_FLAG_HCL_EXPR,
-    TAPE_FLAG_HCL_TEMPLATE, TF_TEMPLATE,
-};
+use super::{SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC, TF_TEMPLATE};
 
 enum BodySlot {
     Attr(NodeId),
@@ -37,30 +31,33 @@ enum BodySlot {
 #[derive(Default)]
 struct SlotMap {
     entries: Vec<(String, BodySlot)>,
-    index: Option<BTreeMap<String, usize>>,
+    index: Option<NameIndex>,
 }
 
 impl SlotMap {
     fn find(&self, key: &str) -> Option<usize> {
-        self.index.as_ref().map_or_else(
-            || self.entries.iter().position(|(k, _)| k == key),
-            |m| m.get(key).copied(),
-        )
+        match &self.index {
+            Some(ni) => ni
+                .find(key.as_bytes(), |i| self.entries[i as usize].0.as_bytes())
+                .map(|i| i as usize),
+            None => self.entries.iter().position(|(k, _)| k == key),
+        }
     }
     fn push(&mut self, key: String, slot: BodySlot) {
-        let idx = self.entries.len();
-        if let Some(m) = &mut self.index {
-            m.insert(key.clone(), idx);
-        }
+        let ei = self.entries.len() as u32;
         self.entries.push((key, slot));
-        if self.index.is_none() && self.entries.len() > 16 {
-            self.index = Some(
-                self.entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (k, _))| (k.clone(), i))
-                    .collect(),
-            );
+        if let Some(ni) = &mut self.index {
+            if self.entries.len() * 2 > ni.len() {
+                *ni = NameIndex::build(0, self.entries.len(), |i| {
+                    self.entries[i as usize].0.as_bytes()
+                });
+            } else {
+                ni.insert_slot(ei, self.entries[ei as usize].0.as_bytes());
+            }
+        } else if self.entries.len() > LINEAR_NAME_LIMIT {
+            self.index = Some(NameIndex::build(0, self.entries.len(), |i| {
+                self.entries[i as usize].0.as_bytes()
+            }));
         }
     }
 }
@@ -149,33 +146,15 @@ impl SlotArena {
 pub fn project_hcl_tape(
     tree: &CstTree,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EditError> {
-    let src = tree.source().as_bytes();
-    let mut sink = TapeSink::new(src);
-    let regs = sink.init_regs();
-    let arena = SlotArena {
-        maps: Vec::new(),
-        arrays: Vec::new(),
+    let mut proj = Projector {
+        p: CstTapeProjector::new(tree, tree.nodes().len()),
+        arena: SlotArena {
+            maps: Vec::new(),
+            arrays: Vec::new(),
+        },
     };
-    let mut p = Projector {
-        tree,
-        arena,
-        sink,
-        regs,
-        facts: TreeFacts::new(),
-        prov: Vec::new(),
-        idx: 0,
-    };
-    p.emit_root()?;
-    if let Some(eof) = tree.last_child_token(tree.root()) {
-        record_comments(tree, &mut p.facts, tree.leading_trivia(eof), 0);
-    }
-    p.sink.finish_regs(p.regs);
-    let tape = p
-        .sink
-        .finish(src.len() as u64)
-        .map_err(|_| EditError::InvalidResult)?;
-    p.facts.finalize();
-    Ok((tape, (!p.facts.is_empty()).then_some(p.facts), p.prov))
+    proj.emit_root()?;
+    proj.p.finish(tree.source().as_bytes().len() as u64)
 }
 
 macro_rules! fns { ($($i:item)*) => { $($i)* }; }
@@ -240,73 +219,19 @@ enum EmitFrame {
 }
 
 struct Projector<'t> {
-    tree: &'t CstTree,
+    p: CstTapeProjector<'t>,
     arena: SlotArena,
-    sink: TapeSink<'t>,
-    regs: <TapeSink<'t> as DemandSink>::Regs,
-    facts: TreeFacts,
-    prov: Vec<TapeProvenance>,
-    idx: u32,
 }
 
 impl<'t> Projector<'t> {
-    fn step(
-        &mut self,
-        res: (<TapeSink<'t> as DemandSink>::Regs, SinkAction),
-    ) -> Result<(), EditError> {
-        self.regs = res.0;
-        (res.1 != SinkAction::Abort)
-            .then_some(())
-            .ok_or(EditError::InvalidResult)
-    }
-    fn open_node(&mut self, nk: NK, cst: NodeId, st: Option<FS>) -> Result<u32, EditError> {
-        let oi = self.idx;
-        let r = self.sink.on_open(self.regs, 0, nk, NR::Value);
-        self.step(r)?;
-        if let Some(s) = st {
-            self.facts.push(oi, FK::Style(s));
-        }
-        self.prov.push(TapeProvenance::Direct(ChildId::node(cst)?));
-        self.idx += 1;
-        Ok(oi)
-    }
-    fn close_node(&mut self, nk: NK) -> Result<(), EditError> {
-        let r = self.sink.on_close(self.regs, 0, nk);
-        self.step(r)
-    }
-    fn push_str(
-        &mut self,
-        bytes: &[u8],
-        role: NR,
-        extra: u16,
-        owner: NodeId,
-    ) -> Result<(), EditError> {
-        let fl = extra
-            | if bytes.is_ascii() {
-                tape_flags::PURE_ASCII
-            } else {
-                0
-            };
-        let r = self
-            .sink
-            .on_scalar_bytes(self.regs, bytes, NK::String, role, fl);
-        self.step(r)?;
-        self.prov
-            .push(TapeProvenance::Direct(ChildId::node(owner)?));
-        self.idx += 1;
-        Ok(())
-    }
     fn emit_key(&mut self, key: &str, owner: NodeId, with_cm: bool) -> Result<(), EditError> {
-        let kidx = self.idx;
-        if with_cm && let Some(ft) = self.tree.first_token(owner) {
-            record_comments(
-                self.tree,
-                &mut self.facts,
-                self.tree.leading_trivia(ft),
-                kidx,
-            );
+        let kidx = self.p.prov.len() as u32;
+        if with_cm && let Some(ft) = self.p.tree.first_token(owner) {
+            self.p.trivia_comments(self.p.tree.leading_trivia(ft), kidx);
         }
-        self.push_str(key.as_bytes(), NR::Key, 0, owner)
+        self.p
+            .str_val(None, key.as_bytes(), NR::Key, 0, ChildId::node(owner)?)?;
+        Ok(())
     }
 
     fn open_body(
@@ -315,97 +240,101 @@ impl<'t> Projector<'t> {
         is_root: bool,
         st: &mut Vec<EmitFrame>,
     ) -> Result<(), EditError> {
-        let oi = self.open_node(NK::Object, body, (!is_root).then_some(FS::Block))?;
-        if !is_root && let Some(ft) = self.tree.first_token(body) {
-            record_comments(self.tree, &mut self.facts, self.tree.leading_trivia(ft), oi);
+        let oi = self
+            .p
+            .open_styled(0, NK::Object, body, (!is_root).then_some(FS::Block))?;
+        if !is_root && let Some(ft) = self.p.tree.first_token(body) {
+            self.p.trivia_comments(self.p.tree.leading_trivia(ft), oi);
         }
-        let mi = self.arena.collect_body(self.tree, body)?;
+        let mi = self.arena.collect_body(self.p.tree, body)?;
         st.push(EmitFrame::Map(mi, 0));
         Ok(())
     }
 
     fn emit_value(&mut self, vn: NodeId, st: &mut Vec<EmitFrame>) -> Result<(), EditError> {
-        let idx = self.idx;
-        match self.tree.kind_of(vn) {
+        let (idx, cid) = (self.p.prov.len() as u32, ChildId::node(vn)?);
+        match self.p.tree.kind_of(vn) {
             Some(SK::SCALAR) => {
-                let tid = self.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
+                let tid = self.p.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
                 let (tok, raw) = (
-                    self.tree.token(tid).ok_or(EditError::SyntaxError)?,
-                    self.tree.token_bytes(tid),
+                    self.p.tree.token(tid).ok_or(EditError::SyntaxError)?,
+                    self.p.tree.token_bytes(tid),
                 );
-                let res = match tok.token_kind() {
-                    TK::NULL => self.sink.on_scalar(self.regs, 0, 0, NK::Null, NR::Value, 0),
+                match tok.token_kind() {
+                    TK::NULL => {
+                        self.p.emit(Some(0), &[], NK::Null, NR::Value, 0, cid)?;
+                    }
                     TK::BOOL => {
-                        let k = if raw == b"true" { NK::True } else { NK::False };
-                        self.sink.on_scalar(self.regs, 0, 0, k, NR::Value, 0)
+                        self.p.emit(
+                            Some(0),
+                            &[],
+                            if raw == b"true" { NK::True } else { NK::False },
+                            NR::Value,
+                            0,
+                            cid,
+                        )?;
                     }
                     TK::NUMBER => match parse_hcl_number(raw)? {
                         HclNumber::Int(v) => {
-                            self.sink
-                                .on_typed_scalar(self.regs, v as u64, 0, NK::Int, NR::Value, 0)
+                            self.p.emit_typed(v as u64, 0, NK::Int, NR::Value, 0, cid)?;
                         }
-                        HclNumber::Float(f) => self.sink.on_typed_scalar(
-                            self.regs,
-                            f.to_bits(),
-                            0,
-                            NK::Float,
-                            NR::Value,
-                            0,
-                        ),
+                        HclNumber::Float(f) => {
+                            self.p
+                                .emit_typed(f.to_bits(), 0, NK::Float, NR::Value, 0, cid)?;
+                        }
                     },
                     TK::STRING => {
-                        self.facts.push(idx, FK::Style(FS::Double));
-                        let dec = decode_hcl_string(raw)?;
-                        let tf = if tok.has_flag(TF_TEMPLATE) {
-                            TAPE_FLAG_HCL_TEMPLATE
+                        let style = if tok.has_flag(TF_TEMPLATE) {
+                            FS::Template
                         } else {
-                            0
+                            FS::Double
                         };
-                        return self.push_str(dec.as_bytes(), NR::Value, tf, vn);
+                        self.p.facts.push(idx, FK::Style(style));
+                        let dec = decode_hcl_string(raw)?;
+                        self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
                     }
-                    _ => return self.push_str(raw, NR::Value, 0, vn),
-                };
-                self.step(res)?;
-                self.prov.push(TapeProvenance::Direct(ChildId::node(vn)?));
-                self.idx += 1;
+                    _ => {
+                        self.p.str_val(None, raw, NR::Value, 0, cid)?;
+                    }
+                }
                 Ok(())
             }
             Some(SK_HEREDOC) => {
-                let tid = self.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
-                let dec = decode_hcl_heredoc(self.tree.token_bytes(tid))?;
-                let tf = if self
+                let tid = self.p.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
+                let dec = decode_hcl_heredoc(self.p.tree.token_bytes(tid))?;
+                let style = if self
+                    .p
                     .tree
                     .token(tid)
                     .is_some_and(|t| t.has_flag(TF_TEMPLATE))
                 {
-                    TAPE_FLAG_HCL_TEMPLATE
+                    FS::Template
                 } else {
-                    0
+                    FS::Literal
                 };
-                self.facts.push(idx, FK::Style(FS::Literal));
-                self.push_str(dec.as_bytes(), NR::Value, tf, vn)
+                self.p.facts.push(idx, FK::Style(style));
+                self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
+                Ok(())
             }
             Some(SK_EXPR) => {
-                let tid = self.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
-                self.facts.push(idx, FK::Style(FS::Plain));
-                self.push_str(
-                    self.tree.token_bytes(tid),
-                    NR::Value,
-                    TAPE_FLAG_HCL_EXPR,
-                    vn,
-                )
+                let tid = self.p.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
+                self.p.facts.push(idx, FK::Style(FS::RawExpr));
+                self.p
+                    .str_val(None, self.p.tree.token_bytes(tid), NR::Value, 0, cid)?;
+                Ok(())
             }
             Some(SK::ARRAY) => {
-                self.open_node(NK::Array, vn, Some(FS::Flow))?;
+                self.p.open_styled(0, NK::Array, vn, Some(FS::Flow))?;
                 let items = self
+                    .p
                     .tree
                     .children_of(vn)
                     .iter()
                     .filter_map(|c| {
                         member_value_node(
-                            self.tree,
+                            self.p.tree,
                             c.as_node()
-                                .filter(|&n| self.tree.kind_of(n) == Some(SK::ITEM))?,
+                                .filter(|&n| self.p.tree.kind_of(n) == Some(SK::ITEM))?,
                         )
                     })
                     .collect();
@@ -413,14 +342,15 @@ impl<'t> Projector<'t> {
                 Ok(())
             }
             Some(SK::OBJECT) => {
-                self.open_node(NK::Object, vn, Some(FS::Flow))?;
+                self.p.open_styled(0, NK::Object, vn, Some(FS::Flow))?;
                 let ms = self
+                    .p
                     .tree
                     .children_of(vn)
                     .iter()
                     .filter_map(|c| {
                         c.as_node()
-                            .filter(|&n| self.tree.kind_of(n) == Some(SK::MEMBER))
+                            .filter(|&n| self.p.tree.kind_of(n) == Some(SK::MEMBER))
                     })
                     .collect();
                 st.push(EmitFrame::Obj(ms, 0, BTreeSet::new()));
@@ -432,7 +362,7 @@ impl<'t> Projector<'t> {
 
     fn emit_root(&mut self) -> Result<(), EditError> {
         let mut st = Vec::new();
-        self.open_body(self.tree.root(), true, &mut st)?;
+        self.open_body(self.p.tree.root(), true, &mut st)?;
         while let Some(top) = st.last_mut() {
             match top {
                 EmitFrame::Map(mi, next) => {
@@ -445,31 +375,27 @@ impl<'t> Projector<'t> {
                         self.emit_key(&key, owner, is_attr)?;
                         match self.arena.maps[m].entries[ei].1 {
                             BodySlot::Attr(an) => {
-                                let vn =
-                                    attr_value_node(self.tree, an).ok_or(EditError::SyntaxError)?;
-                                if let Some(lt) = self.tree.last_token(an) {
-                                    record_comments(
-                                        self.tree,
-                                        &mut self.facts,
-                                        self.tree.trailing_trivia(lt),
-                                        self.idx,
-                                    );
+                                let vn = attr_value_node(self.p.tree, an)
+                                    .ok_or(EditError::SyntaxError)?;
+                                if let Some(lt) = self.p.tree.last_token(an) {
+                                    let vi = self.p.prov.len() as u32;
+                                    self.p.trivia_comments(self.p.tree.trailing_trivia(lt), vi);
                                 }
                                 self.emit_value(vn, &mut st)?;
                             }
                             BodySlot::Block(bn) => self.open_body(bn, false, &mut st)?,
                             BodySlot::BlockArr(cst, ai) => {
-                                self.open_node(NK::Array, cst, Some(FS::Implicit))?;
+                                self.p.open_styled(0, NK::Array, cst, Some(FS::Implicit))?;
                                 st.push(EmitFrame::BlkArr(ai, 0));
                             }
                             BodySlot::LabelMap(cst, _, smi) => {
-                                self.open_node(NK::Object, cst, Some(FS::Implicit))?;
+                                self.p.open_styled(0, NK::Object, cst, Some(FS::Implicit))?;
                                 st.push(EmitFrame::Map(smi, 0));
                             }
                         }
                     } else {
                         st.pop();
-                        self.close_node(NK::Object)?;
+                        self.p.close(0, NK::Object)?;
                     }
                 }
                 EmitFrame::BlkArr(ai, next) => {
@@ -479,7 +405,7 @@ impl<'t> Projector<'t> {
                         self.open_body(self.arena.arrays[a][bi], false, &mut st)?;
                     } else {
                         st.pop();
-                        self.close_node(NK::Array)?;
+                        self.p.close(0, NK::Array)?;
                     }
                 }
                 EmitFrame::Tuple(items, next) => {
@@ -489,43 +415,30 @@ impl<'t> Projector<'t> {
                         self.emit_value(vn, &mut st)?;
                     } else {
                         st.pop();
-                        self.close_node(NK::Array)?;
+                        self.p.close(0, NK::Array)?;
                     }
                 }
                 EmitFrame::Obj(ms, next, seen) => {
                     if *next < ms.len() {
                         let mem = ms[*next];
                         *next += 1;
-                        let kt = member_key_token(self.tree, mem).ok_or(EditError::SyntaxError)?;
-                        let ks = decode_hcl_key(self.tree, kt)?;
+                        let kt =
+                            member_key_token(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
+                        let ks = decode_hcl_key(self.p.tree, kt)?;
                         if !seen.insert(ks.clone()) {
                             return Err(EditError::SyntaxError);
                         }
                         self.emit_key(&ks, mem, true)?;
-                        let vn = member_value_node(self.tree, mem).ok_or(EditError::SyntaxError)?;
+                        let vn =
+                            member_value_node(self.p.tree, mem).ok_or(EditError::SyntaxError)?;
                         self.emit_value(vn, &mut st)?;
                     } else {
                         st.pop();
-                        self.close_node(NK::Object)?;
+                        self.p.close(0, NK::Object)?;
                     }
                 }
             }
         }
         Ok(())
-    }
-}
-
-fn record_comments(tree: &CstTree, facts: &mut TreeFacts, pieces: &[TriviaPiece], node_idx: u32) {
-    for &p in pieces {
-        if p.kind().is_comment() {
-            if !p.is_synth() {
-                facts.push(
-                    node_idx,
-                    FK::Comment(FactSpan::source(u64::from(p.offset()), p.len())),
-                );
-            } else if let Some(sp) = facts.push_arena(tree.trivia_bytes(p)) {
-                facts.push(node_idx, FK::Comment(sp));
-            }
-        }
     }
 }

@@ -8,6 +8,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::ops::ControlFlow;
 
+use crate::io::zip::{METHOD_STORE, StreamOutcome, ZipArchive, ZipEntry};
 use crate::model::columnar::parse_num::{parse_f64_fast, parse_i64_fast};
 use crate::model::columnar::{
     BATCH_SIZE, BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType,
@@ -15,14 +16,13 @@ use crate::model::columnar::{
 };
 
 use super::dates::{
-    excel_serial_to_date32, excel_serial_to_timestamp_us, f64_trunc, parse_iso_date_or_datetime,
+    excel_serial_to_date32, excel_serial_to_timestamp_us, parse_iso_date_or_datetime,
 };
 use super::formula::{normalize_formula, shift_formula_refs};
 use super::xml::{
     XmlAttr, XmlEvent, XmlScanner, append_xml_text, attr_opt, attr_str, attr_u32,
-    decode_ooxml_escapes, find_attr, find_bytes, is_xml_ws, xml_local_name,
+    decode_ooxml_escapes, find_bytes, is_xml_ws, xml_local_name,
 };
-use super::zip::{METHOD_STORE, StreamOutcome, ZipArchive, ZipEntry};
 use super::{
     CellCoord, CellData, CellValue, SheetColumn, SheetData, SheetError, SheetFormat, SheetInfo,
     SheetLimits, SheetSchema, WorkbookData, col_to_letters, make_batch, pack_sv, parse_a1,
@@ -67,68 +67,68 @@ const fn classify_builtin_numfmt(id: u32) -> XlsxDateKind {
 /// Classifies an OOXML custom `formatCode` string (first section before `;`) as Date/Time/DateTime.
 pub(crate) fn classify_format_code(code: &str) -> XlsxDateKind {
     let (b, mut i) = (code.as_bytes(), 0usize);
-    let (mut has_date, mut has_time, mut has_elapsed, mut has_mmm) = (false, false, false, false);
+    let (mut date, mut time, mut elapsed, mut mmm) = (false, false, false, false);
     while i < b.len() {
-        let c = b[i];
-        if c == b';' {
-            break;
-        }
-        if c == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += 1;
-            }
-            i = (i + 1).min(b.len());
-            continue;
-        }
-        if matches!(c, b'\\' | b'_' | b'*') {
-            i = (i + 2).min(b.len());
-            continue;
-        }
-        if c == b'[' {
-            let j = b[i + 1..]
-                .iter()
-                .position(|&x| x == b']')
-                .map_or(b.len(), |r| i + 1 + r);
-            let inner = &b[i + 1..j];
-            if !inner.is_empty()
-                && inner[0] != b'$'
-                && inner
-                    .iter()
-                    .all(|&x| matches!(x | 0x20, b'h' | b'm' | b's'))
-            {
-                (has_time, has_elapsed) = (true, true);
-            }
-            i = (j + 1).min(b.len());
-            continue;
-        }
-        match c | 0x20 {
-            b'y' | b'd' => has_date = true,
-            b'h' | b's' => has_time = true,
-            b'm' => {
-                let run = b[i..].iter().take_while(|&&x| (x | 0x20) == b'm').count();
-                has_mmm |= run >= 3;
-                i += run;
+        match b[i] {
+            b';' => break,
+            b'"' => {
+                i += 1
+                    + b[i + 1..]
+                        .iter()
+                        .position(|&x| x == b'"')
+                        .unwrap_or(b.len() - i - 1)
+                    + 1;
+                i = i.min(b.len());
                 continue;
             }
-            b'a' => {
-                for pat in [b"am/pm".as_slice(), b"a/p".as_slice()] {
-                    if b[i..]
-                        .get(..pat.len())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(pat))
-                    {
-                        has_time = true;
-                        i += pat.len() - 1;
-                        break;
+            b'\\' | b'_' | b'*' => {
+                i = (i + 2).min(b.len());
+                continue;
+            }
+            b'[' => {
+                let j = b[i + 1..]
+                    .iter()
+                    .position(|&x| x == b']')
+                    .map_or(b.len(), |r| i + 1 + r);
+                let inner = &b[i + 1..j];
+                if !inner.is_empty()
+                    && inner[0] != b'$'
+                    && inner
+                        .iter()
+                        .all(|&x| matches!(x | 0x20, b'h' | b'm' | b's'))
+                {
+                    (time, elapsed) = (true, true);
+                }
+                i = (j + 1).min(b.len());
+                continue;
+            }
+            c => match c | 0x20 {
+                b'y' | b'd' => date = true,
+                b'h' | b's' => time = true,
+                b'm' => {
+                    let run = b[i..].iter().take_while(|&&x| (x | 0x20) == b'm').count();
+                    mmm |= run >= 3;
+                    i += run;
+                    continue;
+                }
+                b'a' => {
+                    for pat in [b"am/pm".as_slice(), b"a/p".as_slice()] {
+                        if b[i..]
+                            .get(..pat.len())
+                            .is_some_and(|s| s.eq_ignore_ascii_case(pat))
+                        {
+                            time = true;
+                            i += pat.len() - 1;
+                            break;
+                        }
                     }
                 }
-            }
-            _ => {}
+                _ => {}
+            },
         }
         i += 1;
     }
-    has_date |= has_mmm;
-    match (has_date, has_time, has_elapsed) {
+    match (date | mmm, time, elapsed) {
         (true, true, _) => XlsxDateKind::DateTime,
         (true, false, _) => XlsxDateKind::Date,
         (false, _, true) => XlsxDateKind::Elapsed,
@@ -144,12 +144,14 @@ struct RawXf {
     xf_id: Option<u32>,
 }
 
+fn parse_bool_xml(s: &str) -> bool {
+    s == "1" || s.eq_ignore_ascii_case("true")
+}
+
 fn parse_xf_attrs(attrs: &[XmlAttr<'_>]) -> Result<RawXf, SheetError> {
-    let apply_num_fmt =
-        attr_opt(attrs, "applyNumberFormat")?.map(|s| s == "1" || s.eq_ignore_ascii_case("true"));
     Ok(RawXf {
         num_fmt_id: attr_u32(attrs, "numFmtId"),
-        apply_num_fmt,
+        apply_num_fmt: attr_opt(attrs, "applyNumberFormat")?.map(|s| parse_bool_xml(&s)),
         xf_id: attr_u32(attrs, "xfId"),
     })
 }
@@ -159,24 +161,17 @@ pub(crate) fn parse_styles_xml(
     xml_bytes: &[u8],
     max_depth: usize,
 ) -> Result<XlsxStyles, SheetError> {
-    let mut scanner = XmlScanner::new(xml_bytes, max_depth)?;
-    let mut custom: BTreeMap<u32, XlsxDateKind> = BTreeMap::new();
-    let mut style_xfs: Vec<RawXf> = Vec::new();
-    let mut cell_xfs: Vec<RawXf> = Vec::new();
-
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
+    enum Sec {
         None,
         NumFmts,
         StyleXfs,
         CellXfs,
     }
-    let mut section = Section::None;
-    let mut sec_depth = 0usize;
-
-    loop {
-        match scanner.next_event()? {
-            XmlEvent::Eof => break,
+    let (mut custom, mut style_xfs, mut cell_xfs) = (BTreeMap::new(), Vec::new(), Vec::new());
+    let (mut sec, mut sec_d) = (Sec::None, 0usize);
+    XmlScanner::scan(xml_bytes, max_depth, |ev, depth| {
+        match ev {
             XmlEvent::Start {
                 name,
                 attrs,
@@ -184,85 +179,71 @@ pub(crate) fn parse_styles_xml(
                 ..
             } => {
                 let loc = xml_local_name(name);
-                let cur_depth = scanner.depth() + usize::from(self_closing);
-                if section == Section::None {
-                    if !self_closing && scanner.depth() == 2 {
-                        section = match loc {
-                            "numFmts" => Section::NumFmts,
-                            "cellStyleXfs" => Section::StyleXfs,
-                            "cellXfs" => Section::CellXfs,
-                            _ => Section::None,
+                if sec == Sec::None {
+                    if !self_closing && depth == 2 {
+                        sec = match loc {
+                            "numFmts" => Sec::NumFmts,
+                            "cellStyleXfs" => Sec::StyleXfs,
+                            "cellXfs" => Sec::CellXfs,
+                            _ => Sec::None,
                         };
-                        if section != Section::None {
-                            sec_depth = scanner.depth();
-                        }
+                        sec_d = depth;
                     }
-                    continue;
+                    return Ok(());
                 }
-                if cur_depth != sec_depth + 1 {
-                    continue;
+                if depth + usize::from(self_closing) != sec_d + 1 {
+                    return Ok(());
                 }
-                match section {
-                    Section::NumFmts if loc == "numFmt" => {
-                        if let (Some(id_a), Some(code_a)) = (
-                            find_attr(&attrs, "numFmtId"),
-                            find_attr(&attrs, "formatCode"),
-                        ) && let Ok(id) = id_a.decode()?.trim().parse::<u32>()
-                        {
-                            if custom.len() >= 4096 && !custom.contains_key(&id) {
-                                return Err(SheetError::LimitExceeded(
-                                    "too many custom numFmt definitions in styles.xml",
-                                ));
-                            }
-                            let code = code_a.decode()?;
-                            custom.insert(id, classify_format_code(&code));
+                if sec == Sec::NumFmts && loc == "numFmt" {
+                    if let (Some(id), Some(code)) = (
+                        attr_u32(&attrs, "numFmtId"),
+                        attr_opt(&attrs, "formatCode")?,
+                    ) {
+                        if custom.len() >= 4096 && !custom.contains_key(&id) {
+                            return Err(SheetError::LimitExceeded("too many numFmts"));
                         }
+                        custom.insert(id, classify_format_code(&code));
                     }
-                    Section::StyleXfs | Section::CellXfs if loc == "xf" => {
-                        let dst = if section == Section::StyleXfs {
-                            &mut style_xfs
-                        } else {
-                            &mut cell_xfs
-                        };
-                        if dst.len() >= 65_536 {
-                            return Err(SheetError::LimitExceeded(
-                                "too many xf entries in styles.xml",
-                            ));
-                        }
-                        dst.push(parse_xf_attrs(&attrs)?);
+                } else if matches!(sec, Sec::StyleXfs | Sec::CellXfs) && loc == "xf" {
+                    let dst = if sec == Sec::StyleXfs {
+                        &mut style_xfs
+                    } else {
+                        &mut cell_xfs
+                    };
+                    if dst.len() >= 65_536 {
+                        return Err(SheetError::LimitExceeded("too many xf entries"));
                     }
-                    _ => {}
+                    dst.push(parse_xf_attrs(&attrs)?);
                 }
             }
-            XmlEvent::End { .. } => {
-                if section != Section::None && scanner.depth() < sec_depth {
-                    section = Section::None;
-                }
-            }
-            XmlEvent::Text { .. } => {}
+            XmlEvent::End { .. } if sec != Sec::None && depth < sec_d => sec = Sec::None,
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
 
-    let mut xf_kinds = Vec::with_capacity(cell_xfs.len());
-    for rx in cell_xfs {
-        let mut eff_fmt = rx.num_fmt_id.unwrap_or(0);
-        if let Some(base) = rx.xf_id.and_then(|id| style_xfs.get(id as usize).copied()) {
-            let base_fmt = base.num_fmt_id.unwrap_or(0);
-            if rx.apply_num_fmt == Some(false)
-                || (rx.apply_num_fmt.is_none() && eff_fmt == 0 && base_fmt != 0)
-            {
-                eff_fmt = base_fmt;
+    let xf_kinds = cell_xfs
+        .into_iter()
+        .map(|rx| {
+            let mut eff = rx.num_fmt_id.unwrap_or(0);
+            if let Some(base) = rx.xf_id.and_then(|id| style_xfs.get(id as usize).copied()) {
+                let bf = base.num_fmt_id.unwrap_or(0);
+                if rx.apply_num_fmt == Some(false)
+                    || (rx.apply_num_fmt.is_none() && eff == 0 && bf != 0)
+                {
+                    eff = bf;
+                }
             }
-        }
-        xf_kinds.push(if eff_fmt == 0 {
-            XlsxDateKind::None
-        } else {
-            custom
-                .get(&eff_fmt)
-                .copied()
-                .unwrap_or_else(|| classify_builtin_numfmt(eff_fmt))
-        });
-    }
+            if eff == 0 {
+                XlsxDateKind::None
+            } else {
+                custom
+                    .get(&eff)
+                    .copied()
+                    .unwrap_or_else(|| classify_builtin_numfmt(eff))
+            }
+        })
+        .collect();
     Ok(XlsxStyles { xf_kinds })
 }
 
@@ -285,64 +266,50 @@ pub(crate) fn parse_workbook_meta_bytes(
     rels_bytes: Option<&[u8]>,
     limits: &SheetLimits,
 ) -> Result<(bool, Vec<SheetInfo>), SheetError> {
-    let mut rels_map: BTreeMap<String, String> = BTreeMap::new();
+    let mut rels_map = BTreeMap::new();
     if let Some(rels_bytes) = rels_bytes {
-        let mut rscan = XmlScanner::new(rels_bytes, limits.max_xml_depth)?;
-        loop {
-            match rscan.next_event()? {
-                XmlEvent::Eof => break,
-                XmlEvent::Start { name, attrs, .. } if xml_local_name(name) == "Relationship" => {
-                    if let (Some(id_a), Some(tgt_a)) =
-                        (find_attr(&attrs, "Id"), find_attr(&attrs, "Target"))
-                    {
-                        rels_map.insert(id_a.decode()?, resolve_xl_target(&tgt_a.decode()?));
-                    }
-                }
-                _ => {}
+        XmlScanner::scan(rels_bytes, limits.max_xml_depth, |ev, _| {
+            if let XmlEvent::Start { name, attrs, .. } = ev
+                && xml_local_name(name) == "Relationship"
+                && let (Some(id), Some(tgt)) =
+                    (attr_opt(&attrs, "Id")?, attr_opt(&attrs, "Target")?)
+            {
+                rels_map.insert(id, resolve_xl_target(&tgt));
             }
-        }
+            Ok(())
+        })?;
     }
-
-    let mut date_1904 = false;
-    let mut sheets = Vec::new();
-    let mut scanner = XmlScanner::new(wb_bytes, limits.max_xml_depth)?;
-    loop {
-        match scanner.next_event()? {
-            XmlEvent::Eof => break,
-            XmlEvent::Start { name, attrs, .. } => match xml_local_name(name) {
+    let (mut date_1904, mut sheets) = (false, Vec::new());
+    XmlScanner::scan(wb_bytes, limits.max_xml_depth, |ev, _| {
+        if let XmlEvent::Start { name, attrs, .. } = ev {
+            match xml_local_name(name) {
                 "workbookPr" => {
-                    if let Some(a) = find_attr(&attrs, "date1904") {
-                        let v = a.decode()?;
-                        date_1904 = v == "1" || v.eq_ignore_ascii_case("true");
+                    if let Some(v) = attr_opt(&attrs, "date1904")? {
+                        date_1904 = parse_bool_xml(&v);
                     }
                 }
                 "sheet" => {
-                    let sname = find_attr(&attrs, "name")
-                        .ok_or(SheetError::InvalidFormat("sheet missing name attribute"))?
-                        .decode()?;
-                    let rid = find_attr(&attrs, "r:id")
-                        .or_else(|| find_attr(&attrs, "id"))
-                        .map(|a| a.decode())
-                        .transpose()?;
-                    let hidden = find_attr(&attrs, "state")
-                        .and_then(|a| a.decode().ok())
+                    let sname = attr_opt(&attrs, "name")?
+                        .ok_or(SheetError::InvalidFormat("sheet missing name"))?;
+                    let rid = attr_opt(&attrs, "r:id")?.or(attr_opt(&attrs, "id")?);
+                    let hidden = attr_opt(&attrs, "state")?
                         .is_some_and(|st| st == "hidden" || st == "veryHidden");
-                    let idx = sheets.len();
+                    let index = sheets.len();
                     let path = rid
                         .and_then(|id| rels_map.get(&id).cloned())
-                        .unwrap_or_else(|| alloc::format!("xl/worksheets/sheet{}.xml", idx + 1));
+                        .unwrap_or_else(|| alloc::format!("xl/worksheets/sheet{}.xml", index + 1));
                     sheets.push(SheetInfo {
                         name: sname,
                         path,
-                        index: idx,
+                        index,
                         hidden,
                     });
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
-    }
+        Ok(())
+    })?;
     Ok((date_1904, sheets))
 }
 
@@ -354,7 +321,6 @@ fn resolve_xl_target(target: &str) -> String {
     if t.starts_with("xl/") {
         return t.to_string();
     }
-    // Normalize relative path like `../worksheets/sheet1.xml` or `worksheets/sheet1.xml` from `xl/`.
     let mut parts: Vec<&str> = alloc::vec!["xl"];
     for seg in t.split('/') {
         match seg {
@@ -373,59 +339,53 @@ pub(crate) fn parse_shared_strings_bytes(
     bytes: &[u8],
     limits: &SheetLimits,
 ) -> Result<Vec<String>, SheetError> {
-    let mut scanner = XmlScanner::new(bytes, limits.max_xml_depth)?;
     let (mut items, mut total_bytes, mut cur) = (Vec::new(), 0usize, String::new());
-    let (mut si_depth, mut t_depth, mut rph_depth) = (0usize, 0usize, 0usize);
-    loop {
-        match scanner.next_event()? {
-            XmlEvent::Eof => break,
+    let (mut si_d, mut t_d, mut rph_d) = (0usize, 0usize, 0usize);
+    XmlScanner::scan(bytes, limits.max_xml_depth, |ev, depth| {
+        match ev {
             XmlEvent::Start {
                 name, self_closing, ..
             } => {
                 let loc = xml_local_name(name);
-                if si_depth == 0 && loc == "si" {
+                if si_d == 0 && loc == "si" {
                     if self_closing {
                         items.push(String::new());
                     } else {
-                        si_depth = scanner.depth();
+                        si_d = depth;
                         cur.clear();
                     }
-                } else if si_depth > 0 && !self_closing && rph_depth == 0 {
+                } else if si_d > 0 && !self_closing && rph_d == 0 {
                     if loc == "rPh" {
-                        rph_depth = scanner.depth();
+                        rph_d = depth;
                     } else if loc == "t" {
-                        t_depth = scanner.depth();
+                        t_d = depth;
                     }
                 }
             }
-            XmlEvent::Text { raw, is_cdata, .. }
-                if si_depth > 0 && t_depth > 0 && rph_depth == 0 =>
-            {
+            XmlEvent::Text { raw, is_cdata, .. } if si_d > 0 && t_d > 0 && rph_d == 0 => {
                 append_xml_text(raw, is_cdata, &mut cur)?;
             }
             XmlEvent::End { .. } => {
-                let d = scanner.depth();
-                if t_depth > 0 && d < t_depth {
-                    t_depth = 0;
-                }
-                if rph_depth > 0 && d < rph_depth {
-                    rph_depth = 0;
-                }
-                if si_depth > 0 && d < si_depth {
-                    si_depth = 0;
-                    let decoded = decode_ooxml_escapes(&cur);
-                    total_bytes = total_bytes.saturating_add(decoded.len());
-                    if total_bytes > limits.max_uncompressed_bytes {
-                        return Err(SheetError::LimitExceeded(
-                            "sharedStrings.xml decoded text exceeds memory budget",
-                        ));
+                for dep in [&mut t_d, &mut rph_d] {
+                    if *dep > 0 && depth < *dep {
+                        *dep = 0;
                     }
+                }
+                if si_d > 0 && depth < si_d {
+                    si_d = 0;
+                    let decoded = decode_ooxml_escapes(&cur);
+                    charge_xlsx_bytes(
+                        &mut total_bytes,
+                        decoded.len(),
+                        limits.max_uncompressed_bytes,
+                    )?;
                     items.push(decoded);
                 }
             }
-            XmlEvent::Text { .. } => {}
+            _ => {}
         }
-    }
+        Ok(())
+    })?;
     Ok(items)
 }
 
@@ -463,24 +423,18 @@ pub(crate) fn parse_worksheet_xml(
     limits: &SheetLimits,
     total_mat_bytes: &mut usize,
 ) -> Result<SheetData, SheetError> {
-    let mut scanner = XmlScanner::new(xml_bytes, limits.max_xml_depth)?;
     let (mut cells, mut max_row, mut max_col) = (BTreeMap::new(), 0u32, 0u32);
-    let mut shared_formulas: BTreeMap<u32, (CellCoord, String)> = BTreeMap::new();
-    let mut pending_shared: Vec<(CellCoord, u32, Option<u32>)> = Vec::new();
-
-    let (mut sd_depth, mut row_depth, mut cell_depth) = (0usize, 0usize, 0usize);
+    let (mut shared_formulas, mut pending_shared) = (BTreeMap::new(), Vec::new());
+    let (mut sd_d, mut row_d, mut cell_d) = (0usize, 0usize, 0usize);
     let (mut cur_row, mut next_col) = (None::<u32>, 0u32);
     let (mut cell_coord, mut cell_type, mut cell_style) =
         (CellCoord::new(0, 0), String::new(), None::<u32>);
-
-    let (mut v_depth, mut f_depth, mut is_depth, mut is_t_depth, mut is_rph_depth) =
-        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let (mut v_d, mut f_d, mut is_d, mut is_t_d, mut is_rph_d) = (0, 0, 0, 0, 0);
     let (mut v_buf, mut f_buf, mut is_buf) = (String::new(), String::new(), String::new());
     let (mut f_has_tag, mut f_is_shared, mut f_si) = (false, false, None::<u32>);
 
-    loop {
-        match scanner.next_event()? {
-            XmlEvent::Eof => break,
+    XmlScanner::scan(xml_bytes, limits.max_xml_depth, |ev, depth| {
+        match ev {
             XmlEvent::Start {
                 name,
                 attrs,
@@ -488,90 +442,93 @@ pub(crate) fn parse_worksheet_xml(
                 ..
             } => {
                 let loc = xml_local_name(name);
-                if sd_depth == 0 {
+                if sd_d == 0 {
                     if loc == "sheetData" && !self_closing {
-                        sd_depth = scanner.depth();
+                        sd_d = depth;
                     }
-                    continue;
+                    return Ok(());
                 }
-                if row_depth == 0 {
+                if row_d == 0 {
                     if loc == "row" {
-                        let r0 = if let Some(ra) = find_attr(&attrs, "r") {
-                            let r1 = ra.decode()?.trim().parse::<u32>().map_err(|_| {
-                                SheetError::InvalidFormat("invalid row r attribute")
-                            })?;
-                            r1.checked_sub(1)
-                                .ok_or(SheetError::InvalidFormat("row index r=0 is invalid"))?
-                        } else {
-                            cur_row.map_or(0, |prev| prev.saturating_add(1))
+                        let r0 = match attr_opt(&attrs, "r")? {
+                            Some(rs) => rs
+                                .trim()
+                                .parse::<u32>()
+                                .map_err(|_| SheetError::InvalidFormat("invalid row r"))?
+                                .checked_sub(1)
+                                .ok_or(SheetError::InvalidFormat("row index r=0 is invalid"))?,
+                            None => cur_row.map_or(0, |prev| prev.saturating_add(1)),
                         };
                         if (r0 as usize) >= limits.max_rows {
                             return Err(SheetError::LimitExceeded("worksheet row limit exceeded"));
                         }
-                        cur_row = Some(r0);
-                        next_col = 0;
+                        (cur_row, next_col) = (Some(r0), 0);
                         if !self_closing {
-                            row_depth = scanner.depth();
+                            row_d = depth;
                         }
                     }
-                    continue;
+                    return Ok(());
                 }
-                if cell_depth == 0 {
+                if cell_d == 0 {
                     if loc == "c" {
-                        let coord = if let Some(ref_s) = attr_opt(&attrs, "r")? {
-                            let p = parse_a1(&ref_s)
-                                .ok_or(SheetError::InvalidFormat("invalid cell r reference"))?;
-                            next_col = p.col.saturating_add(1);
-                            p
-                        } else {
-                            let c = next_col;
-                            next_col = next_col.saturating_add(1);
-                            CellCoord::new(cur_row.unwrap_or(0), c)
+                        let coord = match attr_opt(&attrs, "r")? {
+                            Some(ref_s) => {
+                                let p = parse_a1(&ref_s)
+                                    .ok_or(SheetError::InvalidFormat("invalid cell r"))?;
+                                next_col = p.col.saturating_add(1);
+                                p
+                            }
+                            None => {
+                                let c = next_col;
+                                next_col = next_col.saturating_add(1);
+                                CellCoord::new(cur_row.unwrap_or(0), c)
+                            }
                         };
                         if (coord.row as usize) >= limits.max_rows
                             || (coord.col as usize) >= limits.max_cols
                         {
                             return Err(SheetError::LimitExceeded(
-                                "worksheet cell coordinate exceeds limits",
+                                "cell coordinate exceeds limits",
                             ));
                         }
                         let (st, ty) = (attr_u32(&attrs, "s"), attr_str(&attrs, "t")?);
                         if !self_closing {
-                            cell_depth = scanner.depth();
-                            (cell_coord, cell_type, cell_style) = (coord, ty, st);
+                            (cell_d, cell_coord, cell_type, cell_style) = (depth, coord, ty, st);
                             v_buf.clear();
                             f_buf.clear();
                             is_buf.clear();
                             (f_has_tag, f_is_shared, f_si) = (false, false, None);
                         }
                     }
-                    continue;
+                    return Ok(());
                 }
-                if is_depth > 0 {
-                    if !self_closing && is_rph_depth == 0 {
+                if is_d > 0 {
+                    if !self_closing && is_rph_d == 0 {
                         if loc == "rPh" {
-                            is_rph_depth = scanner.depth();
+                            is_rph_d = depth;
                         } else if loc == "t" {
-                            is_t_depth = scanner.depth();
+                            is_t_d = depth;
                         }
                     }
                 } else {
                     match loc {
                         "v" if !self_closing => {
-                            v_depth = scanner.depth();
+                            v_d = depth;
                             v_buf.clear();
                         }
                         "f" => {
-                            f_has_tag = true;
                             f_buf.clear();
-                            f_is_shared = attr_opt(&attrs, "t")?.as_deref() == Some("shared");
-                            f_si = attr_u32(&attrs, "si");
+                            (f_has_tag, f_is_shared, f_si) = (
+                                true,
+                                attr_opt(&attrs, "t")?.as_deref() == Some("shared"),
+                                attr_u32(&attrs, "si"),
+                            );
                             if !self_closing {
-                                f_depth = scanner.depth();
+                                f_d = depth;
                             }
                         }
                         "is" if !self_closing => {
-                            is_depth = scanner.depth();
+                            is_d = depth;
                             is_buf.clear();
                         }
                         _ => {}
@@ -579,30 +536,23 @@ pub(crate) fn parse_worksheet_xml(
                 }
             }
             XmlEvent::Text { raw, is_cdata, .. } => {
-                if v_depth > 0 {
+                if v_d > 0 {
                     append_xml_text(raw, is_cdata, &mut v_buf)?;
-                } else if f_depth > 0 {
+                } else if f_d > 0 {
                     append_xml_text(raw, is_cdata, &mut f_buf)?;
-                } else if is_depth > 0 && is_t_depth > 0 && is_rph_depth == 0 {
+                } else if is_d > 0 && is_t_d > 0 && is_rph_d == 0 {
                     append_xml_text(raw, is_cdata, &mut is_buf)?;
                 }
             }
             XmlEvent::End { .. } => {
-                let d = scanner.depth();
-                for dep in [
-                    &mut v_depth,
-                    &mut f_depth,
-                    &mut is_t_depth,
-                    &mut is_rph_depth,
-                    &mut is_depth,
-                ] {
-                    if *dep > 0 && d < *dep {
+                for dep in [&mut v_d, &mut f_d, &mut is_t_d, &mut is_rph_d, &mut is_d] {
+                    if *dep > 0 && depth < *dep {
                         *dep = 0;
                     }
                 }
-                if cell_depth > 0 && d < cell_depth {
-                    cell_depth = 0;
-                    let resolved_formula = if !f_has_tag {
+                if cell_d > 0 && depth < cell_d {
+                    cell_d = 0;
+                    let formula = if !f_has_tag {
                         None
                     } else if !f_buf.trim().is_empty() {
                         let norm = normalize_formula(&f_buf);
@@ -641,28 +591,29 @@ pub(crate) fn parse_worksheet_xml(
                         total_mat_bytes,
                         limits.max_uncompressed_bytes,
                     )?;
-                    if !matches!(val, CellValue::Empty) || resolved_formula.is_some() {
+                    if !matches!(val, CellValue::Empty) || formula.is_some() {
                         max_row = max_row.max(cell_coord.row + 1);
                         max_col = max_col.max(cell_coord.col + 1);
                         cells.insert(
                             cell_coord,
                             CellData {
                                 value: val,
-                                formula: resolved_formula,
+                                formula,
                                 style_id: cell_style,
                             },
                         );
                     }
                 }
-                if row_depth > 0 && d < row_depth {
-                    row_depth = 0;
-                }
-                if sd_depth > 0 && d < sd_depth {
-                    sd_depth = 0;
+                for dep in [&mut row_d, &mut sd_d] {
+                    if *dep > 0 && depth < *dep {
+                        *dep = 0;
+                    }
                 }
             }
+            XmlEvent::Eof => {}
         }
-    }
+        Ok(())
+    })?;
 
     for (coord, si, style) in pending_shared {
         if let Some((mc, mf)) = shared_formulas.get(&si) {
@@ -723,7 +674,7 @@ fn decode_xlsx_cell_value(
             ))?;
             str_val(s.clone(), total_mat_bytes)
         }
-        "b" => Ok(CellValue::Bool(t == "1" || t.eq_ignore_ascii_case("true"))),
+        "b" => Ok(CellValue::Bool(parse_bool_xml(t))),
         "e" => {
             charge_xlsx_bytes(total_mat_bytes, t.len(), max_mat_bytes)?;
             Ok(CellValue::Error(t.to_string()))
@@ -738,7 +689,7 @@ fn decode_xlsx_cell_value(
                 return Ok(CellValue::Error(String::from("#NUM!")));
             }
             match date_kind {
-                XlsxDateKind::Date if f64_trunc(f) == f => {
+                XlsxDateKind::Date if libm::trunc(f) == f => {
                     if let Some(d) = excel_serial_to_date32(f, date_1904) {
                         return Ok(CellValue::Date(d));
                     }
@@ -777,6 +728,29 @@ fn load_styles_and_sst(
     Ok((styles, sst))
 }
 
+fn read_xlsx_sheet_entry(
+    archive: &ZipArchive<'_>,
+    info: &SheetInfo,
+    sst: &[String],
+    styles: &XlsxStyles,
+    date_1904: bool,
+    limits: &SheetLimits,
+    total_mat_bytes: &mut usize,
+) -> Result<SheetData, SheetError> {
+    let ws_bytes = archive
+        .read_entry_by_name_bounded(&info.path, limits.max_uncompressed_bytes)?
+        .ok_or(SheetError::InvalidFormat("missing worksheet XML entry"))?;
+    parse_worksheet_xml(
+        &ws_bytes,
+        &info.name,
+        sst,
+        styles,
+        date_1904,
+        limits,
+        total_mat_bytes,
+    )
+}
+
 /// Reads an entire `.xlsx` / `.xlsm` archive into a [`WorkbookData`].
 pub(crate) fn read_xlsx_workbook(
     archive: &ZipArchive<'_>,
@@ -786,16 +760,11 @@ pub(crate) fn read_xlsx_workbook(
     let (wb_date_1904, infos) = parse_workbook_meta(archive, limits)?;
     let date_1904 = date_1904_override.unwrap_or(wb_date_1904);
     let (styles, sst) = load_styles_and_sst(archive, limits)?;
-
-    let mut sheets = Vec::with_capacity(infos.len());
-    let mut total_mat_bytes = 0usize;
+    let (mut sheets, mut total_mat_bytes) = (Vec::with_capacity(infos.len()), 0usize);
     for info in &infos {
-        let ws_bytes = archive
-            .read_entry_by_name_bounded(&info.path, limits.max_uncompressed_bytes)?
-            .ok_or(SheetError::InvalidFormat("missing worksheet XML entry"))?;
-        sheets.push(parse_worksheet_xml(
-            &ws_bytes,
-            &info.name,
+        sheets.push(read_xlsx_sheet_entry(
+            archive,
+            info,
             &sst,
             &styles,
             date_1904,
@@ -818,13 +787,10 @@ pub(crate) fn read_xlsx_single_sheet(
     limits: &SheetLimits,
 ) -> Result<SheetData, SheetError> {
     let (styles, sst) = load_styles_and_sst(archive, limits)?;
-    let ws_bytes = archive
-        .read_entry_by_name_bounded(&info.path, limits.max_uncompressed_bytes)?
-        .ok_or(SheetError::InvalidFormat("missing worksheet XML entry"))?;
     let mut total_mat_bytes = 0usize;
-    parse_worksheet_xml(
-        &ws_bytes,
-        &info.name,
+    read_xlsx_sheet_entry(
+        archive,
+        info,
         &sst,
         &styles,
         date_1904,
@@ -1208,7 +1174,7 @@ fn try_stream_xlsx_batches(
         mat: 0,
         phase: 0,
     };
-    let outcome = archive.stream_entry_with_carry(
+    let outcome = archive.stream_entry_with_carry::<SheetError, _>(
         ws,
         lim.max_uncompressed_bytes,
         MAX_STREAM_CARRY,

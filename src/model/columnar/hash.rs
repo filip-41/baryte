@@ -33,6 +33,7 @@ pub const fn mix64(mut x: u64) -> u64 {
 
 /// Returns a runtime-randomized 64-bit hash seed under `std`, or a deterministic mixed seed
 /// derived from `salt` under `no_std`.
+#[allow(dead_code)]
 #[inline]
 #[must_use]
 pub(crate) fn runtime_hash_seed(salt: u64) -> u64 {
@@ -99,18 +100,187 @@ pub fn hash_bytes(bytes: &[u8], seed: u64) -> u64 {
     hash_bytes_long(bytes, seed)
 }
 
+/// Default deterministic 64-bit hash seed used when callers do not supply an explicit seed.
+pub const DEFAULT_HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
+
+/// Mersenne prime `P = 2^61 - 1` used for exact rational cross-type numeric hashing.
+pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
+
+#[inline(always)]
+const fn mul_mod_p(a: u64, b: u64) -> u64 {
+    let prod = (a as u128) * (b as u128);
+    let r = ((prod as u64) & MERSENNE_P) + ((prod >> 61) as u64);
+    if r >= MERSENNE_P { r - MERSENNE_P } else { r }
+}
+
+const fn pow_mod_p(mut base: u64, mut exp: u32) -> u64 {
+    let mut acc = 1u64;
+    while exp > 0 {
+        if (exp & 1) != 0 {
+            acc = mul_mod_p(acc, base);
+        }
+        base = mul_mod_p(base, base);
+        exp >>= 1;
+    }
+    acc
+}
+
+const fn build_pow_table(base: u64) -> [u64; 39] {
+    let mut t = [0u64; 39];
+    t[0] = 1;
+    let mut i = 1;
+    while i < 39 {
+        t[i] = mul_mod_p(t[i - 1], base);
+        i += 1;
+    }
+    t
+}
+
+const INV_10_POW: [u64; 39] = build_pow_table(MERSENNE_P - (MERSENNE_P - 1) / 10);
+const POW_10_MOD_P: [u64; 39] = build_pow_table(10);
+
+const _: () = {
+    let mut i = 0;
+    while i < 39 {
+        assert!(mul_mod_p(POW_10_MOD_P[i], INV_10_POW[i]) == 1);
+        i += 1;
+    }
+};
+
+/// Exact canonical residue of a `u64` modulo `P = 2^61 - 1` (`0..P`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_u64(v: u64) -> u64 {
+    let r = (v & MERSENNE_P) + (v >> 61);
+    if r >= MERSENNE_P { r - MERSENNE_P } else { r }
+}
+
+/// Exact canonical residue of an `i64` modulo `P = 2^61 - 1` (`0..P`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_i64(v: i64) -> u64 {
+    let r = mersenne_residue_u64(v.unsigned_abs());
+    if v < 0 && r != 0 { MERSENNE_P - r } else { r }
+}
+
+/// Exact canonical residue of a finite `f64` modulo `P = 2^61 - 1` using branchless 61-bit cyclic
+/// rotation (`2^61 == 1 (mod P)`). `-0.0` and `+0.0` both map to `0`.
+///
+/// Returns `None` for non-finite values (`NaN`, `±inf`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_f64(v: f64) -> Option<u64> {
+    let bits = v.to_bits();
+    let abs = bits & 0x7fff_ffff_ffff_ffff;
+    if abs >= 0x7ff0_0000_0000_0000 {
+        return None;
+    }
+    if abs == 0 {
+        return Some(0);
+    }
+    let sign = bits >> 63;
+    let exp_raw = ((abs >> 52) & 0x7ff) as i32;
+    let frac = abs & ((1u64 << 52) - 1);
+    let is_sub = (exp_raw == 0) as i32;
+    let mant = if exp_raw == 0 {
+        frac
+    } else {
+        (1u64 << 52) | frac
+    };
+    let exp2 = (exp_raw + is_sub) - 1075;
+    let shift = ((exp2 + 1220) as u32) % 61;
+    let shifted = (mant as u128) << shift;
+    let rot = ((shifted as u64) & MERSENNE_P) | ((shifted >> 61) as u64);
+    let res = if sign != 0 { MERSENNE_P - rot } else { rot };
+    Some(res)
+}
+
+/// Exact canonical residue of a `Decimal128(unscaled, scale)` (`value = unscaled * 10^(-scale)`)
+/// modulo `P = 2^61 - 1`, safe for every `(i128, i8)` including `i128::MIN` and `i8::MIN`.
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_decimal128(unscaled: i128, scale: i8) -> u64 {
+    if unscaled == 0 {
+        return 0;
+    }
+    let neg = unscaled < 0;
+    let mag = unscaled.unsigned_abs();
+    let l0 = (mag as u64) & MERSENNE_P;
+    let l1 = ((mag >> 61) as u64) & MERSENNE_P;
+    let l2 = (mag >> 122) as u64;
+    let r = mersenne_residue_u64(l0 + l1 + l2);
+    let (tbl, base) = if scale >= 0 {
+        (&INV_10_POW, INV_10_POW[1])
+    } else {
+        (&POW_10_MOD_P, 10)
+    };
+    let s = (scale as i32).unsigned_abs();
+    let factor = if s <= 38 {
+        tbl[s as usize]
+    } else {
+        pow_mod_p(base, s)
+    };
+    let scaled = mul_mod_p(r, factor);
+    if neg && scaled != 0 {
+        MERSENNE_P - scaled
+    } else {
+        scaled
+    }
+}
+
+macro_rules! impl_cmp_int_f64 {
+    ($(#[$doc:meta])* $name:ident, $ty:ty, $min:expr, $max_excl:expr) => {
+        $(#[$doc])*
+        #[inline]
+        #[must_use]
+        pub fn $name(n: $ty, f: f64) -> Option<core::cmp::Ordering> {
+            use core::cmp::Ordering;
+            if f.is_nan() {
+                return None;
+            }
+            if f < $min {
+                return Some(Ordering::Greater);
+            }
+            if f >= $max_excl {
+                return Some(Ordering::Less);
+            }
+            let trunc = f as $ty;
+            Some(match n.cmp(&trunc) {
+                Ordering::Equal => {
+                    let frac = f - (trunc as f64);
+                    if frac > 0.0 {
+                        Ordering::Less
+                    } else if frac < 0.0 {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Equal
+                    }
+                }
+                ord => ord,
+            })
+        }
+    };
+}
+
+impl_cmp_int_f64!(
+    /// Exact cross-type numeric comparison (`u64` vs `f64`) without precision loss above `2^53`.
+    cmp_u64_f64, u64, 0.0, 18_446_744_073_709_551_616.0
+);
+impl_cmp_int_f64!(
+    /// Exact cross-type numeric comparison (`i64` vs `f64`) without precision loss above `2^53`.
+    cmp_i64_f64, i64, -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0
+);
+
 #[cfg(feature = "__columnar")]
 mod columnar {
-    use core::cmp::Ordering;
-
-    use super::{WY_K0, hash_bytes, hash_bytes_long, hash_inline_words, mix64, wymix};
+    use super::{
+        WY_K0, hash_bytes, hash_bytes_long, hash_inline_words, mersenne_residue_decimal128,
+        mersenne_residue_f64, mersenne_residue_i64, mersenne_residue_u64, mix64, wymix,
+    };
     use crate::model::columnar::{
         BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VariantRef,
         decode_variant_framed, timestamp_to_nanos, variant::MAX_VARIANT_DEPTH,
     };
-
-    /// Mersenne prime `P = 2^61 - 1` used for exact rational cross-type numeric hashing.
-    pub const MERSENNE_P: u64 = (1u64 << 61) - 1;
 
     const HASH_TAG_BOOL: u64 = 0x2222_3333_4444_5555;
     const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
@@ -140,55 +310,6 @@ mod columnar {
         acc.wrapping_add(mix64(hash_bytes(key, seed) ^ mix64(val_hash)))
     }
 
-    #[inline(always)]
-    const fn mul_mod_p(a: u64, b: u64) -> u64 {
-        let prod = (a as u128) * (b as u128);
-        let r = ((prod as u64) & MERSENNE_P) + ((prod >> 61) as u64);
-        if r >= MERSENNE_P { r - MERSENNE_P } else { r }
-    }
-
-    const fn pow_mod_p(mut base: u64, mut exp: u32) -> u64 {
-        let mut acc = 1u64;
-        while exp > 0 {
-            if (exp & 1) != 0 {
-                acc = mul_mod_p(acc, base);
-            }
-            base = mul_mod_p(base, base);
-            exp >>= 1;
-        }
-        acc
-    }
-
-    const fn build_pow_table(base: u64) -> [u64; 39] {
-        let mut t = [0u64; 39];
-        t[0] = 1;
-        let mut i = 1;
-        while i < 39 {
-            t[i] = mul_mod_p(t[i - 1], base);
-            i += 1;
-        }
-        t
-    }
-
-    const INV_10_POW: [u64; 39] = build_pow_table(MERSENNE_P - (MERSENNE_P - 1) / 10);
-    const POW_10_MOD_P: [u64; 39] = build_pow_table(10);
-
-    const _: () = {
-        let mut i = 0;
-        while i < 39 {
-            assert!(mul_mod_p(POW_10_MOD_P[i], INV_10_POW[i]) == 1);
-            i += 1;
-        }
-    };
-
-    /// Exact canonical residue of a `u64` modulo `P = 2^61 - 1` (`0..P`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn mersenne_residue_u64(v: u64) -> u64 {
-        let r = (v & MERSENNE_P) + (v >> 61);
-        if r >= MERSENNE_P { r - MERSENNE_P } else { r }
-    }
-
     /// Exact canonical hash of a `u64` in the unified cross-type numeric hash space.
     #[inline(always)]
     #[must_use]
@@ -196,51 +317,11 @@ mod columnar {
         wymix(mersenne_residue_u64(v) ^ WY_K0, seed ^ HASH_TAG_NUM)
     }
 
-    /// Exact canonical residue of an `i64` modulo `P = 2^61 - 1` (`0..P`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn mersenne_residue_i64(v: i64) -> u64 {
-        let r = mersenne_residue_u64(v.unsigned_abs());
-        if v < 0 && r != 0 { MERSENNE_P - r } else { r }
-    }
-
     /// Exact canonical hash of an `i64` in the unified cross-type numeric hash space.
     #[inline(always)]
     #[must_use]
     pub const fn hash_numeric_i64(v: i64, seed: u64) -> u64 {
         wymix(mersenne_residue_i64(v) ^ WY_K0, seed ^ HASH_TAG_NUM)
-    }
-
-    /// Exact canonical residue of a finite `f64` modulo `P = 2^61 - 1` using branchless 61-bit cyclic
-    /// rotation (`2^61 == 1 (mod P)`). `-0.0` and `+0.0` both map to `0`.
-    ///
-    /// Returns `None` for non-finite values (`NaN`, `±inf`).
-    #[inline(always)]
-    #[must_use]
-    pub const fn mersenne_residue_f64(v: f64) -> Option<u64> {
-        let bits = v.to_bits();
-        let abs = bits & 0x7fff_ffff_ffff_ffff;
-        if abs >= 0x7ff0_0000_0000_0000 {
-            return None;
-        }
-        if abs == 0 {
-            return Some(0);
-        }
-        let sign = bits >> 63;
-        let exp_raw = ((abs >> 52) & 0x7ff) as i32;
-        let frac = abs & ((1u64 << 52) - 1);
-        let is_sub = (exp_raw == 0) as i32;
-        let mant = if exp_raw == 0 {
-            frac
-        } else {
-            (1u64 << 52) | frac
-        };
-        let exp2 = (exp_raw + is_sub) - 1075;
-        let shift = ((exp2 + 1220) as u32) % 61;
-        let shifted = (mant as u128) << shift;
-        let rot = ((shifted as u64) & MERSENNE_P) | ((shifted >> 61) as u64);
-        let res = if sign != 0 { MERSENNE_P - rot } else { rot };
-        Some(res)
     }
 
     /// Exact canonical hash of an `f64` in the unified cross-type numeric hash space.
@@ -261,39 +342,6 @@ mod columnar {
         }
     }
 
-    /// Exact canonical residue of a `Decimal128(unscaled, scale)` (`value = unscaled * 10^(-scale)`)
-    /// modulo `P = 2^61 - 1`, safe for every `(i128, i8)` including `i128::MIN` and `i8::MIN`.
-    #[inline(always)]
-    #[must_use]
-    pub const fn mersenne_residue_decimal128(unscaled: i128, scale: i8) -> u64 {
-        if unscaled == 0 {
-            return 0;
-        }
-        let neg = unscaled < 0;
-        let mag = unscaled.unsigned_abs();
-        let l0 = (mag as u64) & MERSENNE_P;
-        let l1 = ((mag >> 61) as u64) & MERSENNE_P;
-        let l2 = (mag >> 122) as u64;
-        let r = mersenne_residue_u64(l0 + l1 + l2);
-        let (tbl, base) = if scale >= 0 {
-            (&INV_10_POW, INV_10_POW[1])
-        } else {
-            (&POW_10_MOD_P, 10)
-        };
-        let s = (scale as i32).unsigned_abs();
-        let factor = if s <= 38 {
-            tbl[s as usize]
-        } else {
-            pow_mod_p(base, s)
-        };
-        let scaled = mul_mod_p(r, factor);
-        if neg && scaled != 0 {
-            MERSENNE_P - scaled
-        } else {
-            scaled
-        }
-    }
-
     /// Exact canonical hash of a `Decimal128` in the unified cross-type numeric hash space.
     #[inline(always)]
     #[must_use]
@@ -303,48 +351,6 @@ mod columnar {
             seed ^ HASH_TAG_NUM,
         )
     }
-
-    macro_rules! impl_cmp_int_f64 {
-        ($(#[$doc:meta])* $name:ident, $ty:ty, $min:expr, $max_excl:expr) => {
-            $(#[$doc])*
-            #[inline]
-            #[must_use]
-            pub fn $name(n: $ty, f: f64) -> Option<Ordering> {
-                if f.is_nan() {
-                    return None;
-                }
-                if f < $min {
-                    return Some(Ordering::Greater);
-                }
-                if f >= $max_excl {
-                    return Some(Ordering::Less);
-                }
-                let trunc = f as $ty;
-                Some(match n.cmp(&trunc) {
-                    Ordering::Equal => {
-                        let frac = f - (trunc as f64);
-                        if frac > 0.0 {
-                            Ordering::Less
-                        } else if frac < 0.0 {
-                            Ordering::Greater
-                        } else {
-                            Ordering::Equal
-                        }
-                    }
-                    ord => ord,
-                })
-            }
-        };
-    }
-
-    impl_cmp_int_f64!(
-        /// Exact cross-type numeric comparison (`u64` vs `f64`) without precision loss above `2^53`.
-        cmp_u64_f64, u64, 0.0, 18_446_744_073_709_551_616.0
-    );
-    impl_cmp_int_f64!(
-        /// Exact cross-type numeric comparison (`i64` vs `f64`) without precision loss above `2^53`.
-        cmp_i64_f64, i64, -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0
-    );
 
     /// Seeded 64-bit hash of a signed 64-bit integer in the unified cross-type numeric hash space.
     #[inline(always)]

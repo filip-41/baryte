@@ -637,6 +637,7 @@ impl StagingArena {
                                 .chain(extra_attrs)
                                 .any(|a| a.name.ns() == AttrNs::Xlink);
                         let (default_uri, nsu) = match ns {
+                            // HTML elements emit node_ns::NONE so unprefixed XPath NameTest (ns_uri = None) matches; CSS html_mode folds NONE.
                             Namespace::Html => (NamespaceId::EMPTY, node_ns::NONE),
                             Namespace::Svg => get_ns(&mut svg_ns, SVG_NS_URI, &mut facts),
                             Namespace::MathMl => get_ns(&mut math_ns, MATHML_NS_URI, &mut facts),

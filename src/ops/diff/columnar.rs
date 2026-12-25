@@ -8,14 +8,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::model::columnar::hash::{hash_col_row, mix64};
+use crate::model::columnar::hash::{DEFAULT_HASH_SEED, hash_col_row, mix64};
 use crate::model::columnar::{
     ColumnData, ColumnVector, LogicalType, OwnedBatch, ScalarValue, VariantRef, cmp_decimal_vs_f64,
     cmp_decimal128_exact, decode_variant_framed,
 };
 use crate::ops::diff::{DEFAULT_MAX_DEPTH, DiffError, IndexTable, eq_f64_canonical};
-
-const DEFAULT_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Options controlling primary-key columnar diffing via [`diff_batches_with_options`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,12 +48,6 @@ pub struct ColumnarDiffResult {
     pub unchanged: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct RowLoc {
-    batch_idx: u32,
-    phys_row: u32,
-}
-
 /// Computes an `O(N)` primary-key diff between two [`OwnedBatch`] slices using default options.
 pub fn diff_batches(
     left: &[OwnedBatch],
@@ -72,16 +64,27 @@ pub fn diff_batches_with_options(
     key_cols: &[usize],
     opts: &ColumnarDiffOptions,
 ) -> Result<ColumnarDiffResult, DiffError> {
-    let bad = |message: alloc::string::String| DiffError::InvalidColumn { message };
+    let bad = |message| DiffError::InvalidColumn { message };
     if key_cols.is_empty() {
-        return Err(bad(alloc::string::String::from(
-            "key_cols must contain at least one column index",
-        )));
+        return Err(bad("key_cols must contain at least one column index".into()));
     }
-    let ncols = match (
-        validate_batches(left, "left")?,
-        validate_batches(right, "right")?,
-    ) {
+    let check_side = |batches: &[OwnedBatch], side: &str| {
+        batches.iter().enumerate().try_fold(None, |ncols, (bi, b)| {
+            if b.is_empty() && b.columns.is_empty() {
+                return Ok(ncols);
+            }
+            let n = b.columns.len();
+            if let Some(prev) = ncols
+                && prev != n
+            {
+                return Err(bad(format!(
+                    "{side} batch {bi} has {n} columns, expected {prev}"
+                )));
+            }
+            Ok(Some(n))
+        })
+    };
+    let ncols = match (check_side(left, "left")?, check_side(right, "right")?) {
         (Some(l), Some(r)) if l != r => {
             return Err(bad(format!(
                 "column count mismatch: left has {l}, right has {r}"
@@ -99,7 +102,7 @@ pub fn diff_batches_with_options(
         }
         is_key[kc] = true;
     }
-    let value_cols: Vec<usize> = (0..ncols).filter(|&c| !is_key[c]).collect();
+    let value_cols: Vec<_> = (0..ncols).filter(|&c| !is_key[c]).collect();
     let (left_locs, right_locs) = (flatten_active_rows(left), flatten_active_rows(right));
     if left_locs.is_empty() {
         return Ok(ColumnarDiffResult {
@@ -114,18 +117,13 @@ pub fn diff_batches_with_options(
         });
     }
     let seed = if opts.seed == 0 {
-        DEFAULT_SEED
+        DEFAULT_HASH_SEED
     } else {
         opts.seed
     };
     let mut table = IndexTable::new(left_locs.len(), left_locs.len());
     for (l_idx, &loc) in left_locs.iter().enumerate() {
-        let h = hash_row_key(
-            &left[loc.batch_idx as usize],
-            loc.phys_row as usize,
-            key_cols,
-            seed,
-        );
+        let h = hash_row_key(&left[loc.0 as usize], loc.1 as usize, key_cols, seed);
         if !table.insert_fifo(l_idx, h, |p| {
             keys_equal(left, left_locs[p], left, loc, key_cols)
         }) && opts.reject_duplicate_keys
@@ -133,18 +131,12 @@ pub fn diff_batches_with_options(
             return Err(DiffError::DuplicateKey { row: l_idx });
         }
     }
-    if right_locs.is_empty() {
-        return Ok(ColumnarDiffResult {
-            removed: (0..left_locs.len()).collect(),
-            ..Default::default()
-        });
-    }
 
     let (mut matched_left, mut added, mut modified, mut unchanged) =
         (vec![false; left_locs.len()], Vec::new(), Vec::new(), 0usize);
     for (r_idx, &r_loc) in right_locs.iter().enumerate() {
-        let rb = &right[r_loc.batch_idx as usize];
-        let h = hash_row_key(rb, r_loc.phys_row as usize, key_cols, seed);
+        let rb = &right[r_loc.0 as usize];
+        let h = hash_row_key(rb, r_loc.1 as usize, key_cols, seed);
         let Some(l_idx) = table.pop_fifo(h, |rep| {
             keys_equal(left, left_locs[rep], right, r_loc, key_cols)
         }) else {
@@ -153,16 +145,16 @@ pub fn diff_batches_with_options(
         };
         matched_left[l_idx] = true;
         let l_loc = left_locs[l_idx];
-        let lb = &left[l_loc.batch_idx as usize];
-        let changed: Vec<usize> = value_cols
+        let lb = &left[l_loc.0 as usize];
+        let changed: Vec<_> = value_cols
             .iter()
             .copied()
             .filter(|&c| {
                 !cells_equal(
                     &lb.columns[c],
-                    l_loc.phys_row as usize,
+                    l_loc.1 as usize,
                     &rb.columns[c],
-                    r_loc.phys_row as usize,
+                    r_loc.1 as usize,
                 )
             })
             .collect();
@@ -176,62 +168,38 @@ pub fn diff_batches_with_options(
             });
         }
     }
-    let removed = matched_left
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &m)| (!m).then_some(i))
-        .collect();
     Ok(ColumnarDiffResult {
         added,
-        removed,
+        removed: matched_left
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &m)| (!m).then_some(i))
+            .collect(),
         modified,
         unchanged,
     })
 }
 
-fn validate_batches(batches: &[OwnedBatch], side: &str) -> Result<Option<usize>, DiffError> {
-    let mut ncols = None;
-    for (bi, b) in batches.iter().enumerate() {
-        if b.is_empty() && b.columns.is_empty() {
-            continue;
-        }
-        let n = b.columns.len();
-        if let Some(prev) = ncols
-            && prev != n
-        {
-            return Err(DiffError::InvalidColumn {
-                message: format!("{side} batch {bi} has {n} columns, expected {prev}"),
-            });
-        }
-        ncols = Some(n);
-    }
-    Ok(ncols)
-}
-
-fn flatten_active_rows(batches: &[OwnedBatch]) -> Vec<RowLoc> {
+fn flatten_active_rows(batches: &[OwnedBatch]) -> Vec<(u32, u32)> {
     let mut locs = Vec::with_capacity(batches.iter().map(OwnedBatch::len).sum());
     for (bi, b) in batches.iter().enumerate() {
-        let mk = |phys_row| RowLoc {
-            batch_idx: bi as u32,
-            phys_row,
-        };
         match &b.sel {
-            Some(sel) => locs.extend(sel.iter().copied().map(mk)),
-            None => locs.extend((0..b.raw_len() as u32).map(mk)),
+            Some(sel) => locs.extend(sel.iter().map(|&r| (bi as u32, r))),
+            None => locs.extend((0..b.raw_len() as u32).map(|r| (bi as u32, r))),
         }
     }
     locs
 }
 
 #[inline]
-fn hash_row_key(batch: &OwnedBatch, phys_row: usize, key_cols: &[usize], seed: u64) -> u64 {
-    if key_cols.len() == 1 {
-        return hash_col_row(&batch.columns[key_cols[0]], phys_row, seed);
+fn hash_row_key(batch: &OwnedBatch, row: usize, key_cols: &[usize], seed: u64) -> u64 {
+    if let &[c] = key_cols {
+        return hash_col_row(&batch.columns[c], row, seed);
     }
     key_cols.iter().enumerate().fold(seed, |acc, (i, &c)| {
         mix64(
-            acc ^ hash_col_row(&batch.columns[c], phys_row, seed)
-                ^ ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
+            acc ^ hash_col_row(&batch.columns[c], row, seed)
+                ^ (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
         )
     })
 }
@@ -239,20 +207,15 @@ fn hash_row_key(batch: &OwnedBatch, phys_row: usize, key_cols: &[usize], seed: u
 #[inline]
 fn keys_equal(
     left: &[OwnedBatch],
-    l: RowLoc,
+    l: (u32, u32),
     right: &[OwnedBatch],
-    r: RowLoc,
+    r: (u32, u32),
     key_cols: &[usize],
 ) -> bool {
-    let (lb, rb) = (&left[l.batch_idx as usize], &right[r.batch_idx as usize]);
-    key_cols.iter().all(|&c| {
-        cells_equal(
-            &lb.columns[c],
-            l.phys_row as usize,
-            &rb.columns[c],
-            r.phys_row as usize,
-        )
-    })
+    let (lb, rb) = (&left[l.0 as usize], &right[r.0 as usize]);
+    key_cols
+        .iter()
+        .all(|&c| cells_equal(&lb.columns[c], l.1 as usize, &rb.columns[c], r.1 as usize))
 }
 
 fn cells_equal(a: &ColumnVector<'_>, ra: usize, b: &ColumnVector<'_>, rb: usize) -> bool {
@@ -306,14 +269,12 @@ fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
     }
 }
 
-#[inline]
-fn decode_var(bytes: &[u8]) -> Option<VariantRef<'_>> {
-    decode_variant_framed(bytes).and_then(|(m, v)| VariantRef::decode(m, v))
-}
-
 fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue, depth: usize) -> bool {
     if depth >= DEFAULT_MAX_DEPTH {
         return false;
+    }
+    fn var(bytes: &[u8]) -> Option<VariantRef<'_>> {
+        decode_variant_framed(bytes).and_then(|(m, v)| VariantRef::decode(m, v))
     }
     match (a, b) {
         (ScalarValue::Null, ScalarValue::Null) | (ScalarValue::Absent, ScalarValue::Absent) => true,
@@ -321,14 +282,12 @@ fn scalars_cell_equal(a: &ScalarValue, b: &ScalarValue, depth: usize) -> bool {
         (ScalarValue::Float64(x), ScalarValue::Float64(y)) => eq_f64_canonical(*x, *y),
         (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => x == y,
         (ScalarValue::Binary(x), ScalarValue::Binary(y)) => x == y,
-        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => {
-            match (decode_var(x), decode_var(y)) {
-                (Some(vx), Some(vy)) => vx.cmp_jq_total(&vy) == Ordering::Equal,
-                _ => x == y,
-            }
-        }
+        (ScalarValue::Variant(x), ScalarValue::Variant(y)) => match (var(x), var(y)) {
+            (Some(vx), Some(vy)) => vx.cmp_jq_total(&vy) == Ordering::Equal,
+            _ => x == y,
+        },
         (ScalarValue::Variant(x), other) | (other, ScalarValue::Variant(x)) => {
-            decode_var(x).is_some_and(|vx| vx.cmp_vs_scalar(other) == Some(Ordering::Equal))
+            var(x).is_some_and(|vx| vx.cmp_vs_scalar(other) == Some(Ordering::Equal))
         }
         (ScalarValue::List(xs), ScalarValue::List(ys)) => {
             xs.len() == ys.len()

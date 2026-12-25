@@ -753,31 +753,7 @@ pub fn hmac_sha512_bytes(key: &[u8], data: &[u8]) -> [u8; 64] {
     hmac::<128, 64>(key, data, sha512_bytes)
 }
 
-const CRC32_LUT: [u32; 256] = {
-    let mut t = [0u32; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        let mut c = i as u32;
-        let mut j = 0;
-        while j < 8 {
-            c = (c >> 1) ^ (0xedb8_8320 & (c & 1).wrapping_neg());
-            j += 1;
-        }
-        t[i] = c;
-        i += 1;
-    }
-    t
-};
-
-/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
-#[must_use]
-pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc = CRC32_LUT[((crc ^ u32::from(b)) & 0xff) as usize] ^ (crc >> 8);
-    }
-    !crc
-}
+pub use crate::io::checksum::crc32_ieee;
 
 /// Formats 16 raw UUID bytes as a canonical lowercase hyphenated RFC 9562 UUID string.
 #[must_use]

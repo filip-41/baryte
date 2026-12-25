@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::kern::utf8::validate_utf8;
 use crate::model::facts::{FactKind, FactSpan, TreeFacts};
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, node_flags};
+use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape, node_flags};
 
 use super::{
     MsgPackDocument, MsgPackError, MsgPackOptions, decode_timestamp, timestamp_to_node_parts,
@@ -38,8 +38,11 @@ pub fn parse_with_options(
     opts: MsgPackOptions,
 ) -> Result<MsgPackDocument<'_>, MsgPackError> {
     need(!src.is_empty(), MsgPackError::Empty)?;
-    let mut dec = Decoder::new(src, opts);
-    let end = dec.decode_one(0)?;
+    let (mut dec, mut stack) = (
+        Decoder::new(src, opts, src.len() >> 4),
+        Vec::with_capacity(16),
+    );
+    let end = dec.decode_one(0, &mut stack)?;
     need(end == src.len(), MsgPackError::TrailingBytes(end as u64))?;
     dec.finish(end as u64)
 }
@@ -54,17 +57,51 @@ pub fn parse_stream_with_options(
     src: &[u8],
     opts: MsgPackOptions,
 ) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    let (mut docs, mut pos) = (Vec::new(), 0usize);
+    let (mut docs, mut stack, mut pos) = (Vec::new(), Vec::with_capacity(16), 0usize);
     while pos < src.len() {
-        let mut dec = Decoder::new(src, opts);
-        let next = dec.decode_one(pos)?;
+        let mut dec = Decoder::new(src, opts, ((src.len() - pos) >> 4).min(32));
+        let next = dec.decode_one(pos, &mut stack)?;
         docs.push(dec.finish(next as u64)?);
         pos = next;
     }
     Ok(docs)
 }
 
-#[inline]
+/// Streams a MessagePack sequence record-by-record into a reused tape buffer, invoking `on_doc`
+/// with each decoded `(&TreeTape, Option<&TreeFacts>)` without retaining documents.
+pub fn parse_stream_each<E: From<MsgPackError>>(
+    src: &[u8],
+    on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+) -> Result<(), E> {
+    parse_stream_each_with_options(src, MsgPackOptions::default(), on_doc)
+}
+
+/// Streams a MessagePack sequence record-by-record with explicit [`MsgPackOptions`].
+pub fn parse_stream_each_with_options<E: From<MsgPackError>>(
+    src: &[u8],
+    opts: MsgPackOptions,
+    mut on_doc: impl FnMut(&TreeTape<'_>, Option<&TreeFacts>) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut dec = Decoder::new(src, opts, (src.len() >> 4).min(256));
+    let (mut stack, mut pos) = (Vec::with_capacity(16), 0usize);
+    while pos < src.len() {
+        dec.reset();
+        let next = dec.decode_one(pos, &mut stack)?;
+        let tape = dec
+            .sink
+            .finish_in_place(next as u64)
+            .map_err(MsgPackError::from)?;
+        let facts = (!dec.facts.is_empty()).then(|| {
+            dec.facts.finalize();
+            &dec.facts
+        });
+        on_doc(tape, facts)?;
+        pos = next;
+    }
+    Ok(())
+}
+
+#[inline(always)]
 fn take_bytes(src: &[u8], pos: usize, n: usize) -> Result<&[u8], MsgPackError> {
     let end = pos
         .checked_add(n)
@@ -73,11 +110,15 @@ fn take_bytes(src: &[u8], pos: usize, n: usize) -> Result<&[u8], MsgPackError> {
         .ok_or(MsgPackError::UnexpectedEof(pos as u64))
 }
 
-#[inline]
+#[inline(always)]
 fn read_be(src: &[u8], pos: usize, n: usize) -> Result<u64, MsgPackError> {
-    Ok(take_bytes(src, pos, n)?
-        .iter()
-        .fold(0u64, |a, &b| (a << 8) | u64::from(b)))
+    let s = take_bytes(src, pos, n)?;
+    Ok(match n {
+        1 => u64::from(s[0]),
+        2 => u64::from(u16::from_be_bytes([s[0], s[1]])),
+        4 => u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])),
+        _ => u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -97,8 +138,8 @@ struct Decoder<'src> {
 }
 
 impl<'src> Decoder<'src> {
-    fn new(src: &'src [u8], opts: MsgPackOptions) -> Self {
-        let mut sink = TapeSink::new(src);
+    fn new(src: &'src [u8], opts: MsgPackOptions, cap: usize) -> Self {
+        let mut sink = TapeSink::with_capacity(src, cap);
         let regs = sink.init_regs();
         Self {
             src,
@@ -110,6 +151,16 @@ impl<'src> Decoder<'src> {
         }
     }
 
+    #[inline]
+    fn reset(&mut self) {
+        self.sink.reset();
+        self.regs = self.sink.init_regs();
+        if !self.facts.is_empty() {
+            self.facts = TreeFacts::new();
+        }
+        self.node_count = 0;
+    }
+
     fn finish(mut self, end: u64) -> Result<MsgPackDocument<'src>, MsgPackError> {
         let tape = self.sink.finish(end)?;
         self.facts.finalize();
@@ -119,14 +170,15 @@ impl<'src> Decoder<'src> {
         })
     }
 
+    #[inline(always)]
     fn step(
         &mut self,
-        res: (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
+        (regs, act): (<TapeSink<'src> as DemandSink>::Regs, SinkAction),
         pos: usize,
         inc: bool,
     ) -> Result<(), MsgPackError> {
-        self.regs = res.0;
-        if res.1 != SinkAction::Continue {
+        self.regs = regs;
+        if act != SinkAction::Continue {
             return Err(self
                 .sink
                 .failure_kind()
@@ -138,6 +190,7 @@ impl<'src> Decoder<'src> {
         Ok(())
     }
 
+    #[inline(always)]
     fn emit_typed(
         &mut self,
         lo: u64,
@@ -150,34 +203,19 @@ impl<'src> Decoder<'src> {
         self.step(r, pos, true)
     }
 
-    fn emit_slice(
+    fn decode_one(
         &mut self,
-        start: usize,
-        len: usize,
-        k: NodeKind,
-        role: NodeRole,
-        fl: u16,
-        pos: usize,
-    ) -> Result<(), MsgPackError> {
-        let r = self
-            .sink
-            .on_scalar(self.regs, start as u64, len as u32, k, role, fl);
-        self.step(r, pos, true)
-    }
-
-    fn decode_one(&mut self, start_pos: usize) -> Result<usize, MsgPackError> {
-        let (mut stack, mut pos, mut root_done) =
-            (Vec::<Frame>::with_capacity(16), start_pos, false);
+        start_pos: usize,
+        stack: &mut Vec<Frame>,
+    ) -> Result<usize, MsgPackError> {
+        stack.clear();
+        let (mut pos, mut root_done) = (start_pos, false);
         loop {
             while let Some(&top) = stack.last()
                 && top.rem == 0
             {
                 stack.pop();
-                let k = if top.is_map {
-                    NodeKind::Object
-                } else {
-                    NodeKind::Array
-                };
+                let k = [NodeKind::Array, NodeKind::Object][usize::from(top.is_map)];
                 let r = self.sink.on_close(self.regs, pos as u64, k);
                 self.step(r, pos, false)?;
             }
@@ -197,11 +235,7 @@ impl<'src> Decoder<'src> {
                 }
                 Some(f) => {
                     f.rem -= 1;
-                    let r = if f.is_map && f.key {
-                        NodeRole::Key
-                    } else {
-                        NodeRole::Value
-                    };
+                    let r = [NodeRole::Value, NodeRole::Key][usize::from(f.is_map && f.key)];
                     f.key ^= f.is_map;
                     r
                 }
@@ -240,11 +274,7 @@ impl<'src> Decoder<'src> {
                         n <= (self.src.len() - pos) as u64,
                         MsgPackError::UnexpectedEof(item_start as u64),
                     )?;
-                    let k = if is_map {
-                        NodeKind::Object
-                    } else {
-                        NodeKind::Array
-                    };
+                    let k = [NodeKind::Array, NodeKind::Object][usize::from(is_map)];
                     let r = self
                         .sink
                         .on_open(self.regs, item_start as u64, k, NodeRole::Value);
@@ -269,24 +299,24 @@ impl<'src> Decoder<'src> {
                     )?;
                     let start = pos + hlen;
                     let bytes = take_bytes(self.src, start, len)?;
-                    need(
-                        !is_str || !self.opts.strict_utf8 || validate_utf8(bytes),
-                        MsgPackError::InvalidUtf8(start as u64),
-                    )?;
                     let (k, fl) = if is_str {
+                        let ascii = bytes.is_ascii();
+                        need(
+                            ascii || !self.opts.strict_utf8 || validate_utf8(bytes),
+                            MsgPackError::InvalidUtf8(start as u64),
+                        )?;
                         (
                             NodeKind::String,
-                            if bytes.is_ascii() {
-                                node_flags::PURE_ASCII
-                            } else {
-                                0
-                            },
+                            if ascii { node_flags::PURE_ASCII } else { 0 },
                         )
                     } else {
                         (NodeKind::Bytes, 0)
                     };
                     pos = start + len;
-                    self.emit_slice(start, len, k, role, fl, item_start)?;
+                    let r = self
+                        .sink
+                        .on_scalar(self.regs, start as u64, len as u32, k, role, fl);
+                    self.step(r, item_start, true)?;
                 }
                 0xC0 | 0xC2 | 0xC3 => {
                     pos += 1;
@@ -319,25 +349,21 @@ impl<'src> Decoder<'src> {
                     if ext_type == -1 && self.opts.validate_timestamps {
                         let (sec, nsec) = decode_timestamp(payload)
                             .map_err(|_| MsgPackError::InvalidTimestamp(item_start as u64))?;
-                        let (ticks, unit, tz) = timestamp_to_node_parts(sec, nsec);
-                        self.emit_typed(
-                            ticks as u64,
-                            u32::from(tz) | (unit << 16),
-                            NodeKind::Timestamp64,
-                            role,
-                            item_start,
-                        )?;
+                        let (t, u, tz) = timestamp_to_node_parts(sec, nsec);
+                        let meta = u32::from(tz) | (u << 16);
+                        self.emit_typed(t as u64, meta, NodeKind::Timestamp64, role, item_start)?;
                     } else {
-                        self.emit_slice(ds, len, NodeKind::Bytes, role, 0, item_start)?;
+                        let (lo, len) = (ds as u64, len as u32);
+                        let r = self
+                            .sink
+                            .on_scalar(self.regs, lo, len, NodeKind::Bytes, role, 0);
+                        self.step(r, item_start, true)?;
                     }
                 }
                 0xCA | 0xCB => {
                     let (nb, bits) = if b == 0xCA {
-                        (
-                            4,
-                            f64::from(f32::from_bits(read_be(self.src, pos + 1, 4)? as u32))
-                                .to_bits(),
-                        )
+                        let f = f32::from_bits(read_be(self.src, pos + 1, 4)? as u32);
+                        (4, f64::from(f).to_bits())
                     } else {
                         (8, read_be(self.src, pos + 1, 8)?)
                     };
@@ -351,11 +377,7 @@ impl<'src> Decoder<'src> {
                     let (v, k) = if b <= 0xCF {
                         (
                             raw,
-                            if raw <= i64::MAX as u64 {
-                                NodeKind::Int
-                            } else {
-                                NodeKind::Uint
-                            },
+                            [NodeKind::Uint, NodeKind::Int][usize::from(raw <= i64::MAX as u64)],
                         )
                     } else {
                         let s = match nb {

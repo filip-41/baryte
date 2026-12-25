@@ -9,6 +9,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -22,16 +23,17 @@ use crate::model::columnar::{
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
 use crate::model::write::{
-    DEFAULT_MAX_ROW_GROUP_BYTES, FormatBatchWriter, WriteError, WriteOptions, WriteReport,
+    BatchChunkBuilder, DEFAULT_MAX_ROW_GROUP_BYTES, EncodedChunk, FormatBatchWriter, WriteError,
+    WriteOptions, WriteReport,
 };
 
 use super::thrift::{CompressionCodec, Encoding, PageType, PhysicalType, RepetitionType};
 
-const DEFAULT_ROW_GROUP_ROWS: usize = 65_536;
-const DEFAULT_PAGE_ROWS: usize = 20_000;
 const MAX_DICT_ENTRIES: usize = 65_536;
 const MAX_DICT_BYTES: usize = 1024 * 1024;
+const MAX_STAT_BYTES: usize = 64;
 const DICT_HASH_SEED: u64 = 0x5041_5251_5545_5431;
+const MISMATCH: WriteError = WriteError::UnsupportedValue("Parquet column type mismatch");
 
 #[inline]
 fn to_i32(v: usize, msg: &'static str) -> Result<i32, WriteError> {
@@ -62,8 +64,8 @@ impl Default for ParquetWriteOptions {
     #[inline]
     fn default() -> Self {
         Self {
-            row_group_rows: DEFAULT_ROW_GROUP_ROWS,
-            page_rows: DEFAULT_PAGE_ROWS,
+            row_group_rows: 65_536,
+            page_rows: 20_000,
             compression: CompressionCodec::Snappy,
             dictionary_encoding: true,
             write_page_index: true,
@@ -73,117 +75,80 @@ impl Default for ParquetWriteOptions {
     }
 }
 
-// Minimal Thrift Compact Protocol (TCompactProtocol) encoder.
+// Minimal Thrift Compact Protocol (TCompactProtocol) encoder tracking `last_field_id`.
 
-const CT_BOOL_TRUE: u8 = 1;
-const CT_BOOL_FALSE: u8 = 2;
+const CT_TRUE: u8 = 1;
+const CT_FALSE: u8 = 2;
 const CT_BYTE: u8 = 3;
 const CT_I16: u8 = 4;
 const CT_I32: u8 = 5;
 const CT_I64: u8 = 6;
-const CT_BINARY: u8 = 8;
+const CT_BIN: u8 = 8;
 const CT_LIST: u8 = 9;
 const CT_STRUCT: u8 = 12;
 
-struct CompactWriter {
-    buf: Vec<u8>,
-}
+#[derive(Default)]
+struct Cw(Vec<u8>, i16);
 
-impl CompactWriter {
-    fn new() -> Self {
-        Self {
-            buf: Vec::with_capacity(256),
-        }
+impl Cw {
+    fn zz(&mut self, v: i64) {
+        uleb(((v << 1) ^ (v >> 63)) as u64, &mut self.0);
     }
-
-    fn write_uleb128(&mut self, v: u64) {
-        write_uleb128_vec(v, &mut self.buf);
-    }
-
-    fn write_zigzag(&mut self, v: i64) {
-        self.write_uleb128(((v << 1) ^ (v >> 63)) as u64);
-    }
-
-    fn field_header(&mut self, last_id: &mut i16, fid: i16, ct: u8) {
-        let delta = fid - *last_id;
-        if (1..=15).contains(&delta) {
-            self.buf.push(((delta as u8) << 4) | ct);
+    fn hdr(&mut self, fid: i16, ct: u8) {
+        let d = fid - self.1;
+        if (1..=15).contains(&d) {
+            self.0.push(((d as u8) << 4) | ct);
         } else {
-            self.buf.push(ct);
-            self.write_zigzag(i64::from(fid));
+            self.0.push(ct);
+            self.zz(i64::from(fid));
         }
-        *last_id = fid;
+        self.1 = fid;
     }
-
-    fn write_int_field(&mut self, last_id: &mut i16, fid: i16, ct: u8, v: i64) {
-        self.field_header(last_id, fid, ct);
-        self.write_zigzag(v);
+    fn fi(&mut self, fid: i16, ct: u8, v: i64) {
+        self.hdr(fid, ct);
+        self.zz(v);
     }
-
-    fn write_bool_field(&mut self, last_id: &mut i16, fid: i16, v: bool) {
-        self.field_header(last_id, fid, if v { CT_BOOL_TRUE } else { CT_BOOL_FALSE });
+    fn f32(&mut self, fid: i16, v: i32) {
+        self.fi(fid, CT_I32, i64::from(v));
     }
-
-    fn write_byte_field(&mut self, last_id: &mut i16, fid: i16, v: i8) {
-        self.field_header(last_id, fid, CT_BYTE);
-        self.buf.push(v as u8);
+    fn f64(&mut self, fid: i16, v: i64) {
+        self.fi(fid, CT_I64, v);
     }
-
-    fn write_i32_field(&mut self, last_id: &mut i16, fid: i16, v: i32) {
-        self.write_int_field(last_id, fid, CT_I32, i64::from(v));
+    fn bin(&mut self, b: &[u8]) {
+        uleb(b.len() as u64, &mut self.0);
+        self.0.extend_from_slice(b);
     }
-
-    fn write_i64_field(&mut self, last_id: &mut i16, fid: i16, v: i64) {
-        self.write_int_field(last_id, fid, CT_I64, v);
+    fn fbin(&mut self, fid: i16, b: &[u8]) {
+        self.hdr(fid, CT_BIN);
+        self.bin(b);
     }
-
-    fn write_binary_raw(&mut self, b: &[u8]) {
-        self.write_uleb128(b.len() as u64);
-        self.buf.extend_from_slice(b);
-    }
-
-    fn write_binary_field(&mut self, last_id: &mut i16, fid: i16, b: &[u8]) {
-        self.field_header(last_id, fid, CT_BINARY);
-        self.write_binary_raw(b);
-    }
-
-    fn write_list_field_header(&mut self, last_id: &mut i16, fid: i16, elem_ct: u8, len: usize) {
-        self.field_header(last_id, fid, CT_LIST);
-        if len < 15 {
-            self.buf.push(((len as u8) << 4) | elem_ct);
-        } else {
-            self.buf.push(0xF0 | elem_ct);
-            self.write_uleb128(len as u64);
+    fn flist(&mut self, fid: i16, ct: u8, n: usize) {
+        self.hdr(fid, CT_LIST);
+        self.0
+            .push((if n < 15 { (n as u8) << 4 } else { 0xF0 }) | ct);
+        if n >= 15 {
+            uleb(n as u64, &mut self.0);
         }
     }
-
-    fn write_struct_field(&mut self, last_id: &mut i16, fid: i16, f: impl FnOnce(&mut Self)) {
-        self.field_header(last_id, fid, CT_STRUCT);
+    fn elem(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = core::mem::replace(&mut self.1, 0);
         f(self);
-        self.buf.push(0);
+        self.0.push(0);
+        self.1 = saved;
     }
-
-    fn write_union_struct(
-        &mut self,
-        last_id: &mut i16,
-        fid: i16,
-        inner_fid: i16,
-        f: impl FnOnce(&mut Self),
-    ) {
-        self.write_struct_field(last_id, fid, |lw| {
-            let mut ll = 0i16;
-            lw.write_struct_field(&mut ll, inner_fid, f);
-        });
+    fn fstruct(&mut self, fid: i16, f: impl FnOnce(&mut Self)) {
+        self.hdr(fid, CT_STRUCT);
+        self.elem(f);
     }
-
-    fn finish_struct(&mut self) {
-        self.buf.push(0);
+    fn finish(mut self) -> Vec<u8> {
+        self.0.push(0);
+        self.0
     }
 }
 
 // Hybrid RLE / Bit-Packed encoder (definition levels + dictionary indices).
 
-fn write_uleb128_vec(mut v: u64, out: &mut Vec<u8>) {
+fn uleb(mut v: u64, out: &mut Vec<u8>) {
     loop {
         let b = (v & 0x7F) as u8;
         v >>= 7;
@@ -194,205 +159,169 @@ fn write_uleb128_vec(mut v: u64, out: &mut Vec<u8>) {
     }
 }
 
-/// Encodes `values` (`0 <= v < (1 << bit_width)`, `1 <= bit_width <= 32`) using Parquet Hybrid
-/// RLE / Bit-Packed encoding into `out`.
-fn encode_rle_hybrid(values: &[u32], bit_width: u8, out: &mut Vec<u8>) {
-    debug_assert!((1..=32).contains(&bit_width));
+/// Encodes `values` (`1 <= bw <= 16`) using Parquet Hybrid RLE / Bit-Packed encoding.
+fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
+    debug_assert!((1..=16).contains(&bw_u8));
     let (bw, byte_w, n) = (
-        usize::from(bit_width),
-        usize::from(bit_width).div_ceil(8),
+        usize::from(bw_u8),
+        usize::from(bw_u8).div_ceil(8),
         values.len(),
     );
-    let (mut i, mut bp_buf) = (0usize, Vec::<u32>::new());
-
-    let flush_bp = |bp: &mut Vec<u32>, dst: &mut Vec<u8>, pad_final: bool| {
-        if bp.is_empty() {
+    let (mut i, mut bp, mut bp_len) = (0usize, [0u32; 512], 0usize);
+    let flush = |bp: &mut [u32; 512], len: &mut usize, dst: &mut Vec<u8>| {
+        if *len == 0 {
             return;
         }
-        let rem = bp.len() % 8;
+        let rem = *len & 7;
         if rem != 0 {
-            debug_assert!(pad_final, "mid-stream bit-packed flush must be 8-aligned");
-            bp.resize(bp.len() + (8 - rem), 0);
+            bp[*len..*len + (8 - rem)].fill(0);
+            *len += 8 - rem;
         }
-        // Max groups per bit-packed run header is `(1 << 30) - 1`; split cleanly in chunks of 64 groups.
-        for chunk in bp.chunks(64 * 8) {
-            write_uleb128_vec((((chunk.len() / 8) as u64) << 1) | 1, dst);
-            let mut packed = [0u8; 32];
-            for grp in chunk.chunks_exact(8) {
-                packed[..bw].fill(0);
-                for (lane, &val) in grp.iter().enumerate() {
-                    let (mut bit_pos, mut left, mut v) = (lane * bw, bw, val);
-                    while left > 0 {
-                        let (byte_idx, bit_off) = (bit_pos >> 3, bit_pos & 7);
-                        let take = (8 - bit_off).min(left);
-                        let mask = (1u32 << take) - 1;
-                        packed[byte_idx] |= ((v & mask) as u8) << bit_off;
-                        v >>= take;
-                        bit_pos += take;
-                        left -= take;
-                    }
-                }
-                dst.extend_from_slice(&packed[..bw]);
+        uleb((((*len >> 3) as u64) << 1) | 1, dst);
+        dst.reserve((*len >> 3) * bw);
+        for grp in bp[..*len].chunks_exact(8) {
+            let mut acc = 0u128;
+            for (l, &v) in grp.iter().enumerate() {
+                acc |= u128::from(v) << (l * bw);
             }
+            dst.extend_from_slice(&acc.to_le_bytes()[..bw]);
         }
-        bp.clear();
+        *len = 0;
     };
-
     while i < n {
-        let v = values[i];
-        let mut run = 1usize;
+        let (v, mut run) = (values[i], 1usize);
         while i + run < n && values[i + run] == v {
             run += 1;
         }
-        let need = (8 - (bp_buf.len() % 8)) % 8;
+        let need = (8 - (bp_len & 7)) & 7;
         if run >= 8 + need {
-            if need > 0 {
-                bp_buf.resize(bp_buf.len() + need, v);
-            }
-            flush_bp(&mut bp_buf, out, false);
-            write_uleb128_vec(((run - need) as u64) << 1, out);
+            bp[bp_len..bp_len + need].fill(v);
+            bp_len += need;
+            flush(&mut bp, &mut bp_len, out);
+            uleb(((run - need) as u64) << 1, out);
             out.extend_from_slice(&v.to_le_bytes()[..byte_w]);
         } else {
-            bp_buf.extend_from_slice(&values[i..i + run]);
-            if bp_buf.len() >= 64 * 8 {
-                let tail = bp_buf.split_off((bp_buf.len() / 8) * 8);
-                flush_bp(&mut bp_buf, out, false);
-                bp_buf = tail;
+            let mut off = 0usize;
+            while off < run {
+                let take = (run - off).min(512 - bp_len);
+                bp[bp_len..bp_len + take].copy_from_slice(&values[i + off..i + off + take]);
+                bp_len += take;
+                off += take;
+                if bp_len == 512 {
+                    flush(&mut bp, &mut bp_len, out);
+                }
             }
         }
         i += run;
     }
-    flush_bp(&mut bp_buf, out, true);
+    flush(&mut bp, &mut bp_len, out);
 }
 
 // Pure no_std + alloc compression codecs (UNCOMPRESSED, SNAPPY, GZIP, ZSTD).
 
 fn compress_snappy_raw(src: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    out.reserve(src.len() + 32);
-    write_uleb128_vec(src.len() as u64, out);
-    if src.is_empty() {
-        return;
-    }
-
-    fn emit_literal(lit: &[u8], out: &mut Vec<u8>) {
+    out.reserve(src.len() + (src.len() >> 10) + 64);
+    uleb(src.len() as u64, out);
+    #[inline(always)]
+    fn emit_lit(lit: &[u8], out: &mut Vec<u8>) {
         let Some(n) = lit.len().checked_sub(1) else {
             return;
         };
         if n < 60 {
             out.push((n as u8) << 2);
         } else {
-            let bytes = (n as u32).to_le_bytes();
-            let k = if n < 256 {
-                1
-            } else if n < 65_536 {
-                2
-            } else if n < (1 << 24) {
-                3
-            } else {
-                4
-            };
+            let k = (32 - (n as u32).leading_zeros()).div_ceil(8) as usize;
             out.push((59 + k as u8) << 2);
-            out.extend_from_slice(&bytes[..k]);
+            out.extend_from_slice(&(n as u32).to_le_bytes()[..k]);
         }
         out.extend_from_slice(lit);
     }
-
-    fn emit_copy(offset: usize, mut len: usize, out: &mut Vec<u8>) {
-        let off16 = (offset as u16).to_le_bytes();
+    #[inline(always)]
+    fn emit_copy(off: usize, mut len: usize, out: &mut Vec<u8>) {
+        let o16 = (off as u16).to_le_bytes();
         while len > 0 {
-            if len >= 68 {
-                out.push((63u8 << 2) | 0x02);
-                out.extend_from_slice(&off16);
-                len -= 64;
+            let step = if len >= 68 {
+                64
             } else if len > 64 {
-                out.push((59u8 << 2) | 0x02);
-                out.extend_from_slice(&off16);
-                len -= 60;
-            } else if (4..=11).contains(&len) && offset < 2048 {
-                out.push((((offset >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 0x01);
-                out.push((offset & 0xFF) as u8);
-                len = 0;
+                60
             } else {
-                out.push((((len - 1) as u8) << 2) | 0x02);
-                out.extend_from_slice(&off16);
-                len = 0;
+                0
+            };
+            if step != 0 {
+                out.push((((step - 1) as u8) << 2) | 2);
+                out.extend_from_slice(&o16);
+                len -= step;
+            } else if (4..=11).contains(&len) && off < 2048 {
+                out.push((((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1);
+                out.push(off as u8);
+                break;
+            } else {
+                out.push((((len - 1) as u8) << 2) | 2);
+                out.extend_from_slice(&o16);
+                break;
             }
         }
     }
-
-    // Process in 32 KiB blocks so `u16` hash offsets always fit without overflow.
-    const BLOCK: usize = 32 * 1024;
-    const TABLE_BITS: u32 = 12;
-    const TABLE_SIZE: usize = 1 << TABLE_BITS;
-    let mut table = [0u16; TABLE_SIZE];
-
-    for block in src.chunks(BLOCK) {
-        table.fill(0);
-        let len = block.len();
+    #[inline(always)]
+    fn ld32(b: &[u8], p: usize) -> u32 {
+        u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
+    }
+    let mut table = [0u16; 1 << 12];
+    for blk in src.chunks(32 * 1024) {
+        let len = blk.len();
         if len < 15 {
-            emit_literal(block, out);
+            emit_lit(blk, out);
             continue;
         }
-        let (mut next_emit, mut ip) = (0usize, 1usize);
-        while ip <= len - 4 {
-            let hash = |p: usize| {
-                (u32::from_le_bytes(block[p..p + 4].try_into().unwrap()).wrapping_mul(0x1e35_a7bd)
-                    >> (32 - TABLE_BITS)) as usize
-            };
-            let h = hash(ip);
+        table.fill(0);
+        let (limit, mut next_emit, mut ip, mut skip) = (len - 4, 0usize, 1usize, 32usize);
+        while ip <= limit {
+            let v = ld32(blk, ip);
+            let h = (v.wrapping_mul(0x1e35_a7bd) >> 20) as usize;
             let cand = usize::from(table[h]);
             table[h] = ip as u16;
-            if cand < ip && ip - cand <= 65_535 && block[cand..cand + 4] == block[ip..ip + 4] {
-                emit_literal(&block[next_emit..ip], out);
+            if cand < ip && ld32(blk, cand) == v {
+                emit_lit(&blk[next_emit..ip], out);
                 let mut m = 4usize;
-                while ip + m < len && block[cand + m] == block[ip + m] {
+                while ip + m + 8 <= len {
+                    let a = u64::from_le_bytes(blk[cand + m..cand + m + 8].try_into().unwrap());
+                    let b = u64::from_le_bytes(blk[ip + m..ip + m + 8].try_into().unwrap());
+                    if a != b {
+                        m += ((a ^ b).trailing_zeros() >> 3) as usize;
+                        break;
+                    }
+                    m += 8;
+                }
+                while ip + m < len && blk[cand + m] == blk[ip + m] {
                     m += 1;
                 }
                 emit_copy(ip - cand, m, out);
                 ip += m;
                 next_emit = ip;
-                if ip <= len - 4 {
-                    table[hash(ip - 1)] = (ip - 1) as u16;
+                skip = 32;
+                if ip <= limit {
+                    let ph = (ld32(blk, ip - 1).wrapping_mul(0x1e35_a7bd) >> 20) as usize;
+                    table[ph] = (ip - 1) as u16;
                 }
             } else {
-                ip += 1;
+                ip += skip >> 5;
+                skip += 2;
             }
         }
-        if next_emit < len {
-            emit_literal(&block[next_emit..], out);
-        }
+        emit_lit(&blk[next_emit..], out);
     }
 }
 
 #[cfg(feature = "io-gzip")]
-fn crc32_ieee(data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let (mut tbl, mut i) = ([0u32; 256], 0usize);
-        while i < 256 {
-            let (mut c, mut j) = (i as u32, 0);
-            while j < 8 {
-                c = (c >> 1) ^ (0xEDB8_8320 & (c & 1).wrapping_neg());
-                j += 1;
-            }
-            tbl[i] = c;
-            i += 1;
-        }
-        tbl
-    };
-    !data.iter().fold(!0u32, |crc, &b| {
-        TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8)
-    })
-}
-
-#[cfg(feature = "io-gzip")]
 fn compress_gzip_raw(src: &[u8], out: &mut Vec<u8>) {
+    let crc = crate::io::checksum::crc32_ieee(src);
+    let def = miniz_oxide::deflate::compress_to_vec(src, 6);
     out.clear();
-    let deflated = miniz_oxide::deflate::compress_to_vec(src, 6);
-    out.reserve(18 + deflated.len());
+    out.reserve(18 + def.len());
     out.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
-    out.extend_from_slice(&deflated);
-    out.extend_from_slice(&crc32_ieee(src).to_le_bytes());
+    out.extend_from_slice(&def);
+    out.extend_from_slice(&crc.to_le_bytes());
     out.extend_from_slice(&(src.len() as u32).to_le_bytes());
 }
 
@@ -401,34 +330,28 @@ fn compress_gzip_raw(src: &[u8], out: &mut Vec<u8>) {
     not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))
 ))]
 fn compress_zstd_raw_frame(src: &[u8], out: &mut Vec<u8>) {
-    // Valid RFC 8878 Zstandard frame using Raw_Block chunks (<= 128 KiB each), `no_std + alloc`.
-    const MAX_RAW_BLK: usize = 128 * 1024;
     out.clear();
     out.reserve(src.len() + 32);
     out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
-    // Frame_Header_Descriptor: Single_Segment=1 (0x20), FCS_Flag=2 (0x80 -> 4-byte FCS).
     out.push(0xA0);
     out.extend_from_slice(&(src.len() as u32).to_le_bytes());
     if src.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00]);
-        return;
+        out.extend_from_slice(&[1, 0, 0]);
     }
-    let mut pos = 0usize;
-    while pos < src.len() {
-        let end = (pos + MAX_RAW_BLK).min(src.len());
-        let hdr = (((end - pos) as u32) << 3) | u32::from(end == src.len());
+    for (i, ch) in src.chunks(128 * 1024).enumerate() {
+        let hdr = ((ch.len() as u32) << 3) | u32::from((i + 1) * (128 * 1024) >= src.len());
         out.extend_from_slice(&hdr.to_le_bytes()[..3]);
-        out.extend_from_slice(&src[pos..end]);
-        pos = end;
+        out.extend_from_slice(ch);
     }
 }
 
-fn compress_page(codec: CompressionCodec, src: &[u8], out: &mut Vec<u8>) -> Result<(), WriteError> {
+fn compress_page<'a>(
+    codec: CompressionCodec,
+    src: &'a [u8],
+    out: &'a mut Vec<u8>,
+) -> Result<&'a [u8], WriteError> {
     match codec {
-        CompressionCodec::Uncompressed => {
-            out.clear();
-            out.extend_from_slice(src);
-        }
+        CompressionCodec::Uncompressed => return Ok(src),
         CompressionCodec::Snappy => compress_snappy_raw(src, out),
         #[cfg(feature = "io-gzip")]
         CompressionCodec::Gzip => compress_gzip_raw(src, out),
@@ -442,13 +365,9 @@ fn compress_page(codec: CompressionCodec, src: &[u8], out: &mut Vec<u8>) -> Resu
             not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))
         ))]
         CompressionCodec::Zstd => compress_zstd_raw_frame(src, out),
-        _ => {
-            return Err(WriteError::BadOption(
-                "Parquet compression codec is unsupported or feature-disabled",
-            ));
-        }
+        _ => return Err(WriteError::BadOption("unsupported Parquet codec")),
     }
-    Ok(())
+    Ok(out)
 }
 
 // Column schema mapping, statistics, and page accumulator.
@@ -463,9 +382,7 @@ enum ColKind {
     Float64,
     Date32,
     Timestamp64 { unit: TimeUnit, tz_id: u16 },
-    Decimal32 { precision: u8, scale: i8 },
-    Decimal64 { precision: u8, scale: i8 },
-    Decimal128 { precision: u8, scale: i8 },
+    Decimal { w: u8, p: u8, s: i8 },
     Utf8,
     Binary,
     Variant,
@@ -474,142 +391,107 @@ enum ColKind {
 
 impl ColKind {
     fn from_logical(lt: &LogicalType, as_f32: bool) -> Result<Self, WriteError> {
-        match lt.unwrap_dict() {
-            LogicalType::Null => Ok(Self::Null),
-            LogicalType::Bool => Ok(Self::Bool),
-            LogicalType::Int32 => Ok(Self::Int32),
-            LogicalType::Int64 => Ok(Self::Int64),
-            LogicalType::UInt64 => Ok(Self::UInt64),
-            LogicalType::Float64 => Ok(if as_f32 { Self::Float32 } else { Self::Float64 }),
-            LogicalType::Date32 => Ok(Self::Date32),
-            LogicalType::Timestamp64 { unit, tz_id } => Ok(Self::Timestamp64 {
-                unit: *unit,
-                tz_id: *tz_id,
-            }),
-            LogicalType::Decimal { precision, scale } => {
-                let (p, s) = (*precision, *scale);
-                if p == 0 || p > 38 || s < 0 || (s as u8) > p {
-                    return Err(WriteError::UnsupportedValue(
-                        "invalid Parquet Decimal scale/precision",
-                    ));
-                }
-                Ok(if p <= 9 {
-                    Self::Decimal32 {
-                        precision: p,
-                        scale: s,
-                    }
+        use LogicalType as L;
+        Ok(match *lt.unwrap_dict() {
+            L::Null => Self::Null,
+            L::Bool => Self::Bool,
+            L::Int32 => Self::Int32,
+            L::Int64 => Self::Int64,
+            L::UInt64 => Self::UInt64,
+            L::Float64 if as_f32 => Self::Float32,
+            L::Float64 => Self::Float64,
+            L::Date32 => Self::Date32,
+            L::Timestamp64 { unit, tz_id } => Self::Timestamp64 { unit, tz_id },
+            L::Decimal {
+                precision: p,
+                scale: s,
+            } if p > 0 && p <= 38 && s >= 0 && (s as u8) <= p => Self::Decimal {
+                w: if p <= 9 {
+                    4
                 } else if p <= 18 {
-                    Self::Decimal64 {
-                        precision: p,
-                        scale: s,
-                    }
+                    8
                 } else {
-                    Self::Decimal128 {
-                        precision: p,
-                        scale: s,
-                    }
-                })
+                    16
+                },
+                p,
+                s,
+            },
+            L::Utf8 => Self::Utf8,
+            L::Binary => Self::Binary,
+            L::Variant => Self::Variant,
+            _ => {
+                return Err(WriteError::UnsupportedValue(
+                    "unsupported Parquet column type",
+                ));
             }
-            LogicalType::Utf8 => Ok(Self::Utf8),
-            LogicalType::Binary => Ok(Self::Binary),
-            LogicalType::Variant => Ok(Self::Variant),
-            _ => Err(WriteError::UnsupportedValue(
-                "Parquet writer supports flat scalar and Variant columns",
-            )),
-        }
+        })
     }
 
     const fn physical(self) -> PhysicalType {
         match self {
             Self::Bool => PhysicalType::Boolean,
-            Self::Int32 | Self::Date32 | Self::Decimal32 { .. } | Self::Null => PhysicalType::Int32,
-            Self::Int64 | Self::UInt64 | Self::Timestamp64 { .. } | Self::Decimal64 { .. } => {
+            Self::Int32 | Self::Date32 | Self::Decimal { w: 4, .. } | Self::Null => {
+                PhysicalType::Int32
+            }
+            Self::Int64 | Self::UInt64 | Self::Timestamp64 { .. } | Self::Decimal { w: 8, .. } => {
                 PhysicalType::Int64
             }
             Self::Float32 => PhysicalType::Float,
             Self::Float64 => PhysicalType::Double,
-            Self::Decimal128 { .. } => PhysicalType::FixedLenByteArray,
+            Self::Decimal { .. } => PhysicalType::FixedLenByteArray,
             Self::Utf8 | Self::Binary | Self::Variant => PhysicalType::ByteArray,
         }
     }
 
-    fn type_length(self) -> Option<i32> {
-        matches!(self, Self::Decimal128 { .. }).then_some(16)
-    }
-
-    const fn supports_dict(self) -> bool {
-        !matches!(self, Self::Bool | Self::Null)
-    }
-
-    fn cmp_stat_bytes(self, a: &[u8], b: &[u8]) -> Ordering {
-        macro_rules! cmp_le {
-            ($t:ty) => {
-                <$t>::from_le_bytes(a.try_into().unwrap())
-                    .cmp(&<$t>::from_le_bytes(b.try_into().unwrap()))
+    fn cmp_stat(self, a: &[u8], b: &[u8]) -> Ordering {
+        macro_rules! c {
+            ($t:ty, $f:ident, $m:ident) => {
+                <$t>::$f(a.try_into().unwrap()).$m(&<$t>::$f(b.try_into().unwrap()))
             };
         }
         match self {
             Self::Bool => a[0].cmp(&b[0]),
-            Self::Int32 | Self::Date32 | Self::Decimal32 { .. } | Self::Null => cmp_le!(i32),
-            Self::Int64 | Self::Timestamp64 { .. } | Self::Decimal64 { .. } => cmp_le!(i64),
-            Self::UInt64 => cmp_le!(u64),
-            Self::Float32 => f32::from_le_bytes(a.try_into().unwrap())
-                .total_cmp(&f32::from_le_bytes(b.try_into().unwrap())),
-            Self::Float64 => f64::from_le_bytes(a.try_into().unwrap())
-                .total_cmp(&f64::from_le_bytes(b.try_into().unwrap())),
-            Self::Decimal128 { .. } => i128::from_be_bytes(a.try_into().unwrap())
-                .cmp(&i128::from_be_bytes(b.try_into().unwrap())),
+            Self::Int32 | Self::Date32 | Self::Decimal { w: 4, .. } | Self::Null => {
+                c!(i32, from_le_bytes, cmp)
+            }
+            Self::Int64 | Self::Timestamp64 { .. } | Self::Decimal { w: 8, .. } => {
+                c!(i64, from_le_bytes, cmp)
+            }
+            Self::UInt64 => c!(u64, from_le_bytes, cmp),
+            Self::Float32 => c!(f32, from_le_bytes, total_cmp),
+            Self::Float64 => c!(f64, from_le_bytes, total_cmp),
+            Self::Decimal { .. } => c!(i128, from_be_bytes, cmp),
             Self::Utf8 | Self::Binary | Self::Variant => a.cmp(b),
         }
     }
 }
 
-#[derive(Debug, Clone)]
-struct ColSpec {
-    name: String,
-    kind: ColKind,
-}
-
-const MAX_STAT_BYTES: usize = 64;
-
-fn stat_prefix_len(kind: ColKind, raw: &[u8]) -> usize {
+fn truncate_var(kind: ColKind, raw: &[u8]) -> Option<(&[u8], Vec<u8>)> {
     let mut end = raw.len().min(MAX_STAT_BYTES);
     if kind == ColKind::Utf8 && end < raw.len() {
         while end > 0 && (raw[end] & 0xC0) == 0x80 {
             end -= 1;
         }
     }
-    end
-}
-
-fn truncate_max_stat(kind: ColKind, raw: &[u8]) -> Option<Vec<u8>> {
-    let end = stat_prefix_len(kind, raw);
+    let lo = &raw[..end];
     if kind == ColKind::Utf8 {
-        let mut cbuf = [0u8; 4];
-        for (pos, ch) in core::str::from_utf8(&raw[..end]).ok()?.char_indices().rev() {
-            let next = if ch as u32 == 0xD7FF {
-                0xE000
-            } else {
-                ch as u32 + 1
-            };
-            let Some(nc) = char::from_u32(next) else {
-                continue;
-            };
-            let enc = nc.encode_utf8(&mut cbuf).as_bytes();
-            if pos + enc.len() <= MAX_STAT_BYTES {
-                let mut out = Vec::with_capacity(pos + enc.len());
-                out.extend_from_slice(&raw[..pos]);
-                out.extend_from_slice(enc);
-                return Some(out);
+        let mut cb = [0u8; 4];
+        for (pos, ch) in core::str::from_utf8(lo).ok()?.char_indices().rev() {
+            let next = ch as u32 + 1 + u32::from(ch as u32 == 0xD7FF) * 0x800;
+            if let Some(nc) = char::from_u32(next) {
+                let enc = nc.encode_utf8(&mut cb).as_bytes();
+                if pos + enc.len() <= MAX_STAT_BYTES {
+                    return Some((lo, [&raw[..pos], enc].concat()));
+                }
             }
         }
         return None;
     }
-    let mut out = raw[..end].to_vec();
+    let mut out = lo.to_vec();
     let i = out.iter().rposition(|&b| b < 0xFF)?;
     out[i] += 1;
     out.truncate(i + 1);
-    Some(out)
+    Some((lo, out))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -622,323 +504,343 @@ struct StatTracker {
 }
 
 impl StatTracker {
-    fn observe(&mut self, kind: ColKind, raw: &[u8]) {
-        match kind {
-            ColKind::Float32 | ColKind::Float64 => {
-                let (nan, zero, n, neg0, pos0) = if kind == ColKind::Float32 {
-                    let f = f32::from_le_bytes(raw.try_into().unwrap());
-                    let (mut a, mut b) = ([0u8; 8], [0u8; 8]);
-                    a[..4].copy_from_slice(&(-0.0f32).to_le_bytes());
-                    b[..4].copy_from_slice(&0.0f32.to_le_bytes());
-                    (f.is_nan(), f == 0.0, 4, a, b)
-                } else {
-                    let f = f64::from_le_bytes(raw.try_into().unwrap());
-                    (
-                        f.is_nan(),
-                        f == 0.0,
-                        8,
-                        (-0.0f64).to_le_bytes(),
-                        0.0f64.to_le_bytes(),
-                    )
-                };
-                if nan {
-                    self.has_nan = true;
-                    self.bounds_invalid |= self.min.is_none();
-                    return;
-                }
-                self.bounds_invalid = false;
-                let (lo, hi) = if zero {
-                    (&neg0[..n], &pos0[..n])
-                } else {
-                    (raw, raw)
-                };
-                self.update_bounds(kind, lo, hi);
+    fn set(&mut self, lo: &[u8], hi: &[u8]) {
+        (self.min, self.max) = (Some(lo.to_vec()), Some(hi.to_vec()));
+    }
+    fn update(&mut self, kind: ColKind, lo: &[u8], hi: &[u8]) {
+        for (slot, val, want) in [
+            (&mut self.min, lo, Ordering::Less),
+            (&mut self.max, hi, Ordering::Greater),
+        ] {
+            if slot
+                .as_deref()
+                .is_none_or(|c| kind.cmp_stat(val, c) == want)
+            {
+                let b = slot.get_or_insert_with(Vec::new);
+                b.clear();
+                b.extend_from_slice(val);
             }
-            ColKind::Utf8 | ColKind::Binary | ColKind::Variant if raw.len() > MAX_STAT_BYTES => {
-                if self.bounds_invalid {
-                    return;
-                }
-                let lo = &raw[..stat_prefix_len(kind, raw)];
-                match truncate_max_stat(kind, raw) {
-                    Some(hi) => self.update_bounds(kind, lo, &hi),
-                    None => (self.min, self.max, self.bounds_invalid) = (None, None, true),
-                }
-            }
-            _ if self.bounds_invalid
-                && matches!(kind, ColKind::Utf8 | ColKind::Binary | ColKind::Variant) => {}
-            _ => self.update_bounds(kind, raw, raw),
         }
     }
-
-    fn update_bounds(&mut self, kind: ColKind, lo: &[u8], hi: &[u8]) {
-        if self
-            .min
-            .as_deref()
-            .is_none_or(|c| kind.cmp_stat_bytes(lo, c) == Ordering::Less)
-        {
-            self.min = Some(lo.to_vec());
-        }
-        if self
-            .max
-            .as_deref()
-            .is_none_or(|c| kind.cmp_stat_bytes(hi, c) == Ordering::Greater)
-        {
-            self.max = Some(hi.to_vec());
-        }
-    }
-
-    fn merge_from(&mut self, kind: ColKind, other: &StatTracker) {
-        self.null_count += other.null_count;
-        self.has_nan |= other.has_nan;
+    fn merge_from(&mut self, kind: ColKind, o: &StatTracker) {
+        self.null_count += o.null_count;
+        self.has_nan |= o.has_nan;
         if matches!(kind, ColKind::Utf8 | ColKind::Binary | ColKind::Variant)
-            && (self.bounds_invalid || other.bounds_invalid)
+            && (self.bounds_invalid || o.bounds_invalid)
         {
             (self.min, self.max, self.bounds_invalid) = (None, None, true);
-            return;
-        }
-        if let Some(lo) = &other.min {
-            self.update_bounds(kind, lo, other.max.as_deref().unwrap_or(lo));
+        } else if let Some(lo) = &o.min {
+            self.update(kind, lo, o.max.as_deref().unwrap_or(lo));
             self.bounds_invalid = false;
-        } else if other.bounds_invalid && self.min.is_none() {
-            self.bounds_invalid = true;
+        } else {
+            self.bounds_invalid |= o.bounds_invalid && self.min.is_none();
         }
     }
 }
 
-/// Per-column buffered values for the active row group (`O(row_group)` RAM, cleared on flush).
+/// Column-major zero-allocation page statistics over `buf[start..start + n_valid]`.
+fn compute_page_stats(
+    buf: &ColBuffer,
+    kind: ColKind,
+    start: usize,
+    n_valid: usize,
+    null_count: i64,
+) -> StatTracker {
+    use ColKind as K;
+    let mut st = StatTracker {
+        null_count,
+        ..StatTracker::default()
+    };
+    if n_valid == 0 {
+        return st;
+    }
+    macro_rules! scan_i {
+        ($s:expr, $n:expr, $t:ty, $f:ident, $to:ident) => {{
+            let mut it = $s.chunks_exact($n);
+            let x0 = <$t>::$f(it.next().unwrap().try_into().unwrap());
+            let (l, h) = it.fold((x0, x0), |(l, h), c| {
+                let v = <$t>::$f(c.try_into().unwrap());
+                (l.min(v), h.max(v))
+            });
+            st.set(&l.$to(), &h.$to());
+        }};
+    }
+    macro_rules! scan_f {
+        ($s:expr, $w:expr, $t:ty) => {{
+            let (mut lo, mut hi) = (None::<$t>, None::<$t>);
+            for ch in $s.chunks_exact($w) {
+                let f = <$t>::from_le_bytes(ch.try_into().unwrap());
+                if f.is_nan() {
+                    st.has_nan = true;
+                    continue;
+                }
+                let (lv, hv) = if f == 0.0 { (-0.0, 0.0) } else { (f, f) };
+                if lo.is_none_or(|c| lv.total_cmp(&c).is_lt()) {
+                    lo = Some(lv);
+                }
+                if hi.is_none_or(|c| hv.total_cmp(&c).is_gt()) {
+                    hi = Some(hv);
+                }
+            }
+            if let (Some(l), Some(h)) = (lo, hi) {
+                st.set(&l.to_le_bytes(), &h.to_le_bytes());
+            } else {
+                st.bounds_invalid = st.has_nan;
+            }
+        }};
+    }
+    match buf {
+        ColBuffer::Fixed { width: w, data } => {
+            let s = &data[start * *w..(start + n_valid) * *w];
+            match kind {
+                K::Bool => st.set(
+                    &[u8::from(!s.contains(&0))],
+                    &[u8::from(s.iter().any(|&b| b != 0))],
+                ),
+                K::Int32 | K::Date32 | K::Decimal { w: 4, .. } => {
+                    scan_i!(s, 4, i32, from_le_bytes, to_le_bytes)
+                }
+                K::Int64 | K::Timestamp64 { .. } | K::Decimal { w: 8, .. } => {
+                    scan_i!(s, 8, i64, from_le_bytes, to_le_bytes)
+                }
+                K::UInt64 => scan_i!(s, 8, u64, from_le_bytes, to_le_bytes),
+                K::Float32 => scan_f!(s, 4, f32),
+                K::Float64 => scan_f!(s, 8, f64),
+                K::Decimal { .. } => scan_i!(s, 16, i128, from_be_bytes, to_be_bytes),
+                _ => {}
+            }
+        }
+        ColBuffer::VarBytes { data, offsets } => {
+            let (mut lo, mut hi) = (None::<&[u8]>, None::<&[u8]>);
+            for i in start..start + n_valid {
+                let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
+                if s.len() > MAX_STAT_BYTES {
+                    if let (Some(l), Some(h)) = (lo, hi) {
+                        st.set(l, h);
+                    }
+                    for j in i..start + n_valid {
+                        let raw = &data[offsets[j] as usize..offsets[j + 1] as usize];
+                        if raw.len() <= MAX_STAT_BYTES {
+                            st.update(kind, raw, raw);
+                        } else if let Some((l, h)) = truncate_var(kind, raw) {
+                            st.update(kind, l, &h);
+                        } else {
+                            (st.min, st.max, st.bounds_invalid) = (None, None, true);
+                            break;
+                        }
+                    }
+                    return st;
+                }
+                lo = Some(lo.map_or(s, |c| c.min(s)));
+                hi = Some(hi.map_or(s, |c| c.max(s)));
+            }
+            if let (Some(l), Some(h)) = (lo, hi) {
+                st.set(l, h);
+            }
+        }
+    }
+    st
+}
+
 #[derive(Debug, Clone)]
 enum ColBuffer {
-    Bool(Vec<u8>),
     Fixed { width: usize, data: Vec<u8> },
     VarBytes { data: Vec<u8>, offsets: Vec<u32> },
-    AllNull,
 }
 
-impl ColBuffer {
-    fn for_kind(kind: ColKind) -> Self {
-        match kind.physical() {
-            PhysicalType::Boolean => Self::Bool(Vec::new()),
-            PhysicalType::Int32 | PhysicalType::Float if kind != ColKind::Null => Self::Fixed {
-                width: 4,
-                data: Vec::new(),
-            },
-            PhysicalType::Int64 | PhysicalType::Double => Self::Fixed {
-                width: 8,
-                data: Vec::new(),
-            },
-            PhysicalType::FixedLenByteArray => Self::Fixed {
-                width: 16,
-                data: Vec::new(),
-            },
-            PhysicalType::ByteArray => Self::VarBytes {
-                data: Vec::new(),
-                offsets: vec![0],
-            },
-            _ => Self::AllNull,
-        }
+#[inline]
+fn cf<T: Copy, const N: usize>(dst: &mut Vec<u8>, src: &[T], conv: impl Fn(T) -> [u8; N]) {
+    let old = dst.len();
+    dst.resize(old + src.len() * N, 0);
+    for (d, &x) in dst[old..].chunks_exact_mut(N).zip(src) {
+        d.copy_from_slice(&conv(x));
     }
-
-    fn clear(&mut self) {
-        match self {
-            Self::Bool(v) | Self::Fixed { data: v, .. } => v.clear(),
-            Self::VarBytes { data, offsets } => {
-                data.clear();
-                offsets.truncate(1);
-            }
-            Self::AllNull => {}
-        }
-    }
-
-    fn non_null_len(&self) -> usize {
-        match self {
-            Self::Bool(v) => v.len(),
-            Self::Fixed { width, data } => data.len() / *width,
-            Self::VarBytes { offsets, .. } => offsets.len().saturating_sub(1),
-            Self::AllNull => 0,
-        }
-    }
-
-    fn value_bytes(&self, idx: usize) -> &[u8] {
-        match self {
-            Self::Bool(v) => &v[idx..idx + 1],
-            Self::Fixed { width, data } => &data[idx * *width..(idx + 1) * *width],
-            Self::VarBytes { data, offsets } => {
-                &data[offsets[idx] as usize..offsets[idx + 1] as usize]
-            }
-            Self::AllNull => &[],
-        }
-    }
-
-    fn approx_bytes(&self) -> usize {
-        match self {
-            Self::Bool(v) | Self::Fixed { data: v, .. } => v.len(),
-            Self::VarBytes { data, offsets } => data.len() + offsets.len() * 4,
-            Self::AllNull => 0,
-        }
-    }
-}
-
-enum RawVal<'a> {
-    Bool(bool),
-    Fixed(&'a [u8]),
-    Bytes(&'a [u8]),
 }
 
 #[derive(Debug, Clone)]
 struct ColAccumulator {
-    spec: ColSpec,
-    def_levels: Vec<u32>,
+    name: String,
+    kind: ColKind,
+    len: usize,
+    def_levels: Option<Vec<u8>>, // None => all `len` rows valid (`1`); allocated lazily on first null.
     values: ColBuffer,
 }
 
 impl ColAccumulator {
-    fn new(spec: ColSpec) -> Self {
-        let values = ColBuffer::for_kind(spec.kind);
+    fn new(name: String, kind: ColKind) -> Self {
+        let values = match kind.physical() {
+            PhysicalType::ByteArray => ColBuffer::VarBytes {
+                data: Vec::new(),
+                offsets: vec![0],
+            },
+            p => ColBuffer::Fixed {
+                width: match p {
+                    PhysicalType::Boolean => 1,
+                    PhysicalType::Int32 | PhysicalType::Float => 4,
+                    PhysicalType::Int64 | PhysicalType::Double => 8,
+                    _ => 16,
+                },
+                data: Vec::new(),
+            },
+        };
         Self {
-            spec,
-            def_levels: Vec::new(),
+            name,
+            kind,
+            len: 0,
+            def_levels: None,
             values,
         }
     }
-
     fn clear(&mut self) {
-        self.def_levels.clear();
-        self.values.clear();
-    }
-
-    fn approx_bytes(&self) -> usize {
-        self.def_levels.len() * 4 + self.values.approx_bytes()
-    }
-
-    fn push_null(&mut self) {
-        self.def_levels.push(0);
-    }
-
-    fn push_raw(&mut self, val: RawVal<'_>) -> Result<(), WriteError> {
-        match (&mut self.values, val) {
-            (ColBuffer::Bool(v), RawVal::Bool(b)) => v.push(u8::from(b)),
-            (ColBuffer::Fixed { width, data }, RawVal::Fixed(b)) if b.len() == *width => {
-                data.extend_from_slice(b);
+        (self.len, self.def_levels) = (0, None);
+        match &mut self.values {
+            ColBuffer::Fixed { data, .. } => data.clear(),
+            ColBuffer::VarBytes { data, offsets } => {
+                data.clear();
+                offsets.truncate(1);
             }
-            (ColBuffer::VarBytes { data, offsets }, RawVal::Bytes(b)) => {
-                let next = data
-                    .len()
-                    .checked_add(b.len())
-                    .and_then(|n| u32::try_from(n).ok())
-                    .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
-                data.extend_from_slice(b);
-                offsets.push(next);
-            }
-            _ => return Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
         }
-        self.def_levels.push(1);
+    }
+    fn approx_bytes(&self) -> usize {
+        self.def_levels.as_ref().map_or(0, Vec::len)
+            + match &self.values {
+                ColBuffer::Fixed { data, .. } => data.len(),
+                ColBuffer::VarBytes { data, offsets } => data.len() + offsets.len() * 4,
+            }
+    }
+    #[inline]
+    fn push_null(&mut self) {
+        self.def_levels
+            .get_or_insert_with(|| vec![1u8; self.len])
+            .push(0);
+        self.len += 1;
+    }
+    #[inline]
+    fn push_valid_n(&mut self, n: usize) {
+        if let Some(d) = &mut self.def_levels {
+            d.resize(d.len() + n, 1);
+        }
+        self.len += n;
+    }
+    fn push_bytes(&mut self, b: &[u8]) -> Result<(), WriteError> {
+        let ColBuffer::VarBytes { data, offsets } = &mut self.values else {
+            return Err(MISMATCH);
+        };
+        let next = data
+            .len()
+            .checked_add(b.len())
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(WriteError::UnsupportedValue("row group exceeds 4 GiB"))?;
+        data.extend_from_slice(b);
+        offsets.push(next);
+        self.push_valid_n(1);
         Ok(())
     }
 
-    fn push_i32(&mut self, x: i32) -> Result<(), WriteError> {
-        match self.spec.kind {
-            ColKind::Int32 | ColKind::Date32 | ColKind::Decimal32 { .. } => {
-                self.push_raw(RawVal::Fixed(&x.to_le_bytes()))
-            }
-            ColKind::Int64 | ColKind::Decimal64 { .. } => {
-                self.push_raw(RawVal::Fixed(&i64::from(x).to_le_bytes()))
-            }
-            ColKind::Decimal128 { .. } => {
-                self.push_raw(RawVal::Fixed(&i128::from(x).to_be_bytes()))
-            }
-            _ => Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
+    fn append_batch(
+        &mut self,
+        col: &ColumnVector<'_>,
+        sel: Option<&[u32]>,
+        start: usize,
+        count: usize,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), WriteError> {
+        use {ColKind as K, ColumnData as D};
+        if count == 0 {
+            return Ok(());
         }
-    }
-
-    fn push_i64(&mut self, x: i64) -> Result<(), WriteError> {
-        match self.spec.kind {
-            ColKind::Timestamp64 { unit, .. } => self.push_ts64(x, unit),
-            ColKind::Int64 | ColKind::Decimal64 { .. } => {
-                self.push_raw(RawVal::Fixed(&x.to_le_bytes()))
-            }
-            ColKind::UInt64 => self.push_raw(RawVal::Fixed(&(x as u64).to_le_bytes())),
-            ColKind::Decimal128 { .. } => {
-                self.push_raw(RawVal::Fixed(&i128::from(x).to_be_bytes()))
-            }
-            _ => Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
+        let (k, end) = (self.kind, start + count);
+        if k == K::Null {
+            self.def_levels
+                .get_or_insert_with(|| vec![1u8; self.len])
+                .resize(self.len + count, 0);
+            self.len += count;
+            return Ok(());
         }
-    }
-
-    fn push_ts64(&mut self, ticks: i64, unit: TimeUnit) -> Result<(), WriteError> {
-        let t = if unit == TimeUnit::Second {
-            ticks.saturating_mul(1_000)
-        } else {
-            ticks
-        };
-        self.push_raw(RawVal::Fixed(&t.to_le_bytes()))
-    }
-
-    fn push_f64(&mut self, f: f64) -> Result<(), WriteError> {
-        match self.spec.kind {
-            ColKind::Float32 => self.push_raw(RawVal::Fixed(&(f as f32).to_le_bytes())),
-            ColKind::Float64 => self.push_raw(RawVal::Fixed(&f.to_le_bytes())),
-            _ => Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
-        }
-    }
-
-    fn push_decimal_i128(&mut self, x: i128) -> Result<(), WriteError> {
-        match self.spec.kind {
-            ColKind::Decimal32 { .. } => {
-                let v = i32::try_from(x)
-                    .map_err(|_| WriteError::UnsupportedValue("Decimal32 overflows i32"))?;
-                self.push_raw(RawVal::Fixed(&v.to_le_bytes()))
+        if sel.is_none() && col.validity().is_none() {
+            let mut bulk = true;
+            let r = start..end;
+            match &mut self.values {
+                ColBuffer::Fixed { data: d, .. } => match (&col.data, k) {
+                    (D::FlatBool(v), K::Bool) => d.extend(v[r].iter().map(|&b| u8::from(b != 0))),
+                    (D::FlatI32(v), K::Int32 | K::Date32 | K::Decimal { w: 4, .. }) => {
+                        cf(d, &v[r], i32::to_le_bytes)
+                    }
+                    (D::FlatI64(v), K::Int64 | K::Decimal { w: 8, .. } | K::UInt64) => {
+                        cf(d, &v[r], i64::to_le_bytes)
+                    }
+                    (D::FlatI64(v), K::Timestamp64 { unit, .. }) => {
+                        if unit == TimeUnit::Second {
+                            cf(d, &v[r], |x: i64| x.saturating_mul(1_000).to_le_bytes());
+                        } else {
+                            cf(d, &v[r], i64::to_le_bytes);
+                        }
+                    }
+                    (D::FlatU64(v), K::UInt64) => cf(d, &v[r], u64::to_le_bytes),
+                    (D::FlatF64(v), K::Float64) => cf(d, &v[r], f64::to_le_bytes),
+                    (D::FlatF64(v), K::Float32) => cf(d, &v[r], |x: f64| (x as f32).to_le_bytes()),
+                    (D::FlatI128(v), K::Decimal { w: 16, .. }) => cf(d, &v[r], i128::to_be_bytes),
+                    _ => bulk = false,
+                },
+                ColBuffer::VarBytes { data, offsets } => match (&col.data, k) {
+                    (D::StringView { views, buffers }, K::Utf8 | K::Binary) => {
+                        let sl = &views[r];
+                        let add: usize = sl.iter().map(|v| v.len()).sum();
+                        if data
+                            .len()
+                            .checked_add(add)
+                            .and_then(|n| u32::try_from(n).ok())
+                            .is_none()
+                        {
+                            return Err(WriteError::UnsupportedValue("row group exceeds 4 GiB"));
+                        }
+                        data.reserve(add);
+                        offsets.reserve(count);
+                        let (bufs, mut cur) = (buffers.as_slice(), data.len() as u32);
+                        for v in sl {
+                            let b = v.as_bytes(bufs);
+                            data.extend_from_slice(b);
+                            cur += b.len() as u32;
+                            offsets.push(cur);
+                        }
+                    }
+                    _ => bulk = false,
+                },
             }
-            ColKind::Decimal64 { .. } => {
-                let v = i64::try_from(x)
-                    .map_err(|_| WriteError::UnsupportedValue("Decimal64 overflows i64"))?;
-                self.push_raw(RawVal::Fixed(&v.to_le_bytes()))
+            if bulk {
+                self.push_valid_n(count);
+                return Ok(());
             }
-            ColKind::Decimal128 { .. } => self.push_raw(RawVal::Fixed(&x.to_be_bytes())),
-            _ => Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
         }
+        for row in start..end {
+            self.append_row(col, sel.map_or(row, |s| s[row] as usize), scratch)?;
+        }
+        Ok(())
     }
 
-    fn push_raw_if(&mut self, ok: bool, val: RawVal<'_>) -> Result<(), WriteError> {
-        if !ok {
-            return Err(WriteError::UnsupportedValue("Parquet column type mismatch"));
-        }
-        self.push_raw(val)
-    }
-
-    fn append_column_row(
+    fn append_row(
         &mut self,
         col: &ColumnVector<'_>,
         phys: usize,
         scratch: &mut Vec<u8>,
     ) -> Result<(), WriteError> {
-        if !col.is_valid(phys) || self.spec.kind == ColKind::Null {
+        if !col.is_valid(phys) || self.kind == ColKind::Null {
             self.push_null();
             return Ok(());
         }
         match &col.data {
             ColumnData::Dictionary { keys, values } => {
-                self.append_column_row(values, keys.get(phys), scratch)
+                self.append_row(values, keys.get(phys), scratch)
             }
-            ColumnData::FlatBool(v) => self.push_raw(RawVal::Bool(v[phys] != 0)),
-            ColumnData::FlatI32(v) => self.push_i32(v[phys]),
-            ColumnData::FlatI64(v) => self.push_i64(v[phys]),
-            ColumnData::FlatU64(v) => self.push_raw_if(
-                self.spec.kind == ColKind::UInt64,
-                RawVal::Fixed(&v[phys].to_le_bytes()),
-            ),
-            ColumnData::FlatI128(v) => self.push_decimal_i128(v[phys]),
-            ColumnData::FlatF64(v) => self.push_f64(v[phys]),
-            ColumnData::StringView { views, buffers } => self.push_raw_if(
-                matches!(self.spec.kind, ColKind::Utf8 | ColKind::Binary),
-                RawVal::Bytes(views[phys].as_bytes(buffers.as_slice())),
-            ),
-            ColumnData::Variant(vc) => {
-                if self.spec.kind != ColKind::Variant {
-                    return Err(WriteError::UnsupportedValue("Parquet column type mismatch"));
-                }
+            ColumnData::StringView { views, buffers }
+                if matches!(self.kind, ColKind::Utf8 | ColKind::Binary) =>
+            {
+                self.push_bytes(views[phys].as_bytes(buffers.as_slice()))
+            }
+            ColumnData::Variant(vc) if self.kind == ColKind::Variant => {
                 scratch.clear();
                 frame_variant_into(vc.meta_for_row(phys), vc.raw_value(phys), scratch);
-                self.push_raw(RawVal::Bytes(scratch))
+                self.push_bytes(scratch)
             }
             ColumnData::Constant { value, .. } => self.append_scalar(value),
             _ => self.append_scalar(&col.slice_row_typed_scalar(phys)),
@@ -946,48 +848,67 @@ impl ColAccumulator {
     }
 
     fn append_scalar(&mut self, val: &ScalarValue) -> Result<(), WriteError> {
-        if val.is_null_or_absent() || self.spec.kind == ColKind::Null {
+        use {ColKind as K, ScalarValue as S};
+        let k = self.kind;
+        if val.is_null_or_absent() || k == K::Null {
             self.push_null();
             return Ok(());
         }
-        match val {
-            ScalarValue::Bool(b) => self.push_raw(RawVal::Bool(*b)),
-            ScalarValue::Int32(x) => self.push_i32(*x),
-            ScalarValue::Int64(x) => self.push_i64(*x),
-            ScalarValue::UInt64(x) => self.push_raw_if(
-                self.spec.kind == ColKind::UInt64,
-                RawVal::Fixed(&x.to_le_bytes()),
-            ),
-            ScalarValue::Int128(x) | ScalarValue::Decimal128 { value: x, .. } => {
-                self.push_decimal_i128(*x)
-            }
-            ScalarValue::Date32(d) => self.push_raw_if(
-                self.spec.kind == ColKind::Date32,
-                RawVal::Fixed(&d.to_le_bytes()),
-            ),
-            ScalarValue::Timestamp64 { ticks, unit, .. } => {
-                if matches!(self.spec.kind, ColKind::Timestamp64 { unit: u, .. } if u == *unit) {
-                    self.push_ts64(*ticks, *unit)
-                } else {
-                    Err(WriteError::UnsupportedValue("Parquet column type mismatch"))
+        match &mut self.values {
+            ColBuffer::Fixed { data: d, .. } => match (k, val) {
+                (K::Bool, S::Bool(b)) => d.push(u8::from(*b)),
+                (K::Int32 | K::Date32, S::Int32(x)) | (K::Date32, S::Date32(x)) => {
+                    d.extend_from_slice(&x.to_le_bytes())
                 }
-            }
-            ScalarValue::Float64(f) => self.push_f64(*f),
-            ScalarValue::Utf8(s) => {
-                self.push_raw_if(self.spec.kind == ColKind::Utf8, RawVal::Bytes(s.as_bytes()))
-            }
-            ScalarValue::Binary(b) => {
-                self.push_raw_if(self.spec.kind == ColKind::Binary, RawVal::Bytes(b))
-            }
-            ScalarValue::Variant(b) => {
-                self.push_raw_if(self.spec.kind == ColKind::Variant, RawVal::Bytes(b))
-            }
-            _ => Err(WriteError::UnsupportedValue("Parquet column type mismatch")),
+                (K::Int64, S::Int32(x)) => d.extend_from_slice(&i64::from(*x).to_le_bytes()),
+                (K::Int64, S::Int64(x)) => d.extend_from_slice(&x.to_le_bytes()),
+                (K::UInt64, S::Int64(x)) => d.extend_from_slice(&(*x as u64).to_le_bytes()),
+                (K::UInt64, S::UInt64(x)) => d.extend_from_slice(&x.to_le_bytes()),
+                (K::Timestamp64 { unit: u, .. }, S::Timestamp64 { ticks, unit, .. })
+                    if u == *unit =>
+                {
+                    let t = if u == TimeUnit::Second {
+                        ticks.saturating_mul(1_000)
+                    } else {
+                        *ticks
+                    };
+                    d.extend_from_slice(&t.to_le_bytes());
+                }
+                (
+                    K::Decimal { w, .. },
+                    S::Int32(_) | S::Int64(_) | S::Int128(_) | S::Decimal128 { .. },
+                ) => {
+                    const OVF: WriteError = WriteError::UnsupportedValue("Decimal overflows width");
+                    let x = match *val {
+                        S::Int32(v) => i128::from(v),
+                        S::Int64(v) => i128::from(v),
+                        S::Int128(v) | S::Decimal128 { value: v, .. } => v,
+                        _ => unreachable!(),
+                    };
+                    match w {
+                        4 => d.extend_from_slice(&i32::try_from(x).map_err(|_| OVF)?.to_le_bytes()),
+                        8 => d.extend_from_slice(&i64::try_from(x).map_err(|_| OVF)?.to_le_bytes()),
+                        _ => d.extend_from_slice(&x.to_be_bytes()),
+                    }
+                }
+                (K::Float32, S::Float64(f)) => d.extend_from_slice(&(*f as f32).to_le_bytes()),
+                (K::Float64, S::Float64(f)) => d.extend_from_slice(&f.to_le_bytes()),
+                _ => return Err(MISMATCH),
+            },
+            ColBuffer::VarBytes { .. } => match (k, val) {
+                (K::Utf8, S::Utf8(s)) => return self.push_bytes(s.as_bytes()),
+                (K::Binary, S::Binary(b)) | (K::Variant, S::Variant(b)) => {
+                    return self.push_bytes(b);
+                }
+                _ => return Err(MISMATCH),
+            },
         }
+        self.push_valid_n(1);
+        Ok(())
     }
 }
 
-// Dictionary builder for RLE_DICTIONARY encoding.
+// Dictionary builder for RLE_DICTIONARY encoding (specialized open-addressed hash tables).
 
 struct BuiltDict {
     plain_dict_bytes: Vec<u8>,
@@ -995,388 +916,542 @@ struct BuiltDict {
     indices: Vec<u32>,
 }
 
-fn try_build_dictionary(buf: &ColBuffer, kind: ColKind) -> Option<BuiltDict> {
-    let total = buf.non_null_len();
-    if total == 0 || !kind.supports_dict() {
-        return None;
-    }
+fn build_dict<K: Copy>(
+    total: usize,
+    at: impl Fn(usize) -> K,
+    eb: impl Fn(K) -> usize,
+    hash: impl Fn(K) -> u64,
+    eq: impl Fn(K, K) -> bool,
+    emit: impl Fn(K, &mut Vec<u8>),
+) -> Option<BuiltDict> {
     let mut slots = vec![u32::MAX; (total.min(4096) * 2).next_power_of_two().max(64)];
-    let (mut unique_src_idx, mut indices, mut dict_bytes) = (
+    let (mut uniq, mut indices, mut bytes) = (
         Vec::with_capacity(total.min(1024)),
         Vec::with_capacity(total),
         0usize,
     );
-    let is_byte_array = kind.physical() == PhysicalType::ByteArray;
-
     for i in 0..total {
-        let raw = buf.value_bytes(i);
-        let mask = slots.len() - 1;
-        let mut pos = (hash_bytes(raw, DICT_HASH_SEED) as usize) & mask;
+        let (k, mask) = (at(i), slots.len() - 1);
+        let mut p = (hash(k) as usize) & mask;
         let code = loop {
-            let e = slots[pos];
+            let e = slots[p];
             if e == u32::MAX {
-                dict_bytes += raw.len() + if is_byte_array { 4 } else { 0 };
-                let c = unique_src_idx.len();
+                bytes += eb(k);
+                let c = uniq.len();
                 if c >= MAX_DICT_ENTRIES
-                    || dict_bytes > MAX_DICT_BYTES
+                    || bytes > MAX_DICT_BYTES
                     || (i >= 1024 && c * 4 > (i + 1) * 3)
                 {
                     return None;
                 }
-                unique_src_idx.push(i);
-                slots[pos] = c as u32;
-                if unique_src_idx.len() * 2 >= slots.len() {
-                    let new_cap = slots.len() * 2;
-                    slots.clear();
-                    slots.resize(new_cap, u32::MAX);
-                    for (idx, &src_i) in unique_src_idx.iter().enumerate() {
-                        let mut p = (hash_bytes(buf.value_bytes(src_i), DICT_HASH_SEED) as usize)
-                            & (new_cap - 1);
-                        while slots[p] != u32::MAX {
-                            p = (p + 1) & (new_cap - 1);
+                uniq.push(k);
+                slots[p] = c as u32;
+                if uniq.len() * 2 >= slots.len() {
+                    let nc = slots.len() * 2;
+                    slots = vec![u32::MAX; nc];
+                    for (idx, &uk) in uniq.iter().enumerate() {
+                        let mut q = (hash(uk) as usize) & (nc - 1);
+                        while slots[q] != u32::MAX {
+                            q = (q + 1) & (nc - 1);
                         }
-                        slots[p] = idx as u32;
+                        slots[q] = idx as u32;
                     }
                 }
                 break c as u32;
             }
-            if buf.value_bytes(unique_src_idx[e as usize]) == raw {
+            if eq(uniq[e as usize], k) {
                 break e;
             }
-            pos = (pos + 1) & mask;
+            p = (p + 1) & mask;
         };
         indices.push(code);
     }
-
-    let mut plain_dict_bytes = Vec::with_capacity(dict_bytes);
-    for &src_i in &unique_src_idx {
-        let raw = buf.value_bytes(src_i);
-        if is_byte_array {
-            plain_dict_bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
-        }
-        plain_dict_bytes.extend_from_slice(raw);
-    }
+    let mut plain_dict_bytes = Vec::with_capacity(bytes);
+    uniq.iter().for_each(|&uk| emit(uk, &mut plain_dict_bytes));
     Some(BuiltDict {
         plain_dict_bytes,
-        num_entries: unique_src_idx.len(),
+        num_entries: uniq.len(),
         indices,
     })
 }
 
-fn encode_plain_values(
-    buf: &ColBuffer,
-    kind: ColKind,
-    start: usize,
-    count: usize,
-    out: &mut Vec<u8>,
-) {
+fn try_build_dictionary(buf: &ColBuffer, kind: ColKind) -> Option<BuiltDict> {
+    let n = match buf {
+        ColBuffer::Fixed { width, data } => data.len() / *width,
+        ColBuffer::VarBytes { offsets, .. } => offsets.len().saturating_sub(1),
+    };
+    if n == 0 || matches!(kind, ColKind::Bool | ColKind::Null) {
+        return None;
+    }
+    const FIB: u64 = 0x9E37_79B9_7F4A_7C15;
+    match buf {
+        ColBuffer::Fixed { width: 8, data: d } => build_dict(
+            n,
+            |i| u64::from_le_bytes(d[i * 8..i * 8 + 8].try_into().unwrap()),
+            |_| 8,
+            |v| v.wrapping_mul(FIB) >> 32,
+            |a, b| a == b,
+            |v, o| o.extend_from_slice(&v.to_le_bytes()),
+        ),
+        ColBuffer::VarBytes {
+            data: d,
+            offsets: o,
+        } => build_dict(
+            n,
+            |i| (o[i], o[i + 1]),
+            |(s, e)| (e - s) as usize + 4,
+            |(s, e)| hash_bytes(&d[s as usize..e as usize], DICT_HASH_SEED),
+            |(a, b), (c, e)| d[a as usize..b as usize] == d[c as usize..e as usize],
+            |(s, e), out| {
+                let raw = &d[s as usize..e as usize];
+                out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+                out.extend_from_slice(raw);
+            },
+        ),
+        ColBuffer::Fixed { width: w, data: d } => build_dict(
+            n,
+            |i| i,
+            |_| *w,
+            |i| hash_bytes(&d[i * *w..(i + 1) * *w], DICT_HASH_SEED),
+            |a, b| d[a * *w..(a + 1) * *w] == d[b * *w..(b + 1) * *w],
+            |i, out| out.extend_from_slice(&d[i * *w..(i + 1) * *w]),
+        ),
+    }
+}
+
+fn encode_plain_values(buf: &ColBuffer, start: usize, count: usize, out: &mut Vec<u8>) {
     if count == 0 {
         return;
     }
     match buf {
-        ColBuffer::Bool(v) => {
-            for chunk in v[start..start + count].chunks(8) {
-                let mut byte = 0u8;
-                for (k, &b) in chunk.iter().enumerate() {
-                    byte |= u8::from(b != 0) << k;
-                }
-                out.push(byte);
+        ColBuffer::Fixed { width: 1, data } => {
+            out.reserve(count.div_ceil(8));
+            for ch in data[start..start + count].chunks(8) {
+                out.push(
+                    ch.iter()
+                        .enumerate()
+                        .fold(0u8, |b, (k, &x)| b | (u8::from(x != 0) << k)),
+                );
             }
         }
         ColBuffer::Fixed { width, data } => {
             out.extend_from_slice(&data[start * *width..(start + count) * *width]);
         }
         ColBuffer::VarBytes { data, offsets } => {
-            debug_assert_eq!(kind.physical(), PhysicalType::ByteArray);
+            out.reserve((offsets[start + count] - offsets[start]) as usize + count * 4);
             for i in start..start + count {
                 let s = &data[offsets[i] as usize..offsets[i + 1] as usize];
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s);
             }
         }
-        ColBuffer::AllNull => {}
     }
 }
 
-// Metadata records held across row groups (`O(row_groups * pages)` metadata).
+// Metadata records & Thrift encoding.
 
 #[derive(Debug, Clone)]
-struct PageIndexEntry {
-    offset: i64,
-    total_page_size: i32,
-    first_row_index: i64,
-    is_null_page: bool,
-    min_value: Vec<u8>,
-    max_value: Vec<u8>,
-    null_count: i64,
-}
+struct PageIdx((i64, i32, i64), bool, Vec<u8>, Vec<u8>, i64);
 
 #[derive(Debug, Clone)]
 struct ColumnChunkRecord {
-    col_idx: usize,
-    codec: CompressionCodec,
-    encodings: Vec<Encoding>,
-    num_values: i64,
-    total_uncompressed_size: i64,
-    total_compressed_size: i64,
-    data_page_offset: i64,
-    dictionary_page_offset: Option<i64>,
+    sizes: (i64, i64),
+    data_off: i64,
+    dict_off: Option<i64>,
     stats: StatTracker,
-    pages: Vec<PageIndexEntry>,
-    has_valid_page_stats: bool,
-    offset_index: Option<(i64, i32)>,
-    column_index: Option<(i64, i32)>,
+    pages: Vec<PageIdx>,
+    valid_page_stats: bool,
+    idx: [Option<(i64, i32)>; 2],
 }
 
 #[derive(Debug, Clone)]
 struct RowGroupRecord {
     columns: Vec<ColumnChunkRecord>,
-    total_byte_size: i64,
-    total_compressed_size: i64,
     num_rows: i64,
     file_offset: i64,
-    ordinal: i16,
 }
 
-fn encode_page_header(
+fn push_page(
     pt: PageType,
-    uncomp: i32,
-    comp: i32,
-    body_fid: i16,
-    f: impl FnOnce(&mut CompactWriter),
-) -> Vec<u8> {
-    let (mut w, mut last) = (CompactWriter::new(), 0i16);
-    w.write_i32_field(&mut last, 1, pt as i32);
-    w.write_i32_field(&mut last, 2, uncomp);
-    w.write_i32_field(&mut last, 3, comp);
-    w.write_struct_field(&mut last, body_fid, f);
-    w.finish_struct();
-    w.buf
+    raw_len: usize,
+    payload: &[u8],
+    body: (i16, &[i32]),
+    bytes: &mut Vec<u8>,
+    tots: &mut (i64, i64),
+) -> Result<(i64, i32), WriteError> {
+    let mut w = Cw::default();
+    w.f32(1, pt as i32);
+    w.f32(2, to_i32(raw_len, "Parquet page > 2 GiB")?);
+    w.f32(3, to_i32(payload.len(), "Parquet page > 2 GiB")?);
+    w.fstruct(body.0, |s| {
+        for (i, &v) in body.1.iter().enumerate() {
+            s.f32((i + 1) as i16, v);
+        }
+    });
+    let hdr = w.finish();
+    let (off, comp) = (
+        bytes.len() as i64,
+        to_i32(hdr.len() + payload.len(), "Parquet page > 2 GiB")?,
+    );
+    tots.0 += (hdr.len() + raw_len) as i64;
+    tots.1 += i64::from(comp);
+    bytes.extend_from_slice(&hdr);
+    bytes.extend_from_slice(payload);
+    Ok((off, comp))
 }
 
-fn compute_boundary_order(kind: ColKind, pages: &[PageIndexEntry]) -> i32 {
-    let mut prev: Option<(&[u8], &[u8])> = None;
-    let (mut asc, mut desc) = (true, true);
-    let mut non_null_pages = 0usize;
-    for p in pages {
-        if p.is_null_page {
-            continue;
-        }
-        non_null_pages += 1;
+fn encode_column_index(kind: ColKind, pages: &[PageIdx]) -> Vec<u8> {
+    let (mut prev, mut asc, mut desc, mut nn) = (None::<(&[u8], &[u8])>, true, true, 0usize);
+    for p in pages.iter().filter(|p| !p.1) {
+        nn += 1;
         if let Some((plo, phi)) = prev {
-            if kind.cmp_stat_bytes(plo, &p.min_value) == Ordering::Greater
-                || kind.cmp_stat_bytes(phi, &p.max_value) == Ordering::Greater
-            {
-                asc = false;
-            }
-            if kind.cmp_stat_bytes(plo, &p.min_value) == Ordering::Less
-                || kind.cmp_stat_bytes(phi, &p.max_value) == Ordering::Less
-            {
-                desc = false;
-            }
+            asc &= kind.cmp_stat(plo, &p.2) != Ordering::Greater
+                && kind.cmp_stat(phi, &p.3) != Ordering::Greater;
+            desc &= kind.cmp_stat(plo, &p.2) != Ordering::Less
+                && kind.cmp_stat(phi, &p.3) != Ordering::Less;
         }
-        prev = Some((&p.min_value, &p.max_value));
+        prev = Some((&p.2, &p.3));
     }
-    if non_null_pages <= 1 {
+    let ord = if nn <= 1 {
         0
     } else if asc {
         1
     } else {
         i32::from(desc) * 2
-    }
+    };
+    let mut w = Cw::default();
+    w.flist(1, CT_TRUE, pages.len());
+    pages.iter().for_each(|p| w.0.push(u8::from(p.1)));
+    w.flist(2, CT_BIN, pages.len());
+    pages.iter().for_each(|p| w.bin(&p.2));
+    w.flist(3, CT_BIN, pages.len());
+    pages.iter().for_each(|p| w.bin(&p.3));
+    w.f32(4, ord);
+    w.flist(5, CT_I64, pages.len());
+    pages.iter().for_each(|p| w.zz(p.4));
+    w.finish()
 }
 
-fn encode_column_index(kind: ColKind, pages: &[PageIndexEntry]) -> Vec<u8> {
-    let (mut w, mut last) = (CompactWriter::new(), 0i16);
-    w.write_list_field_header(&mut last, 1, CT_BOOL_TRUE, pages.len());
-    pages
-        .iter()
-        .for_each(|p| w.buf.push(u8::from(p.is_null_page)));
-    w.write_list_field_header(&mut last, 2, CT_BINARY, pages.len());
-    pages.iter().for_each(|p| w.write_binary_raw(&p.min_value));
-    w.write_list_field_header(&mut last, 3, CT_BINARY, pages.len());
-    pages.iter().for_each(|p| w.write_binary_raw(&p.max_value));
-    w.write_i32_field(&mut last, 4, compute_boundary_order(kind, pages));
-    w.write_list_field_header(&mut last, 5, CT_I64, pages.len());
-    pages.iter().for_each(|p| w.write_zigzag(p.null_count));
-    w.finish_struct();
-    w.buf
-}
-
-fn encode_offset_index(pages: &[PageIndexEntry]) -> Vec<u8> {
-    let mut w = CompactWriter::new();
-    let mut last = 0i16;
-    w.write_list_field_header(&mut last, 1, CT_STRUCT, pages.len());
-    for p in pages {
-        let mut sl = 0i16;
-        w.write_i64_field(&mut sl, 1, p.offset);
-        w.write_i32_field(&mut sl, 2, p.total_page_size);
-        w.write_i64_field(&mut sl, 3, p.first_row_index);
-        w.finish_struct();
-    }
-    w.finish_struct();
-    w.buf
-}
-
-fn write_schema_element(w: &mut CompactWriter, spec: &ColSpec) {
-    let mut last = 0i16;
-    w.write_i32_field(&mut last, 1, spec.kind.physical() as i32);
-    if let Some(tl) = spec.kind.type_length() {
-        w.write_i32_field(&mut last, 2, tl);
-    }
-    w.write_i32_field(&mut last, 3, RepetitionType::Optional as i32);
-    w.write_binary_field(&mut last, 4, spec.name.as_bytes());
-    // Legacy ConvertedType (field 6) + scale (7) + precision (8) for maximum reader compatibility.
-    match spec.kind {
-        ColKind::Utf8 => w.write_i32_field(&mut last, 6, 0),
-        ColKind::Decimal32 { precision, scale }
-        | ColKind::Decimal64 { precision, scale }
-        | ColKind::Decimal128 { precision, scale } => {
-            w.write_i32_field(&mut last, 6, 5);
-            w.write_i32_field(&mut last, 7, i32::from(scale));
-            w.write_i32_field(&mut last, 8, i32::from(precision));
+fn write_schema_element(w: &mut Cw, name: &str, kind: ColKind) {
+    w.elem(|w| {
+        w.f32(1, kind.physical() as i32);
+        if matches!(kind, ColKind::Decimal { w: 16, .. }) {
+            w.f32(2, 16);
         }
-        ColKind::Date32 => w.write_i32_field(&mut last, 6, 6),
-        ColKind::Timestamp64 { unit, tz_id } if tz_id != 0 => match unit {
-            TimeUnit::Second | TimeUnit::Millisecond => w.write_i32_field(&mut last, 6, 9),
-            TimeUnit::Microsecond => w.write_i32_field(&mut last, 6, 10),
-            TimeUnit::Nanosecond => {}
-        },
-        ColKind::UInt64 => w.write_i32_field(&mut last, 6, 14),
-        _ => {}
-    }
-    // Modern LogicalType union (field 10).
-    match spec.kind {
-        ColKind::Utf8 => w.write_union_struct(&mut last, 10, 1, |_| {}),
-        ColKind::Decimal32 { precision, scale }
-        | ColKind::Decimal64 { precision, scale }
-        | ColKind::Decimal128 { precision, scale } => {
-            w.write_union_struct(&mut last, 10, 5, |dw| {
-                let mut dl = 0i16;
-                dw.write_i32_field(&mut dl, 1, i32::from(scale));
-                dw.write_i32_field(&mut dl, 2, i32::from(precision));
-            });
+        w.f32(3, RepetitionType::Optional as i32);
+        w.fbin(4, name.as_bytes());
+        let lt = |w: &mut Cw, u: i16, f: &dyn Fn(&mut Cw)| w.fstruct(10, |w| w.fstruct(u, f));
+        match kind {
+            ColKind::Utf8 => {
+                w.f32(6, 0);
+                lt(w, 1, &|_| {});
+            }
+            ColKind::Decimal { p, s, .. } => {
+                w.f32(6, 5);
+                w.f32(7, i32::from(s));
+                w.f32(8, i32::from(p));
+                lt(w, 5, &|dw| {
+                    dw.f32(1, i32::from(s));
+                    dw.f32(2, i32::from(p));
+                });
+            }
+            ColKind::Date32 => {
+                w.f32(6, 6);
+                lt(w, 6, &|_| {});
+            }
+            ColKind::Timestamp64 { unit, tz_id } => {
+                let (ct, uf) = match unit {
+                    TimeUnit::Second | TimeUnit::Millisecond => (Some(9), 1),
+                    TimeUnit::Microsecond => (Some(10), 2),
+                    TimeUnit::Nanosecond => (None, 3),
+                };
+                if let Some(c) = ct.filter(|_| tz_id != 0) {
+                    w.f32(6, c);
+                }
+                lt(w, 8, &|tw| {
+                    tw.hdr(1, if tz_id != 0 { CT_TRUE } else { CT_FALSE });
+                    tw.fstruct(2, |uw| uw.fstruct(uf, |_| {}));
+                });
+            }
+            ColKind::UInt64 => {
+                w.f32(6, 14);
+                lt(w, 10, &|iw| {
+                    iw.hdr(1, CT_BYTE);
+                    iw.0.push(64);
+                    iw.hdr(2, CT_FALSE);
+                });
+            }
+            ColKind::Null => lt(w, 11, &|_| {}),
+            _ => {}
         }
-        ColKind::Date32 => w.write_union_struct(&mut last, 10, 6, |_| {}),
-        ColKind::Timestamp64 { unit, tz_id } => {
-            let unit_fid = match unit {
-                TimeUnit::Second | TimeUnit::Millisecond => 1i16,
-                TimeUnit::Microsecond => 2i16,
-                TimeUnit::Nanosecond => 3i16,
-            };
-            w.write_union_struct(&mut last, 10, 8, |tw| {
-                let mut tl = 0i16;
-                tw.write_bool_field(&mut tl, 1, tz_id != 0);
-                tw.write_union_struct(&mut tl, 2, unit_fid, |_| {});
-            });
-        }
-        ColKind::UInt64 => w.write_union_struct(&mut last, 10, 10, |iw| {
-            let mut il = 0i16;
-            iw.write_byte_field(&mut il, 1, 64);
-            iw.write_bool_field(&mut il, 2, false);
-        }),
-        ColKind::Null => w.write_union_struct(&mut last, 10, 11, |_| {}),
-        _ => {}
-    }
-    w.finish_struct();
+    });
 }
 
 fn encode_file_metadata(
-    specs: &[ColSpec],
+    cols: &[ColAccumulator],
+    codec: CompressionCodec,
     total_rows: i64,
-    row_groups: &[RowGroupRecord],
+    rgs: &[RowGroupRecord],
 ) -> Vec<u8> {
-    let (mut w, mut last) = (CompactWriter::new(), 0i16);
-    w.write_i32_field(&mut last, 1, 2);
-    w.write_list_field_header(&mut last, 2, CT_STRUCT, 1 + specs.len());
-    let mut rl = 0i16;
-    w.write_binary_field(&mut rl, 4, b"schema");
-    w.write_i32_field(&mut rl, 5, specs.len() as i32);
-    w.finish_struct();
-    for spec in specs {
-        write_schema_element(&mut w, spec);
+    let mut w = Cw::default();
+    w.f32(1, 2);
+    w.flist(2, CT_STRUCT, 1 + cols.len());
+    w.elem(|w| {
+        w.fbin(4, b"schema");
+        w.f32(5, cols.len() as i32);
+    });
+    for c in cols {
+        write_schema_element(&mut w, &c.name, c.kind);
     }
-    w.write_i64_field(&mut last, 3, total_rows);
-    w.write_list_field_header(&mut last, 4, CT_STRUCT, row_groups.len());
-    for rg in row_groups {
-        let mut rgl = 0i16;
-        w.write_list_field_header(&mut rgl, 1, CT_STRUCT, rg.columns.len());
-        for cc in &rg.columns {
-            let spec = &specs[cc.col_idx];
-            let mut ccl = 0i16;
-            w.write_i64_field(
-                &mut ccl,
-                2,
-                cc.dictionary_page_offset.unwrap_or(cc.data_page_offset),
-            );
-            w.write_struct_field(&mut ccl, 3, |mw| {
-                let mut ml = 0i16;
-                mw.write_i32_field(&mut ml, 1, spec.kind.physical() as i32);
-                mw.write_list_field_header(&mut ml, 2, CT_I32, cc.encodings.len());
-                cc.encodings
-                    .iter()
-                    .for_each(|&e| mw.write_zigzag(i64::from(e as i32)));
-                mw.write_list_field_header(&mut ml, 3, CT_BINARY, 1);
-                mw.write_binary_raw(spec.name.as_bytes());
-                mw.write_i32_field(&mut ml, 4, cc.codec as i32);
-                mw.write_i64_field(&mut ml, 5, cc.num_values);
-                mw.write_i64_field(&mut ml, 6, cc.total_uncompressed_size);
-                mw.write_i64_field(&mut ml, 7, cc.total_compressed_size);
-                mw.write_i64_field(&mut ml, 9, cc.data_page_offset);
-                if let Some(doff) = cc.dictionary_page_offset {
-                    mw.write_i64_field(&mut ml, 11, doff);
-                }
-                mw.write_struct_field(&mut ml, 12, |sw| {
-                    let mut sl = 0i16;
-                    sw.write_i64_field(&mut sl, 3, cc.stats.null_count);
-                    if !cc.stats.has_nan
-                        && let (Some(lo), Some(hi)) = (&cc.stats.min, &cc.stats.max)
-                    {
-                        sw.write_binary_field(&mut sl, 5, hi);
-                        sw.write_binary_field(&mut sl, 6, lo);
+    w.f64(3, total_rows);
+    w.flist(4, CT_STRUCT, rgs.len());
+    for (ord, rg) in rgs.iter().enumerate() {
+        w.elem(|w| {
+            w.flist(1, CT_STRUCT, rg.columns.len());
+            for (ci, cc) in rg.columns.iter().enumerate() {
+                let col = &cols[ci];
+                let encs: &[Encoding] = if cc.dict_off.is_some() {
+                    &[Encoding::Rle, Encoding::Plain, Encoding::RleDictionary]
+                } else {
+                    &[Encoding::Rle, Encoding::Plain]
+                };
+                w.elem(|w| {
+                    w.f64(2, cc.dict_off.unwrap_or(cc.data_off));
+                    w.fstruct(3, |m| {
+                        m.f32(1, col.kind.physical() as i32);
+                        m.flist(2, CT_I32, encs.len());
+                        encs.iter().for_each(|&e| m.zz(i64::from(e as i32)));
+                        m.flist(3, CT_BIN, 1);
+                        m.bin(col.name.as_bytes());
+                        m.f32(4, codec as i32);
+                        m.f64(5, rg.num_rows);
+                        m.f64(6, cc.sizes.0);
+                        m.f64(7, cc.sizes.1);
+                        m.f64(9, cc.data_off);
+                        if let Some(d) = cc.dict_off {
+                            m.f64(11, d);
+                        }
+                        m.fstruct(12, |s| {
+                            s.f64(3, cc.stats.null_count);
+                            if !cc.stats.has_nan
+                                && let (Some(lo), Some(hi)) = (&cc.stats.min, &cc.stats.max)
+                            {
+                                s.fbin(5, hi);
+                                s.fbin(6, lo);
+                            }
+                        });
+                    });
+                    for (fid, loc) in [(4, cc.idx[0]), (6, cc.idx[1])] {
+                        if let Some((o, n)) = loc {
+                            w.f64(fid, o);
+                            w.f32(fid + 1, n);
+                        }
                     }
                 });
-            });
-            if let Some((off, len)) = cc.offset_index {
-                w.write_i64_field(&mut ccl, 4, off);
-                w.write_i32_field(&mut ccl, 5, len);
             }
-            if let Some((off, len)) = cc.column_index {
-                w.write_i64_field(&mut ccl, 6, off);
-                w.write_i32_field(&mut ccl, 7, len);
-            }
-            w.finish_struct();
-        }
-        w.write_i64_field(&mut rgl, 2, rg.total_byte_size);
-        w.write_i64_field(&mut rgl, 3, rg.num_rows);
-        w.write_i64_field(&mut rgl, 5, rg.file_offset);
-        w.write_i64_field(&mut rgl, 6, rg.total_compressed_size);
-        w.write_int_field(&mut rgl, 7, CT_I16, i64::from(rg.ordinal));
-        w.finish_struct();
+            w.f64(2, rg.columns.iter().map(|c| c.sizes.0).sum());
+            w.f64(3, rg.num_rows);
+            w.f64(5, rg.file_offset);
+            w.f64(6, rg.columns.iter().map(|c| c.sizes.1).sum());
+            w.fi(7, CT_I16, ord as i64);
+        });
     }
-    w.write_binary_field(&mut last, 6, b"stury-rs");
-    w.finish_struct();
-    w.buf
+    w.fbin(6, b"stury-rs");
+    w.finish()
 }
 
-// Streaming Apache Parquet FormatBatchWriter.
+// Column-chunk encoder + worker-local parallel BatchChunkBuilder.
+
+struct EncodedRg(usize, Vec<(Vec<u8>, ColumnChunkRecord)>);
+
+fn encode_column_into(
+    col: &ColAccumulator,
+    rg_rows: usize,
+    opts: &ParquetWriteOptions,
+    page_buf: &mut Vec<u8>,
+    comp_buf: &mut Vec<u8>,
+    bytes: &mut Vec<u8>,
+) -> Result<ColumnChunkRecord, WriteError> {
+    bytes.clear();
+    let (kind, codec) = (col.kind, opts.compression);
+    let dict = opts
+        .dictionary_encoding
+        .then(|| try_build_dictionary(&col.values, kind))
+        .flatten();
+    let (mut dict_off, mut sizes) = (None, (0i64, 0i64));
+    if let Some(d) = &dict {
+        dict_off = Some(0i64);
+        let p = compress_page(codec, &d.plain_dict_bytes, comp_buf)?;
+        let n = to_i32(d.num_entries, "Parquet dict > i32::MAX")?;
+        push_page(
+            PageType::DictionaryPage,
+            d.plain_dict_bytes.len(),
+            p,
+            (7, &[n, Encoding::Plain as i32]),
+            bytes,
+            &mut sizes,
+        )?;
+    }
+    let (data_off, mut stats, mut pages, mut valid_page_stats) =
+        (bytes.len() as i64, StatTracker::default(), Vec::new(), true);
+    let (mut nn, mut row) = (0usize, 0usize);
+    let dbw = dict.as_ref().map_or(0u8, |d| {
+        (32 - (d.num_entries.saturating_sub(1) as u32).leading_zeros()).max(1) as u8
+    });
+    while row < rg_rows {
+        let end = (row + opts.page_rows).min(rg_rows);
+        let cnt = end - row;
+        let (defs, nv) = match col.def_levels.as_deref() {
+            None => (None, cnt),
+            Some(all) => {
+                let s = &all[row..end];
+                (Some(s), s.iter().filter(|&&d| d != 0).count())
+            }
+        };
+        let ps = compute_page_stats(&col.values, kind, nn, nv, (cnt - nv) as i64);
+        stats.merge_from(kind, &ps);
+        valid_page_stats &= !ps.bounds_invalid;
+        page_buf.clear();
+        page_buf.extend_from_slice(&[0; 4]);
+        if let Some(vals) = defs {
+            let tmp: Vec<u32> = vals.iter().map(|&b| u32::from(b)).collect();
+            encode_rle_hybrid(&tmp, 1, page_buf);
+        } else {
+            uleb((cnt as u64) << 1, page_buf);
+            page_buf.push(1);
+        }
+        let dl = u32::try_from(page_buf.len() - 4)
+            .map_err(|_| WriteError::UnsupportedValue("Parquet def levels > 4 GiB"))?;
+        page_buf[..4].copy_from_slice(&dl.to_le_bytes());
+        let enc = if let Some(d) = &dict {
+            page_buf.push(dbw);
+            if nv > 0 {
+                encode_rle_hybrid(&d.indices[nn..nn + nv], dbw, page_buf);
+            }
+            Encoding::RleDictionary
+        } else {
+            encode_plain_values(&col.values, nn, nv, page_buf);
+            Encoding::Plain
+        };
+        let p = compress_page(codec, page_buf, comp_buf)?;
+        let nr = to_i32(cnt, "Parquet page rows > i32::MAX")?;
+        let rle = Encoding::Rle as i32;
+        let (off, size) = push_page(
+            PageType::DataPage,
+            page_buf.len(),
+            p,
+            (5, &[nr, enc as i32, rle, rle]),
+            bytes,
+            &mut sizes,
+        )?;
+        pages.push(PageIdx(
+            (off, size, row as i64),
+            nv == 0,
+            ps.min.unwrap_or_default(),
+            ps.max.unwrap_or_default(),
+            ps.null_count,
+        ));
+        nn += nv;
+        row = end;
+    }
+    Ok(ColumnChunkRecord {
+        sizes,
+        data_off,
+        dict_off,
+        stats,
+        pages,
+        valid_page_stats,
+        idx: [None, None],
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+struct ParquetChunkBuilder {
+    opts: ParquetWriteOptions,
+    cols: Vec<ColAccumulator>,
+    rg_rows: usize,
+    scratch: Vec<u8>,
+    page_buf: Vec<u8>,
+    comp_buf: Vec<u8>,
+}
+
+impl ParquetChunkBuilder {
+    fn encode_chunk(&mut self) -> Result<EncodedChunk, WriteError> {
+        let (rg_rows, mut cols) = (self.rg_rows, Vec::with_capacity(self.cols.len()));
+        for col in &self.cols {
+            let mut bytes = Vec::with_capacity(col.approx_bytes().min(1 << 20));
+            let rec = encode_column_into(
+                col,
+                rg_rows,
+                &self.opts,
+                &mut self.page_buf,
+                &mut self.comp_buf,
+                &mut bytes,
+            )?;
+            cols.push((bytes, rec));
+        }
+        self.cols.iter_mut().for_each(ColAccumulator::clear);
+        self.rg_rows = 0;
+        Ok(EncodedChunk {
+            rows: rg_rows,
+            payload: Box::new(EncodedRg(rg_rows, cols)),
+        })
+    }
+}
+
+impl BatchChunkBuilder for ParquetChunkBuilder {
+    fn push_batch(
+        &mut self,
+        batch: &VectorBatch<'_>,
+        done: &mut Vec<EncodedChunk>,
+    ) -> Result<(), WriteError> {
+        if batch.columns.len() != self.cols.len() {
+            return Err(WriteError::BadOption("batch column count mismatch"));
+        }
+        for (ci, col) in batch.columns.iter().enumerate() {
+            if ColKind::from_logical(&col.logical_type, self.opts.float32_columns.contains(&ci))?
+                != self.cols[ci].kind
+            {
+                return Err(WriteError::BadOption("batch column logical type mismatch"));
+            }
+        }
+        let mut off = 0usize;
+        while off < batch.len() {
+            let take = (batch.len() - off)
+                .min(self.opts.row_group_rows.saturating_sub(self.rg_rows).max(1));
+            for (ci, col) in batch.columns.iter().enumerate() {
+                self.cols[ci].append_batch(
+                    col,
+                    batch.sel.as_deref(),
+                    off,
+                    take,
+                    &mut self.scratch,
+                )?;
+            }
+            self.rg_rows += take;
+            off += take;
+            let bytes: usize = self.cols.iter().map(ColAccumulator::approx_bytes).sum();
+            if self.rg_rows >= self.opts.row_group_rows || bytes >= self.opts.max_row_group_bytes {
+                done.push(self.encode_chunk()?);
+            }
+        }
+        Ok(())
+    }
+    fn finish_chunk(&mut self) -> Result<Option<EncodedChunk>, WriteError> {
+        (self.rg_rows > 0).then(|| self.encode_chunk()).transpose()
+    }
+}
 
 /// Streaming Apache Parquet [`FormatBatchWriter`] flushing row groups in bounded `O(row_group)`
 /// RAM directly to [`ByteWrite`].
 #[derive(Debug, Clone)]
 pub struct ParquetBatchWriter {
-    opts: ParquetWriteOptions,
+    builder: ParquetChunkBuilder,
     col_names: Vec<String>,
-    cols: Vec<ColAccumulator>,
     row_groups: Vec<RowGroupRecord>,
-    rg_rows: usize,
     total_rows: i64,
     bytes_written: u64,
-    header_written: bool,
     finished: bool,
-    scratch: Vec<u8>,
-    page_buf: Vec<u8>,
-    comp_buf: Vec<u8>,
 }
 
 impl ParquetBatchWriter {
@@ -1391,260 +1466,85 @@ impl ParquetBatchWriter {
     /// Creates a new [`ParquetBatchWriter`] with explicit [`ParquetWriteOptions`].
     pub fn with_options(opts: ParquetWriteOptions) -> Result<Self, WriteError> {
         use CompressionCodec as C;
-        if opts.row_group_rows == 0 || opts.page_rows == 0 {
-            return Err(WriteError::BadOption(
-                "Parquet row_group_rows and page_rows must be >= 1",
-            ));
-        }
-        if !matches!(
-            opts.compression,
-            C::Uncompressed | C::Snappy | C::Gzip | C::Zstd
-        ) {
-            return Err(WriteError::BadOption(
-                "Parquet supports Uncompressed/Snappy/Gzip/Zstd",
-            ));
+        if opts.row_group_rows == 0
+            || opts.page_rows == 0
+            || !matches!(
+                opts.compression,
+                C::Uncompressed | C::Snappy | C::Gzip | C::Zstd
+            )
+        {
+            return Err(WriteError::BadOption("invalid ParquetWriteOptions"));
         }
         Ok(Self {
-            opts,
+            builder: ParquetChunkBuilder {
+                opts,
+                ..ParquetChunkBuilder::default()
+            },
             col_names: Vec::new(),
-            cols: Vec::new(),
             row_groups: Vec::new(),
-            rg_rows: 0,
             total_rows: 0,
             bytes_written: 0,
-            header_written: false,
             finished: false,
-            scratch: Vec::new(),
-            page_buf: Vec::new(),
-            comp_buf: Vec::new(),
         })
     }
 
-    fn write_raw(&mut self, out: &mut dyn ByteWrite, bytes: &[u8]) -> Result<(), WriteError> {
-        if !bytes.is_empty() {
-            out.write_all(bytes)?;
-            self.bytes_written += bytes.len() as u64;
+    fn write_raw(&mut self, out: &mut dyn ByteWrite, b: &[u8]) -> Result<(), WriteError> {
+        if self.bytes_written == 0 {
+            out.write_all(b"PAR1")?;
+            self.bytes_written = 4;
+        }
+        if !b.is_empty() {
+            out.write_all(b)?;
+            self.bytes_written += b.len() as u64;
         }
         Ok(())
     }
 
-    fn write_page_blob(&mut self, out: &mut dyn ByteWrite, hdr: &[u8]) -> Result<(), WriteError> {
-        let comp = core::mem::take(&mut self.comp_buf);
-        let res = self
-            .write_raw(out, hdr)
-            .and_then(|()| self.write_raw(out, &comp));
-        self.comp_buf = comp;
-        res
-    }
-
-    fn write_index_blob(
-        &mut self,
-        out: &mut dyn ByteWrite,
-        bytes: &[u8],
-    ) -> Result<(i64, i32), WriteError> {
-        let off = self.bytes_written as i64;
-        let len = to_i32(bytes.len(), "Parquet PageIndex exceeds 2 GiB")?;
-        self.write_raw(out, bytes)?;
-        Ok((off, len))
-    }
-
-    fn ensure_header(&mut self, out: &mut dyn ByteWrite) -> Result<(), WriteError> {
-        if !self.header_written {
-            self.write_raw(out, b"PAR1")?;
-            self.header_written = true;
+    fn init_columns(&mut self, schema: &[LogicalType]) -> Result<(), WriteError> {
+        if self.builder.cols.is_empty() {
+            for (i, lt) in schema.iter().enumerate() {
+                let name = self.col_names.get(i).filter(|s| !s.is_empty()).cloned();
+                let name = name.unwrap_or_else(|| alloc::format!("col_{i}"));
+                let f32c = self.builder.opts.float32_columns.contains(&i);
+                self.builder
+                    .cols
+                    .push(ColAccumulator::new(name, ColKind::from_logical(lt, f32c)?));
+            }
         }
         Ok(())
     }
 
-    fn init_columns_from_types(&mut self, schema: &[LogicalType]) -> Result<(), WriteError> {
-        if !self.cols.is_empty() {
+    fn commit_rg(&mut self, ch: EncodedChunk, out: &mut dyn ByteWrite) -> Result<(), WriteError> {
+        let Ok(rg) = ch.payload.downcast::<EncodedRg>() else {
+            return Err(WriteError::BadOption("invalid Parquet EncodedChunk"));
+        };
+        if rg.0 == 0 {
             return Ok(());
         }
-        for (i, lt) in schema.iter().enumerate() {
-            let name = self
-                .col_names
-                .get(i)
-                .filter(|s| !s.is_empty())
-                .cloned()
-                .unwrap_or_else(|| alloc::format!("col_{i}"));
-            let kind = ColKind::from_logical(lt, self.opts.float32_columns.contains(&i))?;
-            self.cols.push(ColAccumulator::new(ColSpec { name, kind }));
+        if self.row_groups.len() >= i16::MAX as usize {
+            return Err(WriteError::UnsupportedValue(
+                "Parquet row groups > i16::MAX",
+            ));
         }
-        Ok(())
-    }
-
-    fn flush_row_group(&mut self, out: &mut dyn ByteWrite) -> Result<(), WriteError> {
-        if self.rg_rows == 0 {
-            return Ok(());
-        }
-        self.ensure_header(out)?;
-        let (rg_file_offset, rg_rows, codec, page_rows, use_dict_opt) = (
-            self.bytes_written as i64,
-            self.rg_rows,
-            self.opts.compression,
-            self.opts.page_rows,
-            self.opts.dictionary_encoding,
-        );
-        let (mut col_records, mut rg_uncomp, mut rg_comp) =
-            (Vec::with_capacity(self.cols.len()), 0i64, 0i64);
-
-        for ci in 0..self.cols.len() {
-            let kind = self.cols[ci].spec.kind;
-            let dict = use_dict_opt
-                .then(|| try_build_dictionary(&self.cols[ci].values, kind))
-                .flatten();
-            let (mut dict_offset, mut col_uncomp, mut col_comp) = (None, 0i64, 0i64);
-
-            if let Some(d) = &dict {
-                dict_offset = Some(self.bytes_written as i64);
-                compress_page(codec, &d.plain_dict_bytes, &mut self.comp_buf)?;
-                let n_ent = to_i32(d.num_entries, "Parquet dict entries > i32::MAX")?;
-                let hdr = encode_page_header(
-                    PageType::DictionaryPage,
-                    to_i32(d.plain_dict_bytes.len(), "Parquet dict page > 2 GiB")?,
-                    to_i32(self.comp_buf.len(), "Parquet dict page > 2 GiB")?,
-                    7,
-                    |sw| {
-                        let mut sl = 0i16;
-                        sw.write_i32_field(&mut sl, 1, n_ent);
-                        sw.write_i32_field(&mut sl, 2, Encoding::Plain as i32);
-                    },
-                );
-                col_uncomp += (hdr.len() + d.plain_dict_bytes.len()) as i64;
-                col_comp += (hdr.len() + self.comp_buf.len()) as i64;
-                self.write_page_blob(out, &hdr)?;
+        self.write_raw(out, &[])?;
+        let (file_offset, mut columns) =
+            (self.bytes_written as i64, Vec::with_capacity(rg.1.len()));
+        for (bytes, mut rec) in rg.1 {
+            let base = self.bytes_written as i64;
+            rec.data_off += base;
+            if let Some(ref mut d) = rec.dict_off {
+                *d += base;
             }
-
-            let data_page_offset = self.bytes_written as i64;
-            let (mut col_stats, mut page_entries, mut has_valid_page_stats) =
-                (StatTracker::default(), Vec::new(), true);
-            let (mut non_null_cursor, mut row_start) = (0usize, 0usize);
-            let dict_bw = dict.as_ref().map_or(0u8, |d| {
-                (32 - (d.num_entries.saturating_sub(1) as u32).leading_zeros()).max(1) as u8
-            });
-
-            while row_start < rg_rows {
-                let row_end = (row_start + page_rows).min(rg_rows);
-                let page_defs = &self.cols[ci].def_levels[row_start..row_end];
-                let (mut page_stats, mut n_valid) = (StatTracker::default(), 0usize);
-                for &d in page_defs {
-                    if d != 0 {
-                        page_stats.observe(
-                            kind,
-                            self.cols[ci].values.value_bytes(non_null_cursor + n_valid),
-                        );
-                        n_valid += 1;
-                    } else {
-                        page_stats.null_count += 1;
-                    }
-                }
-                col_stats.merge_from(kind, &page_stats);
-                has_valid_page_stats &= !page_stats.bounds_invalid;
-
-                // Assemble DataPage v1 payload: [u32 LE def_len][RLE def levels][values]
-                self.page_buf.clear();
-                self.page_buf.extend_from_slice(&0u32.to_le_bytes());
-                encode_rle_hybrid(page_defs, 1, &mut self.page_buf);
-                let def_len = u32::try_from(self.page_buf.len() - 4)
-                    .map_err(|_| WriteError::UnsupportedValue("Parquet def levels > 4 GiB"))?;
-                self.page_buf[..4].copy_from_slice(&def_len.to_le_bytes());
-
-                let encoding = if let Some(d) = &dict {
-                    self.page_buf.push(dict_bw);
-                    if n_valid > 0 {
-                        encode_rle_hybrid(
-                            &d.indices[non_null_cursor..non_null_cursor + n_valid],
-                            dict_bw,
-                            &mut self.page_buf,
-                        );
-                    }
-                    Encoding::RleDictionary
-                } else {
-                    encode_plain_values(
-                        &self.cols[ci].values,
-                        kind,
-                        non_null_cursor,
-                        n_valid,
-                        &mut self.page_buf,
-                    );
-                    Encoding::Plain
-                };
-
-                compress_page(codec, &self.page_buf, &mut self.comp_buf)?;
-                let n_rows = to_i32(row_end - row_start, "Parquet page rows > i32::MAX")?;
-                let hdr = encode_page_header(
-                    PageType::DataPage,
-                    to_i32(self.page_buf.len(), "Parquet data page > 2 GiB")?,
-                    to_i32(self.comp_buf.len(), "Parquet data page > 2 GiB")?,
-                    5,
-                    |sw| {
-                        let mut sl = 0i16;
-                        sw.write_i32_field(&mut sl, 1, n_rows);
-                        sw.write_i32_field(&mut sl, 2, encoding as i32);
-                        sw.write_i32_field(&mut sl, 3, Encoding::Rle as i32);
-                        sw.write_i32_field(&mut sl, 4, Encoding::Rle as i32);
-                    },
-                );
-                let page_off = self.bytes_written as i64;
-                let total_page_comp =
-                    to_i32(hdr.len() + self.comp_buf.len(), "Parquet page > 2 GiB")?;
-                col_uncomp += (hdr.len() + self.page_buf.len()) as i64;
-                col_comp += i64::from(total_page_comp);
-                self.write_page_blob(out, &hdr)?;
-
-                page_entries.push(PageIndexEntry {
-                    offset: page_off,
-                    total_page_size: total_page_comp,
-                    first_row_index: row_start as i64,
-                    is_null_page: n_valid == 0,
-                    min_value: page_stats.min.unwrap_or_default(),
-                    max_value: page_stats.max.unwrap_or_default(),
-                    null_count: page_stats.null_count,
-                });
-                non_null_cursor += n_valid;
-                row_start = row_end;
-            }
-
-            let encodings = if dict.is_some() {
-                vec![Encoding::Rle, Encoding::Plain, Encoding::RleDictionary]
-            } else {
-                vec![Encoding::Rle, Encoding::Plain]
-            };
-
-            rg_uncomp += col_uncomp;
-            rg_comp += col_comp;
-            col_records.push(ColumnChunkRecord {
-                col_idx: ci,
-                codec,
-                encodings,
-                num_values: rg_rows as i64,
-                total_uncompressed_size: col_uncomp,
-                total_compressed_size: col_comp,
-                data_page_offset,
-                dictionary_page_offset: dict_offset,
-                stats: col_stats,
-                pages: page_entries,
-                has_valid_page_stats,
-                offset_index: None,
-                column_index: None,
-            });
-            // Free column buffers immediately so RAM stays strictly O(row_group).
-            self.cols[ci].clear();
+            rec.pages.iter_mut().for_each(|p| p.0.0 += base);
+            self.write_raw(out, &bytes)?;
+            columns.push(rec);
         }
-
-        let ordinal = i16::try_from(self.row_groups.len()).map_err(|_| {
-            WriteError::UnsupportedValue("Parquet row group count exceeds i16::MAX")
-        })?;
         self.row_groups.push(RowGroupRecord {
-            columns: col_records,
-            total_byte_size: rg_uncomp,
-            total_compressed_size: rg_comp,
-            num_rows: rg_rows as i64,
-            file_offset: rg_file_offset,
-            ordinal,
+            columns,
+            num_rows: rg.0 as i64,
+            file_offset,
         });
-        self.total_rows += rg_rows as i64;
-        self.rg_rows = 0;
+        self.total_rows += rg.0 as i64;
         Ok(())
     }
 }
@@ -1654,7 +1554,6 @@ impl FormatBatchWriter for ParquetBatchWriter {
     fn format(&self) -> FormatId {
         FormatId::Parquet
     }
-
     fn begin(
         &mut self,
         column_names: &[&str],
@@ -1663,110 +1562,116 @@ impl FormatBatchWriter for ParquetBatchWriter {
     ) -> Result<(), WriteError> {
         self.col_names = column_names.iter().map(|&s| String::from(s)).collect();
         if !schema.is_empty() {
-            self.init_columns_from_types(schema)?;
+            self.init_columns(schema)?;
         }
-        self.ensure_header(out)
+        self.write_raw(out, &[])
     }
-
     fn write_batch(
         &mut self,
         batch: &VectorBatch<'_>,
         out: &mut dyn ByteWrite,
     ) -> Result<(), WriteError> {
         if self.finished {
-            return Err(WriteError::BadOption(
-                "cannot write to finished ParquetBatchWriter",
-            ));
+            return Err(WriteError::BadOption("ParquetBatchWriter finished"));
         }
-        self.ensure_header(out)?;
-        if self.cols.is_empty() && !batch.columns.is_empty() {
+        self.write_raw(out, &[])?;
+        if self.builder.cols.is_empty() && !batch.columns.is_empty() {
             let inferred: Vec<_> = batch
                 .columns
                 .iter()
                 .map(|c| c.logical_type.clone())
                 .collect();
-            self.init_columns_from_types(&inferred)?;
+            self.init_columns(&inferred)?;
         }
-        if batch.columns.len() != self.cols.len() {
-            return Err(WriteError::BadOption(
-                "batch column count does not match Parquet schema",
-            ));
+        let mut done = Vec::new();
+        self.builder.push_batch(batch, &mut done)?;
+        for ch in done {
+            self.commit_rg(ch, out)?;
         }
-        for (ci, col) in batch.columns.iter().enumerate() {
-            if ColKind::from_logical(&col.logical_type, self.opts.float32_columns.contains(&ci))?
-                != self.cols[ci].spec.kind
-            {
-                return Err(WriteError::BadOption("batch column logical type mismatch"));
-            }
-        }
-        if batch.is_empty() {
-            return Ok(());
-        }
-
-        let sel = batch.sel.as_deref();
-        let mut scratch = core::mem::take(&mut self.scratch);
-        for row in 0..batch.len() {
-            let phys = sel.map_or(row, |s| s[row] as usize);
-            for (ci, col) in batch.columns.iter().enumerate() {
-                self.cols[ci].append_column_row(col, phys, &mut scratch)?;
-            }
-            self.rg_rows += 1;
-            let approx: usize = self.cols.iter().map(ColAccumulator::approx_bytes).sum();
-            if self.rg_rows >= self.opts.row_group_rows || approx >= self.opts.max_row_group_bytes {
-                self.scratch = scratch;
-                self.flush_row_group(out)?;
-                scratch = core::mem::take(&mut self.scratch);
-            }
-        }
-        self.scratch = scratch;
         Ok(())
     }
-
     fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
-        if self.finished {
-            return Ok(WriteReport {
-                bytes_written: self.bytes_written,
-                dropped_facts: FactMask::NONE,
-            });
-        }
-        self.ensure_header(out)?;
-        self.flush_row_group(out)?;
-
-        if self.opts.write_page_index {
-            let kinds: Vec<ColKind> = self.cols.iter().map(|c| c.spec.kind).collect();
-            for rg_i in 0..self.row_groups.len() {
-                for cc_i in 0..self.row_groups[rg_i].columns.len() {
-                    let cc = &self.row_groups[rg_i].columns[cc_i];
-                    if cc.pages.is_empty() {
-                        continue;
-                    }
-                    let ci = cc
-                        .has_valid_page_stats
-                        .then(|| encode_column_index(kinds[cc.col_idx], &cc.pages));
-                    let oi = encode_offset_index(&cc.pages);
-                    if let Some(ci) = ci {
-                        self.row_groups[rg_i].columns[cc_i].column_index =
-                            Some(self.write_index_blob(out, &ci)?);
-                    }
-                    self.row_groups[rg_i].columns[cc_i].offset_index =
-                        Some(self.write_index_blob(out, &oi)?);
-                }
+        if !self.finished {
+            self.write_raw(out, &[])?;
+            if let Some(ch) = self.builder.finish_chunk()? {
+                self.commit_rg(ch, out)?;
             }
+            if self.builder.opts.write_page_index {
+                let mut off = self.bytes_written;
+                let mut emit = |b: &[u8]| -> Result<(i64, i32), WriteError> {
+                    let m = (off as i64, to_i32(b.len(), "Parquet PageIndex > 2 GiB")?);
+                    out.write_all(b)?;
+                    off += b.len() as u64;
+                    Ok(m)
+                };
+                for rg in &mut self.row_groups {
+                    for (ci, cc) in rg.columns.iter_mut().enumerate() {
+                        if cc.pages.is_empty() {
+                            continue;
+                        }
+                        if cc.valid_page_stats {
+                            let ci_b = encode_column_index(self.builder.cols[ci].kind, &cc.pages);
+                            cc.idx[1] = Some(emit(&ci_b)?);
+                        }
+                        let mut ow = Cw::default();
+                        ow.flist(1, CT_STRUCT, cc.pages.len());
+                        for p in &cc.pages {
+                            ow.elem(|s| {
+                                s.f64(1, p.0.0);
+                                s.f32(2, p.0.1);
+                                s.f64(3, p.0.2);
+                            });
+                        }
+                        cc.idx[0] = Some(emit(&ow.finish())?);
+                    }
+                }
+                self.bytes_written = off;
+            }
+            let mut footer = encode_file_metadata(
+                &self.builder.cols,
+                self.builder.opts.compression,
+                self.total_rows,
+                &self.row_groups,
+            );
+            let flen = u32::try_from(footer.len())
+                .map_err(|_| WriteError::UnsupportedValue("Parquet footer > 4 GiB"))?;
+            footer.extend_from_slice(&flen.to_le_bytes());
+            footer.extend_from_slice(b"PAR1");
+            self.write_raw(out, &footer)?;
+            out.flush()?;
+            self.finished = true;
         }
-
-        let specs: Vec<ColSpec> = self.cols.iter().map(|c| c.spec.clone()).collect();
-        let footer = encode_file_metadata(&specs, self.total_rows, &self.row_groups);
-        let footer_len = u32::try_from(footer.len())
-            .map_err(|_| WriteError::UnsupportedValue("Parquet footer exceeds 4 GiB"))?;
-        self.write_raw(out, &footer)?;
-        self.write_raw(out, &footer_len.to_le_bytes())?;
-        self.write_raw(out, b"PAR1")?;
-        out.flush()?;
-        self.finished = true;
-
         Ok(WriteReport {
             bytes_written: self.bytes_written,
             dropped_facts: FactMask::NONE,
         })
+    }
+    fn new_chunk_builder(&self) -> Option<Box<dyn BatchChunkBuilder>> {
+        (!self.builder.cols.is_empty()).then(|| {
+            let cols = self
+                .builder
+                .cols
+                .iter()
+                .map(|c| ColAccumulator::new(c.name.clone(), c.kind))
+                .collect();
+            Box::new(ParquetChunkBuilder {
+                opts: self.builder.opts.clone(),
+                cols,
+                ..ParquetChunkBuilder::default()
+            }) as Box<dyn BatchChunkBuilder>
+        })
+    }
+    fn commit_chunk(
+        &mut self,
+        chunk: EncodedChunk,
+        out: &mut dyn ByteWrite,
+    ) -> Result<(), WriteError> {
+        if self.finished {
+            return Err(WriteError::BadOption("ParquetBatchWriter finished"));
+        }
+        if let Some(ch) = self.builder.finish_chunk()? {
+            self.commit_rg(ch, out)?;
+        }
+        self.commit_rg(chunk, out)
     }
 }

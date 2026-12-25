@@ -6,27 +6,30 @@
 use alloc::{string::String, vec, vec::Vec};
 
 use super::parse::{FLAG_LONG_STR, is_valid_ident};
-use crate::host::ByteWrite;
+use crate::model::cst::helpers::{
+    decode_tape_str, define_config_writer, finish_buf_write, push_write_indent, tape_style_of,
+};
 use crate::model::cst::tree::token_flags as TF;
-use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
+use crate::model::facts::{FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteOptions, WriteReport, present_facts, write_f64_json_bytes,
-    write_i64_bytes, write_u64_bytes,
+    WriteError, WriteOptions, present_facts, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
 };
-use crate::model::{NodeKind, TreeTape, node_flags};
+use crate::model::{NodeKind, TreeTape};
 
-#[cfg(feature = "__columnar")]
-use crate::model::{DemandSink, NodeRole, SinkAction, TapeSink, columnar::ScalarValue};
-
-macro_rules! lua_w_fns {
-    ($($vis:vis fn $name:ident $(<$lt:lifetime>)? ($($a:ident : $t:ty),*) $(-> $r:ty)? = $b:expr;)*) => {$( $vis fn $name $(<$lt>)? ($($a: $t),*) $(-> $r)? { $b } )*};
+pub(crate) fn format_lua_float(f: f64, out: &mut Vec<u8>) {
+    if f.is_nan() {
+        out.extend_from_slice(b"0/0");
+    } else if f.is_infinite() {
+        out.extend_from_slice(if f.is_sign_negative() {
+            b"-math.huge"
+        } else {
+            b"math.huge"
+        });
+    } else {
+        write_f64_json_bytes(f, out);
+    }
 }
-lua_w_fns!(
-    pub(crate) fn format_lua_float(f: f64, out: &mut Vec<u8>) = if f.is_nan() { out.extend_from_slice(b"0/0"); } else if f.is_infinite() { out.extend_from_slice(if f.is_sign_negative() { b"-math.huge" } else { b"math.huge" }); } else { write_f64_json_bytes(f, out); };
-    fn push_indent(out: &mut Vec<u8>, depth: usize, opts: &WriteOptions) = { let (n, ch) = if opts.tab { (depth, b'\t') } else { (depth.saturating_mul(usize::from(opts.indent)), b' ') }; out.resize(out.len() + n, ch); };
-    fn decode_str(tape: &TreeTape<'_>, idx: usize, buf: &mut Vec<u8>) -> Result<String, WriteError> = { let n = *tape.nodes().get(idx).filter(|n| n.kind() == Some(NodeKind::String)).ok_or(WriteError::UnsupportedValue("expected string"))?; let bytes = if (n.flags() & node_flags::NEEDS_DECODE) == 0 { tape.raw_bytes(n).unwrap_or(&[]) } else if matches!(tape.decode_string(n, buf), Some(Ok(()))) { buf.as_slice() } else { return Err(WriteError::UnsupportedValue("decode failed")); }; core::str::from_utf8(bytes).map(String::from).map_err(|_| WriteError::UnsupportedValue("invalid UTF-8")) };
-);
 
 fn min_long_eq(s: &[u8]) -> usize {
     let cap = s.iter().filter(|&&b| b == b']').count();
@@ -166,17 +169,9 @@ fn write_tape_lua(
                 Some(NodeKind::Float) => format_lua_float(f64::from_bits(n.lo()), &mut buf),
                 Some(NodeKind::Number) => buf.extend_from_slice(tape.raw_bytes(n).unwrap_or(&[])),
                 Some(NodeKind::String) => {
-                    let st = u32::try_from(idx)
-                        .ok()
-                        .and_then(|i| {
-                            facts?.facts_for(i).iter().find_map(|e| match e.kind {
-                                FactKind::Style(s) => Some(s),
-                                _ => None,
-                            })
-                        })
-                        .unwrap_or(FactStyle::Double);
+                    let st = tape_style_of(facts, idx).unwrap_or(FactStyle::Double);
                     emit_lua_string_bytes(
-                        &decode_str(tape, idx, &mut scratch)?,
+                        &decode_tape_str(tape, idx, &mut scratch)?,
                         st,
                         opts.ascii,
                         &mut buf,
@@ -202,7 +197,7 @@ fn write_tape_lua(
                         if vi >= end {
                             break;
                         }
-                        es.push((decode_str(tape, cur, &mut scratch)?, vi));
+                        es.push((decode_tape_str(tape, cur, &mut scratch)?, vi));
                         cur = tape.next_sibling(vi);
                     }
                     if es.is_empty() {
@@ -230,7 +225,7 @@ fn write_tape_lua(
                     buf.extend_from_slice(if compact { b"," } else { b",\n" });
                 }
                 if !compact {
-                    push_indent(&mut buf, depth, opts);
+                    push_write_indent(&mut buf, depth, opts, 0);
                 }
                 let next = *cur;
                 (*cur, *pos, emit_idx) = (tape.next_sibling(next), *pos + 1, Some(next));
@@ -240,7 +235,7 @@ fn write_tape_lua(
                     buf.extend_from_slice(if compact { b"," } else { b",\n" });
                 }
                 if !compact {
-                    push_indent(&mut buf, depth, opts);
+                    push_write_indent(&mut buf, depth, opts, 0);
                 }
                 let (ref k, vi) = es[*pos];
                 if is_valid_ident(k) {
@@ -257,7 +252,7 @@ fn write_tape_lua(
                 stack.pop();
                 if !compact {
                     buf.push(b'\n');
-                    push_indent(&mut buf, stack.len(), opts);
+                    push_write_indent(&mut buf, stack.len(), opts, 0);
                 }
                 buf.push(b'}');
             }
@@ -267,134 +262,15 @@ fn write_tape_lua(
     Ok(buf)
 }
 
-#[cfg(feature = "__columnar")]
-fn scalar_to_tape(root: &ScalarValue) -> Result<TreeTape<'static>, WriteError> {
-    enum Work<'a> {
-        Val(&'a ScalarValue, NodeRole),
-        Key(&'a str),
-        Close(NodeKind),
-    }
-    let mut sink = TapeSink::new(&[]);
-    let (mut regs, mut stack) = (sink.init_regs(), vec![Work::Val(root, NodeRole::Value)]);
-    while let Some(w) = stack.pop() {
-        let (r, a) = match w {
-            Work::Close(k) => sink.on_close(regs, 0, k),
-            Work::Key(k) => {
-                sink.on_scalar_bytes(regs, k.as_bytes(), NodeKind::String, NodeRole::Key, 0)
-            }
-            Work::Val(v, role) => match v {
-                ScalarValue::Null => sink.on_scalar_bytes(regs, b"nil", NodeKind::Null, role, 0),
-                ScalarValue::Bool(b) => sink.on_scalar_bytes(
-                    regs,
-                    &[],
-                    if *b { NodeKind::True } else { NodeKind::False },
-                    role,
-                    0,
-                ),
-                ScalarValue::Int64(n) => {
-                    sink.on_typed_scalar(regs, *n as u64, 0, NodeKind::Int, role, 0)
-                }
-                ScalarValue::UInt64(n) => {
-                    sink.on_typed_scalar(regs, *n, 0, NodeKind::Uint, role, 0)
-                }
-                ScalarValue::Float64(f) => {
-                    sink.on_typed_scalar(regs, f.to_bits(), 0, NodeKind::Float, role, 0)
-                }
-                ScalarValue::Utf8(s) => {
-                    sink.on_scalar_bytes(regs, s.as_bytes(), NodeKind::String, role, 0)
-                }
-                ScalarValue::List(xs) => {
-                    stack.push(Work::Close(NodeKind::Array));
-                    stack.extend(xs.iter().rev().map(|x| Work::Val(x, NodeRole::Value)));
-                    sink.on_open(regs, 0, NodeKind::Array, role)
-                }
-                ScalarValue::Struct(fs) => {
-                    stack.push(Work::Close(NodeKind::Object));
-                    for (k, v) in fs.iter().rev() {
-                        stack.push(Work::Val(v, NodeRole::Value));
-                        stack.push(Work::Key(k));
-                    }
-                    sink.on_open(regs, 0, NodeKind::Object, role)
-                }
-                _ => {
-                    sink.finish_regs(regs);
-                    return Err(WriteError::UnsupportedValue(
-                        "unsupported ScalarValue for Lua",
-                    ));
-                }
-            },
-        };
-        regs = r;
-        if a != SinkAction::Continue {
-            sink.finish_regs(regs);
-            return Err(WriteError::UnsupportedValue("tape build failed"));
-        }
-    }
-    sink.finish_regs(regs);
-    sink.finish(0)
-        .map_err(|_| WriteError::UnsupportedValue("tape build failed"))
-}
-
-/// Streaming Lua 5.4 data-table writer implementing [`FormatWriter`].
-#[derive(Debug, Clone)]
-pub struct LuaWriter {
-    opts: WriteOptions,
-    bytes_written: u64,
-}
-
-impl LuaWriter {
-    /// Creates a new [`LuaWriter`] with `opts`.
-    pub fn new(opts: WriteOptions) -> Result<Self, WriteError> {
-        if opts.indent > 7 {
-            return Err(WriteError::BadOption("indent must be between 0 and 7"));
-        }
-        Ok(Self {
-            opts,
-            bytes_written: 0,
-        })
-    }
-    fn is_compact(&self) -> bool {
-        self.opts.compact || (self.opts.indent == 0 && !self.opts.tab)
-    }
-}
-
-impl FormatWriter for LuaWriter {
-    #[inline]
-    fn format(&self) -> FormatId {
-        FormatId::Lua
-    }
-
-    fn write_tree(
-        &mut self,
-        tape: &TreeTape<'_>,
-        facts: Option<&TreeFacts>,
-        out: &mut dyn ByteWrite,
-    ) -> Result<WriteReport, WriteError> {
+define_config_writer!(
+    LuaWriter,
+    FormatId::Lua,
+    true,
+    false,
+    |w: &mut LuaWriter, tape, facts, out| {
+        let compact = w.opts.compact || (w.opts.indent == 0 && !w.opts.tab);
         let dropped = present_facts(tape, facts) - FactMask::STYLE;
-        let buf = write_tape_lua(tape, facts, &self.opts, self.is_compact())?;
-        out.write_all(&buf)?;
-        self.bytes_written += buf.len() as u64;
-        Ok(WriteReport {
-            bytes_written: buf.len() as u64,
-            dropped_facts: dropped,
-        })
+        let buf = write_tape_lua(tape, facts, &w.opts, compact)?;
+        finish_buf_write(&buf, out, &mut w.bytes_written, dropped)
     }
-
-    #[cfg(feature = "__columnar")]
-    fn write_scalar(
-        &mut self,
-        value: &ScalarValue,
-        out: &mut dyn ByteWrite,
-    ) -> Result<WriteReport, WriteError> {
-        let tape = scalar_to_tape(value)?;
-        self.write_tree(&tape, None, out)
-    }
-
-    fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WriteError> {
-        out.flush()?;
-        Ok(WriteReport {
-            bytes_written: self.bytes_written,
-            dropped_facts: FactMask::NONE,
-        })
-    }
-}
+);

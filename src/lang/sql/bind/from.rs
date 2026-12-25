@@ -183,6 +183,7 @@ impl<'a> Binder<'a> {
                             source,
                             projection: None,
                             pushed_predicates: Vec::new(),
+                            limit: None,
                         },
                         &scope,
                     ),

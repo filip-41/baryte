@@ -10,7 +10,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
-use crate::model::columnar::hash::{hash_bytes, mix64, runtime_hash_seed};
+use crate::model::columnar::hash::{DEFAULT_HASH_SEED, hash_bytes, mix64};
 
 macro_rules! const_methods {
     ($($(#[$doc:meta])* fn $name:ident($self:ident $(, $arg:ident : $ty:ty)*) -> $ret:ty = $body:expr;)*) => {$(
@@ -252,8 +252,8 @@ impl PartialEq for InternPool {
 impl Eq for InternPool {}
 
 impl InternPool {
-    fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
+    const fn new() -> Self {
+        Self::with_seed(DEFAULT_HASH_SEED)
     }
 
     const fn with_seed(seed: u64) -> Self {
@@ -359,16 +359,15 @@ impl Default for NamespaceTable {
 }
 
 impl NamespaceTable {
-    /// Creates an empty namespace table with zero heap allocations and a runtime-randomized
-    /// hash seed (under `std`).
+    /// Creates an empty namespace table with zero heap allocations and a deterministic hash seed.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
+    pub const fn new() -> Self {
+        Self::with_seed(DEFAULT_HASH_SEED)
     }
 
     /// Creates an empty namespace table whose interning hash tables are keyed with `seed`.
     #[must_use]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
+    pub const fn with_seed(seed: u64) -> Self {
         Self {
             prefixes: InternPool::with_seed(seed),
             uris: InternPool::with_seed(seed ^ URI_SEED_SALT),
@@ -727,6 +726,10 @@ pub enum FactStyle {
     Dotted = 12,
     /// Implicitly constructed container.
     Implicit = 13,
+    /// Native raw expression literal (e.g., HCL expression).
+    RawExpr = 14,
+    /// String or heredoc containing live interpolation/template directives.
+    Template = 15,
 }
 
 impl FactStyle {
@@ -749,6 +752,8 @@ impl FactStyle {
             Self::Flow => "flow",
             Self::Dotted => "dotted",
             Self::Implicit => "implicit",
+            Self::RawExpr => "raw-expr",
+            Self::Template => "template",
         }
     }
 }
@@ -893,16 +898,15 @@ impl PartialEq for TreeFacts {
 }
 
 impl TreeFacts {
-    /// Creates an empty [`TreeFacts`] table with zero heap allocations and a runtime-randomized
-    /// namespace hash seed (under `std`).
+    /// Creates an empty [`TreeFacts`] table with zero heap allocations and a deterministic hash seed.
     #[must_use]
-    pub fn new() -> Self {
-        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
+    pub const fn new() -> Self {
+        Self::with_seed(DEFAULT_HASH_SEED)
     }
 
     /// Creates an empty [`TreeFacts`] table whose namespace interning tables are keyed with `seed`.
     #[must_use]
-    pub(crate) const fn with_seed(seed: u64) -> Self {
+    pub const fn with_seed(seed: u64) -> Self {
         Self {
             mask: FactMask::NONE,
             entries: Vec::new(),
@@ -1250,31 +1254,21 @@ mod tests {
 
     #[cfg(feature = "std")]
     #[test]
-    fn default_seeds_are_runtime_randomized() {
-        let mut distinct_ns = false;
+    fn default_seeds_are_deterministic_and_with_seed_overrides() {
         let first_ns = NamespaceTable::new().prefix_seed();
-        for _ in 0..8 {
-            if NamespaceTable::new().prefix_seed() != first_ns {
-                distinct_ns = true;
-                break;
-            }
-        }
-        assert!(
-            distinct_ns,
-            "NamespaceTable::new should use runtime-randomized hash seeds"
+        assert_eq!(NamespaceTable::new().prefix_seed(), first_ns);
+        assert_ne!(
+            NamespaceTable::with_seed(0xdead_beef_cafe_babe).prefix_seed(),
+            first_ns
         );
 
-        let mut distinct_facts = false;
         let first_f = TreeFacts::new().namespaces().prefix_seed();
-        for _ in 0..8 {
-            if TreeFacts::new().namespaces().prefix_seed() != first_f {
-                distinct_facts = true;
-                break;
-            }
-        }
-        assert!(
-            distinct_facts,
-            "TreeFacts::new should use runtime-randomized hash seeds"
+        assert_eq!(TreeFacts::new().namespaces().prefix_seed(), first_f);
+        assert_ne!(
+            TreeFacts::with_seed(0xdead_beef_cafe_babe)
+                .namespaces()
+                .prefix_seed(),
+            first_f
         );
     }
 }

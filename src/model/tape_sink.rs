@@ -56,10 +56,14 @@ impl<'src> TapeSink<'src> {
     #[inline]
     #[must_use]
     pub(crate) fn new(src: &'src [u8]) -> Self {
-        // Reserve ~1x input size (`src.len() / 16` 16-byte nodes, clamped to `[16, 4 Mi]`) so
-        // typical/sparse JSON avoids over-allocation while `grow_cold_for` doubles cleanly on
-        // dense or deeply nested container trees.
-        let cap = (src.len() >> 4).clamp(16, MAX_TAPE_NODES.min(4 << 20));
+        // Reserve ~1x input size (`src.len() / 16` 16-byte nodes, clamped to `[16, 4 Mi]`).
+        Self::with_capacity(src, src.len() >> 4)
+    }
+
+    #[inline]
+    #[must_use]
+    pub(crate) fn with_capacity(src: &'src [u8], cap: usize) -> Self {
+        let cap = cap.clamp(16, MAX_TAPE_NODES.min(4 << 20));
         let mut tape = TreeTape::new(src);
         let _ = tape.nodes.try_reserve(cap);
         Self {
@@ -75,6 +79,16 @@ impl<'src> TapeSink<'src> {
     }
 
     #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.tape.nodes.clear();
+        self.tape.arena.clear();
+        self.tape.counts.clear();
+        self.tape.ns_scopes = None;
+        self.frames_overflow.clear();
+        (self.len, self.depth, self.failure) = (0, 0, TapeFailure::None);
+    }
+
+    #[inline]
     #[must_use]
     pub(crate) fn failure_kind(&self) -> Option<ParseErrorKind> {
         match self.failure {
@@ -85,26 +99,27 @@ impl<'src> TapeSink<'src> {
     }
 
     #[inline]
-    pub(crate) fn finish(mut self, root_close: u64) -> Result<TreeTape<'src>, ParseError> {
+    pub(crate) fn finish_in_place(
+        &mut self,
+        root_close: u64,
+    ) -> Result<&TreeTape<'src>, ParseError> {
         if let Some(kind) = self.failure_kind() {
             return Err(ParseError::from_u64(root_close, kind));
         }
         assert!(self.len <= self.tape.nodes.capacity());
         // SAFETY: `finish_regs` recorded `self.len <= capacity` nodes initialized through `regs.out`.
-        unsafe {
-            self.tape.nodes.set_len(self.len);
-        }
+        unsafe { self.tape.nodes.set_len(self.len) };
         if self.tape.counts.len() > 1 {
             self.tape.counts.sort_unstable_by_key(|c| c.node);
         }
         self.tape.root_close = root_close;
-        Ok(self.tape)
+        Ok(&self.tape)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn grow_cold(&mut self, out: *mut Node, byte_off: u64) -> *mut Node {
-        self.grow_cold_for(out, 1, byte_off)
+    #[inline]
+    pub(crate) fn finish(mut self, root_close: u64) -> Result<TreeTape<'src>, ParseError> {
+        self.finish_in_place(root_close)?;
+        Ok(self.tape)
     }
 
     #[cold]
@@ -207,7 +222,7 @@ impl<'src> TapeSink<'src> {
         byte_off: u64,
     ) -> (TapeRegs, SinkAction) {
         if regs.out == self.out_end {
-            regs.out = self.grow_cold(regs.out, byte_off);
+            regs.out = self.grow_cold_for(regs.out, 1, byte_off);
             if regs.out == self.out_end {
                 return (regs, SinkAction::Abort);
             }
@@ -337,7 +352,7 @@ impl DemandSink for TapeSink<'_> {
         )
     }
 
-    #[cold]
+    #[inline(always)]
     fn on_typed_scalar(
         &mut self,
         regs: TapeRegs,
@@ -365,7 +380,7 @@ impl DemandSink for TapeSink<'_> {
         );
         if regs.out == self.out_end {
             let byte_off = if kind == NodeKind::Element { 0 } else { lo };
-            regs.out = self.grow_cold(regs.out, byte_off);
+            regs.out = self.grow_cold_for(regs.out, 1, byte_off);
             if regs.out == self.out_end {
                 return (regs, SinkAction::Abort);
             }

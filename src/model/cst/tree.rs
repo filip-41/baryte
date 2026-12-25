@@ -11,7 +11,7 @@ use core::mem::{align_of, size_of};
 use core::ops::Range;
 
 use crate::host::Rng;
-use crate::model::columnar::hash::{hash_bytes, runtime_hash_seed};
+use crate::model::columnar::hash::hash_bytes;
 use crate::model::cst::source::{SourceBuf, SpanRef, SyntheticArena};
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind, TokenKind};
 
@@ -22,7 +22,7 @@ pub const CONTAINER_INDEX_THRESHOLD: usize = 64;
 /// [`CstTree::trivia_overflow`].
 pub const TRIVIA_OVERFLOW_SENTINEL: u8 = u8::MAX;
 
-const DEFAULT_INDEX_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+pub(crate) const DEFAULT_INDEX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Bitflag constants stored in [`CstNode::flags`].
 pub mod node_flags {
@@ -983,11 +983,11 @@ pub struct CstBuilder {
 }
 
 impl CstBuilder {
-    /// Starts building a [`CstTree`] for `format` over `source` with a runtime-randomized
-    /// container index hash seed (under `std`).
+    /// Starts building a [`CstTree`] for `format` over `source` with a deterministic
+    /// container index hash seed.
     #[must_use]
     pub fn new(format: FormatId, source: SourceBuf) -> Self {
-        Self::with_seed(format, source, runtime_hash_seed(DEFAULT_INDEX_SEED))
+        Self::with_seed(format, source, DEFAULT_INDEX_SEED)
     }
 
     /// Starts building a [`CstTree`] for `format` over `source` with an explicit deterministic
@@ -1504,9 +1504,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "std")]
     #[test]
-    fn builder_default_seed_is_runtime_randomized_and_with_seed_is_deterministic() {
+    fn builder_default_seed_is_deterministic_and_with_seed_overrides() {
         let make_seed = || {
             let src = SourceBuf::from_utf8(b"{}".to_vec()).unwrap();
             let mut b = CstBuilder::new(FormatId::Json, src);
@@ -1514,18 +1513,8 @@ mod tests {
             b.finish_node().unwrap();
             b.finish().unwrap().index_seed()
         };
-        let first = make_seed();
-        let mut saw_distinct = false;
-        for _ in 0..8 {
-            if make_seed() != first {
-                saw_distinct = true;
-                break;
-            }
-        }
-        assert!(
-            saw_distinct,
-            "CstBuilder::new should use runtime-randomized index seeds"
-        );
+        assert_eq!(make_seed(), DEFAULT_INDEX_SEED);
+        assert_eq!(make_seed(), DEFAULT_INDEX_SEED);
 
         let src = SourceBuf::from_utf8(b"{}".to_vec()).unwrap();
         let mut det = CstBuilder::with_seed(FormatId::Json, src, 0x1234_5678_9abc_def0);

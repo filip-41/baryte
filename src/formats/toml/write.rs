@@ -8,30 +8,23 @@ use alloc::string::String;
 use alloc::{vec, vec::Vec};
 
 use crate::host::ByteWrite;
+use crate::model::cst::helpers::{
+    collect_tape_members, decode_tape_raw_or_alloc, finish_buf_write, impl_config_format_writer,
+    push_write_indent, tape_style_of, write_ts64_bytes,
+};
 use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError as WE, WriteOptions, WriteReport, civil_from_days_i64, present_facts,
-    write_date32_bytes, write_i64_bytes, write_u64_bytes,
+    FormatWriter, WriteError as WE, WriteOptions, WriteReport, present_facts, write_date32_bytes,
+    write_i64_bytes, write_u64_bytes,
 };
-use crate::model::{Node, NodeKind as NK, TreeTape, node_flags};
-
-#[cfg(feature = "__columnar")]
-use crate::model::columnar::{ScalarValue as SV, TimeUnit};
-#[cfg(feature = "__columnar")]
-use crate::model::{DemandSink, NodeRole as NR, SinkAction, TapeSink};
+use crate::model::{NodeKind as NK, TreeTape};
 
 use super::TomlSpec;
 use super::scalar::{
     can_single_quote, is_plain_toml_ascii, is_valid_bare_key, parse_toml_datetime,
     parse_toml_number, write_toml_basic_string, write_toml_f64,
 };
-
-macro_rules! fns {
-    ($($(#[$m:meta])* $vis:vis fn $name:ident ($($a:tt)*) $(-> $r:ty)? = $b:expr;)*) => {$(
-        $(#[$m])* $vis fn $name ($($a)*) $(-> $r)? { $b }
-    )*};
-}
 
 /// Streaming TOML writer implementing [`FormatWriter`].
 #[derive(Debug, Clone)]
@@ -42,48 +35,59 @@ pub struct TomlWriter {
 }
 
 impl TomlWriter {
-    fns!(
-        /// Creates a new TOML 1.1 [`TomlWriter`] with `opts`.
-        pub fn new(opts: WriteOptions) -> Result<Self, WE> = Self::with_spec(TomlSpec::V1_1, opts);
-        /// Creates a new [`TomlWriter`] targeting an explicit [`TomlSpec`].
-        pub fn with_spec(spec: TomlSpec, opts: WriteOptions) -> Result<Self, WE> = if opts.indent > 7 { Err(WE::BadOption("indent must be between 0 and 7")) } else { Ok(Self { opts, spec, bytes_written: 0 }) };
-    );
+    /// Creates a new TOML 1.1 [`TomlWriter`] with `opts`.
+    pub fn new(opts: WriteOptions) -> Result<Self, WE> {
+        Self::with_spec(TomlSpec::V1_1, opts)
+    }
+    /// Creates a new [`TomlWriter`] targeting an explicit [`TomlSpec`].
+    pub fn with_spec(spec: TomlSpec, opts: WriteOptions) -> Result<Self, WE> {
+        if opts.indent > 7 {
+            Err(WE::BadOption("indent must be between 0 and 7"))
+        } else {
+            Ok(Self {
+                opts,
+                spec,
+                bytes_written: 0,
+            })
+        }
+    }
 }
 
-fns!(
-    /// Convenience helper writing `tape` (and optional `facts`) as TOML to `out`.
-    pub fn write_toml(tape: &TreeTape<'_>, facts: Option<&TreeFacts>, opts: WriteOptions, out: &mut dyn ByteWrite) -> Result<WriteReport, WE> = { let mut w = TomlWriter::new(opts)?; let r = w.write_tree(tape, facts, out)?; let _ = w.finish(out)?; Ok(r) };
-    fn emit_key_raw(k: &str, ascii: bool, out: &mut Vec<u8>) = if is_valid_bare_key(k) { out.extend_from_slice(k.as_bytes()); } else { write_toml_basic_string(k.as_bytes(), ascii, out); };
-    fn emit_dotted(path: &[String], ascii: bool, out: &mut Vec<u8>) = for (i, s) in path.iter().enumerate() { if i > 0 { out.push(b'.'); } emit_key_raw(s, ascii, out); };
-    fn write_toml_ts64(ticks: i64, meta: u32, out: &mut Vec<u8>) = {
-        let ((u, tz), t) = (((meta >> 16) & 3, meta & 0xFFFF), i128::from(ticks));
-        let (tps, w): (i128, usize) = match u { 0 => (1, 0), 1 => (1_000, 3), 2 => (1_000_000, 6), _ => (1_000_000_000, 9) };
-        let (secs, frac) = (t.div_euclid(tps), t.rem_euclid(tps) as u32);
-        let (days, sod) = (secs.div_euclid(86_400) as i64, secs.rem_euclid(86_400) as u32);
-        let (y, mo, d) = civil_from_days_i64(days);
-        out.extend_from_slice(alloc::format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}", sod / 3600, (sod % 3600) / 60, sod % 60).as_bytes());
-        if frac > 0 && w > 0 {
-            let f = match w { 3 => alloc::format!(".{frac:03}"), 6 => alloc::format!(".{frac:06}"), _ => alloc::format!(".{frac:09}") };
-            out.extend_from_slice(f.trim_end_matches('0').as_bytes());
+/// Convenience helper writing `tape` (and optional `facts`) as TOML to `out`.
+pub fn write_toml(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    opts: WriteOptions,
+    out: &mut dyn ByteWrite,
+) -> Result<WriteReport, WE> {
+    let mut w = TomlWriter::new(opts)?;
+    let r = w.write_tree(tape, facts, out)?;
+    let _ = w.finish(out)?;
+    Ok(r)
+}
+
+fn emit_key_raw(k: &str, ascii: bool, out: &mut Vec<u8>) {
+    if is_valid_bare_key(k) {
+        out.extend_from_slice(k.as_bytes());
+    } else {
+        write_toml_basic_string(k.as_bytes(), ascii, out);
+    }
+}
+
+fn emit_dotted(path: &[String], ascii: bool, out: &mut Vec<u8>) {
+    for (i, s) in path.iter().enumerate() {
+        if i > 0 {
+            out.push(b'.');
         }
-        if tz != 0 { out.push(b'Z'); }
-    };
-);
+        emit_key_raw(s, ascii, out);
+    }
+}
 
-impl FormatWriter for TomlWriter {
-    fns!(
-        #[inline] fn format(&self) -> FormatId = FormatId::Toml;
-        fn finish(&mut self, out: &mut dyn ByteWrite) -> Result<WriteReport, WE> = { out.flush()?; Ok(WriteReport { bytes_written: self.bytes_written, dropped_facts: FactMask::NONE }) };
-        #[cfg(feature = "__columnar")]
-        fn write_scalar(&mut self, value: &SV, out: &mut dyn ByteWrite) -> Result<WriteReport, WE> = { if !matches!(value, SV::Struct(_)) { return Err(WE::UnsupportedValue("TOML root document must be a struct/table")); } let tape = scalar_to_tape(value)?; self.write_tree(&tape, None, out) };
-    );
-
-    fn write_tree(
-        &mut self,
-        tape: &TreeTape<'_>,
-        facts: Option<&TreeFacts>,
-        out: &mut dyn ByteWrite,
-    ) -> Result<WriteReport, WE> {
+impl_config_format_writer!(
+    TomlWriter,
+    FormatId::Toml,
+    true,
+    |w: &mut TomlWriter, tape, facts, out| {
         let dropped = present_facts(tape, facts) - FactMask::COMMENT.union(FactMask::STYLE);
         if tape.nodes().first().and_then(|n| n.kind()) != Some(NK::Object) {
             return Err(WE::UnsupportedValue(
@@ -94,137 +98,16 @@ impl FormatWriter for TomlWriter {
         TomlEmitCtx {
             tape,
             facts,
-            opts: &self.opts,
-            spec: self.spec,
+            opts: &w.opts,
+            spec: w.spec,
             out: &mut buf,
             wrote: false,
             scratch: Vec::new(),
         }
         .emit_root()?;
-        out.write_all(&buf)?;
-        let written = buf.len() as u64;
-        self.bytes_written += written;
-        Ok(WriteReport {
-            bytes_written: written,
-            dropped_facts: dropped,
-        })
+        finish_buf_write(&buf, out, &mut w.bytes_written, dropped)
     }
-}
-
-#[cfg(feature = "__columnar")]
-fn scalar_to_tape(root: &SV) -> Result<TreeTape<'static>, WE> {
-    enum F<'a> {
-        L(&'a [SV], usize),
-        S(&'a [(alloc::boxed::Box<str>, SV)], usize),
-    }
-    fn push<'a>(
-        s: &mut TapeSink<'static>,
-        r: &mut <TapeSink<'static> as DemandSink>::Regs,
-        st: &mut Vec<F<'a>>,
-        v: &'a SV,
-    ) -> Result<(), WE> {
-        let res = match v {
-            SV::Null => return Err(WE::UnsupportedValue("TOML does not support null")),
-            SV::Bool(b) => s.on_scalar(
-                *r,
-                0,
-                0,
-                if *b { NK::True } else { NK::False },
-                NR::Value,
-                0,
-            ),
-            SV::Int64(n) => s.on_typed_scalar(*r, *n as u64, 0, NK::Int, NR::Value, 0),
-            SV::Int32(n) => s.on_typed_scalar(*r, i64::from(*n) as u64, 0, NK::Int, NR::Value, 0),
-            SV::UInt64(n) if *n <= i64::MAX as u64 => {
-                s.on_typed_scalar(*r, *n, 0, NK::Uint, NR::Value, 0)
-            }
-            SV::Float64(f) => s.on_typed_scalar(*r, f.to_bits(), 0, NK::Float, NR::Value, 0),
-            SV::Utf8(x) => s.on_scalar_bytes(
-                *r,
-                x.as_bytes(),
-                NK::String,
-                NR::Value,
-                if x.is_ascii() {
-                    node_flags::PURE_ASCII
-                } else {
-                    0
-                },
-            ),
-            SV::Date32(d) => {
-                s.on_typed_scalar(*r, i64::from(*d) as u64, 0, NK::Date32, NR::Value, 0)
-            }
-            SV::Timestamp64 { ticks, unit, tz_id } => {
-                let u: u32 = match unit {
-                    TimeUnit::Second => 0,
-                    TimeUnit::Millisecond => 1,
-                    TimeUnit::Microsecond => 2,
-                    TimeUnit::Nanosecond => 3,
-                };
-                s.on_typed_scalar(
-                    *r,
-                    *ticks as u64,
-                    (u << 16) | u32::from(*tz_id),
-                    NK::Timestamp64,
-                    NR::Value,
-                    0,
-                )
-            }
-            SV::List(it) => {
-                st.push(F::L(it, 0));
-                s.on_open(*r, 0, NK::Array, NR::Value)
-            }
-            SV::Struct(fs) => {
-                st.push(F::S(fs, 0));
-                s.on_open(*r, 0, NK::Object, NR::Value)
-            }
-            _ => return Err(WE::UnsupportedValue("unsupported scalar value for TOML")),
-        };
-        *r = res.0;
-        (res.1 != SinkAction::Abort)
-            .then_some(())
-            .ok_or(WE::OutOfMemory)
-    }
-    let mut sink = TapeSink::new(b"");
-    let (mut r, mut st) = (sink.init_regs(), Vec::new());
-    push(&mut sink, &mut r, &mut st, root)?;
-    while let Some(top) = st.last_mut() {
-        match top {
-            F::L(it, n) if *n < it.len() => {
-                let v = &it[*n];
-                *n += 1;
-                push(&mut sink, &mut r, &mut st, v)?;
-            }
-            F::L(..) => {
-                st.pop();
-                r = sink.on_close(r, 0, NK::Array).0;
-            }
-            F::S(fs, n) if *n < fs.len() => {
-                let (k, v) = &fs[*n];
-                *n += 1;
-                r = sink
-                    .on_scalar_bytes(
-                        r,
-                        k.as_bytes(),
-                        NK::String,
-                        NR::Key,
-                        if k.is_ascii() {
-                            node_flags::PURE_ASCII
-                        } else {
-                            0
-                        },
-                    )
-                    .0;
-                push(&mut sink, &mut r, &mut st, v)?;
-            }
-            F::S(..) => {
-                st.pop();
-                r = sink.on_close(r, 0, NK::Object).0;
-            }
-        }
-    }
-    sink.finish_regs(r);
-    sink.finish(0).map_err(|_| WE::OutOfMemory)
-}
+);
 
 struct TableJob(usize, Vec<String>, usize, Option<(usize, bool)>);
 enum InlineJob {
@@ -244,53 +127,81 @@ struct TomlEmitCtx<'a> {
 }
 
 impl<'a> TomlEmitCtx<'a> {
-    fns!(
-        fn style_of(&self, i: usize) -> Option<FactStyle> = self.facts?.facts_for(i as u32).iter().find_map(|e| match e.kind { FactKind::Style(st) => Some(st), _ => None });
-        fn push_indent(&mut self, d: usize) = if d > 0 && !self.opts.compact { let (n, ch) = if self.opts.tab { (d, b'\t') } else { (d.saturating_mul(usize::from(self.opts.indent)), b' ') }; self.out.resize(self.out.len() + n, ch); };
-        fn emit_comments(&mut self, i: usize, ind: usize) = if let Some(f) = self.facts {
-            let src = self.tape.src();
-            for e in f.facts_for(i as u32) {
-                if let FactKind::Comment(sp) = e.kind && let Some(raw) = f.resolve_span(sp, src) && !raw.is_empty() {
-                    for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
-                        let line = line.strip_suffix(b"\r").unwrap_or(line);
-                        self.push_indent(ind);
-                        if li > 0 || !line.starts_with(b"#") { self.out.extend_from_slice(b"# "); }
-                        for &b in line { self.out.push(if b < 0x80 && !is_plain_toml_ascii(b) { b' ' } else { b }); }
-                        self.out.push(b'\n');
-                        self.wrote = true;
+    fn style_of(&self, i: usize) -> Option<FactStyle> {
+        tape_style_of(self.facts, i)
+    }
+
+    fn push_indent(&mut self, d: usize) {
+        if !self.opts.compact {
+            push_write_indent(self.out, d, self.opts, 0);
+        }
+    }
+
+    fn emit_comments(&mut self, i: usize, ind: usize) {
+        let Some(f) = self.facts else { return };
+        let src = self.tape.src();
+        for e in f.facts_for(i as u32) {
+            if let FactKind::Comment(sp) = e.kind
+                && let Some(raw) = f.resolve_span(sp, src)
+                && !raw.is_empty()
+            {
+                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    self.push_indent(ind);
+                    if li > 0 || !line.starts_with(b"#") {
+                        self.out.extend_from_slice(b"# ");
                     }
+                    for &b in line {
+                        self.out.push(if b < 0x80 && !is_plain_toml_ascii(b) {
+                            b' '
+                        } else {
+                            b
+                        });
+                    }
+                    self.out.push(b'\n');
+                    self.wrote = true;
                 }
             }
-        };
-        fn decode_key(&mut self, kn: Node) -> Result<String, WE> = match kn.kind() {
-            Some(NK::String) if (kn.flags() & node_flags::NEEDS_DECODE) == 0 => Ok(String::from_utf8_lossy(self.tape.raw_bytes(kn).unwrap_or(&[])).into_owned()),
-            Some(NK::String) => { self.scratch.clear(); let _ = self.tape.decode_string(kn, &mut self.scratch); Ok(String::from_utf8_lossy(&self.scratch).into_owned()) }
-            Some(NK::Int) => { let mut b = Vec::new(); write_i64_bytes(kn.lo() as i64, &mut b); Ok(String::from_utf8(b).unwrap_or_default()) }
-            Some(NK::Uint) => { let mut b = Vec::new(); write_u64_bytes(kn.lo(), &mut b); Ok(String::from_utf8(b).unwrap_or_default()) }
-            _ => Err(WE::UnsupportedValue("unspellable TOML key")),
-        };
-        fn is_aot(&self, ai: usize) -> bool = {
-            let (ns, arr) = (self.tape.nodes(), self.tape.nodes()[ai]);
-            if arr.kind() != Some(NK::Array) || self.style_of(ai) == Some(FactStyle::Flow) { return false; }
-            let (end, mut ci) = (ai + arr.n() as usize, ai + 1);
-            if ci >= end { return false; }
-            while ci < end { if ns[ci].kind() != Some(NK::Object) { return false; } ci = self.tape.next_sibling(ci); }
-            true
-        };
-        fn has_direct(&self, oi: usize) -> bool = {
-            let ns = self.tape.nodes();
-            let (end, mut ki, mut cnt) = (oi + ns[oi].n() as usize, oi + 1, 0);
-            while ki < end {
-                let vi = self.tape.next_sibling(ki);
-                if vi >= end { break; }
-                cnt += 1;
-                let sub = (ns[vi].kind() == Some(NK::Object) && self.style_of(vi) != Some(FactStyle::Flow)) || (ns[vi].kind() == Some(NK::Array) && self.is_aot(vi));
-                if !sub { return true; }
-                ki = self.tape.next_sibling(vi);
+        }
+    }
+
+    fn is_aot(&self, ai: usize) -> bool {
+        let (ns, arr) = (self.tape.nodes(), self.tape.nodes()[ai]);
+        if arr.kind() != Some(NK::Array) || self.style_of(ai) == Some(FactStyle::Flow) {
+            return false;
+        }
+        let (end, mut ci) = (ai + arr.n() as usize, ai + 1);
+        if ci >= end {
+            return false;
+        }
+        while ci < end {
+            if ns[ci].kind() != Some(NK::Object) {
+                return false;
             }
-            cnt == 0
-        };
-    );
+            ci = self.tape.next_sibling(ci);
+        }
+        true
+    }
+
+    fn has_direct(&self, oi: usize) -> bool {
+        let ns = self.tape.nodes();
+        let (end, mut ki, mut cnt) = (oi + ns[oi].n() as usize, oi + 1, 0);
+        while ki < end {
+            let vi = self.tape.next_sibling(ki);
+            if vi >= end {
+                break;
+            }
+            cnt += 1;
+            let sub = (ns[vi].kind() == Some(NK::Object)
+                && self.style_of(vi) != Some(FactStyle::Flow))
+                || (ns[vi].kind() == Some(NK::Array) && self.is_aot(vi));
+            if !sub {
+                return true;
+            }
+            ki = self.tape.next_sibling(vi);
+        }
+        cnt == 0
+    }
 
     fn emit_root(&mut self) -> Result<(), WE> {
         let mut work = vec![TableJob(0, Vec::new(), 0, None)];
@@ -316,19 +227,7 @@ impl<'a> TomlEmitCtx<'a> {
                 }
             }
             let ns = self.tape.nodes();
-            let (end, mut ms, mut ki) = (oi + ns[oi].n() as usize, Vec::new(), oi + 1);
-            while ki < end {
-                let k = self.decode_key(ns[ki])?;
-                let vi = self.tape.next_sibling(ki);
-                if vi >= end {
-                    break;
-                }
-                ms.push((k, ki, vi));
-                ki = self.tape.next_sibling(vi);
-            }
-            if self.opts.sort_keys {
-                ms.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-            }
+            let ms = collect_tape_members(self.tape, oi, self.opts.sort_keys, &mut self.scratch)?;
             let mut subs = Vec::new();
             for (k, ki, vi) in ms {
                 match ns[vi].kind() {
@@ -413,15 +312,10 @@ impl<'a> TomlEmitCtx<'a> {
                             self.out.extend_from_slice(raw);
                         }
                         Some(NK::Date32) => write_date32_bytes(n.lo() as i32, self.out),
-                        Some(NK::Timestamp64) => write_toml_ts64(n.lo() as i64, n.n(), self.out),
+                        Some(NK::Timestamp64) => write_ts64_bytes(n.lo() as i64, n.n(), self.out),
                         Some(NK::String) => {
                             let mut tmp = Vec::new();
-                            let raw = if (n.flags() & node_flags::NEEDS_DECODE) == 0 {
-                                self.tape.raw_bytes(n).unwrap_or(&[])
-                            } else {
-                                let _ = self.tape.decode_string(n, &mut tmp);
-                                tmp.as_slice()
-                            };
+                            let raw = decode_tape_raw_or_alloc(self.tape, n, &mut tmp);
                             if self.style_of(idx) == Some(FactStyle::Plain)
                                 && parse_toml_datetime(raw, self.spec).is_ok()
                             {
@@ -442,20 +336,15 @@ impl<'a> TomlEmitCtx<'a> {
                             st.push(InlineJob::Arr(idx + 1, idx + n.n() as usize, true));
                         }
                         Some(NK::Object) => {
-                            let ns = self.tape.nodes();
-                            let (end, mut ms, mut ki) = (idx + n.n() as usize, Vec::new(), idx + 1);
-                            while ki < end {
-                                let k = self.decode_key(ns[ki])?;
-                                let vi = self.tape.next_sibling(ki);
-                                if vi >= end {
-                                    break;
-                                }
-                                ms.push((k, vi));
-                                ki = self.tape.next_sibling(vi);
-                            }
-                            if self.opts.sort_keys {
-                                ms.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
-                            }
+                            let ms: Vec<_> = collect_tape_members(
+                                self.tape,
+                                idx,
+                                self.opts.sort_keys,
+                                &mut self.scratch,
+                            )?
+                            .into_iter()
+                            .map(|(k, _, vi)| (k, vi))
+                            .collect();
                             if ms.is_empty() {
                                 self.out.extend_from_slice(b"{}");
                             } else {

@@ -2836,3 +2836,198 @@ fn detect_deep_binary_and_arrow_zstd_shared_dict_guards() {
     aw.begin_arrow_schema(shared_dict_schema, &mut out).unwrap();
     assert!(aw.write_batch(&conflict_batch, &mut out).is_err());
 }
+
+#[test]
+fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
+    #[derive(Debug, PartialEq, Eq)]
+    enum StreamErr {
+        Cbor(CborError),
+        Mp(MsgPackError),
+        StopAt(usize),
+    }
+    impl From<CborError> for StreamErr {
+        fn from(e: CborError) -> Self {
+            Self::Cbor(e)
+        }
+    }
+    impl From<MsgPackError> for StreamErr {
+        fn from(e: MsgPackError) -> Self {
+            Self::Mp(e)
+        }
+    }
+
+    // Empty streams invoke callback 0 times.
+    let mut called = 0usize;
+    cbor::parse_stream_each::<CborError>(b"", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    msgpack::parse_stream_each::<MsgPackError>(b"", |_, _| {
+        called += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(called, 0);
+
+    // --- CBOR multi-doc sequence: tagged, untagged, indefinite, container key, wide map (>=24) ---
+    let mut cbor_seq = Vec::new();
+    // 0: tagged RFC3339 timestamp (produces TreeFacts)
+    cbor_seq.extend_from_slice(&hex(
+        "c0 74 32 30 31 33 2d 30 33 2d 32 31 54 32 30 3a 30 34 3a 30 30 5a",
+    ));
+    // 1: plain object with int/float/str/bool/null (must see facts == None after reset)
+    cbor_seq.extend_from_slice(&hex(
+        "a3 61 61 19 03 e8 61 62 fb 3f f8 00 00 00 00 00 00 61 63 f5",
+    ));
+    // 2: map with array key {[1, 2]: "ok"} + indefinite array
+    cbor_seq.extend_from_slice(&hex("a1 82 01 02 9f 62 6f 6b ff"));
+    // 3: wide map with 26 keys (exercises >23 header splice in CborWriter)
+    cbor_seq.push(0xB8);
+    cbor_seq.push(26);
+    for i in 0u8..26 {
+        cbor_seq.extend_from_slice(&[0x62, b'k', b'a' + i, i % 24]);
+    }
+    // 4: custom tag 999 wrapping bignum tag 2 (re-populates TreeFacts)
+    cbor_seq.extend_from_slice(&hex("d9 03 e7 c2 49 01 00 00 00 00 00 00 00 00"));
+
+    let expected_cbor = cbor::parse_stream(&cbor_seq).unwrap();
+    assert_eq!(expected_cbor.len(), 5);
+    let mut seen_cbor = Vec::new();
+    let mut seen_has_facts = Vec::new();
+    cbor::parse_stream_each::<CborError>(&cbor_seq, |tape, facts| {
+        seen_has_facts.push(facts.is_some());
+        seen_cbor.push(cbor::to_bytes(tape, facts, false)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen_has_facts, vec![true, false, false, false, true]);
+    let expected_cbor_bytes: Vec<Vec<u8>> = expected_cbor
+        .iter()
+        .map(|d| cbor::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts), false).unwrap())
+        .collect();
+    assert_eq!(seen_cbor, expected_cbor_bytes);
+
+    // CBOR malformed trailing bytes: delivers valid prefix, then returns matching error.
+    let mut cbor_bad_tail = cbor_seq.clone();
+    cbor_bad_tail.extend_from_slice(&[0x1C]); // invalid additional info 28
+    let mut count = 0usize;
+    let err = cbor::parse_stream_each::<CborError>(&cbor_bad_tail, |_, _| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(count, 5);
+    assert_eq!(err, cbor::parse_stream(&cbor_bad_tail).unwrap_err());
+
+    // CBOR callback error propagation stops immediately before malformed trailing doc.
+    let mut count = 0usize;
+    let err = cbor::parse_stream_each::<StreamErr>(&cbor_bad_tail, |_, _| {
+        count += 1;
+        if count == 2 {
+            return Err(StreamErr::StopAt(2));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(count, 2);
+    assert_eq!(err, StreamErr::StopAt(2));
+
+    // CBOR options enforcement (max_depth).
+    let cbor_depth = hex("01 81 81 81 00");
+    let mut count = 0usize;
+    let err = cbor::parse_stream_each_with_options::<CborError>(
+        &cbor_depth,
+        CborOptions {
+            max_depth: 2,
+            ..CborOptions::default()
+        },
+        |_, _| {
+            count += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(count, 1);
+    assert!(matches!(err, CborError::DepthExceeded(_)));
+
+    // --- MsgPack multi-doc sequence: ext timestamp, plain, container key, wide map (>=16), ext ---
+    let mut mp_seq = Vec::new();
+    // 0: ext -1 timestamp32 (produces TreeFacts)
+    mp_seq.extend_from_slice(&[0xD6, 0xFF, 0x65, 0x00, 0x00, 0x01]);
+    // 1: plain object with int/float32/float64/bin/bool/null (facts == None after reset)
+    mp_seq.extend_from_slice(&[
+        0x83, 0xA1, b'a', 0xCD, 0x03, 0xE8, 0xA1, b'b', 0xCA, 0x3F, 0xC0, 0x00, 0x00, 0xA1, b'c',
+        0xC4, 0x02, 0xDE, 0xAD,
+    ]);
+    // 2: map with array key {[1, 2]: "ok"}
+    mp_seq.extend_from_slice(&[0x81, 0x92, 0x01, 0x02, 0xA2, b'o', b'k']);
+    // 3: wide map with 18 keys (exercises >15 header splice in MsgPackWriter)
+    mp_seq.extend_from_slice(&[0xDE, 0x00, 0x12]);
+    for i in 0u8..18 {
+        mp_seq.extend_from_slice(&[0xA2, b'k', b'a' + i, i]);
+    }
+    // 4: custom ext type 7 (re-populates TreeFacts)
+    mp_seq.extend_from_slice(&[0xD5, 0x07, 0xCA, 0xFE]);
+
+    let expected_mp = msgpack::parse_stream(&mp_seq).unwrap();
+    assert_eq!(expected_mp.len(), 5);
+    let mut seen_mp = Vec::new();
+    let mut seen_mp_facts = Vec::new();
+    msgpack::parse_stream_each::<MsgPackError>(&mp_seq, |tape, facts| {
+        seen_mp_facts.push(facts.is_some());
+        seen_mp.push(msgpack::to_bytes(tape, facts)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen_mp_facts, vec![true, false, false, false, true]);
+    let expected_mp_bytes: Vec<Vec<u8>> = expected_mp
+        .iter()
+        .map(|d| msgpack::to_bytes(&d.tape, (!d.facts.is_empty()).then_some(&d.facts)).unwrap())
+        .collect();
+    assert_eq!(seen_mp, expected_mp_bytes);
+
+    // MsgPack malformed trailing reserved byte 0xC1: delivers prefix, then returns exact error.
+    let mut mp_bad_tail = mp_seq.clone();
+    mp_bad_tail.push(0xC1);
+    let mut count = 0usize;
+    let err = msgpack::parse_stream_each::<MsgPackError>(&mp_bad_tail, |_, _| {
+        count += 1;
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(count, 5);
+    assert_eq!(err, msgpack::parse_stream(&mp_bad_tail).unwrap_err());
+    assert!(matches!(err, MsgPackError::ReservedByte(_)));
+
+    // MsgPack callback error propagation stops immediately before malformed trailing doc.
+    let mut count = 0usize;
+    let err = msgpack::parse_stream_each::<StreamErr>(&mp_bad_tail, |_, _| {
+        count += 1;
+        if count == 2 {
+            return Err(StreamErr::StopAt(2));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(count, 2);
+    assert_eq!(err, StreamErr::StopAt(2));
+
+    // MsgPack options enforcement (max_depth).
+    let mp_depth = [0x01, 0x91, 0x91, 0x91, 0x00];
+    let mut count = 0usize;
+    let err = msgpack::parse_stream_each_with_options::<MsgPackError>(
+        &mp_depth,
+        MsgPackOptions {
+            max_depth: 2,
+            ..MsgPackOptions::default()
+        },
+        |_, _| {
+            count += 1;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(count, 1);
+    assert!(matches!(err, MsgPackError::DepthExceeded(_)));
+}
