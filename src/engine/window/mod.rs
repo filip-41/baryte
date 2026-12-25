@@ -70,6 +70,7 @@ pub fn window_output_schema(
             WindowOp::RowNumber | WindowOp::Rank | WindowOp::DenseRank | WindowOp::CountStar => {
                 LogicalType::Int64
             }
+            WindowOp::PercentRank | WindowOp::CumeDist => LogicalType::Float64,
             WindowOp::Count(c) => {
                 check_col(c, n)?;
                 LogicalType::Int64
@@ -160,6 +161,8 @@ pub(super) fn needs_full_partition_ops(funcs: &[WindowOp]) -> bool {
             op,
             WindowOp::Rank
                 | WindowOp::DenseRank
+                | WindowOp::PercentRank
+                | WindowOp::CumeDist
                 | WindowOp::Lag {
                     null_treatment: NullTreatment::IgnoreNulls,
                     ..
@@ -223,10 +226,15 @@ pub(in crate::engine::window) fn build_partition_batches_auto(
         };
         let needs_peers = matches!(spec.frame.kind, FrameKind::Range | FrameKind::Groups)
             || matches!(spec.frame.exclude, FrameExclude::Group | FrameExclude::Ties)
-            || spec
-                .funcs
-                .iter()
-                .any(|op| matches!(op, WindowOp::Rank | WindowOp::DenseRank));
+            || spec.funcs.iter().any(|op| {
+                matches!(
+                    op,
+                    WindowOp::Rank
+                        | WindowOp::DenseRank
+                        | WindowOp::PercentRank
+                        | WindowOp::CumeDist
+                )
+            });
         let (ps, pe) = if needs_peers {
             compute_peer_bounds(combined, ord_slice, &spec.order_by, cmp_mode)
         } else {

@@ -142,7 +142,10 @@ fn decode_variant_ref<'a>(h: VH, store: &'a VmStore<'_>) -> Option<DecodedVarian
 }
 
 #[inline]
-pub(super) fn unbox_primitive(h: VH, store: &mut VmStore<'_>) -> VH {
+pub(super) fn unbox_primitive(mut h: VH, store: &mut VmStore<'_>) -> VH {
+    if h.tag() == VT::Annotated {
+        h = store.unwrap_annotated(h);
+    }
     match h.tag() {
         VT::TreeNode => store.unbox_tree_scalar(h),
         VT::VariantRef => {

@@ -25,7 +25,7 @@ path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
 [features]
-default = ["std", "cli", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "ops-query"]
+default = ["std", "cli", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
 std = []
 cli = ["std", "ops-query", "dep:lexopt"]
 cst = []
@@ -46,6 +46,7 @@ lang-nav = []
 lang-sql = ["__columnar"]
 lang-peg = ["__columnar"]
 lang-jq = ["__columnar"]
+lang-sq = ["__columnar"]
 ops-query = ["__columnar", "engine-vec", "lang-sql"]
 
 [dependencies]

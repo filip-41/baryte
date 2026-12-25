@@ -1058,6 +1058,7 @@ fn run_jq(opts: &CliOptions) -> Result<RunExit, CliError> {
             file_index: file_idx,
             embed_hook: None,
             modulemeta_hook: Some(&meta_hook_fn),
+            sq_host: None,
             debug_out: Vec::new(),
         };
         let outcome = engine.eval_jq_stream(

@@ -311,6 +311,30 @@ pub(super) fn eval_op_on_partition(
             }
             i64_col(vals)
         }
+        WindowOp::PercentRank => {
+            let denom = n.saturating_sub(1) as f64;
+            let vals = pf
+                .peer_start
+                .iter()
+                .map(|&ps| if n <= 1 { 0.0 } else { (ps as f64) / denom })
+                .collect();
+            Ok(ColumnVector::new(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vals),
+            ))
+        }
+        WindowOp::CumeDist => {
+            let denom = n as f64;
+            let vals = pf
+                .peer_end
+                .iter()
+                .map(|&pe| ((pe + 1) as f64) / denom)
+                .collect();
+            Ok(ColumnVector::new(
+                LogicalType::Float64,
+                ColumnData::FlatF64(vals),
+            ))
+        }
         WindowOp::Lag {
             col,
             offset,

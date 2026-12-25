@@ -139,6 +139,8 @@ pub(crate) fn eval_binop_dialect(
         return eval_jq_binop(op, lhs, rhs, store, limits);
     }
     let cancel = limits.cancel;
+    let raw_lhs = lhs;
+    let raw_rhs = rhs;
     let (lhs, rhs) = (unbox_primitive(lhs, store), unbox_primitive(rhs, store));
     let (lt, rt, sq) = (
         lhs.tag(),
@@ -150,6 +152,60 @@ pub(crate) fn eval_binop_dialect(
         lt == VT::Null || rt == VT::Null,
     );
     match op {
+        B::Is => {
+            if any_abs {
+                return Err(String::from("absent operand in 'is' identity check"));
+            }
+            let same_origin = match (raw_lhs.as_tree_node(), raw_rhs.as_tree_node()) {
+                (Some((d1, n1)), Some((d2, n2))) => d1 == d2 && n1 == n2,
+                _ => false,
+            };
+            Ok(VH::from_bool(same_origin))
+        }
+        B::Same => {
+            if any_abs {
+                return Err(String::from("absent operand in 'same' comparison"));
+            }
+            Ok(VH::from_bool(eval_sq_same(
+                raw_lhs, raw_rhs, store, cancel,
+            )?))
+        }
+        B::In => {
+            if lt == VT::Absent || matches!(rt, VT::Null | VT::Absent) {
+                return Ok(VH::from_bool(false));
+            }
+            if let Some(hs) = store.str_ref(&rhs) {
+                if let Some(ndl) = store.str_ref(&lhs) {
+                    return Ok(VH::from_bool(hs.contains(ndl)));
+                }
+                return Ok(VH::from_bool(false));
+            }
+            let rp = promote_container(rhs, store)?;
+            if let Some(elems) = array_elements(rp, store) {
+                for el in elems {
+                    if jq_equal_checked(lhs, el, store, cancel)? {
+                        return Ok(VH::from_bool(true));
+                    }
+                }
+                return Ok(VH::from_bool(false));
+            }
+            if rp.tag() == VT::ArenaObj {
+                if let Some(ks) = store.str_ref(&lhs) {
+                    let kb = ks.as_bytes().to_vec();
+                    let found = store
+                        .get_object_field(rp.arena_slot().unwrap(), &kb)
+                        .is_some();
+                    return Ok(VH::from_bool(found));
+                }
+                return Ok(VH::from_bool(false));
+            }
+            Err(err_bin(
+                lhs,
+                rhs,
+                store,
+                "cannot check membership with 'in'",
+            ))
+        }
         B::Eq | B::Ne => {
             if !sq && (any_abs || any_null) {
                 return Ok(VH::NULL);
@@ -193,9 +249,50 @@ pub(crate) fn eval_binop_dialect(
                 return Ok(VH::NULL);
             }
             if op == B::Add {
-                return try_add_numbers(lhs, rhs, store, false)
+                if let Some(n) = try_add_numbers(lhs, rhs, store, false)
                     .map_err(|_| String::from("integer arithmetic overflow"))?
-                    .ok_or_else(|| String::from("incompatible operands for strict Add"));
+                {
+                    return Ok(n);
+                }
+                if sq {
+                    if matches!(lt, VT::StrInline | VT::StrSpan)
+                        && matches!(rt, VT::StrInline | VT::StrSpan)
+                    {
+                        let (lb, rb) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
+                        let total = lb.len().saturating_add(rb.len());
+                        if total > limits.str_limit() {
+                            return Err(String::from("concatenated string exceeds memory limit"));
+                        }
+                        let mut out = Vec::with_capacity(total);
+                        out.extend_from_slice(lb);
+                        out.extend_from_slice(rb);
+                        return Ok(store.alloc_owned_str(&out));
+                    }
+                    if matches!(lt, VT::BytesInline | VT::BytesSpan)
+                        && matches!(rt, VT::BytesInline | VT::BytesSpan)
+                    {
+                        let (lb, rb) = (store.str_bytes(&lhs), store.str_bytes(&rhs));
+                        let total = lb.len().saturating_add(rb.len());
+                        if total > limits.str_limit() {
+                            return Err(String::from("concatenated bytes exceed memory limit"));
+                        }
+                        let mut out = Vec::with_capacity(total);
+                        out.extend_from_slice(lb);
+                        out.extend_from_slice(rb);
+                        return Ok(store.alloc_owned_bytes(&out));
+                    }
+                    if matches!(super::type_name_of(lhs, store), "array")
+                        && matches!(super::type_name_of(rhs, store), "array")
+                    {
+                        let lp = promote_container(lhs, store)?;
+                        let rp = promote_container(rhs, store)?;
+                        let mut elems = array_elements_shared(lp, store).unwrap_or_default();
+                        let rhs_elems = array_elements_shared(rp, store).unwrap_or_default();
+                        elems.extend(rhs_elems);
+                        return Ok(store.alloc_array(elems));
+                    }
+                }
+                return Err(String::from("incompatible operands for strict Add"));
             }
             let div0 = || {
                 if dcfg.num_mode == NumMode::SqSafeDiv {
@@ -296,7 +393,107 @@ pub(crate) fn eval_jq_binop(
         B::Mul => eval_jq_mul(lhs, rhs, store, limits),
         B::Div => eval_jq_div(lhs, rhs, store, limits),
         B::Mod => eval_jq_mod(lhs, rhs, store),
+        B::Same | B::Is | B::In => Err(String::from("operator not supported in jq dialect")),
     }
+}
+
+fn eval_sq_same(
+    a: VH,
+    b: VH,
+    store: &mut VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<bool, String> {
+    type FactOverlayParts = (VH, Vec<(String, VH)>, Vec<(String, VH)>);
+    let get_ov = |h: VH, store: &VmStore<'_>| -> FactOverlayParts {
+        if h.tag() == VT::Annotated
+            && let Some(slot) = h.arena_slot()
+            && let Some(ASK::Annotated(ov)) = store.arena.slot(slot).map(|s| &s.kind)
+        {
+            return (ov.inner, ov.facts.clone(), ov.attrs.clone());
+        }
+        (h, Vec::new(), Vec::new())
+    };
+    let (ai, af, aa) = get_ov(a, store);
+    let (bi, bf, ba) = get_ov(b, store);
+    if af.len() != bf.len() || aa.len() != ba.len() {
+        return Ok(false);
+    }
+    for ((k1, v1), (k2, v2)) in af.iter().zip(&bf) {
+        if k1 != k2 || !jq_equal_checked(*v1, *v2, store, cancel)? {
+            return Ok(false);
+        }
+    }
+    for ((k1, v1), (k2, v2)) in aa.iter().zip(&ba) {
+        if k1 != k2 || !jq_equal_checked(*v1, *v2, store, cancel)? {
+            return Ok(false);
+        }
+    }
+    // Check TreeFacts equality if either side is a TreeNode.
+    if ai.tag() == VT::TreeNode || bi.tag() == VT::TreeNode {
+        for fname in [
+            "comment",
+            "comment_inline",
+            "comment_foot",
+            "style",
+            "tag",
+            "anchor",
+            "alias",
+            "name",
+            "attrs",
+        ] {
+            let fa = super::facts::eval_fact_step(ai, fname, false, true, store)?;
+            let fb = super::facts::eval_fact_step(bi, fname, false, true, store)?;
+            if fa.tag() == VT::Absent && fb.tag() == VT::Absent {
+                continue;
+            }
+            if fa.tag() == VT::Absent
+                || fb.tag() == VT::Absent
+                || !jq_equal_checked(fa, fb, store, cancel)?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    let (au, bu) = (unbox_primitive(ai, store), unbox_primitive(bi, store));
+    // `same` distinguishes integer from floating-point scalars (1 same 1.0 == false).
+    if (au.tag() == VT::Int && bu.tag() == VT::Float)
+        || (au.tag() == VT::Float && bu.tag() == VT::Int)
+    {
+        return Ok(false);
+    }
+    if !jq_equal_checked(au, bu, store, cancel)? {
+        return Ok(false);
+    }
+    // For objects, also require identical key order!
+    if super::type_name_of(au, store) == "object" {
+        let ap = promote_container(au, store)?;
+        let bp = promote_container(bu, store)?;
+        let ae = object_entries_shared(ap, store).unwrap_or_default();
+        let be = object_entries_shared(bp, store).unwrap_or_default();
+        if ae.len() != be.len() {
+            return Ok(false);
+        }
+        for ((k1, v1), (k2, v2)) in ae.iter().zip(&be) {
+            if store.str_bytes(k1) != store.str_bytes(k2) || !eval_sq_same(*v1, *v2, store, cancel)?
+            {
+                return Ok(false);
+            }
+        }
+    } else if super::type_name_of(au, store) == "array" {
+        let ap = promote_container(au, store)?;
+        let bp = promote_container(bu, store)?;
+        let ae = array_elements_shared(ap, store).unwrap_or_default();
+        let be = array_elements_shared(bp, store).unwrap_or_default();
+        if ae.len() != be.len() {
+            return Ok(false);
+        }
+        for (v1, v2) in ae.iter().zip(&be) {
+            if !eval_sq_same(*v1, *v2, store, cancel)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(super) fn eval_jq_add(

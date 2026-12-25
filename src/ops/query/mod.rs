@@ -10,6 +10,8 @@
 mod exec;
 #[cfg_attr(not(feature = "lang-jq"), allow(unused_imports, dead_code))]
 mod jq_wire;
+#[cfg(feature = "lang-sq")]
+mod sq_wire;
 
 /// Re-exported zero-DOM `--stream` and fused `fromstream` APIs for source compatibility.
 pub mod stream {
@@ -24,6 +26,8 @@ pub use crate::lang::is_format_tag;
 #[cfg(feature = "lang-jq")]
 pub use jq_wire::JqStreamOutcome;
 pub use jq_wire::{JqQueryResult, RegistryEmbedHook, validate_embed_tag};
+#[cfg(feature = "lang-sq")]
+pub use sq_wire::{SqCheckResult, SqFinding, SqLoc, SqQueryResult, SqRunOptions, SqSeverity};
 pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
 #[cfg(feature = "fmt-json")]
 pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
@@ -63,6 +67,12 @@ use crate::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
 pub enum QueryError {
     /// SQL lexical, syntax, or semantic compilation error.
     Sql(SqlError),
+    /// `sq` lexical, syntax, semantic, or module compilation error.
+    #[cfg(feature = "lang-sq")]
+    Sq(crate::lang::sq::SqError),
+    /// `sq` runtime evaluation, validation, or update error.
+    #[cfg(feature = "lang-sq")]
+    SqRuntime(String),
     /// Vectorized planning or execution error.
     Engine(EngineError),
     /// Embedded language provider was missing or returned an error.
@@ -73,6 +83,10 @@ impl fmt::Display for QueryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sql(e) => fmt::Display::fmt(e, f),
+            #[cfg(feature = "lang-sq")]
+            Self::Sq(e) => fmt::Display::fmt(e, f),
+            #[cfg(feature = "lang-sq")]
+            Self::SqRuntime(m) => write!(f, "sq runtime error: {m}"),
             Self::Engine(e) => fmt::Display::fmt(e, f),
             Self::Embed(m) => write!(f, "embed error: {m}"),
         }
@@ -1126,6 +1140,8 @@ impl fmt::Debug for EmbedRegistry {
 static SQL_BUILTIN_EMBED: jq_wire::SqlEmbedProvider = jq_wire::SqlEmbedProvider;
 #[cfg(feature = "lang-jq")]
 static JQ_BUILTIN_EMBED: jq_wire::JqEmbedProvider = jq_wire::JqEmbedProvider;
+#[cfg(feature = "lang-sq")]
+static SQ_BUILTIN_EMBED: sq_wire::SqEmbedProvider = sq_wire::SqEmbedProvider;
 #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
 static PEG_BUILTIN_EMBED: jq_wire::PegEmbedProvider = jq_wire::PegEmbedProvider;
 #[cfg(all(
@@ -1185,6 +1201,8 @@ impl EmbedRegistry {
             "sql" => Some(&SQL_BUILTIN_EMBED),
             #[cfg(feature = "lang-jq")]
             "jq" => Some(&JQ_BUILTIN_EMBED),
+            #[cfg(feature = "lang-sq")]
+            "sq" => Some(&SQ_BUILTIN_EMBED),
             #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
             "peg" => Some(&PEG_BUILTIN_EMBED),
             #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]

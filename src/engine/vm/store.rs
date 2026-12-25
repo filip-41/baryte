@@ -1202,6 +1202,27 @@ impl<'src> VmStore<'src> {
         }
     }
 
+    /// Allocates an immutable fact-annotated value slot in the arena.
+    #[inline]
+    pub fn alloc_annotated(&mut self, overlay: super::value::FactOverlay) -> VH {
+        self.has_live_containers = true;
+        self.allocs_since_check = self.allocs_since_check.saturating_add(1);
+        self.arena.alloc_annotated(overlay)
+    }
+
+    /// Unwraps a [`super::ValueTag::Annotated`] handle to its underlying value handle.
+    #[inline]
+    #[must_use]
+    pub fn unwrap_annotated(&self, h: VH) -> VH {
+        if h.tag() == VT::Annotated
+            && let Some(slot) = h.arena_slot()
+            && let Some(ASK::Annotated(ov)) = self.arena.slot(slot).map(|s| &s.kind)
+        {
+            return ov.inner;
+        }
+        h
+    }
+
     fn for_each_slot_handle(kind: &mut ASK, mut f: impl FnMut(&mut VH)) {
         match kind {
             ASK::Array(es) => es.iter_mut().for_each(&mut f),
@@ -1211,6 +1232,11 @@ impl<'src> VmStore<'src> {
                     f(v);
                 });
                 o.invalidate_index();
+            }
+            ASK::Annotated(ov) => {
+                f(&mut ov.inner);
+                ov.facts.iter_mut().for_each(|(_, v)| f(v));
+                ov.attrs.iter_mut().for_each(|(_, v)| f(v));
             }
             _ => {}
         }

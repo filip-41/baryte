@@ -1324,11 +1324,28 @@ impl ExecState<'_> {
                     })
                     .transpose()?;
                 #[cfg(not(feature = "lang-jq"))]
-                let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
+                let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = None;
+                #[cfg(feature = "lang-sq")]
+                let handled_sq = (handled_jq.is_none()
+                    && base_lang == "sq"
+                    && !self.engine.embeds.is_custom("sq"))
+                .then(|| {
+                    super::sq_wire::eval_sq_embed_batches(
+                        body,
+                        &in_names,
+                        &in_batches,
+                        Some(self.engine),
+                        Some(self.clock),
+                        Some(self.cancel),
+                    )
+                })
+                .transpose()?;
+                #[cfg(not(feature = "lang-sq"))]
+                let handled_sq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
                     let _ = &in_names;
                     None
                 };
-                let (names, batches) = match handled_jq {
+                let (names, batches) = match handled_jq.or(handled_sq) {
                     Some(res) => res,
                     None => self
                         .engine

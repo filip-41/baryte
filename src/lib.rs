@@ -54,7 +54,8 @@ pub mod kern;
     feature = "lang-nav",
     feature = "lang-sql",
     feature = "lang-peg",
-    feature = "lang-jq"
+    feature = "lang-jq",
+    feature = "lang-sq"
 ))]
 pub mod lang;
 pub mod model;

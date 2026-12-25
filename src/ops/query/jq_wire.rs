@@ -1010,6 +1010,10 @@ impl QueryEngine {
             doc_index: hooks.doc_index,
             file_index: hooks.file_index,
             embed_hook: Some(&mut embed_hook),
+            sq_host: hooks
+                .sq_host
+                .as_mut()
+                .map(|h| h as &mut dyn crate::engine::vm::SqHostHook),
             modulemeta_hook: hooks.modulemeta_hook,
             debug_out: core::mem::take(&mut hooks.debug_out),
         };

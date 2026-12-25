@@ -12,12 +12,7 @@ use super::{JqCompileOptions, JqError, JqErrorKind};
 /// Maximum transitive module import nesting depth.
 const MAX_MODULE_IMPORT_DEPTH: usize = 64;
 
-/// Explicit module source loader passed into [`JqCompileOptions::loader`] (zero ambient `std::fs`).
-pub trait ModuleLoader: Send + Sync {
-    /// Reads the UTF-8 contents of a module or JSON data file at `path`, returning `None` if not
-    /// found.
-    fn load(&self, path: &str) -> Option<String>;
-}
+pub use crate::lang::ModuleLoader;
 
 /// Linked module function definition with optional namespace prefix (`alias::name` or `name`).
 #[derive(Debug, Clone)]

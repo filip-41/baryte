@@ -25,7 +25,7 @@ use super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueHandle, ValueTa
 
 pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin};
 pub use convert::{handle_to_scalar, handle_to_scalar_checked, parse_json_strict_to_handle};
-pub(crate) use facts::eval_fact_step;
+pub(crate) use facts::{apply_with_facts, eval_fact_step};
 pub(crate) use format::eval_jq_format;
 pub(crate) use json_ser::{NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node};
 pub use json_ser::{handle_to_json, write_handle_json_checked};
@@ -165,6 +165,17 @@ pub fn type_name_of(h: ValueHandle, store: &VmStore<'_>) -> &'static str {
         VT::BytesInline | VT::BytesSpan => "bytes",
         VT::ArenaArr => "array",
         VT::ArenaObj => "object",
+        VT::Closure => "function",
+        VT::Pattern => {
+            if h.as_pattern()
+                .is_some_and(|(k, _)| k == crate::ir::SqPatternKind::Peg as u8)
+            {
+                "grammar"
+            } else {
+                "pattern"
+            }
+        }
+        VT::Annotated => type_name_of(store.unwrap_annotated(h), store),
         VT::TreeNode => h
             .as_tree_node()
             .and_then(|(tid, nidx)| store.tape(tid)?.nodes().get(nidx as usize)?.kind())
@@ -196,7 +207,10 @@ pub fn type_name_of(h: ValueHandle, store: &VmStore<'_>) -> &'static str {
 /// Returns `true` if `h` is jq-truthy (anything other than `false`, `null`, or `absent`).
 #[inline]
 #[must_use]
-pub fn is_truthy(h: ValueHandle, store: &VmStore<'_>) -> bool {
+pub fn is_truthy(mut h: ValueHandle, store: &VmStore<'_>) -> bool {
+    if h.tag() == VT::Annotated {
+        h = store.unwrap_annotated(h);
+    }
     match h.tag() {
         VT::Null | VT::Absent => false,
         VT::Bool => h.as_bool().unwrap_or(false),

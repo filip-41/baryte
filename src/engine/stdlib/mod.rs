@@ -17,6 +17,10 @@ macro_rules! builtin_fns {
 mod datetime;
 mod encoding;
 mod math;
+/// Shared `no_std + alloc` URL, query-string, logfmt, IP, and CIDR kernels (`std/net`).
+pub mod net;
+/// Shared `no_std + alloc` statistical and time-series kernels (`std/stats`).
+pub mod stats;
 mod string;
 
 use alloc::boxed::Box;
@@ -48,10 +52,14 @@ pub use datetime::{
     add_interval_timestamp_us, civil_from_days, day_of_year, days_from_civil, iso_week,
     parse_iso_date32, parse_iso_timestamp_us, weekday_from_days,
 };
+pub use encoding::{
+    base32_decode_str, base32_encode_bytes, base58_decode_str, base58_encode_bytes, crc32_ieee,
+    fnv1a64_bytes, hmac_sha256_bytes, hmac_sha512_bytes, md5_bytes, sha1_bytes, sha256_bytes,
+    sha512_bytes, uuid_v7_string,
+};
 pub(crate) use encoding::{
     bytes_to_hex, hex_decode_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
 };
-pub use encoding::{fnv1a64_bytes, md5_bytes, sha256_bytes};
 pub use string::{match_like, match_similar_to};
 
 #[cfg(feature = "ops-query")]

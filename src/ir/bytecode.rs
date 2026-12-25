@@ -8,7 +8,7 @@ use crate::model::columnar::{LogicalType, ScalarValue};
 
 /// Total number of forward VM opcodes (`0..NUM_OPCODES`); backtrack opcodes occupy
 /// `NUM_OPCODES..2 * NUM_OPCODES`.
-pub(crate) const NUM_OPCODES: u8 = 56;
+pub(crate) const NUM_OPCODES: u8 = 60;
 
 /// Instruction flag on [`Op::AccStep`] requesting an immediate backtrack after updating the
 /// accumulator slot (used by `reduce`; unset for `foreach`).
@@ -100,6 +100,12 @@ define_jq_enum! {
         Gt = 9,
         /// Greater-than-or-equal (`>=`).
         Ge = 10,
+        /// Lossless fidelity equality (`same`: semantic + attached facts/attrs + member order).
+        Same = 11,
+        /// View provenance identity (`is`: same `(doc_id, node_idx)` view origin).
+        Is = 12,
+        /// Membership test (`in`: element present in array / key in object).
+        In = 13,
     }
 }
 
@@ -145,6 +151,33 @@ pub enum EmbedMode {
     Table = 1,
     /// Raw text / string output mode (e.g. `~peg` captures or text extraction).
     Text = 2,
+}
+
+/// Kind of a compiled `sq` pattern or grammar literal referenced by `ValueTag::Pattern`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SqPatternKind {
+    /// Regular expression (`~r/.../flags`).
+    Regex = 0,
+    /// Glob pattern (`~g/.../`).
+    Glob = 1,
+    /// Structural value pattern (`~p{ ... }`).
+    Struct = 2,
+    /// Parsing Expression Grammar (`~peg{ ... }`).
+    Peg = 3,
+}
+
+/// Specification of a compiled `sq` pattern literal inside [`JqProgram::patterns`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqPatternSpec {
+    /// Pattern kind (`Regex`, `Glob`, `Struct`, `Peg`).
+    pub kind: SqPatternKind,
+    /// Expanded pattern/grammar source text (or serialized structural pattern body).
+    pub source: String,
+    /// Optional regex flags (`i`, `m`, `s`, `x`).
+    pub flags: String,
+    /// Optional typed capture coercions `(capture_name, type_tag)` from `%{frag:name:type}`.
+    pub typed_captures: Vec<(String, String)>,
 }
 
 /// Specification of a compiled `~lang{...}` or `~lang#{...}#` embed slot inside a [`JqProgram`].
@@ -338,6 +371,18 @@ pub enum Op {
     /// Evaluates embedded query `embeds[imm32]` against top-of-stack input (and optional arg2
     /// bindings when [`EMBED_HAS_ARG2`] is set).
     Embed = 55,
+    /// Pushes a first-class value closure (`ValueTag::Closure`) capturing `funcs[imm32]` and
+    /// the active lexical environment onto the value stack.
+    MakeValClosure = 56,
+    /// Pops `reg_a` value arguments and a callee `ValueTag::Closure`, binds arguments into
+    /// `locals[0..reg_a]` of a fresh activation parented at the closure's captured env, and jumps.
+    CallValClosure = 57,
+    /// Pops `reg_a` `(name_key, val)` pairs and a base value, attaching an immutable fact/attr
+    /// overlay onto the base value (skipping `absent` entries; `flags` bitmask marks attributes).
+    WithFacts = 58,
+    /// Pops top-of-stack value; jumps to `imm32` if `ValueTag::Absent` (or pushes back when
+    /// `flags & STEP_OPT != 0`, used by `??` and `yield` skip).
+    JumpIfAbsent = 59,
 }
 
 /// Maps a forward [`Op`] to its dual backtrack opcode (`op as u8 + NUM_OPCODES`).
@@ -427,6 +472,8 @@ pub struct JqProgram {
     pub global_inits: Vec<Option<(bool, String)>>,
     /// Embedded `~lang{...}` / `~lang#{...}#` specifications indexed by [`Op::Embed`].
     pub embeds: Vec<JqEmbedSpec>,
+    /// Compiled `sq` pattern/grammar specifications indexed by `ValueTag::Pattern`.
+    pub patterns: Vec<SqPatternSpec>,
     /// Module metadata entries `(module_name, json_metadata)` for `modulemeta`.
     pub module_meta: Vec<(String, String)>,
     /// Number of top-level local slots used by entry code.
@@ -456,6 +503,7 @@ impl JqProgram {
             globals: Vec::new(),
             global_inits: Vec::new(),
             embeds: Vec::new(),
+            patterns: Vec::new(),
             module_meta: Vec::new(),
             entry_locals: 0,
             entry_accs: 0,

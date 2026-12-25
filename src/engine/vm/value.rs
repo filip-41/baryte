@@ -1,6 +1,7 @@
 //! Engine-private 16-byte `Copy + 'static` [`ValueHandle`] and COW [`ValueArena`] with lazy
 //! open-addressed hash indexing (`> 16` entries) for `ArenaObject`.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -54,6 +55,12 @@ pub enum ValueTag {
     ArenaBigInt = 17,
     /// Inline unsigned 64-bit integer.
     UInt = 18,
+    /// Inline first-class value closure `(func_id: u32, env_id: u32)`.
+    Closure = 19,
+    /// Inline compiled pattern/grammar handle `(pat_kind: u8, slot: u32)`.
+    Pattern = 20,
+    /// Cold [`ValueArena`] fact/attribute annotated value slot.
+    Annotated = 21,
 }
 
 #[inline(always)]
@@ -124,7 +131,7 @@ impl ValueHandle {
     #[must_use]
     pub const fn tag(self) -> ValueTag {
         use ValueTag::*;
-        const TAGS: [ValueTag; 19] = [
+        const TAGS: [ValueTag; 22] = [
             Null,
             Absent,
             Bool,
@@ -144,6 +151,9 @@ impl ValueHandle {
             ArenaDecimal128,
             ArenaBigInt,
             UInt,
+            Closure,
+            Pattern,
+            Annotated,
         ];
         if (self.raw[0] as usize) < TAGS.len() {
             TAGS[self.raw[0] as usize]
@@ -221,7 +231,17 @@ impl ValueHandle {
             /// Creates a cold-arena handle for a 128-bit decimal slot.
             from_arena_decimal128(slot: u32) => Self::from_words(ValueTag::ArenaDecimal128, slot, 0, 0),
             /// Creates a cold-arena handle for a big-integer slot.
-            from_arena_bigint(slot: u32) => Self::from_words(ValueTag::ArenaBigInt, slot, 0, 0);
+            from_arena_bigint(slot: u32) => Self::from_words(ValueTag::ArenaBigInt, slot, 0, 0),
+            /// Creates an inline first-class closure handle `(func_id, env_id)`.
+            from_closure(func_id: u32, env_id: u32) => Self::from_words(ValueTag::Closure, func_id, env_id, 0),
+            /// Creates an inline compiled pattern/grammar handle `(kind, slot)`.
+            from_pattern(kind: u8, slot: u32) => {
+                let mut h = Self::from_words(ValueTag::Pattern, slot, 0, 0);
+                h.raw[1] = kind;
+                h
+            },
+            /// Creates a cold-arena handle for a fact/attribute annotated value slot.
+            from_annotated(slot: u32) => Self::from_words(ValueTag::Annotated, slot, 0, 0);
         getters:
             /// Extracts a boolean value if tagged [`ValueTag::Bool`].
             as_bool(s) -> bool : ValueTag::Bool => s.raw[1] != 0,
@@ -245,8 +265,12 @@ impl ValueHandle {
             as_tree_node(s) -> (u32, u32) : ValueTag::TreeNode => (get_u32(&s.raw, 4), get_u32(&s.raw, 8)),
             /// Extracts `(buf_id, offset, len)` for `StrSpan`, `BytesSpan`, or `VariantRef`.
             as_span(s) -> (u32, u32, u32) : ValueTag::StrSpan | ValueTag::BytesSpan | ValueTag::VariantRef => (get_u32(&s.raw, 4), get_u32(&s.raw, 8), get_u32(&s.raw, 12)),
-            /// Extracts the [`ValueArena`] slot index for any `Arena*` handle.
-            arena_slot(s) -> u32 : ValueTag::ArenaArr | ValueTag::ArenaObj | ValueTag::ArenaDecimal128 | ValueTag::ArenaBigInt => get_u32(&s.raw, 4),
+            /// Extracts `(func_id, env_id)` if tagged [`ValueTag::Closure`].
+            as_closure(s) -> (u32, u32) : ValueTag::Closure => (get_u32(&s.raw, 4), get_u32(&s.raw, 8)),
+            /// Extracts `(kind, slot)` if tagged [`ValueTag::Pattern`].
+            as_pattern(s) -> (u8, u32) : ValueTag::Pattern => (s.raw[1], get_u32(&s.raw, 4)),
+            /// Extracts the [`ValueArena`] slot index for any `Arena*` or `Annotated` handle.
+            arena_slot(s) -> u32 : ValueTag::ArenaArr | ValueTag::ArenaObj | ValueTag::ArenaDecimal128 | ValueTag::ArenaBigInt | ValueTag::Annotated => get_u32(&s.raw, 4),
     }
 
     /// Packs a UTF-8 string of `<= 12` bytes inline, or returns `None` if longer.
@@ -881,6 +905,17 @@ impl ArenaObject {
     }
 }
 
+/// Immutable fact and attribute overlay attached to a [`ValueHandle`] via `with { ... }`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FactOverlay {
+    /// Underlying semantic value (never `ValueTag::Annotated`).
+    pub inner: ValueHandle,
+    /// Ordered `(fact_name, value)` semantic fact annotations.
+    pub facts: Vec<(String, ValueHandle)>,
+    /// Ordered `(attr_name, value)` markup attribute annotations.
+    pub attrs: Vec<(String, ValueHandle)>,
+}
+
 /// Payload stored inside one slot of a [`ValueArena`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArenaSlotKind {
@@ -899,6 +934,8 @@ pub enum ArenaSlotKind {
     },
     /// Lossless arbitrary-precision signed integer.
     BigInt(BigIntVal),
+    /// Immutable fact/attribute overlay wrapping an inner value.
+    Annotated(Box<FactOverlay>),
 }
 
 /// One arena slot pairing COW/generation flags with its [`ArenaSlotKind`] payload.
@@ -971,6 +1008,7 @@ impl ValueArena {
             ArenaSlotKind::Object(o) => o.estimated_bytes(),
             ArenaSlotKind::Decimal128 { .. } => 24,
             ArenaSlotKind::BigInt(b) => b.limbs.len().saturating_mul(8),
+            ArenaSlotKind::Annotated(ov) => 48 + (ov.facts.len() + ov.attrs.len()) * 40,
         })
     }
     /// Returns the 64-bit hash seed used for lazy [`ArenaObject`] hash indices.
@@ -1026,6 +1064,8 @@ impl ValueArena {
         alloc_decimal128(value: i128, precision: u8, scale: i8) => from_arena_decimal128(ArenaSlotKind::Decimal128 { value, precision, scale }),
         /// Allocates an arbitrary-precision integer slot and returns its [`ValueHandle`].
         alloc_bigint(value: BigIntVal) => from_arena_bigint(ArenaSlotKind::BigInt(value)),
+        /// Allocates an immutable fact-annotated value slot and returns its [`ValueHandle`].
+        alloc_annotated(overlay: FactOverlay) => from_annotated(ArenaSlotKind::Annotated(Box::new(overlay))),
     }
     /// Marks the slot referenced by `handle` (if any) as [`ARENA_FLAG_SHARED`].
     #[inline]

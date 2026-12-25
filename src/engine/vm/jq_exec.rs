@@ -26,10 +26,10 @@ use super::exec::{
     unbox_primitive,
 };
 use super::jq::{
-    BuiltinEnv, BuiltinOutcome, EvalLimits, MAX_BUILTIN_WORK, array_elements, cmp_jq_checked,
-    eval_binop_dialect, eval_delpaths, eval_fact_step, eval_getpath, eval_jq_binop, eval_jq_format,
-    eval_jq_index, eval_jq_slice, eval_native_builtin, eval_neg_dialect, eval_setpath,
-    format_json_short, is_truthy, promote_container, type_name_of,
+    BuiltinEnv, BuiltinOutcome, EvalLimits, MAX_BUILTIN_WORK, apply_with_facts, array_elements,
+    cmp_jq_checked, eval_binop_dialect, eval_delpaths, eval_fact_step, eval_getpath, eval_jq_binop,
+    eval_jq_format, eval_jq_index, eval_jq_slice, eval_native_builtin, eval_neg_dialect,
+    eval_setpath, format_json_short, is_truthy, promote_container, type_name_of,
 };
 use super::jq_math::handle_as_f64;
 use super::store::{VmStore, tree_object_len_and_dups};
@@ -117,6 +117,8 @@ pub struct JqRuntimeHooks<'a> {
     pub embed_hook: Option<&'a mut dyn JqEmbedHook>,
     /// Optional dynamic `modulemeta/0` lookup hook resolving a module name into JSON text.
     pub modulemeta_hook: Option<ModuleMetaHook<'a>>,
+    /// Optional `sq` host bridge for CST `doc update` and raw document metadata.
+    pub sq_host: Option<&'a mut dyn super::sq_builtins::SqHostHook>,
     /// Captured `debug` / `stderr` output lines.
     pub debug_out: Vec<String>,
 }
@@ -135,6 +137,7 @@ impl Default for JqRuntimeHooks<'_> {
             file_index: 0,
             embed_hook: None,
             modulemeta_hook: None,
+            sq_host: None,
             debug_out: Vec::new(),
         }
     }
@@ -544,12 +547,12 @@ impl<'a> JqSession<'a> {
 }
 
 /// Evaluates a compiled [`JqProgram`] on `input` using explicit `store`, `cfg`, and `hooks`.
-pub fn eval_jq_program<'a, 'src>(
-    program: &'a JqProgram,
+pub fn eval_jq_program(
+    program: &JqProgram,
     input: ValueHandle,
-    store: &'a mut VmStore<'src>,
+    store: &mut VmStore<'_>,
     cfg: JqRunConfig,
-    hooks: &'a mut JqRuntimeHooks<'a>,
+    hooks: &mut JqRuntimeHooks<'_>,
 ) -> JqRunOutcome {
     JqSession::new(program).eval_row(input, store, cfg, hooks)
 }
@@ -1192,6 +1195,7 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 self.short(target)
             ))?));
         }
+        let sq_mode = self.prog.dialect == crate::ir::EvalDialect::Sq;
         let val_opt = if let Some((tid, nidx)) = target.as_tree_node() {
             match self
                 .store
@@ -1200,7 +1204,16 @@ impl JqVm<'_, '_, '_, '_, '_> {
             {
                 Some(NodeKind::Object) => {
                     let hit = tree_field_node(self.store.tape(tid).unwrap(), nidx, kb);
-                    Some(hit.map_or(missing, |vi| self.store.tree_node_to_handle(tid, vi)))
+                    Some(hit.map_or(missing, |vi| {
+                        if sq_mode {
+                            VH::from_tree_node(tid, vi)
+                        } else {
+                            self.store.tree_node_to_handle(tid, vi)
+                        }
+                    }))
+                }
+                Some(NodeKind::Document | NodeKind::Element) => {
+                    super::sq_builtins::tree_markup_field(tid, nidx, kb, missing, self.store)
                 }
                 Some(NodeKind::Null) | None => Some(missing),
                 _ => None,
@@ -1214,13 +1227,17 @@ impl JqVm<'_, '_, '_, '_, '_> {
         } else {
             let tu = unbox_primitive(target, self.store);
             match type_name_of(tu, self.store) {
-                "null" => Some(missing),
+                "null" | "absent" => Some(missing),
                 "object" => Some(lookup_field_bytes(tu, kb, self.store).unwrap_or(missing)),
                 _ => None,
             }
         };
         let Some(v) = val_opt else {
             if opt {
+                if missing == VH::ABSENT {
+                    self.push_val(VH::ABSENT)?;
+                    return Ok(None);
+                }
                 return Ok(Some(usize::MAX));
             }
             let kh = self.store.alloc_owned_str(kb);
@@ -1314,6 +1331,36 @@ impl JqVm<'_, '_, '_, '_, '_> {
             .key_consts
             .get(imm32 as usize)
             .map_or("", String::as_str);
+        if self.prog.dialect == crate::ir::EvalDialect::Sq {
+            let mut sq_args = vec![VH::NULL; arity];
+            for i in (0..arity).rev() {
+                sq_args[i] = self.pop_val();
+            }
+            let out = match super::sq_builtins::eval_sq_builtin(
+                bname, &sq_args, self.prog, self.store, self.hooks,
+            ) {
+                Ok(o) => o,
+                Err(m) => return Ok(Some((self.throw_or_cancel(m)?, false))),
+            };
+            return match out {
+                super::sq_builtins::SqBuiltinOut::One(v) => {
+                    self.push_val(v)?;
+                    Ok(None)
+                }
+                super::sq_builtins::SqBuiltinOut::Stream(vs) => {
+                    if vs.is_empty() {
+                        Ok(Some((pc, true)))
+                    } else {
+                        let first = vs[0];
+                        if vs.len() > 1 {
+                            self.push_fork(ForkKind::EmbedStream(Box::new((pc, vs, 1))))?;
+                        }
+                        self.push_val(first)?;
+                        Ok(None)
+                    }
+                }
+            };
+        }
         if matches!(bname, "input" | "inputs") && arity == 0 {
             let _ = self.pop_val();
             return if self.s.st.input_cursor < self.hooks.extra_inputs.len() {
@@ -1715,9 +1762,26 @@ impl JqVm<'_, '_, '_, '_, '_> {
                     let work = core::cell::Cell::new(0usize);
                     let lim =
                         make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
-                    let idx_res = eval_jq_index(tgt, key, missing, self.store, lim);
+                    let idx_res = if self.prog.dialect == crate::ir::EvalDialect::Sq
+                        && let Some((tid, nidx)) = tgt.as_tree_node()
+                        && let Some(idx_vh) =
+                            super::sq_builtins::tree_index_preserve(tid, nidx, key, self.store)
+                    {
+                        Ok(idx_vh)
+                    } else {
+                        eval_jq_index(tgt, key, missing, self.store, lim)
+                    };
                     self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
-                    let v = try_opt!(idx_res, opt);
+                    let v = match idx_res {
+                        Ok(v) => v,
+                        Err(m) if opt && missing == VH::ABSENT => {
+                            if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                                return Err(err);
+                            }
+                            VH::ABSENT
+                        }
+                        Err(m) => try_opt!(Err(m), opt),
+                    };
                     let child_prov = step_prov(tgt_prov, tgt, key, self.store)
                         .unwrap_or_else(|| self.next_prov());
                     self.record_path_step(key, v, child_prov)?;
@@ -1734,7 +1798,16 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         self.short(end),
                         self.short(tgt)
                     );
-                    let v = try_opt!(eval_jq_slice(tgt, start, end, self.store), opt);
+                    let v = match eval_jq_slice(tgt, start, end, self.store) {
+                        Ok(v) => v,
+                        Err(m) if opt && missing == VH::ABSENT => {
+                            if let Some(err) = classify_limit_error(&m, self.hooks.cancel) {
+                                return Err(err);
+                            }
+                            VH::ABSENT
+                        }
+                        Err(m) => try_opt!(Err(m), opt),
+                    };
                     let child_prov = self.next_prov();
                     if self.path_active() {
                         let (ks, ke) = (
@@ -1818,7 +1891,13 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         (self.pop_val(), String::from(self.key_str(instr.imm32)))
                     };
                     push!(try_opt!(
-                        eval_fact_step(tgt, &name, (instr.flags & FACT_ATTR) != 0, self.store),
+                        eval_fact_step(
+                            tgt,
+                            &name,
+                            (instr.flags & FACT_ATTR) != 0,
+                            dcfg.err_mode == ErrorMode::ErrorOnAbsent,
+                            self.store
+                        ),
                         opt
                     ));
                 }
@@ -1929,6 +2008,9 @@ impl JqVm<'_, '_, '_, '_, '_> {
                 }
                 Op::ArrayPush => {
                     let (elem, (arr_h, arr_p)) = (self.pop_val(), self.get_acc_prov(instr.reg_a));
+                    if dcfg.err_mode == ErrorMode::ErrorOnAbsent && elem.tag() == VT::Absent {
+                        throw!(String::from("absent value in array literal"));
+                    }
                     let (next, np) = if let Some(s) = arr_h.arena_slot() {
                         (self.store.array_push(s, elem), arr_p)
                     } else {
@@ -2100,6 +2182,68 @@ impl JqVm<'_, '_, '_, '_, '_> {
                         self.push_fork(ForkKind::EmbedStream(Box::new((pc, vals, 1))))?;
                     }
                     push_mem!(first);
+                }
+                Op::MakeValClosure => {
+                    let s = &mut self.s.st;
+                    s.closure_env_watermark = s.closure_env_watermark.max(s.envs.len() as u32);
+                    let cur = s.cur_env;
+                    push!(VH::from_closure(instr.imm32, cur));
+                }
+                Op::CallValClosure => {
+                    let arity = instr.reg_a as usize;
+                    let mut args = Vec::with_capacity(arity);
+                    for _ in 0..arity {
+                        args.push(self.pop_val_prov());
+                    }
+                    args.reverse();
+                    let callee = self.pop_val();
+                    let Some((fid, env_id)) = callee.as_closure() else {
+                        throw!(alloc::format!(
+                            "cannot call non-function value of type '{}'",
+                            type_name_of(callee, self.store)
+                        ));
+                    };
+                    let Some(meta) = self.prog.funcs.get(fid as usize) else {
+                        throw!(String::from("invalid closure function id"));
+                    };
+                    if meta.num_params as usize != arity {
+                        throw!(alloc::format!(
+                            "function '{}' expects {} arguments, got {arity}",
+                            meta.name,
+                            meta.num_params
+                        ));
+                    }
+                    pc = self.enter_func(fid as usize, env_id, Vec::new(), Some(pc + 1))?;
+                    for (idx, (v, p)) in args.into_iter().enumerate() {
+                        self.set_local(idx as u16, v, p);
+                    }
+                    continue;
+                }
+                Op::WithFacts => {
+                    let count = instr.reg_a as usize;
+                    let mut pairs = Vec::with_capacity(count);
+                    for _ in 0..count {
+                        let (val, key) = self.pop2();
+                        let raw_k = self.store.str_ref(&key).unwrap_or("");
+                        let is_attr = raw_k.starts_with('&');
+                        pairs.push((String::from(raw_k), is_attr, val));
+                    }
+                    pairs.reverse();
+                    let base = self.pop_val();
+                    let res = try_throw!(apply_with_facts(base, pairs, self.store));
+                    push_mem!(res);
+                }
+                Op::JumpIfAbsent => {
+                    let v = self.pop_val();
+                    let is_abs =
+                        v.tag() == VT::Absent || ((instr.flags & 2) != 0 && v.tag() == VT::Null);
+                    if is_abs {
+                        pc = instr.imm32 as usize;
+                        continue;
+                    }
+                    if opt {
+                        self.push_val(v)?;
+                    }
                 }
             }
             pc += 1;

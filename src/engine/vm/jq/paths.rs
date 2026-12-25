@@ -223,10 +223,18 @@ pub(crate) fn eval_jq_slice(
         unbox_primitive(start, store),
         unbox_primitive(end, store),
     );
-    if matches!(target.tag(), VT::Null | VT::Absent) {
+    if target.tag() == VT::Absent {
+        return Ok(VH::ABSENT);
+    }
+    if target.tag() == VT::Null {
         return Ok(VH::NULL);
     }
     const ERR: &str = "Start and end indices of a slice must be numbers";
+    if matches!(target.tag(), VT::BytesInline | VT::BytesSpan) {
+        let b = store.str_bytes(&target).to_vec();
+        let (lo, hi) = extract_slice_bounds(start, end, b.len(), store, ERR)?;
+        return Ok(store.alloc_owned_bytes(&b[lo..hi]));
+    }
     if let Some(s) = store.str_ref(&target) {
         let (lo, hi) = extract_slice_bounds(start, end, s.chars().count(), store, ERR)?;
         let sliced: String = s.chars().skip(lo).take(hi - lo).collect();

@@ -14,7 +14,7 @@ libfuzzer-sys = "0.4"
 [dependencies.stury]
 path = ".."
 default-features = false
-features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "ops-query"]
+features = ["std", "cst", "fmt-json", "fmt-yaml", "fmt-xml", "fmt-csv", "fmt-parquet", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "lang-sq", "ops-query"]
 
 [[bin]]
 name = "json_parallel"
@@ -89,6 +89,13 @@ bench = false
 [[bin]]
 name = "jq_parse"
 path = "fuzz_targets/jq_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sq_parse"
+path = "fuzz_targets/sq_parse.rs"
 test = false
 doc = false
 bench = false

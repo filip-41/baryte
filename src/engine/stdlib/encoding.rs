@@ -420,3 +420,387 @@ pub(super) fn eval_fnv1a64(
         req_bytes(&a[0], r).map(fnv1a64_bytes)
     })
 }
+
+const B32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Encodes `data` into standard RFC 4648 Base32 with `=` padding.
+#[must_use]
+pub fn base32_encode_bytes(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
+    for chunk in data.chunks(5) {
+        let mut buf = [0u8; 5];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let n = u64::from_be_bytes([0, 0, 0, buf[0], buf[1], buf[2], buf[3], buf[4]]);
+        let chars = match chunk.len() {
+            1 => 2,
+            2 => 4,
+            3 => 5,
+            4 => 7,
+            _ => 8,
+        };
+        for i in 0..chars {
+            let idx = ((n >> (35 - i * 5)) & 0x1f) as usize;
+            out.push(B32_ALPHABET[idx] as char);
+        }
+        for _ in chars..8 {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes a standard RFC 4648 Base32 string (optional `=` padding, case-insensitive).
+pub fn base32_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
+    let trimmed = s.trim_end_matches('=');
+    let mut out = Vec::with_capacity(trimmed.len() * 5 / 8);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for b in trimmed.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a'),
+            b'2'..=b'7' => u32::from(b - b'2' + 26),
+            _ => return Err("base32_decode: invalid base32 character"),
+        };
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    if bits > 0 && acc != 0 {
+        return Err("base32_decode: non-zero trailing padding bits");
+    }
+    Ok(out)
+}
+
+const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+/// Encodes `data` into Bitcoin-alphabet Base58 preserving leading zero bytes as `'1'`.
+#[must_use]
+pub fn base58_encode_bytes(data: &[u8]) -> String {
+    let leading_zeros = data.iter().take_while(|&&b| b == 0).count();
+    let mut digits: Vec<u8> = Vec::with_capacity(data.len() * 138 / 100 + 1);
+    for &byte in &data[leading_zeros..] {
+        let mut carry = u32::from(byte);
+        for d in &mut digits {
+            carry += u32::from(*d) << 8;
+            *d = (carry % 58) as u8;
+            carry /= 58;
+        }
+        while carry > 0 {
+            digits.push((carry % 58) as u8);
+            carry /= 58;
+        }
+    }
+    let mut out = String::with_capacity(leading_zeros + digits.len());
+    for _ in 0..leading_zeros {
+        out.push('1');
+    }
+    for &d in digits.iter().rev() {
+        out.push(B58_ALPHABET[d as usize] as char);
+    }
+    out
+}
+
+/// Decodes a Bitcoin-alphabet Base58 string into raw bytes.
+pub fn base58_decode_str(s: &str) -> Result<Vec<u8>, &'static str> {
+    let leading_ones = s.bytes().take_while(|&b| b == b'1').count();
+    let mut bytes: Vec<u8> = Vec::with_capacity(s.len() * 733 / 1000 + 1);
+    for b in s.bytes().skip(leading_ones) {
+        let val = B58_ALPHABET
+            .iter()
+            .position(|&c| c == b)
+            .ok_or("base58_decode: invalid base58 character")? as u32;
+        let mut carry = val;
+        for out_b in &mut bytes {
+            carry += u32::from(*out_b) * 58;
+            *out_b = (carry & 0xff) as u8;
+            carry >>= 8;
+        }
+        while carry > 0 {
+            bytes.push((carry & 0xff) as u8);
+            carry >>= 8;
+        }
+    }
+    let mut out = Vec::with_capacity(leading_ones + bytes.len());
+    out.resize(leading_ones, 0);
+    out.extend(bytes.iter().rev().copied());
+    Ok(out)
+}
+
+/// Computes the FIPS 180-4 SHA-1 digest of `data` in pure `no_std`.
+#[must_use]
+pub fn sha1_bytes(data: &[u8]) -> [u8; 20] {
+    let mut h = [
+        0x6745_2301u32,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+    md_pad_and_compress(data, true, |blk| {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([blk[i * 4], blk[i * 4 + 1], blk[i * 4 + 2], blk[i * 4 + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
+                _ => (b ^ c ^ d, 0xca62_c1d6u32),
+            };
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            (e, d, c, b, a) = (d, c, b.rotate_left(30), a, t);
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e]) {
+            *dst = dst.wrapping_add(add);
+        }
+    });
+    words_to_bytes(&h, u32::to_be_bytes)
+}
+
+/// Computes the FIPS 180-4 SHA-512 digest of `data` in pure `no_std`.
+#[must_use]
+pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
+    const K: [u64; 80] = [
+        0x428a_2f98_d728_ae22,
+        0x7137_4491_23ef_65cd,
+        0xb5c0_fbcf_ec4d_3b2f,
+        0xe9b5_dba5_8189_dbbc,
+        0x3956_c25b_f348_b538,
+        0x59f1_11f1_b605_d019,
+        0x923f_82a4_af19_4f9b,
+        0xab1c_5ed5_da6d_8118,
+        0xd807_aa98_a303_0242,
+        0x1283_5b01_4570_6fbe,
+        0x2431_85be_4ee4_b28c,
+        0x550c_7dc3_d5ff_b4e2,
+        0x72be_5d74_f27b_896f,
+        0x80de_b1fe_3b16_96b1,
+        0x9bdc_06a7_25c7_1235,
+        0xc19b_f174_cf69_2694,
+        0xe49b_69c1_9ef1_4ad2,
+        0xefbe_4786_384f_25e3,
+        0x0fc1_9dc6_8b8c_d5b5,
+        0x240c_a1cc_77ac_9c65,
+        0x2de9_2c6f_592b_0275,
+        0x4a74_84aa_6ea6_e483,
+        0x5cb0_a9dc_bd41_fbd4,
+        0x76f9_88da_8311_53b5,
+        0x983e_5152_ee66_dfab,
+        0xa831_c66d_2db4_3210,
+        0xb003_27c8_98fb_213f,
+        0xbf59_7fc7_beef_0ee4,
+        0xc6e0_0bf3_3da8_8fc2,
+        0xd5a7_9147_930a_a725,
+        0x06ca_6351_e003_826f,
+        0x1429_2967_0a0e_6e70,
+        0x27b7_0a85_46d2_2ffc,
+        0x2e1b_2138_5c26_c926,
+        0x4d2c_6dfc_5ac4_2aed,
+        0x5338_0d13_9d95_b3df,
+        0x650a_7354_8baf_63de,
+        0x766a_0abb_3c77_b2a8,
+        0x81c2_c92e_47ed_aee6,
+        0x9272_2c85_1482_353b,
+        0xa2bf_e8a1_4cf1_0364,
+        0xa81a_664b_bc42_3001,
+        0xc24b_8b70_d0f8_9791,
+        0xc76c_51a3_0654_be30,
+        0xd192_e819_d6ef_5218,
+        0xd699_0624_5565_a910,
+        0xf40e_3585_5771_202a,
+        0x106a_a070_32bb_d1b8,
+        0x19a4_c116_b8d2_d0c8,
+        0x1e37_6c08_5141_ab53,
+        0x2748_774c_df8e_eb99,
+        0x34b0_bcb5_e19b_48a8,
+        0x391c_0cb3_c5c9_5a63,
+        0x4ed8_aa4a_e341_8acb,
+        0x5b9c_ca4f_7763_e373,
+        0x682e_6ff3_d6b2_b8a3,
+        0x748f_82ee_5def_b2fc,
+        0x78a5_636f_4317_2f60,
+        0x84c8_7814_a1f0_ab72,
+        0x8cc7_0208_1a64_39ec,
+        0x90be_fffa_2363_1e28,
+        0xa450_6ceb_de82_bde9,
+        0xbef9_a3f7_b2c6_7915,
+        0xc671_78f2_e372_532b,
+        0xca27_3ece_ea26_619c,
+        0xd186_b8c7_21c0_c207,
+        0xeada_7dd6_cde0_eb1e,
+        0xf57d_4f7f_ee6e_d178,
+        0x06f0_67aa_7217_6fba,
+        0x0a63_7dc5_a2c8_98a6,
+        0x113f_9804_bef9_0dae,
+        0x1b71_0b35_131c_471b,
+        0x28db_77f5_2304_7d84,
+        0x32ca_ab7b_40c7_2493,
+        0x3c9e_be0a_15c9_bebc,
+        0x431d_67c4_9c10_0d4c,
+        0x4cc5_d4be_cb3e_42b6,
+        0x597f_299c_fc65_7e2a,
+        0x5fcb_6fab_3ad6_faec,
+        0x6c44_198c_4a47_5817,
+    ];
+    let mut h = [
+        0x6a09_e667_f3bc_c908u64,
+        0xbb67_ae85_84ca_a73b,
+        0x3c6e_f372_fe94_f82b,
+        0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1,
+        0x9b05_688c_2b3e_6c1f,
+        0x1f83_d9ab_fb41_bd6b,
+        0x5be0_cd19_137e_2179,
+    ];
+    let mut compress = |blk: &[u8; 128]| {
+        let mut w = [0u64; 80];
+        for i in 0..16 {
+            w[i] = u64::from_be_bytes(blk[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        for i in 16..80 {
+            let s0 = w[i - 15].rotate_right(1) ^ w[i - 15].rotate_right(8) ^ (w[i - 15] >> 7);
+            let s1 = w[i - 2].rotate_right(19) ^ w[i - 2].rotate_right(61) ^ (w[i - 2] >> 6);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..80 {
+            let s1 = e.rotate_right(14) ^ e.rotate_right(18) ^ e.rotate_right(41);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(28) ^ a.rotate_right(34) ^ a.rotate_right(39);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            (hh, g, f, e, d, c, b, a) = (g, f, e, d.wrapping_add(t1), c, b, a, t1.wrapping_add(t2));
+        }
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
+    };
+    let mut chunks = data.chunks_exact(128);
+    for ch in &mut chunks {
+        compress(ch.try_into().unwrap());
+    }
+    let (rem, mut tail) = (chunks.remainder(), [0u8; 256]);
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total = if rem.len() < 112 { 128 } else { 256 };
+    let bits = (data.len() as u128).wrapping_mul(8);
+    tail[total - 16..total].copy_from_slice(&bits.to_be_bytes());
+    compress(tail[..128].try_into().unwrap());
+    if total == 256 {
+        compress(tail[128..256].try_into().unwrap());
+    }
+    let mut out = [0u8; 64];
+    for (i, &w) in h.iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&w.to_be_bytes());
+    }
+    out
+}
+
+/// Computes the RFC 2104 HMAC-SHA256 digest of `data` using `key`.
+#[must_use]
+pub fn hmac_sha256_bytes(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        k_block[..32].copy_from_slice(&sha256_bytes(key));
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha256_bytes(&inner);
+    let mut outer = [0u8; 96];
+    for i in 0..64 {
+        outer[i] = k_block[i] ^ 0x5c;
+    }
+    outer[64..96].copy_from_slice(&inner_hash);
+    sha256_bytes(&outer)
+}
+
+/// Computes the RFC 2104 HMAC-SHA512 digest of `data` using `key`.
+#[must_use]
+pub fn hmac_sha512_bytes(key: &[u8], data: &[u8]) -> [u8; 64] {
+    let mut k_block = [0u8; 128];
+    if key.len() > 128 {
+        k_block[..64].copy_from_slice(&sha512_bytes(key));
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(128 + data.len());
+    for &b in &k_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_hash = sha512_bytes(&inner);
+    let mut outer = [0u8; 192];
+    for i in 0..128 {
+        outer[i] = k_block[i] ^ 0x5c;
+    }
+    outer[128..192].copy_from_slice(&inner_hash);
+    sha512_bytes(&outer)
+}
+
+/// Computes the IEEE 802.3 CRC-32 checksum of `data`.
+#[must_use]
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Formats an RFC 9562 UUIDv7 string from a 48-bit Unix epoch millisecond timestamp and 10 random
+/// bytes (deterministic via explicit host clock/RNG capabilities).
+#[must_use]
+pub fn uuid_v7_string(unix_ms: u64, rand_bytes: [u8; 10]) -> String {
+    let mut b = [0u8; 16];
+    let ms = unix_ms & 0x0000_ffff_ffff_ffff;
+    b[0] = (ms >> 40) as u8;
+    b[1] = (ms >> 32) as u8;
+    b[2] = (ms >> 24) as u8;
+    b[3] = (ms >> 16) as u8;
+    b[4] = (ms >> 8) as u8;
+    b[5] = ms as u8;
+    b[6] = 0x70 | (rand_bytes[0] & 0x0f); // version 7
+    b[7] = rand_bytes[1];
+    b[8] = 0x80 | (rand_bytes[2] & 0x3f); // RFC 4122 variant
+    b[9..16].copy_from_slice(&rand_bytes[3..10]);
+    let mut out = String::with_capacity(36);
+    for (i, &byte) in b.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            out.push('-');
+        }
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0f) as usize] as char);
+    }
+    out
+}

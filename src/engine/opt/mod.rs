@@ -213,6 +213,7 @@ const fn bin_info(op: BinaryOp) -> (u8, &'static str, bool) {
         B::Mul => (5, "*", true),
         B::Div => (5, "/", false),
         B::Mod => (5, "%", false),
+        B::RegexMatch => (3, "~", false),
     }
 }
 fn expr_s(a: &ExprArena, id: ExprId, ns: &[String], pp: u8, d: usize) -> String {
@@ -313,6 +314,8 @@ fn win_s(op: &WindowOp, ns: &[String]) -> String {
         W::RowNumber => return "ROW_NUMBER()".into(),
         W::Rank => return "RANK()".into(),
         W::DenseRank => return "DENSE_RANK()".into(),
+        W::PercentRank => return "PERCENT_RANK()".into(),
+        W::CumeDist => return "CUME_DIST()".into(),
         W::CountStar => return "COUNT(*)".into(),
         W::Lag { col: c, offset, .. } => return format!("LAG({}, {offset})", col(ns, c)),
         W::Lead { col: c, offset, .. } => return format!("LEAD({}, {offset})", col(ns, c)),

@@ -210,6 +210,10 @@ pub(crate) fn unpack_node<'a>(mut node: NodeRef<'a>, store: &'a VmStore<'_>) -> 
     loop {
         match node {
             NodeRef::Handle(h) => match h.tag() {
+                VT::Annotated => {
+                    node = NodeRef::Handle(store.unwrap_annotated(h));
+                    continue;
+                }
                 VT::ArenaArr => {
                     return U::Array(match arena_kind(h, store) {
                         Some(ASK::Array(v)) => v.iter().map(|&e| NodeRef::Handle(e)).collect(),

@@ -9,6 +9,7 @@ mod jq;
 mod jq_exec;
 mod jq_math;
 mod jq_time;
+mod sq_builtins;
 mod store;
 mod value;
 
@@ -37,10 +38,11 @@ pub use jq_exec::{
     JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
     JqSession, ModuleMetaHook, YieldStop, eval_jq_program,
 };
+pub use sq_builtins::SqHostHook;
 pub use store::VmStore;
 pub use value::{
     ARENA_FLAG_OLD, ARENA_FLAG_SHARED, ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal,
-    ValueArena, ValueHandle, ValueTag,
+    FactOverlay, ValueArena, ValueHandle, ValueTag,
 };
 
 #[derive(Default)]

@@ -13,12 +13,48 @@ pub mod jq;
 pub mod jsonpath;
 #[cfg(feature = "lang-peg")]
 pub mod peg;
+#[cfg(feature = "lang-sq")]
+pub mod sq;
 #[cfg(feature = "lang-sql")]
 pub mod sql;
 #[cfg(feature = "lang-nav")]
 pub mod xpath;
 
+use alloc::string::String;
 use core::fmt;
+
+/// Explicit module source loader shared by `jq` and `sq` compilers (zero ambient `std::fs`).
+pub trait ModuleLoader: Send + Sync {
+    /// Reads the UTF-8 contents of a module or data file at `path`, returning `None` if not found.
+    fn load(&self, path: &str) -> Option<String>;
+}
+
+/// Validates a relative module import path, rejecting backslashes, absolute paths, and `..`
+/// parent directory traversals.
+#[cfg(feature = "lang-sq")]
+pub(crate) fn validate_module_rel_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(String::from("module path must not be empty"));
+    }
+    if path.contains('\\') {
+        return Err(alloc::format!(
+            "Modules must be named by relative paths using '/', not '\\' ({path})"
+        ));
+    }
+    if path.starts_with('/') {
+        return Err(alloc::format!(
+            "Modules must be named by relative paths ({path})"
+        ));
+    }
+    for part in path.split('/') {
+        if part == ".." {
+            return Err(alloc::format!(
+                "Relative paths to modules may not traverse to parent directories ({path})"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Default maximum expression/nesting depth enforced by query compilers.
 pub const DEFAULT_MAX_QUERY_DEPTH: usize = 128;
@@ -100,20 +136,22 @@ pub fn is_format_tag(tag: &str) -> bool {
     )
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql"))]
+#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
 pub(crate) struct ScannedEmbed {
-    pub lang: alloc::string::String,
+    pub lang: String,
+    #[cfg_attr(not(feature = "lang-sq"), allow(dead_code))]
+    pub target_expr: Option<String>,
     #[cfg_attr(not(feature = "lang-sql"), allow(dead_code))]
     pub explicit_mode: Option<crate::ir::EmbedMode>,
-    #[cfg_attr(not(feature = "lang-jq"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "lang-jq", feature = "lang-sq")), allow(dead_code))]
     pub mode: crate::ir::EmbedMode,
-    #[cfg_attr(not(feature = "lang-jq"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "lang-jq", feature = "lang-sq")), allow(dead_code))]
     pub raw: bool,
-    pub body: alloc::string::String,
+    pub body: String,
     pub next_pos: usize,
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql"))]
+#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EmbedScanErrKind {
     Syntax,
@@ -122,22 +160,21 @@ pub(crate) enum EmbedScanErrKind {
     Depth,
 }
 
-#[cfg(any(feature = "lang-jq", feature = "lang-sql"))]
+#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
 pub(crate) struct EmbedScanError {
     pub offset: usize,
     pub kind: EmbedScanErrKind,
-    pub message: alloc::string::String,
+    pub message: String,
 }
 
-/// Scans a `~lang[:mode][#...]{...}[#...]` embedded query starting at byte offset `start` (`'~'`).
-#[cfg(any(feature = "lang-jq", feature = "lang-sql"))]
+/// Scans a `~lang[(expr)][:mode][#...]{...}[#...]` embedded query starting at byte offset `start` (`'~'`).
+#[cfg(any(feature = "lang-jq", feature = "lang-sql", feature = "lang-sq"))]
 pub(crate) fn scan_embed(
     src: &str,
     start: usize,
     max_depth: usize,
 ) -> Result<ScannedEmbed, EmbedScanError> {
     use crate::ir::EmbedMode;
-    use alloc::string::String;
     let err = |offset, kind, message| EmbedScanError {
         offset,
         kind,
@@ -162,10 +199,66 @@ pub(crate) fn scan_embed(
             start,
             EmbedScanErrKind::FormatTag,
             alloc::format!(
-                "~{lang}{{...}} is a data format, not a query language; supported embedded query languages are ~jq, ~sql, ~jsonpath, ~xpath, ~css, ~peg"
+                "~{lang}{{...}} is a data format, not a query language; supported embedded query languages are ~sq, ~jq, ~sql, ~jsonpath, ~xpath, ~css, ~peg"
             ),
         ));
     }
+    let target_expr = if i < n && bytes[i] == b'(' {
+        let pstart = i + 1;
+        i += 1;
+        let mut pdepth = 1usize;
+        while i < n && pdepth > 0 {
+            match bytes[i] {
+                b'(' => {
+                    pdepth += 1;
+                    if pdepth > max_depth {
+                        return Err(err(
+                            i,
+                            EmbedScanErrKind::Depth,
+                            String::from("embedded target expression nesting limit exceeded"),
+                        ));
+                    }
+                    i += 1;
+                }
+                b')' => {
+                    pdepth -= 1;
+                    if pdepth == 0 {
+                        break;
+                    }
+                    i += 1;
+                }
+                b'\'' | b'"' => {
+                    let q = bytes[i];
+                    i += 1;
+                    while i < n {
+                        if q == b'\'' && bytes[i] == b'\'' && i + 1 < n && bytes[i + 1] == b'\'' {
+                            i += 2;
+                        } else if bytes[i] == q {
+                            i += 1;
+                            break;
+                        } else if q == b'"' && bytes[i] == b'\\' && i + 1 < n {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+        if pdepth != 0 {
+            return Err(err(
+                start,
+                EmbedScanErrKind::Syntax,
+                alloc::format!("unterminated target expression in ~{lang}(...){{...}}"),
+            ));
+        }
+        let expr_str = String::from(src[pstart..i].trim());
+        i += 1; // skip ')'
+        Some(expr_str)
+    } else {
+        None
+    };
     let explicit_mode = if i < n && bytes[i] == b':' {
         i += 1;
         let mstart = i;
@@ -216,6 +309,7 @@ pub(crate) fn scan_embed(
             {
                 return Ok(ScannedEmbed {
                     lang,
+                    target_expr,
                     explicit_mode,
                     mode,
                     raw: true,
@@ -276,6 +370,7 @@ pub(crate) fn scan_embed(
     }
     Ok(ScannedEmbed {
         lang,
+        target_expr,
         explicit_mode,
         mode,
         raw: false,
@@ -285,7 +380,12 @@ pub(crate) fn scan_embed(
 }
 
 /// Parses an ASCII hexadecimal digit into `0..=15`.
-#[cfg(any(feature = "lang-nav", feature = "lang-peg", feature = "lang-jq"))]
+#[cfg(any(
+    feature = "lang-nav",
+    feature = "lang-peg",
+    feature = "lang-jq",
+    feature = "lang-sq"
+))]
 #[inline]
 pub(crate) const fn hex_nib(b: u8) -> Option<u8> {
     match b {

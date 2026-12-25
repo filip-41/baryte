@@ -107,6 +107,15 @@ pub enum BatchEditOp<'a> {
         /// Replacement key name.
         new_key: &'a str,
     },
+    /// Moves a member or item from `src` into `dst_container` at `pos`.
+    Move {
+        /// Source member or array item target.
+        src: EditTarget<'a>,
+        /// Destination container target.
+        dst_container: EditTarget<'a>,
+        /// Target insertion position inside `dst_container`.
+        pos: Position,
+    },
     /// Sets a comment or format metadata fact on `path`.
     SetFact {
         /// Target path.
@@ -118,6 +127,73 @@ pub enum BatchEditOp<'a> {
     DeleteFact {
         /// Target path.
         path: &'a [EditStep<'a>],
+        /// Fact zone selector.
+        selector: FactSelector,
+    },
+}
+
+/// Target-addressed mutation (supporting direct CST [`ChildId`]s and paths) inside an atomic
+/// [`EditSession::apply_targeted_batch`] call.
+#[derive(Debug, Clone)]
+pub enum TargetedEditOp<'a> {
+    /// Replaces the value at `target` with `value`.
+    Set {
+        /// Target node or path.
+        target: EditTarget<'a>,
+        /// Replacement value.
+        value: ValueSpec,
+    },
+    /// Sets an existing leaf or inserts a missing object member at `path`, optionally creating
+    /// missing intermediate object containers when `autovivify` is `true`.
+    SetPath {
+        /// Logical path from document root.
+        path: &'a [EditStep<'a>],
+        /// Replacement or inserted value.
+        value: ValueSpec,
+        /// Create missing intermediate `{}` objects when `true`.
+        autovivify: bool,
+    },
+    /// Inserts a member or item into `container` at `pos`.
+    Insert {
+        /// Container target.
+        container: EditTarget<'a>,
+        /// Insertion position.
+        pos: Position,
+        /// Member or item to insert.
+        spec: InsertSpec,
+    },
+    /// Deletes the member or item at `target`.
+    Delete {
+        /// Target node or path.
+        target: EditTarget<'a>,
+    },
+    /// Renames the member at `target` to `new_key`.
+    Rename {
+        /// Target member node or path.
+        target: EditTarget<'a>,
+        /// Replacement key name.
+        new_key: &'a str,
+    },
+    /// Moves a member or item from `src` into `dst_container` at `pos`.
+    Move {
+        /// Source member or array item target.
+        src: EditTarget<'a>,
+        /// Destination container target.
+        dst_container: EditTarget<'a>,
+        /// Target insertion position inside `dst_container`.
+        pos: Position,
+    },
+    /// Sets a comment or format metadata fact on `target`.
+    SetFact {
+        /// Target node or path.
+        target: EditTarget<'a>,
+        /// Fact payload.
+        fact: FactEdit,
+    },
+    /// Removes comments or format metadata from `target`.
+    DeleteFact {
+        /// Target node or path.
+        target: EditTarget<'a>,
         /// Fact zone selector.
         selector: FactSelector,
     },
@@ -480,6 +556,114 @@ impl EditSession {
         })
     }
 
+    /// Sets the value at `path`, inserting missing leaf object keys (and creating missing
+    /// intermediate `{}` objects when `autovivify` is `true`).
+    pub fn set_path(
+        &mut self,
+        path: &[EditStep<'_>],
+        value: ValueSpec,
+        autovivify: bool,
+    ) -> Result<(), EditError> {
+        if path.is_empty() {
+            return Err(EditError::InvalidTarget);
+        }
+        if self.resolve(EditTarget::Path(path)).is_ok() {
+            return self.set(EditTarget::Path(path), value);
+        }
+        let Some((EditStep::Key(leaf_key), parent)) = path.split_last() else {
+            return Err(EditError::NotFound);
+        };
+        if autovivify {
+            for depth in 1..=parent.len() {
+                let prefix = &parent[..depth];
+                if self.resolve(EditTarget::Path(prefix)).is_err() {
+                    let Some((EditStep::Key(k), par)) = prefix.split_last() else {
+                        return Err(EditError::NotFound);
+                    };
+                    let _ = self.insert(
+                        EditTarget::Path(par),
+                        Position::Last,
+                        InsertSpec::Member {
+                            key: String::from(*k),
+                            value: ValueSpec::Object(Vec::new()),
+                        },
+                    )?;
+                }
+            }
+        }
+        let _ = self.insert(
+            EditTarget::Path(parent),
+            Position::Last,
+            InsertSpec::Member {
+                key: String::from(*leaf_key),
+                value,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Applies a batch of [`TargetedEditOp`] mutations atomically; any error rolls back the
+    /// session completely.
+    pub fn apply_targeted_batch(&mut self, ops: &[TargetedEditOp<'_>]) -> Result<(), EditError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let saved = (
+            self.tree.clone(),
+            self.pending_unshared.len(),
+            self.hoisted_detached.clone(),
+        );
+        let res = (|| -> Result<(), EditError> {
+            for op in ops {
+                match op {
+                    TargetedEditOp::Set { target, value } => {
+                        self.set(*target, value.clone())?;
+                    }
+                    TargetedEditOp::SetPath {
+                        path,
+                        value,
+                        autovivify,
+                    } => {
+                        self.set_path(path, value.clone(), *autovivify)?;
+                    }
+                    TargetedEditOp::Insert {
+                        container,
+                        pos,
+                        spec,
+                    } => {
+                        let _ = self.insert(*container, *pos, spec.clone())?;
+                    }
+                    TargetedEditOp::Delete { target } => {
+                        self.delete(*target)?;
+                    }
+                    TargetedEditOp::Rename { target, new_key } => {
+                        self.rename(*target, new_key)?;
+                    }
+                    TargetedEditOp::Move {
+                        src,
+                        dst_container,
+                        pos,
+                    } => {
+                        self.move_node(*src, *dst_container, *pos)?;
+                    }
+                    TargetedEditOp::SetFact { target, fact } => {
+                        self.set_fact(*target, fact.clone())?;
+                    }
+                    TargetedEditOp::DeleteFact { target, selector } => {
+                        self.delete_fact(*target, selector.clone())?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.tree = saved.0;
+            self.pending_unshared.truncate(saved.1);
+            self.hoisted_detached = saved.2;
+        }
+        res
+    }
+
     /// Applies a batch of path mutations atomically in one coalesced pass.
     ///
     /// Consecutive same-depth leaf value updates (`Set` / `ReplaceRaw`) are pre-resolved while
@@ -597,6 +781,11 @@ impl EditSession {
                 BatchEditOp::Rename { path, new_key } => {
                     self.rename(EditTarget::Path(path), new_key)?
                 }
+                BatchEditOp::Move {
+                    src,
+                    dst_container,
+                    pos,
+                } => self.move_node(*src, *dst_container, *pos)?,
                 BatchEditOp::SetFact { path, fact } => {
                     self.set_fact(EditTarget::Path(path), fact.clone())?
                 }

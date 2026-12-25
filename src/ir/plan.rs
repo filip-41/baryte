@@ -320,6 +320,10 @@ pub enum WindowOp {
     Rank,
     /// Peer rank without gaps (`DENSE_RANK()`).
     DenseRank,
+    /// Relative rank within partition `(rank - 1) / (n - 1)` (`PERCENT_RANK()`, `0.0` if `n <= 1`).
+    PercentRank,
+    /// Cumulative distribution `peer_end / n` (`CUME_DIST()`).
+    CumeDist,
     /// Value from `offset` rows preceding the current row (`LAG(col, offset, default)`).
     Lag {
         /// Zero-based source column index.

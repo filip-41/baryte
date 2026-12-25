@@ -6,6 +6,7 @@ pub mod auto;
 #[cfg(any(
     feature = "lang-jq",
     feature = "lang-sql",
+    feature = "lang-sq",
     feature = "engine-vec",
     feature = "ops-query"
 ))]
@@ -14,6 +15,7 @@ mod bytecode;
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
+    feature = "lang-sq",
     feature = "ops-query"
 ))]
 mod expr;
@@ -23,6 +25,7 @@ pub mod nav;
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
+    feature = "lang-sq",
     feature = "ops-query"
 ))]
 mod plan;
@@ -30,13 +33,14 @@ mod plan;
 #[cfg(any(
     feature = "lang-jq",
     feature = "lang-sql",
+    feature = "lang-sq",
     feature = "engine-vec",
     feature = "ops-query"
 ))]
 pub use bytecode::{
     ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
     JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
-    STEP_OPT, THROW_STATIC, on_backtrack,
+    STEP_OPT, SqPatternKind, SqPatternSpec, THROW_STATIC, on_backtrack,
 };
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
@@ -44,6 +48,7 @@ pub(crate) use expr::try_lower_arena_conjunct_with;
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
+    feature = "lang-sq",
     feature = "ops-query"
 ))]
 pub use expr::{
@@ -54,6 +59,7 @@ pub use expr::{
     feature = "engine-vec",
     feature = "lang-sql",
     feature = "lang-jq",
+    feature = "lang-sq",
     feature = "ops-query"
 ))]
 pub use plan::{

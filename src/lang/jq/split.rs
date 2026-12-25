@@ -423,7 +423,9 @@ impl SplitState {
                             BinaryOp::Mul
                         }
                     }
-                    JqBinOp::Div | JqBinOp::Mod => return None,
+                    JqBinOp::Div | JqBinOp::Mod | JqBinOp::Same | JqBinOp::Is | JqBinOp::In => {
+                        return None;
+                    }
                     JqBinOp::Eq => BinaryOp::Eq,
                     JqBinOp::Ne => BinaryOp::Ne,
                     JqBinOp::Lt => BinaryOp::Lt,
@@ -568,6 +570,7 @@ fn flatten_pipe<'a>(root: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
     }
 }
+
 
 fn is_num_lit(e: &Expr) -> bool {
     matches!(e.kind, ExprKind::Num(NumLit::Int(_) | NumLit::Float(_)))
