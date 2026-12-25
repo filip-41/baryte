@@ -34,6 +34,7 @@ fn parse_for_format(buf: SourceBuf, fmt: FormatId) -> Result<CstTree, EditError>
         FormatId::Json5 => parse_json_cst(buf, JsonDialect::Json5),
         FormatId::Yaml => parse_yaml_cst(buf),
         FormatId::Xml => parse_xml_cst(buf),
+        _ => unreachable!(),
     }
 }
 
@@ -242,6 +243,7 @@ fn make_raw_fragment(fmt: FormatId, sel: u8) -> &'static str {
             2 => "plain text",
             _ => "<nested><c>1</c></nested>",
         },
+        _ => unreachable!(),
     }
 }
 
@@ -576,6 +578,7 @@ fuzz_target!(|data: &[u8]| {
             }
             Err(_) => false,
         },
+        _ => unreachable!(),
     };
 
     // Law 3: EditSession mutations + `verify: true` invariants.
