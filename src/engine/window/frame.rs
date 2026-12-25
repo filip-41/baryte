@@ -6,15 +6,15 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 use crate::ir::{CmpMode, FrameBound, FrameKind, SortKey, WindowFrame};
-use crate::model::columnar::{ColumnData, ColumnVector, OwnedBatch};
+use crate::model::columnar::{LogicalType, OwnedBatch};
 
-use super::super::EngineError;
+use super::super::eval_ops::{extract_col_f64, extract_col_i128};
 use super::super::sort::{cmp_multi_keys, col_row_is_null};
+use super::super::{EngineError, unwrap_dict_type};
 
 /// Validates that numeric frame offsets are non-negative.
 pub(super) fn validate_frame(frame: WindowFrame) -> Result<(), EngineError> {
-    let bad =
-        |b: FrameBound| matches!(b, FrameBound::Preceding(k) | FrameBound::Following(k) if k < 0);
+    let bad = |b| matches!(b, FrameBound::Preceding(k) | FrameBound::Following(k) if k < 0);
     if bad(frame.start) || bad(frame.end) {
         return Err(EngineError::InvalidPlan(
             "window frame offset must be non-negative",
@@ -30,7 +30,7 @@ pub(super) fn bounded_rows_offsets(frame: WindowFrame) -> Option<(usize, usize)>
     let to_usize = |k: i64| usize::try_from(k).unwrap_or(usize::MAX);
     match (frame.kind, frame.start, frame.end) {
         (FrameKind::Rows, FrameBound::Preceding(p), FrameBound::CurrentRow) if p >= 0 => {
-            Some((to_usize(p), 0usize))
+            Some((to_usize(p), 0))
         }
         (FrameKind::Rows, FrameBound::Preceding(p), FrameBound::Following(f))
             if p >= 0 && f >= 0 =>
@@ -60,9 +60,7 @@ pub(super) fn compute_peer_bounds(
     if order_by.is_empty() {
         return (vec![0; n], vec![n - 1; n]);
     }
-    let mut peer_start = vec![0usize; n];
-    let mut peer_end = vec![0usize; n];
-    let mut i = 0;
+    let (mut peer_start, mut peer_end, mut i) = (vec![0usize; n], vec![0usize; n], 0);
     while i < n {
         let mut j = i + 1;
         while j < n
@@ -86,40 +84,57 @@ pub(super) fn compute_peer_bounds(
 }
 
 #[inline]
-fn order_val_as_i128(col: &ColumnVector, row: usize) -> Option<i128> {
-    if col_row_is_null(col, row) {
-        return None;
+fn scaled_range_delta(k: i64, scale: i8, round_up: bool) -> i128 {
+    let k128 = i128::from(k);
+    if scale == 0 || k128 == 0 {
+        return k128;
     }
-    match &col.data {
-        ColumnData::FlatI32(v) => Some(i128::from(v[row])),
-        ColumnData::FlatI64(v) => Some(i128::from(v[row])),
-        ColumnData::FlatI128(v) => Some(v[row]),
-        _ => None,
-    }
-}
-
-#[inline]
-fn order_val_as_f64(col: &ColumnVector, row: usize) -> Option<f64> {
-    if col_row_is_null(col, row) {
-        return None;
-    }
-    match &col.data {
-        ColumnData::FlatF64(v) => Some(v[row]),
-        _ => None,
+    if scale > 0 {
+        k128.saturating_mul(10i128.saturating_pow(scale as u32))
+    } else {
+        let pow = 10i128.saturating_pow((-i32::from(scale)) as u32);
+        if pow == i128::MAX {
+            i128::from(round_up)
+        } else if round_up {
+            (k128 / pow) + i128::from((k128 % pow) != 0)
+        } else {
+            k128 / pow
+        }
     }
 }
 
-fn compute_range_bounds_i128(
-    vals: &[Option<i128>],
+/// Shared two-pointer `RANGE` bound scan for ordered numeric slices (`None` represents NULL or NaN
+/// peer blocks outside the finite numeric continuum).
+fn compute_range_bounds_ordered<T: Copy + PartialOrd>(
+    vals: &[Option<T>],
     desc: bool,
     frame: WindowFrame,
     peer_start: &[usize],
     peer_end: &[usize],
+    shift: impl Fn(T, i64, bool, bool) -> T,
 ) -> Vec<(usize, usize)> {
     let n = vals.len();
     let mut bounds = Vec::with_capacity(n);
-    let mut lo_ptr = 0usize;
-    let mut hi_ptr = 0usize;
+    let (mut lo_ptr, mut hi_ptr) = (0usize, 0usize);
+
+    let advance_ptr = |ptr: &mut usize, i: usize, target: T, inclusive: bool| {
+        while *ptr < n {
+            let step = match vals[*ptr] {
+                Some(v) => match (desc, inclusive) {
+                    (false, false) => v < target,
+                    (false, true) => v <= target,
+                    (true, false) => v > target,
+                    (true, true) => v >= target,
+                },
+                None => *ptr < i,
+            };
+            if step {
+                *ptr += 1;
+            } else {
+                break;
+            }
+        }
+    };
 
     for i in 0..n {
         let Some(cur) = vals[i] else {
@@ -139,128 +154,36 @@ fn compute_range_bounds_i128(
 
         let lo = match frame.start {
             FrameBound::UnboundedPreceding => 0,
-            FrameBound::UnboundedFollowing => n - 1,
+            FrameBound::UnboundedFollowing => peer_start[n - 1],
             FrameBound::CurrentRow => peer_start[i],
             FrameBound::Preceding(k) => {
-                let target = if desc {
-                    cur.saturating_add(i128::from(k))
-                } else {
-                    cur.saturating_sub(i128::from(k))
-                };
-                while lo_ptr < n {
-                    match vals[lo_ptr] {
-                        Some(v) => {
-                            let before = if desc { v > target } else { v < target };
-                            if before {
-                                lo_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        None => {
-                            if lo_ptr < i {
-                                lo_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
+                advance_ptr(&mut lo_ptr, i, shift(cur, k, desc, false), false);
                 lo_ptr
             }
             FrameBound::Following(k) => {
-                let target = if desc {
-                    cur.saturating_sub(i128::from(k))
-                } else {
-                    cur.saturating_add(i128::from(k))
-                };
-                while lo_ptr < n {
-                    match vals[lo_ptr] {
-                        Some(v) => {
-                            let before = if desc { v > target } else { v < target };
-                            if before {
-                                lo_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        None => {
-                            if lo_ptr < i {
-                                lo_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
+                advance_ptr(&mut lo_ptr, i, shift(cur, k, !desc, true), false);
                 lo_ptr
             }
         };
 
-        let hi_opt: Option<usize> = match frame.end {
+        let hi_opt = match frame.end {
             FrameBound::UnboundedFollowing => Some(n - 1),
-            FrameBound::UnboundedPreceding => Some(0),
+            FrameBound::UnboundedPreceding => Some(peer_end[0]),
             FrameBound::CurrentRow => Some(peer_end[i]),
             FrameBound::Preceding(k) => {
-                let target = if desc {
-                    cur.saturating_add(i128::from(k))
-                } else {
-                    cur.saturating_sub(i128::from(k))
-                };
-                while hi_ptr < n {
-                    match vals[hi_ptr] {
-                        Some(v) => {
-                            let within = if desc { v >= target } else { v <= target };
-                            if within {
-                                hi_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        None => {
-                            if hi_ptr < i {
-                                hi_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
+                advance_ptr(&mut hi_ptr, i, shift(cur, k, desc, true), true);
                 hi_ptr.checked_sub(1)
             }
             FrameBound::Following(k) => {
-                let target = if desc {
-                    cur.saturating_sub(i128::from(k))
-                } else {
-                    cur.saturating_add(i128::from(k))
-                };
-                while hi_ptr < n {
-                    match vals[hi_ptr] {
-                        Some(v) => {
-                            let within = if desc { v >= target } else { v <= target };
-                            if within {
-                                hi_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        None => {
-                            if hi_ptr < i {
-                                hi_ptr += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                    }
-                }
+                advance_ptr(&mut hi_ptr, i, shift(cur, k, !desc, false), true);
                 hi_ptr.checked_sub(1)
             }
         };
 
-        match hi_opt {
-            Some(hi) if lo <= hi && hi < n => bounds.push((lo, hi)),
-            _ => bounds.push((1, 0)),
-        }
+        bounds.push(match hi_opt {
+            Some(hi) if lo <= hi && hi < n => (lo, hi),
+            _ => (1, 0),
+        });
     }
     bounds
 }
@@ -277,116 +200,40 @@ pub(super) fn compute_frame_bounds(
 ) -> Result<Vec<(usize, usize)>, EngineError> {
     validate_frame(frame)?;
     let n = order.len();
-    let mut bounds = Vec::with_capacity(n);
     if n == 0 {
-        return Ok(bounds);
+        return Ok(Vec::new());
     }
 
     match frame.kind {
         FrameKind::Rows => {
             let n_i128 = n as i128;
-            for i in 0..n {
-                let ii = i as i128;
-                let lo_raw = match frame.start {
-                    FrameBound::UnboundedPreceding => 0,
-                    FrameBound::Preceding(k) => ii.saturating_sub(i128::from(k)),
-                    FrameBound::CurrentRow => ii,
-                    FrameBound::Following(k) => ii.saturating_add(i128::from(k)),
-                    FrameBound::UnboundedFollowing => n_i128 - 1,
-                };
-                let hi_raw = match frame.end {
-                    FrameBound::UnboundedPreceding => 0,
-                    FrameBound::Preceding(k) => ii.saturating_sub(i128::from(k)),
-                    FrameBound::CurrentRow => ii,
-                    FrameBound::Following(k) => ii.saturating_add(i128::from(k)),
-                    FrameBound::UnboundedFollowing => n_i128 - 1,
-                };
-                if hi_raw < 0 || lo_raw >= n_i128 || lo_raw > hi_raw {
-                    bounds.push((1, 0));
-                } else {
-                    bounds.push((lo_raw.max(0) as usize, hi_raw.min(n_i128 - 1) as usize));
-                }
-            }
-            Ok(bounds)
+            let resolve = |ii: i128, b: FrameBound| match b {
+                FrameBound::UnboundedPreceding => 0,
+                FrameBound::Preceding(k) => ii.saturating_sub(i128::from(k)),
+                FrameBound::CurrentRow => ii,
+                FrameBound::Following(k) => ii.saturating_add(i128::from(k)),
+                FrameBound::UnboundedFollowing => n_i128 - 1,
+            };
+            Ok((0..n)
+                .map(|i| {
+                    let (lo_raw, hi_raw) = (
+                        resolve(i as i128, frame.start),
+                        resolve(i as i128, frame.end),
+                    );
+                    if hi_raw < 0 || lo_raw >= n_i128 || lo_raw > hi_raw {
+                        (1, 0)
+                    } else {
+                        (lo_raw.max(0) as usize, hi_raw.min(n_i128 - 1) as usize)
+                    }
+                })
+                .collect())
         }
         FrameKind::Range => {
-            let needs_offset = matches!(
-                frame.start,
-                FrameBound::Preceding(k) | FrameBound::Following(k) if k != 0
-            ) || matches!(
-                frame.end,
-                FrameBound::Preceding(k) | FrameBound::Following(k) if k != 0
-            );
-
-            if !needs_offset {
-                for i in 0..n {
-                    let lo = match frame.start {
-                        FrameBound::UnboundedPreceding => 0,
-                        FrameBound::CurrentRow
-                        | FrameBound::Preceding(0)
-                        | FrameBound::Following(0) => peer_start[i],
-                        FrameBound::UnboundedFollowing => peer_start[n - 1],
-                        _ => unreachable!(),
-                    };
-                    let hi = match frame.end {
-                        FrameBound::UnboundedPreceding => peer_end[0],
-                        FrameBound::CurrentRow
-                        | FrameBound::Preceding(0)
-                        | FrameBound::Following(0) => peer_end[i],
-                        FrameBound::UnboundedFollowing => n - 1,
-                        _ => unreachable!(),
-                    };
-                    if lo > hi {
-                        bounds.push((1, 0));
-                    } else {
-                        bounds.push((lo, hi));
-                    }
-                }
-                return Ok(bounds);
-            }
-
-            if order_by.len() != 1 {
-                return Err(EngineError::InvalidPlan(
-                    "RANGE frame with numeric offset requires exactly one ORDER BY column",
-                ));
-            }
-            let key = order_by[0];
-            let col = &batch.columns[key.col];
-            let desc = key.descending;
-
-            match &col.data {
-                ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_) => {
-                    let vals: Vec<Option<i128>> = order
-                        .iter()
-                        .map(|&r| order_val_as_i128(col, r as usize))
-                        .collect();
-                    return Ok(compute_range_bounds_i128(
-                        &vals, desc, frame, peer_start, peer_end,
-                    ));
-                }
-                ColumnData::FlatF64(_) => {}
-                _ => {
-                    return Err(EngineError::InvalidPlan(
-                        "RANGE frame with numeric offset requires a numeric ORDER BY column",
-                    ));
-                }
-            }
-
-            let vals: Vec<Option<f64>> = order
-                .iter()
-                .map(|&r| order_val_as_f64(col, r as usize))
-                .collect();
-
-            // Two-pointer scan over sorted partition values; both NULL and NaN form peer blocks
-            // outside the finite numeric continuum, so finite rows skip leading NULL/NaN blocks
-            // and stop before trailing NULL/NaN blocks.
-            let mut lo_ptr = 0usize;
-            let mut hi_ptr = 0usize;
-
-            for i in 0..n {
-                let cur = match vals[i] {
-                    Some(v) if !v.is_nan() => v,
-                    _ => {
+            let has_nz =
+                |b| matches!(b, FrameBound::Preceding(k) | FrameBound::Following(k) if k != 0);
+            if !has_nz(frame.start) && !has_nz(frame.end) {
+                return Ok((0..n)
+                    .map(|i| {
                         let lo = match frame.start {
                             FrameBound::UnboundedPreceding => 0,
                             FrameBound::UnboundedFollowing => peer_start[n - 1],
@@ -397,121 +244,75 @@ pub(super) fn compute_frame_bounds(
                             FrameBound::UnboundedFollowing => n - 1,
                             _ => peer_end[i],
                         };
-                        bounds.push(if lo > hi { (1, 0) } else { (lo, hi) });
-                        continue;
-                    }
-                };
-
-                let lo = match frame.start {
-                    FrameBound::UnboundedPreceding => 0,
-                    FrameBound::UnboundedFollowing => n - 1,
-                    FrameBound::CurrentRow => peer_start[i],
-                    FrameBound::Preceding(k) => {
-                        let target = if desc { cur + k as f64 } else { cur - k as f64 };
-                        while lo_ptr < n {
-                            match vals[lo_ptr] {
-                                Some(v) if !v.is_nan() => {
-                                    let before = if desc { v > target } else { v < target };
-                                    if before {
-                                        lo_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    if lo_ptr < i {
-                                        lo_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        lo_ptr
-                    }
-                    FrameBound::Following(k) => {
-                        let target = if desc { cur - k as f64 } else { cur + k as f64 };
-                        while lo_ptr < n {
-                            match vals[lo_ptr] {
-                                Some(v) if !v.is_nan() => {
-                                    let before = if desc { v > target } else { v < target };
-                                    if before {
-                                        lo_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    if lo_ptr < i {
-                                        lo_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        lo_ptr
-                    }
-                };
-
-                let hi_opt: Option<usize> = match frame.end {
-                    FrameBound::UnboundedFollowing => Some(n - 1),
-                    FrameBound::UnboundedPreceding => Some(0),
-                    FrameBound::CurrentRow => Some(peer_end[i]),
-                    FrameBound::Preceding(k) => {
-                        let target = if desc { cur + k as f64 } else { cur - k as f64 };
-                        while hi_ptr < n {
-                            match vals[hi_ptr] {
-                                Some(v) if !v.is_nan() => {
-                                    let within = if desc { v >= target } else { v <= target };
-                                    if within {
-                                        hi_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    if hi_ptr < i {
-                                        hi_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        hi_ptr.checked_sub(1)
-                    }
-                    FrameBound::Following(k) => {
-                        let target = if desc { cur - k as f64 } else { cur + k as f64 };
-                        while hi_ptr < n {
-                            match vals[hi_ptr] {
-                                Some(v) if !v.is_nan() => {
-                                    let within = if desc { v >= target } else { v <= target };
-                                    if within {
-                                        hi_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                _ => {
-                                    if hi_ptr < i {
-                                        hi_ptr += 1;
-                                    } else {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        hi_ptr.checked_sub(1)
-                    }
-                };
-
-                match hi_opt {
-                    Some(hi) if lo <= hi && hi < n => bounds.push((lo, hi)),
-                    _ => bounds.push((1, 0)),
-                }
+                        if lo > hi { (1, 0) } else { (lo, hi) }
+                    })
+                    .collect());
             }
-            Ok(bounds)
+
+            if order_by.len() != 1 {
+                return Err(EngineError::InvalidPlan(
+                    "RANGE frame with numeric offset requires exactly one ORDER BY column",
+                ));
+            }
+            let key = order_by[0];
+            let col = &batch.columns[key.col];
+            match unwrap_dict_type(&col.logical_type) {
+                LogicalType::Int32
+                | LogicalType::Int64
+                | LogicalType::Date32
+                | LogicalType::Timestamp64 { .. }
+                | LogicalType::Decimal { .. } => {
+                    let scale = match unwrap_dict_type(&col.logical_type) {
+                        LogicalType::Decimal { scale, .. } => scale,
+                        _ => 0,
+                    };
+                    let vals: Vec<Option<i128>> = order
+                        .iter()
+                        .map(|&r| {
+                            (!col_row_is_null(col, r as usize))
+                                .then(|| extract_col_i128(col, r as usize))
+                                .flatten()
+                        })
+                        .collect();
+                    Ok(compute_range_bounds_ordered(
+                        &vals,
+                        key.descending,
+                        frame,
+                        peer_start,
+                        peer_end,
+                        |cur, k, add, round_up| {
+                            let d = scaled_range_delta(k, scale, round_up);
+                            if add {
+                                cur.saturating_add(d)
+                            } else {
+                                cur.saturating_sub(d)
+                            }
+                        },
+                    ))
+                }
+                LogicalType::Float64 => {
+                    let vals: Vec<Option<f64>> = order
+                        .iter()
+                        .map(|&r| {
+                            (!col_row_is_null(col, r as usize))
+                                .then(|| extract_col_f64(col, r as usize))
+                                .flatten()
+                                .filter(|v| !v.is_nan())
+                        })
+                        .collect();
+                    Ok(compute_range_bounds_ordered(
+                        &vals,
+                        key.descending,
+                        frame,
+                        peer_start,
+                        peer_end,
+                        |cur, k, add, _| if add { cur + k as f64 } else { cur - k as f64 },
+                    ))
+                }
+                _ => Err(EngineError::InvalidPlan(
+                    "RANGE frame with numeric offset requires a numeric ORDER BY column",
+                )),
+            }
         }
     }
 }

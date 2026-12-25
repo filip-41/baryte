@@ -2172,3 +2172,67 @@ fn yaml_exact_max_depth_consistency_between_parser_and_projector() {
         );
     }
 }
+
+#[test]
+fn yaml_apply_batch_preserves_comments_and_rolls_back_atomically() {
+    use stury::ops::edit::{
+        BatchEditOp, EditOptions, EditSession, EditStep, InsertSpec, Position, ValueSpec,
+    };
+
+    let raw = b"# top comment\nservice:\n  # keep host\n  host: localhost\n  port: 8080\nitems:\n  - zero\n  - one\n  - two\n  - three\n";
+    let mut sess = EditSession::parse(raw, FormatId::Yaml).unwrap();
+
+    // Rollback on failure leaves tree clean.
+    assert_eq!(
+        sess.apply_batch(&[
+            BatchEditOp::Set {
+                path: &[EditStep::Key("service"), EditStep::Key("port")],
+                value: ValueSpec::Int(9090),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("missing")],
+                value: ValueSpec::Int(1),
+            },
+        ]),
+        Err(EditError::NotFound)
+    );
+    assert!(sess.tree().is_clean());
+
+    sess.apply_batch(&[
+        BatchEditOp::Set {
+            path: &[EditStep::Key("service"), EditStep::Key("port")],
+            value: ValueSpec::Int(9000),
+        },
+        BatchEditOp::Insert {
+            container: &[EditStep::Key("service")],
+            pos: Position::Last,
+            spec: InsertSpec::Member {
+                key: "tls".into(),
+                value: ValueSpec::Bool(true),
+            },
+        },
+        BatchEditOp::Delete {
+            path: &[EditStep::Key("items"), EditStep::Index(1)],
+        },
+        BatchEditOp::Delete {
+            path: &[EditStep::Key("items"), EditStep::Index(3)],
+        },
+    ])
+    .unwrap();
+    let res = sess
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out = core::str::from_utf8(&res.bytes).unwrap();
+    assert!(out.contains("# top comment"), "{out}");
+    assert!(out.contains("# keep host"), "{out}");
+    assert!(out.contains("host: localhost"), "{out}");
+    assert!(out.contains("port: 9000"), "{out}");
+    assert!(out.contains("tls: true"), "{out}");
+    assert!(out.contains("- zero") && out.contains("- two"), "{out}");
+    assert!(!out.contains("- one") && !out.contains("- three"), "{out}");
+    let keep_host_end = raw.windows(11).position(|w| w == b"# keep host").unwrap() + 11;
+    assert!(res.edits.iter().all(|e| e.start >= keep_host_end));
+}

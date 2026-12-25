@@ -8,13 +8,14 @@ use alloc::vec::Vec;
 
 use super::{JsonDialect, entry_value_node, member_key_token, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
+use crate::model::cst::helpers::{eol_len, radix_to_decimal, record_token_comments_to_facts};
 use crate::model::cst::layout::{DelimitedFlow, EditError};
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
     ChildId, CstBuilder, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
 };
 use crate::model::cst::{SyntaxKind, TokenKind};
-use crate::model::facts::{FactKind, FactSpan, FactStyle, TreeFacts};
+use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::{
     DEFAULT_MAX_DEPTH, DemandSink, NodeKind, NodeRole, SinkAction, TapeSink, TreeTape,
     decode_hex4_bytes, hex_nibble, node_flags as tape_flags, unescape_json_string,
@@ -72,14 +73,14 @@ impl LexKind {
     }
 }
 
+#[derive(Clone, Copy)]
 struct StreamToken {
     kind: LexKind,
     flags: u8,
     span: SpanRef,
 }
 
-/// Zero-token-Vec streaming JSON/JSONC/JSON5 lexer using a 1-token lookahead buffer and 3
-/// reusable trivia scratch `Vec`s.
+/// Zero-token-Vec streaming JSON/JSONC/JSON5 lexer using 1-token lookahead and 3 trivia buffers.
 struct JsonStreamLexer {
     dialect: JsonDialect,
     pos: usize,
@@ -93,19 +94,16 @@ struct JsonStreamLexer {
 
 impl JsonStreamLexer {
     fn new(b: &[u8], dialect: JsonDialect) -> Result<Self, EditError> {
+        let eof = StreamToken {
+            kind: LexKind::Eof,
+            flags: 0,
+            span: SpanRef::source(0, 0)?,
+        };
         let mut lex = Self {
             dialect,
             pos: 0,
-            cur: StreamToken {
-                kind: LexKind::Eof,
-                flags: 0,
-                span: SpanRef::source(0, 0)?,
-            },
-            next: StreamToken {
-                kind: LexKind::Eof,
-                flags: 0,
-                span: SpanRef::source(0, 0)?,
-            },
+            cur: eof,
+            next: eof,
             cur_lead: Vec::with_capacity(8),
             cur_trail: Vec::with_capacity(8),
             next_lead: Vec::with_capacity(8),
@@ -139,13 +137,7 @@ impl JsonStreamLexer {
 
     #[inline]
     fn push_cur(&self, b: &mut CstBuilder) -> Result<TokenId, EditError> {
-        Ok(b.push_token(
-            self.cur.kind.token_kind(),
-            self.cur.flags,
-            self.cur.span,
-            &self.cur_lead,
-            &self.cur_trail,
-        )?)
+        self.push_cur_as(b, self.cur.kind.token_kind())
     }
 
     #[inline]
@@ -164,11 +156,7 @@ impl JsonStreamLexer {
         core::mem::swap(&mut self.cur_lead, &mut self.next_lead);
         self.next_lead.clear();
         self.cur_trail.clear();
-        self.cur = StreamToken {
-            kind: self.next.kind,
-            flags: self.next.flags,
-            span: self.next.span,
-        };
+        self.cur = self.next;
         if self.cur.kind != LexKind::Eof {
             self.fill_next(b)?;
         }
@@ -208,10 +196,6 @@ fn decode_hex_nibble(b: u8) -> Option<u8> {
     (v < 16).then_some(v)
 }
 
-/// Unified `\uXXXX` + optional surrogate-pair decoder starting at the 4 hex digits `b[pos..pos+4]`.
-///
-/// Returns `(decoded_char, consumed_bytes_after_u)`. Rejects malformed hex with `SyntaxError` and
-/// unpaired surrogates with `UnspellableValue`.
 fn decode_u_escape(b: &[u8], pos: usize, pair_surrogate: bool) -> Result<(char, usize), EditError> {
     let u1 = b
         .get(pos..pos + 4)
@@ -282,11 +266,7 @@ fn scan_trivia(
                 TriviaPiece::push_split(out, k, false, start, i - start)?;
             }
             b'\r' | b'\n' => {
-                let len = if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                };
+                let len = eol_len(b, i);
                 out.push(TriviaPiece::new(TriviaKind::Newline, false, i, len)?);
                 i += len;
             }
@@ -379,7 +359,6 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
                 }
                 i += (stop.trailing_zeros() >> 3) as usize;
                 if b[i] >= 0x80 {
-                    // `SourceBuf` already validated UTF-8; skip non-ASCII bytes safely.
                     i += 1;
                     continue;
                 }
@@ -404,14 +383,14 @@ fn scan_string(b: &[u8], start: usize, dialect: JsonDialect) -> Result<(usize, u
                             .ok_or(EditError::SyntaxError)?;
                         i += 5;
                     } else {
-                        let (_, adv) =
-                            decode_u_escape(b, i + 1, true).map_err(|_| EditError::SyntaxError)?;
-                        i += 1 + adv;
+                        i += 1 + decode_u_escape(b, i + 1, true)
+                            .map_err(|_| EditError::SyntaxError)?
+                            .1;
                     }
                 }
                 _ if dialect == JsonDialect::Json5 => match esc {
-                    b'\r' => i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 1 },
-                    b'\n' | b'\'' | b'v' => i += 1,
+                    b'\r' | b'\n' => i += eol_len(b, i),
+                    b'\'' | b'v' => i += 1,
                     b'0' if !b.get(i + 1).is_some_and(u8::is_ascii_digit) => i += 1,
                     b'x' if b.get(i + 1..i + 3).is_some_and(|s| {
                         decode_hex_nibble(s[0]).is_some() && decode_hex_nibble(s[1]).is_some()
@@ -538,33 +517,31 @@ pub(crate) fn is_valid_json5_ident(s: &str) -> bool {
 
 fn scan_ident(b: &[u8], start: usize) -> Result<usize, EditError> {
     let (mut i, mut first) = (start, true);
+    let ok = |ch: char, is_first: bool| {
+        if is_first {
+            is_ident_start_char(ch)
+        } else {
+            is_ident_cont_char(ch)
+        }
+    };
     while i < b.len() {
-        if b[i] == b'\\' {
+        let step = if b[i] == b'\\' {
             if b.get(i + 1) != Some(&b'u') {
                 return Err(EditError::SyntaxError);
             }
             let (ch, _) = decode_u_escape(b, i + 2, false).map_err(|_| EditError::SyntaxError)?;
-            let valid = if first {
-                is_ident_start_char(ch)
-            } else {
-                is_ident_cont_char(ch)
-            };
-            if !valid {
+            if !ok(ch, first) {
                 return Err(EditError::SyntaxError);
             }
-            i += 6;
-            first = false;
-            continue;
-        }
-        let ch = decode_char_at(b, i).ok_or(EditError::SyntaxError)?;
-        if !(if first {
-            is_ident_start_char(ch)
+            6
         } else {
-            is_ident_cont_char(ch)
-        }) {
-            break;
-        }
-        i += ch.len_utf8();
+            let ch = decode_char_at(b, i).ok_or(EditError::SyntaxError)?;
+            if !ok(ch, first) {
+                break;
+            }
+            ch.len_utf8()
+        };
+        i += step;
         first = false;
     }
     (i > start).then_some(i).ok_or(EditError::SyntaxError)
@@ -710,9 +687,20 @@ fn parse_json_cst_streaming(
                 }
                 _ => return Err(EditError::SyntaxError),
             },
-            ParseState::ObjStart | ParseState::ObjKey => {
-                if lexer.cur.kind == LexKind::RBrace {
-                    if state == ParseState::ObjKey && !dialect.allows_trailing_comma() {
+            ParseState::ObjStart
+            | ParseState::ObjKey
+            | ParseState::ArrStart
+            | ParseState::ArrItem => {
+                let is_obj = matches!(state, ParseState::ObjStart | ParseState::ObjKey);
+                let close = if is_obj {
+                    LexKind::RBrace
+                } else {
+                    LexKind::RBracket
+                };
+                if lexer.cur.kind == close {
+                    if matches!(state, ParseState::ObjKey | ParseState::ArrItem)
+                        && !dialect.allows_trailing_comma()
+                    {
                         return Err(EditError::SyntaxError);
                     }
                     lexer.push_cur(&mut b)?;
@@ -720,6 +708,9 @@ fn parse_json_cst_streaming(
                     lexer.advance(b.source_bytes())?;
                     stack.pop();
                     state = after_val(&stack);
+                } else if !is_obj {
+                    b.start_node(SyntaxKind::ITEM, node_flags::FLOW, 0)?;
+                    state = ParseState::Value;
                 } else if lexer.cur.kind == LexKind::String
                     || (dialect == JsonDialect::Json5
                         && matches!(
@@ -743,21 +734,6 @@ fn parse_json_cst_streaming(
                     state = ParseState::Value;
                 } else {
                     return Err(EditError::SyntaxError);
-                }
-            }
-            ParseState::ArrStart | ParseState::ArrItem => {
-                if lexer.cur.kind == LexKind::RBracket {
-                    if state == ParseState::ArrItem && !dialect.allows_trailing_comma() {
-                        return Err(EditError::SyntaxError);
-                    }
-                    lexer.push_cur(&mut b)?;
-                    b.finish_node()?;
-                    lexer.advance(b.source_bytes())?;
-                    stack.pop();
-                    state = after_val(&stack);
-                } else {
-                    b.start_node(SyntaxKind::ITEM, node_flags::FLOW, 0)?;
-                    state = ParseState::Value;
                 }
             }
             ParseState::ObjAfter | ParseState::ArrAfter => {
@@ -800,7 +776,6 @@ fn parse_json_cst_streaming(
     }
 }
 
-/// Decodes a JSON/JSON5 string or unquoted identifier key token into UTF-8 bytes.
 #[must_use]
 pub(crate) fn decode_json_string_or_ident(raw: &[u8], dialect: JsonDialect) -> Option<Vec<u8>> {
     decode_json_string_or_ident_checked(raw, dialect).ok()
@@ -858,14 +833,7 @@ fn decode_json5_string_inner(inner: &[u8]) -> Result<Vec<u8>, EditError> {
         i += 1;
         let esc = *inner.get(i).ok_or(EditError::SyntaxError)?;
         match esc {
-            b'\r' => {
-                i += if inner.get(i + 1) == Some(&b'\n') {
-                    2
-                } else {
-                    1
-                }
-            }
-            b'\n' => i += 1,
+            b'\r' | b'\n' => i += eol_len(inner, i),
             _ if is_json5_line_sep(inner, i) => i += 3,
             b'"' | b'\'' | b'\\' | b'/' => {
                 out.push(esc);
@@ -912,30 +880,7 @@ fn decode_json5_string_inner(inner: &[u8]) -> Result<Vec<u8>, EditError> {
     Ok(out)
 }
 
-fn hex_to_decimal(hex: &[u8], out: &mut Vec<u8>) -> Result<(), EditError> {
-    let mut digits: Vec<u8> = vec![0];
-    for &b in hex {
-        let nib = decode_hex_nibble(b).ok_or(EditError::SyntaxError)?;
-        let mut carry = u32::from(nib);
-        for d in &mut digits {
-            let v = u32::from(*d) * 16 + carry;
-            *d = (v % 10) as u8;
-            carry = v / 10;
-        }
-        while carry > 0 {
-            digits.push((carry % 10) as u8);
-            carry /= 10;
-        }
-    }
-    while digits.len() > 1 && digits.last() == Some(&0) {
-        digits.pop();
-    }
-    out.extend(digits.iter().rev().map(|&d| b'0' + d));
-    Ok(())
-}
-
-/// Normalizes a JSON5 number token into canonical strict-JSON bytes, returning `Err(UnspellableValue)`
-/// for `NaN`/`Infinity`. Returns `Ok(true)` if the spelling was modified.
+/// Normalizes a JSON5 number token into canonical strict-JSON bytes.
 pub(crate) fn normalize_json_number(raw: &[u8], out: &mut Vec<u8>) -> Result<bool, EditError> {
     let s = core::str::from_utf8(raw).map_err(|_| EditError::SyntaxError)?;
     let (neg, body) = s
@@ -948,7 +893,7 @@ pub(crate) fn normalize_json_number(raw: &[u8], out: &mut Vec<u8>) -> Result<boo
         if neg {
             out.push(b'-');
         }
-        hex_to_decimal(hex.as_bytes(), out)?;
+        radix_to_decimal(hex.as_bytes(), 16, out)?;
         return Ok(true);
     }
     let e_pos = body.find(['e', 'E']);
@@ -1012,31 +957,8 @@ struct TapeProjector<'a> {
 impl<'a> TapeProjector<'a> {
     #[inline]
     fn record_comments(&mut self, tid: TokenId, tape_idx: u32) {
-        if !self.tree.token(tid).is_some_and(|t| t.has_comment()) {
-            return;
-        }
-        self.record_comments_cold(tid, tape_idx);
-    }
-
-    #[cold]
-    fn record_comments_cold(&mut self, tid: TokenId, tape_idx: u32) {
-        for &p in self
-            .tree
-            .leading_trivia(tid)
-            .iter()
-            .chain(self.tree.trailing_trivia(tid))
-        {
-            if p.kind().is_comment() {
-                let span = if p.is_synth() {
-                    let Some(s) = self.facts.push_arena(self.tree.trivia_bytes(p)) else {
-                        continue;
-                    };
-                    s
-                } else {
-                    FactSpan::source(u64::from(p.offset()), p.len())
-                };
-                self.facts.push(tape_idx, FactKind::Comment(span));
-            }
+        if self.tree.token(tid).is_some_and(|t| t.has_comment()) {
+            record_token_comments_to_facts(self.tree, &mut self.facts, tid, tape_idx);
         }
     }
 
@@ -1126,23 +1048,22 @@ impl<'a> TapeProjector<'a> {
         } else {
             self.scratch.clear();
             let norm = normalize_json_number(raw, &mut self.scratch)?;
-            let has_frac_or_exp = self
+            let fl = if self
                 .scratch
                 .iter()
-                .any(|&b| matches!(b, b'.' | b'e' | b'E'));
-            let fl = if has_frac_or_exp {
+                .any(|&b| matches!(b, b'.' | b'e' | b'E'))
+            {
                 tape_flags::HAS_FRAC_OR_EXP
+            } else if self
+                .scratch
+                .strip_prefix(b"-")
+                .unwrap_or(&self.scratch)
+                .len()
+                <= 18
+            {
+                tape_flags::INT_FAST
             } else {
-                let digits = self
-                    .scratch
-                    .strip_prefix(b"-")
-                    .unwrap_or(&self.scratch)
-                    .len();
-                if digits <= 18 {
-                    tape_flags::INT_FAST
-                } else {
-                    0
-                }
+                0
             };
             if !tok.span.is_synth() && !norm {
                 self.sink.on_scalar(
@@ -1181,15 +1102,8 @@ pub fn project_json_tape(
         prov: Vec::with_capacity(tree.nodes().len()),
         scratch: Vec::new(),
     };
-    // Record EOF trailing comments against root node 0 BEFORE the main preorder walk so
-    // `TreeFacts.entries` stays ascending and `TreeFacts::finalize` avoids sorting.
-    if let Some(eof_tid) = tree
-        .children_of(tree.root())
-        .last()
-        .and_then(|c| c.as_token())
-        && tree
-            .token(eof_tid)
-            .is_some_and(|t| t.token_kind() == TokenKind::EOF)
+    if let Some(eof_tid) = tree.last_child_token(tree.root())
+        && tree.is_tok_kind(eof_tid, TokenKind::EOF)
     {
         p.record_comments(eof_tid, 0);
     }
@@ -1211,10 +1125,8 @@ pub fn project_json_tape(
                 a
             }
             Work::Member(mn) => {
-                let (kt, vn) = (
-                    member_key_token(tree, mn).ok_or(EditError::InvalidTarget)?,
-                    entry_value_node(tree, mn).ok_or(EditError::InvalidTarget)?,
-                );
+                let kt = member_key_token(tree, mn).ok_or(EditError::InvalidTarget)?;
+                let vn = entry_value_node(tree, mn).ok_or(EditError::InvalidTarget)?;
                 let ki = p.prov.len() as u32;
                 p.record_comments(kt, ki);
                 if let Some(col) = tree.children_of(mn).get(1).and_then(|c| c.as_token()) {
@@ -1222,15 +1134,15 @@ pub fn project_json_tape(
                 }
                 let a = p.emit_str(kt, NodeRole::Key, ki)?;
                 p.prov.push(TapeProvenance::Direct(ChildId::token(kt)?));
-                let comma = DelimitedFlow::item_comma_token(tree, mn);
-                stack.push(Work::Val(vn, NodeRole::Value, comma));
+                stack.push(Work::Val(
+                    vn,
+                    NodeRole::Value,
+                    DelimitedFlow::item_comma_token(tree, mn),
+                ));
                 a
             }
             Work::Val(nid, role, comma_tok) => {
-                let kind = tree
-                    .node(nid)
-                    .ok_or(EditError::InvalidTarget)?
-                    .syntax_kind();
+                let kind = tree.kind_of(nid).ok_or(EditError::InvalidTarget)?;
                 let ti = p.prov.len() as u32;
                 if let Some(ct) = comma_tok {
                     p.record_comments(ct, ti);
@@ -1259,15 +1171,17 @@ pub fn project_json_tape(
                         stack.push(Work::Close(nid, nk));
                         for &c in tree.children_of(nid).iter().rev() {
                             let Some(cn) = c.as_node() else { continue };
-                            let ck = tree.node(cn).map(|n| n.syntax_kind());
-                            if is_obj && ck == Some(SyntaxKind::MEMBER) {
+                            if is_obj && tree.is_kind(cn, SyntaxKind::MEMBER) {
                                 stack.push(Work::Member(cn));
                             } else if !is_obj
-                                && ck == Some(SyntaxKind::ITEM)
+                                && tree.is_kind(cn, SyntaxKind::ITEM)
                                 && let Some(vn) = entry_value_node(tree, cn)
                             {
-                                let comma = DelimitedFlow::item_comma_token(tree, cn);
-                                stack.push(Work::Val(vn, NodeRole::Value, comma));
+                                stack.push(Work::Val(
+                                    vn,
+                                    NodeRole::Value,
+                                    DelimitedFlow::item_comma_token(tree, cn),
+                                ));
                             }
                         }
                         a

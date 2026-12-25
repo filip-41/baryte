@@ -2,27 +2,78 @@
 
 use alloc::sync::Arc;
 use core::fmt;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::host::{CachePadded, SpillIo};
-use crate::model::columnar::{
-    BudgetAccount, BufferBacking, ColumnVector, LogicalType, VectorBatch,
-};
+use crate::host::{CachePadded, CancelToken, SpillIo};
+use crate::model::columnar::{BudgetAccount, ColumnVector, LogicalType, VectorBatch};
 
 use super::EngineError;
 
 /// Default coarse reservation chunk size (`64 KiB`) keeping hot loops off atomic instructions.
 pub const BUDGET_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Lock-free memory budget pool shared across operators in a single query execution.
-///
-/// Implements [`BudgetAccount`] so owned [`crate::model::columnar::TrackedBuf`] allocations release
-/// their exact byte reservations automatically on drop.
-pub struct BudgetPool {
+/// Default per-consumer spill floor (`256 KiB`) preventing micro-spills by small operators.
+pub const DEFAULT_SPILL_FLOOR_BYTES: usize = 256 * 1024;
+
+/// Cooperative per-stage cancellation flag triggered on first worker error or global limit
+/// saturation so sibling workers stop reading new morsels promptly.
+#[derive(Debug, Clone, Default)]
+pub struct StageCancel {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StageCancel {
+    /// Creates an active (uncancelled) [`StageCancel`] token.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Signals all workers in the active stage to stop reading new morsels promptly.
+    #[inline]
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+    /// Returns `true` if [`Self::cancel`] has been called.
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+impl CancelToken for StageCancel {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        Self::is_cancelled(self)
+    }
+}
+
+pub(crate) struct CombinedCancel<'a> {
+    pub(crate) outer: &'a dyn CancelToken,
+    pub(crate) stage: &'a StageCancel,
+}
+
+impl CancelToken for CombinedCancel<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.stage.is_cancelled() || self.outer.is_cancelled()
+    }
+}
+
+struct BudgetPoolInner {
     used: CachePadded<AtomicUsize>,
+    pinned: CachePadded<AtomicUsize>,
+    spillable: CachePadded<AtomicUsize>,
     peak: CachePadded<AtomicUsize>,
     limit: usize,
     spill: Option<Arc<dyn SpillIo>>,
+}
+
+/// Lock-free memory budget pool shared across operators in a single query execution.
+#[derive(Clone)]
+pub struct BudgetPool {
+    inner: Arc<BudgetPoolInner>,
 }
 
 const _: () = {
@@ -34,9 +85,11 @@ impl fmt::Debug for BudgetPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BudgetPool")
             .field("used", &self.used())
+            .field("pinned", &self.pinned_bytes())
+            .field("spillable", &self.spillable_bytes())
             .field("peak", &self.peak())
-            .field("limit", &self.limit)
-            .field("has_spill", &self.spill.is_some())
+            .field("limit", &self.limit())
+            .field("has_spill", &self.inner.spill.is_some())
             .finish()
     }
 }
@@ -47,50 +100,82 @@ impl BudgetPool {
     #[must_use]
     pub fn new(limit: usize, spill: Option<Arc<dyn SpillIo>>) -> Self {
         Self {
-            used: CachePadded::new(AtomicUsize::new(0)),
-            peak: CachePadded::new(AtomicUsize::new(0)),
-            limit,
-            spill,
+            inner: Arc::new(BudgetPoolInner {
+                used: CachePadded::new(AtomicUsize::new(0)),
+                pinned: CachePadded::new(AtomicUsize::new(0)),
+                spillable: CachePadded::new(AtomicUsize::new(0)),
+                peak: CachePadded::new(AtomicUsize::new(0)),
+                limit,
+                spill,
+            }),
         }
     }
 
-    /// Returns the currently reserved byte count.
+    /// Returns the currently reserved byte count (`pinned_bytes + spillable_bytes`).
     #[inline]
     #[must_use]
     pub fn used(&self) -> usize {
-        self.used.0.load(Ordering::Acquire)
+        self.inner.used.0.load(Ordering::Acquire)
+    }
+
+    /// Returns currently reserved non-spillable (pinned) bytes.
+    #[inline]
+    #[must_use]
+    pub fn pinned_bytes(&self) -> usize {
+        self.inner.pinned.0.load(Ordering::Acquire)
+    }
+
+    /// Returns currently reserved spillable bytes.
+    #[inline]
+    #[must_use]
+    pub fn spillable_bytes(&self) -> usize {
+        self.inner.spillable.0.load(Ordering::Acquire)
+    }
+
+    /// Returns available headroom for spillable operators (`limit - pinned_bytes`).
+    #[inline]
+    #[must_use]
+    pub fn spillable_headroom(&self) -> usize {
+        self.inner.limit.saturating_sub(self.pinned_bytes())
     }
 
     /// Returns the high-water mark of reserved bytes observed by this pool.
     #[inline]
     #[must_use]
     pub fn peak(&self) -> usize {
-        self.peak.0.load(Ordering::Acquire)
+        self.inner.peak.0.load(Ordering::Acquire)
     }
 
     /// Returns the configured hard memory ceiling in bytes.
     #[inline]
     #[must_use]
-    pub const fn limit(&self) -> usize {
-        self.limit
+    pub fn limit(&self) -> usize {
+        self.inner.limit
     }
 
     /// Returns a reference to the optional attached [`SpillIo`] backend.
     #[inline]
     #[must_use]
     pub fn spill_io(&self) -> Option<&Arc<dyn SpillIo>> {
-        self.spill.as_ref()
+        self.inner.spill.as_ref()
     }
 
-    /// Returns `true` when reserved memory has reached at least 75% of [`Self::limit`].
+    /// Returns `true` when total reserved memory has reached at least 75% of [`Self::limit`].
     #[inline]
     #[must_use]
     pub fn is_under_pressure(&self) -> bool {
-        if self.limit == 0 {
-            return true;
-        }
-        let three_quarters = (self.limit / 4) * 3 + ((self.limit % 4) * 3) / 4;
-        self.used() >= three_quarters
+        let limit = self.limit();
+        limit == 0 || self.used() >= (limit / 4) * 3 + ((limit % 4) * 3) / 4
+    }
+
+    /// Returns `true` when spillable reservations have reached at least 75% of available
+    /// [`Self::spillable_headroom`], preventing large pinned tables from starving spillable
+    /// operators into micro-spill thrashing.
+    #[inline]
+    #[must_use]
+    pub fn is_spillable_under_pressure(&self) -> bool {
+        let avail = self.spillable_headroom();
+        avail == 0 || self.spillable_bytes() >= (avail / 4) * 3 + ((avail % 4) * 3) / 4
     }
 
     /// Returns a recommended worker count clamped under memory pressure.
@@ -100,28 +185,23 @@ impl BudgetPool {
         self.recommended_workers_with_floor(requested, 0)
     }
 
-    /// Returns a recommended worker count clamped by both a per-worker memory floor (`op_floor`
-    /// bytes) and current memory pressure.
-    ///
-    /// When `op_floor > 0`, workers are capped to `requested.min((self.limit / (2 * op_floor)).max(1))`
-    /// so small memory budgets avoid multiplying stateful per-worker buffers across too many
-    /// threads. Under pressure (`>= 75%` used) the count is halved; at `>= 90%` it clamps to `1`.
+    /// Returns a recommended worker count clamped by per-worker memory `op_floor` and pressure.
     #[inline]
     #[must_use]
     pub fn recommended_workers_with_floor(&self, requested: usize, op_floor: usize) -> usize {
-        let mut w = requested.max(1);
-        if self.limit == 0 {
+        let limit = self.limit();
+        if limit == 0 {
             return 1;
         }
+        let mut w = requested.max(1);
         if op_floor > 0 {
-            let denom = op_floor.saturating_mul(2);
-            let max_by_budget = (self.limit / denom).max(1);
-            w = w.min(max_by_budget);
+            let avail = self.spillable_headroom();
+            w = w.min((avail / op_floor.saturating_mul(2)).max(1));
         }
         if !self.is_under_pressure() {
             return w;
         }
-        let ninety_pct = (self.limit / 10) * 9 + ((self.limit % 10) * 9) / 10;
+        let ninety_pct = (limit / 10) * 9 + ((limit % 10) * 9) / 10;
         if self.used() >= ninety_pct {
             1
         } else {
@@ -129,321 +209,391 @@ impl BudgetPool {
         }
     }
 
-    /// Atomically reserves `bytes`, returning [`EngineError::OutOfMemory`] if `used + bytes > limit`.
-    pub(crate) fn reserve_raw(&self, bytes: usize) -> Result<(), EngineError> {
+    /// Atomically reserves `bytes` under `pinned` or `spillable` accounting, returning
+    /// [`EngineError::OutOfMemory`] if `used + bytes > limit`.
+    pub(crate) fn reserve_raw(&self, bytes: usize, spillable: bool) -> Result<(), EngineError> {
         if bytes == 0 {
             return Ok(());
         }
-        let mut cur = self.used.0.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = cur.checked_add(bytes) else {
-                return Err(EngineError::OutOfMemory);
-            };
-            if next > self.limit {
-                return Err(EngineError::OutOfMemory);
-            }
-            match self
-                .used
-                .0
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => {
-                    self.peak.0.fetch_max(next, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Err(actual) => cur = actual,
-            }
-        }
+        let limit = self.inner.limit;
+        let prev = self
+            .inner
+            .used
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                cur.checked_add(bytes).filter(|&n| n <= limit)
+            })
+            .map_err(|_| EngineError::OutOfMemory)?;
+        let bucket = if spillable {
+            &self.inner.spillable.0
+        } else {
+            &self.inner.pinned.0
+        };
+        bucket.fetch_add(bytes, Ordering::AcqRel);
+        self.inner.peak.0.fetch_max(prev + bytes, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Releases `bytes` back to the pool (saturating cleanly at zero).
-    pub(crate) fn release_raw(&self, bytes: usize) {
+    pub(crate) fn release_raw(&self, bytes: usize, spillable: bool) {
         if bytes == 0 {
             return;
         }
-        let mut cur = self.used.0.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(bytes);
-            match self
-                .used
-                .0
-                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed)
-            {
-                Ok(_) => return,
-                Err(actual) => cur = actual,
-            }
-        }
+        let bucket = if spillable {
+            &self.inner.spillable.0
+        } else {
+            &self.inner.pinned.0
+        };
+        let _ = bucket.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+            debug_assert!(
+                cur >= bytes,
+                "BudgetPool bucket underflow: releasing {bytes} bytes with only {cur} reserved"
+            );
+            Some(cur.saturating_sub(bytes))
+        });
+        let _ = self
+            .inner
+            .used
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                debug_assert!(
+                    cur >= bytes,
+                    "BudgetPool underflow: releasing {bytes} bytes with only {cur} reserved"
+                );
+                Some(cur.saturating_sub(bytes))
+            });
     }
 
-    /// Atomically reserves `bytes` and returns an RAII [`BudgetGuard`] that releases them on drop.
-    #[inline]
-    pub fn try_reserve(&self, bytes: usize) -> Result<BudgetGuard<'_>, EngineError> {
-        self.reserve_raw(bytes)?;
-        Ok(BudgetGuard {
-            pool: self,
-            reserved: bytes,
-        })
-    }
-
-    /// Creates a coarse-chunked local accumulator backed by this pool.
+    /// Returns the default per-consumer spill floor clamped to this pool's capacity.
     #[inline]
     #[must_use]
-    pub fn chunker(&self) -> BudgetChunker<'_> {
-        let step = if self.limit < BUDGET_CHUNK_BYTES * 8 {
-            (self.limit / 8).clamp(1024, BUDGET_CHUNK_BYTES)
-        } else {
-            BUDGET_CHUNK_BYTES
-        };
-        BudgetChunker {
-            pool: self,
-            reserved: 0,
-            used_local: 0,
-            chunk_size: step,
-        }
+    pub fn default_spill_floor(&self) -> usize {
+        DEFAULT_SPILL_FLOOR_BYTES.min((self.limit() / 4).max(1))
+    }
+
+    /// Registers a spillable per-operator RAII [`MemoryReservation`] with spill `floor`.
+    #[inline]
+    #[must_use]
+    pub fn register_reservation(&self, floor: usize) -> MemoryReservation {
+        MemoryReservation::new_with_kind(self.clone(), floor, true)
+    }
+
+    /// Registers a spillable RAII [`MemoryReservation`] using [`Self::default_spill_floor`].
+    #[inline]
+    #[must_use]
+    pub fn register_default_reservation(&self) -> MemoryReservation {
+        MemoryReservation::new_with_kind(self.clone(), self.default_spill_floor(), true)
+    }
+
+    /// Registers a non-spillable (pinned) RAII [`MemoryReservation`] (e.g., for build tables or
+    /// non-spillable in-memory state) so it does not skew spillable operator pressure.
+    #[inline]
+    #[must_use]
+    pub fn register_pinned_reservation(&self) -> MemoryReservation {
+        MemoryReservation::new_with_kind(self.clone(), usize::MAX, false)
+    }
+
+    /// Reserves `bytes` in a fresh spillable RAII [`MemoryReservation`] released on drop.
+    #[inline]
+    pub fn reserve(&self, bytes: usize) -> Result<MemoryReservation, EngineError> {
+        let res = self.register_default_reservation();
+        res.try_reserve(bytes)?;
+        Ok(res)
+    }
+
+    /// Reserves `bytes` in a fresh pinned (non-spillable) RAII [`MemoryReservation`].
+    #[inline]
+    pub fn reserve_pinned(&self, bytes: usize) -> Result<MemoryReservation, EngineError> {
+        let res = self.register_pinned_reservation();
+        res.try_reserve(bytes)?;
+        Ok(res)
     }
 }
 
 impl BudgetAccount for BudgetPool {
     #[inline]
     fn try_reserve(&self, bytes: usize) -> bool {
-        self.reserve_raw(bytes).is_ok()
+        self.reserve_raw(bytes, false).is_ok()
     }
 
     #[inline]
     fn release(&self, bytes: usize) {
-        self.release_raw(bytes);
+        self.release_raw(bytes, false);
     }
 }
 
-/// RAII reservation guard releasing its exact reserved bytes back to [`BudgetPool`] on drop.
-#[derive(Debug)]
-pub struct BudgetGuard<'a> {
-    pool: &'a BudgetPool,
-    reserved: usize,
-}
-
-impl<'a> BudgetGuard<'a> {
-    /// Returns the byte count currently held by this guard.
-    #[inline]
-    #[must_use]
-    pub const fn reserved(&self) -> usize {
-        self.reserved
-    }
-
-    /// Reserves an additional `extra` bytes under this guard.
-    #[inline]
-    pub fn grow(&mut self, extra: usize) -> Result<(), EngineError> {
-        self.pool.reserve_raw(extra)?;
-        self.reserved = self.reserved.saturating_add(extra);
-        Ok(())
-    }
-
-    /// Releases `delta` bytes early from this guard (clamped to `self.reserved`).
-    #[inline]
-    pub fn shrink(&mut self, delta: usize) {
-        let to_release = delta.min(self.reserved);
-        self.reserved -= to_release;
-        self.pool.release_raw(to_release);
-    }
-
-    /// Consumes this guard without releasing its reservation, returning the reserved byte count
-    /// for transfer into a [`crate::model::columnar::TrackedBuf`].
-    #[inline]
-    #[must_use]
-    pub fn into_raw(mut self) -> usize {
-        let r = self.reserved;
-        self.reserved = 0;
-        r
-    }
-}
-
-impl Drop for BudgetGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.pool.release_raw(self.reserved);
-            self.reserved = 0;
-        }
-    }
-}
-
-/// Worker-local coarse-chunked budget tracker amortizing atomic operations into `>= 64 KiB` chunks
-/// (or smaller chunks when the pool limit itself is tiny).
-#[derive(Debug)]
-pub struct BudgetChunker<'a> {
-    pool: &'a BudgetPool,
-    reserved: usize,
-    used_local: usize,
+/// RAII per-operator memory reservation registered against a shared [`BudgetPool`].
+pub struct MemoryReservation {
+    pool: BudgetPool,
+    used: AtomicUsize,
+    // Coarse-chunk headroom held in `pool` beyond `used` (`pool_reserved == used + slack`).
+    slack: AtomicUsize,
+    floor: usize,
     chunk_size: usize,
+    spillable: bool,
 }
 
-impl<'a> BudgetChunker<'a> {
-    /// Accounts for `bytes` of local growth, reserving a coarse chunk from [`BudgetPool`] only
-    /// when local demand exceeds the already-reserved headroom.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MemoryReservation>();
+};
+
+impl fmt::Debug for MemoryReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemoryReservation")
+            .field("used", &self.used())
+            .field("reserved", &self.reserved())
+            .field("floor", &self.floor)
+            .field("spillable", &self.spillable)
+            .finish()
+    }
+}
+
+impl MemoryReservation {
+    /// Creates a new spillable RAII reservation registered against `pool` with spill `floor`.
     #[inline]
-    pub fn track_add(&mut self, bytes: usize) -> Result<(), EngineError> {
-        let target = self
-            .used_local
-            .checked_add(bytes)
-            .ok_or(EngineError::OutOfMemory)?;
-        if target > self.reserved {
-            let deficit = target - self.reserved;
-            let request = deficit.next_multiple_of(self.chunk_size);
-            if self.pool.reserve_raw(request).is_err() {
-                // Retry with exact deficit in case rounding past `limit` caused the rejection.
-                self.pool.reserve_raw(deficit)?;
-                self.reserved = self.reserved.saturating_add(deficit);
-            } else {
-                self.reserved = self.reserved.saturating_add(request);
-            }
-        }
-        self.used_local = target;
-        Ok(())
+    #[must_use]
+    pub fn new(pool: BudgetPool, floor: usize) -> Self {
+        Self::new_with_kind(pool, floor, true)
     }
 
-    /// Updates local usage to `new_used`, reserving additional chunks on growth or releasing whole
-    /// chunks when local usage shrinks substantially.
     #[inline]
-    pub fn set_usage(&mut self, new_used: usize) -> Result<(), EngineError> {
-        if new_used > self.used_local {
-            self.track_add(new_used - self.used_local)
+    #[must_use]
+    fn new_with_kind(pool: BudgetPool, floor: usize, spillable: bool) -> Self {
+        let limit = pool.limit();
+        let chunk_size = if limit < BUDGET_CHUNK_BYTES * 8 {
+            (limit / 8).clamp(1024, BUDGET_CHUNK_BYTES)
         } else {
-            self.used_local = new_used;
-            if self.reserved >= self.used_local.saturating_add(self.chunk_size * 2) {
-                let keep = self.used_local.next_multiple_of(self.chunk_size);
-                let release = self.reserved.saturating_sub(keep);
-                if release > 0 {
-                    self.reserved -= release;
-                    self.pool.release_raw(release);
-                }
-            }
-            Ok(())
+            BUDGET_CHUNK_BYTES
+        };
+        Self {
+            pool,
+            used: AtomicUsize::new(0),
+            slack: AtomicUsize::new(0),
+            floor,
+            chunk_size,
+            spillable,
         }
     }
 
-    /// Releases all bytes held by this chunker back to [`BudgetPool`].
+    /// Returns `true` if this reservation is accounted in the spillable pool bucket.
     #[inline]
-    pub fn release_all(&mut self) {
-        if self.reserved > 0 {
-            self.pool.release_raw(self.reserved);
-            self.reserved = 0;
-        }
-        self.used_local = 0;
+    #[must_use]
+    pub const fn is_spillable(&self) -> bool {
+        self.spillable
     }
 
     /// Returns the underlying [`BudgetPool`].
     #[inline]
     #[must_use]
-    pub const fn pool(&self) -> &'a BudgetPool {
+    pub const fn pool(&self) -> &BudgetPool {
+        &self.pool
+    }
+
+    /// Returns this consumer's currently tracked byte usage.
+    #[inline]
+    #[must_use]
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Acquire)
+    }
+
+    /// Returns total bytes currently reserved in the underlying [`BudgetPool`] by this consumer.
+    #[inline]
+    #[must_use]
+    pub fn reserved(&self) -> usize {
+        self.used
+            .load(Ordering::Acquire)
+            .saturating_add(self.slack.load(Ordering::Acquire))
+    }
+
+    /// Returns this consumer's configured minimum spill floor in bytes.
+    #[inline]
+    #[must_use]
+    pub const fn floor(&self) -> usize {
+        self.floor
+    }
+
+    /// Returns `true` when this reservation is spillable, spillable headroom is under pressure
+    /// (`>= 75%` of `limit - pinned_bytes`), and `self.used() >= self.floor`.
+    #[inline]
+    #[must_use]
+    pub fn should_spill(&self) -> bool {
+        self.spillable && self.pool.is_spillable_under_pressure() && self.used() >= self.floor
+    }
+
+    /// Atomically reserves an exact `bytes` increment from the shared [`BudgetPool`].
+    #[inline]
+    pub fn try_reserve(&self, bytes: usize) -> Result<(), EngineError> {
+        if bytes > 0 {
+            self.pool.reserve_raw(bytes, self.spillable)?;
+            self.used.fetch_add(bytes, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// Releases `bytes` (clamped to `self.used()`) back to the shared [`BudgetPool`].
+    #[inline]
+    pub fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let Ok(prev) = self
+            .used
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                (cur > 0).then(|| cur.saturating_sub(bytes))
+            })
+        else {
+            return;
+        };
+        let actual = bytes.min(prev);
+        let slack = if prev <= bytes {
+            self.slack.swap(0, Ordering::AcqRel)
+        } else {
+            0
+        };
         self.pool
+            .release_raw(actual.saturating_add(slack), self.spillable);
     }
 
-    /// Returns the local tracked byte count.
+    /// Coarse-chunked incremental usage update amortizing pool atomics on hot operator paths.
     #[inline]
-    #[must_use]
-    pub const fn local_used(&self) -> usize {
-        self.used_local
+    pub fn track_add(&mut self, bytes: usize) -> Result<(), EngineError> {
+        let target = self
+            .used
+            .get_mut()
+            .checked_add(bytes)
+            .ok_or(EngineError::OutOfMemory)?;
+        let cur_slack = *self.slack.get_mut();
+        if bytes <= cur_slack {
+            *self.slack.get_mut() = cur_slack - bytes;
+            *self.used.get_mut() = target;
+            return Ok(());
+        }
+        let deficit = bytes - cur_slack;
+        let request = deficit
+            .checked_next_multiple_of(self.chunk_size)
+            .ok_or(EngineError::OutOfMemory)?;
+        let added = if self.pool.reserve_raw(request, self.spillable).is_ok() {
+            request
+        } else {
+            self.pool.reserve_raw(deficit, self.spillable)?;
+            deficit
+        };
+        *self.slack.get_mut() = added - deficit;
+        *self.used.get_mut() = target;
+        Ok(())
     }
 
-    /// Consumes this chunker without releasing its reservation, returning the reserved byte count
-    /// for transfer into an [`OwnedBudgetGuard`].
+    /// Updates tracked local usage to `new_used`, reserving or releasing coarse chunks as needed.
+    #[inline]
+    pub fn set_usage(&mut self, new_used: usize) -> Result<(), EngineError> {
+        let cur_used = *self.used.get_mut();
+        if new_used > cur_used {
+            return self.track_add(new_used - cur_used);
+        }
+        *self.used.get_mut() = new_used;
+        let cur_slack = self.slack.get_mut().saturating_add(cur_used - new_used);
+        if new_used == 0 {
+            *self.slack.get_mut() = 0;
+            self.pool.release_raw(cur_slack, self.spillable);
+        } else if cur_slack >= self.chunk_size * 2 {
+            let keep_slack = new_used
+                .checked_next_multiple_of(self.chunk_size)
+                .ok_or(EngineError::OutOfMemory)?
+                .saturating_sub(new_used);
+            let release = cur_slack.saturating_sub(keep_slack);
+            *self.slack.get_mut() = cur_slack - release;
+            self.pool.release_raw(release, self.spillable);
+        } else {
+            *self.slack.get_mut() = cur_slack;
+        }
+        Ok(())
+    }
+
+    /// Releases any unused coarse-chunk headroom above `self.used()`.
+    #[inline]
+    pub fn shrink_to_fit(&mut self) {
+        let cur_slack = core::mem::take(self.slack.get_mut());
+        self.pool.release_raw(cur_slack, self.spillable);
+    }
+
+    /// Consumes a pinned reservation without releasing its reserved bytes back to [`BudgetPool`],
+    /// transferring ownership to a [`crate::model::columnar::TrackedBuf`].
     #[inline]
     #[must_use]
-    pub(crate) fn into_raw(mut self) -> usize {
-        let r = self.reserved;
-        self.reserved = 0;
-        self.used_local = 0;
-        r
+    pub fn into_raw(mut self) -> usize {
+        let bytes = core::mem::take(self.used.get_mut())
+            .saturating_add(core::mem::take(self.slack.get_mut()));
+        if self.spillable && bytes > 0 {
+            // Reclassify spillable bytes into pinned since TrackedBuf releases from pinned.
+            self.pool
+                .inner
+                .spillable
+                .0
+                .fetch_sub(bytes, Ordering::AcqRel);
+            self.pool.inner.pinned.0.fetch_add(bytes, Ordering::AcqRel);
+        }
+        bytes
+    }
+
+    /// Releases all bytes held by this reservation back to [`BudgetPool`].
+    #[inline]
+    pub fn release_all(&mut self) {
+        let res = core::mem::take(self.used.get_mut())
+            .saturating_add(core::mem::take(self.slack.get_mut()));
+        self.pool.release_raw(res, self.spillable);
     }
 }
 
-impl Drop for BudgetChunker<'_> {
+impl Drop for MemoryReservation {
     #[inline]
     fn drop(&mut self) {
         self.release_all();
     }
 }
 
-/// Owned RAII budget reservation holding an `Arc<BudgetPool>` so worker-accumulated reservations
-/// remain accounted for across scan-to-finalize handoff until the underlying state is dropped.
-#[derive(Debug)]
-pub(crate) struct OwnedBudgetGuard {
-    pool: Arc<BudgetPool>,
-    reserved: usize,
-}
-
-impl OwnedBudgetGuard {
-    #[inline]
-    pub(crate) const fn from_raw(pool: Arc<BudgetPool>, reserved: usize) -> Self {
-        Self { pool, reserved }
-    }
-}
-
-impl Drop for OwnedBudgetGuard {
-    #[inline]
-    fn drop(&mut self) {
-        if self.reserved > 0 {
-            self.pool.release_raw(self.reserved);
-            self.reserved = 0;
-        }
-    }
-}
-
-/// Returns the per-row fixed storage width in bytes for `ty`.
 #[inline]
 pub(crate) fn logical_type_row_width(ty: &LogicalType) -> usize {
     match ty {
         LogicalType::Null => 0,
         LogicalType::Bool => 1,
         LogicalType::Int32 | LogicalType::Date32 => 4,
-        LogicalType::Int64 | LogicalType::Timestamp64 { .. } | LogicalType::Float64 => 8,
-        LogicalType::Decimal { precision, .. } => {
-            if *precision <= 9 {
-                4
-            } else if *precision <= 18 {
-                8
-            } else {
-                16
-            }
-        }
-        LogicalType::Utf8
+        LogicalType::Int64
+        | LogicalType::UInt64
+        | LogicalType::Timestamp64 { .. }
+        | LogicalType::Float64 => 8,
+        LogicalType::Decimal { precision, .. } if *precision <= 9 => 4,
+        LogicalType::Decimal { precision, .. } if *precision <= 18 => 8,
+        LogicalType::Decimal { .. }
+        | LogicalType::Utf8
         | LogicalType::Binary
         | LogicalType::Dict { .. }
-        | LogicalType::Variant => 16,
+        | LogicalType::Variant
+        | LogicalType::List(_) => 16,
+        LogicalType::Struct(fields) => fields
+            .iter()
+            .map(|(_, t)| logical_type_row_width(t))
+            .fold(0usize, usize::saturating_add)
+            .max(8),
     }
 }
 
-/// Estimates untracked heap bytes held by `col` (data array + planar state).
-pub(crate) fn estimate_col_bytes(col: &ColumnVector) -> usize {
-    col.estimated_bytes()
-}
-
-/// Estimates heap bytes held by `batch` that are NOT already accounted for by a tracked
-/// [`crate::model::columnar::TrackedBuf`].
 pub(crate) fn estimate_batch_untracked_bytes(batch: &VectorBatch<'_>) -> usize {
-    let col_bytes: usize = batch
+    let col_bytes = batch
         .columns
         .iter()
-        .map(estimate_col_bytes)
+        .map(ColumnVector::estimated_bytes)
         .fold(0usize, usize::saturating_add);
     let sel_bytes = batch.sel.as_ref().map_or(0, |s| s.len().saturating_mul(4));
-    let untracked_buf_bytes: usize = batch
-        .buffers
-        .iter()
-        .map(|b| match b {
-            BufferBacking::Borrowed(s) => s.len(),
-            BufferBacking::Owned { buf, len, .. } => {
-                if buf.budget_account().is_some() {
-                    0
-                } else {
-                    *len
-                }
-            }
-        })
-        .fold(0usize, usize::saturating_add);
+    let out_bytes = batch.outlier_rows.as_ref().map_or(0, |o| {
+        o.entries
+            .len()
+            .saturating_mul(20)
+            .saturating_add(o.buffers.untracked_bytes())
+    });
     col_bytes
         .saturating_add(sel_bytes)
-        .saturating_add(untracked_buf_bytes)
+        .saturating_add(out_bytes)
 }
 
 #[cfg(test)]
@@ -461,34 +611,36 @@ mod tests {
         assert_eq!(pool.recommended_workers(8), 8);
 
         {
-            let mut g1 = pool.try_reserve(400).unwrap();
+            let r1 = pool.register_reservation(1);
+            r1.try_reserve(400).unwrap();
             assert_eq!(pool.used(), 400);
             assert_eq!(pool.peak(), 400);
             assert!(!pool.is_under_pressure());
 
-            g1.grow(350).unwrap(); // 750 == 75%
+            r1.try_reserve(350).unwrap(); // 750 == 75%
             assert_eq!(pool.used(), 750);
             assert_eq!(pool.peak(), 750);
             assert!(pool.is_under_pressure());
             assert_eq!(pool.recommended_workers(8), 4);
 
-            let g2 = pool.try_reserve(160).unwrap(); // 910 >= 90%
+            let r2 = pool.register_reservation(1);
+            r2.try_reserve(160).unwrap(); // 910 >= 90%
             assert_eq!(pool.recommended_workers(8), 1);
-            assert_eq!(pool.try_reserve(100).unwrap_err(), EngineError::OutOfMemory);
+            assert_eq!(r2.try_reserve(100).unwrap_err(), EngineError::OutOfMemory);
 
-            g1.shrink(100);
+            r1.release(100);
             assert_eq!(pool.used(), 810);
             assert_eq!(pool.peak(), 910);
-            drop(g2);
+            drop(r2);
             assert_eq!(pool.used(), 650);
             assert!(!pool.is_under_pressure());
         }
         assert_eq!(pool.used(), 0);
         assert_eq!(pool.peak(), 910);
 
-        // Transfer reservation into TrackedBuf and verify release on drop.
-        let g = pool.try_reserve(256).unwrap();
-        let raw = g.into_raw();
+        let r = pool.register_reservation(1);
+        r.try_reserve(256).unwrap();
+        let raw = r.into_raw();
         let buf = TrackedBuf::with_budget(alloc::vec![0u8; 64], raw, Arc::clone(&pool) as _);
         assert_eq!(pool.used(), 256);
         drop(buf);
@@ -496,17 +648,17 @@ mod tests {
     }
 
     #[test]
-    fn budget_chunker_coalesces_and_releases() {
+    fn memory_reservation_coarse_chunks_coalesce_and_release() {
         let pool = BudgetPool::new(1 << 20, None);
         {
-            let mut ch = pool.chunker();
-            ch.track_add(100).unwrap();
+            let mut res = pool.register_default_reservation();
+            res.track_add(100).unwrap();
             assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
-            ch.track_add(1000).unwrap();
+            res.track_add(1000).unwrap();
             assert_eq!(pool.used(), BUDGET_CHUNK_BYTES);
-            ch.track_add(BUDGET_CHUNK_BYTES).unwrap();
+            res.track_add(BUDGET_CHUNK_BYTES).unwrap();
             assert_eq!(pool.used(), BUDGET_CHUNK_BYTES * 2);
-            ch.set_usage(0).unwrap();
+            res.set_usage(0).unwrap();
             assert_eq!(pool.used(), 0);
         }
         assert_eq!(pool.used(), 0);
@@ -515,21 +667,94 @@ mod tests {
     #[test]
     fn recommended_workers_with_floor_clamps_small_budgets_and_pressure() {
         let floor = 256 * 1024;
-        // 1 MiB budget with 256 KiB floor -> 1 MiB / (2 * 256 KiB) = 2 workers max.
         let small = BudgetPool::new(1024 * 1024, None);
         assert_eq!(small.recommended_workers_with_floor(16, floor), 2);
         assert_eq!(small.recommended_workers_with_floor(16, 0), 16);
 
-        // Under >= 75% pressure, 2 workers halves to 1.
-        let _g = small.try_reserve(800 * 1024).unwrap();
+        let r = small.register_reservation(1);
+        r.try_reserve(800 * 1024).unwrap();
         assert_eq!(small.recommended_workers_with_floor(16, floor), 1);
-        drop(_g);
+        drop(r);
 
-        // Budget smaller than 2 * op_floor always clamps to 1 (never 0).
         let tiny = BudgetPool::new(64 * 1024, None);
         assert_eq!(tiny.recommended_workers_with_floor(8, floor), 1);
-
-        // Huge floor never overflows `2 * op_floor`.
         assert_eq!(small.recommended_workers_with_floor(8, usize::MAX), 1);
+    }
+
+    #[test]
+    fn multi_consumer_memory_reservation_prevents_micro_spills() {
+        let pool = Arc::new(BudgetPool::new(2 * 1024 * 1024, None));
+        let consumer_a = pool.register_reservation(DEFAULT_SPILL_FLOOR_BYTES);
+        let mut consumer_b = pool.register_reservation(DEFAULT_SPILL_FLOOR_BYTES);
+
+        let a_bytes = (2 * 1024 * 1024 * 76) / 100;
+        consumer_a.try_reserve(a_bytes).unwrap();
+        assert!(pool.is_under_pressure());
+        assert!(consumer_a.should_spill());
+
+        consumer_b.try_reserve(32 * 1024).unwrap();
+        assert!(!consumer_b.should_spill());
+
+        consumer_b.set_usage(300 * 1024).unwrap();
+        assert!(consumer_b.should_spill());
+
+        drop(consumer_a);
+        assert!(!pool.is_under_pressure());
+        assert!(!consumer_b.should_spill());
+
+        let rem = consumer_b.used();
+        consumer_b.shrink_to_fit();
+        assert_eq!(consumer_b.reserved(), rem);
+        assert_eq!(pool.used(), rem);
+        drop(consumer_b);
+        assert_eq!(pool.used(), 0);
+    }
+
+    #[test]
+    fn pinned_vs_spillable_headroom_and_stage_cancel() {
+        let limit = 4 * 1024 * 1024;
+        let pool = Arc::new(BudgetPool::new(limit, None));
+        let pinned = pool.reserve_pinned(3 * 1024 * 1024).unwrap();
+        assert!(!pinned.is_spillable());
+        assert_eq!(pool.pinned_bytes(), 3 * 1024 * 1024);
+        assert_eq!(pool.spillable_bytes(), 0);
+        assert_eq!(pool.spillable_headroom(), 1024 * 1024);
+        assert!(pool.is_under_pressure());
+        assert!(!pool.is_spillable_under_pressure());
+
+        let spillable = pool.register_reservation(DEFAULT_SPILL_FLOOR_BYTES);
+        assert!(spillable.is_spillable());
+        spillable.try_reserve(512 * 1024).unwrap();
+        assert!(!pool.is_spillable_under_pressure());
+        assert!(!spillable.should_spill());
+
+        spillable.try_reserve(256 * 1024).unwrap(); // 768 KiB == 75% of 1 MiB headroom
+        assert!(pool.is_spillable_under_pressure());
+        assert!(spillable.should_spill());
+
+        drop((spillable, pinned));
+        assert_eq!(pool.used(), 0);
+        assert_eq!(pool.pinned_bytes(), 0);
+        assert_eq!(pool.spillable_bytes(), 0);
+
+        let sc = StageCancel::new();
+        let combined = CombinedCancel {
+            outer: &crate::host::NeverCancel,
+            stage: &sc,
+        };
+        assert!(!combined.is_cancelled());
+        sc.cancel();
+        assert!(sc.is_cancelled());
+        assert!(combined.is_cancelled());
+
+        let mut overflow_res = pool.register_reservation(0);
+        assert!(matches!(
+            overflow_res.track_add(usize::MAX),
+            Err(EngineError::OutOfMemory)
+        ));
+        assert!(matches!(
+            overflow_res.set_usage(usize::MAX),
+            Err(EngineError::OutOfMemory)
+        ));
     }
 }

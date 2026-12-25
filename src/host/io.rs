@@ -3,7 +3,7 @@
 //! All host effects are injected explicitly rather than accessed via ambient globals so the core
 //! engine stays `no_std + alloc` clean and deterministic under Miri and WebAssembly.
 
-use alloc::collections::BTreeMap;
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -33,7 +33,7 @@ pub enum IoError {
 
 impl fmt::Display for IoError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let msg = match self {
+        f.write_str(match self {
             Self::UnexpectedEof => "unexpected end of input",
             Self::InvalidInput => "invalid I/O input",
             Self::NotFound => "resource not found",
@@ -41,8 +41,7 @@ impl fmt::Display for IoError {
             Self::SpillLimitExceeded => "spill byte limit exceeded",
             Self::OutOfMemory => "out of memory",
             Self::Other => "host I/O error",
-        };
-        f.write_str(msg)
+        })
     }
 }
 
@@ -91,17 +90,29 @@ pub trait ReadAt: Send + Sync {
 
 #[inline]
 fn read_exact_from_slice(src: &[u8], offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-    let Ok(start) = usize::try_from(offset) else {
-        return Err(IoError::UnexpectedEof);
-    };
-    let Some(end) = start.checked_add(buf.len()) else {
-        return Err(IoError::UnexpectedEof);
-    };
-    let Some(slice) = src.get(start..end) else {
-        return Err(IoError::UnexpectedEof);
-    };
-    buf.copy_from_slice(slice);
+    let start = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+    let end = start.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+    buf.copy_from_slice(src.get(start..end).ok_or(IoError::UnexpectedEof)?);
     Ok(())
+}
+
+macro_rules! impl_slice_read_at {
+    ($ty:ty) => {
+        impl ReadAt for $ty {
+            #[inline]
+            fn len(&self) -> u64 {
+                self.as_bytes().len() as u64
+            }
+            #[inline]
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                read_exact_from_slice(self.as_bytes(), offset, buf)
+            }
+            #[inline]
+            fn as_slice(&self) -> Option<&[u8]> {
+                Some(self.as_bytes())
+            }
+        }
+    };
 }
 
 /// In-memory [`ReadAt`] borrowing an immutable byte slice.
@@ -118,7 +129,6 @@ impl<'a> SliceReadAt<'a> {
     pub const fn new(bytes: &'a [u8]) -> Self {
         Self(bytes)
     }
-
     /// Returns the underlying borrowed slice.
     #[inline]
     #[must_use]
@@ -127,22 +137,7 @@ impl<'a> SliceReadAt<'a> {
     }
 }
 
-impl ReadAt for SliceReadAt<'_> {
-    #[inline]
-    fn len(&self) -> u64 {
-        self.0.len() as u64
-    }
-
-    #[inline]
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        read_exact_from_slice(self.0, offset, buf)
-    }
-
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        Some(self.0)
-    }
-}
+impl_slice_read_at!(SliceReadAt<'_>);
 
 /// In-memory [`ReadAt`] owning a shared `Arc<[u8]>` buffer.
 #[derive(Debug, Clone)]
@@ -158,14 +153,12 @@ impl OwnedReadAt {
     pub const fn new(bytes: Arc<[u8]>) -> Self {
         Self(bytes)
     }
-
     /// Converts an owned `Vec<u8>` into an [`OwnedReadAt`].
     #[inline]
     #[must_use]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
         Self(Arc::from(bytes))
     }
-
     /// Returns the underlying byte slice.
     #[inline]
     #[must_use]
@@ -174,31 +167,110 @@ impl OwnedReadAt {
     }
 }
 
-impl ReadAt for OwnedReadAt {
-    #[inline]
-    fn len(&self) -> u64 {
-        self.0.len() as u64
+impl_slice_read_at!(OwnedReadAt);
+
+#[cfg(all(feature = "std", any(unix, windows)))]
+macro_rules! file_pos_loop {
+    ($file:expr, $offset:expr, $buf:expr, $unix_op:ident, $win_op:ident, $zero_err:expr, $split:ident) => {{
+        #[cfg(unix)]
+        use std::os::unix::fs::FileExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::FileExt;
+        let (mut cur, mut rem) = ($offset, $buf);
+        while !rem.is_empty() {
+            #[cfg(unix)]
+            let step = $file.$unix_op(rem, cur);
+            #[cfg(windows)]
+            let step = $file.$win_op(rem, cur);
+            match step {
+                Ok(0) => return Err($zero_err),
+                Ok(n) => {
+                    cur += n as u64;
+                    rem = rem.$split(n).1;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(IoError::from(e)),
+            }
+        }
+        Ok(())
+    }};
+}
+
+#[cfg(feature = "std")]
+struct PosFile(
+    #[cfg(any(unix, windows))] std::fs::File,
+    #[cfg(not(any(unix, windows)))] SyncLock<std::fs::File>,
+);
+
+#[cfg(feature = "std")]
+impl PosFile {
+    fn new(file: std::fs::File) -> Self {
+        #[cfg(any(unix, windows))]
+        return Self(file);
+        #[cfg(not(any(unix, windows)))]
+        return Self(SyncLock::new(file));
     }
 
-    #[inline]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        read_exact_from_slice(&self.0, offset, buf)
+        #[cfg(any(unix, windows))]
+        {
+            file_pos_loop!(
+                self.0,
+                offset,
+                buf,
+                read_at,
+                seek_read,
+                IoError::UnexpectedEof,
+                split_at_mut
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            self.0.with(|f| {
+                f.seek(SeekFrom::Start(offset))?;
+                f.read_exact(buf)?;
+                Ok(())
+            })
+        }
     }
 
-    #[inline]
-    fn as_slice(&self) -> Option<&[u8]> {
-        Some(&self.0)
+    fn write_all_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        #[cfg(any(unix, windows))]
+        {
+            file_pos_loop!(
+                self.0,
+                offset,
+                data,
+                write_at,
+                seek_write,
+                IoError::Other,
+                split_at
+            )
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            self.0.with(|f| {
+                f.seek(SeekFrom::Start(offset))?;
+                f.write_all(data)?;
+                Ok(())
+            })
+        }
+    }
+
+    fn set_len(&self, new_len: u64) -> Result<(), IoError> {
+        #[cfg(any(unix, windows))]
+        return self.0.set_len(new_len).map_err(IoError::from);
+        #[cfg(not(any(unix, windows)))]
+        return self.0.with(|f| f.set_len(new_len).map_err(IoError::from));
     }
 }
 
-/// OS file-backed [`ReadAt`] using lock-free positional reads on Unix and Windows and a guarded
-/// seek/read fallback on targets without positional file APIs (such as `wasm32-wasip1`).
+/// OS file-backed [`ReadAt`] using lock-free positional reads on Unix/Windows.
 #[cfg(feature = "std")]
 pub struct FileReadAt {
-    #[cfg(any(unix, windows))]
-    file: std::fs::File,
-    #[cfg(not(any(unix, windows)))]
-    file: SyncLock<std::fs::File>,
+    file: PosFile,
     len: u64,
 }
 
@@ -215,18 +287,14 @@ impl fmt::Debug for FileReadAt {
 impl FileReadAt {
     /// Opens a file at `path` for read-only positional access and caches its byte length.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, IoError> {
-        let file = std::fs::File::open(path)?;
-        Self::from_file(file)
+        Self::from_file(std::fs::File::open(path)?)
     }
 
     /// Wraps an already-opened [`std::fs::File`] and caches its byte length.
     pub fn from_file(file: std::fs::File) -> Result<Self, IoError> {
         let len = file.metadata()?.len();
         Ok(Self {
-            #[cfg(any(unix, windows))]
-            file,
-            #[cfg(not(any(unix, windows)))]
-            file: SyncLock::new(file),
+            file: PosFile::new(file),
             len,
         })
     }
@@ -240,87 +308,109 @@ impl ReadAt for FileReadAt {
     }
 
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
-        let Some(end) = offset.checked_add(buf.len() as u64) else {
-            return Err(IoError::UnexpectedEof);
-        };
-        if end > self.len {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|e| e > self.len)
+        {
             return Err(IoError::UnexpectedEof);
         }
         if buf.is_empty() {
             return Ok(());
         }
-
-        #[cfg(any(unix, windows))]
-        {
-            file_read_exact_at_pos(&self.file, offset, buf)
-        }
-
-        #[cfg(not(any(unix, windows)))]
-        {
-            use std::io::{Read, Seek, SeekFrom};
-            self.file.with(|file| {
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(buf)?;
-                Ok(())
-            })
-        }
+        self.file.read_exact_at(offset, buf)
     }
 }
 
-/// Opaque identifier for a temporary spill allocation created through [`SpillIo`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SpillHandle(u64);
+/// Lock-free positional temporary spill file with automatic RAII cleanup and byte-cap
+/// reclamation on drop.
+///
+/// Implementations must be safe to access concurrently via positional I/O without requiring a
+/// global manager lock during reads or writes.
+pub trait SpillFile: Send + Sync {
+    /// Writes `data` at byte `offset`, extending the file if necessary.
+    ///
+    /// Returns [`IoError::SpillLimitExceeded`] without growing the file if the write would push
+    /// total spilled bytes above the parent [`SpillIo`] ceiling.
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError>;
 
-impl SpillHandle {
-    /// Returns the numeric handle identifier.
+    /// Reads exactly `dst.len()` bytes starting at `offset`.
+    ///
+    /// Returns [`IoError::UnexpectedEof`] if `offset + dst.len() > self.len()`.
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError>;
+
+    /// Returns the current logical byte length of this spill file.
+    fn len(&self) -> u64;
+
+    /// Returns `true` if this spill file currently has length `0`.
     #[inline]
-    #[must_use]
-    pub const fn raw(self) -> u64 {
-        self.0
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
 /// Temporary external-memory spill storage with an enforceable byte ceiling.
 pub trait SpillIo: Send + Sync {
-    /// Allocates a new empty spill object and returns its [`SpillHandle`].
-    fn create(&self) -> Result<SpillHandle, IoError>;
+    /// Allocates a new empty lock-free [`SpillFile`] handle with RAII cleanup on drop.
+    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError>;
 
-    /// Writes `data` at byte `offset` within `handle`, extending the object if necessary.
-    ///
-    /// Returns [`IoError::SpillLimitExceeded`] without growing the spill object if the write would
-    /// push total spilled bytes above the configured ceiling.
-    fn write_at(&self, handle: SpillHandle, offset: u64, data: &[u8]) -> Result<(), IoError>;
-
-    /// Reads exactly `buf.len()` bytes from `handle` starting at `offset`.
-    fn read_exact_at(
-        &self,
-        handle: SpillHandle,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), IoError>;
-
-    /// Deletes `handle` and reclaims its accounted spill bytes.
-    fn remove(&self, handle: SpillHandle) -> Result<(), IoError>;
-
-    /// Returns the current total number of bytes held across all live spill handles.
+    /// Returns the current total number of bytes held across all live spill files.
     fn spill_bytes(&self) -> u64;
 }
 
-/// In-memory `no_std` [`SpillIo`] implementation with strict byte-cap accounting.
+/// Shared atomic byte-cap tracker held by every [`SpillFile`] created from a [`SpillIo`].
+struct SpillByteBudget {
+    max_spill_bytes: u64,
+    used_bytes: AtomicU64,
+}
+
+impl SpillByteBudget {
+    #[inline]
+    fn new(max_spill_bytes: u64) -> Self {
+        Self {
+            max_spill_bytes,
+            used_bytes: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn used(&self) -> u64 {
+        self.used_bytes.load(Ordering::Acquire)
+    }
+
+    fn try_charge(&self, delta: u64) -> Result<(), IoError> {
+        if delta == 0 {
+            return Ok(());
+        }
+        self.used_bytes
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
+                cur.checked_add(delta)
+                    .filter(|&n| n <= self.max_spill_bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| IoError::SpillLimitExceeded)
+    }
+
+    #[inline]
+    fn release(&self, bytes: u64) {
+        if bytes > 0 {
+            self.used_bytes.fetch_sub(bytes, Ordering::Release);
+        }
+    }
+}
+
+/// In-memory `no_std` [`SpillIo`] implementation with per-file locks and strict byte-cap
+/// accounting.
 ///
 /// Ideal for WebAssembly, Miri verification, and deterministic unit tests.
 pub struct MemSpillIo {
-    entries: SyncLock<BTreeMap<u64, Vec<u8>>>,
-    next_id: AtomicU64,
-    max_spill_bytes: u64,
-    used_bytes: AtomicU64,
+    budget: Arc<SpillByteBudget>,
 }
 
 impl fmt::Debug for MemSpillIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MemSpillIo")
-            .field("max_spill_bytes", &self.max_spill_bytes)
-            .field("used_bytes", &self.used_bytes.load(Ordering::Acquire))
+            .field("max_spill_bytes", &self.budget.max_spill_bytes)
+            .field("used_bytes", &self.budget.used())
             .finish()
     }
 }
@@ -330,103 +420,98 @@ impl MemSpillIo {
     #[must_use]
     pub fn new(max_spill_bytes: u64) -> Self {
         Self {
-            entries: SyncLock::new(BTreeMap::new()),
-            next_id: AtomicU64::new(1),
-            max_spill_bytes,
-            used_bytes: AtomicU64::new(0),
+            budget: Arc::new(SpillByteBudget::new(max_spill_bytes)),
         }
     }
 
     /// Returns the configured maximum spill budget in bytes.
     #[inline]
     #[must_use]
-    pub const fn max_spill_bytes(&self) -> u64 {
-        self.max_spill_bytes
+    pub fn max_spill_bytes(&self) -> u64 {
+        self.budget.max_spill_bytes
     }
 }
 
-impl SpillIo for MemSpillIo {
-    fn create(&self) -> Result<SpillHandle, IoError> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.entries.with(|map| {
-            map.insert(id, Vec::new());
-        });
-        Ok(SpillHandle(id))
-    }
+struct MemSpillFile {
+    buf: SyncLock<Vec<u8>>,
+    len: AtomicU64,
+    budget: Arc<SpillByteBudget>,
+}
 
-    fn write_at(&self, handle: SpillHandle, offset: u64, data: &[u8]) -> Result<(), IoError> {
+impl SpillFile for MemSpillFile {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
         let new_end = offset
             .checked_add(data.len() as u64)
             .ok_or(IoError::InvalidInput)?;
         let start = usize::try_from(offset).map_err(|_| IoError::OutOfMemory)?;
         let end = usize::try_from(new_end).map_err(|_| IoError::OutOfMemory)?;
 
-        self.entries.with(|map| {
-            let buf = map.get_mut(&handle.0).ok_or(IoError::NotFound)?;
+        self.buf.with(|buf| {
             let old_len = buf.len() as u64;
             let delta = new_end.saturating_sub(old_len);
             if delta > 0 {
-                let cur = self.used_bytes.load(Ordering::Relaxed);
-                let next = cur.checked_add(delta).ok_or(IoError::SpillLimitExceeded)?;
-                if next > self.max_spill_bytes {
-                    return Err(IoError::SpillLimitExceeded);
+                self.budget.try_charge(delta)?;
+                if buf.try_reserve(end - buf.len()).is_err() {
+                    self.budget.release(delta);
+                    return Err(IoError::OutOfMemory);
                 }
-                buf.try_reserve(end - buf.len())
-                    .map_err(|_| IoError::OutOfMemory)?;
                 buf.resize(end, 0);
-                self.used_bytes.store(next, Ordering::Release);
+                self.len.store(new_end, Ordering::Release);
             }
             buf[start..end].copy_from_slice(data);
             Ok(())
         })
     }
 
-    fn read_exact_at(
-        &self,
-        handle: SpillHandle,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), IoError> {
-        self.entries.with(|map| {
-            let src = map.get(&handle.0).ok_or(IoError::NotFound)?;
-            read_exact_from_slice(src, offset, buf)
-        })
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        self.buf.with(|buf| read_exact_from_slice(buf, offset, dst))
     }
 
-    fn remove(&self, handle: SpillHandle) -> Result<(), IoError> {
-        self.entries.with(|map| {
-            let removed = map.remove(&handle.0).ok_or(IoError::NotFound)?;
-            self.used_bytes
-                .fetch_sub(removed.len() as u64, Ordering::Release);
-            Ok(())
-        })
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for MemSpillFile {
+    fn drop(&mut self) {
+        let bytes = self.len.swap(0, Ordering::AcqRel);
+        self.budget.release(bytes);
+    }
+}
+
+impl SpillIo for MemSpillIo {
+    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+        Ok(Box::new(MemSpillFile {
+            buf: SyncLock::new(Vec::new()),
+            len: AtomicU64::new(0),
+            budget: Arc::clone(&self.budget),
+        }))
     }
 
     #[inline]
     fn spill_bytes(&self) -> u64 {
-        self.used_bytes.load(Ordering::Acquire)
+        self.budget.used()
     }
 }
 
 #[cfg(feature = "std")]
 struct TempSpillFile {
+    #[cfg(not(unix))]
     path: std::path::PathBuf,
-    file: Option<std::fs::File>,
-    len: u64,
+    file: Option<PosFile>,
+    grow_lock: SyncLock<()>,
+    len: AtomicU64,
+    budget: Arc<SpillByteBudget>,
 }
 
 /// Filesystem-backed [`SpillIo`] writing temporary files under an explicit directory.
-///
-/// Tracks all live spill files with instance-scoped sequence numbers (zero global state), enforces
-/// `max_spill_bytes`, and unlinks all remaining spill files when dropped.
 #[cfg(feature = "std")]
 pub struct TempSpillIo {
     dir: std::path::PathBuf,
-    max_spill_bytes: u64,
     seed: u64,
-    seq: core::sync::atomic::AtomicUsize,
-    used_bytes: AtomicU64,
-    files: SyncLock<BTreeMap<u64, TempSpillFile>>,
+    seq: AtomicU64,
+    budget: Arc<SpillByteBudget>,
 }
 
 #[cfg(feature = "std")]
@@ -434,8 +519,8 @@ impl fmt::Debug for TempSpillIo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TempSpillIo")
             .field("dir", &self.dir)
-            .field("max_spill_bytes", &self.max_spill_bytes)
-            .field("used_bytes", &self.used_bytes.load(Ordering::Acquire))
+            .field("max_spill_bytes", &self.budget.max_spill_bytes)
+            .field("used_bytes", &self.budget.used())
             .finish()
     }
 }
@@ -443,251 +528,128 @@ impl fmt::Debug for TempSpillIo {
 #[cfg(feature = "std")]
 impl TempSpillIo {
     /// Creates a new filesystem spill manager rooted in `dir`.
-    ///
-    /// `seed` disambiguates temporary filenames across instances without using global atomics.
     #[must_use]
     pub fn new(dir: std::path::PathBuf, max_spill_bytes: u64, seed: u64) -> Self {
         Self {
             dir,
-            max_spill_bytes,
             seed,
-            seq: core::sync::atomic::AtomicUsize::new(0),
-            used_bytes: AtomicU64::new(0),
-            files: SyncLock::new(BTreeMap::new()),
+            seq: AtomicU64::new(0),
+            budget: Arc::new(SpillByteBudget::new(max_spill_bytes)),
         }
     }
-
     /// Returns the configured spill directory.
     #[inline]
     #[must_use]
     pub fn dir(&self) -> &std::path::Path {
         &self.dir
     }
-
     /// Returns the configured maximum spill budget in bytes.
     #[inline]
     #[must_use]
-    pub const fn max_spill_bytes(&self) -> u64 {
-        self.max_spill_bytes
+    pub fn max_spill_bytes(&self) -> u64 {
+        self.budget.max_spill_bytes
     }
 }
 
 #[cfg(feature = "std")]
-fn file_write_all_at(file: &mut std::fs::File, offset: u64, data: &[u8]) -> Result<(), IoError> {
-    if data.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileExt;
-        let mut cur_off = offset;
-        let mut rem = data;
-        while !rem.is_empty() {
-            match file.write_at(rem, cur_off) {
-                Ok(0) => return Err(IoError::Other),
-                Ok(n) => {
-                    cur_off += n as u64;
-                    rem = &rem[n..];
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IoError::from(e)),
-            }
+impl SpillFile for TempSpillFile {
+    fn write_at(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        let new_end = offset
+            .checked_add(data.len() as u64)
+            .ok_or(IoError::InvalidInput)?;
+        let file = self.file.as_ref().ok_or(IoError::Other)?;
+        if new_end <= self.len.load(Ordering::Acquire) {
+            return if data.is_empty() {
+                Ok(())
+            } else {
+                file.write_all_at(offset, data)
+            };
         }
-        Ok(())
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::FileExt;
-        let mut cur_off = offset;
-        let mut rem = data;
-        while !rem.is_empty() {
-            match file.seek_write(rem, cur_off) {
-                Ok(0) => return Err(IoError::Other),
-                Ok(n) => {
-                    cur_off += n as u64;
-                    rem = &rem[n..];
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(IoError::from(e)),
+        self.grow_lock.with(|()| {
+            let old_len = self.len.load(Ordering::Acquire);
+            if new_end <= old_len {
+                return if data.is_empty() {
+                    Ok(())
+                } else {
+                    file.write_all_at(offset, data)
+                };
             }
-        }
-        Ok(())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        use std::io::{Seek, SeekFrom, Write};
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(data)?;
-        Ok(())
-    }
-}
-
-#[cfg(all(feature = "std", any(unix, windows)))]
-fn file_read_exact_at_pos(
-    file: &std::fs::File,
-    offset: u64,
-    buf: &mut [u8],
-) -> Result<(), IoError> {
-    if buf.is_empty() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    use std::os::unix::fs::FileExt;
-    #[cfg(windows)]
-    use std::os::windows::fs::FileExt;
-
-    let mut cur_off = offset;
-    let mut rem = buf;
-    while !rem.is_empty() {
-        #[cfg(unix)]
-        let step = file.read_at(rem, cur_off);
-        #[cfg(windows)]
-        let step = file.seek_read(rem, cur_off);
-        match step {
-            Ok(0) => return Err(IoError::UnexpectedEof),
-            Ok(n) => {
-                cur_off += n as u64;
-                rem = &mut rem[n..];
+            let delta = new_end - old_len;
+            self.budget.try_charge(delta)?;
+            let res = if data.is_empty() {
+                file.set_len(new_end)
+            } else {
+                file.write_all_at(offset, data)
+            };
+            if let Err(err) = res {
+                let _ = file.set_len(old_len);
+                self.budget.release(delta);
+                return Err(err);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(IoError::from(e)),
-        }
+            self.len.store(new_end, Ordering::Release);
+            Ok(())
+        })
     }
-    Ok(())
-}
 
-#[cfg(feature = "std")]
-fn file_read_exact_at(
-    file: &mut std::fs::File,
-    offset: u64,
-    buf: &mut [u8],
-) -> Result<(), IoError> {
-    #[cfg(any(unix, windows))]
-    {
-        file_read_exact_at_pos(file, offset, buf)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        if buf.is_empty() {
+    fn read_exact_at(&self, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        if offset
+            .checked_add(dst.len() as u64)
+            .is_none_or(|e| e > self.len.load(Ordering::Acquire))
+        {
+            return Err(IoError::UnexpectedEof);
+        }
+        if dst.is_empty() {
             return Ok(());
         }
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(buf)?;
-        Ok(())
+        self.file
+            .as_ref()
+            .ok_or(IoError::Other)?
+            .read_exact_at(offset, dst)
+    }
+
+    #[inline]
+    fn len(&self) -> u64 {
+        self.len.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(feature = "std")]
+impl Drop for TempSpillFile {
+    fn drop(&mut self) {
+        self.file = None;
+        #[cfg(not(unix))]
+        let _ = std::fs::remove_file(&self.path);
+        self.budget.release(self.len.swap(0, Ordering::AcqRel));
     }
 }
 
 #[cfg(feature = "std")]
 impl SpillIo for TempSpillIo {
-    fn create(&self) -> Result<SpillHandle, IoError> {
-        let id = self.seq.fetch_add(1, Ordering::Relaxed) as u64;
-        let filename = alloc::format!("stury-spill-{:016x}-{id}.tmp", self.seed);
-        let path = self.dir.join(filename);
+    fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed);
+        let path = self
+            .dir
+            .join(alloc::format!("stury-spill-{:016x}-{id}.tmp", self.seed));
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)?;
-        self.files.with(|map| {
-            map.insert(
-                id,
-                TempSpillFile {
-                    path,
-                    file: Some(file),
-                    len: 0,
-                },
-            );
-        });
-        Ok(SpillHandle(id))
-    }
-
-    fn write_at(&self, handle: SpillHandle, offset: u64, data: &[u8]) -> Result<(), IoError> {
-        let new_end = offset
-            .checked_add(data.len() as u64)
-            .ok_or(IoError::InvalidInput)?;
-        self.files.with(|map| {
-            let entry = map.get_mut(&handle.0).ok_or(IoError::NotFound)?;
-            let delta = new_end.saturating_sub(entry.len);
-            if delta > 0 {
-                let cur = self.used_bytes.load(Ordering::Relaxed);
-                let next = cur.checked_add(delta).ok_or(IoError::SpillLimitExceeded)?;
-                if next > self.max_spill_bytes {
-                    return Err(IoError::SpillLimitExceeded);
-                }
-            }
-            let file = entry.file.as_mut().ok_or(IoError::Other)?;
-            file_write_all_at(file, offset, data)?;
-            if delta > 0 {
-                entry.len = new_end;
-                self.used_bytes.fetch_add(delta, Ordering::Release);
-            }
-            Ok(())
-        })
-    }
-
-    fn read_exact_at(
-        &self,
-        handle: SpillHandle,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<(), IoError> {
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .ok_or(IoError::UnexpectedEof)?;
-        self.files.with(|map| {
-            let entry = map.get_mut(&handle.0).ok_or(IoError::NotFound)?;
-            if end > entry.len {
-                return Err(IoError::UnexpectedEof);
-            }
-            let file = entry.file.as_mut().ok_or(IoError::Other)?;
-            file_read_exact_at(file, offset, buf)
-        })
-    }
-
-    fn remove(&self, handle: SpillHandle) -> Result<(), IoError> {
-        let mut entry = self
-            .files
-            .with(|map| map.remove(&handle.0))
-            .ok_or(IoError::NotFound)?;
-        // Close the OS handle before unlinking (required on Windows).
-        entry.file = None;
-        match std::fs::remove_file(&entry.path) {
-            Ok(()) => {
-                self.used_bytes.fetch_sub(entry.len, Ordering::Release);
-                Ok(())
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                self.used_bytes.fetch_sub(entry.len, Ordering::Release);
-                Err(IoError::from(err))
-            }
-            Err(err) => {
-                // Re-insert so `used_bytes` and Drop cleanup stay accurate.
-                self.files.with(|map| {
-                    map.insert(handle.0, entry);
-                });
-                Err(IoError::from(err))
-            }
-        }
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&path);
+        Ok(Box::new(TempSpillFile {
+            #[cfg(not(unix))]
+            path,
+            file: Some(PosFile::new(file)),
+            grow_lock: SyncLock::new(()),
+            len: AtomicU64::new(0),
+            budget: Arc::clone(&self.budget),
+        }))
     }
 
     #[inline]
     fn spill_bytes(&self) -> u64 {
-        self.used_bytes.load(Ordering::Acquire)
-    }
-}
-
-#[cfg(feature = "std")]
-impl Drop for TempSpillIo {
-    fn drop(&mut self) {
-        self.files.with(|map| {
-            let drained: Vec<_> = core::mem::take(map).into_values().collect();
-            for entry in drained {
-                let path = entry.path;
-                drop(entry.file);
-                let _ = std::fs::remove_file(path);
-            }
-        });
+        self.budget.used()
     }
 }
 
@@ -830,45 +792,44 @@ mod tests {
     }
 
     #[test]
-    fn mem_spill_io_accounting_and_limit() {
+    fn mem_spill_file_accounting_and_limit() {
         let spill = MemSpillIo::new(16);
-        let h1 = spill.create().unwrap();
+        let f1 = spill.create_file().unwrap();
         assert_eq!(spill.spill_bytes(), 0);
+        assert!(f1.is_empty());
 
-        spill.write_at(h1, 0, b"12345678").unwrap();
+        f1.write_at(0, b"12345678").unwrap();
+        assert_eq!(f1.len(), 8);
         assert_eq!(spill.spill_bytes(), 8);
 
         // Overwriting existing range does not increase spill_bytes.
-        spill.write_at(h1, 2, b"abcd").unwrap();
+        f1.write_at(2, b"abcd").unwrap();
+        assert_eq!(f1.len(), 8);
         assert_eq!(spill.spill_bytes(), 8);
 
         let mut out = [0u8; 8];
-        spill.read_exact_at(h1, 0, &mut out).unwrap();
+        f1.read_exact_at(0, &mut out).unwrap();
         assert_eq!(&out, b"12abcd78");
 
         // Writing past cap must fail with SpillLimitExceeded and preserve accounting.
-        let h2 = spill.create().unwrap();
-        spill.write_at(h2, 0, b"01234567").unwrap();
+        let f2 = spill.create_file().unwrap();
+        f2.write_at(0, b"01234567").unwrap();
         assert_eq!(spill.spill_bytes(), 16);
-        assert_eq!(
-            spill.write_at(h2, 8, b"x"),
-            Err(IoError::SpillLimitExceeded)
-        );
+        assert_eq!(f2.write_at(8, b"x"), Err(IoError::SpillLimitExceeded));
         assert_eq!(spill.spill_bytes(), 16);
 
-        // Removing h1 frees 8 bytes so h2 can grow.
-        spill.remove(h1).unwrap();
+        // Dropping f1 frees 8 bytes automatically so f2 can grow.
+        drop(f1);
         assert_eq!(spill.spill_bytes(), 8);
-        assert_eq!(spill.read_exact_at(h1, 0, &mut out), Err(IoError::NotFound));
-        spill.write_at(h2, 8, b"xy").unwrap();
+        f2.write_at(8, b"xy").unwrap();
         assert_eq!(spill.spill_bytes(), 10);
+        assert_eq!(f2.len(), 10);
         let mut out2 = [0u8; 10];
-        spill.read_exact_at(h2, 0, &mut out2).unwrap();
+        f2.read_exact_at(0, &mut out2).unwrap();
         assert_eq!(&out2, b"01234567xy");
-        assert_eq!(
-            spill.read_exact_at(h2, 5, &mut out2),
-            Err(IoError::UnexpectedEof)
-        );
+        assert_eq!(f2.read_exact_at(5, &mut out2), Err(IoError::UnexpectedEof));
+        drop(f2);
+        assert_eq!(spill.spill_bytes(), 0);
     }
 
     #[test]
@@ -921,29 +882,28 @@ mod tests {
         );
         drop(reader);
 
-        // Test TempSpillIo cap + Drop cleanup.
+        // Test TempSpillIo cap + lock-free per-handle RAII Drop cleanup + concurrent handles.
         let spill_dir = base.join("spill");
         std::fs::create_dir_all(&spill_dir).unwrap();
         {
             let spill = TempSpillIo::new(spill_dir.clone(), 12, seed);
-            let h1 = spill.create().unwrap();
-            spill.write_at(h1, 0, b"abcdefgh").unwrap();
+            let f1 = spill.create_file().unwrap();
+            f1.write_at(0, b"abcdefgh").unwrap();
+            assert_eq!(f1.len(), 8);
             assert_eq!(spill.spill_bytes(), 8);
-            assert_eq!(
-                spill.write_at(h1, 8, b"12345"),
-                Err(IoError::SpillLimitExceeded)
-            );
+            assert_eq!(f1.write_at(8, b"12345"), Err(IoError::SpillLimitExceeded));
+            assert_eq!(f1.len(), 8);
             assert_eq!(spill.spill_bytes(), 8);
             let mut got = [0u8; 8];
-            spill.read_exact_at(h1, 0, &mut got).unwrap();
+            f1.read_exact_at(0, &mut got).unwrap();
             assert_eq!(&got, b"abcdefgh");
 
-            let h2 = spill.create().unwrap();
-            spill.write_at(h2, 0, b"wxyz").unwrap();
+            let f2 = spill.create_file().unwrap();
+            f2.write_at(0, b"wxyz").unwrap();
             assert_eq!(spill.spill_bytes(), 12);
-            spill.remove(h1).unwrap();
+            drop(f1);
             assert_eq!(spill.spill_bytes(), 4);
-            // Leave h2 live to test Drop cleanup.
+            // Leave f2 to drop at block end and verify unlink + byte reclamation.
         }
         let leftover: Vec<_> = std::fs::read_dir(&spill_dir)
             .unwrap()
@@ -951,8 +911,49 @@ mod tests {
             .collect();
         assert!(
             leftover.is_empty(),
-            "TempSpillIo Drop leaked files: {leftover:?}"
+            "TempSpillFile Drop leaked files: {leftover:?}"
         );
+
+        // Verify lock-free concurrent reads/writes across multiple independent TempSpillFiles.
+        use crate::host::Executor;
+        let conc_spill = TempSpillIo::new(spill_dir.clone(), 1 << 20, seed ^ 1);
+        let exec = crate::host::ThreadPoolExecutor::new(4);
+        let files: Vec<Box<dyn SpillFile>> =
+            (0..4).map(|_| conc_spill.create_file().unwrap()).collect();
+        exec.run_parallel(4, &|wid, _active| {
+            let f = &files[wid];
+            let payload = alloc::vec![(wid as u8).wrapping_add(0x30); 4096];
+            f.write_at(0, &payload).unwrap();
+            let mut readback = alloc::vec![0u8; 4096];
+            f.read_exact_at(0, &mut readback).unwrap();
+            assert_eq!(readback, payload);
+        });
+        assert_eq!(conc_spill.spill_bytes(), 4 * 4096);
+        drop(files);
+        assert_eq!(conc_spill.spill_bytes(), 0);
+
+        // Verify empty write past EOF zero-extends file like MemSpillFile and Unix unlink-on-create.
+        let ext_spill = TempSpillIo::new(spill_dir.clone(), 4096, seed ^ 2);
+        let f_ext = ext_spill.create_file().unwrap();
+        #[cfg(unix)]
+        {
+            let entries: Vec<_> = std::fs::read_dir(&spill_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "unix spill file should be unlinked immediately on creation"
+            );
+        }
+        f_ext.write_at(64, &[]).unwrap();
+        assert_eq!(f_ext.len(), 64);
+        assert_eq!(ext_spill.spill_bytes(), 64);
+        let mut zeros = [0xAAu8; 64];
+        f_ext.read_exact_at(0, &mut zeros).unwrap();
+        assert_eq!(zeros, [0u8; 64]);
+        drop(f_ext);
+        assert_eq!(ext_spill.spill_bytes(), 0);
 
         let _ = std::fs::remove_dir_all(&base);
     }

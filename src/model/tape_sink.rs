@@ -1,5 +1,7 @@
 //! Crate-internal `TreeTape` builder implementing `DemandSink`.
 
+#[cfg(feature = "fmt-xml")]
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::{MaybeUninit, size_of};
 
@@ -183,6 +185,27 @@ impl<'src> TapeSink<'src> {
             regs.out = regs.out.add(1);
         }
         (regs, SinkAction::Continue)
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[inline]
+    pub(crate) fn set_node_meta(&mut self, regs: TapeRegs, idx: u32, ns_id: u8, name_hash16: u16) {
+        // SAFETY: `self.base <= regs.out` within one allocation; `idx` is a previously written node.
+        unsafe {
+            let cur = regs.out.offset_from(self.base) as usize;
+            let i = idx as usize;
+            if i < cur {
+                let node = &mut *self.base.add(i);
+                let off = node.lo & super::SPAN_OFFSET_MASK;
+                node.lo = super::pack_span_meta(off, ns_id, name_hash16);
+            }
+        }
+    }
+
+    #[cfg(feature = "fmt-xml")]
+    #[inline]
+    pub(crate) fn set_ns_scopes(&mut self, scopes: Arc<super::facts::NsScopeTable>) {
+        self.tape.ns_scopes = Some(scopes);
     }
 
     #[inline(always)]
@@ -649,15 +672,28 @@ mod tests {
 
     #[test]
     fn tree_tape_ordered_markup_nodes() {
-        let src = br#"<p id="1">hi<!--c--><?pi ok?><b/></p>"#;
+        let src = br#"<!--pre--><p id="1">hi<!--c--><?pi ok?><b/></p>"#;
         let mut sink = TapeSink::new(src);
         let mut regs = sink.init_regs();
-        let (r, act) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+        let (r, act) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
         assert_eq!(act, SinkAction::Continue);
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            1,
+            4,
+            3,
+            NodeKind::Comment,
+            NodeRole::Value,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_open(regs, 10, NodeKind::Element, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_scalar(
+            regs,
+            11,
             1,
             NodeKind::String,
             NodeRole::Key,
@@ -667,7 +703,7 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            3,
+            13,
             2,
             NodeKind::String,
             NodeRole::Key,
@@ -677,7 +713,7 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            7,
+            17,
             1,
             NodeKind::Attr,
             NodeRole::Value,
@@ -687,7 +723,7 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            10,
+            20,
             2,
             NodeKind::Text,
             NodeRole::Value,
@@ -697,8 +733,8 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            12,
-            8,
+            26,
+            1,
             NodeKind::Comment,
             NodeRole::Value,
             node_flags::PURE_ASCII,
@@ -707,7 +743,7 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            22,
+            32,
             2,
             NodeKind::String,
             NodeRole::Key,
@@ -717,7 +753,7 @@ mod tests {
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            25,
+            35,
             2,
             NodeKind::Pi,
             NodeRole::Value,
@@ -725,12 +761,12 @@ mod tests {
         );
         assert_eq!(act, SinkAction::Continue);
         regs = r;
-        let (r, act) = sink.on_open(regs, 29, NodeKind::Element, NodeRole::Value);
+        let (r, act) = sink.on_open(regs, 39, NodeKind::Element, NodeRole::Value);
         assert_eq!(act, SinkAction::Continue);
         regs = r;
         let (r, act) = sink.on_scalar(
             regs,
-            30,
+            40,
             1,
             NodeKind::String,
             NodeRole::Key,
@@ -738,36 +774,42 @@ mod tests {
         );
         assert_eq!(act, SinkAction::Continue);
         regs = r;
-        let (r, act) = sink.on_close(regs, 33, NodeKind::Element);
+        let (r, act) = sink.on_close(regs, 43, NodeKind::Element);
         assert_eq!(act, SinkAction::Continue);
         regs = r;
-        let (r, act) = sink.on_close(regs, 37, NodeKind::Element);
+        let (r, act) = sink.on_close(regs, 47, NodeKind::Element);
+        assert_eq!(act, SinkAction::Continue);
+        regs = r;
+        let (r, act) = sink.on_close(regs, src.len() as u64, NodeKind::Document);
         assert_eq!(act, SinkAction::Continue);
         sink.finish_regs(r);
         let tape = sink.finish(src.len() as u64).expect("markup tape");
 
-        assert_eq!(tape.nodes().len(), 10);
+        assert_eq!(tape.nodes().len(), 12);
         assert!(tape.nodes()[0].is_container());
-        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
-        assert_eq!(tape.nodes()[0].n(), 10);
-        assert_eq!(tape.container_len(0), Some(5));
-        assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"p".as_slice()));
-        assert_eq!(tape.raw_bytes(tape.nodes()[2]), Some(b"id".as_slice()));
-        assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Attr));
-        assert_eq!(tape.raw_bytes(tape.nodes()[3]), Some(b"1".as_slice()));
-        assert_eq!(tape.nodes()[4].kind(), Some(NodeKind::Text));
-        assert_eq!(tape.raw_bytes(tape.nodes()[4]), Some(b"hi".as_slice()));
-        assert_eq!(tape.nodes()[5].kind(), Some(NodeKind::Comment));
-        assert_eq!(
-            tape.raw_bytes(tape.nodes()[5]),
-            Some(b"<!--c-->".as_slice())
-        );
-        assert_eq!(tape.raw_bytes(tape.nodes()[6]), Some(b"pi".as_slice()));
-        assert_eq!(tape.nodes()[7].kind(), Some(NodeKind::Pi));
-        assert_eq!(tape.raw_bytes(tape.nodes()[7]), Some(b"ok".as_slice()));
-        assert_eq!(tape.nodes()[8].kind(), Some(NodeKind::Element));
-        assert_eq!(tape.nodes()[8].n(), 2);
-        assert_eq!(tape.container_len(8), Some(0));
-        assert_eq!(tape.raw_bytes(tape.nodes()[9]), Some(b"b".as_slice()));
+        assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+        assert_eq!(tape.nodes()[0].n(), 12);
+        assert_eq!(tape.container_len(0), Some(2));
+        assert_eq!(tape.nodes()[1].kind(), Some(NodeKind::Comment));
+        assert_eq!(tape.raw_bytes(tape.nodes()[1]), Some(b"pre".as_slice()));
+        assert!(tape.nodes()[2].is_container());
+        assert_eq!(tape.nodes()[2].kind(), Some(NodeKind::Element));
+        assert_eq!(tape.nodes()[2].n(), 10);
+        assert_eq!(tape.container_len(2), Some(5));
+        assert_eq!(tape.raw_bytes(tape.nodes()[3]), Some(b"p".as_slice()));
+        assert_eq!(tape.raw_bytes(tape.nodes()[4]), Some(b"id".as_slice()));
+        assert_eq!(tape.nodes()[5].kind(), Some(NodeKind::Attr));
+        assert_eq!(tape.raw_bytes(tape.nodes()[5]), Some(b"1".as_slice()));
+        assert_eq!(tape.nodes()[6].kind(), Some(NodeKind::Text));
+        assert_eq!(tape.raw_bytes(tape.nodes()[6]), Some(b"hi".as_slice()));
+        assert_eq!(tape.nodes()[7].kind(), Some(NodeKind::Comment));
+        assert_eq!(tape.raw_bytes(tape.nodes()[7]), Some(b"c".as_slice()));
+        assert_eq!(tape.raw_bytes(tape.nodes()[8]), Some(b"pi".as_slice()));
+        assert_eq!(tape.nodes()[9].kind(), Some(NodeKind::Pi));
+        assert_eq!(tape.raw_bytes(tape.nodes()[9]), Some(b"ok".as_slice()));
+        assert_eq!(tape.nodes()[10].kind(), Some(NodeKind::Element));
+        assert_eq!(tape.nodes()[10].n(), 2);
+        assert_eq!(tape.container_len(10), Some(0));
+        assert_eq!(tape.raw_bytes(tape.nodes()[11]), Some(b"b".as_slice()));
     }
 }

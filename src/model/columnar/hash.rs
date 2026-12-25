@@ -19,6 +19,28 @@ const HASH_TAG_NUM: u64 = 0x3333_4444_5555_6666;
 const HASH_TAG_NAN: u64 = 0x4444_5555_6666_7777;
 const HASH_TAG_POS_INF: u64 = 0x5555_6666_7777_8888;
 const HASH_TAG_NEG_INF: u64 = 0x6666_7777_8888_9999;
+const HASH_TAG_ARRAY: u64 = 0x7777_8888_9999_aaaa;
+const HASH_TAG_OBJECT: u64 = 0x8888_9999_aaaa_bbbb;
+
+#[inline(always)]
+pub(crate) const fn hash_array_init(len: usize, seed: u64) -> u64 {
+    mix64(seed ^ HASH_TAG_ARRAY ^ (len as u64))
+}
+
+#[inline(always)]
+pub(crate) const fn hash_array_step(acc: u64, idx: usize, elem_hash: u64) -> u64 {
+    mix64(acc.wrapping_add(elem_hash ^ ((idx as u64).wrapping_mul(0x9e37_79b9))))
+}
+
+#[inline(always)]
+pub(crate) const fn hash_object_init(len: usize, seed: u64) -> u64 {
+    mix64(seed ^ HASH_TAG_OBJECT ^ (len as u64))
+}
+
+#[inline(always)]
+pub(crate) fn hash_object_step(acc: u64, key: &[u8], val_hash: u64, seed: u64) -> u64 {
+    acc.wrapping_add(mix64(hash_bytes(key, seed) ^ mix64(val_hash)))
+}
 
 #[inline(always)]
 const fn mul_mod_p(a: u64, b: u64) -> u64 {
@@ -60,6 +82,21 @@ const _: () = {
         i += 1;
     }
 };
+
+/// Exact canonical residue of a `u64` modulo `P = 2^61 - 1` (`0..P`).
+#[inline(always)]
+#[must_use]
+pub const fn mersenne_residue_u64(v: u64) -> u64 {
+    let r = (v & MERSENNE_P) + (v >> 61);
+    if r >= MERSENNE_P { r - MERSENNE_P } else { r }
+}
+
+/// Exact canonical hash of a `u64` in the unified cross-type numeric hash space.
+#[inline(always)]
+#[must_use]
+pub const fn hash_numeric_u64(v: u64, seed: u64) -> u64 {
+    wymix(mersenne_residue_u64(v) ^ WY_K0, seed ^ HASH_TAG_NUM)
+}
 
 /// Exact canonical residue of an `i64` modulo `P = 2^61 - 1` (`0..P`).
 #[inline(always)]
@@ -173,6 +210,34 @@ pub const fn hash_numeric_decimal128(unscaled: i128, scale: i8, seed: u64) -> u6
     )
 }
 
+/// Exact cross-type numeric comparison (`u64` vs `f64`) without precision loss above `2^53`.
+#[inline]
+#[must_use]
+pub fn cmp_u64_f64(u: u64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    if f < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    const MAX_U64_EXCL_F64: f64 = 18_446_744_073_709_551_616.0;
+    if f >= MAX_U64_EXCL_F64 {
+        return Some(Ordering::Less);
+    }
+    let trunc = f as u64;
+    match u.cmp(&trunc) {
+        Ordering::Equal => {
+            let frac = f - (trunc as f64);
+            if frac > 0.0 {
+                Some(Ordering::Less)
+            } else {
+                Some(Ordering::Equal)
+            }
+        }
+        ord => Some(ord),
+    }
+}
+
 /// Exact cross-type numeric comparison (`i64` vs `f64`) without precision loss above `2^53`.
 #[inline]
 #[must_use]
@@ -224,6 +289,21 @@ pub const fn mix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^ (x >> 31)
+}
+
+/// Returns a runtime-randomized 64-bit hash seed under `std`, or a deterministic mixed seed
+/// derived from `salt` under `no_std`.
+#[inline]
+#[must_use]
+pub(crate) fn runtime_hash_seed(salt: u64) -> u64 {
+    #[cfg(feature = "std")]
+    {
+        mix64(crate::host::os_seed() ^ salt)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        mix64(0x9e37_79b9_7f4a_7c15 ^ salt)
+    }
 }
 
 /// Seeded 64-bit hash of a signed 64-bit integer in the unified cross-type numeric hash space.
@@ -349,6 +429,13 @@ pub const fn i32_to_sortable_u32(v: i32) -> u32 {
     (v as u32) ^ (1u32 << 31)
 }
 
+/// Seeded 64-bit hash of a boolean value in the unified hash space.
+#[inline(always)]
+#[must_use]
+pub(crate) const fn hash_bool(b: bool, seed: u64) -> u64 {
+    mix64(b as u64 ^ seed ^ HASH_TAG_BOOL)
+}
+
 /// Seeded 64-bit hash of a `NULL` key value.
 #[inline]
 #[must_use]
@@ -372,14 +459,23 @@ pub const fn f64_to_minmax_u64(v: f64) -> u64 {
 #[inline]
 #[must_use]
 pub fn hash_scalar(val: &super::ScalarValue, seed: u64) -> u64 {
+    hash_scalar_depth(val, seed, 0)
+}
+
+fn hash_scalar_depth(val: &super::ScalarValue, seed: u64, depth: usize) -> u64 {
+    if depth >= super::variant::MAX_VARIANT_DEPTH {
+        return hash_null_key(seed);
+    }
     match val {
         super::ScalarValue::Null | super::ScalarValue::Absent => hash_null_key(seed),
         super::ScalarValue::Bool(b) => mix64(u64::from(*b) ^ seed ^ HASH_TAG_BOOL),
         super::ScalarValue::Int32(v) | super::ScalarValue::Date32(v) => {
             hash_numeric_i64(i64::from(*v), seed)
         }
-        super::ScalarValue::Int64(v) | super::ScalarValue::Timestamp64 { ticks: v, .. } => {
-            hash_numeric_i64(*v, seed)
+        super::ScalarValue::Int64(v) => hash_numeric_i64(*v, seed),
+        super::ScalarValue::UInt64(v) => hash_numeric_u64(*v, seed),
+        super::ScalarValue::Timestamp64 { ticks, unit, .. } => {
+            hash_numeric_decimal128(super::timestamp_to_nanos(*ticks, *unit), 0, seed)
         }
         super::ScalarValue::Int128(v) => hash_numeric_decimal128(*v, 0, seed),
         super::ScalarValue::Decimal128 { value, scale, .. } => {
@@ -387,24 +483,43 @@ pub fn hash_scalar(val: &super::ScalarValue, seed: u64) -> u64 {
         }
         super::ScalarValue::Float64(v) => hash_numeric_f64(*v, seed),
         super::ScalarValue::Utf8(s) => hash_bytes(s.as_bytes(), seed),
-        super::ScalarValue::Binary(b) | super::ScalarValue::Variant(b) => {
-            hash_bytes(b.as_slice(), seed)
+        super::ScalarValue::Binary(b) => hash_bytes(b.as_slice(), seed),
+        super::ScalarValue::Variant(b) => super::decode_variant_framed(b)
+            .and_then(|(meta, raw)| super::VariantRef::decode(meta, raw))
+            .map_or_else(|| hash_bytes(b.as_slice(), seed), |v| v.hash(seed)),
+        super::ScalarValue::List(items) => {
+            let mut acc = hash_array_init(items.len(), seed);
+            for (i, it) in items.iter().enumerate() {
+                acc = hash_array_step(acc, i, hash_scalar_depth(it, seed, depth + 1));
+            }
+            acc
+        }
+        super::ScalarValue::Struct(fields) => {
+            let mut acc = hash_object_init(fields.len(), seed);
+            for (name, val) in fields {
+                acc = hash_object_step(
+                    acc,
+                    name.as_bytes(),
+                    hash_scalar_depth(val, seed, depth + 1),
+                    seed,
+                );
+            }
+            acc
         }
     }
 }
 
 /// Seeded 64-bit hash of one row inside a [`super::ColumnVector`] in the unified cross-type hash
 /// space (guaranteeing identical hashes for equal values across `Flat*`, `Constant`, `Dictionary`,
-/// and `Variant`).
+/// `Variant`, `Struct`, and `List`).
 #[inline]
 #[must_use]
-pub fn hash_col_row(
-    col: &super::ColumnVector,
-    bufs: &[super::BufferBacking<'_>],
-    row: usize,
-    seed: u64,
-) -> u64 {
-    if !col.is_valid(row) {
+pub fn hash_col_row(col: &super::ColumnVector<'_>, row: usize, seed: u64) -> u64 {
+    hash_col_row_depth(col, row, seed, 0)
+}
+
+fn hash_col_row_depth(col: &super::ColumnVector<'_>, row: usize, seed: u64, depth: usize) -> u64 {
+    if !col.is_valid(row) || depth >= super::variant::MAX_VARIANT_DEPTH {
         return hash_null_key(seed);
     }
     let scale = match col.logical_type {
@@ -419,16 +534,48 @@ pub fn hash_col_row(
     };
     match &col.data {
         super::ColumnData::FlatI32(v) => hi(i64::from(v[row])),
-        super::ColumnData::FlatI64(v) => hi(v[row]),
+        super::ColumnData::FlatI64(v) => match col.logical_type {
+            super::LogicalType::Timestamp64 { unit, .. } => {
+                hash_numeric_decimal128(super::timestamp_to_nanos(v[row], unit), 0, seed)
+            }
+            _ => hi(v[row]),
+        },
+        super::ColumnData::FlatU64(v) => hash_numeric_u64(v[row], seed),
         super::ColumnData::FlatI128(v) => hash_numeric_decimal128(v[row], scale.unwrap_or(0), seed),
         super::ColumnData::FlatF64(v) => hash_numeric_f64(v[row], seed),
         super::ColumnData::FlatBool(v) => mix64(u64::from(v[row] != 0) ^ seed ^ HASH_TAG_BOOL),
-        super::ColumnData::StringView(v) => hash_string_view(v[row], bufs, seed),
-        super::ColumnData::Dictionary { keys, values } => {
-            hash_col_row(values, bufs, keys[row] as usize, seed)
+        super::ColumnData::StringView { views, buffers } => {
+            hash_string_view(views[row], buffers.as_slice(), seed)
         }
-        super::ColumnData::Variant(d) => d.hash_valid_row(row, bufs, seed),
-        super::ColumnData::Constant { value, .. } => hash_scalar(value, seed),
+        super::ColumnData::Dictionary { keys, values } => {
+            hash_col_row_depth(values, keys.get(row), seed, depth)
+        }
+        super::ColumnData::Variant(d) => d.hash_valid_row(row, seed),
+        super::ColumnData::Constant { value, .. } => hash_scalar_depth(value, seed, depth),
+        super::ColumnData::List { offsets, values } => {
+            let (s, e) = (offsets[row] as usize, offsets[row + 1] as usize);
+            let mut acc = hash_array_init(e - s, seed);
+            for (i, elem_idx) in (s..e).enumerate() {
+                acc = hash_array_step(
+                    acc,
+                    i,
+                    hash_col_row_depth(values, elem_idx, seed, depth + 1),
+                );
+            }
+            acc
+        }
+        super::ColumnData::Struct { fields, .. } => {
+            let mut acc = hash_object_init(fields.len(), seed);
+            for (name, fcol) in fields {
+                acc = hash_object_step(
+                    acc,
+                    name.as_bytes(),
+                    hash_col_row_depth(fcol, row, seed, depth + 1),
+                    seed,
+                );
+            }
+            acc
+        }
     }
 }
 

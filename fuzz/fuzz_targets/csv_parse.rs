@@ -96,7 +96,7 @@ fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
             let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
             let mut row = Vec::with_capacity(b.columns.len());
             for c in &b.columns {
-                row.push(c.slice_row_scalar(phys, &b.buffers));
+                row.push(c.slice_row_scalar(phys));
             }
             rows.push(row);
         }
@@ -259,7 +259,7 @@ fuzz_target!(|data: &[u8]| {
                                 if !batch.is_empty() {
                                     let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
                                     for c in &batch.columns {
-                                        let _ = c.slice_row_scalar(phys, &batch.buffers);
+                                        let _ = c.slice_row_scalar(phys);
                                     }
                                 }
                             }
@@ -312,7 +312,7 @@ fuzz_target!(|data: &[u8]| {
                         if !batch.is_empty() {
                             let phys = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
                             for c in &batch.columns {
-                                let _ = c.slice_row_scalar(phys, &batch.buffers);
+                                let _ = c.slice_row_scalar(phys);
                             }
                         }
                     }

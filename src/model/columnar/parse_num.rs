@@ -1,8 +1,10 @@
-//! Fast, exact `no_std` numeric, boolean, and ISO-8601 date parsers for CSV cells.
+//! Fast, exact `no_std` numeric, boolean, temporal, and decimal parsers for columnar scans.
 //!
 //! Zero external dependencies: uses SWAR 8-digit integer decoding, Clinger's exact `<= 15`-digit
-//! `f64` fast path with `str::parse::<f64>()` fallback for 100% IEEE-754 correctness, and Howard
-//! Hinnant's exact civil-date formula for `Date32`.
+//! `f64` fast path with `str::parse::<f64>()` fallback for 100% IEEE-754 correctness, Howard
+//! Hinnant's exact civil-date formula for `Date32`/`Timestamp64`, and exact `i128` decimal scaling.
+
+use super::TimeUnit;
 
 /// Exact powers of 10 representable with zero rounding error in IEEE-754 `f64` (`10^0..=10^22`).
 static POW10_F64: [f64; 23] = [
@@ -234,7 +236,6 @@ pub(crate) fn parse_f64_fast(bytes: &[u8]) -> Option<f64> {
 ///
 /// Validates Gregorian month lengths and leap years exactly and converts via Howard Hinnant's
 /// `days_from_civil` algorithm.
-#[cfg(feature = "fmt-csv")]
 #[inline]
 #[must_use]
 pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
@@ -284,6 +285,202 @@ pub(crate) fn parse_date32_ymd(bytes: &[u8]) -> Option<i32> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe as i32 - 719_468)
+}
+
+#[inline(always)]
+fn parse_2_digits(a: u8, b: u8) -> Option<u32> {
+    let d0 = a.wrapping_sub(b'0');
+    let d1 = b.wrapping_sub(b'0');
+    if d0 > 9 || d1 > 9 {
+        return None;
+    }
+    Some(u32::from(d0) * 10 + u32::from(d1))
+}
+
+/// Parses an ISO-8601 / RFC 3339 timestamp (`YYYY-MM-DD[T|t| ]HH:MM:SS[.f{1..9}][Z|±HH[:]MM]`)
+/// into exact `i64` ticks in `unit` since the Unix epoch (`1970-01-01T00:00:00Z`).
+#[inline]
+#[must_use]
+pub(crate) fn parse_timestamp64_iso8601(
+    bytes: &[u8],
+    unit: TimeUnit,
+    require_tz: bool,
+) -> Option<i64> {
+    if bytes.len() < 19
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let days = parse_date32_ymd(&bytes[..10])?;
+    let (h, m, s) = (
+        parse_2_digits(bytes[11], bytes[12])?,
+        parse_2_digits(bytes[14], bytes[15])?,
+        parse_2_digits(bytes[17], bytes[18])?,
+    );
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+    let (mut pos, mut nanos) = (19usize, 0u32);
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let (frac_start, mut mul) = (pos, 100_000_000u32);
+        while let Some(&b) = bytes.get(pos) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            if mul == 0 {
+                return None;
+            }
+            nanos += u32::from(d) * mul;
+            mul /= 10;
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    let tz_secs: i64 = match bytes.get(pos..) {
+        Some(&[]) if !require_tz => 0,
+        Some(&[b'Z' | b'z']) => 0,
+        Some([sign @ (b'+' | b'-'), rest @ ..]) => {
+            let (th, tm) = match rest {
+                [a, b, b':', c, d] | [a, b, c, d] => {
+                    (parse_2_digits(*a, *b)?, parse_2_digits(*c, *d)?)
+                }
+                _ => return None,
+            };
+            if th > 23 || tm > 59 {
+                return None;
+            }
+            let off = i64::from(th) * 3600 + i64::from(tm) * 60;
+            if *sign == b'-' { -off } else { off }
+        }
+        _ => return None,
+    };
+    let secs = i128::from(days) * 86_400 + i128::from(h * 3600 + m * 60 + s) - i128::from(tz_secs);
+    let ticks = match unit {
+        TimeUnit::Second => secs,
+        TimeUnit::Millisecond => secs
+            .checked_mul(1_000)?
+            .checked_add(i128::from(nanos / 1_000_000))?,
+        TimeUnit::Microsecond => secs
+            .checked_mul(1_000_000)?
+            .checked_add(i128::from(nanos / 1_000))?,
+        TimeUnit::Nanosecond => secs
+            .checked_mul(1_000_000_000)?
+            .checked_add(i128::from(nanos))?,
+    };
+    i64::try_from(ticks).ok()
+}
+
+/// Parses an exact base-10 decimal (`[+|-]digits[.digits][e|E[+|-]digits]`) scaled to
+/// `(precision, scale)` with zero floating-point rounding and strict overflow/precision checks.
+#[inline]
+#[must_use]
+pub(crate) fn parse_decimal128_exact(bytes: &[u8], precision: u8, scale: i8) -> Option<i128> {
+    if !(1..=38).contains(&precision) || bytes.is_empty() {
+        return None;
+    }
+    let (neg, mut i) = match bytes[0] {
+        b'-' => (true, 1usize),
+        b'+' => (false, 1usize),
+        _ => (false, 0usize),
+    };
+    let (mut mantissa, mut exp10, mut any_digit) = (0u128, 0i32, false);
+    while let Some(&b) = bytes.get(i) {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        any_digit = true;
+        mantissa = mantissa.checked_mul(10)?.checked_add(u128::from(d))?;
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let mut tz = 0i32;
+        while let Some(&b) = bytes.get(i) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
+            }
+            any_digit = true;
+            if d == 0 {
+                tz = tz.checked_add(1)?;
+            } else {
+                if tz > 0 {
+                    if mantissa != 0 {
+                        mantissa =
+                            mantissa.checked_mul(10u128.checked_pow(u32::try_from(tz).ok()?)?)?;
+                    }
+                    exp10 = exp10.checked_sub(tz)?;
+                    tz = 0;
+                }
+                mantissa = mantissa.checked_mul(10)?.checked_add(u128::from(d))?;
+                exp10 = exp10.checked_sub(1)?;
+            }
+            i += 1;
+        }
+    }
+    if !any_digit {
+        return None;
+    }
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        let exp_neg = match bytes.get(i) {
+            Some(b'-') => {
+                i += 1;
+                true
+            }
+            Some(b'+') => {
+                i += 1;
+                false
+            }
+            _ => false,
+        };
+        let (exp_start, mut parsed_exp) = (i, 0i32);
+        while let Some(&b) = bytes.get(i) {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                return None;
+            }
+            parsed_exp = parsed_exp.checked_mul(10)?.checked_add(i32::from(d))?;
+            i += 1;
+        }
+        if i == exp_start {
+            return None;
+        }
+        exp10 = if exp_neg {
+            exp10.checked_sub(parsed_exp)?
+        } else {
+            exp10.checked_add(parsed_exp)?
+        };
+    }
+    if i != bytes.len() {
+        return None;
+    }
+    if mantissa == 0 {
+        return Some(0);
+    }
+    let shift = exp10.checked_add(i32::from(scale))?;
+    if shift > 0 {
+        mantissa = mantissa.checked_mul(10u128.checked_pow(u32::try_from(shift).ok()?)?)?;
+    } else if shift < 0 {
+        for _ in 0..u32::try_from(shift.checked_neg()?).ok()? {
+            if mantissa % 10 != 0 {
+                return None;
+            }
+            mantissa /= 10;
+        }
+    }
+    if mantissa >= 10u128.pow(u32::from(precision)) {
+        return None;
+    }
+    let val = i128::try_from(mantissa).ok()?;
+    Some(if neg { -val } else { val })
 }
 
 /// Parses a CSV boolean literal (`true`/`false`, ASCII case-insensitive, or `1`/`0`).
@@ -419,7 +616,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "fmt-csv")]
     #[test]
     fn date32_leap_years_and_epoch() {
         assert_eq!(parse_date32_ymd(b"1970-01-01"), Some(0));
@@ -433,6 +629,56 @@ mod tests {
         assert_eq!(parse_date32_ymd(b"2024-13-10"), None);
         assert_eq!(parse_date32_ymd(b"2024-04-31"), None);
         assert_eq!(parse_date32_ymd(b"2024-4-10"), None);
+    }
+
+    #[test]
+    fn timestamp64_iso8601_and_decimal128_exact_edges() {
+        assert_eq!(
+            parse_timestamp64_iso8601(b"1970-01-01T00:00:00Z", TimeUnit::Microsecond, true),
+            Some(0)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"1969-12-31T23:59:59.500Z", TimeUnit::Millisecond, true),
+            Some(-500)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(
+                b"2024-02-29T12:30:45.123456+02:00",
+                TimeUnit::Microsecond,
+                true
+            ),
+            Some((19782i64 * 86_400 + 10 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"2024-02-29 12:30:45", TimeUnit::Second, false),
+            Some(19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45)
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"2024-02-29T12:30:45", TimeUnit::Second, true),
+            None
+        );
+        assert_eq!(
+            parse_timestamp64_iso8601(b"2024-02-29T12:30:45.Z", TimeUnit::Second, true),
+            None
+        );
+
+        assert_eq!(parse_decimal128_exact(b"123.45", 10, 2), Some(12345));
+        assert_eq!(parse_decimal128_exact(b"-0.0500", 10, 2), Some(-5));
+        assert_eq!(parse_decimal128_exact(b"1.5e2", 10, 2), Some(15000));
+        assert_eq!(parse_decimal128_exact(b"12300", 10, -2), Some(123));
+        assert_eq!(parse_decimal128_exact(b"1.234", 10, 2), None);
+        assert_eq!(parse_decimal128_exact(b"10000000000", 10, 0), None);
+        assert_eq!(parse_decimal128_exact(b"0.000", 1, 2), Some(0));
+        assert_eq!(
+            parse_decimal128_exact(b"0.0000000000000000000000000000000000000001e40", 10, 0),
+            Some(1)
+        );
+        assert_eq!(
+            parse_decimal128_exact(b"1.0000000000000000000000000000000000000001e40", 38, 0),
+            None
+        );
+        assert_eq!(parse_decimal128_exact(b"1e99999999999999", 38, 0), None);
+        assert_eq!(parse_decimal128_exact(b"1e-99999999999999", 38, 0), None);
     }
 
     #[cfg(feature = "fmt-csv")]

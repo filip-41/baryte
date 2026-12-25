@@ -60,14 +60,21 @@ pub struct ColumnMeta {
     pub(crate) is_uint64: bool,
 }
 
+/// Decoded column-chunk statistics for a single projected column inside a row group.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowGroupColumnStats {
+    /// Minimum column value decoded from statistics, if present and sound.
+    pub min: Option<ScalarValue>,
+    /// Maximum column value decoded from statistics, if present and sound.
+    pub max: Option<ScalarValue>,
+    /// Null count declared in column-chunk statistics, if present.
+    pub null_count: Option<u64>,
+    /// Total number of rows in the row group.
+    pub row_count: u64,
+}
+
 /// Decodes raw Parquet statistics min/max bytes into a [`ScalarValue`].
-///
-/// Returns `None` if bytes are truncated, malformed, or carry unsigned 64-bit values whose signed
-/// `i64` order could be unsound.
 pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<ScalarValue> {
-    if col.is_uint64 {
-        return None;
-    }
     match col.physical_type {
         PhysicalType::Boolean => {
             if bytes.len() == 1 {
@@ -81,7 +88,9 @@ pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<Scala
                 return None;
             }
             let raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-            if col.is_uint32 {
+            if matches!(col.logical_type, LogicalType::Date32) {
+                Some(ScalarValue::Date32(raw))
+            } else if col.is_uint32 {
                 Some(ScalarValue::Int64(i64::from(raw as u32)))
             } else {
                 Some(ScalarValue::Int32(raw))
@@ -91,10 +100,20 @@ pub(crate) fn decode_stat_scalar(bytes: &[u8], col: &ColumnMeta) -> Option<Scala
             if bytes.len() != 8 {
                 return None;
             }
-            let raw = i64::from_le_bytes([
+            let arr = [
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            Some(ScalarValue::Int64(raw))
+            ];
+            if let LogicalType::Timestamp64 { unit, tz_id } = col.logical_type {
+                Some(ScalarValue::Timestamp64 {
+                    ticks: i64::from_le_bytes(arr),
+                    tz_id,
+                    unit,
+                })
+            } else if col.is_uint64 {
+                Some(ScalarValue::UInt64(u64::from_le_bytes(arr)))
+            } else {
+                Some(ScalarValue::Int64(i64::from_le_bytes(arr)))
+            }
         }
         PhysicalType::Float => {
             if bytes.len() != 4 {
@@ -190,7 +209,7 @@ fn legacy_min_max_is_sound(col: &ColumnMeta) -> bool {
     }
 }
 
-fn extract_min_max(
+pub(crate) fn extract_min_max(
     stats: &Statistics,
     col: &ColumnMeta,
 ) -> (Option<ScalarValue>, Option<ScalarValue>) {

@@ -12,10 +12,9 @@ const SLOT_TAKEN: u8 = 2;
 const SLOT_SLEEPING: u8 = 3;
 
 #[cfg(not(miri))]
-const WORKER_SPIN_MICROS: u64 = 200;
+const WORKER_SPIN_ITERS: u32 = 1024;
 
-/// 128-byte cache-line-isolated per-worker handoff slot (prevents Apple Silicon 128 B and x86 64 B
-/// false sharing). Hot bursts stay purely atomic; workers park on `wake_cv` after brief spinning.
+/// 128-byte cache-line-isolated per-worker handoff slot.
 #[repr(align(128))]
 struct WorkerSlot {
     state: AtomicU8,
@@ -23,8 +22,8 @@ struct WorkerSlot {
     wake_cv: Condvar,
 }
 
-impl WorkerSlot {
-    fn new() -> Self {
+impl Default for WorkerSlot {
+    fn default() -> Self {
         Self {
             state: AtomicU8::new(SLOT_IDLE),
             wake_mu: Mutex::new(()),
@@ -35,11 +34,8 @@ impl WorkerSlot {
 
 struct Shared {
     slots: Box<[WorkerSlot]>,
-    // Type-erased `&(dyn Fn(usize, usize) + Sync)` valid strictly while `remaining > 0`
-    // and `run_parallel` has not yet passed its completion barrier (including on unwind).
     task_ptr: AtomicPtr<()>,
     active_workers: AtomicUsize,
-    // Isolated onto its own 128 B cache line so worker `fetch_sub` never invalidates `task_ptr`.
     remaining: CachePadded<AtomicUsize>,
     caller_sleeping: AtomicBool,
     caller_mu: Mutex<()>,
@@ -55,9 +51,9 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Shared {
-    fn new(slots: Box<[WorkerSlot]>) -> Self {
+    fn new(bg: usize) -> Self {
         Self {
-            slots,
+            slots: (0..bg).map(|_| WorkerSlot::default()).collect(),
             task_ptr: AtomicPtr::new(core::ptr::null_mut()),
             active_workers: AtomicUsize::new(0),
             remaining: CachePadded::new(AtomicUsize::new(0)),
@@ -97,12 +93,7 @@ impl Shared {
     }
 }
 
-/// Caller-owned reusable scoped thread pool.
-///
-/// The calling thread participates as worker `0`, so `new(n)` spawns at most `n - 1` background
-/// threads (clamped to `1..=257` total workers). Nested or concurrent calls to
-/// [`Executor::run_parallel`] on the same pool run inline on the calling thread instead of
-/// deadlocking or oversubscribing.
+/// Caller-owned reusable scoped thread pool (`new(n)` spawns at most `n - 1` background threads).
 pub struct ThreadPoolExecutor {
     threads: usize,
     in_flight: AtomicBool,
@@ -112,17 +103,10 @@ pub struct ThreadPoolExecutor {
 
 impl ThreadPoolExecutor {
     /// Creates a thread pool with up to `threads` total workers (including the calling thread).
-    ///
-    /// Values `< 1` are clamped to `1`, and background workers are capped at `256`.
     #[must_use]
     pub fn new(threads: usize) -> Self {
-        let requested = threads.max(1);
-        let bg = requested.saturating_sub(1).min(256);
-        let mut slots = Vec::with_capacity(bg);
-        for _ in 0..bg {
-            slots.push(WorkerSlot::new());
-        }
-        let shared = Arc::new(Shared::new(slots.into_boxed_slice()));
+        let bg = threads.max(1).saturating_sub(1).min(256);
+        let shared = Arc::new(Shared::new(bg));
         let mut handles = Vec::with_capacity(bg);
         for slot_idx in 0..bg {
             let s = Arc::clone(&shared);
@@ -131,9 +115,8 @@ impl ThreadPoolExecutor {
                 Err(_) => break,
             }
         }
-        let threads = 1 + handles.len();
         Self {
-            threads,
+            threads: 1 + handles.len(),
             in_flight: AtomicBool::new(false),
             shared,
             handles,
@@ -143,10 +126,7 @@ impl ThreadPoolExecutor {
     /// Creates a thread pool sized to [`std::thread::available_parallelism`] (falling back to `1`).
     #[must_use]
     pub fn available() -> Self {
-        let n = thread::available_parallelism()
-            .map(core::num::NonZeroUsize::get)
-            .unwrap_or(1);
-        Self::new(n)
+        Self::new(thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get))
     }
 }
 
@@ -191,23 +171,17 @@ fn worker_loop(slot_idx: usize, shared: Arc<Shared>) {
     let worker_id = slot_idx + 1;
     let slot = &shared.slots[slot_idx];
     loop {
-        // Brief spin phase keeps back-to-back waves lock/syscall-free.
+        // Brief spin phase keeps back-to-back waves lock/syscall-free without clock syscalls.
         #[cfg(not(miri))]
         {
-            let mut spins = 0u32;
-            let mut start: Option<std::time::Instant> = None;
-            while slot.state.load(Ordering::Relaxed) == SLOT_IDLE {
+            for _ in 0..WORKER_SPIN_ITERS {
+                if slot.state.load(Ordering::Relaxed) != SLOT_IDLE {
+                    break;
+                }
                 if shared.shutdown.load(Ordering::Acquire) {
                     return;
                 }
                 core::hint::spin_loop();
-                spins = spins.wrapping_add(1);
-                if (spins & 63) == 0 {
-                    let t0 = *start.get_or_insert_with(std::time::Instant::now);
-                    if t0.elapsed().as_micros() >= u128::from(WORKER_SPIN_MICROS) {
-                        break;
-                    }
-                }
             }
         }
 
@@ -279,46 +253,15 @@ impl Drop for InFlightGuard<'_> {
 /// Ensures all background workers finish borrowing `task_ptr` even if worker 0 unwinds.
 struct JoinGuard<'a> {
     shared: &'a Shared,
-    bg_count: usize,
-    task_ptr: *const (),
-    active_workers: usize,
     joined: bool,
 }
 
 impl JoinGuard<'_> {
-    fn wait(&mut self, allow_steal: bool) -> Option<Box<dyn Any + Send>> {
+    fn wait(&mut self) -> Option<Box<dyn Any + Send>> {
         if self.joined {
             return None;
         }
         self.joined = true;
-
-        // Steal back any unstarted `SLOT_HANDED` slots inline so a sleeping/cold worker never
-        // delays a short parallel wave. Disabled during worker-0 unwind to avoid double-panic.
-        if allow_steal && self.shared.remaining.load(Ordering::Acquire) > 0 {
-            for slot_idx in 0..self.bg_count {
-                let slot = &self.shared.slots[slot_idx];
-                if slot.state.load(Ordering::Relaxed) == SLOT_HANDED
-                    && slot
-                        .state
-                        .compare_exchange(
-                            SLOT_HANDED,
-                            SLOT_IDLE,
-                            Ordering::AcqRel,
-                            Ordering::Relaxed,
-                        )
-                        .is_ok()
-                {
-                    let res = catch_unwind(AssertUnwindSafe(|| {
-                        // SAFETY: `task_ptr` is alive until `wait` returns.
-                        unsafe { call_task(self.task_ptr, slot_idx + 1, self.active_workers) };
-                    }));
-                    if let Err(payload) = res {
-                        self.shared.record_panic(payload);
-                    }
-                    self.shared.remaining.fetch_sub(1, Ordering::SeqCst);
-                }
-            }
-        }
 
         #[cfg(not(miri))]
         for _ in 0..4096 {
@@ -358,7 +301,7 @@ impl JoinGuard<'_> {
 
 impl Drop for JoinGuard<'_> {
     fn drop(&mut self) {
-        if let Some(wp) = self.wait(false) {
+        if let Some(wp) = self.wait() {
             let _ = catch_unwind(AssertUnwindSafe(|| drop(wp)));
         }
     }
@@ -402,13 +345,10 @@ impl Executor for ThreadPoolExecutor {
 
         let mut join_guard = JoinGuard {
             shared: &self.shared,
-            bg_count,
-            task_ptr,
-            active_workers: count,
             joined: false,
         };
         let caller_res = catch_unwind(AssertUnwindSafe(|| task(0, count)));
-        let worker_panic = join_guard.wait(caller_res.is_ok());
+        let worker_panic = join_guard.wait();
 
         if let Err(payload) = caller_res {
             if let Some(wp) = worker_panic {

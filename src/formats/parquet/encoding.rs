@@ -509,6 +509,19 @@ impl<'a> PlainDecoder<'a> {
         Ok(())
     }
 
+    pub(crate) fn read_u64(&mut self, n: usize, out: &mut Vec<u64>) -> Result<(), ParquetError> {
+        let bytes = self.take(
+            n.checked_mul(8)
+                .ok_or(ParquetError::Corrupt("PLAIN u64 length overflow"))?,
+        )?;
+        out.reserve(n);
+        let (chunks, _) = bytes.as_chunks::<8>();
+        for &chunk in chunks {
+            out.push(u64::from_le_bytes(chunk));
+        }
+        Ok(())
+    }
+
     pub(crate) fn read_f32_as_f64(
         &mut self,
         n: usize,

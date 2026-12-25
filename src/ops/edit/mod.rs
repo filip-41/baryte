@@ -7,6 +7,7 @@ pub mod path;
 /// Post-commit round-trip, edit-application, and tape-equivalence verifier.
 pub mod verify;
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -69,8 +70,62 @@ fn convert_tree_to_format(
     }
 }
 
+/// Single path-addressed mutation inside an atomic [`EditSession::apply_batch`] call.
+#[derive(Debug, Clone)]
+pub enum BatchEditOp<'a> {
+    /// Replaces the value at `path` with `value`.
+    Set {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+        /// Replacement value.
+        value: ValueSpec,
+    },
+    /// Replaces the value at `path` with a validated raw syntax fragment.
+    ReplaceRaw {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+        /// Validated raw syntax bytes.
+        raw: &'a str,
+    },
+    /// Inserts a member or item into `container` at `pos`.
+    Insert {
+        /// Container path.
+        container: &'a [EditStep<'a>],
+        /// Insertion position.
+        pos: Position,
+        /// Member or item to insert.
+        spec: InsertSpec,
+    },
+    /// Deletes the member or item at `path`.
+    Delete {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+    },
+    /// Renames the member at `path` to `new_key`.
+    Rename {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+        /// Replacement key name.
+        new_key: &'a str,
+    },
+    /// Sets a comment or format metadata fact on `path`.
+    SetFact {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+        /// Fact payload.
+        fact: FactEdit,
+    },
+    /// Removes comments or format metadata from `path`.
+    DeleteFact {
+        /// Target path.
+        path: &'a [EditStep<'a>],
+        /// Fact zone selector.
+        selector: FactSelector,
+    },
+}
+
 /// Options controlling [`EditSession::commit`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct EditOptions {
     /// Permit layout reflow when formatting overrides are requested.
     pub reflow: bool,
@@ -86,21 +141,6 @@ pub struct EditOptions {
     pub target_format: Option<FormatId>,
     /// Run the post-commit CST verifier before returning.
     pub verify: bool,
-}
-
-impl Default for EditOptions {
-    #[inline]
-    fn default() -> Self {
-        Self {
-            reflow: false,
-            edit_anchors: false,
-            comment_policy: CommentPolicy::PreserveDetached,
-            indent: None,
-            tab: false,
-            target_format: None,
-            verify: false,
-        }
-    }
 }
 
 /// Output of [`EditSession::commit`], pairing rendered UTF-8 bytes with minimal [`TextEdit`]s,
@@ -175,20 +215,17 @@ impl EditSession {
     pub fn tree(&self) -> &CstTree {
         &self.tree
     }
-
     /// Returns the session's [`FormatId`].
     #[inline]
     #[must_use]
     pub const fn format(&self) -> FormatId {
         self.format
     }
-
     /// Sets the default [`CommentPolicy`] used by [`Self::delete`] and [`Self::move_node`].
     #[inline]
     pub fn set_comment_policy(&mut self, policy: CommentPolicy) {
         self.comment_policy = policy;
     }
-
     /// Enables or disables automatic YAML alias/anchor unsharing during mutating edits.
     #[inline]
     pub fn set_edit_anchors(&mut self, allow: bool) {
@@ -212,16 +249,12 @@ impl EditSession {
         self.driver.project_tape(&self.tree)
     }
 
-    /// Resolves a [`TapeProvenance`] handle from [`Self::project_tape`] to a live CST [`ChildId`]
-    /// for read-only inspection (refuses YAML aliases/inherited merge keys with
-    /// [`EditError::AliasUnshare`]).
+    /// Resolves a [`TapeProvenance`] handle to a live CST [`ChildId`] for read-only inspection.
     pub fn resolve_provenance(&self, entry: TapeProvenance) -> Result<ChildId, EditError> {
         path::resolve_provenance_read(&self.tree, entry)
     }
 
-    /// Resolves a [`TapeProvenance`] handle from [`Self::project_tape`] to a live mutable CST
-    /// [`ChildId`], automatically unsharing YAML aliases or merge-inherited keys when
-    /// [`Self::set_edit_anchors`] is enabled.
+    /// Resolves a [`TapeProvenance`] handle to a live mutable CST [`ChildId`], unsharing YAML aliases when allowed.
     pub fn resolve_provenance_for_edit(
         &mut self,
         entry: TapeProvenance,
@@ -234,8 +267,12 @@ impl EditSession {
         )
     }
 
-    fn resolve_for_mutation(&mut self, target: EditTarget<'_>) -> Result<ChildId, EditError> {
-        path::resolve_target_with_driver(
+    fn resolve_and_prepare(
+        &mut self,
+        target: EditTarget<'_>,
+        kind: MutationKind,
+    ) -> Result<ChildId, EditError> {
+        let cid = path::resolve_target_with_driver(
             &mut self.tree,
             self.driver,
             target,
@@ -243,6 +280,13 @@ impl EditSession {
                 allow_unshare: self.edit_anchors,
                 unshared: &mut self.pending_unshared,
             },
+        )?;
+        self.driver.prepare_mutation(
+            &mut self.tree,
+            cid,
+            kind,
+            self.edit_anchors,
+            &mut self.pending_unshared,
         )
     }
 
@@ -252,14 +296,7 @@ impl EditSession {
         kind: MutationKind,
         op: impl FnOnce(&dyn CstEditDriver, &mut CstTree, ChildId) -> Result<R, EditError>,
     ) -> Result<R, EditError> {
-        let cid = self.resolve_for_mutation(target)?;
-        let cid = self.driver.prepare_mutation(
-            &mut self.tree,
-            cid,
-            kind,
-            self.edit_anchors,
-            &mut self.pending_unshared,
-        )?;
+        let cid = self.resolve_and_prepare(target, kind)?;
         op(self.driver, &mut self.tree, cid)
     }
 
@@ -376,22 +413,8 @@ impl EditSession {
         dst_container: EditTarget<'_>,
         pos: Position,
     ) -> Result<(), EditError> {
-        let sc = self.resolve_for_mutation(src)?;
-        let sc = self.driver.prepare_mutation(
-            &mut self.tree,
-            sc,
-            MutationKind::DeleteEntry,
-            self.edit_anchors,
-            &mut self.pending_unshared,
-        )?;
-        let dc = self.resolve_for_mutation(dst_container)?;
-        let dc = self.driver.prepare_mutation(
-            &mut self.tree,
-            dc,
-            MutationKind::ContainerMutate,
-            self.edit_anchors,
-            &mut self.pending_unshared,
-        )?;
+        let sc = self.resolve_and_prepare(src, MutationKind::DeleteEntry)?;
+        let dc = self.resolve_and_prepare(dst_container, MutationKind::ContainerMutate)?;
         let pol = self.comment_policy;
         let outcome = self.driver.move_node(&mut self.tree, sc, dc, pos, pol)?;
         self.record_delete_outcome(outcome, pol, true);
@@ -400,12 +423,10 @@ impl EditSession {
 
     /// Sets a comment or format metadata fact on `target`.
     pub fn set_fact(&mut self, target: EditTarget<'_>, fact: FactEdit) -> Result<(), EditError> {
-        let is_yaml_anchor = matches!(fact, FactEdit::YamlAnchor(_));
-        self.mutate_target(
-            target,
-            MutationKind::FactMutate { is_yaml_anchor },
-            |d, t, c| d.set_fact(t, c, fact),
-        )
+        let kind = MutationKind::FactMutate {
+            is_yaml_anchor: matches!(fact, FactEdit::YamlAnchor(_)),
+        };
+        self.mutate_target(target, kind, |d, t, c| d.set_fact(t, c, fact))
     }
 
     /// Removes comments or format metadata from the selected fact zone on `target`.
@@ -414,12 +435,10 @@ impl EditSession {
         target: EditTarget<'_>,
         selector: FactSelector,
     ) -> Result<(), EditError> {
-        let is_yaml_anchor = matches!(selector, FactSelector::YamlAnchor);
-        self.mutate_target(
-            target,
-            MutationKind::FactMutate { is_yaml_anchor },
-            |d, t, c| d.delete_fact(t, c, selector),
-        )
+        let kind = MutationKind::FactMutate {
+            is_yaml_anchor: matches!(selector, FactSelector::YamlAnchor),
+        };
+        self.mutate_target(target, kind, |d, t, c| d.delete_fact(t, c, selector))
     }
 
     /// Formats a flow container subtree into pretty-printed multiline block layout.
@@ -441,6 +460,135 @@ impl EditSession {
         })
     }
 
+    /// Applies a batch of path mutations atomically in one coalesced pass.
+    ///
+    /// Consecutive same-depth leaf value updates (`Set` / `ReplaceRaw`) are pre-resolved while
+    /// container hash indices stay warm and coalesced per target; consecutive indexed `Delete`
+    /// siblings are sorted descending so earlier removals never shift later indices. Any error
+    /// rolls back the session completely.
+    pub fn apply_batch(&mut self, ops: &[BatchEditOp<'_>]) -> Result<(), EditError> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let saved = (
+            self.tree.clone(),
+            self.pending_unshared.len(),
+            self.hoisted_detached.len(),
+        );
+        let res = self.apply_batch_inner(ops);
+        if res.is_err() {
+            (self.tree, ..) = (saved.0,);
+            self.pending_unshared.truncate(saved.1);
+            self.hoisted_detached.truncate(saved.2);
+        }
+        res
+    }
+
+    fn apply_batch_inner(&mut self, ops: &[BatchEditOp<'_>]) -> Result<(), EditError> {
+        let mut i = 0usize;
+        while i < ops.len() {
+            if let Some(p0) = batch_value_path(&ops[i]) {
+                let mut end = i + 1;
+                while end < ops.len()
+                    && batch_value_path(&ops[end]).is_some_and(|p| p.len() == p0.len())
+                {
+                    end += 1;
+                }
+                if end - i > 1 {
+                    let unshared_before = self.pending_unshared.len();
+                    let mut resolved: Vec<(ChildId, usize)> = Vec::with_capacity(end - i);
+                    let mut seen: BTreeSet<ChildId> = BTreeSet::new();
+                    for (off, op) in ops[i..end].iter().enumerate() {
+                        let cid = self.resolve_and_prepare(
+                            EditTarget::Path(batch_value_path(op).unwrap()),
+                            MutationKind::ValueReplace,
+                        )?;
+                        if self.pending_unshared.len() != unshared_before {
+                            resolved.push((cid, i + off));
+                            end = i + off + 1;
+                            break;
+                        }
+                        if !seen.insert(cid) {
+                            end = i + off;
+                            break;
+                        }
+                        resolved.push((cid, i + off));
+                    }
+                    for (cid, k) in resolved {
+                        match &ops[k] {
+                            BatchEditOp::Set { value, .. } => {
+                                self.driver.set(&mut self.tree, cid, value.clone())?;
+                            }
+                            BatchEditOp::ReplaceRaw { raw, .. } => {
+                                self.driver.replace_raw(&mut self.tree, cid, raw)?;
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            if let BatchEditOp::Delete { path } = ops[i]
+                && let Some((EditStep::Index(_), parent)) = path.split_last()
+            {
+                let mut end = i + 1;
+                while end < ops.len()
+                    && matches!(ops[end], BatchEditOp::Delete { path: p } if matches!(p.split_last(), Some((EditStep::Index(_), par)) if par == parent))
+                {
+                    end += 1;
+                }
+                if end - i > 1 {
+                    let mut order: Vec<(usize, usize)> = (i..end)
+                        .map(|k| match ops[k] {
+                            BatchEditOp::Delete { path: p } => match p.last() {
+                                Some(EditStep::Index(idx)) => (*idx, k),
+                                _ => unreachable!(),
+                            },
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    order.dedup_by_key(|(idx, _)| *idx);
+                    for (_, k) in order {
+                        if let BatchEditOp::Delete { path: p } = ops[k] {
+                            self.delete(EditTarget::Path(p))?;
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+            match &ops[i] {
+                BatchEditOp::Set { path, value } => {
+                    self.set(EditTarget::Path(path), value.clone())?
+                }
+                BatchEditOp::ReplaceRaw { path, raw } => {
+                    self.replace_raw(EditTarget::Path(path), raw)?
+                }
+                BatchEditOp::Insert {
+                    container,
+                    pos,
+                    spec,
+                } => {
+                    let _ = self.insert(EditTarget::Path(container), *pos, spec.clone())?;
+                }
+                BatchEditOp::Delete { path } => self.delete(EditTarget::Path(path))?,
+                BatchEditOp::Rename { path, new_key } => {
+                    self.rename(EditTarget::Path(path), new_key)?
+                }
+                BatchEditOp::SetFact { path, fact } => {
+                    self.set_fact(EditTarget::Path(path), fact.clone())?
+                }
+                BatchEditOp::DeleteFact { path, selector } => {
+                    self.delete_fact(EditTarget::Path(path), selector.clone())?;
+                }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+
     /// Finalizes the editing session, returning UTF-8 bytes, minimal [`TextEdit`]s, and metadata.
     pub fn commit(&mut self, opts: EditOptions) -> Result<CommitResult, EditError> {
         if !opts.edit_anchors && !self.pending_unshared.is_empty() {
@@ -456,7 +604,7 @@ impl EditSession {
         }
         let target_fmt = opts.target_format.unwrap_or(self.format);
         let (cross_spec, encoding) = (target_fmt != self.format, self.tree.source().encoding());
-        let (bytes, edits, extra_dropped) = if cross_spec {
+        let (bytes, edits, dropped) = if cross_spec {
             let (bytes, dropped) = convert_tree_to_format(&self.tree, target_fmt)?;
             let edits = if bytes == self.tree.source().as_bytes() {
                 Vec::new()
@@ -476,13 +624,16 @@ impl EditSession {
             )
         } else {
             let edits = self.tree.render_edits();
-            let bytes = apply_edits(self.tree.source().as_bytes(), &edits);
-            (bytes, edits, FactMask::NONE)
+            (
+                apply_edits(self.tree.source().as_bytes(), &edits),
+                edits,
+                FactMask::NONE,
+            )
         };
         let result = CommitResult {
             bytes,
             edits,
-            dropped: extra_dropped,
+            dropped,
             unshared: core::mem::take(&mut self.pending_unshared),
             encoding,
         };
@@ -490,6 +641,13 @@ impl EditSession {
             verify::verify_commit(&self.tree, target_fmt, &result, cross_spec)?;
         }
         Ok(result)
+    }
+}
+
+fn batch_value_path<'a>(op: &BatchEditOp<'a>) -> Option<&'a [EditStep<'a>]> {
+    match op {
+        BatchEditOp::Set { path, .. } | BatchEditOp::ReplaceRaw { path, .. } => Some(path),
+        _ => None,
     }
 }
 
@@ -527,7 +685,7 @@ fn strip_hoisted_comments(tree: &mut CstTree, hoisted: &[HoistedComment]) -> Res
     let (mut ed, mut any) = (BatchEditor::new(tree), false);
     for (owner, token, lead, changed) in updates {
         if changed {
-            ed.replace_trivia_in(owner, token, Some(lead), None);
+            ed.set_lead(owner, token, lead);
             any = true;
         }
     }
@@ -571,5 +729,62 @@ mod tests {
             })
             .expect("strict");
         assert!(strict.dropped.contains(FactMask::COMMENT | FactMask::STYLE));
+    }
+
+    #[test]
+    fn apply_batch_validates_overwritten_ops_and_deduplicates_index_deletes() {
+        let raw = b"{\"a\": 1, \"arr\": [10, 20, 30, 40]}";
+        let mut s = EditSession::parse(raw, FormatId::Json).expect("parse");
+
+        // Invalid overwritten ReplaceRaw must fail and roll back cleanly.
+        assert!(
+            s.apply_batch(&[
+                BatchEditOp::ReplaceRaw {
+                    path: &[EditStep::Key("a")],
+                    raw: "{broken",
+                },
+                BatchEditOp::Set {
+                    path: &[EditStep::Key("a")],
+                    value: ValueSpec::Int(2),
+                },
+            ])
+            .is_err()
+        );
+        // Non-finite float overwritten by a valid Set must still fail and roll back.
+        assert!(
+            s.apply_batch(&[
+                BatchEditOp::Set {
+                    path: &[EditStep::Key("a")],
+                    value: ValueSpec::Float(f64::NAN),
+                },
+                BatchEditOp::Set {
+                    path: &[EditStep::Key("a")],
+                    value: ValueSpec::Int(3),
+                },
+            ])
+            .is_err()
+        );
+        assert_eq!(
+            s.commit(EditOptions::default()).unwrap().bytes,
+            raw.as_slice()
+        );
+
+        // Duplicate indexed deletes targeting the same element remove it once.
+        s.apply_batch(&[
+            BatchEditOp::Delete {
+                path: &[EditStep::Key("arr"), EditStep::Index(1)],
+            },
+            BatchEditOp::Delete {
+                path: &[EditStep::Key("arr"), EditStep::Index(1)],
+            },
+        ])
+        .expect("dedup delete");
+        let out = s
+            .commit(EditOptions {
+                verify: true,
+                ..Default::default()
+            })
+            .expect("commit");
+        assert_eq!(out.bytes, b"{\"a\": 1, \"arr\": [10, 30, 40]}");
     }
 }

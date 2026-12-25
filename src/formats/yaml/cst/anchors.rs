@@ -11,19 +11,19 @@ use super::edit::{decoded_entry_key, ensure_node_ends_with_nl, resolve_yaml_inse
 use super::facts::is_inside_implicit_block_key;
 use super::format::build_flow_from_node;
 use super::{
-    YamlCstAdapter, entry_colon_token, entry_key_node, entry_value_node,
-    extract_same_line_comments, is_block_container, is_delimited_flow_container, item_dash_token,
-    node_anchor_token, node_base_indent_col,
+    YamlCstAdapter, entry_key_node, entry_sep_token, entry_value_node, extract_same_line_comments,
+    is_block_container, is_delimited_flow_container, node_anchor_token, node_base_indent_col,
 };
+use crate::model::cst::SyntaxKind;
 use crate::model::cst::driver::{MutationKind, Position, UnshareEvent};
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    clone_subtree, detect_newline_with_ancestors, resolve_value_node,
+    clone_subtree, detect_newline_with_ancestors, ends_with_nl_byte, has_nl, node_outer_trivia,
+    node_parent_and_slot, pop_trailing_hws, resolve_value_node,
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TriviaKind, node_flags};
 use crate::model::cst::trivia::is_multiline_interior;
-use crate::model::cst::{SyntaxKind, TokenKind};
 
 pub(super) fn prepare_mutation(
     tree: &mut CstTree,
@@ -32,79 +32,68 @@ pub(super) fn prepare_mutation(
     allow_unshare: bool,
     unshared: &mut Vec<UnshareEvent>,
 ) -> Result<ChildId, EditError> {
-    // 1. Direct alias target (`*anc`) check.
     if let Ok(val_nid) = resolve_value_node(tree, target, entry_value_node)
-        && tree
-            .node(val_nid)
-            .is_some_and(|n| n.syntax_kind() == SyntaxKind::YAML_ALIAS)
+        && tree.is_kind(val_nid, SyntaxKind::YAML_ALIAS)
     {
         let (name, anchor_node) = find_anchor_for_alias(tree, val_nid)?;
         if !allow_unshare {
             return Err(EditError::AliasUnshare);
         }
-        let was_direct_val = target.as_node() == Some(val_nid);
+        let was_direct = target.as_node() == Some(val_nid);
         let new_nid = materialize_alias_site(tree, val_nid, anchor_node)?;
         unshared.push(UnshareEvent {
             anchor: name,
             reason: "unshared YAML alias target",
         });
-        if was_direct_val {
+        if was_direct {
             target = ChildId::node(new_nid)?;
         }
     }
 
-    // 2. Referenced `&anchor` check across affected nodes (ancestors + subtree if replacing/deleting).
-    let target_nid = resolve_value_node(tree, target, entry_value_node)
+    let Ok(anchor_root) = resolve_value_node(tree, target, entry_value_node)
         .or_else(|_| target.as_node().ok_or(EditError::InvalidTarget))
-        .ok();
-    let Some(anchor_root) = target_nid else {
+    else {
         return Ok(target);
     };
     if !matches!(kind, MutationKind::RenameKey) && is_inside_implicit_block_key(tree, anchor_root) {
         return Err(EditError::LayoutConflict);
     }
+
     let mut anchored: Vec<(NodeId, String)> = Vec::new();
-    let check_subtree = matches!(
+    let push_anc = |t: &CstTree, nid: NodeId, out: &mut Vec<(NodeId, String)>| {
+        if let Some(name) = anchor_name_of(t, nid)
+            && !out.iter().any(|(id, _)| *id == nid)
+        {
+            out.push((nid, name));
+        }
+    };
+    if matches!(
         kind,
         MutationKind::ValueReplace | MutationKind::DeleteEntry | MutationKind::LayoutConvert
-    );
-    let check_ancestors = !matches!(
-        kind,
-        MutationKind::FactMutate {
-            is_yaml_anchor: true,
-        }
-    );
-    if check_subtree {
+    ) {
         let mut stack = vec![anchor_root];
         while let Some(nid) = stack.pop() {
-            if let Some(name) = anchor_name_of(tree, nid)
-                && !anchored.iter().any(|(id, _)| *id == nid)
-            {
-                anchored.push((nid, name));
-            }
-            for &c in tree.children_of(nid).iter().rev() {
-                if let Some(cn) = c.as_node() {
-                    stack.push(cn);
-                }
-            }
+            push_anc(tree, nid, &mut anchored);
+            stack.extend(
+                tree.children_of(nid)
+                    .iter()
+                    .rev()
+                    .filter_map(|c| c.as_node()),
+            );
         }
-    } else if let Some(name) = anchor_name_of(tree, anchor_root) {
-        anchored.push((anchor_root, name));
+    } else {
+        push_anc(tree, anchor_root, &mut anchored);
     }
-    if check_ancestors {
-        let mut cur = tree
-            .node(anchor_root)
-            .map_or(NodeId::NONE, |n| NodeId(n.parent));
-        while let Some(n) = tree.node(cur) {
-            if n.syntax_kind() == SyntaxKind::YAML_DOCUMENT {
-                break;
-            }
-            if let Some(name) = anchor_name_of(tree, cur)
-                && !anchored.iter().any(|(id, _)| *id == cur)
-            {
-                anchored.push((cur, name));
-            }
-            cur = NodeId(n.parent);
+    if !matches!(
+        kind,
+        MutationKind::FactMutate {
+            is_yaml_anchor: true
+        }
+    ) {
+        let mut cur = tree.parent_of(anchor_root);
+        while !cur.is_none() && !tree.is_kind(cur, SyntaxKind::YAML_DOCUMENT) {
+            push_anc(tree, cur, &mut anchored);
+            cur = tree.parent_of(cur);
         }
     }
 
@@ -132,33 +121,35 @@ pub(super) fn prepare_mutation(
 }
 
 fn enclosing_document(tree: &CstTree, mut nid: NodeId) -> Option<NodeId> {
-    while let Some(n) = tree.node(nid) {
-        if n.syntax_kind() == SyntaxKind::YAML_DOCUMENT {
+    while !nid.is_none() {
+        if tree.is_kind(nid, SyntaxKind::YAML_DOCUMENT) {
             return Some(nid);
         }
-        nid = NodeId(n.parent);
+        nid = tree.parent_of(nid);
     }
     None
 }
 
 pub(super) fn anchor_name_of(tree: &CstTree, nid: NodeId) -> Option<String> {
-    let at = node_anchor_token(tree, nid)?;
-    let raw = tree.token_bytes(at);
-    let name = raw.strip_prefix(b"&").unwrap_or(raw);
-    core::str::from_utf8(name).ok().map(String::from)
+    let raw = tree.token_bytes(node_anchor_token(tree, nid)?);
+    core::str::from_utf8(raw.strip_prefix(b"&").unwrap_or(raw))
+        .ok()
+        .map(String::from)
 }
 
 pub(super) fn enclosing_anchor_name(tree: &CstTree, mut nid: NodeId) -> Option<String> {
-    while let Some(n) = tree.node(nid) {
-        if n.syntax_kind() == SyntaxKind::YAML_DOCUMENT {
-            break;
-        }
+    while !nid.is_none() && !tree.is_kind(nid, SyntaxKind::YAML_DOCUMENT) {
         if let Some(name) = anchor_name_of(tree, nid) {
             return Some(name);
         }
-        nid = NodeId(n.parent);
+        nid = tree.parent_of(nid);
     }
     None
+}
+
+fn has_anchor(tree: &CstTree, nid: NodeId, name: &[u8]) -> bool {
+    node_anchor_token(tree, nid)
+        .is_some_and(|at| tree.token_bytes(at).strip_prefix(b"&") == Some(name))
 }
 
 pub(super) fn find_anchor_for_alias(
@@ -172,29 +163,24 @@ pub(super) fn find_anchor_for_alias(
         .token_bytes(tid)
         .strip_prefix(b"*")
         .ok_or(EditError::SyntaxError)?;
-    let name = core::str::from_utf8(name_bytes)
-        .map_err(|_| EditError::SyntaxError)
-        .map(String::from)?;
+    let name = String::from(core::str::from_utf8(name_bytes).map_err(|_| EditError::SyntaxError)?);
     let doc = enclosing_document(tree, alias_nid).ok_or(EditError::InvalidTarget)?;
-    let mut stack = vec![doc];
-    let mut latest = None;
+    let (mut stack, mut latest) = (vec![doc], None);
     while let Some(cur) = stack.pop() {
         if cur == alias_nid {
             break;
         }
-        if let Some(at) = node_anchor_token(tree, cur)
-            && tree.token_bytes(at).strip_prefix(b"&") == Some(name_bytes)
-        {
+        if has_anchor(tree, cur, name_bytes) {
             latest = Some(cur);
         }
-        for &c in tree.children_of(cur).iter().rev() {
-            if let Some(cn) = c.as_node() {
-                stack.push(cn);
-            }
-        }
+        stack.extend(
+            tree.children_of(cur)
+                .iter()
+                .rev()
+                .filter_map(|c| c.as_node()),
+        );
     }
-    let anchor_node = latest.ok_or(EditError::SyntaxError)?;
-    Ok((name, anchor_node))
+    Ok((name, latest.ok_or(EditError::SyntaxError)?))
 }
 
 fn find_live_aliases_for_anchor(
@@ -205,33 +191,28 @@ fn find_live_aliases_for_anchor(
     let Some(doc) = enclosing_document(tree, anchor_nid) else {
         return Vec::new();
     };
-    let mut stack = vec![doc];
-    let mut seen_def = false;
-    let mut refs = Vec::new();
+    let (mut stack, mut seen_def, mut refs) = (vec![doc], false, Vec::new());
     while let Some(cur) = stack.pop() {
         if cur == anchor_nid {
             seen_def = true;
         } else if seen_def {
-            if let Some(at) = node_anchor_token(tree, cur)
-                && tree.token_bytes(at).strip_prefix(b"&") == Some(anchor_name)
-            {
-                // Redefined by a later anchor of the same name; later aliases bind there.
+            if has_anchor(tree, cur, anchor_name) {
                 break;
             }
-            if tree
-                .node(cur)
-                .is_some_and(|n| n.syntax_kind() == SyntaxKind::YAML_ALIAS)
-                && let Some(tid) = tree.first_token(cur)
-                && tree.token_bytes(tid).strip_prefix(b"*") == Some(anchor_name)
+            if tree.is_kind(cur, SyntaxKind::YAML_ALIAS)
+                && tree.first_token(cur).is_some_and(|tid| {
+                    tree.token_bytes(tid).strip_prefix(b"*") == Some(anchor_name)
+                })
             {
                 refs.push(cur);
             }
         }
-        for &c in tree.children_of(cur).iter().rev() {
-            if let Some(cn) = c.as_node() {
-                stack.push(cn);
-            }
-        }
+        stack.extend(
+            tree.children_of(cur)
+                .iter()
+                .rev()
+                .filter_map(|c| c.as_node()),
+        );
     }
     refs
 }
@@ -241,24 +222,24 @@ pub(super) fn find_inherited_merge_entry(
     map_nid: NodeId,
     key: &str,
 ) -> Option<(NodeId, String)> {
-    let mut stack = Vec::new();
-    for &c in tree.children_of(map_nid).iter().rev() {
-        if let Some(en) = c.as_node()
-            && tree
-                .node(en)
-                .is_some_and(|n| n.syntax_kind() == SyntaxKind::YAML_MERGE_KEY)
-            && let Some(mv) = entry_value_node(tree, en)
-        {
-            stack.push((mv, String::new()));
-        }
-    }
+    let mut stack: Vec<(NodeId, String)> = tree
+        .children_of(map_nid)
+        .iter()
+        .rev()
+        .filter_map(|c| {
+            let en = c
+                .as_node()
+                .filter(|&n| tree.is_kind(n, SyntaxKind::YAML_MERGE_KEY))?;
+            Some((entry_value_node(tree, en)?, String::new()))
+        })
+        .collect();
     let mut visited = Vec::new();
     while let Some((cur, mut anc_name)) = stack.pop() {
         if visited.len() > 64 || visited.contains(&cur) {
             continue;
         }
         visited.push(cur);
-        match tree.node(cur)?.syntax_kind() {
+        match tree.kind_of(cur)? {
             SyntaxKind::YAML_ALIAS => {
                 if let Ok((name, target)) = find_anchor_for_alias(tree, cur) {
                     if anc_name.is_empty() {
@@ -269,9 +250,7 @@ pub(super) fn find_inherited_merge_entry(
             }
             SyntaxKind::SEQUENCE => {
                 for &c in tree.children_of(cur).iter().rev() {
-                    if let Some(item) = c.as_node()
-                        && let Some(el) = entry_value_node(tree, item)
-                    {
+                    if let Some(el) = c.as_node().and_then(|item| entry_value_node(tree, item)) {
                         stack.push((el, anc_name.clone()));
                     }
                 }
@@ -280,13 +259,12 @@ pub(super) fn find_inherited_merge_entry(
                 let mut nested = Vec::new();
                 for &c in tree.children_of(cur) {
                     let Some(en) = c.as_node() else { continue };
-                    match tree.node(en)?.syntax_kind() {
-                        SyntaxKind::ENTRY => {
+                    match tree.kind_of(en)? {
+                        SyntaxKind::ENTRY
                             if decoded_entry_key(tree, c)
-                                .is_some_and(|k| k.as_ref() == key.as_bytes())
-                            {
-                                return Some((en, anc_name));
-                            }
+                                .is_some_and(|k| k.as_ref() == key.as_bytes()) =>
+                        {
+                            return Some((en, anc_name));
                         }
                         SyntaxKind::YAML_MERGE_KEY => {
                             if let Some(mv) = entry_value_node(tree, en) {
@@ -311,44 +289,27 @@ pub(super) fn materialize_alias_site(
     alias_site: NodeId,
     anchor_node: NodeId,
 ) -> Result<NodeId, EditError> {
-    let parent = NodeId(
-        tree.node(alias_site)
-            .ok_or(EditError::InvalidTarget)?
-            .parent,
-    );
-    let cid = ChildId::node(alias_site)?;
-    let slot = tree
-        .children_of(parent)
-        .iter()
-        .position(|&c| c == cid)
-        .ok_or(EditError::InvalidTarget)?;
-    let in_flow = tree
-        .node(parent)
-        .is_some_and(|n| n.has_flag(node_flags::FLOW));
+    let (parent, slot) = node_parent_and_slot(tree, alias_site)?;
+    let in_flow = tree.node_has_flag(parent, node_flags::FLOW);
     let is_entry = tree
-        .node(parent)
-        .is_some_and(|n| n.syntax_kind().is_entry_or_item());
-    let nl = detect_newline_with_ancestors(tree, alias_site);
-    let step = YamlCstAdapter::detect_indent_step(tree, alias_site);
-    let skip_anc = node_anchor_token(tree, anchor_node);
-
-    let alias_lead = tree
-        .first_token(alias_site)
-        .map(|t| tree.leading_trivia(t).to_vec())
-        .unwrap_or_default();
-    let alias_trail = tree
-        .last_token(alias_site)
-        .map(|t| tree.trailing_trivia(t).to_vec())
-        .unwrap_or_default();
+        .kind_of(parent)
+        .is_some_and(SyntaxKind::is_entry_or_item);
+    let (nl, step, skip_anc) = (
+        detect_newline_with_ancestors(tree, alias_site),
+        YamlCstAdapter::detect_indent_step(tree, alias_site),
+        node_anchor_token(tree, anchor_node),
+    );
+    let (alias_lead, alias_trail) = node_outer_trivia(tree, alias_site);
     let alias_inline = tree
         .last_token(alias_site)
         .map(|t| extract_same_line_comments(tree, t))
         .unwrap_or_default();
+    let (anc_is_block, anc_is_bs) = (
+        is_block_container(tree, anchor_node),
+        is_block_scalar_node(tree, anchor_node),
+    );
 
-    let anc_is_block = is_block_container(tree, anchor_node);
-    let anc_is_bs = is_block_scalar_node(tree, anchor_node);
     let mut ed = BatchEditor::new(tree);
-
     let new_nid = if in_flow && (anc_is_block || anc_is_bs) {
         build_flow_from_node(&mut ed, anchor_node, &alias_lead, &alias_trail, true, 0)?
     } else if anc_is_block {
@@ -358,48 +319,34 @@ pub(super) fn materialize_alias_site(
         } else {
             node_base_indent_col(ed.tree(), alias_site)
         };
-        if is_entry
-            && let Some(sep) =
-                entry_colon_token(ed.tree(), parent).or_else(|| item_dash_token(ed.tree(), parent))
-        {
+        if is_entry && let Some(sep) = entry_sep_token(ed.tree(), parent) {
             let mut tr = ed.tree().trailing_trivia(sep).to_vec();
-            while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                tr.pop();
-            }
-            if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
+            pop_trailing_hws(&mut tr);
+            if !has_nl(&tr) {
                 tr.extend(alias_inline);
-                tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                ed.replace_trivia_in(parent, sep, None, Some(tr));
+                tr.push(ed.nl(nl)?);
+                ed.set_trail(parent, sep, tr);
             }
         }
-        // Keep the first non-anchor token's own indentation so shift_indent_delta moves it cleanly.
         let first_body_lead = ed
             .tree()
             .children_of(anchor_node)
             .iter()
             .find_map(|c| {
-                if let Some(t) = c.as_token() {
-                    (Some(t) != skip_anc).then_some(t)
-                } else {
-                    c.as_node().and_then(|n| ed.tree().first_token(n))
-                }
+                c.as_token()
+                    .filter(|&t| Some(t) != skip_anc)
+                    .or_else(|| c.as_node().and_then(|n| ed.tree().first_token(n)))
             })
             .map(|t| ed.tree().leading_trivia(t).to_vec())
             .unwrap_or_default();
-        let mut last_body_trail = ed
-            .tree()
-            .last_token(anchor_node)
-            .map(|t| ed.tree().trailing_trivia(t).to_vec())
-            .unwrap_or_default();
+        let (_, mut last_body_trail) = node_outer_trivia(ed.tree(), anchor_node);
         if !ed
             .tree()
             .last_token(anchor_node)
-            .is_some_and(|t| matches!(ed.tree().token_bytes(t).last(), Some(b'\n' | b'\r')))
-            && !last_body_trail
-                .iter()
-                .any(|p| p.kind() == TriviaKind::Newline)
+            .is_some_and(|t| ends_with_nl_byte(ed.tree().token_bytes(t)))
+            && !has_nl(&last_body_trail)
         {
-            last_body_trail.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+            last_body_trail.push(ed.nl(nl)?);
         }
         let cloned = clone_subtree(
             &mut ed,
@@ -409,8 +356,13 @@ pub(super) fn materialize_alias_site(
             &first_body_lead,
             &last_body_trail,
         )?;
-        let delta = dst_col as isize - src_col;
-        shift_yaml_subtree_indent(&mut ed, cloned, delta, dst_col + 1, true)?;
+        shift_yaml_subtree_indent(
+            &mut ed,
+            cloned,
+            dst_col as isize - src_col,
+            dst_col + 1,
+            true,
+        )?;
         cloned
     } else {
         let mut out_trail = alias_trail;
@@ -418,7 +370,7 @@ pub(super) fn materialize_alias_site(
             && ed
                 .tree()
                 .last_token(anchor_node)
-                .is_some_and(|t| matches!(ed.tree().token_bytes(t).last(), Some(b'\n' | b'\r')))
+                .is_some_and(|t| ends_with_nl_byte(ed.tree().token_bytes(t)))
             && out_trail
                 .last()
                 .is_some_and(|p| p.kind() == TriviaKind::Newline)
@@ -434,11 +386,11 @@ pub(super) fn materialize_alias_site(
             &out_trail,
         )?;
         if !in_flow {
-            let src_base = node_base_indent_col(ed.tree(), anchor_node) as isize;
-            let dst_base = node_base_indent_col(ed.tree(), parent) as isize;
-            let delta = dst_base - src_base;
-            let min_flow = (dst_base.max(0) as usize) + 1;
-            shift_yaml_subtree_indent(&mut ed, cloned, delta, min_flow, false)?;
+            let (sb, db) = (
+                node_base_indent_col(ed.tree(), anchor_node) as isize,
+                node_base_indent_col(ed.tree(), parent) as isize,
+            );
+            shift_yaml_subtree_indent(&mut ed, cloned, db - sb, (db.max(0) as usize) + 1, false)?;
         }
         cloned
     };
@@ -452,81 +404,68 @@ pub(super) fn materialize_inherited_entry(
     target_map: NodeId,
     source_entry: NodeId,
 ) -> Result<NodeId, EditError> {
-    let src_map = NodeId(
-        tree.node(source_entry)
-            .ok_or(EditError::InvalidTarget)?
-            .parent,
+    let (src_map, nl) = (
+        tree.parent_of(source_entry),
+        detect_newline_with_ancestors(tree, target_map),
     );
-    let nl = detect_newline_with_ancestors(tree, target_map);
     let skip_val_anc =
         entry_value_node(tree, source_entry).and_then(|vn| node_anchor_token(tree, vn));
-
     if is_delimited_flow_container(tree, target_map) {
         let insert_idx = resolve_yaml_insert_index(tree, target_map, Position::Last)?;
         let ml = is_multiline_interior(tree, target_map);
         let dst_col = node_base_indent_col(tree, target_map)
             + YamlCstAdapter::detect_indent_step(tree, target_map);
-        let mut ed = BatchEditor::new(tree);
-        let (mut lead, mut trail) = (Vec::new(), Vec::new());
+        let (mut ed, mut lead, mut trail) = (BatchEditor::new(tree), Vec::new(), Vec::new());
         if ml {
             push_spaces_trivia(&mut ed, dst_col, true, &mut lead)?;
-            trail.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+            trail.push(ed.nl(nl)?);
         }
         let kn = entry_key_node(ed.tree(), source_entry).ok_or(EditError::InvalidTarget)?;
         let vn = entry_value_node(ed.tree(), source_entry).ok_or(EditError::InvalidTarget)?;
         let fk = build_flow_from_node(&mut ed, kn, &lead, &[], true, 0)?;
-        let sp = ed.make_synth_trivia(TriviaKind::Space, b" ")?;
-        let col = ed.alloc_synth_token(TokenKind::PUNCT, 0, b":", &[], &[sp])?;
+        let sp = ed.sp()?;
+        let col = ed.synth_punct(b":", &[], &[sp])?;
         let fv = build_flow_from_node(&mut ed, vn, &[], &trail, true, 0)?;
         let new_en = ed.alloc_synth_node(
             SyntaxKind::ENTRY,
             node_flags::FLOW,
             0,
-            &[ChildId::node(fk)?, ChildId::token(col)?, ChildId::node(fv)?],
+            &[ChildId::node(fk)?, col, ChildId::node(fv)?],
         )?;
         DelimitedFlow::insert_item(&mut ed, target_map, insert_idx, new_en, true)?;
         ed.commit()?;
         return Ok(new_en);
     }
-
     let dst_col = IndentedBlock::detect_indent_info(tree, target_map).indent_col as isize;
     let src_col = if is_block_container(tree, src_map) {
         IndentedBlock::detect_indent_info(tree, src_map).indent_col as isize
     } else {
         0
     };
-    let delta = dst_col - src_col;
-    let items = DelimitedFlow::item_indices(tree, target_map);
-    let prev = items
-        .last()
-        .and_then(|&i| tree.children_of(target_map)[i].as_node());
-    let mut lead = Vec::new();
-    let mut trail = Vec::new();
-    let mut ed = BatchEditor::new(tree);
+    let prev = DelimitedFlow::last_item_index(tree, target_map)
+        .and_then(|i| tree.children_of(target_map)[i].as_node());
+    let (mut lead, mut trail, mut ed) = (Vec::new(), Vec::new(), BatchEditor::new(tree));
     push_spaces_trivia(&mut ed, src_col.max(0) as usize, false, &mut lead)?;
     if !ed
         .tree()
         .last_token(source_entry)
-        .is_some_and(|t| matches!(ed.tree().token_bytes(t).last(), Some(b'\n' | b'\r')))
+        .is_some_and(|t| ends_with_nl_byte(ed.tree().token_bytes(t)))
     {
-        trail.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+        trail.push(ed.nl(nl)?);
     }
-    let skip_comma = DelimitedFlow::item_comma_token(ed.tree(), source_entry);
-    let cloned = clone_subtree(
+    let skip = DelimitedFlow::item_comma_token(ed.tree(), source_entry).or(skip_val_anc);
+    let cloned = clone_subtree(&mut ed, None, source_entry, skip, &lead, &trail)?;
+    shift_yaml_subtree_indent(
         &mut ed,
-        None,
-        source_entry,
-        skip_comma.or(skip_val_anc),
-        &lead,
-        &trail,
+        cloned,
+        dst_col - src_col,
+        (dst_col.max(0) as usize) + 1,
+        true,
     )?;
-    let min_flow = (dst_col.max(0) as usize) + 1;
-    shift_yaml_subtree_indent(&mut ed, cloned, delta, min_flow, true)?;
     if let Some(p) = prev {
         ensure_node_ends_with_nl(&mut ed, p, nl)?;
     }
-    let end = ed.tree().children_of(target_map).len();
-    ed.splice_children(target_map, end..end, vec![ChildId::node(cloned)?]);
+    ed.push_child(target_map, ChildId::node(cloned)?);
     ed.commit()?;
     Ok(cloned)
 }

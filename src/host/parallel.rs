@@ -21,12 +21,9 @@ pub(crate) struct DisjointBuf<'a, T> {
 // SAFETY: Workers strictly write mutually disjoint ranges indexed by unique chunk IDs.
 unsafe impl<T: Send> Sync for DisjointBuf<'_, T> {}
 
+#[allow(dead_code)]
 impl<'a, T> DisjointBuf<'a, T> {
     /// Wraps `slice` for disjoint parallel mutation, tying the view's lifetime to `slice`.
-    #[cfg_attr(
-        not(any(feature = "fmt-json", feature = "fmt-csv", feature = "engine-vec")),
-        allow(dead_code)
-    )]
     #[inline(always)]
     pub(crate) fn from_slice(slice: &'a mut [T]) -> Self {
         Self {
@@ -41,10 +38,6 @@ impl<'a, T> DisjointBuf<'a, T> {
     /// # Safety
     /// Caller guarantees `[start..start + count]` is in bounds and does not overlap any range
     /// accessed concurrently by another worker.
-    #[cfg_attr(
-        not(any(feature = "fmt-json", feature = "fmt-csv", feature = "engine-vec")),
-        allow(dead_code)
-    )]
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn slice_mut(&self, start: usize, count: usize) -> &mut [T] {
@@ -57,7 +50,6 @@ impl<'a, T> DisjointBuf<'a, T> {
     ///
     /// # Safety
     /// Caller guarantees `idx < self.len` and no other worker concurrently accesses `idx`.
-    #[cfg_attr(not(any(feature = "fmt-json", feature = "fmt-csv")), allow(dead_code))]
     #[inline(always)]
     #[allow(clippy::mut_from_ref)]
     pub(crate) unsafe fn get_mut(&self, idx: usize) -> &mut T {

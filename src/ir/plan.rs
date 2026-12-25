@@ -1,9 +1,10 @@
-//! Compact arena-indexed query plan DAG ([`PlanGraph`], [`PlanOp`]) and operator specifications.
+//! Dual-arena query plan DAG ([`PlanArena`], [`PlanOp`], [`PlanId`]) paired with [`ExprArena`]
+//! and operator specifications.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{CmpMode, EvalDialect, Expr, JqProgram};
+use super::{EvalDialect, ExprArena, ExprId, JqProgram};
 use crate::model::columnar::{LogicalType, ScalarValue, ScanPredicate};
 
 /// Aggregate reduction operation over a group or full relation.
@@ -159,6 +160,9 @@ impl Default for WindowFrame {
 }
 
 /// Complete specification for a vectorized window operator.
+///
+/// Ordering and peer-equality comparison semantics are supplied by the enclosing [`PlanNode`]'s
+/// [`EvalDialect::cmp_mode`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowSpec {
     /// Zero-based partition key columns (empty means a single partition).
@@ -169,12 +173,10 @@ pub struct WindowSpec {
     pub frame: WindowFrame,
     /// Window functions appended to the output schema in order.
     pub funcs: Vec<WindowOp>,
-    /// Ordering comparison mode used for `order_by` sorting and peer grouping.
-    pub cmp_mode: CmpMode,
 }
 
 impl WindowSpec {
-    /// Creates a new [`WindowSpec`] with [`CmpMode::Sql3vl`].
+    /// Creates a new [`WindowSpec`].
     #[inline]
     #[must_use]
     pub fn new(
@@ -188,14 +190,13 @@ impl WindowSpec {
             order_by,
             frame,
             funcs,
-            cmp_mode: CmpMode::Sql3vl,
         }
     }
 }
 
-/// Compact arena index referencing a node inside a [`PlanGraph`].
+/// Compact arena index referencing a node inside a [`PlanArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct PlanNodeId(pub u32);
+pub struct PlanId(pub u32);
 
 /// Format-agnostic logical identifier for a scan source.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -207,7 +208,7 @@ pub enum ScanSourceId {
     Named(String),
 }
 
-/// Relational and VM operator node kinds for [`PlanGraph`].
+/// Relational and VM operator node kinds stored inside [`PlanArena`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum PlanOp {
@@ -220,65 +221,61 @@ pub enum PlanOp {
         /// Pushed single-column scan predicates.
         pushed_predicates: Vec<ScanPredicate>,
     },
-    /// Row-level filter predicate.
+    /// Row-level filter predicate referencing [`PlanArena::exprs`].
     Filter {
         /// Upstream input node.
-        input: PlanNodeId,
-        /// Boolean filter expression.
-        predicate: Expr,
+        input: PlanId,
+        /// Boolean filter expression inside [`PlanArena::exprs`].
+        predicate: ExprId,
     },
-    /// Column projection / computed expressions.
+    /// Column projection / computed expressions referencing [`PlanArena::exprs`].
     Project {
         /// Upstream input node.
-        input: PlanNodeId,
-        /// Output expressions in schema order.
-        exprs: Vec<Expr>,
+        input: PlanId,
+        /// Output expressions in schema order inside [`PlanArena::exprs`].
+        exprs: Vec<ExprId>,
     },
     /// Batch coalescing and lifetime-boundary dead-buffer compaction.
     Coalesce {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Target row count per emitted batch.
         target_batch_size: usize,
     },
     /// Grouped or ungrouped hash aggregation.
     HashAggregate {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Aggregation specification.
         spec: AggregateSpec,
     },
     /// Partitioned / ordered window evaluation.
     Window {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Window specification.
         spec: WindowSpec,
     },
-    /// Full relation sort.
+    /// Full relation sort (comparison mode governed by [`PlanNode::dialect`]).
     Sort {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Sort keys.
         keys: Vec<SortKey>,
-        /// Ordering comparison mode.
-        cmp_mode: CmpMode,
     },
-    /// Bounded top-K sort.
+    /// Bounded top-K sort (comparison mode governed by [`PlanNode::dialect`]).
     TopK {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Sort keys.
         keys: Vec<SortKey>,
         /// Maximum output rows.
         limit: usize,
-        /// Ordering comparison mode.
-        cmp_mode: CmpMode,
     },
     /// Resumable fork-stack `JqVm` evaluation with pass-through columns.
     JqVm {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// Compiled bytecode program.
         program: JqProgram,
         /// Zero-copy pass-through relational columns.
@@ -289,13 +286,13 @@ pub enum PlanOp {
     /// Terminal sink boundary specifying deterministic order preservation.
     Sink {
         /// Upstream input node.
-        input: PlanNodeId,
+        input: PlanId,
         /// `true` when deterministic input order must be preserved.
         maintain_order: bool,
     },
 }
 
-/// Node inside a [`PlanGraph`] arena, tagged with its [`EvalDialect`] and output schema.
+/// Node inside a [`PlanArena`], tagged with its [`EvalDialect`] and output schema.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanNode<Op = PlanOp> {
     /// Evaluation dialect governing this operator.
@@ -306,39 +303,55 @@ pub struct PlanNode<Op = PlanOp> {
     pub output_schema: Vec<LogicalType>,
 }
 
-/// Generic arena-indexed query plan DAG parameterized by operator type `Op`.
+/// Dual-arena query plan DAG storing flat [`PlanNode`]s alongside a flat [`ExprArena`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct PlanGraph<Op = PlanOp> {
+pub struct PlanArena<Op = PlanOp> {
     nodes: Vec<PlanNode<Op>>,
-    root: Option<PlanNodeId>,
+    exprs: ExprArena,
+    root: Option<PlanId>,
 }
 
-impl<Op> Default for PlanGraph<Op> {
+impl<Op> Default for PlanArena<Op> {
     #[inline]
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<Op> PlanGraph<Op> {
-    /// Creates an empty plan DAG.
+impl<Op> PlanArena<Op> {
+    /// Creates an empty dual-arena plan DAG.
     #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
             nodes: Vec::new(),
+            exprs: ExprArena::new(),
             root: None,
         }
     }
 
-    /// Inserts a node into the arena, updates the root, and returns its [`PlanNodeId`].
+    /// Returns a shared reference to the companion [`ExprArena`].
+    #[inline]
+    #[must_use]
+    pub const fn exprs(&self) -> &ExprArena {
+        &self.exprs
+    }
+
+    /// Returns a mutable reference to the companion [`ExprArena`].
+    #[inline]
+    #[must_use]
+    pub const fn exprs_mut(&mut self) -> &mut ExprArena {
+        &mut self.exprs
+    }
+
+    /// Inserts a node into the arena, updates the root, and returns its [`PlanId`].
     pub fn add_node(
         &mut self,
         dialect: EvalDialect,
         op: Op,
         output_schema: Vec<LogicalType>,
-    ) -> PlanNodeId {
-        let id = PlanNodeId(u32::try_from(self.nodes.len()).expect("PlanGraph exceeded u32::MAX"));
+    ) -> PlanId {
+        let id = PlanId(u32::try_from(self.nodes.len()).expect("PlanArena exceeded u32::MAX"));
         self.nodes.push(PlanNode {
             dialect,
             op,
@@ -348,17 +361,17 @@ impl<Op> PlanGraph<Op> {
         id
     }
 
-    /// Returns the root [`PlanNodeId`], if any.
+    /// Returns the root [`PlanId`], if any.
     #[inline]
     #[must_use]
-    pub const fn root(&self) -> Option<PlanNodeId> {
+    pub const fn root(&self) -> Option<PlanId> {
         self.root
     }
 
     /// Returns the [`PlanNode`] at `id`.
     #[inline]
     #[must_use]
-    pub fn node(&self, id: PlanNodeId) -> Option<&PlanNode<Op>> {
+    pub fn node(&self, id: PlanId) -> Option<&PlanNode<Op>> {
         self.nodes.get(id.0 as usize)
     }
 

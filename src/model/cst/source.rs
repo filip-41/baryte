@@ -199,29 +199,26 @@ impl OffsetMap {
     /// Maps a normalized UTF-8 offset to the original encoded byte offset.
     #[inline]
     #[must_use]
-    pub fn utf8_offset_to_orig(&self, utf8_offset: usize) -> usize {
-        self.map_offset(utf8_offset, true)
+    pub fn utf8_offset_to_orig(&self, o: usize) -> usize {
+        self.map_offset(o, true)
     }
-
     /// Maps a normalized UTF-8 byte range to the original encoded byte range.
     #[inline]
     #[must_use]
-    pub fn utf8_range_to_orig(&self, range: Range<usize>) -> Range<usize> {
-        self.utf8_offset_to_orig(range.start)..self.utf8_offset_to_orig(range.end)
+    pub fn utf8_range_to_orig(&self, r: Range<usize>) -> Range<usize> {
+        self.map_offset(r.start, true)..self.map_offset(r.end, true)
     }
-
     /// Maps an original encoded byte offset back to the normalized UTF-8 offset.
     #[inline]
     #[must_use]
-    pub fn orig_offset_to_utf8(&self, orig_offset: usize) -> usize {
-        self.map_offset(orig_offset, false)
+    pub fn orig_offset_to_utf8(&self, o: usize) -> usize {
+        self.map_offset(o, false)
     }
-
     /// Maps an original encoded byte range back to the normalized UTF-8 byte range.
     #[inline]
     #[must_use]
-    pub fn orig_range_to_utf8(&self, range: Range<usize>) -> Range<usize> {
-        self.orig_offset_to_utf8(range.start)..self.orig_offset_to_utf8(range.end)
+    pub fn orig_range_to_utf8(&self, r: Range<usize>) -> Range<usize> {
+        self.map_offset(r.start, false)..self.map_offset(r.end, false)
     }
 }
 
@@ -271,23 +268,20 @@ impl SourceBuf {
         match encoding {
             SourceEncoding::Utf8 { has_bom: false } => Self::from_utf8(raw.to_vec()),
             SourceEncoding::Utf8 { has_bom: true } => {
-                let bom = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
-                    3
-                } else {
-                    0
-                };
+                let bom = usize::from(raw.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
                 let body = &raw[bom..];
                 core::str::from_utf8(body).map_err(|_| CstLimitError::InvalidUtf8)?;
-                let mut runs = Vec::new();
-                if bom > 0 && !body.is_empty() {
-                    runs.push(SkewRun {
+                let runs = if bom > 0 && !body.is_empty() {
+                    alloc::vec![SkewRun {
                         utf8_offset: 0,
                         orig_offset: bom as u32,
                         utf8_step: 1,
                         orig_step: 1,
                         _pad: 0,
-                    });
-                }
+                    }]
+                } else {
+                    Vec::new()
+                };
                 Ok(Self {
                     bytes: body.to_vec(),
                     encoding: SourceEncoding::Utf8 { has_bom: bom > 0 },
@@ -324,7 +318,7 @@ impl SourceBuf {
             }
             SourceEncoding::Utf16Le { has_bom } | SourceEncoding::Utf16Be { has_bom } => {
                 let is_le = matches!(encoding, SourceEncoding::Utf16Le { .. });
-                let mut out = Vec::with_capacity(utf8.len() * 2 + if has_bom { 2 } else { 0 });
+                let mut out = Vec::with_capacity(utf8.len() * 2 + usize::from(has_bom) * 2);
                 if has_bom {
                     out.extend_from_slice(if is_le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
                 }

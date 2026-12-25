@@ -5,12 +5,14 @@
 #![cfg(all(feature = "cst", feature = "fmt-xml"))]
 
 use stury::formats::xml::cst::{
-    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, project_xml_tape, xml_tape_to_json_bytes,
+    MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, parse_xml_cst_with_depth, project_xml_tape,
+    xml_tape_to_json_bytes,
 };
 use stury::model::cst::{
-    CommentPolicy, CstLimitError, FormatId, SourceBuf, SourceEncoding, TapeProvenance, apply_edits,
+    CommentPolicy, CstBuilder, CstLimitError, FormatId, SourceBuf, SourceEncoding, SpanRef,
+    SyntaxKind, TapeProvenance, TokenKind, apply_edits,
 };
-use stury::model::facts::{FactKind, FactMask, NamespaceId, PrefixId};
+use stury::model::facts::{FactKind, FactMask};
 use stury::model::{NodeKind, NodeRole, node_flags as tape_flags};
 use stury::ops::edit::path::is_node_reachable_from_root;
 use stury::ops::edit::{
@@ -35,6 +37,48 @@ fn node_text(tape: &stury::model::TreeTape<'_>, idx: usize) -> String {
     } else {
         String::from_utf8(tape.raw_bytes(n).unwrap().to_vec()).unwrap()
     }
+}
+
+/// Locates the root `Element` index inside a `Document`-wrapped XML `TreeTape`.
+fn doc_root_elem(tape: &stury::model::TreeTape<'_>) -> usize {
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    let len = tape.container_len(0).unwrap();
+    let mut cur = 1usize;
+    for _ in 0..len {
+        if tape.nodes()[cur].role() == Some(NodeRole::Key) {
+            cur += 2;
+            continue;
+        }
+        if tape.nodes()[cur].kind() == Some(NodeKind::Element) {
+            return cur;
+        }
+        cur += 1;
+    }
+    panic!("Document tape missing root Element");
+}
+
+/// Returns direct ordered child `(NodeKind, index)` items of `Document` at index 0.
+fn doc_children(tape: &stury::model::TreeTape<'_>) -> Vec<(NodeKind, usize)> {
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    let len = tape.container_len(0).unwrap();
+    let mut cur = 1usize;
+    let mut out = Vec::new();
+    for _ in 0..len {
+        if tape.nodes()[cur].role() == Some(NodeRole::Key) {
+            let val_idx = cur + 1;
+            out.push((tape.nodes()[val_idx].kind().unwrap(), val_idx));
+            cur += 2;
+            continue;
+        }
+        let k = tape.nodes()[cur].kind().unwrap();
+        out.push((k, cur));
+        cur = if tape.nodes()[cur].is_container() {
+            cur + tape.nodes()[cur].n() as usize
+        } else {
+            cur + 1
+        };
+    }
+    out
 }
 
 /// Returns direct child element indices (with tag name) inside an `Element` at `elem_idx`
@@ -323,28 +367,37 @@ fn w3c_namespaces_1_0_rules_and_defaulting_asymmetry() {
         );
     }
 
-    // Verify §6.2 attribute namespace projection in TreeFacts: unprefixed `x` has `PrefixId::NONE`
-    // and `NamespaceId::EMPTY`, while `a:x` resolves to `"http://u"`.
+    // Verify §6.2 attribute namespace projection: attributes live directly in the Markup tape
+    // under the root Element (child of Document at index 1), while NamespaceTable scopes resolve
+    // `a` to `"http://u"` and unprefixed `x` carries no prefix.
     let asym = b"<good xmlns=\"http://u\" xmlns:a=\"http://u\" x=\"1\" a:x=\"2\"/>";
     let tree = parse_xml_cst(SourceBuf::from_utf8(asym.to_vec()).unwrap()).unwrap();
     let (tape, facts, _) = project_xml_tape(&tree).unwrap();
-    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
-    assert_eq!(node_text(&tape, 1), "good");
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    let root_elem = doc_root_elem(&tape);
+    assert_eq!(root_elem, 1);
+    assert_eq!(node_text(&tape, root_elem + 1), "good");
+    assert_eq!(node_text(&tape, root_elem + 2), "x");
+    assert_eq!(tape.nodes()[root_elem + 3].kind(), Some(NodeKind::Attr));
+    assert_eq!(node_text(&tape, root_elem + 3), "1");
+    assert_eq!(node_text(&tape, root_elem + 4), "a:x");
+    assert_eq!(tape.nodes()[root_elem + 5].kind(), Some(NodeKind::Attr));
+    assert_eq!(node_text(&tape, root_elem + 5), "2");
     let facts = facts.expect("facts present");
-    let elem_facts = facts.facts_for(0);
-    let attrs: Vec<_> = elem_facts
+    assert!(facts.mask().contains(FactMask::XML_NAMESPACE));
+    assert!(!facts.mask().contains(FactMask::XML_ATTR));
+    let scope = facts
+        .namespaces()
+        .scope_at(root_elem as u32)
+        .expect("root namespace scope");
+    let a_pfx = facts
+        .namespaces()
+        .scope_bindings(scope)
         .iter()
-        .filter_map(|e| match e.kind {
-            FactKind::XmlAttr(a) => Some(a),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(attrs.len(), 2);
-    assert_eq!(attrs[0].prefix, PrefixId::NONE);
-    assert_eq!(attrs[0].ns, NamespaceId::EMPTY);
-    assert_ne!(attrs[1].prefix, PrefixId::NONE);
+        .find(|b| facts.namespaces().prefix_bytes(b.prefix) == Some(b"a".as_slice()))
+        .expect("a prefix binding");
     assert_eq!(
-        facts.namespaces().uri_bytes(attrs[1].ns),
+        facts.namespaces().uri_bytes(a_pfx.uri),
         Some(b"http://u".as_slice())
     );
 }
@@ -356,19 +409,26 @@ fn tape_projection_canonical_flags_facts_and_mixed_content() {
     let (tape, facts, prov) = project_xml_tape(&tree).unwrap();
     assert_eq!(tape.nodes().len(), prov.len());
 
-    // Root node 0 is `Element` with tag name `"doc"` at index 1 and decoded `Attr("id")`.
-    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Element));
-    assert_eq!(node_text(&tape, 1), "doc");
-    assert_eq!(node_text(&tape, 2), "id");
-    assert_eq!(tape.nodes()[3].kind(), Some(NodeKind::Attr));
-    assert_eq!(node_text(&tape, 3), "a & b");
+    // Root node 0 is `Document`, followed by prolog `Pi("style" -> "foo")` and root `Element("doc")`.
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    let top_items = doc_children(&tape);
+    assert_eq!(top_items.len(), 2);
+    assert_eq!(top_items[0].0, NodeKind::Pi);
+    assert_eq!(node_text(&tape, top_items[0].1 - 1), "style");
+    assert_eq!(node_text(&tape, top_items[0].1), "foo");
+    assert_eq!(top_items[1].0, NodeKind::Element);
+    let root_elem = top_items[1].1;
+    assert_eq!(node_text(&tape, root_elem + 1), "doc");
+    assert_eq!(node_text(&tape, root_elem + 2), "id");
+    assert_eq!(tape.nodes()[root_elem + 3].kind(), Some(NodeKind::Attr));
+    assert_eq!(node_text(&tape, root_elem + 3), "a & b");
 
-    let ascii_elem = find_child_elem(&tape, 0, "ascii").unwrap();
-    let utf8_elem = find_child_elem(&tape, 0, "utf8").unwrap();
-    let plain_elem = find_child_elem(&tape, 0, "plain").unwrap();
-    let empty_elem = find_child_elem(&tape, 0, "empty").unwrap();
-    let mix_elem = find_child_elem(&tape, 0, "mix").unwrap();
-    let split_elem = find_child_elem(&tape, 0, "split").unwrap();
+    let ascii_elem = find_child_elem(&tape, root_elem, "ascii").unwrap();
+    let utf8_elem = find_child_elem(&tape, root_elem, "utf8").unwrap();
+    let plain_elem = find_child_elem(&tape, root_elem, "plain").unwrap();
+    let empty_elem = find_child_elem(&tape, root_elem, "empty").unwrap();
+    let mix_elem = find_child_elem(&tape, root_elem, "mix").unwrap();
+    let split_elem = find_child_elem(&tape, root_elem, "split").unwrap();
 
     // Decoded entities and CDATA emit `NodeKind::Text` in arena with IN_ARENA, NEEDS_DECODE == 0, accurate PURE_ASCII.
     let ascii_items = elem_content_nodes(&tape, ascii_elem);
@@ -401,12 +461,17 @@ fn tape_projection_canonical_flags_facts_and_mixed_content() {
     // Empty element has zero content children.
     assert!(elem_content_nodes(&tape, empty_elem).is_empty());
 
-    // Interleaved comment inside text preserves exact document order: `Text("hel")`, `Comment`, `Text("lo")`.
+    // Interleaved comment inside text preserves exact document order: `Text("hel")`, `Comment(" c ")`, `Text("lo")`.
     let split_items = elem_content_nodes(&tape, split_elem);
     assert_eq!(split_items.len(), 3);
     assert_eq!(split_items[0].0, NodeKind::Text);
     assert_eq!(node_text(&tape, split_items[0].1), "hel");
     assert_eq!(split_items[1].0, NodeKind::Comment);
+    assert_eq!(node_text(&tape, split_items[1].1), " c ");
+    assert_eq!(
+        tape.nodes()[split_items[1].1].flags() & tape_flags::IN_ARENA,
+        0
+    );
     assert_eq!(split_items[2].0, NodeKind::Text);
     assert_eq!(node_text(&tape, split_items[2].1), "lo");
 
@@ -435,9 +500,22 @@ fn tape_projection_canonical_flags_facts_and_mixed_content() {
         "{json_str}"
     );
 
-    // Facts cover PI, Attr, Namespace, CDATA, Comment.
+    // TreeFacts keeps only facts not carried by TreeTape nodes (Namespace, CDATA), without
+    // duplicating Attr/Comment/Pi.
     let facts = facts.expect("facts");
-    assert!(facts.mask().contains(
+    assert!(
+        facts
+            .mask()
+            .contains(FactMask::XML_NAMESPACE | FactMask::XML_CDATA)
+    );
+    assert!(
+        !facts
+            .mask()
+            .intersects(FactMask::XML_ATTR | FactMask::XML_PI | FactMask::COMMENT)
+    );
+    // XML-to-JSON conversion still reports all dropped XML facts including tape-carried ones.
+    let (_, dropped) = convert_xml_to_json(&tree).unwrap();
+    assert!(dropped.contains(
         FactMask::XML_PI
             | FactMask::XML_ATTR
             | FactMask::XML_NAMESPACE
@@ -455,7 +533,8 @@ fn repeated_element_virtual_arrays_read_set_insert_delete_reorder() {
     // so CSS `b + a` / `:nth-child` and XPath `following-sibling::*` stay exact.
     let (tape, _, prov) = sess.project_tape().unwrap();
     assert_eq!(tape.nodes().len(), prov.len());
-    let children = elem_child_elements(&tape, 0);
+    let root_elem = doc_root_elem(&tape);
+    let children = elem_child_elements(&tape, root_elem);
     let tags: Vec<&str> = children.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(tags, vec!["head", "item", "mid", "item", "item"]);
     for &(_, idx) in &children {
@@ -1511,9 +1590,9 @@ fn xml_space_default_override_dynamic_updates_and_move_across_boundary() {
     // Verify `XmlPi` fact set/delete also accepts a tag-name token target via `resolve_element_node`.
     let root_key_tok = {
         let (tape_pi, _, prov_pi) = sess.project_tape().unwrap();
-        assert!(!tape_pi.nodes().is_empty());
-        assert!(matches!(prov_pi[1], TapeProvenance::Direct(_)));
-        prov_pi[1]
+        let root_elem = doc_root_elem(&tape_pi);
+        assert!(matches!(prov_pi[root_elem + 1], TapeProvenance::Direct(_)));
+        prov_pi[root_elem + 1]
     };
     let root_key_cid = sess.resolve_provenance(root_key_tok).unwrap();
     sess.set_fact(
@@ -1571,7 +1650,8 @@ fn resolve_virtual_array_raw_rejections_tabs_multiline_noop_move_utf16_and_sorte
     let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
     let first_item_prov = {
         let (tape, _, prov) = sess.project_tape().unwrap();
-        let children = elem_child_elements(&tape, 0);
+        let root_elem = doc_root_elem(&tape);
+        let children = elem_child_elements(&tape, root_elem);
         assert_eq!(children.len(), 2);
         assert!(matches!(prov[children[0].1], TapeProvenance::Direct(_)));
         prov[children[0].1]
@@ -1723,4 +1803,364 @@ fn xml_mixed_content_whitespace_edge_cases() {
     )
     .unwrap();
     assert!(s_mx.commit(verify_opts()).is_ok());
+}
+
+#[test]
+fn document_wrapper_prolog_epilog_order_stripped_comments_and_doctype_fact() {
+    let raw = b"<?xml version=\"1.0\"?>\n<!-- p1 --><?pi1 a=1?><!-- p2 --><root>v<!-- inner --></root><!-- e1 --><?pi2 b=2?><!-- e2 -->";
+    let tree = parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
+    let (tape, facts, prov) = project_xml_tape(&tree).unwrap();
+    assert_eq!(tape.nodes().len(), prov.len());
+    // No namespaces, CDATA, or DOCTYPE => TreeFacts is empty (no duplicated Attr/Comment/Pi!).
+    assert!(facts.is_none());
+
+    let top = doc_children(&tape);
+    let summary: Vec<(NodeKind, String)> = top
+        .iter()
+        .map(|&(k, idx)| {
+            let txt = match k {
+                NodeKind::Element => node_text(&tape, idx + 1),
+                NodeKind::Pi => format!("{}:{}", node_text(&tape, idx - 1), node_text(&tape, idx)),
+                _ => node_text(&tape, idx),
+            };
+            (k, txt)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (NodeKind::Comment, " p1 ".into()),
+            (NodeKind::Pi, "pi1:a=1".into()),
+            (NodeKind::Comment, " p2 ".into()),
+            (NodeKind::Element, "root".into()),
+            (NodeKind::Comment, " e1 ".into()),
+            (NodeKind::Pi, "pi2:b=2".into()),
+            (NodeKind::Comment, " e2 ".into()),
+        ]
+    );
+    // Every Comment node is zero-copy in source with delimiters stripped.
+    for &(k, idx) in &top {
+        if k == NodeKind::Comment {
+            assert_eq!(tape.nodes()[idx].flags() & tape_flags::IN_ARENA, 0);
+        }
+    }
+    let root_elem = top[3].1;
+    let root_body = elem_content_nodes(&tape, root_elem);
+    assert_eq!(root_body.len(), 2);
+    assert_eq!(root_body[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, root_body[0].1), "v");
+    assert_eq!(root_body[1].0, NodeKind::Comment);
+    assert_eq!(node_text(&tape, root_body[1].1), " inner ");
+
+    // Verify `XML_DOCTYPE` under `XML_DOCUMENT` records `FactKind::XmlDoctype` on node 0.
+    let raw_dt = b"<!DOCTYPE html><html/>";
+    let src = SourceBuf::from_utf8(raw_dt.to_vec()).unwrap();
+    let mut b = CstBuilder::new(FormatId::Xml, src);
+    b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::DIRECTIVE,
+        0,
+        SpanRef::source(0, 15).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+    b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(15, 1).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::IDENT,
+        0,
+        SpanRef::source(16, 4).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.push_token(
+        TokenKind::PUNCT,
+        0,
+        SpanRef::source(20, 2).unwrap(),
+        &[],
+        &[],
+    )
+    .unwrap();
+    b.finish_node().unwrap();
+    b.finish_node().unwrap();
+    b.finish_node().unwrap();
+    let dt_tree = b.finish().unwrap();
+    let (dt_tape, dt_facts, _) = project_xml_tape(&dt_tree).unwrap();
+    assert_eq!(dt_tape.nodes()[0].kind(), Some(NodeKind::Document));
+    assert_eq!(dt_tape.nodes()[1].kind(), Some(NodeKind::Doctype));
+    assert_eq!(
+        dt_tape.raw_bytes(dt_tape.nodes()[1]),
+        Some(b"<!DOCTYPE html>".as_slice())
+    );
+    let dt_facts = dt_facts.expect("doctype fact present");
+    assert!(dt_facts.mask().contains(FactMask::XML_DOCTYPE));
+    let doc_facts = dt_facts.facts_for(0);
+    assert_eq!(doc_facts.len(), 1);
+    match doc_facts[0].kind {
+        FactKind::XmlDoctype(span) => {
+            assert_eq!(
+                dt_facts.resolve_span(span, raw_dt),
+                Some(b"<!DOCTYPE html>".as_slice())
+            );
+        }
+        other => panic!("expected XmlDoctype fact, got {other:?}"),
+    }
+}
+
+#[test]
+fn adjacent_text_and_cdata_coalesce_to_maximal_text_node() {
+    let raw = b"<root><p>a<![CDATA[b]]>c</p><q>only</q><r>a<![CDATA[b]]><!-- sep -->c<![CDATA[d]]></r></root>";
+    let tree = parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
+    let (tape, facts, prov) = project_xml_tape(&tree).unwrap();
+    assert_eq!(tape.nodes().len(), prov.len());
+    let root_elem = doc_root_elem(&tape);
+
+    // `<p>a<![CDATA[b]]>c</p>` emits a single maximal `NodeKind::Text("abc")` with `XmlCdata`.
+    let p_elem = find_child_elem(&tape, root_elem, "p").unwrap();
+    let p_items = elem_content_nodes(&tape, p_elem);
+    assert_eq!(p_items.len(), 1);
+    assert_eq!(p_items[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, p_items[0].1), "abc");
+    assert_ne!(tape.nodes()[p_items[0].1].flags() & tape_flags::IN_ARENA, 0);
+    let facts = facts.expect("cdata facts present");
+    assert!(
+        facts
+            .facts_for(p_items[0].1 as u32)
+            .iter()
+            .any(|e| matches!(e.kind, FactKind::XmlCdata(_)))
+    );
+
+    // `<q>only</q>` stays zero-copy in source.
+    let q_elem = find_child_elem(&tape, root_elem, "q").unwrap();
+    let q_items = elem_content_nodes(&tape, q_elem);
+    assert_eq!(q_items.len(), 1);
+    assert_eq!(q_items[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, q_items[0].1), "only");
+    assert_eq!(tape.nodes()[q_items[0].1].flags() & tape_flags::IN_ARENA, 0);
+
+    // `<r>a<![CDATA[b]]><!-- sep -->c<![CDATA[d]]></r>` coalesces each side of the comment.
+    let r_elem = find_child_elem(&tape, root_elem, "r").unwrap();
+    let r_items = elem_content_nodes(&tape, r_elem);
+    assert_eq!(r_items.len(), 3);
+    assert_eq!(r_items[0].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, r_items[0].1), "ab");
+    assert_eq!(r_items[1].0, NodeKind::Comment);
+    assert_eq!(node_text(&tape, r_items[1].1), " sep ");
+    assert_eq!(r_items[2].0, NodeKind::Text);
+    assert_eq!(node_text(&tape, r_items[2].1), "cd");
+}
+
+#[test]
+fn iterative_xml_projection_and_json_handles_400_deep_nesting() {
+    let depth = 400usize;
+    let mut xml = String::with_capacity(depth * 8 + 16);
+    for _ in 0..depth - 1 {
+        xml.push_str("<n>");
+    }
+    xml.push_str("<n>leaf</n>");
+    for _ in 0..depth - 1 {
+        xml.push_str("</n>");
+    }
+    let tree =
+        parse_xml_cst_with_depth(SourceBuf::from_utf8(xml.into_bytes()).unwrap(), depth).unwrap();
+    let (tape, _, prov) = project_xml_tape(&tree).unwrap();
+    assert_eq!(tape.nodes().len(), prov.len());
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    // 1 Document + 400 * (Element + key) + 1 Text = 802 nodes.
+    assert_eq!(tape.nodes().len(), 1 + depth * 2 + 1);
+
+    let json = xml_tape_to_json_bytes(&tape).unwrap();
+    let json_str = String::from_utf8(json).unwrap();
+    assert!(json_str.contains(r#""n": "leaf""#));
+    assert!(json_str.starts_with(r#"{"n": {"n": "#));
+}
+
+#[test]
+fn xml_tape_packed_metadata_first_content_ws_only_and_ns_scope_table() {
+    use stury::model::{hash_name16, node_ns};
+
+    let raw = b"<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:svg=\"http://www.w3.org/2000/svg\" lang=\"en\" svg:v=\"1\">\n  <body class=\"main\">\n    <ws xml:space=\"preserve\">   \t\n</ws><svg:svg xmlns=\"\" xmlns:svg=\"urn:shadow\"><svg:rect x=\"10\"/>plain</svg:svg>\n  </body>\n</html>";
+    let tree = parse_xml_cst(SourceBuf::from_utf8(raw.to_vec()).unwrap()).unwrap();
+    let (tape, _, prov) = project_xml_tape(&tree).unwrap();
+    assert_eq!(tape.nodes().len(), prov.len());
+
+    assert_eq!(tape.nodes()[0].kind(), Some(NodeKind::Document));
+    let html_idx = doc_root_elem(&tape);
+    let html = tape.nodes()[html_idx];
+    assert_eq!(html.kind(), Some(NodeKind::Element));
+    assert_eq!(html.ns_id(), node_ns::HTML);
+    assert!(html.is_html_ns());
+    assert!(html.has_attr_or_ns());
+    assert_eq!(html.attr_count(), 2);
+    assert_eq!(html.ns_decl_count(), 2);
+    assert_eq!(html.name_hash16(), hash_name16(b"html"));
+
+    // Unprefixed `lang` has ns_id == 0 (XML Namespaces §6.2); prefixed `svg:v` has custom ns_id >= 3.
+    let lang_attr = tape.nodes()[html_idx + 3];
+    assert_eq!(lang_attr.kind(), Some(NodeKind::Attr));
+    assert_eq!(lang_attr.ns_id(), node_ns::NONE);
+    assert_eq!(lang_attr.name_hash16(), hash_name16(b"lang"));
+    let svg_v_attr = tape.nodes()[html_idx + 5];
+    assert_eq!(svg_v_attr.kind(), Some(NodeKind::Attr));
+    assert!(svg_v_attr.ns_id() >= node_ns::FIRST_INTERNED);
+    assert_eq!(svg_v_attr.name_hash16(), hash_name16(b"v"));
+
+    // O(1) `first_content` jumps directly past tag key + 2 attribute pairs to `<body>`.
+    let first_c = tape.first_content(html_idx as u32);
+    assert_eq!(first_c, html_idx + 6);
+    assert_eq!(tape.nodes()[first_c].kind(), Some(NodeKind::Element));
+
+    let body_idx = find_child_elem(&tape, html_idx, "body").unwrap();
+    assert_eq!(first_c, body_idx);
+    assert_eq!(tape.nodes()[body_idx].ns_id(), node_ns::HTML);
+    assert_eq!(tape.nodes()[body_idx].attr_count(), 1);
+    assert_eq!(tape.nodes()[body_idx].ns_decl_count(), 0);
+
+    // Whitespace-only text inside `<ws xml:space="preserve">   \t\n</ws>` carries `IS_WS_ONLY`,
+    // and its `xml:space` attribute resolves to built-in `node_ns::XML`.
+    let ws_idx = find_child_elem(&tape, body_idx, "ws").unwrap();
+    assert_eq!(tape.nodes()[ws_idx + 3].ns_id(), node_ns::XML);
+    let ws_text_idx = tape.first_content(ws_idx as u32);
+    assert_eq!(tape.nodes()[ws_text_idx].kind(), Some(NodeKind::Text));
+    assert!(tape.nodes()[ws_text_idx].is_ws_only());
+
+    let svg_idx = find_child_elem(&tape, body_idx, "svg:svg").unwrap();
+    let svg_node = tape.nodes()[svg_idx];
+    assert_eq!(svg_node.name_hash16(), hash_name16(b"svg"));
+    assert_eq!(svg_node.attr_count(), 0);
+    assert_eq!(svg_node.ns_decl_count(), 2);
+    let svg_first = tape.first_content(svg_idx as u32);
+    assert_eq!(tape.nodes()[svg_first].kind(), Some(NodeKind::Element));
+    let plain_txt_idx = svg_first + tape.nodes()[svg_first].n() as usize;
+    assert_eq!(tape.nodes()[plain_txt_idx].kind(), Some(NodeKind::Text));
+    assert!(!tape.nodes()[plain_txt_idx].is_ws_only());
+
+    // Sparse read-only `NsScopeTable` on `TreeTape` tracks shadowing & `xmlns=""` undeclaration.
+    let scopes = tape.ns_scopes().expect("NsScopeTable attached");
+    let html_def = scopes
+        .resolve_in_scope(html_idx as u32, b"")
+        .expect("html default ns");
+    assert_eq!(
+        scopes.uri_bytes(html_def),
+        Some(b"http://www.w3.org/1999/xhtml".as_slice())
+    );
+    let svg_outer = scopes
+        .resolve_in_scope(body_idx as u32, b"svg")
+        .expect("inherited svg");
+    assert_eq!(
+        scopes.uri_bytes(svg_outer),
+        Some(b"http://www.w3.org/2000/svg".as_slice())
+    );
+    // Inside `<svg:svg xmlns="" xmlns:svg="urn:shadow">`: default undeclared, `svg` shadowed.
+    assert_eq!(scopes.resolve_in_scope(svg_idx as u32, b""), None);
+    let svg_inner = scopes
+        .resolve_in_scope(svg_idx as u32, b"svg")
+        .expect("shadowed svg");
+    assert_eq!(scopes.uri_bytes(svg_inner), Some(b"urn:shadow".as_slice()));
+    let active = scopes.in_scope_namespaces(svg_idx as u32);
+    assert!(
+        active
+            .iter()
+            .any(|&(p, u)| scopes.prefix_bytes(p) == Some(b"xml".as_slice())
+                && scopes.uri_bytes(u) == Some(b"http://www.w3.org/XML/1998/namespace".as_slice()))
+    );
+    assert!(
+        active
+            .iter()
+            .any(|&(p, u)| scopes.prefix_bytes(p) == Some(b"svg".as_slice())
+                && scopes.uri_bytes(u) == Some(b"urn:shadow".as_slice()))
+    );
+    assert!(
+        !active
+            .iter()
+            .any(|&(p, _)| scopes.prefix_bytes(p) == Some(b"".as_slice()))
+    );
+}
+
+#[test]
+fn xml_apply_batch_minimal_edits_and_atomic_rollback() {
+    use stury::ops::edit::{
+        BatchEditOp, EditOptions, EditSession, EditStep, FactEdit, InsertSpec, Position, ValueSpec,
+    };
+
+    let raw = b"<config>\n  <!-- keep banner -->\n  <a id=\"1\">old_a</a>\n  <!-- keep middle -->\n  <b id=\"2\">old_b</b>\n  <c>old_c</c>\n</config>\n";
+    let mut sess = EditSession::parse(raw, FormatId::Xml).unwrap();
+
+    // Atomic rollback on error leaves session completely untouched.
+    let bad = sess.apply_batch(&[
+        BatchEditOp::Set {
+            path: &[EditStep::Key("config"), EditStep::Key("a")],
+            value: ValueSpec::String("changed".into()),
+        },
+        BatchEditOp::Set {
+            path: &[EditStep::Key("config"), EditStep::Key("missing_elem")],
+            value: ValueSpec::String("fail".into()),
+        },
+    ]);
+    assert_eq!(bad, Err(EditError::NotFound));
+    assert!(sess.tree().is_clean());
+
+    // Coalesced batch update preserves comments & formatting with minimal TextEdits.
+    sess.apply_batch(&[
+        BatchEditOp::Set {
+            path: &[EditStep::Key("config"), EditStep::Key("a")],
+            value: ValueSpec::String("first".into()),
+        },
+        BatchEditOp::Set {
+            path: &[EditStep::Key("config"), EditStep::Key("a")],
+            value: ValueSpec::String("new_a".into()),
+        },
+        BatchEditOp::Set {
+            path: &[EditStep::Key("config"), EditStep::Key("c")],
+            value: ValueSpec::String("new_c".into()),
+        },
+        BatchEditOp::SetFact {
+            path: &[EditStep::Key("config"), EditStep::Key("b")],
+            fact: FactEdit::XmlAttr {
+                name: "role".into(),
+                value: "core".into(),
+            },
+        },
+        BatchEditOp::Insert {
+            container: &[EditStep::Key("config")],
+            pos: Position::Last,
+            spec: InsertSpec::Member {
+                key: "d".into(),
+                value: ValueSpec::String("new_d".into()),
+            },
+        },
+    ])
+    .unwrap();
+    let res = sess
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out = core::str::from_utf8(&res.bytes).unwrap();
+    assert!(out.contains("<!-- keep banner -->"), "{out}");
+    assert!(out.contains("<!-- keep middle -->"), "{out}");
+    assert!(out.contains("<a id=\"1\">new_a</a>"), "{out}");
+    assert!(out.contains("role=\"core\""), "{out}");
+    assert!(out.contains("<c>new_c</c>"), "{out}");
+    assert!(out.contains("<d>new_d</d>"), "{out}");
+    // Verify minimal edits never rewrite the untouched `<!-- keep banner -->` prefix.
+    let banner_end = raw
+        .windows(20)
+        .position(|w| w == b"<!-- keep banner -->")
+        .unwrap()
+        + 20;
+    assert!(res.edits.iter().all(|e| e.start >= banner_end));
 }

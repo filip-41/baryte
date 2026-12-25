@@ -20,8 +20,7 @@ pub enum EditTarget<'a> {
     Path(&'a [EditStep<'a>]),
 }
 
-/// Returns `true` if `nid` is live and reachable from `tree.root()` via parent links and active
-/// child slices.
+/// Returns `true` if `nid` is live and reachable from `tree.root()`.
 #[inline]
 #[must_use]
 pub fn is_node_reachable_from_root(tree: &CstTree, nid: NodeId) -> bool {
@@ -41,12 +40,10 @@ pub(crate) fn resolve_provenance_read(
     entry: TapeProvenance,
 ) -> Result<ChildId, EditError> {
     match entry {
-        TapeProvenance::Direct(cid) => {
-            if !tree.is_child_reachable_from_root(cid) {
-                return Err(EditError::NotFound);
-            }
-            Ok(cid)
-        }
+        TapeProvenance::Direct(cid) => tree
+            .is_child_reachable_from_root(cid)
+            .then_some(cid)
+            .ok_or(EditError::NotFound),
         TapeProvenance::YamlAlias { .. } | TapeProvenance::YamlInherited { .. } => {
             Err(EditError::AliasUnshare)
         }
@@ -60,12 +57,10 @@ pub(crate) fn resolve_target_with_driver(
     mut mode: ResolveMode<'_>,
 ) -> Result<ChildId, EditError> {
     match target {
-        EditTarget::Node(cid) => {
-            if !tree.is_child_reachable_from_root(cid) {
-                return Err(EditError::NotFound);
-            }
-            Ok(cid)
-        }
+        EditTarget::Node(cid) => tree
+            .is_child_reachable_from_root(cid)
+            .then_some(cid)
+            .ok_or(EditError::NotFound),
         EditTarget::Path(steps) => {
             let mut cur = driver
                 .root_value_node(tree)

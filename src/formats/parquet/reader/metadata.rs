@@ -207,7 +207,7 @@ fn map_logical_type(
                 return match bit_width {
                     8 | 16 => Ok((LogicalType::Int32, false, false)),
                     32 => Ok((LogicalType::Int64, true, false)),
-                    64 => Ok((LogicalType::Int64, false, true)),
+                    64 => Ok((LogicalType::UInt64, false, true)),
                     _ => Err(ParquetError::Corrupt("invalid INTEGER bit_width")),
                 };
             }
@@ -259,7 +259,7 @@ fn map_logical_type(
             }
             11 | 12 | 15 | 16 | 17 => return Ok((LogicalType::Int32, false, false)),
             13 => return Ok((LogicalType::Int64, true, false)),
-            14 => return Ok((LogicalType::Int64, false, true)),
+            14 => return Ok((LogicalType::UInt64, false, true)),
             18 => return Ok((LogicalType::Int64, false, false)),
             _ => {}
         }

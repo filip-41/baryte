@@ -1,18 +1,20 @@
 //! Format-agnostic pushdown predicates, row-group/page statistics pruning, and tight column
 //! predicate evaluation.
-//!
-//! Lives in `crate::model::columnar` so format readers (`crate::formats::csv`,
-//! `crate::formats::parquet`) can evaluate pushed predicates directly without depending on
-//! `crate::ir`.
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
+use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+use crate::host::SyncLock;
 
 use super::hash::cmp_i64_f64;
-use super::planar::{ArrowValidity, State4};
-use super::variant::UNION_TAG_NON_VALUE;
-use super::{BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView};
+use super::{
+    BufferBacking, ColumnData, ColumnVector, LogicalType, ScalarValue, StringView, VectorBatch,
+    timestamp_to_nanos,
+};
 
 /// Binary comparison operator for [`PredicateOp::Cmp`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,10 +68,140 @@ pub struct ScanPredicate {
     pub op: PredicateOp,
 }
 
+/// Conjunctive set of [`ScanPredicate`]s published dynamically across pipeline stages.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ColumnPredicate {
+    /// Conjunctive column predicates evaluated together.
+    pub predicates: Vec<ScanPredicate>,
+}
+
+impl ColumnPredicate {
+    /// Creates a [`ColumnPredicate`] from a conjunctive list of [`ScanPredicate`]s.
+    #[inline]
+    #[must_use]
+    pub const fn new(predicates: Vec<ScanPredicate>) -> Self {
+        Self { predicates }
+    }
+    /// Creates a [`ColumnPredicate`] wrapping a single [`ScanPredicate`].
+    #[inline]
+    #[must_use]
+    pub fn single(pred: ScanPredicate) -> Self {
+        Self {
+            predicates: vec![pred],
+        }
+    }
+    /// Returns the slice of conjunctive [`ScanPredicate`]s.
+    #[inline]
+    #[must_use]
+    pub fn predicates(&self) -> &[ScanPredicate] {
+        &self.predicates
+    }
+
+    /// Applies all predicates conjunctively to `batch`, narrowing its selection vector in place.
+    pub fn apply_to_batch(&self, batch: &mut VectorBatch<'_>, sel_scratch: &mut Vec<u32>) {
+        if self.predicates.is_empty() || batch.is_empty() {
+            return;
+        }
+        let raw_len = batch.raw_len;
+        for pred in &self.predicates {
+            let Some(col) = batch.columns.get(pred.col) else {
+                continue;
+            };
+            eval_column_predicate(col, &pred.op, batch.sel.as_deref(), raw_len, sel_scratch);
+            if sel_scratch.is_empty() {
+                batch.sel = Some(Vec::new());
+                return;
+            }
+            match &mut batch.sel {
+                Some(dst) => {
+                    dst.clear();
+                    dst.extend_from_slice(sel_scratch);
+                }
+                None => batch.sel = Some(sel_scratch.clone()),
+            }
+        }
+    }
+}
+
+/// Lock-free generation-versioned slot publishing runtime [`ColumnPredicate`]s across stages.
+pub struct DynamicFilterSlot {
+    generation: AtomicU64,
+    inner: SyncLock<Option<Arc<ColumnPredicate>>>,
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<DynamicFilterSlot>();
+};
+
+impl Default for DynamicFilterSlot {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for DynamicFilterSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DynamicFilterSlot")
+            .field("generation", &self.generation())
+            .finish()
+    }
+}
+
+impl DynamicFilterSlot {
+    /// Creates an empty [`DynamicFilterSlot`] at generation `0`.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            inner: SyncLock::new(None),
+        }
+    }
+    /// Publishes `predicate` into this slot, bumping and returning the new generation (`>= 1`).
+    #[inline]
+    pub fn publish(&self, predicate: Arc<ColumnPredicate>) -> u64 {
+        self.inner.with(|slot| *slot = Some(predicate));
+        self.generation.fetch_add(1, AtomicOrdering::Release) + 1
+    }
+    /// Returns the current publication generation (`0` before the first [`Self::publish`]).
+    #[inline]
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(AtomicOrdering::Acquire)
+    }
+    /// Returns a cloned snapshot of the currently published [`ColumnPredicate`], if any.
+    #[inline]
+    #[must_use]
+    pub fn snapshot(&self) -> Option<Arc<ColumnPredicate>> {
+        (self.generation() != 0)
+            .then(|| self.inner.with(|s| s.clone()))
+            .flatten()
+    }
+    /// Refreshes `cached` if [`Self::generation`] exceeds `*seen_gen`.
+    #[inline]
+    pub fn refresh_cached(
+        &self,
+        seen_gen: &mut u64,
+        cached: &mut Option<Arc<ColumnPredicate>>,
+    ) -> bool {
+        let cur = self.generation();
+        if cur != *seen_gen {
+            *cached = self.inner.with(|s| s.clone());
+            *seen_gen = cur;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn scalar_as_i128(s: &ScalarValue) -> Option<i128> {
     match *s {
-        ScalarValue::Int32(v) | ScalarValue::Date32(v) => Some(i128::from(v)),
-        ScalarValue::Int64(v) | ScalarValue::Timestamp64 { ticks: v, .. } => Some(i128::from(v)),
+        ScalarValue::Int32(v) => Some(i128::from(v)),
+        ScalarValue::Int64(v) => Some(i128::from(v)),
+        ScalarValue::UInt64(v) => Some(i128::from(v)),
         ScalarValue::Int128(v)
         | ScalarValue::Decimal128 {
             value: v, scale: 0, ..
@@ -78,7 +210,7 @@ fn scalar_as_i128(s: &ScalarValue) -> Option<i128> {
     }
 }
 
-fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
+pub(crate) fn scalar_as_decimal(s: &ScalarValue) -> Option<(i128, i8)> {
     match *s {
         ScalarValue::Decimal128 { value, scale, .. } => Some((value, scale)),
         _ => scalar_as_i128(s).map(|v| (v, 0)),
@@ -102,7 +234,7 @@ fn scalar_as_bytes(s: &ScalarValue) -> Option<&[u8]> {
 }
 
 #[inline(always)]
-fn eval_ord(ord: Ordering, op: CmpOp) -> bool {
+pub(crate) fn eval_ord(ord: Ordering, op: CmpOp) -> bool {
     match op {
         CmpOp::Eq => ord == Ordering::Equal,
         CmpOp::Ne => ord != Ordering::Equal,
@@ -133,28 +265,25 @@ const fn bound_ops(lo_inc: bool, hi_inc: bool) -> (CmpOp, CmpOp) {
     )
 }
 
-fn cmp_decimal128_exact(a: i128, sa: i8, b: i128, sb: i8) -> Ordering {
+pub(crate) fn cmp_decimal128_exact(a: i128, sa: i8, b: i128, sb: i8) -> Ordering {
     let sign = a.signum().cmp(&b.signum());
-    if sign != Ordering::Equal || sa == sb {
-        return if sign != Ordering::Equal {
-            sign
-        } else {
-            a.cmp(&b)
-        };
+    if sign != Ordering::Equal {
+        return sign;
+    }
+    if sa == sb {
+        return a.cmp(&b);
     }
     let scale_cmp = |sv: i128, bv: i128, d: u32| {
         10i128
             .checked_pow(d)
             .and_then(|p| sv.checked_mul(p))
-            .map_or_else(
-                || {
-                    if sv >= 0 {
-                        Ordering::Greater
-                    } else {
-                        Ordering::Less
-                    }
+            .map_or(
+                if sv >= 0 {
+                    Ordering::Greater
+                } else {
+                    Ordering::Less
                 },
-                |scaled| scaled.cmp(&bv),
+                |s| s.cmp(&bv),
             )
     };
     if sa < sb {
@@ -170,17 +299,32 @@ fn cmp_stats_scalars(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
         (ScalarValue::Float64(x), ScalarValue::Float64(y)) => x.partial_cmp(y),
         (ScalarValue::Utf8(x), ScalarValue::Utf8(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
         (ScalarValue::Binary(x), ScalarValue::Binary(y)) => Some(x.as_slice().cmp(y.as_slice())),
+        (ScalarValue::Date32(x), ScalarValue::Date32(y)) => Some(x.cmp(y)),
+        (
+            ScalarValue::Timestamp64 {
+                ticks: tx,
+                unit: ux,
+                ..
+            },
+            ScalarValue::Timestamp64 {
+                ticks: ty,
+                unit: uy,
+                ..
+            },
+        ) => Some(timestamp_to_nanos(*tx, *ux).cmp(&timestamp_to_nanos(*ty, *uy))),
         _ => scalar_as_decimal(a)
             .zip(scalar_as_decimal(b))
             .map(|((x, sx), (y, sy))| cmp_decimal128_exact(x, sx, y, sy)),
     }
 }
 
+fn temporal_family_mismatch(a: &ScalarValue, b: &ScalarValue) -> bool {
+    let is_d = |s: &ScalarValue| matches!(s, ScalarValue::Date32(_));
+    let is_ts = |s: &ScalarValue| matches!(s, ScalarValue::Timestamp64 { .. });
+    (is_d(a) != is_d(b)) || (is_ts(a) != is_ts(b))
+}
+
 /// Sound SQL three-valued logic (3VL) row-group / page-index statistics pruning test.
-///
-/// Returns `false` **only** when `(min, max, null_count, row_count)` prove that no row in the
-/// group can satisfy `pred`. Returns `true` whenever a match is possible or statistics are
-/// missing, incompatible, or contain `NaN`.
 #[must_use]
 pub fn eval_stats_may_match(
     pred: &ScanPredicate,
@@ -193,6 +337,15 @@ pub fn eval_stats_may_match(
         return false;
     }
     let min_max_ok = !min.is_null_or_absent() && !max.is_null_or_absent();
+    let in_range = |item: &ScalarValue| {
+        if temporal_family_mismatch(min, item) || temporal_family_mismatch(max, item) {
+            return false;
+        }
+        match (cmp_stats_scalars(min, item), cmp_stats_scalars(max, item)) {
+            (Some(min_c), Some(max_c)) => min_c != Ordering::Greater && max_c != Ordering::Less,
+            _ => true,
+        }
+    };
     match &pred.op {
         PredicateOp::IsNull => null_count > 0,
         PredicateOp::IsNotNull => null_count < row_count,
@@ -202,6 +355,9 @@ pub fn eval_stats_may_match(
             }
             if !min_max_ok {
                 return true;
+            }
+            if temporal_family_mismatch(min, target) || temporal_family_mismatch(max, target) {
+                return false;
             }
             let (Some(min_c), Some(max_c)) = (
                 cmp_stats_scalars(min, target),
@@ -241,6 +397,9 @@ pub fn eval_stats_may_match(
             if !min_max_ok {
                 return true;
             }
+            if temporal_family_mismatch(min, lo) || temporal_family_mismatch(max, hi) {
+                return false;
+            }
             let (Some(max_lo), Some(min_hi)) =
                 (cmp_stats_scalars(max, lo), cmp_stats_scalars(min, hi))
             else {
@@ -253,63 +412,97 @@ pub fn eval_stats_may_match(
             if null_count >= row_count || list.is_empty() {
                 return false;
             }
-            if !min_max_ok {
-                return list.iter().any(|v| !v.is_null_or_absent());
-            }
-            list.iter().filter(|v| !v.is_null_or_absent()).any(|item| {
-                match (cmp_stats_scalars(min, item), cmp_stats_scalars(max, item)) {
-                    (Some(min_c), Some(max_c)) => {
-                        min_c != Ordering::Greater && max_c != Ordering::Less
-                    }
-                    _ => true,
-                }
-            })
+            list.iter()
+                .filter(|v| !v.is_null_or_absent())
+                .any(|item| !min_max_ok || in_range(item))
         }
     }
 }
 
-fn cmp_i128_vs_f64_exact(i: i128, f: f64) -> Option<Ordering> {
-    if f.is_nan() {
-        return None;
+/// Fixed-capacity stack unsigned big integer (up to 1,792 bits) for exact decimal-vs-f64 compares.
+struct StackUint {
+    limbs: [u64; 28],
+    len: usize,
+}
+
+impl StackUint {
+    fn from_u128(v: u128) -> Self {
+        let mut limbs = [0u64; 28];
+        let (lo, hi) = (v as u64, (v >> 64) as u64);
+        limbs[0] = lo;
+        limbs[1] = hi;
+        let len = if hi != 0 { 2 } else { usize::from(lo != 0) };
+        Self { limbs, len }
     }
-    if let Ok(i64v) = i64::try_from(i) {
+
+    fn mul_small(&mut self, factor: u64) {
+        if self.len == 0 || factor == 1 {
+            return;
+        }
+        let mut carry = 0u128;
+        for limb in &mut self.limbs[..self.len] {
+            let prod = u128::from(*limb) * u128::from(factor) + carry;
+            *limb = prod as u64;
+            carry = prod >> 64;
+        }
+        if carry != 0 {
+            self.limbs[self.len] = carry as u64;
+            self.len += 1;
+        }
+    }
+
+    fn mul_pow10(&mut self, mut exp: u32) {
+        while exp >= 9 {
+            self.mul_small(1_000_000_000);
+            exp -= 9;
+        }
+        if exp > 0 {
+            self.mul_small(10u64.pow(exp));
+        }
+    }
+
+    fn shl_bits(&mut self, shift: u32) {
+        if self.len == 0 || shift == 0 {
+            return;
+        }
+        let (word_shift, bit_shift) = ((shift / 64) as usize, shift % 64);
+        let mut tmp = [0u64; 28];
+        let mut carry = 0u64;
+        for i in 0..self.len {
+            let cur = self.limbs[i];
+            tmp[i + word_shift] = (cur << bit_shift) | carry;
+            carry = if bit_shift == 0 {
+                0
+            } else {
+                cur >> (64 - bit_shift)
+            };
+        }
+        self.len += word_shift + usize::from(carry != 0);
+        if carry != 0 {
+            tmp[self.len - 1] = carry;
+        }
+        self.limbs = tmp;
+    }
+
+    fn cmp_exact(&self, other: &Self) -> Ordering {
+        self.len.cmp(&other.len).then_with(|| {
+            (0..self.len)
+                .rev()
+                .find_map(|i| match self.limbs[i].cmp(&other.limbs[i]) {
+                    Ordering::Equal => None,
+                    ord => Some(ord),
+                })
+                .unwrap_or(Ordering::Equal)
+        })
+    }
+}
+
+pub(crate) fn cmp_decimal_vs_f64(v: i128, scale: i8, f: f64) -> Option<Ordering> {
+    if scale == 0
+        && let Ok(i64v) = i64::try_from(v)
+    {
         return cmp_i64_f64(i64v, f);
     }
-    if f.is_infinite() {
-        return Some(if f.is_sign_positive() {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        });
-    }
-    if (i < 0) != (f.is_sign_negative() && f != 0.0) {
-        return Some(if i < 0 {
-            Ordering::Less
-        } else {
-            Ordering::Greater
-        });
-    }
-    const TWO_POW_128: f64 = 340_282_366_920_938_463_463_374_607_431_768_211_456.0;
-    let fa = f.abs();
-    let mag_ord = if fa >= TWO_POW_128 {
-        Ordering::Less
-    } else {
-        let t = fa as u128;
-        i.unsigned_abs().cmp(&t).then_with(|| {
-            if (t as f64) != fa {
-                Ordering::Less
-            } else {
-                Ordering::Equal
-            }
-        })
-    };
-    Some(if i < 0 { mag_ord.reverse() } else { mag_ord })
-}
-
-fn cmp_decimal_vs_f64(v: i128, scale: i8, f: f64) -> Option<Ordering> {
-    if scale == 0 {
-        return cmp_i128_vs_f64_exact(v, f);
-    }
     if f.is_nan() {
         return None;
     }
@@ -320,24 +513,70 @@ fn cmp_decimal_vs_f64(v: i128, scale: i8, f: f64) -> Option<Ordering> {
             Ordering::Greater
         });
     }
-    const TWO_POW_127: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
-    if f.abs() < TWO_POW_127 && ((f as i128) as f64) == f {
-        return Some(cmp_decimal128_exact(v, scale, f as i128, 0));
+    if f == 0.0 {
+        return Some(v.cmp(&0));
     }
-    let (mut factor, mut base, mut exp) = (1.0f64, 10.0f64, i32::from(scale).unsigned_abs());
-    while exp > 0 {
-        if (exp & 1) != 0 {
-            factor *= base;
-        }
-        base *= base;
-        exp >>= 1;
+    if v == 0 {
+        return Some(if f.is_sign_negative() {
+            Ordering::Greater
+        } else {
+            Ordering::Less
+        });
     }
-    (if scale > 0 {
-        (v as f64) / factor
+    let v_neg = v < 0;
+    if v_neg != f.is_sign_negative() {
+        return Some(if v_neg {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        });
+    }
+    let bits = f.to_bits();
+    let (exp_raw, frac) = (((bits >> 52) & 0x7FF) as i32, bits & ((1u64 << 52) - 1));
+    let (mant, exp2) = if exp_raw == 0 {
+        (frac, -1074i32)
     } else {
-        (v as f64) * factor
-    })
-    .partial_cmp(&f)
+        ((1u64 << 52) | frac, exp_raw - 1075)
+    };
+    let abs_v = v.unsigned_abs();
+    let v_bits = (128 - abs_v.leading_zeros()) as i64;
+    let m_bits = (64 - mant.leading_zeros()) as i64;
+    let f_log2_lo = (i64::from(exp2) + m_bits - 1) * 1_000_000;
+    let f_log2_hi = (i64::from(exp2) + m_bits) * 1_000_000;
+    let s = i64::from(scale);
+    let (v_log2_lo, v_log2_hi) = if s >= 0 {
+        (
+            (v_bits - 1) * 1_000_000 - s * 3_321_929,
+            v_bits * 1_000_000 - s * 3_321_928,
+        )
+    } else {
+        (
+            (v_bits - 1) * 1_000_000 + (-s) * 3_321_928,
+            v_bits * 1_000_000 + (-s) * 3_321_929,
+        )
+    };
+    let mag_ord = if v_log2_hi <= f_log2_lo {
+        Ordering::Less
+    } else if v_log2_lo >= f_log2_hi {
+        Ordering::Greater
+    } else {
+        let (mut lhs, mut rhs) = (
+            StackUint::from_u128(abs_v),
+            StackUint::from_u128(u128::from(mant)),
+        );
+        if scale < 0 {
+            lhs.mul_pow10((-i32::from(scale)) as u32);
+        } else if scale > 0 {
+            rhs.mul_pow10(scale as u32);
+        }
+        if exp2 < 0 {
+            lhs.shl_bits((-exp2) as u32);
+        } else if exp2 > 0 {
+            rhs.shl_bits(exp2 as u32);
+        }
+        lhs.cmp_exact(&rhs)
+    };
+    Some(if v_neg { mag_ord.reverse() } else { mag_ord })
 }
 
 #[inline]
@@ -346,29 +585,21 @@ fn eval_opt_ord(ord: Option<Ordering>, op: CmpOp) -> bool {
 }
 
 fn cmp_f64_vs_scalar(v: f64, target: &ScalarValue, op: CmpOp) -> Option<bool> {
-    match *target {
-        ScalarValue::Float64(rhs) => Some(eval_f64_cmp(v, rhs, op)),
-        ScalarValue::Int32(rhs) => Some(eval_f64_cmp(v, f64::from(rhs), op)),
-        ScalarValue::Int64(rhs) => {
-            Some(eval_opt_ord(cmp_i64_f64(rhs, v).map(Ordering::reverse), op))
-        }
-        ScalarValue::Int128(rhs) => Some(eval_opt_ord(
-            cmp_i128_vs_f64_exact(rhs, v).map(Ordering::reverse),
-            op,
-        )),
-        ScalarValue::Decimal128 { value, scale, .. } => Some(eval_opt_ord(
-            cmp_decimal_vs_f64(value, scale, v).map(Ordering::reverse),
-            op,
-        )),
-        _ => None,
+    if let Some(rhs) = scalar_as_f64(target) {
+        return Some(eval_f64_cmp(v, rhs, op));
     }
+    let (val, scale) = scalar_as_decimal(target)?;
+    Some(eval_opt_ord(
+        cmp_decimal_vs_f64(val, scale, v).map(Ordering::reverse),
+        op,
+    ))
 }
 
 fn cmp_i128_vs_scalar(v: i128, target: &ScalarValue, op: CmpOp) -> Option<bool> {
     if let Some((rhs, scale)) = scalar_as_decimal(target) {
         Some(eval_ord(cmp_decimal128_exact(v, 0, rhs, scale), op))
     } else if let ScalarValue::Float64(rhs) = *target {
-        Some(eval_opt_ord(cmp_i128_vs_f64_exact(v, rhs), op))
+        Some(eval_opt_ord(cmp_decimal_vs_f64(v, 0, rhs), op))
     } else {
         None
     }
@@ -407,14 +638,9 @@ fn eval_rows(
     sel_out: &mut Vec<u32>,
     mut pred: impl FnMut(usize) -> bool,
 ) {
-    match col.arrow_validity() {
-        ArrowValidity::AllValid => push_where(sel_in, raw_len, sel_out, pred),
-        ArrowValidity::Bitmap(bm) => {
-            push_where(sel_in, raw_len, sel_out, |r| bm.is_valid(r) && pred(r))
-        }
-        ArrowValidity::HasPlanar => {
-            push_where(sel_in, raw_len, sel_out, |r| col.is_valid(r) && pred(r))
-        }
+    match col.validity() {
+        None => push_where(sel_in, raw_len, sel_out, pred),
+        Some(bm) => push_where(sel_in, raw_len, sel_out, |r| bm.is_valid(r) && pred(r)),
     }
 }
 
@@ -480,8 +706,7 @@ fn eval_int_slice<T: Copy + Into<i128>>(
             hi,
             lo_inclusive,
             hi_inclusive,
-        } if scalar_as_i128(lo).is_some() && scalar_as_i128(hi).is_some() => {
-            let (lo_v, hi_v) = (scalar_as_i128(lo).unwrap(), scalar_as_i128(hi).unwrap());
+        } if let (Some(lo_v), Some(hi_v)) = (scalar_as_i128(lo), scalar_as_i128(hi)) => {
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
             eval_rows(col, sel_in, raw_len, sel_out, |i| {
                 let v = vals[i].into();
@@ -501,18 +726,16 @@ fn eval_int_slice<T: Copy + Into<i128>>(
                 });
             }
         }
-        _ => {
-            eval_num_between_in(
-                vals,
-                col,
-                op,
-                sel_in,
-                raw_len,
-                sel_out,
-                vals[0],
-                |v, s, c| cmp_i128_vs_scalar(v.into(), s, c),
-            );
-        }
+        _ => eval_num_between_in(
+            vals,
+            col,
+            op,
+            sel_in,
+            raw_len,
+            sel_out,
+            vals[0],
+            |v, s, c| cmp_i128_vs_scalar(v.into(), s, c),
+        ),
     }
 }
 
@@ -541,25 +764,22 @@ fn eval_f64_slice(
             hi,
             lo_inclusive,
             hi_inclusive,
-        } if scalar_as_f64(lo).is_some() && scalar_as_f64(hi).is_some() => {
-            let (lo_v, hi_v) = (scalar_as_f64(lo).unwrap(), scalar_as_f64(hi).unwrap());
+        } if let (Some(lo_v), Some(hi_v)) = (scalar_as_f64(lo), scalar_as_f64(hi)) => {
             let (lo_op, hi_op) = bound_ops(*lo_inclusive, *hi_inclusive);
             eval_rows(col, sel_in, raw_len, sel_out, |i| {
                 eval_f64_cmp(vals[i], lo_v, lo_op) && eval_f64_cmp(vals[i], hi_v, hi_op)
             });
         }
-        _ => {
-            eval_num_between_in(
-                vals,
-                col,
-                op,
-                sel_in,
-                raw_len,
-                sel_out,
-                0.0,
-                cmp_f64_vs_scalar,
-            );
-        }
+        _ => eval_num_between_in(
+            vals,
+            col,
+            op,
+            sel_in,
+            raw_len,
+            sel_out,
+            0.0,
+            cmp_f64_vs_scalar,
+        ),
     }
 }
 
@@ -675,10 +895,6 @@ fn cmp_scalar_exact(a: &ScalarValue, b: &ScalarValue) -> Option<Ordering> {
     })
 }
 
-fn is_numeric_scalar(s: &ScalarValue) -> bool {
-    matches!(s, ScalarValue::Float64(_)) || scalar_as_decimal(s).is_some()
-}
-
 fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
     if value.is_null() {
         return matches!(op, PredicateOp::IsNull);
@@ -686,12 +902,14 @@ fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
     if value.is_absent() {
         return false;
     }
+    let is_num =
+        |s: &ScalarValue| matches!(s, ScalarValue::Float64(_)) || scalar_as_decimal(s).is_some();
     match op {
         PredicateOp::IsNull => false,
         PredicateOp::IsNotNull => true,
         PredicateOp::Cmp(cmp, target) => {
-            if is_numeric_scalar(value)
-                && is_numeric_scalar(target)
+            if is_num(value)
+                && is_num(target)
                 && (matches!(value, ScalarValue::Float64(f) if f.is_nan())
                     || matches!(target, ScalarValue::Float64(f) if f.is_nan()))
             {
@@ -715,13 +933,9 @@ fn eval_constant_scalar(value: &ScalarValue, op: &PredicateOp) -> bool {
     }
 }
 
-fn dict_match_mask(
-    values: &ColumnVector,
-    buffers: &[BufferBacking<'_>],
-    op: &PredicateOp,
-) -> Vec<bool> {
+fn dict_match_mask(values: &ColumnVector<'_>, op: &PredicateOp) -> Vec<bool> {
     let mut dict_sel = Vec::new();
-    eval_column_predicate(values, buffers, op, None, values.len(), &mut dict_sel);
+    eval_column_predicate(values, op, None, values.len(), &mut dict_sel);
     let mut dm = vec![false; values.len()];
     for idx in dict_sel {
         dm[idx as usize] = true;
@@ -729,11 +943,9 @@ fn dict_match_mask(
     dm
 }
 
-/// Evaluates `op` against `col`, appending every matching physical row index into `sel_out`
-/// (clearing `sel_out` first).
+/// Evaluates `op` against `col`, appending every matching physical row index into `sel_out`.
 pub fn eval_column_predicate(
-    col: &ColumnVector,
-    buffers: &[BufferBacking<'_>],
+    col: &ColumnVector<'_>,
     op: &PredicateOp,
     sel_in: Option<&[u32]>,
     raw_len: usize,
@@ -749,68 +961,56 @@ pub fn eval_column_predicate(
         match &col.data {
             ColumnData::Constant { value, .. } if value.is_null_or_absent() => {
                 if want_null && value.is_null() {
-                    if col.arrow_validity() == ArrowValidity::HasPlanar {
-                        push_where(sel_in, raw_len, sel_out, |r| {
-                            col.state_at(r) != State4::Error
-                        });
-                    } else {
-                        push_all_rows(sel_in, raw_len, sel_out);
-                    }
+                    push_all_rows(sel_in, raw_len, sel_out);
                 }
-                return;
             }
             ColumnData::Dictionary { keys, values } => {
-                let dm = dict_match_mask(values, buffers, op);
-                push_where(sel_in, raw_len, sel_out, |r| match col.state_at(r) {
-                    State4::Valid => dm[keys[r] as usize],
-                    st => want_null && st == State4::Null,
-                });
-                return;
-            }
-            ColumnData::Variant(d) => {
-                push_where(sel_in, raw_len, sel_out, |r| match col.state_at(r) {
-                    State4::Valid => {
-                        let tag = d.tags[r];
-                        let is_n = tag == UNION_TAG_NON_VALUE
-                            || ((tag as usize) < d.children.len()
-                                && d.children[tag as usize].state_at(d.offsets[r] as usize)
-                                    == State4::Null);
-                        is_n == want_null
+                let dm = dict_match_mask(values, op);
+                push_where(sel_in, raw_len, sel_out, |r| {
+                    if col.is_valid(r) {
+                        dm[keys.get(r)]
+                    } else {
+                        want_null && col.is_null(r)
                     }
-                    st => want_null && st == State4::Null,
                 });
-                return;
             }
-            _ => {}
-        }
-
-        match col.arrow_validity() {
-            ArrowValidity::AllValid if !want_null => push_all_rows(sel_in, raw_len, sel_out),
-            ArrowValidity::AllValid => {}
-            ArrowValidity::Bitmap(bm) => {
-                push_where(sel_in, raw_len, sel_out, |r| bm.is_valid(r) != want_null)
-            }
-            ArrowValidity::HasPlanar => {
-                let want = if want_null {
-                    State4::Null
+            ColumnData::Variant(vc) => push_where(sel_in, raw_len, sel_out, |r| {
+                if col.is_valid(r) {
+                    vc.value_ref(r).is_none_or(|v| v.is_null()) == want_null
                 } else {
-                    State4::Valid
-                };
-                push_where(sel_in, raw_len, sel_out, |r| col.state_at(r) == want);
-            }
+                    want_null && col.is_null(r)
+                }
+            }),
+            _ => match (col.validity(), col.has_absent()) {
+                (None, _) if !want_null => push_all_rows(sel_in, raw_len, sel_out),
+                (None, _) => {}
+                (Some(bm), false) => {
+                    push_where(sel_in, raw_len, sel_out, |r| bm.is_valid(r) != want_null)
+                }
+                (Some(_), true) => push_where(sel_in, raw_len, sel_out, |r| {
+                    if want_null {
+                        col.is_null(r)
+                    } else {
+                        col.is_valid(r)
+                    }
+                }),
+            },
         }
         return;
     }
 
-    if let LogicalType::Decimal { scale, .. } = col.logical_type
-        && scale != 0
+    if (matches!(col.logical_type, LogicalType::Decimal { scale, .. } if scale != 0)
+        || matches!(
+            col.logical_type,
+            LogicalType::Date32 | LogicalType::Timestamp64 { .. }
+        ))
         && matches!(
             col.data,
             ColumnData::FlatI32(_) | ColumnData::FlatI64(_) | ColumnData::FlatI128(_)
         )
     {
         eval_rows(col, sel_in, raw_len, sel_out, |i| {
-            eval_constant_scalar(&col.slice_row_typed_scalar(i, buffers), op)
+            eval_constant_scalar(&col.slice_row_typed_scalar(i), op)
         });
         return;
     }
@@ -818,16 +1018,17 @@ pub fn eval_column_predicate(
     match &col.data {
         ColumnData::FlatI32(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatI64(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
+        ColumnData::FlatU64(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatI128(v) => eval_int_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatF64(v) => eval_f64_slice(v, col, op, sel_in, raw_len, sel_out),
         ColumnData::FlatBool(v) => eval_bool_slice(v, col, op, sel_in, raw_len, sel_out),
-        ColumnData::StringView(v) => {
-            eval_string_view_slice(v, buffers, col, op, sel_in, raw_len, sel_out)
+        ColumnData::StringView { views, buffers } => {
+            eval_string_view_slice(views, buffers.as_slice(), col, op, sel_in, raw_len, sel_out)
         }
         ColumnData::Dictionary { keys, values } => {
-            let dm = dict_match_mask(values, buffers, op);
+            let dm = dict_match_mask(values, op);
             if dm.iter().any(|&m| m) {
-                eval_rows(col, sel_in, raw_len, sel_out, |i| dm[keys[i] as usize]);
+                eval_rows(col, sel_in, raw_len, sel_out, |i| dm[keys.get(i)]);
             }
         }
         ColumnData::Constant { value, .. } => {
@@ -835,11 +1036,10 @@ pub fn eval_column_predicate(
                 eval_rows(col, sel_in, raw_len, sel_out, |_| true);
             }
         }
-        ColumnData::Variant(d) => {
-            eval_rows(col, sel_in, raw_len, sel_out, |i| {
-                eval_constant_scalar(&d.slice_row_typed_scalar(i, buffers), op)
-            });
-        }
+        ColumnData::Variant(vc) => eval_rows(col, sel_in, raw_len, sel_out, |i| {
+            vc.value_ref(i).is_some_and(|v| v.eval_predicate(op))
+        }),
+        ColumnData::Struct { .. } | ColumnData::List { .. } => {}
     }
 }
 
@@ -857,6 +1057,7 @@ mod tests {
     use crate::model::columnar::{LogicalType, ValidityBitmap};
     use alloc::boxed::Box;
     use alloc::string::String;
+    use alloc::sync::Arc;
 
     #[test]
     fn stats_pruning_soundness() {
@@ -944,6 +1145,7 @@ mod tests {
 
     #[test]
     fn column_predicate_eval_across_types() {
+        use super::super::{BufferBacking, BufferBackingList, DictKeys};
         let mut out = Vec::new();
         let mut bm = ValidityBitmap::all_valid(5);
         bm.set_null(2);
@@ -954,7 +1156,6 @@ mod tests {
         );
         eval_column_predicate(
             &col_i64,
-            &[],
             &PredicateOp::Between {
                 lo: ScalarValue::Int64(15),
                 hi: ScalarValue::Int64(45),
@@ -966,11 +1167,10 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, vec![1, 3]);
-        eval_column_predicate(&col_i64, &[], &PredicateOp::IsNull, None, 5, &mut out);
+        eval_column_predicate(&col_i64, &PredicateOp::IsNull, None, 5, &mut out);
         assert_eq!(out, vec![2]);
         eval_column_predicate(
             &col_i64,
-            &[],
             &PredicateOp::IsNotNull,
             Some(&[1, 2, 4]),
             5,
@@ -979,19 +1179,20 @@ mod tests {
         assert_eq!(out, vec![1, 4]);
 
         let backing = b"long_string_value_alpha_long_string_value_beta";
-        let bufs = [BufferBacking::Borrowed(backing)];
         let col_str = ColumnVector::new(
             LogicalType::Utf8,
-            ColumnData::StringView(vec![
-                StringView::new_inline(b"hi"),
-                StringView::new_outline(&backing[0..23], 0, 0),
-                StringView::new_inline(b"bye"),
-                StringView::new_outline(&backing[24..46], 0, 24),
-            ]),
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"hi"),
+                    StringView::new_outline(&backing[0..23], 0, 0),
+                    StringView::new_inline(b"bye"),
+                    StringView::new_outline(&backing[24..46], 0, 24),
+                ],
+                buffers: BufferBackingList::One(BufferBacking::Borrowed(backing)),
+            },
         );
         eval_column_predicate(
             &col_str,
-            &bufs,
             &PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("hi"))),
             None,
             4,
@@ -1000,7 +1201,6 @@ mod tests {
         assert_eq!(out, vec![0]);
         eval_column_predicate(
             &col_str,
-            &bufs,
             &PredicateOp::InList(vec![
                 ScalarValue::Utf8(String::from("bye")),
                 ScalarValue::Utf8(String::from("long_string_value_beta")),
@@ -1013,29 +1213,150 @@ mod tests {
 
         let dict_col = ColumnVector::new(
             LogicalType::Dict {
-                key_bits: 32,
+                key_bits: 16,
                 value_type: Box::new(LogicalType::Utf8),
             },
             ColumnData::Dictionary {
-                keys: vec![0, 1, 0, 2, 1],
-                values: Box::new(ColumnVector::new(
+                keys: DictKeys::U16(vec![0, 1, 0, 2, 1]),
+                values: Arc::new(ColumnVector::new(
                     LogicalType::Utf8,
-                    ColumnData::StringView(vec![
-                        StringView::new_inline(b"red"),
-                        StringView::new_inline(b"green"),
-                        StringView::new_inline(b"blue"),
-                    ]),
+                    ColumnData::StringView {
+                        views: vec![
+                            StringView::new_inline(b"red"),
+                            StringView::new_inline(b"green"),
+                            StringView::new_inline(b"blue"),
+                        ],
+                        buffers: BufferBackingList::Empty,
+                    },
                 )),
             },
         );
         eval_column_predicate(
             &dict_col,
-            &[],
             &PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Utf8(String::from("green"))),
             None,
             5,
             &mut out,
         );
         assert_eq!(out, vec![1, 4]);
+    }
+
+    #[test]
+    fn temporal_predicates_require_matching_temporal_scalars() {
+        use crate::model::columnar::TimeUnit;
+
+        let dcol = ColumnVector::new(LogicalType::Date32, ColumnData::FlatI32(vec![10, 20, 30]));
+        let tcol = ColumnVector::new(
+            LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 0,
+            },
+            ColumnData::FlatI64(vec![1_000, 2_000, 3_000]),
+        );
+        let mut out = Vec::new();
+
+        // Untyped integer scalars must never match Date32 or Timestamp64 columns.
+        for bad in [
+            ScalarValue::Int32(20),
+            ScalarValue::Int64(20),
+            ScalarValue::UInt64(20),
+        ] {
+            eval_column_predicate(&dcol, &PredicateOp::Cmp(CmpOp::Eq, bad), None, 3, &mut out);
+            assert!(out.is_empty());
+        }
+        for bad in [ScalarValue::Int64(2_000), ScalarValue::UInt64(2_000)] {
+            eval_column_predicate(&tcol, &PredicateOp::Cmp(CmpOp::Eq, bad), None, 3, &mut out);
+            assert!(out.is_empty());
+        }
+
+        // Matching temporal scalars evaluate accurately (including cross-unit Timestamp64).
+        eval_column_predicate(
+            &dcol,
+            &PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Date32(20)),
+            None,
+            3,
+            &mut out,
+        );
+        assert_eq!(out, vec![1, 2]);
+        eval_column_predicate(
+            &tcol,
+            &PredicateOp::Cmp(
+                CmpOp::Eq,
+                ScalarValue::Timestamp64 {
+                    ticks: 2,
+                    tz_id: 0,
+                    unit: TimeUnit::Second,
+                },
+            ),
+            None,
+            3,
+            &mut out,
+        );
+        assert_eq!(out, vec![1]);
+
+        // Statistics pruning matches the same temporal type discipline.
+        assert!(!eval_stats_may_match(
+            &ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(20)),
+            },
+            &ScalarValue::Date32(10),
+            &ScalarValue::Date32(30),
+            0,
+            3,
+        ));
+        assert!(eval_stats_may_match(
+            &ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Date32(20)),
+            },
+            &ScalarValue::Date32(10),
+            &ScalarValue::Date32(30),
+            0,
+            3,
+        ));
+        assert!(!eval_stats_may_match(
+            &ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(CmpOp::Eq, ScalarValue::Int64(2_000)),
+            },
+            &ScalarValue::Timestamp64 {
+                ticks: 1_000,
+                tz_id: 0,
+                unit: TimeUnit::Millisecond,
+            },
+            &ScalarValue::Timestamp64 {
+                ticks: 3_000,
+                tz_id: 0,
+                unit: TimeUnit::Millisecond,
+            },
+            0,
+            3,
+        ));
+        assert!(eval_stats_may_match(
+            &ScanPredicate {
+                col: 0,
+                op: PredicateOp::Cmp(
+                    CmpOp::Eq,
+                    ScalarValue::Timestamp64 {
+                        ticks: 2,
+                        tz_id: 0,
+                        unit: TimeUnit::Second,
+                    },
+                ),
+            },
+            &ScalarValue::Timestamp64 {
+                ticks: 1_000,
+                tz_id: 0,
+                unit: TimeUnit::Millisecond,
+            },
+            &ScalarValue::Timestamp64 {
+                ticks: 3_000,
+                tz_id: 0,
+                unit: TimeUnit::Millisecond,
+            },
+            0,
+            3,
+        ));
     }
 }

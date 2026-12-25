@@ -33,7 +33,7 @@ fn collect_rows(batches: &[VectorBatch<'_>]) -> Vec<Vec<ScalarValue>> {
         for r in 0..b.len() {
             let mut row = Vec::with_capacity(b.columns.len());
             for c in &b.columns {
-                row.push(c.slice_row_scalar(r, &b.buffers));
+                row.push(c.slice_row_scalar(r));
             }
             rows.push(row);
         }
@@ -601,7 +601,11 @@ fn read_at_file_large_outline_strings_filter_pushdown_and_duckdb_parity() {
             .unwrap()
         {
             assert!(
-                batch.buffers.is_empty(),
+                batch.columns.iter().all(|c| match &c.data {
+                    stury::model::columnar::ColumnData::StringView { buffers, .. } =>
+                        buffers.is_empty(),
+                    _ => true,
+                }),
                 "inline <=12B strings + numerics must allocate zero TrackedBufs"
             );
             counted += batch.len();
@@ -913,4 +917,458 @@ fn read_at_single_pass_speculative_reads_approx_1x_file_bytes() {
         err_reader.max_end.load(Ordering::SeqCst),
         chunk1_end
     );
+}
+
+#[test]
+fn read_at_never_spins_on_stalled_worker_and_bounds_out_of_order_slabs() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+    use stury::model::columnar::BudgetAccount;
+
+    // 1. Adversarial ReadAt mock: stalls the FIRST read of offset `data_start` (chunk 0) until
+    //    another worker finishes chunk 1! If chunk 1's worker spun waiting on chunk 0's worker,
+    //    this test would deadlock/timeout; with lock-free non-blocking resolution, chunk 1
+    //    computes chunk 0's parity independently and unblocks chunk 0 immediately.
+    struct StallingFirstChunkReadAt {
+        data: Vec<u8>,
+        data_start: u64,
+        first_chunk0_stalled: AtomicBool,
+        chunk1_done: (Mutex<bool>, Condvar),
+    }
+
+    impl ReadAt for StallingFirstChunkReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            if offset == self.data_start && !self.first_chunk0_stalled.swap(true, Ordering::AcqRel)
+            {
+                let (lock, cv) = &self.chunk1_done;
+                let mut done = lock.lock().unwrap();
+                let wait_res = cv
+                    .wait_timeout_while(done, Duration::from_secs(5), |d| !*d)
+                    .unwrap();
+                done = wait_res.0;
+                assert!(
+                    *done,
+                    "chunk 1 worker blocked on chunk 0 worker (inter-worker wait detected)"
+                );
+            }
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.data.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    let mut csv = String::with_capacity(64 * 1024);
+    csv.push_str("id,val\n");
+    for i in 0..2_000i64 {
+        csv.push_str(&format!("{i},row_{i:06}\n"));
+    }
+    let bytes = csv.as_bytes().to_vec();
+    let opts = CsvOptions {
+        chunk_size: 2048,
+        ..CsvOptions::default()
+    };
+    let schema = sniff_csv(&bytes, &opts).unwrap();
+    let mock = Arc::new(StallingFirstChunkReadAt {
+        data: bytes.clone(),
+        data_start: schema.data_start as u64,
+        first_chunk0_stalled: AtomicBool::new(false),
+        chunk1_done: (Mutex::new(false), Condvar::new()),
+    });
+    let pool2 = ThreadPoolExecutor::new(2);
+    let src = Arc::new(
+        CsvReadAtSource::new(
+            Arc::clone(&mock) as Arc<dyn ReadAt>,
+            schema.clone(),
+            opts.clone(),
+            None,
+            Vec::new(),
+            &pool2,
+            &NeverCancel,
+        )
+        .unwrap(),
+    );
+    assert!(src.num_morsels() >= 4);
+
+    let mut m0 = src.claim_morsel().unwrap();
+    let mut m1 = src.claim_morsel().unwrap();
+    assert_eq!(m0.chunk_idx(), 0);
+    assert_eq!(m1.chunk_idx(), 1);
+
+    let src0 = Arc::clone(&src);
+    let src1 = Arc::clone(&src);
+    let mock1 = Arc::clone(&mock);
+    let (r0, r1) = std::thread::scope(|s| {
+        let t0 = s.spawn(move || {
+            let mut ws = src0.new_worker_state();
+            let mut b = src0.new_batch();
+            let mut rows = 0usize;
+            while src0
+                .next_batch(&mut m0, &mut ws, &mut b, &NeverCancel)
+                .unwrap()
+            {
+                rows += b.len();
+            }
+            rows
+        });
+        // Give thread 0 a brief head start to enter its stalled read of chunk 0, then run chunk 1.
+        std::thread::sleep(Duration::from_millis(10));
+        let t1 = s.spawn(move || {
+            let mut ws = src1.new_worker_state();
+            let mut b = src1.new_batch();
+            let mut rows = 0usize;
+            while src1
+                .next_batch(&mut m1, &mut ws, &mut b, &NeverCancel)
+                .unwrap()
+            {
+                rows += b.len();
+            }
+            let (lock, cv) = &mock1.chunk1_done;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+            rows
+        });
+        (t0.join().unwrap(), t1.join().unwrap())
+    });
+    assert!(r0 > 0 && r1 > 0);
+
+    // 2. Bounded slab memory on reverse-order draining across many chunks (`num_chunks >> 2W + 2`)
+    //    with a tight `BudgetAccount` that only allows 2 chunk slabs + tiny tail slack!
+    struct CappedBudget {
+        limit: usize,
+        used: AtomicUsize,
+        peak: AtomicUsize,
+    }
+    impl BudgetAccount for CappedBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            let mut cur = self.used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_add(bytes);
+                if next > self.limit {
+                    return false;
+                }
+                match self.used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.peak.fetch_max(next, Ordering::Relaxed);
+                        return true;
+                    }
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::AcqRel);
+        }
+    }
+    struct PlainReadAt(Vec<u8>);
+    impl ReadAt for PlainReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    // 2048 B chunks across ~30 KiB => ~15 chunks, while budget only allows 2 slabs (4096 B).
+    let tight_budget = Arc::new(CappedBudget {
+        limit: 4096,
+        used: AtomicUsize::new(0),
+        peak: AtomicUsize::new(0),
+    });
+    {
+        let src_bounded = CsvReadAtSource::new(
+            Arc::new(PlainReadAt(bytes.clone())) as Arc<dyn ReadAt>,
+            schema,
+            opts,
+            Some(&[0]), // numeric-only so slabs stay strictly bounded to chunk slabs
+            Vec::new(),
+            &pool2,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&tight_budget) as Arc<dyn BudgetAccount>);
+        assert!(src_bounded.num_morsels() >= 12);
+
+        let mut morsels = Vec::new();
+        while let Some(m) = src_bounded.claim_morsel() {
+            morsels.push(m);
+        }
+        morsels.reverse();
+
+        let mut ws = src_bounded.new_worker_state();
+        let mut b = src_bounded.new_batch();
+        let mut total = 0usize;
+        for mut m in morsels {
+            while src_bounded
+                .next_batch(&mut m, &mut ws, &mut b, &NeverCancel)
+                .unwrap()
+            {
+                total += b.len();
+            }
+        }
+        assert_eq!(total, 2_000);
+        assert!(tight_budget.peak.load(Ordering::Relaxed) <= 4096);
+    }
+    assert_eq!(tight_budget.used.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn read_at_shares_chunk_slab_zero_copy_for_long_unescaped_strings_and_raw_prefilter() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use stury::formats::csv::CsvRawPrefilter;
+    use stury::model::columnar::BufferBacking;
+
+    struct PlainReadAt(Vec<u8>);
+    impl ReadAt for PlainReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    // Build 5,000 rows (> 2 batches of 2,048 rows inside one chunk) with >12 B unescaped strings
+    // plus occasional escaped `""` strings so both zero-copy slab sharing and unescape paths run.
+    let mut csv = String::with_capacity(512 * 1024);
+    csv.push_str("id,region,payload\n");
+    for i in 0..5_000i64 {
+        let region = if i % 4 == 0 {
+            "north_america_west_region"
+        } else if i % 4 == 1 {
+            "europe_central_region"
+        } else if i % 4 == 2 {
+            "asia_pacific_south_region"
+        } else {
+            ""
+        };
+        if i % 500 == 0 {
+            csv.push_str(&format!(
+                "{i},{region},\"escaped_\"\"quoted\"\"_payload_row_{i:06}\"\n"
+            ));
+        } else {
+            csv.push_str(&format!(
+                "{i},{region},long_unescaped_zero_copy_payload_row_{i:06}\n"
+            ));
+        }
+    }
+    let bytes = csv.as_bytes().to_vec();
+    let opts = CsvOptions {
+        chunk_size: 512 * 1024,
+        ..CsvOptions::default()
+    };
+    let schema = sniff_csv(&bytes, &opts).unwrap();
+    let reader: Arc<dyn ReadAt> = Arc::new(PlainReadAt(bytes.clone()));
+
+    let src = CsvReadAtSource::new(
+        Arc::clone(&reader),
+        schema.clone(),
+        opts.clone(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    let mut m = src.claim_morsel().unwrap();
+    let mut ws = src.new_worker_state();
+    let mut batches = Vec::new();
+    loop {
+        let mut b = src.new_batch();
+        if !src
+            .next_batch(&mut m, &mut ws, &mut b, &NeverCancel)
+            .unwrap()
+        {
+            break;
+        }
+        batches.push(b);
+    }
+    assert!(batches.len() >= 3);
+    // All batches decoded from the same chunk MUST share the exact same `Arc<TrackedBuf>` slab at
+    // column 1's `buffers[0]` via pointer identity (zero copies of >12 B unescaped strings!).
+    fn col_buf0<'a, 'src>(
+        b: &'a stury::model::columnar::VectorBatch<'src>,
+    ) -> &'a BufferBacking<'src> {
+        match &b.columns[1].data {
+            stury::model::columnar::ColumnData::StringView { buffers, .. } => &buffers[0],
+            other => panic!("expected StringView column 1, got {other:?}"),
+        }
+    }
+    let first_arc = match col_buf0(&batches[0]) {
+        BufferBacking::Owned { buf, .. } => Arc::clone(buf),
+        other => panic!("expected Owned chunk slab at buffers[0], got {other:?}"),
+    };
+    for (bi, b) in batches.iter().enumerate() {
+        match col_buf0(b) {
+            BufferBacking::Owned { buf, .. } => {
+                assert!(
+                    Arc::ptr_eq(&first_arc, buf),
+                    "batch {bi} must share the exact same chunk slab Arc"
+                );
+            }
+            other => panic!("batch {bi} expected Owned chunk slab, got {other:?}"),
+        }
+    }
+    let want_all = collect_rows(
+        &read_csv_batches(
+            &bytes,
+            opts.clone(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .1,
+    );
+    assert_eq!(collect_rows(&batches), want_all);
+
+    // Raw-slice pre-filter hook: reject non-matching rows before decoding, including dynamic
+    // runtime tightening, on both `CsvSource` and `CsvReadAtSource`.
+    struct DynamicRegionAndIdPrefilter {
+        col: usize,
+        target: &'static [u8],
+    }
+    impl CsvRawPrefilter for DynamicRegionAndIdPrefilter {
+        fn projected_col(&self) -> usize {
+            self.col
+        }
+        fn matches_raw(&self, field: Option<&[u8]>) -> bool {
+            field == Some(self.target)
+        }
+    }
+
+    struct DynamicMinIdPrefilter {
+        col: usize,
+        min_id: AtomicI64,
+    }
+    impl CsvRawPrefilter for DynamicMinIdPrefilter {
+        fn projected_col(&self) -> usize {
+            self.col
+        }
+        fn matches_raw(&self, field: Option<&[u8]>) -> bool {
+            let Some(raw) = field else { return false };
+            let Ok(s) = core::str::from_utf8(raw) else {
+                return false;
+            };
+            s.parse::<i64>()
+                .is_ok_and(|v| v >= self.min_id.load(Ordering::Acquire))
+        }
+    }
+
+    // Out-of-bounds projected column is rejected cleanly.
+    let bad_pf = Arc::new(DynamicRegionAndIdPrefilter {
+        col: 9,
+        target: b"x",
+    });
+    let err = CsvSource::new(
+        &bytes,
+        schema.clone(),
+        opts.clone(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_raw_prefilter(bad_pf)
+    .err()
+    .expect("out-of-bounds prefilter col should fail");
+    assert!(matches!(
+        err,
+        stury::formats::csv::CsvError::InvalidColumnIndex { index: 9, .. }
+    ));
+
+    let region_pf = Arc::new(DynamicRegionAndIdPrefilter {
+        col: 1,
+        target: b"europe_central_region",
+    });
+    let id_pf = Arc::new(DynamicMinIdPrefilter {
+        col: 0,
+        min_id: AtomicI64::new(4000),
+    });
+
+    // Combine raw prefilters with a pushed `ScanPredicate` (`id < 4500`).
+    let pred = ScanPredicate {
+        col: 0,
+        op: PredicateOp::Cmp(CmpOp::Lt, ScalarValue::Int64(4500)),
+    };
+    let slice_src = CsvSource::new(
+        &bytes,
+        schema.clone(),
+        opts.clone(),
+        None,
+        vec![pred.clone()],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_raw_prefilters(vec![
+        Arc::clone(&region_pf) as Arc<dyn CsvRawPrefilter>,
+        Arc::clone(&id_pf) as Arc<dyn CsvRawPrefilter>,
+    ])
+    .unwrap();
+    let mut slice_rows = Vec::new();
+    let mut sws = slice_src.new_worker_state();
+    let mut sb = slice_src.new_batch();
+    while let Some(mut sm) = slice_src.claim_morsel() {
+        while slice_src.next_batch(&mut sm, &mut sws, &mut sb).unwrap() {
+            slice_rows.extend(collect_rows(core::slice::from_ref(&sb)));
+        }
+    }
+
+    let ra_src = CsvReadAtSource::new(
+        reader,
+        schema,
+        opts,
+        None,
+        vec![pred],
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_raw_prefilters(vec![
+        region_pf as Arc<dyn CsvRawPrefilter>,
+        id_pf as Arc<dyn CsvRawPrefilter>,
+    ])
+    .unwrap();
+    let mut ra_rows = Vec::new();
+    let mut rws = ra_src.new_worker_state();
+    let mut rb = ra_src.new_batch();
+    while let Some(mut rm) = ra_src.claim_morsel() {
+        while ra_src
+            .next_batch(&mut rm, &mut rws, &mut rb, &NeverCancel)
+            .unwrap()
+        {
+            ra_rows.extend(collect_rows(core::slice::from_ref(&rb)));
+        }
+    }
+
+    let expected: Vec<_> = want_all
+        .into_iter()
+        .filter(|r| {
+            matches!(&r[0], ScalarValue::Int64(v) if (4000..4500).contains(v))
+                && matches!(&r[1], ScalarValue::Utf8(s) if s == "europe_central_region")
+        })
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(slice_rows, expected);
+    assert_eq!(ra_rows, expected);
 }

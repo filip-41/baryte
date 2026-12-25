@@ -1,6 +1,7 @@
 //! Lock-free morsel source abstraction and adapters for in-memory batches, CSV, NDJSON, and
 //! Parquet.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -39,6 +40,89 @@ pub trait MorselSource<'src>: Send + Sync {
         out: &mut VectorBatch<'src>,
         cancel: &dyn CancelToken,
     ) -> Result<bool, EngineError>;
+}
+
+/// Object-safe per-worker morsel cursor yielding batches from a [`DynMorselSource`].
+pub trait DynMorselCursor<'src>: Send {
+    /// Fills `out` with the next non-empty batch, returning `false` when no morsels remain.
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'src>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, EngineError>;
+}
+
+/// Object-safe blanket adapter over [`MorselSource`] (one dynamic dispatch call per 2,048-row
+/// batch) enabling heterogeneous multi-input DAG stages.
+pub trait DynMorselSource<'src>: Send + Sync {
+    /// Returns the projected output schema of batches emitted by this source.
+    fn schema(&self) -> &[LogicalType];
+
+    /// Suggests the maximum useful worker count for scanning this source.
+    fn suggested_parallelism(&self) -> usize;
+
+    /// Constructs a worker-local [`DynMorselCursor`] claiming morsels lock-free from this source.
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'src> + 'a>
+    where
+        'src: 'a;
+}
+
+struct MorselCursorAdapter<'a, 'src, S: MorselSource<'src>> {
+    source: &'a S,
+    morsel: Option<S::Morsel>,
+    state: S::WorkerState,
+}
+
+impl<'src, S: MorselSource<'src>> DynMorselCursor<'src> for MorselCursorAdapter<'_, 'src, S> {
+    fn next_batch(
+        &mut self,
+        out: &mut VectorBatch<'src>,
+        cancel: &dyn CancelToken,
+    ) -> Result<bool, EngineError> {
+        loop {
+            if self.morsel.is_none() {
+                if cancel.is_cancelled() {
+                    return Err(EngineError::Cancelled);
+                }
+                self.morsel = self.source.claim_morsel();
+                if self.morsel.is_none() {
+                    return Ok(false);
+                }
+            }
+            if let Some(morsel) = self.morsel.as_mut()
+                && self
+                    .source
+                    .next_batch(morsel, &mut self.state, out, cancel)?
+            {
+                return Ok(true);
+            }
+            self.morsel = None;
+        }
+    }
+}
+
+impl<'src, S: MorselSource<'src>> DynMorselSource<'src> for S {
+    #[inline]
+    fn schema(&self) -> &[LogicalType] {
+        MorselSource::schema(self)
+    }
+
+    #[inline]
+    fn suggested_parallelism(&self) -> usize {
+        MorselSource::suggested_parallelism(self)
+    }
+
+    #[inline]
+    fn new_cursor<'a>(&'a self) -> Box<dyn DynMorselCursor<'src> + 'a>
+    where
+        'src: 'a,
+    {
+        Box::new(MorselCursorAdapter {
+            source: self,
+            morsel: None,
+            state: self.new_worker_state(),
+        })
+    }
 }
 
 /// In-memory [`MorselSource`] streaming an existing slice of [`VectorBatch`]es.

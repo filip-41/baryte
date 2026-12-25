@@ -18,8 +18,9 @@ use super::{
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    clone_subtree, clone_trivia, detect_newline_with_ancestors, push_indent_trivia,
-    shift_interior_lines,
+    clone_subtree, clone_trivia, clone_trivia_self, detect_newline_with_ancestors,
+    ensure_trailing_nl, has_comment, push_indent_trivia, shift_interior_lines,
+    strip_trailing_hws_len,
 };
 use crate::model::cst::layout::{EditError, QuoteStyle};
 use crate::model::cst::source::SourceBuf;
@@ -46,10 +47,7 @@ impl XmlBuildCtx {
         let preserve_space = XmlElement::has_xml_space_preserve(tree, parent);
         let multiline = !preserve_space
             && (is_multiline_interior(tree, parent)
-                || tree
-                    .node(parent)
-                    .and_then(|n| tree.node(NodeId(n.parent)))
-                    .is_some_and(|_| is_multiline_interior(tree, tree.root())));
+                || (!tree.parent_of(parent).is_none() && is_multiline_interior(tree, tree.root())));
         let indent = if multiline {
             detect_child_indent(tree, parent)
         } else {
@@ -62,6 +60,19 @@ impl XmlBuildCtx {
             multiline,
             preserve_space,
         }
+    }
+
+    pub(crate) fn for_elem_insert(tree: &CstTree, parent: NodeId, has_text: bool) -> Self {
+        let was_empty = XmlElement::is_self_closing(tree, parent);
+        let mut ctx = Self::for_children_of(tree, parent);
+        let ml = !ctx.preserve_space && !has_text && (ctx.multiline || was_empty);
+        ctx.multiline = ml;
+        ctx.indent = if ml {
+            detect_child_indent(tree, parent)
+        } else {
+            Vec::new()
+        };
+        ctx
     }
 
     pub(crate) fn child_level(&self) -> Self {
@@ -86,21 +97,15 @@ pub(crate) fn format_xml_scalar_bytes(value: &ValueSpec) -> Result<Vec<u8>, Edit
         ValueSpec::Null => {}
         ValueSpec::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
         ValueSpec::Int(n) => out.extend_from_slice(format!("{n}").as_bytes()),
-        ValueSpec::Float(f) => {
-            if !f.is_finite() {
-                return Err(EditError::UnspellableValue);
-            }
-            out.extend_from_slice(format!("{f}").as_bytes());
-        }
+        ValueSpec::Float(f) if f.is_finite() => out.extend_from_slice(format!("{f}").as_bytes()),
         ValueSpec::String(s) => escape_xml_text(s, &mut out)?,
         _ => return Err(EditError::UnspellableValue),
     }
     Ok(out)
 }
 
-/// Formats a primitive scalar [`ValueSpec`] into XML-escaped element text, encoding the leading
-/// whitespace byte via a numeric character reference when `!preserve_space` so whitespace-only
-/// strings round-trip as `XML_TEXT` instead of insignificant trivia.
+/// Formats a scalar into XML-escaped element text, encoding the leading whitespace byte as a
+/// numeric character reference when `!preserve_space` so whitespace-only strings round-trip.
 pub(crate) fn format_xml_scalar_for_text(
     value: &ValueSpec,
     preserve_space: bool,
@@ -121,24 +126,17 @@ pub(crate) fn format_xml_scalar_for_text(
     Ok(escaped)
 }
 
-/// Parameters for building a synthetic `XML_ELEMENT` node.
-pub(crate) struct ElemOuterTrivia {
-    pub lead: Vec<TriviaPiece>,
-    pub trail: Vec<TriviaPiece>,
-}
-
-/// Builds outer leading/trailing trivia for a child element under `ctx`.
+/// Builds outer `(leading, trailing)` trivia for a child element under `ctx`.
 pub(crate) fn child_outer_trivia(
     ed: &mut BatchEditor<'_>,
     ctx: &XmlBuildCtx,
-) -> Result<ElemOuterTrivia, EditError> {
-    let mut lead = Vec::new();
-    let mut trail = Vec::new();
+) -> Result<(Vec<TriviaPiece>, Vec<TriviaPiece>), EditError> {
+    let (mut lead, mut trail) = (Vec::new(), Vec::new());
     if ctx.multiline {
         push_indent_trivia(ed, &ctx.indent, &mut lead)?;
-        trail.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
+        trail.push(ed.nl(ctx.nl)?);
     }
-    Ok(ElemOuterTrivia { lead, trail })
+    Ok((lead, trail))
 }
 
 fn build_scoped_wrapper_bytes(
@@ -146,39 +144,47 @@ fn build_scoped_wrapper_bytes(
     scope: &EffectiveNsScope,
     preserve_space: bool,
 ) -> Result<Vec<u8>, EditError> {
-    let mut wrapper = Vec::with_capacity(raw.len() + 64);
-    wrapper.extend_from_slice(b"<_stury_wrap");
+    let mut w = Vec::with_capacity(raw.len() + 64);
+    w.extend_from_slice(b"<_stury_wrap");
     if preserve_space {
-        wrapper.extend_from_slice(b" xml:space=\"preserve\"");
+        w.extend_from_slice(b" xml:space=\"preserve\"");
     }
     if let Some(duri) = &scope.default_ns {
-        wrapper.extend_from_slice(b" xmlns=");
-        let s = core::str::from_utf8(duri).map_err(|_| EditError::SyntaxError)?;
-        escape_xml_attr(s, QuoteStyle::Double, &mut wrapper)?;
+        w.extend_from_slice(b" xmlns=");
+        escape_xml_attr(
+            core::str::from_utf8(duri).map_err(|_| EditError::SyntaxError)?,
+            QuoteStyle::Double,
+            &mut w,
+        )?;
     }
     for (p, u) in &scope.prefixes {
-        wrapper.extend_from_slice(b" xmlns:");
-        wrapper.extend_from_slice(p);
-        wrapper.push(b'=');
-        let s = core::str::from_utf8(u).map_err(|_| EditError::SyntaxError)?;
-        escape_xml_attr(s, QuoteStyle::Double, &mut wrapper)?;
+        w.extend_from_slice(b" xmlns:");
+        w.extend_from_slice(p);
+        w.push(b'=');
+        escape_xml_attr(
+            core::str::from_utf8(u).map_err(|_| EditError::SyntaxError)?,
+            QuoteStyle::Double,
+            &mut w,
+        )?;
     }
-    wrapper.push(b'>');
-    wrapper.extend_from_slice(raw.as_bytes());
-    wrapper.extend_from_slice(b"</_stury_wrap>");
-    Ok(wrapper)
+    w.push(b'>');
+    w.extend_from_slice(raw.as_bytes());
+    w.extend_from_slice(b"</_stury_wrap>");
+    Ok(w)
 }
 
-/// Parses a `ValueSpec::Raw` element body inside a namespace-scoped wrapper element and enforces
-/// `parent_depth + subtree_height <= MAX_XML_DEPTH`.
+/// Parses a `ValueSpec::Raw` element body inside a namespace-scoped wrapper and enforces depth.
 pub(crate) fn parse_raw_xml_body(
     raw: &str,
     scope: &EffectiveNsScope,
     parent_depth: usize,
     preserve_space: bool,
 ) -> Result<CstTree, EditError> {
-    let wrapper_bytes = build_scoped_wrapper_bytes(raw, scope, preserve_space)?;
-    let parsed = parse_xml_cst(SourceBuf::from_utf8(wrapper_bytes)?)?;
+    let parsed = parse_xml_cst(SourceBuf::from_utf8(build_scoped_wrapper_bytes(
+        raw,
+        scope,
+        preserve_space,
+    )?)?)?;
     let wrapper = root_element(&parsed).ok_or(EditError::SyntaxError)?;
     if parent_depth + subtree_height(&parsed, wrapper) > MAX_XML_DEPTH {
         return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
@@ -186,41 +192,83 @@ pub(crate) fn parse_raw_xml_body(
     Ok(parsed)
 }
 
+/// Builds one or more child `XML_ELEMENT` nodes for a `(key, value)` member (expanding arrays).
+pub(crate) fn build_xml_member_elements(
+    ed: &mut BatchEditor<'_>,
+    key: &str,
+    value: &ValueSpec,
+    ctx: &XmlBuildCtx,
+    scope: &EffectiveNsScope,
+    depth: usize,
+    out: &mut Vec<ChildId>,
+) -> Result<NodeId, EditError> {
+    let items: &[ValueSpec] = match value {
+        ValueSpec::Array(items) => {
+            if items.is_empty() {
+                return Err(EditError::EmptyMarkupArray);
+            }
+            items
+        }
+        other => core::slice::from_ref(other),
+    };
+    let mut first = NodeId::NONE;
+    for item in items {
+        let (lead, trail) = child_outer_trivia(ed, ctx)?;
+        let n = build_xml_element(ed, key, item, ctx, scope, &lead, &trail, depth)?;
+        if first.is_none() {
+            first = n;
+        }
+        out.push(ChildId::node(n)?);
+    }
+    Ok(first)
+}
+
 /// Builds a synthetic `XML_ELEMENT` (`<tag>...</tag>` or `<tag/>`) representing `(tag_name, value)`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_xml_element(
     ed: &mut BatchEditor<'_>,
     tag_name: &str,
     value: &ValueSpec,
     ctx: &XmlBuildCtx,
     scope: &EffectiveNsScope,
-    outer: ElemOuterTrivia,
+    lead: &[TriviaPiece],
+    trail: &[TriviaPiece],
     depth: usize,
 ) -> Result<NodeId, EditError> {
-    let ElemOuterTrivia { lead, trail } = outer;
     if depth >= MAX_XML_DEPTH {
         return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
     }
     if !is_valid_qname(tag_name) {
         return Err(EditError::BadName);
     }
-    let name_bytes = tag_name.as_bytes();
-    let elem_flags = if ctx.preserve_space {
+    let name = tag_name.as_bytes();
+    let flags = if ctx.preserve_space {
         node_flags::XML_SPACE_PRESERVE
     } else {
         0
     };
     match value {
-        ValueSpec::Null => build_empty_element(ed, name_bytes, elem_flags, &lead, &trail),
+        ValueSpec::Null => build_empty_elem(ed, name, flags, lead, trail),
         ValueSpec::Bool(_) | ValueSpec::Int(_) | ValueSpec::Float(_) | ValueSpec::String(_) => {
             let text = format_xml_scalar_for_text(value, ctx.preserve_space)?;
-            build_text_element(ed, name_bytes, elem_flags, &text, &lead, &trail)
+            let mut body = Vec::new();
+            if !text.is_empty() {
+                let tok = ed.alloc_synth_token(TokenKind::TEXT, 0, &text, &[], &[])?;
+                body.push(ChildId::node(ed.alloc_synth_node(
+                    SyntaxKind::XML_TEXT,
+                    0,
+                    0,
+                    &[ChildId::token(tok)?],
+                )?)?);
+            }
+            build_element_with_body(ed, name, flags, body, lead, &[], &[], trail)
         }
         ValueSpec::Array(_) => Err(EditError::UnspellableValue),
         ValueSpec::Raw(raw) => {
             let parsed = parse_raw_xml_body(raw, scope, depth, ctx.preserve_space)?;
             let wrapper = root_element(&parsed).ok_or(EditError::SyntaxError)?;
             let open_trail = XmlElement::tag_node(&parsed, wrapper)
-                .and_then(|t| parsed.children_of(t).last().and_then(|c| c.as_token()))
+                .and_then(|t| parsed.last_child_token(t))
                 .map(|gt| clone_trivia(ed, &parsed, parsed.trailing_trivia(gt)))
                 .transpose()?
                 .unwrap_or_default();
@@ -229,87 +277,55 @@ pub(crate) fn build_xml_element(
                 .map(|clt| clone_trivia(ed, &parsed, parsed.leading_trivia(clt)))
                 .transpose()?
                 .unwrap_or_default();
-            let mut body_kids = Vec::new();
+            let mut body = Vec::new();
             for &c in parsed.children_of(wrapper) {
-                let Some(cnid) = c.as_node() else { continue };
-                if matches!(
-                    parsed.node(cnid).map(|n| n.syntax_kind()),
-                    Some(
-                        SyntaxKind::XML_OPEN_TAG
-                            | SyntaxKind::XML_EMPTY_TAG
-                            | SyntaxKind::XML_CLOSE_TAG
+                let Some(cnid) = c.as_node().filter(|&n| {
+                    !matches!(
+                        parsed.kind_of(n),
+                        Some(
+                            SyntaxKind::XML_OPEN_TAG
+                                | SyntaxKind::XML_EMPTY_TAG
+                                | SyntaxKind::XML_CLOSE_TAG
+                        )
                     )
-                ) {
+                }) else {
                     continue;
-                }
-                let f_lead = parsed
+                };
+                let fl = parsed
                     .first_token(cnid)
                     .map(|t| clone_trivia(ed, &parsed, parsed.leading_trivia(t)))
                     .transpose()?
                     .unwrap_or_default();
-                let l_trail = parsed
+                let lt = parsed
                     .last_token(cnid)
                     .map(|t| clone_trivia(ed, &parsed, parsed.trailing_trivia(t)))
                     .transpose()?
                     .unwrap_or_default();
-                let cloned = clone_subtree(ed, Some(&parsed), cnid, None, &f_lead, &l_trail)?;
-                body_kids.push(ChildId::node(cloned)?);
+                body.push(ChildId::node(clone_subtree(
+                    ed,
+                    Some(&parsed),
+                    cnid,
+                    None,
+                    &fl,
+                    &lt,
+                )?)?);
             }
-            build_element_with_body(
-                ed,
-                name_bytes,
-                elem_flags,
-                body_kids,
-                ElementBodyTrivia {
-                    open_lead: &lead,
-                    open_trail: &open_trail,
-                    close_lead: &close_lead,
-                    close_trail: &trail,
-                },
-            )
+            build_element_with_body(ed, name, flags, body, lead, &open_trail, &close_lead, trail)
+        }
+        ValueSpec::Object(members) if members.is_empty() => {
+            build_empty_elem(ed, name, flags, lead, trail)
         }
         ValueSpec::Object(members) => {
-            if members.is_empty() {
-                return build_empty_element(ed, name_bytes, elem_flags, &lead, &trail);
-            }
             let child_ctx = ctx.child_level();
-            let mut body_kids = Vec::new();
+            let mut body = Vec::new();
             for (k, v) in members {
                 if !is_valid_qname(k) {
                     return Err(EditError::BadName);
                 }
-                match v {
-                    ValueSpec::Array(items) => {
-                        if items.is_empty() {
-                            return Err(EditError::EmptyMarkupArray);
-                        }
-                        for item in items {
-                            if matches!(item, ValueSpec::Array(_)) {
-                                return Err(EditError::UnspellableValue);
-                            }
-                            let c_outer = child_outer_trivia(ed, &child_ctx)?;
-                            let child = build_xml_element(
-                                ed,
-                                k,
-                                item,
-                                &child_ctx,
-                                scope,
-                                c_outer,
-                                depth + 1,
-                            )?;
-                            body_kids.push(ChildId::node(child)?);
-                        }
-                    }
-                    other => {
-                        let c_outer = child_outer_trivia(ed, &child_ctx)?;
-                        let child =
-                            build_xml_element(ed, k, other, &child_ctx, scope, c_outer, depth + 1)?;
-                        body_kids.push(ChildId::node(child)?);
-                    }
-                }
+                build_xml_member_elements(ed, k, v, &child_ctx, scope, depth + 1, &mut body)?;
             }
             let open_trail = if ctx.multiline {
-                vec![ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?]
+                vec![ed.nl(ctx.nl)?]
             } else {
                 Vec::new()
             };
@@ -317,126 +333,84 @@ pub(crate) fn build_xml_element(
             if ctx.multiline && !ctx.indent.is_empty() {
                 push_indent_trivia(ed, &ctx.indent, &mut close_lead)?;
             }
-            build_element_with_body(
-                ed,
-                name_bytes,
-                elem_flags,
-                body_kids,
-                ElementBodyTrivia {
-                    open_lead: &lead,
-                    open_trail: &open_trail,
-                    close_lead: &close_lead,
-                    close_trail: &trail,
-                },
-            )
+            build_element_with_body(ed, name, flags, body, lead, &open_trail, &close_lead, trail)
         }
     }
 }
 
-fn build_empty_element(
+fn build_tag(
     ed: &mut BatchEditor<'_>,
+    kind: SyntaxKind,
+    open: &[u8],
     name: &[u8],
-    elem_flags: u16,
+    close: &[u8],
     lead: &[TriviaPiece],
     trail: &[TriviaPiece],
-) -> Result<NodeId, EditError> {
-    let t_lt = ed.alloc_synth_token(TokenKind::PUNCT, 0, b"<", lead, &[])?;
+) -> Result<ChildId, EditError> {
+    let t_open = ed.alloc_synth_token(TokenKind::PUNCT, 0, open, lead, &[])?;
     let t_name = ed.alloc_synth_token(TokenKind::IDENT, 0, name, &[], &[])?;
-    let t_end = ed.alloc_synth_token(TokenKind::PUNCT, 0, b"/>", &[], trail)?;
-    let tag = ed.alloc_synth_node(
-        SyntaxKind::XML_EMPTY_TAG,
-        0,
-        0,
-        &[
-            ChildId::token(t_lt)?,
-            ChildId::token(t_name)?,
-            ChildId::token(t_end)?,
-        ],
-    )?;
-    Ok(ed.alloc_synth_node(
-        SyntaxKind::XML_ELEMENT,
-        elem_flags,
-        0,
-        &[ChildId::node(tag)?],
-    )?)
+    let t_close = ed.alloc_synth_token(TokenKind::PUNCT, 0, close, &[], trail)?;
+    let kids = [
+        ChildId::token(t_open)?,
+        ChildId::token(t_name)?,
+        ChildId::token(t_close)?,
+    ];
+    Ok(ChildId::node(ed.alloc_synth_node(kind, 0, 0, &kids)?)?)
 }
 
-fn build_text_element(
+fn build_empty_elem(
     ed: &mut BatchEditor<'_>,
     name: &[u8],
-    elem_flags: u16,
-    escaped_text: &[u8],
+    flags: u16,
     lead: &[TriviaPiece],
     trail: &[TriviaPiece],
 ) -> Result<NodeId, EditError> {
-    let mut body = Vec::new();
-    if !escaped_text.is_empty() {
-        let txt_tok = ed.alloc_synth_token(TokenKind::TEXT, 0, escaped_text, &[], &[])?;
-        let txt_node =
-            ed.alloc_synth_node(SyntaxKind::XML_TEXT, 0, 0, &[ChildId::token(txt_tok)?])?;
-        body.push(ChildId::node(txt_node)?);
-    }
-    build_element_with_body(
+    let tag = build_tag(
         ed,
+        SyntaxKind::XML_EMPTY_TAG,
+        b"<",
         name,
-        elem_flags,
-        body,
-        ElementBodyTrivia {
-            open_lead: lead,
-            open_trail: &[],
-            close_lead: &[],
-            close_trail: trail,
-        },
-    )
+        b"/>",
+        lead,
+        trail,
+    )?;
+    Ok(ed.alloc_synth_node(SyntaxKind::XML_ELEMENT, flags, 0, &[tag])?)
 }
 
-struct ElementBodyTrivia<'a> {
-    open_lead: &'a [TriviaPiece],
-    open_trail: &'a [TriviaPiece],
-    close_lead: &'a [TriviaPiece],
-    close_trail: &'a [TriviaPiece],
-}
-
+#[allow(clippy::too_many_arguments)]
 fn build_element_with_body(
     ed: &mut BatchEditor<'_>,
     name: &[u8],
-    elem_flags: u16,
+    flags: u16,
     body: Vec<ChildId>,
-    trivia: ElementBodyTrivia<'_>,
+    open_lead: &[TriviaPiece],
+    open_trail: &[TriviaPiece],
+    close_lead: &[TriviaPiece],
+    close_trail: &[TriviaPiece],
 ) -> Result<NodeId, EditError> {
-    let t_lt = ed.alloc_synth_token(TokenKind::PUNCT, 0, b"<", trivia.open_lead, &[])?;
-    let t_name = ed.alloc_synth_token(TokenKind::IDENT, 0, name, &[], &[])?;
-    let t_gt = ed.alloc_synth_token(TokenKind::PUNCT, 0, b">", &[], trivia.open_trail)?;
-    let open = ed.alloc_synth_node(
+    let open = build_tag(
+        ed,
         SyntaxKind::XML_OPEN_TAG,
-        0,
-        0,
-        &[
-            ChildId::token(t_lt)?,
-            ChildId::token(t_name)?,
-            ChildId::token(t_gt)?,
-        ],
+        b"<",
+        name,
+        b">",
+        open_lead,
+        open_trail,
     )?;
-
-    let c_lt = ed.alloc_synth_token(TokenKind::PUNCT, 0, b"</", trivia.close_lead, &[])?;
-    let c_name = ed.alloc_synth_token(TokenKind::IDENT, 0, name, &[], &[])?;
-    let c_gt = ed.alloc_synth_token(TokenKind::PUNCT, 0, b">", &[], trivia.close_trail)?;
-    let close = ed.alloc_synth_node(
+    let close = build_tag(
+        ed,
         SyntaxKind::XML_CLOSE_TAG,
-        0,
-        0,
-        &[
-            ChildId::token(c_lt)?,
-            ChildId::token(c_name)?,
-            ChildId::token(c_gt)?,
-        ],
+        b"</",
+        name,
+        b">",
+        close_lead,
+        close_trail,
     )?;
-
     let mut children = Vec::with_capacity(body.len() + 2);
-    children.push(ChildId::node(open)?);
+    children.push(open);
     children.extend(body);
-    children.push(ChildId::node(close)?);
-    Ok(ed.alloc_synth_node(SyntaxKind::XML_ELEMENT, elem_flags, 0, &children)?)
+    children.push(close);
+    Ok(ed.alloc_synth_node(SyntaxKind::XML_ELEMENT, flags, 0, &children)?)
 }
 
 /// Builds a synthetic `XML_ATTR` node (`name="escaped_value"`).
@@ -454,17 +428,13 @@ pub(crate) fn build_xml_attr(
         QuoteStyle::Single => token_flags::SINGLE_QUOTED,
     };
     let t_name = ed.alloc_synth_token(TokenKind::IDENT, 0, name, lead, &[])?;
-    let t_eq = ed.alloc_synth_token(TokenKind::PUNCT, 0, b"=", &[], &[])?;
+    let t_eq = ed.synth_punct(b"=", &[], &[])?;
     let t_val = ed.alloc_synth_token(TokenKind::STRING, qflag, &quoted, &[], &[])?;
     Ok(ed.alloc_synth_node(
         SyntaxKind::XML_ATTR,
         0,
         0,
-        &[
-            ChildId::token(t_name)?,
-            ChildId::token(t_eq)?,
-            ChildId::token(t_val)?,
-        ],
+        &[ChildId::token(t_name)?, t_eq, ChildId::token(t_val)?],
     )?)
 }
 
@@ -511,24 +481,11 @@ pub(crate) fn ensure_open_tag_newline(
     multiline: bool,
     nl: &[u8],
 ) -> Result<(), EditError> {
-    if !multiline {
-        return Ok(());
-    }
-    if let Some(open_tag) = XmlElement::tag_node(ed.tree(), parent)
-        && let Some(gt) = ed
-            .tree()
-            .children_of(open_tag)
-            .last()
-            .and_then(|c| c.as_token())
-        && !ed
-            .tree()
-            .trailing_trivia(gt)
-            .iter()
-            .any(|p| p.kind() == TriviaKind::Newline)
+    if multiline
+        && let Some(open_tag) = XmlElement::tag_node(ed.tree(), parent)
+        && let Some(gt) = ed.tree().last_child_token(open_tag)
     {
-        let mut tr = ed.tree().trailing_trivia(gt).to_vec();
-        tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-        ed.replace_trivia_in(open_tag, gt, None, Some(tr));
+        ensure_trailing_nl(ed, open_tag, gt, nl, false)?;
     }
     Ok(())
 }
@@ -541,20 +498,12 @@ pub(crate) fn ensure_prev_child_newline(
     multiline: bool,
     nl: &[u8],
 ) -> Result<(), EditError> {
-    if !multiline || insert_idx <= 1 {
-        return Ok(());
-    }
-    if let Some(prev_nid) = ed.tree().children_of(parent)[insert_idx - 1].as_node()
+    if multiline
+        && insert_idx > 1
+        && let Some(prev_nid) = ed.tree().children_of(parent)[insert_idx - 1].as_node()
         && let Some((owner, lt)) = ed.tree().last_token_with_owner(prev_nid)
-        && !ed
-            .tree()
-            .trailing_trivia(lt)
-            .iter()
-            .any(|p| p.kind() == TriviaKind::Newline)
     {
-        let mut tr = ed.tree().trailing_trivia(lt).to_vec();
-        tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-        ed.replace_trivia_in(owner, lt, None, Some(tr));
+        ensure_trailing_nl(ed, owner, lt, nl, false)?;
     }
     Ok(())
 }
@@ -569,8 +518,7 @@ pub(crate) fn set_or_insert_attr_on_tag(
     set_or_insert_attrs_on_tag(ed, tag_nid, &[(name, value)])
 }
 
-/// Adds or updates multiple attributes on `tag_nid`, splicing all newly created `XML_ATTR` nodes
-/// in one `splice_children` call so their order is deterministic.
+/// Adds or updates multiple attributes on `tag_nid`, splicing new `XML_ATTR` nodes in one call.
 pub(crate) fn set_or_insert_attrs_on_tag(
     ed: &mut BatchEditor<'_>,
     tag_nid: NodeId,
@@ -586,34 +534,29 @@ pub(crate) fn set_or_insert_attrs_on_tag(
                 .tree()
                 .last_token(existing_attr)
                 .ok_or(EditError::InvalidTarget)?;
-            let attr_quote = if ed
+            let aq = if ed
                 .tree()
-                .token(val_tok)
-                .is_some_and(|t| t.has_flag(token_flags::SINGLE_QUOTED))
+                .token_has_flag(val_tok, token_flags::SINGLE_QUOTED)
             {
                 QuoteStyle::Single
             } else {
                 QuoteStyle::Double
             };
             let mut quoted = Vec::with_capacity(value.len() + 2);
-            escape_xml_attr(value, attr_quote, &mut quoted)?;
+            escape_xml_attr(value, aq, &mut quoted)?;
             ed.replace_token_bytes_in(existing_attr, val_tok, quoted);
             continue;
         }
         let sep = match &cached_sep {
             Some(s) => s.clone(),
             None => {
-                let sep_raw = XmlAttrList::detect_separator(ed, tag_nid)?;
-                let mut cloned = Vec::with_capacity(sep_raw.len());
-                for p in sep_raw {
-                    let bytes = ed.tree().trivia_bytes(p).to_vec();
-                    cloned.push(ed.make_synth_trivia(p.kind(), &bytes)?);
-                }
-                cached_sep.insert(cloned).clone()
+                let raw = XmlAttrList::detect_separator(ed, tag_nid)?;
+                cached_sep.insert(clone_trivia_self(ed, &raw)?).clone()
             }
         };
-        let new_attr = build_xml_attr(ed, name, value, quote, &sep)?;
-        to_insert.push(ChildId::node(new_attr)?);
+        to_insert.push(ChildId::node(build_xml_attr(
+            ed, name, value, quote, &sep,
+        )?)?);
     }
 
     if !to_insert.is_empty() {
@@ -628,40 +571,31 @@ pub(crate) fn set_or_insert_attrs_on_tag(
     Ok(())
 }
 
-/// Parses `raw` as a single XML element fragment inside a namespace-scoped wrapper element,
-/// consistently rejecting XML declarations (`<?xml ...?>`), stray sibling PIs/text/CDATA, and
-/// multi-element fragments regardless of whether `scope` is empty.
+/// Parses `raw` as a single XML element fragment inside a namespace-scoped wrapper element.
 pub(crate) fn parse_raw_xml_element(
     raw: &str,
     scope: &EffectiveNsScope,
 ) -> Result<(CstTree, NodeId), EditError> {
-    let wrapper_bytes = build_scoped_wrapper_bytes(raw, scope, false)?;
-    let parsed = parse_xml_cst_with_depth(SourceBuf::from_utf8(wrapper_bytes)?, MAX_XML_DEPTH + 1)?;
+    let parsed = parse_xml_cst_with_depth(
+        SourceBuf::from_utf8(build_scoped_wrapper_bytes(raw, scope, false)?)?,
+        MAX_XML_DEPTH + 1,
+    )?;
     let wrap = root_element(&parsed).ok_or(EditError::SyntaxError)?;
     let mut elem = None;
     for &c in parsed.children_of(wrap) {
         let Some(nid) = c.as_node() else { continue };
-        match parsed.node(nid).map(|n| n.syntax_kind()) {
+        match parsed.kind_of(nid) {
             Some(
                 SyntaxKind::XML_OPEN_TAG | SyntaxKind::XML_EMPTY_TAG | SyntaxKind::XML_CLOSE_TAG,
             ) => {}
-            Some(SyntaxKind::XML_ELEMENT) => {
-                if elem.is_some() {
-                    return Err(EditError::SyntaxError);
-                }
-                elem = Some(nid);
-            }
-            Some(SyntaxKind::XML_TEXT | SyntaxKind::XML_CDATA | SyntaxKind::XML_PI) | None => {
-                return Err(EditError::SyntaxError);
-            }
+            Some(SyntaxKind::XML_ELEMENT) if elem.is_none() => elem = Some(nid),
             _ => return Err(EditError::SyntaxError),
         }
     }
     Ok((parsed, elem.ok_or(EditError::SyntaxError)?))
 }
 
-/// Clones a previously parsed raw element (`parsed`, `elem_in_parsed`) into `ed`, preserving any
-/// leading/trailing comments from the fragment and shifting interior lines to match `target_indent`.
+/// Clones a parsed raw element into `ed`, preserving fragment comments and shifting interior lines.
 pub(crate) fn clone_parsed_xml_element(
     ed: &mut BatchEditor<'_>,
     parsed: &CstTree,
@@ -672,7 +606,7 @@ pub(crate) fn clone_parsed_xml_element(
 ) -> Result<NodeId, EditError> {
     let wrap = root_element(parsed).ok_or(EditError::SyntaxError)?;
     let wrap_open_trail = XmlElement::tag_node(parsed, wrap)
-        .and_then(|t| parsed.children_of(t).last().and_then(|c| c.as_token()))
+        .and_then(|t| parsed.last_child_token(t))
         .map_or(&[][..], |gt| parsed.trailing_trivia(gt));
     let elem_lead = parsed
         .first_token(elem_in_parsed)
@@ -684,44 +618,31 @@ pub(crate) fn clone_parsed_xml_element(
         .and_then(|ct| parsed.first_token(ct))
         .map_or(&[][..], |clt| parsed.leading_trivia(clt));
 
-    let has_frag_lead_comment = wrap_open_trail
-        .iter()
-        .chain(elem_lead.iter())
-        .any(|p| p.kind().is_comment());
-    let eff_lead = if has_frag_lead_comment {
-        let mut combined = Vec::new();
-        let mut keep_end = lead.len();
-        while keep_end > 0 && lead[keep_end - 1].kind().is_horizontal_ws() {
-            keep_end -= 1;
-        }
-        combined.extend_from_slice(&lead[..keep_end]);
+    let eff_lead = if has_comment(wrap_open_trail) || has_comment(elem_lead) {
+        let keep_end = strip_trailing_hws_len(lead);
+        let elem_end = strip_trailing_hws_len(elem_lead);
+        let mut combined = lead[..keep_end].to_vec();
         combined.extend(clone_trivia(ed, parsed, wrap_open_trail)?);
-        let mut elem_lead_end = elem_lead.len();
-        while elem_lead_end > 0 && elem_lead[elem_lead_end - 1].kind().is_horizontal_ws() {
-            elem_lead_end -= 1;
-        }
-        combined.extend(clone_trivia(ed, parsed, &elem_lead[..elem_lead_end])?);
+        combined.extend(clone_trivia(ed, parsed, &elem_lead[..elem_end])?);
         combined.extend_from_slice(&lead[keep_end..]);
         combined
     } else {
         lead.to_vec()
     };
 
-    let has_frag_trail_comment = elem_trail
-        .iter()
-        .chain(wrap_close_lead.iter())
-        .any(|p| p.kind().is_comment());
-    let eff_trail = if has_frag_trail_comment {
+    let eff_trail = if has_comment(elem_trail) || has_comment(wrap_close_lead) {
         let nl_pos = trail
             .iter()
             .position(|p| p.kind() == TriviaKind::Newline)
             .unwrap_or(trail.len());
         let mut combined = trail[..nl_pos].to_vec();
-        for &p in elem_trail.iter().chain(wrap_close_lead.iter()) {
-            if p.kind().is_comment() {
-                combined.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                combined.push(ed.make_synth_trivia(p.kind(), parsed.trivia_bytes(p))?);
-            }
+        for &p in elem_trail
+            .iter()
+            .chain(wrap_close_lead.iter())
+            .filter(|p| p.kind().is_comment())
+        {
+            combined.push(ed.sp()?);
+            combined.push(ed.make_synth_trivia(p.kind(), parsed.trivia_bytes(p))?);
         }
         combined.extend_from_slice(&trail[nl_pos..]);
         combined
@@ -746,8 +667,7 @@ pub(crate) fn clone_parsed_xml_element(
 }
 
 /// Shifts leading horizontal spaces on interior lines of `subtree` by `delta` (clamped at 0),
-/// skipping descendants inside effective `xml:space="preserve"` scopes while respecting nested
-/// `xml:space="default"` overrides.
+/// skipping descendants inside effective `xml:space="preserve"` scopes.
 pub(crate) fn shift_xml_subtree_indent(
     ed: &mut BatchEditor<'_>,
     subtree: NodeId,
@@ -757,34 +677,28 @@ pub(crate) fn shift_xml_subtree_indent(
     if delta == 0 {
         return Ok(());
     }
-    let mut tokens: Vec<(NodeId, TokenId, bool)> = Vec::new();
     let mut stack = vec![(subtree, ChildId::node(subtree)?, false)];
+    let mut tokens: Vec<(NodeId, TokenId, bool)> = Vec::new();
     while let Some((owner, cur, preserve)) = stack.pop() {
         if let Some(nid) = cur.as_node() {
-            let Some(n) = ed.tree().node(nid) else {
-                continue;
+            let t = ed.tree();
+            let Some(n) = t.node(nid) else { continue };
+            let is_elem = n.syntax_kind() == SyntaxKind::XML_ELEMENT;
+            let elem_preserve = if is_elem {
+                XmlElement::explicit_xml_space(t, nid)
+                    .unwrap_or(preserve || n.has_flag(node_flags::XML_SPACE_PRESERVE))
+            } else {
+                preserve
             };
-            if n.syntax_kind() == SyntaxKind::XML_ELEMENT {
-                let elem_preserve = XmlElement::explicit_xml_space(ed.tree(), nid)
-                    .unwrap_or(preserve || n.has_flag(node_flags::XML_SPACE_PRESERVE));
-                for &c in ed.tree().children_of(nid).iter().rev() {
-                    let is_open_or_empty = c.as_node().is_some_and(|cn| {
+            for &c in t.children_of(nid).iter().rev() {
+                let is_open = is_elem
+                    && c.as_node().is_some_and(|cn| {
                         matches!(
-                            ed.tree().node(cn).map(|x| x.syntax_kind()),
+                            t.kind_of(cn),
                             Some(SyntaxKind::XML_OPEN_TAG | SyntaxKind::XML_EMPTY_TAG)
                         )
                     });
-                    let child_preserve = if is_open_or_empty {
-                        preserve
-                    } else {
-                        elem_preserve
-                    };
-                    stack.push((nid, c, child_preserve));
-                }
-            } else {
-                for &c in ed.tree().children_of(nid).iter().rev() {
-                    stack.push((nid, c, preserve));
-                }
+                stack.push((nid, c, if is_open { preserve } else { elem_preserve }));
             }
         } else if let Some(tid) = cur.as_token() {
             tokens.push((owner, tid, preserve));
@@ -794,23 +708,21 @@ pub(crate) fn shift_xml_subtree_indent(
     let mut prev_ended_nl = false;
     for (idx, &(owner, tid, preserve)) in tokens.iter().enumerate() {
         let is_first = idx == 0;
-        let leading = ed.tree().leading_trivia(tid).to_vec();
         if !preserve {
+            let leading = ed.tree().leading_trivia(tid).to_vec();
             let mut new_lead = Vec::with_capacity(leading.len());
             let mut changed = false;
             let mut seg_start = 0usize;
             let mut at_line_start = prev_ended_nl || is_first;
-
-            for i in 0..leading.len() {
-                if leading[i].kind() == TriviaKind::Newline {
+            for (i, &p) in leading.iter().enumerate() {
+                if p.kind() == TriviaKind::Newline {
                     let seg = &leading[seg_start..i];
-                    let has_content = seg.iter().any(|p| !p.kind().is_horizontal_ws());
-                    if at_line_start && has_content {
+                    if at_line_start && seg.iter().any(|x| !x.kind().is_horizontal_ws()) {
                         changed |= push_shifted_segment(ed, seg, delta, &mut new_lead)?;
                     } else {
                         new_lead.extend_from_slice(seg);
                     }
-                    new_lead.push(leading[i]);
+                    new_lead.push(p);
                     seg_start = i + 1;
                     at_line_start = true;
                 }
@@ -822,10 +734,9 @@ pub(crate) fn shift_xml_subtree_indent(
                 new_lead.extend_from_slice(tail);
             }
             if changed {
-                ed.replace_trivia_in(owner, tid, Some(new_lead), None);
+                ed.set_lead(owner, tid, new_lead);
             }
         }
-
         let trail = ed.tree().trailing_trivia(tid);
         prev_ended_nl = trail
             .iter()
@@ -847,11 +758,8 @@ fn push_shifted_segment(
     let mut cur_spaces = 0usize;
     let mut has_tabs = false;
     while ws_end < seg.len() && seg[ws_end].kind().is_horizontal_ws() {
-        let p = seg[ws_end];
-        if p.kind() == TriviaKind::Tab {
-            has_tabs = true;
-        }
-        cur_spaces += ed.tree().trivia_bytes(p).len();
+        has_tabs |= seg[ws_end].kind() == TriviaKind::Tab;
+        cur_spaces += ed.tree().trivia_bytes(seg[ws_end]).len();
         ws_end += 1;
     }
     let mut changed = false;

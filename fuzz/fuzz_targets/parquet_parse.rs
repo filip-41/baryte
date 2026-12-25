@@ -129,9 +129,9 @@ fn drain_source(source: &ParquetSource) -> Result<usize, stury::formats::parquet
                 let first = batch.sel.as_ref().map_or(0, |s| s[0] as usize);
                 let last = batch.sel.as_ref().map_or(n - 1, |s| s[n - 1] as usize);
                 for c in &batch.columns {
-                    let _ = c.slice_row_scalar(first, &batch.buffers);
+                    let _ = c.slice_row_scalar(first);
                     if last != first {
-                        let _ = c.slice_row_scalar(last, &batch.buffers);
+                        let _ = c.slice_row_scalar(last);
                     }
                 }
             }
@@ -171,6 +171,7 @@ fuzz_target!(|data: &[u8]| {
             budget: Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
             max_page_bytes: FUZZ_MAX_PAGE_BYTES,
             target_parallelism: 2,
+            dynamic_filter: None,
         };
         if let Ok(source) = ParquetSource::with_options(Arc::clone(&reader), opts) {
             logical_schema = source.logical_schema();
@@ -216,6 +217,7 @@ fuzz_target!(|data: &[u8]| {
                 budget: Some(Arc::clone(&budget_f) as Arc<dyn BudgetAccount>),
                 max_page_bytes: FUZZ_MAX_PAGE_BYTES,
                 target_parallelism: 2,
+                dynamic_filter: None,
             };
             if let Ok(source) = ParquetSource::with_options(Arc::clone(&reader), opts)
                 && let Ok(rows) = drain_source(&source)

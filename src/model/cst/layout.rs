@@ -8,8 +8,11 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::model::cst::editor::BatchEditor;
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+use crate::model::cst::helpers::move_slot_in_parent;
 use crate::model::cst::helpers::{
-    apply_hoisted_comment, compute_hoisted_comment, shift_interior_lines, validate_permutation,
+    apply_hoisted_comment, compute_hoisted_comment, shift_interior_lines, splice_reordered_slots,
+    validate_permutation,
 };
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind, TriviaPiece, node_flags, token_flags,
@@ -134,9 +137,8 @@ impl DelimitedFlow {
     /// Returns the trailing `,` token attached to `item`, if present.
     #[must_use]
     pub fn item_comma_token(tree: &CstTree, item: NodeId) -> Option<TokenId> {
-        let last = tree.children_of(item).last()?.as_token()?;
-        let tok = tree.token(last)?;
-        (tok.token_kind() == TokenKind::PUNCT && tree.token_bytes(last) == b",").then_some(last)
+        let last = tree.last_child_token(item)?;
+        (tree.is_tok_kind(last, TokenKind::PUNCT) && tree.token_bytes(last) == b",").then_some(last)
     }
 
     /// Lazily iterates indices of all member/entry/item branch children in `container`.
@@ -148,12 +150,7 @@ impl DelimitedFlow {
         tree.children_of(container)
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| {
-                tree.node(c.as_node()?)?
-                    .syntax_kind()
-                    .is_entry_or_item()
-                    .then_some(i)
-            })
+            .filter_map(|(i, c)| tree.kind_of(c.as_node()?)?.is_entry_or_item().then_some(i))
     }
 
     /// Indices of all member/entry/item branch children in `container`.
@@ -168,14 +165,12 @@ impl DelimitedFlow {
     pub fn first_item_index(tree: &CstTree, container: NodeId) -> Option<usize> {
         Self::iter_item_indices(tree, container).next()
     }
-
     /// Returns the child index of the last item in `container` in O(1), with zero allocation.
     #[inline]
     #[must_use]
     pub fn last_item_index(tree: &CstTree, container: NodeId) -> Option<usize> {
         Self::iter_item_indices(tree, container).next_back()
     }
-
     /// Returns the child index of the `n`-th item in `container`, with zero allocation.
     #[inline]
     #[must_use]
@@ -190,10 +185,7 @@ impl DelimitedFlow {
         let kids = tree.children_of(container);
         kids[..idx.min(kids.len())].iter().rev().find_map(|c| {
             let nid = c.as_node()?;
-            tree.node(nid)?
-                .syntax_kind()
-                .is_entry_or_item()
-                .then_some(nid)
+            tree.kind_of(nid)?.is_entry_or_item().then_some(nid)
         })
     }
 
@@ -201,12 +193,11 @@ impl DelimitedFlow {
     #[inline]
     #[must_use]
     pub fn has_item_at_or_after(tree: &CstTree, container: NodeId, idx: usize) -> bool {
-        let kids = tree.children_of(container);
-        kids.get(idx..).is_some_and(|slice| {
-            slice.iter().any(|c| {
+        tree.children_of(container).get(idx..).is_some_and(|s| {
+            s.iter().any(|c| {
                 c.as_node()
-                    .and_then(|n| tree.node(n))
-                    .is_some_and(|n| n.syntax_kind().is_entry_or_item())
+                    .and_then(|n| tree.kind_of(n))
+                    .is_some_and(crate::model::cst::SyntaxKind::is_entry_or_item)
             })
         })
     }
@@ -221,52 +212,49 @@ impl DelimitedFlow {
 
     /// Splices `,` onto `item` strictly *before* Zone 3 inline trailing comments and newlines.
     pub fn splice_comma_before_zone3(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         item: NodeId,
         multiline: bool,
     ) -> Result<TokenId, EditError> {
-        if let Some(existing) = Self::item_comma_token(editor.tree(), item) {
+        if let Some(existing) = Self::item_comma_token(ed.tree(), item) {
             return Ok(existing);
         }
-        let (tok_owner, last_tok) = editor
+        let (tok_owner, last_tok) = ed
             .tree()
             .last_token_with_owner(item)
             .ok_or(EditError::InvalidTarget)?;
-        let prev_tr = editor.tree().trailing_trivia(last_tok).to_vec();
+        let prev_tr = ed.tree().trailing_trivia(last_tok).to_vec();
         let sp = classify_inline_trailing(&prev_tr).splice_point;
         let mut comma_tr = prev_tr[sp..].to_vec();
         if !multiline && comma_tr.is_empty() {
-            comma_tr.push(editor.make_synth_trivia(TriviaKind::Space, b" ")?);
+            comma_tr.push(ed.sp()?);
         }
-        editor.replace_trivia_in(tok_owner, last_tok, None, Some(prev_tr[..sp].to_vec()));
-        let comma_tok = editor.alloc_synth_token(TokenKind::PUNCT, 0, b",", &[], &comma_tr)?;
-        let end = editor.tree().children_of(item).len();
-        editor.splice_children(item, end..end, vec![ChildId::token(comma_tok)?]);
+        ed.set_trail(tok_owner, last_tok, prev_tr[..sp].to_vec());
+        let comma_tok = ed.alloc_synth_token(TokenKind::PUNCT, 0, b",", &[], &comma_tr)?;
+        ed.push_child(item, ChildId::token(comma_tok)?);
         Ok(comma_tok)
     }
 
-    /// Strips the trailing `,` from `item`, preserving its Zone 3 inline comment and newline on
-    /// the preceding value token.
+    /// Strips the trailing `,` from `item`, preserving Zone 3 comments/newlines on the preceding token.
     pub fn strip_comma_preserving_zone3(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         item: NodeId,
         multiline: bool,
     ) -> Result<(), EditError> {
-        let Some(comma_tok) = Self::item_comma_token(editor.tree(), item) else {
+        let Some(comma_tok) = Self::item_comma_token(ed.tree(), item) else {
             return Ok(());
         };
-        let children = editor.tree().children_of(item);
+        let children = ed.tree().children_of(item);
         let comma_pos = children.len() - 1;
-        let comma_tr = editor.tree().trailing_trivia(comma_tok).to_vec();
+        let comma_tr = ed.tree().trailing_trivia(comma_tok).to_vec();
         let prev_tok = children[..comma_pos].iter().rev().find_map(|c| {
-            c.as_token().map(|tid| (item, tid)).or_else(|| {
-                c.as_node()
-                    .and_then(|n| editor.tree().last_token_with_owner(n))
-            })
+            c.as_token()
+                .map(|tid| (item, tid))
+                .or_else(|| c.as_node().and_then(|n| ed.tree().last_token_with_owner(n)))
         });
-        editor.splice_children(item, comma_pos..comma_pos + 1, Vec::new());
+        ed.remove_child(item, comma_pos);
         if let Some((owner, val_tok)) = prev_tok {
-            let mut merged = editor.tree().trailing_trivia(val_tok).to_vec();
+            let mut merged = ed.tree().trailing_trivia(val_tok).to_vec();
             if multiline || classify_inline_trailing(&comma_tr).has_inline_comment() {
                 merged.extend(comma_tr);
             } else {
@@ -276,108 +264,106 @@ impl DelimitedFlow {
                         .filter(|p| !p.kind().is_horizontal_ws()),
                 );
             }
-            editor.replace_trivia_in(owner, val_tok, None, Some(merged));
+            ed.set_trail(owner, val_tok, merged);
         }
         Ok(())
     }
 
     /// Inserts `new_item` at `insert_idx`, splicing Zone-3-safe commas as needed.
     pub fn insert_item(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         container: NodeId,
         insert_idx: usize,
         new_item: NodeId,
         allow_trailing_comma: bool,
     ) -> Result<(), EditError> {
-        let multiline = is_multiline_interior(editor.tree(), container);
-        let trailing =
-            allow_trailing_comma && Self::detect_trailing_comma(editor.tree(), container);
-        let prev = Self::prev_item_before(editor.tree(), container, insert_idx);
-        let has_after = Self::has_item_at_or_after(editor.tree(), container, insert_idx);
+        let multiline = is_multiline_interior(ed.tree(), container);
+        let trailing = allow_trailing_comma && Self::detect_trailing_comma(ed.tree(), container);
+        let prev = Self::prev_item_before(ed.tree(), container, insert_idx);
+        let has_after = Self::has_item_at_or_after(ed.tree(), container, insert_idx);
         if let Some(p) = prev {
-            Self::splice_comma_before_zone3(editor, p, multiline)?;
+            Self::splice_comma_before_zone3(ed, p, multiline)?;
         }
         if trailing || has_after {
-            Self::splice_comma_before_zone3(editor, new_item, multiline)?;
+            Self::splice_comma_before_zone3(ed, new_item, multiline)?;
         }
-        editor.splice_children(
-            container,
-            insert_idx..insert_idx,
-            vec![ChildId::node(new_item)?],
-        );
+        ed.insert_child(container, insert_idx, ChildId::node(new_item)?);
         Ok(())
     }
 
-    /// Deletes the item at `child_idx`, applying [`CommentPolicy`] and preserving Zone 3 comments
-    /// on the new last item.
+    /// Deletes the item at `child_idx`, applying [`CommentPolicy`] and preserving Zone 3 comments.
     pub fn delete_item(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         container: NodeId,
         child_idx: usize,
         policy: CommentPolicy,
     ) -> Result<(), EditError> {
-        let target = editor
+        let target = ed
             .tree()
             .children_of(container)
             .get(child_idx)
             .and_then(|c| c.as_node())
             .ok_or(EditError::NotFound)?;
-        let multiline = is_multiline_interior(editor.tree(), container);
-        hoist_detached_comments(editor, container, child_idx, target, policy);
-
-        let is_last = Self::last_item_index(editor.tree(), container) == Some(child_idx);
-        let had_comma = Self::item_comma_token(editor.tree(), target).is_some();
-        let prev = Self::prev_item_before(editor.tree(), container, child_idx);
-        editor.splice_children(container, child_idx..child_idx + 1, Vec::new());
+        let multiline = is_multiline_interior(ed.tree(), container);
+        hoist_detached_comments(ed, container, child_idx, target, policy);
+        let is_last = Self::last_item_index(ed.tree(), container) == Some(child_idx);
+        let had_comma = Self::item_comma_token(ed.tree(), target).is_some();
+        let prev = Self::prev_item_before(ed.tree(), container, child_idx);
+        ed.remove_child(container, child_idx);
         if is_last
             && !had_comma
             && let Some(p) = prev
         {
-            Self::strip_comma_preserving_zone3(editor, p, multiline)?;
+            Self::strip_comma_preserving_zone3(ed, p, multiline)?;
+        }
+        Ok(())
+    }
+
+    fn rebalance_commas(
+        ed: &mut BatchEditor<'_>,
+        items: &[NodeId],
+        multiline: bool,
+        keep_trailing: bool,
+    ) -> Result<(), EditError> {
+        for (pos, &nid) in items.iter().enumerate() {
+            if pos + 1 < items.len() || keep_trailing {
+                Self::splice_comma_before_zone3(ed, nid, multiline)?;
+            } else {
+                Self::strip_comma_preserving_zone3(ed, nid, multiline)?;
+            }
         }
         Ok(())
     }
 
     /// Reorders items according to `new_order` (permutation of `0..item_indices.len()`).
     pub fn reorder_items(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         container: NodeId,
         new_order: &[usize],
     ) -> Result<(), EditError> {
-        let items = Self::item_indices(editor.tree(), container);
+        let items = Self::item_indices(ed.tree(), container);
         validate_permutation(items.len(), new_order)?;
         if items.is_empty() {
             return Ok(());
         }
-        let multiline = is_multiline_interior(editor.tree(), container);
-        let keep_trailing = Self::detect_trailing_comma(editor.tree(), container);
-        let mut reordered = Vec::with_capacity(items.len());
-        for &ord in new_order {
-            reordered.push(
-                editor.tree().children_of(container)[items[ord]]
+        let multiline = is_multiline_interior(ed.tree(), container);
+        let keep_trailing = Self::detect_trailing_comma(ed.tree(), container);
+        let reordered: Vec<NodeId> = new_order
+            .iter()
+            .map(|&ord| {
+                ed.tree().children_of(container)[items[ord]]
                     .as_node()
-                    .ok_or(EditError::InvalidTarget)?,
-            );
-        }
-        for (pos, &nid) in reordered.iter().enumerate() {
-            if pos + 1 < reordered.len() || keep_trailing {
-                Self::splice_comma_before_zone3(editor, nid, multiline)?;
-            } else {
-                Self::strip_comma_preserving_zone3(editor, nid, multiline)?;
-            }
-        }
-        let mut new_kids = editor.tree().children_of(container).to_vec();
-        for (slot, &orig_idx) in items.iter().enumerate() {
-            new_kids[orig_idx] = ChildId::node(reordered[slot])?;
-        }
-        editor.splice_children(container, 0..new_kids.len(), new_kids);
-        Ok(())
+                    .ok_or(EditError::InvalidTarget)
+            })
+            .collect::<Result<_, _>>()?;
+        Self::rebalance_commas(ed, &reordered, multiline, keep_trailing)?;
+        splice_reordered_slots(ed, container, &items, &reordered)
     }
 
     /// Relocates a cloned entry within the same flow container and rebalances commas.
     #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
     pub(crate) fn move_item_in_place(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         container: NodeId,
         src_idx: usize,
         insert_idx: usize,
@@ -385,32 +371,16 @@ impl DelimitedFlow {
         multiline: bool,
         keep_trailing: bool,
     ) -> Result<(), EditError> {
-        let orig_kids = editor.tree().children_of(container).to_vec();
-        let mut new_kids = orig_kids.clone();
-        new_kids.remove(src_idx);
-        let adj = insert_idx - usize::from(src_idx < insert_idx);
-        new_kids.insert(adj, ChildId::node(cloned)?);
+        let new_kids =
+            move_slot_in_parent(ed, container, src_idx, insert_idx, ChildId::node(cloned)?);
         let reordered: Vec<NodeId> = new_kids
             .iter()
             .filter_map(|c| {
                 let nid = c.as_node()?;
-                editor
-                    .tree()
-                    .node(nid)?
-                    .syntax_kind()
-                    .is_entry_or_item()
-                    .then_some(nid)
+                ed.tree().kind_of(nid)?.is_entry_or_item().then_some(nid)
             })
             .collect();
-        for (i, &nid) in reordered.iter().enumerate() {
-            if i + 1 < reordered.len() || keep_trailing {
-                Self::splice_comma_before_zone3(editor, nid, multiline)?;
-            } else {
-                Self::strip_comma_preserving_zone3(editor, nid, multiline)?;
-            }
-        }
-        editor.splice_children(container, 0..orig_kids.len(), new_kids);
-        Ok(())
+        Self::rebalance_commas(ed, &reordered, multiline, keep_trailing)
     }
 }
 
@@ -430,7 +400,6 @@ impl BlockIndentInfo {
     pub const fn pack(indent_col: u16, seq_indent_offset: u16) -> u32 {
         (indent_col as u32) | ((seq_indent_offset as u32) << 16)
     }
-
     /// Unpacks a 32-bit [`crate::model::cst::CstNode::meta`] value into [`BlockIndentInfo`].
     #[inline]
     #[must_use]
@@ -444,6 +413,37 @@ impl BlockIndentInfo {
 
 /// Shared layout operations for indented block collections.
 pub struct IndentedBlock;
+
+enum PlannedPiece {
+    Existing(TriviaPiece),
+    SynthSpaces(TriviaKind, usize),
+}
+
+fn plan_shifted_seg(
+    tree: &CstTree,
+    seg: &[TriviaPiece],
+    delta: isize,
+    in_flow: bool,
+    min_flow_col: usize,
+    ws_kind: TriviaKind,
+    out: &mut Vec<PlannedPiece>,
+) -> Result<bool, EditError> {
+    let (mut ws_end, mut cur_col) = (0usize, 0usize);
+    while ws_end < seg.len() && seg[ws_end].kind().is_horizontal_ws() {
+        cur_col += tree.trivia_bytes(seg[ws_end]).len();
+        ws_end += 1;
+    }
+    let shifted = compute_shifted_col(cur_col, delta, in_flow, min_flow_col)?;
+    if shifted == cur_col {
+        out.extend(seg.iter().copied().map(PlannedPiece::Existing));
+        return Ok(false);
+    }
+    if shifted > 0 {
+        out.push(PlannedPiece::SynthSpaces(ws_kind, shifted));
+    }
+    out.extend(seg[ws_end..].iter().copied().map(PlannedPiece::Existing));
+    Ok(true)
+}
 
 impl IndentedBlock {
     /// Reads block indent metadata from `container`, falling back to first-child indent.
@@ -476,34 +476,18 @@ impl IndentedBlock {
         container: NodeId,
         removing_count: usize,
     ) -> Result<(), EditError> {
-        let count = tree
-            .children_of(container)
-            .iter()
-            .filter(|c| {
-                c.as_node()
-                    .and_then(|n| tree.node(n))
-                    .is_some_and(|n| n.syntax_kind().is_entry_or_item())
-            })
-            .count();
-        let nested = tree
-            .node(container)
-            .is_some_and(|n| !NodeId(n.parent).is_none());
-        if nested && removing_count >= count {
+        let count = DelimitedFlow::iter_item_indices(tree, container).count();
+        if !tree.parent_of(container).is_none() && removing_count >= count {
             return Err(EditError::LayoutConflict);
         }
         Ok(())
     }
 
-    /// Returns `true` if `subtree`'s first token begins on a new line (either at start of document
-    /// or immediately after a preceding token that ends with a newline).
+    /// Returns `true` if `subtree`'s first token begins on a new line.
     #[must_use]
-    pub fn subtree_starts_at_line_start(tree: &CstTree, subtree: NodeId) -> bool {
-        let mut cur = subtree;
-        while let Some(node) = tree.node(cur) {
-            let parent = NodeId(node.parent);
-            if parent.is_none() {
-                return true;
-            }
+    pub fn subtree_starts_at_line_start(tree: &CstTree, mut cur: NodeId) -> bool {
+        while !tree.parent_of(cur).is_none() {
+            let parent = tree.parent_of(cur);
             let Ok(cid) = ChildId::node(cur) else {
                 return true;
             };
@@ -522,12 +506,7 @@ impl IndentedBlock {
     }
 
     /// Applies a localized `delta` indent shift across `subtree`, clamping flow continuation lines
-    /// to at least `min_flow_col`.
-    ///
-    /// Pass `starts_at_line_start` (see [`Self::subtree_starts_at_line_start`]) to indicate whether
-    /// `subtree`'s first token starts on a new line. Validates all collections and tokens before
-    /// queueing any mutations into `editor`, so `Err(EditError::LayoutConflict)` leaves `editor`
-    /// untouched.
+    /// to at least `min_flow_col`. Validates all shifts before queueing any mutations.
     pub fn shift_indent_delta(
         editor: &mut BatchEditor<'_>,
         subtree: NodeId,
@@ -543,14 +522,12 @@ impl IndentedBlock {
         let (mut tokens, mut metas) = (Vec::new(), Vec::new());
         while let Some((owner, cur, in_flow)) = stack.pop() {
             if let Some(nid) = cur.as_node() {
-                let Some(n) = tree.node(nid) else {
-                    continue;
-                };
+                let Some(n) = tree.node(nid) else { continue };
                 let flow = in_flow || n.has_flag(node_flags::FLOW);
                 if !flow && n.syntax_kind().is_collection() {
                     let info = BlockIndentInfo::from_meta(n.meta);
-                    let shifted = info.indent_col as isize + delta;
-                    let col = u16::try_from(shifted).map_err(|_| EditError::LayoutConflict)?;
+                    let col = u16::try_from(info.indent_col as isize + delta)
+                        .map_err(|_| EditError::LayoutConflict)?;
                     metas.push((nid, BlockIndentInfo::pack(col, info.seq_indent_offset)));
                 }
                 for &c in tree.children_of(nid).iter().rev() {
@@ -561,135 +538,97 @@ impl IndentedBlock {
             }
         }
 
-        enum PlannedPiece {
-            Existing(TriviaPiece),
-            SynthSpaces(TriviaKind, usize),
-        }
-        let mut planned_trivia: Vec<(NodeId, TokenId, Vec<PlannedPiece>)> = Vec::new();
-        let mut planned_bytes: Vec<(NodeId, TokenId, Vec<u8>)> = Vec::new();
-
+        let (mut planned_trivia, mut planned_bytes) = (Vec::new(), Vec::new());
         let mut prev_nl = starts_at_line_start;
-        for idx in 0..tokens.len() {
-            let (owner, tid, in_flow) = tokens[idx];
-            let Some(tok) = tree.token(tid) else {
-                continue;
-            };
-            let tok_kind = tok.token_kind();
-            let leading = tree.leading_trivia(tid);
+        for (idx, &(owner, tid, in_flow)) in tokens.iter().enumerate() {
+            let Some(tok) = tree.token(tid) else { continue };
+            let (tok_kind, leading) = (tok.token_kind(), tree.leading_trivia(tid));
             let ws_kind = if in_flow {
                 TriviaKind::Space
             } else {
                 TriviaKind::Indent
             };
+            let (mut pieces, mut trivia_changed, mut seg_start, mut line_at_start) =
+                (Vec::with_capacity(leading.len()), false, 0usize, prev_nl);
 
-            // Plan shifted leading trivia line-by-line (including multi-line comment blocks).
-            let mut pieces: Vec<PlannedPiece> = Vec::with_capacity(leading.len());
-            let mut trivia_changed = false;
-            let mut seg_start = 0usize;
-            let mut line_at_start = prev_nl;
-
-            for i in 0..leading.len() {
-                if leading[i].kind() == TriviaKind::Newline {
+            for (i, &p) in leading.iter().enumerate() {
+                if p.kind() == TriviaKind::Newline {
                     let seg = &leading[seg_start..i];
-                    let has_content = seg.iter().any(|p| !p.kind().is_horizontal_ws());
-                    if line_at_start && has_content {
-                        let (ws_end, cur_col) = leading_ws_prefix(tree, seg);
-                        let shifted = compute_shifted_col(cur_col, delta, in_flow, min_flow_col)?;
-                        if shifted != cur_col {
-                            trivia_changed = true;
-                            if shifted > 0 {
-                                pieces.push(PlannedPiece::SynthSpaces(ws_kind, shifted));
-                            }
-                            pieces
-                                .extend(seg[ws_end..].iter().copied().map(PlannedPiece::Existing));
-                        } else {
-                            pieces.extend(seg.iter().copied().map(PlannedPiece::Existing));
-                        }
+                    if line_at_start && seg.iter().any(|x| !x.kind().is_horizontal_ws()) {
+                        trivia_changed |= plan_shifted_seg(
+                            tree,
+                            seg,
+                            delta,
+                            in_flow,
+                            min_flow_col,
+                            ws_kind,
+                            &mut pieces,
+                        )?;
                     } else {
-                        // Blank or mid-line segment: keep verbatim (never add spaces or underflow).
                         pieces.extend(seg.iter().copied().map(PlannedPiece::Existing));
                     }
-                    pieces.push(PlannedPiece::Existing(leading[i]));
+                    pieces.push(PlannedPiece::Existing(p));
                     seg_start = i + 1;
                     line_at_start = true;
                 }
             }
 
-            // Final segment immediately before the token itself.
             let tail_seg = &leading[seg_start..];
             let tail_has_content = tail_seg.iter().any(|p| !p.kind().is_horizontal_ws());
-            let is_blank_line_tok = tok_kind == TokenKind::NEWLINE && !tail_has_content;
-            let next_is_newline = tokens
-                .get(idx + 1)
-                .and_then(|&(_, ntid, _)| tree.token(ntid))
-                .is_some_and(|nt| nt.token_kind() == TokenKind::NEWLINE);
-
             if tok_kind == TokenKind::INDENT && line_at_start && !tail_has_content {
-                // Load-bearing INDENT token: shift its token bytes directly unless on a blank line.
                 pieces.extend(tail_seg.iter().copied().map(PlannedPiece::Existing));
-                if !next_is_newline {
+                let next_is_nl = tokens
+                    .get(idx + 1)
+                    .is_some_and(|&(_, ntid, _)| tree.is_tok_kind(ntid, TokenKind::NEWLINE));
+                if !next_is_nl {
                     let cur_col = tree.token_bytes(tid).len();
                     let shifted = compute_shifted_col(cur_col, delta, in_flow, min_flow_col)?;
                     if shifted != cur_col {
                         planned_bytes.push((owner, tid, vec![b' '; shifted]));
                     }
                 }
-            } else if line_at_start && !is_blank_line_tok {
-                let (ws_end, cur_col) = leading_ws_prefix(tree, tail_seg);
-                let shifted = compute_shifted_col(cur_col, delta, in_flow, min_flow_col)?;
-                if shifted != cur_col {
-                    trivia_changed = true;
-                    if shifted > 0 {
-                        pieces.push(PlannedPiece::SynthSpaces(ws_kind, shifted));
-                    }
-                    pieces.extend(
-                        tail_seg[ws_end..]
-                            .iter()
-                            .copied()
-                            .map(PlannedPiece::Existing),
-                    );
-                } else {
-                    pieces.extend(tail_seg.iter().copied().map(PlannedPiece::Existing));
-                }
+            } else if line_at_start && (tok_kind != TokenKind::NEWLINE || tail_has_content) {
+                trivia_changed |= plan_shifted_seg(
+                    tree,
+                    tail_seg,
+                    delta,
+                    in_flow,
+                    min_flow_col,
+                    ws_kind,
+                    &mut pieces,
+                )?;
             } else {
                 pieces.extend(tail_seg.iter().copied().map(PlannedPiece::Existing));
             }
-
             if trivia_changed {
                 planned_trivia.push((owner, tid, pieces));
             }
-
-            // Multiline BLOCK_SCALAR interior lines after the first `\n`.
-            if tok.has_flag(token_flags::BLOCK_SCALAR) {
-                let raw = tree.token_bytes(tid);
-                if let Some(shifted_raw) = shift_block_scalar_interior(raw, delta)? {
-                    planned_bytes.push((owner, tid, shifted_raw));
-                }
+            if tok.has_flag(token_flags::BLOCK_SCALAR)
+                && let Some(shifted_raw) = shift_interior_lines(tree.token_bytes(tid), delta, None)?
+            {
+                planned_bytes.push((owner, tid, shifted_raw));
             }
-
             prev_nl = token_ends_line(tree, tid);
         }
 
-        // Phase 2: all validation passed; materialize synthetic trivia and queue mutations.
-        let mut materialized_trivia = Vec::with_capacity(planned_trivia.len());
+        let mut new_leads = Vec::with_capacity(planned_trivia.len());
         for (owner, tid, pieces) in planned_trivia {
             let mut out = Vec::with_capacity(pieces.len());
             for piece in pieces {
-                match piece {
-                    PlannedPiece::Existing(p) => out.push(p),
-                    PlannedPiece::SynthSpaces(kind, n) => {
-                        out.push(editor.make_synth_trivia(kind, &vec![b' '; n])?);
+                out.push(match piece {
+                    PlannedPiece::Existing(p) => p,
+                    PlannedPiece::SynthSpaces(k, n) => {
+                        editor.make_synth_trivia(k, &vec![b' '; n])?
                     }
-                }
+                });
             }
-            materialized_trivia.push((owner, tid, out));
+            new_leads.push((owner, tid, out));
         }
-
         for (nid, meta) in metas {
             editor.set_node_meta(nid, meta);
         }
-        for (owner, tid, new_lead) in materialized_trivia {
-            editor.replace_trivia_in(owner, tid, Some(new_lead), None);
+        for (owner, tid, new_lead) in new_leads {
+            editor.set_lead(owner, tid, new_lead);
         }
         for (owner, tid, new_bytes) in planned_bytes {
             editor.replace_token_bytes_in(owner, tid, new_bytes);
@@ -699,20 +638,20 @@ impl IndentedBlock {
 
     /// Deletes an entry/item from a YAML block container with empty-block guard and comment policy.
     pub fn delete_item(
-        editor: &mut BatchEditor<'_>,
+        ed: &mut BatchEditor<'_>,
         container: NodeId,
         child_idx: usize,
         policy: CommentPolicy,
     ) -> Result<(), EditError> {
-        Self::check_non_empty_block(editor.tree(), container, 1)?;
-        let target = editor
+        Self::check_non_empty_block(ed.tree(), container, 1)?;
+        let target = ed
             .tree()
             .children_of(container)
             .get(child_idx)
             .and_then(|c| c.as_node())
             .ok_or(EditError::NotFound)?;
-        hoist_detached_comments(editor, container, child_idx, target, policy);
-        editor.splice_children(container, child_idx..child_idx + 1, Vec::new());
+        hoist_detached_comments(ed, container, child_idx, target, policy);
+        ed.remove_child(container, child_idx);
         Ok(())
     }
 }
@@ -740,27 +679,13 @@ impl QuoteStyle {
 }
 
 fn token_ends_line(tree: &CstTree, tid: TokenId) -> bool {
-    let trail_nl = tree
-        .trailing_trivia(tid)
+    tree.trailing_trivia(tid)
         .iter()
         .rev()
         .find(|p| !p.kind().is_horizontal_ws())
-        .is_some_and(|p| p.kind() == TriviaKind::Newline);
-    trail_nl
-        || tree
-            .token(tid)
-            .is_some_and(|t| t.token_kind() == TokenKind::NEWLINE)
+        .is_some_and(|p| p.kind() == TriviaKind::Newline)
+        || tree.is_tok_kind(tid, TokenKind::NEWLINE)
         || matches!(tree.token_bytes(tid).last(), Some(b'\n' | b'\r'))
-}
-
-fn leading_ws_prefix(tree: &CstTree, seg: &[TriviaPiece]) -> (usize, usize) {
-    let mut end = 0usize;
-    let mut cols = 0usize;
-    while end < seg.len() && seg[end].kind().is_horizontal_ws() {
-        cols += tree.trivia_bytes(seg[end]).len();
-        end += 1;
-    }
-    (end, cols)
 }
 
 fn compute_shifted_col(
@@ -777,19 +702,15 @@ fn compute_shifted_col(
     }
 }
 
-fn shift_block_scalar_interior(raw: &[u8], delta: isize) -> Result<Option<Vec<u8>>, EditError> {
-    shift_interior_lines(raw, delta, None)
-}
-
 fn hoist_detached_comments(
-    editor: &mut BatchEditor<'_>,
+    ed: &mut BatchEditor<'_>,
     container: NodeId,
     child_idx: usize,
     target: NodeId,
     policy: CommentPolicy,
 ) {
-    let hoisted = compute_hoisted_comment(editor.tree(), container, child_idx, target, policy);
-    apply_hoisted_comment(editor, hoisted.as_ref());
+    let hoisted = compute_hoisted_comment(ed.tree(), container, child_idx, target, policy);
+    apply_hoisted_comment(ed, hoisted.as_ref());
 }
 
 #[cfg(test)]

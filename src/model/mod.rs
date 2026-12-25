@@ -5,9 +5,6 @@ pub mod columnar;
 #[cfg(feature = "cst")]
 pub mod cst;
 pub mod facts;
-pub mod value;
-
-pub use value::{ValueArena, ValueHandle, ValueTag};
 
 macro_rules! ref_getters {
     ($($(#[$doc:meta])* fn $name:ident -> $ret:ty = |$s:ident| $body:expr;)*) => {$(
@@ -24,9 +21,12 @@ pub(crate) mod parallel;
 mod tape_sink;
 mod unescape;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
+
+pub use facts::NsScopeTable;
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
 pub(crate) use tape_sink::TapeSink;
@@ -129,30 +129,45 @@ pub enum NodeKind {
     Attr = 15,
     /// Markup character data text span (including decoded entities and CDATA).
     Text = 16,
-    /// Markup comment span (`<!-- ... -->`).
+    /// Markup comment content span (delimiters `<!--` and `-->` stripped).
     Comment = 17,
     /// Markup processing instruction payload span (preceded by a [`NodeRole::Key`] target string).
     Pi = 18,
+    /// Ordered markup document root wrapper containing prolog [`Comment`](Self::Comment) /
+    /// `(String(Key), Pi(Value))` / [`Doctype`](Self::Doctype) nodes, the root
+    /// [`Element`](Self::Element), and epilog nodes in exact document order.
+    Document = 19,
+    /// Markup document type declaration span (`<!DOCTYPE ...>`).
+    Doctype = 20,
 }
 
 impl NodeKind {
-    /// Returns `true` for [`Array`](Self::Array), [`Object`](Self::Object), and
-    /// [`Element`](Self::Element).
+    /// Returns `true` for [`Array`](Self::Array), [`Object`](Self::Object),
+    /// [`Element`](Self::Element), and [`Document`](Self::Document).
     #[inline]
     #[must_use]
     pub const fn is_container(self) -> bool {
-        matches!(self, Self::Array | Self::Object | Self::Element)
+        matches!(
+            self,
+            Self::Array | Self::Object | Self::Element | Self::Document
+        )
     }
 
-    /// Returns `true` for ordered markup node kinds ([`Element`](Self::Element),
-    /// [`Attr`](Self::Attr), [`Text`](Self::Text), [`Comment`](Self::Comment),
-    /// [`Pi`](Self::Pi)).
+    /// Returns `true` for ordered markup node kinds ([`Document`](Self::Document),
+    /// [`Element`](Self::Element), [`Attr`](Self::Attr), [`Text`](Self::Text),
+    /// [`Comment`](Self::Comment), [`Pi`](Self::Pi), [`Doctype`](Self::Doctype)).
     #[inline]
     #[must_use]
     pub const fn is_markup(self) -> bool {
         matches!(
             self,
-            Self::Element | Self::Attr | Self::Text | Self::Comment | Self::Pi
+            Self::Document
+                | Self::Element
+                | Self::Attr
+                | Self::Text
+                | Self::Comment
+                | Self::Pi
+                | Self::Doctype
         )
     }
 
@@ -185,8 +200,9 @@ pub enum NodeRole {
 
 /// Bitflag constants stored in [`Node::flags`].
 ///
-/// Scalar nodes use bits `0..=4`. Container nodes store their direct-child count in bits `0..15`
-/// (saturating at [`node_flags::CONTAINER_MAX_CHILDREN`]) and reserve bit 15 for
+/// Scalar nodes use low bitflags (`NEEDS_DECODE`, `PURE_ASCII`, `INT_FAST`, `HAS_FRAC_OR_EXP`,
+/// `IN_ARENA`, `IS_WS_ONLY`, `IS_HTML_NS`). Container nodes store their direct-child count in bits
+/// `0..15` (saturating at [`node_flags::CONTAINER_MAX_CHILDREN`]) and reserve bit 15 for
 /// [`node_flags::CONTAINER_PARTIAL`].
 pub mod node_flags {
     /// Set on [`NodeKind::String`](super::NodeKind::String) spans containing RFC 8259 escape
@@ -202,6 +218,11 @@ pub mod node_flags {
     /// Set when a scalar's bytes are stored in [`TreeTape::arena`](super::TreeTape::arena) rather
     /// than [`TreeTape::src`](super::TreeTape::src).
     pub const IN_ARENA: u16 = 1 << 4;
+    /// Set on [`NodeKind::Text`](super::NodeKind::Text) nodes consisting solely of XML/HTML
+    /// whitespace (` `, `\t`, `\r`, `\n`).
+    pub const IS_WS_ONLY: u16 = 1 << 5;
+    /// Set on markup nodes bound to the HTML namespace (`http://www.w3.org/1999/xhtml`).
+    pub const IS_HTML_NS: u16 = 1 << 8;
 
     /// Saturation cap for inline direct-child counts on container nodes (bits `0..15`).
     /// Containers with at least this many direct children store their exact count out of line;
@@ -209,6 +230,91 @@ pub mod node_flags {
     pub const CONTAINER_MAX_CHILDREN: u16 = 0x7FFF;
     /// Set on containers whose children were only partially materialized.
     pub const CONTAINER_PARTIAL: u16 = 1 << 15;
+}
+
+/// Compact 8-bit namespace identifier constants packed into [`Node`] metadata.
+pub mod node_ns {
+    /// No namespace (`""`).
+    pub const NONE: u8 = 0;
+    /// Built-in HTML / XHTML namespace (`http://www.w3.org/1999/xhtml`).
+    pub const HTML: u8 = 1;
+    /// Built-in XML namespace (`http://www.w3.org/XML/1998/namespace`).
+    pub const XML: u8 = 2;
+    /// First dynamically interned namespace identifier (`3..=254`).
+    pub const FIRST_INTERNED: u8 = 3;
+    /// Overflow sentinel indicating the document exceeded 252 custom namespace URIs.
+    pub const OVERFLOW: u8 = 255;
+}
+
+/// Low-40-bit byte-offset mask for span-backed scalars (up to 1 TiB source/arena offset),
+/// leaving bits `40..48` for `ns_id` and bits `48..64` for `name_hash16`.
+pub(crate) const SPAN_OFFSET_MASK: u64 = (1u64 << 40) - 1;
+
+const ELEM_FLAG_HAS_ATTR_OR_NS: u8 = 1 << 0;
+const ELEM_FLAG_IS_HTML_NS: u8 = 1 << 1;
+
+/// Computes a fast, constant-time 16-bit screening hash for an element local name, attribute
+/// local name, or object key. Always returns `1..=65535` so `0` unambiguously means unhashed.
+#[inline(always)]
+#[must_use]
+pub const fn hash_name16(name: &[u8]) -> u16 {
+    let len = name.len();
+    let h: u32 = if len == 0 {
+        0x9E37_79B1
+    } else if len >= 4 {
+        let a = u32::from_le_bytes([name[0], name[1], name[2], name[3]]);
+        let b = u32::from_le_bytes([name[len - 4], name[len - 3], name[len - 2], name[len - 1]]);
+        let mid = name[len >> 1] as u32;
+        (a ^ b.rotate_left(11) ^ (mid << 19) ^ (len as u32)).wrapping_mul(0x9E37_79B1)
+    } else {
+        let x = (name[0] as u32)
+            | ((name[len >> 1] as u32) << 8)
+            | ((name[len - 1] as u32) << 16)
+            | ((len as u32) << 24);
+        x.wrapping_mul(0x9E37_79B1)
+    };
+    let folded = ((h >> 16) ^ (h & 0xFFFF)) as u16;
+    if folded == 0 { 1 } else { folded }
+}
+
+/// Packs `(offset, ns_id, name_hash16)` into the 64-bit `lo` word of a span-backed node when
+/// `offset` fits in 40 bits.
+#[cfg_attr(
+    not(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml")),
+    allow(dead_code)
+)]
+#[inline(always)]
+pub(crate) const fn pack_span_meta(offset: u64, ns_id: u8, name_hash16: u16) -> u64 {
+    if offset <= SPAN_OFFSET_MASK {
+        offset | ((ns_id as u64) << 40) | ((name_hash16 as u64) << 48)
+    } else {
+        offset
+    }
+}
+
+/// Packs `(attr_count, ns_decl_count, ns_id, name_hash16)` into the 64-bit `lo` word of a
+/// [`NodeKind::Element`] node (`w0 = attr_count | (ns_decl_count << 16)`,
+/// `w1 = elem_flags | (ns_id << 8) | (name_hash16 << 16)`).
+#[cfg(feature = "fmt-xml")]
+#[inline(always)]
+pub(crate) const fn pack_element_lo(
+    attr_count: u16,
+    ns_decl_count: u16,
+    ns_id: u8,
+    name_hash16: u16,
+) -> u64 {
+    let mut elem_flags = 0u8;
+    if attr_count > 0 || ns_decl_count > 0 {
+        elem_flags |= ELEM_FLAG_HAS_ATTR_OR_NS;
+    }
+    if ns_id == node_ns::HTML {
+        elem_flags |= ELEM_FLAG_IS_HTML_NS;
+    }
+    (attr_count as u64)
+        | ((ns_decl_count as u64) << 16)
+        | ((elem_flags as u64) << 32)
+        | ((ns_id as u64) << 40)
+        | ((name_hash16 as u64) << 48)
 }
 
 /// Overflow direct-child count for containers whose inline 15-bit count saturated.
@@ -318,6 +424,8 @@ impl Node {
             16 => Some(NodeKind::Text),
             17 => Some(NodeKind::Comment),
             18 => Some(NodeKind::Pi),
+            19 => Some(NodeKind::Document),
+            20 => Some(NodeKind::Doctype),
             _ => None,
         }
     }
@@ -334,11 +442,89 @@ impl Node {
     }
 
     /// Returns `true` if this node is an [`Array`](NodeKind::Array), [`Object`](NodeKind::Object),
-    /// or [`Element`](NodeKind::Element).
+    /// [`Element`](NodeKind::Element), or [`Document`](NodeKind::Document).
     #[inline]
     #[must_use]
     pub const fn is_container(self) -> bool {
         matches!(self.kind(), Some(k) if k.is_container())
+    }
+
+    /// Returns the packed 16-bit screening name hash (`Element`/`Attr`/`String(Key)`), or `0`.
+    #[inline]
+    #[must_use]
+    pub const fn name_hash16(self) -> u16 {
+        if self.has_name_meta() {
+            (self.lo >> 48) as u16
+        } else {
+            0
+        }
+    }
+
+    /// Returns the packed 8-bit namespace ID (see [`node_ns`]) for markup/key nodes, or `0`.
+    #[inline]
+    #[must_use]
+    pub const fn ns_id(self) -> u8 {
+        if self.has_name_meta() {
+            ((self.lo >> 40) & 0xFF) as u8
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    const fn has_name_meta(self) -> bool {
+        self.kind == NodeKind::Element as u8
+            || self.kind == NodeKind::Attr as u8
+            || (self.kind == NodeKind::String as u8 && self.role == NodeRole::Key as u8)
+    }
+
+    /// Returns the packed attribute count for [`NodeKind::Element`] (saturating at `u16::MAX`).
+    #[inline]
+    #[must_use]
+    pub const fn attr_count(self) -> u16 {
+        if self.kind == NodeKind::Element as u8 {
+            (self.lo & 0xFFFF) as u16
+        } else {
+            0
+        }
+    }
+
+    /// Returns the packed namespace declaration count for [`NodeKind::Element`].
+    #[inline]
+    #[must_use]
+    pub const fn ns_decl_count(self) -> u16 {
+        if self.kind == NodeKind::Element as u8 {
+            ((self.lo >> 16) & 0xFFFF) as u16
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when this [`NodeKind::Element`] carries attributes or namespace declarations.
+    #[inline]
+    #[must_use]
+    pub const fn has_attr_or_ns(self) -> bool {
+        self.kind == NodeKind::Element as u8
+            && (((self.lo >> 32) as u8) & ELEM_FLAG_HAS_ATTR_OR_NS) != 0
+    }
+
+    /// Returns `true` when this markup node belongs to the HTML namespace.
+    #[inline]
+    #[must_use]
+    pub const fn is_html_ns(self) -> bool {
+        self.ns_id() == node_ns::HTML
+            || if self.kind == NodeKind::Element as u8 {
+                (((self.lo >> 32) as u8) & ELEM_FLAG_IS_HTML_NS) != 0
+            } else {
+                (self.flags & node_flags::IS_HTML_NS) != 0
+            }
+    }
+
+    /// Returns `true` when this is a whitespace-only [`NodeKind::Text`] node.
+    #[inline]
+    #[must_use]
+    pub const fn is_ws_only(self) -> bool {
+        self.kind == NodeKind::Text as u8 && (self.flags & node_flags::IS_WS_ONLY) != 0
     }
 }
 
@@ -354,6 +540,8 @@ pub struct TreeTape<'src> {
     pub(super) arena: Vec<u8>,
     // Sorted by `ChildCount::node`; populated only when a container reaches `CONTAINER_MAX_CHILDREN`.
     pub(super) counts: Vec<ChildCount>,
+    // Sparse read-only XML namespace scope table; `None` (zero heap allocation) when unused.
+    pub(super) ns_scopes: Option<Arc<facts::NsScopeTable>>,
     pub(super) root_close: u64,
 }
 
@@ -366,6 +554,7 @@ impl<'src> TreeTape<'src> {
             nodes: Vec::new(),
             arena: Vec::new(),
             counts: Vec::new(),
+            ns_scopes: None,
             root_close: 0,
         }
     }
@@ -386,6 +575,7 @@ impl<'src> TreeTape<'src> {
             nodes,
             arena,
             counts,
+            ns_scopes: None,
             root_close,
         }
     }
@@ -418,6 +608,13 @@ impl<'src> TreeTape<'src> {
         self.root_close
     }
 
+    /// Returns the sparse read-only XML namespace scope table attached to this tape, if any.
+    #[inline]
+    #[must_use]
+    pub fn ns_scopes(&self) -> Option<&facts::NsScopeTable> {
+        self.ns_scopes.as_deref()
+    }
+
     /// Returns the direct child count of a container node (element count for arrays, member count
     /// for objects), or `None` if `idx` is out of bounds or not a container.
     #[inline]
@@ -437,6 +634,81 @@ impl<'src> TreeTape<'src> {
             .map(|pos| self.counts[pos].count)
     }
 
+    /// Returns the tape index of the first content child (after the tag QName and all attribute
+    /// pairs) of [`NodeKind::Element`] at `elem_idx`, or the element's exclusive end index when
+    /// it has no content children.
+    ///
+    /// Runs in O(1) (`elem_idx + 2 + 2 * attr_count`) whenever `attr_count < u16::MAX`, falling
+    /// back to a linear attribute scan only if saturated or unpopulated.
+    #[inline]
+    #[must_use]
+    pub fn first_content(&self, elem_idx: NodeIdx) -> usize {
+        let i = elem_idx as usize;
+        let Some(&elem) = self.nodes.get(i) else {
+            return self.nodes.len();
+        };
+        if elem.kind() != Some(NodeKind::Element) {
+            return (i + 1).min(self.nodes.len());
+        }
+        let end = i.saturating_add(elem.n() as usize).min(self.nodes.len());
+        let attr_count = elem.attr_count();
+        let mut cur = i
+            .saturating_add(2)
+            .saturating_add(2 * usize::from(attr_count))
+            .min(end);
+        while cur + 1 < end
+            && self.nodes[cur].role() == Some(NodeRole::Key)
+            && self.nodes[cur + 1].kind() == Some(NodeKind::Attr)
+        {
+            cur += 2;
+        }
+        cur
+    }
+
+    /// Returns `true` when `arr_idx` is a [`NodeKind::Array`] whose direct children each occupy
+    /// exactly one tape slot (`node.n() - 1 == len`, satisfied by scalars as well as empty nested
+    /// containers such as `[]` or `{}`), enabling O(1) random element indexing `arr_idx + 1 + k`.
+    #[inline]
+    #[must_use]
+    pub fn is_all_scalar_array(&self, arr_idx: NodeIdx) -> bool {
+        let Some(&node) = self.nodes.get(arr_idx as usize) else {
+            return false;
+        };
+        if node.kind() != Some(NodeKind::Array) {
+            return false;
+        }
+        self.container_len(arr_idx)
+            .is_some_and(|len| node.n().saturating_sub(1) == len)
+    }
+
+    /// Lazily populates [`Node::name_hash16`] on unhashed [`NodeRole::Key`] string nodes whose
+    /// bytes do not require escape decoding, enabling SIMD header screening without adding
+    /// per-key hashing cost to raw JSON tape builds.
+    pub fn ensure_key_hashes(&mut self) {
+        let src = self.src;
+        let arena = self.arena.as_slice();
+        for node in &mut self.nodes {
+            if node.role != NodeRole::Key as u8
+                || node.kind != NodeKind::String as u8
+                || (node.flags & node_flags::NEEDS_DECODE) != 0
+                || node.name_hash16() != 0
+            {
+                continue;
+            }
+            let off = node.lo & SPAN_OFFSET_MASK;
+            let start = off as usize;
+            let end = start.saturating_add(node.n as usize);
+            let buf = if (node.flags & node_flags::IN_ARENA) != 0 {
+                arena
+            } else {
+                src
+            };
+            if let Some(raw) = buf.get(start..end) {
+                node.lo = pack_span_meta(off, node.ns_id(), hash_name16(raw));
+            }
+        }
+    }
+
     #[inline(always)]
     fn span_range(&self, node: Node, allow_arena: bool) -> Option<(bool, usize, usize)> {
         let in_arena = (node.flags & node_flags::IN_ARENA) != 0;
@@ -447,7 +719,7 @@ impl<'src> TreeTape<'src> {
         if kind.is_container() || kind.is_inline_typed() {
             return None;
         }
-        let start = usize::try_from(node.lo).ok()?;
+        let start = usize::try_from(node.lo & SPAN_OFFSET_MASK).ok()?;
         let len = usize::try_from(node.n).ok()?;
         let end = start.checked_add(len)?;
         Some((in_arena, start, end))

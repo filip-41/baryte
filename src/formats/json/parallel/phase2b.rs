@@ -33,7 +33,6 @@ const fn err_kind_for_state(state: PdaState) -> ParseErrorKind {
     }
 }
 
-/// Steps `gn` through `bytes` starting at `base_off`, reporting exact follow/number errors.
 fn step_giant_num_slice(
     gn: &mut GiantNum,
     bytes: &[u8],
@@ -43,7 +42,6 @@ fn step_giant_num_slice(
     let (ns, prev_st, err_rel, fe) = num_dfa_run_slice(bytes, gn.dfa_state);
     gn.has_fe |= fe;
     if ns == NumDfaState::Err {
-        let err_pos = base_off + err_rel;
         let kind = if prev_st.is_follow_err(bytes[err_rel]) {
             if state == PdaState::RootStart {
                 ParseErrorKind::TrailingBytes
@@ -53,7 +51,7 @@ fn step_giant_num_slice(
         } else {
             ParseErrorKind::InvalidNumber
         };
-        return Err(ParseError::new(err_pos, kind));
+        return Err(ParseError::new(base_off + err_rel, kind));
     }
     gn.dfa_state = ns;
     Ok(())
@@ -72,9 +70,9 @@ pub(super) struct Phase2bState {
 impl Phase2bState {
     pub(super) fn new() -> Result<Self, ParseError> {
         let mut gstack = Vec::new();
-        if gstack.try_reserve(64).is_err() {
-            return Err(ParseError::new(0, ParseErrorKind::OutOfMemory));
-        }
+        gstack
+            .try_reserve(64)
+            .map_err(|_| ParseError::new(0, ParseErrorKind::OutOfMemory))?;
         Ok(Self {
             state: PdaState::RootStart,
             gstack,
@@ -90,7 +88,15 @@ impl Phase2bState {
         self.giant_num.is_some()
     }
 
-    /// Commits one completed value (scalar or balanced container) into PDA `state`.
+    #[inline(always)]
+    fn parent_after_val_state(&self) -> PdaState {
+        if self.gstack.last().unwrap().kind == NodeKind::Object {
+            PdaState::ObjAfterVal
+        } else {
+            PdaState::ArrAfterVal
+        }
+    }
+
     #[inline(always)]
     fn commit_value(&mut self, end_pos: usize) -> Result<(), ParseErrorKind> {
         match self.state {
@@ -111,7 +117,6 @@ impl Phase2bState {
         Ok(())
     }
 
-    /// Commits a string token as either an object key or a value.
     #[inline(always)]
     fn commit_string<const BUILD: bool>(
         &mut self,
@@ -133,7 +138,6 @@ impl Phase2bState {
         }
     }
 
-    /// Validates and counts a container open starting at `local_depth == 0`.
     #[inline(always)]
     fn enter_open_from_depth_zero(&mut self) -> Result<(), ParseErrorKind> {
         if !self.state.can_start_value() {
@@ -145,7 +149,27 @@ impl Phase2bState {
         Ok(())
     }
 
-    /// Closes one global container frame and updates PDA state / `root_close`.
+    #[inline(always)]
+    fn patch_frame<const BUILD: bool>(
+        frame: GlobalContainerFrame,
+        cur_node_idx: u32,
+        tape: &mut [MaybeUninit<Node>],
+        counts: &mut Vec<ChildCount>,
+    ) -> bool {
+        if !BUILD {
+            return true;
+        }
+        // SAFETY: `frame.open_node_idx` was written by its opening chunk in Phase 2A.
+        let node = unsafe { tape[frame.open_node_idx as usize].assume_init_mut() };
+        patch_container_node(
+            node,
+            frame.open_node_idx,
+            cur_node_idx,
+            frame.children,
+            counts,
+        )
+    }
+
     #[inline(always)]
     fn close_global_frame<const BUILD: bool>(
         &mut self,
@@ -159,31 +183,18 @@ impl Phase2bState {
             return Err(err_kind_for_state(self.state));
         }
         let frame = self.gstack.pop().unwrap();
-        if BUILD {
-            // SAFETY: `frame.open_node_idx` was written by its opening chunk in Phase 2A.
-            let node = unsafe { tape[frame.open_node_idx as usize].assume_init_mut() };
-            if !patch_container_node(
-                node,
-                frame.open_node_idx,
-                cur_node_idx,
-                frame.children,
-                counts,
-            ) {
-                return Err(ParseErrorKind::OutOfMemory);
-            }
+        if !Self::patch_frame::<BUILD>(frame, cur_node_idx, tape, counts) {
+            return Err(ParseErrorKind::OutOfMemory);
         }
         if self.gstack.is_empty() {
             self.state = PdaState::RootAfterVal;
             self.root_close = (pos + 1) as u64;
-        } else if self.gstack.last().unwrap().kind == NodeKind::Object {
-            self.state = PdaState::ObjAfterVal;
         } else {
-            self.state = PdaState::ArrAfterVal;
+            self.state = self.parent_after_val_state();
         }
         Ok(())
     }
 
-    /// Finalizes a completed giant number ending at `end_pos` (matching `build` flags bit-for-bit).
     fn finish_giant_num<const BUILD: bool>(
         &mut self,
         src: &[u8],
@@ -192,10 +203,12 @@ impl Phase2bState {
         tape: &mut [MaybeUninit<Node>],
     ) -> Result<(), ParseError> {
         if !gn.dfa_state.is_accepting() {
-            if end_pos == src.len() {
-                return Err(ParseError::new(src.len(), ParseErrorKind::UnexpectedEof));
-            }
-            return Err(ParseError::new(end_pos, ParseErrorKind::InvalidNumber));
+            let kind = if end_pos == src.len() {
+                ParseErrorKind::UnexpectedEof
+            } else {
+                ParseErrorKind::InvalidNumber
+            };
+            return Err(ParseError::new(end_pos, kind));
         }
         let tlen = end_pos - gn.start_pos;
         if tlen > MAX_SCALAR_LEN {
@@ -221,8 +234,6 @@ impl Phase2bState {
             .map_err(|k| ParseError::new(gn.start_pos, k))
     }
 
-    /// Advances an active giant multi-chunk number through chunk `plan`.
-    /// Returns `Ok(Some(gn))` if the number continues into the next chunk, or `Ok(None)` if closed.
     fn step_giant_num_chunk<const BUILD: bool>(
         &mut self,
         src: &[u8],
@@ -233,21 +244,16 @@ impl Phase2bState {
         if plan.all_scalar {
             if plan.all_digits {
                 gn.dfa_state = match gn.dfa_state {
-                    NumDfaState::AfterMinus => {
-                        let len = plan.end - plan.start;
-                        if len > 0 && src[plan.start] == b'0' {
-                            if len > 1 {
-                                return Err(ParseError::new(
-                                    plan.start + 1,
-                                    ParseErrorKind::InvalidNumber,
-                                ));
-                            }
-                            NumDfaState::AfterZero
-                        } else {
-                            NumDfaState::IntDigits
+                    NumDfaState::AfterMinus if plan.end > plan.start && src[plan.start] == b'0' => {
+                        if plan.end - plan.start > 1 {
+                            return Err(ParseError::new(
+                                plan.start + 1,
+                                ParseErrorKind::InvalidNumber,
+                            ));
                         }
+                        NumDfaState::AfterZero
                     }
-                    NumDfaState::IntDigits => NumDfaState::IntDigits,
+                    NumDfaState::AfterMinus | NumDfaState::IntDigits => NumDfaState::IntDigits,
                     NumDfaState::AfterDot | NumDfaState::FracDigits => NumDfaState::FracDigits,
                     NumDfaState::AfterExp | NumDfaState::AfterExpSign | NumDfaState::ExpDigits => {
                         NumDfaState::ExpDigits
@@ -261,7 +267,6 @@ impl Phase2bState {
             }
             return Ok(Some(gn));
         }
-
         let mut end_pos = plan.start;
         while end_pos < plan.end && is_scalar_byte_outside(src[end_pos]) {
             end_pos += 1;
@@ -292,8 +297,6 @@ impl Phase2bState {
             if res.oom {
                 return Err(ParseError::new(plan.start, ParseErrorKind::OutOfMemory));
             }
-
-            // 1. Continue an active giant multi-chunk number.
             if let Some(gn) = self.giant_num.take() {
                 self.giant_num = self.step_giant_num_chunk::<BUILD>(src, gn, plan, tape)?;
                 if self.giant_num.is_some() {
@@ -301,7 +304,6 @@ impl Phase2bState {
                 }
             }
 
-            // 2. Straddling string interior error, wave-straddling close, and flag accumulation.
             if plan.str_in {
                 if let Some(err) = res.head_str_err {
                     return Err(err);
@@ -318,8 +320,7 @@ impl Phase2bState {
                     && res.head_str_close_pos != usize::MAX
                     && let Some(open_pos) = self.pending_wave_str.take()
                 {
-                    let slen = res.head_str_close_pos - (open_pos + 1);
-                    if slen > MAX_SCALAR_LEN {
+                    if res.head_str_close_pos - (open_pos + 1) > MAX_SCALAR_LEN {
                         return Err(ParseError::new(
                             open_pos + 1,
                             ParseErrorKind::NodeLimitExceeded,
@@ -333,43 +334,33 @@ impl Phase2bState {
             let base_depth = self.gstack.len();
             let peaks = res.depth_peaks.as_slice();
             let fail_at = |pos: usize, kind: ParseErrorKind| -> ParseError {
-                if let Err(depth_err) = check_depth_peaks_before(peaks, base_depth, max_depth, pos)
-                {
-                    return depth_err;
-                }
-                ParseError::new(pos, kind)
+                check_depth_peaks_before(peaks, base_depth, max_depth, pos)
+                    .err()
+                    .unwrap_or_else(|| ParseError::new(pos, kind))
             };
 
-            // 3. Replay chunk `c`'s compact skeleton through the 10-state RFC 8259 PDA.
             for &ev in res.skeleton.as_slice() {
                 match ev {
                     SkelEvent::Val { pos, end } => {
-                        if let Err(k) = self.commit_value(end) {
-                            return Err(fail_at(pos, k));
-                        }
+                        self.commit_value(end).map_err(|k| fail_at(pos, k))?;
                     }
-
                     SkelEvent::Str {
                         open_pos,
                         end,
                         node_idx,
                     } => {
-                        if let Err(k) = self.commit_string::<BUILD>(end, Some(node_idx), tape) {
-                            return Err(fail_at(open_pos, k));
-                        }
+                        self.commit_string::<BUILD>(end, Some(node_idx), tape)
+                            .map_err(|k| fail_at(open_pos, k))?;
                     }
-
                     SkelEvent::Colon { pos } => match self.state {
                         PdaState::ObjAfterKey => self.state = PdaState::ObjAfterColon,
                         _ => return Err(fail_at(pos, err_kind_for_state(self.state))),
                     },
-
                     SkelEvent::Comma { pos } => match self.state {
                         PdaState::ObjAfterVal => self.state = PdaState::ObjAfterComma,
                         PdaState::ArrAfterVal => self.state = PdaState::ArrAfterComma,
                         _ => return Err(fail_at(pos, err_kind_for_state(self.state))),
                     },
-
                     SkelEvent::FoldedRun {
                         add_children,
                         end_state,
@@ -379,7 +370,6 @@ impl Phase2bState {
                         }
                         self.state = end_state;
                     }
-
                     SkelEvent::UnmatchedCloseRun {
                         pos,
                         count,
@@ -392,8 +382,6 @@ impl Phase2bState {
                             NodeKind::Array
                         };
                         let cnt = count as usize;
-                        // Fast batched close when every popped frame matches `want_kind` and stays
-                        // inside an outer container (zero per-frame branching on deeply nested trees).
                         if cnt >= 2
                             && self.state.can_close(is_obj)
                             && self.gstack.len() > cnt
@@ -402,48 +390,27 @@ impl Phase2bState {
                                 .all(|f| f.kind == want_kind)
                         {
                             let keep = self.gstack.len() - cnt;
-                            if BUILD {
-                                for frame in self.gstack[keep..].iter().rev() {
-                                    // SAFETY: `frame.open_node_idx` was written by its opening chunk.
-                                    let node = unsafe {
-                                        tape[frame.open_node_idx as usize].assume_init_mut()
-                                    };
-                                    if !patch_container_node(
-                                        node,
-                                        frame.open_node_idx,
-                                        cur_node_idx,
-                                        frame.children,
-                                        counts,
-                                    ) {
-                                        return Err(ParseError::new(
-                                            pos,
-                                            ParseErrorKind::OutOfMemory,
-                                        ));
-                                    }
+                            for &frame in self.gstack[keep..].iter().rev() {
+                                if !Self::patch_frame::<BUILD>(frame, cur_node_idx, tape, counts) {
+                                    return Err(ParseError::new(pos, ParseErrorKind::OutOfMemory));
                                 }
                             }
                             self.gstack.truncate(keep);
-                            self.state = if self.gstack.last().unwrap().kind == NodeKind::Object {
-                                PdaState::ObjAfterVal
-                            } else {
-                                PdaState::ArrAfterVal
-                            };
+                            self.state = self.parent_after_val_state();
                         } else {
                             for i in 0..cnt {
                                 let p = pos + i;
-                                if let Err(k) = self.close_global_frame::<BUILD>(
+                                self.close_global_frame::<BUILD>(
                                     p,
                                     is_obj,
                                     cur_node_idx,
                                     tape,
                                     counts,
-                                ) {
-                                    return Err(fail_at(p, k));
-                                }
+                                )
+                                .map_err(|k| fail_at(p, k))?;
                             }
                         }
                     }
-
                     SkelEvent::UnmatchedOpen {
                         pos,
                         is_obj,
@@ -451,15 +418,16 @@ impl Phase2bState {
                         local_children,
                         from_depth_zero,
                     } => {
-                        if from_depth_zero && let Err(k) = self.enter_open_from_depth_zero() {
-                            return Err(fail_at(pos, k));
+                        if from_depth_zero {
+                            self.enter_open_from_depth_zero()
+                                .map_err(|k| fail_at(pos, k))?;
                         }
                         if self.gstack.len() >= max_depth {
                             return Err(fail_at(pos, ParseErrorKind::DepthExceeded));
                         }
-                        if self.gstack.try_reserve(1).is_err() {
-                            return Err(ParseError::new(pos, ParseErrorKind::OutOfMemory));
-                        }
+                        self.gstack
+                            .try_reserve(1)
+                            .map_err(|_| ParseError::new(pos, ParseErrorKind::OutOfMemory))?;
                         self.gstack.push(GlobalContainerFrame {
                             kind: if is_obj {
                                 NodeKind::Object
@@ -475,7 +443,6 @@ impl Phase2bState {
                             PdaState::ArrStart
                         };
                     }
-
                     SkelEvent::UnmatchedOpenRun {
                         pos,
                         count,
@@ -484,56 +451,49 @@ impl Phase2bState {
                         from_depth_zero,
                     } => {
                         let cnt = count as usize;
-                        if from_depth_zero && let Err(k) = self.enter_open_from_depth_zero() {
-                            return Err(fail_at(pos, k));
+                        if from_depth_zero {
+                            self.enter_open_from_depth_zero()
+                                .map_err(|k| fail_at(pos, k))?;
                         }
                         if self.gstack.len() + cnt > max_depth {
                             let ok = max_depth.saturating_sub(self.gstack.len());
                             return Err(fail_at(pos + ok, ParseErrorKind::DepthExceeded));
                         }
-                        if self.gstack.try_reserve(cnt).is_err() {
-                            return Err(ParseError::new(pos, ParseErrorKind::OutOfMemory));
-                        }
-                        let last = cnt - 1;
-                        for i in 0..last {
+                        self.gstack
+                            .try_reserve(cnt)
+                            .map_err(|_| ParseError::new(pos, ParseErrorKind::OutOfMemory))?;
+                        for i in 0..cnt {
                             self.gstack.push(GlobalContainerFrame {
                                 kind: NodeKind::Array,
                                 open_node_idx: node_idx + i as u32,
-                                children: 1,
+                                children: if i + 1 == cnt { tail_children } else { 1 },
                             });
                         }
-                        self.gstack.push(GlobalContainerFrame {
-                            kind: NodeKind::Array,
-                            open_node_idx: node_idx + last as u32,
-                            children: tail_children,
-                        });
                         self.state = PdaState::ArrStart;
                     }
-
                     SkelEvent::SetState { state: s } => self.state = s,
-
                     SkelEvent::StrErr {
                         open_pos,
                         err_pos,
                         kind,
                     } => {
-                        if !self.state.can_start_str() {
-                            return Err(fail_at(open_pos, err_kind_for_state(self.state)));
-                        }
-                        return Err(fail_at(err_pos, kind));
+                        return Err(if !self.state.can_start_str() {
+                            fail_at(open_pos, err_kind_for_state(self.state))
+                        } else {
+                            fail_at(err_pos, kind)
+                        });
                     }
-
                     SkelEvent::ScalarErr {
                         start_pos,
                         err_pos,
                         kind,
                     } => {
-                        if !self.state.can_start_value() {
-                            return Err(fail_at(start_pos, err_kind_for_state(self.state)));
-                        }
-                        return Err(fail_at(err_pos, kind));
+                        return Err(if !self.state.can_start_value() {
+                            fail_at(start_pos, err_kind_for_state(self.state))
+                        } else {
+                            fail_at(err_pos, kind)
+                        });
                     }
-
                     SkelEvent::StrUnclosed {
                         open_pos,
                         is_locked,
@@ -544,23 +504,20 @@ impl Phase2bState {
                         self.pending_wave_str = Some(open_pos);
                         break;
                     }
-
                     SkelEvent::OpenContainerErr {
                         open_pos,
                         err_pos,
                         kind,
                     } => {
-                        if !self.state.can_start_value() {
-                            return Err(fail_at(open_pos, err_kind_for_state(self.state)));
-                        }
-                        if self.gstack.len() >= max_depth {
-                            return Err(fail_at(open_pos, ParseErrorKind::DepthExceeded));
-                        }
-                        return Err(fail_at(err_pos, kind));
+                        return Err(if !self.state.can_start_value() {
+                            fail_at(open_pos, err_kind_for_state(self.state))
+                        } else if self.gstack.len() >= max_depth {
+                            fail_at(open_pos, ParseErrorKind::DepthExceeded)
+                        } else {
+                            fail_at(err_pos, kind)
+                        });
                     }
-
                     SkelEvent::LocalErr { err_pos, kind } => return Err(fail_at(err_pos, kind)),
-
                     SkelEvent::GiantNumStart {
                         start_pos,
                         node_idx,
@@ -582,12 +539,11 @@ impl Phase2bState {
             }
 
             check_depth_peaks_before(peaks, base_depth, max_depth, usize::MAX)?;
-
             if BUILD {
                 if !res.local_counts.is_empty() {
-                    if counts.try_reserve(res.local_counts.len()).is_err() {
-                        return Err(ParseError::new(plan.start, ParseErrorKind::OutOfMemory));
-                    }
+                    counts
+                        .try_reserve(res.local_counts.len())
+                        .map_err(|_| ParseError::new(plan.start, ParseErrorKind::OutOfMemory))?;
                     counts.extend_from_slice(&res.local_counts);
                 }
                 if plan.str_out
@@ -597,7 +553,6 @@ impl Phase2bState {
                 }
             }
         }
-
         Ok(())
     }
 
@@ -613,7 +568,6 @@ impl Phase2bState {
         if let Some(gn) = self.giant_num.take() {
             self.finish_giant_num::<BUILD>(src, gn, src.len(), tape)?;
         }
-
         if self.state == PdaState::RootStart {
             return Err(ParseError::new(src.len(), ParseErrorKind::Empty));
         }

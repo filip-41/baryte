@@ -13,14 +13,10 @@ use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::trivia::CommentPolicy;
 use crate::model::facts::TreeFacts;
 
-/// Single navigation step inside an edit path.
-///
-/// For objects/mappings containing duplicate keys, [`EditStep::Key`] always resolves to the
-/// **first** matching member in document order regardless of spelling (escaped, single-quoted,
-/// or unquoted).
+/// Single navigation step inside an edit path (duplicate keys resolve to first match in document order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EditStep<'a> {
-    /// Object or mapping member lookup by decoded UTF-8 key name (first match in document order).
+    /// Object or mapping member lookup by decoded UTF-8 key name.
     Key(&'a str),
     /// Ordered array or sequence element lookup by zero-based index.
     Index(usize),
@@ -112,11 +108,11 @@ pub enum FactSelector {
     YamlTag,
     /// YAML anchor attached to a node (`&name`).
     YamlAnchor,
-    /// XML attribute on an element identified by qualified name (e.g. `"id"`, `"xml:lang"`).
+    /// XML attribute on an element identified by qualified name.
     XmlAttr(String),
-    /// XML namespace declaration identified by prefix (`""` for default `xmlns`, `"ns"` for `xmlns:ns`).
+    /// XML namespace declaration identified by prefix (`""` for default `xmlns`).
     XmlNs(String),
-    /// XML processing instruction identified by target name (e.g. `"xml-stylesheet"`).
+    /// XML processing instruction identified by target name.
     XmlPi(String),
 }
 
@@ -165,65 +161,38 @@ pub struct UnshareEvent {
     pub reason: &'static str,
 }
 
-/// Category of CST mutation passed to [`CstEditDriver::prepare_mutation`] for alias/anchor
-/// unsharing checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MutationKind {
-    /// Replaces a value node (`set`, `replace_raw`).
     ValueReplace,
-    /// Mutates a container's children (`insert`, `reorder`).
     ContainerMutate,
-    /// Removes or relocates an entry (`delete`, `move_node`).
     DeleteEntry,
-    /// Renames a mapping/object key (`rename`).
     RenameKey,
-    /// Sets or deletes a fact on a node (`set_fact`, `delete_fact`).
-    FactMutate {
-        /// `true` when targeting a YAML anchor fact (`FactSelector::YamlAnchor`).
-        is_yaml_anchor: bool,
-    },
-    /// Converts container layout (`flow_to_block`, `block_to_flow`).
+    FactMutate { is_yaml_anchor: bool },
     LayoutConvert,
 }
 
-/// Exact detached comment trivia hoisted onto an anchor token during deletion or move.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HoistedComment {
-    /// Owning branch node of [`Self::token`].
     pub owner: NodeId,
-    /// Anchor token whose leading trivia received [`Self::pieces`].
     pub token: TokenId,
-    /// Exact hoisted [`TriviaPiece`] sequence.
     pub pieces: Vec<TriviaPiece>,
 }
 
-/// Details reported by a driver's delete or move operation for session-level policy tracking.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DeleteOutcome {
-    /// First token of the removed entry (for invalidating/transferring earlier hoisted records).
     pub deleted_first_token: Option<TokenId>,
-    /// Detached comment pieces hoisted onto the next live token when `PreserveDetached` was used.
     pub hoisted: Option<HoistedComment>,
 }
 
 /// Format-specific CST editing backend consumed by `ops::edit::EditSession`.
 pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
-    /// Parses `src` into a lossless [`CstTree`].
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError>;
-
-    /// Runs any additional format-level strict byte validation (e.g. RFC 8259 JSON).
     fn validate_bytes(&self, bytes: &[u8]) -> Result<(), EditError>;
-
-    /// Projects a [`TreeTape`], optional [`TreeFacts`], and [`TapeProvenance`] map from `tree`.
     fn project_tape<'t>(
         &self,
         tree: &'t CstTree,
     ) -> Result<(TreeTape<'t>, Option<TreeFacts>, Vec<TapeProvenance>), EditError>;
-
-    /// Returns the document's root value [`NodeId`].
     fn root_value_node(&self, tree: &CstTree) -> Option<NodeId>;
-
-    /// Advances path resolution by one [`EditStep`] from `cur`.
     fn resolve_step(
         &self,
         tree: &mut CstTree,
@@ -231,8 +200,6 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         step: EditStep<'_>,
     ) -> Result<NodeId, EditError>;
 
-    /// Advances path resolution by one [`EditStep`] during a mutating operation, allowing formats
-    /// with aliases (such as YAML) to refuse or unshare intermediate alias nodes.
     fn resolve_step_mut(
         &self,
         tree: &mut CstTree,
@@ -244,8 +211,6 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         self.resolve_step(tree, cur, step)
     }
 
-    /// Resolves a projected [`TapeProvenance`] handle for a mutating operation, refusing or
-    /// unsharing virtual/alias/inherited targets as appropriate.
     fn resolve_provenance_mut(
         &self,
         tree: &mut CstTree,
@@ -254,18 +219,14 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         _unshared: &mut Vec<UnshareEvent>,
     ) -> Result<ChildId, EditError> {
         match prov {
-            TapeProvenance::Direct(cid) => {
-                if !tree.is_child_reachable_from_root(cid) {
-                    return Err(EditError::NotFound);
-                }
-                Ok(cid)
-            }
+            TapeProvenance::Direct(cid) => tree
+                .is_child_reachable_from_root(cid)
+                .then_some(cid)
+                .ok_or(EditError::NotFound),
             _ => Err(EditError::InvalidTarget),
         }
     }
 
-    /// Checks and, when `allow_unshare` is enabled, unshares any live alias/anchor references
-    /// affected by mutating `target`, returning the live target [`ChildId`] to mutate.
     fn prepare_mutation(
         &self,
         _tree: &mut CstTree,
@@ -277,13 +238,8 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         Ok(target)
     }
 
-    /// Replaces the value at `target` with `value`.
     fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError>;
-
-    /// Replaces the value at `target` with a validated raw syntax fragment.
     fn replace_raw(&self, tree: &mut CstTree, target: ChildId, raw: &str) -> Result<(), EditError>;
-
-    /// Inserts a new member or item into `container` at `pos`, returning the new entry [`NodeId`].
     fn insert(
         &self,
         tree: &mut CstTree,
@@ -291,27 +247,19 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         pos: Position,
         spec: InsertSpec,
     ) -> Result<NodeId, EditError>;
-
-    /// Deletes the member or item at `target` under `policy`.
     fn delete(
         &self,
         tree: &mut CstTree,
         target: ChildId,
         policy: CommentPolicy,
     ) -> Result<DeleteOutcome, EditError>;
-
-    /// Renames an object/mapping key in place.
     fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EditError>;
-
-    /// Reorders direct children of `container` according to `new_order`.
     fn reorder(
         &self,
         tree: &mut CstTree,
         container: ChildId,
         new_order: &[usize],
     ) -> Result<(), EditError>;
-
-    /// Atomically moves an entry from `src` into `dst_container` at `pos` under `policy`.
     fn move_node(
         &self,
         tree: &mut CstTree,
@@ -320,24 +268,18 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         pos: Position,
         policy: CommentPolicy,
     ) -> Result<DeleteOutcome, EditError>;
-
-    /// Sets a comment/metadata fact on `target`.
     fn set_fact(
         &self,
         tree: &mut CstTree,
         target: ChildId,
         fact: FactEdit,
     ) -> Result<(), EditError>;
-
-    /// Deletes comments from the selected fact zone on `target`.
     fn delete_fact(
         &self,
         tree: &mut CstTree,
         target: ChildId,
         selector: FactSelector,
     ) -> Result<(), EditError>;
-
-    /// Converts a flow container subtree into pretty-printed multiline block layout.
     fn flow_to_block(
         &self,
         tree: &mut CstTree,
@@ -345,10 +287,6 @@ pub(crate) trait CstEditDriver: core::fmt::Debug + Sync {
         indent: usize,
         tab: bool,
     ) -> Result<(), EditError>;
-
-    /// Collapses a multiline container subtree into single-line flow layout.
     fn block_to_flow(&self, tree: &mut CstTree, target: ChildId) -> Result<(), EditError>;
-
-    /// Reflows the document root with the requested indentation settings.
     fn reflow_root(&self, tree: &mut CstTree, indent: usize, tab: bool) -> Result<(), EditError>;
 }

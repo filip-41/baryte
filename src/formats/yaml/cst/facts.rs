@@ -11,15 +11,15 @@ use super::edit::ensure_node_ends_with_nl;
 use super::project::decode_scalar_token;
 use super::scalar::{YamlScalarStyle, parse_block_scalar_header, resolve_yaml_scalar};
 use super::{
-    YamlCstAdapter, detect_token_style, entry_colon_token, entry_key_node, entry_value_node,
-    is_block_container, is_compact_in_seq_item, is_delimited_flow_container, item_dash_token,
+    YamlCstAdapter, detect_token_style, entry_colon_token, entry_key_node, entry_sep_token,
+    entry_value_node, is_block_container, is_compact_in_seq_item, is_delimited_flow_container,
     node_base_indent_col, node_decorations, scalar_payload_token,
 };
 use crate::model::cst::driver::FactSelector;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    detect_newline_with_ancestors, find_next_token_in_doc, resolve_entry_in_container,
-    resolve_value_node,
+    detect_newline_with_ancestors, ensure_trailing_nl, find_next_token_in_doc, has_comment, has_nl,
+    node_parent_and_slot, pop_trailing_hws, resolve_entry_in_container, resolve_value_node,
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
 use crate::model::cst::tree::{
@@ -34,31 +34,11 @@ use crate::model::cst::{SyntaxKind, TokenKind};
 pub(super) fn next_token_needs_nl(tree: &CstTree, parent: NodeId, child_idx: usize) -> bool {
     find_next_token_in_doc(tree, parent, child_idx).is_some_and(|(_, nt)| {
         let lead = tree.leading_trivia(nt);
-        let has_content = tree
-            .token(nt)
-            .is_some_and(|t| t.token_kind() != TokenKind::EOF)
-            || !lead.is_empty();
-        has_content
+        (!tree.is_tok_kind(nt, TokenKind::EOF) || !lead.is_empty())
             && !lead
                 .first()
                 .is_some_and(|p| p.kind() == TriviaKind::Newline)
     })
-}
-
-pub(super) fn style_from_flags(flags: u8, bytes: &[u8]) -> YamlScalarStyle {
-    if (flags & token_flags::SINGLE_QUOTED) != 0 {
-        YamlScalarStyle::Single
-    } else if (flags & token_flags::DOUBLE_QUOTED) != 0 {
-        YamlScalarStyle::Double
-    } else if (flags & token_flags::BLOCK_SCALAR) != 0 {
-        if bytes.starts_with(b">") {
-            YamlScalarStyle::Folded
-        } else {
-            YamlScalarStyle::Literal
-        }
-    } else {
-        YamlScalarStyle::Plain
-    }
 }
 
 pub(super) fn check_scalar_tag_compat(
@@ -76,26 +56,24 @@ pub(super) fn check_scalar_tag_compat(
     let norm = if let Some(inner) = tag_str.strip_prefix("!<").and_then(|s| s.strip_suffix('>')) {
         inner
     } else if tag_str.starts_with("!!") {
-        // Check if the enclosing YAML_DOCUMENT redefines `%TAG !!`.
         let mut cur = target_nid;
-        while let Some(n) = tree.node(cur) {
-            if n.syntax_kind() == SyntaxKind::YAML_DOCUMENT {
+        while !cur.is_none() {
+            if tree.is_kind(cur, SyntaxKind::YAML_DOCUMENT) {
                 for &c in tree.children_of(cur) {
-                    if let Some(dn) = c.as_node()
-                        && tree
-                            .node(dn)
-                            .is_some_and(|d| d.syntax_kind() == SyntaxKind::YAML_DIRECTIVE)
+                    if let Some(dn) = c
+                        .as_node()
+                        .filter(|&n| tree.is_kind(n, SyntaxKind::YAML_DIRECTIVE))
                         && let Some(dt) = tree.first_token(dn)
-                        && let Ok(s) = core::str::from_utf8(tree.token_bytes(dt))
-                        && s.starts_with("%TAG")
-                        && s.split_ascii_whitespace().nth(1) == Some("!!")
+                        && core::str::from_utf8(tree.token_bytes(dt)).is_ok_and(|s| {
+                            s.starts_with("%TAG") && s.split_ascii_whitespace().nth(1) == Some("!!")
+                        })
                     {
                         return Ok(());
                     }
                 }
                 break;
             }
-            cur = NodeId(n.parent);
+            cur = tree.parent_of(cur);
         }
         tag_str
     } else {
@@ -106,10 +84,6 @@ pub(super) fn check_scalar_tag_compat(
     Ok(())
 }
 
-/// Reconciles trailing trivia on a preceding separator (`:`, `-`, `?`, or decoration) when
-/// attaching a non-empty token after it. When `steal_nl_or_comment` is `true` and the separator
-/// carries a newline or comment, replaces its trailing trivia with a single space and returns the
-/// stolen trivia; otherwise ensures at least one horizontal space separates the tokens.
 pub(super) fn reconcile_prev_sep_trivia(
     ed: &mut BatchEditor<'_>,
     owner: NodeId,
@@ -117,24 +91,19 @@ pub(super) fn reconcile_prev_sep_trivia(
     steal_nl_or_comment: bool,
 ) -> Result<Option<Vec<TriviaPiece>>, EditError> {
     let old_tr = ed.tree().trailing_trivia(sep).to_vec();
-    if steal_nl_or_comment
-        && old_tr
-            .iter()
-            .any(|p| p.kind() == TriviaKind::Newline || p.kind().is_comment())
-    {
-        let sp = ed.make_synth_trivia(TriviaKind::Space, b" ")?;
-        ed.replace_trivia_in(owner, sep, None, Some(vec![sp]));
+    if steal_nl_or_comment && (has_nl(&old_tr) || has_comment(&old_tr)) {
+        let sp = ed.sp()?;
+        ed.set_trail(owner, sep, vec![sp]);
         return Ok(Some(old_tr));
     }
     if !old_tr.iter().any(|p| p.kind().is_horizontal_ws()) {
         let mut ntr = old_tr;
-        ntr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-        ed.replace_trivia_in(owner, sep, None, Some(ntr));
+        ntr.push(ed.sp()?);
+        ed.set_trail(owner, sep, ntr);
     }
     Ok(None)
 }
 
-/// Ensures valid whitespace or newline separation after a `---` document start marker.
 pub(super) fn ensure_doc_marker_sep(
     ed: &mut BatchEditor<'_>,
     parent: NodeId,
@@ -142,19 +111,18 @@ pub(super) fn ensure_doc_marker_sep(
     force_nl: bool,
     nl: &[u8],
 ) -> Result<(), EditError> {
-    let dm_tr = ed.tree().trailing_trivia(dm).to_vec();
-    let has_nl = dm_tr.iter().any(|p| p.kind() == TriviaKind::Newline);
-    if force_nl || (dm_tr.iter().any(|p| p.kind().is_comment()) && !has_nl) {
-        if !has_nl {
-            let mut ntr = dm_tr;
-            ntr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-            ed.replace_trivia_in(parent, dm, None, Some(ntr));
-        }
-    } else if !has_nl && !dm_tr.iter().any(|p| p.kind().is_horizontal_ws()) {
-        let mut ntr = dm_tr;
-        ntr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-        ed.replace_trivia_in(parent, dm, None, Some(ntr));
+    let mut tr = ed.tree().trailing_trivia(dm).to_vec();
+    if has_nl(&tr) {
+        return Ok(());
     }
+    if force_nl || has_comment(&tr) {
+        tr.push(ed.nl(nl)?);
+    } else if !tr.iter().any(|p| p.kind().is_horizontal_ws()) {
+        tr.push(ed.sp()?);
+    } else {
+        return Ok(());
+    }
+    ed.set_trail(parent, dm, tr);
     Ok(())
 }
 
@@ -166,33 +134,35 @@ fn push_comment_lines(
     nl: &[u8],
     out: &mut Vec<TriviaPiece>,
 ) -> Result<(), EditError> {
-    let ind = vec![b' '; col];
-    CommentEditor::push_comment_lines(ed, CommentStyle::HASH_LINE, text, &ind, !flow, nl, out)
+    CommentEditor::push_comment_lines(
+        ed,
+        CommentStyle::HASH_LINE,
+        text,
+        &vec![b' '; col],
+        !flow,
+        nl,
+        out,
+    )
 }
 
-/// Splits `lead` of a token following a block container at `col` into `footer_end_idx` so that
-/// only footer comments belonging to the container (indented at `>= col`) are replaced/deleted
-/// while preserving the following sibling's own indentation and comments.
+fn child_slot(tree: &CstTree, parent: NodeId, nid: NodeId) -> Option<usize> {
+    tree.children_of(parent)
+        .iter()
+        .position(|&c| c == ChildId(nid.0))
+}
+
 fn block_footer_prefix_end(tree: &CstTree, anchor: TokenId, col: usize) -> usize {
     let lead = tree.leading_trivia(anchor);
-    if tree
-        .token(anchor)
-        .is_some_and(|t| t.token_kind() == TokenKind::EOF)
-    {
+    if tree.is_tok_kind(anchor, TokenKind::EOF) {
         return lead.len();
     }
-    let mut pos = 0usize;
-    let mut footer_end = 0usize;
-    while pos < lead.len() {
-        let Some(nl_rel) = lead[pos..]
-            .iter()
-            .position(|p| p.kind() == TriviaKind::Newline)
-        else {
-            break;
-        };
+    let (mut pos, mut footer_end) = (0usize, 0usize);
+    while let Some(nl_rel) = lead[pos..]
+        .iter()
+        .position(|p| p.kind() == TriviaKind::Newline)
+    {
         let seg = &lead[pos..pos + nl_rel];
-        let mut ws_cols = 0usize;
-        let mut first_non_ws = None;
+        let (mut ws_cols, mut first_non_ws) = (0usize, None);
         for (i, &p) in seg.iter().enumerate() {
             if p.kind().is_horizontal_ws() {
                 ws_cols += tree.trivia_bytes(p).len();
@@ -204,20 +174,12 @@ fn block_footer_prefix_end(tree: &CstTree, anchor: TokenId, col: usize) -> usize
         let next_pos = pos + nl_rel + 1;
         match first_non_ws {
             Some(fi) if seg[fi].kind().is_comment() && ws_cols >= col => {
-                // If `col == 0`, stop before comments attached directly to the sibling (keep sibling attached).
-                if col == 0
-                    && !lead[next_pos..]
-                        .iter()
-                        .any(|p| p.kind() == TriviaKind::Newline)
-                {
+                if col == 0 && !has_nl(&lead[next_pos..]) {
                     break;
                 }
-                footer_end = next_pos;
-                pos = next_pos;
+                (footer_end, pos) = (next_pos, next_pos);
             }
-            None if footer_end > 0 => {
-                pos = next_pos;
-            }
+            None if footer_end > 0 => pos = next_pos,
             _ => break,
         }
     }
@@ -234,12 +196,10 @@ pub(super) fn mutate_yaml_comment(
         let nid = resolve_entry_in_container(tree, cid)
             .map(|(_, _, e)| e)
             .or_else(|_| cid.as_node().ok_or(EditError::InvalidTarget))?;
-        if tree.node(nid).is_none_or(|n| {
-            matches!(
-                n.syntax_kind(),
-                SyntaxKind::ROOT | SyntaxKind::YAML_DOCUMENT | SyntaxKind::YAML_DIRECTIVE
-            )
-        }) {
+        if matches!(
+            tree.kind_of(nid),
+            None | Some(SyntaxKind::ROOT | SyntaxKind::YAML_DOCUMENT | SyntaxKind::YAML_DIRECTIVE)
+        ) {
             return Err(EditError::InvalidTarget);
         }
         Ok(nid)
@@ -250,84 +210,68 @@ pub(super) fn mutate_yaml_comment(
             let (owner, tok) = tree
                 .first_token_with_owner(nid)
                 .ok_or(EditError::InvalidTarget)?;
-            let parent = NodeId(tree.node(nid).ok_or(EditError::InvalidTarget)?.parent);
+            let parent = tree.parent_of(nid);
             let compact_first = is_compact_in_seq_item(tree, parent)
-                && DelimitedFlow::item_indices(tree, parent)
-                    .first()
-                    .and_then(|&i| tree.children_of(parent)[i].as_node())
+                && DelimitedFlow::first_item_index(tree, parent)
+                    .and_then(|i| tree.children_of(parent)[i].as_node())
                     == Some(nid);
             let (nl, in_flow) = (
                 detect_newline_with_ancestors(tree, owner),
-                tree.node(owner)
-                    .is_some_and(|n| n.has_flag(node_flags::FLOW)),
+                tree.node_has_flag(owner, node_flags::FLOW),
             );
             let old_lead = tree.leading_trivia(tok).to_vec();
-            let detached_end = classify_item_leading(&old_lead).detached_end;
             let ind = if compact_first {
                 IndentedBlock::detect_indent_info(tree, parent).indent_col as usize
             } else if in_flow {
-                let raw_ind = leading_indent_bytes(tree, nid).len();
-                let min_ind = node_base_indent_col(tree, parent)
-                    + YamlCstAdapter::detect_indent_step(tree, parent);
-                raw_ind.max(min_ind)
+                leading_indent_bytes(tree, nid).len().max(
+                    node_base_indent_col(tree, parent)
+                        + YamlCstAdapter::detect_indent_step(tree, parent),
+                )
             } else {
                 leading_indent_bytes(tree, nid).len()
             };
 
             let mut ed = BatchEditor::new(tree);
-            let mut lead = old_lead[..detached_end].to_vec();
-            if compact_first {
-                if let Some(text) = body {
+            let mut lead = old_lead[..classify_item_leading(&old_lead).detached_end].to_vec();
+            if let Some(text) = body {
+                if compact_first {
                     for (idx, line) in text.split('\n').enumerate() {
                         if idx > 0 {
                             push_spaces_trivia(&mut ed, ind, false, &mut lead)?;
                         }
-                        let clean = line.strip_suffix('\r').unwrap_or(line);
                         lead.push(CommentEditor::make_piece(
                             &mut ed,
                             CommentStyle::HASH_LINE,
-                            clean,
+                            line.strip_suffix('\r').unwrap_or(line),
                             false,
                         )?);
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                        lead.push(ed.nl(nl)?);
                     }
                     push_spaces_trivia(&mut ed, ind, false, &mut lead)?;
-                }
-            } else if in_flow {
-                if let Some(text) = body {
-                    if !lead.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    }
-                    push_comment_lines(&mut ed, text, ind, true, nl, &mut lead)?;
-                    push_spaces_trivia(&mut ed, ind, true, &mut lead)?;
-                } else if lead.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                    push_spaces_trivia(&mut ed, ind, true, &mut lead)?;
-                }
-            } else {
-                if let Some(text) = body {
-                    if let Some(cidx) = ed
-                        .tree()
-                        .children_of(parent)
-                        .iter()
-                        .position(|&c| c == ChildId(nid.0))
+                } else {
+                    if in_flow && !has_nl(&lead) {
+                        lead.push(ed.nl(nl)?);
+                    } else if !in_flow
+                        && let Some(cidx) = child_slot(ed.tree(), parent, nid)
                         && let Some(dm) = doc_start_marker(ed.tree(), parent, cidx)
                     {
                         ensure_doc_marker_sep(&mut ed, parent, dm, true, nl)?;
                     }
-                    push_comment_lines(&mut ed, text, ind, false, nl, &mut lead)?;
+                    push_comment_lines(&mut ed, text, ind, in_flow, nl, &mut lead)?;
+                    push_spaces_trivia(&mut ed, ind, in_flow, &mut lead)?;
                 }
-                push_spaces_trivia(&mut ed, ind, false, &mut lead)?;
+            } else if !compact_first && (!in_flow || has_nl(&lead)) {
+                push_spaces_trivia(&mut ed, ind, in_flow, &mut lead)?;
             }
-            ed.replace_trivia_in(owner, tok, Some(lead), None);
+            ed.set_lead(owner, tok, lead);
             ed.commit()?;
         }
         FactSelector::InlineComment => {
             let nid = lift()?;
             let val_opt = entry_value_node(tree, nid);
-            let bs_node = val_opt
+            if let Some(vn) = val_opt
                 .filter(|&vn| is_block_scalar_node(tree, vn))
-                .or_else(|| is_block_scalar_node(tree, nid).then_some(nid));
-            if let Some(vn) = bs_node
+                .or_else(|| is_block_scalar_node(tree, nid).then_some(nid))
                 && let Some((_, bs_tid)) = scalar_payload_token(tree, vn)
             {
                 let raw = tree.token_bytes(bs_tid);
@@ -336,8 +280,7 @@ pub(super) fn mutate_yaml_comment(
                     .iter()
                     .position(|&b| matches!(b, b'\n' | b'\r'))
                     .unwrap_or(raw.len());
-                let prefix_end = hdr.header_comment.map_or(line_end, |(lo, _)| {
-                    let mut p = lo;
+                let prefix_end = hdr.header_comment.map_or(line_end, |(mut p, _)| {
                     while p > 0 && matches!(raw[p - 1], b' ' | b'\t') {
                         p -= 1;
                     }
@@ -361,19 +304,12 @@ pub(super) fn mutate_yaml_comment(
             let (owner, tok) = if let Some(vn) = val_opt.filter(|&vn| is_block_container(tree, vn))
             {
                 if let Some(&last_dec) = node_decorations(tree, vn).last()
-                    && tree
-                        .trailing_trivia(last_dec)
-                        .iter()
-                        .any(|p| p.kind() == TriviaKind::Newline)
+                    && has_nl(tree.trailing_trivia(last_dec))
                 {
                     (vn, last_dec)
                 } else if !is_compact_in_seq_item(tree, vn)
-                    && let Some(sep) =
-                        entry_colon_token(tree, nid).or_else(|| item_dash_token(tree, nid))
-                    && tree
-                        .trailing_trivia(sep)
-                        .iter()
-                        .any(|p| p.kind() == TriviaKind::Newline)
+                    && let Some(sep) = entry_sep_token(tree, nid)
+                    && has_nl(tree.trailing_trivia(sep))
                 {
                     (nid, sep)
                 } else {
@@ -383,103 +319,78 @@ pub(super) fn mutate_yaml_comment(
                 tree.last_token_with_owner(nid)
                     .ok_or(EditError::InvalidTarget)?
             };
-            if tree
-                .token(tok)
-                .is_some_and(|t| t.has_flag(token_flags::BLOCK_SCALAR))
-            {
+            if tree.token_has_flag(tok, token_flags::BLOCK_SCALAR) {
                 return Err(EditError::LayoutConflict);
             }
-            let old_tr = tree.trailing_trivia(tok).to_vec();
+            let (old_tr, nl, in_flow) = (
+                tree.trailing_trivia(tok).to_vec(),
+                detect_newline_with_ancestors(tree, owner),
+                tree.node_has_flag(owner, node_flags::FLOW),
+            );
             let sp = classify_inline_trailing(&old_tr);
-            let nl = detect_newline_with_ancestors(tree, owner);
-            let in_flow = tree
-                .node(owner)
-                .is_some_and(|n| n.has_flag(node_flags::FLOW));
-            let flow_cont_col = if in_flow {
+            let flow_col = if in_flow {
                 node_base_indent_col(tree, owner) + YamlCstAdapter::detect_indent_step(tree, owner)
             } else {
                 0
             };
-            let mut ed = BatchEditor::new(tree);
-            let mut tr = Vec::new();
+            let (mut ed, mut tr) = (BatchEditor::new(tree), Vec::new());
             if let Some(text) = body {
-                tr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+                tr.push(ed.sp()?);
                 tr.push(CommentEditor::make_piece(
                     &mut ed,
                     CommentStyle::HASH_LINE,
                     text,
                     false,
                 )?);
-                if sp.first_newline < old_tr.len() {
-                    tr.extend_from_slice(&old_tr[sp.first_newline..]);
-                } else {
-                    tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    if in_flow && flow_cont_col > 0 {
-                        push_spaces_trivia(&mut ed, flow_cont_col, true, &mut tr)?;
-                    }
-                }
-            } else if sp.first_newline < old_tr.len() {
-                tr.extend_from_slice(&old_tr[sp.first_newline..]);
             }
-            ed.replace_trivia_in(owner, tok, None, Some(tr));
+            if sp.first_newline < old_tr.len() {
+                tr.extend_from_slice(&old_tr[sp.first_newline..]);
+            } else if body.is_some() {
+                tr.push(ed.nl(nl)?);
+                if flow_col > 0 {
+                    push_spaces_trivia(&mut ed, flow_col, true, &mut tr)?;
+                }
+            }
+            ed.set_trail(owner, tok, tr);
             ed.commit()?;
         }
         FactSelector::FooterComment => {
-            let c_nid = cid.as_node().ok_or(EditError::InvalidTarget)?;
-            if !tree
-                .node(c_nid)
-                .is_some_and(|n| n.syntax_kind().is_collection())
-            {
-                return Err(EditError::InvalidTarget);
-            }
+            let c_nid = cid
+                .as_node()
+                .filter(|&n| tree.kind_of(n).is_some_and(SyntaxKind::is_collection))
+                .ok_or(EditError::InvalidTarget)?;
             let nl = detect_newline_with_ancestors(tree, c_nid);
             if is_delimited_flow_container(tree, c_nid) {
                 let ct = tree
-                    .children_of(c_nid)
-                    .last()
-                    .and_then(|c| c.as_token())
+                    .last_child_token(c_nid)
                     .ok_or(EditError::InvalidTarget)?;
                 let base_col = node_base_indent_col(tree, c_nid);
                 let c_col = base_col + YamlCstAdapter::detect_indent_step(tree, c_nid);
                 let mut ed = BatchEditor::new(tree);
-                let prev_ends_nl = ed
-                    .tree()
-                    .children_of(c_nid)
+                let kids = ed.tree().children_of(c_nid);
+                let prev_ends_nl = kids
                     .len()
                     .checked_sub(2)
                     .and_then(|i| {
-                        let c = ed.tree().children_of(c_nid)[i];
-                        c.as_token()
-                            .or_else(|| c.as_node().and_then(|n| ed.tree().last_token(n)))
+                        kids[i]
+                            .as_token()
+                            .or_else(|| kids[i].as_node().and_then(|n| ed.tree().last_token(n)))
                     })
-                    .is_some_and(|pt| {
-                        ed.tree()
-                            .trailing_trivia(pt)
-                            .iter()
-                            .any(|p| p.kind() == TriviaKind::Newline)
-                    });
+                    .is_some_and(|pt| has_nl(ed.tree().trailing_trivia(pt)));
                 let mut lead = Vec::new();
-                if let Some(text) = body {
+                if body.is_some() || is_multiline_interior(ed.tree(), c_nid) {
                     if !prev_ends_nl {
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                        lead.push(ed.nl(nl)?);
                     }
-                    push_comment_lines(&mut ed, text, c_col, true, nl, &mut lead)?;
-                    push_spaces_trivia(&mut ed, base_col, true, &mut lead)?;
-                } else if is_multiline_interior(ed.tree(), c_nid) {
-                    if !prev_ends_nl {
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                    if let Some(text) = body {
+                        push_comment_lines(&mut ed, text, c_col, true, nl, &mut lead)?;
                     }
                     push_spaces_trivia(&mut ed, base_col, true, &mut lead)?;
                 }
-                ed.replace_trivia_in(c_nid, ct, Some(lead), None);
+                ed.set_lead(c_nid, ct, lead);
                 ed.commit()?;
             } else {
-                let parent = NodeId(tree.node(c_nid).ok_or(EditError::InvalidTarget)?.parent);
-                let idx = tree
-                    .children_of(parent)
-                    .iter()
-                    .position(|&c| c == ChildId(c_nid.0))
-                    .ok_or(EditError::InvalidTarget)?;
+                let (parent, idx) = node_parent_and_slot(tree, c_nid)?;
                 let (owner, anchor) =
                     find_next_token_in_doc(tree, parent, idx).ok_or(EditError::InvalidTarget)?;
                 let col = IndentedBlock::detect_indent_info(tree, c_nid).indent_col as usize;
@@ -492,45 +403,32 @@ pub(super) fn mutate_yaml_comment(
                     push_comment_lines(&mut ed, text, col, false, nl, &mut lead)?;
                 }
                 lead.extend_from_slice(&existing[prefix_end..]);
-                ed.replace_trivia_in(owner, anchor, Some(lead), None);
+                ed.set_lead(owner, anchor, lead);
                 ed.commit()?;
             }
         }
-        FactSelector::YamlTag
-        | FactSelector::YamlAnchor
-        | FactSelector::XmlAttr(_)
-        | FactSelector::XmlNs(_)
-        | FactSelector::XmlPi(_) => return Err(EditError::UnspellableValue),
+        _ => return Err(EditError::UnspellableValue),
     }
     Ok(())
 }
 
 pub(super) fn is_inside_implicit_block_key(tree: &CstTree, mut nid: NodeId) -> bool {
-    while let Some(n) = tree.node(nid) {
-        let p = NodeId(n.parent);
-        if let Some(pn) = tree.node(p)
-            && matches!(
-                pn.syntax_kind(),
-                SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY
-            )
-            && !pn.has_flag(node_flags::FLOW)
+    while !nid.is_none() {
+        let p = tree.parent_of(nid);
+        if matches!(
+            tree.kind_of(p),
+            Some(SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY)
+        ) && !tree.node_has_flag(p, node_flags::FLOW)
             && entry_key_node(tree, p) == Some(nid)
-        {
-            let has_q = tree
+            && !tree
                 .children_of(p)
                 .first()
                 .and_then(|c| c.as_token())
                 .is_some_and(|t| {
-                    tree.token(t)
-                        .is_some_and(|tok| tok.token_kind() == TokenKind::PUNCT)
-                        && tree.token_bytes(t) == b"?"
-                });
-            if !has_q {
-                return true;
-            }
-        }
-        if p.is_none() {
-            break;
+                    tree.is_tok_kind(t, TokenKind::PUNCT) && tree.token_bytes(t) == b"?"
+                })
+        {
+            return true;
         }
         nid = p;
     }
@@ -557,21 +455,17 @@ pub(super) fn doc_start_marker(
     parent: NodeId,
     child_idx: usize,
 ) -> Option<TokenId> {
-    if tree.node(parent)?.syntax_kind() != SyntaxKind::YAML_DOCUMENT || child_idx == 0 {
+    if !tree.is_kind(parent, SyntaxKind::YAML_DOCUMENT) || child_idx == 0 {
         return None;
     }
     let tid = tree.children_of(parent)[child_idx - 1].as_token()?;
-    (tree.token(tid)?.token_kind() == TokenKind::PUNCT && tree.token_bytes(tid) == b"---")
-        .then_some(tid)
+    (tree.is_tok_kind(tid, TokenKind::PUNCT) && tree.token_bytes(tid) == b"---").then_some(tid)
 }
 
 pub(super) fn is_empty_null_scalar(tree: &CstTree, val_nid: NodeId) -> bool {
-    tree.node(val_nid)
-        .is_some_and(|n| n.syntax_kind() == SyntaxKind::SCALAR)
+    tree.is_kind(val_nid, SyntaxKind::SCALAR)
         && scalar_payload_token(tree, val_nid).is_some_and(|(_, t)| {
-            tree.token(t)
-                .is_some_and(|tok| tok.token_kind() == TokenKind::NULL)
-                && tree.token_bytes(t).is_empty()
+            tree.is_tok_kind(t, TokenKind::NULL) && tree.token_bytes(t).is_empty()
         })
 }
 
@@ -582,37 +476,29 @@ pub(super) fn mutate_yaml_decoration(
     spelled: Option<&str>,
 ) -> Result<(), EditError> {
     let val_nid = resolve_value_node(tree, cid, entry_value_node)?;
-    if let Some(p) = tree.node(val_nid).map(|n| NodeId(n.parent))
-        && tree.node(p).is_some_and(|n| {
-            matches!(
-                n.syntax_kind(),
-                SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY
-            )
-        })
-        && entry_colon_token(tree, p).is_none()
+    let parent = tree.parent_of(val_nid);
+    if matches!(
+        tree.kind_of(parent),
+        Some(SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY)
+    ) && entry_colon_token(tree, parent).is_none()
     {
         return Err(EditError::LayoutConflict);
     }
     if !matches!(
-        tree.node(val_nid)
-            .ok_or(EditError::InvalidTarget)?
-            .syntax_kind(),
-        SyntaxKind::SCALAR | SyntaxKind::MAPPING | SyntaxKind::SEQUENCE
+        tree.kind_of(val_nid),
+        Some(SyntaxKind::SCALAR | SyntaxKind::MAPPING | SyntaxKind::SEQUENCE)
     ) {
         return Err(EditError::InvalidTarget);
     }
-    if tree
-        .node(val_nid)
-        .is_some_and(|n| n.syntax_kind() == SyntaxKind::MAPPING && n.has_flag(node_flags::FLOW))
+    if tree.is_kind(val_nid, SyntaxKind::MAPPING)
+        && tree.node_has_flag(val_nid, node_flags::FLOW)
         && !is_delimited_flow_container(tree, val_nid)
     {
         return Err(EditError::LayoutConflict);
     }
     if tok_kind == TokenKind::TAG
         && let Some(text) = spelled
-        && tree
-            .node(val_nid)
-            .is_some_and(|n| n.syntax_kind() == SyntaxKind::SCALAR)
+        && tree.is_kind(val_nid, SyntaxKind::SCALAR)
         && let Some((_, pt)) = scalar_payload_token(tree, val_nid)
     {
         let raw = tree.token_bytes(pt);
@@ -629,11 +515,10 @@ pub(super) fn mutate_yaml_decoration(
             node_base_indent_col(tree, val_nid),
         )?;
     }
-    let existing = tree.children_of(val_nid).iter().position(|c| {
-        c.as_token()
-            .and_then(|t| tree.token(t))
-            .is_some_and(|tok| tok.token_kind() == tok_kind)
-    });
+    let existing = tree
+        .children_of(val_nid)
+        .iter()
+        .position(|c| c.as_token().is_some_and(|t| tree.is_tok_kind(t, tok_kind)));
     let empty_null = is_empty_null_scalar(tree, val_nid);
     let mut ed = BatchEditor::new(tree);
     match (existing, spelled) {
@@ -644,173 +529,129 @@ pub(super) fn mutate_yaml_decoration(
             ed.replace_token_bytes_in(val_nid, tid, text.as_bytes().to_vec());
         }
         (Some(slot), None) => {
-            let tid = ed.tree().children_of(val_nid)[slot]
+            let t = ed.tree();
+            let tid = t.children_of(val_nid)[slot]
                 .as_token()
                 .ok_or(EditError::InvalidTarget)?;
-            let had_nl = ed
-                .tree()
-                .trailing_trivia(tid)
-                .iter()
-                .any(|p| p.kind() == TriviaKind::Newline);
-            let removed_lead = ed.tree().leading_trivia(tid).to_vec();
-            let remaining_decs: Vec<TokenId> = node_decorations(ed.tree(), val_nid)
+            let (had_nl, removed_lead) = (
+                has_nl(t.trailing_trivia(tid)),
+                t.leading_trivia(tid).to_vec(),
+            );
+            let rem_decs: Vec<TokenId> = node_decorations(t, val_nid)
                 .into_iter()
-                .filter(|&t| t != tid)
+                .filter(|&x| x != tid)
                 .collect();
-            ed.splice_children(val_nid, slot..slot + 1, Vec::new());
-            if slot == 0
-                && !removed_lead.is_empty()
-                && let Some(nc) = ed.tree().children_of(val_nid).get(1).copied()
-                && let Some((o, t)) = nc.as_token().map(|t| (val_nid, t)).or_else(|| {
-                    nc.as_node()
-                        .and_then(|n| ed.tree().first_token_with_owner(n))
+            let next_after = (slot == 0 && !removed_lead.is_empty())
+                .then(|| {
+                    t.children_of(val_nid).get(1).and_then(|c| {
+                        c.as_token()
+                            .map(|tok| (val_nid, tok))
+                            .or_else(|| c.as_node().and_then(|n| t.first_token_with_owner(n)))
+                    })
                 })
-            {
+                .flatten();
+            ed.remove_child(val_nid, slot);
+            if let Some((o, tok)) = next_after {
                 let mut merged = removed_lead;
-                merged.extend_from_slice(ed.tree().leading_trivia(t));
-                ed.replace_trivia_in(o, t, Some(merged), None);
+                merged.extend_from_slice(ed.tree().leading_trivia(tok));
+                ed.set_lead(o, tok, merged);
             }
             if had_nl && (is_block_container(ed.tree(), val_nid) || empty_null) {
                 let nl = detect_newline_with_ancestors(ed.tree(), val_nid);
-                if let Some(&surv) = remaining_decs.last() {
-                    let mut tr = ed.tree().trailing_trivia(surv).to_vec();
-                    while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                        tr.pop();
-                    }
-                    if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                        tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    }
-                    ed.replace_trivia_in(val_nid, surv, None, Some(tr));
-                } else if let Some(parent) = ed.tree().node(val_nid).map(|n| NodeId(n.parent))
-                    && let Some(sep) = entry_colon_token(ed.tree(), parent)
-                        .or_else(|| item_dash_token(ed.tree(), parent))
-                {
-                    let mut tr = ed.tree().trailing_trivia(sep).to_vec();
-                    while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                        tr.pop();
-                    }
-                    if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                        tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    }
-                    ed.replace_trivia_in(parent, sep, None, Some(tr));
+                if let Some(&surv) = rem_decs.last() {
+                    ensure_trailing_nl(&mut ed, val_nid, surv, nl, true)?;
+                } else if let Some(sep) = entry_sep_token(ed.tree(), parent) {
+                    ensure_trailing_nl(&mut ed, parent, sep, nl, true)?;
                 }
             } else if empty_null
-                && remaining_decs.is_empty()
-                && let Some(parent) = ed.tree().node(val_nid).map(|n| NodeId(n.parent))
+                && rem_decs.is_empty()
                 && let Some(sep) = entry_colon_token(ed.tree(), parent)
             {
-                let pt_ok = scalar_payload_token(ed.tree(), val_nid).is_none_or(|(_, pt)| {
-                    let first = ed
-                        .tree()
-                        .leading_trivia(pt)
+                let t = ed.tree();
+                let is_sep = |p: &TriviaPiece| {
+                    p.kind() == TriviaKind::Newline || p.kind().is_horizontal_ws()
+                };
+                let pt = scalar_payload_token(t, val_nid).map(|(_, p)| p);
+                let pt_ok = pt.is_none_or(|p| {
+                    t.leading_trivia(p)
                         .first()
-                        .or_else(|| ed.tree().trailing_trivia(pt).first());
-                    first.is_none_or(|p| {
-                        p.kind() == TriviaKind::Newline || p.kind().is_horizontal_ws()
-                    })
+                        .or_else(|| t.trailing_trivia(p).first())
+                        .is_none_or(is_sep)
                 });
-                let pt_empty_trivia =
-                    scalar_payload_token(ed.tree(), val_nid).is_none_or(|(_, pt)| {
-                        ed.tree().leading_trivia(pt).is_empty()
-                            && ed.tree().trailing_trivia(pt).is_empty()
-                    });
-                let val_cidx = ed
-                    .tree()
-                    .children_of(parent)
-                    .iter()
-                    .position(|&c| c == ChildId(val_nid.0));
-                let next_ok = !pt_empty_trivia
-                    || val_cidx.is_some_and(|cidx| {
-                        find_next_token_in_doc(ed.tree(), parent, cidx).is_none_or(|(_, nt)| {
-                            let lead = ed.tree().leading_trivia(nt);
-                            if let Some(first) = lead.first() {
-                                first.kind() == TriviaKind::Newline
-                                    || first.kind().is_horizontal_ws()
-                            } else {
-                                ed.tree().token(nt).is_some_and(|t| {
-                                    t.token_kind() == TokenKind::EOF
-                                        || matches!(ed.tree().token_bytes(nt), b"," | b"}" | b"]")
-                                })
-                            }
+                let pt_empty = pt.is_none_or(|p| {
+                    t.leading_trivia(p).is_empty() && t.trailing_trivia(p).is_empty()
+                });
+                let next_ok = !pt_empty
+                    || child_slot(t, parent, val_nid).is_some_and(|cidx| {
+                        find_next_token_in_doc(t, parent, cidx).is_none_or(|(_, nt)| {
+                            t.leading_trivia(nt).first().map_or_else(
+                                || {
+                                    t.is_tok_kind(nt, TokenKind::EOF)
+                                        || matches!(t.token_bytes(nt), b"," | b"}" | b"]")
+                                },
+                                is_sep,
+                            )
                         })
                     });
                 if pt_ok && next_ok {
-                    let mut tr = ed.tree().trailing_trivia(sep).to_vec();
-                    while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                        tr.pop();
-                    }
-                    ed.replace_trivia_in(parent, sep, None, Some(tr));
+                    let mut tr = t.trailing_trivia(sep).to_vec();
+                    pop_trailing_hws(&mut tr);
+                    ed.set_trail(parent, sep, tr);
                 }
             }
         }
         (None, Some(text)) => {
-            let nl = detect_newline_with_ancestors(ed.tree(), val_nid);
-            let existing_decs = node_decorations(ed.tree(), val_nid);
-            let is_block_c = is_block_container(ed.tree(), val_nid);
+            let t = ed.tree();
+            let (nl, existing_decs, is_block_c) = (
+                detect_newline_with_ancestors(t, val_nid),
+                node_decorations(t, val_nid),
+                is_block_container(t, val_nid),
+            );
             if is_block_c
-                && ed
-                    .tree()
-                    .node(val_nid)
-                    .is_some_and(|n| n.syntax_kind() == SyntaxKind::MAPPING)
-                && let Some(&fi) = DelimitedFlow::item_indices(ed.tree(), val_nid).first()
-                && let Some(fe) = ed.tree().children_of(val_nid)[fi].as_node()
-                && let Some(fk) = entry_key_node(ed.tree(), fe)
-                && !node_decorations(ed.tree(), fk).is_empty()
+                && t.is_kind(val_nid, SyntaxKind::MAPPING)
+                && DelimitedFlow::first_item_index(t, val_nid)
+                    .and_then(|fi| t.children_of(val_nid)[fi].as_node())
+                    .and_then(|fe| entry_key_node(t, fe))
+                    .is_some_and(|fk| !node_decorations(t, fk).is_empty())
             {
                 return Err(EditError::LayoutConflict);
             }
-            let compact_seq_block = is_block_c
-                && existing_decs.is_empty()
-                && is_compact_in_seq_item(ed.tree(), val_nid);
+            let no_decs = existing_decs.is_empty();
+            let compact_seq_block = is_block_c && no_decs && is_compact_in_seq_item(t, val_nid);
             let mut stolen_sep_trail = None;
-            if existing_decs.is_empty()
-                && let Some(parent) = ed.tree().node(val_nid).map(|n| NodeId(n.parent))
-                && let Some(sep) = entry_colon_token(ed.tree(), parent)
-                    .or_else(|| item_dash_token(ed.tree(), parent))
-            {
+            if no_decs && let Some(sep) = entry_sep_token(t, parent) {
                 let stolen =
                     reconcile_prev_sep_trivia(&mut ed, parent, sep, is_block_c || empty_null)?;
                 if empty_null {
                     stolen_sep_trail = stolen;
                 }
-            } else if existing_decs.is_empty()
-                && let Some(parent) = ed.tree().node(val_nid).map(|n| NodeId(n.parent))
-                && let Some(cidx) = ed
-                    .tree()
-                    .children_of(parent)
-                    .iter()
-                    .position(|&c| c == ChildId(val_nid.0))
-                && let Some(dm) = doc_start_marker(ed.tree(), parent, cidx)
+            } else if no_decs
+                && let Some(cidx) = child_slot(t, parent, val_nid)
+                && let Some(dm) = doc_start_marker(t, parent, cidx)
             {
                 ensure_doc_marker_sep(&mut ed, parent, dm, false, nl)?;
             }
             let mut nt_lead = Vec::new();
-            if (!is_block_c || !existing_decs.is_empty())
-                && let Some((fo, ft)) = ed.tree().first_token_with_owner(val_nid)
-            {
+            if let Some((fo, ft)) = ed.tree().first_token_with_owner(val_nid) {
                 let fl = ed.tree().leading_trivia(ft).to_vec();
-                if !fl.is_empty() {
-                    nt_lead = fl;
-                    if !ed
-                        .tree()
-                        .node(val_nid)
-                        .is_some_and(|n| n.has_flag(node_flags::FLOW))
-                        && empty_lead_needs_nl(ed.tree(), &nt_lead)
-                    {
-                        nt_lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                if !is_block_c || !no_decs {
+                    if !fl.is_empty() {
+                        nt_lead = fl;
+                        if !ed.tree().node_has_flag(val_nid, node_flags::FLOW)
+                            && empty_lead_needs_nl(ed.tree(), &nt_lead)
+                        {
+                            nt_lead.push(ed.nl(nl)?);
+                        }
+                        ed.set_lead(fo, ft, Vec::new());
                     }
-                    ed.replace_trivia_in(fo, ft, Some(Vec::new()), None);
-                }
-            } else if is_block_c && let Some((fo, ft)) = ed.tree().first_token_with_owner(val_nid) {
-                let fl = ed.tree().leading_trivia(ft);
-                if fl.first().is_some_and(|p| p.kind() == TriviaKind::Other) {
+                } else if fl.first().is_some_and(|p| p.kind() == TriviaKind::Other) {
                     nt_lead.push(fl[0]);
-                    ed.replace_trivia_in(fo, ft, Some(fl[1..].to_vec()), None);
+                    ed.set_lead(fo, ft, fl[1..].to_vec());
                 }
             }
-            let mut trail = if is_block_c && existing_decs.is_empty() {
-                vec![ed.make_synth_trivia(TriviaKind::Newline, nl)?]
-            } else if empty_null && existing_decs.is_empty() {
+            let mut trail = if is_block_c && no_decs {
+                vec![ed.nl(nl)?]
+            } else if empty_null && no_decs {
                 if let Some(st) = stolen_sep_trail {
                     st
                 } else if scalar_payload_token(ed.tree(), val_nid).is_some_and(|(_, pt)| {
@@ -819,45 +660,34 @@ pub(super) fn mutate_yaml_decoration(
                         .first()
                         .is_some_and(|p| p.kind().is_comment())
                 }) {
-                    vec![ed.make_synth_trivia(TriviaKind::Space, b" ")?]
+                    vec![ed.sp()?]
                 } else {
                     Vec::new()
                 }
             } else {
-                vec![ed.make_synth_trivia(TriviaKind::Space, b" ")?]
+                vec![ed.sp()?]
             };
+            let t = ed.tree();
             if empty_null
-                && existing_decs.is_empty()
-                && !ed
-                    .tree()
-                    .node(val_nid)
-                    .is_some_and(|n| n.has_flag(node_flags::FLOW))
-                && !trail.iter().any(|p| p.kind() == TriviaKind::Newline)
-                && scalar_payload_token(ed.tree(), val_nid).is_none_or(|(_, pt)| {
-                    !ed.tree()
-                        .trailing_trivia(pt)
-                        .iter()
-                        .any(|p| p.kind() == TriviaKind::Newline)
-                })
-                && let Some(parent) = ed.tree().node(val_nid).map(|n| NodeId(n.parent))
-                && let Some(cidx) = ed
-                    .tree()
-                    .children_of(parent)
-                    .iter()
-                    .position(|&c| c == ChildId(val_nid.0))
-                && next_token_needs_nl(ed.tree(), parent, cidx)
+                && no_decs
+                && !t.node_has_flag(val_nid, node_flags::FLOW)
+                && !has_nl(&trail)
+                && scalar_payload_token(t, val_nid)
+                    .is_none_or(|(_, pt)| !has_nl(t.trailing_trivia(pt)))
+                && child_slot(t, parent, val_nid)
+                    .is_some_and(|cidx| next_token_needs_nl(t, parent, cidx))
             {
-                trail.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                trail.push(ed.nl(nl)?);
             }
             if compact_seq_block && let Some((fo, ft)) = ed.tree().first_token_with_owner(val_nid) {
                 let col = IndentedBlock::detect_indent_info(ed.tree(), val_nid).indent_col as usize;
                 let mut fl = Vec::new();
                 push_spaces_trivia(&mut ed, col, false, &mut fl)?;
                 fl.extend_from_slice(ed.tree().leading_trivia(ft));
-                ed.replace_trivia_in(fo, ft, Some(fl), None);
+                ed.set_lead(fo, ft, fl);
             }
             let nt = ed.alloc_synth_token(tok_kind, 0, text.as_bytes(), &nt_lead, &trail)?;
-            ed.splice_children(val_nid, 0..0, vec![ChildId::token(nt)?]);
+            ed.insert_child(val_nid, 0, ChildId::token(nt)?);
         }
         (None, None) => {}
     }
@@ -884,17 +714,15 @@ fn first_rendered_token(tree: &CstTree, root: NodeId) -> Option<(NodeId, TokenId
     None
 }
 
-/// Prevents a literal U+FEFF token from landing at byte 0 of the stream with empty leading trivia,
-/// where a YAML 1.2 parser would strip it as a stream BOM and shift the line's column.
 pub(super) fn guard_yaml_root_bom(tree: &mut CstTree) -> Result<(), EditError> {
-    let Some((owner, tid)) = first_rendered_token(tree, tree.root()) else {
-        return Ok(());
-    };
-    if tree.leading_trivia(tid).is_empty() && tree.token_bytes(tid).starts_with(b"\xEF\xBB\xBF") {
+    if let Some((owner, tid)) = first_rendered_token(tree, tree.root())
+        && tree.leading_trivia(tid).is_empty()
+        && tree.token_bytes(tid).starts_with(b"\xEF\xBB\xBF")
+    {
         let nl = detect_newline_with_ancestors(tree, owner);
         let mut ed = BatchEditor::new(tree);
-        let nl_tr = ed.make_synth_trivia(TriviaKind::Newline, nl)?;
-        ed.replace_trivia_in(owner, tid, Some(vec![nl_tr]), None);
+        let nl_tr = ed.nl(nl)?;
+        ed.set_lead(owner, tid, vec![nl_tr]);
         ed.commit()?;
     }
     Ok(())

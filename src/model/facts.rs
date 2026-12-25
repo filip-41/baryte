@@ -9,7 +9,7 @@
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
 
-use crate::model::columnar::hash::{hash_bytes, mix64};
+use crate::model::columnar::hash::{hash_bytes, mix64, runtime_hash_seed};
 
 macro_rules! const_methods {
     ($($(#[$doc:meta])* fn $name:ident($self:ident $(, $arg:ident : $ty:ty)*) -> $ret:ty = $body:expr;)*) => {$(
@@ -166,9 +166,21 @@ pub struct NamespaceId(pub u32);
 impl NamespaceId {
     /// Empty URI (`""`), representing no namespace or an undeclaration.
     pub const EMPTY: Self = Self(0);
+    /// Built-in HTML / XHTML namespace (`"http://www.w3.org/1999/xhtml"`).
+    pub const HTML: Self = Self(1);
     /// Built-in XML namespace (`"http://www.w3.org/XML/1998/namespace"`).
-    pub const XML: Self = Self(1);
+    pub const XML: Self = Self(2);
+
+    /// Packs this namespace ID into the 8-bit [`crate::model::node_ns`] slot (`255` = overflow).
+    #[inline]
+    #[must_use]
+    pub const fn compact_u8(self) -> u8 {
+        if self.0 < 255 { self.0 as u8 } else { 255 }
+    }
 }
+
+/// Canonical HTML / XHTML namespace URI.
+pub const HTML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/1999/xhtml";
 
 /// Canonical URI bound to the reserved `xml` prefix.
 pub const XML_NAMESPACE_URI: &[u8] = b"http://www.w3.org/XML/1998/namespace";
@@ -233,8 +245,8 @@ impl PartialEq for InternPool {
 impl Eq for InternPool {}
 
 impl InternPool {
-    const fn new() -> Self {
-        Self::with_seed(0)
+    fn new() -> Self {
+        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
     }
 
     const fn with_seed(seed: u64) -> Self {
@@ -315,6 +327,29 @@ impl InternPool {
         let &(lo, len) = self.spans.get(id.checked_sub(base_id)? as usize)?;
         self.bytes.get(lo as usize..lo as usize + len as usize)
     }
+
+    fn find(&self, value: &[u8], base_id: u32) -> Option<u32> {
+        if self.index.is_empty() {
+            for (i, &(lo, len)) in self.spans.iter().enumerate() {
+                if &self.bytes[lo as usize..lo as usize + len as usize] == value {
+                    return Some(base_id + i as u32);
+                }
+            }
+            return None;
+        }
+        let mask = self.index.len() - 1;
+        let mut pos = (hash_bytes(value, self.seed) as usize) & mask;
+        loop {
+            let slot = self.index[pos];
+            if slot == INTERN_EMPTY {
+                return None;
+            }
+            if self.span_slice(slot as usize) == value {
+                return Some(base_id + slot);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
 }
 
 /// Interned XML namespace prefixes, URIs, and preorder lexical scopes (zero allocation when empty).
@@ -334,10 +369,11 @@ impl Default for NamespaceTable {
 }
 
 impl NamespaceTable {
-    /// Creates an empty namespace table with zero heap allocations.
+    /// Creates an empty namespace table with zero heap allocations and a runtime-randomized
+    /// hash seed (under `std`).
     #[must_use]
-    pub const fn new() -> Self {
-        Self::with_seed(0)
+    pub fn new() -> Self {
+        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
     }
 
     /// Creates an empty namespace table whose interning hash tables are keyed with `seed`.
@@ -349,6 +385,11 @@ impl NamespaceTable {
             scopes: Vec::new(),
             bindings: Vec::new(),
         }
+    }
+
+    #[cfg(all(test, feature = "std"))]
+    pub(crate) const fn prefix_seed(&self) -> u64 {
+        self.prefixes.seed
     }
 
     /// Returns `true` if no namespace scopes have been recorded.
@@ -367,12 +408,23 @@ impl NamespaceTable {
         }
     }
 
+    /// Looks up a previously interned prefix without mutating the table.
+    #[must_use]
+    pub fn find_prefix(&self, prefix: &[u8]) -> Option<PrefixId> {
+        match prefix {
+            b"" => Some(PrefixId::DEFAULT),
+            b"xml" => Some(PrefixId::XML),
+            other => self.prefixes.find(other, 2).map(PrefixId),
+        }
+    }
+
     /// Interns a namespace URI and returns its [`NamespaceId`].
     pub fn intern_uri(&mut self, uri: &[u8]) -> NamespaceId {
         match uri {
             b"" => NamespaceId::EMPTY,
+            u if u == HTML_NAMESPACE_URI => NamespaceId::HTML,
             u if u == XML_NAMESPACE_URI => NamespaceId::XML,
-            other => NamespaceId(self.uris.intern(other, 2)),
+            other => NamespaceId(self.uris.intern(other, 3)),
         }
     }
 
@@ -392,8 +444,9 @@ impl NamespaceTable {
     pub fn uri_bytes(&self, id: NamespaceId) -> Option<&[u8]> {
         match id {
             NamespaceId::EMPTY => Some(b""),
+            NamespaceId::HTML => Some(HTML_NAMESPACE_URI),
             NamespaceId::XML => Some(XML_NAMESPACE_URI),
-            NamespaceId(raw) => self.uris.get(raw, 2),
+            NamespaceId(raw) => self.uris.get(raw, 3),
         }
     }
 
@@ -520,30 +573,129 @@ impl NamespaceTable {
             attr_name.strip_prefix(b"xmlns:").filter(|p| !p.is_empty())
         }
     }
+
+    /// Resolves `prefix` in scope at element tape index `elem_idx`.
+    ///
+    /// Returns `Some(`[`NamespaceId::XML`]`)` for `b"xml"` unconditionally, handles nested prefix
+    /// shadowing, and returns `None` when unbound or undeclared (`xmlns=""`).
+    #[must_use]
+    pub fn resolve_in_scope(&self, elem_idx: u32, prefix: &[u8]) -> Option<NamespaceId> {
+        if prefix == b"xml" {
+            return Some(NamespaceId::XML);
+        }
+        let scope_id = self.scope_at(elem_idx)?;
+        let prefix_id = self.find_prefix(prefix)?;
+        self.resolve_prefix(scope_id, prefix_id)
+    }
+
+    /// Returns all active in-scope `(PrefixId, NamespaceId)` bindings at `elem_idx`, applying
+    /// inner-over-outer shadowing, omitting undeclared (`xmlns=""`) bindings, and including the
+    /// built-in `(PrefixId::XML, NamespaceId::XML)` binding.
+    #[must_use]
+    pub fn in_scope_namespaces(&self, elem_idx: u32) -> Vec<(PrefixId, NamespaceId)> {
+        let mut seen: Vec<PrefixId> = Vec::new();
+        let mut active: Vec<(PrefixId, NamespaceId)> = Vec::new();
+        seen.push(PrefixId::XML);
+        active.push((PrefixId::XML, NamespaceId::XML));
+
+        if let Some(mut cur) = self.scope_at(elem_idx) {
+            while cur != NsScope::NO_PARENT {
+                let Some(sc) = self.scopes.get(cur as usize) else {
+                    break;
+                };
+                for b in self.scope_bindings(cur).iter().rev() {
+                    if !seen.contains(&b.prefix) {
+                        seen.push(b.prefix);
+                        if b.uri != NamespaceId::EMPTY {
+                            active.push((b.prefix, b.uri));
+                        }
+                    }
+                }
+                cur = sc.parent;
+            }
+        }
+        active
+    }
 }
 
-/// XML attribute metadata attached to an element node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct XmlAttr {
-    /// Local or qualified attribute name span.
-    pub name: FactSpan,
-    /// Decoded or raw attribute value span.
-    pub value: FactSpan,
-    /// Interned prefix identifier (`PrefixId::NONE` when unprefixed).
-    pub prefix: PrefixId,
-    /// Resolved namespace URI (`NamespaceId::EMPTY` when unnamespaced).
-    pub ns: NamespaceId,
-    /// `true` when an explicit value (or DTD default) was present.
-    pub has_value: bool,
+/// Sparse read-only XML namespace scope table attached to [`crate::model::TreeTape`].
+///
+/// Maps preorder element indices to their enclosing namespace declarations and supports O(depth)
+/// prefix resolution and in-scope namespace enumeration for XPath virtual namespace axes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NsScopeTable {
+    table: NamespaceTable,
 }
 
-/// XML processing instruction (`<?target data?>`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct XmlPi {
-    /// Target name span.
-    pub target: FactSpan,
-    /// Payload span.
-    pub data: FactSpan,
+impl NsScopeTable {
+    /// Wraps a finalized [`NamespaceTable`] as a read-only [`NsScopeTable`].
+    #[inline]
+    #[must_use]
+    pub const fn from_table(table: NamespaceTable) -> Self {
+        Self { table }
+    }
+
+    crate::model::ref_getters!(
+        /// Returns `true` when zero namespace scopes are recorded.
+        fn is_empty -> bool = |s| s.table.is_empty();
+        /// Returns all recorded preorder namespace scopes.
+        fn scopes -> &[NsScope] = |s| s.table.scopes();
+    );
+
+    /// Returns the innermost [`NsScope`] enclosing `elem_idx`, if any.
+    #[inline]
+    #[must_use]
+    pub fn scope_at(&self, elem_idx: u32) -> Option<&NsScope> {
+        self.table
+            .scopes()
+            .get(self.table.scope_at(elem_idx)? as usize)
+    }
+
+    /// Returns the bindings declared directly on `elem_idx` (empty if `elem_idx` declares none).
+    #[inline]
+    #[must_use]
+    pub fn declared_bindings(&self, elem_idx: u32) -> &[NsBinding] {
+        match self.table.scope_at(elem_idx) {
+            Some(id)
+                if self
+                    .table
+                    .scopes()
+                    .get(id as usize)
+                    .is_some_and(|s| s.node == elem_idx) =>
+            {
+                self.table.scope_bindings(id)
+            }
+            _ => &[],
+        }
+    }
+
+    /// Resolves `prefix` in scope at `elem_idx`, returning `None` if unbound or undeclared.
+    #[inline]
+    #[must_use]
+    pub fn resolve_in_scope(&self, elem_idx: u32, prefix: &[u8]) -> Option<NamespaceId> {
+        self.table.resolve_in_scope(elem_idx, prefix)
+    }
+
+    /// Returns all active in-scope `(PrefixId, NamespaceId)` bindings at `elem_idx`.
+    #[inline]
+    #[must_use]
+    pub fn in_scope_namespaces(&self, elem_idx: u32) -> Vec<(PrefixId, NamespaceId)> {
+        self.table.in_scope_namespaces(elem_idx)
+    }
+
+    /// Returns raw prefix bytes for `id`, or `None` if invalid or [`PrefixId::NONE`].
+    #[inline]
+    #[must_use]
+    pub fn prefix_bytes(&self, id: PrefixId) -> Option<&[u8]> {
+        self.table.prefix_bytes(id)
+    }
+
+    /// Returns raw URI bytes for `id`, or `None` if out of bounds.
+    #[inline]
+    #[must_use]
+    pub fn uri_bytes(&self, id: NamespaceId) -> Option<&[u8]> {
+        self.table.uri_bytes(id)
+    }
 }
 
 /// Spelling style hint recorded for a scalar or container node.
@@ -583,10 +735,6 @@ pub enum FactStyle {
 /// Semantic fact payload associated with a tape node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactKind {
-    /// XML element attribute.
-    XmlAttr(XmlAttr),
-    /// XML processing instruction.
-    XmlPi(XmlPi),
     /// XML DOCTYPE declaration span.
     XmlDoctype(FactSpan),
     /// XML CDATA payload span.
@@ -608,8 +756,6 @@ impl FactKind {
     #[must_use]
     pub const fn mask_bit(self) -> FactMask {
         match self {
-            Self::XmlAttr(_) => FactMask::XML_ATTR,
-            Self::XmlPi(_) => FactMask::XML_PI,
             Self::XmlDoctype(_) => FactMask::XML_DOCTYPE,
             Self::XmlCdata(_) => FactMask::XML_CDATA,
             Self::YamlTag(_) => FactMask::YAML_TAG,
@@ -672,10 +818,11 @@ impl PartialEq for TreeFacts {
 }
 
 impl TreeFacts {
-    /// Creates an empty [`TreeFacts`] table with zero heap allocations.
+    /// Creates an empty [`TreeFacts`] table with zero heap allocations and a runtime-randomized
+    /// namespace hash seed (under `std`).
     #[must_use]
-    pub const fn new() -> Self {
-        Self::with_seed(0)
+    pub fn new() -> Self {
+        Self::with_seed(runtime_hash_seed(DEFAULT_INTERN_SEED))
     }
 
     /// Creates an empty [`TreeFacts`] table whose namespace interning tables are keyed with `seed`.
@@ -814,7 +961,11 @@ mod tests {
         let mut ns = NamespaceTable::new();
         assert!(ns.is_empty());
         assert_eq!(ns.uri_bytes(NamespaceId::EMPTY), Some(b"".as_slice()));
+        assert_eq!(ns.uri_bytes(NamespaceId::HTML), Some(HTML_NAMESPACE_URI));
         assert_eq!(ns.uri_bytes(NamespaceId::XML), Some(XML_NAMESPACE_URI));
+        assert_eq!(ns.intern_uri(HTML_NAMESPACE_URI), NamespaceId::HTML);
+        assert_eq!(NamespaceId::HTML.compact_u8(), 1);
+        assert_eq!(NamespaceId::XML.compact_u8(), 2);
 
         let p_a = ns.intern_prefix(b"a");
         assert_eq!(p_a, ns.intern_prefix(b"a"));
@@ -878,6 +1029,29 @@ mod tests {
         assert_eq!(ns.resolve_default(s2), Some(u_root));
         assert_eq!(ns.resolve_prefix(s2, p_a), Some(u_a1));
 
+        let scope_table = NsScopeTable::from_table(ns.clone());
+        assert!(!scope_table.is_empty());
+        assert_eq!(scope_table.resolve_in_scope(0, b""), Some(u_root));
+        assert_eq!(scope_table.resolve_in_scope(0, b"a"), Some(u_a1));
+        assert_eq!(
+            scope_table.resolve_in_scope(0, b"xml"),
+            Some(NamespaceId::XML)
+        );
+        // Inner scope undeclares default namespace (`xmlns=""`) and shadows `a`.
+        assert_eq!(scope_table.resolve_in_scope(2, b""), None);
+        assert_eq!(scope_table.resolve_in_scope(5, b"a"), Some(u_a2));
+        // Sibling scope `s2` inherits outer root bindings again.
+        assert_eq!(scope_table.resolve_in_scope(9, b""), Some(u_root));
+        assert_eq!(scope_table.resolve_in_scope(9, b"a"), Some(u_a1));
+        // Active in-scope enumeration at `s1` omits undeclared default and shadows `a`.
+        let active_s1 = scope_table.in_scope_namespaces(5);
+        assert!(active_s1.contains(&(PrefixId::XML, NamespaceId::XML)));
+        assert!(active_s1.contains(&(p_a, u_a2)));
+        assert!(!active_s1.iter().any(|&(p, _)| p == PrefixId::DEFAULT));
+        assert!(!active_s1.contains(&(p_a, u_a1)));
+        assert_eq!(scope_table.declared_bindings(2).len(), 2);
+        assert!(scope_table.declared_bindings(5).is_empty());
+
         assert_eq!(
             NamespaceTable::split_qname(b"ns:tag"),
             (b"ns".as_slice(), b"tag".as_slice())
@@ -900,16 +1074,7 @@ mod tests {
         let mut facts = TreeFacts::new();
         let decoded = facts.push_arena(b"decoded&val").expect("arena fit");
         facts.push(5, FactKind::YamlAnchor(FactSpan::source(0, 2)));
-        facts.push(
-            2,
-            FactKind::XmlAttr(XmlAttr {
-                name: FactSpan::source(18, 1),
-                value: decoded,
-                prefix: PrefixId::NONE,
-                ns: NamespaceId::EMPTY,
-                has_value: true,
-            }),
-        );
+        facts.push(2, FactKind::XmlCdata(decoded));
         facts.push(2, FactKind::Style(FactStyle::Single));
         facts.push(0, FactKind::XmlDoctype(FactSpan::source(0, 15)));
         facts.finalize();
@@ -918,7 +1083,7 @@ mod tests {
         assert_eq!(facts.facts_for(1).len(), 0);
         let f2 = facts.facts_for(2);
         assert_eq!(f2.len(), 2);
-        assert!(matches!(f2[0].kind, FactKind::XmlAttr(_)));
+        assert!(matches!(f2[0].kind, FactKind::XmlCdata(_)));
         assert_eq!(f2[1].kind, FactKind::Style(FactStyle::Single));
         assert_eq!(
             facts.resolve_span(decoded, src),
@@ -981,5 +1146,35 @@ mod tests {
             assert_eq!(ns.prefix_bytes(*pid), Some(pfx.as_bytes()));
             assert_eq!(ns.uri_bytes(*uid), Some(uri.as_bytes()));
         }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn default_seeds_are_runtime_randomized() {
+        let mut distinct_ns = false;
+        let first_ns = NamespaceTable::new().prefix_seed();
+        for _ in 0..8 {
+            if NamespaceTable::new().prefix_seed() != first_ns {
+                distinct_ns = true;
+                break;
+            }
+        }
+        assert!(
+            distinct_ns,
+            "NamespaceTable::new should use runtime-randomized hash seeds"
+        );
+
+        let mut distinct_facts = false;
+        let first_f = TreeFacts::new().namespaces().prefix_seed();
+        for _ in 0..8 {
+            if TreeFacts::new().namespaces().prefix_seed() != first_f {
+                distinct_facts = true;
+                break;
+            }
+        }
+        assert!(
+            distinct_facts,
+            "TreeFacts::new should use runtime-randomized hash seeds"
+        );
     }
 }

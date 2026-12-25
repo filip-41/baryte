@@ -25,7 +25,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use stury::engine::{CsvMorselSource, EngineConfig, ParquetMorselSource, Pipeline, Sink};
+use stury::engine::{CsvMorselSource, EngineConfig, ParquetMorselSource, PipelineGraph, Sink};
 use stury::formats::csv::{CsvOptions, CsvSource, sniff_csv};
 use stury::formats::parquet::{ParquetReadOptions, ParquetSource};
 use stury::host::{
@@ -96,7 +96,7 @@ fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
         for r in 0..b.len() {
             let mut row = Vec::with_capacity(b.columns.len());
             for c in &b.columns {
-                row.push(c.slice_row_scalar(r, &b.buffers));
+                row.push(c.slice_row_scalar(r));
             }
             rows.push(row);
         }
@@ -190,7 +190,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
             Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(3))),
         ),
     );
-    let (pushed, residual) = Pipeline::split_filter(&filter_expr);
+    let (pushed, residual) = PipelineGraph::split_filter(&filter_expr);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -218,7 +218,7 @@ fn q1_filtered_ungrouped_agg_csv_and_parquet_matches_duckdb() {
         ],
     };
 
-    let pipe = Pipeline::new(EngineConfig::default())
+    let pipe = PipelineGraph::new()
         .with_optional_filter(residual)
         .with_sink(Sink::HashAggregate(agg_spec));
 
@@ -354,7 +354,7 @@ fn q2_low_cardinality_group_by_nulls_and_string_view_csv_and_parquet() {
             AggOp::Max(1),
         ],
     };
-    let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::HashAggregate(spec));
+    let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(spec));
     let clock = MonotonicClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
@@ -513,8 +513,8 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
         aggs: vec![AggOp::CountStar, AggOp::Sum(2)],
     };
 
-    let pipe_int = Pipeline::new(EngineConfig::default()).with_sink(Sink::HashAggregate(spec_int));
-    let pipe_str = Pipeline::new(EngineConfig::default()).with_sink(Sink::HashAggregate(spec_str));
+    let pipe_int = PipelineGraph::new().with_sink(Sink::HashAggregate(spec_int));
+    let pipe_str = PipelineGraph::new().with_sink(Sink::HashAggregate(spec_str));
     let clock = MonotonicClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
@@ -524,19 +524,19 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
         let mut rows = Vec::new();
         for b in bs {
             for r in 0..b.len() {
-                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int64(mn) = b.columns[3].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(mn) = b.columns[3].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int64(mx) = b.columns[4].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(mx) = b.columns[4].slice_row_scalar(r) else {
                     panic!()
                 };
                 rows.push((k, c, s, mn, mx));
@@ -550,13 +550,13 @@ fn q3_high_cardinality_partitioned_int64_and_string_view_csv_and_parquet() {
         let mut rows = Vec::new();
         for b in bs {
             for r in 0..b.len() {
-                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
                     panic!()
                 };
-                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
                     panic!()
                 };
                 rows.push((k, c, s));
@@ -738,7 +738,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
         ],
     );
 
-    let pipe_rows = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_rows));
+    let pipe_rows = PipelineGraph::new().with_sink(Sink::Window(spec_rows));
     let clock = MonotonicClock::new();
     let pool4 = ThreadPoolExecutor::new(4);
     let csv_bytes = std::fs::read(csv_tmp.path()).unwrap();
@@ -850,7 +850,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
             WindowOp::Count(3),
         ],
     );
-    let pipe_range = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_range));
+    let pipe_range = PipelineGraph::new().with_sink(Sink::Window(spec_range));
     let reader: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(pq_tmp.path()).unwrap());
     let src = ParquetMorselSource::new(ParquetSource::new(reader, None, Vec::new(), None).unwrap());
     let (range_batches, _) = pipe_range
@@ -935,7 +935,7 @@ fn q4_sliding_window_rows_range_and_single_partition_parallel_parity() {
                 },
             ],
         );
-        let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec_single));
+        let pipe = PipelineGraph::new().with_sink(Sink::Window(spec_single));
 
         let r1: Arc<dyn ReadAt> = Arc::new(FileReadAt::open(big_pq.path()).unwrap());
         let s1 = ParquetMorselSource::new(ParquetSource::new(r1, None, Vec::new(), None).unwrap());
@@ -1015,7 +1015,7 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
             Expr::binary(BinaryOp::Eq, Expr::col(2), Expr::lit(ScalarValue::Int64(0))),
         ),
     );
-    let (pushed, residual) = Pipeline::split_filter(&full_filter);
+    let (pushed, residual) = PipelineGraph::split_filter(&full_filter);
     assert_eq!(pushed.len(), 1);
     assert!(residual.is_some());
 
@@ -1047,7 +1047,7 @@ fn q5_parquet_page_index_pushdown_residual_filter_and_topk() {
         SortKey::asc(0),
     ];
 
-    let pipe = Pipeline::new(EngineConfig::default())
+    let pipe = PipelineGraph::new()
         .with_optional_filter(residual)
         .with_sink(Sink::TopK { keys, limit: 25 });
 
@@ -1500,7 +1500,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
             Expr::binary(BinaryOp::Eq, Expr::col(1), Expr::lit(ScalarValue::Int64(3))),
         ),
     );
-    let (pushed, residual) = Pipeline::split_filter(&filter);
+    let (pushed, residual) = PipelineGraph::split_filter(&filter);
     assert_eq!(pushed.len(), 2);
     assert!(residual.is_some());
 
@@ -1513,7 +1513,7 @@ fn pure_rust_csv_read_at_filtered_ungrouped_agg_1t_vs_4t() {
             AggOp::Max(2),
         ],
     };
-    let pipe = Pipeline::new(EngineConfig::default())
+    let pipe = PipelineGraph::new()
         .with_optional_filter(residual)
         .with_sink(Sink::HashAggregate(agg));
 
@@ -1603,7 +1603,7 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
             } else {
                 format!("long_group_key_{hi_k:06}") // out-of-line > 12 B
             };
-            if let ColumnData::StringView(v) = &mut b.columns[2].data {
+            if let ColumnData::StringView { views: v, .. } = &mut b.columns[2].data {
                 let bytes = s.as_bytes();
                 if let Some(inl) = StringView::try_new_inline(bytes) {
                     v.push(inl);
@@ -1618,8 +1618,10 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
             }
         }
         b.columns[0].set_arrow_validity(Some(low_bm));
-        if !arena.is_empty() {
-            b.buffers.push(BufferBacking::from_vec(arena));
+        if !arena.is_empty()
+            && let ColumnData::StringView { buffers, .. } = &mut b.columns[2].data
+        {
+            let _ = buffers.push(BufferBacking::from_vec(arena));
         }
         b.raw_len = len;
         b.batch_seq = batches.len() as u64;
@@ -1634,11 +1636,10 @@ fn pure_rust_batch_slice_group_by_low_and_high_card_1t_vs_4t() {
         ("high_card_i64", vec![1], 26_000usize),
         ("high_card_str", vec![2], 26_000usize),
     ] {
-        let pipe =
-            Pipeline::new(EngineConfig::default()).with_sink(Sink::HashAggregate(AggregateSpec {
-                group_by,
-                aggs: vec![AggOp::CountStar, AggOp::Sum(3)],
-            }));
+        let pipe = PipelineGraph::new().with_sink(Sink::HashAggregate(AggregateSpec {
+            group_by,
+            aggs: vec![AggOp::CountStar, AggOp::Sum(3)],
+        }));
         let src1 = BatchSliceSource::new(schema.clone(), &batches);
         let (o1, _) = pipe
             .execute(&src1, &InlineExecutor, &NeverCancel, &clock)
@@ -1704,7 +1705,7 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
                 WindowOp::Max(2),
             ],
         );
-        let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(spec));
+        let pipe = PipelineGraph::new().with_sink(Sink::Window(spec));
         let s1 = BatchSliceSource::new(schema.clone(), std::slice::from_ref(&batch));
         let (o1, _) = pipe
             .execute(&s1, &InlineExecutor, &NeverCancel, &clock)
@@ -1740,7 +1741,7 @@ fn pure_rust_batch_slice_windows_rows_range_and_single_partition_parallel() {
         },
         vec![WindowOp::RowNumber, WindowOp::Sum(1), WindowOp::Max(1)],
     );
-    let sp_pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::Window(sp_spec));
+    let sp_pipe = PipelineGraph::new().with_sink(Sink::Window(sp_spec));
     let sp1 = BatchSliceSource::new(sp_schema.clone(), std::slice::from_ref(&sp));
     let (b1, _) = sp_pipe
         .execute(&sp1, &InlineExecutor, &NeverCancel, &clock)
@@ -1771,7 +1772,7 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
         true,
         true,
     );
-    let (pushed, residual) = Pipeline::split_filter(&filter);
+    let (pushed, residual) = PipelineGraph::split_filter(&filter);
     assert_eq!(pushed.len(), 1);
     assert!(residual.is_none());
 
@@ -1788,7 +1789,7 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
     assert_eq!(pq.stats().pages_pruned, 97);
 
     let keys = vec![SortKey::desc(1), SortKey::desc(0)];
-    let pipe = Pipeline::new(EngineConfig::default()).with_sink(Sink::TopK {
+    let pipe = PipelineGraph::new().with_sink(Sink::TopK {
         keys: keys.clone(),
         limit: 25,
     });
@@ -1815,7 +1816,7 @@ fn pure_rust_parquet_page_index_topk_and_shared_budget_pool() {
     // 2. Verify `Sink::Sort` respects `EngineConfig::memory_limit` via shared `BudgetPool`.
     let reader2: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(bytes));
     let pq2 = ParquetSource::new(reader2, None, Vec::new(), None).unwrap();
-    let tight_pipe = Pipeline::new(EngineConfig {
+    let tight_pipe = PipelineGraph::with_config(EngineConfig {
         memory_limit: 1024, // far below 100k rows (~2 MB)
         ..EngineConfig::default()
     })

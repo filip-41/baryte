@@ -8,11 +8,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::format::push_inline_comment_piece;
+use super::parse::is_valid_json5_ident;
 use super::{JsonCstAdapter, JsonDialect, KeyStyle, root_value_node};
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    clone_subtree, clone_trivia, detect_newline_with_ancestors, format_quoted_string,
+    clone_subtree, clone_trivia, detect_newline_with_ancestors, format_int_with_radix,
+    format_quoted_string, has_comment, node_outer_trivia, node_parent_and_slot,
     pre_comma_last_token, push_indent_trivia,
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, QuoteStyle};
@@ -51,10 +53,14 @@ impl BuildCtx {
     }
 
     pub(super) fn for_parent(tree: &CstTree, parent: NodeId, adapter: JsonCstAdapter) -> Self {
-        let c = tree
-            .node(parent)
-            .filter(|n| n.syntax_kind().is_entry_or_item())
-            .map_or(parent, |n| NodeId(n.parent));
+        let c = if tree
+            .kind_of(parent)
+            .is_some_and(SyntaxKind::is_entry_or_item)
+        {
+            tree.parent_of(parent)
+        } else {
+            parent
+        };
         let mut ctx = Self::for_container(tree, c, adapter);
         ctx.indent = leading_indent_bytes(tree, parent);
         ctx
@@ -65,13 +71,6 @@ impl BuildCtx {
         out.indent.extend_from_slice(&self.indent_step);
         out
     }
-}
-
-struct ContainerSpec<'a> {
-    kind: SyntaxKind,
-    open: &'a [u8],
-    close: &'a [u8],
-    len: usize,
 }
 
 pub(super) struct ValueBuilder<'a, 't> {
@@ -85,10 +84,7 @@ impl ValueBuilder<'_, '_> {
     fn sep_comma(&mut self) -> Result<TokenId, EditError> {
         let mut tr = Vec::new();
         if self.ctx.multiline {
-            tr.push(
-                self.ed
-                    .make_synth_trivia(TriviaKind::Newline, self.ctx.nl)?,
-            );
+            tr.push(self.ed.nl(self.ctx.nl)?);
         } else {
             push_indent_trivia(self.ed, &self.ctx.comma_ws, &mut tr)?;
         }
@@ -108,15 +104,13 @@ impl ValueBuilder<'_, '_> {
         let kt = self.ed.alloc_synth_token(kk, kf, &kb, &lead, &[])?;
         let mut ctr = Vec::new();
         push_indent_trivia(self.ed, &self.ctx.colon_ws, &mut ctr)?;
-        let ct = self
-            .ed
-            .alloc_synth_token(TokenKind::PUNCT, 0, b":", &[], &ctr)?;
+        let ct = self.ed.synth_punct(b":", &[], &ctr)?;
         let vn = self.build_value(value, Vec::new(), trail)?;
         Ok(self.ed.alloc_synth_node(
             SyntaxKind::MEMBER,
             node_flags::FLOW,
             0,
-            &[ChildId::token(kt)?, ChildId::token(ct)?, ChildId::node(vn)?],
+            &[ChildId::token(kt)?, ct, ChildId::node(vn)?],
         )?)
     }
 
@@ -150,12 +144,10 @@ impl ValueBuilder<'_, '_> {
                 import_raw_value_node(self.ed, &parsed, lead, trail)
             }
             ValueSpec::Array(elems) => self.build_container(
-                ContainerSpec {
-                    kind: SyntaxKind::ARRAY,
-                    open: b"[",
-                    close: b"]",
-                    len: elems.len(),
-                },
+                SyntaxKind::ARRAY,
+                b"[",
+                b"]",
+                elems.len(),
                 lead,
                 trail,
                 |vb, i, l, t| {
@@ -170,21 +162,17 @@ impl ValueBuilder<'_, '_> {
                 },
             ),
             ValueSpec::Object(members) => self.build_container(
-                ContainerSpec {
-                    kind: SyntaxKind::OBJECT,
-                    open: b"{",
-                    close: b"}",
-                    len: members.len(),
-                },
+                SyntaxKind::OBJECT,
+                b"{",
+                b"}",
+                members.len(),
                 lead,
                 trail,
                 |vb, i, l, t| {
                     let mn = vb.build_member(&members[i].0, &members[i].1, l, t)?;
                     if i + 1 < members.len() {
-                        let ct = vb.sep_comma()?;
-                        let end = vb.ed.tree().children_of(mn).len();
-                        vb.ed
-                            .splice_children(mn, end..end, vec![ChildId::token(ct)?]);
+                        let ct = ChildId::token(vb.sep_comma()?)?;
+                        vb.ed.push_child(mn, ct);
                     }
                     Ok(mn)
                 },
@@ -192,9 +180,13 @@ impl ValueBuilder<'_, '_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_container<F>(
         &mut self,
-        spec: ContainerSpec<'_>,
+        kind: SyntaxKind,
+        open: &[u8],
+        close: &[u8],
+        len: usize,
         lead: Vec<TriviaPiece>,
         trail: Vec<TriviaPiece>,
         mut item_fn: F,
@@ -208,28 +200,19 @@ impl ValueBuilder<'_, '_> {
         ) -> Result<NodeId, EditError>,
     {
         let (mut open_tr, mut close_lead) = (Vec::new(), Vec::new());
-        if self.ctx.multiline && spec.len > 0 {
-            open_tr.push(
-                self.ed
-                    .make_synth_trivia(TriviaKind::Newline, self.ctx.nl)?,
-            );
+        if self.ctx.multiline && len > 0 {
+            open_tr.push(self.ed.nl(self.ctx.nl)?);
             push_indent_trivia(self.ed, &self.ctx.indent, &mut close_lead)?;
         }
-        let ot = self
-            .ed
-            .alloc_synth_token(TokenKind::PUNCT, 0, spec.open, &lead, &open_tr)?;
-        let mut children = Vec::with_capacity(spec.len + 2);
-        children.push(ChildId::token(ot)?);
+        let mut children = Vec::with_capacity(len + 2);
+        children.push(self.ed.synth_punct(open, &lead, &open_tr)?);
         let child_ctx = self.ctx.nested();
-        for i in 0..spec.len {
+        for i in 0..len {
             let (mut il, mut it) = (Vec::new(), Vec::new());
             if child_ctx.multiline {
                 push_indent_trivia(self.ed, &child_ctx.indent, &mut il)?;
-                if i + 1 == spec.len {
-                    it.push(
-                        self.ed
-                            .make_synth_trivia(TriviaKind::Newline, child_ctx.nl)?,
-                    );
+                if i + 1 == len {
+                    it.push(self.ed.nl(child_ctx.nl)?);
                 }
             }
             let mut sub = ValueBuilder {
@@ -240,13 +223,10 @@ impl ValueBuilder<'_, '_> {
             };
             children.push(ChildId::node(item_fn(&mut sub, i, il, it)?)?);
         }
-        let ct = self
-            .ed
-            .alloc_synth_token(TokenKind::PUNCT, 0, spec.close, &close_lead, &trail)?;
-        children.push(ChildId::token(ct)?);
+        children.push(self.ed.synth_punct(close, &close_lead, &trail)?);
         Ok(self
             .ed
-            .alloc_synth_node(spec.kind, node_flags::FLOW, 0, &children)?)
+            .alloc_synth_node(kind, node_flags::FLOW, 0, &children)?)
     }
 }
 
@@ -257,38 +237,13 @@ pub(super) fn replace_raw_node(
     raw: &str,
 ) -> Result<(), EditError> {
     let parsed = adapter.validate_raw_value(raw)?;
-    let (parent, child_idx, lead, trail) = node_replacement_slot(tree, val_nid)?;
+    let (parent, child_idx) = node_parent_and_slot(tree, val_nid)?;
+    let (lead, trail) = node_outer_trivia(tree, val_nid);
     let mut ed = BatchEditor::new(tree);
     let imp = import_raw_value_node(&mut ed, &parsed, lead, trail)?;
     ed.replace_subtree(parent, child_idx, ChildId::node(imp)?);
     ed.commit()?;
     Ok(())
-}
-
-pub(super) fn node_replacement_slot(
-    tree: &CstTree,
-    val_nid: NodeId,
-) -> Result<(NodeId, usize, Vec<TriviaPiece>, Vec<TriviaPiece>), EditError> {
-    let parent = NodeId(tree.node(val_nid).ok_or(EditError::InvalidTarget)?.parent);
-    if parent.is_none() {
-        return Err(EditError::InvalidTarget);
-    }
-    let cid = ChildId::node(val_nid)?;
-    let idx = tree
-        .children_of(parent)
-        .iter()
-        .position(|&c| c == cid)
-        .ok_or(EditError::InvalidTarget)?;
-    Ok((
-        parent,
-        idx,
-        tree.first_token(val_nid)
-            .map(|t| tree.leading_trivia(t).to_vec())
-            .unwrap_or_default(),
-        tree.last_token(val_nid)
-            .map(|t| tree.trailing_trivia(t).to_vec())
-            .unwrap_or_default(),
-    ))
 }
 
 fn import_raw_value_node(
@@ -299,10 +254,7 @@ fn import_raw_value_node(
 ) -> Result<NodeId, EditError> {
     let src_val = root_value_node(parsed).ok_or(EditError::SyntaxError)?;
     if let Some(ft) = parsed.first_token(src_val)
-        && parsed
-            .leading_trivia(ft)
-            .iter()
-            .any(|p| p.kind().is_comment())
+        && has_comment(parsed.leading_trivia(ft))
     {
         lead.extend(clone_trivia(ed, parsed, parsed.leading_trivia(ft))?);
     }
@@ -312,15 +264,13 @@ fn import_raw_value_node(
             .last_token(src_val)
             .map(|t| parsed.trailing_trivia(t)),
         parsed
-            .children_of(parsed.root())
-            .last()
-            .and_then(|c| c.as_token())
+            .last_child_token(parsed.root())
             .map(|t| parsed.leading_trivia(t)),
     ]
     .into_iter()
     .flatten()
     {
-        if tr.iter().any(|p| p.kind().is_comment()) {
+        if has_comment(tr) {
             merged_trail.extend(clone_trivia(ed, parsed, tr)?);
         }
     }
@@ -370,13 +320,16 @@ pub(super) fn import_raw_entry(
     if let Some(ft) = parsed.first_token(entry_nid) {
         collect_trivia_bytes(&parsed, parsed.leading_trivia(ft), &mut raw_lead);
     }
-    if let Some(last) = pre_comma_last_token(&parsed, entry_nid, skip_comma) {
-        collect_trivia_bytes(&parsed, parsed.trailing_trivia(last), &mut raw_trail);
+    for tok in [
+        pre_comma_last_token(&parsed, entry_nid, skip_comma),
+        skip_comma,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        collect_trivia_bytes(&parsed, parsed.trailing_trivia(tok), &mut raw_trail);
     }
-    if let Some(comma) = skip_comma {
-        collect_trivia_bytes(&parsed, parsed.trailing_trivia(comma), &mut raw_trail);
-    }
-    if let Some(ct) = parsed.children_of(ro).last().and_then(|c| c.as_token()) {
+    if let Some(ct) = parsed.last_child_token(ro) {
         collect_trivia_bytes(&parsed, parsed.leading_trivia(ct), &mut raw_trail);
     }
     let (lead, trail) = build_entry_outer_trivia(
@@ -403,18 +356,18 @@ pub(super) fn build_entry_outer_trivia(
         if !multiline {
             for (idx, (k, b)) in raw_lead.iter().filter(|(k, _)| k.is_comment()).enumerate() {
                 if idx > 0 {
-                    lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+                    lead.push(ed.sp()?);
                 }
                 push_inline_comment_piece(ed, *k, b, &mut lead)?;
             }
             if !lead.is_empty() {
-                lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+                lead.push(ed.sp()?);
             }
         } else {
             let mut at_start = true;
             for (k, b) in raw_lead {
                 if *k == TriviaKind::Newline {
-                    lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                    lead.push(ed.nl(nl)?);
                     at_start = true;
                 } else if k.is_horizontal_ws() {
                     if !at_start {
@@ -434,10 +387,10 @@ pub(super) fn build_entry_outer_trivia(
                 .last()
                 .is_some_and(|p| p.kind() == TriviaKind::LineComment)
             {
-                lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                lead.push(ed.nl(nl)?);
                 push_indent_trivia(ed, indent, &mut lead)?;
             } else if !lead.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+                lead.push(ed.sp()?);
             }
         }
     } else if multiline {
@@ -450,7 +403,7 @@ pub(super) fn build_entry_outer_trivia(
         .position(|(k, _)| *k == TriviaKind::Newline)
         .unwrap_or(raw_trail.len());
     for (k, b) in raw_trail[..first_nl].iter().filter(|(k, _)| k.is_comment()) {
-        trail.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+        trail.push(ed.sp()?);
         if multiline {
             trail.push(ed.make_synth_trivia(*k, b)?);
         } else {
@@ -458,7 +411,7 @@ pub(super) fn build_entry_outer_trivia(
         }
     }
     if multiline {
-        trail.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+        trail.push(ed.nl(nl)?);
     }
     Ok((lead, trail))
 }
@@ -469,15 +422,17 @@ pub(super) fn format_key_token(
     style: KeyStyle,
 ) -> (TokenKind, u8, Vec<u8>) {
     let mut b = Vec::with_capacity(key.len() + 2);
-    adapter.format_key_styled(key, style, &mut b);
-    let (k, f) = if b.starts_with(b"\"") {
-        (TokenKind::STRING, token_flags::DOUBLE_QUOTED)
-    } else if b.starts_with(b"'") {
-        (TokenKind::STRING, token_flags::SINGLE_QUOTED)
-    } else {
-        (TokenKind::IDENT, 0)
-    };
-    (k, f, b)
+    if adapter.dialect() == JsonDialect::Json5 {
+        if style == KeyStyle::Unquoted && is_valid_json5_ident(key) {
+            return (TokenKind::IDENT, 0, key.as_bytes().to_vec());
+        }
+        if style == KeyStyle::Single {
+            format_quoted_string(key, QuoteStyle::Single, &mut b);
+            return (TokenKind::STRING, token_flags::SINGLE_QUOTED, b);
+        }
+    }
+    format_quoted_string(key, QuoteStyle::Double, &mut b);
+    (TokenKind::STRING, token_flags::DOUBLE_QUOTED, b)
 }
 
 pub(super) fn format_scalar_spec(
@@ -487,29 +442,40 @@ pub(super) fn format_scalar_spec(
     existing_bytes: Option<&[u8]>,
     default_quote: QuoteStyle,
 ) -> Result<(TokenKind, u8, Vec<u8>), EditError> {
-    let mut out = Vec::new();
+    let is_json5 = adapter.dialect() == JsonDialect::Json5;
     match value {
         ValueSpec::Null => Ok((TokenKind::NULL, 0, b"null".to_vec())),
         ValueSpec::Bool(b) => Ok((
             TokenKind::BOOL,
             0,
-            if *b {
-                b"true".as_slice()
-            } else {
-                b"false".as_slice()
-            }
-            .to_vec(),
+            (if *b { b"true".as_slice() } else { b"false" }).to_vec(),
         )),
-        ValueSpec::Int(v) => {
-            adapter.format_i64(*v, existing_bytes, &mut out);
-            Ok((TokenKind::NUMBER, 0, out))
-        }
+        ValueSpec::Int(v) => Ok((
+            TokenKind::NUMBER,
+            0,
+            format_int_with_radix(
+                *v,
+                is_json5.then_some(existing_bytes).flatten(),
+                is_json5,
+                false,
+            ),
+        )),
         ValueSpec::Float(v) => {
-            adapter.format_f64(*v, &mut out)?;
-            Ok((TokenKind::NUMBER, 0, out))
+            let bytes = if v.is_finite() {
+                format!("{v}").into_bytes()
+            } else if !is_json5 {
+                return Err(EditError::UnspellableValue);
+            } else if v.is_nan() {
+                b"NaN".to_vec()
+            } else if v.is_sign_negative() {
+                b"-Infinity".to_vec()
+            } else {
+                b"Infinity".to_vec()
+            };
+            Ok((TokenKind::NUMBER, 0, bytes))
         }
         ValueSpec::String(s) => {
-            let q = if adapter.dialect() == JsonDialect::Json5 {
+            let q = if is_json5 {
                 existing_tok.map_or(default_quote, |t| {
                     if t.has_flag(token_flags::SINGLE_QUOTED) {
                         QuoteStyle::Single
@@ -522,6 +488,7 @@ pub(super) fn format_scalar_spec(
             } else {
                 QuoteStyle::Double
             };
+            let mut out = Vec::with_capacity(s.len() + 2);
             format_quoted_string(s, q, &mut out);
             let fl = if q == QuoteStyle::Single {
                 token_flags::SINGLE_QUOTED

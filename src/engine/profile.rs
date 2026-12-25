@@ -40,7 +40,7 @@ impl OperatorProfile {
     }
 }
 
-/// Aggregated execution profile for a completed [`super::Pipeline`] run.
+/// Aggregated execution profile for a completed [`super::PipelineGraph`] run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryProfile {
     /// Ordered per-operator execution profiles from source to sink.

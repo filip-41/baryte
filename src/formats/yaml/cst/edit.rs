@@ -21,7 +21,7 @@ use super::build::{
 use super::facts::{
     check_scalar_tag_compat, doc_start_marker, empty_lead_needs_nl, ensure_doc_marker_sep,
     guard_yaml_root_bom, is_empty_null_scalar, mutate_yaml_comment, mutate_yaml_decoration,
-    next_token_needs_nl, reconcile_prev_sep_trivia, style_from_flags,
+    next_token_needs_nl, reconcile_prev_sep_trivia,
 };
 use super::format::{format_block_to_flow, format_flow_to_block};
 use super::parse::parse_yaml_cst;
@@ -30,11 +30,11 @@ use super::scalar::{
     Chomping, ScalarFmtCtx, YamlScalarStyle, format_yaml_string_ctx, parse_block_scalar_header,
 };
 use super::{
-    YamlCstAdapter, detect_token_style, entry_colon_token, entry_key_node, entry_value_node,
-    extract_same_line_comments, flow_open_punct_index, is_block_container, is_compact_in_seq_item,
-    is_delimited_flow_container, is_flow_container, item_dash_token, node_base_indent_col,
-    node_decorations, node_tag_token, pack_yaml_meta, root_value_node, scalar_payload_token,
-    subtree_has_comments,
+    YamlCstAdapter, detect_token_style, entry_colon_token, entry_key_node, entry_sep_token,
+    entry_value_node, extract_same_line_comments, flow_open_punct_index, is_block_container,
+    is_compact_in_seq_item, is_delimited_flow_container, is_flow_container,
+    key_ends_with_unspaced_prop, node_base_indent_col, node_decorations, node_tag_token,
+    pack_yaml_meta, root_value_node, scalar_payload_token, style_from_flags, subtree_has_comments,
 };
 use crate::model::TreeTape;
 use crate::model::cst::driver::{
@@ -43,9 +43,11 @@ use crate::model::cst::driver::{
 };
 use crate::model::cst::editor::{BatchEditor, TapeProvenance};
 use crate::model::cst::helpers::{
-    SingleTokenReplace, apply_hoisted_comment, clone_subtree, compute_hoisted_comment,
-    detect_newline_with_ancestors, replace_single_token, resolve_entry_in_container,
-    resolve_position_in_slots, resolve_value_node, validate_permutation,
+    apply_hoisted_comment, clone_subtree, compute_hoisted_comment, detect_newline_with_ancestors,
+    ends_with_nl_byte, ensure_trailing_nl, has_comment, has_nl, move_slot_in_parent,
+    node_outer_trivia, node_parent_and_slot, replace_single_token, resolve_entry_in_container,
+    resolve_position_in_slots, resolve_value_node, splice_reordered_slots, validate_comment_ctrl,
+    validate_permutation,
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, IndentedBlock};
 use crate::model::cst::source::SourceBuf;
@@ -56,6 +58,42 @@ use crate::model::cst::tree::{
 use crate::model::cst::trivia::{CommentPolicy, classify_item_leading, is_multiline_interior};
 use crate::model::cst::{SyntaxKind, TokenKind};
 use crate::model::facts::TreeFacts;
+
+fn unshare_alias(
+    tree: &mut CstTree,
+    alias_site: NodeId,
+    anchor_node: NodeId,
+    anchor: String,
+    reason: &'static str,
+    allow_unshare: bool,
+    unshared: &mut Vec<UnshareEvent>,
+) -> Result<NodeId, EditError> {
+    if !allow_unshare {
+        return Err(EditError::AliasUnshare);
+    }
+    let new_nid = materialize_alias_site(tree, alias_site, anchor_node)?;
+    unshared.push(UnshareEvent { anchor, reason });
+    Ok(new_nid)
+}
+
+fn unshare_inherited(
+    tree: &mut CstTree,
+    target_map: NodeId,
+    source_node: NodeId,
+    anchor: String,
+    allow_unshare: bool,
+    unshared: &mut Vec<UnshareEvent>,
+) -> Result<NodeId, EditError> {
+    if !allow_unshare {
+        return Err(EditError::AliasUnshare);
+    }
+    let new_en = materialize_inherited_entry(tree, target_map, source_node)?;
+    unshared.push(UnshareEvent {
+        anchor,
+        reason: "materialized inherited merge key",
+    });
+    entry_value_node(tree, new_en).ok_or(EditError::InvalidTarget)
+}
 
 impl CstEditDriver for YamlCstAdapter {
     fn parse(&self, src: SourceBuf) -> Result<CstTree, EditError> {
@@ -84,22 +122,20 @@ impl CstEditDriver for YamlCstAdapter {
         cur: NodeId,
         step: EditStep<'_>,
     ) -> Result<NodeId, EditError> {
-        match (
-            tree.node(cur)
-                .ok_or(EditError::InvalidTarget)?
-                .syntax_kind(),
-            step,
-        ) {
+        match (tree.kind_of(cur).ok_or(EditError::InvalidTarget)?, step) {
             (SyntaxKind::MAPPING, EditStep::Key(k)) => {
                 let en = find_yaml_entry(tree, cur, k).ok_or(EditError::NotFound)?;
                 entry_value_node(tree, en).ok_or(EditError::InvalidTarget)
             }
             (SyntaxKind::SEQUENCE, EditStep::Index(i)) => {
                 let ci = DelimitedFlow::nth_item_index(tree, cur, i).ok_or(EditError::NotFound)?;
-                let item = tree.children_of(cur)[ci]
-                    .as_node()
-                    .ok_or(EditError::InvalidTarget)?;
-                entry_value_node(tree, item).ok_or(EditError::InvalidTarget)
+                entry_value_node(
+                    tree,
+                    tree.children_of(cur)[ci]
+                        .as_node()
+                        .ok_or(EditError::InvalidTarget)?,
+                )
+                .ok_or(EditError::InvalidTarget)
             }
             _ => Err(EditError::NotFound),
         }
@@ -113,44 +149,28 @@ impl CstEditDriver for YamlCstAdapter {
         allow_unshare: bool,
         unshared: &mut Vec<UnshareEvent>,
     ) -> Result<NodeId, EditError> {
-        if tree
-            .node(cur)
-            .is_some_and(|n| n.syntax_kind() == SyntaxKind::YAML_ALIAS)
-        {
+        if tree.is_kind(cur, SyntaxKind::YAML_ALIAS) {
             let (name, anchor_node) = find_anchor_for_alias(tree, cur)?;
-            if !allow_unshare {
-                return Err(EditError::AliasUnshare);
-            }
-            cur = materialize_alias_site(tree, cur, anchor_node)?;
-            unshared.push(UnshareEvent {
-                anchor: name,
-                reason: "unshared alias during path traversal",
-            });
+            cur = unshare_alias(
+                tree,
+                cur,
+                anchor_node,
+                name,
+                "unshared alias during path traversal",
+                allow_unshare,
+                unshared,
+            )?;
         }
         match self.resolve_step(tree, cur, step) {
             Ok(next) => Ok(next),
             Err(EditError::NotFound)
-                if matches!(step, EditStep::Key(_))
-                    && tree.node(cur).is_some_and(|n| {
-                        n.syntax_kind() == SyntaxKind::MAPPING && n.has_flag(node_flags::MERGED_MAP)
-                    }) =>
+                if let EditStep::Key(k) = step
+                    && tree.is_kind(cur, SyntaxKind::MAPPING)
+                    && tree.node_has_flag(cur, node_flags::MERGED_MAP) =>
             {
-                let EditStep::Key(k) = step else {
-                    return Err(EditError::NotFound);
-                };
-                if let Some((src_entry, anchor_name)) = find_inherited_merge_entry(tree, cur, k) {
-                    if !allow_unshare {
-                        return Err(EditError::AliasUnshare);
-                    }
-                    let new_en = materialize_inherited_entry(tree, cur, src_entry)?;
-                    unshared.push(UnshareEvent {
-                        anchor: anchor_name,
-                        reason: "materialized inherited merge key",
-                    });
-                    entry_value_node(tree, new_en).ok_or(EditError::InvalidTarget)
-                } else {
-                    Err(EditError::NotFound)
-                }
+                let (src_entry, anchor_name) =
+                    find_inherited_merge_entry(tree, cur, k).ok_or(EditError::NotFound)?;
+                unshare_inherited(tree, cur, src_entry, anchor_name, allow_unshare, unshared)
             }
             Err(e) => Err(e),
         }
@@ -164,12 +184,10 @@ impl CstEditDriver for YamlCstAdapter {
         unshared: &mut Vec<UnshareEvent>,
     ) -> Result<ChildId, EditError> {
         match prov {
-            TapeProvenance::Direct(cid) => {
-                if !tree.is_child_reachable_from_root(cid) {
-                    return Err(EditError::NotFound);
-                }
-                Ok(cid)
-            }
+            TapeProvenance::Direct(cid) => tree
+                .is_child_reachable_from_root(cid)
+                .then_some(cid)
+                .ok_or(EditError::NotFound),
             TapeProvenance::YamlAlias {
                 alias_site,
                 anchor_node,
@@ -179,16 +197,16 @@ impl CstEditDriver for YamlCstAdapter {
                 {
                     return Err(EditError::NotFound);
                 }
-                if !allow_unshare {
-                    return Err(EditError::AliasUnshare);
-                }
                 let name = anchor_name_of(tree, anchor_node).unwrap_or_default();
-                let new_nid = materialize_alias_site(tree, alias_site, anchor_node)?;
-                unshared.push(UnshareEvent {
-                    anchor: name,
-                    reason: "unshared YAML alias target",
-                });
-                Ok(ChildId::node(new_nid)?)
+                Ok(ChildId::node(unshare_alias(
+                    tree,
+                    alias_site,
+                    anchor_node,
+                    name,
+                    "unshared YAML alias target",
+                    allow_unshare,
+                    unshared,
+                )?)?)
             }
             TapeProvenance::YamlInherited {
                 target_map,
@@ -199,17 +217,15 @@ impl CstEditDriver for YamlCstAdapter {
                 {
                     return Err(EditError::NotFound);
                 }
-                if !allow_unshare {
-                    return Err(EditError::AliasUnshare);
-                }
-                let anchor_name = enclosing_anchor_name(tree, source_node).unwrap_or_default();
-                let new_en = materialize_inherited_entry(tree, target_map, source_node)?;
-                unshared.push(UnshareEvent {
-                    anchor: anchor_name,
-                    reason: "materialized inherited merge key",
-                });
-                let val = entry_value_node(tree, new_en).ok_or(EditError::InvalidTarget)?;
-                Ok(ChildId::node(val)?)
+                let anc = enclosing_anchor_name(tree, source_node).unwrap_or_default();
+                Ok(ChildId::node(unshare_inherited(
+                    tree,
+                    target_map,
+                    source_node,
+                    anc,
+                    allow_unshare,
+                    unshared,
+                )?)?)
             }
         }
     }
@@ -227,157 +243,20 @@ impl CstEditDriver for YamlCstAdapter {
 
     fn set(&self, tree: &mut CstTree, target: ChildId, value: ValueSpec) -> Result<(), EditError> {
         let val_nid = resolve_value_node(tree, target, entry_value_node)?;
-        let parent = NodeId(tree.node(val_nid).ok_or(EditError::InvalidTarget)?.parent);
-        let child_idx = tree
-            .children_of(parent)
-            .iter()
-            .position(|&c| c == ChildId(val_nid.0))
-            .ok_or(EditError::InvalidTarget)?;
-        let in_flow = tree
-            .node(parent)
-            .is_some_and(|n| n.has_flag(node_flags::FLOW));
+        let (parent, child_idx) = node_parent_and_slot(tree, val_nid)?;
+        let in_flow = tree.node_has_flag(parent, node_flags::FLOW);
+        let missing_colon = matches!(
+            tree.kind_of(parent),
+            Some(SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY)
+        ) && entry_colon_token(tree, parent).is_none();
 
-        let is_mapping_entry = tree.node(parent).is_some_and(|n| {
-            matches!(
-                n.syntax_kind(),
-                SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY
-            )
-        });
-        let missing_colon = is_mapping_entry && entry_colon_token(tree, parent).is_none();
-
-        // Fast path: scalar -> scalar update preserving anchor/tag/style/trivia.
         if !missing_colon
-            && tree
-                .node(val_nid)
-                .is_some_and(|n| n.syntax_kind() == SyntaxKind::SCALAR)
+            && tree.is_kind(val_nid, SyntaxKind::SCALAR)
             && value.is_scalar()
             && let Some((slot, tid)) = scalar_payload_token(tree, val_nid)
         {
-            let old = *tree.token(tid).ok_or(EditError::InvalidTarget)?;
-            let old_bytes = tree.token_bytes(tid).to_vec();
-            let nl = detect_newline_with_ancestors(tree, val_nid);
-            let step = Self::detect_indent_step(tree, val_nid);
-            let block_ind = node_base_indent_col(tree, val_nid) + step;
-            let (kind, flags, bytes) = format_scalar_value(
-                &value,
-                detect_token_style(&old, Some(&old_bytes)),
-                Some(&old_bytes),
-                ScalarFmtCtx {
-                    flow: in_flow,
-                    policy: self.quoting_policy(),
-                    block_indent: block_ind,
-                    indent_step: step,
-                    nl,
-                },
-            )?;
-            if let Some(tag_tid) = node_tag_token(tree, val_nid) {
-                let new_style = style_from_flags(flags, &bytes);
-                check_scalar_tag_compat(
-                    tree,
-                    val_nid,
-                    tree.token_bytes(tag_tid),
-                    &bytes,
-                    new_style,
-                    block_ind,
-                )?;
-            }
-            let was_empty = old.token_kind() == TokenKind::NULL && old_bytes.is_empty();
-            let (was_bs, now_bs) = (
-                old.has_flag(token_flags::BLOCK_SCALAR),
-                (flags & token_flags::BLOCK_SCALAR) != 0,
-            );
-            let next_needs_nl = !in_flow && !now_bs && next_token_needs_nl(tree, parent, child_idx);
-            let mut ed = BatchEditor::new(tree);
-            let mut leading_override = None;
-            let mut trailing_override = None;
-            if was_empty {
-                if !in_flow && empty_lead_needs_nl(ed.tree(), ed.tree().leading_trivia(tid)) {
-                    let mut l = ed.tree().leading_trivia(tid).to_vec();
-                    l.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    if ed
-                        .tree()
-                        .node(parent)
-                        .is_some_and(|n| n.syntax_kind().is_entry_or_item())
-                    {
-                        push_spaces_trivia(&mut ed, block_ind, false, &mut l)?;
-                    }
-                    leading_override = Some(l);
-                }
-                let mut cur_tr = ed.tree().trailing_trivia(tid).to_vec();
-                let mut tr_changed = false;
-                let stolen = if slot > 0
-                    && let Some(prev_tid) = ed.tree().children_of(val_nid)[slot - 1].as_token()
-                {
-                    reconcile_prev_sep_trivia(&mut ed, val_nid, prev_tid, !in_flow)?
-                } else if slot == 0
-                    && let Some(sep) = entry_colon_token(ed.tree(), parent)
-                        .or_else(|| item_dash_token(ed.tree(), parent))
-                {
-                    reconcile_prev_sep_trivia(&mut ed, parent, sep, !in_flow)?
-                } else {
-                    if slot == 0
-                        && let Some(dm) = doc_start_marker(ed.tree(), parent, child_idx)
-                    {
-                        ensure_doc_marker_sep(&mut ed, parent, dm, false, nl)?;
-                    }
-                    None
-                };
-                if let Some(prev_tr) = stolen
-                    && !cur_tr
-                        .iter()
-                        .any(|p| p.kind() == TriviaKind::Newline || p.kind().is_comment())
-                {
-                    cur_tr = prev_tr;
-                    tr_changed = true;
-                }
-                if cur_tr.first().is_some_and(|p| p.kind().is_comment()) {
-                    let mut tr = vec![ed.make_synth_trivia(TriviaKind::Space, b" ")?];
-                    tr.extend(cur_tr);
-                    cur_tr = tr;
-                    tr_changed = true;
-                }
-                if next_needs_nl && !cur_tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                    cur_tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    tr_changed = true;
-                }
-                if tr_changed {
-                    trailing_override = Some(cur_tr);
-                }
-            } else if was_bs && !now_bs && matches!(old_bytes.last(), Some(b'\n' | b'\r')) {
-                let mut tr = ed.tree().trailing_trivia(tid).to_vec();
-                if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                    tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    trailing_override = Some(tr);
-                }
-            } else if !was_bs && now_bs && matches!(bytes.last(), Some(b'\n' | b'\r')) {
-                let mut tr = ed.tree().trailing_trivia(tid).to_vec();
-                if tr.last().is_some_and(|p| p.kind() == TriviaKind::Newline) {
-                    tr.pop();
-                    trailing_override = Some(tr);
-                }
-            }
-            if let Some(l) = leading_override {
-                let t =
-                    trailing_override.unwrap_or_else(|| ed.tree().trailing_trivia(tid).to_vec());
-                let repl = ed.alloc_synth_token(kind, flags, &bytes, &l, &t)?;
-                ed.replace_subtree(val_nid, slot, ChildId::token(repl)?);
-            } else {
-                replace_single_token(
-                    &mut ed,
-                    SingleTokenReplace {
-                        owner: val_nid,
-                        slot,
-                        tid,
-                        old,
-                        kind,
-                        flags,
-                        bytes,
-                        trailing_override,
-                    },
-                )?;
-            }
-            ed.commit()?;
-            return Ok(());
+            return self
+                .set_scalar_in_place(tree, val_nid, parent, child_idx, slot, tid, in_flow, &value);
         }
 
         let parsed_raw = match &value {
@@ -399,9 +278,7 @@ impl CstEditDriver for YamlCstAdapter {
             let tag_bytes = tree.token_bytes(tag_tid);
             if let Some(ref parsed) = parsed_raw
                 && let Some(rv) = root_value_node(parsed)
-                && parsed
-                    .node(rv)
-                    .is_some_and(|n| n.syntax_kind() == SyntaxKind::SCALAR)
+                && parsed.is_kind(rv, SyntaxKind::SCALAR)
                 && node_tag_token(parsed, rv).is_none()
                 && let Some((_, pt)) = scalar_payload_token(parsed, rv)
             {
@@ -419,25 +296,20 @@ impl CstEditDriver for YamlCstAdapter {
                     node_base_indent_col(parsed, rv),
                 )?;
             } else if value.is_scalar() {
-                let (_, flags, bytes) = format_scalar_value(
-                    &value,
-                    None,
-                    None,
-                    ScalarFmtCtx {
-                        flow: in_flow,
-                        policy: self.quoting_policy(),
-                        block_indent: 0,
-                        indent_step: 2,
-                        nl: b"\n",
-                    },
-                )?;
-                let st = style_from_flags(flags, &bytes);
-                check_scalar_tag_compat(tree, val_nid, tag_bytes, &bytes, st, 0)?;
+                let ctx0 = ScalarFmtCtx {
+                    flow: in_flow,
+                    policy: self.quoting_policy(),
+                    block_indent: 0,
+                    indent_step: 2,
+                    nl: b"\n",
+                };
+                let (_, flags, bytes) = format_scalar_value(&value, None, None, ctx0)?;
+                check_node_tag_bytes(tree, val_nid, flags, &bytes, 0)?;
             }
         }
         let is_entry = tree
-            .node(parent)
-            .is_some_and(|n| n.syntax_kind().is_entry_or_item());
+            .kind_of(parent)
+            .is_some_and(SyntaxKind::is_entry_or_item);
         let replacing_block = !in_flow
             && match &value {
                 ValueSpec::Array(a) => !a.is_empty(),
@@ -445,17 +317,10 @@ impl CstEditDriver for YamlCstAdapter {
                 ValueSpec::Raw(_) => raw_is_block,
                 _ => false,
             };
-        let mut lead = if is_block_container(tree, val_nid) && !replacing_block && is_entry {
-            Vec::new()
-        } else {
-            tree.first_token(val_nid)
-                .map(|t| tree.leading_trivia(t).to_vec())
-                .unwrap_or_default()
-        };
-        let mut trail = tree
-            .last_token(val_nid)
-            .map(|t| tree.trailing_trivia(t).to_vec())
-            .unwrap_or_default();
+        let (mut lead, mut trail) = node_outer_trivia(tree, val_nid);
+        if is_block_container(tree, val_nid) && !replacing_block && is_entry {
+            lead.clear();
+        }
         if trail.is_empty()
             && is_empty_null_scalar(tree, val_nid)
             && let Some(&last_dec) = decorations.last()
@@ -464,44 +329,34 @@ impl CstEditDriver for YamlCstAdapter {
         }
         let last_bs = tree
             .last_token(val_nid)
-            .is_some_and(|t| matches!(tree.token_bytes(t).last(), Some(b'\n' | b'\r')));
+            .is_some_and(|t| ends_with_nl_byte(tree.token_bytes(t)));
         let next_needs_nl =
             !in_flow && !replacing_block && next_token_needs_nl(tree, parent, child_idx);
         let ctx = YamlBuildCtx::for_value_slot(tree, parent, *self);
 
         let mut ed = BatchEditor::new(tree);
         if !in_flow && empty_lead_needs_nl(ed.tree(), &lead) {
-            lead.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
+            lead.push(ed.nl(ctx.nl)?);
             if is_entry {
                 push_spaces_trivia(&mut ed, ctx.indent_col + ctx.indent_step, false, &mut lead)?;
             }
         }
-        if (last_bs || next_needs_nl) && !trail.iter().any(|p| p.kind() == TriviaKind::Newline) {
-            trail.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
+        if (last_bs || next_needs_nl) && !has_nl(&trail) {
+            trail.push(ed.nl(ctx.nl)?);
         }
         if trail.first().is_some_and(|p| p.kind().is_comment()) {
-            trail.insert(0, ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+            trail.insert(0, ed.sp()?);
         }
-        if is_entry
-            && let Some(sep) =
-                entry_colon_token(ed.tree(), parent).or_else(|| item_dash_token(ed.tree(), parent))
-        {
+        if is_entry && let Some(sep) = entry_sep_token(ed.tree(), parent) {
             if replacing_block && decorations.is_empty() {
-                let mut tr = ed.tree().trailing_trivia(sep).to_vec();
-                while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-                    tr.pop();
-                }
-                if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
-                    tr.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
-                }
-                ed.replace_trivia_in(parent, sep, None, Some(tr));
+                ensure_trailing_nl(&mut ed, parent, sep, ctx.nl, true)?;
             } else if !replacing_block
                 && let Some(old_tr) = reconcile_prev_sep_trivia(&mut ed, parent, sep, true)?
             {
                 if let Some(np) = old_tr.iter().position(|p| p.kind() == TriviaKind::Newline) {
-                    if old_tr[..np].iter().any(|p| p.kind().is_comment()) {
+                    if has_comment(&old_tr[..np]) {
                         trail = old_tr[..np].to_vec();
-                        trail.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
+                        trail.push(ed.nl(ctx.nl)?);
                     }
                 } else if trail.is_empty() {
                     trail = old_tr;
@@ -510,53 +365,19 @@ impl CstEditDriver for YamlCstAdapter {
         } else if let Some(dm) = doc_start_marker(ed.tree(), parent, child_idx) {
             ensure_doc_marker_sep(&mut ed, parent, dm, replacing_block, ctx.nl)?;
         }
-        let mut synth_colon = None;
-        if missing_colon {
-            if in_flow {
-                let mut c_lead = Vec::new();
-                if let Some(key_nid) = entry_key_node(ed.tree(), parent) {
-                    let needs_sp = ed
-                        .tree()
-                        .children_of(key_nid)
-                        .iter()
-                        .rev()
-                        .find_map(|c| {
-                            let tid = c.as_token()?;
-                            (!ed.tree().token_bytes(tid).is_empty()).then_some(tid)
-                        })
-                        .is_some_and(|tid| {
-                            ed.tree().token(tid).is_some_and(|t| {
-                                matches!(
-                                    t.token_kind(),
-                                    TokenKind::ANCHOR | TokenKind::TAG | TokenKind::ALIAS
-                                )
-                            }) && !ed.tree().trailing_trivia(tid).iter().any(|p| {
-                                p.kind().is_horizontal_ws() || p.kind() == TriviaKind::Newline
-                            })
-                        });
-                    if needs_sp {
-                        c_lead.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                    }
-                }
-                let sp = ed.make_synth_trivia(TriviaKind::Space, b" ")?;
-                synth_colon =
-                    Some(ed.alloc_synth_token(TokenKind::PUNCT, 0, b":", &c_lead, &[sp])?);
-            } else {
-                if let Some(key_nid) = entry_key_node(ed.tree(), parent) {
-                    ensure_node_ends_with_nl(&mut ed, key_nid, ctx.nl)?;
-                }
-                let mut c_lead = Vec::new();
-                push_spaces_trivia(&mut ed, ctx.indent_col, false, &mut c_lead)?;
-                let c_tr = if replacing_block && decorations.is_empty() {
-                    vec![ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?]
-                } else {
-                    vec![ed.make_synth_trivia(TriviaKind::Space, b" ")?]
-                };
-                synth_colon =
-                    Some(ed.alloc_synth_token(TokenKind::PUNCT, 0, b":", &c_lead, &c_tr)?);
-            }
-        }
-        let build_ctx = if replacing_block && is_entry {
+        let synth_colon = missing_colon
+            .then(|| {
+                build_missing_colon(
+                    &mut ed,
+                    parent,
+                    in_flow,
+                    replacing_block && decorations.is_empty(),
+                    ctx.indent_col,
+                    ctx.nl,
+                )
+            })
+            .transpose()?;
+        let bctx = if replacing_block && is_entry {
             ctx.child_block()
         } else {
             ctx
@@ -564,22 +385,18 @@ impl CstEditDriver for YamlCstAdapter {
         let mut builder = YamlValueBuilder {
             ed: &mut ed,
             adapter: *self,
-            ctx: build_ctx,
+            ctx: bctx,
             depth: 0,
         };
-        let new_val = if let Some(parsed) = parsed_raw {
-            builder.build_parsed_raw(&parsed, decorations, lead, trail)?
-        } else {
-            builder.build_value(&value, decorations, lead, trail)?
+        let new_val = match parsed_raw {
+            Some(parsed) => builder.build_parsed_raw(&parsed, decorations, lead, trail)?,
+            None => builder.build_value(&value, decorations, lead, trail)?,
         };
-        if let Some(colon_tid) = synth_colon {
-            ed.splice_children(
-                parent,
-                child_idx..child_idx + 1,
-                vec![ChildId::token(colon_tid)?, ChildId::node(new_val)?],
-            );
+        let new_cid = ChildId::node(new_val)?;
+        if let Some(colon_cid) = synth_colon {
+            ed.splice_children(parent, child_idx..child_idx + 1, vec![colon_cid, new_cid]);
         } else {
-            ed.replace_subtree(parent, child_idx, ChildId::node(new_val)?);
+            ed.replace_subtree(parent, child_idx, new_cid);
         }
         ed.commit()?;
         Ok(())
@@ -597,15 +414,12 @@ impl CstEditDriver for YamlCstAdapter {
         spec: InsertSpec,
     ) -> Result<NodeId, EditError> {
         let c_nid = container.as_node().ok_or(EditError::InvalidTarget)?;
-        let ckind = tree
-            .node(c_nid)
-            .ok_or(EditError::InvalidTarget)?
-            .syntax_kind();
+        let ckind = tree.kind_of(c_nid).ok_or(EditError::InvalidTarget)?;
         if !matches!(ckind, SyntaxKind::MAPPING | SyntaxKind::SEQUENCE) {
             return Err(EditError::InvalidTarget);
         }
         if is_delimited_flow_container(tree, c_nid) {
-            if DelimitedFlow::item_indices(tree, c_nid).is_empty()
+            if DelimitedFlow::first_item_index(tree, c_nid).is_none()
                 && is_empty_flow_in_block_parent(tree, c_nid)
             {
                 return self.insert_upgrading_empty_flow(tree, c_nid, ckind, spec);
@@ -627,7 +441,6 @@ impl CstEditDriver for YamlCstAdapter {
         let (container, child_idx, entry_nid) = resolve_entry_in_container(tree, target)?;
         let deleted_first_token = tree.first_token(entry_nid);
         let hoisted = compute_hoisted_comment(tree, container, child_idx, entry_nid, policy);
-
         if is_delimited_flow_container(tree, container) {
             let mut ed = BatchEditor::new(tree);
             DelimitedFlow::delete_item(&mut ed, container, child_idx, policy)?;
@@ -645,10 +458,7 @@ impl CstEditDriver for YamlCstAdapter {
             if !is_doc_root_container(tree, container) {
                 return Err(EditError::LayoutConflict);
             }
-            let ckind = tree
-                .node(container)
-                .ok_or(EditError::InvalidTarget)?
-                .syntax_kind();
+            let ckind = tree.kind_of(container).ok_or(EditError::InvalidTarget)?;
             let (open, close) = if ckind == SyntaxKind::MAPPING {
                 (b"{", b"}")
             } else {
@@ -657,14 +467,10 @@ impl CstEditDriver for YamlCstAdapter {
             let nl = detect_newline_with_ancestors(tree, container);
             let mut ed = BatchEditor::new(tree);
             apply_hoisted_comment(&mut ed, hoisted.as_ref());
-            let ob = ed.alloc_synth_token(TokenKind::PUNCT, 0, open, &[], &[])?;
-            let nl_p = ed.make_synth_trivia(TriviaKind::Newline, nl)?;
-            let cb = ed.alloc_synth_token(TokenKind::PUNCT, 0, close, &[], &[nl_p])?;
-            ed.splice_children(
-                container,
-                child_idx..child_idx + 1,
-                vec![ChildId::token(ob)?, ChildId::token(cb)?],
-            );
+            let ob = ed.synth_punct(open, &[], &[])?;
+            let nl_p = ed.nl(nl)?;
+            let cb = ed.synth_punct(close, &[], &[nl_p])?;
+            ed.splice_children(container, child_idx..child_idx + 1, vec![ob, cb]);
             ed.set_node_kind_flags(container, ckind, node_flags::FLOW);
             ed.set_node_meta(container, 0);
             ed.commit()?;
@@ -695,48 +501,30 @@ impl CstEditDriver for YamlCstAdapter {
 
     fn rename(&self, tree: &mut CstTree, target: ChildId, new_key: &str) -> Result<(), EditError> {
         let (_, _, entry_nid) = resolve_entry_in_container(tree, target)?;
-        let ek = tree
-            .node(entry_nid)
-            .ok_or(EditError::InvalidTarget)?
-            .syntax_kind();
+        let ek = tree.kind_of(entry_nid).ok_or(EditError::InvalidTarget)?;
         if !matches!(ek, SyntaxKind::ENTRY | SyntaxKind::YAML_MERGE_KEY) {
             return Err(EditError::InvalidTarget);
         }
-        let key_nid = entry_key_node(tree, entry_nid).ok_or(EditError::InvalidTarget)?;
-        if tree
-            .node(key_nid)
-            .is_none_or(|n| n.syntax_kind() != SyntaxKind::SCALAR)
-        {
-            return Err(EditError::InvalidTarget);
-        }
+        let key_nid = entry_key_node(tree, entry_nid)
+            .filter(|&k| tree.is_kind(k, SyntaxKind::SCALAR))
+            .ok_or(EditError::InvalidTarget)?;
         let (slot, tid) = scalar_payload_token(tree, key_nid).ok_or(EditError::InvalidTarget)?;
         let old = *tree.token(tid).ok_or(EditError::InvalidTarget)?;
-        let in_flow = tree
-            .node(entry_nid)
-            .is_some_and(|n| n.has_flag(node_flags::FLOW));
+        let in_flow = tree.node_has_flag(entry_nid, node_flags::FLOW);
+        let ctx = ScalarFmtCtx {
+            flow: in_flow,
+            policy: self.quoting_policy(),
+            block_indent: 0,
+            indent_step: 2,
+            nl: b"\n",
+        };
         let (kind, flags, bytes) = format_yaml_string_ctx(
             new_key,
             detect_token_style(&old, Some(tree.token_bytes(tid))),
             true,
-            ScalarFmtCtx {
-                flow: in_flow,
-                policy: self.quoting_policy(),
-                block_indent: 0,
-                indent_step: 2,
-                nl: b"\n",
-            },
+            ctx,
         );
-        if let Some(tag_tid) = node_tag_token(tree, key_nid) {
-            let new_style = style_from_flags(flags, &bytes);
-            check_scalar_tag_compat(
-                tree,
-                key_nid,
-                tree.token_bytes(tag_tid),
-                &bytes,
-                new_style,
-                0,
-            )?;
-        }
+        check_node_tag_bytes(tree, key_nid, flags, &bytes, 0)?;
         let was_empty = old.token_kind() == TokenKind::NULL && tree.token_bytes(tid).is_empty();
         let mut ed = BatchEditor::new(tree);
         let mut trailing_override = None;
@@ -754,44 +542,38 @@ impl CstEditDriver for YamlCstAdapter {
                     .first()
                     .and_then(|c| c.as_token())
                     .filter(|&t| {
-                        ed.tree()
-                            .token(t)
-                            .is_some_and(|tok| tok.token_kind() == TokenKind::PUNCT)
+                        ed.tree().is_tok_kind(t, TokenKind::PUNCT)
                             && ed.tree().token_bytes(t) == b"?"
                     })
             {
                 trailing_override = reconcile_prev_sep_trivia(&mut ed, entry_nid, qt, true)?;
             }
         } else if old.has_flag(token_flags::BLOCK_SCALAR)
-            && matches!(ed.tree().token_bytes(tid).last(), Some(b'\n' | b'\r'))
+            && ends_with_nl_byte(ed.tree().token_bytes(tid))
         {
             let mut tr = ed.tree().trailing_trivia(tid).to_vec();
-            if !tr.iter().any(|p| p.kind() == TriviaKind::Newline) {
+            if !has_nl(&tr) {
                 let nl = detect_newline_with_ancestors(ed.tree(), key_nid);
-                tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                tr.push(ed.nl(nl)?);
                 trailing_override = Some(tr);
             }
         }
         replace_single_token(
             &mut ed,
-            SingleTokenReplace {
-                owner: key_nid,
-                slot,
-                tid,
-                old,
-                kind,
-                flags,
-                bytes,
-                trailing_override,
-            },
+            key_nid,
+            slot,
+            tid,
+            kind,
+            flags,
+            bytes,
+            trailing_override,
         )?;
         if ek == SyntaxKind::YAML_MERGE_KEY {
             let fl = ed.tree().node(entry_nid).map_or(0, |n| n.flags);
             ed.set_node_kind_flags(entry_nid, SyntaxKind::ENTRY, fl);
         }
         ed.commit()?;
-        guard_yaml_root_bom(tree)?;
-        Ok(())
+        guard_yaml_root_bom(tree)
     }
 
     fn reorder(
@@ -815,14 +597,14 @@ impl CstEditDriver for YamlCstAdapter {
         if items.is_empty() {
             return Ok(());
         }
-        let mut reordered = Vec::with_capacity(items.len());
-        for &ord in new_order {
-            reordered.push(
+        let reordered: Vec<NodeId> = new_order
+            .iter()
+            .map(|&ord| {
                 tree.children_of(c_nid)[items[ord]]
                     .as_node()
-                    .ok_or(EditError::InvalidTarget)?,
-            );
-        }
+                    .ok_or(EditError::InvalidTarget)
+            })
+            .collect::<Result<_, _>>()?;
         let (compact, col, nl) = (
             is_compact_in_seq_item(tree, c_nid),
             IndentedBlock::detect_indent_info(tree, c_nid).indent_col as usize,
@@ -842,14 +624,9 @@ impl CstEditDriver for YamlCstAdapter {
                 }
             }
         }
-        let mut new_kids = ed.tree().children_of(c_nid).to_vec();
-        for (slot, &orig) in items.iter().enumerate() {
-            new_kids[orig] = ChildId::node(reordered[slot])?;
-        }
-        ed.splice_children(c_nid, 0..new_kids.len(), new_kids);
+        splice_reordered_slots(&mut ed, c_nid, &items, &reordered)?;
         ed.commit()?;
-        guard_yaml_root_bom(tree)?;
-        Ok(())
+        guard_yaml_root_bom(tree)
     }
 
     fn move_node(
@@ -872,20 +649,21 @@ impl CstEditDriver for YamlCstAdapter {
         fact: FactEdit,
     ) -> Result<(), EditError> {
         match fact {
-            FactEdit::HeadComment(s) => {
-                Self::validate_comment_body(&s)?;
-                mutate_yaml_comment(tree, target, FactSelector::HeadComment, Some(&s))
-            }
-            FactEdit::InlineComment(s) => {
-                Self::validate_comment_body(&s)?;
-                if s.contains(['\n', '\r']) {
-                    return Err(EditError::UnspellableValue);
-                }
-                mutate_yaml_comment(tree, target, FactSelector::InlineComment, Some(&s))
-            }
-            FactEdit::FooterComment(s) => {
-                Self::validate_comment_body(&s)?;
-                mutate_yaml_comment(tree, target, FactSelector::FooterComment, Some(&s))
+            FactEdit::HeadComment(ref s)
+            | FactEdit::InlineComment(ref s)
+            | FactEdit::FooterComment(ref s) => {
+                validate_comment_ctrl(s)?;
+                let sel = match fact {
+                    FactEdit::HeadComment(_) => FactSelector::HeadComment,
+                    FactEdit::InlineComment(_) => {
+                        if s.contains(['\n', '\r']) {
+                            return Err(EditError::UnspellableValue);
+                        }
+                        FactSelector::InlineComment
+                    }
+                    _ => FactSelector::FooterComment,
+                };
+                mutate_yaml_comment(tree, target, sel, Some(s))
             }
             FactEdit::YamlTag(t) => {
                 Self::validate_tag(&t)?;
@@ -896,9 +674,7 @@ impl CstEditDriver for YamlCstAdapter {
                 Self::validate_anchor_name(bare)?;
                 mutate_yaml_decoration(tree, target, TokenKind::ANCHOR, Some(&format!("&{bare}")))
             }
-            FactEdit::XmlAttr { .. } | FactEdit::XmlNs { .. } | FactEdit::XmlPi { .. } => {
-                Err(EditError::UnspellableValue)
-            }
+            _ => Err(EditError::UnspellableValue),
         }
     }
 
@@ -911,7 +687,7 @@ impl CstEditDriver for YamlCstAdapter {
         match sel {
             FactSelector::YamlTag => mutate_yaml_decoration(tree, target, TokenKind::TAG, None)?,
             FactSelector::YamlAnchor => {
-                mutate_yaml_decoration(tree, target, TokenKind::ANCHOR, None)?;
+                mutate_yaml_decoration(tree, target, TokenKind::ANCHOR, None)?
             }
             FactSelector::XmlAttr(_) | FactSelector::XmlNs(_) | FactSelector::XmlPi(_) => {
                 return Err(EditError::UnspellableValue);
@@ -956,7 +732,163 @@ impl CstEditDriver for YamlCstAdapter {
     }
 }
 
+fn check_node_tag_bytes(
+    tree: &CstTree,
+    nid: NodeId,
+    flags: u8,
+    bytes: &[u8],
+    block_ind: usize,
+) -> Result<(), EditError> {
+    if let Some(tag_tid) = node_tag_token(tree, nid) {
+        check_scalar_tag_compat(
+            tree,
+            nid,
+            tree.token_bytes(tag_tid),
+            bytes,
+            style_from_flags(flags, Some(bytes)),
+            block_ind,
+        )?;
+    }
+    Ok(())
+}
+
+fn build_missing_colon(
+    ed: &mut BatchEditor<'_>,
+    parent: NodeId,
+    in_flow: bool,
+    block_nl: bool,
+    indent_col: usize,
+    nl: &[u8],
+) -> Result<ChildId, EditError> {
+    if in_flow {
+        let c_lead = if entry_key_node(ed.tree(), parent)
+            .is_some_and(|kn| key_ends_with_unspaced_prop(ed.tree(), kn, true))
+        {
+            vec![ed.sp()?]
+        } else {
+            Vec::new()
+        };
+        let sp = ed.sp()?;
+        return Ok(ed.synth_punct(b":", &c_lead, &[sp])?);
+    }
+    if let Some(key_nid) = entry_key_node(ed.tree(), parent) {
+        ensure_node_ends_with_nl(ed, key_nid, nl)?;
+    }
+    let mut c_lead = Vec::new();
+    push_spaces_trivia(ed, indent_col, false, &mut c_lead)?;
+    let tr = if block_nl { ed.nl(nl)? } else { ed.sp()? };
+    Ok(ed.synth_punct(b":", &c_lead, &[tr])?)
+}
+
 impl YamlCstAdapter {
+    #[allow(clippy::too_many_arguments)]
+    fn set_scalar_in_place(
+        &self,
+        tree: &mut CstTree,
+        val_nid: NodeId,
+        parent: NodeId,
+        child_idx: usize,
+        slot: usize,
+        tid: TokenId,
+        in_flow: bool,
+        value: &ValueSpec,
+    ) -> Result<(), EditError> {
+        let old = *tree.token(tid).ok_or(EditError::InvalidTarget)?;
+        let old_bytes = tree.token_bytes(tid).to_vec();
+        let nl = detect_newline_with_ancestors(tree, val_nid);
+        let step = Self::detect_indent_step(tree, val_nid);
+        let block_ind = node_base_indent_col(tree, val_nid) + step;
+        let (kind, flags, bytes) = format_scalar_value(
+            value,
+            detect_token_style(&old, Some(&old_bytes)),
+            Some(&old_bytes),
+            ScalarFmtCtx {
+                flow: in_flow,
+                policy: self.quoting_policy(),
+                block_indent: block_ind,
+                indent_step: step,
+                nl,
+            },
+        )?;
+        check_node_tag_bytes(tree, val_nid, flags, &bytes, block_ind)?;
+        let was_empty = old.token_kind() == TokenKind::NULL && old_bytes.is_empty();
+        let (was_bs, now_bs) = (
+            old.has_flag(token_flags::BLOCK_SCALAR),
+            (flags & token_flags::BLOCK_SCALAR) != 0,
+        );
+        let next_needs_nl = !in_flow && !now_bs && next_token_needs_nl(tree, parent, child_idx);
+        let (mut ed, mut lead_ov, mut trail_ov) = (BatchEditor::new(tree), None, None);
+        if was_empty {
+            if !in_flow && empty_lead_needs_nl(ed.tree(), ed.tree().leading_trivia(tid)) {
+                let mut l = ed.tree().leading_trivia(tid).to_vec();
+                l.push(ed.nl(nl)?);
+                if ed
+                    .tree()
+                    .kind_of(parent)
+                    .is_some_and(SyntaxKind::is_entry_or_item)
+                {
+                    push_spaces_trivia(&mut ed, block_ind, false, &mut l)?;
+                }
+                lead_ov = Some(l);
+            }
+            let (mut cur_tr, mut tr_changed) = (ed.tree().trailing_trivia(tid).to_vec(), false);
+            let stolen = if slot > 0
+                && let Some(prev_tid) = ed.tree().children_of(val_nid)[slot - 1].as_token()
+            {
+                reconcile_prev_sep_trivia(&mut ed, val_nid, prev_tid, !in_flow)?
+            } else if slot == 0
+                && let Some(sep) = entry_sep_token(ed.tree(), parent)
+            {
+                reconcile_prev_sep_trivia(&mut ed, parent, sep, !in_flow)?
+            } else {
+                if slot == 0
+                    && let Some(dm) = doc_start_marker(ed.tree(), parent, child_idx)
+                {
+                    ensure_doc_marker_sep(&mut ed, parent, dm, false, nl)?;
+                }
+                None
+            };
+            if let Some(prev_tr) = stolen
+                && !has_nl(&cur_tr)
+                && !has_comment(&cur_tr)
+            {
+                (cur_tr, tr_changed) = (prev_tr, true);
+            }
+            if cur_tr.first().is_some_and(|p| p.kind().is_comment()) {
+                cur_tr.insert(0, ed.sp()?);
+                tr_changed = true;
+            }
+            if next_needs_nl && !has_nl(&cur_tr) {
+                cur_tr.push(ed.nl(nl)?);
+                tr_changed = true;
+            }
+            if tr_changed {
+                trail_ov = Some(cur_tr);
+            }
+        } else if was_bs && !now_bs && ends_with_nl_byte(&old_bytes) {
+            let mut tr = ed.tree().trailing_trivia(tid).to_vec();
+            if !has_nl(&tr) {
+                tr.push(ed.nl(nl)?);
+                trail_ov = Some(tr);
+            }
+        } else if !was_bs && now_bs && ends_with_nl_byte(&bytes) {
+            let mut tr = ed.tree().trailing_trivia(tid).to_vec();
+            if tr.last().is_some_and(|p| p.kind() == TriviaKind::Newline) {
+                tr.pop();
+                trail_ov = Some(tr);
+            }
+        }
+        if let Some(l) = lead_ov {
+            let t = trail_ov.unwrap_or_else(|| ed.tree().trailing_trivia(tid).to_vec());
+            let repl = ed.alloc_synth_token(kind, flags, &bytes, &l, &t)?;
+            ed.replace_subtree(val_nid, slot, ChildId::token(repl)?);
+        } else {
+            replace_single_token(&mut ed, val_nid, slot, tid, kind, flags, bytes, trail_ov)?;
+        }
+        ed.commit()?;
+        Ok(())
+    }
+
     fn build_insert_entry(
         &self,
         ed: &mut BatchEditor<'_>,
@@ -966,50 +898,38 @@ impl YamlCstAdapter {
         lead: Vec<TriviaPiece>,
         trail: Vec<TriviaPiece>,
     ) -> Result<NodeId, EditError> {
+        if let InsertSpec::Raw(raw) = spec {
+            return match ckind {
+                SyntaxKind::MAPPING | SyntaxKind::SEQUENCE => {
+                    import_raw_yaml_entry(ed, *self, ctx, ckind == SyntaxKind::MAPPING, &raw)
+                }
+                _ => Err(EditError::InvalidTarget),
+            };
+        }
+        let mut vb = YamlValueBuilder {
+            ed,
+            adapter: *self,
+            ctx: ctx.clone(),
+            depth: 0,
+        };
         match (ckind, spec) {
             (SyntaxKind::MAPPING, InsertSpec::Member { key, value }) if ctx.flow => {
-                YamlValueBuilder {
-                    ed,
-                    adapter: *self,
-                    ctx: ctx.clone(),
-                    depth: 0,
-                }
-                .build_flow_entry(&key, &value, lead, trail)
+                vb.build_flow_entry(&key, &value, lead, trail)
             }
-            (SyntaxKind::MAPPING, InsertSpec::Member { key, value }) => YamlValueBuilder {
-                ed,
-                adapter: *self,
-                ctx: ctx.clone(),
-                depth: 0,
+            (SyntaxKind::MAPPING, InsertSpec::Member { key, value }) => {
+                vb.build_block_entry(&key, &value, lead, trail)
             }
-            .build_block_entry(&key, &value, lead, trail),
             (SyntaxKind::SEQUENCE, InsertSpec::Item(value)) if ctx.flow => {
-                let vn = YamlValueBuilder {
-                    ed,
-                    adapter: *self,
-                    ctx: ctx.clone(),
-                    depth: 0,
-                }
-                .build_value(&value, Vec::new(), lead, trail)?;
-                Ok(ed.alloc_synth_node(
+                let vn = vb.build_value(&value, Vec::new(), lead, trail)?;
+                Ok(vb.ed.alloc_synth_node(
                     SyntaxKind::ITEM,
                     node_flags::FLOW,
                     0,
                     &[ChildId::node(vn)?],
                 )?)
             }
-            (SyntaxKind::SEQUENCE, InsertSpec::Item(value)) => YamlValueBuilder {
-                ed,
-                adapter: *self,
-                ctx: ctx.clone(),
-                depth: 0,
-            }
-            .build_block_item(&value, lead, trail),
-            (SyntaxKind::MAPPING, InsertSpec::Raw(raw)) => {
-                import_raw_yaml_entry(ed, *self, ctx, true, &raw)
-            }
-            (SyntaxKind::SEQUENCE, InsertSpec::Raw(raw)) => {
-                import_raw_yaml_entry(ed, *self, ctx, false, &raw)
+            (SyntaxKind::SEQUENCE, InsertSpec::Item(value)) => {
+                vb.build_block_item(&value, lead, trail)
             }
             _ => Err(EditError::InvalidTarget),
         }
@@ -1025,11 +945,10 @@ impl YamlCstAdapter {
     ) -> Result<NodeId, EditError> {
         let insert_idx = resolve_yaml_insert_index(tree, c_nid, pos)?;
         let ctx = YamlBuildCtx::for_container(tree, c_nid, *self);
-        let mut ed = BatchEditor::new(tree);
-        let (mut lead, mut trail) = (Vec::new(), Vec::new());
+        let (mut ed, mut lead, mut trail) = (BatchEditor::new(tree), Vec::new(), Vec::new());
         if ctx.multiline_flow {
             push_spaces_trivia(&mut ed, ctx.indent_col + ctx.indent_step, true, &mut lead)?;
-            trail.push(ed.make_synth_trivia(TriviaKind::Newline, ctx.nl)?);
+            trail.push(ed.nl(ctx.nl)?);
         }
         let new_en = self.build_insert_entry(&mut ed, &ctx, ckind, spec, lead, trail)?;
         DelimitedFlow::insert_item(&mut ed, c_nid, insert_idx, new_en, true)?;
@@ -1044,7 +963,7 @@ impl YamlCstAdapter {
         ckind: SyntaxKind,
         spec: InsertSpec,
     ) -> Result<NodeId, EditError> {
-        let parent = NodeId(tree.node(c_nid).ok_or(EditError::InvalidTarget)?.parent);
+        let parent = tree.parent_of(c_nid);
         let step = Self::detect_indent_step(tree, c_nid);
         let child_col = node_base_indent_col(tree, parent) + step;
         let nl = detect_newline_with_ancestors(tree, c_nid);
@@ -1063,20 +982,18 @@ impl YamlCstAdapter {
         };
 
         let mut ed = BatchEditor::new(tree);
-        if let Some(sep) =
-            entry_colon_token(ed.tree(), parent).or_else(|| item_dash_token(ed.tree(), parent))
-        {
+        if let Some(sep) = entry_sep_token(ed.tree(), parent) {
             let tr = if decs.is_empty() {
                 let mut v = tail_comment.clone();
-                v.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+                v.push(ed.nl(nl)?);
                 v
             } else {
-                vec![ed.make_synth_trivia(TriviaKind::Space, b" ")?]
+                vec![ed.sp()?]
             };
-            ed.replace_trivia_in(parent, sep, None, Some(tr));
+            ed.set_trail(parent, sep, tr);
         }
         let mut last_dec_tr = tail_comment;
-        last_dec_tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
+        last_dec_tr.push(ed.nl(nl)?);
         let (_, mut new_kids) = clone_node_decorations(&mut ed, &decs, &[], &last_dec_tr)?;
         let mut lead = Vec::new();
         push_spaces_trivia(&mut ed, child_col, false, &mut lead)?;
@@ -1120,16 +1037,9 @@ impl YamlCstAdapter {
                     .and_then(|&i| tree.children_of(c_nid)[i].as_node())
             })
             .flatten();
-        let prev = items
-            .iter()
-            .copied()
-            .rev()
-            .find(|&i| i < insert_idx)
-            .and_then(|i| tree.children_of(c_nid)[i].as_node());
+        let prev = DelimitedFlow::prev_item_before(tree, c_nid, insert_idx);
         let is_raw = matches!(spec, InsertSpec::Raw(_));
-
-        let mut ed = BatchEditor::new(tree);
-        let mut lead = Vec::new();
+        let (mut ed, mut lead) = (BatchEditor::new(tree), Vec::new());
         if !compact_first {
             push_spaces_trivia(&mut ed, ctx.indent_col, false, &mut lead)?;
         }
@@ -1143,7 +1053,7 @@ impl YamlCstAdapter {
         if let Some(of) = old_first {
             prepend_first_token_indent(&mut ed, of, ctx.indent_col)?;
         }
-        ed.splice_children(c_nid, insert_idx..insert_idx, vec![ChildId::node(new_en)?]);
+        ed.insert_child(c_nid, insert_idx, ChildId::node(new_en)?);
         ed.commit()?;
         Ok(new_en)
     }
@@ -1158,11 +1068,7 @@ impl YamlCstAdapter {
     ) -> Result<DeleteOutcome, EditError> {
         let (src_c, src_idx, entry_nid) = resolve_entry_in_container(tree, src)?;
         let dst_nid = dst.as_node().ok_or(EditError::InvalidTarget)?;
-        if tree.node(src_c).map(|n| n.syntax_kind()) != tree.node(dst_nid).map(|n| n.syntax_kind())
-        {
-            return Err(EditError::InvalidTarget);
-        }
-        if tree.is_ancestor_of(entry_nid, dst_nid) {
+        if tree.kind_of(src_c) != tree.kind_of(dst_nid) || tree.is_ancestor_of(entry_nid, dst_nid) {
             return Err(EditError::InvalidTarget);
         }
         let insert_idx = resolve_yaml_insert_index(tree, dst_nid, pos)?;
@@ -1183,27 +1089,41 @@ impl YamlCstAdapter {
         if src_block && !dst_block && subtree_has_comments(tree, entry_nid, true) {
             return Err(EditError::LayoutConflict);
         }
-        let mv = MovePlan {
-            src_c,
-            src_idx,
-            entry_nid,
-            dst_nid,
-            insert_idx,
-            policy,
-            deleted_first_token: tree.first_token(entry_nid),
-            hoisted: compute_hoisted_comment(tree, src_c, src_idx, entry_nid, policy),
-        };
+        let deleted_first_token = tree.first_token(entry_nid);
+        let hoisted = compute_hoisted_comment(tree, src_c, src_idx, entry_nid, policy);
         if src_block && dst_block {
-            move_block_to_block(tree, mv)
+            move_block_to_block(
+                tree,
+                src_c,
+                src_idx,
+                entry_nid,
+                dst_nid,
+                insert_idx,
+                policy,
+                deleted_first_token,
+                hoisted,
+            )
         } else if !src_block && !dst_block {
-            move_flow_to_flow(tree, mv)
+            move_flow_to_flow(
+                tree,
+                src_c,
+                src_idx,
+                entry_nid,
+                dst_nid,
+                insert_idx,
+                policy,
+                deleted_first_token,
+                hoisted,
+            )
         } else {
             Err(EditError::LayoutConflict)
         }
     }
 }
 
-struct MovePlan {
+#[allow(clippy::too_many_arguments)]
+fn move_block_to_block(
+    tree: &mut CstTree,
     src_c: NodeId,
     src_idx: usize,
     entry_nid: NodeId,
@@ -1212,58 +1132,52 @@ struct MovePlan {
     policy: CommentPolicy,
     deleted_first_token: Option<TokenId>,
     hoisted: Option<HoistedComment>,
-}
-
-fn move_block_to_block(tree: &mut CstTree, mv: MovePlan) -> Result<DeleteOutcome, EditError> {
-    let src_col = IndentedBlock::detect_indent_info(tree, mv.src_c).indent_col as isize;
-    let dst_col = IndentedBlock::detect_indent_info(tree, mv.dst_nid).indent_col as isize;
+) -> Result<DeleteOutcome, EditError> {
+    let src_col = IndentedBlock::detect_indent_info(tree, src_c).indent_col as isize;
+    let dst_col = IndentedBlock::detect_indent_info(tree, dst_nid).indent_col as isize;
     let (delta, dst_nl) = (
         dst_col - src_col,
-        detect_newline_with_ancestors(tree, mv.dst_nid),
+        detect_newline_with_ancestors(tree, dst_nid),
     );
     let (src_items, dst_items) = (
-        DelimitedFlow::item_indices(tree, mv.src_c),
-        DelimitedFlow::item_indices(tree, mv.dst_nid),
+        DelimitedFlow::item_indices(tree, src_c),
+        DelimitedFlow::item_indices(tree, dst_nid),
     );
     let src_compact_first =
-        is_compact_in_seq_item(tree, mv.src_c) && src_items.first().copied() == Some(mv.src_idx);
+        is_compact_in_seq_item(tree, src_c) && src_items.first().copied() == Some(src_idx);
     let src_next_compact = src_compact_first
         .then(|| {
             src_items
                 .get(1)
-                .and_then(|&i| tree.children_of(mv.src_c)[i].as_node())
+                .and_then(|&i| tree.children_of(src_c)[i].as_node())
         })
         .flatten();
-    let dst_compact_first = is_compact_in_seq_item(tree, mv.dst_nid)
-        && dst_items.first().is_some_and(|&f| mv.insert_idx <= f);
+    let dst_compact_first = is_compact_in_seq_item(tree, dst_nid)
+        && dst_items.first().is_some_and(|&f| insert_idx <= f);
     let dst_old_first = dst_compact_first
         .then(|| {
             dst_items
                 .first()
-                .and_then(|&i| tree.children_of(mv.dst_nid)[i].as_node())
+                .and_then(|&i| tree.children_of(dst_nid)[i].as_node())
         })
         .flatten();
     let dst_prev = dst_items
         .iter()
         .copied()
         .rev()
-        .find(|&i| i < mv.insert_idx && (mv.src_c != mv.dst_nid || i != mv.src_idx))
-        .and_then(|i| tree.children_of(mv.dst_nid)[i].as_node());
+        .find(|&i| i < insert_idx && (src_c != dst_nid || i != src_idx))
+        .and_then(|i| tree.children_of(dst_nid)[i].as_node());
 
-    let mut norm_lead = mv
-        .deleted_first_token
+    let mut norm_lead = deleted_first_token
         .map(|ft| {
             let full = tree.leading_trivia(ft);
             full[classify_item_leading(full).detached_end..].to_vec()
         })
         .unwrap_or_default();
-    let mut norm_trail = tree
-        .last_token(mv.entry_nid)
-        .map(|t| tree.trailing_trivia(t).to_vec())
-        .unwrap_or_default();
+    let (_, mut norm_trail) = node_outer_trivia(tree, entry_nid);
     let last_bs = tree
-        .last_token(mv.entry_nid)
-        .is_some_and(|t| matches!(tree.token_bytes(t).last(), Some(b'\n' | b'\r')));
+        .last_token(entry_nid)
+        .is_some_and(|t| ends_with_nl_byte(tree.token_bytes(t)));
 
     let mut ed = BatchEditor::new(tree);
     if src_compact_first && !dst_compact_first {
@@ -1275,112 +1189,95 @@ fn move_block_to_block(tree: &mut CstTree, mv: MovePlan) -> Result<DeleteOutcome
             .unwrap_or(norm_lead.len());
         norm_lead.drain(..start);
     }
-    if !last_bs && !norm_trail.iter().any(|p| p.kind() == TriviaKind::Newline) {
-        norm_trail.push(ed.make_synth_trivia(TriviaKind::Newline, dst_nl)?);
+    if !last_bs && !has_nl(&norm_trail) {
+        norm_trail.push(ed.nl(dst_nl)?);
     }
-    let cloned = clone_subtree(&mut ed, None, mv.entry_nid, None, &norm_lead, &norm_trail)?;
-    let min_flow = (dst_col.max(0) as usize) + 1;
-    shift_yaml_subtree_indent(&mut ed, cloned, delta, min_flow, !dst_compact_first)?;
-    if mv.src_c == mv.dst_nid {
-        apply_hoisted_comment(&mut ed, mv.hoisted.as_ref());
-        if let Some(n) = src_next_compact {
-            strip_first_token_indent(&mut ed, n);
-        }
-        if let Some(of) = dst_old_first {
-            prepend_first_token_indent(&mut ed, of, dst_col.max(0) as usize)?;
-        }
-        let orig = ed.tree().children_of(mv.src_c).to_vec();
-        let mut kids = orig.clone();
-        kids.remove(mv.src_idx);
-        kids.insert(
-            mv.insert_idx - usize::from(mv.src_idx < mv.insert_idx),
-            ChildId::node(cloned)?,
-        );
-        if let Some(p) = dst_prev {
-            ensure_node_ends_with_nl(&mut ed, p, dst_nl)?;
-        }
-        ed.splice_children(mv.src_c, 0..orig.len(), kids);
+    let cloned = clone_subtree(&mut ed, None, entry_nid, None, &norm_lead, &norm_trail)?;
+    shift_yaml_subtree_indent(
+        &mut ed,
+        cloned,
+        delta,
+        (dst_col.max(0) as usize) + 1,
+        !dst_compact_first,
+    )?;
+    if src_c == dst_nid {
+        apply_hoisted_comment(&mut ed, hoisted.as_ref());
+        move_slot_in_parent(&mut ed, src_c, src_idx, insert_idx, ChildId::node(cloned)?);
     } else {
-        IndentedBlock::delete_item(&mut ed, mv.src_c, mv.src_idx, mv.policy)?;
-        if let Some(n) = src_next_compact {
-            strip_first_token_indent(&mut ed, n);
-        }
-        if let Some(p) = dst_prev {
-            ensure_node_ends_with_nl(&mut ed, p, dst_nl)?;
-        }
-        if let Some(of) = dst_old_first {
-            prepend_first_token_indent(&mut ed, of, dst_col.max(0) as usize)?;
-        }
-        ed.splice_children(
-            mv.dst_nid,
-            mv.insert_idx..mv.insert_idx,
-            vec![ChildId::node(cloned)?],
-        );
+        IndentedBlock::delete_item(&mut ed, src_c, src_idx, policy)?;
+        ed.insert_child(dst_nid, insert_idx, ChildId::node(cloned)?);
+    }
+    if let Some(n) = src_next_compact {
+        strip_first_token_indent(&mut ed, n);
+    }
+    if let Some(p) = dst_prev {
+        ensure_node_ends_with_nl(&mut ed, p, dst_nl)?;
+    }
+    if let Some(of) = dst_old_first {
+        prepend_first_token_indent(&mut ed, of, dst_col.max(0) as usize)?;
     }
     ed.commit()?;
     Ok(DeleteOutcome {
-        deleted_first_token: mv.deleted_first_token,
-        hoisted: mv.hoisted,
+        deleted_first_token,
+        hoisted,
     })
 }
 
-fn move_flow_to_flow(tree: &mut CstTree, mv: MovePlan) -> Result<DeleteOutcome, EditError> {
-    let skip_comma = DelimitedFlow::item_comma_token(tree, mv.entry_nid);
+#[allow(clippy::too_many_arguments)]
+fn move_flow_to_flow(
+    tree: &mut CstTree,
+    src_c: NodeId,
+    src_idx: usize,
+    entry_nid: NodeId,
+    dst_nid: NodeId,
+    insert_idx: usize,
+    policy: CommentPolicy,
+    deleted_first_token: Option<TokenId>,
+    hoisted: Option<HoistedComment>,
+) -> Result<DeleteOutcome, EditError> {
+    let skip_comma = DelimitedFlow::item_comma_token(tree, entry_nid);
     let (dst_ml, dst_nl) = (
-        is_multiline_interior(tree, mv.dst_nid),
-        detect_newline_with_ancestors(tree, mv.dst_nid),
+        is_multiline_interior(tree, dst_nid),
+        detect_newline_with_ancestors(tree, dst_nid),
     );
-    let dst_col = node_base_indent_col(tree, mv.dst_nid)
-        + YamlCstAdapter::detect_indent_step(tree, mv.dst_nid);
-    let mut ed = BatchEditor::new(tree);
-    let (mut lead, mut trail) = (Vec::new(), Vec::new());
+    let dst_col =
+        node_base_indent_col(tree, dst_nid) + YamlCstAdapter::detect_indent_step(tree, dst_nid);
+    let (mut ed, mut lead, mut trail) = (BatchEditor::new(tree), Vec::new(), Vec::new());
     if dst_ml {
         push_spaces_trivia(&mut ed, dst_col, true, &mut lead)?;
-        trail.push(ed.make_synth_trivia(TriviaKind::Newline, dst_nl)?);
+        trail.push(ed.nl(dst_nl)?);
     }
-    let cloned = clone_subtree(&mut ed, None, mv.entry_nid, skip_comma, &lead, &trail)?;
-    if mv.src_c == mv.dst_nid {
-        apply_hoisted_comment(&mut ed, mv.hoisted.as_ref());
-        let keep_tr = DelimitedFlow::detect_trailing_comma(ed.tree(), mv.src_c);
+    let cloned = clone_subtree(&mut ed, None, entry_nid, skip_comma, &lead, &trail)?;
+    if src_c == dst_nid {
+        apply_hoisted_comment(&mut ed, hoisted.as_ref());
+        let keep_tr = DelimitedFlow::detect_trailing_comma(ed.tree(), src_c);
         DelimitedFlow::move_item_in_place(
-            &mut ed,
-            mv.src_c,
-            mv.src_idx,
-            mv.insert_idx,
-            cloned,
-            dst_ml,
-            keep_tr,
+            &mut ed, src_c, src_idx, insert_idx, cloned, dst_ml, keep_tr,
         )?;
     } else {
-        DelimitedFlow::delete_item(&mut ed, mv.src_c, mv.src_idx, mv.policy)?;
-        DelimitedFlow::insert_item(&mut ed, mv.dst_nid, mv.insert_idx, cloned, true)?;
+        DelimitedFlow::delete_item(&mut ed, src_c, src_idx, policy)?;
+        DelimitedFlow::insert_item(&mut ed, dst_nid, insert_idx, cloned, true)?;
     }
     ed.commit()?;
     Ok(DeleteOutcome {
-        deleted_first_token: mv.deleted_first_token,
-        hoisted: mv.hoisted,
+        deleted_first_token,
+        hoisted,
     })
 }
 
-// ---------------------------------------------------------------------------
-// Key lookup, positioning, and indentation helpers
-// ---------------------------------------------------------------------------
-
 fn is_doc_root_container(tree: &CstTree, nid: NodeId) -> bool {
-    tree.node(nid)
-        .and_then(|n| tree.node(NodeId(n.parent)))
-        .is_some_and(|p| p.syntax_kind() == SyntaxKind::YAML_DOCUMENT)
+    tree.is_kind(tree.parent_of(nid), SyntaxKind::YAML_DOCUMENT)
 }
 
 fn is_empty_flow_in_block_parent(tree: &CstTree, c_nid: NodeId) -> bool {
-    tree.node(c_nid)
-        .and_then(|n| tree.node(NodeId(n.parent)))
-        .is_some_and(|p| p.syntax_kind().is_entry_or_item() && !p.has_flag(node_flags::FLOW))
+    let p = tree.parent_of(c_nid);
+    tree.kind_of(p).is_some_and(SyntaxKind::is_entry_or_item)
+        && !tree.node_has_flag(p, node_flags::FLOW)
 }
 
 pub(super) fn decoded_entry_key<'a>(tree: &'a CstTree, child: ChildId) -> Option<Cow<'a, [u8]>> {
     let kn = entry_key_node(tree, child.as_node()?)?;
-    (tree.node(kn)?.syntax_kind() == SyntaxKind::SCALAR).then_some(())?;
+    tree.is_kind(kn, SyntaxKind::SCALAR).then_some(())?;
     let (_, tid) = scalar_payload_token(tree, kn)?;
     let raw = tree.token_bytes(tid);
     let style = detect_token_style(tree.token(tid)?, Some(raw)).unwrap_or(YamlScalarStyle::Plain);
@@ -1428,10 +1325,9 @@ pub(super) fn resolve_yaml_insert_index(
     };
     resolve_position_in_slots(tree, &items, first_slot, end_slot, pos, |t, a| {
         let (c, idx, _) = resolve_entry_in_container(t, a)?;
-        if c != container {
-            return Err(EditError::InvalidTarget);
-        }
-        Ok(idx)
+        (c == container)
+            .then_some(idx)
+            .ok_or(EditError::InvalidTarget)
     })
 }
 
@@ -1443,35 +1339,21 @@ pub(super) fn ensure_node_ends_with_nl(
     let Some((owner, lt)) = ed.tree().last_token_with_owner(nid) else {
         return Ok(());
     };
-    if !matches!(ed.tree().token_bytes(lt).last(), Some(b'\n' | b'\r'))
-        && !ed
-            .tree()
-            .trailing_trivia(lt)
-            .iter()
-            .any(|p| p.kind() == TriviaKind::Newline)
-    {
-        if ed
-            .tree()
-            .token(lt)
-            .is_some_and(|t| t.has_flag(token_flags::BLOCK_SCALAR))
-        {
+    if !ends_with_nl_byte(ed.tree().token_bytes(lt)) && !has_nl(ed.tree().trailing_trivia(lt)) {
+        if ed.tree().token_has_flag(lt, token_flags::BLOCK_SCALAR) {
             let raw = ed.tree().token_bytes(lt).to_vec();
-            let hdr = parse_block_scalar_header(&raw)?;
-            match hdr.chomp {
+            match parse_block_scalar_header(&raw)?.chomp {
                 Chomping::Strip => {}
                 Chomping::Keep => return Err(EditError::LayoutConflict),
                 Chomping::Clip => {
                     let mut patched = Vec::with_capacity(raw.len() + 1);
-                    patched.push(raw[0]);
-                    patched.push(b'-');
+                    patched.extend_from_slice(&[raw[0], b'-']);
                     patched.extend_from_slice(&raw[1..]);
                     ed.replace_token_bytes_in(owner, lt, patched);
                 }
             }
         }
-        let mut tr = ed.tree().trailing_trivia(lt).to_vec();
-        tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-        ed.replace_trivia_in(owner, lt, None, Some(tr));
+        ensure_trailing_nl(ed, owner, lt, nl, false)?;
     }
     Ok(())
 }
@@ -1483,7 +1365,7 @@ fn strip_first_token_indent(ed: &mut BatchEditor<'_>, nid: NodeId) {
             .iter()
             .position(|p| !p.kind().is_horizontal_ws())
             .unwrap_or(lead.len());
-        ed.replace_trivia_in(owner, ft, Some(lead[start..].to_vec()), None);
+        ed.set_lead(owner, ft, lead[start..].to_vec());
     }
 }
 
@@ -1496,7 +1378,7 @@ fn prepend_first_token_indent(
         let mut lead = Vec::new();
         push_spaces_trivia(ed, cols, false, &mut lead)?;
         lead.extend_from_slice(ed.tree().leading_trivia(ft));
-        ed.replace_trivia_in(owner, ft, Some(lead), None);
+        ed.set_lead(owner, ft, lead);
     }
     Ok(())
 }

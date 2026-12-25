@@ -7,39 +7,29 @@
 
 use crate::kern::{IsaTier, detect_tier};
 
-/// Keiser-Lemire lookup table indexed by `prev >> 4`.
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-pub(crate) static KL_BEFORE_HIGH: [u8; 16] =
-    [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
-/// Keiser-Lemire lookup table indexed by `prev & 0x0F`.
+mod kl_lut {
+    pub(crate) static KL_BEFORE_HIGH: [u8; 16] =
+        [2, 2, 2, 2, 2, 2, 2, 2, 128, 128, 128, 128, 33, 1, 21, 73];
+    pub(crate) static KL_BEFORE_LOW: [u8; 16] = [
+        231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203,
+    ];
+    pub(crate) static KL_OWN_HIGH: [u8; 16] =
+        [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
+    pub(crate) static KL_OPEN_LIMIT: [u8; 16] = [
+        255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF,
+    ];
+}
 #[cfg(any(
     target_arch = "aarch64",
     target_arch = "x86_64",
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
-pub(crate) static KL_BEFORE_LOW: [u8; 16] = [
-    231, 163, 131, 131, 139, 203, 203, 203, 203, 203, 203, 203, 203, 219, 203, 203,
-];
-/// Keiser-Lemire lookup table indexed by `cur >> 4`.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-pub(crate) static KL_OWN_HIGH: [u8; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 230, 174, 186, 186, 1, 1, 1, 1];
-/// Final-lane upper limits (`[.., 0xEF, 0xDF, 0xBF]`) detecting truncated trailing UTF-8 sequences.
-#[cfg(any(
-    target_arch = "aarch64",
-    target_arch = "x86_64",
-    all(target_arch = "wasm32", target_feature = "simd128")
-))]
-pub(crate) static KL_OPEN_LIMIT: [u8; 16] = [
-    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 0xEF, 0xDF, 0xBF,
-];
+pub(crate) use kl_lut::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
 
 /// Fast inline pure-ASCII check for short slices (`< 64 B`) using 8-byte SWAR loads.
 #[inline(always)]
@@ -70,14 +60,14 @@ fn validate_utf8_portable(bytes: &[u8]) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
-mod neon_impl {
+pub(crate) mod neon_impl {
     use core::arch::aarch64::*;
 
     use super::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
 
-    #[inline]
-    #[target_feature(enable = "neon")]
-    unsafe fn kl_step_16(
+    #[cfg_attr(target_feature = "neon", inline(always))]
+    #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
+    pub(crate) unsafe fn kl_step_16(
         prev: uint8x16_t,
         prev_lead: uint8x16_t,
         v: uint8x16_t,
@@ -85,26 +75,65 @@ mod neon_impl {
         bl: uint8x16_t,
         oh: uint8x16_t,
     ) -> (uint8x16_t, uint8x16_t) {
-        let p1 = vextq_u8::<15>(prev, v);
-        let cur_lead = vorrq_u8(
-            vqsubq_u8(v, vdupq_n_u8(0xE0 - 0x80)),
-            vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
-        );
-        let ext = vextq_u8::<14>(prev_lead, cur_lead);
-        let mask_0f = vdupq_n_u8(0x0F);
-        let pairs = vandq_u8(
-            vandq_u8(
-                vqtbl1q_u8(bh, vshrq_n_u8::<4>(p1)),
-                vqtbl1q_u8(bl, vandq_u8(p1, mask_0f)),
-            ),
-            vqtbl1q_u8(oh, vshrq_n_u8::<4>(v)),
-        );
-        #[cfg(all(target_feature = "sha3", not(miri)))]
-        // SAFETY: `+sha3` is compile-time enabled in this `cfg` branch.
-        let err = unsafe { vbcaxq_u8(pairs, ext, vdupq_n_u8(0x7F)) };
-        #[cfg(not(all(target_feature = "sha3", not(miri))))]
-        let err = veorq_u8(vandq_u8(ext, vdupq_n_u8(0x80)), pairs);
-        (err, cur_lead)
+        // SAFETY: NEON support verified by caller.
+        unsafe {
+            let p1 = vextq_u8::<15>(prev, v);
+            let cur_lead = vorrq_u8(
+                vqsubq_u8(v, vdupq_n_u8(0xE0 - 0x80)),
+                vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
+            );
+            let ext = vextq_u8::<14>(prev_lead, cur_lead);
+            let mask_0f = vdupq_n_u8(0x0F);
+            let pairs = vandq_u8(
+                vandq_u8(
+                    vqtbl1q_u8(bh, vshrq_n_u8::<4>(p1)),
+                    vqtbl1q_u8(bl, vandq_u8(p1, mask_0f)),
+                ),
+                vqtbl1q_u8(oh, vshrq_n_u8::<4>(v)),
+            );
+            #[cfg(all(target_feature = "sha3", not(miri)))]
+            let err = vbcaxq_u8(pairs, ext, vdupq_n_u8(0x7F));
+            #[cfg(not(all(target_feature = "sha3", not(miri))))]
+            let err = veorq_u8(vandq_u8(ext, vdupq_n_u8(0x80)), pairs);
+            (err, cur_lead)
+        }
+    }
+
+    #[cfg_attr(target_feature = "neon", inline(always))]
+    #[cfg_attr(not(target_feature = "neon"), inline, target_feature(enable = "neon"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn kl_validate_tail_64(
+        p: *const u8,
+        copy_len: usize,
+        pr: uint8x16_t,
+        pl: uint8x16_t,
+        bh: uint8x16_t,
+        bl: uint8x16_t,
+        oh: uint8x16_t,
+        lim: uint8x16_t,
+        check_open_tail: bool,
+    ) -> (uint8x16_t, bool) {
+        let mut tail = [0u8; 64];
+        // SAFETY: Caller guarantees `copy_len <= 64` and `copy_len` readable bytes at `p`.
+        unsafe {
+            if copy_len > 0 {
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), copy_len);
+            }
+            let t0 = vld1q_u8(tail.as_ptr());
+            let t1 = vld1q_u8(tail.as_ptr().add(16));
+            let t2 = vld1q_u8(tail.as_ptr().add(32));
+            let t3 = vld1q_u8(tail.as_ptr().add(48));
+            let has_hi = vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3))) >= 0x80;
+            let (e0, l0) = kl_step_16(pr, pl, t0, bh, bl, oh);
+            let (e1, l1) = kl_step_16(t0, l0, t1, bh, bl, oh);
+            let (e2, l2) = kl_step_16(t1, l1, t2, bh, bl, oh);
+            let (e3, _) = kl_step_16(t2, l2, t3, bh, bl, oh);
+            let mut e = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
+            if check_open_tail {
+                e = vorrq_u8(e, vqsubq_u8(t3, lim));
+            }
+            (e, has_hi)
+        }
     }
 
     #[cfg_attr(target_feature = "neon", inline)]
@@ -161,32 +190,13 @@ mod neon_impl {
 
             let rem = end.offset_from(p) as usize;
             if rem > 0 {
-                let mut tail = [0u8; 64];
-                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
-                let t0 = vld1q_u8(tail.as_ptr());
-                let t1 = vld1q_u8(tail.as_ptr().add(16));
-                let t2 = vld1q_u8(tail.as_ptr().add(32));
-                let t3 = vld1q_u8(tail.as_ptr().add(48));
-                let t_or = vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3));
-                let tail_ascii = (vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpmaxq_u8(t_or, t_or)))
-                    & 0x8080_8080_8080_8080)
-                    == 0;
-                if tail_ascii {
+                if super::is_ascii_short(core::slice::from_raw_parts(p, rem)) {
                     if high {
                         err = vorrq_u8(err, vqsubq_u8(pr, lim));
                     }
                 } else {
-                    let (e0, l0) = kl_step_16(pr, pl, t0, bh, bl, oh);
-                    let (e1, l1) = kl_step_16(t0, l0, t1, bh, bl, oh);
-                    let (e2, l2) = kl_step_16(t1, l1, t2, bh, bl, oh);
-                    let (e3, _) = kl_step_16(t2, l2, t3, bh, bl, oh);
-                    err = vorrq_u8(
-                        err,
-                        vorrq_u8(
-                            vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)),
-                            vqsubq_u8(t3, lim),
-                        ),
-                    );
+                    let (e, _) = kl_validate_tail_64(p, rem, pr, pl, bh, bl, oh, lim, true);
+                    err = vorrq_u8(err, e);
                 }
             } else if high {
                 err = vorrq_u8(err, vqsubq_u8(pr, lim));
@@ -198,14 +208,14 @@ mod neon_impl {
 }
 
 #[cfg(target_arch = "x86_64")]
-mod x86_impl {
+pub(crate) mod x86_impl {
     use core::arch::x86_64::*;
 
     use super::{KL_BEFORE_HIGH, KL_BEFORE_LOW, KL_OPEN_LIMIT, KL_OWN_HIGH};
 
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
-    unsafe fn kl_step_16_sse(
+    pub(crate) unsafe fn kl_step_16_sse(
         prev: __m128i,
         prev_lead: __m128i,
         v: __m128i,
@@ -231,6 +241,44 @@ mod x86_impl {
             _mm_shuffle_epi8(oh, v_hi),
         );
         (_mm_xor_si128(must, pairs), cur_lead)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn kl_validate_tail_64_sse(
+        p: *const u8,
+        copy_len: usize,
+        pr: __m128i,
+        pl: __m128i,
+        bh: __m128i,
+        bl: __m128i,
+        oh: __m128i,
+        lim: __m128i,
+        check_open_tail: bool,
+    ) -> (__m128i, bool) {
+        let mut tail = [0u8; 64];
+        // SAFETY: Caller guarantees `copy_len <= 64` and `copy_len` readable bytes at `p`.
+        unsafe {
+            if copy_len > 0 {
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), copy_len);
+            }
+            let t0 = _mm_loadu_si128(tail.as_ptr().cast());
+            let t1 = _mm_loadu_si128(tail.as_ptr().add(16).cast());
+            let t2 = _mm_loadu_si128(tail.as_ptr().add(32).cast());
+            let t3 = _mm_loadu_si128(tail.as_ptr().add(48).cast());
+            let has_hi =
+                _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3))) != 0;
+            let (e0, l0) = kl_step_16_sse(pr, pl, t0, bh, bl, oh);
+            let (e1, l1) = kl_step_16_sse(t0, l0, t1, bh, bl, oh);
+            let (e2, l2) = kl_step_16_sse(t1, l1, t2, bh, bl, oh);
+            let (e3, _) = kl_step_16_sse(t2, l2, t3, bh, bl, oh);
+            let mut e = _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3));
+            if check_open_tail {
+                e = _mm_or_si128(e, _mm_subs_epu8(t3, lim));
+            }
+            (e, has_hi)
+        }
     }
 
     #[inline]
@@ -283,29 +331,13 @@ mod x86_impl {
 
             let rem = end.offset_from(p) as usize;
             if rem > 0 {
-                let mut tail = [0u8; 64];
-                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
-                let t0 = _mm_loadu_si128(tail.as_ptr().cast());
-                let t1 = _mm_loadu_si128(tail.as_ptr().add(16).cast());
-                let t2 = _mm_loadu_si128(tail.as_ptr().add(32).cast());
-                let t3 = _mm_loadu_si128(tail.as_ptr().add(48).cast());
-                let t_or = _mm_or_si128(_mm_or_si128(t0, t1), _mm_or_si128(t2, t3));
-                if _mm_movemask_epi8(t_or) == 0 {
+                if super::is_ascii_short(core::slice::from_raw_parts(p, rem)) {
                     if high {
                         err = _mm_or_si128(err, _mm_subs_epu8(pr, lim));
                     }
                 } else {
-                    let (e0, l0) = kl_step_16_sse(pr, pl, t0, bh, bl, oh);
-                    let (e1, l1) = kl_step_16_sse(t0, l0, t1, bh, bl, oh);
-                    let (e2, l2) = kl_step_16_sse(t1, l1, t2, bh, bl, oh);
-                    let (e3, _) = kl_step_16_sse(t2, l2, t3, bh, bl, oh);
-                    err = _mm_or_si128(
-                        err,
-                        _mm_or_si128(
-                            _mm_or_si128(_mm_or_si128(e0, e1), _mm_or_si128(e2, e3)),
-                            _mm_subs_epu8(t3, lim),
-                        ),
-                    );
+                    let (e, _) = kl_validate_tail_64_sse(p, rem, pr, pl, bh, bl, oh, lim, true);
+                    err = _mm_or_si128(err, e);
                 }
             } else if high {
                 err = _mm_or_si128(err, _mm_subs_epu8(pr, lim));
@@ -317,7 +349,7 @@ mod x86_impl {
 
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
-    unsafe fn kl_step_32_avx2(
+    pub(crate) unsafe fn kl_step_32_avx2(
         prev: __m256i,
         prev_lead: __m256i,
         v: __m256i,
@@ -348,6 +380,40 @@ mod x86_impl {
             _mm256_shuffle_epi8(oh, v_hi),
         );
         (_mm256_xor_si256(must, pairs), cur_lead)
+    }
+
+    #[inline]
+    #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn kl_validate_tail_64_avx2(
+        p: *const u8,
+        copy_len: usize,
+        pr: __m256i,
+        pl: __m256i,
+        bh: __m256i,
+        bl: __m256i,
+        oh: __m256i,
+        lim: __m128i,
+        check_open_tail: bool,
+    ) -> (__m256i, bool) {
+        let mut tail = [0u8; 64];
+        // SAFETY: Caller guarantees `copy_len <= 64` and `copy_len` readable bytes at `p`.
+        unsafe {
+            if copy_len > 0 {
+                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), copy_len);
+            }
+            let t0 = _mm256_loadu_si256(tail.as_ptr().cast());
+            let t1 = _mm256_loadu_si256(tail.as_ptr().add(32).cast());
+            let has_hi = _mm256_movemask_epi8(_mm256_or_si256(t0, t1)) != 0;
+            let (e0, l0) = kl_step_32_avx2(pr, pl, t0, bh, bl, oh);
+            let (e1, _) = kl_step_32_avx2(t0, l0, t1, bh, bl, oh);
+            let mut e = _mm256_or_si256(e0, e1);
+            if check_open_tail {
+                let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(t1), lim);
+                e = _mm256_or_si256(e, _mm256_zextsi128_si256(open));
+            }
+            (e, has_hi)
+        }
     }
 
     #[inline]
@@ -393,23 +459,14 @@ mod x86_impl {
 
             let rem = end.offset_from(p) as usize;
             if rem > 0 {
-                let mut tail = [0u8; 64];
-                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
-                let t0 = _mm256_loadu_si256(tail.as_ptr().cast());
-                let t1 = _mm256_loadu_si256(tail.as_ptr().add(32).cast());
-                if _mm256_movemask_epi8(_mm256_or_si256(t0, t1)) == 0 {
+                if super::is_ascii_short(core::slice::from_raw_parts(p, rem)) {
                     if high {
                         let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim);
                         err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
                     }
                 } else {
-                    let (e0, l0) = kl_step_32_avx2(pr, pl, t0, bh, bl, oh);
-                    let (e1, _) = kl_step_32_avx2(t0, l0, t1, bh, bl, oh);
-                    let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(t1), lim);
-                    err = _mm256_or_si256(
-                        err,
-                        _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_zextsi128_si256(open)),
-                    );
+                    let (e, _) = kl_validate_tail_64_avx2(p, rem, pr, pl, bh, bl, oh, lim, true);
+                    err = _mm256_or_si256(err, e);
                 }
             } else if high {
                 let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim);
@@ -503,18 +560,19 @@ mod wasm_impl {
 
             let rem = end.offset_from(p) as usize;
             if rem > 0 {
-                let mut tail = [0u8; 64];
-                core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
-                let t0 = v128_load(tail.as_ptr().cast());
-                let t1 = v128_load(tail.as_ptr().add(16).cast());
-                let t2 = v128_load(tail.as_ptr().add(32).cast());
-                let t3 = v128_load(tail.as_ptr().add(48).cast());
-                let t_or = v128_or(v128_or(t0, t1), v128_or(t2, t3));
-                if u8x16_bitmask(t_or) == 0 {
+                if super::is_ascii_short(core::slice::from_raw_parts(p, rem)) {
                     if high {
                         err = v128_or(err, u8x16_sub_sat(pr, lim));
                     }
                 } else {
+                    let mut tail = [0u8; 64];
+                    core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), rem);
+                    let (t0, t1, t2, t3) = (
+                        v128_load(tail.as_ptr().cast()),
+                        v128_load(tail.as_ptr().add(16).cast()),
+                        v128_load(tail.as_ptr().add(32).cast()),
+                        v128_load(tail.as_ptr().add(48).cast()),
+                    );
                     let (e0, l0) = kl_step_16_wasm(pr, pl, t0, bh, bl, oh);
                     let (e1, l1) = kl_step_16_wasm(t0, l0, t1, bh, bl, oh);
                     let (e2, l2) = kl_step_16_wasm(t1, l1, t2, bh, bl, oh);

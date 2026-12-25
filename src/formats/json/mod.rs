@@ -51,12 +51,14 @@ mod ndjson;
 mod numblocks;
 mod parallel;
 mod parser;
-mod project;
 mod scan;
 mod skip;
 mod source;
 mod tier;
 
+pub use crate::model::columnar::{
+    ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
+};
 pub use common::ParseOptions;
 pub use ndjson::{
     DEFAULT_STREAM_CHUNK_SIZE, Framing, JsonChunkCtx, PrefilterMode, StreamOptions, StreamStats,
@@ -75,9 +77,6 @@ pub use parser::{
 };
 #[doc(hidden)]
 pub use parser::{build_with_tier, parse_with_tier, validate_with_tier};
-pub use project::{
-    ColSpec, ColumnarProjectSink, ColumnarProjectState, Duplicates, ProjectRegs, ProjectionPlan,
-};
 pub use source::{
     NdjsonMorsel, NdjsonReadAtMorsel, NdjsonReadAtSource, NdjsonScanOptions, NdjsonSource,
     NdjsonWorkerState,

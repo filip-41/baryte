@@ -159,12 +159,20 @@ impl StreamBudgetGuard {
 
     #[inline]
     pub(super) fn release_all(&mut self) {
-        let amt = core::mem::take(&mut self.reserved);
-        if amt > 0
-            && let Some(acct) = &self.budget
-        {
-            acct.release(amt);
-        }
+        self.release_bytes(self.reserved);
+    }
+
+    /// Transfers ownership of the currently reserved byte count out of this guard without
+    /// releasing it (caller takes responsibility for releasing it, e.g. via [`TrackedBuf`]).
+    #[inline]
+    pub(super) fn take_reserved(&mut self) -> usize {
+        core::mem::take(&mut self.reserved)
+    }
+
+    /// Restores a previously taken reservation back into this guard (e.g. on promotion OOM).
+    #[inline]
+    pub(super) fn restore_reserved(&mut self, bytes: usize) {
+        self.reserved = self.reserved.saturating_add(bytes);
     }
 }
 
@@ -288,51 +296,44 @@ pub(super) fn plan_slice_chunks(
     let num_raw = data_len.div_ceil(eff_chunk);
     let mut q_counts = vec![0u64; num_raw];
     let disj = DisjointBuf::from_slice(&mut q_counts);
-    let cancelled = parallel_chunks(exec, cancel, num_raw, 1, |c| {
+    if parallel_chunks(exec, cancel, num_raw, 1, |c| {
         let cs = data_start.saturating_add(c.saturating_mul(eff_chunk));
         let ce = cs.saturating_add(eff_chunk).min(src.len());
-        let cnt = scan_csv_quote_parity_clamped(&src[cs..ce], quote, tier);
         // SAFETY: Every chunk index `c` in `0..num_raw` is exclusively owned by one call.
         unsafe {
-            *disj.get_mut(c) = cnt;
+            *disj.get_mut(c) = scan_csv_quote_parity_clamped(&src[cs..ce], quote, tier);
         }
-    });
-    if cancelled {
+    }) {
         return Err(CsvError::Cancelled);
     }
 
-    let mut in_quote_at = Vec::with_capacity(num_raw);
-    let mut parity = false;
-    for &cnt in &q_counts {
-        in_quote_at.push(parity);
+    let mut snapped = Vec::with_capacity(num_raw);
+    let (mut prev_start, mut parity) = (data_start, false);
+    for (c, &cnt) in q_counts.iter().enumerate() {
+        if c > 0 {
+            let raw_start = data_start.saturating_add(c.saturating_mul(eff_chunk));
+            if raw_start >= prev_start {
+                let next_bound =
+                    find_next_unquoted_nl_end(src, raw_start, delim, quote, parity, tier);
+                if next_bound > prev_start {
+                    snapped.push(ChunkRange {
+                        start: prev_start,
+                        end: next_bound,
+                        has_quotes: range_has_quotes(
+                            prev_start, next_bound, data_start, eff_chunk, &q_counts,
+                        ),
+                    });
+                    prev_start = next_bound;
+                }
+            }
+        }
         parity ^= (cnt & 1) != 0;
     }
-
-    let mut snapped = Vec::with_capacity(num_raw);
-    let mut prev_start = data_start;
-    for (c, &in_quote) in in_quote_at.iter().enumerate().skip(1) {
-        let raw_start = data_start.saturating_add(c.saturating_mul(eff_chunk));
-        if raw_start < prev_start {
-            continue;
-        }
-        let next_bound = find_next_unquoted_nl_end(src, raw_start, delim, quote, in_quote, tier);
-        if next_bound > prev_start {
-            let has_quotes =
-                range_has_quotes(prev_start, next_bound, data_start, eff_chunk, &q_counts);
-            snapped.push(ChunkRange {
-                start: prev_start,
-                end: next_bound,
-                has_quotes,
-            });
-            prev_start = next_bound;
-        }
-    }
     if prev_start < src.len() {
-        let has_quotes = range_has_quotes(prev_start, src.len(), data_start, eff_chunk, &q_counts);
         snapped.push(ChunkRange {
             start: prev_start,
             end: src.len(),
-            has_quotes,
+            has_quotes: range_has_quotes(prev_start, src.len(), data_start, eff_chunk, &q_counts),
         });
     }
     Ok(snapped)
@@ -348,20 +349,7 @@ fn make_quoted_span(
     reject_errors: bool,
 ) -> Result<FieldSpan, CsvError> {
     let raw_len = field_end - field_start;
-    if q_in_field == 0 {
-        if raw_len > i32::MAX as usize {
-            return Err(CsvError::ScalarTooLarge {
-                offset: field_start,
-            });
-        }
-        return Ok(FieldSpan {
-            start: field_start,
-            len: raw_len as u32,
-            flags: 0,
-        });
-    }
-
-    if raw_len >= 2 && src[field_start] == quote && src[field_end - 1] == quote {
+    if q_in_field > 0 && raw_len >= 2 && src[field_start] == quote && src[field_end - 1] == quote {
         let (inner_start, inner_len) = (field_start + 1, raw_len - 2);
         if inner_len > i32::MAX as usize {
             return Err(CsvError::ScalarTooLarge {
@@ -398,8 +386,7 @@ fn make_quoted_span(
             flags: SPAN_QUOTED | SPAN_HAS_DOUBLED_QUOTE,
         });
     }
-
-    if reject_errors {
+    if q_in_field > 0 && reject_errors {
         return Err(CsvError::MalformedQuote {
             offset: field_start,
         });

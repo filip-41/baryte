@@ -8,22 +8,30 @@ use alloc::vec::Vec;
 use super::element_close_tag;
 use super::layout::XmlElement;
 use super::project::{project_xml_tape, xml_tape_to_json_bytes};
+use crate::model::NodeKind;
 use crate::model::cst::SyntaxKind;
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::push_indent_trivia;
 use crate::model::cst::layout::EditError;
-use crate::model::cst::tree::{CstTree, NodeId, TokenId, TriviaKind, TriviaPiece};
+use crate::model::cst::tree::{CstTree, NodeId, TokenId, TriviaPiece};
 use crate::model::cst::trivia::is_multiline_interior;
 use crate::model::facts::FactMask;
 
 /// Converts an XML [`CstTree`] to strict RFC 8259 JSON via its document-order Markup
-/// [`TreeTape`](crate::model::TreeTape), returning the JSON bytes and the [`FactMask`] of XML
-/// facts dropped during conversion.
+/// [`TreeTape`](crate::model::TreeTape), returning `(json_bytes, dropped_facts)`.
 pub fn convert_xml_to_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask), EditError> {
     let (tape, facts, _) = project_xml_tape(tree)?;
-    let dropped = facts.map_or(FactMask::NONE, |f| f.mask());
-    let out = xml_tape_to_json_bytes(&tape)?;
-    Ok((out, dropped))
+    let mut dropped = facts.map_or(FactMask::NONE, |f| f.mask());
+    for node in tape.nodes() {
+        match node.kind() {
+            Some(NodeKind::Attr) => dropped.insert(FactMask::XML_ATTR),
+            Some(NodeKind::Comment) => dropped.insert(FactMask::COMMENT),
+            Some(NodeKind::Pi) => dropped.insert(FactMask::XML_PI),
+            Some(NodeKind::Doctype) => dropped.insert(FactMask::XML_DOCTYPE),
+            _ => {}
+        }
+    }
+    Ok((xml_tape_to_json_bytes(&tape)?, dropped))
 }
 
 pub(crate) fn keep_comment_trivia(
@@ -44,20 +52,16 @@ pub(crate) fn keep_comment_trivia(
             .filter(|p| p.kind().is_comment())
             .collect();
         if trailing {
-            ed.replace_trivia_in(owner, tok, None, Some(kept));
+            ed.set_trail(owner, tok, kept);
         } else {
-            ed.replace_trivia_in(owner, tok, Some(kept), None);
+            ed.set_lead(owner, tok, kept);
         }
     }
 }
 
 pub(crate) fn strip_element_interior_tag_ws(ed: &mut BatchEditor<'_>, elem: NodeId) {
     if let Some(open_tag) = XmlElement::tag_node(ed.tree(), elem)
-        && let Some(gt) = ed
-            .tree()
-            .children_of(open_tag)
-            .last()
-            .and_then(|c| c.as_token())
+        && let Some(gt) = ed.tree().last_child_token(open_tag)
     {
         keep_comment_trivia(ed, open_tag, gt, true);
     }
@@ -72,7 +76,7 @@ pub(crate) fn has_text_or_cdata(tree: &CstTree, elem: NodeId) -> bool {
     tree.children_of(elem).iter().any(|c| {
         c.as_node().is_some_and(|n| {
             matches!(
-                tree.node(n).map(|x| x.syntax_kind()),
+                tree.kind_of(n),
                 Some(SyntaxKind::XML_TEXT | SyntaxKind::XML_CDATA)
             )
         })
@@ -84,13 +88,49 @@ fn structural_children(tree: &CstTree, elem: NodeId) -> Vec<(NodeId, bool)> {
         .iter()
         .filter_map(|c| {
             let nid = c.as_node()?;
-            match tree.node(nid)?.syntax_kind() {
+            match tree.kind_of(nid)? {
                 SyntaxKind::XML_ELEMENT => Some((nid, true)),
                 SyntaxKind::XML_PI => Some((nid, false)),
                 _ => None,
             }
         })
         .collect()
+}
+
+fn rebuild_comments(
+    ed: &mut BatchEditor<'_>,
+    owner: NodeId,
+    tok: TokenId,
+    trailing: bool,
+    comment_ind: &[u8],
+    final_ind: &[u8],
+    nl: &[u8],
+) -> Result<(), EditError> {
+    let existing = if trailing {
+        ed.tree().trailing_trivia(tok)
+    } else {
+        ed.tree().leading_trivia(tok)
+    }
+    .to_vec();
+    let mut out = Vec::new();
+    for p in existing.into_iter().filter(|p| p.kind().is_comment()) {
+        if trailing {
+            out.push(ed.sp()?);
+            out.push(p);
+        } else {
+            push_indent_trivia(ed, comment_ind, &mut out)?;
+            out.push(p);
+            out.push(ed.nl(nl)?);
+        }
+    }
+    if trailing {
+        out.push(ed.nl(nl)?);
+        ed.set_trail(owner, tok, out);
+    } else {
+        push_indent_trivia(ed, final_ind, &mut out)?;
+        ed.set_lead(owner, tok, out);
+    }
+    Ok(())
 }
 
 pub(crate) fn reflow_element_block(
@@ -100,8 +140,7 @@ pub(crate) fn reflow_element_block(
     step: &[u8],
     nl: &[u8],
 ) -> Result<(), EditError> {
-    let mut work: Vec<(NodeId, Vec<u8>)> = vec![(root, base_indent.to_vec())];
-    let mut ed = BatchEditor::new(tree);
+    let (mut work, mut ed) = (vec![(root, base_indent.to_vec())], BatchEditor::new(tree));
     while let Some((elem, ind)) = work.pop() {
         if XmlElement::has_xml_space_preserve(ed.tree(), elem) || has_text_or_cdata(ed.tree(), elem)
         {
@@ -112,50 +151,18 @@ pub(crate) fn reflow_element_block(
             continue;
         }
         if let Some(open_tag) = XmlElement::tag_node(ed.tree(), elem)
-            && let Some(gt) = ed
-                .tree()
-                .children_of(open_tag)
-                .last()
-                .and_then(|c| c.as_token())
+            && let Some(gt) = ed.tree().last_child_token(open_tag)
         {
-            let existing = ed.tree().trailing_trivia(gt).to_vec();
-            let mut tr = Vec::new();
-            for p in existing {
-                if p.kind().is_comment() {
-                    tr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                    tr.push(p);
-                }
-            }
-            tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-            ed.replace_trivia_in(open_tag, gt, None, Some(tr));
+            rebuild_comments(&mut ed, open_tag, gt, true, &[], &[], nl)?;
         }
         let mut child_ind = ind.clone();
         child_ind.extend_from_slice(step);
         for &(ch, is_elem) in &children {
             if let Some((fo, ft)) = ed.tree().first_token_with_owner(ch) {
-                let existing = ed.tree().leading_trivia(ft).to_vec();
-                let mut lead = Vec::new();
-                for p in existing {
-                    if p.kind().is_comment() {
-                        push_indent_trivia(&mut ed, &child_ind, &mut lead)?;
-                        lead.push(p);
-                        lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                    }
-                }
-                push_indent_trivia(&mut ed, &child_ind, &mut lead)?;
-                ed.replace_trivia_in(fo, ft, Some(lead), None);
+                rebuild_comments(&mut ed, fo, ft, false, &child_ind, &child_ind, nl)?;
             }
             if let Some((lo, lt)) = ed.tree().last_token_with_owner(ch) {
-                let existing = ed.tree().trailing_trivia(lt).to_vec();
-                let mut tr = Vec::new();
-                for p in existing {
-                    if p.kind().is_comment() {
-                        tr.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
-                        tr.push(p);
-                    }
-                }
-                tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                ed.replace_trivia_in(lo, lt, None, Some(tr));
+                rebuild_comments(&mut ed, lo, lt, true, &[], &[], nl)?;
             }
             if is_elem {
                 work.push((ch, child_ind.clone()));
@@ -164,17 +171,7 @@ pub(crate) fn reflow_element_block(
         if let Some(close_tag) = element_close_tag(ed.tree(), elem)
             && let Some(clt) = ed.tree().first_token(close_tag)
         {
-            let existing = ed.tree().leading_trivia(clt).to_vec();
-            let mut lead = Vec::new();
-            for p in existing {
-                if p.kind().is_comment() {
-                    push_indent_trivia(&mut ed, &child_ind, &mut lead)?;
-                    lead.push(p);
-                    lead.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-                }
-            }
-            push_indent_trivia(&mut ed, &ind, &mut lead)?;
-            ed.replace_trivia_in(close_tag, clt, Some(lead), None);
+            rebuild_comments(&mut ed, close_tag, clt, false, &child_ind, &ind, nl)?;
         }
     }
     ed.commit()?;
@@ -182,8 +179,7 @@ pub(crate) fn reflow_element_block(
 }
 
 pub(crate) fn compact_element_flow(tree: &mut CstTree, root: NodeId) -> Result<(), EditError> {
-    let mut work = vec![root];
-    let mut ed = BatchEditor::new(tree);
+    let (mut work, mut ed) = (vec![root], BatchEditor::new(tree));
     while let Some(elem) = work.pop() {
         if XmlElement::has_xml_space_preserve(ed.tree(), elem) || has_text_or_cdata(ed.tree(), elem)
         {

@@ -8,21 +8,15 @@ use alloc::vec::Vec;
 
 use crate::model::cst::FormatId;
 use crate::model::cst::editor::apply_edits;
-use crate::model::cst::helpers::canonical_decimal;
+use crate::model::cst::helpers::{canonical_decimal, next_tape_sibling};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::source::SourceBuf;
 use crate::model::cst::tree::CstTree;
 use crate::model::{NodeKind, NodeRole, TreeTape};
 use crate::ops::edit::{CommitResult, driver_for_format};
 
-/// Verifies all post-commit CST invariants on `result`:
-/// 1. Lossless round-trip: re-parsing `result.bytes` renders back to `result.bytes` identically.
-/// 2. Idempotent no-op: the freshly parsed CST is clean (`is_clean()`) with zero `render_edits()`.
-/// 3. Byte-preservation: `apply_edits(source, &result.edits) == result.bytes` and every
-///    [`crate::model::cst::TextEdit`] is sorted, non-overlapping, and in bounds (including on
-///    cross-spec conversions).
-/// 4. Semantic equivalence: the re-parsed document's projected [`TreeTape`] matches the edited
-///    CST's projected [`TreeTape`] node-for-node using exact canonical decimal number comparison.
+/// Verifies post-commit round-trip, clean idempotence, byte-preserving edits, and exact semantic
+/// tape equivalence on `result`.
 pub fn verify_commit(
     tree: &CstTree,
     effective_format: FormatId,
@@ -60,37 +54,27 @@ pub fn verify_commit(
     let (edited_tape, _, _) = src_driver
         .project_tape(tree)
         .map_err(|_| EditError::InvalidResult)?;
+    let is_json_target = matches!(
+        effective_format,
+        FormatId::Json | FormatId::Jsonc | FormatId::Json5
+    );
     #[cfg(feature = "fmt-xml")]
-    if cross_spec
-        && tree.format() == FormatId::Xml
-        && matches!(
-            effective_format,
-            FormatId::Json | FormatId::Jsonc | FormatId::Json5
-        )
-    {
+    if cross_spec && tree.format() == FormatId::Xml && is_json_target {
         let expected_json = crate::formats::xml::cst::xml_tape_to_json_bytes(&edited_tape)
             .map_err(|_| EditError::InvalidResult)?;
-        let exp_src = SourceBuf::from_utf8(expected_json).map_err(|_| EditError::InvalidResult)?;
         let exp_tree = eff_driver
-            .parse(exp_src)
+            .parse(SourceBuf::from_utf8(expected_json).map_err(|_| EditError::InvalidResult)?)
             .map_err(|_| EditError::InvalidResult)?;
         let (exp_tape, _, _) = eff_driver
             .project_tape(&exp_tree)
             .map_err(|_| EditError::InvalidResult)?;
-        if !tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true) {
-            return Err(EditError::InvalidResult);
-        }
-        return Ok(());
+        return tapes_semantically_equal_mode(&exp_tape, &reparsed_tape, true)
+            .then_some(())
+            .ok_or(EditError::InvalidResult);
     }
-    let allow_key_coercion = cross_spec
-        && matches!(
-            effective_format,
-            FormatId::Json | FormatId::Jsonc | FormatId::Json5
-        );
-    if !tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, allow_key_coercion) {
-        return Err(EditError::InvalidResult);
-    }
-    Ok(())
+    tapes_semantically_equal_mode(&edited_tape, &reparsed_tape, cross_spec && is_json_target)
+        .then_some(())
+        .ok_or(EditError::InvalidResult)
 }
 
 /// Iteratively compares two projected [`TreeTape`]s for semantic equality.
@@ -102,7 +86,7 @@ pub fn tapes_semantically_equal(a: &TreeTape<'_>, b: &TreeTape<'_>) -> bool {
 fn tapes_semantically_equal_mode(
     a: &TreeTape<'_>,
     b: &TreeTape<'_>,
-    allow_key_string_coercion: bool,
+    allow_key_coercion: bool,
 ) -> bool {
     if a.nodes().is_empty() || b.nodes().is_empty() {
         return a.nodes().is_empty() && b.nodes().is_empty();
@@ -131,10 +115,12 @@ fn tapes_semantically_equal_mode(
                 }
             }
             (NodeKind::Number, NodeKind::Number) => {
-                let (Some(ra), Some(rb)) = (a.raw_bytes(na), b.raw_bytes(nb)) else {
+                let Some((ra, rb)) = a.raw_bytes(na).zip(b.raw_bytes(nb)) else {
                     return false;
                 };
-                if ra != rb && !decimal_numbers_equal(ra, rb) {
+                if ra != rb
+                    && !matches!((canonical_decimal(ra), canonical_decimal(rb)), (Some(ca), Some(cb)) if ca == cb)
+                {
                     return false;
                 }
             }
@@ -147,26 +133,32 @@ fn tapes_semantically_equal_mode(
             (NodeKind::Attr, NodeKind::Attr)
             | (NodeKind::Text, NodeKind::Text)
             | (NodeKind::Comment, NodeKind::Comment)
-            | (NodeKind::Pi, NodeKind::Pi) => {
-                let (Some(ra), Some(rb)) = (a.raw_bytes(na), b.raw_bytes(nb)) else {
-                    return false;
-                };
-                if ra != rb {
+            | (NodeKind::Pi, NodeKind::Pi)
+            | (NodeKind::Doctype, NodeKind::Doctype) => {
+                if a.raw_bytes(na)
+                    .zip(b.raw_bytes(nb))
+                    .is_none_or(|(ra, rb)| ra != rb)
+                {
                     return false;
                 }
             }
-            (NodeKind::Element, NodeKind::Element) => {
-                let (Some(la), Some(lb)) = (a.container_len(ia as u32), b.container_len(ib as u32))
+            (NodeKind::Document, NodeKind::Document)
+            | (NodeKind::Element, NodeKind::Element)
+            | (NodeKind::Array, NodeKind::Array)
+            | (NodeKind::Object, NodeKind::Object) => {
+                let Some((la, lb)) = a.container_len(ia as u32).zip(b.container_len(ib as u32))
                 else {
                     return false;
                 };
                 if la != lb {
                     return false;
                 }
-                // Element layout: tag-name `String(Key)` at `idx + 1`, followed by `la` ordered
-                // children (`(Key, Attr)` pairs, `(Key, Pi)` pairs, `Element`, `Text`, `Comment`).
-                stack.push((ia + 1, ib + 1));
-                let (mut ca, mut cb) = (ia + 2, ib + 2);
+                let (mut ca, mut cb) = if ka == NodeKind::Element {
+                    stack.push((ia + 1, ib + 1));
+                    (ia + 2, ib + 2)
+                } else {
+                    (ia + 1, ib + 1)
+                };
                 for _ in 0..la {
                     let a_key = a.nodes().get(ca).and_then(|n| n.role()) == Some(NodeRole::Key);
                     let b_key = b.nodes().get(cb).and_then(|n| n.role()) == Some(NodeRole::Key);
@@ -175,52 +167,27 @@ fn tapes_semantically_equal_mode(
                     }
                     if a_key {
                         stack.push((ca, cb));
-                        ca += 1;
-                        cb += 1;
+                        (ca, cb) = (ca + 1, cb + 1);
                     }
                     stack.push((ca, cb));
-                    ca = next_sibling(a, ca);
-                    cb = next_sibling(b, cb);
-                }
-            }
-            (NodeKind::Array, NodeKind::Array) | (NodeKind::Object, NodeKind::Object) => {
-                let (Some(la), Some(lb)) = (a.container_len(ia as u32), b.container_len(ib as u32))
-                else {
-                    return false;
-                };
-                if la != lb {
-                    return false;
-                }
-                let (mut ca, mut cb) = (ia + 1, ib + 1);
-                for _ in 0..la {
-                    if ka == NodeKind::Object {
-                        stack.push((ca, cb));
-                        ca += 1;
-                        cb += 1;
-                    }
-                    stack.push((ca, cb));
-                    ca = next_sibling(a, ca);
-                    cb = next_sibling(b, cb);
+                    (ca, cb) = (next_tape_sibling(a, ca), next_tape_sibling(b, cb));
                 }
             }
             (
                 NodeKind::Number | NodeKind::True | NodeKind::False | NodeKind::Null,
                 NodeKind::String,
-            ) if allow_key_string_coercion && na.role() == Some(NodeRole::Key) => {
+            ) if allow_key_coercion && na.role() == Some(NodeRole::Key) => {
                 if !matches!(b.decode_string(nb, &mut buf_b), Some(Ok(()))) {
                     return false;
                 }
-                let expected: &[u8] = match ka {
-                    NodeKind::Number => match a.raw_bytes(na) {
-                        Some(r) => r,
-                        None => return false,
-                    },
-                    NodeKind::True => b"true",
-                    NodeKind::False => b"false",
-                    NodeKind::Null => b"null",
-                    _ => return false,
+                let expected: Option<&[u8]> = match ka {
+                    NodeKind::Number => a.raw_bytes(na),
+                    NodeKind::True => Some(b"true"),
+                    NodeKind::False => Some(b"false"),
+                    NodeKind::Null => Some(b"null"),
+                    _ => None,
                 };
-                if buf_b.as_slice() != expected {
+                if expected != Some(buf_b.as_slice()) {
                     return false;
                 }
             }
@@ -228,20 +195,4 @@ fn tapes_semantically_equal_mode(
         }
     }
     true
-}
-
-/// Exact arbitrary-precision canonical decimal comparison (never loses precision above `2^53`).
-fn decimal_numbers_equal(a: &[u8], b: &[u8]) -> bool {
-    match (canonical_decimal(a), canonical_decimal(b)) {
-        (Some(ca), Some(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
-#[inline]
-fn next_sibling(tape: &TreeTape<'_>, idx: usize) -> usize {
-    match tape.nodes().get(idx) {
-        Some(n) if n.is_container() => idx + n.n() as usize,
-        _ => idx + 1,
-    }
 }

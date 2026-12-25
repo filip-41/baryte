@@ -1,171 +1,115 @@
 //! Minimal hand-written Apache Thrift Compact Protocol reader for Parquet metadata.
-//!
-//! Guards every list, string, and binary allocation against remaining input bytes and uses
-//! `try_reserve_exact` so malformed headers cannot trigger pre-allocation OOM bombs.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::ParquetError;
 
-/// Maximum nested Thrift struct/container depth while skipping unknown fields.
 const MAX_THRIFT_DEPTH: usize = 64;
 
-/// Parquet physical storage type (`parquet.thrift` `Type` enum).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(i32)]
-pub enum PhysicalType {
-    /// 1-bit boolean value.
-    Boolean = 0,
-    /// 32-bit signed little-endian integer.
-    Int32 = 1,
-    /// 64-bit signed little-endian integer.
-    Int64 = 2,
-    /// Legacy 96-bit timestamp integer.
-    Int96 = 3,
-    /// 32-bit IEEE-754 float.
-    Float = 4,
-    /// 64-bit IEEE-754 double.
-    Double = 5,
-    /// Variable-length byte array.
-    ByteArray = 6,
-    /// Fixed-length byte array (`SchemaElement::type_length`).
-    FixedLenByteArray = 7,
+macro_rules! thrift_enum {
+    ($(#[$meta:meta])* $vis:vis enum $name:ident ($err:expr) {
+        $($(#[doc = $d:expr])* $var:ident = $val:literal),* $(,)?
+    }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(i32)]
+        $vis enum $name {
+            $($(#[doc = $d])* $var = $val),*
+        }
+        impl $name {
+            fn from_i32(v: i32) -> Result<Self, ParquetError> {
+                match v {
+                    $($val => Ok(Self::$var),)*
+                    _ => Err($err),
+                }
+            }
+        }
+    };
 }
 
-impl PhysicalType {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Boolean),
-            1 => Ok(Self::Int32),
-            2 => Ok(Self::Int64),
-            3 => Ok(Self::Int96),
-            4 => Ok(Self::Float),
-            5 => Ok(Self::Double),
-            6 => Ok(Self::ByteArray),
-            7 => Ok(Self::FixedLenByteArray),
-            _ => Err(ParquetError::Corrupt("unknown Parquet PhysicalType")),
-        }
+thrift_enum! {
+    /// Parquet physical storage type (`parquet.thrift` `Type` enum).
+    pub enum PhysicalType (ParquetError::Corrupt("unknown Parquet PhysicalType")) {
+        /// 1-bit boolean value.
+        Boolean = 0,
+        /// 32-bit signed little-endian integer.
+        Int32 = 1,
+        /// 64-bit signed little-endian integer.
+        Int64 = 2,
+        /// Legacy 96-bit timestamp integer.
+        Int96 = 3,
+        /// 32-bit IEEE-754 float.
+        Float = 4,
+        /// 64-bit IEEE-754 double.
+        Double = 5,
+        /// Variable-length byte array.
+        ByteArray = 6,
+        /// Fixed-length byte array (`SchemaElement::type_length`).
+        FixedLenByteArray = 7,
     }
 }
 
-/// Parquet field repetition type (`FieldRepetitionType`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub(crate) enum RepetitionType {
-    Required = 0,
-    Optional = 1,
-    Repeated = 2,
-}
-
-impl RepetitionType {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Required),
-            1 => Ok(Self::Optional),
-            2 => Ok(Self::Repeated),
-            _ => Err(ParquetError::Corrupt("unknown FieldRepetitionType")),
-        }
+thrift_enum! {
+    pub(crate) enum RepetitionType (ParquetError::Corrupt("unknown FieldRepetitionType")) {
+        Required = 0,
+        Optional = 1,
+        Repeated = 2,
     }
 }
 
-/// Parquet page value encoding (`Encoding` enum).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(i32)]
-pub enum Encoding {
-    /// Plain uncompressed values.
-    Plain = 0,
-    /// Legacy dictionary encoding (equivalent to `RleDictionary` for data pages).
-    PlainDictionary = 2,
-    /// Hybrid RLE / bit-packed encoding.
-    Rle = 3,
-    /// Legacy bit-packed encoding.
-    BitPacked = 4,
-    /// Delta binary packed integer encoding.
-    DeltaBinaryPacked = 5,
-    /// Delta-packed lengths followed by raw byte array values.
-    DeltaLengthByteArray = 6,
-    /// Incremental prefix-encoded byte arrays.
-    DeltaByteArray = 7,
-    /// Dictionary indices encoded with Hybrid RLE / bit-packing.
-    RleDictionary = 8,
-    /// Byte stream split floating-point/integer encoding.
-    ByteStreamSplit = 9,
-}
-
-impl Encoding {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Plain),
-            2 => Ok(Self::PlainDictionary),
-            3 => Ok(Self::Rle),
-            4 => Ok(Self::BitPacked),
-            5 => Ok(Self::DeltaBinaryPacked),
-            6 => Ok(Self::DeltaLengthByteArray),
-            7 => Ok(Self::DeltaByteArray),
-            8 => Ok(Self::RleDictionary),
-            9 => Ok(Self::ByteStreamSplit),
-            _ => Err(ParquetError::Unsupported("unknown Parquet Encoding")),
-        }
+thrift_enum! {
+    /// Parquet page value encoding (`Encoding` enum).
+    pub enum Encoding (ParquetError::Unsupported("unknown Parquet Encoding")) {
+        /// Plain uncompressed values.
+        Plain = 0,
+        /// Legacy dictionary encoding (equivalent to `RleDictionary` for data pages).
+        PlainDictionary = 2,
+        /// Hybrid RLE / bit-packed encoding.
+        Rle = 3,
+        /// Legacy bit-packed encoding.
+        BitPacked = 4,
+        /// Delta binary packed integer encoding.
+        DeltaBinaryPacked = 5,
+        /// Delta-packed lengths followed by raw byte array values.
+        DeltaLengthByteArray = 6,
+        /// Incremental prefix-encoded byte arrays.
+        DeltaByteArray = 7,
+        /// Dictionary indices encoded with Hybrid RLE / bit-packing.
+        RleDictionary = 8,
+        /// Byte stream split floating-point/integer encoding.
+        ByteStreamSplit = 9,
     }
 }
 
-/// Parquet page compression codec (`CompressionCodec` enum).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(i32)]
-pub enum CompressionCodec {
-    /// Uncompressed page bytes.
-    Uncompressed = 0,
-    /// Snappy raw block format.
-    Snappy = 1,
-    /// RFC 1952 Gzip format.
-    Gzip = 2,
-    /// LZO compression (unsupported).
-    Lzo = 3,
-    /// Brotli compression (unsupported).
-    Brotli = 4,
-    /// Deprecated Hadoop LZ4 framing (unsupported).
-    Lz4 = 5,
-    /// Zstandard frame format.
-    Zstd = 6,
-    /// Raw LZ4 block format.
-    Lz4Raw = 7,
-}
-
-impl CompressionCodec {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::Uncompressed),
-            1 => Ok(Self::Snappy),
-            2 => Ok(Self::Gzip),
-            3 => Ok(Self::Lzo),
-            4 => Ok(Self::Brotli),
-            5 => Ok(Self::Lz4),
-            6 => Ok(Self::Zstd),
-            7 => Ok(Self::Lz4Raw),
-            _ => Err(ParquetError::Unsupported("unknown CompressionCodec")),
-        }
+thrift_enum! {
+    /// Parquet page compression codec (`CompressionCodec` enum).
+    pub enum CompressionCodec (ParquetError::Unsupported("unknown CompressionCodec")) {
+        /// Uncompressed page bytes.
+        Uncompressed = 0,
+        /// Snappy raw block format.
+        Snappy = 1,
+        /// RFC 1952 Gzip format.
+        Gzip = 2,
+        /// LZO compression (unsupported).
+        Lzo = 3,
+        /// Brotli compression (unsupported).
+        Brotli = 4,
+        /// Deprecated Hadoop LZ4 framing (unsupported).
+        Lz4 = 5,
+        /// Zstandard frame format.
+        Zstd = 6,
+        /// Raw LZ4 block format.
+        Lz4Raw = 7,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub(crate) enum PageType {
-    DataPage = 0,
-    IndexPage = 1,
-    DictionaryPage = 2,
-    DataPageV2 = 3,
-}
-
-impl PageType {
-    fn from_i32(v: i32) -> Result<Self, ParquetError> {
-        match v {
-            0 => Ok(Self::DataPage),
-            1 => Ok(Self::IndexPage),
-            2 => Ok(Self::DictionaryPage),
-            3 => Ok(Self::DataPageV2),
-            _ => Err(ParquetError::Corrupt("unknown PageType")),
-        }
+thrift_enum! {
+    pub(crate) enum PageType (ParquetError::Corrupt("unknown PageType")) {
+        DataPage = 0,
+        IndexPage = 1,
+        DictionaryPage = 2,
+        DataPageV2 = 3,
     }
 }
 
@@ -307,7 +251,6 @@ pub(crate) struct PageLocation {
     pub(crate) first_row_index: i64,
 }
 
-// Compact protocol wire type IDs.
 const CT_BOOL_TRUE: u8 = 1;
 const CT_BOOL_FALSE: u8 = 2;
 const CT_BYTE: u8 = 3;
@@ -322,10 +265,57 @@ const CT_MAP: u8 = 11;
 const CT_STRUCT: u8 = 12;
 const CT_UUID: u8 = 13;
 
-/// Cursor over a Thrift Compact Protocol byte buffer.
 pub(crate) struct CompactReader<'a> {
     buf: &'a [u8],
     pos: usize,
+}
+
+struct ProjectionMask {
+    inline: [u64; 4],
+    extra: Vec<u64>,
+}
+
+impl ProjectionMask {
+    fn from_slice(cols: &[usize]) -> Self {
+        let mut mask = Self {
+            inline: [0; 4],
+            extra: Vec::new(),
+        };
+        for &c in cols {
+            let (word, bit) = (c >> 6, 1u64 << (c & 63));
+            if word < 4 {
+                mask.inline[word] |= bit;
+            } else {
+                if mask.extra.len() <= word - 4 {
+                    mask.extra.resize(word - 3, 0);
+                }
+                mask.extra[word - 4] |= bit;
+            }
+        }
+        mask
+    }
+
+    #[inline(always)]
+    fn contains(&self, col_idx: usize) -> bool {
+        let (word, bit) = (col_idx >> 6, 1u64 << (col_idx & 63));
+        if word < 4 {
+            (self.inline[word] & bit) != 0
+        } else {
+            self.extra.get(word - 4).is_some_and(|&w| (w & bit) != 0)
+        }
+    }
+}
+
+macro_rules! read_fields {
+    ($reader:expr, depth = $depth:expr, $($pat:pat $(if $guard:expr)? => $body:expr),* $(,)?) => {{
+        let mut last = 0i16;
+        while let Some((fid, ft)) = $reader.read_field_header(&mut last)? {
+            match (fid, ft) {
+                $($pat $(if $guard)? => $body,)*
+                _ => $reader.skip_value(ft, false, $depth)?,
+            }
+        }
+    }};
 }
 
 impl<'a> CompactReader<'a> {
@@ -333,12 +323,10 @@ impl<'a> CompactReader<'a> {
     pub(crate) const fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
-
     #[inline]
     pub(crate) const fn position(&self) -> usize {
         self.pos
     }
-
     #[inline]
     pub(crate) const fn remaining(&self) -> usize {
         self.buf.len() - self.pos
@@ -372,65 +360,55 @@ impl<'a> CompactReader<'a> {
     pub(crate) fn read_varint_u64(&mut self) -> Result<u64, ParquetError> {
         super::read_uleb128_u64(self.buf, &mut self.pos)
     }
-
     #[inline]
     pub(crate) fn read_varint_u32(&mut self) -> Result<u32, ParquetError> {
         u32::try_from(self.read_varint_u64()?)
             .map_err(|_| ParquetError::Corrupt("Thrift varint32 overflow"))
     }
-
     #[inline]
     pub(crate) fn read_zigzag_i16(&mut self) -> Result<i16, ParquetError> {
         i16::try_from(self.read_zigzag_i32()?)
             .map_err(|_| ParquetError::Corrupt("Thrift i16 overflow"))
     }
-
     #[inline]
     pub(crate) fn read_zigzag_i32(&mut self) -> Result<i32, ParquetError> {
         super::read_zigzag_i32(self.buf, &mut self.pos)
     }
-
     #[inline]
     pub(crate) fn read_zigzag_i64(&mut self) -> Result<i64, ParquetError> {
         super::read_zigzag_i64(self.buf, &mut self.pos)
     }
 
-    fn read_field_header(
-        &mut self,
-        last_field_id: &mut i16,
-    ) -> Result<Option<(i16, u8)>, ParquetError> {
+    fn read_field_header(&mut self, last_id: &mut i16) -> Result<Option<(i16, u8)>, ParquetError> {
         let b = self.read_u8()?;
         if b == 0 {
             return Ok(None);
         }
-        let type_id = b & 0x0F;
         let delta = (b >> 4) as i16;
-        let field_id = if delta != 0 {
-            last_field_id
+        let fid = if delta != 0 {
+            last_id
                 .checked_add(delta)
                 .ok_or(ParquetError::Corrupt("Thrift field id overflow"))?
         } else {
             self.read_zigzag_i16()?
         };
-        *last_field_id = field_id;
-        Ok(Some((field_id, type_id)))
+        *last_id = fid;
+        Ok(Some((fid, b & 0x0F)))
     }
 
     fn read_list_header(&mut self) -> Result<(u8, usize), ParquetError> {
         let b = self.read_u8()?;
-        let elem_type = b & 0x0F;
-        let raw_size = b >> 4;
-        let len = if raw_size == 0x0F {
+        let len = if (b >> 4) == 0x0F {
             self.read_varint_u32()? as usize
         } else {
-            raw_size as usize
+            (b >> 4) as usize
         };
         if len > self.remaining() {
             return Err(ParquetError::Corrupt(
                 "Thrift list length exceeds remaining bytes",
             ));
         }
-        Ok((elem_type, len))
+        Ok((b & 0x0F, len))
     }
 
     fn read_list<T>(
@@ -481,12 +459,8 @@ impl<'a> CompactReader<'a> {
             return Err(ParquetError::Corrupt("Thrift nesting depth limit exceeded"));
         }
         match type_id {
-            CT_BOOL_TRUE | CT_BOOL_FALSE => {
-                if in_container {
-                    let _ = self.read_u8()?;
-                }
-            }
-            CT_BYTE => {
+            CT_BOOL_TRUE | CT_BOOL_FALSE if !in_container => {}
+            CT_BOOL_TRUE | CT_BOOL_FALSE | CT_BYTE => {
                 let _ = self.read_u8()?;
             }
             CT_I16 | CT_I32 | CT_I64 => {
@@ -509,9 +483,7 @@ impl<'a> CompactReader<'a> {
                 let len = self.read_varint_u32()? as usize;
                 if len > 0 {
                     if len.saturating_mul(2) > self.remaining() {
-                        return Err(ParquetError::Corrupt(
-                            "Thrift map length exceeds remaining bytes",
-                        ));
+                        return Err(ParquetError::Corrupt("Thrift map length exceeds remaining"));
                     }
                     let kv = self.read_u8()?;
                     for _ in 0..len {
@@ -534,170 +506,113 @@ impl<'a> CompactReader<'a> {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn read_file_metadata(&mut self) -> Result<FileMetaData, ParquetError> {
-        self.read_file_metadata_projected(None, true)
-    }
-
-    /// Reads `FileMetaData`, skipping unprojected `ColumnChunk` structs (pushing empty placeholders
-    /// to preserve column indexing) and skipping `Statistics` when `need_stats == false`.
     pub(crate) fn read_file_metadata_projected(
         &mut self,
         projection: Option<&[usize]>,
         need_stats: bool,
     ) -> Result<FileMetaData, ParquetError> {
-        let (mut last, mut fm) = (0i16, FileMetaData::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (2, CT_LIST) => fm.schema = self.read_list(CT_STRUCT, Self::read_schema_element)?,
-                (3, CT_I64) => fm.num_rows = self.read_zigzag_i64()?,
-                (4, CT_LIST) => {
-                    fm.row_groups = self.read_list(CT_STRUCT, |r| {
-                        r.read_row_group_projected(projection, need_stats)
-                    })?;
-                }
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let proj_mask = projection.map(ProjectionMask::from_slice);
+        let mut fm = FileMetaData::default();
+        read_fields!(self, depth = 0,
+            (2, CT_LIST) => fm.schema = self.read_list(CT_STRUCT, Self::read_schema_element)?,
+            (3, CT_I64) => fm.num_rows = self.read_zigzag_i64()?,
+            (4, CT_LIST) => fm.row_groups = self.read_list(CT_STRUCT, |r| r.read_row_group_projected(proj_mask.as_ref(), need_stats))?,
+        );
         Ok(fm)
     }
 
     fn read_schema_element(&mut self) -> Result<SchemaElement, ParquetError> {
-        let (mut last, mut s) = (0i16, SchemaElement::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => {
-                    s.physical_type = Some(PhysicalType::from_i32(self.read_zigzag_i32()?)?);
-                }
-                (2, CT_I32) => s.type_length = Some(self.read_zigzag_i32()?),
-                (3, CT_I32) => {
-                    s.repetition_type = Some(RepetitionType::from_i32(self.read_zigzag_i32()?)?);
-                }
-                (4, CT_BINARY) => s.name = self.read_string()?,
-                (5, CT_I32) => s.num_children = Some(self.read_zigzag_i32()?),
-                (6, CT_I32) => s.converted_type = Some(self.read_zigzag_i32()?),
-                (7, CT_I32) => s.scale = Some(self.read_zigzag_i32()?),
-                (8, CT_I32) => s.precision = Some(self.read_zigzag_i32()?),
-                (10, CT_STRUCT) => s.logical_type = Some(self.read_logical_type()?),
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let mut s = SchemaElement::default();
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => s.physical_type = Some(PhysicalType::from_i32(self.read_zigzag_i32()?)?),
+            (2, CT_I32) => s.type_length = Some(self.read_zigzag_i32()?),
+            (3, CT_I32) => s.repetition_type = Some(RepetitionType::from_i32(self.read_zigzag_i32()?)?),
+            (4, CT_BINARY) => s.name = self.read_string()?,
+            (5, CT_I32) => s.num_children = Some(self.read_zigzag_i32()?),
+            (6, CT_I32) => s.converted_type = Some(self.read_zigzag_i32()?),
+            (7, CT_I32) => s.scale = Some(self.read_zigzag_i32()?),
+            (8, CT_I32) => s.precision = Some(self.read_zigzag_i32()?),
+            (10, CT_STRUCT) => s.logical_type = Some(self.read_logical_type()?),
+        );
         Ok(s)
     }
 
     fn read_logical_type(&mut self) -> Result<ParquetLogicalType, ParquetError> {
-        let (mut last, mut out) = (0i16, ParquetLogicalType::Other);
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_STRUCT) => {
-                    self.skip_value(CT_STRUCT, false, 1)?;
-                    out = ParquetLogicalType::String;
-                }
-                (5, CT_STRUCT) => {
-                    let (mut dl, mut scale, mut precision) = (0i16, 0, 0);
-                    while let Some((f, t)) = self.read_field_header(&mut dl)? {
-                        match (f, t) {
-                            (1, CT_I32) => scale = self.read_zigzag_i32()?,
-                            (2, CT_I32) => precision = self.read_zigzag_i32()?,
-                            _ => self.skip_value(t, false, 2)?,
-                        }
-                    }
-                    out = ParquetLogicalType::Decimal { scale, precision };
-                }
-                (6, CT_STRUCT) => {
-                    self.skip_value(CT_STRUCT, false, 1)?;
-                    out = ParquetLogicalType::Date;
-                }
-                (8, CT_STRUCT) => {
-                    let (mut tl, mut utc, mut unit) = (0i16, false, ParquetTimeUnit::Micros);
-                    while let Some((f, t)) = self.read_field_header(&mut tl)? {
-                        match (f, t) {
-                            (1, CT_BOOL_TRUE | CT_BOOL_FALSE) => utc = t == CT_BOOL_TRUE,
-                            (2, CT_STRUCT) => {
-                                let mut ul = 0i16;
-                                while let Some((uf, ut)) = self.read_field_header(&mut ul)? {
-                                    self.skip_value(ut, false, 3)?;
-                                    if ut == CT_STRUCT {
-                                        unit = match uf {
-                                            1 => ParquetTimeUnit::Millis,
-                                            2 => ParquetTimeUnit::Micros,
-                                            3 => ParquetTimeUnit::Nanos,
-                                            _ => unit,
-                                        };
-                                    }
-                                }
+        let mut out = ParquetLogicalType::Other;
+        read_fields!(self, depth = 1,
+            (fid @ (1 | 6 | 11 | 12 | 14), CT_STRUCT) => {
+                self.skip_value(CT_STRUCT, false, 1)?;
+                out = match fid {
+                    1 => ParquetLogicalType::String,
+                    6 => ParquetLogicalType::Date,
+                    11 => ParquetLogicalType::Unknown,
+                    12 => ParquetLogicalType::Json,
+                    _ => ParquetLogicalType::Uuid,
+                };
+            },
+            (5, CT_STRUCT) => {
+                let (mut scale, mut precision) = (0, 0);
+                read_fields!(self, depth = 2,
+                    (1, CT_I32) => scale = self.read_zigzag_i32()?,
+                    (2, CT_I32) => precision = self.read_zigzag_i32()?,
+                );
+                out = ParquetLogicalType::Decimal { scale, precision };
+            },
+            (8, CT_STRUCT) => {
+                let (mut utc, mut unit) = (false, ParquetTimeUnit::Micros);
+                read_fields!(self, depth = 2,
+                    (1, t @ (CT_BOOL_TRUE | CT_BOOL_FALSE)) => utc = t == CT_BOOL_TRUE,
+                    (2, CT_STRUCT) => {
+                        let mut ul = 0i16;
+                        while let Some((uf, ut)) = self.read_field_header(&mut ul)? {
+                            self.skip_value(ut, false, 3)?;
+                            if ut == CT_STRUCT {
+                                unit = match uf {
+                                    1 => ParquetTimeUnit::Millis,
+                                    2 => ParquetTimeUnit::Micros,
+                                    3 => ParquetTimeUnit::Nanos,
+                                    _ => unit,
+                                };
                             }
-                            _ => self.skip_value(t, false, 2)?,
                         }
-                    }
-                    out = ParquetLogicalType::Timestamp {
-                        is_adjusted_to_utc: utc,
-                        unit,
-                    };
-                }
-                (10, CT_STRUCT) => {
-                    let (mut il, mut bit_width, mut is_signed) = (0i16, 32i8, true);
-                    while let Some((f, t)) = self.read_field_header(&mut il)? {
-                        match (f, t) {
-                            (1, CT_BYTE) => bit_width = self.read_u8()? as i8,
-                            (2, CT_BOOL_TRUE | CT_BOOL_FALSE) => is_signed = t == CT_BOOL_TRUE,
-                            _ => self.skip_value(t, false, 2)?,
-                        }
-                    }
-                    out = ParquetLogicalType::Integer {
-                        bit_width,
-                        is_signed,
-                    };
-                }
-                (11, CT_STRUCT) => {
-                    self.skip_value(CT_STRUCT, false, 1)?;
-                    out = ParquetLogicalType::Unknown;
-                }
-                (12, CT_STRUCT) => {
-                    self.skip_value(CT_STRUCT, false, 1)?;
-                    out = ParquetLogicalType::Json;
-                }
-                (14, CT_STRUCT) => {
-                    self.skip_value(CT_STRUCT, false, 1)?;
-                    out = ParquetLogicalType::Uuid;
-                }
-                _ => self.skip_value(ft, false, 1)?,
-            }
-        }
+                    },
+                );
+                out = ParquetLogicalType::Timestamp { is_adjusted_to_utc: utc, unit };
+            },
+            (10, CT_STRUCT) => {
+                let (mut bit_width, mut is_signed) = (32i8, true);
+                read_fields!(self, depth = 2,
+                    (1, CT_BYTE) => bit_width = self.read_u8()? as i8,
+                    (2, t @ (CT_BOOL_TRUE | CT_BOOL_FALSE)) => is_signed = t == CT_BOOL_TRUE,
+                );
+                out = ParquetLogicalType::Integer { bit_width, is_signed };
+            },
+        );
         Ok(out)
     }
 
     fn read_row_group_projected(
         &mut self,
-        projection: Option<&[usize]>,
+        proj_mask: Option<&ProjectionMask>,
         need_stats: bool,
     ) -> Result<RowGroup, ParquetError> {
-        let (mut last, mut rg) = (0i16, RowGroup::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_LIST) => {
-                    let (et, len) = self.read_list_header()?;
-                    if et != CT_STRUCT {
-                        return Err(ParquetError::Corrupt("unexpected Thrift list element type"));
+        let mut rg = RowGroup::default();
+        read_fields!(self, depth = 0,
+            (1, CT_LIST) => {
+                let mut idx = 0usize;
+                rg.columns = self.read_list(CT_STRUCT, |r| {
+                    let keep = proj_mask.is_none_or(|m| m.contains(idx));
+                    idx += 1;
+                    if keep {
+                        r.read_column_chunk_projected(need_stats)
+                    } else {
+                        r.skip_value(CT_STRUCT, true, 1)?;
+                        Ok(ColumnChunk::default())
                     }
-                    let mut cols = Vec::new();
-                    cols.try_reserve_exact(len.min(4096))
-                        .map_err(|_| ParquetError::OutOfMemory)?;
-                    for col_idx in 0..len {
-                        let keep = projection.is_none_or(|p| p.contains(&col_idx));
-                        if keep {
-                            cols.push(self.read_column_chunk_projected(need_stats)?);
-                        } else {
-                            self.skip_value(CT_STRUCT, true, 1)?;
-                            cols.push(ColumnChunk::default());
-                        }
-                    }
-                    rg.columns = cols;
-                }
-                (3, CT_I64) => rg.num_rows = self.read_zigzag_i64()?,
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+                })?;
+            },
+            (3, CT_I64) => rg.num_rows = self.read_zigzag_i64()?,
+        );
         Ok(rg)
     }
 
@@ -705,20 +620,15 @@ impl<'a> CompactReader<'a> {
         &mut self,
         need_stats: bool,
     ) -> Result<ColumnChunk, ParquetError> {
-        let (mut last, mut cc) = (0i16, ColumnChunk::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_BINARY) => cc.file_path = Some(self.read_string()?),
-                (3, CT_STRUCT) => {
-                    cc.meta_data = Some(self.read_column_metadata_projected(need_stats)?)
-                }
-                (4, CT_I64) => cc.offset_index_offset = Some(self.read_zigzag_i64()?),
-                (5, CT_I32) => cc.offset_index_length = Some(self.read_zigzag_i32()?),
-                (6, CT_I64) => cc.column_index_offset = Some(self.read_zigzag_i64()?),
-                (7, CT_I32) => cc.column_index_length = Some(self.read_zigzag_i32()?),
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let mut cc = ColumnChunk::default();
+        read_fields!(self, depth = 0,
+            (1, CT_BINARY) => cc.file_path = Some(self.read_string()?),
+            (3, CT_STRUCT) => cc.meta_data = Some(self.read_column_metadata_projected(need_stats)?),
+            (4, CT_I64) => cc.offset_index_offset = Some(self.read_zigzag_i64()?),
+            (5, CT_I32) => cc.offset_index_length = Some(self.read_zigzag_i32()?),
+            (6, CT_I64) => cc.column_index_offset = Some(self.read_zigzag_i64()?),
+            (7, CT_I32) => cc.column_index_length = Some(self.read_zigzag_i32()?),
+        );
         Ok(cc)
     }
 
@@ -726,23 +636,17 @@ impl<'a> CompactReader<'a> {
         &mut self,
         need_stats: bool,
     ) -> Result<ColumnMetaData, ParquetError> {
-        let mut last = 0i16;
         let (mut physical_type, mut codec) = (None, None);
         let (mut total_compressed_size, mut data_page_offset) = (0i64, 0i64);
         let (mut dictionary_page_offset, mut statistics) = (None, None);
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => {
-                    physical_type = Some(PhysicalType::from_i32(self.read_zigzag_i32()?)?);
-                }
-                (4, CT_I32) => codec = Some(CompressionCodec::from_i32(self.read_zigzag_i32()?)?),
-                (7, CT_I64) => total_compressed_size = self.read_zigzag_i64()?,
-                (9, CT_I64) => data_page_offset = self.read_zigzag_i64()?,
-                (11, CT_I64) => dictionary_page_offset = Some(self.read_zigzag_i64()?),
-                (12, CT_STRUCT) if need_stats => statistics = Some(self.read_statistics()?),
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => physical_type = Some(PhysicalType::from_i32(self.read_zigzag_i32()?)?),
+            (4, CT_I32) => codec = Some(CompressionCodec::from_i32(self.read_zigzag_i32()?)?),
+            (7, CT_I64) => total_compressed_size = self.read_zigzag_i64()?,
+            (9, CT_I64) => data_page_offset = self.read_zigzag_i64()?,
+            (11, CT_I64) => dictionary_page_offset = Some(self.read_zigzag_i64()?),
+            (12, CT_STRUCT) if need_stats => statistics = Some(self.read_statistics()?),
+        );
         Ok(ColumnMetaData {
             physical_type: physical_type
                 .ok_or(ParquetError::Corrupt("missing ColumnMetaData.type"))?,
@@ -755,152 +659,118 @@ impl<'a> CompactReader<'a> {
     }
 
     fn read_statistics(&mut self) -> Result<Statistics, ParquetError> {
-        let (mut last, mut stats) = (0i16, Statistics::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_BINARY) => stats.max = Some(self.read_bytes()?),
-                (2, CT_BINARY) => stats.min = Some(self.read_bytes()?),
-                (3, CT_I64) => stats.null_count = Some(self.read_zigzag_i64()?),
-                (5, CT_BINARY) => stats.max_value = Some(self.read_bytes()?),
-                (6, CT_BINARY) => stats.min_value = Some(self.read_bytes()?),
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
-        Ok(stats)
+        let mut s = Statistics::default();
+        read_fields!(self, depth = 0,
+            (1, CT_BINARY) => s.max = Some(self.read_bytes()?),
+            (2, CT_BINARY) => s.min = Some(self.read_bytes()?),
+            (3, CT_I64) => s.null_count = Some(self.read_zigzag_i64()?),
+            (5, CT_BINARY) => s.max_value = Some(self.read_bytes()?),
+            (6, CT_BINARY) => s.min_value = Some(self.read_bytes()?),
+        );
+        Ok(s)
     }
 
     pub(crate) fn read_page_header(&mut self) -> Result<PageHeader, ParquetError> {
-        let mut last = 0i16;
-        let mut page_type = None;
-        let (mut uncompressed_page_size, mut compressed_page_size) = (0, 0);
-        let (mut data_page_header, mut dictionary_page_header, mut data_page_header_v2) =
-            (None, None, None);
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => page_type = Some(PageType::from_i32(self.read_zigzag_i32()?)?),
-                (2, CT_I32) => uncompressed_page_size = self.read_zigzag_i32()?,
-                (3, CT_I32) => compressed_page_size = self.read_zigzag_i32()?,
-                (5, CT_STRUCT) => data_page_header = Some(self.read_data_page_header()?),
-                (7, CT_STRUCT) => {
-                    dictionary_page_header = Some(self.read_dictionary_page_header()?);
-                }
-                (8, CT_STRUCT) => data_page_header_v2 = Some(self.read_data_page_header_v2()?),
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let (mut page_type, mut uncomp, mut comp) = (None, 0, 0);
+        let (mut v1, mut dict, mut v2) = (None, None, None);
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => page_type = Some(PageType::from_i32(self.read_zigzag_i32()?)?),
+            (2, CT_I32) => uncomp = self.read_zigzag_i32()?,
+            (3, CT_I32) => comp = self.read_zigzag_i32()?,
+            (5, CT_STRUCT) => v1 = Some(self.read_data_page_header()?),
+            (7, CT_STRUCT) => dict = Some(self.read_dictionary_page_header()?),
+            (8, CT_STRUCT) => v2 = Some(self.read_data_page_header_v2()?),
+        );
         Ok(PageHeader {
             page_type: page_type.ok_or(ParquetError::Corrupt("missing PageHeader.type"))?,
-            uncompressed_page_size,
-            compressed_page_size,
-            data_page_header,
-            dictionary_page_header,
-            data_page_header_v2,
+            uncompressed_page_size: uncomp,
+            compressed_page_size: comp,
+            data_page_header: v1,
+            dictionary_page_header: dict,
+            data_page_header_v2: v2,
         })
     }
 
     fn read_data_page_header(&mut self) -> Result<DataPageHeader, ParquetError> {
-        let (mut last, mut num_values) = (0i16, 0);
-        let (mut encoding, mut def_enc) = (Encoding::Plain, Encoding::Rle);
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => num_values = self.read_zigzag_i32()?,
-                (2, CT_I32) => encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
-                (3, CT_I32) => def_enc = Encoding::from_i32(self.read_zigzag_i32()?)?,
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
-        Ok(DataPageHeader {
-            num_values,
-            encoding,
-            definition_level_encoding: def_enc,
-        })
+        let mut h = DataPageHeader {
+            num_values: 0,
+            encoding: Encoding::Plain,
+            definition_level_encoding: Encoding::Rle,
+        };
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => h.num_values = self.read_zigzag_i32()?,
+            (2, CT_I32) => h.encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
+            (3, CT_I32) => h.definition_level_encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
+        );
+        Ok(h)
     }
 
     fn read_data_page_header_v2(&mut self) -> Result<DataPageHeaderV2, ParquetError> {
-        let mut last = 0i16;
-        let (mut num_values, mut num_nulls, mut num_rows) = (0, 0, 0);
-        let mut encoding = Encoding::Plain;
-        let (mut def_len, mut rep_len) = (0, 0);
-        let mut is_compressed = true; // Defaults to true when omitted per parquet.thrift.
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => num_values = self.read_zigzag_i32()?,
-                (2, CT_I32) => num_nulls = self.read_zigzag_i32()?,
-                (3, CT_I32) => num_rows = self.read_zigzag_i32()?,
-                (4, CT_I32) => encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
-                (5, CT_I32) => def_len = self.read_zigzag_i32()?,
-                (6, CT_I32) => rep_len = self.read_zigzag_i32()?,
-                (7, CT_BOOL_TRUE | CT_BOOL_FALSE) => is_compressed = ft == CT_BOOL_TRUE,
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
-        Ok(DataPageHeaderV2 {
-            num_values,
-            num_nulls,
-            num_rows,
-            encoding,
-            definition_levels_byte_length: def_len,
-            repetition_levels_byte_length: rep_len,
-            is_compressed,
-        })
+        let mut h = DataPageHeaderV2 {
+            num_values: 0,
+            num_nulls: 0,
+            num_rows: 0,
+            encoding: Encoding::Plain,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: true,
+        };
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => h.num_values = self.read_zigzag_i32()?,
+            (2, CT_I32) => h.num_nulls = self.read_zigzag_i32()?,
+            (3, CT_I32) => h.num_rows = self.read_zigzag_i32()?,
+            (4, CT_I32) => h.encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
+            (5, CT_I32) => h.definition_levels_byte_length = self.read_zigzag_i32()?,
+            (6, CT_I32) => h.repetition_levels_byte_length = self.read_zigzag_i32()?,
+            (7, t @ (CT_BOOL_TRUE | CT_BOOL_FALSE)) => h.is_compressed = t == CT_BOOL_TRUE,
+        );
+        Ok(h)
     }
 
     fn read_dictionary_page_header(&mut self) -> Result<DictionaryPageHeader, ParquetError> {
-        let (mut last, mut num_values, mut encoding) = (0i16, 0, Encoding::Plain);
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_I32) => num_values = self.read_zigzag_i32()?,
-                (2, CT_I32) => encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
-        Ok(DictionaryPageHeader {
-            num_values,
-            encoding,
-        })
+        let mut h = DictionaryPageHeader {
+            num_values: 0,
+            encoding: Encoding::Plain,
+        };
+        read_fields!(self, depth = 0,
+            (1, CT_I32) => h.num_values = self.read_zigzag_i32()?,
+            (2, CT_I32) => h.encoding = Encoding::from_i32(self.read_zigzag_i32()?)?,
+        );
+        Ok(h)
     }
 
     pub(crate) fn read_column_index(&mut self) -> Result<ColumnIndex, ParquetError> {
-        let (mut last, mut ci) = (0i16, ColumnIndex::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_LIST) => {
-                    ci.null_pages =
-                        self.read_list(CT_BOOL_FALSE, |r| Ok(r.read_u8()? == CT_BOOL_TRUE))?;
-                }
-                (2, CT_LIST) => ci.min_values = self.read_list(CT_BINARY, Self::read_bytes)?,
-                (3, CT_LIST) => ci.max_values = self.read_list(CT_BINARY, Self::read_bytes)?,
-                (5, CT_LIST) => {
-                    ci.null_counts = Some(self.read_list(CT_I64, Self::read_zigzag_i64)?);
-                }
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let mut ci = ColumnIndex::default();
+        read_fields!(self, depth = 0,
+            (1, CT_LIST) => ci.null_pages = self.read_list(CT_BOOL_FALSE, |r| Ok(r.read_u8()? == CT_BOOL_TRUE))?,
+            (2, CT_LIST) => ci.min_values = self.read_list(CT_BINARY, Self::read_bytes)?,
+            (3, CT_LIST) => ci.max_values = self.read_list(CT_BINARY, Self::read_bytes)?,
+            (5, CT_LIST) => ci.null_counts = Some(self.read_list(CT_I64, Self::read_zigzag_i64)?),
+        );
         Ok(ci)
     }
 
     pub(crate) fn read_offset_index(&mut self) -> Result<OffsetIndex, ParquetError> {
-        let (mut last, mut oi) = (0i16, OffsetIndex::default());
-        while let Some((fid, ft)) = self.read_field_header(&mut last)? {
-            match (fid, ft) {
-                (1, CT_LIST) => {
-                    oi.page_locations = self.read_list(CT_STRUCT, |r| {
-                        let (mut pl, mut loc) = (0i16, PageLocation::default());
-                        while let Some((f, t)) = r.read_field_header(&mut pl)? {
-                            match (f, t) {
-                                (1, CT_I64) => loc.offset = r.read_zigzag_i64()?,
-                                (2, CT_I32) => loc.compressed_page_size = r.read_zigzag_i32()?,
-                                (3, CT_I64) => loc.first_row_index = r.read_zigzag_i64()?,
-                                _ => r.skip_value(t, false, 1)?,
-                            }
-                        }
-                        Ok(loc)
-                    })?;
-                }
-                _ => self.skip_value(ft, false, 0)?,
-            }
-        }
+        let mut oi = OffsetIndex::default();
+        read_fields!(self, depth = 0,
+            (1, CT_LIST) => oi.page_locations = self.read_list(CT_STRUCT, |r| {
+                let mut loc = PageLocation::default();
+                read_fields!(r, depth = 1,
+                    (1, CT_I64) => loc.offset = r.read_zigzag_i64()?,
+                    (2, CT_I32) => loc.compressed_page_size = r.read_zigzag_i32()?,
+                    (3, CT_I64) => loc.first_row_index = r.read_zigzag_i64()?,
+                );
+                Ok(loc)
+            })?,
+        );
         Ok(oi)
+    }
+}
+
+#[cfg(test)]
+impl CompactReader<'_> {
+    pub(crate) fn read_file_metadata(&mut self) -> Result<FileMetaData, ParquetError> {
+        self.read_file_metadata_projected(None, true)
     }
 }
 
@@ -1029,7 +899,6 @@ mod tests {
 
     #[test]
     fn decode_column_index_bool_list_compact_encoding() {
-        // Thrift Compact Protocol encodes bool list elements as 0x01 = true, 0x02 = false.
         let ci_buf = vec![
             (1 << 4) | CT_LIST,
             (3 << 4) | CT_BOOL_FALSE,

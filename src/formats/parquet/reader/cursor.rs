@@ -6,8 +6,7 @@ use alloc::vec::Vec;
 
 use crate::io::compress::BlockDecompressor;
 use crate::model::columnar::{
-    BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, ScanPredicate, TrackedBuf,
-    ValidityBitmap,
+    BudgetAccount, ColumnData, ColumnVector, DictKeys, LogicalType, ScanPredicate, ValidityBitmap,
 };
 
 use super::super::ParquetError;
@@ -18,8 +17,8 @@ use super::super::thrift::{
 use super::metadata::{MorselBytes, column_chunk_bounds, ranges_overlap};
 use super::page::{
     ActivePage, ActivePageValues, decode_dictionary_page, decode_page_values_chunk,
-    ensure_batch_buf, ensure_rle_dict_decoded, gather_from_dict, open_data_page, page_encoding,
-    page_num_rows, read_page_validity, read_rle_dict_codes, skip_rows_in_page,
+    ensure_rle_dict_decoded, gather_from_dict, open_data_page, page_encoding, page_num_rows,
+    read_page_validity, read_rle_dict_codes, skip_rows_in_page,
 };
 
 #[derive(Debug, Clone)]
@@ -40,8 +39,8 @@ pub(super) struct DictPredicateFilter {
 
 #[derive(Debug)]
 pub(super) struct DictionaryState {
-    pub(super) values: ColumnVector,
-    pub(super) backing: Option<Arc<TrackedBuf>>,
+    /// Self-contained `Arc<ColumnVector<'static>>` owning its own string buffers (shared zero-copy).
+    pub(super) values: Arc<ColumnVector<'static>>,
     pub(super) filter: Option<DictPredicateFilter>,
 }
 
@@ -419,16 +418,15 @@ impl ColumnCursor {
     }
 
     /// Materializes `codes` (either all `0..raw_len` or only `sel` rows) from `self.dict` into
-    /// `out_col`, retaining [`ColumnData::Dictionary`] for low-cardinality non-null string/binary
-    /// columns when safe and zero-copying any out-of-line `StringView` backing buffer via `Arc::clone`.
+    /// `out_col`, retaining [`ColumnData::Dictionary`] with compact `DictKeys::U16` for
+    /// low-cardinality non-null string/binary columns and sharing `Arc<ColumnVector>` zero-copy.
     pub(super) fn materialize_dict_codes(
-        &self,
+        &mut self,
         codes: &[u32],
         validity: Option<&ValidityBitmap>,
         raw_len: usize,
         sel: Option<&[u32]>,
-        out_col: &mut ColumnVector,
-        out_bufs: &mut Vec<BufferBacking<'static>>,
+        out_col: &mut ColumnVector<'static>,
     ) -> Result<(), ParquetError> {
         let dict = self.dict.as_ref().ok_or(ParquetError::Corrupt(
             "missing dictionary for materialization",
@@ -448,38 +446,33 @@ impl ColumnCursor {
             && !dict.values.is_empty()
             && dict.values.len() <= 1024
         {
-            let dict_buf_idx = dict
-                .backing
-                .as_ref()
-                .map_or(0, |b| ensure_batch_buf(out_bufs, b));
-            let mut dict_vals = dict.values.clone();
-            if dict_buf_idx != 0
-                && let ColumnData::StringView(views) = &mut dict_vals.data
-            {
-                for sv in views.iter_mut() {
-                    if !sv.is_inline() {
-                        *sv = sv.with_loc(dict_buf_idx, sv.offset().unwrap_or(0));
-                    }
-                }
-            }
             match &mut out_col.data {
-                ColumnData::Dictionary { keys, values } => {
+                ColumnData::Dictionary {
+                    keys: DictKeys::U16(keys),
+                    values,
+                } => {
                     keys.clear();
                     keys.reserve(count);
                     match sel {
-                        None => keys.extend_from_slice(&codes[..raw_len]),
-                        Some(indices) => keys.extend(indices.iter().map(|&r| codes[r as usize])),
+                        None => keys.extend(codes[..raw_len].iter().map(|&c| c as u16)),
+                        Some(indices) => {
+                            keys.extend(indices.iter().map(|&r| codes[r as usize] as u16))
+                        }
                     }
-                    **values = dict_vals;
+                    if !Arc::ptr_eq(values, &dict.values) {
+                        *values = Arc::clone(&dict.values);
+                    }
                 }
                 _ => {
-                    let keys = match sel {
-                        None => codes[..raw_len].to_vec(),
-                        Some(indices) => indices.iter().map(|&r| codes[r as usize]).collect(),
+                    let keys: Vec<u16> = match sel {
+                        None => codes[..raw_len].iter().map(|&c| c as u16).collect(),
+                        Some(indices) => {
+                            indices.iter().map(|&r| codes[r as usize] as u16).collect()
+                        }
                     };
                     out_col.data = ColumnData::Dictionary {
-                        keys,
-                        values: alloc::boxed::Box::new(dict_vals),
+                        keys: DictKeys::U16(keys),
+                        values: Arc::clone(&dict.values),
                     };
                 }
             }
@@ -490,7 +483,7 @@ impl ColumnCursor {
         if matches!(out_col.data, ColumnData::Dictionary { .. }) {
             *out_col = ColumnVector::new_empty(self.meta.logical_type.clone(), raw_len);
         }
-        gather_from_dict(dict, codes, validity, raw_len, sel, out_col, out_bufs)
+        gather_from_dict(dict, codes, validity, raw_len, sel, out_col)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -502,13 +495,8 @@ impl ColumnCursor {
         decompressor: &mut BlockDecompressor,
         budget: &Option<Arc<dyn BudgetAccount>>,
         max_page_bytes: usize,
-        out_col: &mut ColumnVector,
-        out_bufs: &mut Vec<BufferBacking<'static>>,
+        out_col: &mut ColumnVector<'static>,
     ) -> Result<(), ParquetError> {
-        // Zero-materialization Dictionary fast path: when an entire batch comes from one
-        // non-null low-cardinality `RLE_DICTIONARY` string/binary page (`dict_len <= 1024`),
-        // emit `ColumnData::Dictionary` directly so downstream operators (e.g. HashAggregate)
-        // operate on dictionary codes rather than hashing/copying 16-byte views per row.
         if total_rows > 0
             && matches!(
                 self.meta.logical_type,
@@ -562,32 +550,21 @@ impl ColumnCursor {
                     .ok_or(ParquetError::Corrupt("RLE_DICTIONARY codes exhausted"))?;
                 run_state.buf_pos = end;
 
-                let dict_buf_idx = dict
-                    .backing
-                    .as_ref()
-                    .map_or(0, |b| ensure_batch_buf(out_bufs, b));
-
-                let mut dict_vals = dict.values.clone();
-                if dict_buf_idx != 0
-                    && let ColumnData::StringView(views) = &mut dict_vals.data
-                {
-                    for sv in views.iter_mut() {
-                        if !sv.is_inline() {
-                            *sv = sv.with_loc(dict_buf_idx, sv.offset().unwrap_or(0));
-                        }
-                    }
-                }
-
                 match &mut out_col.data {
-                    ColumnData::Dictionary { keys, values } => {
+                    ColumnData::Dictionary {
+                        keys: DictKeys::U16(keys),
+                        values,
+                    } => {
                         keys.clear();
-                        keys.extend_from_slice(slice);
-                        **values = dict_vals;
+                        keys.extend(slice.iter().map(|&c| c as u16));
+                        if !Arc::ptr_eq(values, &dict.values) {
+                            *values = Arc::clone(&dict.values);
+                        }
                     }
                     _ => {
                         out_col.data = ColumnData::Dictionary {
-                            keys: slice.to_vec(),
-                            values: alloc::boxed::Box::new(dict_vals),
+                            keys: DictKeys::U16(slice.iter().map(|&c| c as u16).collect()),
+                            values: Arc::clone(&dict.values),
                         };
                     }
                 }
@@ -653,7 +630,6 @@ impl ColumnCursor {
                 valid_count,
                 page_bm.as_ref(),
                 out_col,
-                out_bufs,
             )?;
 
             ap.rows_remaining -= take;

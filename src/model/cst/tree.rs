@@ -4,13 +4,14 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::{align_of, size_of};
 use core::ops::Range;
 
 use crate::host::Rng;
-use crate::model::columnar::hash::hash_bytes;
+use crate::model::columnar::hash::{hash_bytes, runtime_hash_seed};
 use crate::model::cst::source::{SourceBuf, SpanRef, SyntheticArena};
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind, TokenKind};
 
@@ -58,7 +59,7 @@ pub mod token_flags {
 macro_rules! define_ids {
     ($($(#[$doc:meta])* $name:ident),* $(,)?) => {$(
         $(#[$doc])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
         #[repr(transparent)]
         pub struct $name(pub u32);
         impl $name {
@@ -86,7 +87,7 @@ macro_rules! const_getters {
 }
 
 /// Tagged 4-byte child reference (`IS_TOKEN = 1 << 31` distinguishes tokens from branch nodes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(transparent)]
 pub struct ChildId(pub u32);
 
@@ -466,6 +467,9 @@ pub struct CstTree {
     pub(crate) root: NodeId,
     index_seed: u64,
     container_indices: Vec<(NodeId, IndexKeyKind, ContainerIndexEntry)>,
+    // Sparse overlays allocated lazily only on structurally mutated / dirtied parents.
+    pub(crate) dirty_children: BTreeMap<NodeId, Vec<ChildId>>,
+    pub(crate) dirty_origin_hi: BTreeMap<NodeId, u32>,
 }
 
 impl CstTree {
@@ -504,7 +508,6 @@ impl CstTree {
     pub fn node(&self, id: NodeId) -> Option<&CstNode> {
         self.nodes.get(id.0 as usize)
     }
-
     /// Returns leaf token `id`.
     #[inline]
     #[must_use]
@@ -517,9 +520,14 @@ impl CstTree {
     #[must_use]
     pub fn children_of(&self, id: NodeId) -> &[ChildId] {
         let Some(n) = self.node(id) else { return &[] };
-        let lo = n.child_start as usize;
+        if (n.flags & node_flags::DIRTY) != 0
+            && let Some(overlay) = self.dirty_children.get(&id)
+        {
+            return overlay.as_slice();
+        }
+        let s = n.child_start as usize;
         self.children
-            .get(lo..lo + n.child_len as usize)
+            .get(s..s + n.child_len as usize)
             .unwrap_or(&[])
     }
 
@@ -527,20 +535,19 @@ impl CstTree {
     #[inline]
     #[must_use]
     pub fn span_bytes(&self, span: SpanRef) -> &[u8] {
-        if span.is_synth() {
-            self.synth.slice(span).unwrap_or(&[])
+        let slice = if span.is_synth() {
+            self.synth.slice(span)
         } else {
-            self.source.slice(span).unwrap_or(&[])
-        }
+            self.source.slice(span)
+        };
+        slice.unwrap_or(&[])
     }
-
     /// Raw lexeme bytes for token `id`.
     #[inline]
     #[must_use]
     pub fn token_bytes(&self, id: TokenId) -> &[u8] {
         self.token(id).map_or(&[], |t| self.span_bytes(t.span))
     }
-
     /// Raw bytes for trivia `piece`.
     #[inline]
     #[must_use]
@@ -569,12 +576,12 @@ impl CstTree {
                 tok.trailing_len as usize,
             )
         };
-        let range = if trailing {
+        let r = if trailing {
             s + lead..s + lead + trail
         } else {
             s..s + lead
         };
-        self.trivia.get(range).unwrap_or(&[])
+        self.trivia.get(r).unwrap_or(&[])
     }
 
     /// Leading trivia slice attached to token `id`.
@@ -583,7 +590,6 @@ impl CstTree {
     pub fn leading_trivia(&self, id: TokenId) -> &[TriviaPiece] {
         self.trivia_slice(id, false)
     }
-
     /// Trailing trivia slice attached to token `id`.
     #[inline]
     #[must_use]
@@ -593,23 +599,21 @@ impl CstTree {
 
     #[inline]
     fn edge_token_with_owner(&self, id: NodeId, last: bool) -> Option<(NodeId, TokenId)> {
-        // Fast path: straight leftmost/rightmost descent with zero heap allocations.
         let mut cur = id;
-        loop {
-            let kids = self.children_of(cur);
-            let Some(&child) = (if last { kids.last() } else { kids.first() }) else {
-                break;
-            };
+        while let Some(&child) = if last {
+            self.children_of(cur).last()
+        } else {
+            self.children_of(cur).first()
+        } {
             if let Some(tid) = child.as_token() {
                 return Some((cur, tid));
             }
             if let Some(child_nid) = child.as_node() {
                 cur = child_nid;
-                continue;
+            } else {
+                break;
             }
-            break;
         }
-        // Fallback when the edge branch is empty and backtracking is required.
         self.edge_token_with_owner_slow(id, last)
     }
 
@@ -622,13 +626,12 @@ impl CstTree {
                 stack.pop();
                 continue;
             }
-            let idx = if last {
+            let child = kids[if last {
                 kids.len() - 1 - *offset
             } else {
                 *offset
-            };
+            }];
             *offset += 1;
-            let child = kids[idx];
             if let Some(tid) = child.as_token() {
                 return Some((*nid, tid));
             }
@@ -645,21 +648,18 @@ impl CstTree {
     pub fn first_token_with_owner(&self, id: NodeId) -> Option<(NodeId, TokenId)> {
         self.edge_token_with_owner(id, false)
     }
-
     /// Iteratively finds the rightmost leaf token inside `id` together with its direct owning node.
     #[inline]
     #[must_use]
     pub fn last_token_with_owner(&self, id: NodeId) -> Option<(NodeId, TokenId)> {
         self.edge_token_with_owner(id, true)
     }
-
     /// Iteratively finds the leftmost leaf token inside `id`.
     #[inline]
     #[must_use]
     pub fn first_token(&self, id: NodeId) -> Option<TokenId> {
         self.first_token_with_owner(id).map(|(_, tid)| tid)
     }
-
     /// Iteratively finds the rightmost leaf token inside `id`.
     #[inline]
     #[must_use]
@@ -674,8 +674,7 @@ impl CstTree {
         let (lead, trail) = (self.leading_trivia(id), self.trailing_trivia(id));
         if (tok.flags & (token_flags::DIRTY | token_flags::SYNTHETIC)) != 0
             || tok.span.is_synth()
-            || lead.iter().any(|p| p.is_synth())
-            || trail.iter().any(|p| p.is_synth())
+            || lead.iter().chain(trail).any(|p| p.is_synth())
         {
             return None;
         }
@@ -699,31 +698,22 @@ impl CstTree {
         (lo <= hi && hi <= self.source.len()).then_some(lo..hi)
     }
 
-    /// Returns `true` if `nid` is live and reachable from [`Self::root`] through parent links and
-    /// active child slices.
+    /// Returns `true` if `nid` is live and reachable from [`Self::root`].
     #[must_use]
     pub fn is_node_reachable_from_root(&self, nid: NodeId) -> bool {
-        let root = self.root;
-        if root.is_none() || self.node(nid).is_none() {
+        if self.root.is_none() || self.node(nid).is_none() {
             return false;
         }
         let mut cur = nid;
-        let max_steps = self.nodes.len();
-        for _ in 0..=max_steps {
-            if cur == root {
+        for _ in 0..=self.nodes.len() {
+            if cur == self.root {
                 return true;
             }
-            let Some(node) = self.node(cur) else {
-                return false;
-            };
-            let parent = NodeId(node.parent);
-            if parent.is_none() {
-                return false;
-            }
+            let parent = self.parent_of(cur);
             let Ok(cid) = ChildId::node(cur) else {
                 return false;
             };
-            if !self.children_of(parent).contains(&cid) {
+            if parent.is_none() || !self.children_of(parent).contains(&cid) {
                 return false;
             }
             cur = parent;
@@ -764,16 +754,16 @@ impl CstTree {
     /// Returns `true` if `cid` (node or token) is live and reachable from [`Self::root`].
     #[must_use]
     pub fn is_child_reachable_from_root(&self, cid: ChildId) -> bool {
-        if let Some(nid) = cid.as_node() {
-            return self.is_node_reachable_from_root(nid);
-        }
-        cid.as_token()
-            .is_some_and(|tid| self.find_token_parent(tid).is_some())
+        cid.as_node().map_or_else(
+            || {
+                cid.as_token()
+                    .is_some_and(|tid| self.find_token_parent(tid).is_some())
+            },
+            |nid| self.is_node_reachable_from_root(nid),
+        )
     }
 
-    /// Looks up a child index inside `container` by key bytes, lazily building a seeded
-    /// [`ContainerHashIndex`] keyed by `(container, key_kind)` when
-    /// `children.len() > CONTAINER_INDEX_THRESHOLD`.
+    /// Looks up a child index inside `container` by key bytes with lazy hash side-indexing.
     pub fn find_child_indexed<F>(
         &mut self,
         container: NodeId,
@@ -789,8 +779,7 @@ impl CstTree {
         })
     }
 
-    /// Like [`Self::find_child_indexed`], allowing `key_of` to return either borrowed or decoded
-    /// owned key bytes (`Cow<[u8]>`). Always returns the first matching child in document order.
+    /// Like [`Self::find_child_indexed`], allowing `key_of` to return borrowed or owned bytes.
     pub fn find_child_indexed_cow<F>(
         &mut self,
         container: NodeId,
@@ -813,8 +802,6 @@ impl CstTree {
             .position(|(n, k, _)| *n == container && *k == key_kind)
         {
             None => {
-                // First lookup on a wide container uses a zero-alloc linear scan; build the hash
-                // side-index only when a second lookup targets the same `(container, key_kind)`.
                 let found = (0..child_len).find(|&i| {
                     key_of(self, self.children_of(container)[i]).is_some_and(|k| k.as_ref() == key)
                 });
@@ -823,21 +810,19 @@ impl CstTree {
                 found
             }
             Some(pos) => {
-                let entry = self.container_indices.swap_remove(pos).2;
-                let idx_table = match entry {
+                let table = match self.container_indices.swap_remove(pos).2 {
                     ContainerIndexEntry::SeenOnce => {
                         ContainerHashIndex::build_by(child_len, self.index_seed, |i| {
                             key_of(self, self.children_of(container)[i])
                         })
                     }
-                    ContainerIndexEntry::Built(table) => table,
+                    ContainerIndexEntry::Built(t) => t,
                 };
-                let found =
-                    idx_table.find_by(key, |i| key_of(self, self.children_of(container)[i]));
+                let found = table.find_by(key, |i| key_of(self, self.children_of(container)[i]));
                 self.container_indices.push((
                     container,
                     key_kind,
-                    ContainerIndexEntry::Built(idx_table),
+                    ContainerIndexEntry::Built(table),
                 ));
                 found
             }
@@ -852,12 +837,10 @@ impl CstTree {
             .iter()
             .any(|(n, _, e)| *n == container && matches!(e, ContainerIndexEntry::Built(_)))
     }
-
     #[inline]
     pub(crate) fn has_any_container_indices(&self) -> bool {
         !self.container_indices.is_empty()
     }
-
     pub(crate) fn invalidate_container_index(&mut self, container: NodeId) {
         self.container_indices.retain(|(n, _, _)| *n != container);
     }
@@ -870,27 +853,21 @@ impl CstTree {
     ) -> Result<(u32, u8, u8), CstLimitError> {
         let start =
             u32::try_from(self.trivia.len()).map_err(|_| CstLimitError::TriviaLimitExceeded)?;
-        if leading.is_empty() && trailing.is_empty() {
-            return Ok((start, 0, 0));
-        }
         let total = leading
             .len()
             .checked_add(trailing.len())
+            .filter(|&t| {
+                self.trivia
+                    .len()
+                    .checked_add(t)
+                    .is_some_and(|n| n <= u32::MAX as usize)
+            })
             .ok_or(CstLimitError::TriviaLimitExceeded)?;
-        if self
-            .trivia
-            .len()
-            .checked_add(total)
-            .is_none_or(|n| n > u32::MAX as usize)
-        {
-            return Err(CstLimitError::TriviaLimitExceeded);
+        if total == 0 {
+            return Ok((start, 0, 0));
         }
-        if !leading.is_empty() {
-            self.trivia.extend_from_slice(leading);
-        }
-        if !trailing.is_empty() {
-            self.trivia.extend_from_slice(trailing);
-        }
+        self.trivia.extend_from_slice(leading);
+        self.trivia.extend_from_slice(trailing);
         if leading.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
             || trailing.len() >= TRIVIA_OVERFLOW_SENTINEL as usize
         {
@@ -929,8 +906,10 @@ impl CstTree {
         if self.tokens.len() >= ChildId::IS_TOKEN as usize {
             return Err(CstLimitError::TokenLimitExceeded);
         }
-        if leading.iter().any(|p| p.kind().is_comment())
-            || trailing.iter().any(|p| p.kind().is_comment())
+        if leading
+            .iter()
+            .chain(trailing)
+            .any(|p| p.kind().is_comment())
         {
             flags |= token_flags::HAS_COMMENT;
         }
@@ -1116,9 +1095,17 @@ pub struct CstBuilder {
 }
 
 impl CstBuilder {
-    /// Starts building a [`CstTree`] for `format` over `source`.
+    /// Starts building a [`CstTree`] for `format` over `source` with a runtime-randomized
+    /// container index hash seed (under `std`).
     #[must_use]
     pub fn new(format: FormatId, source: SourceBuf) -> Self {
+        Self::with_seed(format, source, runtime_hash_seed(DEFAULT_INDEX_SEED))
+    }
+
+    /// Starts building a [`CstTree`] for `format` over `source` with an explicit deterministic
+    /// container index hash `seed`.
+    #[must_use]
+    pub fn with_seed(format: FormatId, source: SourceBuf, seed: u64) -> Self {
         let len = source.len();
         let (node_div, tok_div, child_div, triv_div) = match format {
             FormatId::Json | FormatId::Jsonc | FormatId::Json5 => (14, 7, 5, 5),
@@ -1136,8 +1123,10 @@ impl CstBuilder {
                 trivia: Vec::with_capacity((len / triv_div).max(16)),
                 trivia_overflow: Vec::new(),
                 root: NodeId::NONE,
-                index_seed: DEFAULT_INDEX_SEED,
+                index_seed: seed,
                 container_indices: Vec::new(),
+                dirty_children: BTreeMap::new(),
+                dirty_origin_hi: BTreeMap::new(),
             },
             open: Vec::with_capacity(32),
             pending_children: Vec::with_capacity(64),
@@ -1259,6 +1248,26 @@ impl CstBuilder {
         Ok(self.tree)
     }
 }
+
+macro_rules! tree_crate_fns {
+    ($($(#[$m:meta])* fn $name:ident(&$s:ident $(, $a:ident : $t:ty)*) -> $r:ty = $b:expr;)*) => {
+        impl CstTree { $( $(#[$m])* #[inline] pub(crate) fn $name(&$s $(, $a: $t)*) -> $r { $b } )* }
+    };
+}
+tree_crate_fns!(
+    fn kind_of(&self, id: NodeId) -> Option<SyntaxKind> = self.node(id).map(CstNode::syntax_kind);
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn is_kind(&self, id: NodeId, kind: SyntaxKind) -> bool = self.kind_of(id) == Some(kind);
+    #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn node_has_flag(&self, id: NodeId, flag: u16) -> bool = self.node(id).is_some_and(|n| n.has_flag(flag));
+    fn parent_of(&self, id: NodeId) -> NodeId = self.node(id).map_or(NodeId::NONE, |n| NodeId(n.parent));
+    #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn token_kind_of(&self, id: TokenId) -> Option<TokenKind> = self.token(id).map(CstToken::token_kind);
+    fn is_tok_kind(&self, id: TokenId, kind: TokenKind) -> bool = self.token(id).map(CstToken::token_kind) == Some(kind);
+    #[cfg(any(feature = "fmt-yaml", feature = "fmt-xml"))]
+    fn token_has_flag(&self, id: TokenId, flag: u8) -> bool = self.token(id).is_some_and(|t| t.has_flag(flag));
+    fn last_child_token(&self, id: NodeId) -> Option<TokenId> = self.children_of(id).last()?.as_token();
+);
 
 #[cfg(test)]
 mod tests {
@@ -1491,5 +1500,35 @@ mod tests {
             b.start_node(SyntaxKind::ROOT, 0, 0),
             Err(CstLimitError::UnbalancedTree)
         );
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn builder_default_seed_is_runtime_randomized_and_with_seed_is_deterministic() {
+        let make_seed = || {
+            let src = SourceBuf::from_utf8(b"{}".to_vec()).unwrap();
+            let mut b = CstBuilder::new(FormatId::Json, src);
+            b.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
+            b.finish_node().unwrap();
+            b.finish().unwrap().index_seed()
+        };
+        let first = make_seed();
+        let mut saw_distinct = false;
+        for _ in 0..8 {
+            if make_seed() != first {
+                saw_distinct = true;
+                break;
+            }
+        }
+        assert!(
+            saw_distinct,
+            "CstBuilder::new should use runtime-randomized index seeds"
+        );
+
+        let src = SourceBuf::from_utf8(b"{}".to_vec()).unwrap();
+        let mut det = CstBuilder::with_seed(FormatId::Json, src, 0x1234_5678_9abc_def0);
+        det.start_node(SyntaxKind::ROOT, 0, 0).unwrap();
+        det.finish_node().unwrap();
+        assert_eq!(det.finish().unwrap().index_seed(), 0x1234_5678_9abc_def0);
     }
 }

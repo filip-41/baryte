@@ -1,12 +1,4 @@
 //! Five-phase CSV/TSV schema and dialect sniffer.
-//!
-//! Samples at most `min(src.len(), 32 KiB)` (extending only if row 0 exceeds 32 KiB) so small-file
-//! sniffing finishes in microseconds:
-//! 1. Strip UTF-8 BOM (`0xEF 0xBB 0xBF`) and detect line endings (`\r\n` vs `\n`).
-//! 2. Score candidate delimiters (`,`, `\t`, `;`, `|`) by consistent unquoted field counts.
-//! 3. Detect quote usage (`quote` + doubled-quote escaping) and extract sample rows.
-//! 4. Infer header row vs data row (or apply explicit override).
-//! 5. Infer column [`LogicalType`]s along `Bool -> Int64 -> Float64 -> Date32 -> Utf8`.
 
 use alloc::format;
 use alloc::string::String;
@@ -40,17 +32,6 @@ impl Row0State {
     fn advance(&mut self, bytes: &[u8], delim: u8, quote: u8) -> bool {
         for &b in bytes {
             *self = match *self {
-                Self::FieldStart => {
-                    if b == quote {
-                        Self::InQuoted
-                    } else if b == delim {
-                        Self::FieldStart
-                    } else if b == b'\n' {
-                        return true;
-                    } else {
-                        Self::InUnquoted
-                    }
-                }
                 Self::InQuoted => {
                     if b == quote {
                         Self::InQuotedSawQuote
@@ -58,26 +39,14 @@ impl Row0State {
                         Self::InQuoted
                     }
                 }
-                Self::InQuotedSawQuote => {
-                    if b == quote {
-                        Self::InQuoted
-                    } else if b == delim {
-                        Self::FieldStart
-                    } else if b == b'\n' {
-                        return true;
-                    } else {
-                        Self::InUnquoted
-                    }
+                Self::FieldStart | Self::InQuotedSawQuote if b == quote => Self::InQuoted,
+                Self::FieldStart | Self::InQuotedSawQuote | Self::InUnquoted if b == delim => {
+                    Self::FieldStart
                 }
-                Self::InUnquoted => {
-                    if b == delim {
-                        Self::FieldStart
-                    } else if b == b'\n' {
-                        return true;
-                    } else {
-                        Self::InUnquoted
-                    }
+                Self::FieldStart | Self::InQuotedSawQuote | Self::InUnquoted if b == b'\n' => {
+                    return true;
                 }
+                _ => Self::InUnquoted,
             };
         }
         false
@@ -152,27 +121,22 @@ fn count_fields_per_row(
         let (mut fields, mut in_quote, mut found_nl) = (1usize, false, false);
         while i < len {
             let b = sample[i];
+            i += 1;
             if in_quote {
                 if b == quote {
-                    if i + 1 < len && sample[i + 1] == quote {
-                        i += 2;
-                        continue;
+                    if i < len && sample[i] == quote {
+                        i += 1;
+                    } else {
+                        in_quote = false;
                     }
-                    in_quote = false;
                 }
-                i += 1;
             } else if b == quote {
                 in_quote = true;
-                i += 1;
             } else if b == delim {
                 fields += 1;
-                i += 1;
             } else if b == b'\n' {
-                i += 1;
                 found_nl = true;
                 break;
-            } else {
-                i += 1;
             }
         }
         if !found_nl && !is_full_file {
@@ -186,18 +150,13 @@ fn count_fields_per_row(
 }
 
 fn score_delimiter(counts: &[usize], tie_bonus: u64) -> u64 {
-    if counts.is_empty() {
-        return 0;
-    }
     let (mut best_mode, mut best_freq) = (0usize, 0usize);
     for &c in counts {
-        if c < 2 {
-            continue;
-        }
-        let freq = counts.iter().filter(|&&x| x == c).count();
-        if freq > best_freq || (freq == best_freq && c == counts[0]) {
-            best_freq = freq;
-            best_mode = c;
+        if c >= 2 {
+            let freq = counts.iter().filter(|&&x| x == c).count();
+            if freq > best_freq || (freq == best_freq && c == counts[0]) {
+                (best_freq, best_mode) = (freq, c);
+            }
         }
     }
     if best_mode < 2 {
@@ -207,25 +166,30 @@ fn score_delimiter(counts: &[usize], tie_bonus: u64) -> u64 {
     if best_freq == total {
         1_000_000_000u64 + (best_freq as u64) * 10_000 + (best_mode as u64) * 16 + tie_bonus
     } else if best_freq * 2 >= total {
-        let ratio = ((best_freq as u64) * 1000) / (total as u64);
-        ratio * 10_000 + (best_mode as u64) * 16 + tie_bonus
+        (((best_freq as u64) * 1000) / (total as u64)) * 10_000
+            + (best_mode as u64) * 16
+            + tie_bonus
     } else {
         0
     }
 }
 
 fn detect_delimiter(sample: &[u8], is_full_file: bool, quote: u8) -> u8 {
-    let mut best_delim = b',';
-    let mut best_score = 0u64;
-    for (idx, &delim) in CANDIDATE_DELIMS.iter().enumerate() {
-        let counts = count_fields_per_row(sample, is_full_file, delim, quote, 64);
-        let score = score_delimiter(&counts, (CANDIDATE_DELIMS.len() - idx) as u64);
-        if score > best_score {
-            best_score = score;
-            best_delim = delim;
-        }
-    }
-    best_delim
+    CANDIDATE_DELIMS
+        .iter()
+        .enumerate()
+        .map(|(idx, &delim)| {
+            let counts = count_fields_per_row(sample, is_full_file, delim, quote, 64);
+            (
+                score_delimiter(&counts, (CANDIDATE_DELIMS.len() - idx) as u64),
+                delim,
+            )
+        })
+        .fold(
+            (0u64, b','),
+            |best, cand| if cand.0 > best.0 { cand } else { best },
+        )
+        .1
 }
 
 fn extract_sample_rows(
@@ -238,22 +202,17 @@ fn extract_sample_rows(
 ) -> Result<Vec<SampleRow>, CsvError> {
     let sample_limit = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
     let is_full_file = is_eof && sample_limit == src.len();
-    let mut rows = Vec::new();
-    let mut pos = start;
+    let (mut rows, mut pos) = (Vec::new(), start);
 
-    while pos < src.len() && rows.len() < SNIFF_MAX_ROWS {
-        if !rows.is_empty() && pos >= sample_limit {
-            break;
-        }
+    while pos < src.len() && rows.len() < SNIFF_MAX_ROWS && (rows.is_empty() || pos < sample_limit)
+    {
         let row_limit = if rows.is_empty() {
             src.len()
         } else {
             sample_limit
         };
-        let mut fields = Vec::new();
-        let mut i = pos;
-        let mut row_closed = false;
-        let mut unclosed_quote_at = None;
+        let (mut fields, mut i, mut row_closed, mut unclosed_quote_at) =
+            (Vec::new(), pos, false, None);
 
         loop {
             let field_start = i;
@@ -263,45 +222,30 @@ fn extract_sample_rows(
                 let mut closed = false;
                 while i < row_limit {
                     let b = src[i];
-                    if b == quote {
-                        if i + 1 < row_limit && src[i + 1] == quote {
-                            buf.push(quote);
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
-                    buf.push(b);
                     i += 1;
+                    if b == quote {
+                        if i < row_limit && src[i] == quote {
+                            buf.push(quote);
+                            i += 1;
+                        } else {
+                            closed = true;
+                            break;
+                        }
+                    } else {
+                        buf.push(b);
+                    }
                 }
                 if !closed {
                     unclosed_quote_at = Some(field_start);
                     break;
                 }
-                // Consume trailing non-terminator chars (lenient mode) or normal `\r` before `\n`.
-                let trail_start = i;
-                while i < row_limit && src[i] != delim && src[i] != b'\n' {
-                    i += 1;
-                }
-                let mut trail_end = i;
-                if trail_end > trail_start && src[trail_end - 1] == b'\r' {
-                    trail_end -= 1;
-                }
-                if trail_end > trail_start {
-                    buf.extend_from_slice(&src[trail_start..trail_end]);
-                }
-            } else {
-                while i < row_limit && src[i] != delim && src[i] != b'\n' {
-                    i += 1;
-                }
-                let mut end_f = i;
-                if end_f > field_start && src[end_f - 1] == b'\r' {
-                    end_f -= 1;
-                }
-                buf.extend_from_slice(&src[field_start..end_f]);
             }
+            let seg_start = i;
+            while i < row_limit && src[i] != delim && src[i] != b'\n' {
+                i += 1;
+            }
+            let seg_end = i - usize::from(i > seg_start && src[i - 1] == b'\r');
+            buf.extend_from_slice(&src[seg_start..seg_end]);
 
             fields.push(SampleField {
                 bytes: buf,
@@ -352,37 +296,27 @@ fn skip_leading_blank_lines(src: &[u8], mut pos: usize) -> usize {
 }
 
 fn looks_like_header_name(bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > 128 {
-        return false;
-    }
-    let first = bytes[0];
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    let last = *bytes.last().unwrap();
-    if last == b' ' || last == b'\t' {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.' | b'/'))
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && !matches!(*bytes.last().unwrap(), b' ' | b'\t')
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' ' | b'.' | b'/'))
 }
 
 fn infer_has_header(rows: &[SampleRow]) -> bool {
-    let Some(row0) = rows.first() else {
-        return false;
-    };
-    if rows.len() == 1 {
+    if rows.len() < 2 {
         return false;
     }
-    let row0_all_text = !row0.fields.is_empty()
-        && row0.fields.iter().all(|f| {
+    let row0 = &rows[0];
+    if row0.fields.is_empty()
+        || !row0.fields.iter().all(|f| {
             !f.bytes.is_empty() && InferredType::Empty.refine(&f.bytes) == InferredType::Utf8
-        });
-    if !row0_all_text {
+        })
+    {
         return false;
     }
-
     let ncols = row0.fields.len();
     let mut data_types = vec![InferredType::Empty; ncols];
     for row in &rows[1..] {
@@ -390,37 +324,29 @@ fn infer_has_header(rows: &[SampleRow]) -> bool {
             data_types[c] = data_types[c].refine(&field.bytes);
         }
     }
-    if data_types.iter().any(|t| {
-        matches!(
-            t,
-            InferredType::Bool | InferredType::Int64 | InferredType::Float64 | InferredType::Date32
-        )
-    }) {
+    if data_types
+        .iter()
+        .any(|t| !matches!(t, InferredType::Empty | InferredType::Utf8))
+    {
         return true;
     }
-
-    let mut seen_names: Vec<&[u8]> = Vec::with_capacity(ncols);
-    for f in &row0.fields {
-        if !looks_like_header_name(&f.bytes) || seen_names.contains(&f.bytes.as_slice()) {
-            return false;
+    let mut seen: Vec<&[u8]> = Vec::with_capacity(ncols);
+    row0.fields.iter().all(|f| {
+        if !looks_like_header_name(&f.bytes) || seen.contains(&f.bytes.as_slice()) {
+            false
+        } else {
+            seen.push(&f.bytes);
+            true
         }
-        seen_names.push(&f.bytes);
-    }
-    true
+    })
 }
 
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from `src`.
-///
-/// Samples at most 32 KiB of input (unless the header row itself exceeds 32 KiB) so small-file
-/// latency stays sub-millisecond.
 pub fn sniff_csv(src: &[u8], opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
     sniff_csv_inner(src, opts, true)
 }
 
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from a [`ReadAt`] source.
-///
-/// Samples at most `32 KiB` after any UTF-8 BOM (extending in bounded chunks only until row 0
-/// closes at an unquoted `\n` or EOF), matching [`sniff_csv`] while avoiding full-file reads.
 pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
     if let Some(slice) = reader.as_slice() {
         return sniff_csv(slice, opts);
@@ -432,12 +358,7 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
         reader.read_exact_at(0, &mut buf)?;
     }
 
-    let bom_end = if buf.starts_with(&UTF8_BOM) {
-        UTF8_BOM.len()
-    } else {
-        0
-    };
-    let start = skip_leading_blank_lines(&buf, bom_end);
+    let start = skip_leading_blank_lines(&buf, if buf.starts_with(&UTF8_BOM) { 3 } else { 0 });
     if start < buf.len() && (buf.len() as u64) < total_len {
         let sample_end = buf.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
         let delimiter = opts
@@ -453,26 +374,24 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
             buf.resize(old_len + add, 0);
             reader.read_exact_at(old_len as u64, &mut buf[old_len..])?;
             terminated = row0.advance(&buf[old_len..], delimiter, opts.quote);
-            step = (step.saturating_mul(2)).min(MAX_SNIFF_EXTEND_STEP);
+            step = step.saturating_mul(2).min(MAX_SNIFF_EXTEND_STEP);
         }
     }
-
     sniff_csv_inner(&buf, opts, (buf.len() as u64) == total_len)
 }
 
 fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSchema, CsvError> {
-    let bom_end = if src.starts_with(&UTF8_BOM) { 3 } else { 0 };
-    let start = skip_leading_blank_lines(src, bom_end);
+    let start = skip_leading_blank_lines(src, if src.starts_with(&UTF8_BOM) { 3 } else { 0 });
+    let empty_schema = |delimiter| CsvSchema {
+        columns: Vec::new(),
+        delimiter,
+        quote: opts.quote,
+        has_header: opts.has_header.unwrap_or(false),
+        data_start: start,
+    };
     if start >= src.len() {
-        return Ok(CsvSchema {
-            columns: Vec::new(),
-            delimiter: opts.delimiter.unwrap_or(b','),
-            quote: opts.quote,
-            has_header: opts.has_header.unwrap_or(false),
-            data_start: start,
-        });
+        return Ok(empty_schema(opts.delimiter.unwrap_or(b',')));
     }
-
     let sample_end = src.len().min(start.saturating_add(SNIFF_SAMPLE_BYTES));
     let delimiter = opts.delimiter.unwrap_or_else(|| {
         detect_delimiter(
@@ -481,7 +400,6 @@ fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSch
             opts.quote,
         )
     });
-
     let rows = extract_sample_rows(
         src,
         start,
@@ -491,13 +409,7 @@ fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSch
         is_eof,
     )?;
     if rows.is_empty() {
-        return Ok(CsvSchema {
-            columns: Vec::new(),
-            delimiter,
-            quote: opts.quote,
-            has_header: opts.has_header.unwrap_or(false),
-            data_start: start,
-        });
+        return Ok(empty_schema(delimiter));
     }
 
     let has_header = opts.has_header.unwrap_or_else(|| infer_has_header(&rows));
@@ -507,40 +419,32 @@ fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSch
     } else {
         start
     };
-
     let mut names = Vec::with_capacity(ncols);
-    if has_header {
-        for (idx, field) in rows[0].fields.iter().enumerate() {
-            if field.bytes.is_empty() {
-                names.push(format!("column{idx}"));
-            } else {
-                match core::str::from_utf8(&field.bytes) {
-                    Ok(s) => names.push(String::from(s)),
-                    Err(_) if opts.reject_errors => {
-                        return Err(CsvError::InvalidUtf8 {
-                            offset: field.offset,
-                        });
-                    }
-                    Err(_) => names.push(String::from_utf8_lossy(&field.bytes).into_owned()),
+    for idx in 0..ncols {
+        let name = if has_header && !rows[0].fields[idx].bytes.is_empty() {
+            let field = &rows[0].fields[idx];
+            match core::str::from_utf8(&field.bytes) {
+                Ok(s) => String::from(s),
+                Err(_) if opts.reject_errors => {
+                    return Err(CsvError::InvalidUtf8 {
+                        offset: field.offset,
+                    });
                 }
+                Err(_) => String::from_utf8_lossy(&field.bytes).into_owned(),
             }
-        }
-    } else {
-        for idx in 0..ncols {
-            names.push(format!("column{idx}"));
-        }
+        } else {
+            format!("column{idx}")
+        };
+        names.push(name);
     }
 
     let data_rows = if has_header { &rows[1..] } else { &rows[..] };
     let mut inferred = vec![InferredType::Empty; ncols];
     for row in data_rows {
         for (c, field) in row.fields.iter().enumerate().take(ncols) {
-            if !field.bytes.is_empty() {
-                inferred[c] = inferred[c].refine(&field.bytes);
-            }
+            inferred[c] = inferred[c].refine(&field.bytes);
         }
     }
-
     let columns = names
         .into_iter()
         .zip(inferred)
@@ -549,7 +453,6 @@ fn sniff_csv_inner(src: &[u8], opts: &CsvOptions, is_eof: bool) -> Result<CsvSch
             logical_type: ty.into_logical_type(),
         })
         .collect();
-
     Ok(CsvSchema {
         columns,
         delimiter,

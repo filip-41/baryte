@@ -12,7 +12,7 @@ pub(crate) mod parallel;
 mod pool;
 
 pub use io::{
-    Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt, Rng, SliceReadAt, SpillHandle,
+    Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt, Rng, SliceReadAt, SpillFile,
     SpillIo, SplitMix64,
 };
 #[cfg(feature = "std")]
@@ -20,29 +20,11 @@ pub use io::{FileReadAt, MonotonicClock, TempSpillIo, os_seed};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 
-/// 128-byte cache-line-padded wrapper preventing false sharing on Apple Silicon (128 B) and
-/// x86-64 (64 B).
-#[cfg_attr(
-    not(any(
-        feature = "std",
-        feature = "fmt-json",
-        feature = "fmt-csv",
-        feature = "engine-vec"
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 #[repr(align(128))]
 pub(crate) struct CachePadded<T>(pub(crate) T);
 
-#[cfg_attr(
-    not(any(
-        feature = "std",
-        feature = "fmt-json",
-        feature = "fmt-csv",
-        feature = "engine-vec"
-    )),
-    allow(dead_code)
-)]
+#[allow(dead_code)]
 impl<T> CachePadded<T> {
     #[inline]
     pub(crate) const fn new(val: T) -> Self {
@@ -83,15 +65,7 @@ impl<T> SyncLock<T> {
         f(&mut *guard)
     }
 
-    #[cfg_attr(
-        not(any(
-            feature = "fmt-json",
-            feature = "fmt-csv",
-            feature = "fmt-parquet",
-            feature = "engine-vec"
-        )),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.0.into_inner().unwrap_or_else(|e| e.into_inner())
@@ -144,15 +118,7 @@ impl<T> SyncLock<T> {
         }
     }
 
-    #[cfg_attr(
-        not(any(
-            feature = "fmt-json",
-            feature = "fmt-csv",
-            feature = "fmt-parquet",
-            feature = "engine-vec"
-        )),
-        allow(dead_code)
-    )]
+    #[allow(dead_code)]
     #[inline]
     pub(crate) fn into_inner(self) -> T {
         self.data.into_inner()

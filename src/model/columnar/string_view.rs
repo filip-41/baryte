@@ -1,27 +1,87 @@
-//! Relocatable 16-byte Arrow `Utf8View` / `BinaryView`-compatible string view.
-//!
-//! Uses a plain `u32` + `[u8; 12]` representation with zero `unsafe` code so it is sound under
-//! Miri (Stacked Borrows, Tree Borrows, and Strict Provenance) while matching Arrow's exact
-//! 16-byte little-endian binary layout.
+//! Relocatable 16-byte Arrow `Utf8View` / `BinaryView`-compatible string view (zero `unsafe`).
 
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 use core::mem::{align_of, offset_of, size_of};
 
 use super::BufferBacking;
 
+/// Maximum byte length of a single backing buffer chunk (`1 GiB`, `< i32::MAX`).
+pub const MAX_BUFFER_CHUNK_BYTES: usize = 1 << 30;
+
 /// Maximum byte length stored inline inside a [`StringView`] without referencing a backing buffer.
 pub const INLINE_LIMIT: usize = 12;
 
+/// Compact inline `u32` buffer-index remapping table (`[u32; 4]` inline, `Vec<u32>` overflow).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BufIdxRemap {
+    inline: [u32; 4],
+    len: usize,
+    overflow: Vec<u32>,
+}
+
+impl BufIdxRemap {
+    /// Creates an empty remap table.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            inline: [0; 4],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Appends the mapped destination buffer index for the next source buffer index.
+    #[inline]
+    pub fn push(&mut self, dst_idx: u32) {
+        if self.len < 4 {
+            self.inline[self.len] = dst_idx;
+        } else {
+            self.overflow.push(dst_idx);
+        }
+        self.len += 1;
+    }
+
+    /// Returns the number of entries in this remap table.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no entries have been added.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Looks up the remapped destination buffer index for `src_idx`.
+    #[inline(always)]
+    #[must_use]
+    pub fn get(&self, src_idx: u32) -> u32 {
+        let i = src_idx as usize;
+        if i < 4 {
+            self.inline[i]
+        } else {
+            self.overflow[i - 4]
+        }
+    }
+
+    /// Rewrites `sv`'s buffer index; inline `<= 12 B` views pass through unchanged.
+    #[inline(always)]
+    #[must_use]
+    pub fn remap_view(&self, sv: StringView) -> StringView {
+        match (sv.buf_idx(), sv.offset()) {
+            (Some(b), Some(off)) => sv.with_loc(self.get(b), off),
+            _ => sv,
+        }
+    }
+}
+
 /// 16-byte Arrow `Utf8View`-compatible string/binary view.
-///
-/// Binary layout (little-endian):
-/// - `len <= 12`: `len: u32`, followed by `len` inline bytes in `tail[..len]` and zero padding in
-///   `tail[len..12]`.
-/// - `len > 12`: `len: u32`, `tail[0..4]` = 4-byte prefix, `tail[4..8]` = `buf_idx: u32` (LE),
-///   `tail[8..12]` = `offset: u32` (LE).
-///
-/// Arrow compatibility enforces `len <= i32::MAX`, `buf_idx <= i32::MAX`, and `offset <= i32::MAX`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(C, align(8))]
 pub struct StringView {
@@ -36,6 +96,11 @@ const _: () = {
     assert!(offset_of!(StringView, tail) == 4);
 };
 
+#[inline(always)]
+const fn tail_u32(tail: &[u8; 12], off: usize) -> u32 {
+    u32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]])
+}
+
 impl StringView {
     /// Empty string view (`len == 0`).
     pub const EMPTY: Self = Self {
@@ -44,9 +109,6 @@ impl StringView {
     };
 
     /// Constructs an inline [`StringView`] from `bytes` (`bytes.len() <= 12`).
-    ///
-    /// # Panics
-    /// Panics if `bytes.len() > INLINE_LIMIT`.
     #[inline]
     #[must_use]
     pub fn new_inline(bytes: &[u8]) -> Self {
@@ -69,18 +131,13 @@ impl StringView {
     }
 
     /// Constructs an out-of-line [`StringView`] referencing `buffers[buf_idx][offset..offset + len]`.
-    ///
-    /// # Panics
-    /// Panics if `bytes.len() <= INLINE_LIMIT`, `bytes.len() > i32::MAX as usize`,
-    /// `buf_idx > i32::MAX as u32`, or `offset > i32::MAX as u32`.
     #[inline]
     #[must_use]
     pub fn new_outline(bytes: &[u8], buf_idx: u32, offset: u32) -> Self {
         Self::try_new_outline(bytes, buf_idx, offset).expect("invalid out-of-line StringView")
     }
 
-    /// Attempts to construct an out-of-line [`StringView`], enforcing Arrow's `i32::MAX` bounds on
-    /// length, buffer index, and byte offset.
+    /// Attempts to construct an out-of-line [`StringView`], enforcing Arrow's `i32::MAX` bounds.
     #[inline]
     #[must_use]
     pub fn try_new_outline(bytes: &[u8], buf_idx: u32, offset: u32) -> Option<Self> {
@@ -140,34 +197,43 @@ impl StringView {
         [self.tail[0], self.tail[1], self.tail[2], self.tail[3]]
     }
 
-    /// Returns `len` (low 32 bits) packed with the 4-byte prefix (high 32 bits) for single-word
-    /// equality fast-rejects.
+    /// Returns `len` (low 32 bits) packed with the 4-byte prefix (high 32 bits).
     #[inline]
     #[must_use]
     pub const fn head_u64(self) -> u64 {
-        let p = u32::from_le_bytes([self.tail[0], self.tail[1], self.tail[2], self.tail[3]]);
-        (self.len as u64) | ((p as u64) << 32)
+        (self.len as u64) | ((tail_u32(&self.tail, 0) as u64) << 32)
     }
 
     /// Returns the raw 16-byte view as two little-endian `u64` words `(head_u64, tail_u64)`.
-    ///
-    /// For inline views (`len <= 12`), unused trailing bytes are zero-padded so `(lo, hi)` uniquely
-    /// and canonically identifies the byte payload.
     #[inline]
     #[must_use]
     pub const fn words_u64(self) -> (u64, u64) {
-        let lo = self.head_u64();
-        let hi = u64::from_le_bytes([
-            self.tail[4],
-            self.tail[5],
-            self.tail[6],
-            self.tail[7],
-            self.tail[8],
-            self.tail[9],
-            self.tail[10],
-            self.tail[11],
-        ]);
-        (lo, hi)
+        let hi = (tail_u32(&self.tail, 4) as u64) | ((tail_u32(&self.tail, 8) as u64) << 32);
+        (self.head_u64(), hi)
+    }
+
+    /// Reconstructs a validated [`StringView`] from two little-endian `u64` words.
+    #[inline]
+    #[must_use]
+    pub const fn from_words_u64(lo: u64, hi: u64) -> Option<Self> {
+        let len = lo as u32;
+        if len > i32::MAX as u32 {
+            return None;
+        }
+        let (p, h) = (((lo >> 32) as u32).to_le_bytes(), hi.to_le_bytes());
+        let mut tail = [
+            p[0], p[1], p[2], p[3], h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7],
+        ];
+        if (len as usize) <= INLINE_LIMIT {
+            let mut i = len as usize;
+            while i < INLINE_LIMIT {
+                tail[i] = 0;
+                i += 1;
+            }
+        } else if tail_u32(&tail, 4) > i32::MAX as u32 || tail_u32(&tail, 8) > i32::MAX as u32 {
+            return None;
+        }
+        Some(Self { len, tail })
     }
 
     /// Returns the backing buffer index for out-of-line views, or `None` for inline views.
@@ -177,12 +243,7 @@ impl StringView {
         if self.is_inline() {
             None
         } else {
-            Some(u32::from_le_bytes([
-                self.tail[4],
-                self.tail[5],
-                self.tail[6],
-                self.tail[7],
-            ]))
+            Some(tail_u32(&self.tail, 4))
         }
     }
 
@@ -193,20 +254,11 @@ impl StringView {
         if self.is_inline() {
             None
         } else {
-            Some(u32::from_le_bytes([
-                self.tail[8],
-                self.tail[9],
-                self.tail[10],
-                self.tail[11],
-            ]))
+            Some(tail_u32(&self.tail, 8))
         }
     }
 
-    /// Returns a copy with `buf_idx` and `offset` updated if this view is out-of-line (no-op if
-    /// inline).
-    ///
-    /// # Panics
-    /// Panics if out-of-line and `buf_idx > i32::MAX as u32` or `offset > i32::MAX as u32`.
+    /// Returns a copy with `buf_idx` and `offset` updated if out-of-line (no-op if inline).
     #[inline]
     #[must_use]
     pub fn with_loc(mut self, buf_idx: u32, offset: u32) -> Self {
@@ -219,23 +271,18 @@ impl StringView {
         self
     }
 
-    /// Returns the raw 12-byte tail array (inline bytes + zero pad, or prefix + `buf_idx` + `offset`).
+    /// Returns the raw 12-byte tail array.
     #[inline]
     #[must_use]
     pub const fn raw_tail(self) -> [u8; 12] {
         self.tail
     }
 
-    /// Returns the payload slice directly when stored inline (`len <= 12`), or `None` if
-    /// out-of-line.
+    /// Returns the payload slice directly when stored inline (`len <= 12`).
     #[inline]
     #[must_use]
     pub fn inline_bytes(&self) -> Option<&[u8]> {
-        if self.is_inline() {
-            Some(&self.tail[..self.len as usize])
-        } else {
-            None
-        }
+        self.is_inline().then(|| &self.tail[..self.len as usize])
     }
 
     /// Resolves this view to a byte slice using `buffers` for out-of-line payloads.
@@ -245,16 +292,14 @@ impl StringView {
         if let Some(inline) = self.inline_bytes() {
             return inline;
         }
-        let buf_idx =
-            u32::from_le_bytes([self.tail[4], self.tail[5], self.tail[6], self.tail[7]]) as usize;
-        let offset =
-            u32::from_le_bytes([self.tail[8], self.tail[9], self.tail[10], self.tail[11]]) as usize;
-        let len = self.len as usize;
-        &buffers[buf_idx].as_slice()[offset..offset + len]
+        let (buf_idx, offset) = (
+            tail_u32(&self.tail, 4) as usize,
+            tail_u32(&self.tail, 8) as usize,
+        );
+        &buffers[buf_idx].as_slice()[offset..offset + self.len as usize]
     }
 
-    /// Compares two views for byte equality, rejecting mismatches in a single 64-bit `head_u64`
-    /// comparison before consulting backing buffers.
+    /// Compares two views for byte equality with a 64-bit `head_u64` fast-reject.
     #[inline]
     #[must_use]
     pub fn eq_with_buffers(
@@ -263,17 +308,15 @@ impl StringView {
         lhs_bufs: &[BufferBacking<'_>],
         rhs_bufs: &[BufferBacking<'_>],
     ) -> bool {
-        if self.head_u64() != other.head_u64() {
-            return false;
-        }
-        if self.is_inline() {
-            return self.tail == other.tail;
-        }
-        self.as_bytes(lhs_bufs)[4..] == other.as_bytes(rhs_bufs)[4..]
+        self.head_u64() == other.head_u64()
+            && if self.is_inline() {
+                self.tail == other.tail
+            } else {
+                self.as_bytes(lhs_bufs)[4..] == other.as_bytes(rhs_bufs)[4..]
+            }
     }
 
-    /// Compares this view against a raw byte slice for equality without touching `buffers` when
-    /// length or 4-byte prefix differs.
+    /// Compares this view against a raw byte slice for equality.
     #[inline]
     #[must_use]
     pub fn eq_bytes(&self, rhs: &[u8], buffers: &[BufferBacking<'_>]) -> bool {
@@ -283,14 +326,10 @@ impl StringView {
         if let Some(inline) = self.inline_bytes() {
             return inline == rhs;
         }
-        if self.tail[0..4] != rhs[0..4] {
-            return false;
-        }
-        self.as_bytes(buffers)[4..] == rhs[4..]
+        self.tail[0..4] == rhs[0..4] && self.as_bytes(buffers)[4..] == rhs[4..]
     }
 
-    /// Lexicographically compares two views, short-circuiting on their 4-byte prefixes whenever
-    /// possible.
+    /// Lexicographically compares two views, short-circuiting on their 4-byte prefixes.
     #[must_use]
     pub fn cmp_with_buffers(
         &self,
@@ -298,20 +337,15 @@ impl StringView {
         lhs_bufs: &[BufferBacking<'_>],
         rhs_bufs: &[BufferBacking<'_>],
     ) -> Ordering {
-        // Zero-padded 4-byte prefix order matches full lexicographical order whenever prefixes
-        // differ: a shorter string's 0 pad only differs from a positive byte in the longer string.
-        let p_lhs = u32::from_be_bytes(self.prefix());
-        let p_rhs = u32::from_be_bytes(other.prefix());
-        match p_lhs.cmp(&p_rhs) {
-            Ordering::Equal => {
+        u32::from_be_bytes(self.prefix())
+            .cmp(&u32::from_be_bytes(other.prefix()))
+            .then_with(|| {
                 if self.len <= 4 && other.len <= 4 {
                     self.len.cmp(&other.len)
                 } else {
                     self.as_bytes(lhs_bufs).cmp(other.as_bytes(rhs_bufs))
                 }
-            }
-            ord => ord,
-        }
+            })
     }
 }
 
@@ -324,15 +358,12 @@ impl Default for StringView {
 
 impl fmt::Debug for StringView {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("StringView");
+        s.field("len", &self.len);
         if let Some(inline) = self.inline_bytes() {
-            f.debug_struct("StringView")
-                .field("len", &self.len)
-                .field("inline", &inline)
-                .finish()
+            s.field("inline", &inline).finish()
         } else {
-            f.debug_struct("StringView")
-                .field("len", &self.len)
-                .field("prefix", &self.prefix())
+            s.field("prefix", &self.prefix())
                 .field("buf_idx", &self.buf_idx())
                 .field("offset", &self.offset())
                 .finish()

@@ -19,73 +19,15 @@ unsafe fn pack64_avx2(m0: __m256i, m1: __m256i) -> u64 {
     lo | (hi << 32)
 }
 
-#[inline]
-#[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
-unsafe fn kl_step_32_avx2(
-    prev: __m256i,
-    prev_lead: __m256i,
-    v: __m256i,
-    bh: __m256i,
-    bl: __m256i,
-    oh: __m256i,
-) -> (__m256i, __m256i) {
-    let prev_hi_v_lo = _mm256_permute2x128_si256::<0x21>(prev, v);
-    let p1 = _mm256_alignr_epi8::<15>(v, prev_hi_v_lo);
-    let cur_lead = _mm256_or_si256(
-        _mm256_subs_epu8(v, _mm256_set1_epi8((0xE0u8 - 0x80u8) as i8)),
-        _mm256_subs_epu8(p1, _mm256_set1_epi8((0xF0u8 - 0x80u8) as i8)),
-    );
-    let lead_join = _mm256_permute2x128_si256::<0x21>(prev_lead, cur_lead);
-    let must = _mm256_and_si256(
-        _mm256_alignr_epi8::<14>(cur_lead, lead_join),
-        _mm256_set1_epi8(0x80u8 as i8),
-    );
-    let mask_0f = _mm256_set1_epi8(0x0F);
-    let p1_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(p1), mask_0f);
-    let p1_lo = _mm256_and_si256(p1, mask_0f);
-    let v_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f);
-    let pairs = _mm256_and_si256(
-        _mm256_and_si256(
-            _mm256_shuffle_epi8(bh, p1_hi),
-            _mm256_shuffle_epi8(bl, p1_lo),
-        ),
-        _mm256_shuffle_epi8(oh, v_hi),
-    );
-    (_mm256_xor_si256(must, pairs), cur_lead)
-}
+use crate::kern::utf8::x86_impl::{kl_step_32_avx2, kl_validate_tail_64_avx2};
 
-#[inline]
-#[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kl_validate_tail_64_avx2(
-    p: *const u8,
-    copy_len: usize,
-    pr: __m256i,
-    pl: __m256i,
-    bh: __m256i,
-    bl: __m256i,
-    oh: __m256i,
-    lim: __m128i,
-    check_open_tail: bool,
-) -> (__m256i, bool) {
-    let mut tail = [0u8; 64];
-    // SAFETY: Caller guarantees `copy_len <= 64` and `copy_len` readable bytes at `p`.
-    unsafe {
-        if copy_len > 0 {
-            core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), copy_len);
-        }
-        let t0 = _mm256_loadu_si256(tail.as_ptr().cast());
-        let t1 = _mm256_loadu_si256(tail.as_ptr().add(32).cast());
-        let has_hi = _mm256_movemask_epi8(_mm256_or_si256(t0, t1)) != 0;
-        let (e0, l0) = kl_step_32_avx2(pr, pl, t0, bh, bl, oh);
-        let (e1, _) = kl_step_32_avx2(t0, l0, t1, bh, bl, oh);
-        let mut e = _mm256_or_si256(e0, e1);
-        if check_open_tail {
-            let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(t1), lim);
-            e = _mm256_or_si256(e, _mm256_zextsi128_si256(open));
-        }
-        (e, has_hi)
-    }
+macro_rules! utf8_stop_32_avx2 {
+    ($v:expr, $vq:expr, $vbs:expr, $bias:expr, $v20_b:expr) => {
+        _mm256_or_si256(
+            _mm256_or_si256(_mm256_cmpeq_epi8($v, $vq), _mm256_cmpeq_epi8($v, $vbs)),
+            _mm256_cmpgt_epi8($v20_b, _mm256_xor_si256($v, $bias)),
+        )
+    };
 }
 
 #[inline]
@@ -98,27 +40,20 @@ pub(super) unsafe fn scan_utf8_string_loop_avx2(
     let orig_p = p;
     // SAFETY: Static 16-byte LUTs; all loads guarded against `end`.
     unsafe {
-        let bh16 = _mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast());
-        let bl16 = _mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast());
-        let oh16 = _mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast());
+        let bh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_HIGH.as_ptr().cast()));
+        let bl = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_BEFORE_LOW.as_ptr().cast()));
+        let oh = _mm256_broadcastsi128_si256(_mm_loadu_si128(KL_OWN_HIGH.as_ptr().cast()));
         let lim16 = _mm_loadu_si128(KL_OPEN_LIMIT.as_ptr().cast());
-        let bh = _mm256_broadcastsi128_si256(bh16);
-        let bl = _mm256_broadcastsi128_si256(bl16);
-        let oh = _mm256_broadcastsi128_si256(oh16);
-        let vq = _mm256_set1_epi8(b'"' as i8);
-        let vbs = _mm256_set1_epi8(b'\\' as i8);
-        let bias = _mm256_set1_epi8(0x80u8 as i8);
-        let v20_b = _mm256_set1_epi8((0x20u8 ^ 0x80u8) as i8);
+        let (vq, vbs) = (_mm256_set1_epi8(b'"' as i8), _mm256_set1_epi8(b'\\' as i8));
+        let (bias, v20_b) = (
+            _mm256_set1_epi8(0x80u8 as i8),
+            _mm256_set1_epi8((0x20u8 ^ 0x80u8) as i8),
+        );
         let zero = _mm256_setzero_si256();
 
-        // Register-masked 32 B short-UTF-8 fast path.
         if try_short && end.offset_from(p) >= 32 {
             let v = _mm256_loadu_si256(p.cast());
-            let sv = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vbs)),
-                _mm256_cmpgt_epi8(v20_b, _mm256_xor_si256(v, bias)),
-            );
-            let m = _mm256_movemask_epi8(sv) as u32;
+            let m = _mm256_movemask_epi8(utf8_stop_32_avx2!(v, vq, vbs, bias, v20_b)) as u32;
             if m != 0 {
                 let k = m.trailing_zeros() as usize;
                 if k == 0 {
@@ -140,23 +75,15 @@ pub(super) unsafe fn scan_utf8_string_loop_avx2(
             }
         }
 
-        let mut pr = zero;
-        let mut pl = zero;
-        let mut err = zero;
-        let mut high = false;
-        let mut saw_non_ascii = false;
-
+        let (mut pr, mut pl, mut err, mut high, mut saw_non_ascii) =
+            (zero, zero, zero, false, false);
         while end.offset_from(p) >= 64 {
-            let v0 = _mm256_loadu_si256(p.cast());
-            let v1 = _mm256_loadu_si256(p.add(32).cast());
-            let s0 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v0, vbs)),
-                _mm256_cmpgt_epi8(v20_b, _mm256_xor_si256(v0, bias)),
+            let (v0, v1) = (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
             );
-            let s1 = _mm256_or_si256(
-                _mm256_or_si256(_mm256_cmpeq_epi8(v1, vq), _mm256_cmpeq_epi8(v1, vbs)),
-                _mm256_cmpgt_epi8(v20_b, _mm256_xor_si256(v1, bias)),
-            );
+            let s0 = utf8_stop_32_avx2!(v0, vq, vbs, bias, v20_b);
+            let s1 = utf8_stop_32_avx2!(v1, vq, vbs, bias, v20_b);
             let any_stop = _mm256_or_si256(s0, s1);
             let is_ascii = _mm256_movemask_epi8(_mm256_or_si256(v0, v1)) == 0;
 
@@ -168,8 +95,13 @@ pub(super) unsafe fn scan_utf8_string_loop_avx2(
                     saw_non_ascii |= has_hi;
                     err = _mm256_or_si256(err, tail_err);
                 } else if high {
-                    let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim16);
-                    err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
+                    err = _mm256_or_si256(
+                        err,
+                        _mm256_zextsi128_si256(_mm_subs_epu8(
+                            _mm256_extracti128_si256::<1>(pr),
+                            lim16,
+                        )),
+                    );
                 }
                 if _mm256_testz_si256(err, err) == 0 {
                     return scan_utf8_string_loop_scalar(orig_p, end);
@@ -179,23 +111,23 @@ pub(super) unsafe fn scan_utf8_string_loop_avx2(
                     saw_non_ascii,
                 };
             }
-
             if is_ascii {
                 if high {
-                    let open = _mm_subs_epu8(_mm256_extracti128_si256::<1>(pr), lim16);
-                    err = _mm256_or_si256(err, _mm256_zextsi128_si256(open));
-                    pr = zero;
-                    pl = zero;
-                    high = false;
+                    err = _mm256_or_si256(
+                        err,
+                        _mm256_zextsi128_si256(_mm_subs_epu8(
+                            _mm256_extracti128_si256::<1>(pr),
+                            lim16,
+                        )),
+                    );
+                    (pr, pl, high) = (zero, zero, false);
                 }
             } else {
                 saw_non_ascii = true;
                 let (e0, l0) = kl_step_32_avx2(pr, pl, v0, bh, bl, oh);
                 let (e1, l1) = kl_step_32_avx2(v0, l0, v1, bh, bl, oh);
                 err = _mm256_or_si256(err, _mm256_or_si256(e0, e1));
-                pr = v1;
-                pl = l1;
-                high = true;
+                (pr, pl, high) = (v1, l1, true);
             }
             p = p.add(64);
         }
@@ -212,107 +144,6 @@ pub(super) unsafe fn scan_utf8_string_loop_avx2(
             ptr: p.add(stop),
             saw_non_ascii,
         }
-    }
-}
-
-#[inline]
-#[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
-unsafe fn scan_escaped_string_64_avx2(p: *const u8, end: *const u8) -> ScanEscaped64 {
-    // SAFETY: Static 16-byte tables; loop bounds every 64-byte load against `end`.
-    unsafe {
-        let lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(ESC_LUT_LO.as_ptr().cast()));
-        let lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(ESC_LUT_HI.as_ptr().cast()));
-        let mask_0f = _mm256_set1_epi8(0x0F);
-        let vq = _mm256_set1_epi8(b'"' as i8);
-        let vbs = _mm256_set1_epi8(b'\\' as i8);
-        let v20 = _mm256_set1_epi8(0x20);
-        let v_let_u = _mm256_set1_epi8((ESC_LETTER | ESC_U) as i8);
-        let v_u = _mm256_set1_epi8(ESC_U as i8);
-        let v_hex = _mm256_set1_epi8(ESC_HEX as i8);
-        let v_d = _mm256_set1_epi8(ESC_D as i8);
-        let v_or20 = _mm256_set1_epi8(0x20);
-        let v_8 = _mm256_set1_epi8(b'8' as i8);
-        let v_c = _mm256_set1_epi8(b'c' as i8);
-        let v_0 = _mm256_set1_epi8(b'0' as i8);
-        let zero = _mm256_setzero_si256();
-
-        let mut st = EscapedState::new(p);
-
-        let tst2 = |c0: __m256i, c1: __m256i, mask: __m256i| -> u64 {
-            let t0 = _mm256_cmpeq_epi8(_mm256_and_si256(c0, mask), zero);
-            let t1 = _mm256_cmpeq_epi8(_mm256_and_si256(c1, mask), zero);
-            !pack64_avx2(t0, t1)
-        };
-
-        while end.offset_from(st.p) >= 64 {
-            let v0 = _mm256_loadu_si256(st.p.cast());
-            let v1 = _mm256_loadu_si256(st.p.add(32).cast());
-
-            let quotes = pack64_avx2(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v1, vq));
-            let slash = pack64_avx2(_mm256_cmpeq_epi8(v0, vbs), _mm256_cmpeq_epi8(v1, vbs));
-            let ctl = pack64_avx2(_mm256_cmpgt_epi8(v20, v0), _mm256_cmpgt_epi8(v20, v1));
-
-            if (quotes | slash | ctl | st.odd) == 0 {
-                st.p = st.p.add(64);
-                st.safe_p = st.p;
-                st.safe_non_ascii = st.has_non_ascii;
-                continue;
-            }
-
-            let mut next_odd = st.odd;
-            let escaped = escaped_mask(slash, &mut next_odd);
-
-            let cls = |v: __m256i| {
-                let lo = _mm256_shuffle_epi8(lut_lo, _mm256_and_si256(v, mask_0f));
-                let hi = _mm256_shuffle_epi8(
-                    lut_hi,
-                    _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f),
-                );
-                _mm256_and_si256(lo, hi)
-            };
-            let (c0, c1) = (cls(v0), cls(v1));
-
-            let letter = tst2(c0, c1, v_let_u);
-            let u = tst2(c0, c1, v_u) & escaped;
-
-            let mut esc_bad = escaped & !letter;
-            let mut digits = 0u64;
-            let mut non_ascii_u = 0u64;
-            let mut high = 0u64;
-
-            if u != 0 {
-                let hex = tst2(c0, c1, v_hex);
-                let d = tst2(c0, c1, v_d);
-                digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
-                esc_bad |= (digits & !hex) | ((u >> 60) << 60);
-                let b0 = _mm256_or_si256(v0, v_or20);
-                let b1 = _mm256_or_si256(v1, v_or20);
-                let lt8 = pack64_avx2(_mm256_cmpgt_epi8(v_8, b0), _mm256_cmpgt_epi8(v_8, b1));
-                let ltc = pack64_avx2(_mm256_cmpgt_epi8(v_c, b0), _mm256_cmpgt_epi8(v_c, b1));
-                let zero_m = pack64_avx2(_mm256_cmpeq_epi8(v0, v_0), _mm256_cmpeq_epi8(v1, v_0));
-                let (surr_bad, h, nau) = eval_u_escape_masks(u, d, lt8, ltc, zero_m);
-                esc_bad |= surr_bad;
-                high = h;
-                non_ascii_u = nau;
-            }
-
-            if let Some(res) = finish_escaped_block(
-                &mut st,
-                end,
-                quotes,
-                escaped,
-                next_odd,
-                digits,
-                u,
-                high,
-                esc_bad | ctl,
-                non_ascii_u,
-            ) {
-                return res;
-            }
-        }
-
-        st.fallback()
     }
 }
 
@@ -348,8 +179,10 @@ impl JsonKernel for X86V3 {
     unsafe fn scan_number_block_masks(p: *const u8) -> [u64; 7] {
         // SAFETY: Caller guarantees 64 readable bytes at `p`.
         unsafe {
-            let v0 = _mm256_loadu_si256(p.cast());
-            let v1 = _mm256_loadu_si256(p.add(32).cast());
+            let (v0, v1) = (
+                _mm256_loadu_si256(p.cast()),
+                _mm256_loadu_si256(p.add(32).cast()),
+            );
             let bias = _mm256_set1_epi8((b'0'.wrapping_add(0x80)) as i8);
             let ten = _mm256_set1_epi8((10u8.wrapping_add(0x80)) as i8);
             let dg = pack64_avx2(
@@ -375,21 +208,23 @@ impl JsonKernel for X86V3 {
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
     unsafe fn scan_ascii_string_64_loop(mut p: *const u8, end: *const u8) -> *const u8 {
-        let vq = _mm256_set1_epi8(b'"' as i8);
-        let vbs = _mm256_set1_epi8(b'\\' as i8);
-        let v20 = _mm256_set1_epi8(0x20);
+        let (vq, vbs, v20) = (
+            _mm256_set1_epi8(b'"' as i8),
+            _mm256_set1_epi8(b'\\' as i8),
+            _mm256_set1_epi8(0x20),
+        );
         // SAFETY: Loop checks `end.offset_from(p) >= 64` before loading 64 bytes.
         unsafe {
+            let stop32 = |v| {
+                _mm256_or_si256(
+                    _mm256_or_si256(_mm256_cmpeq_epi8(v, vq), _mm256_cmpeq_epi8(v, vbs)),
+                    _mm256_cmpgt_epi8(v20, v),
+                )
+            };
             while end.offset_from(p) >= 64 {
-                let v0 = _mm256_loadu_si256(p.cast());
-                let v1 = _mm256_loadu_si256(p.add(32).cast());
-                let s0 = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v0, vbs)),
-                    _mm256_cmpgt_epi8(v20, v0),
-                );
-                let s1 = _mm256_or_si256(
-                    _mm256_or_si256(_mm256_cmpeq_epi8(v1, vq), _mm256_cmpeq_epi8(v1, vbs)),
-                    _mm256_cmpgt_epi8(v20, v1),
+                let (s0, s1) = (
+                    stop32(_mm256_loadu_si256(p.cast())),
+                    stop32(_mm256_loadu_si256(p.add(32).cast())),
                 );
                 let any = _mm256_or_si256(s0, s1);
                 if _mm256_testz_si256(any, any) == 0 {
@@ -404,8 +239,95 @@ impl JsonKernel for X86V3 {
     #[inline]
     #[target_feature(enable = "ssse3,sse4.1,sse4.2,popcnt,avx2,bmi1,bmi2,lzcnt,pclmulqdq")]
     unsafe fn scan_escaped_string_64(p: *const u8, end: *const u8) -> ScanEscaped64 {
-        // SAFETY: Caller guarantees AVX2 and `p <= end`.
-        unsafe { scan_escaped_string_64_avx2(p, end) }
+        // SAFETY: Static 16-byte tables; loop bounds every 64-byte load against `end`.
+        unsafe {
+            let lut_lo = _mm256_broadcastsi128_si256(_mm_loadu_si128(ESC_LUT_LO.as_ptr().cast()));
+            let lut_hi = _mm256_broadcastsi128_si256(_mm_loadu_si128(ESC_LUT_HI.as_ptr().cast()));
+            let (mask_0f, zero) = (_mm256_set1_epi8(0x0F), _mm256_setzero_si256());
+            let (vq, vbs, v20) = (
+                _mm256_set1_epi8(b'"' as i8),
+                _mm256_set1_epi8(b'\\' as i8),
+                _mm256_set1_epi8(0x20),
+            );
+            let (v_let_u, v_u) = (
+                _mm256_set1_epi8((ESC_LETTER | ESC_U) as i8),
+                _mm256_set1_epi8(ESC_U as i8),
+            );
+            let (v_hex, v_d) = (
+                _mm256_set1_epi8(ESC_HEX as i8),
+                _mm256_set1_epi8(ESC_D as i8),
+            );
+            let (v_8, v_c, v_0) = (
+                _mm256_set1_epi8(b'8' as i8),
+                _mm256_set1_epi8(b'c' as i8),
+                _mm256_set1_epi8(b'0' as i8),
+            );
+            let mut st = EscapedState::new(p);
+            let tst2 = |c0, c1, mask| -> u64 {
+                !pack64_avx2(
+                    _mm256_cmpeq_epi8(_mm256_and_si256(c0, mask), zero),
+                    _mm256_cmpeq_epi8(_mm256_and_si256(c1, mask), zero),
+                )
+            };
+            while end.offset_from(st.p) >= 64 {
+                let (v0, v1) = (
+                    _mm256_loadu_si256(st.p.cast()),
+                    _mm256_loadu_si256(st.p.add(32).cast()),
+                );
+                let quotes = pack64_avx2(_mm256_cmpeq_epi8(v0, vq), _mm256_cmpeq_epi8(v1, vq));
+                let slash = pack64_avx2(_mm256_cmpeq_epi8(v0, vbs), _mm256_cmpeq_epi8(v1, vbs));
+                let ctl = pack64_avx2(_mm256_cmpgt_epi8(v20, v0), _mm256_cmpgt_epi8(v20, v1));
+                if (quotes | slash | ctl | st.odd) == 0 {
+                    st.p = st.p.add(64);
+                    st.safe_p = st.p;
+                    st.safe_non_ascii = st.has_non_ascii;
+                    continue;
+                }
+                let mut next_odd = st.odd;
+                let escaped = escaped_mask(slash, &mut next_odd);
+                let cls = |v| {
+                    let lo = _mm256_shuffle_epi8(lut_lo, _mm256_and_si256(v, mask_0f));
+                    let hi = _mm256_shuffle_epi8(
+                        lut_hi,
+                        _mm256_and_si256(_mm256_srli_epi16::<4>(v), mask_0f),
+                    );
+                    _mm256_and_si256(lo, hi)
+                };
+                let (c0, c1) = (cls(v0), cls(v1));
+                let letter = tst2(c0, c1, v_let_u);
+                let u = tst2(c0, c1, v_u) & escaped;
+                let (mut esc_bad, mut digits, mut non_ascii_u, mut high) =
+                    (escaped & !letter, 0, 0, 0);
+                if u != 0 {
+                    let (hex, d) = (tst2(c0, c1, v_hex), tst2(c0, c1, v_d));
+                    digits = (u << 1) | (u << 2) | (u << 3) | (u << 4);
+                    esc_bad |= (digits & !hex) | ((u >> 60) << 60);
+                    let (b0, b1) = (_mm256_or_si256(v0, v20), _mm256_or_si256(v1, v20));
+                    let lt8 = pack64_avx2(_mm256_cmpgt_epi8(v_8, b0), _mm256_cmpgt_epi8(v_8, b1));
+                    let ltc = pack64_avx2(_mm256_cmpgt_epi8(v_c, b0), _mm256_cmpgt_epi8(v_c, b1));
+                    let zero_m =
+                        pack64_avx2(_mm256_cmpeq_epi8(v0, v_0), _mm256_cmpeq_epi8(v1, v_0));
+                    let (surr_bad, h, nau) = eval_u_escape_masks(u, d, lt8, ltc, zero_m);
+                    esc_bad |= surr_bad;
+                    (high, non_ascii_u) = (h, nau);
+                }
+                if let Some(res) = finish_escaped_block(
+                    &mut st,
+                    end,
+                    quotes,
+                    escaped,
+                    next_odd,
+                    digits,
+                    u,
+                    high,
+                    esc_bad | ctl,
+                    non_ascii_u,
+                ) {
+                    return res;
+                }
+            }
+            st.fallback()
+        }
     }
 
     #[inline]
@@ -510,29 +432,25 @@ impl JsonKernel for X86V3 {
                 let c0 = cls32!(v0);
                 let c1 = cls32!(v1);
 
+                macro_rules! pack_and2 {
+                    ($m:expr) => {
+                        pack64_avx2(
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c0, $m), zero),
+                            _mm256_cmpgt_epi8(_mm256_and_si256(c1, $m), zero),
+                        )
+                    };
+                }
                 let bs = pack64_avx2(c0, c1);
                 let qt = pack64_avx2(_mm256_slli_epi16::<1>(c0), _mm256_slli_epi16::<1>(c1));
                 let (op, st_other) = if BUILD {
                     (
                         pack64_avx2(_mm256_slli_epi16::<5>(c0), _mm256_slli_epi16::<5>(c1)),
-                        pack64_avx2(
-                            _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_st_other), zero),
-                            _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_st_other), zero),
-                        ),
+                        pack_and2!(v_st_other),
                     )
                 } else {
-                    (
-                        pack64_avx2(
-                            _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_st_all), zero),
-                            _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_st_all), zero),
-                        ),
-                        0,
-                    )
+                    (pack_and2!(v_st_all), 0)
                 };
-                let ws = pack64_avx2(
-                    _mm256_cmpgt_epi8(_mm256_and_si256(c0, v_ws), zero),
-                    _mm256_cmpgt_epi8(_mm256_and_si256(c1, v_ws), zero),
-                );
+                let ws = pack_and2!(v_ws);
                 let ctl_or_hi = pack64_avx2(_mm256_cmpgt_epi8(v20, v0), _mm256_cmpgt_epi8(v20, v1));
                 let special = ctl_or_hi | bs;
 

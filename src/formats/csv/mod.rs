@@ -16,6 +16,7 @@ use core::fmt;
 use crate::host::IoError;
 use crate::model::columnar::LogicalType;
 
+pub use decode::CsvRawPrefilter;
 pub use reader::{
     CsvMorsel, CsvReadAtMorsel, CsvReadAtSource, CsvReadAtWorkerState, CsvSource, CsvWorkerState,
     read_csv_batches, read_csv_batches_with_schema, read_csv_read_at_batches,
@@ -266,7 +267,7 @@ mod tests {
                 let phys = b.sel.as_ref().map_or(r, |s| s[r] as usize);
                 let mut row = Vec::with_capacity(b.columns.len());
                 for c in &b.columns {
-                    row.push(c.slice_row_scalar(phys, &b.buffers));
+                    row.push(c.slice_row_scalar(phys));
                 }
                 rows.push(row);
             }
@@ -813,7 +814,12 @@ mod tests {
                 .next_batch(&mut m, &mut st_in, &mut b_in, &NeverCancel)
                 .unwrap()
             {
-                assert!(b_in.buffers.is_empty());
+                assert!(b_in.columns.iter().all(|c| match &c.data {
+                    crate::model::columnar::ColumnData::StringView { buffers, .. } => {
+                        buffers.is_empty()
+                    }
+                    _ => true,
+                }));
             }
         }
         assert_eq!(slab_only_budget.used.load(Ordering::SeqCst), 128);

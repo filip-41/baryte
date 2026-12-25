@@ -426,8 +426,30 @@ fn cross_spec_jsonc_and_json5_to_strict_json_strips_and_reports_dropped() {
         .unwrap();
     let got = core::str::from_utf8(&res.bytes).unwrap();
     assert!(!got.contains("drop me") && !got.contains("/*"), "{got}");
+    assert!(
+        got.contains('\n'),
+        "multiline JSONC layout preserved: {got}"
+    );
+    assert!(
+        got.contains("  \"a\": 99,") && got.contains("  \"b\": 2\n"),
+        "{got}"
+    );
     assert!(res.dropped.contains(FactMask::COMMENT));
+    assert!(!res.dropped.contains(FactMask::STYLE));
     json::validate(&res.bytes).expect("strict RFC 8259 JSON valid");
+
+    // Standard RFC 8259 escapes inside JSON5 strings must not falsely report dropped STYLE.
+    let j5_rfc_escapes = r#"{"msg": "a\nb\"\\\/\u0041"}"#;
+    let mut s_esc = EditSession::parse(j5_rfc_escapes.as_bytes(), FormatId::Json5).unwrap();
+    let res_esc = s_esc
+        .commit(EditOptions {
+            target_format: Some(FormatId::Json),
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!res_esc.dropped.contains(FactMask::STYLE));
+    assert_eq!(res_esc.bytes, j5_rfc_escapes.as_bytes());
 
     // JSON5 -> strict JSON normalizes unquoted keys, single quotes, hex, leading/trailing dots, `+`.
     let j5 = "{a: 'hi', h: 0x10, f: +.5, t: 5., /* c */}\n";
@@ -1415,4 +1437,163 @@ fn linear_time_ident_and_bool_scanning_20000_tokens() {
     )
     .unwrap();
     assert_eq!(tree.render(), src.as_bytes());
+}
+
+#[test]
+fn tape_is_all_scalar_array_and_key_name_hash16() {
+    use stury::model::hash_name16;
+
+    let t_scalar = json::build(br#"[1, "two", true, null, []]"#).unwrap();
+    assert!(t_scalar.is_all_scalar_array(0));
+    let t_nested = json::build(br#"[1, [2], 3]"#).unwrap();
+    assert!(!t_nested.is_all_scalar_array(0));
+    let mut t_obj = json::build(br#"{"alpha": 1, "esc\nkey": 2}"#).unwrap();
+    assert!(!t_obj.is_all_scalar_array(0));
+    assert_eq!(t_obj.nodes()[1].name_hash16(), 0);
+    t_obj.ensure_key_hashes();
+    assert_eq!(t_obj.nodes()[1].name_hash16(), hash_name16(b"alpha"));
+    assert_eq!(t_obj.nodes()[3].name_hash16(), 0);
+}
+
+#[test]
+fn jsonc_apply_batch_minimal_edits_rollback_and_wide_linear_scaling() {
+    use stury::ops::edit::{
+        BatchEditOp, EditOptions, EditSession, EditStep, InsertSpec, Position, ValueSpec,
+    };
+
+    let raw = b"{\n  // header comment\n  \"a\": {\n    // keep x\n    \"x\": 1,\n    \"y\": 2\n  },\n  // keep b\n  \"b\": [10, 20, 30, 40],\n  \"c\": 3\n}\n";
+    let mut sess = EditSession::parse(raw, FormatId::Jsonc).unwrap();
+
+    // Atomic rollback on invalid path leaves session clean.
+    assert_eq!(
+        sess.apply_batch(&[
+            BatchEditOp::Set {
+                path: &[EditStep::Key("c")],
+                value: ValueSpec::Int(99),
+            },
+            BatchEditOp::Delete {
+                path: &[EditStep::Key("no_such_key")],
+            },
+        ]),
+        Err(EditError::NotFound)
+    );
+    assert!(sess.tree().is_clean());
+
+    // Bulk batch: dirty parent + dirty nested child + descending indexed deletes + coalesced sets.
+    sess.apply_batch(&[
+        BatchEditOp::Set {
+            path: &[EditStep::Key("a"), EditStep::Key("y")],
+            value: ValueSpec::Int(200),
+        },
+        BatchEditOp::Set {
+            path: &[EditStep::Key("a"), EditStep::Key("y")],
+            value: ValueSpec::Int(202),
+        },
+        BatchEditOp::Insert {
+            container: &[EditStep::Key("a")],
+            pos: Position::Last,
+            spec: InsertSpec::Member {
+                key: "z".into(),
+                value: ValueSpec::Int(303),
+            },
+        },
+        BatchEditOp::Delete {
+            path: &[EditStep::Key("b"), EditStep::Index(1)],
+        },
+        BatchEditOp::Delete {
+            path: &[EditStep::Key("b"), EditStep::Index(3)],
+        },
+        BatchEditOp::Insert {
+            container: &[],
+            pos: Position::Last,
+            spec: InsertSpec::Member {
+                key: "d".into(),
+                value: ValueSpec::Bool(true),
+            },
+        },
+    ])
+    .unwrap();
+    let res = sess
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let out = core::str::from_utf8(&res.bytes).unwrap();
+    assert!(out.contains("// header comment"), "{out}");
+    assert!(out.contains("// keep x"), "{out}");
+    assert!(out.contains("// keep b"), "{out}");
+    assert!(out.contains("\"y\": 202"), "{out}");
+    assert!(out.contains("\"z\": 303"), "{out}");
+    assert!(out.contains("\"b\": [10, 30]"), "{out}");
+    assert!(out.contains("\"d\": true"), "{out}");
+    // Dirty parent + dirty child `a` must still emit minimal edits that never rewrite `// keep x`.
+    let keep_x_pos = raw.windows(9).position(|w| w == b"// keep x").unwrap();
+    assert!(
+        res.edits
+            .iter()
+            .all(|e| e.end <= keep_x_pos || e.start >= keep_x_pos + 9),
+        "edits rewrote untouched comment inside dirty child: {:?}",
+        res.edits
+    );
+
+    // Wide container scaling: 1,500 keys, 400 updates + 100 inserts in one batch -> zero slab blowup.
+    let mut wide = String::from("{\n");
+    for i in 0..1500usize {
+        if i > 0 {
+            wide.push_str(",\n");
+        }
+        wide.push_str(&format!("  \"k{i}\": {i}"));
+    }
+    wide.push_str("\n}\n");
+    let mut ws = EditSession::parse(wide.as_bytes(), FormatId::Jsonc).unwrap();
+    let slab_before = ws.tree().children_slab().len();
+    let key_names: Vec<String> = (0..400usize).map(|i| format!("k{}", i * 3)).collect();
+    let key_steps: Vec<[EditStep<'_>; 1]> = key_names
+        .iter()
+        .map(|k| [EditStep::Key(k.as_str())])
+        .collect();
+    let mut batch_ops: Vec<BatchEditOp<'_>> = key_steps
+        .iter()
+        .enumerate()
+        .map(|(i, p)| BatchEditOp::Set {
+            path: p.as_slice(),
+            value: ValueSpec::Int((i as i64) * 10 + 1),
+        })
+        .collect();
+    for i in 0..100usize {
+        batch_ops.push(BatchEditOp::Insert {
+            container: &[],
+            pos: Position::Last,
+            spec: InsertSpec::Member {
+                key: format!("new_{i}"),
+                value: ValueSpec::Int(i as i64),
+            },
+        });
+    }
+    ws.apply_batch(&batch_ops).unwrap();
+    // Epoch-0 child slab did NOT grow by O(K * N) copies; only new synthetic member nodes were added.
+    let slab_after = ws.tree().children_slab().len();
+    assert!(
+        slab_after - slab_before < 1000,
+        "child slab blew up: before={slab_before}, after={slab_after}"
+    );
+    let wres = ws
+        .commit(EditOptions {
+            verify: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        wres.edits.len() <= 405,
+        "expected minimal per-target edits, got {}",
+        wres.edits.len()
+    );
+    // Untouched siblings (e.g. `k1`, `k2`, `k1498`) must have zero overlapping edits.
+    let k1498_pos = wide.find("\"k1498\": 1498").unwrap();
+    assert!(
+        wres.edits
+            .iter()
+            .all(|e| e.end <= k1498_pos || e.start >= k1498_pos + 13)
+    );
 }

@@ -10,7 +10,8 @@ use super::parse::{decode_json_string_or_ident_checked, normalize_json_number};
 use super::{JsonDialect, container_base_indent, entry_value_node};
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
-    detect_newline_with_ancestors, format_quoted_string, push_indent_trivia,
+    detect_newline_with_ancestors, ensure_trailing_nl, format_quoted_string, push_indent_trivia,
+    strip_trailing_hws_len,
 };
 use crate::model::cst::layout::{DelimitedFlow, EditError, QuoteStyle};
 use crate::model::cst::tree::{
@@ -20,7 +21,8 @@ use crate::model::cst::{SyntaxKind, TokenKind};
 use crate::model::facts::FactMask;
 
 /// Converts any JSON / JSONC / JSON5 [`CstTree`] to strict RFC 8259 JSON bytes, stripping comments
-/// and trailing commas and normalizing JSON5 syntax, reporting dropped fact kinds in [`FactMask`].
+/// and trailing commas while preserving multiline layout and reporting dropped fact kinds in
+/// [`FactMask`].
 pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask), EditError> {
     let dialect = JsonDialect::from_format_id(tree.format()).ok_or(EditError::InvalidTarget)?;
     let (mut dropped, mut out, mut skip_commas, mut num_buf) = (
@@ -32,10 +34,10 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask),
     let mut stack = vec![ChildId::node(tree.root())?];
     while let Some(cur) = stack.pop() {
         if let Some(nid) = cur.as_node() {
-            if tree
-                .node(nid)
-                .is_some_and(|n| matches!(n.syntax_kind(), SyntaxKind::OBJECT | SyntaxKind::ARRAY))
-                && let Some(last_i) = DelimitedFlow::last_item_index(tree, nid)
+            if matches!(
+                tree.kind_of(nid),
+                Some(SyntaxKind::OBJECT | SyntaxKind::ARRAY)
+            ) && let Some(last_i) = DelimitedFlow::last_item_index(tree, nid)
                 && let Some(item_nid) = tree.children_of(nid)[last_i].as_node()
                 && let Some(comma) = DelimitedFlow::item_comma_token(tree, item_nid)
             {
@@ -55,24 +57,11 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask),
         if !skip {
             let raw = tree.token_bytes(tid);
             match tok.token_kind() {
-                TokenKind::STRING
-                    if tok.has_flag(token_flags::SINGLE_QUOTED)
-                        || (dialect == JsonDialect::Json5
-                            && (raw.contains(&b'\\')
-                                || raw.iter().any(|&b| b < 0x20 || b == 0x7F))) =>
+                TokenKind::IDENT | TokenKind::STRING
+                    if tok.token_kind() == TokenKind::IDENT
+                        || tok.has_flag(token_flags::SINGLE_QUOTED)
+                        || (dialect == JsonDialect::Json5 && has_json5_only_string_syntax(raw)) =>
                 {
-                    let dec = decode_json_string_or_ident_checked(raw, dialect)?;
-                    let before = out.len();
-                    format_quoted_string(
-                        core::str::from_utf8(&dec).map_err(|_| EditError::SyntaxError)?,
-                        QuoteStyle::Double,
-                        &mut out,
-                    );
-                    if &out[before..] != raw {
-                        dropped.insert(FactMask::STYLE);
-                    }
-                }
-                TokenKind::IDENT => {
                     let dec = decode_json_string_or_ident_checked(raw, dialect)?;
                     format_quoted_string(
                         core::str::from_utf8(&dec).map_err(|_| EditError::SyntaxError)?,
@@ -95,6 +84,53 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FactMask),
         emit_strict_trivia(tree, tree.trailing_trivia(tid), &mut dropped, &mut out);
     }
     Ok((out, dropped))
+}
+
+fn has_json5_only_string_syntax(raw: &[u8]) -> bool {
+    let Some(inner) = raw.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")) else {
+        return true;
+    };
+    let hex4 = |s: &[u8]| {
+        core::str::from_utf8(s)
+            .ok()
+            .and_then(|h| u16::from_str_radix(h, 16).ok())
+    };
+    let mut i = 0;
+    while i < inner.len() {
+        let b = inner[i];
+        if b < 0x20 || b == 0x7F {
+            return true;
+        }
+        if b != b'\\' {
+            i += 1;
+            continue;
+        }
+        match inner.get(i + 1) {
+            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => i += 2,
+            Some(b'u') => {
+                let Some(u) = inner.get(i + 2..i + 6).and_then(hex4) else {
+                    return true;
+                };
+                if (0xD800..=0xDBFF).contains(&u) {
+                    let ok = inner.get(i + 6..i + 8) == Some(b"\\u")
+                        && inner
+                            .get(i + 8..i + 12)
+                            .and_then(hex4)
+                            .is_some_and(|lo| (0xDC00..=0xDFFF).contains(&lo));
+                    if !ok {
+                        return true;
+                    }
+                    i += 12;
+                } else if (0xDC00..=0xDFFF).contains(&u) {
+                    return true;
+                } else {
+                    i += 6;
+                }
+            }
+            _ => return true,
+        }
+    }
+    false
 }
 
 fn emit_strict_trivia(
@@ -129,7 +165,8 @@ fn emit_strict_trivia(
         if p.kind() == TriviaKind::Newline && bytes.len() == 3 {
             out.push(b'\n');
             dropped.insert(FactMask::STYLE);
-        } else if p.kind() == TriviaKind::Space && !bytes.iter().all(|&b| b == b' ') {
+        } else if p.kind() == TriviaKind::Space && !bytes.iter().all(|&b| matches!(b, b' ' | b'\t'))
+        {
             out.push(b' ');
             dropped.insert(FactMask::STYLE);
         } else {
@@ -141,61 +178,62 @@ fn emit_strict_trivia(
 
 /// Converts a single-line flow container subtree into pretty-printed multiline layout.
 pub(crate) fn format_flow_to_block(
-    editor: &mut BatchEditor<'_>,
+    ed: &mut BatchEditor<'_>,
     container: NodeId,
     indent_step: &[u8],
 ) -> Result<(), EditError> {
-    let nl = detect_newline_with_ancestors(editor.tree(), container);
-    let mut stack = vec![(container, container_base_indent(editor.tree(), container))];
+    let nl = detect_newline_with_ancestors(ed.tree(), container);
+    let mut stack = vec![(container, container_base_indent(ed.tree(), container))];
     while let Some((nid, cur_ind)) = stack.pop() {
-        if !editor
-            .tree()
-            .node(nid)
-            .is_some_and(|n| matches!(n.syntax_kind(), SyntaxKind::OBJECT | SyntaxKind::ARRAY))
-        {
+        if !matches!(
+            ed.tree().kind_of(nid),
+            Some(SyntaxKind::OBJECT | SyntaxKind::ARRAY)
+        ) {
             continue;
         }
-        let items = DelimitedFlow::item_indices(editor.tree(), nid);
+        let items = DelimitedFlow::item_indices(ed.tree(), nid);
         if items.is_empty() {
             continue;
         }
         let mut child_ind = cur_ind.clone();
         child_ind.extend_from_slice(indent_step);
-        let kids = editor.tree().children_of(nid).to_vec();
+        let kids = ed.tree().children_of(nid).to_vec();
         if let Some(ot) = kids.first().and_then(|c| c.as_token()) {
-            append_missing_nl(editor, nid, ot, nl)?;
+            ensure_trailing_nl(ed, nid, ot, nl, true)?;
         }
         for &idx in &items {
             let Some(item) = kids[idx].as_node() else {
                 continue;
             };
-            if let Some((fo, ft)) = editor.tree().first_token_with_owner(item) {
-                let mut lead = strip_trailing_ws(editor.tree().leading_trivia(ft));
-                push_indent_trivia(editor, &child_ind, &mut lead)?;
-                editor.replace_trivia_in(fo, ft, Some(lead), None);
+            if let Some((fo, ft)) = ed.tree().first_token_with_owner(item) {
+                let raw = ed.tree().leading_trivia(ft);
+                let mut lead = raw[..strip_trailing_hws_len(raw)].to_vec();
+                push_indent_trivia(ed, &child_ind, &mut lead)?;
+                ed.set_lead(fo, ft, lead);
             }
-            if let Some(col) = editor
+            if let Some(col) = ed
                 .tree()
                 .children_of(item)
                 .get(1)
                 .and_then(|c| c.as_token())
-                && editor.tree().token_bytes(col) == b":"
-                && editor.tree().trailing_trivia(col).is_empty()
+                && ed.tree().token_bytes(col) == b":"
+                && ed.tree().trailing_trivia(col).is_empty()
             {
-                let sp = editor.make_synth_trivia(TriviaKind::Space, b" ")?;
-                editor.replace_trivia_in(item, col, None, Some(vec![sp]));
+                let sp = ed.sp()?;
+                ed.set_trail(item, col, vec![sp]);
             }
-            if let Some((lo, lt)) = editor.tree().last_token_with_owner(item) {
-                append_missing_nl(editor, lo, lt, nl)?;
+            if let Some((lo, lt)) = ed.tree().last_token_with_owner(item) {
+                ensure_trailing_nl(ed, lo, lt, nl, true)?;
             }
-            if let Some(vn) = entry_value_node(editor.tree(), item) {
+            if let Some(vn) = entry_value_node(ed.tree(), item) {
                 stack.push((vn, child_ind.clone()));
             }
         }
         if let Some(ct) = kids.last().and_then(|c| c.as_token()) {
-            let mut lead = strip_trailing_ws(editor.tree().leading_trivia(ct));
-            push_indent_trivia(editor, &cur_ind, &mut lead)?;
-            editor.replace_trivia_in(nid, ct, Some(lead), None);
+            let raw = ed.tree().leading_trivia(ct);
+            let mut lead = raw[..strip_trailing_hws_len(raw)].to_vec();
+            push_indent_trivia(ed, &cur_ind, &mut lead)?;
+            ed.set_lead(nid, ct, lead);
         }
     }
     Ok(())
@@ -203,123 +241,88 @@ pub(crate) fn format_flow_to_block(
 
 /// Collapses a multiline container subtree into single-line flow layout, preserving comments safely.
 pub(crate) fn format_block_to_flow(
-    editor: &mut BatchEditor<'_>,
+    ed: &mut BatchEditor<'_>,
     container: NodeId,
 ) -> Result<(), EditError> {
     let mut stack = vec![container];
     while let Some(nid) = stack.pop() {
-        if !editor
-            .tree()
-            .node(nid)
-            .is_some_and(|n| matches!(n.syntax_kind(), SyntaxKind::OBJECT | SyntaxKind::ARRAY))
-        {
+        if !matches!(
+            ed.tree().kind_of(nid),
+            Some(SyntaxKind::OBJECT | SyntaxKind::ARRAY)
+        ) {
             continue;
         }
-        let (kids, items) = (
-            editor.tree().children_of(nid).to_vec(),
-            DelimitedFlow::item_indices(editor.tree(), nid),
-        );
+        let kids = ed.tree().children_of(nid).to_vec();
+        let items = DelimitedFlow::item_indices(ed.tree(), nid);
         if let Some(ot) = kids.first().and_then(|c| c.as_token()) {
-            let tr = collapse_padded(editor, ot, true, false, false)?;
-            editor.replace_trivia_in(nid, ot, None, Some(tr));
+            let tr = collapse_padded(ed, ot, true, false, false)?;
+            ed.set_trail(nid, ot, tr);
         }
         for (pos, &idx) in items.iter().enumerate() {
             let Some(item) = kids[idx].as_node() else {
                 continue;
             };
-            let is_member = editor
-                .tree()
-                .node(item)
-                .is_some_and(|n| n.syntax_kind() == SyntaxKind::MEMBER);
-            let item_kids = editor.tree().children_of(item).to_vec();
-            let comma = DelimitedFlow::item_comma_token(editor.tree(), item);
-            let vn = entry_value_node(editor.tree(), item);
+            let is_member = ed.tree().is_kind(item, SyntaxKind::MEMBER);
+            let item_kids = ed.tree().children_of(item).to_vec();
+            let comma = DelimitedFlow::item_comma_token(ed.tree(), item);
+            let vn = entry_value_node(ed.tree(), item);
             let sep_after = pos + 1 < items.len();
 
             if is_member {
                 if let Some(kt) = item_kids.first().and_then(|c| c.as_token()) {
-                    let l = collapse_padded(editor, kt, false, false, true)?;
-                    let t = collapse_padded(editor, kt, true, true, false)?;
-                    editor.replace_trivia_in(item, kt, Some(l), Some(t));
+                    let (l, t) = (
+                        collapse_padded(ed, kt, false, false, true)?,
+                        collapse_padded(ed, kt, true, true, false)?,
+                    );
+                    ed.replace_trivia_in(item, kt, Some(l), Some(t));
                 }
                 if let Some(col) = item_kids.get(1).and_then(|c| c.as_token()) {
-                    let l = collapse_padded(editor, col, false, true, false)?;
-                    let mut t = collapse_padded(editor, col, true, true, false)?;
-                    t.push(editor.make_synth_trivia(TriviaKind::Space, b" ")?);
-                    editor.replace_trivia_in(item, col, Some(l), Some(t));
+                    let l = collapse_padded(ed, col, false, true, false)?;
+                    let mut t = collapse_padded(ed, col, true, true, false)?;
+                    t.push(ed.sp()?);
+                    ed.replace_trivia_in(item, col, Some(l), Some(t));
                 }
                 if let Some(vn_id) = vn
-                    && let Some((vfo, vft)) = editor.tree().first_token_with_owner(vn_id)
+                    && let Some((vfo, vft)) = ed.tree().first_token_with_owner(vn_id)
                 {
-                    let l = collapse_padded(editor, vft, false, false, true)?;
-                    editor.replace_trivia_in(vfo, vft, Some(l), None);
+                    let l = collapse_padded(ed, vft, false, false, true)?;
+                    ed.set_lead(vfo, vft, l);
                 }
-            } else if let Some((fo, ft)) = editor.tree().first_token_with_owner(item) {
-                let l = collapse_padded(editor, ft, false, false, true)?;
-                editor.replace_trivia_in(fo, ft, Some(l), None);
+            } else if let Some((fo, ft)) = ed.tree().first_token_with_owner(item) {
+                let l = collapse_padded(ed, ft, false, false, true)?;
+                ed.set_lead(fo, ft, l);
             }
 
             if let Some(comma_tok) = comma {
                 if let Some(vn_id) = vn
-                    && let Some((vlo, vlt)) = editor.tree().last_token_with_owner(vn_id)
+                    && let Some((vlo, vlt)) = ed.tree().last_token_with_owner(vn_id)
                 {
-                    let t = collapse_padded(editor, vlt, true, true, false)?;
-                    editor.replace_trivia_in(vlo, vlt, None, Some(t));
+                    let t = collapse_padded(ed, vlt, true, true, false)?;
+                    ed.set_trail(vlo, vlt, t);
                 }
-                let cl = collapse_padded(editor, comma_tok, false, true, false)?;
-                let mut ct = collapse_padded(editor, comma_tok, true, true, false)?;
+                let cl = collapse_padded(ed, comma_tok, false, true, false)?;
+                let mut ct = collapse_padded(ed, comma_tok, true, true, false)?;
                 if sep_after {
-                    ct.push(editor.make_synth_trivia(TriviaKind::Space, b" ")?);
+                    ct.push(ed.sp()?);
                 }
-                editor.replace_trivia_in(item, comma_tok, Some(cl), Some(ct));
-            } else if let Some((lo, lt)) = editor.tree().last_token_with_owner(item) {
-                let mut t = collapse_padded(editor, lt, true, true, false)?;
+                ed.replace_trivia_in(item, comma_tok, Some(cl), Some(ct));
+            } else if let Some((lo, lt)) = ed.tree().last_token_with_owner(item) {
+                let mut t = collapse_padded(ed, lt, true, true, false)?;
                 if sep_after {
-                    t.push(editor.make_synth_trivia(TriviaKind::Space, b" ")?);
+                    t.push(ed.sp()?);
                 }
-                editor.replace_trivia_in(lo, lt, None, Some(t));
+                ed.set_trail(lo, lt, t);
             }
             if let Some(vn_id) = vn {
                 stack.push(vn_id);
             }
         }
         if let Some(ct) = kids.last().and_then(|c| c.as_token()) {
-            let lead = collapse_padded(editor, ct, false, false, false)?;
-            editor.replace_trivia_in(nid, ct, Some(lead), None);
+            let lead = collapse_padded(ed, ct, false, false, false)?;
+            ed.set_lead(nid, ct, lead);
         }
     }
     Ok(())
-}
-
-pub(super) fn append_missing_nl(
-    ed: &mut BatchEditor<'_>,
-    owner: NodeId,
-    tok: TokenId,
-    nl: &[u8],
-) -> Result<bool, EditError> {
-    if ed
-        .tree()
-        .trailing_trivia(tok)
-        .iter()
-        .any(|p| p.kind() == TriviaKind::Newline)
-    {
-        return Ok(false);
-    }
-    let mut tr = ed.tree().trailing_trivia(tok).to_vec();
-    while tr.last().is_some_and(|p| p.kind().is_horizontal_ws()) {
-        tr.pop();
-    }
-    tr.push(ed.make_synth_trivia(TriviaKind::Newline, nl)?);
-    ed.replace_trivia_in(owner, tok, None, Some(tr));
-    Ok(true)
-}
-
-fn strip_trailing_ws(trivia: &[TriviaPiece]) -> Vec<TriviaPiece> {
-    let end = trivia
-        .iter()
-        .rposition(|p| !p.kind().is_horizontal_ws())
-        .map_or(0, |p| p + 1);
-    trivia[..end].to_vec()
 }
 
 pub(super) fn push_inline_comment_piece(
@@ -366,16 +369,43 @@ fn collapse_padded(
     }
     let mut out = Vec::new();
     if pad_before {
-        out.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+        out.push(ed.sp()?);
     }
     for (idx, (kind, bytes)) in comments.into_iter().enumerate() {
         if idx > 0 {
-            out.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+            out.push(ed.sp()?);
         }
         push_inline_comment_piece(ed, kind, &bytes, &mut out)?;
     }
     if pad_after {
-        out.push(ed.make_synth_trivia(TriviaKind::Space, b" ")?);
+        out.push(ed.sp()?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::json::cst::parse_json_cst;
+    use crate::model::cst::source::SourceBuf;
+
+    #[test]
+    fn strict_json_preserves_tab_indentation_without_style_drop() {
+        let raw = b"{\n\t\"a\": 1,\n\t\t\"b\": [2, 3]\n}\n";
+        let mut tree = parse_json_cst(
+            SourceBuf::from_utf8(raw.to_vec()).unwrap(),
+            JsonDialect::Jsonc,
+        )
+        .unwrap();
+        let tok = tree.first_token(tree.root()).unwrap();
+        let owner = tree.root();
+        let mut ed = BatchEditor::new(&mut tree);
+        let tab_sp = ed.make_synth_trivia(TriviaKind::Space, b"\t ").unwrap();
+        ed.set_lead(owner, tok, vec![tab_sp]);
+        ed.commit().unwrap();
+
+        let (out, dropped) = convert_cst_to_strict_json(&tree).unwrap();
+        assert_eq!(out, b"\t {\n\t\"a\": 1,\n\t\t\"b\": [2, 3]\n}\n");
+        assert!(!dropped.contains(FactMask::STYLE));
+    }
 }

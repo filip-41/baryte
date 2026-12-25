@@ -16,29 +16,35 @@
 //!   via a `k`-way external sort-merge folding identical keys in `O(1)` memory.
 
 mod spill;
-mod staging;
 mod state;
 mod table;
 
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
+use core::cmp::Ordering;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering};
 
 use crate::host::{CancelToken, Executor, SyncLock};
 use crate::ir::{AggOp, AggregateSpec};
 use crate::model::columnar::{
-    ArrowValidity, BATCH_SIZE, BufferBacking, ColumnData, LogicalType, OwnedBatch, ValidityBitmap,
-    VectorBatch,
+    BATCH_SIZE, BudgetAccount, ColumnData, LogicalType, OwnedBatch, ValidityBitmap, VectorBatch,
 };
 
-use super::budget::{BudgetChunker, BudgetPool};
-use super::sort::{col_row_is_null, push_default_slot, push_scalar_into_col_data};
+use super::budget::{BudgetPool, MemoryReservation, estimate_batch_untracked_bytes};
+use super::pipeline::{BatchSink, CollectBatchSink};
+use super::radix_partition::{RadixBucket, RadixPartitionStore};
+use super::row_store::MultiplexedSpillAppender;
+use super::sort::{
+    col_row_is_null, flush_col_arena, push_default_slot, push_scalar_into_col_data,
+    spill_chunk_rows_for_budget,
+};
 use super::{EngineError, check_col, unwrap_dict_type};
-use spill::{PartialRecord, SpillRun, external_sort_merge_runs, write_sorted_spill_run};
-use staging::{StagedPartition, scatter_batch_to_partitions};
+use spill::{SpillRun, external_sort_merge_runs_into_sink, write_sorted_partial_run};
 use state::{
-    AggStateKind, AggValueState, agg_state_kind, extract_bool, extract_bytes, extract_f64,
-    extract_i32, extract_i64, extract_i128, f64_max, f64_min,
+    AggStateKind, AggValueState, VariantNum, agg_state_kind, cmp_framed_variant_minmax,
+    extract_bool, extract_bytes, extract_f64, extract_i128, extract_variant_framed,
+    extract_variant_num, f64_max, f64_min, partial_batch_schema,
 };
 use table::LocalTable;
 
@@ -75,17 +81,31 @@ pub fn aggregate_output_schema(
             }
             AggOp::Sum(c) => {
                 check_col(c, n)?;
-                sum_agg_type(&input_schema[c])?
+                match unwrap_dict_type(&input_schema[c]) {
+                    LogicalType::Int32 | LogicalType::Int64 | LogicalType::UInt64 => {
+                        LogicalType::Decimal {
+                            precision: 38,
+                            scale: 0,
+                        }
+                    }
+                    LogicalType::Decimal { scale, .. } => LogicalType::Decimal {
+                        precision: 38,
+                        scale,
+                    },
+                    LogicalType::Float64 | LogicalType::Variant => LogicalType::Float64,
+                    _ => return Err(EngineError::TypeMismatch("SUM requires a numeric column")),
+                }
             }
             AggOp::Avg(c) => {
                 check_col(c, n)?;
-                let base = unwrap_dict_type(&input_schema[c]);
                 if !matches!(
-                    base,
+                    unwrap_dict_type(&input_schema[c]),
                     LogicalType::Int32
                         | LogicalType::Int64
+                        | LogicalType::UInt64
                         | LogicalType::Float64
                         | LogicalType::Decimal { .. }
+                        | LogicalType::Variant
                 ) {
                     return Err(EngineError::TypeMismatch("AVG requires a numeric column"));
                 }
@@ -99,21 +119,6 @@ pub fn aggregate_output_schema(
         out.push(ty);
     }
     Ok(out)
-}
-
-fn sum_agg_type(ty: &LogicalType) -> Result<LogicalType, EngineError> {
-    match unwrap_dict_type(ty) {
-        LogicalType::Int32 | LogicalType::Int64 => Ok(LogicalType::Decimal {
-            precision: 38,
-            scale: 0,
-        }),
-        LogicalType::Decimal { scale, .. } => Ok(LogicalType::Decimal {
-            precision: 38,
-            scale,
-        }),
-        LogicalType::Float64 => Ok(LogicalType::Float64),
-        _ => Err(EngineError::TypeMismatch("SUM requires a numeric column")),
-    }
 }
 
 // ============================================================================
@@ -147,331 +152,184 @@ impl UngroupedState {
         let sel = batch.sel.as_deref();
         let raw_len = batch.raw_len;
 
+        macro_rules! scan_valid {
+            ($col:expr, |$phys:ident| $body:block) => {
+                for i in 0..n {
+                    let $phys = sel.map_or(i, |s| s[i] as usize);
+                    if !col_row_is_null($col, $phys) {
+                        $body
+                    }
+                }
+            };
+        }
+
+        macro_rules! ungrouped_sum {
+            ($col:expr, $sum:expr, $count:expr, $add:expr, $extract:expr, $($flat_var:ident => $fast_fn:ident),+) => {{
+                if sel.is_none() && $col.is_fast_all_valid() {
+                    match &$col.data {
+                        $(ColumnData::$flat_var(v) => {
+                            let (s, cnt) = $fast_fn(&v[..raw_len]);
+                            if cnt > 0 {
+                                *$sum = ($add)(*$sum, s);
+                                *$count += cnt;
+                            }
+                            continue;
+                        })+
+                        _ => {}
+                    }
+                }
+                scan_valid!($col, |phys| {
+                    if let Some(v) = ($extract)($col, phys) {
+                        *$sum = ($add)(*$sum, v);
+                        *$count += 1;
+                    }
+                });
+            }};
+        }
+
+        macro_rules! ungrouped_minmax {
+            ($col:expr, $acc:expr, $is_max:expr, $extract:expr, $min_fn:expr, $max_fn:expr $(, flat: $var:ident, $fast_min:ident, $fast_max:ident)?) => {{
+                let combine = if *$is_max { $max_fn } else { $min_fn };
+                $(
+                    if sel.is_none()
+                        && $col.is_fast_all_valid()
+                        && let ColumnData::$var(v) = &$col.data
+                    {
+                        if let Some(m) = if *$is_max { $fast_max(&v[..raw_len]) } else { $fast_min(&v[..raw_len]) } {
+                            *$acc = Some($acc.map_or(m, |cur| combine(cur, m)));
+                        }
+                        continue;
+                    }
+                )?
+                scan_valid!($col, |phys| {
+                    if let Some(v) = ($extract)($col, phys) {
+                        *$acc = Some($acc.map_or(v, |cur| combine(cur, v)));
+                    }
+                });
+            }};
+        }
+
         for (op, slot) in self.ops.iter().zip(self.slots.iter_mut()) {
             match (*op, slot) {
-                (AggOp::CountStar, AggValueState::Count(c)) => {
-                    *c += n as i64;
-                }
+                (AggOp::CountStar, AggValueState::Count(c)) => *c += n as i64,
                 (AggOp::Count(col_idx), AggValueState::Count(c)) => {
                     let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && !matches!(
-                            col.data,
-                            ColumnData::Constant { .. } | ColumnData::Dictionary { .. }
-                        )
-                    {
+                    let simple = !matches!(
+                        col.data,
+                        ColumnData::Constant { .. }
+                            | ColumnData::Dictionary { .. }
+                            | ColumnData::Variant(_)
+                    );
+                    if sel.is_none() && col.is_fast_all_valid() && simple {
                         *c += raw_len as i64;
                     } else if sel.is_none()
-                        && let ArrowValidity::Bitmap(bm) = col.arrow_validity()
-                        && !matches!(
-                            col.data,
-                            ColumnData::Constant { .. } | ColumnData::Dictionary { .. }
-                        )
+                        && simple
+                        && let Some(bm) = col.validity()
                     {
                         *c += bm.count_valid() as i64;
                     } else {
-                        for i in 0..n {
-                            let phys = sel.map_or(i, |s| s[i] as usize);
-                            if !col_row_is_null(col, phys) {
-                                *c += 1;
-                            }
-                        }
+                        scan_valid!(col, |_phys| {
+                            *c += 1;
+                        });
                     }
                 }
-                (AggOp::Sum(col_idx), AggValueState::SumI128 { sum, has_val }) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none() && col.is_fast_all_valid() {
-                        match &col.data {
-                            ColumnData::FlatI64(v) => {
-                                let (s, cnt) = sum_i64_4way(&v[..raw_len]);
-                                if cnt > 0 {
-                                    *sum = sum.wrapping_add(s);
-                                    *has_val = true;
+                (AggOp::Sum(c) | AggOp::Avg(c), AggValueState::SumAvgI128(sum, count, _, _)) => {
+                    ungrouped_sum!(&batch.columns[c], sum, count, i128::wrapping_add, extract_i128, FlatI64 => sum_i64_4way, FlatU64 => sum_u64_4way, FlatI32 => sum_i32_4way);
+                }
+                (AggOp::Sum(c) | AggOp::Avg(c), AggValueState::SumAvgF64(sum, count, _)) => {
+                    ungrouped_sum!(&batch.columns[c], sum, count, |a, b| a + b, extract_f64, FlatF64 => sum_f64_4way);
+                }
+                (
+                    AggOp::Sum(c) | AggOp::Avg(c),
+                    AggValueState::SumAvgVariant(int_sum, f64_sum, count, _),
+                ) => {
+                    scan_valid!(&batch.columns[c], |phys| {
+                        if let Some(num) = extract_variant_num(&batch.columns[c], phys) {
+                            match num {
+                                VariantNum::Int(v) => {
+                                    *int_sum = int_sum.wrapping_add(i128::from(v))
                                 }
-                                continue;
+                                VariantNum::Float(v) => *f64_sum += v,
                             }
-                            ColumnData::FlatI32(v) => {
-                                let (s, cnt) = sum_i32_4way(&v[..raw_len]);
-                                if cnt > 0 {
-                                    *sum = sum.wrapping_add(s);
-                                    *has_val = true;
-                                }
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i128(col, phys)
-                        {
-                            *sum = sum.wrapping_add(v);
-                            *has_val = true;
-                        }
-                    }
-                }
-                (AggOp::Sum(col_idx), AggValueState::SumF64 { sum, has_val }) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatF64(v) = &col.data
-                    {
-                        let (s, cnt) = sum_f64_4way(&v[..raw_len]);
-                        if cnt > 0 {
-                            *sum += s;
-                            *has_val = true;
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_f64(col, phys)
-                        {
-                            *sum += v;
-                            *has_val = true;
-                        }
-                    }
-                }
-                (AggOp::Avg(col_idx), AggValueState::AvgI128 { sum, count }) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none() && col.is_fast_all_valid() {
-                        match &col.data {
-                            ColumnData::FlatI64(v) => {
-                                let (s, cnt) = sum_i64_4way(&v[..raw_len]);
-                                *sum = sum.wrapping_add(s);
-                                *count += cnt;
-                                continue;
-                            }
-                            ColumnData::FlatI32(v) => {
-                                let (s, cnt) = sum_i32_4way(&v[..raw_len]);
-                                *sum = sum.wrapping_add(s);
-                                *count += cnt;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i128(col, phys)
-                        {
-                            *sum = sum.wrapping_add(v);
                             *count += 1;
                         }
-                    }
+                    });
                 }
-                (AggOp::Avg(col_idx), AggValueState::AvgF64 { sum, count }) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatF64(v) = &col.data
-                    {
-                        let (s, cnt) = sum_f64_4way(&v[..raw_len]);
-                        *sum += s;
-                        *count += cnt;
-                        continue;
+                (AggOp::Min(c) | AggOp::Max(c), AggValueState::MinMaxInt(val, is_max)) => {
+                    let col = &batch.columns[c];
+                    let combine = if *is_max { i128::max } else { i128::min };
+                    if sel.is_none() && col.is_fast_all_valid() {
+                        let m_opt = match &col.data {
+                            ColumnData::FlatI64(v) => (if *is_max {
+                                max_i64_4way(&v[..raw_len])
+                            } else {
+                                min_i64_4way(&v[..raw_len])
+                            })
+                            .map(i128::from),
+                            ColumnData::FlatU64(v) => (if *is_max {
+                                max_u64_4way(&v[..raw_len])
+                            } else {
+                                min_u64_4way(&v[..raw_len])
+                            })
+                            .map(i128::from),
+                            ColumnData::FlatI32(v) => (if *is_max {
+                                max_i32_4way(&v[..raw_len])
+                            } else {
+                                min_i32_4way(&v[..raw_len])
+                            })
+                            .map(i128::from),
+                            _ => None,
+                        };
+                        if let Some(m) = m_opt {
+                            *val = Some(val.map_or(m, |cur| combine(cur, m)));
+                            continue;
+                        }
                     }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_f64(col, phys)
+                    scan_valid!(col, |phys| {
+                        if let Some(v) = extract_i128(col, phys)
+                            .or_else(|| extract_bool(col, phys).map(i128::from))
                         {
-                            *sum += v;
-                            *count += 1;
+                            *val = Some(val.map_or(v, |cur| combine(cur, v)));
                         }
-                    }
+                    });
                 }
-                (AggOp::Min(col_idx), AggValueState::MinI64(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatI64(v) = &col.data
-                    {
-                        if let Some(m) = min_i64_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| cur.min(m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i64(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.min(v)));
-                        }
-                    }
+                (AggOp::Min(c) | AggOp::Max(c), AggValueState::MinMaxF64(val, is_max)) => {
+                    ungrouped_minmax!(
+                        &batch.columns[c],
+                        val,
+                        is_max,
+                        extract_f64,
+                        f64_min,
+                        f64_max,
+                        flat: FlatF64,
+                        min_f64_4way,
+                        max_f64_4way
+                    );
                 }
-                (AggOp::Max(col_idx), AggValueState::MaxI64(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatI64(v) = &col.data
-                    {
-                        if let Some(m) = max_i64_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| cur.max(m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i64(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.max(v)));
-                        }
-                    }
-                }
-                (AggOp::Min(col_idx), AggValueState::MinF64(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatF64(v) = &col.data
-                    {
-                        if let Some(m) = min_f64_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| f64_min(cur, m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_f64(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| f64_min(cur, v)));
-                        }
-                    }
-                }
-                (AggOp::Max(col_idx), AggValueState::MaxF64(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatF64(v) = &col.data
-                    {
-                        if let Some(m) = max_f64_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| f64_max(cur, m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_f64(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| f64_max(cur, v)));
-                        }
-                    }
-                }
-                (AggOp::Min(col_idx), AggValueState::MinI32(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatI32(v) = &col.data
-                    {
-                        if let Some(m) = min_i32_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| cur.min(m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i32(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.min(v)));
-                        }
-                    }
-                }
-                (AggOp::Max(col_idx), AggValueState::MaxI32(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    if sel.is_none()
-                        && col.is_fast_all_valid()
-                        && let ColumnData::FlatI32(v) = &col.data
-                    {
-                        if let Some(m) = max_i32_4way(&v[..raw_len]) {
-                            *acc = Some(acc.map_or(m, |cur| cur.max(m)));
-                        }
-                        continue;
-                    }
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i32(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.max(v)));
-                        }
-                    }
-                }
-                (AggOp::Min(col_idx), AggValueState::MinI128(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i128(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.min(v)));
-                        }
-                    }
-                }
-                (AggOp::Max(col_idx), AggValueState::MaxI128(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_i128(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur.max(v)));
-                        }
-                    }
-                }
-                (AggOp::Min(col_idx), AggValueState::MinBool(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_bool(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur & v));
-                        }
-                    }
-                }
-                (AggOp::Max(col_idx), AggValueState::MaxBool(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(v) = extract_bool(col, phys)
-                        {
-                            *acc = Some(acc.map_or(v, |cur| cur | v));
-                        }
-                    }
-                }
-                (AggOp::Min(col_idx), AggValueState::MinBytes(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(b) = extract_bytes(col, &batch.buffers, phys)
-                            && acc.as_ref().is_none_or(|cur| b < cur.as_slice())
+                (
+                    AggOp::Min(c) | AggOp::Max(c),
+                    AggValueState::MinMaxBytes(acc, is_max, is_var),
+                ) => {
+                    let want = if *is_max {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    };
+                    scan_valid!(&batch.columns[c], |phys| {
+                        if *is_var {
+                            if let Some(v) = extract_variant_framed(&batch.columns[c], phys)
+                                && acc
+                                    .as_deref()
+                                    .is_none_or(|cur| cmp_framed_variant_minmax(&v, cur) == want)
+                            {
+                                *acc = Some(v);
+                            }
+                        } else if let Some(b) = extract_bytes(&batch.columns[c], phys)
+                            && acc.as_deref().is_none_or(|cur| b.cmp(cur) == want)
                         {
                             *acc = Some(b.to_vec());
                         }
-                    }
-                }
-                (AggOp::Max(col_idx), AggValueState::MaxBytes(acc)) => {
-                    let col = &batch.columns[col_idx];
-                    for i in 0..n {
-                        let phys = sel.map_or(i, |s| s[i] as usize);
-                        if !col_row_is_null(col, phys)
-                            && let Some(b) = extract_bytes(col, &batch.buffers, phys)
-                            && acc.as_ref().is_none_or(|cur| b > cur.as_slice())
-                        {
-                            *acc = Some(b.to_vec());
-                        }
-                    }
+                    });
                 }
                 _ => {}
             }
@@ -486,245 +344,131 @@ impl UngroupedState {
 
     pub(crate) fn finish(self, out_schema: &[LogicalType]) -> OwnedBatch {
         let mut batch = VectorBatch::new_with_schema(out_schema, 1);
-        let mut str_arena = Vec::new();
         for (idx, (slot, ty)) in self.slots.iter().zip(out_schema.iter()).enumerate() {
             let val = slot.to_scalar(ty);
+            let mut str_arena = Vec::new();
             if val.is_null() {
-                batch.columns[idx].set_arrow_validity(Some(ValidityBitmap::all_null(1)));
                 push_default_slot(&mut batch.columns[idx].data);
+                batch.columns[idx].set_arrow_validity(Some(ValidityBitmap::all_null(1)));
             } else {
                 push_scalar_into_col_data(&val, &mut batch.columns[idx].data, &mut str_arena);
+                let _ = flush_col_arena(&mut batch.columns[idx].data, &mut str_arena, None);
             }
-        }
-        if !str_arena.is_empty() {
-            batch.buffers.push(BufferBacking::from_vec(str_arena));
         }
         batch.raw_len = 1;
         batch
     }
 }
 
-#[inline]
-fn sum_i64_4way(slice: &[i64]) -> (i128, u64) {
-    let mut s0 = 0i128;
-    let mut s1 = 0i128;
-    let mut s2 = 0i128;
-    let mut s3 = 0i128;
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        s0 = s0.wrapping_add(i128::from(c[0]));
-        s1 = s1.wrapping_add(i128::from(c[1]));
-        s2 = s2.wrapping_add(i128::from(c[2]));
-        s3 = s3.wrapping_add(i128::from(c[3]));
-    }
-    let mut total = s0.wrapping_add(s1).wrapping_add(s2).wrapping_add(s3);
-    for &x in rem {
-        total = total.wrapping_add(i128::from(x));
-    }
-    (total, slice.len() as u64)
+macro_rules! define_sum_4way {
+    ($name:ident, $elem:ty, $acc:ty, $out:ty, $zero:expr, $add:expr, $conv:expr, $fin:expr) => {
+        #[inline]
+        fn $name(slice: &[$elem]) -> ($out, u64) {
+            let (mut s0, mut s1, mut s2, mut s3): ($acc, $acc, $acc, $acc) =
+                ($zero, $zero, $zero, $zero);
+            let (chunks, rem) = slice.as_chunks::<4>();
+            let add = $add;
+            let conv = $conv;
+            for c in chunks {
+                s0 = add(s0, conv(c[0]));
+                s1 = add(s1, conv(c[1]));
+                s2 = add(s2, conv(c[2]));
+                s3 = add(s3, conv(c[3]));
+            }
+            let mut total: $out = ($fin)(s0, s1, s2, s3);
+            for &x in rem {
+                total = ($add)(total, conv(x) as $out);
+            }
+            (total, slice.len() as u64)
+        }
+    };
 }
 
-#[inline]
-fn sum_i32_4way(slice: &[i32]) -> (i128, u64) {
-    let mut s0 = 0i64;
-    let mut s1 = 0i64;
-    let mut s2 = 0i64;
-    let mut s3 = 0i64;
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        s0 += i64::from(c[0]);
-        s1 += i64::from(c[1]);
-        s2 += i64::from(c[2]);
-        s3 += i64::from(c[3]);
-    }
-    let mut total = i128::from(s0) + i128::from(s1) + i128::from(s2) + i128::from(s3);
-    for &x in rem {
-        total += i128::from(x);
-    }
-    (total, slice.len() as u64)
+define_sum_4way!(
+    sum_i64_4way,
+    i64,
+    i128,
+    i128,
+    0i128,
+    i128::wrapping_add,
+    i128::from,
+    |a: i128, b: i128, c: i128, d: i128| a.wrapping_add(b).wrapping_add(c).wrapping_add(d)
+);
+define_sum_4way!(
+    sum_u64_4way,
+    u64,
+    i128,
+    i128,
+    0i128,
+    i128::wrapping_add,
+    i128::from,
+    |a: i128, b: i128, c: i128, d: i128| a.wrapping_add(b).wrapping_add(c).wrapping_add(d)
+);
+define_sum_4way!(
+    sum_i32_4way,
+    i32,
+    i64,
+    i128,
+    0i64,
+    |a, b| a + b,
+    i64::from,
+    |a: i64, b: i64, c: i64, d: i64| i128::from(a) + i128::from(b) + i128::from(c) + i128::from(d)
+);
+define_sum_4way!(
+    sum_f64_4way,
+    f64,
+    f64,
+    f64,
+    0.0f64,
+    |a, b| a + b,
+    |x| x,
+    |a: f64, b: f64, c: f64, d: f64| (a + b) + (c + d)
+);
+
+macro_rules! define_minmax_4way {
+    ($name:ident, $ty:ty, $combine:expr) => {
+        #[inline]
+        fn $name(slice: &[$ty]) -> Option<$ty> {
+            let first = *slice.first()?;
+            let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
+            let (chunks, rem) = slice.as_chunks::<4>();
+            let f = $combine;
+            for c in chunks {
+                m0 = f(m0, c[0]);
+                m1 = f(m1, c[1]);
+                m2 = f(m2, c[2]);
+                m3 = f(m3, c[3]);
+            }
+            let mut m = f(f(m0, m1), f(m2, m3));
+            for &x in rem {
+                m = f(m, x);
+            }
+            Some(m)
+        }
+    };
 }
 
-#[inline]
-fn sum_f64_4way(slice: &[f64]) -> (f64, u64) {
-    let mut s0 = 0.0f64;
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    let mut s3 = 0.0f64;
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        s0 += c[0];
-        s1 += c[1];
-        s2 += c[2];
-        s3 += c[3];
-    }
-    let mut total = (s0 + s1) + (s2 + s3);
-    for &x in rem {
-        total += x;
-    }
-    (total, slice.len() as u64)
-}
+define_minmax_4way!(min_i64_4way, i64, i64::min);
+define_minmax_4way!(max_i64_4way, i64, i64::max);
+define_minmax_4way!(min_u64_4way, u64, u64::min);
+define_minmax_4way!(max_u64_4way, u64, u64::max);
+define_minmax_4way!(min_i32_4way, i32, i32::min);
+define_minmax_4way!(max_i32_4way, i32, i32::max);
+define_minmax_4way!(min_f64_4way, f64, f64_min);
+define_minmax_4way!(max_f64_4way, f64, f64_max);
 
-#[inline]
-fn min_i64_4way(slice: &[i64]) -> Option<i64> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        if c[0] < m0 {
-            m0 = c[0];
-        }
-        if c[1] < m1 {
-            m1 = c[1];
-        }
-        if c[2] < m2 {
-            m2 = c[2];
-        }
-        if c[3] < m3 {
-            m3 = c[3];
-        }
-    }
-    let mut m = m0.min(m1).min(m2.min(m3));
-    for &x in rem {
-        if x < m {
-            m = x;
-        }
-    }
-    Some(m)
-}
-
-#[inline]
-fn max_i64_4way(slice: &[i64]) -> Option<i64> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        if c[0] > m0 {
-            m0 = c[0];
-        }
-        if c[1] > m1 {
-            m1 = c[1];
-        }
-        if c[2] > m2 {
-            m2 = c[2];
-        }
-        if c[3] > m3 {
-            m3 = c[3];
-        }
-    }
-    let mut m = m0.max(m1).max(m2.max(m3));
-    for &x in rem {
-        if x > m {
-            m = x;
-        }
-    }
-    Some(m)
-}
-
-#[inline]
-fn min_i32_4way(slice: &[i32]) -> Option<i32> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        if c[0] < m0 {
-            m0 = c[0];
-        }
-        if c[1] < m1 {
-            m1 = c[1];
-        }
-        if c[2] < m2 {
-            m2 = c[2];
-        }
-        if c[3] < m3 {
-            m3 = c[3];
-        }
-    }
-    let mut m = m0.min(m1).min(m2.min(m3));
-    for &x in rem {
-        if x < m {
-            m = x;
-        }
-    }
-    Some(m)
-}
-
-#[inline]
-fn max_i32_4way(slice: &[i32]) -> Option<i32> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        if c[0] > m0 {
-            m0 = c[0];
-        }
-        if c[1] > m1 {
-            m1 = c[1];
-        }
-        if c[2] > m2 {
-            m2 = c[2];
-        }
-        if c[3] > m3 {
-            m3 = c[3];
-        }
-    }
-    let mut m = m0.max(m1).max(m2.max(m3));
-    for &x in rem {
-        if x > m {
-            m = x;
-        }
-    }
-    Some(m)
-}
-
-#[inline]
-fn min_f64_4way(slice: &[f64]) -> Option<f64> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        m0 = f64_min(m0, c[0]);
-        m1 = f64_min(m1, c[1]);
-        m2 = f64_min(m2, c[2]);
-        m3 = f64_min(m3, c[3]);
-    }
-    let mut m = f64_min(f64_min(m0, m1), f64_min(m2, m3));
-    for &x in rem {
-        m = f64_min(m, x);
-    }
-    Some(m)
-}
-
-#[inline]
-fn max_f64_4way(slice: &[f64]) -> Option<f64> {
-    let first = *slice.first()?;
-    let (mut m0, mut m1, mut m2, mut m3) = (first, first, first, first);
-    let (chunks, rem) = slice.as_chunks::<4>();
-    for c in chunks {
-        m0 = f64_max(m0, c[0]);
-        m1 = f64_max(m1, c[1]);
-        m2 = f64_max(m2, c[2]);
-        m3 = f64_max(m3, c[3]);
-    }
-    let mut m = f64_max(f64_max(m0, m1), f64_max(m2, m3));
-    for &x in rem {
-        m = f64_max(m, x);
-    }
-    Some(m)
-}
-
-/// Worker-local grouped aggregation state handed off to the final merge phase.
+/// Worker-local grouped aggregation state handed off to the final merge phase with its
+/// embedded RAII [`MemoryReservation`].
 pub(crate) struct WorkerGroupedState {
     local: Option<LocalTable>,
     local_ht_limit: usize,
     partitioned: bool,
-    partitions: Vec<StagedPartition>,
-    spilled_runs: Vec<Vec<SpillRun>>,
+    raw_partitions: Option<RadixPartitionStore>,
+    partial_partitions: Option<RadixPartitionStore>,
     group_ids_scratch: Vec<u32>,
-    hashes_scratch: Vec<u64>,
-    key_types: Vec<LogicalType>,
-    ops: Vec<AggOp>,
-    agg_kinds: Vec<AggStateKind>,
-    staging_bytes: usize,
+    input_schema: Vec<LogicalType>,
+    partial_schema: Vec<LogicalType>,
+    reservation: MemoryReservation,
 }
 
 impl WorkerGroupedState {
@@ -733,6 +477,7 @@ impl WorkerGroupedState {
         input_schema: &[LogicalType],
         seed: u64,
         local_ht_limit: usize,
+        reservation: MemoryReservation,
     ) -> Result<Self, EngineError> {
         let mut agg_kinds = Vec::with_capacity(spec.aggs.len());
         for &op in &spec.aggs {
@@ -743,79 +488,50 @@ impl WorkerGroupedState {
             .iter()
             .map(|&c| unwrap_dict_type(&input_schema[c]))
             .collect();
+        let partial_schema = partial_batch_schema(&key_types, &agg_kinds);
         Ok(Self {
             local: Some(LocalTable::new(spec, input_schema, seed)?),
             local_ht_limit,
             partitioned: false,
-            partitions: Vec::new(),
-            spilled_runs: Vec::new(),
+            raw_partitions: None,
+            partial_partitions: None,
             group_ids_scratch: Vec::with_capacity(BATCH_SIZE),
-            hashes_scratch: Vec::with_capacity(BATCH_SIZE),
-            key_types,
-            ops: spec.aggs.clone(),
-            agg_kinds,
-            staging_bytes: 0,
+            input_schema: input_schema.iter().map(unwrap_dict_type).collect(),
+            partial_schema,
+            reservation,
         })
     }
 
-    fn ensure_partitions(&mut self) {
-        if self.partitions.is_empty() {
-            self.partitions = (0..NUM_PARTITIONS)
-                .map(|_| StagedPartition::new(&self.key_types, &self.ops, &self.agg_kinds))
-                .collect();
-            self.spilled_runs = (0..NUM_PARTITIONS).map(|_| Vec::new()).collect();
-        }
-    }
-
-    /// Switches from worker-local hash table to 64 columnar radix partitions, flushing
-    /// accumulated partial states into the partitions and spilling if under memory pressure.
+    /// Switches from worker-local hash table to 64 shared [`RadixPartitionStore`] buckets,
+    /// scattering any accumulated partial groups into `partial_partitions`.
     fn transition_to_partitioned(
         &mut self,
-        chunker: &mut BudgetChunker<'_>,
         spilled_counter: &AtomicU64,
     ) -> Result<(), EngineError> {
         if self.partitioned {
             return Ok(());
         }
         self.partitioned = true;
-        self.ensure_partitions();
-        if let Some(mut table) = self.local.take() {
-            let recs = table.drain_to_records();
-            drop(table);
-            // Release local HT reservation before staging into partitions.
-            chunker.set_usage(0)?;
-            for rec in recs {
-                let p = (rec.hash >> 58) as usize;
-                self.staging_bytes = self.staging_bytes.saturating_add(rec.estimated_bytes());
-                self.partitions[p].push_partial(rec);
-            }
-            self.track_or_spill_staging(chunker, spilled_counter)?;
-        }
-        Ok(())
-    }
-
-    fn track_or_spill_staging(
-        &mut self,
-        chunker: &mut BudgetChunker<'_>,
-        spilled_counter: &AtomicU64,
-    ) -> Result<(), EngineError> {
-        let over_budget = chunker.set_usage(self.staging_bytes).is_err();
-        let under_pressure = chunker.pool().is_under_pressure();
-        if over_budget || (under_pressure && self.staging_bytes > 0) {
-            if let Some(spill_io) = chunker.pool().spill_io().cloned() {
-                // Spill all non-empty partitions to sorted runs and reclaim staging memory!
-                for p in 0..NUM_PARTITIONS {
-                    if !self.partitions[p].is_empty() {
-                        let mut recs =
-                            self.partitions[p].drain_to_records(&self.key_types, &self.agg_kinds);
-                        let run = write_sorted_spill_run(&mut recs, &spill_io, spilled_counter)?;
-                        self.spilled_runs[p].push(run);
-                    }
-                }
-                self.staging_bytes = 0;
-                chunker.set_usage(0)?;
-            } else if over_budget {
-                return Err(EngineError::OutOfMemory);
+        let pool = self.reservation.pool().clone();
+        self.raw_partitions = Some(RadixPartitionStore::new(
+            &self.input_schema,
+            NUM_PARTITIONS,
+            pool.register_default_reservation(),
+        ));
+        if let Some(table) = self.local.take() {
+            let partial_opt = table.into_partial_batch();
+            self.reservation.set_usage(0)?;
+            if let Some(pb) = partial_opt {
+                let mut pstore = RadixPartitionStore::new(
+                    &self.partial_schema,
+                    NUM_PARTITIONS,
+                    pool.register_default_reservation(),
+                );
+                let ColumnData::FlatU64(hashes) = &pb.columns[0].data else {
+                    unreachable!("partial batch column 0 must be FlatU64 hashes");
+                };
+                pstore.push_batch_with_hashes(&pb, hashes, Some(spilled_counter))?;
+                self.partial_partitions = Some(pstore);
             }
         }
         Ok(())
@@ -826,7 +542,6 @@ impl WorkerGroupedState {
         batch: &VectorBatch<'_>,
         spec: &AggregateSpec,
         seed: u64,
-        chunker: &mut BudgetChunker<'_>,
         spilled_counter: &AtomicU64,
     ) -> Result<(), EngineError> {
         if batch.is_empty() {
@@ -836,39 +551,62 @@ impl WorkerGroupedState {
             if let Some(table) = self.local.as_mut() {
                 table.consume_batch(batch, &mut self.group_ids_scratch);
                 let est = table.estimated_bytes();
-                let over_budget = chunker.set_usage(est).is_err();
-                let under_pressure = chunker.pool().is_under_pressure();
+                let over_budget = self.reservation.set_usage(est).is_err();
+                let should_spill = self.reservation.should_spill();
                 let over_limit = table.num_groups() > self.local_ht_limit;
-                if over_budget && chunker.pool().spill_io().is_none() {
+                if over_budget && self.reservation.pool().spill_io().is_none() {
                     return Err(EngineError::OutOfMemory);
                 }
-                if over_limit || over_budget || under_pressure {
-                    self.transition_to_partitioned(chunker, spilled_counter)?;
+                if over_limit || over_budget || should_spill {
+                    self.transition_to_partitioned(spilled_counter)?;
                 }
             }
             return Ok(());
         }
 
-        // Radix-partitioned path: vectorized column-at-a-time scatter into 64 partitions.
-        let added = scatter_batch_to_partitions(
-            batch,
-            spec,
-            seed,
-            &mut self.partitions,
-            &mut self.hashes_scratch,
-        );
-        self.staging_bytes = self.staging_bytes.saturating_add(added);
-        self.track_or_spill_staging(chunker, spilled_counter)?;
-        Ok(())
+        self.raw_partitions
+            .as_mut()
+            .expect("raw_partitions initialized")
+            .push_batch_by_keys(batch, &spec.group_by, seed, Some(spilled_counter))
     }
 }
 
-/// Finalizes all workers' [`WorkerGroupedState`]s into output [`OwnedBatch`]es, running parallel
-/// partition merge when radix partitioning was triggered or falling back to bounded-memory
-/// external sort-merge when spill runs exist or memory pressure occurs.
+fn emit_seq_batches(
+    batches: Vec<OwnedBatch>,
+    seq: &mut u64,
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
+    for mut b in batches {
+        b.batch_seq = *seq;
+        *seq += 1;
+        sink.push_batch(b)?;
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_pressure(
+    table: &LocalTable,
+    res: &mut MemoryReservation,
+    has_spill: bool,
+) -> Result<bool, EngineError> {
+    let over = res.set_usage(table.estimated_bytes()).is_err();
+    if over || res.should_spill() {
+        if has_spill {
+            return Ok(true);
+        }
+        if over {
+            return Err(EngineError::OutOfMemory);
+        }
+    }
+    Ok(false)
+}
+
+/// Finalizes all workers' [`WorkerGroupedState`]s, streaming output [`OwnedBatch`]es into `sink`
+/// so spilled k-way external sort-merge never buffers 100% of output in RAM.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn merge_grouped_workers(
-    mut workers: Vec<WorkerGroupedState>,
+pub(crate) fn merge_grouped_workers_into_sink(
+    workers: Vec<WorkerGroupedState>,
     spec: &AggregateSpec,
     input_schema: &[LogicalType],
     out_schema: &[LogicalType],
@@ -877,276 +615,337 @@ pub(crate) fn merge_grouped_workers(
     spilled_counter: &AtomicU64,
     exec: &dyn Executor,
     cancel: &dyn CancelToken,
-) -> Result<Vec<OwnedBatch>, EngineError> {
+    sink: &mut dyn BatchSink,
+) -> Result<(), EngineError> {
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
     if workers.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-
-    let any_partitioned = workers.iter().any(|w| w.partitioned);
-    let any_spilled = workers
-        .iter()
-        .any(|w| w.spilled_runs.iter().any(|r| !r.is_empty()));
-
-    // Fast path: every worker stayed in its local hash table and nothing spilled.
-    if !any_partitioned && !any_spilled {
-        if workers.len() == 1 {
-            let table = workers.pop().and_then(|w| w.local);
-            return Ok(table.map_or_else(Vec::new, |t| t.into_batches(out_schema)));
-        }
-        // Merge all worker local tables into worker 0's local table.
-        let mut iter = workers.into_iter();
-        let mut target = iter.next().unwrap().local.unwrap();
-        let mut chunker = budget.chunker();
-        let mut exceeded_for_spill = false;
-        let mut leftover_records: Vec<PartialRecord> = Vec::new();
-
-        for mut w in iter {
-            if let Some(mut tbl) = w.local.take() {
-                let recs = tbl.drain_to_records();
-                if !exceeded_for_spill {
-                    for r in recs {
-                        target.merge_partial(&r);
-                    }
-                    let est = target.estimated_bytes();
-                    if chunker.set_usage(est).is_err() || budget.is_under_pressure() {
-                        if budget.spill_io().is_some() {
-                            exceeded_for_spill = true;
-                        } else if chunker.set_usage(est).is_err() {
-                            return Err(EngineError::OutOfMemory);
-                        }
-                    }
-                } else {
-                    leftover_records.extend(recs);
-                }
-            }
-        }
-
-        if !exceeded_for_spill {
-            return Ok(target.into_batches(out_schema));
-        }
-        // Spill-merge fallback if combining worker tables exceeded tight memory limit.
-        let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-        let mut r1 = target.drain_to_records();
-        drop(target);
-        chunker.release_all();
-        let mut runs = Vec::new();
-        if !r1.is_empty() {
-            runs.push(write_sorted_spill_run(&mut r1, &spill_io, spilled_counter)?);
-        }
-        if !leftover_records.is_empty() {
-            runs.push(write_sorted_spill_run(
-                &mut leftover_records,
-                &spill_io,
-                spilled_counter,
-            )?);
-        }
-        return external_sort_merge_runs(&runs, out_schema, spec.group_by.len());
-    }
-
-    // Radix-partitioned / spill merge path: zero-copy O(1) handoff of per-partition staged chunks
-    // across workers without serial row copying.
+    let has_spill = budget.spill_io().is_some();
     let key_types: Vec<LogicalType> = spec
         .group_by
         .iter()
         .map(|&c| unwrap_dict_type(&input_schema[c]))
         .collect();
-    let mut agg_kinds = Vec::with_capacity(spec.aggs.len());
-    for &op in &spec.aggs {
-        agg_kinds.push(agg_state_kind(op, input_schema)?);
+    let agg_kinds: Vec<AggStateKind> = spec
+        .aggs
+        .iter()
+        .map(|&op| agg_state_kind(op, input_schema))
+        .collect::<Result<_, _>>()?;
+    let partial_schema = partial_batch_schema(&key_types, &agg_kinds);
+    let partial_chunk_rows = spill_chunk_rows_for_budget(&partial_schema, budget.limit());
+    let flat_input_schema: Vec<LogicalType> = input_schema.iter().map(unwrap_dict_type).collect();
+    let any_partitioned = workers.iter().any(|w| w.partitioned);
+    let any_spilled = workers.iter().any(|w| {
+        w.raw_partitions
+            .as_ref()
+            .is_some_and(|s| s.buckets().iter().any(RadixBucket::has_spilled))
+            || w.partial_partitions
+                .as_ref()
+                .is_some_and(|s| s.buckets().iter().any(RadixBucket::has_spilled))
+    });
+
+    let flush_table_to_run = |table: &mut LocalTable,
+                              res: &mut MemoryReservation,
+                              runs: &mut Vec<SpillRun>,
+                              appender: &mut MultiplexedSpillAppender|
+     -> Result<(), EngineError> {
+        let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
+        let drained = core::mem::replace(table, LocalTable::new(spec, input_schema, seed)?);
+        res.set_usage(0)?;
+        if let Some(tb) = drained.into_partial_batch()
+            && let Some(seg) = write_sorted_partial_run(
+                tb,
+                spec.group_by.len(),
+                partial_chunk_rows,
+                appender,
+                &spill_io,
+                spilled_counter,
+            )?
+        {
+            runs.push(seg);
+        }
+        Ok(())
+    };
+
+    // Fast path: every worker stayed in its local hash table and nothing spilled.
+    if !any_partitioned && !any_spilled {
+        let mut iter = workers.into_iter();
+        let Some(mut w0) = iter.next() else {
+            return Ok(());
+        };
+        let Some(mut target) = w0.local.take() else {
+            return Ok(());
+        };
+        let (mut target_res, mut group_ids, mut runs, mut appender) = (
+            w0.reservation,
+            Vec::with_capacity(BATCH_SIZE),
+            Vec::<SpillRun>::new(),
+            MultiplexedSpillAppender::new(),
+        );
+        for mut w in iter {
+            if let Some(tbl) = w.local.take() {
+                let pb_opt = tbl.into_partial_batch();
+                drop(w.reservation);
+                if let Some(pb) = pb_opt {
+                    if runs.is_empty() {
+                        target.merge_partial_batch(&pb, &mut group_ids);
+                        if check_pressure(&target, &mut target_res, has_spill)? {
+                            flush_table_to_run(
+                                &mut target,
+                                &mut target_res,
+                                &mut runs,
+                                &mut appender,
+                            )?;
+                        }
+                    } else if let Some(seg) = write_sorted_partial_run(
+                        pb,
+                        spec.group_by.len(),
+                        partial_chunk_rows,
+                        &mut appender,
+                        budget.spill_io().ok_or(EngineError::OutOfMemory)?,
+                        spilled_counter,
+                    )? {
+                        runs.push(seg);
+                    }
+                }
+            }
+        }
+        let mut seq = 0u64;
+        if runs.is_empty() {
+            let batches = target.into_batches(out_schema);
+            drop(target_res);
+            return emit_seq_batches(batches, &mut seq, sink);
+        }
+        if target.num_groups() > 0 {
+            flush_table_to_run(&mut target, &mut target_res, &mut runs, &mut appender)?;
+        }
+        drop((target, target_res));
+        return external_sort_merge_runs_into_sink(
+            runs,
+            &key_types,
+            &spec.aggs,
+            &agg_kinds,
+            out_schema,
+            budget,
+            spilled_counter,
+            cancel,
+            &mut seq,
+            sink,
+        );
     }
 
-    let mut part_chunks: Vec<Vec<StagedPartition>> =
+    // Radix-partitioned merge path backed by shared `RadixPartitionStore` buckets.
+    let mut part_raw: Vec<Vec<(usize, RadixBucket)>> =
         (0..NUM_PARTITIONS).map(|_| Vec::new()).collect();
-    let mut part_partials: Vec<Vec<PartialRecord>> =
+    let mut part_partial: Vec<Vec<(usize, RadixBucket)>> =
         (0..NUM_PARTITIONS).map(|_| Vec::new()).collect();
-    let mut part_runs: Vec<Vec<SpillRun>> = (0..NUM_PARTITIONS).map(|_| Vec::new()).collect();
+    let mut input_reservations: Vec<MemoryReservation> = Vec::new();
+    let collect_store = |mut store: RadixPartitionStore,
+                         dst: &mut [Vec<(usize, RadixBucket)>],
+                         reservations: &mut Vec<MemoryReservation>,
+                         flush_spill: bool|
+     -> Result<(), EngineError> {
+        if flush_spill && has_spill {
+            store.flush_in_memory_to_spill(Some(spilled_counter))?;
+        }
+        let (buckets, res) = store.into_parts();
+        let res_idx = reservations.len();
+        reservations.push(res);
+        for (p, b) in buckets.into_iter().enumerate() {
+            if b.total_rows() > 0 {
+                dst[p].push((res_idx, b));
+            }
+        }
+        Ok(())
+    };
 
     for mut w in workers {
-        if let Some(mut tbl) = w.local.take() {
-            for rec in tbl.drain_to_records() {
-                let p = (rec.hash >> 58) as usize;
-                part_partials[p].push(rec);
-            }
+        if let Some(tbl) = w.local.take()
+            && let Some(pb) = tbl.into_partial_batch()
+        {
+            let mut pstore = RadixPartitionStore::new(
+                &partial_schema,
+                NUM_PARTITIONS,
+                budget.register_default_reservation(),
+            );
+            let ColumnData::FlatU64(hashes) = &pb.columns[0].data else {
+                unreachable!()
+            };
+            pstore.push_batch_with_hashes(&pb, hashes, Some(spilled_counter))?;
+            collect_store(
+                pstore,
+                &mut part_partial,
+                &mut input_reservations,
+                any_spilled,
+            )?;
         }
-        for (p, chunk) in w.partitions.into_iter().enumerate() {
-            if !chunk.is_empty() {
-                part_chunks[p].push(chunk);
-            }
+        drop(w.reservation);
+        if let Some(rstore) = w.raw_partitions.take() {
+            collect_store(rstore, &mut part_raw, &mut input_reservations, any_spilled)?;
         }
-        for (p, runs) in w.spilled_runs.into_iter().enumerate() {
-            part_runs[p].extend(runs);
+        if let Some(pstore) = w.partial_partitions.take() {
+            collect_store(
+                pstore,
+                &mut part_partial,
+                &mut input_reservations,
+                any_spilled,
+            )?;
         }
     }
 
-    type PartitionWork = Option<(Vec<StagedPartition>, Vec<PartialRecord>, Vec<SpillRun>)>;
-    type PartitionOut = Option<Result<Vec<OwnedBatch>, EngineError>>;
-
-    // Wrap per-partition work in `SyncLock` slots so workers claim disjoint `p in 0..64` lock-free.
-    let part_work: Vec<SyncLock<PartitionWork>> = part_chunks
+    let budget_acct: Option<Arc<dyn BudgetAccount>> =
+        (budget.limit() >= 4096).then(|| Arc::new(budget.clone()) as Arc<dyn BudgetAccount>);
+    type PartitionWork = Option<(Vec<(usize, RadixBucket)>, Vec<(usize, RadixBucket)>)>;
+    let part_work: Vec<SyncLock<PartitionWork>> = part_raw
         .into_iter()
-        .zip(part_partials)
-        .zip(part_runs)
-        .map(|((chunks, partials), runs)| {
-            if chunks.is_empty() && partials.is_empty() && runs.is_empty() {
-                SyncLock::new(None)
-            } else {
-                SyncLock::new(Some((chunks, partials, runs)))
-            }
+        .zip(part_partial)
+        .map(|(raw, partial)| {
+            SyncLock::new((!raw.is_empty() || !partial.is_empty()).then_some((raw, partial)))
         })
         .collect();
 
-    let part_outputs: SyncLock<Vec<PartitionOut>> =
-        SyncLock::new((0..NUM_PARTITIONS).map(|_| None).collect());
-
-    let merge_one_partition = |p: usize| -> Result<Vec<OwnedBatch>, EngineError> {
-        let Some((mut chunks, mut partials, mut runs)) = part_work[p].with(Option::take) else {
-            return Ok(Vec::new());
+    let merge_one_partition_into_sink = |p: usize,
+                                         seq: &mut u64,
+                                         out_sink: &mut dyn BatchSink|
+     -> Result<(), EngineError> {
+        let Some((raw_buckets, partial_buckets)) = part_work[p].with(Option::take) else {
+            return Ok(());
         };
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
 
-        // If this partition already has spilled runs, spill any remaining in-memory staged chunks
-        // and partial records as one final run and run bounded-memory k-way external sort-merge.
-        if !runs.is_empty() {
-            let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-            for chunk in &mut chunks {
-                partials.extend(chunk.drain_to_records(&key_types, &agg_kinds));
-            }
-            if !partials.is_empty() {
-                runs.push(write_sorted_spill_run(
-                    &mut partials,
-                    &spill_io,
-                    spilled_counter,
-                )?);
-            }
-            return external_sort_merge_runs(&runs, out_schema, spec.group_by.len());
-        }
-
-        // Build a compact L2-resident partition HT, consuming staged chunks vectorially without
-        // re-hashing, falling back to external spill merge on memory pressure or skew.
         let mut table = LocalTable::new(spec, input_schema, seed)?;
-        let mut chunker = budget.chunker();
+        let mut part_res = budget.register_default_reservation();
         let mut group_ids = Vec::with_capacity(BATCH_SIZE);
+        let mut runs: Vec<SpillRun> = Vec::new();
+        let mut appender = MultiplexedSpillAppender::new();
 
-        let spill_remaining = |mut table: LocalTable,
-                               mut chunker: BudgetChunker<'_>,
-                               mut rem_partials: Vec<PartialRecord>,
-                               rem_chunks: &mut [StagedPartition]|
-         -> Result<Vec<OwnedBatch>, EngineError> {
-            let spill_io = budget.spill_io().cloned().ok_or(EngineError::OutOfMemory)?;
-            let mut r1 = table.drain_to_records();
-            drop(table);
-            chunker.release_all();
-            let mut spill_runs = Vec::new();
-            if !r1.is_empty() {
-                spill_runs.push(write_sorted_spill_run(&mut r1, &spill_io, spilled_counter)?);
-            }
-            for ch in rem_chunks {
-                rem_partials.extend(ch.drain_to_records(&key_types, &agg_kinds));
-            }
-            if !rem_partials.is_empty() {
-                spill_runs.push(write_sorted_spill_run(
-                    &mut rem_partials,
-                    &spill_io,
-                    spilled_counter,
-                )?);
-            }
-            external_sort_merge_runs(&spill_runs, out_schema, spec.group_by.len())
-        };
-
-        for (idx, rec) in partials.iter().enumerate() {
-            table.merge_partial(rec);
-            if (idx & 255) == 255 {
-                let est = table.estimated_bytes();
-                let over = chunker.set_usage(est).is_err();
-                if over || budget.is_under_pressure() {
-                    if budget.spill_io().is_some() {
-                        let rest = partials.split_off(idx + 1);
-                        return spill_remaining(table, chunker, rest, &mut chunks);
-                    } else if over {
-                        return Err(EngineError::OutOfMemory);
+        let mut drain_buckets = |buckets: Vec<(usize, RadixBucket)>,
+                                 b_schema: &[LogicalType],
+                                 is_partial: bool|
+         -> Result<(), EngineError> {
+            for (res_idx, bucket) in buckets {
+                let mem_bytes = bucket.in_memory_bytes();
+                bucket.drain_batches_into(b_schema, budget_acct.as_ref(), |batch| {
+                    if cancel.is_cancelled() {
+                        return Err(EngineError::Cancelled);
                     }
+                    if is_partial {
+                        table.merge_partial_batch(&batch, &mut group_ids);
+                    } else {
+                        table.consume_batch(&batch, &mut group_ids);
+                    }
+                    if check_pressure(&table, &mut part_res, has_spill)? {
+                        flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
+                    }
+                    Ok(())
+                })?;
+                if mem_bytes > 0 {
+                    input_reservations[res_idx].release(mem_bytes);
                 }
             }
-        }
-        drop(partials);
+            Ok(())
+        };
+        drain_buckets(partial_buckets, &partial_schema, true)?;
+        drain_buckets(raw_buckets, &flat_input_schema, false)?;
 
-        let mut chunk_iter = chunks.into_iter();
-        while let Some(chunk) = chunk_iter.next() {
-            for rec in &chunk.partials {
-                table.merge_partial(rec);
-            }
-            table.consume_staged(&chunk, &mut group_ids);
-            drop(chunk);
-            let est = table.estimated_bytes();
-            let over = chunker.set_usage(est).is_err();
-            if over || budget.is_under_pressure() {
-                if budget.spill_io().is_some() {
-                    let mut rem_chunks: Vec<StagedPartition> = chunk_iter.collect();
-                    return spill_remaining(table, chunker, Vec::new(), &mut rem_chunks);
-                } else if over {
+        if runs.is_empty() {
+            if part_res.set_usage(table.estimated_bytes()).is_err() {
+                if has_spill {
+                    flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
+                } else {
                     return Err(EngineError::OutOfMemory);
                 }
+            } else {
+                let batches = table.into_batches(out_schema);
+                drop(part_res);
+                return emit_seq_batches(batches, seq, out_sink);
             }
         }
 
-        let est = table.estimated_bytes();
-        if chunker.set_usage(est).is_err() {
-            if budget.spill_io().is_some() {
-                return spill_remaining(table, chunker, Vec::new(), &mut []);
-            }
-            return Err(EngineError::OutOfMemory);
+        if table.num_groups() > 0 {
+            flush_table_to_run(&mut table, &mut part_res, &mut runs, &mut appender)?;
         }
-        Ok(table.into_batches(out_schema))
+        drop(table);
+        drop(part_res);
+        external_sort_merge_runs_into_sink(
+            runs,
+            &key_types,
+            &spec.aggs,
+            &agg_kinds,
+            out_schema,
+            budget,
+            spilled_counter,
+            cancel,
+            seq,
+            out_sink,
+        )
     };
 
     let n_workers =
         budget.recommended_workers_with_floor(exec.parallelism().min(NUM_PARTITIONS), 256 * 1024);
-    if n_workers <= 1 {
-        let mut all = Vec::new();
+    let mut seq = 0u64;
+    if n_workers <= 1 || any_spilled {
         for p in 0..NUM_PARTITIONS {
             if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
-            all.extend(merge_one_partition(p)?);
+            merge_one_partition_into_sink(p, &mut seq, sink)?;
         }
-        for (seq, b) in all.iter_mut().enumerate() {
-            b.batch_seq = seq as u64;
-        }
-        return Ok(all);
+        drop(input_reservations);
+        return Ok(());
     }
 
-    let next_part = AtomicUsize::new(0);
-    exec.run_parallel(n_workers, &|_wid, _active| loop {
-        if cancel.is_cancelled() {
-            break;
+    let part_outputs = SyncLock::new((0..NUM_PARTITIONS).map(|_| None).collect::<Vec<_>>());
+    let worker_reservations: SyncLock<Vec<MemoryReservation>> =
+        SyncLock::new(Vec::with_capacity(n_workers));
+    let (next_part, aborted) = (AtomicUsize::new(0), AtomicBool::new(false));
+    exec.run_parallel(n_workers, &|_, _| {
+        let mut out_res = budget.register_reservation(0);
+        loop {
+            if cancel.is_cancelled() || aborted.load(AtomicOrdering::Relaxed) {
+                break;
+            }
+            let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
+            if p >= NUM_PARTITIONS {
+                break;
+            }
+            let mut local_sink = CollectBatchSink::new();
+            let mut local_seq = 0u64;
+            let res =
+                merge_one_partition_into_sink(p, &mut local_seq, &mut local_sink).and_then(|()| {
+                    let batches = local_sink.into_batches();
+                    let bytes: usize = batches
+                        .iter()
+                        .map(estimate_batch_untracked_bytes)
+                        .fold(0usize, usize::saturating_add);
+                    out_res.track_add(bytes)?;
+                    Ok(batches)
+                });
+            if res.is_err() {
+                aborted.store(true, AtomicOrdering::Relaxed);
+            }
+            part_outputs.with(|slots| slots[p] = Some(res));
         }
-        let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
-        if p >= NUM_PARTITIONS {
-            break;
+        if out_res.reserved() > 0 {
+            worker_reservations.with(|rs| rs.push(out_res));
         }
-        let res = merge_one_partition(p);
-        part_outputs.with(|slots| {
-            slots[p] = Some(res);
-        });
     });
 
+    drop(part_work);
+    drop(input_reservations);
     if cancel.is_cancelled() {
         return Err(EngineError::Cancelled);
     }
-
-    let mut all = Vec::new();
     for res in part_outputs.into_inner().into_iter().flatten() {
-        all.extend(res?);
+        emit_seq_batches(res?, &mut seq, sink)?;
     }
-    for (seq, b) in all.iter_mut().enumerate() {
-        b.batch_seq = seq as u64;
-    }
-    Ok(all)
+    drop(worker_reservations);
+    Ok(())
 }
 
 /// Runs hash aggregation directly over a slice of in-memory [`VectorBatch`]es.
@@ -1172,17 +971,22 @@ pub fn aggregate_batches(
     }
 
     let spilled = AtomicU64::new(0);
-    let mut worker = WorkerGroupedState::new(spec, input_schema, hash_seed, LOCAL_HT_LIMIT)?;
-    let mut chunker = budget.chunker();
+    let mut worker = WorkerGroupedState::new(
+        spec,
+        input_schema,
+        hash_seed,
+        LOCAL_HT_LIMIT,
+        budget.register_default_reservation(),
+    )?;
     for b in batches {
         if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
-        worker.consume_batch(b, spec, hash_seed, &mut chunker, &spilled)?;
+        worker.consume_batch(b, spec, hash_seed, &spilled)?;
     }
-    drop(chunker);
 
-    let out = merge_grouped_workers(
+    let mut collect = CollectBatchSink::new();
+    merge_grouped_workers_into_sink(
         vec![worker],
         spec,
         input_schema,
@@ -1192,8 +996,12 @@ pub fn aggregate_batches(
         &spilled,
         exec,
         cancel,
+        &mut collect,
     )?;
-    Ok((out, spilled.load(AtomicOrdering::Relaxed)))
+    Ok((
+        collect.into_batches(),
+        spilled.load(AtomicOrdering::Relaxed),
+    ))
 }
 
 #[cfg(test)]
@@ -1270,11 +1078,11 @@ mod tests {
         assert_eq!(empty_out.len(), 1);
         assert_eq!(empty_out[0].len(), 1);
         assert_eq!(
-            empty_out[0].columns[0].slice_row_scalar(0, &empty_out[0].buffers),
+            empty_out[0].columns[0].slice_row_scalar(0),
             ScalarValue::Int64(0)
         );
         assert_eq!(
-            empty_out[0].columns[2].slice_row_scalar(0, &empty_out[0].buffers),
+            empty_out[0].columns[2].slice_row_scalar(0),
             ScalarValue::Null
         );
 
@@ -1292,23 +1100,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            out[0].columns[0].slice_row_scalar(0, &out[0].buffers),
+            out[0].columns[0].slice_row_scalar(0),
             ScalarValue::Int64(100)
         );
         assert_eq!(
-            out[0].columns[2].slice_row_scalar(0, &out[0].buffers),
+            out[0].columns[2].slice_row_scalar(0),
             ScalarValue::Int128(5050)
         );
         assert_eq!(
-            out[0].columns[3].slice_row_scalar(0, &out[0].buffers),
+            out[0].columns[3].slice_row_scalar(0),
             ScalarValue::Float64(25.25)
         );
+        assert_eq!(out[0].columns[4].slice_row_scalar(0), ScalarValue::Int64(1));
         assert_eq!(
-            out[0].columns[4].slice_row_scalar(0, &out[0].buffers),
-            ScalarValue::Int64(1)
-        );
-        assert_eq!(
-            out[0].columns[5].slice_row_scalar(0, &out[0].buffers),
+            out[0].columns[5].slice_row_scalar(0),
             ScalarValue::Float64(50.0)
         );
     }
@@ -1449,22 +1254,19 @@ mod tests {
             let mut rows = Vec::new();
             for b in bs {
                 for r in 0..b.len() {
-                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r, &b.buffers) else {
+                    let ScalarValue::Int64(k) = b.columns[0].slice_row_scalar(r) else {
                         panic!("bad key");
                     };
-                    let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r, &b.buffers) else {
+                    let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
                         panic!("bad count");
                     };
-                    let ScalarValue::Float64(s) = b.columns[2].slice_row_scalar(r, &b.buffers)
-                    else {
+                    let ScalarValue::Float64(s) = b.columns[2].slice_row_scalar(r) else {
                         panic!("bad sum");
                     };
-                    let ScalarValue::Float64(mn) = b.columns[3].slice_row_scalar(r, &b.buffers)
-                    else {
+                    let ScalarValue::Float64(mn) = b.columns[3].slice_row_scalar(r) else {
                         panic!("bad min");
                     };
-                    let ScalarValue::Float64(mx) = b.columns[4].slice_row_scalar(r, &b.buffers)
-                    else {
+                    let ScalarValue::Float64(mx) = b.columns[4].slice_row_scalar(r) else {
                         panic!("bad max");
                     };
                     rows.push((k, c, s, mn, mx));
@@ -1482,6 +1284,7 @@ mod tests {
 
     #[test]
     fn grouped_string_view_multi_key_and_dictionary_fast_path() {
+        use crate::model::columnar::{BufferBacking, BufferBackingList, DictKeys};
         use alloc::boxed::Box;
         use alloc::string::String;
 
@@ -1501,17 +1304,20 @@ mod tests {
 
         let dict_vals = ColumnVector::new(
             LogicalType::Utf8,
-            ColumnData::StringView(vec![
-                StringView::new_inline(b"short"),
-                StringView::new_outline(long_a, 0, off_a),
-                StringView::new_outline(long_b, 0, off_b),
-            ]),
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"short"),
+                    StringView::new_outline(long_a, 0, off_a),
+                    StringView::new_outline(long_b, 0, off_b),
+                ],
+                buffers: BufferBackingList::One(BufferBacking::from_vec(arena)),
+            },
         );
         let dict_col = ColumnVector::new(
             dict_ty,
             ColumnData::Dictionary {
-                keys: vec![0, 1, 2, 0, 1, 2, 1],
-                values: Box::new(dict_vals),
+                keys: DictKeys::U32(vec![0, 1, 2, 0, 1, 2, 1]),
+                values: Arc::new(dict_vals),
             },
         );
         let val_col = ColumnVector::new(
@@ -1520,11 +1326,12 @@ mod tests {
         );
         let batch = VectorBatch {
             columns: vec![dict_col, val_col],
-            buffers: vec![BufferBacking::from_vec(arena)],
             sel: None,
             raw_len: 7,
             batch_seq: 0,
+            batch_sub_seq: 0,
             outlier_mask: None,
+            outlier_rows: None,
         };
 
         let spec = AggregateSpec {
@@ -1546,13 +1353,13 @@ mod tests {
         let mut rows = Vec::new();
         for b in &out {
             for r in 0..b.len() {
-                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r) else {
                     panic!("expected utf8 key");
                 };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
                     panic!("expected count");
                 };
-                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
                     panic!("expected sum");
                 };
                 rows.push((k, c, s));
@@ -1571,6 +1378,7 @@ mod tests {
 
     #[test]
     fn dictionary_fast_path_skips_unreferenced_entries_no_phantom_groups() {
+        use crate::model::columnar::{BufferBackingList, DictKeys};
         use alloc::boxed::Box;
         use alloc::string::String;
 
@@ -1584,29 +1392,33 @@ mod tests {
         // Codes 0 and 2 have zero rows and must NOT produce phantom `COUNT(*) = 0` groups.
         let dict_vals = ColumnVector::new(
             LogicalType::Utf8,
-            ColumnData::StringView(vec![
-                StringView::new_inline(b"unused_0"),
-                StringView::new_inline(b"used_1"),
-                StringView::new_inline(b"unused_2"),
-                StringView::new_inline(b"used_3"),
-            ]),
+            ColumnData::StringView {
+                views: vec![
+                    StringView::new_inline(b"unused_0"),
+                    StringView::new_inline(b"used_1"),
+                    StringView::new_inline(b"unused_2"),
+                    StringView::new_inline(b"used_3"),
+                ],
+                buffers: BufferBackingList::Empty,
+            },
         );
         let batch = VectorBatch {
             columns: vec![
                 ColumnVector::new(
                     dict_ty,
                     ColumnData::Dictionary {
-                        keys: vec![1, 3, 1],
-                        values: Box::new(dict_vals),
+                        keys: DictKeys::U32(vec![1, 3, 1]),
+                        values: Arc::new(dict_vals),
                     },
                 ),
                 ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![10, 20, 30])),
             ],
-            buffers: Vec::new(),
             sel: None,
             raw_len: 3,
             batch_seq: 0,
+            batch_sub_seq: 0,
             outlier_mask: None,
+            outlier_rows: None,
         };
 
         let spec = AggregateSpec {
@@ -1628,13 +1440,13 @@ mod tests {
         let mut rows = Vec::new();
         for b in &out {
             for r in 0..b.len() {
-                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Utf8(k) = b.columns[0].slice_row_scalar(r) else {
                     panic!("expected utf8 key");
                 };
-                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int64(c) = b.columns[1].slice_row_scalar(r) else {
                     panic!("expected count");
                 };
-                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r, &b.buffers) else {
+                let ScalarValue::Int128(s) = b.columns[2].slice_row_scalar(r) else {
                     panic!("expected sum");
                 };
                 rows.push((k, c, s));
@@ -1661,5 +1473,667 @@ mod tests {
             aggregate_output_schema(&schema, &spec),
             Err(EngineError::TypeMismatch(_))
         ));
+    }
+
+    #[test]
+    fn grouped_variant_keys_and_variant_aggregates_with_spill_parity() {
+        use crate::model::columnar::{
+            BufferBacking, BufferBackingList, VariantColumn, VariantMetadataBuilder, VariantRef,
+            decode_variant_framed, variant_enc,
+        };
+        use alloc::boxed::Box;
+
+        // Batch 1 has metadata dictionary {"k": 0}; Batch 2 has {"a": 0, "k": 1} (different ID for "k"!).
+        // Also tests cross-type numeric unification (`Int64(1)` == `Float64(1.0)`), distinct strings,
+        // distinct objects, and `PRIM_NULL` inside a Variant column.
+        let mut mb1 = VariantMetadataBuilder::with_seed(1);
+        let k1 = mb1.intern(b"k");
+        let (meta1, rm1) = mb1.finish();
+
+        let mut mb2 = VariantMetadataBuilder::with_seed(2);
+        let _a2 = mb2.intern(b"a");
+        let k2 = mb2.intern(b"k");
+        let (meta2, rm2) = mb2.finish();
+
+        let make_batch = |meta: Vec<u8>, k_id: u32, use_float_one: bool| -> OwnedBatch {
+            let mut arena = Vec::new();
+            let mut push_v = |raw: &[u8]| -> StringView {
+                if let Some(inl) = StringView::try_new_inline(raw) {
+                    inl
+                } else {
+                    let off = arena.len() as u32;
+                    arena.extend_from_slice(raw);
+                    StringView::new_outline(raw, 0, off)
+                }
+            };
+
+            let mut v_one = Vec::new();
+            if use_float_one {
+                variant_enc::encode_f64(&mut v_one, 1.0);
+            } else {
+                variant_enc::encode_i64(&mut v_one, 1);
+            }
+            let mut v_two = Vec::new();
+            variant_enc::encode_i64(&mut v_two, 2);
+            let mut v_str = Vec::new();
+            variant_enc::encode_str(&mut v_str, b"long_variant_string_group_key_value");
+            let mut v_obj = Vec::new();
+            variant_enc::encode_object(&mut v_obj, &[(k_id, &v_two)]);
+            let mut v_ten = Vec::new();
+            variant_enc::encode_i64(&mut v_ten, 10);
+            let mut v_twenty = Vec::new();
+            variant_enc::encode_f64(&mut v_twenty, 20.5);
+
+            let key_views = vec![
+                push_v(&v_one),
+                push_v(&v_str),
+                push_v(&v_obj),
+                VariantColumn::null_view(),
+            ];
+            let val_views = vec![
+                push_v(&v_ten),
+                push_v(&v_twenty),
+                push_v(&v_one),
+                VariantColumn::null_view(),
+            ];
+            let bufs = if arena.is_empty() {
+                BufferBackingList::Empty
+            } else {
+                BufferBackingList::One(BufferBacking::from_vec(arena))
+            };
+            VectorBatch {
+                columns: vec![
+                    ColumnVector::new(
+                        LogicalType::Variant,
+                        ColumnData::Variant(Box::new(VariantColumn::from_parts(
+                            meta.clone(),
+                            key_views,
+                            bufs.clone(),
+                        ))),
+                    ),
+                    ColumnVector::new(
+                        LogicalType::Variant,
+                        ColumnData::Variant(Box::new(VariantColumn::from_parts(
+                            meta, val_views, bufs,
+                        ))),
+                    ),
+                ],
+                sel: None,
+                raw_len: 4,
+                batch_seq: 0,
+                batch_sub_seq: 0,
+                outlier_mask: None,
+                outlier_rows: None,
+            }
+        };
+
+        let b1 = make_batch(meta1, rm1[k1 as usize], false);
+        let b2 = make_batch(meta2, rm2[k2 as usize], true);
+        let batches = [b1, b2];
+        let schema = [LogicalType::Variant, LogicalType::Variant];
+        let spec = AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![
+                AggOp::CountStar,
+                AggOp::Count(1),
+                AggOp::Sum(1),
+                AggOp::Avg(1),
+                AggOp::Min(1),
+                AggOp::Max(1),
+            ],
+        };
+
+        let big_budget = BudgetPool::new(16 << 20, None);
+        let (ref_out, _) = aggregate_batches(
+            &batches,
+            &schema,
+            &spec,
+            &big_budget,
+            77,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+
+        let spill = Arc::new(MemSpillIo::new(16 << 20));
+        let tight_budget = BudgetPool::new(512, Some(Arc::clone(&spill) as _));
+        let (spill_out, spilled) = aggregate_batches(
+            &batches,
+            &schema,
+            &spec,
+            &tight_budget,
+            77,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert!(spilled > 0);
+        assert_eq!(spill.spill_bytes(), 0);
+        assert_eq!(tight_budget.used(), 0);
+
+        let extract_groups = |bs: &[OwnedBatch]| -> Vec<(i64, i64, Option<f64>, Option<f64>)> {
+            let mut rows = Vec::new();
+            for b in bs {
+                for r in 0..b.len() {
+                    let ScalarValue::Int64(cs) = b.columns[1].slice_row_scalar(r) else {
+                        panic!("expected count*");
+                    };
+                    let ScalarValue::Int64(cn) = b.columns[2].slice_row_scalar(r) else {
+                        panic!("expected count(col)");
+                    };
+                    let sum = match b.columns[3].slice_row_scalar(r) {
+                        ScalarValue::Float64(v) => Some(v),
+                        ScalarValue::Null => None,
+                        other => panic!("unexpected sum {other:?}"),
+                    };
+                    let avg = match b.columns[4].slice_row_scalar(r) {
+                        ScalarValue::Float64(v) => Some(v),
+                        ScalarValue::Null => None,
+                        other => panic!("unexpected avg {other:?}"),
+                    };
+                    // Validate Variant key and Min/Max decode cleanly without corruption.
+                    if let ScalarValue::Variant(ref f) = b.columns[0].slice_row_typed_scalar(r) {
+                        let (m, v) = decode_variant_framed(f).expect("valid framed variant");
+                        assert!(VariantRef::decode(m, v).is_some());
+                    }
+                    rows.push((cs, cn, sum, avg));
+                }
+            }
+            rows.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then(a.1.cmp(&b.1))
+                    .then_with(|| match (a.2, b.2) {
+                        (None, None) => Ordering::Equal,
+                        (None, Some(_)) => Ordering::Less,
+                        (Some(_), None) => Ordering::Greater,
+                        (Some(x), Some(y)) => x.total_cmp(&y),
+                    })
+            });
+            rows
+        };
+
+        let ref_rows = extract_groups(&ref_out);
+        let spill_rows = extract_groups(&spill_out);
+        // Must have exactly 4 distinct groups: {1/1.0, string, {"k":2}, null} — never collapsed!
+        assert_eq!(ref_rows.len(), 4);
+        assert_eq!(
+            ref_rows,
+            vec![
+                (2, 0, None, None),             // NULL group: 2 rows, 0 non-null vals
+                (2, 2, Some(2.0), Some(1.0)),   // {"k": 2} group: vals 1 + 1.0 = 2.0
+                (2, 2, Some(20.0), Some(10.0)), // 1 / 1.0 unified group: vals 10 + 10 = 20.0
+                (2, 2, Some(41.0), Some(20.5)), // string group: vals 20.5 + 20.5 = 41.0
+            ]
+        );
+        assert_eq!(ref_rows, spill_rows);
+    }
+
+    #[test]
+    fn variant_sum_avg_preserves_i64_precision_minmax_nan_aligns_and_spill_uses_1fd_per_flush() {
+        use crate::host::{InlineExecutor, IoError, MemSpillIo, NeverCancel, SpillFile, SpillIo};
+        use crate::model::columnar::{
+            BufferBacking, BufferBackingList, ColumnVector, ScalarValue, StringView,
+            VARIANT_EMPTY_METADATA, VariantColumn, VariantRef, variant_enc,
+        };
+        use alloc::boxed::Box;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        // 1. Exact i64 accumulation past 2^53: (1<<55)+1 + -(1<<55) == 1.0 (not 0.0!).
+        let big = 1i64 << 55;
+        let mut arena = Vec::new();
+        let mut views = Vec::new();
+        let mut keys = Vec::new();
+        for &(k, v) in &[(1i64, big + 1), (1, -big), (2, 10)] {
+            keys.push(k);
+            let mut raw = Vec::new();
+            variant_enc::encode_i64(&mut raw, v);
+            if let Some(inl) = StringView::try_new_inline(&raw) {
+                views.push(inl);
+            } else {
+                let off = arena.len() as u32;
+                arena.extend_from_slice(&raw);
+                views.push(StringView::new_outline(&raw, 0, off));
+            }
+        }
+        // Add NaN to group 2 to verify SQL MIN=10, MAX=NaN alignment with Float64.
+        keys.push(2);
+        let mut nan_raw = Vec::new();
+        variant_enc::encode_f64(&mut nan_raw, f64::NAN);
+        views.push(StringView::try_new_inline(&nan_raw).unwrap());
+
+        let var_bufs = if arena.is_empty() {
+            BufferBackingList::Empty
+        } else {
+            BufferBackingList::One(BufferBacking::from_vec(arena))
+        };
+        let batch = VectorBatch {
+            columns: vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(keys)),
+                ColumnVector::new(
+                    LogicalType::Variant,
+                    ColumnData::Variant(Box::new(VariantColumn::from_parts(
+                        VARIANT_EMPTY_METADATA.to_vec(),
+                        views,
+                        var_bufs,
+                    ))),
+                ),
+            ],
+            sel: None,
+            raw_len: 4,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let schema = [LogicalType::Int64, LogicalType::Variant];
+        let spec = AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![AggOp::Sum(1), AggOp::Avg(1), AggOp::Min(1), AggOp::Max(1)],
+        };
+        let budget = BudgetPool::new(usize::MAX, None);
+        let (out, _) = aggregate_batches(
+            &[batch],
+            &schema,
+            &spec,
+            &budget,
+            19,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let ob = &out[0];
+        for r in 0..ob.len() {
+            let ScalarValue::Int64(k) = ob.columns[0].slice_row_scalar(r) else {
+                panic!("expected i64 key");
+            };
+            if k == 1 {
+                assert_eq!(ob.columns[1].slice_row_scalar(r), ScalarValue::Float64(1.0));
+                assert_eq!(ob.columns[2].slice_row_scalar(r), ScalarValue::Float64(0.5));
+            } else if k == 2 {
+                let ColumnData::Variant(min_vc) = &ob.columns[3].data else {
+                    panic!("expected variant min column");
+                };
+                assert!(matches!(min_vc.value_ref(r), Some(VariantRef::Int64(10))));
+                let ColumnData::Variant(max_vc) = &ob.columns[4].data else {
+                    panic!("expected variant max column");
+                };
+                assert!(matches!(
+                    max_vc.value_ref(r),
+                    Some(VariantRef::Float64(v)) if v.is_nan()
+                ));
+            }
+        }
+
+        // 2. decimal_to_f64_wide handles |scale| > 308 safely without NaN or premature underflow.
+        assert_eq!(state::decimal_to_f64_wide(0, 400), 0.0);
+        assert_eq!(state::decimal_to_f64_wide(0, -400), 0.0);
+        let tiny = state::decimal_to_f64_wide(1_000_000_000_000_000_000_000_000_000_000i128, 320);
+        assert!(tiny > 0.0 && tiny.is_finite());
+
+        // 3. Multiplexed 1-FD-per-flush spill across all 64 HashAgg partitions.
+        struct CountingSpillIo {
+            inner: MemSpillIo,
+            created: AtomicUsize,
+        }
+        impl SpillIo for CountingSpillIo {
+            fn create_file(&self) -> Result<Box<dyn SpillFile>, IoError> {
+                self.created.fetch_add(1, AtomicOrdering::Relaxed);
+                self.inner.create_file()
+            }
+            fn spill_bytes(&self) -> u64 {
+                self.inner.spill_bytes()
+            }
+        }
+        let c_spill = Arc::new(CountingSpillIo {
+            inner: MemSpillIo::new(32 << 20),
+            created: AtomicUsize::new(0),
+        });
+        let tight = BudgetPool::new(8 * 1024, Some(Arc::clone(&c_spill) as _));
+        let p_schema = [LogicalType::Int64, LogicalType::Int64];
+        let p_spec = AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![AggOp::Sum(1)],
+        };
+        let n_rows = if cfg!(miri) { 128i64 } else { 512i64 };
+        let big_batch = VectorBatch {
+            columns: vec![
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64((0..n_rows).collect()),
+                ),
+                ColumnVector::new(
+                    LogicalType::Int64,
+                    ColumnData::FlatI64(vec![1; n_rows as usize]),
+                ),
+            ],
+            sel: None,
+            raw_len: n_rows as usize,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let mut w = WorkerGroupedState::new(
+            &p_spec,
+            &p_schema,
+            55,
+            16,
+            tight.register_default_reservation(),
+        )
+        .unwrap();
+        let spilled_bytes = AtomicU64::new(0);
+        w.consume_batch(&big_batch, &p_spec, 55, &spilled_bytes)
+            .unwrap();
+        // Single flush across all 64 partitions must create 1 SpillFile, NOT 64!
+        assert_eq!(
+            c_spill.created.load(AtomicOrdering::Relaxed),
+            1,
+            "worker partition flush must multiplex all 64 partitions into 1 SpillFile"
+        );
+        let out_schema = aggregate_output_schema(&p_schema, &p_spec).unwrap();
+        let mut sink = CollectBatchSink::new();
+        merge_grouped_workers_into_sink(
+            vec![w],
+            &p_spec,
+            &p_schema,
+            &out_schema,
+            55,
+            &tight,
+            &spilled_bytes,
+            &InlineExecutor,
+            &NeverCancel,
+            &mut sink,
+        )
+        .unwrap();
+        assert_eq!(sink.rows() as i64, n_rows);
+        assert_eq!(c_spill.spill_bytes(), 0);
+        assert_eq!(tight.used(), 0);
+    }
+
+    #[test]
+    fn hash_agg_multipass_bounded_merge_fanin_parity() {
+        use crate::host::MemSpillIo;
+        use crate::model::columnar::hash::hash_i64;
+
+        // Create 40 spilled runs (> MAX_AGG_MERGE_FANIN = 32) sharing overlapping keys to verify
+        // multi-pass bounded fan-in merge produces exact merged totals with zero leaked RAM/spill.
+        let spill = Arc::new(MemSpillIo::new(32 << 20));
+        let budget = BudgetPool::new(4 * 1024 * 1024, Some(Arc::clone(&spill) as _));
+        let spilled = AtomicU64::new(0);
+        let n_runs = if cfg!(miri) { 34usize } else { 40usize };
+        let mut runs = Vec::with_capacity(n_runs);
+        let spill_io: Arc<dyn SpillIo> = Arc::clone(&spill) as _;
+        let mut appender = MultiplexedSpillAppender::new();
+        let dec38 = LogicalType::Decimal {
+            precision: 38,
+            scale: 0,
+        };
+        for r in 0..n_runs {
+            let pb = VectorBatch {
+                columns: vec![
+                    ColumnVector::new(
+                        LogicalType::UInt64,
+                        ColumnData::FlatU64(vec![hash_i64(1, 7), hash_i64(2, 7)]),
+                    ),
+                    ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 2])),
+                    ColumnVector::new(
+                        dec38.clone(),
+                        ColumnData::FlatI128(vec![(r as i128) + 1, 10]),
+                    ),
+                    ColumnVector::new(LogicalType::UInt64, ColumnData::FlatU64(vec![1, 1])),
+                ],
+                sel: None,
+                raw_len: 2,
+                batch_seq: 0,
+                batch_sub_seq: 0,
+                outlier_mask: None,
+                outlier_rows: None,
+            };
+            if let Some(seg) =
+                write_sorted_partial_run(pb, 1, BATCH_SIZE, &mut appender, &spill_io, &spilled)
+                    .unwrap()
+            {
+                runs.push(seg);
+            }
+        }
+        drop(appender);
+        let out_schema = [LogicalType::Int64, dec38];
+        let mut sink = CollectBatchSink::new();
+        let mut seq = 0u64;
+        external_sort_merge_runs_into_sink(
+            runs,
+            &[LogicalType::Int64],
+            &[AggOp::Sum(1)],
+            &[AggStateKind::SumAvgI128(false, 0)],
+            &out_schema,
+            &budget,
+            &spilled,
+            &NeverCancel,
+            &mut seq,
+            &mut sink,
+        )
+        .unwrap();
+        let mut got = Vec::new();
+        for b in sink.batches() {
+            for i in 0..b.len() {
+                got.push((
+                    b.columns[0].slice_row_scalar(i),
+                    b.columns[1].slice_row_scalar(i),
+                ));
+            }
+        }
+        got.sort_by_key(|(k, _)| match k {
+            ScalarValue::Int64(x) => *x,
+            _ => 0,
+        });
+        let want_sum1 = ((n_runs * (n_runs + 1)) / 2) as i128;
+        assert_eq!(
+            got,
+            vec![
+                (ScalarValue::Int64(1), ScalarValue::Int128(want_sum1)),
+                (
+                    ScalarValue::Int64(2),
+                    ScalarValue::Int128(10 * n_runs as i128)
+                ),
+            ]
+        );
+        assert_eq!(budget.used(), 0);
+        assert_eq!(spill.spill_bytes(), 0);
+    }
+
+    #[test]
+    fn scaled_decimal_avg_timestamp64_parallel_hash_and_nested_group_keys() {
+        use crate::model::columnar::{ColumnVector, ScalarValue, TimeUnit};
+
+        // 1. Ungrouped & grouped AVG on scaled Decimal (both FlatI64 and FlatI128) + FlatI128 MIN/MAX.
+        let d18 = LogicalType::Decimal {
+            precision: 18,
+            scale: 2,
+        };
+        let d38 = LogicalType::Decimal {
+            precision: 38,
+            scale: 2,
+        };
+        let b_dec = VectorBatch {
+            columns: vec![
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1, 2, 2])),
+                ColumnVector::new(d18.clone(), ColumnData::FlatI128(vec![150, 250, 300, 500])),
+                ColumnVector::new(d38.clone(), ColumnData::FlatI128(vec![150, 250, 300, 500])),
+            ],
+            sel: None,
+            raw_len: 4,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let dec_schema = [LogicalType::Int64, d18.clone(), d38.clone()];
+        let mut ug = UngroupedState::new(&[AggOp::Avg(1), AggOp::Avg(2)], &dec_schema).unwrap();
+        ug.consume_batch(&b_dec);
+        let ug_out = ug.finish(&[LogicalType::Float64, LogicalType::Float64]);
+        assert_eq!(
+            ug_out.columns[0].slice_row_scalar(0),
+            ScalarValue::Float64(3.0)
+        );
+        assert_eq!(
+            ug_out.columns[1].slice_row_scalar(0),
+            ScalarValue::Float64(3.0)
+        );
+
+        let g_spec = AggregateSpec {
+            group_by: vec![0],
+            aggs: vec![AggOp::Avg(1), AggOp::Avg(2), AggOp::Min(1), AggOp::Max(1)],
+        };
+        let pool = BudgetPool::new(1 << 20, None);
+        let (g_out, _) = aggregate_batches(
+            &[b_dec],
+            &dec_schema,
+            &g_spec,
+            &pool,
+            0,
+            &crate::host::InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        let mut rows: Vec<_> = g_out
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| {
+                    (
+                        b.columns[0].slice_row_scalar(r),
+                        b.columns[1].slice_row_scalar(r),
+                        b.columns[2].slice_row_scalar(r),
+                        b.columns[3].slice_row_scalar(r),
+                        b.columns[4].slice_row_scalar(r),
+                    )
+                })
+            })
+            .collect();
+        rows.sort_by_key(|(k, ..)| match *k {
+            ScalarValue::Int64(x) => x,
+            _ => 0,
+        });
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    ScalarValue::Int64(1),
+                    ScalarValue::Float64(2.0),
+                    ScalarValue::Float64(2.0),
+                    ScalarValue::Int64(150),
+                    ScalarValue::Int64(250),
+                ),
+                (
+                    ScalarValue::Int64(2),
+                    ScalarValue::Float64(4.0),
+                    ScalarValue::Float64(4.0),
+                    ScalarValue::Int64(300),
+                    ScalarValue::Int64(500),
+                ),
+            ]
+        );
+
+        // 2. Parallel Timestamp64 group-by across partial-batch radix merge has no split groups.
+        #[cfg(feature = "std")]
+        {
+            let ts_ty = LogicalType::Timestamp64 {
+                unit: TimeUnit::Millisecond,
+                tz_id: 0,
+            };
+            let ts_batches: Vec<_> = (0..4)
+                .map(|_| VectorBatch {
+                    columns: vec![
+                        ColumnVector::new(
+                            ts_ty.clone(),
+                            ColumnData::FlatI64(vec![1000, 2000, 1000]),
+                        ),
+                        ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![1, 1, 1])),
+                    ],
+                    sel: None,
+                    raw_len: 3,
+                    batch_seq: 0,
+                    batch_sub_seq: 0,
+                    outlier_mask: None,
+                    outlier_rows: None,
+                })
+                .collect();
+            let exec = crate::host::ThreadPoolExecutor::new(4);
+            let ts_src = crate::engine::BatchSliceSource::from_batches(&ts_batches);
+            let (ts_out, _) = crate::engine::PipelineGraph::new()
+                .with_sink(crate::engine::Sink::HashAggregate(AggregateSpec {
+                    group_by: vec![0],
+                    aggs: vec![AggOp::Sum(1)],
+                }))
+                .execute(&ts_src, &exec, &NeverCancel, &crate::host::NoopClock)
+                .unwrap();
+            let total_groups: usize = ts_out.iter().map(VectorBatch::len).sum();
+            assert_eq!(total_groups, 2);
+        }
+
+        // 3. GROUP BY on Struct and List columns preserves distinct groups.
+        let st_ty = LogicalType::Struct(Arc::from(
+            vec![(alloc::boxed::Box::from("k"), LogicalType::Int64)].into_boxed_slice(),
+        ));
+        let ls_ty = LogicalType::List(alloc::boxed::Box::new(LogicalType::Int64));
+        let nested_schema = [st_ty.clone(), ls_ty.clone(), LogicalType::Int64];
+        let b_nested = VectorBatch {
+            columns: vec![
+                ColumnVector::new(
+                    st_ty,
+                    ColumnData::Struct {
+                        fields: vec![(
+                            alloc::boxed::Box::from("k"),
+                            ColumnVector::new(
+                                LogicalType::Int64,
+                                ColumnData::FlatI64(vec![1, 2, 1]),
+                            ),
+                        )],
+                        len: 3,
+                    },
+                ),
+                ColumnVector::new(
+                    ls_ty,
+                    ColumnData::List {
+                        offsets: vec![0, 1, 2, 3],
+                        values: alloc::boxed::Box::new(ColumnVector::new(
+                            LogicalType::Int64,
+                            ColumnData::FlatI64(vec![10, 20, 10]),
+                        )),
+                    },
+                ),
+                ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![5, 7, 3])),
+            ],
+            sel: None,
+            raw_len: 3,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        let (n_out, _) = aggregate_batches(
+            &[b_nested],
+            &nested_schema,
+            &AggregateSpec {
+                group_by: vec![0, 1],
+                aggs: vec![AggOp::Sum(2)],
+            },
+            &pool,
+            0,
+            &crate::host::InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap();
+        assert_eq!(n_out.iter().map(VectorBatch::len).sum::<usize>(), 2);
+        let sums: Vec<i128> = n_out
+            .iter()
+            .flat_map(|b| {
+                (0..b.len()).map(|r| match b.columns[2].slice_row_scalar(r) {
+                    ScalarValue::Int128(v) => v,
+                    _ => panic!("expected i128"),
+                })
+            })
+            .collect();
+        assert!(sums.contains(&8) && sums.contains(&7));
     }
 }

@@ -1,40 +1,198 @@
-//! Vectorized morsel batch ([`VectorBatch`]) with zero-copy buffer ownership, selection vectors,
-//! adaptive row compaction, and dead-buffer compaction.
+//! Vectorized morsel batch ([`VectorBatch`]) with per-column buffer ownership, selection vectors,
+//! adaptive row compaction, dead-buffer compaction, and self-contained [`OutlierRows`].
 
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::variant::DenseUnionData;
+use super::vector::compact_views_and_buffers;
 use super::{
-    BudgetAccount, BufferBacking, ColumnData, ColumnVector, LogicalType, StringView, TrackedBuf,
+    BudgetAccount, BufferBacking, BufferBackingList, ColumnVector, LogicalType, StringView,
     ValidityBitmap,
 };
-
-/// Maximum byte length of a single packed buffer created by [`VectorBatch::compact_dead_buffers`],
-/// guaranteeing every Arrow `StringView` offset stays strictly below `i32::MAX`.
-const MAX_PACK_BUF_BYTES: usize = 1 << 30;
 
 /// Owned `'static` [`VectorBatch`] suitable for cross-thread pipelines and streaming sources.
 pub type OwnedBatch = VectorBatch<'static>;
 
-/// A 2,048-row-scale columnar batch carrying typed columns, shared backing buffers, an optional
-/// selection vector, and an elidable per-row `outlier_mask`.
+/// Composite monotonic batch sequence `(source_seq, sub_seq)` preserving deterministic global
+/// order across parallel 1:N expansions (e.g., VM yield splitting and batch coalescing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BatchSeq(pub u64, pub u32);
+
+impl BatchSeq {
+    /// Creates a composite [`BatchSeq`] from a primary `source_seq` and secondary `sub_seq`.
+    #[inline]
+    #[must_use]
+    pub const fn new(source_seq: u64, sub_seq: u32) -> Self {
+        Self(source_seq, sub_seq)
+    }
+
+    /// Creates a [`BatchSeq`] with `sub_seq == 0`.
+    #[inline]
+    #[must_use]
+    pub const fn from_seq(source_seq: u64) -> Self {
+        Self(source_seq, 0)
+    }
+}
+
+/// Sparse captured raw outlier rows paired with their own backing buffers.
+#[derive(Debug, Clone, Default)]
+pub struct OutlierRows<'src> {
+    /// Sorted `(physical_row_idx, raw_record_view)` entries pointing into [`Self::buffers`].
+    pub entries: Vec<(u32, StringView)>,
+    /// Backing buffers referenced by out-of-line [`StringView`] entries in [`Self::entries`].
+    pub buffers: BufferBackingList<'src>,
+}
+
+impl<'src> OutlierRows<'src> {
+    /// Returns the number of outlier row entries.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` if no outlier rows are stored.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Records a raw outlier [`StringView`] for physical `row` (keeping `entries` sorted).
+    #[inline]
+    pub fn push_row(&mut self, row: u32, raw_view: StringView) {
+        if self.entries.last().is_none_or(|&(r, _)| r < row) {
+            self.entries.push((row, raw_view));
+        } else {
+            match self.entries.binary_search_by_key(&row, |&(r, _)| r) {
+                Ok(pos) => self.entries[pos].1 = raw_view,
+                Err(pos) => self.entries.insert(pos, (row, raw_view)),
+            }
+        }
+    }
+
+    /// Looks up the captured raw record bytes for physical `row`, if present.
+    #[inline]
+    #[must_use]
+    pub fn raw_bytes(&self, row: u32) -> Option<&[u8]> {
+        let pos = self.entries.binary_search_by_key(&row, |&(r, _)| r).ok()?;
+        Some(self.entries[pos].1.as_bytes(self.buffers.as_slice()))
+    }
+
+    /// Appends another [`OutlierRows`] shifted by `row_offset`.
+    pub fn append_shifted(&mut self, other: Self, row_offset: u32) {
+        let base = self.buffers.len() as u32;
+        for buf in other.buffers.as_slice() {
+            let _ = self.buffers.push(buf.clone());
+        }
+        for (r, sv) in other.entries {
+            let mapped = if base == 0 || sv.is_inline() {
+                sv
+            } else {
+                sv.with_loc(sv.buf_idx().unwrap_or(0) + base, sv.offset().unwrap_or(0))
+            };
+            self.push_row(row_offset + r, mapped);
+        }
+    }
+
+    /// Compacts `entries` against selection vector `sel`, returning `None` if empty.
+    #[must_use]
+    pub fn compact_by_sel(&self, sel: &[u32]) -> Option<Self> {
+        let entries: Vec<_> = sel
+            .iter()
+            .enumerate()
+            .filter_map(|(dst, &src)| {
+                self.entries
+                    .binary_search_by_key(&src, |&(r, _)| r)
+                    .ok()
+                    .map(|pos| (dst as u32, self.entries[pos].1))
+            })
+            .collect();
+        (!entries.is_empty()).then_some(Self {
+            entries,
+            buffers: self.buffers.clone(),
+        })
+    }
+
+    /// Rewrites live outlier buffers when `< 25%` of backing bytes are referenced.
+    pub fn compact_dead_buffers_with_budget(
+        &mut self,
+        sel: Option<&[u32]>,
+        raw_len: usize,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> bool {
+        if self.buffers.is_empty() {
+            return false;
+        }
+        let active_rows = sel.map(|indices| {
+            let mut m = vec![false; raw_len];
+            for &r in indices {
+                if let Some(s) = m.get_mut(r as usize) {
+                    *s = true;
+                }
+            }
+            m
+        });
+        let mut views: Vec<StringView> = self.entries.iter().map(|&(_, sv)| sv).collect();
+        let mut val = ValidityBitmap::all_valid(views.len());
+        for (i, &(row, _)) in self.entries.iter().enumerate() {
+            let keep = active_rows.as_ref().map_or((row as usize) < raw_len, |m| {
+                m.get(row as usize).copied().unwrap_or(false)
+            });
+            if !keep {
+                val.set_null(i);
+            }
+        }
+        let n_views = views.len();
+        let changed = compact_views_and_buffers(
+            &mut views,
+            &mut self.buffers,
+            (!val.all_are_valid()).then_some(&val),
+            None,
+            n_views,
+            StringView::EMPTY,
+            budget,
+        );
+        if changed {
+            for ((_, dst), src) in self.entries.iter_mut().zip(views) {
+                *dst = src;
+            }
+        }
+        changed
+    }
+
+    /// Converts all borrowed outlier buffers into owned `'static` buffers.
+    #[must_use]
+    pub fn into_owned_with_budget(
+        self,
+        budget: Option<&Arc<dyn BudgetAccount>>,
+    ) -> Option<OutlierRows<'static>> {
+        Some(OutlierRows {
+            entries: self.entries,
+            buffers: self.buffers.into_owned_with_budget(budget)?,
+        })
+    }
+}
+
+/// A 2,048-row-scale columnar batch carrying self-contained typed columns, an optional selection
+/// vector, an elidable per-row `outlier_mask`, and optional sparse raw [`OutlierRows`].
 #[derive(Debug, Clone)]
 pub struct VectorBatch<'src> {
-    /// Typed column vectors in schema order.
-    pub columns: Vec<ColumnVector>,
-    /// Shared backing buffers referenced by out-of-line [`StringView`] entries.
-    pub buffers: Vec<BufferBacking<'src>>,
+    /// Typed column vectors in schema order (each owning its own backing buffers).
+    pub columns: Vec<ColumnVector<'src>>,
     /// Optional row selection vector (`None` = contiguous `0..raw_len`).
     pub sel: Option<Vec<u32>>,
     /// Unfiltered physical row count across all columns.
     pub raw_len: usize,
-    /// Monotonic batch sequence number for deterministic order preservation.
+    /// Monotonic primary batch sequence number for deterministic order preservation.
     pub batch_seq: u64,
-    /// Elidable per-row outlier bitset (`1` = outlier row requiring VM fallback, `None` = 0 B
-    /// overhead when all rows conform to the columnar fast path).
+    /// Secondary sub-batch sequence number ordering 1:N expansions within the same `batch_seq`.
+    pub batch_sub_seq: u32,
+    /// Elidable per-row outlier bitset (`1` = outlier row requiring VM fallback).
     pub outlier_mask: Option<ValidityBitmap>,
+    /// Sparse `(row_idx, raw_record_view)` entries owning their own backing buffers.
+    pub outlier_rows: Option<OutlierRows<'src>>,
 }
 
 const _: () = {
@@ -42,182 +200,52 @@ const _: () = {
     assert_send_sync::<VectorBatch<'static>>();
 };
 
-fn count_live_view_bytes(col: &ColumnVector, sel: Option<&[u32]>, raw_len: usize) -> usize {
-    match &col.data {
-        ColumnData::StringView(views) => {
-            let mut live = 0usize;
-            match sel {
-                Some(indices) => {
-                    for &r in indices {
-                        let idx = r as usize;
-                        if let Some(sv) = views.get(idx)
-                            && col.is_valid(idx)
-                            && !sv.is_inline()
-                        {
-                            live = live.saturating_add(sv.len());
-                        }
-                    }
-                }
-                None => {
-                    let limit = raw_len.min(views.len());
-                    for (idx, sv) in views[..limit].iter().enumerate() {
-                        if col.is_valid(idx) && !sv.is_inline() {
-                            live = live.saturating_add(sv.len());
-                        }
-                    }
-                }
-            }
-            live
-        }
-        ColumnData::Dictionary { values, .. } => count_live_view_bytes(values, None, values.len()),
-        ColumnData::Variant(d) => d
-            .children
-            .iter()
-            .map(|c| count_live_view_bytes(c, None, c.len()))
-            .fold(0usize, usize::saturating_add),
-        _ => 0,
-    }
-}
-
-struct PackCtx<'a, 'src> {
-    old_bufs: &'a [BufferBacking<'src>],
-    new_bufs: Vec<BufferBacking<'src>>,
-    cur_buf: Vec<u8>,
-    budget: Option<&'a Arc<dyn BudgetAccount>>,
-    remaining_reserved: usize,
-}
-
-impl<'src> PackCtx<'_, 'src> {
-    fn flush(&mut self) {
-        if self.cur_buf.is_empty() {
-            return;
-        }
-        let flushed = core::mem::take(&mut self.cur_buf);
-        if let Some(acct) = self.budget {
-            let len = flushed.len();
-            self.remaining_reserved = self.remaining_reserved.saturating_sub(len);
-            self.new_bufs.push(BufferBacking::from_tracked(Arc::new(
-                TrackedBuf::with_budget(flushed, len, Arc::clone(acct)),
-            )));
-        } else {
-            self.new_bufs.push(BufferBacking::from_vec(flushed));
-        }
-    }
-
-    fn pack_one(&mut self, sv: StringView) -> StringView {
-        if sv.is_inline() {
-            return sv;
-        }
-        let bytes = sv.as_bytes(self.old_bufs);
-        if !self.cur_buf.is_empty()
-            && self.cur_buf.len().saturating_add(bytes.len()) > MAX_PACK_BUF_BYTES
-        {
-            self.flush();
-        }
-        let buf_idx =
-            u32::try_from(self.new_bufs.len()).expect("packed buffer count exceeds u32::MAX");
-        let offset =
-            u32::try_from(self.cur_buf.len()).expect("packed buffer offset exceeds u32::MAX");
-        self.cur_buf.extend_from_slice(bytes);
-        sv.with_loc(buf_idx, offset)
-    }
-
-    fn rewrite_column(&mut self, col: &mut ColumnVector, sel: Option<&[u32]>, raw_len: usize) {
-        let state = col.state().clone();
-        match &mut col.data {
-            ColumnData::StringView(views) => {
-                if let Some(indices) = sel {
-                    let mut active = vec![false; views.len()];
-                    for &r in indices {
-                        if let Some(slot) = active.get_mut(r as usize) {
-                            *slot = true;
-                        }
-                    }
-                    for (idx, sv) in views.iter_mut().enumerate() {
-                        *sv = if active[idx] && state.is_valid(idx) {
-                            self.pack_one(*sv)
-                        } else {
-                            StringView::EMPTY
-                        };
-                    }
-                } else {
-                    for (idx, sv) in views.iter_mut().enumerate() {
-                        *sv = if idx < raw_len && state.is_valid(idx) {
-                            self.pack_one(*sv)
-                        } else {
-                            StringView::EMPTY
-                        };
-                    }
-                }
-            }
-            ColumnData::Dictionary { values, .. } => {
-                let vlen = values.len();
-                self.rewrite_column(values, None, vlen);
-            }
-            ColumnData::Variant(d) => {
-                let d: &mut DenseUnionData = d;
-                for child in &mut d.children {
-                    let clen = child.len();
-                    self.rewrite_column(child, None, clen);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-fn clear_non_inline_views(col: &mut ColumnVector) {
-    match &mut col.data {
-        ColumnData::StringView(views) => {
-            for sv in views.iter_mut() {
-                if !sv.is_inline() {
-                    *sv = StringView::EMPTY;
-                }
-            }
-        }
-        ColumnData::Dictionary { values, .. } => clear_non_inline_views(values),
-        ColumnData::Variant(d) => {
-            for c in &mut d.children {
-                clear_non_inline_views(c);
-            }
-        }
-        _ => {}
-    }
-}
-
 impl<'src> VectorBatch<'src> {
     /// Allocates an empty batch with columns matching `schema` and reserved per-column `capacity`.
     #[must_use]
     pub fn new_with_schema(schema: &[LogicalType], capacity: usize) -> Self {
-        let columns = schema
-            .iter()
-            .cloned()
-            .map(|ty| ColumnVector::new_empty(ty, capacity))
-            .collect();
         Self {
-            columns,
-            buffers: Vec::new(),
+            columns: schema
+                .iter()
+                .cloned()
+                .map(|ty| ColumnVector::new_empty(ty, capacity))
+                .collect(),
             sel: None,
             raw_len: 0,
             batch_seq: 0,
+            batch_sub_seq: 0,
             outlier_mask: None,
+            outlier_rows: None,
         }
     }
 
-    /// Resets row data, selection vector, outlier mask, and backing buffers while preserving
-    /// allocated `Vec` capacities for zero-allocation worker-local batch reuse.
+    /// Returns this batch's composite [`BatchSeq`] (`(batch_seq, batch_sub_seq)`).
+    #[inline]
+    #[must_use]
+    pub const fn seq(&self) -> BatchSeq {
+        BatchSeq(self.batch_seq, self.batch_sub_seq)
+    }
+
+    /// Updates this batch's composite [`BatchSeq`].
+    #[inline]
+    pub const fn set_seq(&mut self, seq: BatchSeq) {
+        self.batch_seq = seq.0;
+        self.batch_sub_seq = seq.1;
+    }
+
+    /// Resets row data, selection vector, and outlier mask/rows while preserving `Vec` capacities.
     pub fn clear_for_reuse(&mut self) {
         for col in &mut self.columns {
             col.clear_for_reuse();
         }
-        self.buffers.clear();
         self.sel = None;
         self.raw_len = 0;
+        self.batch_sub_seq = 0;
         self.outlier_mask = None;
+        self.outlier_rows = None;
     }
 
-    /// Returns `true` if any row in this batch is marked as an outlier (`outlier_mask` allocated
-    /// and contains at least one set bit).
+    /// Returns `true` if any row in this batch is marked as an outlier.
     #[inline]
     #[must_use]
     pub fn has_outliers(&self) -> bool {
@@ -248,8 +276,34 @@ impl<'src> VectorBatch<'src> {
         bm.set_valid(row);
     }
 
-    /// Returns the number of active rows (`sel.len()` if a selection vector is active, else
-    /// `raw_len`).
+    /// Records a sparse raw record [`StringView`] for outlier `row` (already referencing
+    /// `self.outlier_rows.buffers` or inline).
+    #[inline]
+    pub fn record_outlier_row(&mut self, row: u32, raw_view: StringView) {
+        self.outlier_rows
+            .get_or_insert_with(OutlierRows::default)
+            .push_row(row, raw_view);
+    }
+
+    /// Records a raw outlier byte slice together with a backing buffer when out-of-line.
+    #[inline]
+    pub fn record_outlier_bytes(&mut self, row: u32, bytes: &[u8], buf: BufferBacking<'src>) {
+        let sv = StringView::try_new_inline(bytes).unwrap_or_else(|| {
+            let orows = self.outlier_rows.get_or_insert_with(OutlierRows::default);
+            let bidx = orows.buffers.push(buf);
+            StringView::new_outline(bytes, bidx, 0)
+        });
+        self.record_outlier_row(row, sv);
+    }
+
+    /// Looks up the captured raw record bytes for outlier `row`, if present.
+    #[inline]
+    #[must_use]
+    pub fn outlier_raw_bytes(&self, row: u32) -> Option<&[u8]> {
+        self.outlier_rows.as_ref()?.raw_bytes(row)
+    }
+
+    /// Returns the number of active rows (`sel.len()` if a selection vector is active).
     #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -291,18 +345,19 @@ impl<'src> VectorBatch<'src> {
                 let c = bm.compact_by_sel(&sel);
                 self.outlier_mask = (c.count_valid() > 0).then_some(c);
             }
+            if let Some(old_rows) = self.outlier_rows.take() {
+                self.outlier_rows = old_rows.compact_by_sel(&sel);
+            }
             self.raw_len = sel.len();
         }
     }
 
-    /// Compacts the batch when a selection vector is active and
-    /// `active * threshold_den < raw_len * threshold_num` (for example, `(1, 4)` compacts when
-    /// fewer than 25% of rows remain active). Returns `true` if compaction ran.
+    /// Compacts the batch when `active * threshold_den < raw_len * threshold_num`.
     pub fn compact_if_sparse(&mut self, threshold_num: usize, threshold_den: usize) -> bool {
-        if self.sel.is_none() || threshold_den == 0 {
-            return false;
-        }
-        if self.len().saturating_mul(threshold_den) < self.raw_len.saturating_mul(threshold_num) {
+        if self.sel.is_some()
+            && threshold_den != 0
+            && self.len().saturating_mul(threshold_den) < self.raw_len.saturating_mul(threshold_num)
+        {
             self.compact();
             true
         } else {
@@ -310,157 +365,95 @@ impl<'src> VectorBatch<'src> {
         }
     }
 
-    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into a fresh owned buffer when
-    /// `live_bytes * 4 < backing_bytes`, releasing dead input/decode backing memory.
-    ///
-    /// Preserves any [`BudgetAccount`] already attached to this batch's owned backing buffers.
-    /// Returns `true` if backing buffers were compacted.
+    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into fresh owned buffers when
+    /// `live_bytes * 4 < backing_bytes` on any column or outlier rows.
     pub fn compact_dead_buffers(&mut self) -> bool {
         self.compact_dead_buffers_with_budget(None)
     }
 
-    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads into fresh owned buffer(s)
-    /// when `live_bytes * 4 < backing_bytes`, reserving the packed byte length against `budget`
-    /// when provided (or against any [`BudgetAccount`] already attached to this batch's owned
-    /// backing buffers when `budget` is `None`).
-    ///
-    /// Returns `false` without mutating views or buffers if compaction is unnecessary or if the
-    /// budget denies the reservation.
+    /// Rewrites live out-of-line (`> 12 B`) [`StringView`] payloads per column when
+    /// `live_bytes * 4 < backing_bytes`, reserving against `budget` if provided or inherited.
     pub fn compact_dead_buffers_with_budget(
         &mut self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> bool {
-        let backing_bytes: usize = self.buffers.iter().map(BufferBacking::len).sum();
-        if backing_bytes == 0 {
-            return false;
-        }
-        let sel_slice = self.sel.as_deref();
-        let mut live_bytes = 0usize;
-        for col in &self.columns {
-            live_bytes =
-                live_bytes.saturating_add(count_live_view_bytes(col, sel_slice, self.raw_len));
-        }
-        if live_bytes.saturating_mul(4) >= backing_bytes {
-            return false;
-        }
-        if live_bytes == 0 {
-            for col in &mut self.columns {
-                clear_non_inline_views(col);
-            }
-            self.buffers.clear();
-            return true;
-        }
-
-        let inherited = if budget.is_none() {
-            self.buffers
-                .iter()
-                .find_map(BufferBacking::budget_account)
-                .cloned()
-        } else {
-            None
-        };
-        let eff_budget = budget.or(inherited.as_ref());
-
-        let mut remaining_reserved = 0usize;
-        if let Some(acct) = eff_budget {
-            if !acct.try_reserve(live_bytes) {
-                return false;
-            }
-            remaining_reserved = live_bytes;
-        }
-
-        let mut ctx = PackCtx {
-            old_bufs: &self.buffers,
-            new_bufs: Vec::new(),
-            cur_buf: Vec::with_capacity(live_bytes.min(MAX_PACK_BUF_BYTES)),
-            budget: eff_budget,
-            remaining_reserved,
-        };
+        let sel = self.sel.as_deref();
         let raw_len = self.raw_len;
+        let mut any = false;
         for col in &mut self.columns {
-            ctx.rewrite_column(col, sel_slice, raw_len);
+            any |= col.compact_dead_buffers_with_budget(sel, raw_len, budget);
         }
-        ctx.flush();
-        if let Some(acct) = eff_budget
-            && ctx.remaining_reserved > 0
-        {
-            acct.release(ctx.remaining_reserved);
+        if let Some(outliers) = &mut self.outlier_rows {
+            any |= outliers.compact_dead_buffers_with_budget(sel, raw_len, budget);
         }
-        self.buffers = ctx.new_bufs;
-        true
+        any
     }
 
-    /// Appends a backing buffer to this batch and returns its Arrow-compatible `u32` buffer index.
-    ///
-    /// # Panics
-    /// Panics if the batch would exceed `i32::MAX` backing buffers.
-    #[inline]
-    pub fn push_buffer(&mut self, buf: BufferBacking<'src>) -> u32 {
-        let idx = u32::try_from(self.buffers.len()).expect("buffer index exceeds u32::MAX");
-        assert!(idx <= i32::MAX as u32, "buffer index exceeds i32::MAX");
-        self.buffers.push(buf);
-        idx
+    /// Returns total bytes held in budget-tracked owned buffers across all columns and outliers.
+    #[cfg(feature = "engine-vec")]
+    #[must_use]
+    pub(crate) fn tracked_buffer_bytes(&self) -> usize {
+        let cols: usize = self
+            .columns
+            .iter()
+            .map(ColumnVector::tracked_buffer_bytes)
+            .fold(0usize, usize::saturating_add);
+        let outliers = self
+            .outlier_rows
+            .as_ref()
+            .map_or(0, |o| o.buffers.tracked_bytes());
+        cols.saturating_add(outliers)
     }
 
-    /// Converts all borrowed backing buffers into owned `'static` buffers, reserving their byte
-    /// lengths against `budget` when provided; already-owned buffers transfer with zero copies.
-    ///
-    /// Returns `None` if `budget` denies a reservation (rolling back any reservations already
-    /// acquired by this call).
+    /// Converts all borrowed per-column and outlier backing buffers into owned `'static` buffers,
+    /// reserving against `budget` when provided.
     #[must_use]
     pub fn into_owned_with_budget(
         self,
         budget: Option<&Arc<dyn BudgetAccount>>,
     ) -> Option<OwnedBatch> {
-        let mut buffers = Vec::with_capacity(self.buffers.len());
-        for buf in self.buffers {
-            buffers.push(buf.into_owned_with_budget(budget)?);
+        let mut columns = Vec::with_capacity(self.columns.len());
+        for col in self.columns {
+            columns.push(col.into_owned_with_budget(budget)?);
         }
+        let outlier_rows = match self.outlier_rows {
+            Some(o) => Some(o.into_owned_with_budget(budget)?),
+            None => None,
+        };
         Some(VectorBatch {
-            columns: self.columns,
-            buffers,
+            columns,
             sel: self.sel,
             raw_len: self.raw_len,
             batch_seq: self.batch_seq,
+            batch_sub_seq: self.batch_sub_seq,
             outlier_mask: self.outlier_mask,
+            outlier_rows,
         })
     }
 
-    /// Converts all borrowed backing buffers into owned `'static` buffers; already-owned buffers
-    /// transfer with zero copies.
+    /// Converts all borrowed backing buffers into owned `'static` buffers.
     #[must_use]
     pub fn into_owned(self) -> OwnedBatch {
-        let buffers = self
-            .buffers
-            .into_iter()
-            .map(BufferBacking::into_owned)
-            .collect();
-        VectorBatch {
-            columns: self.columns,
-            buffers,
-            sel: self.sel,
-            raw_len: self.raw_len,
-            batch_seq: self.batch_seq,
-            outlier_mask: self.outlier_mask,
-        }
+        self.into_owned_with_budget(None)
+            .expect("unbounded into_owned cannot fail")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::columnar::{ScalarValue, ValidityBitmap};
+    use crate::model::columnar::{ColumnData, ScalarValue, ValidityBitmap};
 
     #[test]
     fn batch_reuse_selection_compaction_and_into_owned() {
         let mut batch = VectorBatch::new_with_schema(&[LogicalType::Int64, LogicalType::Utf8], 16);
         let big = b"0123456789_long_string_payload_keep_me____padding_padding_padding_padding_padding_padding_padding_padding";
-        let buf_idx = batch.push_buffer(BufferBacking::Borrowed(big));
 
         if let ColumnData::FlatI64(nums) = &mut batch.columns[0].data {
             nums.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80]);
         }
-        if let ColumnData::StringView(views) = &mut batch.columns[1].data {
+        if let ColumnData::StringView { views, buffers } = &mut batch.columns[1].data {
+            let buf_idx = buffers.push(BufferBacking::Borrowed(big));
             for i in 0..8 {
                 if i == 2 {
                     views.push(StringView::new_outline(&big[0..20], buf_idx, 0));
@@ -475,44 +468,38 @@ mod tests {
         batch.raw_len = 8;
         assert_eq!(batch.len(), 8);
 
-        // Selection with 3/8 active (37.5%): threshold 1/4 should NOT compact.
         batch.apply_selection(vec![0, 2, 5]);
         assert_eq!(batch.len(), 3);
         assert!(!batch.compact_if_sparse(1, 4));
         assert!(batch.sel.is_some());
 
-        // Selection with 1/8 active (12.5%): threshold 1/4 SHOULD compact.
         batch.apply_selection(vec![2]);
         assert!(batch.compact_if_sparse(1, 4));
         assert!(batch.sel.is_none());
         assert_eq!(batch.raw_len(), 1);
         assert_eq!(batch.len(), 1);
-        // Null row 5 was dropped, so column 0 recovers the all-valid fast path.
         assert!(batch.columns[0].is_fast_all_valid());
+        assert_eq!(batch.columns[0].slice_row_scalar(0), ScalarValue::Int64(30));
         assert_eq!(
-            batch.columns[0].slice_row_scalar(0, &batch.buffers),
-            ScalarValue::Int64(30)
-        );
-        assert_eq!(
-            batch.columns[1].slice_row_scalar(0, &batch.buffers),
+            batch.columns[1].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
         );
 
-        // Live bytes = 20 vs backing = 105 (20 * 4 = 80 < 105) -> compact_dead_buffers rewrites.
         assert!(batch.compact_dead_buffers());
-        assert_eq!(batch.buffers.len(), 1);
-        assert_eq!(batch.buffers[0].len(), 20);
+        let ColumnData::StringView { buffers, .. } = &batch.columns[1].data else {
+            unreachable!()
+        };
+        assert_eq!(buffers.len(), 1);
+        assert_eq!(buffers[0].len(), 20);
         assert_eq!(
-            batch.columns[1].slice_row_scalar(0, &batch.buffers),
+            batch.columns[1].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
         );
-        // Second call is a no-op since backing is now 100% live.
         assert!(!batch.compact_dead_buffers());
 
-        // Convert to OwnedBatch and verify reuse keeps capacity.
         let mut owned: OwnedBatch = batch.into_owned();
         assert_eq!(
-            owned.columns[1].slice_row_scalar(0, &owned.buffers),
+            owned.columns[1].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_long_stri"))
         );
         let cap0 = match &owned.columns[0].data {
@@ -522,7 +509,10 @@ mod tests {
         owned.clear_for_reuse();
         assert!(owned.is_empty());
         assert_eq!(owned.raw_len(), 0);
-        assert!(owned.buffers.is_empty());
+        let ColumnData::StringView { buffers, .. } = &owned.columns[1].data else {
+            unreachable!()
+        };
+        assert!(buffers.is_empty());
         let cap0_after = match &owned.columns[0].data {
             ColumnData::FlatI64(v) => v.capacity(),
             _ => unreachable!(),
@@ -564,11 +554,9 @@ mod tests {
             }
         }
 
-        // Backing buffer is 200 bytes; 1 live out-of-line string is 20 bytes (20*4 < 200).
         let big = b"0123456789_keep_this____________________________________________________________________________________________________________________________________________________________________________________";
         assert_eq!(big.len(), 200);
 
-        // 1. Borrowed -> into_owned_with_budget -> compact_dead_buffers_with_budget -> drop.
         let budget = Arc::new(CappedBudget {
             limit: 256,
             used: AtomicUsize::new(0),
@@ -576,36 +564,33 @@ mod tests {
         let acct: Arc<dyn BudgetAccount> = Arc::clone(&budget) as Arc<dyn BudgetAccount>;
 
         let mut b = VectorBatch::new_with_schema(&[LogicalType::Utf8], 4);
-        let idx = b.push_buffer(BufferBacking::Borrowed(big));
-        if let ColumnData::StringView(v) = &mut b.columns[0].data {
-            v.push(StringView::new_outline(&big[0..20], idx, 0));
+        if let ColumnData::StringView { views, buffers } = &mut b.columns[0].data {
+            let idx = buffers.push(BufferBacking::Borrowed(big));
+            views.push(StringView::new_outline(&big[0..20], idx, 0));
         }
         b.raw_len = 1;
 
         let mut owned = b.into_owned_with_budget(Some(&acct)).unwrap();
         assert_eq!(budget.used.load(Ordering::Acquire), 200);
 
-        // Calling `compact_dead_buffers()` (None) inherits the tracked buffer's BudgetAccount
-        // instead of dropping tracked bytes to 0!
         assert!(owned.compact_dead_buffers());
         assert_eq!(budget.used.load(Ordering::Acquire), 20);
         assert_eq!(
-            owned.columns[0].slice_row_scalar(0, &owned.buffers),
+            owned.columns[0].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
         );
         drop(owned);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
 
-        // 2. Budget denial skips compaction without corrupting StringViews.
         let tight = Arc::new(CappedBudget {
-            limit: 205, // holds initial 200 B, denies extra 20 B temporary packed buffer
+            limit: 205,
             used: AtomicUsize::new(0),
         });
         let tight_acct: Arc<dyn BudgetAccount> = Arc::clone(&tight) as Arc<dyn BudgetAccount>;
         let mut b2 = VectorBatch::new_with_schema(&[LogicalType::Utf8], 2);
-        let idx2 = b2.push_buffer(BufferBacking::Borrowed(big));
-        if let ColumnData::StringView(v) = &mut b2.columns[0].data {
-            v.push(StringView::new_outline(&big[0..20], idx2, 0));
+        if let ColumnData::StringView { views, buffers } = &mut b2.columns[0].data {
+            let idx2 = buffers.push(BufferBacking::Borrowed(big));
+            views.push(StringView::new_outline(&big[0..20], idx2, 0));
         }
         b2.raw_len = 1;
 
@@ -614,7 +599,7 @@ mod tests {
         assert!(!owned2.compact_dead_buffers_with_budget(Some(&tight_acct)));
         assert_eq!(tight.used.load(Ordering::Acquire), 200);
         assert_eq!(
-            owned2.columns[0].slice_row_scalar(0, &owned2.buffers),
+            owned2.columns[0].slice_row_scalar(0),
             ScalarValue::Utf8(alloc::string::String::from("0123456789_keep_this"))
         );
         drop(owned2);

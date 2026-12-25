@@ -8,19 +8,19 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::formats::json::common::{CANCEL_CHECK_INTERVAL, ParseOptions};
 use crate::formats::json::gaps::MemberGaps;
 use crate::formats::json::ndjson::{
-    DEFAULT_STREAM_CHUNK_SIZE, Framing, PrefilterMode, RFC7464_RS, StreamOptions, is_all_ws,
-    looks_like_rfc7464_cut_number, per_record_parse_options, prefilter_should_skip, snap_chunk_end,
-    stream_start_offset,
+    DEFAULT_STREAM_CHUNK_SIZE, Framing, PrefilterMode, RFC7464_RS, StreamOptions,
+    check_rfc7464_cut_number, is_all_ws, next_delimited_record, per_record_parse_options,
+    prefilter_should_skip, snap_chunk_end, stream_start_offset,
 };
 use crate::formats::json::parser::{parse_with_gaps, parse_with_tier};
-use crate::formats::json::project::{ColumnarProjectSink, ColumnarProjectState, ProjectionPlan};
-use crate::host::{CancelToken, NeverCancel, ReadAt};
+use crate::host::{CancelToken, NeverCancel, ReadAt, SyncLock};
+use crate::io::SlabPool;
 use crate::kern::{IsaTier, detect_tier, memchr_delim_with_tier};
 use crate::model::columnar::{
-    BATCH_SIZE, BudgetAccount, BufferBacking, LogicalType, MAX_BUFFER_CHUNK_BYTES, TrackedBuf,
-    VectorBatch,
+    BATCH_SIZE, BudgetAccount, BufferBacking, ColumnarProjectSink, ColumnarProjectState,
+    LogicalType, MAX_BUFFER_CHUNK_BYTES, ProjectionPlan, TrackedBuf, VectorBatch,
 };
-use crate::model::{ParseError, ParseErrorKind, SourceError, SourceErrorKind, ValidateSink};
+use crate::model::{ParseError, ParseErrorKind, SourceError, SourceErrorKind};
 
 /// Options governing [`NdjsonSource`] and [`NdjsonReadAtSource`].
 #[derive(Debug, Clone, Copy)]
@@ -52,7 +52,6 @@ struct NdjsonCommon {
     framing: Framing,
     record_opts: ParseOptions,
     tier: IsaTier,
-    next_chunk: AtomicUsize,
 }
 
 struct BatchRun<'a> {
@@ -63,23 +62,23 @@ struct BatchRun<'a> {
 }
 
 impl NdjsonCommon {
-    fn new(plan: ProjectionPlan, opts: NdjsonScanOptions<'_>) -> Self {
-        let framing = if matches!(opts.framing, Framing::Concatenated) {
-            Framing::Ndjson
-        } else {
-            opts.framing
-        };
-        let so = StreamOptions {
-            parse: opts.parse,
-            ..StreamOptions::default()
-        };
-        Self {
-            plan,
-            framing,
-            record_opts: per_record_parse_options(so),
-            tier: detect_tier(),
-            next_chunk: AtomicUsize::new(0),
+    fn new(plan: ProjectionPlan, opts: NdjsonScanOptions<'_>) -> Result<Self, SourceError> {
+        if matches!(opts.framing, Framing::Concatenated) {
+            return Err(SourceError::new(
+                "json",
+                SourceErrorKind::Unsupported,
+                "parallel NDJSON source does not support Concatenated framing",
+            ));
         }
+        Ok(Self {
+            plan,
+            framing: opts.framing,
+            record_opts: per_record_parse_options(StreamOptions {
+                parse: opts.parse,
+                ..Default::default()
+            }),
+            tier: detect_tier(),
+        })
     }
 
     fn worker_state(&self) -> NdjsonWorkerState {
@@ -103,7 +102,7 @@ impl NdjsonCommon {
         cancel: &dyn CancelToken,
     ) -> Result<bool, ParseError> {
         out.clear_for_reuse();
-        let schema = &self.plan.schema;
+        let schema = self.plan.schema();
         if out.columns.len() != schema.len()
             || out
                 .columns
@@ -114,9 +113,7 @@ impl NdjsonCommon {
             *out = VectorBatch::new_with_schema(schema, BATCH_SIZE);
         }
         state.proj.reset_batch();
-        let buf_idx = out.push_buffer(chunk_buf);
         let (is_rs, mut iters) = (self.framing == Framing::Rfc7464, 0u64);
-        let delim = if is_rs { RFC7464_RS } else { b'\n' };
         while *pos < chunk.len() && out.raw_len < BATCH_SIZE {
             if (iters & (CANCEL_CHECK_INTERVAL - 1)) == 0 && cancel.is_cancelled() {
                 return Err(ParseError::from_u64(
@@ -125,43 +122,21 @@ impl NdjsonCommon {
                 ));
             }
             iters += 1;
-            let (rec_s, rec_e, next) = if is_rs {
-                let body = *pos + 1;
-                let end = memchr_delim_with_tier(&chunk[body..], delim, self.tier)
-                    .map_or(chunk.len(), |r| body + r);
-                (body, end, end)
-            } else if let Some(rel) = memchr_delim_with_tier(&chunk[*pos..], delim, self.tier) {
-                let nl = *pos + rel;
-                (
-                    *pos,
-                    nl - usize::from(nl > *pos && chunk[nl - 1] == b'\r'),
-                    nl + 1,
-                )
-            } else {
-                (*pos, chunk.len(), chunk.len())
-            };
-            *pos = next;
+            let (rec_s, rec_e) = next_delimited_record(chunk, pos, is_rs, self.tier);
             let rec = &chunk[rec_s..rec_e];
             if is_all_ws(rec) || prefilter_should_skip(rec, run.prefilter, self.tier) {
                 continue;
             }
             let abs_rec = run.file_off.saturating_add(rec_s as u64);
-            let add_off = |mut e: ParseError| {
-                e.offset = e.offset.saturating_add(abs_rec);
-                e
-            };
-            if is_rs && looks_like_rfc7464_cut_number(rec) {
-                return Err(
-                    match parse_with_tier(rec, &mut ValidateSink, self.tier, self.record_opts) {
-                        Ok(_) => ParseError::from_u64(
-                            run.file_off.saturating_add(rec_e as u64),
-                            ParseErrorKind::InvalidNumber,
-                        ),
-                        Err(e) => add_off(e),
-                    },
-                );
+            if is_rs {
+                check_rfc7464_cut_number(
+                    rec,
+                    abs_rec,
+                    run.file_off.saturating_add(rec_e as u64),
+                    self.tier,
+                    self.record_opts,
+                )?;
             }
-            let base_off = u32::try_from(rec_s).unwrap_or(u32::MAX);
             let (pslice, prec, bbase) = match borrowed {
                 Some(bc) => (bc, &bc[rec_s..rec_e], Some(&bc[rec_s..rec_e])),
                 None => (chunk, rec, None),
@@ -172,8 +147,8 @@ impl NdjsonCommon {
                 &mut state.proj,
                 prec,
                 bbase,
-                buf_idx,
-                base_off,
+                Some(&chunk_buf),
+                u32::try_from(rec_s).unwrap_or(u32::MAX),
             );
             let res = if pslice.len() <= u32::MAX as usize {
                 parse_with_gaps(
@@ -188,7 +163,10 @@ impl NdjsonCommon {
             } else {
                 parse_with_tier(prec, &mut sink, self.tier, self.record_opts)
             };
-            res.map_err(add_off)?;
+            res.map_err(|mut e| {
+                e.offset = e.offset.saturating_add(abs_rec);
+                e
+            })?;
         }
         if out.raw_len == 0 {
             return Ok(false);
@@ -219,13 +197,20 @@ pub struct NdjsonWorkerState {
     proj: ColumnarProjectState,
 }
 
-/// Lock-free parallel morsel source projecting an in-memory NDJSON / RFC 7464 byte slice into
-/// 2,048-row [`VectorBatch`]es with zero nested `run_parallel`.
+struct NdjsonCursor {
+    next_offset: usize,
+    next_seq: u64,
+}
+
+/// Parallel morsel source projecting an in-memory NDJSON / RFC 7464 byte slice into 2,048-row
+/// [`VectorBatch`]es on demand via a guarded cursor.
 pub struct NdjsonSource<'src> {
     src: &'src [u8],
     common: NdjsonCommon,
     prefilter: PrefilterMode<'src>,
-    chunks: Vec<(usize, usize)>,
+    chunk_size: usize,
+    start_offset: usize,
+    cursor: SyncLock<NdjsonCursor>,
 }
 
 const _: () = {
@@ -238,71 +223,75 @@ macro_rules! impl_ndjson_accessors {
     ($ty:ident $(<$lt:lifetime>)?, $n_expr:expr) => {
         impl $(<$lt>)? $ty $(<$lt>)? {
             /// Returns the initial logical schema of batches produced by this source.
-            #[inline]
-            #[must_use]
-            pub fn projected_types(&self) -> &[LogicalType] {
-                self.common.plan.schema()
-            }
-            /// Returns the total number of byte morsels.
-            #[inline]
-            #[must_use]
-            pub fn num_morsels(&self) -> usize {
-                ($n_expr)(self)
-            }
+            #[inline] #[must_use]
+            pub fn projected_types(&self) -> &[LogicalType] { self.common.plan.schema() }
+            /// Returns the estimated total number of byte morsels.
+            #[inline] #[must_use]
+            pub fn num_morsels(&self) -> usize { ($n_expr)(self) }
             /// Allocates reusable worker-local scratch state.
             #[must_use]
-            pub fn new_worker_state(&self) -> NdjsonWorkerState {
-                self.common.worker_state()
-            }
+            pub fn new_worker_state(&self) -> NdjsonWorkerState { self.common.worker_state() }
         }
     };
 }
 
-impl_ndjson_accessors!(NdjsonSource<'src>, |s: &Self| s.chunks.len());
+impl_ndjson_accessors!(NdjsonSource<'src>, |s: &Self| {
+    s.src
+        .len()
+        .saturating_sub(s.start_offset)
+        .div_ceil(s.chunk_size)
+});
 impl_ndjson_accessors!(NdjsonReadAtSource, |s: &Self| s.num_chunks);
 
 impl<'src> NdjsonSource<'src> {
-    /// Pre-cuts `\n` / `0x1E`-snapped chunk boundaries in strictly O(N) time.
+    /// Constructs a parallel NDJSON / RFC 7464 source. Rejects [`Framing::Concatenated`].
     pub fn new(
         src: &'src [u8],
         plan: ProjectionPlan,
         opts: NdjsonScanOptions<'src>,
-    ) -> Result<Self, ParseError> {
-        let common = NdjsonCommon::new(plan, opts);
+    ) -> Result<Self, SourceError> {
+        let common = NdjsonCommon::new(plan, opts)?;
         let so = StreamOptions {
             parse: opts.parse,
             chunk_size: opts.chunk_size,
             prefilter: opts.prefilter,
-            ..StreamOptions::default()
+            ..Default::default()
         };
         let chunk_size = opts.chunk_size.clamp(1, MAX_BUFFER_CHUNK_BYTES);
-        let mut chunks = Vec::new();
-        if let Some(mut pos) = stream_start_offset(src, common.framing, so, &NeverCancel)? {
-            while pos < src.len() {
-                let end = snap_chunk_end(src, pos, chunk_size, common.framing);
-                chunks.push((pos, end));
-                pos = end;
-            }
-        }
+        let start_offset =
+            stream_start_offset(src, common.framing, so, &NeverCancel)?.unwrap_or(src.len());
         Ok(Self {
             src,
             common,
             prefilter: opts.prefilter,
-            chunks,
+            chunk_size,
+            start_offset,
+            cursor: SyncLock::new(NdjsonCursor {
+                next_offset: start_offset,
+                next_seq: 0,
+            }),
         })
     }
 
-    /// Claims the next chunk morsel lock-free.
+    /// Claims the next `\n` / `0x1E`-snapped chunk morsel on demand.
     #[inline]
     pub fn claim_morsel(&self) -> Option<NdjsonMorsel> {
-        let idx = self.common.next_chunk.fetch_add(1, Ordering::Relaxed);
-        let &(chunk_start, chunk_end) = self.chunks.get(idx)?;
-        Some(NdjsonMorsel {
-            chunk_seq: idx as u64,
-            chunk_start,
-            chunk_end,
-            rel_pos: 0,
-            sub_batch: 0,
+        self.cursor.with(|c| {
+            if c.next_offset >= self.src.len() {
+                return None;
+            }
+            let chunk_start = c.next_offset;
+            let chunk_end =
+                snap_chunk_end(self.src, chunk_start, self.chunk_size, self.common.framing);
+            let chunk_seq = c.next_seq;
+            (c.next_offset, c.next_seq) = (chunk_end, chunk_seq + 1);
+            Some(NdjsonMorsel {
+                chunk_seq,
+                chunk_start,
+                chunk_end,
+                rel_pos: 0,
+                sub_batch: 0,
+            })
         })
     }
 
@@ -355,40 +344,84 @@ pub struct NdjsonReadAtMorsel {
     exhausted: bool,
 }
 
-struct BudgetGuard<'a>(Option<&'a Arc<dyn BudgetAccount>>, usize);
-impl BudgetGuard<'_> {
+struct SlabGuard<'a> {
+    pool: &'a SlabPool,
+    budget: Option<&'a Arc<dyn BudgetAccount>>,
+    buf: Vec<u8>,
+    slab_res: usize,
+    extra_res: usize,
+}
+
+impl<'a> SlabGuard<'a> {
+    fn acquire(
+        pool: &'a SlabPool,
+        budget: Option<&'a Arc<dyn BudgetAccount>>,
+        use_pool: bool,
+    ) -> Result<Self, SourceError> {
+        let (buf, slab_res) = if use_pool {
+            pool.acquire_raw().map_err(|_| {
+                SourceError::new("json", SourceErrorKind::OutOfMemory, "NDJSON slab OOM")
+            })?
+        } else {
+            (Vec::new(), 0)
+        };
+        Ok(Self {
+            pool,
+            budget,
+            buf,
+            slab_res,
+            extra_res: 0,
+        })
+    }
+
     fn ensure(&mut self, target: usize) -> Result<(), SourceError> {
-        let Some(a) = self.0.filter(|_| target > self.1) else {
+        let total = self.slab_res.saturating_add(self.extra_res);
+        let Some(a) = self.budget.filter(|_| target > total) else {
             return Ok(());
         };
-        if !a.try_reserve(target - self.1) {
+        let delta = target - total;
+        if !a.try_reserve(delta) {
             return Err(SourceError::new(
                 "json",
                 SourceErrorKind::OutOfMemory,
-                "NDJSON chunk exceeded memory budget",
+                "NDJSON chunk OOM",
             ));
         }
-        self.1 = target;
+        self.extra_res = self.extra_res.saturating_add(delta);
         Ok(())
     }
-    fn commit(mut self, buf: Vec<u8>) -> Arc<TrackedBuf> {
+
+    fn commit(mut self) -> Arc<TrackedBuf> {
+        let buf = core::mem::take(&mut self.buf);
         let len = buf.len();
-        match self.0 {
+        let total = core::mem::take(&mut self.slab_res)
+            .saturating_add(core::mem::take(&mut self.extra_res));
+        match self.budget {
             Some(a) => {
-                if self.1 > len {
-                    a.release(self.1 - len);
+                if total > len {
+                    a.release(total - len);
                 }
-                self.1 = 0;
                 Arc::new(TrackedBuf::with_budget(buf, len, Arc::clone(a)))
             }
             None => Arc::new(TrackedBuf::new(buf)),
         }
     }
 }
-impl Drop for BudgetGuard<'_> {
+
+impl Drop for SlabGuard<'_> {
     fn drop(&mut self) {
-        if let Some(a) = self.0.filter(|_| self.1 > 0) {
-            a.release(self.1);
+        let extra = core::mem::take(&mut self.extra_res);
+        if extra > 0
+            && let Some(a) = self.budget
+        {
+            a.release(extra);
+        }
+        let (slab_res, buf) = (
+            core::mem::take(&mut self.slab_res),
+            core::mem::take(&mut self.buf),
+        );
+        if buf.capacity() > 0 || slab_res > 0 {
+            self.pool.release_raw(buf, slab_res);
         }
     }
 }
@@ -402,18 +435,20 @@ pub struct NdjsonReadAtSource {
     prefilter_needles: Option<Vec<Box<[u8]>>>,
     chunk_bytes: u64,
     num_chunks: usize,
+    next_chunk: AtomicUsize,
+    slab_pool: SlabPool,
     budget: Option<Arc<dyn BudgetAccount>>,
 }
 
 impl NdjsonReadAtSource {
-    /// Creates a bounded-RAM [`NdjsonReadAtSource`] over `reader`.
-    #[must_use]
+    /// Creates a bounded-RAM [`NdjsonReadAtSource`] over `reader`. Rejects [`Framing::Concatenated`].
     pub fn new(
         reader: Arc<dyn ReadAt>,
         plan: ProjectionPlan,
         opts: NdjsonScanOptions<'_>,
         budget: Option<Arc<dyn BudgetAccount>>,
-    ) -> Self {
+    ) -> Result<Self, SourceError> {
+        let common = NdjsonCommon::new(plan, opts)?;
         let file_len = reader.len();
         let chunk_bytes = opts.chunk_size.clamp(4096, MAX_BUFFER_CHUNK_BYTES) as u64;
         let prefilter_needles = match opts.prefilter {
@@ -422,22 +457,29 @@ impl NdjsonReadAtSource {
                 Some(needles.iter().map(|n| Box::<[u8]>::from(*n)).collect())
             }
         };
-        Self {
+        let slab_pool = SlabPool::new(
+            4,
+            (chunk_bytes.min(file_len.max(64)) as usize).max(64),
+            budget.clone(),
+        );
+        Ok(Self {
             reader,
             file_len,
-            common: NdjsonCommon::new(plan, opts),
+            common,
             allow_bom: opts.parse.allow_bom,
             prefilter_needles,
             chunk_bytes,
             num_chunks: file_len.div_ceil(chunk_bytes) as usize,
+            next_chunk: AtomicUsize::new(0),
+            slab_pool,
             budget,
-        }
+        })
     }
 
     /// Claims the next file-chunk morsel lock-free.
     #[inline]
     pub fn claim_morsel(&self) -> Option<NdjsonReadAtMorsel> {
-        let idx = self.common.next_chunk.fetch_add(1, Ordering::Relaxed);
+        let idx = self.next_chunk.fetch_add(1, Ordering::Relaxed);
         if idx >= self.num_chunks {
             return None;
         }
@@ -456,6 +498,16 @@ impl NdjsonReadAtSource {
         })
     }
 
+    fn start_stream_opts(&self) -> StreamOptions<'static> {
+        StreamOptions {
+            parse: ParseOptions {
+                allow_bom: self.allow_bom,
+                ..self.common.record_opts
+            },
+            ..Default::default()
+        }
+    }
+
     fn load_snapped_chunk(
         &self,
         m: &NdjsonReadAtMorsel,
@@ -464,90 +516,119 @@ impl NdjsonReadAtSource {
             return Ok(None);
         }
         let is_rs = self.common.framing == Framing::Rfc7464;
-        let delim = if is_rs { RFC7464_RS } else { b'\n' };
-        let read_base = if is_rs {
-            m.raw_start
-        } else {
-            m.raw_start.saturating_sub(1)
-        };
+        let (delim, skip) = (if is_rs { RFC7464_RS } else { b'\n' }, usize::from(!is_rs));
+        let so = self.start_stream_opts();
+        let tier = self.common.tier;
+
+        if let Some(full) = self.reader.as_slice() {
+            let (raw_s, raw_e) = (m.raw_start as usize, (m.raw_end as usize).min(full.len()));
+            let start = if raw_s == 0 {
+                let Some(s) = stream_start_offset(full, self.common.framing, so, &NeverCancel)?
+                else {
+                    return Ok(None);
+                };
+                s
+            } else {
+                let s0 = raw_s - skip;
+                let Some(p) =
+                    memchr_delim_with_tier(&full[s0..raw_e.saturating_sub(skip)], delim, tier)
+                else {
+                    return Ok(None);
+                };
+                s0 + p + skip
+            };
+            let from = raw_e.saturating_sub(skip);
+            let end = if raw_e >= full.len() {
+                full.len()
+            } else {
+                memchr_delim_with_tier(&full[from..], delim, tier)
+                    .map_or(full.len(), |r| from + r + skip)
+            };
+            if end <= start {
+                return Ok(None);
+            }
+            let slice = &full[start..end];
+            let mut guard = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?;
+            guard.ensure(slice.len())?;
+            guard
+                .buf
+                .try_reserve_exact(slice.len())
+                .map_err(|_| SourceError::new("json", SourceErrorKind::OutOfMemory, "OOM"))?;
+            guard.buf.extend_from_slice(slice);
+            return Ok(Some((guard.commit(), start as u64)));
+        }
+
+        let read_base = m.raw_start.saturating_sub(skip as u64);
         let (lead, want, max_avail) = (
             (m.raw_start - read_base) as usize,
             (m.raw_end - m.raw_start) as usize,
             (self.file_len - read_base) as usize,
         );
-        let (mut guard, mut buf, mut step) =
-            (BudgetGuard(self.budget.as_ref(), 0), Vec::new(), 65536usize);
-        let mut grow = |buf: &mut Vec<u8>,
-                        g: &mut BudgetGuard<'_>,
+        let init_len = (lead + want).min(max_avail);
+        let use_pool = self.budget.is_none() || init_len >= self.slab_pool.slab_size();
+        let mut guard = SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), use_pool)?;
+        let mut step = 65536usize;
+        let mut grow = |g: &mut SlabGuard<'_>,
                         target: Option<usize>|
          -> Result<bool, SourceError> {
-            let t = target.unwrap_or_else(|| {
-                let n = buf.len().saturating_add(step);
-                step = step.saturating_mul(2);
-                n
-            });
-            let next = t.min(max_avail);
-            if next <= buf.len() {
+            let next = target
+                .unwrap_or_else(|| {
+                    let n = g.buf.len().saturating_add(step);
+                    step = step.saturating_mul(2);
+                    n
+                })
+                .min(max_avail);
+            if next <= g.buf.len() {
                 return Ok(false);
             }
-            let old = buf.len();
+            let old = g.buf.len();
             g.ensure(next)?;
-            buf.resize(next, 0);
+            g.buf.resize(next, 0);
             self.reader
-                .read_exact_at(read_base + old as u64, &mut buf[old..next])
+                .read_exact_at(read_base + old as u64, &mut g.buf[old..next])
                 .map_err(|e| SourceError::new("json", SourceErrorKind::Io(e), "ReadAt failed"))?;
             Ok(true)
         };
-        grow(&mut buf, &mut guard, Some(lead + want))?;
+        grow(&mut guard, Some(init_len))?;
 
         let start_in = if m.raw_start == 0 {
-            let so = StreamOptions {
-                parse: ParseOptions {
-                    allow_bom: self.allow_bom,
-                    ..self.common.record_opts
-                },
-                ..StreamOptions::default()
-            };
             loop {
-                match stream_start_offset(&buf, self.common.framing, so, &NeverCancel)
-                    .map_err(SourceError::from)?
-                {
+                match stream_start_offset(&guard.buf, self.common.framing, so, &NeverCancel)? {
                     Some(s) => break s,
-                    None if grow(&mut buf, &mut guard, None)? => continue,
+                    None if grow(&mut guard, None)? => {}
                     None => return Ok(None),
                 }
             }
         } else {
-            let end = (if is_rs { lead + want } else { want }).min(buf.len());
-            match memchr_delim_with_tier(&buf[..end], delim, self.common.tier) {
-                Some(p) => p + usize::from(!is_rs),
-                None => return Ok(None),
-            }
+            let end = (if is_rs { lead + want } else { want }).min(guard.buf.len());
+            let Some(p) = memchr_delim_with_tier(&guard.buf[..end], delim, tier) else {
+                return Ok(None);
+            };
+            p + skip
         };
 
+        let mut from = (lead + want).saturating_sub(skip);
         let end_in = if m.raw_end >= self.file_len {
-            buf.len()
+            guard.buf.len()
         } else {
-            let mut from = (lead + want).saturating_sub(usize::from(!is_rs));
             loop {
-                if let Some(rel) = memchr_delim_with_tier(&buf[from..], delim, self.common.tier) {
-                    break from + rel + usize::from(!is_rs);
+                if let Some(rel) = memchr_delim_with_tier(&guard.buf[from..], delim, tier) {
+                    break from + rel + skip;
                 }
-                from = buf.len();
-                if !grow(&mut buf, &mut guard, None)? {
-                    break buf.len();
+                from = guard.buf.len();
+                if !grow(&mut guard, None)? {
+                    break from;
                 }
             }
         };
         if end_in <= start_in {
             return Ok(None);
         }
-        let abs_start = read_base + start_in as u64;
         if start_in > 0 {
-            buf.copy_within(start_in..end_in, 0);
+            guard.buf.copy_within(start_in..end_in, 0);
         }
-        buf.truncate(end_in - start_in);
-        Ok(Some((guard.commit(buf), abs_start)))
+        guard.buf.truncate(end_in - start_in);
+        Ok(Some((guard.commit(), read_base + start_in as u64)))
     }
 
     /// Produces the next non-empty owned [`VectorBatch<'static>`] from `morsel`.
@@ -594,12 +675,6 @@ impl NdjsonReadAtSource {
         } else {
             PrefilterMode::Strict
         };
-        let run = BatchRun {
-            file_off: morsel.file_off,
-            chunk_seq: morsel.chunk_seq,
-            prefilter,
-            budget: self.budget.as_ref(),
-        };
         let produced = self
             .common
             .project_batch(
@@ -608,7 +683,12 @@ impl NdjsonReadAtSource {
                 BufferBacking::from_tracked(Arc::clone(&tracked)),
                 &mut morsel.pos,
                 &mut morsel.sub_batch,
-                run,
+                BatchRun {
+                    file_off: morsel.file_off,
+                    chunk_seq: morsel.chunk_seq,
+                    prefilter,
+                    budget: self.budget.as_ref(),
+                },
                 state,
                 out,
                 cancel,
@@ -624,9 +704,8 @@ impl NdjsonReadAtSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::formats::json::project::{ColSpec, Duplicates};
     use crate::host::OwnedReadAt;
-    use crate::model::columnar::NumericDriftMode;
+    use crate::model::columnar::{ColSpec, Duplicates, NumericDriftMode};
 
     #[test]
     fn miri_ndjson_and_readat_sources_agree() {
@@ -646,7 +725,8 @@ mod tests {
             plan,
             Default::default(),
             None,
-        );
+        )
+        .unwrap();
         let (mut ws, mut n1, mut n2) = (src.new_worker_state(), 0, 0);
         let mut b1 = VectorBatch::new_with_schema(src.projected_types(), 8);
         let mut b2 = VectorBatch::new_with_schema(ra.projected_types(), 8);
@@ -667,5 +747,376 @@ mod tests {
             }
         }
         assert_eq!((n1, n2), (4, 4));
+    }
+
+    #[test]
+    fn read_at_non_slice_uses_slab_pool_and_releases_exact_budget() {
+        use crate::host::IoError;
+        use core::sync::atomic::AtomicUsize;
+
+        struct NonSliceReadAt(Vec<u8>);
+        impl ReadAt for NonSliceReadAt {
+            fn len(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+                let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+                buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+                Ok(())
+            }
+        }
+        struct TrackedBudget {
+            used: AtomicUsize,
+        }
+        impl BudgetAccount for TrackedBudget {
+            fn try_reserve(&self, bytes: usize) -> bool {
+                self.used.fetch_add(bytes, Ordering::AcqRel);
+                true
+            }
+            fn release(&self, bytes: usize) {
+                self.used.fetch_sub(bytes, Ordering::AcqRel);
+            }
+        }
+
+        let mut payload = Vec::new();
+        for i in 0..400usize {
+            payload.extend_from_slice(
+                alloc::format!("{{\"id\":{i},\"msg\":\"long_payload_value_{i:05}\"}}\n").as_bytes(),
+            );
+        }
+        let plan = ProjectionPlan::compile(
+            &[
+                (&["id"], ColSpec::AdaptiveNumeric),
+                (&["msg"], ColSpec::Utf8),
+            ],
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+        )
+        .unwrap();
+        let budget = Arc::new(TrackedBudget {
+            used: AtomicUsize::new(0),
+        });
+        let opts = NdjsonScanOptions {
+            chunk_size: 4096,
+            ..Default::default()
+        };
+        {
+            let ra = NdjsonReadAtSource::new(
+                Arc::new(NonSliceReadAt(payload.clone())),
+                plan.clone(),
+                opts,
+                Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+            )
+            .unwrap();
+            let mut ws = ra.new_worker_state();
+            let mut batch = VectorBatch::new_with_schema(ra.projected_types(), 64);
+            let mut rows = 0usize;
+            while let Some(mut m) = ra.claim_morsel() {
+                while ra
+                    .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                {
+                    rows += batch.raw_len;
+                }
+            }
+            assert_eq!(rows, 400);
+        }
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+
+        {
+            let ra_slice = NdjsonReadAtSource::new(
+                Arc::new(OwnedReadAt::from_vec(payload)),
+                plan,
+                opts,
+                Some(Arc::clone(&budget) as Arc<dyn BudgetAccount>),
+            )
+            .unwrap();
+            let mut ws = ra_slice.new_worker_state();
+            let mut batch = VectorBatch::new_with_schema(ra_slice.projected_types(), 64);
+            let mut rows = 0usize;
+            while let Some(mut m) = ra_slice.claim_morsel() {
+                while ra_slice
+                    .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                {
+                    rows += batch.raw_len;
+                }
+            }
+            assert_eq!(rows, 400);
+        }
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    fn run_ndjson_plan(plan: &ProjectionPlan, rows: &[&[u8]]) -> VectorBatch<'static> {
+        use crate::formats::json::{ParseOptions, parse_with_options};
+        let mut batch = VectorBatch::new_with_schema(plan.schema(), rows.len());
+        let mut state = ColumnarProjectState::new(plan);
+        for &rec in rows {
+            let mut sink =
+                ColumnarProjectSink::new(plan, &mut batch, &mut state, rec, None, None, 0);
+            parse_with_options(rec, &mut sink, ParseOptions::default()).expect("valid json row");
+        }
+        state.finish_batch(&mut batch, None).expect("finish batch");
+        batch.into_owned()
+    }
+
+    #[test]
+    fn dynamic_column_streams_nested_objects_arrays_and_scalars_with_zero_outliers() {
+        use crate::model::columnar::{ColumnData, ScalarValue, VariantRef};
+
+        let plan = ProjectionPlan::compile(
+            &[
+                (&["id"], ColSpec::Int64),
+                (&["tags"], ColSpec::Dynamic),
+                (&["meta"], ColSpec::Dynamic),
+            ],
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+        )
+        .expect("compile plan");
+
+        let rows: &[&[u8]] = &[
+            br#"{"id":1,"extra":{"skip":[1,2,3]},"tags":["rust","simd","columnar"],"meta":{"env":"prod","ver":2,"ok":true}}"#,
+            br#"{"id":2,"tags":[10,20,{"k":"nested_long_string_payload"}],"meta":{"env":"stage","ver":3,"ok":false}}"#,
+            br#"{"id":3,"tags":"scalar_string_longer_than_12_bytes","meta":{"env":"dev","extra_key":null}}"#,
+            br#"{"id":4,"tags":null,"meta":{"a":1,"a":2}}"#,
+            br#"{"id":5,"tags":{"overwritten":1},"tags":[7,8],"meta":42}"#,
+        ];
+
+        let batch = run_ndjson_plan(&plan, rows);
+        assert_eq!(batch.raw_len, 5);
+        assert!(batch.outlier_mask.is_none());
+        assert!(batch.outlier_rows.is_none());
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Int64(1)
+        );
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(4),
+            ScalarValue::Int64(5)
+        );
+
+        let ColumnData::Variant(ref tags_vc) = batch.columns[1].data else {
+            panic!("expected Variant column for tags");
+        };
+        let ColumnData::Variant(ref meta_vc) = batch.columns[2].data else {
+            panic!("expected Variant column for meta");
+        };
+
+        let VariantRef::Array(arr0) = tags_vc.value_ref(0).expect("row0 tags") else {
+            panic!("expected array");
+        };
+        assert_eq!(arr0.len(), 3);
+        assert!(matches!(arr0.get(0), Some(VariantRef::Str(b"rust"))));
+        assert!(matches!(arr0.get(2), Some(VariantRef::Str(b"columnar"))));
+        let VariantRef::Object(obj0) = meta_vc.value_ref(0).expect("row0 meta") else {
+            panic!("expected object");
+        };
+        assert!(matches!(obj0.get(b"env"), Some(VariantRef::Str(b"prod"))));
+        assert!(matches!(obj0.get(b"ver"), Some(VariantRef::Int8(2))));
+        assert!(matches!(obj0.get(b"ok"), Some(VariantRef::Bool(true))));
+
+        let VariantRef::Array(arr1) = tags_vc.value_ref(1).expect("row1 tags") else {
+            panic!("expected array");
+        };
+        assert!(matches!(arr1.get(0), Some(VariantRef::Int8(10))));
+        let VariantRef::Object(inner1) = arr1.get(2).expect("inner obj") else {
+            panic!("expected nested obj");
+        };
+        assert!(matches!(
+            inner1.get(b"k"),
+            Some(VariantRef::Str(b"nested_long_string_payload"))
+        ));
+
+        assert!(matches!(
+            tags_vc.value_ref(2),
+            Some(VariantRef::Str(b"scalar_string_longer_than_12_bytes"))
+        ));
+        assert!(!meta_vc.metadata.is_shared());
+        let VariantRef::Object(obj2) = meta_vc.value_ref(2).expect("row2 meta") else {
+            panic!("expected object");
+        };
+        assert!(matches!(obj2.get(b"env"), Some(VariantRef::Str(b"dev"))));
+        assert!(matches!(obj2.get(b"extra_key"), Some(VariantRef::Null)));
+
+        assert_eq!(
+            batch.columns[1].slice_row_typed_scalar(3),
+            ScalarValue::Null
+        );
+        let VariantRef::Object(obj3) = meta_vc.value_ref(3).expect("row3 meta") else {
+            panic!("expected object");
+        };
+        assert!(matches!(obj3.get(b"a"), Some(VariantRef::Int8(2))));
+
+        let VariantRef::Array(arr4) = tags_vc.value_ref(4).expect("row4 tags") else {
+            panic!("expected array");
+        };
+        assert_eq!(arr4.len(), 2);
+        assert!(matches!(arr4.get(1), Some(VariantRef::Int8(8))));
+        assert!(matches!(meta_vc.value_ref(4), Some(VariantRef::Int64(42))));
+
+        let uniform_plan = ProjectionPlan::compile(
+            &[(&["meta"], ColSpec::Dynamic)],
+            Duplicates::First,
+            NumericDriftMode::StrictExact,
+        )
+        .unwrap();
+        let uniform_batch = run_ndjson_plan(
+            &uniform_plan,
+            &[
+                br#"{"meta":{"b":1,"a":2,"a":99}}"#,
+                br#"{"meta":{"a":3,"b":4}}"#,
+            ],
+        );
+        assert!(uniform_batch.outlier_mask.is_none());
+        let ColumnData::Variant(ref uvc) = uniform_batch.columns[0].data else {
+            panic!("expected Variant");
+        };
+        assert!(uvc.metadata.is_shared());
+        let VariantRef::Object(u0) = uvc.value_ref(0).unwrap() else {
+            panic!("expected object");
+        };
+        assert!(matches!(u0.get(b"a"), Some(VariantRef::Int8(2))));
+        assert!(matches!(u0.get(b"b"), Some(VariantRef::Int8(1))));
+    }
+
+    #[test]
+    fn native_date32_timestamp64_and_decimal128_projection() {
+        use crate::model::columnar::{ColumnData, ScalarValue, TimeUnit};
+
+        let plan = ProjectionPlan::compile(
+            &[
+                (&["d"], ColSpec::Date32),
+                (
+                    &["ts_us"],
+                    ColSpec::Timestamp64 {
+                        unit: TimeUnit::Microsecond,
+                        tz_id: 1,
+                    },
+                ),
+                (
+                    &["ts_naive"],
+                    ColSpec::Timestamp64 {
+                        unit: TimeUnit::Second,
+                        tz_id: 0,
+                    },
+                ),
+                (
+                    &["dec9"],
+                    ColSpec::Decimal128 {
+                        precision: 9,
+                        scale: 2,
+                    },
+                ),
+                (
+                    &["dec18"],
+                    ColSpec::Decimal128 {
+                        precision: 18,
+                        scale: 4,
+                    },
+                ),
+                (
+                    &["dec38"],
+                    ColSpec::Decimal128 {
+                        precision: 38,
+                        scale: 6,
+                    },
+                ),
+            ],
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+        )
+        .expect("compile temporal/decimal plan");
+
+        let rows: &[&[u8]] = &[
+            br#"{"d":"2024-02-29","ts_us":"2024-02-29T12:30:45.123456Z","ts_naive":"1970-01-01 00:01:00","dec9":12.34,"dec18":"-98765.4321","dec38":"12345678901234567890.123456"}"#,
+            br#"{"d":null,"ts_us":"1969-12-31T23:59:59.500000+00:00","ts_naive":null,"dec9":"0.50","dec18":1.5e2,"dec38":null}"#,
+            br#"{"d":"not-a-date","ts_us":"2024-02-29T12:00:00Z","ts_naive":"2024-01-01T00:00:00","dec9":1.234,"dec18":1,"dec38":1}"#,
+        ];
+
+        let batch = run_ndjson_plan(&plan, rows);
+        assert_eq!(batch.raw_len, 3);
+        assert!(matches!(batch.columns[0].data, ColumnData::FlatI32(_)));
+        assert!(matches!(batch.columns[1].data, ColumnData::FlatI64(_)));
+        assert!(matches!(batch.columns[3].data, ColumnData::FlatI32(_)));
+        assert!(matches!(batch.columns[4].data, ColumnData::FlatI64(_)));
+        assert!(matches!(batch.columns[5].data, ColumnData::FlatI128(_)));
+
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(0),
+            ScalarValue::Date32(19782)
+        );
+        assert_eq!(
+            batch.columns[1].slice_row_typed_scalar(0),
+            ScalarValue::Timestamp64 {
+                ticks: (19782i64 * 86_400 + 12 * 3600 + 30 * 60 + 45) * 1_000_000 + 123_456,
+                tz_id: 1,
+                unit: TimeUnit::Microsecond,
+            }
+        );
+        assert_eq!(
+            batch.columns[2].slice_row_typed_scalar(0),
+            ScalarValue::Timestamp64 {
+                ticks: 60,
+                tz_id: 0,
+                unit: TimeUnit::Second,
+            }
+        );
+        assert_eq!(
+            batch.columns[3].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 1234,
+                precision: 9,
+                scale: 2,
+            }
+        );
+        assert_eq!(
+            batch.columns[4].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: -987_654_321,
+                precision: 18,
+                scale: 4,
+            }
+        );
+        assert_eq!(
+            batch.columns[5].slice_row_typed_scalar(0),
+            ScalarValue::Decimal128 {
+                value: 12_345_678_901_234_567_890_123_456,
+                precision: 38,
+                scale: 6,
+            }
+        );
+        assert_eq!(
+            batch.columns[0].slice_row_typed_scalar(1),
+            ScalarValue::Null
+        );
+        assert_eq!(
+            batch.columns[1].slice_row_typed_scalar(1),
+            ScalarValue::Timestamp64 {
+                ticks: -500_000,
+                tz_id: 1,
+                unit: TimeUnit::Microsecond,
+            }
+        );
+        assert_eq!(
+            batch.columns[3].slice_row_typed_scalar(1),
+            ScalarValue::Decimal128 {
+                value: 50,
+                precision: 9,
+                scale: 2,
+            }
+        );
+        assert_eq!(
+            batch.columns[4].slice_row_typed_scalar(1),
+            ScalarValue::Decimal128 {
+                value: 1_500_000,
+                precision: 18,
+                scale: 4,
+            }
+        );
+        assert_eq!(batch.outlier_raw_bytes(0), None);
+        assert_eq!(batch.outlier_raw_bytes(1), None);
+        assert_eq!(batch.outlier_raw_bytes(2), Some(rows[2]));
     }
 }

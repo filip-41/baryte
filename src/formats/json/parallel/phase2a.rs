@@ -16,9 +16,7 @@ use super::boundary::{
 };
 use super::{ChunkPlan, ChunkResult, PdaState, SkelEvent};
 
-/// Fast branchless single-block or 2-block pure-ASCII string check (zero byte loads from `src`).
-/// Returns `Some((close_blk, close_bit, byte_len))` when the string closes within `b_idx..=b_idx+1`
-/// with zero escapes, control chars, or non-ASCII bytes.
+/// Fast branchless 1-block or 2-block pure-ASCII string check (zero byte loads from `src`).
 #[inline(always)]
 fn try_fast_ascii_string(
     masks: &[BlockMasks],
@@ -41,17 +39,13 @@ fn try_fast_ascii_string(
             return None;
         }
     }
-    // Check next 64 B block for short pure-ASCII strings straddling a 64 B boundary.
     let nb = b_idx + 1;
     if nb < masks.len() {
         let nbm = &masks[nb];
         let nq = nbm.q_unesc;
-        if nq != 0 {
-            let span_mask = nq.wrapping_sub(1) & !nq;
-            if (nbm.special & span_mask) == 0 {
-                let close_bit = nq.trailing_zeros() as usize;
-                return Some((nb, close_bit, (63 - bit + close_bit) as u32));
-            }
+        if nq != 0 && (nbm.special & (nq.wrapping_sub(1) & !nq)) == 0 {
+            let close_bit = nq.trailing_zeros() as usize;
+            return Some((nb, close_bit, (63 - bit + close_bit) as u32));
         }
     }
     None
@@ -67,8 +61,7 @@ fn count_byte_run(src: &[u8], start: usize, end: usize, ch: u8) -> usize {
         // SAFETY: `p + 8 <= end <= src.len()`.
         let w = unsafe { base.add(p).cast::<u64>().read_unaligned() };
         if w != pat {
-            p += ((w ^ pat).trailing_zeros() >> 3) as usize;
-            return p - start;
+            return p + ((w ^ pat).trailing_zeros() >> 3) as usize - start;
         }
         p += 8;
     }
@@ -78,15 +71,20 @@ fn count_byte_run(src: &[u8], start: usize, end: usize, ch: u8) -> usize {
     p - start
 }
 
-/// Build-only per-frame metadata (8 bytes); zero-touched when `BUILD == false`.
 #[derive(Clone, Copy)]
 struct BuildFrame {
     open_node_idx: u32,
     children: u32,
 }
 
-/// Local L1D container stack with parallel 1-byte `kinds` (`b']'` / `b'}'`) for 8-byte SWAR
-/// bracket-run compression and zero `BuildFrame` overhead in `!BUILD` (`validate`) mode.
+impl BuildFrame {
+    const ZERO: Self = Self {
+        open_node_idx: 0,
+        children: 0,
+    };
+}
+
+/// Local L1D container stack with parallel 1-byte `kinds` (`b']'` / `b'}'`) for 8-byte SWAR runs.
 struct LocalStack<const BUILD: bool> {
     kinds: [MaybeUninit<u8>; INLINE_DEPTH],
     open_rels: [MaybeUninit<u32>; INLINE_DEPTH],
@@ -129,16 +127,17 @@ impl<const BUILD: bool> LocalStack<BUILD> {
             self.root_from_d0 = from_d0;
         }
         let close_b = if is_obj { b'}' } else { b']' };
+        let bf = BuildFrame {
+            open_node_idx,
+            children: 0,
+        };
         if self.len < INLINE_DEPTH {
             // SAFETY: Checked `self.len < INLINE_DEPTH`.
             unsafe {
                 self.kinds.get_unchecked_mut(self.len).write(close_b);
                 self.open_rels.get_unchecked_mut(self.len).write(open_rel);
                 if BUILD {
-                    self.frames.get_unchecked_mut(self.len).write(BuildFrame {
-                        open_node_idx,
-                        children: 0,
-                    });
+                    self.frames.get_unchecked_mut(self.len).write(bf);
                 }
             }
         } else {
@@ -151,17 +150,13 @@ impl<const BUILD: bool> LocalStack<BUILD> {
             self.kinds_ovf.push(close_b);
             self.open_rels_ovf.push(open_rel);
             if BUILD {
-                self.frames_ovf.push(BuildFrame {
-                    open_node_idx,
-                    children: 0,
-                });
+                self.frames_ovf.push(bf);
             }
         }
         self.len += 1;
         true
     }
 
-    /// Pushes `run_len` nested `Array` opens (`[`) starting at `start_rel`. Returns `false` on OOM.
     #[inline(always)]
     fn push_array_run(&mut self, start_rel: u32, first_node_idx: u32, run_len: usize) -> bool {
         if run_len == 0 {
@@ -182,60 +177,22 @@ impl<const BUILD: bool> LocalStack<BUILD> {
                     run_len,
                 );
                 let rel_ptr = self.open_rels.as_mut_ptr().add(cur_len).cast::<u32>();
-                let mut i = 0usize;
-                while i + 4 <= run_len {
-                    let r = start_rel + i as u32;
-                    rel_ptr.add(i).write(r);
-                    rel_ptr.add(i + 1).write(r + 1);
-                    rel_ptr.add(i + 2).write(r + 2);
-                    rel_ptr.add(i + 3).write(r + 3);
-                    i += 4;
-                }
-                while i < run_len {
+                for i in 0..run_len {
                     rel_ptr.add(i).write(start_rel + i as u32);
-                    i += 1;
                 }
                 if BUILD {
                     let f_ptr = self.frames.as_mut_ptr().add(cur_len);
-                    let last = run_len - 1;
-                    let mut j = 0usize;
-                    while j + 4 <= last {
-                        let ni = first_node_idx + j as u32;
-                        (*f_ptr.add(j)).write(BuildFrame {
-                            open_node_idx: ni,
-                            children: 1,
+                    for i in 0..run_len {
+                        (*f_ptr.add(i)).write(BuildFrame {
+                            open_node_idx: first_node_idx + i as u32,
+                            children: u32::from(i + 1 < run_len),
                         });
-                        (*f_ptr.add(j + 1)).write(BuildFrame {
-                            open_node_idx: ni + 1,
-                            children: 1,
-                        });
-                        (*f_ptr.add(j + 2)).write(BuildFrame {
-                            open_node_idx: ni + 2,
-                            children: 1,
-                        });
-                        (*f_ptr.add(j + 3)).write(BuildFrame {
-                            open_node_idx: ni + 3,
-                            children: 1,
-                        });
-                        j += 4;
                     }
-                    while j < last {
-                        (*f_ptr.add(j)).write(BuildFrame {
-                            open_node_idx: first_node_idx + j as u32,
-                            children: 1,
-                        });
-                        j += 1;
-                    }
-                    (*f_ptr.add(last)).write(BuildFrame {
-                        open_node_idx: first_node_idx + last as u32,
-                        children: 0,
-                    });
                 }
             }
             self.len = end_len;
             return true;
         }
-        let last = run_len - 1;
         for i in 0..run_len {
             if !self.push(
                 start_rel + i as u32,
@@ -245,7 +202,7 @@ impl<const BUILD: bool> LocalStack<BUILD> {
             ) {
                 return false;
             }
-            if BUILD && i < last {
+            if BUILD && i + 1 < run_len {
                 self.inc_top_children();
             }
         }
@@ -253,9 +210,8 @@ impl<const BUILD: bool> LocalStack<BUILD> {
     }
 
     #[inline(always)]
-    fn top_close_byte(&self) -> u8 {
-        debug_assert!(self.len > 0);
-        let idx = self.len - 1;
+    fn get_close_byte(&self, idx: usize) -> u8 {
+        debug_assert!(idx < self.len);
         if idx < INLINE_DEPTH {
             // SAFETY: `idx < self.len` was initialized on push.
             unsafe { self.kinds.get_unchecked(idx).assume_init() }
@@ -266,7 +222,7 @@ impl<const BUILD: bool> LocalStack<BUILD> {
 
     #[inline(always)]
     fn top_is_obj(&self) -> bool {
-        self.top_close_byte() == b'}'
+        self.get_close_byte(self.len - 1) == b'}'
     }
 
     #[inline(always)]
@@ -280,8 +236,8 @@ impl<const BUILD: bool> LocalStack<BUILD> {
                     self.frames
                         .get_unchecked_mut(idx)
                         .assume_init_mut()
-                        .children += 1;
-                }
+                        .children += 1
+                };
             } else {
                 self.frames_ovf[idx - INLINE_DEPTH].children += 1;
             }
@@ -295,37 +251,28 @@ impl<const BUILD: bool> LocalStack<BUILD> {
         if self.len < INLINE_DEPTH {
             // SAFETY: `self.len` was initialized on push.
             unsafe {
-                let rel = self.open_rels.get_unchecked(self.len).assume_init();
-                let bf = if BUILD {
-                    self.frames.get_unchecked(self.len).assume_init()
-                } else {
-                    BuildFrame {
-                        open_node_idx: 0,
-                        children: 0,
-                    }
-                };
-                (rel, bf)
+                (
+                    self.open_rels.get_unchecked(self.len).assume_init(),
+                    if BUILD {
+                        self.frames.get_unchecked(self.len).assume_init()
+                    } else {
+                        BuildFrame::ZERO
+                    },
+                )
             }
         } else {
             let _ = self.kinds_ovf.pop();
-            let rel = self.open_rels_ovf.pop().unwrap_or(0);
-            let bf = if BUILD {
-                self.frames_ovf.pop().unwrap_or(BuildFrame {
-                    open_node_idx: 0,
-                    children: 0,
-                })
-            } else {
-                BuildFrame {
-                    open_node_idx: 0,
-                    children: 0,
-                }
-            };
-            (rel, bf)
+            (
+                self.open_rels_ovf.pop().unwrap_or(0),
+                if BUILD {
+                    self.frames_ovf.pop().unwrap_or(BuildFrame::ZERO)
+                } else {
+                    BuildFrame::ZERO
+                },
+            )
         }
     }
 
-    /// Pops consecutive local closes (`]` / `}`), using 8-byte SWAR for pure `]` runs.
-    /// Returns `(new_p, last_popped_open_rel, ok)` where `ok == false` signals OOM.
     #[inline(always)]
     fn pop_close_run(
         &mut self,
@@ -337,12 +284,10 @@ impl<const BUILD: bool> LocalStack<BUILD> {
     ) -> (usize, u32, bool) {
         const ALL_RBRACK: u64 = 0x5D5D_5D5D_5D5D_5D5D;
         let max_ch = u32::from(node_flags::CONTAINER_MAX_CHILDREN);
-        let mut p = start_p;
-        let mut last_rel = 0u32;
+        let (mut p, mut last_rel) = (start_p, 0u32);
 
         if self.len <= INLINE_DEPTH && self.len > 8 && e_c - p >= 8 {
-            let src_ptr = src.as_ptr();
-            let kinds_ptr = self.kinds.as_ptr();
+            let (src_ptr, kinds_ptr) = (src.as_ptr(), self.kinds.as_ptr());
             while self.len > 8 && e_c - p >= 8 {
                 // SAFETY: `p + 8 <= e_c <= src.len()` and `self.len - 8..self.len <= INLINE_DEPTH`.
                 let (pw, kw) = unsafe {
@@ -357,28 +302,10 @@ impl<const BUILD: bool> LocalStack<BUILD> {
                 if BUILD {
                     let base_i = self.len - 8;
                     // SAFETY: `base_i..base_i + 8 < INLINE_DEPTH` are initialized.
-                    let fs = unsafe {
-                        [
-                            self.frames.get_unchecked(base_i + 7).assume_init(),
-                            self.frames.get_unchecked(base_i + 6).assume_init(),
-                            self.frames.get_unchecked(base_i + 5).assume_init(),
-                            self.frames.get_unchecked(base_i + 4).assume_init(),
-                            self.frames.get_unchecked(base_i + 3).assume_init(),
-                            self.frames.get_unchecked(base_i + 2).assume_init(),
-                            self.frames.get_unchecked(base_i + 1).assume_init(),
-                            self.frames.get_unchecked(base_i).assume_init(),
-                        ]
-                    };
-                    if (fs[0].children
-                        | fs[1].children
-                        | fs[2].children
-                        | fs[3].children
-                        | fs[4].children
-                        | fs[5].children
-                        | fs[6].children
-                        | fs[7].children)
-                        < max_ch
-                    {
+                    let fs: [BuildFrame; 8] = core::array::from_fn(|k| unsafe {
+                        self.frames.get_unchecked(base_i + 7 - k).assume_init()
+                    });
+                    if fs.iter().fold(0u32, |acc, f| acc | f.children) < max_ch {
                         for f in fs {
                             writer.patch_local_array_small(f.open_node_idx, f.children);
                         }
@@ -396,10 +323,7 @@ impl<const BUILD: bool> LocalStack<BUILD> {
             }
         }
 
-        while self.len > 0 && p < e_c {
-            if src[p] != self.top_close_byte() {
-                break;
-            }
+        while self.len > 0 && p < e_c && src[p] == self.get_close_byte(self.len - 1) {
             let (rel, bf) = self.pop();
             last_rel = rel;
             if BUILD && !writer.patch_local_close(bf.open_node_idx, bf.children, local_counts) {
@@ -423,23 +347,13 @@ impl<const BUILD: bool> LocalStack<BUILD> {
 
     #[inline(always)]
     fn get_is_obj(&self, idx: usize) -> bool {
-        debug_assert!(idx < self.len);
-        let b = if idx < INLINE_DEPTH {
-            // SAFETY: `idx < self.len` was initialized on push.
-            unsafe { self.kinds.get_unchecked(idx).assume_init() }
-        } else {
-            self.kinds_ovf[idx - INLINE_DEPTH]
-        };
-        b == b'}'
+        self.get_close_byte(idx) == b'}'
     }
 
     #[inline(always)]
     fn get_build_frame(&self, idx: usize) -> BuildFrame {
         if !BUILD {
-            return BuildFrame {
-                open_node_idx: 0,
-                children: 0,
-            };
+            return BuildFrame::ZERO;
         }
         debug_assert!(idx < self.len);
         if idx < INLINE_DEPTH {
@@ -450,28 +364,24 @@ impl<const BUILD: bool> LocalStack<BUILD> {
         }
     }
 
-    /// Flushes remaining open local frames into `res`, run-length compressing consecutive
-    /// `[` opens (`open_rel + 1`, `open_node_idx + 1`, `children == 1`) into `UnmatchedOpenRun`.
-    /// Always emits `from_depth_zero: i == 0` so Phase 2B counts `lstack[0]` in its parent.
     fn flush_unmatched_opens(&self, s_c: usize, res: &mut ChunkResult) -> bool {
         let mut i = 0usize;
         while i < self.len {
-            let from_d0 = i == 0;
-            let is_obj = self.get_is_obj(i);
-            let rel0 = self.get_open_rel(i);
-            let bf0 = self.get_build_frame(i);
+            let (from_d0, is_obj, rel0, bf0) = (
+                i == 0,
+                self.get_is_obj(i),
+                self.get_open_rel(i),
+                self.get_build_frame(i),
+            );
             if !is_obj && (!BUILD || bf0.children == 1) && i + 1 < self.len {
                 let mut end = i + 1;
                 while end < self.len {
-                    if self.get_is_obj(end) {
-                        break;
-                    }
                     let delta = (end - i) as u32;
-                    if self.get_open_rel(end) != rel0 + delta {
-                        break;
-                    }
                     let bf = self.get_build_frame(end);
-                    if BUILD && bf.open_node_idx != bf0.open_node_idx + delta {
+                    if self.get_is_obj(end)
+                        || self.get_open_rel(end) != rel0 + delta
+                        || (BUILD && bf.open_node_idx != bf0.open_node_idx + delta)
+                    {
                         break;
                     }
                     end += 1;
@@ -481,12 +391,11 @@ impl<const BUILD: bool> LocalStack<BUILD> {
                 }
                 let cnt = end - i;
                 if cnt >= 2 {
-                    let tail_children = self.get_build_frame(end - 1).children;
                     if !res.push_skel(SkelEvent::UnmatchedOpenRun {
                         pos: s_c + rel0 as usize,
                         count: cnt as u32,
                         node_idx: bf0.open_node_idx,
-                        tail_children,
+                        tail_children: self.get_build_frame(end - 1).children,
                         from_depth_zero: from_d0,
                     }) {
                         return false;
@@ -519,7 +428,6 @@ enum OuterMode {
     LockedArr(PdaState),
 }
 
-/// Tracks `local_depth == 0` outer-container context and folds locked `ObjRun`/`ArrRun` runs.
 struct OuterCtx {
     mode: OuterMode,
     run_children: u32,
@@ -555,18 +463,6 @@ impl OuterCtx {
         res: &mut ChunkResult,
     ) {
         match self.mode {
-            OuterMode::Unknown | OuterMode::UnknownAfterComma | OuterMode::UnknownAfterCommaStr => {
-                let _ = res.push_skel(SkelEvent::Str {
-                    open_pos,
-                    end,
-                    node_idx,
-                });
-                self.mode = if self.mode == OuterMode::UnknownAfterComma {
-                    OuterMode::UnknownAfterCommaStr
-                } else {
-                    OuterMode::Unknown
-                };
-            }
             OuterMode::LockedObj(_) => {
                 if is_key {
                     self.mode = OuterMode::LockedObj(PdaState::ObjAfterKey);
@@ -579,21 +475,24 @@ impl OuterCtx {
                 self.run_children += 1;
                 self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
             }
+            m => {
+                let _ = res.push_skel(SkelEvent::Str {
+                    open_pos,
+                    end,
+                    node_idx,
+                });
+                self.mode = if m == OuterMode::UnknownAfterComma {
+                    OuterMode::UnknownAfterCommaStr
+                } else {
+                    OuterMode::Unknown
+                };
+            }
         }
     }
 
     #[inline(always)]
     fn on_val(&mut self, pos: usize, end: usize, res: &mut ChunkResult) {
         match self.mode {
-            OuterMode::Unknown | OuterMode::UnknownAfterComma | OuterMode::UnknownAfterCommaStr => {
-                let _ = res.push_skel(SkelEvent::Val { pos, end });
-                if self.mode == OuterMode::UnknownAfterComma {
-                    self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
-                    self.run_children = 0;
-                } else {
-                    self.mode = OuterMode::Unknown;
-                }
-            }
             OuterMode::LockedObj(_) => {
                 self.run_children += 1;
                 self.mode = OuterMode::LockedObj(PdaState::ObjAfterVal);
@@ -602,12 +501,19 @@ impl OuterCtx {
                 self.run_children += 1;
                 self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
             }
+            m => {
+                let _ = res.push_skel(SkelEvent::Val { pos, end });
+                if m == OuterMode::UnknownAfterComma {
+                    self.mode = OuterMode::LockedArr(PdaState::ArrAfterVal);
+                    self.run_children = 0;
+                } else {
+                    self.mode = OuterMode::Unknown;
+                }
+            }
         }
     }
 }
 
-/// Skips the remaining unquoted scalar tail bytes starting at `s_c`, returning `Some(next)` if
-/// more bytes remain in `[s_c, e_c)`.
 #[inline]
 fn skip_scalar_tail_in_chunk(src: &[u8], s_c: usize, e_c: usize) -> Option<usize> {
     let mut q = s_c;
@@ -617,7 +523,6 @@ fn skip_scalar_tail_in_chunk(src: &[u8], s_c: usize, e_c: usize) -> Option<usize
     (q < e_c).then_some(q)
 }
 
-/// Cold error emission helper shared across string, giant-number, and main token paths.
 #[cold]
 #[inline(never)]
 fn emit_local_or_open_err<const BUILD: bool>(
@@ -642,7 +547,6 @@ fn emit_local_or_open_err<const BUILD: bool>(
     }
 }
 
-/// Flushes open local frames + `SetState` (or `outer` when `lstack` is empty). Returns `false` on OOM.
 #[inline]
 fn flush_open_state<const BUILD: bool>(
     s_c: usize,
@@ -655,19 +559,14 @@ fn flush_open_state<const BUILD: bool>(
         if !lstack.root_from_d0 {
             outer.flush(res);
         }
-        if !lstack.flush_unmatched_opens(s_c, res) {
-            return false;
-        }
-        res.push_skel(SkelEvent::SetState { state: local_state })
+        lstack.flush_unmatched_opens(s_c, res)
+            && res.push_skel(SkelEvent::SetState { state: local_state })
     } else {
         outer.flush(res);
         true
     }
 }
 
-/// Resolves boundary-straddling strings or unquoted scalars entering chunk `c`.
-/// Returns `Some(start_pos)` inside `[s_c, e_c)` where token iteration should begin, or `None`
-/// if chunk `c` is fully consumed (or encountered a head string error recorded in `res`).
 #[allow(clippy::too_many_arguments)]
 fn resolve_chunk_head(
     src: &[u8],
@@ -680,46 +579,32 @@ fn resolve_chunk_head(
     res: &mut ChunkResult,
 ) -> Option<usize> {
     let plan = plans[c];
-    let s_c = plan.start;
-    let e_c = plan.end;
+    let (s_c, e_c) = (plan.start, plan.end);
     if s_c >= e_c {
         return None;
     }
-
-    // Active giant multi-chunk number carried across a wave boundary into chunk 0 of this wave.
     if c == 0 && wave_has_giant_num {
-        if plan.all_scalar {
-            return None;
-        }
-        return skip_scalar_tail_in_chunk(src, s_c, e_c);
+        return (!plan.all_scalar)
+            .then(|| skip_scalar_tail_in_chunk(src, s_c, e_c))
+            .flatten();
     }
-
-    // Interior `all_scalar` chunk of a multi-chunk number (only after a number head, never `true|123`).
     if c > 0 && !plan.str_in && plan.all_scalar && plan.prev_ends_scalar {
-        let is_giant_cont = if plans[c - 1].all_scalar {
-            true
-        } else {
-            let prev_start = plans[c - 1].start;
+        let is_giant_cont = plans[c - 1].all_scalar || {
             let mut ts = s_c;
-            while ts > prev_start && is_scalar_byte_outside(src[ts - 1]) {
+            while ts > plans[c - 1].start && is_scalar_byte_outside(src[ts - 1]) {
                 ts -= 1;
             }
-            ts < s_c && (src[ts] == b'-' || src[ts].wrapping_sub(b'0') < 10)
+            ts < s_c && (src[ts] == b'-' || src[ts].is_ascii_digit())
         };
         if is_giant_cont {
             return None;
         }
     }
 
-    // 1. Straddling string entering chunk `c`.
     if plan.str_in {
-        let mut first_q = None;
-        for (b_idx, bm) in masks.iter().enumerate() {
-            if bm.q_unesc != 0 {
-                first_q = Some(s_c + (b_idx << 6) + (bm.q_unesc.trailing_zeros() as usize));
-                break;
-            }
-        }
+        let first_q = masks.iter().enumerate().find_map(|(b_idx, bm)| {
+            (bm.q_unesc != 0).then(|| s_c + (b_idx << 6) + (bm.q_unesc.trailing_zeros() as usize))
+        });
         let seg_end = first_q.unwrap_or(e_c);
         let resume = find_str_chunk_resume(src, plans, prev_wave_last_plan, c, seg_end);
         match validate_string_span_fast(
@@ -738,29 +623,19 @@ fn resolve_chunk_head(
                 return None;
             }
         }
-        return match first_q {
-            Some(close_q) if close_q + 1 < e_c => {
-                res.head_str_close_pos = close_q;
-                Some(close_q + 1)
-            }
-            Some(close_q) => {
-                res.head_str_close_pos = close_q;
-                None
-            }
-            None => None,
-        };
+        return first_q.and_then(|close_q| {
+            res.head_str_close_pos = close_q;
+            (close_q + 1 < e_c).then_some(close_q + 1)
+        });
     }
 
-    // 2. Unquoted scalar straddling `s_c` from chunk `c - 1` (or previous wave's final chunk).
     if plan.prev_ends_scalar && is_scalar_byte_outside(src[s_c]) {
-        // Only skip giant-number tail when `GiantNumStart` was actually active in chunk `c - 1`.
         if (c >= 2 || (c == 1 && wave_has_giant_num))
             && plans[c - 1].all_scalar
             && plans[c - 1].prev_ends_scalar
         {
             return skip_scalar_tail_in_chunk(src, s_c, e_c);
         }
-        // Scan back to previous chunk's start (bounded by `chunk_size`, never truncated at 64 B!).
         let prev_start = if c > 0 {
             plans[c - 1].start
         } else {
@@ -772,20 +647,18 @@ fn resolve_chunk_head(
         while tok_start > prev_start && is_scalar_byte_outside(src[tok_start - 1]) {
             tok_start -= 1;
         }
-        let end_opt = scan_unquoted_scalar_at(src, tok_start)
+        return match scan_unquoted_scalar_at(src, tok_start)
             .ok()
-            .map(|(e, _, _)| e);
-        return match end_opt {
+            .map(|(e, _, _)| e)
+        {
             Some(tok_end) if tok_end >= s_c => (tok_end < e_c).then_some(tok_end),
             Some(_) => Some(s_c),
             None => None,
         };
     }
-
     Some(s_c)
 }
 
-/// Phase 2A parallel worker dispatch specialized on `STR_IN` to eliminate per-block branching.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_chunk_phase2<const BUILD: bool>(
     src: &[u8],
@@ -799,33 +672,23 @@ pub(super) fn process_chunk_phase2<const BUILD: bool>(
     tape_slice: &mut [MaybeUninit<Node>],
     res: &mut ChunkResult,
 ) {
-    if plans[c].str_in {
-        process_chunk_phase2_inner::<BUILD, true>(
-            src,
-            plans,
-            prev_wave_last_plan,
-            wave_has_giant_num,
-            has_more_waves,
-            all_masks,
-            all_bs_ctrl,
-            c,
-            tape_slice,
-            res,
-        );
+    let f = if plans[c].str_in {
+        process_chunk_phase2_inner::<BUILD, true>
     } else {
-        process_chunk_phase2_inner::<BUILD, false>(
-            src,
-            plans,
-            prev_wave_last_plan,
-            wave_has_giant_num,
-            has_more_waves,
-            all_masks,
-            all_bs_ctrl,
-            c,
-            tape_slice,
-            res,
-        );
-    }
+        process_chunk_phase2_inner::<BUILD, false>
+    };
+    f(
+        src,
+        plans,
+        prev_wave_last_plan,
+        wave_has_giant_num,
+        has_more_waves,
+        all_masks,
+        all_bs_ctrl,
+        c,
+        tape_slice,
+        res,
+    );
 }
 
 #[inline(always)]
@@ -839,7 +702,6 @@ enum StrAction {
     ReturnEarly,
 }
 
-/// Cold handler for multi-block, escaped, UTF-8, or cross-chunk strings.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -858,9 +720,7 @@ fn handle_general_string<const BUILD: bool>(
     writer: &mut ChunkTapeWriter<'_>,
     res: &mut ChunkResult,
 ) -> StrAction {
-    let s_c = plan.start;
-    let e_c = plan.end;
-
+    let (s_c, e_c) = (plan.start, plan.end);
     let emit_str_err = |res: &mut ChunkResult,
                         lstack: &LocalStack<BUILD>,
                         outer: &mut OuterCtx,
@@ -879,37 +739,34 @@ fn handle_general_string<const BUILD: bool>(
 
     let (close_q, spans_next) = match find_close_quote_in_chunk(s_c, masks, pos) {
         Some(cq) => (cq, false),
-        None => {
-            if plan.next_quote_after == usize::MAX {
-                let tail_res = validate_string_span_fast(
-                    src,
-                    s_c,
-                    masks,
-                    bs_ctrl,
-                    pos + 1,
-                    e_c,
-                    plan.check_utf8,
-                    plan.has_bs_or_ctrl,
-                );
-                if let Err(err) = tail_res {
-                    emit_str_err(res, lstack, outer, err.offset as usize, err.kind);
-                } else {
-                    if !lstack.is_empty() {
-                        if !flush_open_state(s_c, lstack, *local_state, outer, res) {
-                            return StrAction::ReturnEarly;
-                        }
-                    } else if is_locked_ctx {
-                        outer.flush(res);
+        None if plan.next_quote_after == usize::MAX => {
+            if let Err(err) = validate_string_span_fast(
+                src,
+                s_c,
+                masks,
+                bs_ctrl,
+                pos + 1,
+                e_c,
+                plan.check_utf8,
+                plan.has_bs_or_ctrl,
+            ) {
+                emit_str_err(res, lstack, outer, err.offset as usize, err.kind);
+            } else {
+                if !lstack.is_empty() {
+                    if !flush_open_state(s_c, lstack, *local_state, outer, res) {
+                        return StrAction::ReturnEarly;
                     }
-                    let _ = res.push_skel(SkelEvent::StrUnclosed {
-                        open_pos: pos,
-                        is_locked: !lstack.is_empty() || is_locked_ctx,
-                    });
+                } else if is_locked_ctx {
+                    outer.flush(res);
                 }
-                return StrAction::ReturnEarly;
+                let _ = res.push_skel(SkelEvent::StrUnclosed {
+                    open_pos: pos,
+                    is_locked: !lstack.is_empty() || is_locked_ctx,
+                });
             }
-            (plan.next_quote_after, true)
+            return StrAction::ReturnEarly;
         }
+        None => (plan.next_quote_after, true),
     };
 
     let seg_end = if spans_next { e_c } else { close_q };
@@ -947,13 +804,14 @@ fn handle_general_string<const BUILD: bool>(
     } else {
         NodeRole::Value
     };
+    let str_flags = node_flags_from_str_bits(seg_flags);
     let g_idx = if BUILD {
         writer.write(
             (pos + 1) as u64,
             slen as u32,
             NodeKind::String,
             role,
-            node_flags_from_str_bits(seg_flags),
+            str_flags,
         )
     } else {
         0
@@ -976,7 +834,6 @@ fn handle_general_string<const BUILD: bool>(
     } else {
         outer.on_str(pos, close_q + 1, g_idx, is_key, res);
     }
-
     if spans_next {
         StrAction::BreakChunk
     } else {
@@ -984,7 +841,6 @@ fn handle_general_string<const BUILD: bool>(
     }
 }
 
-/// Cold handler for a giant multi-chunk number entering an `all_scalar` next chunk or wave boundary.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1001,36 +857,34 @@ fn handle_giant_num_start<const BUILD: bool>(
     writer: &mut ChunkTapeWriter<'_>,
     res: &mut ChunkResult,
 ) {
-    let init_st = if ch == b'-' {
-        NumDfaState::AfterMinus
-    } else if ch == b'0' {
-        NumDfaState::AfterZero
-    } else {
-        NumDfaState::IntDigits
+    let init_st = match ch {
+        b'-' => NumDfaState::AfterMinus,
+        b'0' => NumDfaState::AfterZero,
+        _ => NumDfaState::IntDigits,
     };
     let (end_st, prev_st, err_rel, has_fe) = num_dfa_run_slice(&src[pos + 1..e_c], init_st);
     if end_st == NumDfaState::Err {
         let err_pos = pos + 1 + err_rel;
         let is_follow = prev_st.is_follow_err(src[err_pos]);
-        if is_follow && needs_head_check {
+        let kind = if is_follow {
+            ParseErrorKind::UnexpectedByte
+        } else {
+            ParseErrorKind::InvalidNumber
+        };
+        if !needs_head_check {
+            emit_local_or_open_err(s_c, lstack, outer, res, err_pos, kind);
+        } else if is_follow {
             let _ = res.push_skel(SkelEvent::Val { pos, end: err_pos });
             let _ = res.push_skel(SkelEvent::ScalarErr {
                 start_pos: err_pos,
                 err_pos,
-                kind: ParseErrorKind::UnexpectedByte,
+                kind,
             });
-        } else if !needs_head_check {
-            let kind = if is_follow {
-                ParseErrorKind::UnexpectedByte
-            } else {
-                ParseErrorKind::InvalidNumber
-            };
-            emit_local_or_open_err(s_c, lstack, outer, res, err_pos, kind);
         } else {
             let _ = res.push_skel(SkelEvent::ScalarErr {
                 start_pos: pos,
                 err_pos,
-                kind: ParseErrorKind::InvalidNumber,
+                kind,
             });
         }
         return;
@@ -1071,11 +925,10 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
     res: &mut ChunkResult,
 ) {
     let plan = plans[c];
-    let s_c = plan.start;
-    let e_c = plan.end;
+    let (s_c, e_c) = (plan.start, plan.end);
     let masks = &all_masks[plan.block_base..plan.block_base + plan.num_blocks];
-    let bs_ctrl_words = plan.num_blocks.div_ceil(64);
-    let bs_ctrl = &all_bs_ctrl[plan.bs_ctrl_word_base..plan.bs_ctrl_word_base + bs_ctrl_words];
+    let bs_ctrl =
+        &all_bs_ctrl[plan.bs_ctrl_word_base..plan.bs_ctrl_word_base + plan.num_blocks.div_ceil(64)];
 
     res.reset();
     let Some(start_pos) = resolve_chunk_head(
@@ -1097,24 +950,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
     let mut lstack = LocalStack::<BUILD>::new();
     let mut local_state = PdaState::RootStart;
     let mut outer = OuterCtx::new();
-    let mut unmatched_closes = 0i32;
-    let mut max_signed_rel_depth = 0i32;
-
-    macro_rules! record_depth_peak {
-        ($open_pos:expr) => {
-            let signed_rel = (lstack.len() as i32) - unmatched_closes;
-            if signed_rel > max_signed_rel_depth {
-                max_signed_rel_depth = signed_rel;
-                if !res.push_peak(DepthPeak {
-                    open_pos: $open_pos,
-                    count: 1,
-                    start_rel_depth: signed_rel,
-                }) {
-                    return;
-                }
-            }
-        };
-    }
+    let (mut unmatched_closes, mut max_signed_rel_depth) = (0i32, 0i32);
 
     macro_rules! emit_local_or_open_err {
         ($err_pos:expr, $kind:expr) => {{
@@ -1196,6 +1032,20 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
         }};
     }
 
+    macro_rules! peek_tok {
+        () => {{
+            if !refill_word_bits!() {
+                break;
+            }
+            let tz = word_bits.trailing_zeros() as usize;
+            let p = s_c + (b_idx << 6) + tz;
+            if p >= e_c {
+                break;
+            }
+            (tz, p)
+        }};
+    }
+
     let src_ptr = src.as_ptr();
     'tok_loop: loop {
         if !refill_word_bits!() {
@@ -1225,19 +1075,19 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         OuterMode::Unknown
                         | OuterMode::UnknownAfterComma
                         | OuterMode::UnknownAfterCommaStr => (false, true, false),
-                        OuterMode::LockedObj(st) => match st {
-                            PdaState::ObjStart | PdaState::ObjAfterComma => (true, false, true),
-                            PdaState::ObjAfterColon => (false, false, true),
-                            _ => emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte),
-                        },
-                        OuterMode::LockedArr(st) => match st {
-                            PdaState::ArrStart | PdaState::ArrAfterComma => (false, false, true),
-                            _ => emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte),
-                        },
+                        OuterMode::LockedObj(PdaState::ObjStart | PdaState::ObjAfterComma) => {
+                            (true, false, true)
+                        }
+                        OuterMode::LockedObj(PdaState::ObjAfterColon)
+                        | OuterMode::LockedArr(PdaState::ArrStart | PdaState::ArrAfterComma) => {
+                            (false, false, true)
+                        }
+                        OuterMode::LockedObj(_) | OuterMode::LockedArr(_) => {
+                            emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte)
+                        }
                     }
                 };
 
-                // Fast 1-block or 2-block pure-ASCII string path (zero byte loads from `src`).
                 if let Some((close_blk, close_bit, slen)) = try_fast_ascii_string(masks, b_idx, tz)
                 {
                     let close_q = s_c + (close_blk << 6) + close_bit;
@@ -1257,7 +1107,6 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     } else {
                         0
                     };
-
                     if !lstack.is_empty() {
                         if is_key {
                             local_state = PdaState::ObjAfterKey;
@@ -1276,31 +1125,36 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         seek_to!(close_q + 1);
                     }
 
-                    // Tight inline `"key": scalar, ...` member-run loop across 64-byte blocks.
                     if is_key {
                         let in_local = !lstack.is_empty();
+                        macro_rules! set_obj_st {
+                            ($st:expr) => {
+                                if in_local {
+                                    local_state = $st;
+                                } else {
+                                    outer.mode = OuterMode::LockedObj($st);
+                                }
+                            };
+                        }
+                        macro_rules! finish_obj_val {
+                            () => {
+                                if in_local {
+                                    lstack.inc_top_children();
+                                    local_state = PdaState::ObjAfterVal;
+                                } else {
+                                    outer.run_children += 1;
+                                    outer.mode = OuterMode::LockedObj(PdaState::ObjAfterVal);
+                                }
+                            };
+                        }
                         'member_fast: loop {
-                            if !refill_word_bits!() {
-                                break;
-                            }
-                            let c_pos = s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                            if c_pos >= e_c || src[c_pos] != b':' {
+                            let (_, c_pos) = peek_tok!();
+                            if src[c_pos] != b':' {
                                 break;
                             }
                             word_bits &= word_bits - 1;
-                            if in_local {
-                                local_state = PdaState::ObjAfterColon;
-                            } else {
-                                outer.mode = OuterMode::LockedObj(PdaState::ObjAfterColon);
-                            }
-                            if !refill_word_bits!() {
-                                break;
-                            }
-                            let v_tz = word_bits.trailing_zeros() as usize;
-                            let v_pos = s_c + (b_idx << 6) + v_tz;
-                            if v_pos >= e_c {
-                                break;
-                            }
+                            set_obj_st!(PdaState::ObjAfterColon);
+                            let (v_tz, v_pos) = peek_tok!();
                             let vb = src[v_pos];
                             if vb == b'"' {
                                 let Some((vcb, vcbit, vlen)) =
@@ -1321,14 +1175,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                 if vcb != b_idx {
                                     let v_next = s_c + (vcb << 6) + vcbit + 1;
                                     if v_next >= e_c {
-                                        if in_local {
-                                            lstack.inc_top_children();
-                                            local_state = PdaState::ObjAfterVal;
-                                        } else {
-                                            outer.run_children += 1;
-                                            outer.mode =
-                                                OuterMode::LockedObj(PdaState::ObjAfterVal);
-                                        }
+                                        finish_obj_val!();
                                         break 'tok_loop;
                                     }
                                     b_idx = (v_next - s_c) >> 6;
@@ -1337,9 +1184,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                 }
                             } else if vb == b'-'
                                 || vb.wrapping_sub(b'0') < 10
-                                || vb == b't'
-                                || vb == b'f'
-                                || vb == b'n'
+                                || matches!(vb, b't' | b'f' | b'n')
                             {
                                 let Ok((tok_end, kind, flags)) =
                                     scan_unquoted_scalar_at(src, v_pos)
@@ -1363,35 +1208,16 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             } else {
                                 break;
                             }
+                            finish_obj_val!();
 
-                            if in_local {
-                                lstack.inc_top_children();
-                                local_state = PdaState::ObjAfterVal;
-                            } else {
-                                outer.run_children += 1;
-                                outer.mode = OuterMode::LockedObj(PdaState::ObjAfterVal);
-                            }
-
-                            if !refill_word_bits!() {
-                                break;
-                            }
-                            let sep_pos =
-                                s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                            if sep_pos >= e_c || src[sep_pos] != b',' {
+                            let (_, sep_pos) = peek_tok!();
+                            if src[sep_pos] != b',' {
                                 break;
                             }
                             word_bits &= word_bits - 1;
-                            if in_local {
-                                local_state = PdaState::ObjAfterComma;
-                            } else {
-                                outer.mode = OuterMode::LockedObj(PdaState::ObjAfterComma);
-                            }
-                            if !refill_word_bits!() {
-                                break;
-                            }
-                            let nk_tz = word_bits.trailing_zeros() as usize;
-                            let nk_pos = s_c + (b_idx << 6) + nk_tz;
-                            if nk_pos >= e_c || src[nk_pos] != b'"' {
+                            set_obj_st!(PdaState::ObjAfterComma);
+                            let (nk_tz, nk_pos) = peek_tok!();
+                            if src[nk_pos] != b'"' {
                                 break;
                             }
                             let Some((kcb, kcbit, klen)) =
@@ -1409,11 +1235,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                                     node_flags::PURE_ASCII,
                                 );
                             }
-                            if in_local {
-                                local_state = PdaState::ObjAfterKey;
-                            } else {
-                                outer.mode = OuterMode::LockedObj(PdaState::ObjAfterKey);
-                            }
+                            set_obj_st!(PdaState::ObjAfterKey);
                             if kcb != b_idx {
                                 let k_next = s_c + (kcb << 6) + kcbit + 1;
                                 if k_next >= e_c {
@@ -1428,7 +1250,6 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     continue 'tok_loop;
                 }
 
-                // Cold path: multi-block, escaped, UTF-8, or cross-chunk string.
                 match handle_general_string(
                     src,
                     plan,
@@ -1466,7 +1287,6 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     NodeKind::Array
                 };
                 let from_d0 = check_val_pos!(pos, true);
-
                 let open_node_idx = if BUILD {
                     writer.write(pos as u64, 1, kind, NodeRole::Value, 0)
                 } else {
@@ -1476,14 +1296,23 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     res.oom = true;
                     return;
                 }
-                record_depth_peak!(pos);
+                let signed_rel = (lstack.len() as i32) - unmatched_closes;
+                if signed_rel > max_signed_rel_depth {
+                    max_signed_rel_depth = signed_rel;
+                    if !res.push_peak(DepthPeak {
+                        open_pos: pos,
+                        count: 1,
+                        start_rel_depth: signed_rel,
+                    }) {
+                        return;
+                    }
+                }
                 local_state = if is_obj {
                     PdaState::ObjStart
                 } else {
                     PdaState::ArrStart
                 };
 
-                // SWAR consecutive `[` run compression (deeply nested arrays).
                 if !is_obj && pos + 1 < e_c && src[pos + 1] == b'[' {
                     let run_start = pos + 1;
                     let run_len = count_byte_run(src, run_start, e_c, b'[');
@@ -1548,7 +1377,6 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             last_rel = lr;
                         }
                     }
-
                     if !lstack.is_empty() {
                         local_state = if lstack.top_is_obj() {
                             PdaState::ObjAfterVal
@@ -1563,18 +1391,13 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     }
                 } else {
                     match outer.mode {
-                        OuterMode::LockedObj(st) => {
-                            if !is_obj || !st.can_close(true) {
-                                emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
-                            }
-                            outer.flush(res);
+                        OuterMode::LockedObj(st) if !is_obj || !st.can_close(true) => {
+                            emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
                         }
-                        OuterMode::LockedArr(st) => {
-                            if is_obj || !st.can_close(false) {
-                                emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
-                            }
-                            outer.flush(res);
+                        OuterMode::LockedArr(st) if is_obj || !st.can_close(false) => {
+                            emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
                         }
+                        OuterMode::LockedObj(_) | OuterMode::LockedArr(_) => outer.flush(res),
                         _ => {}
                     }
                     let extra = if pos + 1 < e_c && src[pos + 1] == ch {
@@ -1623,9 +1446,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         OuterMode::LockedObj(PdaState::ObjAfterKey) => {
                             outer.mode = OuterMode::LockedObj(PdaState::ObjAfterColon);
                         }
-                        OuterMode::LockedObj(_) | OuterMode::LockedArr(_) => {
-                            emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
-                        }
+                        _ => emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte),
                     }
                 }
             }
@@ -1639,24 +1460,20 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     }
                 } else {
                     match outer.mode {
-                        OuterMode::Unknown => {
+                        OuterMode::Unknown
+                        | OuterMode::UnknownAfterComma
+                        | OuterMode::UnknownAfterCommaStr => {
                             if !res.push_skel(SkelEvent::Comma { pos }) {
                                 return;
                             }
-                            outer.mode = OuterMode::UnknownAfterComma;
-                        }
-                        OuterMode::UnknownAfterComma => {
-                            if !res.push_skel(SkelEvent::Comma { pos }) {
-                                return;
-                            }
-                            outer.mode = OuterMode::Unknown;
-                        }
-                        OuterMode::UnknownAfterCommaStr => {
-                            if !res.push_skel(SkelEvent::Comma { pos }) {
-                                return;
-                            }
-                            outer.mode = OuterMode::LockedArr(PdaState::ArrAfterComma);
-                            outer.run_children = 0;
+                            outer.mode = match outer.mode {
+                                OuterMode::Unknown => OuterMode::UnknownAfterComma,
+                                OuterMode::UnknownAfterCommaStr => {
+                                    outer.run_children = 0;
+                                    OuterMode::LockedArr(PdaState::ArrAfterComma)
+                                }
+                                _ => OuterMode::Unknown,
+                            };
                         }
                         OuterMode::LockedObj(PdaState::ObjAfterVal) => {
                             outer.mode = OuterMode::LockedObj(PdaState::ObjAfterComma);
@@ -1664,9 +1481,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                         OuterMode::LockedArr(PdaState::ArrAfterVal) => {
                             outer.mode = OuterMode::LockedArr(PdaState::ArrAfterComma);
                         }
-                        OuterMode::LockedObj(_) | OuterMode::LockedArr(_) => {
-                            emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte);
-                        }
+                        _ => emit_local_or_open_err!(pos, ParseErrorKind::UnexpectedByte),
                     }
                 }
             }
@@ -1676,7 +1491,6 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                 let is_num_start = ch == b'-' || ch.wrapping_sub(b'0') < 10;
                 let handoff_giant = next_all_scalar
                     || (at_wave_end && e_c < src.len() && is_scalar_byte_outside(src[e_c]));
-
                 if is_num_start
                     && handoff_giant
                     && src[pos..e_c].iter().all(|&b| is_scalar_byte_outside(b))
@@ -1698,40 +1512,32 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     return;
                 }
 
-                let (tok_end, kind, flags) = match scan_unquoted_scalar_at(src, pos) {
-                    Ok(v) => v,
-                    Err(err) => {
+                macro_rules! fail_scalar {
+                    ($sp:expr, $ep:expr, $k:expr) => {{
                         if needs_head_check {
                             let _ = res.push_skel(SkelEvent::ScalarErr {
-                                start_pos: pos,
-                                err_pos: err.offset as usize,
-                                kind: err.kind,
+                                start_pos: $sp,
+                                err_pos: $ep,
+                                kind: $k,
                             });
                             res.written_nodes = writer.written();
                             return;
                         }
-                        emit_local_or_open_err!(err.offset as usize, err.kind);
-                    }
-                };
-
-                let tlen = tok_end - pos;
-                if tlen > MAX_SCALAR_LEN {
-                    if needs_head_check {
-                        let _ = res.push_skel(SkelEvent::ScalarErr {
-                            start_pos: pos,
-                            err_pos: pos,
-                            kind: ParseErrorKind::NodeLimitExceeded,
-                        });
-                        res.written_nodes = writer.written();
-                        return;
-                    }
-                    emit_local_or_open_err!(pos, ParseErrorKind::NodeLimitExceeded);
+                        emit_local_or_open_err!($ep, $k);
+                    }};
                 }
 
+                let (tok_end, kind, flags) = match scan_unquoted_scalar_at(src, pos) {
+                    Ok(v) => v,
+                    Err(err) => fail_scalar!(pos, err.offset as usize, err.kind),
+                };
+                let tlen = tok_end - pos;
+                if tlen > MAX_SCALAR_LEN {
+                    fail_scalar!(pos, pos, ParseErrorKind::NodeLimitExceeded);
+                }
                 if BUILD {
                     writer.write(pos as u64, tlen as u32, kind, NodeRole::Value, flags);
                 }
-
                 if !lstack.is_empty() {
                     lstack.inc_top_children();
                     local_state = if lstack.top_is_obj() {
@@ -1760,25 +1566,17 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                     res.written_nodes = writer.written();
                     return;
                 }
-
                 if tok_end >= e_c {
                     break;
                 }
                 seek_if_crossed!(tok_end);
 
-                // Tight inner loop for dense numeric arrays & coordinate pairs (`[lon, lat], [lon, lat]`).
                 let in_arr_local = !lstack.is_empty() && !lstack.top_is_obj();
                 let in_arr_locked =
                     lstack.is_empty() && matches!(outer.mode, OuterMode::LockedArr(_));
                 if is_num_start && (in_arr_local || in_arr_locked) {
                     loop {
-                        if !refill_word_bits!() {
-                            break;
-                        }
-                        let sep_pos = s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                        if sep_pos >= e_c {
-                            break;
-                        }
+                        let (_, sep_pos) = peek_tok!();
                         let sep_b = src[sep_pos];
                         if sep_b == b',' {
                             word_bits &= word_bits - 1;
@@ -1792,35 +1590,30 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             && lstack.len() >= 2
                             && !lstack.get_is_obj(lstack.len() - 2)
                         {
-                            // Inline `],[` coordinate-pair array hop: close inner array,
-                            // consume `,`, open next inner array at the exact same depth.
-                            let saved_b = b_idx;
-                            let saved_wb = word_bits;
+                            let (saved_b, saved_wb) = (b_idx, word_bits);
                             word_bits &= word_bits - 1;
-                            if !refill_word_bits!() {
-                                b_idx = saved_b;
-                                word_bits = saved_wb;
+                            let mut hop_ok = false;
+                            let mut o_pos = 0usize;
+                            if refill_word_bits!() {
+                                let c_pos =
+                                    s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
+                                if c_pos < e_c && src[c_pos] == b',' {
+                                    word_bits &= word_bits - 1;
+                                    if refill_word_bits!() {
+                                        o_pos = s_c
+                                            + (b_idx << 6)
+                                            + (word_bits.trailing_zeros() as usize);
+                                        if o_pos < e_c && src[o_pos] == b'[' {
+                                            word_bits &= word_bits - 1;
+                                            hop_ok = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !hop_ok {
+                                (b_idx, word_bits) = (saved_b, saved_wb);
                                 break;
                             }
-                            let c_pos = s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                            if c_pos >= e_c || src[c_pos] != b',' {
-                                b_idx = saved_b;
-                                word_bits = saved_wb;
-                                break;
-                            }
-                            word_bits &= word_bits - 1;
-                            if !refill_word_bits!() {
-                                b_idx = saved_b;
-                                word_bits = saved_wb;
-                                break;
-                            }
-                            let o_pos = s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                            if o_pos >= e_c || src[o_pos] != b'[' {
-                                b_idx = saved_b;
-                                word_bits = saved_wb;
-                                break;
-                            }
-                            word_bits &= word_bits - 1;
                             let (_, bf) = lstack.pop();
                             if BUILD
                                 && !writer.patch_local_close(
@@ -1847,13 +1640,7 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
                             break;
                         }
 
-                        if !refill_word_bits!() {
-                            break;
-                        }
-                        let n_pos = s_c + (b_idx << 6) + (word_bits.trailing_zeros() as usize);
-                        if n_pos >= e_c {
-                            break;
-                        }
+                        let (_, n_pos) = peek_tok!();
                         let nb = src[n_pos];
                         if nb != b'-' && nb.wrapping_sub(b'0') >= 10 {
                             break;
@@ -1891,6 +1678,5 @@ fn process_chunk_phase2_inner<const BUILD: bool, const STR_IN: bool>(
     if !flush_open_state(s_c, &lstack, local_state, &mut outer, res) {
         return;
     }
-
     res.written_nodes = writer.written();
 }

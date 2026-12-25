@@ -175,75 +175,7 @@ unsafe fn first_nonzero_64(
     }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-unsafe fn kl_step_16(
-    prev: uint8x16_t,
-    prev_lead: uint8x16_t,
-    v: uint8x16_t,
-    bh: uint8x16_t,
-    bl: uint8x16_t,
-    oh: uint8x16_t,
-) -> (uint8x16_t, uint8x16_t) {
-    let p1 = vextq_u8::<15>(prev, v);
-    let cur_lead = vorrq_u8(
-        vqsubq_u8(v, vdupq_n_u8(0xE0 - 0x80)),
-        vqsubq_u8(p1, vdupq_n_u8(0xF0 - 0x80)),
-    );
-    let ext = vextq_u8::<14>(prev_lead, cur_lead);
-    let mask_0f = vdupq_n_u8(0x0F);
-    let pairs = vandq_u8(
-        vandq_u8(
-            vqtbl1q_u8(bh, vshrq_n_u8::<4>(p1)),
-            vqtbl1q_u8(bl, vandq_u8(p1, mask_0f)),
-        ),
-        vqtbl1q_u8(oh, vshrq_n_u8::<4>(v)),
-    );
-    // `pairs ^ (ext & 0x80)` == `pairs ^ (ext & !0x7F)` = 1-uop `BCAX` when `+sha3` is enabled.
-    #[cfg(all(target_feature = "sha3", not(miri)))]
-    // SAFETY: `+sha3` is compile-time enabled in this `cfg` branch.
-    let err = unsafe { vbcaxq_u8(pairs, ext, vdupq_n_u8(0x7F)) };
-    #[cfg(not(all(target_feature = "sha3", not(miri))))]
-    let err = veorq_u8(vandq_u8(ext, vdupq_n_u8(0x80)), pairs);
-    (err, cur_lead)
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
-#[allow(clippy::too_many_arguments)]
-unsafe fn kl_validate_tail_64(
-    p: *const u8,
-    copy_len: usize,
-    pr: uint8x16_t,
-    pl: uint8x16_t,
-    bh: uint8x16_t,
-    bl: uint8x16_t,
-    oh: uint8x16_t,
-    lim: uint8x16_t,
-    check_open_tail: bool,
-) -> (uint8x16_t, bool) {
-    let mut tail = [0u8; 64];
-    // SAFETY: Caller guarantees `copy_len <= 64` and `copy_len` readable bytes at `p`.
-    unsafe {
-        if copy_len > 0 {
-            core::ptr::copy_nonoverlapping(p, tail.as_mut_ptr(), copy_len);
-        }
-        let t0 = vld1q_u8(tail.as_ptr());
-        let t1 = vld1q_u8(tail.as_ptr().add(16));
-        let t2 = vld1q_u8(tail.as_ptr().add(32));
-        let t3 = vld1q_u8(tail.as_ptr().add(48));
-        let has_hi = vmaxvq_u8(vorrq_u8(vorrq_u8(t0, t1), vorrq_u8(t2, t3))) >= 0x80;
-        let (e0, l0) = kl_step_16(pr, pl, t0, bh, bl, oh);
-        let (e1, l1) = kl_step_16(t0, l0, t1, bh, bl, oh);
-        let (e2, l2) = kl_step_16(t1, l1, t2, bh, bl, oh);
-        let (e3, _) = kl_step_16(t2, l2, t3, bh, bl, oh);
-        let mut e = vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3));
-        if check_open_tail {
-            e = vorrq_u8(e, vqsubq_u8(t3, lim));
-        }
-        (e, has_hi)
-    }
-}
+use crate::kern::utf8::neon_impl::{kl_step_16, kl_validate_tail_64};
 
 macro_rules! fold_eq4_neon {
     ($v0:expr, $v1:expr, $v2:expr, $v3:expr, $needle:expr, $bits:expr) => {{
@@ -256,6 +188,15 @@ macro_rules! fold_eq4_neon {
             $bits,
         )
     }};
+}
+
+macro_rules! cls16_neon {
+    ($v:expr, $lo:expr, $hi:expr, $m0f:expr) => {
+        vandq_u8(
+            vqtbl1q_u8($lo, vandq_u8($v, $m0f)),
+            vqtbl1q_u8($hi, vshrq_n_u8::<4>($v)),
+        )
+    };
 }
 
 macro_rules! fold_tst4_neon {
@@ -405,22 +346,10 @@ impl JsonKernel for Arm64Neon {
                 let mut next_odd = st.odd;
                 let escaped = escaped_mask(slash, &mut next_odd);
 
-                let c0 = vandq_u8(
-                    vqtbl1q_u8(lut_lo, vandq_u8(v0, mask_0f)),
-                    vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(v0)),
-                );
-                let c1 = vandq_u8(
-                    vqtbl1q_u8(lut_lo, vandq_u8(v1, mask_0f)),
-                    vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(v1)),
-                );
-                let c2 = vandq_u8(
-                    vqtbl1q_u8(lut_lo, vandq_u8(v2, mask_0f)),
-                    vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(v2)),
-                );
-                let c3 = vandq_u8(
-                    vqtbl1q_u8(lut_lo, vandq_u8(v3, mask_0f)),
-                    vqtbl1q_u8(lut_hi, vshrq_n_u8::<4>(v3)),
-                );
+                let c0 = cls16_neon!(v0, lut_lo, lut_hi, mask_0f);
+                let c1 = cls16_neon!(v1, lut_lo, lut_hi, mask_0f);
+                let c2 = cls16_neon!(v2, lut_lo, lut_hi, mask_0f);
+                let c3 = cls16_neon!(v3, lut_lo, lut_hi, mask_0f);
 
                 let (letter, u_raw) = pack2_neon(
                     fold_tst4_neon!(c0, c1, c2, c3, v_let_u, bits),
@@ -802,22 +731,10 @@ impl JsonKernel for Arm64Neon {
                 let v2 = vld1q_u8(blk_ptr.add(32));
                 let v3 = vld1q_u8(blk_ptr.add(48));
 
-                let c0 = vandq_u8(
-                    vqtbl1q_u8(lo_lut, vandq_u8(v0, mask_0f)),
-                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v0)),
-                );
-                let c1 = vandq_u8(
-                    vqtbl1q_u8(lo_lut, vandq_u8(v1, mask_0f)),
-                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v1)),
-                );
-                let c2 = vandq_u8(
-                    vqtbl1q_u8(lo_lut, vandq_u8(v2, mask_0f)),
-                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v2)),
-                );
-                let c3 = vandq_u8(
-                    vqtbl1q_u8(lo_lut, vandq_u8(v3, mask_0f)),
-                    vqtbl1q_u8(hi_lut, vshrq_n_u8::<4>(v3)),
-                );
+                let c0 = cls16_neon!(v0, lo_lut, hi_lut, mask_0f);
+                let c1 = cls16_neon!(v1, lo_lut, hi_lut, mask_0f);
+                let c2 = cls16_neon!(v2, lo_lut, hi_lut, mask_0f);
+                let c3 = cls16_neon!(v3, lo_lut, hi_lut, mask_0f);
 
                 let (bs, qt) = pack2_neon(
                     fold_tst4_neon!(c0, c1, c2, c3, v_bs, bits),

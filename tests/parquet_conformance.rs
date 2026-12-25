@@ -88,7 +88,7 @@ fn collect_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
         for r in 0..b.len() {
             let mut row = Vec::with_capacity(b.columns.len());
             for col in &b.columns {
-                row.push(col.slice_row_scalar(r, &b.buffers));
+                row.push(col.slice_row_scalar(r));
             }
             rows.push(row);
         }
@@ -407,11 +407,11 @@ fn dictionary_pushdown_and_late_materialization_match_duckdb() {
             for (r, &id) in ids.iter().enumerate() {
                 sum += id;
                 assert_eq!(
-                    b.columns[0].slice_row_scalar(r, &b.buffers),
+                    b.columns[0].slice_row_scalar(r),
                     ScalarValue::Utf8(String::from("category_long_label_7"))
                 );
                 assert_eq!(
-                    b.columns[2].slice_row_scalar(r, &b.buffers),
+                    b.columns[2].slice_row_scalar(r),
                     ScalarValue::Utf8(format!(
                         "heavy_payload_string_not_touched_when_filtered_{id}"
                     ))
@@ -1691,4 +1691,478 @@ fn invalid_utf8_rejected_in_plain_and_dictionary_string_pages_but_allowed_in_bin
             read_parquet_batches(r3, None, Vec::new(), &InlineExecutor, &NeverCancel).unwrap();
         assert_eq!(total_rows(&batches), entries.len());
     }
+}
+
+#[test]
+fn dictionary_state_caches_arc_column_vector_across_batches() {
+    use stury::model::columnar::{ColumnData, VectorBatch};
+
+    // Build a 1-column RLE_DICTIONARY UTF-8 Parquet file with 6,000 rows (> 2 batches of 2,048).
+    let num_rows = 6_000usize;
+    let dict_entries: &[&[u8]] = &[
+        b"alpha_long_dict_entry_000",
+        b"beta_long_dict_entry_0001",
+        b"gamma_long_dict_entry_002",
+    ];
+    let mut dict_payload = Vec::new();
+    for &e in dict_entries {
+        dict_payload.extend_from_slice(&(e.len() as u32).to_le_bytes());
+        dict_payload.extend_from_slice(e);
+    }
+
+    // RLE_DICTIONARY data page: bit_width = 2, single repeat run of value 1 for `num_rows` rows.
+    let mut data_payload = Vec::new();
+    data_payload.push(2u8); // bit_width = 2
+    let mut hdr = (num_rows as u64) << 1; // RLE run header (LSB 0 = repeat)
+    loop {
+        let mut b = (hdr & 0x7F) as u8;
+        hdr >>= 7;
+        if hdr != 0 {
+            b |= 0x80;
+        }
+        data_payload.push(b);
+        if hdr == 0 {
+            break;
+        }
+    }
+    data_payload.push(1u8); // repeated value = dict code 1
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let dict_off = file.len() as i64;
+    let mut dh = ThriftWriter::new();
+    let mut last = 0i16;
+    dh.field_i32(&mut last, 1, 2); // DICTIONARY_PAGE
+    dh.field_i32(&mut last, 2, dict_payload.len() as i32);
+    dh.field_i32(&mut last, 3, dict_payload.len() as i32);
+    dh.field(&mut last, 7, 12);
+    {
+        let mut dl = 0i16;
+        dh.field_i32(&mut dl, 1, dict_entries.len() as i32);
+        dh.field_i32(&mut dl, 2, 0);
+        dh.stop();
+    }
+    dh.stop();
+    file.extend_from_slice(&dh.0);
+    file.extend_from_slice(&dict_payload);
+
+    let data_off = file.len() as i64;
+    let mut dph = ThriftWriter::new();
+    let mut last = 0i16;
+    dph.field_i32(&mut last, 1, 0); // DATA_PAGE
+    dph.field_i32(&mut last, 2, data_payload.len() as i32);
+    dph.field_i32(&mut last, 3, data_payload.len() as i32);
+    dph.field(&mut last, 5, 12);
+    {
+        let mut dl = 0i16;
+        dph.field_i32(&mut dl, 1, num_rows as i32);
+        dph.field_i32(&mut dl, 2, 8); // RLE_DICTIONARY
+        dph.field_i32(&mut dl, 3, 3);
+        dph.field_i32(&mut dl, 4, 3);
+        dph.stop();
+    }
+    dph.stop();
+    file.extend_from_slice(&dph.0);
+    file.extend_from_slice(&data_payload);
+
+    let total = file.len() as i64 - dict_off;
+    let mut fm = ThriftWriter::new();
+    let mut flast = 0i16;
+    fm.field_i32(&mut flast, 1, 2);
+    fm.field(&mut flast, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 6); // BYTE_ARRAY
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"tag");
+        fm.field_i32(&mut sl, 6, 0); // UTF8
+        fm.stop();
+    }
+    fm.field_i64(&mut flast, 3, num_rows as i64);
+    fm.field(&mut flast, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, dict_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 6);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(8);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(3);
+                fm.0.extend_from_slice(b"tag");
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, num_rows as i64);
+                fm.field_i64(&mut ml, 6, total);
+                fm.field_i64(&mut ml, 7, total);
+                fm.field_i64(&mut ml, 9, data_off);
+                fm.field_i64(&mut ml, 11, dict_off);
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total);
+        fm.field_i64(&mut rgl, 3, num_rows as i64);
+        fm.stop();
+    }
+    fm.stop();
+    let footer_len = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&footer_len.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+
+    let reader: Arc<dyn ReadAt> = Arc::new(OwnedReadAt::from_vec(file));
+    let src = ParquetSource::new(reader, None, Vec::new(), None).unwrap();
+    let mut m = src.claim_morsel().unwrap();
+    let mut st = src.new_worker_state();
+    let schema = src.logical_schema();
+    let mut dict_arcs = Vec::new();
+    let mut rows = 0usize;
+    loop {
+        let mut batch = VectorBatch::new_with_schema(&schema, 2048);
+        if !src.next_batch(&mut m, &mut st, &mut batch).unwrap() {
+            break;
+        }
+        rows += batch.len();
+        match &batch.columns[0].data {
+            ColumnData::Dictionary { values, .. } => dict_arcs.push(Arc::clone(values)),
+            other => panic!("expected Dictionary column, got {other:?}"),
+        }
+    }
+    assert_eq!(rows, num_rows);
+    assert_eq!(dict_arcs.len(), 3);
+    assert!(Arc::ptr_eq(&dict_arcs[0], &dict_arcs[1]));
+    assert!(Arc::ptr_eq(&dict_arcs[1], &dict_arcs[2]));
+}
+
+#[test]
+fn runtime_row_group_stats_retained_without_static_predicates_and_prunes_before_io() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stury::model::columnar::VectorBatch;
+
+    // Build a 2-row-group INT64 Parquet file: RG0 has [10, 20], RG1 has [100, 200].
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let mut rg_info = Vec::new();
+    for &(v0, v1) in &[(10i64, 20i64), (100i64, 200i64)] {
+        let off = file.len() as i64;
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&v0.to_le_bytes());
+        payload.extend_from_slice(&v1.to_le_bytes());
+        let mut dph = ThriftWriter::new();
+        let mut last = 0i16;
+        dph.field_i32(&mut last, 1, 0);
+        dph.field_i32(&mut last, 2, payload.len() as i32);
+        dph.field_i32(&mut last, 3, payload.len() as i32);
+        dph.field(&mut last, 5, 12);
+        {
+            let mut dl = 0i16;
+            dph.field_i32(&mut dl, 1, 2);
+            dph.field_i32(&mut dl, 2, 0);
+            dph.field_i32(&mut dl, 3, 3);
+            dph.field_i32(&mut dl, 4, 3);
+            dph.stop();
+        }
+        dph.stop();
+        file.extend_from_slice(&dph.0);
+        file.extend_from_slice(&payload);
+        let sz = file.len() as i64 - off;
+        rg_info.push((off, sz, v0, v1));
+    }
+
+    let mut fm = ThriftWriter::new();
+    let mut flast = 0i16;
+    fm.field_i32(&mut flast, 1, 2);
+    fm.field(&mut flast, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 2); // INT64
+        fm.field_i32(&mut sl, 3, 0); // REQUIRED
+        fm.field_bytes(&mut sl, 4, b"k");
+        fm.stop();
+    }
+    fm.field_i64(&mut flast, 3, 4);
+    fm.field(&mut flast, 4, 9);
+    fm.list_hdr(12, 2);
+    for &(off, sz, lo, hi) in &rg_info {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 2); // INT64
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b'k');
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, 2);
+                fm.field_i64(&mut ml, 6, sz);
+                fm.field_i64(&mut ml, 7, sz);
+                fm.field_i64(&mut ml, 9, off);
+                fm.field(&mut ml, 12, 12); // Statistics
+                {
+                    let mut st = 0i16;
+                    fm.field_i64(&mut st, 3, 0); // null_count = 0
+                    fm.field_bytes(&mut st, 5, &hi.to_le_bytes()); // max_value
+                    fm.field_bytes(&mut st, 6, &lo.to_le_bytes()); // min_value
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, sz);
+        fm.field_i64(&mut rgl, 3, 2);
+        fm.stop();
+    }
+    fm.stop();
+    let footer_len = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&footer_len.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+
+    struct TrackedReadAt {
+        data: Vec<u8>,
+        rg0_reads: AtomicUsize,
+        rg0_end: u64,
+    }
+    impl ReadAt for TrackedReadAt {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            // Note: footer read checks tail + 4-byte magic at offset 0; page reads touch >= 4.
+            if offset >= 4 && offset < self.rg0_end {
+                self.rg0_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.data.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    let tracked = Arc::new(TrackedReadAt {
+        data: file,
+        rg0_reads: AtomicUsize::new(0),
+        rg0_end: (rg_info[0].0 + rg_info[0].1) as u64,
+    });
+    // Open with EMPTY static predicates — stats MUST still be retained!
+    let src = ParquetSource::new(
+        Arc::clone(&tracked) as Arc<dyn ReadAt>,
+        None,
+        Vec::new(),
+        None,
+    )
+    .unwrap();
+    let st0 = src
+        .row_group_column_stats(0, 0)
+        .expect("RG0 stats retained");
+    assert_eq!(st0.min, Some(ScalarValue::Int64(10)));
+    assert_eq!(st0.max, Some(ScalarValue::Int64(20)));
+    assert_eq!(st0.null_count, Some(0));
+    assert_eq!(st0.row_count, 2);
+
+    let runtime_pred = [ScanPredicate {
+        col: 0,
+        op: PredicateOp::Cmp(CmpOp::Ge, ScalarValue::Int64(100)),
+    }];
+    assert!(!src.row_group_may_match(0, &runtime_pred));
+    assert!(src.row_group_may_match(1, &runtime_pred));
+
+    tracked.rg0_reads.store(0, Ordering::SeqCst);
+    let mut ws = src.new_worker_state();
+    let schema = src.logical_schema();
+    let mut out = VectorBatch::new_with_schema(&schema, 16);
+    let mut m = src
+        .claim_morsel_with_filter(&runtime_pred)
+        .expect("RG1 survives");
+    assert_eq!(m.row_group_idx(), 1);
+    assert!(src.claim_morsel_with_filter(&runtime_pred).is_none());
+    assert!(src.next_batch(&mut m, &mut ws, &mut out).unwrap());
+    assert_eq!(
+        collect_rows(&[out]),
+        vec![vec![ScalarValue::Int64(100)], vec![ScalarValue::Int64(200)]]
+    );
+    assert_eq!(
+        tracked.rg0_reads.load(Ordering::SeqCst),
+        0,
+        "pruned RG0 must never be read from ReadAt"
+    );
+}
+
+#[test]
+fn data_page_v2_does_not_blindly_trust_num_nulls_zero_when_def_levels_present() {
+    fn build_v2_int32_page(
+        num_values: i32,
+        header_num_nulls: i32,
+        def_levels: &[u8],
+        non_null_vals: &[i32],
+    ) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(def_levels);
+        for &v in non_null_vals {
+            payload.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        let off = file.len() as i64;
+        let mut dph = ThriftWriter::new();
+        let mut last = 0i16;
+        dph.field_i32(&mut last, 1, 3); // DATA_PAGE_V2
+        dph.field_i32(&mut last, 2, payload.len() as i32);
+        dph.field_i32(&mut last, 3, payload.len() as i32);
+        dph.field(&mut last, 8, 12); // DataPageHeaderV2
+        {
+            let mut h2 = 0i16;
+            dph.field_i32(&mut h2, 1, num_values);
+            dph.field_i32(&mut h2, 2, header_num_nulls);
+            dph.field_i32(&mut h2, 3, num_values);
+            dph.field_i32(&mut h2, 4, 0); // PLAIN
+            dph.field_i32(&mut h2, 5, def_levels.len() as i32);
+            dph.field_i32(&mut h2, 6, 0); // rep_len = 0
+            dph.field(&mut h2, 7, 2); // is_compressed = false (CT_BOOL_FALSE)
+            dph.stop();
+        }
+        dph.stop();
+        file.extend_from_slice(&dph.0);
+        file.extend_from_slice(&payload);
+        let sz = file.len() as i64 - off;
+
+        let mut fm = ThriftWriter::new();
+        let mut flast = 0i16;
+        fm.field_i32(&mut flast, 1, 2);
+        fm.field(&mut flast, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, 1); // INT32
+            fm.field_i32(&mut sl, 3, 1); // OPTIONAL (max_def_level = 1)
+            fm.field_bytes(&mut sl, 4, b"x");
+            fm.stop();
+        }
+        fm.field_i64(&mut flast, 3, i64::from(num_values));
+        fm.field(&mut flast, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, 1); // INT32
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(0);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(1);
+                    fm.0.push(b'x');
+                    fm.field_i32(&mut ml, 4, 0);
+                    fm.field_i64(&mut ml, 5, i64::from(num_values));
+                    fm.field_i64(&mut ml, 6, sz);
+                    fm.field_i64(&mut ml, 7, sz);
+                    fm.field_i64(&mut ml, 9, off);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, sz);
+            fm.field_i64(&mut rgl, 3, i64::from(num_values));
+            fm.stop();
+        }
+        fm.stop();
+        let footer_len = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&footer_len.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    // 1. Lying header claims `num_nulls = 0`, while bit-packed def_levels encode `[1, 0, 1, 0]`
+    //    (header = (1 << 1) | 1 = 3 for 1 group of 8 bits, byte = 0b0000_0101 = 0x05) with only
+    //    2 non-null values `[10, 30]`. Must decode exact nulls safely rather than failing or reading OOB.
+    let lying = build_v2_int32_page(4, 0, &[0x03, 0x05], &[10, 30]);
+    let batches = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(lying)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap();
+    assert_eq!(
+        collect_rows(&batches),
+        vec![
+            vec![ScalarValue::Int32(10)],
+            vec![ScalarValue::Null],
+            vec![ScalarValue::Int32(30)],
+            vec![ScalarValue::Null],
+        ]
+    );
+
+    // 2. Lying header claims `num_nulls = 0` with corrupt/truncated def_levels -> Corrupt error.
+    let corrupt_def = build_v2_int32_page(4, 0, &[0x03], &[10, 20, 30, 40]);
+    let err = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(corrupt_def)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt(_)));
+
+    // 3. Header claims `num_nulls = 2` with empty def_levels (`def_len == 0`) -> Corrupt error.
+    let missing_def = build_v2_int32_page(4, 2, &[], &[10, 20]);
+    let err2 = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(missing_def)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err2, ParquetError::Corrupt(_)));
 }

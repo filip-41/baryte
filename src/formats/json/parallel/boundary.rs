@@ -1,7 +1,4 @@
 //! Boundary-straddling string/scalar validation and giant-number DFA for parallel JSON parsing.
-//!
-//! Reuses `formats::json::common::{validate_escape_ptr, scan_literal_ptr}`,
-//! `formats::json::scan::scan_number_ptr`, and `kern::json::validate_utf8_char_scalar`.
 
 use crate::formats::json::common::{is_ws, scan_literal_ptr, validate_escape_ptr};
 use crate::formats::json::scan::scan_number_ptr;
@@ -48,17 +45,16 @@ pub(super) fn scan_unquoted_scalar_at(
     src: &[u8],
     start: usize,
 ) -> Result<(usize, NodeKind, u16), ParseError> {
-    let ch = src[start];
-    if ch == b'-' || ch.wrapping_sub(b'0') < 10 {
-        scan_number_at(src, start).map(|(end, fl)| (end, NodeKind::Number, fl))
-    } else if ch == b't' || ch == b'f' || ch == b'n' {
-        scan_literal_at(src, start).map(|(end, k)| (end, k, 0u16))
-    } else {
-        Err(ParseError::new(start, ParseErrorKind::UnexpectedByte))
+    match src[start] {
+        b'-' | b'0'..=b'9' => {
+            scan_number_at(src, start).map(|(end, fl)| (end, NodeKind::Number, fl))
+        }
+        b't' | b'f' | b'n' => scan_literal_at(src, start).map(|(end, k)| (end, k, 0)),
+        _ => Err(ParseError::new(start, ParseErrorKind::UnexpectedByte)),
     }
 }
 
-/// Scans an RFC 8259 number starting at `src[start]` via `formats::json::scan::scan_number_ptr`.
+/// Scans an RFC 8259 number starting at `src[start]`.
 #[inline(always)]
 pub(super) fn scan_number_at(src: &[u8], start: usize) -> Result<(usize, u16), ParseError> {
     let base = src.as_ptr();
@@ -72,7 +68,7 @@ pub(super) fn scan_number_at(src: &[u8], start: usize) -> Result<(usize, u16), P
     }
 }
 
-/// Scans `true`, `false`, or `null` at `src[start]` via `formats::json::common::scan_literal_ptr`.
+/// Scans `true`, `false`, or `null` at `src[start]`.
 #[inline(always)]
 pub(super) fn scan_literal_at(src: &[u8], start: usize) -> Result<(usize, NodeKind), ParseError> {
     let base = src.as_ptr();
@@ -108,7 +104,6 @@ fn validate_utf8_char_at(src: &[u8], pos: usize) -> Result<usize, ParseError> {
     }
 }
 
-/// Exact `O(1)`-amortized check whether byte `p` is preceded by an odd number of `\` bytes.
 #[inline]
 fn is_byte_escaped(
     src: &[u8],
@@ -122,8 +117,6 @@ fn is_byte_escaped(
     }
     let (chunk_start, esc_in) = if p < plans[c_p].start {
         let prev = prev_wave_last_plan.expect("p < wave start requires prev wave plan");
-        // Invariant: `find_str_chunk_resume` looks back at most 17 bytes (`d <= 11`, `p - 6`),
-        // and every non-final chunk has length >= 64, so `prev` always covers `p`.
         debug_assert!(p >= prev.start);
         (prev.start, prev.esc_in)
     } else {
@@ -150,24 +143,19 @@ fn is_unescaped_high_surrogate_at(
     open_q: usize,
     c_hint: usize,
 ) -> bool {
-    if p <= open_q || p + 6 > src.len() {
-        return false;
-    }
-    if src[p] != b'\\'
-        || src[p + 1] != b'u'
-        || is_byte_escaped(src, plans, prev_wave_last_plan, p, c_hint)
-    {
-        return false;
-    }
-    matches!(
-        decode_hex4_bytes(src[p + 2], src[p + 3], src[p + 4], src[p + 5]),
-        Some(0xD800..=0xDBFF)
-    )
+    p > open_q
+        && p + 6 <= src.len()
+        && src[p] == b'\\'
+        && src[p + 1] == b'u'
+        && !is_byte_escaped(src, plans, prev_wave_last_plan, p, c_hint)
+        && matches!(
+            decode_hex4_bytes(src[p + 2], src[p + 3], src[p + 4], src[p + 5]),
+            Some(0xD800..=0xDBFF)
+        )
 }
 
-/// Computes the exact start offset `>= s_c` inside chunk `c` for validating a straddling string
-/// (`str_in[c] == true`), skipping continuation bytes of any escape or UTF-8 sequence owned by
-/// chunk `c - 1` (including the double-high-surrogate guard `\uD83D\uD83D|\uDE00`).
+/// Computes exact resume offset `>= s_c` inside chunk `c` for a straddling string, skipping
+/// continuation bytes of any escape or UTF-8 sequence owned by chunk `c - 1`.
 pub(super) fn find_str_chunk_resume(
     src: &[u8],
     plans: &[ChunkPlan],
@@ -175,83 +163,62 @@ pub(super) fn find_str_chunk_resume(
     c: usize,
     seg_end: usize,
 ) -> usize {
-    let s_c = plans[c].start;
-    let open_q = plans[c].prev_quote_before;
+    let (s_c, open_q) = (plans[c].start, plans[c].prev_quote_before);
     if s_c >= seg_end || open_q == usize::MAX {
         return s_c;
     }
 
-    // Check preceding high surrogates BEFORE `esc_in != 0`, because `\uD83D\ | uDE00` has
-    // `esc_in == 1` at `s_c` (from the low surrogate's `\`) while the pair starts at `s_c - 7`.
+    // Check high surrogates before `esc_in != 0` (`\uD83D\|uDE00` starts at `s_c - 7`).
     for d in (6..=11).rev() {
-        if s_c >= d {
-            let p = s_c - d;
-            if p > open_q
-                && is_unescaped_high_surrogate_at(src, plans, prev_wave_last_plan, p, open_q, c)
-            {
-                let prev_also_hi = p >= 6
-                    && is_unescaped_high_surrogate_at(
-                        src,
-                        plans,
-                        prev_wave_last_plan,
-                        p - 6,
-                        open_q,
-                        c,
-                    );
-                if !prev_also_hi {
-                    if let Ok((np, _)) = validate_escape_at(src, p) {
-                        if np > s_c {
-                            return np.min(seg_end);
-                        }
-                    } else {
-                        return seg_end;
-                    }
-                }
+        if let Some(p) = s_c.checked_sub(d)
+            && is_unescaped_high_surrogate_at(src, plans, prev_wave_last_plan, p, open_q, c)
+            && !p.checked_sub(6).is_some_and(|p2| {
+                is_unescaped_high_surrogate_at(src, plans, prev_wave_last_plan, p2, open_q, c)
+            })
+        {
+            match validate_escape_at(src, p) {
+                Ok((np, _)) if np > s_c => return np.min(seg_end),
+                Ok(_) => {}
+                Err(_) => return seg_end,
             }
         }
     }
 
     if plans[c].esc_in != 0 && s_c > open_q + 1 {
-        return match validate_escape_at(src, s_c - 1) {
-            Ok((np, _)) => np.min(seg_end),
-            Err(_) => seg_end,
-        };
+        return validate_escape_at(src, s_c - 1).map_or(seg_end, |(np, _)| np.min(seg_end));
     }
 
     for d in (2..=5).rev() {
-        if s_c >= d {
-            let p = s_c - d;
-            if p > open_q
-                && p + 2 <= src.len()
-                && src[p] == b'\\'
-                && src[p + 1] == b'u'
-                && !is_byte_escaped(src, plans, prev_wave_last_plan, p, c)
-            {
-                return match validate_escape_at(src, p) {
-                    Ok((np, _)) if np > s_c => np.min(seg_end),
-                    Ok(_) => s_c,
-                    Err(_) => seg_end,
-                };
-            }
+        if let Some(p) = s_c.checked_sub(d)
+            && p > open_q
+            && p + 2 <= src.len()
+            && src[p] == b'\\'
+            && src[p + 1] == b'u'
+            && !is_byte_escaped(src, plans, prev_wave_last_plan, p, c)
+        {
+            return match validate_escape_at(src, p) {
+                Ok((np, _)) if np > s_c => np.min(seg_end),
+                Ok(_) => s_c,
+                Err(_) => seg_end,
+            };
         }
     }
 
     if (src[s_c] & 0xC0) == 0x80 {
         for d in 1..=3 {
-            if s_c >= d {
-                let p = s_c - d;
-                if p > open_q && src[p] >= 0xC0 {
-                    if let Ok(np) = validate_utf8_char_at(src, p)
-                        && np > s_c
-                    {
-                        return np.min(seg_end);
-                    }
-                    break;
+            if let Some(p) = s_c.checked_sub(d)
+                && p > open_q
+                && src[p] >= 0xC0
+            {
+                if let Ok(np) = validate_utf8_char_at(src, p)
+                    && np > s_c
+                {
+                    return np.min(seg_end);
                 }
+                break;
             }
         }
     }
-
     s_c
 }
 
@@ -270,9 +237,6 @@ fn block_has_bs_ctrl(bs_ctrl_bits: &[u64], b: usize) -> bool {
     (bs_ctrl_bits[b >> 6] & (1u64 << (b & 63))) != 0
 }
 
-/// Walks set bits of `sp` (exact positions of `\`, `< 0x20`, `>= 0x80` inside 64 B block `b`)
-/// directly via `trailing_zeros()`, skipping clean ASCII bytes with zero byte loads.
-/// Returns `(next_abs_pos, has_bs, has_non_ascii)` where `next_abs_pos >= blk_end`.
 #[inline(always)]
 fn validate_block_by_mask(
     src: &[u8],
@@ -281,41 +245,36 @@ fn validate_block_by_mask(
     mut sp: u64,
     check_utf8: bool,
 ) -> Result<(usize, bool, bool), ParseError> {
-    let mut has_bs = false;
-    let mut has_na = false;
-    let mut next_p = blk_end;
+    let (mut has_bs, mut has_na, mut next_p) = (false, false, blk_end);
     while sp != 0 {
-        let bit = sp.trailing_zeros() as usize;
-        let q = blk_abs + bit;
-        let byte = src[q];
-        let nq = if byte == b'\\' {
-            has_bs = true;
-            let (np, esc_na) = validate_escape_at(src, q)?;
-            has_na |= esc_na;
-            np
-        } else if byte < 0x20 {
-            return Err(ParseError::new(q, ParseErrorKind::InvalidControlChar));
-        } else {
-            has_na = true;
-            if check_utf8 {
-                validate_utf8_char_at(src, q)?
-            } else {
-                q + 1
+        let q = blk_abs + (sp.trailing_zeros() as usize);
+        let nq = match src[q] {
+            b'\\' => {
+                has_bs = true;
+                let (np, esc_na) = validate_escape_at(src, q)?;
+                has_na |= esc_na;
+                np
+            }
+            0..=0x1F => return Err(ParseError::new(q, ParseErrorKind::InvalidControlChar)),
+            _ => {
+                has_na = true;
+                if check_utf8 {
+                    validate_utf8_char_at(src, q)?
+                } else {
+                    q + 1
+                }
             }
         };
         if nq >= blk_end {
             next_p = nq;
             break;
         }
-        let rel_nq = nq - blk_abs;
-        sp &= !0u64 << rel_nq;
+        sp &= !0u64 << (nq - blk_abs);
     }
     Ok((next_p, has_bs, has_na))
 }
 
-/// Validates string span `[seg_start, seg_end)` using Phase 1A `BlockMasks` (`special`) and
-/// `bs_ctrl_bits` so pure-ASCII and escape-free UTF-8 spans require zero per-byte scanning, and
-/// escaped blocks jump directly from special byte to special byte via `sp.trailing_zeros()`.
+/// Validates string span `[seg_start, seg_end)` using Phase 1A `BlockMasks` and `bs_ctrl_bits`.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_string_span_fast(
@@ -331,10 +290,8 @@ pub(super) fn validate_string_span_fast(
     if seg_start >= seg_end {
         return Ok(0);
     }
-    let rel_lo = seg_start - chunk_start;
-    let rel_hi = seg_end - chunk_start;
-    let b_lo = rel_lo >> 6;
-    let b_hi = (rel_hi - 1) >> 6;
+    let (rel_lo, rel_hi) = (seg_start - chunk_start, seg_end - chunk_start);
+    let (b_lo, b_hi) = (rel_lo >> 6, (rel_hi - 1) >> 6);
 
     if b_lo == b_hi {
         let sp = block_special_slice(masks, b_lo, rel_lo & 63, rel_hi - (b_lo << 6));
@@ -349,8 +306,7 @@ pub(super) fn validate_string_span_fast(
         return Ok(pack_str_flags(has_bs, has_na));
     }
 
-    let mut any_special = false;
-    let mut need_scan = false;
+    let (mut any_special, mut need_scan) = (false, false);
     for b in b_lo..=b_hi {
         let bit_lo = if b == b_lo { rel_lo & 63 } else { 0 };
         let bit_hi = if b == b_hi { rel_hi - (b_hi << 6) } else { 64 };
@@ -369,9 +325,7 @@ pub(super) fn validate_string_span_fast(
         return Ok(STR_FLAG_HAS_NON_ASCII);
     }
 
-    let mut has_bs = false;
-    let mut has_na = false;
-    let mut p = seg_start;
+    let (mut has_bs, mut has_na, mut p) = (false, false, seg_start);
     while p < seg_end {
         let b = (p - chunk_start) >> 6;
         let blk_abs = chunk_start + (b << 6);
@@ -379,17 +333,15 @@ pub(super) fn validate_string_span_fast(
         let sp = block_special_slice(masks, b, (p - chunk_start) & 63, blk_end - blk_abs);
         if sp == 0 {
             p = blk_end;
-            continue;
-        }
-        if !check_utf8 && !block_has_bs_ctrl(bs_ctrl_bits, b) {
+        } else if !check_utf8 && !block_has_bs_ctrl(bs_ctrl_bits, b) {
             has_na = true;
             p = blk_end;
-            continue;
+        } else {
+            let (np, hb, hna) = validate_block_by_mask(src, blk_abs, blk_end, sp, check_utf8)?;
+            has_bs |= hb;
+            has_na |= hna;
+            p = np;
         }
-        let (np, hb, hna) = validate_block_by_mask(src, blk_abs, blk_end, sp, check_utf8)?;
-        has_bs |= hb;
-        has_na |= hna;
-        p = np;
     }
     Ok(pack_str_flags(has_bs, has_na))
 }
@@ -402,8 +354,7 @@ pub(super) fn find_close_quote_in_chunk(
     open_q: usize,
 ) -> Option<usize> {
     let rel = open_q - chunk_start;
-    let mut b = rel >> 6;
-    let bit = rel & 63;
+    let (mut b, bit) = (rel >> 6, rel & 63);
     if bit < 63 {
         let rem = masks[b].q_unesc & (!0u64 << (bit + 1));
         if rem != 0 {
@@ -420,10 +371,6 @@ pub(super) fn find_close_quote_in_chunk(
     }
     None
 }
-
-// -----------------------------------------------------------------------------
-// 8-state RFC 8259 number DFA for multi-chunk numbers (> chunk_size bytes).
-// -----------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -442,62 +389,15 @@ pub(super) enum NumDfaState {
 impl NumDfaState {
     #[inline(always)]
     pub(super) const fn step(self, b: u8) -> Self {
-        match self {
-            Self::AfterMinus => {
-                if b == b'0' {
-                    Self::AfterZero
-                } else if b.wrapping_sub(b'1') < 9 {
-                    Self::IntDigits
-                } else {
-                    Self::Err
-                }
-            }
-            Self::AfterZero => {
-                if b == b'.' {
-                    Self::AfterDot
-                } else if (b | 0x20) == b'e' {
-                    Self::AfterExp
-                } else {
-                    Self::Err
-                }
-            }
-            Self::IntDigits => {
-                if b.wrapping_sub(b'0') < 10 {
-                    Self::IntDigits
-                } else if b == b'.' {
-                    Self::AfterDot
-                } else if (b | 0x20) == b'e' {
-                    Self::AfterExp
-                } else {
-                    Self::Err
-                }
-            }
-            Self::AfterDot | Self::FracDigits => {
-                if b.wrapping_sub(b'0') < 10 {
-                    Self::FracDigits
-                } else if matches!(self, Self::FracDigits) && (b | 0x20) == b'e' {
-                    Self::AfterExp
-                } else {
-                    Self::Err
-                }
-            }
-            Self::AfterExp => {
-                if b == b'+' || b == b'-' {
-                    Self::AfterExpSign
-                } else if b.wrapping_sub(b'0') < 10 {
-                    Self::ExpDigits
-                } else {
-                    Self::Err
-                }
-            }
-            Self::AfterExpSign | Self::ExpDigits => {
-                if b.wrapping_sub(b'0') < 10 {
-                    Self::ExpDigits
-                } else {
-                    Self::Err
-                }
-            }
-            Self::Err => Self::Err,
+        match (self, b) {
+            (Self::AfterMinus, b'0') => Self::AfterZero,
+            (Self::AfterMinus, b'1'..=b'9') | (Self::IntDigits, b'0'..=b'9') => Self::IntDigits,
+            (Self::AfterZero | Self::IntDigits, b'.') => Self::AfterDot,
+            (Self::AfterZero | Self::IntDigits | Self::FracDigits, b'e' | b'E') => Self::AfterExp,
+            (Self::AfterDot | Self::FracDigits, b'0'..=b'9') => Self::FracDigits,
+            (Self::AfterExp, b'+' | b'-') => Self::AfterExpSign,
+            (Self::AfterExp | Self::AfterExpSign | Self::ExpDigits, b'0'..=b'9') => Self::ExpDigits,
+            _ => Self::Err,
         }
     }
 
@@ -509,11 +409,9 @@ impl NumDfaState {
         )
     }
 
-    /// Returns `true` when `bad_b` terminated a valid number (grammar/trailing follow error
-    /// rather than `InvalidNumber`, excluding leading zero `01`).
     #[inline(always)]
     pub(super) const fn is_follow_err(self, bad_b: u8) -> bool {
-        self.is_accepting() && !(matches!(self, Self::AfterZero) && bad_b.wrapping_sub(b'0') < 10)
+        self.is_accepting() && !(matches!(self, Self::AfterZero) && bad_b.is_ascii_digit())
     }
 }
 
@@ -529,9 +427,7 @@ pub(super) fn num_dfa_run_slice(
         if next == NumDfaState::Err {
             return (NumDfaState::Err, state, i, has_fe);
         }
-        if matches!(next, NumDfaState::AfterDot | NumDfaState::AfterExp) {
-            has_fe = true;
-        }
+        has_fe |= matches!(next, NumDfaState::AfterDot | NumDfaState::AfterExp);
         state = next;
     }
     (state, state, bytes.len(), has_fe)

@@ -54,6 +54,26 @@ impl fmt::Display for CompressError {
 
 impl core::error::Error for CompressError {}
 
+fn prepare_out(
+    out: &mut Vec<u8>,
+    expected: usize,
+    max_bytes: usize,
+    resize: bool,
+) -> Result<(), CompressError> {
+    if expected > max_bytes {
+        return Err(CompressError::OutOfMemory);
+    }
+    out.clear();
+    if out.capacity() < expected {
+        out.try_reserve_exact(expected)
+            .map_err(|_| CompressError::OutOfMemory)?;
+    }
+    if resize {
+        out.resize(expected, 0);
+    }
+    Ok(())
+}
+
 /// Copies an overlapping or non-overlapping back-reference match of length `len` into
 /// `dst_base[out_pos..out_pos + len]` from `dst_base[out_pos - offset..]`.
 ///
@@ -87,37 +107,19 @@ unsafe fn copy_match_raw(
     // SAFETY: Caller guarantees `dst_base` is valid for `expected` bytes and `..cur` is
     // initialized; bounds checks above guarantee `cur - offset < cur` and `new_pos <= expected`.
     unsafe {
-        if offset >= 8 {
-            if len <= 16 && cur + 16 <= expected {
-                let src = dst_base.add(cur - offset);
-                let dst = dst_base.add(cur);
-                core::ptr::copy_nonoverlapping(src, dst, 8);
-                if len > 8 {
-                    core::ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
-                }
-            } else if offset >= len {
-                core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), len);
-            } else {
-                let mut written = 0usize;
-                while written < len {
-                    let chunk = (len - written).min(offset);
-                    core::ptr::copy_nonoverlapping(
-                        dst_base.add(cur + written - offset),
-                        dst_base.add(cur + written),
-                        chunk,
-                    );
-                    written += chunk;
-                }
+        if offset >= 8 && len <= 16 && cur + 16 <= expected {
+            let (src, dst) = (dst_base.add(cur - offset), dst_base.add(cur));
+            core::ptr::copy_nonoverlapping(src, dst, 8);
+            if len > 8 {
+                core::ptr::copy_nonoverlapping(src.add(8), dst.add(8), 8);
             }
+        } else if offset >= len {
+            core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), len);
         } else if offset == 1 {
-            let b = *dst_base.add(cur - 1);
-            core::ptr::write_bytes(dst_base.add(cur), b, len);
+            core::ptr::write_bytes(dst_base.add(cur), *dst_base.add(cur - 1), len);
         } else {
-            // Overlapping small offset (2..=7): double the copied pattern progressively.
-            let mut written = 0usize;
-            let first = len.min(offset);
-            core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), first);
-            written += first;
+            let mut written = len.min(offset);
+            core::ptr::copy_nonoverlapping(dst_base.add(cur - offset), dst_base.add(cur), written);
             while written < len {
                 let chunk = (len - written).min(written);
                 core::ptr::copy_nonoverlapping(
@@ -139,14 +141,12 @@ pub fn decompress_snappy(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<(), CompressError> {
-    let src_len = src.len();
     let mut pos = 0usize;
-    let mut uncompressed_len = 0u32;
-    let mut shift = 0u32;
+    let (mut uncompressed_len, mut shift) = (0u32, 0u32);
     loop {
-        let Some(&b) = src.get(pos) else {
-            return Err(CompressError::Corrupt("truncated Snappy length varint"));
-        };
+        let &b = src
+            .get(pos)
+            .ok_or(CompressError::Corrupt("truncated Snappy length varint"))?;
         pos += 1;
         if shift == 28 && (b & 0xF0) != 0 {
             return Err(CompressError::Corrupt("Snappy length varint overflow"));
@@ -161,37 +161,26 @@ pub fn decompress_snappy(
         }
     }
     let expected = uncompressed_len as usize;
-    if expected > max_bytes {
-        return Err(CompressError::OutOfMemory);
-    }
-    out.clear();
-    if out.capacity() < expected {
-        out.try_reserve(expected)
-            .map_err(|_| CompressError::OutOfMemory)?;
-    }
+    prepare_out(out, expected, max_bytes, false)?;
 
-    let src_ptr = src.as_ptr();
-    let dst_base = out.as_mut_ptr();
+    let (src_len, src_ptr, dst_base) = (src.len(), src.as_ptr(), out.as_mut_ptr());
     let mut out_pos = 0usize;
 
     while pos < src_len {
         // SAFETY: `pos < src_len` is checked by the loop condition.
         let tag = unsafe { *src_ptr.add(pos) };
         pos += 1;
-        match tag & 0x03 {
+        let (len, offset) = match tag & 0x03 {
             0 => {
-                // Literal
                 let len_code = (tag >> 2) as usize;
                 let lit_len = if len_code < 60 {
                     len_code + 1
                 } else {
                     let nb = len_code - 59; // 1..=4
-                    let Some(end) = pos.checked_add(nb) else {
-                        return Err(CompressError::Corrupt("Snappy literal len overflow"));
-                    };
-                    if end > src_len {
-                        return Err(CompressError::Corrupt("truncated Snappy literal length"));
-                    }
+                    let end = pos
+                        .checked_add(nb)
+                        .filter(|&e| e <= src_len)
+                        .ok_or(CompressError::Corrupt("truncated Snappy literal length"))?;
                     let mut v = 0usize;
                     for i in 0..nb {
                         // SAFETY: `pos + i < end <= src_len`.
@@ -209,20 +198,14 @@ pub fn decompress_snappy(
                     pos += lit_len;
                     out_pos += lit_len;
                 } else {
-                    let Some(lit_end) = pos.checked_add(lit_len) else {
-                        return Err(CompressError::Corrupt("Snappy literal slice overflow"));
-                    };
-                    if lit_end > src_len {
-                        return Err(CompressError::Corrupt("truncated Snappy literal bytes"));
-                    }
-                    let Some(next_out) = out_pos.checked_add(lit_len) else {
-                        return Err(CompressError::Corrupt("Snappy output overflow"));
-                    };
-                    if next_out > expected {
-                        return Err(CompressError::Corrupt(
-                            "Snappy literal exceeds uncompressed length",
-                        ));
-                    }
+                    let lit_end = pos
+                        .checked_add(lit_len)
+                        .filter(|&e| e <= src_len)
+                        .ok_or(CompressError::Corrupt("truncated Snappy literal bytes"))?;
+                    let next_out = out_pos
+                        .checked_add(lit_len)
+                        .filter(|&e| e <= expected)
+                        .ok_or(CompressError::Corrupt("Snappy literal exceeds output"))?;
                     // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= expected`.
                     unsafe {
                         core::ptr::copy_nonoverlapping(
@@ -231,58 +214,44 @@ pub fn decompress_snappy(
                             lit_len,
                         );
                     }
-                    pos = lit_end;
-                    out_pos = next_out;
+                    (pos, out_pos) = (lit_end, next_out);
                 }
+                continue;
             }
             1 => {
-                // Copy with 1-byte offset (len in 4..=11)
-                let len = (((tag >> 2) & 0x07) as usize) + 4;
                 if pos >= src_len {
-                    return Err(CompressError::Corrupt(
-                        "truncated Snappy 1-byte copy offset",
-                    ));
+                    return Err(CompressError::Corrupt("truncated Snappy 1-byte offset"));
                 }
                 // SAFETY: `pos < src_len` verified above.
-                let lo = unsafe { *src_ptr.add(pos) } as usize;
+                let off = (((tag >> 5) as usize) << 8) | (unsafe { *src_ptr.add(pos) } as usize);
                 pos += 1;
-                let offset = (((tag >> 5) as usize) << 8) | lo;
-                // SAFETY: `dst_base` has capacity >= `expected` and `..out_pos` is initialized.
-                unsafe { copy_match_raw(dst_base, &mut out_pos, offset, len, expected)? };
+                ((((tag >> 2) & 0x07) as usize) + 4, off)
             }
             2 => {
-                // Copy with 2-byte offset (len in 1..=64)
-                let len = ((tag >> 2) as usize) + 1;
                 if pos + 2 > src_len {
-                    return Err(CompressError::Corrupt(
-                        "truncated Snappy 2-byte copy offset",
-                    ));
+                    return Err(CompressError::Corrupt("truncated Snappy 2-byte offset"));
                 }
                 // SAFETY: `pos + 2 <= src_len` verified above.
-                let offset = unsafe {
+                let off = unsafe {
                     u16::from_le(core::ptr::read_unaligned(src_ptr.add(pos).cast::<u16>())) as usize
                 };
                 pos += 2;
-                // SAFETY: `dst_base` has capacity >= `expected` and `..out_pos` is initialized.
-                unsafe { copy_match_raw(dst_base, &mut out_pos, offset, len, expected)? };
+                (((tag >> 2) as usize) + 1, off)
             }
             _ => {
-                // Copy with 4-byte offset (len in 1..=64)
-                let len = ((tag >> 2) as usize) + 1;
                 if pos + 4 > src_len {
-                    return Err(CompressError::Corrupt(
-                        "truncated Snappy 4-byte copy offset",
-                    ));
+                    return Err(CompressError::Corrupt("truncated Snappy 4-byte offset"));
                 }
                 // SAFETY: `pos + 4 <= src_len` verified above.
-                let offset = unsafe {
+                let off = unsafe {
                     u32::from_le(core::ptr::read_unaligned(src_ptr.add(pos).cast::<u32>())) as usize
                 };
                 pos += 4;
-                // SAFETY: `dst_base` has capacity >= `expected` and `..out_pos` is initialized.
-                unsafe { copy_match_raw(dst_base, &mut out_pos, offset, len, expected)? };
+                (((tag >> 2) as usize) + 1, off)
             }
-        }
+        };
+        // SAFETY: `dst_base` has capacity >= `expected` and `..out_pos` is initialized.
+        unsafe { copy_match_raw(dst_base, &mut out_pos, offset, len, expected)? };
     }
 
     if out_pos != expected {
@@ -291,10 +260,33 @@ pub fn decompress_snappy(
         ));
     }
     // SAFETY: Every byte in `0..expected` has been initialized and `out.capacity() >= expected`.
-    unsafe {
-        out.set_len(expected);
-    }
+    unsafe { out.set_len(expected) };
     Ok(())
+}
+
+#[inline]
+fn read_lz4_extra(
+    src_ptr: *const u8,
+    src_len: usize,
+    pos: &mut usize,
+    mut len: usize,
+    expected_len: usize,
+) -> Result<usize, CompressError> {
+    loop {
+        if *pos >= src_len {
+            return Err(CompressError::Corrupt("truncated LZ4_RAW length"));
+        }
+        // SAFETY: `*pos < src_len` verified above.
+        let extra = unsafe { *src_ptr.add(*pos) };
+        *pos += 1;
+        len = len
+            .checked_add(extra as usize)
+            .filter(|&l| l <= expected_len)
+            .ok_or(CompressError::Corrupt("LZ4_RAW length exceeds output"))?;
+        if extra != 255 {
+            return Ok(len);
+        }
+    }
 }
 
 /// Decompresses an `LZ4_RAW` block into `out`, verifying `expected_len <= max_bytes`.
@@ -304,26 +296,17 @@ pub fn decompress_lz4_raw(
     out: &mut Vec<u8>,
     max_bytes: usize,
 ) -> Result<(), CompressError> {
-    if expected_len > max_bytes {
-        return Err(CompressError::OutOfMemory);
-    }
-    out.clear();
-    if out.capacity() < expected_len {
-        out.try_reserve(expected_len)
-            .map_err(|_| CompressError::OutOfMemory)?;
-    }
+    prepare_out(out, expected_len, max_bytes, false)?;
     if expected_len == 0 {
-        if src.is_empty() {
-            return Ok(());
-        }
-        return Err(CompressError::Corrupt("non-empty LZ4_RAW for 0-byte page"));
+        return if src.is_empty() {
+            Ok(())
+        } else {
+            Err(CompressError::Corrupt("non-empty LZ4_RAW for 0-byte page"))
+        };
     }
 
-    let src_len = src.len();
-    let src_ptr = src.as_ptr();
-    let dst_base = out.as_mut_ptr();
-    let mut pos = 0usize;
-    let mut out_pos = 0usize;
+    let (src_len, src_ptr, dst_base) = (src.len(), src.as_ptr(), out.as_mut_ptr());
+    let (mut pos, mut out_pos) = (0usize, 0usize);
 
     while pos < src_len {
         // SAFETY: `pos < src_len` checked by loop condition.
@@ -332,50 +315,24 @@ pub fn decompress_lz4_raw(
 
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
-            loop {
-                if pos >= src_len {
-                    return Err(CompressError::Corrupt("truncated LZ4_RAW literal length"));
-                }
-                // SAFETY: `pos < src_len` verified above.
-                let extra = unsafe { *src_ptr.add(pos) };
-                pos += 1;
-                lit_len = lit_len
-                    .checked_add(extra as usize)
-                    .ok_or(CompressError::Corrupt("LZ4_RAW literal length overflow"))?;
-                if lit_len > expected_len {
-                    return Err(CompressError::Corrupt("LZ4_RAW literal exceeds output"));
-                }
-                if extra != 255 {
-                    break;
-                }
-            }
+            lit_len = read_lz4_extra(src_ptr, src_len, &mut pos, lit_len, expected_len)?;
         }
         let lit_end = pos
             .checked_add(lit_len)
-            .ok_or(CompressError::Corrupt("LZ4_RAW literal slice overflow"))?;
-        if lit_end > src_len {
-            return Err(CompressError::Corrupt("truncated LZ4_RAW literals"));
-        }
+            .filter(|&e| e <= src_len)
+            .ok_or(CompressError::Corrupt("truncated LZ4_RAW literals"))?;
         let next_out = out_pos
             .checked_add(lit_len)
-            .ok_or(CompressError::Corrupt("LZ4_RAW output overflow"))?;
-        if next_out > expected_len {
-            return Err(CompressError::Corrupt(
-                "LZ4_RAW literals exceed uncompressed size",
-            ));
-        }
+            .filter(|&e| e <= expected_len)
+            .ok_or(CompressError::Corrupt("LZ4_RAW literals exceed output"))?;
         // SAFETY: `pos..lit_end <= src_len` and `out_pos..next_out <= expected_len`.
         unsafe {
             core::ptr::copy_nonoverlapping(src_ptr.add(pos), dst_base.add(out_pos), lit_len);
         }
-        pos = lit_end;
-        out_pos = next_out;
-
-        // The final sequence in an LZ4 block ends right after its literal run.
+        (pos, out_pos) = (lit_end, next_out);
         if pos == src_len {
             break;
         }
-
         if pos + 2 > src_len {
             return Err(CompressError::Corrupt("truncated LZ4_RAW match offset"));
         }
@@ -384,26 +341,9 @@ pub fn decompress_lz4_raw(
             u16::from_le(core::ptr::read_unaligned(src_ptr.add(pos).cast::<u16>())) as usize
         };
         pos += 2;
-
         let mut match_len = ((token & 0x0F) as usize) + 4;
         if (token & 0x0F) == 15 {
-            loop {
-                if pos >= src_len {
-                    return Err(CompressError::Corrupt("truncated LZ4_RAW match length"));
-                }
-                // SAFETY: `pos < src_len` verified above.
-                let extra = unsafe { *src_ptr.add(pos) };
-                pos += 1;
-                match_len = match_len
-                    .checked_add(extra as usize)
-                    .ok_or(CompressError::Corrupt("LZ4_RAW match length overflow"))?;
-                if match_len > expected_len {
-                    return Err(CompressError::Corrupt("LZ4_RAW match exceeds output"));
-                }
-                if extra != 255 {
-                    break;
-                }
-            }
+            match_len = read_lz4_extra(src_ptr, src_len, &mut pos, match_len, expected_len)?;
         }
         // SAFETY: `dst_base` has capacity >= `expected_len` and `..out_pos` is initialized.
         unsafe { copy_match_raw(dst_base, &mut out_pos, offset, match_len, expected_len)? };
@@ -415,14 +355,12 @@ pub fn decompress_lz4_raw(
         ));
     }
     // SAFETY: Every byte in `0..expected_len` has been initialized and capacity >= `expected_len`.
-    unsafe {
-        out.set_len(expected_len);
-    }
+    unsafe { out.set_len(expected_len) };
     Ok(())
 }
 
 /// Computes IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`) for RFC 1952 Gzip trailer verification.
-#[cfg(all(feature = "fmt-parquet", any(target_family = "wasm", miri, test)))]
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 fn crc32_ieee(data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut tbl = [0u32; 256];
@@ -450,45 +388,28 @@ fn crc32_ieee(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Strips an RFC 1952 Gzip header and 8-byte trailer, returning `(deflate_stream, crc32, isize)`.
-#[cfg(all(feature = "fmt-parquet", any(target_family = "wasm", miri, test)))]
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 fn strip_gzip_wrapper(src: &[u8]) -> Result<(&[u8], u32, u32), CompressError> {
-    if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 {
+    if src.len() < 18 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8 || (src[3] & 0xE0) != 0 {
         return Err(CompressError::Corrupt("invalid Gzip header"));
     }
-    let flg = src[3];
-    if (flg & 0xE0) != 0 {
-        return Err(CompressError::Corrupt("invalid Gzip reserved flags"));
-    }
-    let mut pos = 10usize;
+    let (flg, mut pos) = (src[3], 10usize);
     if (flg & 0x04) != 0 {
-        let xlen_bytes = src
+        let xb = src
             .get(pos..pos + 2)
-            .ok_or(CompressError::Corrupt("truncated Gzip FEXTRA length"))?;
-        let xlen = u16::from_le_bytes([xlen_bytes[0], xlen_bytes[1]]) as usize;
+            .ok_or(CompressError::Corrupt("truncated Gzip FEXTRA"))?;
         pos = pos
-            .checked_add(2 + xlen)
+            .checked_add(2 + u16::from_le_bytes([xb[0], xb[1]]) as usize)
             .ok_or(CompressError::Corrupt("Gzip FEXTRA overflow"))?;
     }
-    if (flg & 0x08) != 0 {
-        while *src
-            .get(pos)
-            .ok_or(CompressError::Corrupt("unterminated Gzip FNAME"))?
-            != 0
-        {
-            pos += 1;
+    for bit in [0x08u8, 0x10] {
+        if (flg & bit) != 0 {
+            let rel = src
+                .get(pos..)
+                .and_then(|s| s.iter().position(|&b| b == 0))
+                .ok_or(CompressError::Corrupt("unterminated Gzip header string"))?;
+            pos += rel + 1;
         }
-        pos += 1;
-    }
-    if (flg & 0x10) != 0 {
-        while *src
-            .get(pos)
-            .ok_or(CompressError::Corrupt("unterminated Gzip FCOMMENT"))?
-            != 0
-        {
-            pos += 1;
-        }
-        pos += 1;
     }
     if (flg & 0x02) != 0 {
         pos = pos
@@ -498,13 +419,15 @@ fn strip_gzip_wrapper(src: &[u8]) -> Result<(&[u8], u32, u32), CompressError> {
     if pos + 8 > src.len() {
         return Err(CompressError::Corrupt("truncated Gzip stream"));
     }
-    let trailer = &src[src.len() - 8..];
-    let crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
-    let isize_val = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
-    Ok((&src[pos..src.len() - 8], crc, isize_val))
+    let t = &src[src.len() - 8..];
+    Ok((
+        &src[pos..src.len() - 8],
+        u32::from_le_bytes(t[..4].try_into().unwrap()),
+        u32::from_le_bytes(t[4..].try_into().unwrap()),
+    ))
 }
 
-#[cfg(all(feature = "fmt-parquet", any(target_family = "wasm", miri, test)))]
+#[cfg(all(feature = "io-gzip", any(target_family = "wasm", miri, test)))]
 fn decompress_gzip_portable(
     src: &[u8],
     expected_len: usize,
@@ -539,14 +462,11 @@ pub fn decompress_gzip(
     if expected_len > max_bytes {
         return Err(CompressError::OutOfMemory);
     }
-    #[cfg(feature = "fmt-parquet")]
+    #[cfg(feature = "io-gzip")]
     {
         #[cfg(all(not(target_family = "wasm"), not(miri)))]
         {
-            out.clear();
-            out.try_reserve_exact(expected_len)
-                .map_err(|_| CompressError::OutOfMemory)?;
-            out.resize(expected_len, 0);
+            prepare_out(out, expected_len, max_bytes, true)?;
             let (written, rc) = zlib_rs::decompress_slice(
                 out,
                 src,
@@ -564,88 +484,62 @@ pub fn decompress_gzip(
             decompress_gzip_portable(src, expected_len, out, max_bytes)
         }
     }
-    #[cfg(not(feature = "fmt-parquet"))]
+    #[cfg(not(feature = "io-gzip"))]
     {
         let _ = (src, out);
         Err(CompressError::Unsupported(
-            "Gzip decompression requires the `fmt-parquet` feature",
+            "Gzip decompression requires the `io-gzip` feature",
         ))
     }
 }
 
-/// Verifies that every RFC 8878 Zstandard frame in `src` (including `Single_Segment` frames and
-/// concatenated multi-frame streams) does not request a window larger than `1 << window_log_max`
-/// bytes (closing window-bomb DoS across both C `zstd` and `ruzstd`).
-#[cfg(feature = "fmt-parquet")]
+#[cfg(feature = "io-zstd")]
 fn check_zstd_frame_window_limit(src: &[u8], window_log_max: u32) -> Result<(), CompressError> {
-    const ZSTD_MAGIC: u32 = 0xFD2F_B528;
-    const SKIPPABLE_MAGIC_MASK: u32 = 0xFFFF_FFF0;
-    const SKIPPABLE_MAGIC_BASE: u32 = 0x184D_2A50;
-
+    let read_u32 = |off: usize, msg| -> Result<u32, CompressError> {
+        let b: [u8; 4] = src
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .ok_or(CompressError::Corrupt(msg))?;
+        Ok(u32::from_le_bytes(b))
+    };
     let max_window = 1u64.checked_shl(window_log_max).unwrap_or(u64::MAX);
-    let mut pos = 0usize;
-    let mut saw_zstd_frame = false;
+    let (mut pos, mut saw_frame) = (0usize, false);
     while pos < src.len() {
-        if pos + 4 > src.len() {
-            return Err(CompressError::Corrupt("truncated Zstd frame"));
-        }
-        let magic = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
-        if (magic & SKIPPABLE_MAGIC_MASK) == SKIPPABLE_MAGIC_BASE {
-            if pos + 8 > src.len() {
-                return Err(CompressError::Corrupt("truncated Zstd skippable frame"));
-            }
-            let frame_sz =
-                u32::from_le_bytes([src[pos + 4], src[pos + 5], src[pos + 6], src[pos + 7]])
-                    as usize;
+        let magic = read_u32(pos, "truncated Zstd frame")?;
+        if (magic & 0xFFFF_FFF0) == 0x184D_2A50 {
+            let skip = read_u32(pos + 4, "truncated Zstd skippable frame")? as usize;
             pos = pos
                 .checked_add(8)
-                .and_then(|p| p.checked_add(frame_sz))
-                .ok_or(CompressError::Corrupt("Zstd skippable frame overflow"))?;
-            if pos > src.len() {
-                return Err(CompressError::Corrupt("truncated Zstd skippable frame"));
-            }
+                .and_then(|p| p.checked_add(skip))
+                .filter(|&p| p <= src.len())
+                .ok_or(CompressError::Corrupt("truncated Zstd skippable frame"))?;
             continue;
         }
-        if magic != ZSTD_MAGIC {
+        if magic != 0xFD2F_B528 {
             return Err(CompressError::Corrupt("invalid Zstd frame magic"));
         }
         let &fhd = src
             .get(pos + 4)
             .ok_or(CompressError::Corrupt("truncated Zstd frame header"))?;
-        let fcs_flag = fhd >> 6;
-        let single_segment = (fhd & 0x20) != 0;
-        let has_checksum = (fhd & 0x04) != 0;
-        let dict_id_len = match fhd & 0x03 {
-            0 => 0usize,
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        };
+        let (fcs_flag, single_segment, has_checksum) =
+            (fhd >> 6, (fhd & 0x20) != 0, (fhd & 0x04) != 0);
         let mut cursor = pos + 5;
         if !single_segment {
             let &wd = src
                 .get(cursor)
                 .ok_or(CompressError::Corrupt("truncated Zstd window descriptor"))?;
             cursor += 1;
-            let exponent = u32::from(wd >> 3);
-            let mantissa = u64::from(wd & 0x07);
-            let window_log = 10u32 + exponent;
-            let Some(window_base) = 1u64.checked_shl(window_log) else {
-                return Err(CompressError::Corrupt("Zstd window size exceeds limit"));
-            };
-            let window_size =
-                window_base.saturating_add((window_base >> 3).saturating_mul(mantissa));
-            if window_size > max_window {
+            let base = 1u64
+                .checked_shl(10 + u32::from(wd >> 3))
+                .ok_or(CompressError::Corrupt("Zstd window size exceeds limit"))?;
+            if base.saturating_add((base >> 3).saturating_mul(u64::from(wd & 0x07))) > max_window {
                 return Err(CompressError::Corrupt("Zstd window size exceeds limit"));
             }
         }
         cursor = cursor
-            .checked_add(dict_id_len)
-            .ok_or(CompressError::Corrupt("Zstd frame header overflow"))?;
-        if cursor > src.len() {
-            return Err(CompressError::Corrupt("truncated Zstd frame header"));
-        }
-        // RFC 8878 §3.1.1.1.1.2 `FCS_Field_Size`.
+            .checked_add([0usize, 1, 2, 4][(fhd & 0x03) as usize])
+            .filter(|&c| c <= src.len())
+            .ok_or(CompressError::Corrupt("truncated Zstd frame header"))?;
         let fcs_len = match (fcs_flag, single_segment) {
             (0, false) => 0usize,
             (0, true) => 1,
@@ -653,82 +547,79 @@ fn check_zstd_frame_window_limit(src: &[u8], window_log_max: u32) -> Result<(), 
             (2, _) => 4,
             _ => 8,
         };
-        let fcs_end = cursor
-            .checked_add(fcs_len)
-            .ok_or(CompressError::Corrupt("Zstd frame header overflow"))?;
-        if fcs_end > src.len() {
-            return Err(CompressError::Corrupt("truncated Zstd frame content size"));
-        }
+        let fcs_slice = src
+            .get(cursor..cursor.saturating_add(fcs_len))
+            .ok_or(CompressError::Corrupt("truncated Zstd frame content size"))?;
         if single_segment {
-            let fcs: u64 = match fcs_len {
-                1 => u64::from(src[cursor]),
-                2 => u64::from(u16::from_le_bytes([src[cursor], src[cursor + 1]])) + 256,
-                4 => u64::from(u32::from_le_bytes([
-                    src[cursor],
-                    src[cursor + 1],
-                    src[cursor + 2],
-                    src[cursor + 3],
-                ])),
-                _ => u64::from_le_bytes([
-                    src[cursor],
-                    src[cursor + 1],
-                    src[cursor + 2],
-                    src[cursor + 3],
-                    src[cursor + 4],
-                    src[cursor + 5],
-                    src[cursor + 6],
-                    src[cursor + 7],
-                ]),
+            let fcs = match fcs_len {
+                1 => u64::from(fcs_slice[0]),
+                2 => u64::from(u16::from_le_bytes([fcs_slice[0], fcs_slice[1]])) + 256,
+                4 => u64::from(u32::from_le_bytes(fcs_slice.try_into().unwrap())),
+                _ => u64::from_le_bytes(fcs_slice.try_into().unwrap()),
             };
             if fcs > max_window {
                 return Err(CompressError::Corrupt("Zstd window size exceeds limit"));
             }
         }
-        cursor = fcs_end;
-
-        // Walk blocks so subsequent concatenated frames in multi-frame streams are validated too.
+        cursor += fcs_len;
         loop {
-            if cursor + 3 > src.len() {
-                return Err(CompressError::Corrupt("truncated Zstd block header"));
-            }
-            let hdr = u32::from(src[cursor])
-                | (u32::from(src[cursor + 1]) << 8)
-                | (u32::from(src[cursor + 2]) << 16);
-            cursor += 3;
-            let last_block = (hdr & 1) != 0;
-            let block_type = (hdr >> 1) & 3;
-            let block_size = (hdr >> 3) as usize;
-            let payload_len = match block_type {
-                0 | 2 => block_size,
+            let hb = src
+                .get(cursor..cursor + 3)
+                .ok_or(CompressError::Corrupt("truncated Zstd block header"))?;
+            let hdr = u32::from(hb[0]) | (u32::from(hb[1]) << 8) | (u32::from(hb[2]) << 16);
+            let payload_len = match (hdr >> 1) & 3 {
+                0 | 2 => (hdr >> 3) as usize,
                 1 => 1,
                 _ => return Err(CompressError::Corrupt("reserved Zstd block type")),
             };
-            cursor = cursor
+            cursor = (cursor + 3)
                 .checked_add(payload_len)
-                .ok_or(CompressError::Corrupt("Zstd block size overflow"))?;
-            if cursor > src.len() {
-                return Err(CompressError::Corrupt("truncated Zstd block payload"));
-            }
-            if last_block {
+                .filter(|&c| c <= src.len())
+                .ok_or(CompressError::Corrupt("truncated Zstd block payload"))?;
+            if (hdr & 1) != 0 {
                 break;
             }
         }
         if has_checksum {
             cursor = cursor
                 .checked_add(4)
-                .ok_or(CompressError::Corrupt("Zstd checksum overflow"))?;
-            if cursor > src.len() {
-                return Err(CompressError::Corrupt("truncated Zstd content checksum"));
-            }
+                .filter(|&c| c <= src.len())
+                .ok_or(CompressError::Corrupt("truncated Zstd content checksum"))?;
         }
-        saw_zstd_frame = true;
-        pos = cursor;
+        (saw_frame, pos) = (true, cursor);
     }
-    if saw_zstd_frame {
-        Ok(())
-    } else {
-        Err(CompressError::Corrupt("truncated Zstd frame"))
+    saw_frame
+        .then_some(())
+        .ok_or(CompressError::Corrupt("truncated Zstd frame"))
+}
+
+#[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+fn decompress_zstd_c_with(
+    dec: &mut zstd::bulk::Decompressor<'_>,
+    src: &[u8],
+    expected_len: usize,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    window_log_max: u32,
+) -> Result<(), CompressError> {
+    prepare_out(out, expected_len, max_bytes, true)?;
+    check_zstd_frame_window_limit(src, window_log_max)?;
+    let written = dec
+        .decompress_to_buffer(src, out)
+        .map_err(|_| CompressError::Corrupt("Zstd decompression failed"))?;
+    if written != expected_len {
+        return Err(CompressError::Corrupt("Zstd decompressed length mismatch"));
     }
+    Ok(())
+}
+
+#[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+fn new_zstd_dec(window_log_max: u32) -> Result<zstd::bulk::Decompressor<'static>, CompressError> {
+    let mut dec = zstd::bulk::Decompressor::new()
+        .map_err(|_| CompressError::Corrupt("Zstd decompressor init failed"))?;
+    dec.window_log_max(window_log_max)
+        .map_err(|_| CompressError::Corrupt("Zstd window_log_max rejected"))?;
+    Ok(dec)
 }
 
 /// Decompresses a Zstandard frame into `out` enforcing [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] (`25` =>
@@ -759,32 +650,18 @@ pub fn decompress_zstd_with_window_log_max(
     if expected_len > max_bytes {
         return Err(CompressError::OutOfMemory);
     }
-    #[cfg(feature = "fmt-parquet")]
+    #[cfg(feature = "io-zstd")]
     {
-        check_zstd_frame_window_limit(src, window_log_max)?;
-        out.clear();
-        out.try_reserve_exact(expected_len)
-            .map_err(|_| CompressError::OutOfMemory)?;
-        out.resize(expected_len, 0);
-
-        #[cfg(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri)))]
+        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
-            let mut dec = zstd::bulk::Decompressor::new()
-                .map_err(|_| CompressError::Corrupt("Zstd decompressor init failed"))?;
-            dec.window_log_max(window_log_max)
-                .map_err(|_| CompressError::Corrupt("Zstd window_log_max rejected"))?;
-            let written = dec
-                .decompress_to_buffer(src, out)
-                .map_err(|_| CompressError::Corrupt("Zstd decompression failed"))?;
-            if written != expected_len {
-                return Err(CompressError::Corrupt("Zstd decompressed length mismatch"));
-            }
-            Ok(())
+            let mut dec = new_zstd_dec(window_log_max)?;
+            decompress_zstd_c_with(&mut dec, src, expected_len, out, max_bytes, window_log_max)
         }
-        #[cfg(not(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri))))]
+        #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
-            let mut decoder = ruzstd::decoding::FrameDecoder::new();
-            let written = decoder
+            prepare_out(out, expected_len, max_bytes, true)?;
+            check_zstd_frame_window_limit(src, window_log_max)?;
+            let written = ruzstd::decoding::FrameDecoder::new()
                 .decode_all(src, out)
                 .map_err(|_| CompressError::Corrupt("ruzstd decompression failed"))?;
             if written != expected_len {
@@ -795,21 +672,20 @@ pub fn decompress_zstd_with_window_log_max(
             Ok(())
         }
     }
-    #[cfg(not(feature = "fmt-parquet"))]
+    #[cfg(not(feature = "io-zstd"))]
     {
         let _ = (src, out, window_log_max);
         Err(CompressError::Unsupported(
-            "Zstd decompression requires the `fmt-parquet` feature",
+            "Zstd decompression requires the `io-zstd` feature",
         ))
     }
 }
 
-/// Reusable block decompressor holding a persistent Zstandard decompression context
-/// (`window_log_max(25)` = 32 MiB) when native C `zstd` is enabled, avoiding per-page context
-/// allocation across multi-page streams.
+/// Reusable block decompressor caching a Zstandard context (`window_log_max(25)` = 32 MiB) when
+/// native C `zstd` is enabled.
 #[derive(Default)]
 pub struct BlockDecompressor {
-    #[cfg(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri)))]
+    #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
     zstd_ctx: Option<zstd::bulk::Decompressor<'static>>,
 }
 
@@ -825,13 +701,13 @@ impl BlockDecompressor {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            #[cfg(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri)))]
+            #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
             zstd_ctx: None,
         }
     }
 
-    /// Decompresses a Zstandard frame reusing the cached decompression context with
-    /// [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] (`25` => `32 MiB`) enforced.
+    /// Decompresses a Zstandard frame reusing the cached context with
+    /// [`DEFAULT_ZSTD_WINDOW_LOG_MAX`] enforced.
     pub fn decompress_zstd(
         &mut self,
         src: &[u8],
@@ -839,35 +715,24 @@ impl BlockDecompressor {
         out: &mut Vec<u8>,
         max_bytes: usize,
     ) -> Result<(), CompressError> {
-        #[cfg(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri)))]
+        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
-            if expected_len > max_bytes {
-                return Err(CompressError::OutOfMemory);
-            }
-            check_zstd_frame_window_limit(src, DEFAULT_ZSTD_WINDOW_LOG_MAX)?;
-            out.clear();
-            out.try_reserve_exact(expected_len)
-                .map_err(|_| CompressError::OutOfMemory)?;
-            out.resize(expected_len, 0);
             let dec = match self.zstd_ctx.as_mut() {
                 Some(d) => d,
-                None => {
-                    let mut d = zstd::bulk::Decompressor::new()
-                        .map_err(|_| CompressError::Corrupt("Zstd decompressor init failed"))?;
-                    d.window_log_max(DEFAULT_ZSTD_WINDOW_LOG_MAX)
-                        .map_err(|_| CompressError::Corrupt("Zstd window_log_max rejected"))?;
-                    self.zstd_ctx.insert(d)
-                }
+                None => self
+                    .zstd_ctx
+                    .insert(new_zstd_dec(DEFAULT_ZSTD_WINDOW_LOG_MAX)?),
             };
-            let written = dec
-                .decompress_to_buffer(src, out)
-                .map_err(|_| CompressError::Corrupt("Zstd decompression failed"))?;
-            if written != expected_len {
-                return Err(CompressError::Corrupt("Zstd decompressed length mismatch"));
-            }
-            Ok(())
+            decompress_zstd_c_with(
+                dec,
+                src,
+                expected_len,
+                out,
+                max_bytes,
+                DEFAULT_ZSTD_WINDOW_LOG_MAX,
+            )
         }
-        #[cfg(not(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri))))]
+        #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
         {
             decompress_zstd(src, expected_len, out, max_bytes)
         }
@@ -905,9 +770,7 @@ pub fn decompress_block(
             if src.len() != expected_uncompressed_len {
                 return Err(CompressError::Corrupt("uncompressed block length mismatch"));
             }
-            out.clear();
-            out.try_reserve_exact(src.len())
-                .map_err(|_| CompressError::OutOfMemory)?;
+            prepare_out(out, src.len(), max_bytes, false)?;
             out.extend_from_slice(src);
             Ok(())
         }
@@ -1007,7 +870,7 @@ mod tests {
         assert!(decompress_zstd(b"not zstd", 10, &mut out, 1024).is_err());
     }
 
-    #[cfg(feature = "fmt-parquet")]
+    #[cfg(feature = "io-gzip")]
     #[test]
     fn gzip_wrapper_parses_optional_headers_and_verifies_trailer() {
         use alloc::vec;
@@ -1048,7 +911,7 @@ mod tests {
         assert!(decompress_gzip_portable(&bad_isize, payload.len(), &mut out, 1024).is_err());
     }
 
-    #[cfg(feature = "fmt-parquet")]
+    #[cfg(feature = "io-zstd")]
     #[test]
     fn zstd_window_bomb_exceeding_32_mib_is_rejected() {
         // Construct a valid RFC 8878 Zstd frame containing raw literal "hello" whose
@@ -1073,7 +936,7 @@ mod tests {
         // Under native C `zstd` (non-Miri), verify the exact frame decompresses cleanly when
         // window_log_max is raised to 26 (skip under Miri/ruzstd to avoid allocating a 64 MiB
         // ring buffer in Miri).
-        #[cfg(all(feature = "fmt-parquet-zstd-c", not(target_family = "wasm"), not(miri)))]
+        #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
         {
             decompress_zstd_with_window_log_max(&frame, 5, &mut out, 1024, 26).unwrap();
             assert_eq!(&out, b"hello");
@@ -1093,7 +956,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "fmt-parquet")]
+    #[cfg(feature = "io-zstd")]
     #[test]
     fn zstd_single_segment_window_exceeding_32_mib_is_rejected() {
         // RFC 8878 Single_Segment=1, FCS_Flag=2 (4-byte FCS) claiming 64 MiB uncompressed size.
