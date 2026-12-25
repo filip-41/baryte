@@ -172,7 +172,7 @@ struct PlannedMorsel {
     morsel_idx: usize,
     rg_idx: usize,
     row_ranges: Vec<RowRange>,
-    offset_indices: Vec<Option<OffsetIndex>>,
+    offset_indices: Arc<[Option<OffsetIndex>]>,
 }
 
 /// Pre-parsed Parquet footer metadata and validated flat leaf schema, shareable across opens.
@@ -447,12 +447,13 @@ impl ParquetSource {
             } else {
                 None
             };
+            let shared_offset_indices: Arc<[Option<OffsetIndex>]> = Arc::from(offset_indices);
             for row_ranges in sub_chunks.unwrap_or_else(|| vec![surviving]) {
                 morsels.push(PlannedMorsel {
                     morsel_idx: morsels.len(),
                     rg_idx,
                     row_ranges,
-                    offset_indices: offset_indices.clone(),
+                    offset_indices: Arc::clone(&shared_offset_indices),
                 });
             }
         }
@@ -1047,7 +1048,7 @@ impl ParquetSource {
         }
 
         // Dynamic PageIndex pruning when runtime predicates were published after `ParquetSource::new`.
-        let mut eff_offset_indices = planned.offset_indices.clone();
+        let mut owned_oi: Option<Vec<Option<OffsetIndex>>> = None;
         if let Some(dyn_pred) = &state.dyn_state.filter_cache {
             let mut dyn_by_col: Vec<Vec<&ScanPredicate>> = vec![Vec::new(); self.projection.len()];
             for p in dyn_pred.predicates() {
@@ -1055,6 +1056,7 @@ impl ParquetSource {
                     slot.push(p);
                 }
             }
+            let oi_vec = owned_oi.insert(planned.offset_indices.to_vec());
             prune_rg_page_indexes(
                 &*self.reader,
                 rg,
@@ -1062,7 +1064,7 @@ impl ParquetSource {
                 &self.projected_schema,
                 &dyn_by_col,
                 &mut morsel.row_ranges,
-                &mut eff_offset_indices,
+                oi_vec,
                 None,
             )?;
             if morsel.row_ranges.is_empty() {
@@ -1071,6 +1073,8 @@ impl ParquetSource {
             }
             morsel.cur_row = morsel.row_ranges.first().map_or(0, |r| r.start);
         }
+        let eff_offset_indices: &[Option<OffsetIndex>] =
+            owned_oi.as_deref().unwrap_or(&planned.offset_indices);
 
         morsel.tautological_preds = self
             .predicates

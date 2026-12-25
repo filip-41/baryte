@@ -22,7 +22,7 @@ use super::super::value::{ArenaSlotKind as ASK, ValueHandle as VH, ValueTag as V
 use super::{
     Cx, KNOWN_SQ_FACTS, SqBuiltinOut, SqHostHook, agg, as_i64, fast_check, find_entry, make_obj,
     obj, search, tree_array_child_idxs, types, unwrap_anno, unwrap_val, upsert_entry,
-    vh_display_into, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
+    vh_display_into_limited, vh_obj_get, vh_str, vh_to_arr, vh_to_obj,
 };
 
 #[rustfmt::skip]
@@ -113,6 +113,7 @@ pub(crate) fn eval_sq_builtin_id(
     prog: &JqProgram,
     store: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<SqBuiltinOut, String> {
     let one = |v: VH| Ok(SqBuiltinOut::One(v));
     let name = Op::sq_builtin_name(id).unwrap_or("");
@@ -128,7 +129,7 @@ pub(crate) fn eval_sq_builtin_id(
 
     match id {
         Op::SQ_BI_FSTR => {
-            let mut out = String::with_capacity(args.len() * 16);
+            let mut out = String::with_capacity((args.len() * 16).min(limits.str_limit()));
             for &a in args {
                 let u = unwrap_val(a, c.st);
                 if u.tag() == VT::Absent {
@@ -142,7 +143,7 @@ pub(crate) fn eval_sq_builtin_id(
                         "cannot interpolate {tn} in f-string; convert with to_string(...)"
                     ));
                 }
-                vh_display_into(u, c.st, &mut out)?;
+                vh_display_into_limited(u, c.st, &mut out, limits, "f-string")?;
             }
             c.so(out.as_bytes())
         }
@@ -187,7 +188,7 @@ pub(crate) fn eval_sq_builtin_id(
                 .get(c.i(1).unwrap_or(0) as usize)
                 .ok_or_else(|| String::from("invalid pattern slot"))?;
             one(
-                search::match_pattern_spec(args[0], spec, prog.sq_specs(), c.st, hooks)?
+                search::match_pattern_spec(args[0], spec, prog.sq_specs(), c.st, hooks, limits)?
                     .unwrap_or(VH::ABSENT),
             )
         }
@@ -401,24 +402,19 @@ pub(crate) fn eval_sq_builtin_id(
             if ap.tag() != VT::ArenaObj || bp.tag() != VT::ArenaObj {
                 return one(args[1]);
             }
-            let max_work = hooks
-                .sq_host
-                .as_deref()
-                .map_or(super::super::DEFAULT_MAX_STEPS, SqHostHook::max_steps);
-            let limits = EvalLimits {
-                max_mem_bytes: 0,
-                max_work: max_work.min(usize::MAX as u64) as usize,
-                cancel: hooks.cancel,
-                work_used: None,
-            };
             one(eval_jq_binop(JqBinOp::Mul, ap, bp, c.st, limits)?)
         }
-        Op::SQ_BI_MERGE_PATCH => one(types::vh_merge_patch(args[0], args[1], c.st)),
+        Op::SQ_BI_MERGE_PATCH => one(types::vh_merge_patch(args[0], args[1], c.st, limits)?),
         Op::SQ_BI_PRUNE | Op::SQ_BI_PRUNE_NULLS => {
             if args[0].tag() == VT::Absent {
                 return Err(String::from("absent is not allowed for prune()"));
             }
-            one(types::vh_prune(args[0], id == Op::SQ_BI_PRUNE, c.st))
+            one(types::vh_prune(
+                args[0],
+                id == Op::SQ_BI_PRUNE,
+                c.st,
+                limits,
+            )?)
         }
         Op::SQ_BI_HEX_DECODE | Op::SQ_BI_BASE64_DECODE | Op::SQ_BI_BASE64URL_DECODE => {
             let bid = match id {
@@ -457,12 +453,41 @@ pub(crate) fn eval_sq_builtin_id(
             let out = if len >= w || fill.is_empty() {
                 s
             } else {
-                let pad: String = fill.chars().cycle().take(w - len).collect();
-                if id == Op::SQ_BI_PAD_LEFT {
-                    alloc::format!("{pad}{s}")
-                } else {
-                    alloc::format!("{s}{pad}")
+                let need = w - len;
+                let str_lim = limits.str_limit();
+                let fill_chars = fill.chars().count();
+                let full_reps = need / fill_chars;
+                let rem_chars = need % fill_chars;
+                let rem_bytes: usize = fill.chars().take(rem_chars).map(char::len_utf8).sum();
+                let pad_bytes = full_reps
+                    .checked_mul(fill.len())
+                    .and_then(|b| b.checked_add(rem_bytes))
+                    .ok_or_else(|| alloc::format!("{name}() exceeds memory limit"))?;
+                let total_bytes = s
+                    .len()
+                    .checked_add(pad_bytes)
+                    .ok_or_else(|| alloc::format!("{name}() exceeds memory limit"))?;
+                if total_bytes > str_lim {
+                    return Err(alloc::format!("{name}() exceeds memory limit"));
                 }
+                let mut out = String::new();
+                out.try_reserve_exact(total_bytes)
+                    .map_err(|_| alloc::format!("{name}() exceeds memory limit"))?;
+                if id == Op::SQ_BI_PAD_RIGHT {
+                    out.push_str(&s);
+                }
+                let mut work = 0usize;
+                for _ in 0..full_reps {
+                    limits.check_work(&mut work, "pad work budget exceeded")?;
+                    out.push_str(&fill);
+                }
+                for ch in fill.chars().take(rem_chars) {
+                    out.push(ch);
+                }
+                if id == Op::SQ_BI_PAD_LEFT {
+                    out.push_str(&s);
+                }
+                out
             };
             c.so(out.as_bytes())
         }
@@ -471,15 +496,25 @@ pub(crate) fn eval_sq_builtin_id(
                 .get(1)
                 .and_then(|&v| vh_str(v, c.st))
                 .unwrap_or_default();
-            let parts: Vec<String> = c
-                .arr(0)?
-                .into_iter()
-                .filter_map(|it| {
-                    let u = unwrap_val(it, c.st);
-                    (!matches!(u.tag(), VT::Null | VT::Absent)).then(|| super::vh_display(u, c.st))
-                })
-                .collect::<Result<_, _>>()?;
-            c.so(parts.join(&sep).as_bytes())
+            let items = c.arr(0)?;
+            let str_lim = limits.str_limit();
+            let (mut out, mut work, mut wrote_any) = (String::new(), 0usize, false);
+            for it in items {
+                limits.check_work(&mut work, "str_join work budget exceeded")?;
+                let u = unwrap_val(it, c.st);
+                if matches!(u.tag(), VT::Null | VT::Absent) {
+                    continue;
+                }
+                if wrote_any {
+                    if out.len().saturating_add(sep.len()) > str_lim {
+                        return Err(String::from("str_join() exceeds memory limit"));
+                    }
+                    out.push_str(&sep);
+                }
+                vh_display_into_limited(u, c.st, &mut out, limits, "str_join()")?;
+                wrote_any = true;
+            }
+            c.so(out.as_bytes())
         }
         Op::SQ_BI_SUBSTR => {
             let (chars, start): (Vec<char>, i64) = (
@@ -520,27 +555,29 @@ pub(crate) fn eval_sq_builtin_id(
             })
         }
         Op::SQ_BI_TO_STRING..=Op::SQ_BI_DATE_PART => {
-            types::eval_cast_time(id, args, c.st).map(SqBuiltinOut::One)
+            types::eval_cast_time(id, args, c.st, limits).map(SqBuiltinOut::One)
         }
         Op::SQ_BI_BASE32_ENCODE..=Op::SQ_BI_IP_IN_CIDR => eval_extra_codec_net(id, &mut c, hooks),
         Op::SQ_BI_MATCHES => one(VH::from_bool(
             args[1]
                 .as_pattern()
                 .and_then(|(_, s)| prog.patterns.get(s as usize))
-                .map(|spec| search::match_pattern_spec(args[0], spec, prog.sq_specs(), c.st, hooks))
+                .map(|spec| {
+                    search::match_pattern_spec(args[0], spec, prog.sq_specs(), c.st, hooks, limits)
+                })
                 .transpose()?
                 .flatten()
                 .is_some(),
         )),
         Op::SQ_BI_REGEX_MATCH..=Op::SQ_BI_REGEX_REPLACE_ALL => {
-            search::eval_regex_builtin(id, &mut c, prog, hooks)
+            search::eval_regex_builtin(id, &mut c, prog, hooks, limits)
         }
         Op::SQ_BI_PARSE | Op::SQ_BI_TRY_PARSE => {
             search::eval_parse_builtin(id == Op::SQ_BI_TRY_PARSE, args, prog, c.st, hooks)
                 .map(SqBuiltinOut::One)
         }
         Op::SQ_BI_SEARCH => Ok(SqBuiltinOut::Stream(search::eval_sq_search(
-            args, prog, c.st, hooks,
+            args, prog, c.st, hooks, limits,
         )?)),
         Op::SQ_BI_FACT | Op::SQ_BI_ATTR => one(eval_fact_step(
             args[0],
@@ -609,7 +646,7 @@ pub(crate) fn eval_sq_builtin_id(
             }
         }
         Op::SQ_BI_TEXT => {
-            let s = types::vh_extract_text(args[0], c.st);
+            let s = types::vh_extract_text(args[0], c.st, limits)?;
             c.so(s.as_bytes())
         }
         Op::SQ_BI_SOURCE_FORMAT => c.so(hooks

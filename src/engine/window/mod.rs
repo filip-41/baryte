@@ -10,6 +10,8 @@
 //!   bounded `ROWS` frames with preceding halos and unbounded-preceding `ROWS` frames with
 //!   two-pass block prefix reductions in parallel.
 
+#![forbid(unsafe_code)]
+
 mod agg;
 mod frame;
 mod parallel;

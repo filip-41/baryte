@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeSet;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{ArrowError, ensure};
@@ -40,16 +42,32 @@ pub(crate) struct FbVerifier<'buf> {
     buf: &'buf [u8],
     tables: u32,
     pub(crate) depth: u16,
+    str_bytes: usize,
+    max_str_bytes: usize,
+    seen_fields: BTreeSet<usize>,
 }
 
 impl<'buf> FbVerifier<'buf> {
     #[inline]
-    pub(crate) const fn new(buf: &'buf [u8]) -> Self {
+    pub(crate) fn new(buf: &'buf [u8]) -> Self {
         Self {
             buf,
             tables: 0,
             depth: 0,
+            str_bytes: 0,
+            max_str_bytes: buf.len().saturating_mul(2).max(65_536),
+            seen_fields: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn charge_str(&mut self, len: usize) -> Result<(), ArrowError> {
+        let add = len.saturating_add(core::mem::size_of::<String>());
+        self.str_bytes = self.str_bytes.saturating_add(add);
+        ensure(self.str_bytes <= self.max_str_bytes, "FB str budget")
+    }
+
+    pub(crate) fn mark_field(&mut self, pos: usize) -> Result<(), ArrowError> {
+        ensure(self.seen_fields.insert(pos), "aliased FB Field")
     }
 
     pub(crate) fn root_table(&mut self) -> Result<FbTable<'buf>, ArrowError> {
@@ -100,6 +118,11 @@ macro_rules! fb_scalars {
 
 impl<'buf> FbTable<'buf> {
     #[inline]
+    pub(crate) const fn pos(&self) -> usize {
+        self.pos
+    }
+
+    #[inline]
     fn field_pos(&self, vt: usize, sz: usize, align: usize) -> Result<Option<usize>, ArrowError> {
         if vt >= self.vtable_len {
             return Ok(None);
@@ -127,7 +150,11 @@ impl<'buf> FbTable<'buf> {
             .transpose()
     }
 
-    pub(crate) fn get_str(&self, vt: usize) -> Result<Option<&'buf str>, ArrowError> {
+    pub(crate) fn get_str(
+        &self,
+        v: &mut FbVerifier<'buf>,
+        vt: usize,
+    ) -> Result<Option<&'buf str>, ArrowError> {
         let Some(sp) = self.uoffset(vt)? else {
             return Ok(None);
         };
@@ -137,9 +164,9 @@ impl<'buf> FbTable<'buf> {
             .and_then(|s| s.checked_add(le32(self.buf, sp) as usize))
             .filter(|&e| e < self.buf.len() && self.buf[e] == 0)
             .ok_or(bad("FB str"))?;
-        core::str::from_utf8(&self.buf[sp + 4..end])
-            .map(Some)
-            .map_err(|_| bad("UTF-8"))
+        let s = core::str::from_utf8(&self.buf[sp + 4..end]).map_err(|_| bad("UTF-8"))?;
+        v.charge_str(s.len())?;
+        Ok(Some(s))
     }
 
     pub(crate) fn get_table(

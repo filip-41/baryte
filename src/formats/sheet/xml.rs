@@ -10,6 +10,9 @@ use alloc::vec::Vec;
 
 use super::SheetError;
 
+/// Maximum number of attributes allowed on a single XML start tag.
+const MAX_XML_ATTRS_PER_TAG: usize = 4096;
+
 /// Parsed XML attribute borrowing the raw value slice from the input buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct XmlAttr<'a> {
@@ -170,7 +173,14 @@ impl<'a> XmlScanner<'a> {
                         self.pos += 2;
                         break true;
                     }
-                    _ => attrs.push(self.read_attr()?),
+                    _ => {
+                        if attrs.len() >= MAX_XML_ATTRS_PER_TAG {
+                            return Err(SheetError::LimitExceeded(
+                                "XML start tag attribute count exceeded",
+                            ));
+                        }
+                        attrs.push(self.read_attr()?);
+                    }
                 }
             };
             if !self_closing {

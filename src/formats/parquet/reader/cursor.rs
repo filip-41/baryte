@@ -156,8 +156,24 @@ impl ColumnCursor {
             }
             for_each_offset_page(oi, rg_rows, row_ranges, true, |loc, p_start, p_end| {
                 let off = pos_u64(loc.offset, "negative page offset")?;
+                let loc_sz = pos_u64(
+                    i64::from(loc.compressed_page_size),
+                    "negative OffsetIndex compressed_page_size",
+                )?;
                 let mut tr = CompactReader::new(ctx.view.slice_at(off, 1)?);
                 let hdr = tr.read_page_header()?;
+                let comp_len = pos_u64(
+                    i64::from(hdr.compressed_page_size),
+                    "negative compressed_page_size",
+                )?;
+                let hdr_and_body = (tr.position() as u64)
+                    .checked_add(comp_len)
+                    .ok_or(ParquetError::Corrupt("page size overflow"))?;
+                if hdr_and_body > loc_sz {
+                    return Err(ParquetError::Corrupt(
+                        "PageHeader exceeds OffsetIndex compressed_page_size",
+                    ));
+                }
                 if page_num_rows(&hdr)? as u64 != p_end - p_start {
                     return Err(ParquetError::Corrupt(
                         "OffsetIndex page row count disagrees with PageHeader",
@@ -187,6 +203,11 @@ impl ColumnCursor {
                     .ok_or(ParquetError::Corrupt("page offset overflow"))?;
                 match hdr.page_type {
                     PageType::DictionaryPage => {
+                        if dict.is_some() {
+                            return Err(ParquetError::Corrupt(
+                                "duplicate DictionaryPage in column chunk",
+                            ));
+                        }
                         dict = Some(decode_dict(&hdr, payload_offset, ctx)?);
                     }
                     PageType::DataPage | PageType::DataPageV2 => {

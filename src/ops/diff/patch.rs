@@ -11,8 +11,8 @@ use crate::model::cst::layout::{DelimitedFlow, EditError};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId};
 use crate::model::cst::{SyntaxKind, TokenKind, TriviaKind};
 use crate::ops::diff::{
-    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, parse_rfc6901_index,
-    tape_read_at,
+    DEFAULT_MAX_DEPTH, DiffOp, DiffValue, PatchError, decode_pointer, join_pointer,
+    parse_rfc6901_index, tape_read_at,
 };
 use crate::ops::edit::{CommitResult, EditOptions, EditSession, EditStep, EditTarget, FormatId};
 
@@ -357,6 +357,17 @@ pub(crate) fn resolve_cst_steps<'a>(
                 });
                 continue;
             }
+            k if is_toml_aot_array(k, &steps) => {
+                let idx = parse_arr_idx(seg, full_path)?;
+                steps.push(EditStep::Index(idx));
+                cur_nid = Some(
+                    resolve_node(session, &steps, full_path).map_err(|e| match e {
+                        PatchError::NotFound { .. } => oob(full_path),
+                        other => other,
+                    })?,
+                );
+                continue;
+            }
             Some(SyntaxKind::XML_ELEMENT) if seg.starts_with('@') => {
                 steps.push(EditStep::Attr(&seg[1..]));
             }
@@ -390,7 +401,11 @@ fn apply_op_session(
             let segs = decode_and_charge(path, value, opts, budget)?;
             if !try_xml_leaf(session, &segs, path, Some((value, true)))? {
                 let (steps, nid) = resolve_cst_steps(session, &segs, path)?;
-                set_xml_or_value(session, &steps, nid, path, value)?;
+                if !try_toml_section_replace(
+                    session, &segs, &steps, nid, path, value, opts, budget,
+                )? {
+                    set_xml_or_value(session, &steps, nid, path, value)?;
+                }
             }
             Ok(())
         }
@@ -821,6 +836,159 @@ fn set_xml_or_value(
     Ok(())
 }
 
+#[inline]
+fn is_toml_aot_array(kind: Option<SyntaxKind>, steps: &[EditStep<'_>]) -> bool {
+    #[cfg(feature = "fmt-config")]
+    {
+        kind == Some(crate::formats::toml::SK_ARRAY_TABLE_SECTION)
+            && !matches!(steps.last(), Some(EditStep::Index(_)))
+    }
+    #[cfg(not(feature = "fmt-config"))]
+    {
+        let _ = (kind, steps);
+        false
+    }
+}
+
+#[inline]
+fn is_toml_section_obj(kind: Option<SyntaxKind>, steps: &[EditStep<'_>]) -> bool {
+    #[cfg(feature = "fmt-config")]
+    {
+        kind == Some(crate::formats::toml::SK_TABLE_SECTION)
+            || (kind == Some(crate::formats::toml::SK_ARRAY_TABLE_SECTION)
+                && matches!(steps.last(), Some(EditStep::Index(_))))
+    }
+    #[cfg(not(feature = "fmt-config"))]
+    {
+        let _ = (kind, steps);
+        false
+    }
+}
+
+fn delete_toml_aot_sections(
+    session: &mut EditSession,
+    steps: &[EditStep<'_>],
+) -> Result<(), PatchError> {
+    while session
+        .resolve(EditTarget::Path(steps))
+        .ok()
+        .and_then(|c| c.as_node())
+        .is_some_and(|n| is_toml_aot_array(session.tree().kind_of(n), steps))
+    {
+        session.delete(EditTarget::Path(steps))?;
+    }
+    Ok(())
+}
+
+fn reconcile_toml_object_entries(
+    session: &mut EditSession,
+    base_segs: &[String],
+    base_path: &str,
+    old_entries: &[(String, DiffValue)],
+    new_entries: &[(String, DiffValue)],
+    opts: &PatchOptions,
+    budget: &mut usize,
+) -> Result<(), PatchError> {
+    for (k, _) in old_entries {
+        if !new_entries.iter().any(|(nk, _)| nk == k) {
+            let mut segs = base_segs.to_vec();
+            segs.push(k.clone());
+            remove_from_session(session, &segs, &join_pointer(base_path, k))?;
+        }
+    }
+    for (k, new_v) in new_entries {
+        let child_path = join_pointer(base_path, k);
+        if let Some((_, old_v)) = old_entries.iter().find(|(ok, _)| ok == k) {
+            if !old_v.semantically_eq(new_v) {
+                let op = DiffOp::Replace {
+                    path: child_path,
+                    old_value: Some(old_v.clone()),
+                    value: new_v.clone(),
+                };
+                apply_op_session(session, &op, opts, budget)?;
+            }
+        } else {
+            let mut segs = base_segs.to_vec();
+            segs.push(k.clone());
+            add_to_session(session, &segs, &child_path, new_v)?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_toml_section_replace(
+    session: &mut EditSession,
+    segs: &[String],
+    steps: &[EditStep<'_>],
+    target_nid: NodeId,
+    full_path: &str,
+    value: &DiffValue,
+    opts: &PatchOptions,
+    budget: &mut usize,
+) -> Result<bool, PatchError> {
+    if session.format() != FormatId::Toml {
+        return Ok(false);
+    }
+    let kind = session.tree().kind_of(target_nid);
+    if is_toml_aot_array(kind, steps) {
+        let old_val = read_session_value_at(session, segs, full_path, opts.max_depth)?;
+        if let (DiffValue::Array(old_items), DiffValue::Array(new_items)) = (&old_val, value)
+            && !new_items.is_empty()
+            && new_items.len() <= old_items.len()
+            && new_items.iter().all(|v| matches!(v, DiffValue::Object(_)))
+            && old_items[..new_items.len()]
+                .iter()
+                .all(|v| matches!(v, DiffValue::Object(_)))
+        {
+            for i in (new_items.len()..old_items.len()).rev() {
+                let mut del_steps = steps.to_vec();
+                del_steps.push(EditStep::Index(i));
+                session.delete(EditTarget::Path(&del_steps))?;
+            }
+            for (i, (old_it, new_it)) in old_items.iter().zip(new_items.iter()).enumerate() {
+                let (DiffValue::Object(old_es), DiffValue::Object(new_es)) = (old_it, new_it)
+                else {
+                    unreachable!()
+                };
+                let idx_str = alloc::format!("{i}");
+                let mut item_segs = segs.to_vec();
+                item_segs.push(idx_str.clone());
+                reconcile_toml_object_entries(
+                    session,
+                    &item_segs,
+                    &join_pointer(full_path, &idx_str),
+                    old_es,
+                    new_es,
+                    opts,
+                    budget,
+                )?;
+            }
+            return Ok(true);
+        }
+        delete_toml_aot_sections(session, steps)?;
+        add_to_session(session, segs, full_path, value)?;
+        return Ok(true);
+    }
+    if is_toml_section_obj(kind, steps) {
+        if let DiffValue::Object(new_es) = value {
+            let old_val = read_session_value_at(session, segs, full_path, opts.max_depth)?;
+            if let DiffValue::Object(old_es) = &old_val {
+                reconcile_toml_object_entries(
+                    session, segs, full_path, old_es, new_es, opts, budget,
+                )?;
+                return Ok(true);
+            }
+        }
+        if !matches!(steps.last(), Some(EditStep::Index(_))) {
+            session.delete(EditTarget::Path(steps))?;
+            add_to_session(session, segs, full_path, value)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn is_mutable_map_container(format: FormatId, kind: Option<SyntaxKind>) -> bool {
     match kind {
         Some(SyntaxKind::OBJECT | SyntaxKind::MAPPING) => true,
@@ -855,6 +1023,25 @@ fn add_to_session(
     };
     let (parent_steps, parent_nid) = resolve_cst_steps(session, parent_segs, full_path)?;
     let kind = session.tree().kind_of(parent_nid);
+    if is_toml_aot_array(kind, &parent_steps) {
+        let mut old_val =
+            read_session_value_at(session, parent_segs, full_path, DEFAULT_MAX_DEPTH)?;
+        let DiffValue::Array(items) = &mut old_val else {
+            return Err(invalid_target(full_path, "parent CST node is not an array"));
+        };
+        let idx = if last == "-" {
+            items.len()
+        } else {
+            parse_arr_idx(last, full_path)?
+        };
+        if idx > items.len() {
+            return Err(oob(full_path));
+        }
+        items.insert(idx, value.clone());
+        let new_arr = DiffValue::Array(core::mem::take(items));
+        delete_toml_aot_sections(session, &parent_steps)?;
+        return add_to_session(session, parent_segs, full_path, &new_arr);
+    }
     let is_xml = kind == Some(SyntaxKind::XML_ELEMENT);
     if matches!(kind, Some(SyntaxKind::ARRAY | SyntaxKind::SEQUENCE))
         || (is_xml && (last == "-" || parse_rfc6901_index(last).is_some()))
@@ -928,6 +1115,9 @@ fn remove_from_session(
     }
     if !try_xml_leaf(session, segs, full_path, None)? {
         let (full_steps, target_nid) = resolve_cst_steps(session, segs, full_path)?;
+        if is_toml_aot_array(session.tree().kind_of(target_nid), &full_steps) {
+            return delete_toml_aot_sections(session, &full_steps);
+        }
         delete_trailing_xml_siblings(session, &full_steps, target_nid)?;
         session.delete(EditTarget::Path(&full_steps))?;
     }

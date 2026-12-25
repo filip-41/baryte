@@ -4,7 +4,7 @@
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
-ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test html_conformance --test toml_hcl_conformance --test config_kv_lua_conformance --test sheet_conformance --test writers_conformance --test diff_merge_conformance --test binary_arrow_conformance --test cli_conformance --test layers --test corpus_replay
+ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test xml_conformance --test yaml_conformance --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test html_conformance --test toml_hcl_conformance --test config_kv_lua_conformance --test sheet_conformance --test writers_conformance --test diff_merge_conformance --test binary_arrow_conformance --test cli_conformance --test layers --test corpus_replay
 
 check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
@@ -81,7 +81,13 @@ fuzz-smoke:
 		peg_parse:peg:4096 \
 		jq_parse:jq:4096 \
 		sq_parse:sq:8192 \
-		write_and_escape:json:8192; do \
+		write_and_escape:json:8192 \
+		fuzz_sheet_zip_formula::8192 \
+		fuzz_diff_merge:cst:8192 \
+		fuzz_html_parse_rewrite::8192 \
+		fuzz_config_cst_edit:cst:8192 \
+		fuzz_writers_transcode:json:8192 \
+		fuzz_binary_arrow::8192; do \
 		target=$${spec%%:*}; rest=$${spec#*:}; dict=$${rest%%:*}; maxlen=$${rest#*:}; \
 		dflag=""; if [ -n "$$dict" ] && [ -f "fuzz/dicts/$$dict.dict" ]; then dflag="-dict=fuzz/dicts/$$dict.dict"; fi; \
 		cargo +nightly fuzz run $$target -- $$dflag -max_total_time=15 -max_len=$$maxlen || exit 1; \

@@ -22,6 +22,9 @@ use crate::model::columnar::{
 };
 use crate::model::{ParseError, ParseErrorKind, SourceError, SourceErrorKind};
 
+/// Maximum buffered bytes for one snapped NDJSON / RFC 7464 stream chunk (`64 MiB`).
+pub(crate) const MAX_STREAM_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
 /// Options governing [`NdjsonSource`] and [`NdjsonReadAtSource`].
 #[derive(Debug, Clone, Copy)]
 pub struct NdjsonScanOptions<'a> {
@@ -468,6 +471,13 @@ impl NdjsonReadAtSource {
             (chunk_bytes.min(file_len.max(64)) as usize).max(64),
             budget.clone(),
         );
+        let num_chunks = usize::try_from(file_len.div_ceil(chunk_bytes)).map_err(|_| {
+            SourceError::new(
+                "json",
+                SourceErrorKind::OutOfMemory,
+                "NDJSON chunk count exceeds addressable range",
+            )
+        })?;
         Ok(Self {
             reader,
             file_len,
@@ -475,7 +485,7 @@ impl NdjsonReadAtSource {
             allow_bom: opts.parse.allow_bom,
             prefilter_needles,
             chunk_bytes,
-            num_chunks: file_len.div_ceil(chunk_bytes) as usize,
+            num_chunks,
             next_chunk: AtomicUsize::new(0),
             slab_pool,
             budget,
@@ -531,18 +541,31 @@ impl NdjsonReadAtSource {
         let mut grow = |g: &mut SlabGuard<'_>,
                         target: Option<usize>|
          -> Result<bool, SourceError> {
-            let next = target
+            let raw_next = target
                 .unwrap_or_else(|| {
                     let n = g.buf.len().saturating_add(step);
                     step = step.saturating_mul(2);
                     n
                 })
                 .min(max_avail);
-            if next <= g.buf.len() {
+            if raw_next <= g.buf.len() {
                 return Ok(false);
             }
+            if raw_next > MAX_STREAM_RECORD_BYTES
+                && (target.is_some() || g.buf.len() >= MAX_STREAM_RECORD_BYTES)
+            {
+                return Err(SourceError::new(
+                    "json",
+                    SourceErrorKind::OutOfMemory,
+                    "NDJSON record exceeds MAX_STREAM_RECORD_BYTES",
+                ));
+            }
+            let next = raw_next.min(MAX_STREAM_RECORD_BYTES);
             let old = g.buf.len();
             g.ensure(next)?;
+            g.buf.try_reserve(next - old).map_err(|_| {
+                SourceError::new("json", SourceErrorKind::OutOfMemory, "NDJSON chunk OOM")
+            })?;
             g.buf.resize(next, 0);
             self.reader
                 .read_exact_at(read_base + old as u64, &mut g.buf[old..next])
@@ -551,8 +574,15 @@ impl NdjsonReadAtSource {
         };
 
         let (slice_full, mut guard) = if let Some(full) = self.reader.as_slice() {
+            let rb = usize::try_from(read_base).map_err(|_| {
+                SourceError::new(
+                    "json",
+                    SourceErrorKind::OutOfMemory,
+                    "NDJSON offset overflow",
+                )
+            })?;
             (
-                Some(&full[read_base as usize..]),
+                Some(&full[rb..]),
                 SlabGuard::acquire(&self.slab_pool, self.budget.as_ref(), false)?,
             )
         } else {
@@ -601,6 +631,13 @@ impl NdjsonReadAtSource {
         }
         if let Some(full) = slice_full {
             let s = &full[start_in..end_in];
+            if s.len() > MAX_STREAM_RECORD_BYTES {
+                return Err(SourceError::new(
+                    "json",
+                    SourceErrorKind::OutOfMemory,
+                    "NDJSON record exceeds MAX_STREAM_RECORD_BYTES",
+                ));
+            }
             guard.ensure(s.len())?;
             guard
                 .buf
@@ -1103,5 +1140,148 @@ mod tests {
         assert_eq!(batch.outlier_raw_bytes(0), None);
         assert_eq!(batch.outlier_raw_bytes(1), None);
         assert_eq!(batch.outlier_raw_bytes(2), Some(rows[2]));
+    }
+
+    #[test]
+    fn interleaved_morsels_auto_reset_member_gaps() {
+        let mut big = Vec::new();
+        for i in 0..3000usize {
+            big.extend_from_slice(
+                alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}\",\"c\":true}}\n").as_bytes(),
+            );
+        }
+        let mut small = Vec::new();
+        for i in 0..3000usize {
+            small.extend_from_slice(alloc::format!("{{\"a\":{i},\"b\":\"s\"}}\n").as_bytes());
+        }
+        let mut combined = Vec::with_capacity(big.len() + small.len());
+        combined.extend_from_slice(&big);
+        combined.extend_from_slice(&small);
+
+        let plan = ProjectionPlan::compile(
+            &[(&["a"], ColSpec::Int64), (&["b"], ColSpec::Utf8)],
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+        )
+        .unwrap();
+        let opts = NdjsonScanOptions {
+            chunk_size: big.len(),
+            ..Default::default()
+        };
+
+        // Interleave two morsels sharing one `NdjsonWorkerState` on `NdjsonSource`.
+        let src = NdjsonSource::new(&combined, plan.clone(), opts).unwrap();
+        let mut m1 = src.claim_morsel().expect("morsel 1");
+        let mut m2 = src.claim_morsel().expect("morsel 2");
+        let mut ws = src.new_worker_state();
+        let mut batch = VectorBatch::new_with_schema(src.projected_types(), 128);
+        let mut total = 0usize;
+        let (mut d1, mut d2) = (false, false);
+        while !d1 || !d2 {
+            if !d1 {
+                if src
+                    .next_batch(&mut m1, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                {
+                    total += batch.raw_len;
+                } else {
+                    d1 = true;
+                }
+            }
+            if !d2 {
+                if src
+                    .next_batch(&mut m2, &mut ws, &mut batch, &NeverCancel)
+                    .unwrap()
+                {
+                    total += batch.raw_len;
+                } else {
+                    d2 = true;
+                }
+            }
+        }
+        assert_eq!(total, 6000);
+
+        // Interleave two morsels sharing one `NdjsonWorkerState` on `NdjsonReadAtSource`.
+        let ra =
+            NdjsonReadAtSource::new(Arc::new(OwnedReadAt::from_vec(combined)), plan, opts, None)
+                .unwrap();
+        let mut rm1 = ra.claim_morsel().expect("readat morsel 1");
+        let mut rm2 = ra.claim_morsel().expect("readat morsel 2");
+        let mut rws = ra.new_worker_state();
+        let mut rbatch = VectorBatch::new_with_schema(ra.projected_types(), 128);
+        let mut rtotal = 0usize;
+        let (mut rd1, mut rd2) = (false, false);
+        while !rd1 || !rd2 {
+            if !rd1 {
+                if ra
+                    .next_batch(&mut rm1, &mut rws, &mut rbatch, &NeverCancel)
+                    .unwrap()
+                {
+                    rtotal += rbatch.raw_len;
+                } else {
+                    rd1 = true;
+                }
+            }
+            if !rd2 {
+                if ra
+                    .next_batch(&mut rm2, &mut rws, &mut rbatch, &NeverCancel)
+                    .unwrap()
+                {
+                    rtotal += rbatch.raw_len;
+                } else {
+                    rd2 = true;
+                }
+            }
+        }
+        assert_eq!(rtotal, 6000);
+    }
+
+    #[test]
+    fn read_at_rejects_record_exceeding_max_stream_record_bytes() {
+        use crate::host::IoError;
+
+        struct GiantLineReadAt(u64);
+        impl ReadAt for GiantLineReadAt {
+            fn len(&self) -> u64 {
+                self.0
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+                if offset.saturating_add(buf.len() as u64) > self.0 {
+                    return Err(IoError::UnexpectedEof);
+                }
+                buf.fill(b' ');
+                if offset == 0 && !buf.is_empty() {
+                    buf[0] = b'{';
+                }
+                Ok(())
+            }
+        }
+
+        let plan = ProjectionPlan::compile(
+            &[(&["a"], ColSpec::Int64)],
+            Duplicates::Last,
+            NumericDriftMode::Sql3vl,
+        )
+        .unwrap();
+        let opts = NdjsonScanOptions {
+            chunk_size: 4096,
+            ..Default::default()
+        };
+        let ra = NdjsonReadAtSource::new(
+            Arc::new(GiantLineReadAt(
+                (MAX_STREAM_RECORD_BYTES + 1024 * 1024) as u64,
+            )),
+            plan,
+            opts,
+            None,
+        )
+        .unwrap();
+        let mut m = ra.claim_morsel().expect("first morsel");
+        let mut ws = ra.new_worker_state();
+        let mut batch = VectorBatch::new_with_schema(ra.projected_types(), 16);
+        let err = ra
+            .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+            .expect_err("oversized newline-free record must fail with OutOfMemory");
+        assert_eq!(err.kind, SourceErrorKind::OutOfMemory);
     }
 }

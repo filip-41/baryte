@@ -624,12 +624,41 @@ impl BatchTableSource {
                         *cur = vty;
                     } else if vty != LogicalType::Null && *cur != vty {
                         *cur = match (&*cur, &vty) {
-                            (LogicalType::Int32 | LogicalType::Int64, LogicalType::Float64)
-                            | (LogicalType::Float64, LogicalType::Int32 | LogicalType::Int64) => {
-                                LogicalType::Float64
-                            }
+                            (
+                                LogicalType::Int32
+                                | LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal { .. },
+                                LogicalType::Float64,
+                            )
+                            | (
+                                LogicalType::Float64,
+                                LogicalType::Int32
+                                | LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal { .. },
+                            ) => LogicalType::Float64,
                             (LogicalType::Int32, LogicalType::Int64)
                             | (LogicalType::Int64, LogicalType::Int32) => LogicalType::Int64,
+                            (
+                                LogicalType::Int32
+                                | LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal {
+                                    precision: 20,
+                                    scale: 0,
+                                },
+                                LogicalType::Int32
+                                | LogicalType::Int64
+                                | LogicalType::UInt64
+                                | LogicalType::Decimal {
+                                    precision: 20,
+                                    scale: 0,
+                                },
+                            ) => LogicalType::Decimal {
+                                precision: 20,
+                                scale: 0,
+                            },
                             _ => LogicalType::Variant,
                         };
                     }
@@ -644,6 +673,54 @@ impl BatchTableSource {
                 row[cpos] = val;
             }
             rows.push(row);
+        }
+        for row in &mut rows {
+            for (slot, ty) in row.iter_mut().zip(&col_types) {
+                *slot = match (ty, core::mem::replace(slot, ScalarValue::Null)) {
+                    (LogicalType::Int64, ScalarValue::Int32(n)) => ScalarValue::Int64(i64::from(n)),
+                    (LogicalType::Float64, ScalarValue::Int32(n)) => {
+                        ScalarValue::Float64(f64::from(n))
+                    }
+                    (LogicalType::Float64, ScalarValue::Int64(n)) => ScalarValue::Float64(n as f64),
+                    (LogicalType::Float64, ScalarValue::UInt64(n)) => {
+                        ScalarValue::Float64(n as f64)
+                    }
+                    (
+                        LogicalType::Decimal {
+                            precision: 20,
+                            scale: 0,
+                        },
+                        ScalarValue::Int32(n),
+                    ) => ScalarValue::Decimal128 {
+                        value: i128::from(n),
+                        precision: 20,
+                        scale: 0,
+                    },
+                    (
+                        LogicalType::Decimal {
+                            precision: 20,
+                            scale: 0,
+                        },
+                        ScalarValue::Int64(n),
+                    ) => ScalarValue::Decimal128 {
+                        value: i128::from(n),
+                        precision: 20,
+                        scale: 0,
+                    },
+                    (
+                        LogicalType::Decimal {
+                            precision: 20,
+                            scale: 0,
+                        },
+                        ScalarValue::UInt64(n),
+                    ) => ScalarValue::Decimal128 {
+                        value: i128::from(n),
+                        precision: 20,
+                        scale: 0,
+                    },
+                    (_, v) => v,
+                };
+            }
         }
         Self::from_rows(
             TableSchema::from_pairs(col_names.into_iter().zip(col_types)),

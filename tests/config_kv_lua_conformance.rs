@@ -1,7 +1,7 @@
 //! Conformance, writer round-trip, lossless CST editing, DoS/malformed, and Odin `stury`
 //! differential parity test suite for INI, Dotenv, Java `.properties`, and Lua Tables.
 
-#![cfg(feature = "fmt-config")]
+#![cfg(all(feature = "fmt-config", feature = "fmt-json"))]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -2445,4 +2445,161 @@ fn file_prefix_bom_and_shebang_stay_at_byte_zero_across_edits() {
         );
         assert_eq!(parse_lua_json(&out, LuaOptions::default()), r#"{"a":1}"#);
     }
+}
+
+#[test]
+fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
+    use stury::formats::dotenv::{decode_dotenv_value, expand_dotenv_vars};
+    use stury::formats::lua::{LuaNumber, parse_lua_number};
+    use stury::formats::properties::decode_properties_text;
+    use stury::model::cst::tree::token_flags as TF;
+    use stury::model::cst::{CstLimitError, EditError};
+    use stury::model::facts::FactKind;
+    use stury::model::format::FormatId;
+    use stury::model::write::FactsPolicy;
+
+    // 1. Dotenv and Properties decode escaped multibyte UTF-8 in O(N).
+    let mut env_esc = Vec::from(b"\"");
+    let mut prop_esc = Vec::new();
+    for _ in 0..10_000 {
+        env_esc.extend_from_slice("\\é".as_bytes());
+        prop_esc.extend_from_slice("\\é".as_bytes());
+    }
+    env_esc.push(b'"');
+    let want_utf8 = "é".repeat(10_000);
+    assert_eq!(
+        decode_dotenv_value(&env_esc, TF::DOUBLE_QUOTED)
+            .unwrap()
+            .as_ref(),
+        want_utf8.as_bytes()
+    );
+    assert_eq!(
+        decode_properties_text(&prop_esc).unwrap().as_ref(),
+        want_utf8.as_bytes()
+    );
+
+    // 2. Dotenv expansion avoids O(N^2) EOF rescan on unclosed `${`.
+    let unclosed = "${".repeat(20_000);
+    assert_eq!(
+        expand_dotenv_vars(&unclosed, &Default::default(), false),
+        unclosed
+    );
+    let unclosed_tail = format!("A={}}}\n", "${".repeat(10_000));
+    let dt = parse_dotenv_cst(SourceBuf::from_utf8(unclosed_tail.into_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        project_dotenv_tape_with_options(
+            &dt,
+            DotenvOptions {
+                expand: true,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // 3. INI parser & writer index past 16 sections and detect collisions linearly.
+    let mut big_ini = String::from("g0 = 1\n");
+    for i in 0..2_000 {
+        big_ini.push_str(&format!("[s{i}]\nk = {i}\n"));
+    }
+    let it = parse_ini_cst(SourceBuf::from_utf8(big_ini.clone().into_bytes()).unwrap()).unwrap();
+    let (itape, _, _) = project_ini_tape(&it).unwrap();
+    let written = write_with(
+        IniWriter::new(WriteOptions::default()).unwrap(),
+        &itape,
+        None,
+    );
+    assert!(written.contains("[s1999]"));
+
+    let collide_ini = format!("{big_ini}[g0]\nx = 1\n");
+    let cit = parse_ini_cst(SourceBuf::from_utf8(collide_ini.into_bytes()).unwrap()).unwrap();
+    assert_eq!(project_ini_tape(&cit).unwrap_err(), EditError::SyntaxError);
+
+    // 4. Lua preamble lookup scales linearly, duplicate-key DAG is budgeted, and max_depth applies
+    //    uniformly across aliased tables, recursive build_val, and hex-float exponents.
+    let mut wide_pre = String::new();
+    for i in 0..2_000 {
+        wide_pre.push_str(&format!("local v{i} = {i}\n"));
+    }
+    wide_pre.push_str("return { first = v0, last = v1999 }\n");
+    assert_eq!(
+        parse_lua_json(&wide_pre, LuaOptions::default()),
+        r#"{"first":0,"last":1999}"#
+    );
+
+    let dup_body = "k = 1, ".repeat(200);
+    let dup_dag = format!(
+        "local a = {{{dup_body}}}\n\
+         local b = {{a,a,a,a,a,a,a,a,a,a}}\n\
+         local c = {{b,b,b,b,b,b,b,b,b,b}}\n\
+         local d = {{c,c,c,c,c,c,c,c,c,c}}\n\
+         local e = {{d,d,d,d,d,d,d,d,d,d}}\n\
+         return e\n"
+    );
+    let dtree = parse_lua_cst(SourceBuf::from_utf8(dup_dag.into_bytes()).unwrap()).unwrap();
+    assert_eq!(
+        project_lua_tape(&dtree).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    let alias_deep =
+        parse_lua_cst(SourceBuf::from_utf8(b"local a = {{{1}}}; return {{{a}}}".to_vec()).unwrap())
+            .unwrap();
+    assert_eq!(
+        project_lua_tape_with_options(
+            &alias_deep,
+            LuaOptions {
+                max_depth: 4,
+                ..Default::default()
+            }
+        )
+        .unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    let lua = LuaCstAdapter::default();
+    let mut lt = lua
+        .parse(SourceBuf::from_utf8(b"return { a = 1 }".to_vec()).unwrap())
+        .unwrap();
+    let la = lua.resolve_path(&mut lt, &[EditStep::Key("a")]).unwrap();
+    let mut deep_spec = ValueSpec::Int(1);
+    for _ in 0..300 {
+        deep_spec = ValueSpec::Array(vec![deep_spec]);
+    }
+    assert_eq!(
+        lua.set(&mut lt, ChildId::node(la).unwrap(), deep_spec),
+        Err(EditError::Limit(CstLimitError::NodeLimitExceeded))
+    );
+
+    let hex_underflow = format!("0x0.{}1", "0".repeat(100_000));
+    assert_eq!(
+        parse_lua_number(hex_underflow.as_bytes()).unwrap(),
+        LuaNumber::Float(0.0)
+    );
+
+    // 5. Leading comments before `return { ... }` are preserved in TreeFacts so FactsPolicy::Refuse sees them.
+    let commented_lua = b"-- top-of-file comment\nreturn { a = 1 }\n";
+    let ctree = parse_lua_cst(SourceBuf::from_utf8(commented_lua.to_vec()).unwrap()).unwrap();
+    let (_, cfacts, _) = project_lua_tape(&ctree).unwrap();
+    assert!(
+        cfacts.is_some_and(|f| f
+            .facts_for(0)
+            .iter()
+            .any(|e| matches!(e.kind, FactKind::Comment(_)))),
+        "leading comment before `return` must be recorded in TreeFacts"
+    );
+    let refused = stury::api::convert(
+        commented_lua,
+        FormatId::Lua,
+        FormatId::Json,
+        &WriteOptions {
+            facts_policy: FactsPolicy::Refuse,
+            ..Default::default()
+        },
+    );
+    assert!(
+        refused.is_err(),
+        "Lua->JSON under FactsPolicy::Refuse must reject dropped leading comment"
+    );
 }

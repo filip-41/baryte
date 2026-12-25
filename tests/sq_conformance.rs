@@ -1638,13 +1638,19 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
 
         // `~sq{...}` inside SQL!
         let plan = eng
-            .compile_sql("SELECT ~sq{ input.amt * 2 } AS doubled FROM input ORDER BY id")
+            .compile_sql("SELECT id, ~sq{ 21 * 2 } AS answer FROM input ORDER BY id")
             .expect("compile sql with ~sq");
         let sql_res = eng
             .execute(&plan, &InlineExecutor, &NeverCancel, &NoopClock)
             .expect("exec sql with ~sq");
-        let total_rows: usize = sql_res.batches.iter().map(OwnedBatch::len).sum();
-        assert_eq!(total_rows, 3);
+        assert_eq!(
+            sql_res.rows(),
+            vec![
+                vec![ScalarValue::Int64(1), ScalarValue::Int64(42)],
+                vec![ScalarValue::Int64(2), ScalarValue::Int64(42)],
+                vec![ScalarValue::Int64(3), ScalarValue::Int64(42)],
+            ]
+        );
     }
 
     // Step budget & cancellation
@@ -1679,7 +1685,7 @@ fn bidirectional_embeds_relational_plan_and_budgets() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn regression_plan_vs_vm_parity_and_executor() {
+fn sq_plan_vs_vm_parity_and_executor_forwarding() {
     use stury::host::Executor;
     use stury::lang::sql::TableSchema;
     use stury::model::columnar::LogicalType;
@@ -1800,7 +1806,7 @@ fn regression_plan_vs_vm_parity_and_executor() {
 }
 
 #[test]
-fn regression_update_paths_sentinel_in_memory_and_edit_anchors() {
+fn sq_update_paths_sentinel_in_memory_and_edit_anchors() {
     let eng = QueryEngine::new();
 
     // 3a. `for item in input.items[*]` preserves real element paths.
@@ -1930,7 +1936,7 @@ fn regression_update_paths_sentinel_in_memory_and_edit_anchors() {
 }
 
 #[test]
-fn regression_shape_validation_dos_limits_group_absent_and_visit() {
+fn sq_shape_validation_limits_group_absent_and_module_visit() {
     let eng = QueryEngine::new();
 
     // 4a. `date` / `time` / `datetime` validated in shapes.
@@ -2080,7 +2086,7 @@ fn regression_shape_validation_dos_limits_group_absent_and_visit() {
 }
 
 #[test]
-fn regression_scalar_yield_xml_loc_and_bom_utf16() {
+fn sq_scalar_yield_xml_loc_and_bom_utf16() {
     // `yield { value: r.val }` must NOT be stripped to bare scalars (`is_scalar_yield == false`).
     let schema = TableSchema::from_pairs([("val", LogicalType::Int64)]);
     let tbl = BatchTableSource::from_rows(
@@ -2479,5 +2485,106 @@ fn fast_json_check_surgical_update_and_line_tape_builtins() {
         "match input { { \"a\\u001fb\": x, c: y } -> [x, y], _ -> null }",
         r#"{"a\u001fb":10,"c":20}"#,
         "[10,20]",
+    );
+}
+
+#[test]
+fn sq_vm_hardening_dag_same_depth_pad_merge_patch_prune_and_search() {
+    let eng = QueryEngine::new();
+    let tight = SqRunOptions {
+        max_steps: 50_000,
+        max_mem_bytes: 256 * 1024,
+        ..SqRunOptions::default()
+    };
+
+    // 1. 50-step DAG self-comparison (`x same x`) short-circuits via handle identity in O(1).
+    let mut dag_same = String::from("let x = [1]; ");
+    for _ in 0..50 {
+        dag_same.push_str("let x = [x, x]; ");
+    }
+    dag_same.push_str("x same x");
+    let same_self = eng
+        .query_sq_value(&dag_same, ScalarValue::Null, &tight)
+        .expect("50-step DAG `x same x` must short-circuit");
+    assert_eq!(same_self.values, vec![ScalarValue::Bool(true)]);
+
+    // 2. Two distinct exponential DAGs (`x same y`) terminate cleanly on work budget.
+    let mut dag_pair = String::from("let x = [1]; let y = [1]; ");
+    for _ in 0..30 {
+        dag_pair.push_str("let x = [x, x]; let y = [y, y]; ");
+    }
+    dag_pair.push_str("x same y");
+    assert!(
+        eng.query_sq_value(&dag_pair, ScalarValue::Null, &tight)
+            .is_err(),
+        "distinct 30-step DAGs `x same y` must abort on work budget"
+    );
+
+    // 3. Deeply nested (depth 2000) `same` comparison succeeds iteratively without stack overflow.
+    let mut deep_json = String::with_capacity(4001);
+    for _ in 0..2000 {
+        deep_json.push('[');
+    }
+    deep_json.push('1');
+    for _ in 0..2000 {
+        deep_json.push(']');
+    }
+    let deep_same = eng
+        .query_sq_doc(
+            "input same input",
+            deep_json.as_bytes(),
+            FormatId::Json,
+            &SqRunOptions::default(),
+        )
+        .expect("depth-2000 `same` must not stack overflow");
+    assert_eq!(deep_same.values, vec![ScalarValue::Bool(true)]);
+
+    // 4. `pad_left`, `pad_right`, `regex_replace_all`, and `str_join` enforce output byte caps.
+    for expr in [
+        "pad_left('a', 100000000, 'x')",
+        "pad_right('a', 100000000, 'x')",
+        "let s = pad_left('a', 4096, 'a'); regex_replace_all(s, 'a', s)",
+        "let s = pad_left('a', 4096, 'a'); str_join([for _ in range(0, 128) { yield s }], ',')",
+    ] {
+        assert!(
+            eng.query_sq_value(expr, ScalarValue::Null, &tight).is_err(),
+            "expected memory/work limit error for `{expr}`"
+        );
+    }
+
+    // 5. `merge_patch`, `prune`, `deep_merge`, `text`, and `search` enforce limits on DAGs.
+    let mut obj_dag = String::from("let o = { a: 1 }; ");
+    for _ in 0..25 {
+        obj_dag.push_str("let o = { l: o, r: o }; ");
+    }
+    for tail in [
+        "merge_patch({}, o)",
+        "prune(o)",
+        "deep_merge({}, o)",
+        "text(o)",
+        "search(o, '1')",
+    ] {
+        let q = format!("{obj_dag}{tail}");
+        assert!(
+            eng.query_sq_value(&q, ScalarValue::Null, &tight).is_err(),
+            "expected budget/memory cap error for DAG `{tail}`"
+        );
+    }
+}
+
+#[test]
+fn standalone_sql_sq_embed_evaluates_once_on_null_input() {
+    let eng = QueryEngine::new();
+    let res = eng
+        .query_sql_serial("SELECT * FROM ~sq{ 1 + 2 }")
+        .expect("standalone ~sq embed");
+    assert_eq!(res.rows(), vec![vec![ScalarValue::Int64(3)]]);
+
+    let multi = eng
+        .query_sql_serial("SELECT * FROM ~sq{ for x in [10, 20] { yield x + 1 } }")
+        .expect("standalone multi-row ~sq embed");
+    assert_eq!(
+        multi.rows(),
+        vec![vec![ScalarValue::Int64(11)], vec![ScalarValue::Int64(21)]]
     );
 }

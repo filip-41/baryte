@@ -7,7 +7,8 @@ use alloc::{string::String, vec, vec::Vec};
 use super::parse::is_ini_number;
 use crate::model::NodeKind;
 use crate::model::cst::helpers::{
-    decode_tape_str, define_config_writer, finish_buf_write, format_kv_tape_scalar, is_hws,
+    LINEAR_NAME_LIMIT, NameIndex, decode_tape_str, define_config_writer, finish_buf_write,
+    format_kv_tape_scalar, is_hws,
 };
 use crate::model::cst::tree::token_flags as TF;
 use crate::model::facts::{FactMask, FactStyle};
@@ -129,15 +130,48 @@ define_config_writer!(
             }
             ki = tape.next_sibling(vi);
         }
-        let bad_g = scalars
-            .iter()
-            .any(|(k, _)| !is_valid_ini_name(k, false) || secs.iter().any(|(s, _)| s == k));
-        let bad_s = secs.iter().enumerate().any(|(i, (sn, es))| {
-            !is_valid_ini_name(sn, true)
-                || secs[..i].iter().any(|(p, _)| p == sn)
+        let mut sec_idx: Option<NameIndex> = None;
+        for (i, (sn, es)) in secs.iter().enumerate() {
+            if !is_valid_ini_name(sn, true)
                 || es.iter().any(|(ek, _)| !is_valid_ini_name(ek, false))
+            {
+                return Err(WriteError::UnsupportedValue(
+                    "invalid or colliding INI key/section",
+                ));
+            }
+            let dup = match &sec_idx {
+                Some(ni) => ni
+                    .find(sn.as_bytes(), |j| secs[j as usize].0.as_bytes())
+                    .is_some(),
+                None => secs[..i].iter().any(|(p, _)| p == sn),
+            };
+            if dup {
+                return Err(WriteError::UnsupportedValue(
+                    "invalid or colliding INI key/section",
+                ));
+            }
+            if let Some(ref mut ni) = sec_idx {
+                if (i + 1) * 2 > ni.len() {
+                    *ni = NameIndex::build(0, i + 1, |j| secs[j as usize].0.as_bytes());
+                } else {
+                    ni.insert_slot(i as u32, sn.as_bytes());
+                }
+            } else if i + 1 > LINEAR_NAME_LIMIT {
+                sec_idx = Some(NameIndex::build(0, i + 1, |j| {
+                    secs[j as usize].0.as_bytes()
+                }));
+            }
+        }
+        let bad_g = scalars.iter().any(|(k, _)| {
+            !is_valid_ini_name(k, false)
+                || match &sec_idx {
+                    Some(ni) => ni
+                        .find(k.as_bytes(), |j| secs[j as usize].0.as_bytes())
+                        .is_some(),
+                    None => secs.iter().any(|(s, _)| s == k),
+                }
         });
-        if bad_g || bad_s {
+        if bad_g {
             return Err(WriteError::UnsupportedValue(
                 "invalid or colliding INI key/section",
             ));

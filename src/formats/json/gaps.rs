@@ -104,6 +104,8 @@ impl GapSlot {
 pub(crate) struct MemberGaps {
     rows: usize,
     misses: u32,
+    last_ptr: usize,
+    last_len: usize,
     child: [MaybeUninit<u8>; GAP_TOTAL],
     slots: [MaybeUninit<GapSlot>; GAP_TOTAL],
 }
@@ -124,16 +126,36 @@ impl MemberGaps {
         Self {
             rows: 0,
             misses: 0,
+            last_ptr: 0,
+            last_len: 0,
             child: [const { MaybeUninit::uninit() }; GAP_TOTAL],
             slots: [const { MaybeUninit::uninit() }; GAP_TOTAL],
         }
     }
 
-    /// Resets the table in O(1) (2 integer writes) when starting a fresh chunk with a new base.
+    /// Resets the table in O(1) when starting a fresh chunk with a new base.
     #[inline(always)]
     pub(crate) fn reset(&mut self) {
         self.rows = 0;
         self.misses = 0;
+        self.last_ptr = 0;
+        self.last_len = 0;
+    }
+
+    /// Ensures learned slot offsets belong to `slice`, auto-resetting whenever its backing
+    /// pointer or length changes so stale offsets can never over-read a different buffer.
+    #[inline(always)]
+    pub(crate) fn ensure_slice(&mut self, slice: &[u8]) {
+        let ptr = slice.as_ptr() as usize;
+        let len = slice.len();
+        if self.last_ptr != ptr || self.last_len != len {
+            if self.rows != 0 {
+                self.rows = 0;
+                self.misses = 0;
+            }
+            self.last_ptr = ptr;
+            self.last_len = len;
+        }
     }
 
     /// Prepares a worker-local `MemberGaps` table for a non-contiguous chunk starting at

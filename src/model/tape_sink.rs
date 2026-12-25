@@ -557,6 +557,8 @@ impl DemandSink for TapeSink<'_> {
         unsafe {
             let cur_idx = out.offset_from(base) as u32;
             let frames = self.frames.as_ptr();
+            let counts = &mut self.tape.counts;
+            let failure = &mut self.failure;
             let hi_base =
                 (u64::from(NodeKind::Array as u8) << 32) | (u64::from(NodeRole::Value as u8) << 40);
             let max_ch = u32::from(node_flags::CONTAINER_MAX_CHILDREN);
@@ -600,19 +602,19 @@ impl DemandSink for TapeSink<'_> {
             while rem > 0 {
                 let open_idx = (top >> 32) as u32;
                 let children = top as u32;
-                if children < max_ch {
-                    base.add(open_idx as usize).cast::<u64>().add(1).write(
-                        u64::from(cur_idx - open_idx) | hi_base | (u64::from(children) << 48),
-                    );
+                let flags = if children < max_ch {
+                    children as u16
                 } else {
-                    let node = &mut *base.add(open_idx as usize);
-                    node.n = cur_idx - open_idx;
-                    node.flags = node_flags::CONTAINER_MAX_CHILDREN;
-                    if !self.push_overflow_count(open_idx, children) {
+                    if !Self::push_overflow_count_fields(counts, failure, open_idx, children) {
                         self.depth = depth;
                         return (TapeRegs { out, top }, SinkAction::Abort, count - rem + 1);
                     }
-                }
+                    node_flags::CONTAINER_MAX_CHILDREN
+                };
+                base.add(open_idx as usize)
+                    .cast::<u64>()
+                    .add(1)
+                    .write(u64::from(cur_idx - open_idx) | hi_base | (u64::from(flags) << 48));
                 depth -= 1;
                 top = (*frames.add(depth)).assume_init();
                 rem -= 1;
@@ -634,6 +636,8 @@ impl DemandSink for TapeSink<'_> {
         // SAFETY: `base <= out` in one allocation.
         let cur_idx = unsafe { out.offset_from(base) as u32 };
         let frames = self.frames.as_ptr();
+        let counts = &mut self.tape.counts;
+        let failure = &mut self.failure;
         loop {
             let (_, kind, more) = step_close();
             let (open_idx, children) = ((top >> 32) as u32, top as u32);
@@ -642,7 +646,7 @@ impl DemandSink for TapeSink<'_> {
                 let flags = if children < u32::from(node_flags::CONTAINER_MAX_CHILDREN) {
                     children as u16
                 } else {
-                    if !self.push_overflow_count(open_idx, children) {
+                    if !Self::push_overflow_count_fields(counts, failure, open_idx, children) {
                         self.depth = depth;
                         return (TapeRegs { out, top }, SinkAction::Abort);
                     }
@@ -722,7 +726,13 @@ impl DemandSink for TapeSink<'_> {
                     let is_frac = has_dot || (dots & low_mask) != 0;
                     dots &= !low_mask;
                     let lo = num_p.offset_from(base) as u64;
-                    let nlen = x.offset_from(num_p) as u32;
+                    let nlen_usize = x.offset_from(num_p) as usize;
+                    if nlen_usize > MAX_SCALAR_LEN {
+                        *failure = TapeFailure::NodeLimit;
+                        self.depth = depth;
+                        return Some((TapeRegs { out, top }, SinkAction::Abort));
+                    }
+                    let nlen = nlen_usize as u32;
                     let flags = if is_frac {
                         node_flags::HAS_FRAC_OR_EXP
                     } else {
@@ -1008,5 +1018,84 @@ mod tests {
         assert_eq!(tape.nodes()[10].n(), 2);
         assert_eq!(tape.container_len(10), Some(0));
         assert_eq!(tape.raw_bytes(tape.nodes()[11]), Some(b"b".as_slice()));
+    }
+
+    #[test]
+    fn close_array_run_and_close_inline_run_handle_overflow_child_counts() {
+        const COUNT: usize = 65_536;
+        let src = b"0";
+
+        // 1. Exercise `close_array_run` with >= 65,535 children in the innermost array followed by
+        //    8 nested array closes (stacked-borrows safety across `push_overflow_count_fields`).
+        let mut sink = TapeSink::with_capacity(src, COUNT + 16);
+        let mut regs = sink.init_regs();
+        let (r, act, done) = sink.open_array_run(regs, 0, 8);
+        assert_eq!((act, done), (SinkAction::Continue, 8));
+        regs = r;
+        for _ in 0..COUNT {
+            let (r, act) = sink.on_scalar(
+                regs,
+                0,
+                1,
+                NodeKind::Number,
+                NodeRole::Value,
+                node_flags::INT_FAST,
+            );
+            assert_eq!(act, SinkAction::Continue);
+            regs = r;
+        }
+        let (r, act, closed) = sink.close_array_run(regs, 0, 8);
+        assert_eq!((act, closed), (SinkAction::Continue, 8));
+        sink.finish_regs(r);
+        let tape = sink.finish(1).expect("tape finish close_array_run");
+        assert_eq!(tape.container_len(0), Some(1));
+        assert_eq!(tape.container_len(7), Some(COUNT as u32));
+
+        // 2. Exercise `close_inline_run` with >= 65,535 children in the inner array and an outer
+        //    object close.
+        let mut sink2 = TapeSink::with_capacity(src, COUNT + 8);
+        let mut regs2 = sink2.init_regs();
+        let (r, act) = sink2.on_open(regs2, 0, NodeKind::Object, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs2 = r;
+        let (r, act) = sink2.on_scalar(
+            regs2,
+            0,
+            1,
+            NodeKind::String,
+            NodeRole::Key,
+            node_flags::PURE_ASCII,
+        );
+        assert_eq!(act, SinkAction::Continue);
+        regs2 = r;
+        let (r, act) = sink2.on_open(regs2, 0, NodeKind::Array, NodeRole::Value);
+        assert_eq!(act, SinkAction::Continue);
+        regs2 = r;
+        for _ in 0..COUNT {
+            let (r, act) = sink2.on_scalar(
+                regs2,
+                0,
+                1,
+                NodeKind::Number,
+                NodeRole::Value,
+                node_flags::INT_FAST,
+            );
+            assert_eq!(act, SinkAction::Continue);
+            regs2 = r;
+        }
+        let mut step = 0usize;
+        let (r, act) = sink2.close_inline_run(regs2, || {
+            step += 1;
+            if step == 1 {
+                (0, NodeKind::Array, true)
+            } else {
+                (0, NodeKind::Object, false)
+            }
+        });
+        assert_eq!(act, SinkAction::Continue);
+        sink2.finish_regs(r);
+        let tape2 = sink2.finish(1).expect("tape finish close_inline_run");
+        assert_eq!(tape2.container_len(0), Some(1));
+        assert_eq!(tape2.container_len(2), Some(COUNT as u32));
     }
 }

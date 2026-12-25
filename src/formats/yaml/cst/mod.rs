@@ -83,7 +83,7 @@ impl YamlCstAdapter {
     }
 
     pub(crate) fn validate_anchor_name(name: &str) -> Result<(), EE> {
-        (!name.is_empty() && name.bytes().all(is_anchor_byte))
+        (!name.is_empty() && name.chars().all(is_yaml_anchor_char))
             .then_some(())
             .ok_or(EE::BadName)
     }
@@ -163,7 +163,17 @@ pub(crate) fn block_indent_col(tree: &CstTree, nid: NodeId) -> usize {
 }
 #[inline]
 pub(crate) const fn is_anchor_byte(b: u8) -> bool {
-    b > 0x20 && b != 0x7F && !is_flow_indicator(b)
+    b > 0x20 && b < 0x7F && !is_flow_indicator(b)
+}
+#[inline]
+pub(crate) const fn is_yaml_anchor_char(c: char) -> bool {
+    let cp = c as u32;
+    !matches!(c, ' ' | '\t' | '\r' | '\n' | ',' | '[' | ']' | '{' | '}')
+        && matches!(
+            cp,
+            0x21..=0x7E | 0xA1..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF
+        )
+        && !matches!(cp, 0x2028 | 0x2029 | 0xFEFF)
 }
 #[inline]
 pub(crate) const fn is_flow_indicator(b: u8) -> bool {

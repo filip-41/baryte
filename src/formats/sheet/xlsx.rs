@@ -349,6 +349,11 @@ pub(crate) fn parse_shared_strings_bytes(
                 let loc = xml_local_name(name);
                 if si_d == 0 && loc == "si" {
                     if self_closing {
+                        charge_xlsx_bytes(
+                            &mut total_bytes,
+                            core::mem::size_of::<String>(),
+                            limits.max_uncompressed_bytes,
+                        )?;
                         items.push(String::new());
                     } else {
                         si_d = depth;
@@ -376,7 +381,7 @@ pub(crate) fn parse_shared_strings_bytes(
                     let decoded = decode_ooxml_escapes(&cur);
                     charge_xlsx_bytes(
                         &mut total_bytes,
-                        decoded.len(),
+                        core::mem::size_of::<String>().saturating_add(decoded.len()),
                         limits.max_uncompressed_bytes,
                     )?;
                     items.push(decoded);
@@ -388,6 +393,9 @@ pub(crate) fn parse_shared_strings_bytes(
     })?;
     Ok(items)
 }
+
+/// Estimated per-cell `BTreeMap<CellCoord, CellData>` node memory overhead in bytes.
+const XLSX_CELL_OVERHEAD_BYTES: usize = 112;
 
 fn charge_xlsx_bytes(total: &mut usize, add: usize, limit: usize) -> Result<(), SheetError> {
     *total = total.saturating_add(add);
@@ -424,6 +432,9 @@ pub(crate) fn parse_worksheet_xml(
     total_mat_bytes: &mut usize,
 ) -> Result<SheetData, SheetError> {
     let (mut cells, mut max_row, mut max_col) = (BTreeMap::new(), 0u32, 0u32);
+    // Allow 2x `max_uncompressed_bytes` for per-cell `BTreeMap` structural overhead while keeping
+    // 1x string/formula expansion bombs and multi-GiB `<c><v>1</v></c>` floods strictly bounded.
+    let mat_limit = limits.max_uncompressed_bytes.saturating_mul(2);
     let (mut shared_formulas, mut pending_shared) = (BTreeMap::new(), Vec::new());
     let (mut sd_d, mut row_d, mut cell_d) = (0usize, 0usize, 0usize);
     let (mut cur_row, mut next_col) = (None::<u32>, 0u32);
@@ -556,11 +567,7 @@ pub(crate) fn parse_worksheet_xml(
                         None
                     } else if !f_buf.trim().is_empty() {
                         let norm = normalize_formula(&f_buf);
-                        charge_xlsx_bytes(
-                            total_mat_bytes,
-                            norm.len(),
-                            limits.max_uncompressed_bytes,
-                        )?;
+                        charge_xlsx_bytes(total_mat_bytes, norm.len(), mat_limit)?;
                         if f_is_shared && let Some(si) = f_si {
                             shared_formulas.insert(si, (cell_coord, norm.clone()));
                         }
@@ -572,9 +579,10 @@ pub(crate) fn parse_worksheet_xml(
                                 mf,
                                 cell_coord,
                                 total_mat_bytes,
-                                limits.max_uncompressed_bytes,
+                                mat_limit,
                             )?)
                         } else {
+                            charge_xlsx_bytes(total_mat_bytes, 24, mat_limit)?;
                             pending_shared.push((cell_coord, si, cell_style));
                             None
                         }
@@ -589,11 +597,22 @@ pub(crate) fn parse_worksheet_xml(
                         styles.kind_for(cell_style),
                         date_1904,
                         total_mat_bytes,
-                        limits.max_uncompressed_bytes,
+                        mat_limit,
                     )?;
                     if !matches!(val, CellValue::Empty) || formula.is_some() {
-                        max_row = max_row.max(cell_coord.row + 1);
-                        max_col = max_col.max(cell_coord.col + 1);
+                        charge_xlsx_bytes(total_mat_bytes, XLSX_CELL_OVERHEAD_BYTES, mat_limit)?;
+                        max_row = max_row.max(
+                            cell_coord
+                                .row
+                                .checked_add(1)
+                                .ok_or(SheetError::LimitExceeded("worksheet row overflow"))?,
+                        );
+                        max_col = max_col.max(
+                            cell_coord
+                                .col
+                                .checked_add(1)
+                                .ok_or(SheetError::LimitExceeded("worksheet col overflow"))?,
+                        );
                         cells.insert(
                             cell_coord,
                             CellData {
@@ -617,15 +636,22 @@ pub(crate) fn parse_worksheet_xml(
 
     for (coord, si, style) in pending_shared {
         if let Some((mc, mf)) = shared_formulas.get(&si) {
-            let shifted = shift_shared_bounded(
-                *mc,
-                mf,
-                coord,
-                total_mat_bytes,
-                limits.max_uncompressed_bytes,
-            )?;
-            max_row = max_row.max(coord.row.saturating_add(1));
-            max_col = max_col.max(coord.col.saturating_add(1));
+            let shifted = shift_shared_bounded(*mc, mf, coord, total_mat_bytes, mat_limit)?;
+            if !cells.contains_key(&coord) {
+                charge_xlsx_bytes(total_mat_bytes, XLSX_CELL_OVERHEAD_BYTES, mat_limit)?;
+            }
+            max_row = max_row.max(
+                coord
+                    .row
+                    .checked_add(1)
+                    .ok_or(SheetError::LimitExceeded("worksheet row overflow"))?,
+            );
+            max_col = max_col.max(
+                coord
+                    .col
+                    .checked_add(1)
+                    .ok_or(SheetError::LimitExceeded("worksheet col overflow"))?,
+            );
             cells
                 .entry(coord)
                 .or_insert(CellData {
@@ -1151,7 +1177,7 @@ fn try_stream_xlsx_batches(
 ) -> Result<StreamBatch, SheetError> {
     let (mut sst, mut out) = (Vec::with_capacity(raw_sst.len()), Vec::new());
     for b in raw_sst.iter().map(String::as_bytes) {
-        if out.len().saturating_add(b.len()) > u32::MAX as usize {
+        if out.len().saturating_add(b.len()) > i32::MAX as usize {
             return Ok(StreamBatch::Fallback {
                 store_ok: false,
                 inflated: None,

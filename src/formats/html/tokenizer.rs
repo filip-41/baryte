@@ -116,6 +116,8 @@ const NAME_CLASS: [u8; 256] = {
     t
 };
 
+pub(crate) const MAX_ATTRS_PER_TAG: usize = 4096;
+
 pub(crate) struct Tokenizer<'a> {
     src: &'a [u8],
     pos: usize,
@@ -125,6 +127,8 @@ pub(crate) struct Tokenizer<'a> {
     pub(crate) src_has_nul: bool,
     pub(crate) src_has_cr: bool,
     pub(crate) any_attr_colon: bool,
+    pub(crate) attr_limit_exceeded: bool,
+    pi_close_exhausted: bool,
     last_start_tag: Vec<u8>,
     pub(crate) scratch: Vec<u8>,
     pub(crate) attrs: Vec<RawAttr>,
@@ -204,6 +208,8 @@ impl<'a> Tokenizer<'a> {
             src_has_nul,
             src_has_cr,
             any_attr_colon: false,
+            attr_limit_exceeded: false,
+            pi_close_exhausted: false,
             last_start_tag: Vec::new(),
             scratch: Vec::new(),
             attrs: Vec::with_capacity(8),
@@ -428,6 +434,10 @@ impl<'a> Tokenizer<'a> {
                         }
                     }
                     _ => {
+                        if !IS_END && self.attrs.len() >= MAX_ATTRS_PER_TAG {
+                            self.attr_limit_exceeded = true;
+                            return Token::Eof;
+                        }
                         let Some(a) = self.scan_attribute() else {
                             return Token::Eof;
                         };
@@ -586,6 +596,7 @@ impl<'a> Tokenizer<'a> {
     fn scan_question_mark(&mut self) -> Token {
         let start = self.pos;
         if self.spec_mode == SpecMode::Html5LibLegacy
+            || self.pi_close_exhausted
             || !self.src.get(start).is_some_and(u8::is_ascii_alphabetic)
         {
             self.pos = start - 1;
@@ -627,6 +638,7 @@ impl<'a> Tokenizer<'a> {
             }
             cur += 1;
         }
+        self.pi_close_exhausted = true;
         self.pos = start - 1;
         self.scan_bogus_comment()
     }

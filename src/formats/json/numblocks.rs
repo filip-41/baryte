@@ -4,12 +4,13 @@ use core::mem::MaybeUninit;
 
 use crate::formats::json::tier::ParserTier;
 use crate::kern::json::JsonKernel;
-use crate::model::{DemandSink, NodeKind, NodeRole, SinkAction, node_flags};
+use crate::model::{DemandSink, MAX_SCALAR_LEN, NodeKind, NodeRole, SinkAction, node_flags};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum NumBlockStop {
     None,
     Abort,
+    NodeLimit,
     StopOpen,
     StopScalar,
     StopClose,
@@ -102,7 +103,11 @@ unsafe fn emit_number_block_fallback<S: DemandSink>(
                 let is_frac = has_dot || (dots & low_mask) != 0;
                 dots &= !low_mask;
                 let lo = num_p.offset_from(base) as u64;
-                let nlen = x.offset_from(num_p) as u32;
+                let nlen_usize = x.offset_from(num_p) as usize;
+                if nlen_usize > MAX_SCALAR_LEN {
+                    return (regs, num_p, NumBlockStop::NodeLimit, ev_dep);
+                }
+                let nlen = nlen_usize as u32;
                 let flags = if is_frac {
                     node_flags::HAS_FRAC_OR_EXP
                 } else {

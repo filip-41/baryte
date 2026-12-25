@@ -1873,3 +1873,347 @@ fn speculative_slice_chunking_sound_on_multiline_quoted_field_with_fake_rows() {
         }
     }
 }
+
+#[test]
+fn csv_column_cap_dialect_validation_budget_and_nested_dict_writer() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use stury::formats::csv::write::CsvBatchWriter;
+    use stury::formats::csv::{CsvColumn, CsvError, CsvSchema};
+    use stury::model::columnar::{
+        BudgetAccount, BufferBackingList, ColumnData, ColumnVector, DictKeys, StringView,
+    };
+    use stury::model::format::FormatId;
+    use stury::model::write::{FormatBatchWriter, WriteOptions};
+
+    struct VecReadAt(Vec<u8>);
+    impl ReadAt for VecReadAt {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+            let s = usize::try_from(offset).map_err(|_| IoError::UnexpectedEof)?;
+            let e = s.checked_add(buf.len()).ok_or(IoError::UnexpectedEof)?;
+            buf.copy_from_slice(self.0.get(s..e).ok_or(IoError::UnexpectedEof)?);
+            Ok(())
+        }
+    }
+
+    struct TightBudget {
+        limit: usize,
+        used: AtomicUsize,
+    }
+    impl BudgetAccount for TightBudget {
+        fn try_reserve(&self, bytes: usize) -> bool {
+            let prev = self.used.fetch_add(bytes, Ordering::SeqCst);
+            if prev.saturating_add(bytes) > self.limit {
+                self.used.fetch_sub(bytes, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Ordering::SeqCst);
+        }
+    }
+
+    // 1. Column count cap rejects >16,384 columns in sniffer and explicit CsvSource.
+    let mut wide_row = vec![b','; 16_384];
+    wide_row.push(b'\n');
+    assert_eq!(
+        sniff_csv(&wide_row, &CsvOptions::default()),
+        Err(CsvError::Io(IoError::InvalidInput))
+    );
+    assert_eq!(
+        sniff_csv_read_at(&VecReadAt(wide_row), &CsvOptions::default()),
+        Err(CsvError::Io(IoError::InvalidInput))
+    );
+    let huge_schema = CsvSchema {
+        columns: (0..16_385)
+            .map(|i| CsvColumn {
+                name: format!("c{i}"),
+                logical_type: LogicalType::Int64,
+            })
+            .collect(),
+        delimiter: b',',
+        quote: b'"',
+        has_header: false,
+        data_start: 0,
+    };
+    assert!(matches!(
+        CsvSource::new(
+            b"1\n",
+            huge_schema,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        ),
+        Err(CsvError::Io(IoError::InvalidInput))
+    ));
+
+    // 2. Dialect validation rejects delimiter == quote and CR/LF delimiters or quotes.
+    for (delim, quote) in [
+        (Some(b'"'), b'"'),
+        (Some(b'\n'), b'"'),
+        (Some(b'\r'), b'"'),
+        (Some(b','), b'\n'),
+        (Some(b','), b'\r'),
+        (None, b'\n'),
+        (None, b'\r'),
+    ] {
+        let opts = CsvOptions {
+            delimiter: delim,
+            quote,
+            ..CsvOptions::default()
+        };
+        assert_eq!(
+            sniff_csv(b"a,b\n1,2\n", &opts),
+            Err(CsvError::Io(IoError::InvalidInput))
+        );
+        assert_eq!(
+            sniff_csv_read_at(&VecReadAt(b"a,b\n1,2\n".to_vec()), &opts),
+            Err(CsvError::Io(IoError::InvalidInput))
+        );
+    }
+    let bad_schema = CsvSchema {
+        columns: vec![CsvColumn {
+            name: String::from("a"),
+            logical_type: LogicalType::Utf8,
+        }],
+        delimiter: b'"',
+        quote: b'"',
+        has_header: false,
+        data_start: 0,
+    };
+    assert!(matches!(
+        CsvSource::new(
+            b"a\n",
+            bad_schema,
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        ),
+        Err(CsvError::Io(IoError::InvalidInput))
+    ));
+    let comma_quote = sniff_csv(
+        b"a\tb\n1\t2\n",
+        &CsvOptions {
+            quote: b',',
+            ..CsvOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(comma_quote.delimiter, b'\t');
+
+    // 3. Incremental col_unescape budget enforcement (both plain and fused-predicate paths).
+    let mut esc_csv = String::from("k,v\n");
+    let cell = format!("\"\"{}\"", "a".repeat(256));
+    for i in 0..40usize {
+        esc_csv.push_str(&format!("{i},\"{cell}\n"));
+    }
+    let esc_bytes = esc_csv.into_bytes();
+    let esc_schema = sniff_csv(&esc_bytes, &CsvOptions::default()).unwrap();
+    for preds in [
+        Vec::new(),
+        vec![ScanPredicate {
+            col: 1,
+            op: PredicateOp::Cmp(CmpOp::Ne, ScalarValue::Utf8(String::from("nope"))),
+        }],
+    ] {
+        let budget = Arc::new(TightBudget {
+            limit: 1024,
+            used: AtomicUsize::new(0),
+        });
+        let src = CsvReadAtSource::new(
+            Arc::new(VecReadAt(esc_bytes.clone())),
+            esc_schema.clone(),
+            CsvOptions::default(),
+            None,
+            preds,
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap()
+        .with_budget(Arc::clone(&budget) as Arc<dyn BudgetAccount>);
+        let mut ws = src.new_worker_state();
+        let mut batch = src.new_batch();
+        let mut m = src.claim_morsel().unwrap();
+        let err = src
+            .next_batch(&mut m, &mut ws, &mut batch, &NeverCancel)
+            .unwrap_err();
+        assert_eq!(err, CsvError::OutOfMemory);
+        assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    }
+
+    // 4. Speculative mode clamps huge chunk_size and StreamingSingle enforces base_len budget.
+    let mut big_csv = String::with_capacity(300 * 1024);
+    big_csv.push_str("id,val\n");
+    for i in 0..10_000usize {
+        big_csv.push_str(&format!("{i},row_payload_{i:06}\n"));
+    }
+    let big_bytes = big_csv.into_bytes();
+    let big_schema = sniff_csv(&big_bytes, &CsvOptions::default()).unwrap();
+    let pool2 = ThreadPoolExecutor::new(2);
+    let (_, spec_batches) = read_csv_read_at_batches(
+        Arc::new(VecReadAt(big_bytes.clone())),
+        CsvOptions {
+            chunk_size: usize::MAX,
+            ..CsvOptions::default()
+        },
+        None,
+        Vec::new(),
+        &pool2,
+        &NeverCancel,
+    )
+    .unwrap();
+    let total_spec: usize = spec_batches.iter().map(VectorBatch::len).sum();
+    assert_eq!(total_spec, 10_000);
+
+    let tiny_budget = Arc::new(TightBudget {
+        limit: 4096,
+        used: AtomicUsize::new(0),
+    });
+    let stream_src = CsvReadAtSource::new(
+        Arc::new(VecReadAt(big_bytes)),
+        big_schema,
+        CsvOptions {
+            chunk_size: 256 * 1024,
+            ..CsvOptions::default()
+        },
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap()
+    .with_budget(Arc::clone(&tiny_budget) as Arc<dyn BudgetAccount>);
+    let mut sws = stream_src.new_worker_state();
+    let mut sbatch = stream_src.new_batch();
+    let mut sm = stream_src.claim_morsel().unwrap();
+    assert_eq!(
+        stream_src
+            .next_batch(&mut sm, &mut sws, &mut sbatch, &NeverCancel)
+            .unwrap_err(),
+        CsvError::OutOfMemory
+    );
+    assert_eq!(tiny_budget.used.load(Ordering::Acquire), 0);
+
+    // 5. CsvBatchWriter unwraps deeply nested Dictionary columns iteratively without stack overflow.
+    let mut col = Arc::new(ColumnVector::new(
+        LogicalType::Utf8,
+        ColumnData::StringView {
+            views: vec![StringView::new_inline(b"ok")],
+            buffers: BufferBackingList::Empty,
+        },
+    ));
+    for _ in 0..512 {
+        col = Arc::new(ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 8,
+                value_type: Box::new(col.logical_type.clone()),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::U16(vec![0]),
+                values: col,
+            },
+        ));
+    }
+    let nested_batch = VectorBatch {
+        columns: vec![(*col).clone()],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut out = Vec::new();
+    let mut writer = CsvBatchWriter::new(
+        FormatId::Csv,
+        WriteOptions {
+            write_header: false,
+            ..WriteOptions::default()
+        },
+    )
+    .unwrap();
+    writer.write_batch(&nested_batch, &mut out).unwrap();
+    writer.finish(&mut out).unwrap();
+    assert_eq!(out, b"ok\n");
+}
+
+#[test]
+fn wide_schema_multi_batch_scan_preserves_values_under_bounded_spans() {
+    // 4,096 columns -> batch_rows = 65_536 / 4_096 = 16 rows/batch; 40 rows spans 3 batches.
+    let ncols = 4_096usize;
+    let nrows = 40usize;
+    let mut csv = String::with_capacity(ncols * (nrows + 1) * 4);
+    for c in 0..ncols {
+        if c > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&format!("c{c}"));
+    }
+    csv.push('\n');
+    for r in 0..nrows {
+        for c in 0..ncols {
+            if c > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&format!("{}", r * 10_000 + c));
+        }
+        csv.push('\n');
+    }
+
+    let (schema, batches) = read_csv_batches(
+        csv.as_bytes(),
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("wide schema scan");
+    assert_eq!(schema.columns.len(), ncols);
+    assert!(
+        batches.len() >= 3,
+        "expected wide schema to split into bounded batches, got {}",
+        batches.len()
+    );
+    assert!(
+        batches.iter().all(|b| b.len() <= 16),
+        "each wide-schema batch must stay within scaled batch_rows"
+    );
+    let rows = collect_rows(&batches);
+    assert_eq!(rows.len(), nrows);
+    for (r, row) in rows.iter().enumerate() {
+        assert_eq!(row[0], ScalarValue::Int64((r * 10_000) as i64));
+        assert_eq!(
+            row[ncols - 1],
+            ScalarValue::Int64((r * 10_000 + ncols - 1) as i64)
+        );
+    }
+
+    // Quoted path exercises `scan_batch_quoted_core` across multiple scaled batches too.
+    let mut quoted_csv = csv.clone();
+    quoted_csv.push_str("\"999999\"");
+    for c in 1..ncols {
+        quoted_csv.push_str(&format!(",{c}"));
+    }
+    quoted_csv.push('\n');
+    let (_, q_batches) = read_csv_batches(
+        quoted_csv.as_bytes(),
+        CsvOptions::default(),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .expect("wide schema quoted scan");
+    let q_rows = collect_rows(&q_batches);
+    assert_eq!(q_rows.len(), nrows + 1);
+    assert_eq!(q_rows[nrows][0], ScalarValue::Int64(999_999));
+}

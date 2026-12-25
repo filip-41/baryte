@@ -73,6 +73,25 @@ fn code_of(out: &Output) -> i32 {
     out.status.code().unwrap_or(-1)
 }
 
+fn duckdb_bin() -> Option<PathBuf> {
+    if Command::new("duckdb")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return Some(PathBuf::from("duckdb"));
+    }
+    let brew = Path::new("/opt/homebrew/bin/duckdb");
+    if brew.exists() {
+        return Some(brew.to_path_buf());
+    }
+    assert!(
+        std::env::var("STURY_REQUIRE_DUCKDB").as_deref() != Ok("1"),
+        "STURY_REQUIRE_DUCKDB=1 set, but `duckdb` CLI was not found on PATH"
+    );
+    None
+}
+
 fn parquet_fixture() -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     // Locate any shipped parquet fixture, or synthesize a tiny valid Parquet file if absent.
@@ -723,9 +742,9 @@ fn all_query_languages_and_cross_format_streaming() {
     if !pq.as_os_str().is_empty() {
         let pq_out = run_cli(&["validate", pq.to_str().unwrap()], None);
         assert_eq!(code_of(&pq_out), 0);
-    } else if Path::new("/opt/homebrew/bin/duckdb").exists() {
+    } else if let Some(duckdb) = duckdb_bin() {
         let pq_path = dir.path("gen.parquet");
-        let gen_ok = Command::new("/opt/homebrew/bin/duckdb")
+        let gen_ok = Command::new(&duckdb)
             .args([
                 "-c",
                 &format!(
@@ -1574,9 +1593,9 @@ fn sq_cli_queries_formats_and_peg_embed() {
     let pq = parquet_fixture();
     let pq_path = if !pq.as_os_str().is_empty() {
         Some(pq)
-    } else if Path::new("/opt/homebrew/bin/duckdb").exists() {
+    } else if let Some(duckdb) = duckdb_bin() {
         let gen_p = dir.path("sq.parquet");
-        let ok = Command::new("/opt/homebrew/bin/duckdb")
+        let ok = Command::new(&duckdb)
             .args([
                 "-c",
                 &format!(
@@ -1991,9 +2010,9 @@ fn sq_cli_edge_cases_tabular_vm_fallback_rfc7464_and_flags() {
     );
     assert_eq!(stdout_str(&nd_arr_for), "2\n4\n6\n8\n");
 
-    if Path::new("/opt/homebrew/bin/duckdb").exists() {
+    if let Some(duckdb) = duckdb_bin() {
         let pq_file = dir.path("vm_fallback.parquet");
-        if Command::new("/opt/homebrew/bin/duckdb")
+        if Command::new(&duckdb)
             .args([
                 "-c",
                 &format!(
@@ -3758,4 +3777,172 @@ fn cli_html_css_raw_output_toml_jq_and_config_merge_add() {
         "{}",
         stdout_str(&mh)
     );
+}
+
+#[test]
+fn cli_strict_root_comments_toml_aot_merge_and_wide_uint_conversion() {
+    let dir = TempDir::new("polish_cfg_ops");
+
+    // 1. `--facts-policy strict --to toml|hcl` preserves root comments from Lua and JSONC.
+    let lua_f = dir.write("root.lua", "-- leading comment\nreturn { a = 1 }\n");
+    let jsonc_f = dir.write("root.jsonc", "// leading comment\n{\"a\": 1}\n");
+    for src in [&lua_f, &jsonc_f] {
+        for to in ["toml", "hcl"] {
+            let out = run_cli(
+                &[
+                    "fmt",
+                    "--facts-policy",
+                    "strict",
+                    "--to",
+                    to,
+                    src.to_str().unwrap(),
+                ],
+                None,
+            );
+            assert_eq!(
+                code_of(&out),
+                0,
+                "fmt {:?} -> {to} stderr: {}",
+                src,
+                stderr_str(&out)
+            );
+            let s = stdout_str(&out);
+            assert!(
+                s.contains("leading comment") && s.contains("a = 1"),
+                "missing root comment in {to}:\n{s}"
+            );
+        }
+    }
+
+    // 2. `stury merge` on TOML `[[items]]` (keyed and unkeyed).
+    let kb = dir.write("kb.toml", "[[items]]\nid = 1\nv = 10\n");
+    let ko = dir.write("ko.toml", "[[items]]\nid = 1\nv = 20\n");
+    let kt = dir.write("kt.toml", "[[items]]\nid = 1\nv = 10\nextra = 30\n");
+    let km = run_cli(
+        &[
+            "merge",
+            "--key",
+            "id",
+            kb.to_str().unwrap(),
+            ko.to_str().unwrap(),
+            kt.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&km), 0, "keyed merge stderr: {}", stderr_str(&km));
+    let kms = stdout_str(&km);
+    assert!(
+        kms.contains("v = 20") && kms.contains("extra = 30"),
+        "keyed merge output:\n{kms}"
+    );
+
+    let ub = dir.write("ub.toml", "root = 1\n[[items]]\na = 1\n");
+    let uo = dir.write("uo.toml", "root = 2\n[[items]]\na = 1\n");
+    let ut = dir.write("ut.toml", "root = 1\n[[items]]\na = 1\nb = 2\n");
+    let um = run_cli(
+        &[
+            "merge",
+            ub.to_str().unwrap(),
+            uo.to_str().unwrap(),
+            ut.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(code_of(&um), 0, "unkeyed merge stderr: {}", stderr_str(&um));
+    let ums = stdout_str(&um);
+    assert!(
+        ums.contains("root = 2") && ums.contains("a = 1") && ums.contains("b = 2"),
+        "unkeyed merge output:\n{ums}"
+    );
+
+    // 3. JSON array mixing `u64 > i64::MAX` and `i64` converts losslessly to tabular targets.
+    let u64_json = dir.write(
+        "u64_arr.json",
+        "[{\"a\":18446744073709551615},{\"a\":1},{\"a\":-5}]\n",
+    );
+    let csv_direct = run_cli(&["fmt", "--to", "csv", u64_json.to_str().unwrap()], None);
+    assert_eq!(
+        code_of(&csv_direct),
+        0,
+        "stderr: {}",
+        stderr_str(&csv_direct)
+    );
+    assert_eq!(stdout_str(&csv_direct), "a\n18446744073709551615\n1\n-5\n");
+
+    for target in ["parquet", "arrow", "xlsx", "ods"] {
+        let conv = run_cli(&["fmt", "--to", target, u64_json.to_str().unwrap()], None);
+        assert_eq!(
+            code_of(&conv),
+            0,
+            "fmt json -> {target} stderr: {}",
+            stderr_str(&conv)
+        );
+        let out_file = dir.write(&format!("out.{target}"), &conv.stdout);
+        let back = run_cli(&["fmt", "--to", "csv", out_file.to_str().unwrap()], None);
+        assert_eq!(
+            code_of(&back),
+            0,
+            "fmt {target} -> csv stderr: {}",
+            stderr_str(&back)
+        );
+        let csv_out = stdout_str(&back);
+        if matches!(target, "parquet" | "arrow") {
+            assert_eq!(
+                csv_out, "a\n18446744073709551615\n1\n-5\n",
+                "lossy {target} round-trip:\n{csv_out}"
+            );
+        } else {
+            let lines: Vec<&str> = csv_out.lines().collect();
+            assert_eq!(lines.len(), 4, "dropped rows in {target}:\n{csv_out}");
+            assert_eq!(lines[0], "a");
+            assert!(
+                lines[1].starts_with("1844674407370955"),
+                "bad u64 in {target}:\n{csv_out}"
+            );
+            assert_eq!(lines[2], "1");
+            assert_eq!(lines[3], "-5");
+        }
+    }
+
+    // Mixed `u64 > i64::MAX` + `f64` widens cleanly to float without dropping rows.
+    let u64_f64_json = dir.write(
+        "u64_f64.json",
+        "[{\"a\":18446744073709551615},{\"a\":1.5}]\n",
+    );
+    let c2 = run_cli(
+        &["fmt", "--to", "parquet", u64_f64_json.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(code_of(&c2), 0, "stderr: {}", stderr_str(&c2));
+    let pq_f64 = dir.write("u64_f64.parquet", &c2.stdout);
+    let b2 = run_cli(&["fmt", "--to", "csv", pq_f64.to_str().unwrap()], None);
+    assert_eq!(code_of(&b2), 0, "stderr: {}", stderr_str(&b2));
+    assert!(stdout_str(&b2).contains("1.5"), "{}", stdout_str(&b2));
+}
+
+#[test]
+fn cli_diff_rejects_in_place_with_usage_error() {
+    let dir = TempDir::new("diff-in-place");
+    let a = dir.write("a.json", "{\"x\":1}\n");
+    let b = dir.write("b.json", "{\"x\":2}\n");
+    for flag in ["-i", "--in-place"] {
+        let out = run_cli(
+            &["diff", flag, a.to_str().unwrap(), b.to_str().unwrap()],
+            None,
+        );
+        assert_eq!(
+            code_of(&out),
+            2,
+            "diff {flag} must exit 2, got {} stderr: {}",
+            code_of(&out),
+            stderr_str(&out)
+        );
+        assert!(
+            stderr_str(&out).contains("--in-place"),
+            "stderr: {}",
+            stderr_str(&out)
+        );
+    }
+    assert_eq!(fs::read_to_string(&a).unwrap(), "{\"x\":1}\n");
+    assert_eq!(fs::read_to_string(&b).unwrap(), "{\"x\":2}\n");
 }

@@ -181,7 +181,7 @@ fn build_val(
     trail: Vec<Tp>,
     depth: usize,
 ) -> Result<NodeId, EE> {
-    if depth > crate::model::DEFAULT_MAX_DEPTH {
+    if depth > 256 {
         return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
     }
     let entries: Vec<NodeId> = match val {

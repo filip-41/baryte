@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use super::scalar::{
@@ -10,7 +10,7 @@ use super::scalar::{
 };
 use super::{
     count_leading_spaces, has_nl_byte, is_anchor_byte, is_flow_indicator, is_hws, is_nl,
-    pack_yaml_meta,
+    is_yaml_anchor_char, pack_yaml_meta,
 };
 use crate::model::cst::helpers::eol_len;
 use crate::model::cst::layout::EditError as EE;
@@ -48,6 +48,8 @@ pub fn parse_yaml_cst_with_depth(src: SourceBuf, max_depth: usize) -> Result<Cst
         trail_scratch: Vec::with_capacity(8),
         la_cache: None,
         colon_cache: None,
+        flow_close_cache: BTreeMap::new(),
+        flow_unclosed_line_end: 0,
         last_flow_plain_key: None,
         builder: CstBuilder::new(FormatId::Yaml, src),
         max_depth,
@@ -112,6 +114,8 @@ struct YamlParser {
     trail_scratch: Vec<TriviaPiece>,
     la_cache: Option<(usize, Lookahead)>,
     colon_cache: Option<(usize, bool)>,
+    flow_close_cache: BTreeMap<usize, usize>,
+    flow_unclosed_line_end: usize,
     last_flow_plain_key: Option<(usize, usize)>,
     builder: CstBuilder,
     max_depth: usize,
@@ -172,8 +176,25 @@ impl YamlParser {
     }
     fn skip_anchor_bytes(&self, mut i: usize) -> usize {
         let src = self.src();
-        while i < src.len() && is_anchor_byte(src[i]) {
-            i += 1;
+        while i < src.len() {
+            let b = src[i];
+            if b < 0x80 {
+                if !is_anchor_byte(b) {
+                    break;
+                }
+                i += 1;
+            } else {
+                let Ok(s) = core::str::from_utf8(&src[i..src.len().min(i + 4)])
+                    .or_else(|e| core::str::from_utf8(&src[i..i + e.valid_up_to()]))
+                else {
+                    break;
+                };
+                let Some(ch) = s.chars().next() else { break };
+                if !is_yaml_anchor_char(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
+            }
         }
         i
     }
@@ -1224,27 +1245,52 @@ impl YamlParser {
         i
     }
 
-    fn skip_balanced_flow(&self, mut i: usize, same_line: bool) -> Option<usize> {
-        let (src, mut depth) = (self.src(), 0usize);
-        while i < src.len() && (!same_line || !is_nl(src[i])) {
-            match src[i] {
-                b'[' | b'{' => (depth, i) = (depth + 1, i + 1),
-                b']' | b'}' => {
-                    depth = depth.checked_sub(1)?;
+    fn skip_balanced_flow(&mut self, start: usize, same_line: bool) -> Option<usize> {
+        if let Some(&end) = self.flow_close_cache.get(&start) {
+            return (end != usize::MAX
+                && (!same_line || !self.src()[start..end].iter().any(|&b| is_nl(b))))
+            .then_some(end);
+        }
+        if same_line && start < self.flow_unclosed_line_end {
+            return None;
+        }
+        let (mut i, mut opens) = (start, Vec::new());
+        while i < self.src().len() && (!same_line || !is_nl(self.src()[i])) {
+            match self.src()[i] {
+                b'[' | b'{' => {
+                    opens.push(i);
                     i += 1;
-                    if depth == 0 {
+                }
+                b']' | b'}' => {
+                    let open_pos = opens.pop()?;
+                    i += 1;
+                    self.flow_close_cache.insert(open_pos, i);
+                    if opens.is_empty() {
                         return Some(i);
                     }
                 }
                 b'\'' | b'"' => i = self.skip_quoted_scan(i, same_line),
+                b'#' if i == 0 || is_hws(self.src()[i - 1]) || is_nl(self.src()[i - 1]) => {
+                    i = self.skip_to_eol(i);
+                    if same_line {
+                        break;
+                    }
+                }
                 _ => i += 1,
             }
+        }
+        if !same_line {
+            for open_pos in opens {
+                self.flow_close_cache.insert(open_pos, usize::MAX);
+            }
+        } else {
+            self.flow_unclosed_line_end = self.flow_unclosed_line_end.max(i);
         }
         None
     }
 
     #[inline]
-    fn has_mapping_colon_ahead<const IN_FLOW: bool>(&self, mut i: usize) -> bool {
+    fn has_mapping_colon_ahead<const IN_FLOW: bool>(&mut self, mut i: usize) -> bool {
         let src = self.src();
         for _ in 0..2 {
             match src.get(i).copied() {
@@ -1253,28 +1299,36 @@ impl YamlParser {
                 _ => break,
             }
         }
-        let colon_at = |p: usize, json_key: bool| {
-            src.get(p) == Some(&b':') && ((IN_FLOW && json_key) || self.is_sep(p + 1, IN_FLOW))
-        };
-        match src.get(i).copied() {
+        let first = self.src().get(i).copied();
+        match first {
             None => false,
             Some(b'\n' | b'\r' | b'#') if !IN_FLOW => false,
             Some(b']' | b'}' | b',') if IN_FLOW => false,
             Some(b'?') if IN_FLOW && self.is_sep(i + 1, true) => true,
             Some(b':') if self.is_sep(i + 1, IN_FLOW) => true,
             Some(b'-' | b'?' | b'|' | b'>') if !IN_FLOW && self.is_sep(i + 1, false) => false,
-            Some(b'\'' | b'"') => colon_at(self.skip_hws(self.skip_quoted_scan(i, !IN_FLOW)), true),
-            Some(b'[' | b'{') => self
-                .skip_balanced_flow(i, !IN_FLOW)
-                .is_some_and(|p| colon_at(self.skip_hws(p), true)),
-            Some(b'*') => colon_at(self.skip_hws(self.skip_anchor_bytes(i + 1)), false),
+            Some(b'\'' | b'"') => {
+                let p = self.skip_hws(self.skip_quoted_scan(i, !IN_FLOW));
+                self.is_colon_at::<IN_FLOW>(p, true)
+            }
+            Some(b'[' | b'{') => self.skip_balanced_flow(i, !IN_FLOW).is_some_and(|p| {
+                let q = self.skip_hws(p);
+                self.is_colon_at::<IN_FLOW>(q, true)
+            }),
+            Some(b'*') => {
+                let p = self.skip_hws(self.skip_anchor_bytes(i + 1));
+                self.is_colon_at::<IN_FLOW>(p, false)
+            }
             Some(_) => {
                 let ks = i;
-                while i < src.len() && !is_nl(src[i]) && (!IN_FLOW || !is_flow_indicator(src[i])) {
-                    if src[i] == b'#' && i > ks && is_hws(src[i - 1]) {
+                while i < self.src().len()
+                    && !is_nl(self.src()[i])
+                    && (!IN_FLOW || !is_flow_indicator(self.src()[i]))
+                {
+                    if self.src()[i] == b'#' && i > ks && is_hws(self.src()[i - 1]) {
                         return false;
                     }
-                    if colon_at(i, false) {
+                    if self.is_colon_at::<IN_FLOW>(i, false) {
                         return true;
                     }
                     i += 1;
@@ -1282,6 +1336,11 @@ impl YamlParser {
                 false
             }
         }
+    }
+
+    #[inline]
+    fn is_colon_at<const IN_FLOW: bool>(&self, p: usize, json_key: bool) -> bool {
+        self.src().get(p) == Some(&b':') && ((IN_FLOW && json_key) || self.is_sep(p + 1, IN_FLOW))
     }
 }
 

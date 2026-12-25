@@ -6,10 +6,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::host::ReadAt;
+use crate::host::{IoError, ReadAt};
 use crate::model::columnar::LogicalType;
 
-use super::{CsvColumn, CsvError, CsvOptions, CsvSchema};
+use super::{CsvColumn, CsvError, CsvOptions, CsvSchema, MAX_CSV_COLUMNS, validate_csv_dialect};
 use crate::model::columnar::parse_num::{
     parse_bool_word, parse_date32_ymd, parse_f64_fast, parse_i64_fast,
 };
@@ -158,9 +158,11 @@ fn score_delimiter(counts: &[usize], tie_bonus: u64) -> u64 {
 }
 
 fn detect_delimiter(sample: &[u8], is_full_file: bool, quote: u8) -> u8 {
+    let fallback = if quote == b',' { b'\t' } else { b',' };
     CANDIDATE_DELIMS
         .iter()
         .enumerate()
+        .filter(|&(_, &delim)| delim != quote)
         .map(|(idx, &delim)| {
             let counts = count_fields_per_row(sample, is_full_file, delim, quote, 64);
             (
@@ -169,7 +171,7 @@ fn detect_delimiter(sample: &[u8], is_full_file: bool, quote: u8) -> u8 {
             )
         })
         .fold(
-            (0u64, b','),
+            (0u64, fallback),
             |best, cand| if cand.0 > best.0 { cand } else { best },
         )
         .1
@@ -192,7 +194,7 @@ fn extract_sample_rows(
     while pos < src.len() && rows.len() < max_rows && (rows.len() < 2 || pos < sample_limit) {
         let is_row0 = rows.is_empty();
         let row_limit = if rows.len() < 2 {
-            src.len()
+            src.len().min(pos.saturating_add(MAX_SNIFF_ROW0_BYTES))
         } else {
             sample_limit
         };
@@ -200,6 +202,9 @@ fn extract_sample_rows(
             (Vec::new(), pos, false, None);
 
         loop {
+            if fields.len() >= MAX_CSV_COLUMNS {
+                return Err(CsvError::Io(IoError::InvalidInput));
+            }
             let field_start = i;
             let mut buf = Vec::new();
             let mut was_quoted = false;
@@ -237,12 +242,12 @@ fn extract_sample_rows(
                 if was_quoted {
                     if seg_end > seg_start {
                         return Err(CsvError::MalformedQuote {
-                            offset: base_offset + seg_start,
+                            offset: base_offset.saturating_add(seg_start),
                         });
                     }
                 } else if let Some(rel) = src[seg_start..seg_end].iter().position(|&b| b == quote) {
                     return Err(CsvError::MalformedQuote {
-                        offset: base_offset + seg_start + rel,
+                        offset: base_offset.saturating_add(seg_start).saturating_add(rel),
                     });
                 }
             }
@@ -250,7 +255,7 @@ fn extract_sample_rows(
 
             fields.push(SampleField {
                 bytes: buf,
-                offset: base_offset + field_start,
+                offset: base_offset.saturating_add(field_start),
             });
             if i < row_limit && src[i] == delim {
                 i += 1;
@@ -268,7 +273,7 @@ fn extract_sample_rows(
         if let Some(q_off) = unclosed_quote_at {
             if is_row0 && reject_errors {
                 return Err(CsvError::UnclosedQuote {
-                    offset: base_offset + q_off,
+                    offset: base_offset.saturating_add(q_off),
                 });
             }
             break;
@@ -377,14 +382,26 @@ fn refine_types_from_window(
     }
 }
 
+fn validate_opts_dialect(opts: &CsvOptions) -> Result<(), CsvError> {
+    if let Some(delim) = opts.delimiter {
+        validate_csv_dialect(delim, opts.quote)
+    } else if matches!(opts.quote, b'\n' | b'\r') {
+        Err(CsvError::Io(IoError::InvalidInput))
+    } else {
+        Ok(())
+    }
+}
+
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from `src`.
 pub fn sniff_csv(src: &[u8], opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
+    validate_opts_dialect(opts)?;
     let start = skip_leading_blank_lines(src, if src.starts_with(&UTF8_BOM) { 3 } else { 0 });
     sniff_csv_inner(src, start, 0, opts, true, None)
 }
 
 /// Sniffs dialect (BOM, delimiter, header) and column [`LogicalType`]s from a [`ReadAt`] source.
 pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSchema, CsvError> {
+    validate_opts_dialect(opts)?;
     if let Some(slice) = reader.as_slice() {
         return sniff_csv(slice, opts);
     }
@@ -461,11 +478,13 @@ pub fn sniff_csv_read_at(reader: &dyn ReadAt, opts: &CsvOptions) -> Result<CsvSc
             )?;
         }
     }
-    let head_end = base_off + buf.len() as u64;
+    let head_end = base_off.saturating_add(buf.len() as u64);
+    let base_off_usize =
+        usize::try_from(base_off).map_err(|_| CsvError::Io(IoError::InvalidInput))?;
     sniff_csv_inner(
         &buf,
         0,
-        base_off as usize,
+        base_off_usize,
         opts,
         head_end == total_len,
         Some((reader, head_end, total_len)),
@@ -480,15 +499,17 @@ fn sniff_csv_inner(
     is_eof: bool,
     extra_reader: Option<(&dyn ReadAt, u64, u64)>,
 ) -> Result<CsvSchema, CsvError> {
+    validate_opts_dialect(opts)?;
+    let fallback_delim = if opts.quote == b',' { b'\t' } else { b',' };
     let empty_schema = |delimiter| CsvSchema {
         columns: Vec::new(),
         delimiter,
         quote: opts.quote,
         has_header: opts.has_header.unwrap_or(false),
-        data_start: base_offset + start,
+        data_start: base_offset.saturating_add(start),
     };
     if start >= src.len() {
-        return Ok(empty_schema(opts.delimiter.unwrap_or(b',')));
+        return Ok(empty_schema(opts.delimiter.unwrap_or(fallback_delim)));
     }
     let row0_end = find_row0_end_parity(&src[start..], &mut false, opts.quote).map(|r| start + r);
     let sample_end = match row0_end {
@@ -503,6 +524,7 @@ fn sniff_csv_inner(
             opts.quote,
         )
     });
+    validate_csv_dialect(delimiter, opts.quote)?;
     let rows = extract_sample_rows(
         src,
         start,
@@ -519,12 +541,14 @@ fn sniff_csv_inner(
 
     let has_header = opts.has_header.unwrap_or_else(|| infer_has_header(&rows));
     let ncols = rows[0].fields.len();
-    let data_start = base_offset
-        + if has_header {
-            rows[0].next_offset
-        } else {
-            start
-        };
+    if ncols > MAX_CSV_COLUMNS {
+        return Err(CsvError::Io(IoError::InvalidInput));
+    }
+    let data_start = base_offset.saturating_add(if has_header {
+        rows[0].next_offset
+    } else {
+        start
+    });
     let data_rows = if has_header { &rows[1..] } else { &rows[..] };
     let mut types = infer_column_types(data_rows, ncols);
 
@@ -532,7 +556,8 @@ fn sniff_csv_inner(
     // Float64/Utf8`, `Empty -> typed`) without re-scanning the file. Skipped when all columns
     // are already `Utf8` or the file fits inside the initial head sample.
     if ncols > 0 && types.iter().any(|&t| t != InferredType::Utf8) {
-        let head_sampled_end = (base_offset + rows.last().map_or(start, |r| r.next_offset)) as u64;
+        let local_head_end = rows.last().map_or(start, |r| r.next_offset);
+        let head_sampled_end = (base_offset as u64).saturating_add(local_head_end as u64);
         if let Some((reader, _head_file_end, total_len)) = extra_reader {
             if total_len > head_sampled_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64)
                 && total_len > (SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES) as u64
@@ -540,12 +565,12 @@ fn sniff_csv_inner(
                 let mut win = vec![0u8; EXTRA_SNIFF_SAMPLE_BYTES];
                 let mid_off = (total_len / 2).max(head_sampled_end);
                 let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES as u64;
-                if mid_off + (EXTRA_SNIFF_SAMPLE_BYTES as u64) <= tail_off
+                if mid_off.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES as u64) <= tail_off
                     && reader.read_exact_at(mid_off, &mut win).is_ok()
                 {
                     refine_types_from_window(
                         &win,
-                        mid_off as usize,
+                        usize::try_from(mid_off).unwrap_or(usize::MAX),
                         delimiter,
                         opts.quote,
                         ncols,
@@ -558,7 +583,7 @@ fn sniff_csv_inner(
                 {
                     refine_types_from_window(
                         &win,
-                        tail_off as usize,
+                        usize::try_from(tail_off).unwrap_or(usize::MAX),
                         delimiter,
                         opts.quote,
                         ncols,
@@ -569,16 +594,15 @@ fn sniff_csv_inner(
             }
         } else if is_eof {
             let total_len = src.len();
-            let head_end_usize = head_sampled_end as usize;
-            if total_len > head_end_usize.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES)
+            if total_len > local_head_end.saturating_add(EXTRA_SNIFF_SAMPLE_BYTES)
                 && total_len > SNIFF_SAMPLE_BYTES + EXTRA_SNIFF_SAMPLE_BYTES
             {
-                let mid_off = (total_len / 2).max(head_end_usize);
+                let mid_off = (total_len / 2).max(local_head_end);
                 let tail_off = total_len - EXTRA_SNIFF_SAMPLE_BYTES;
                 if mid_off + EXTRA_SNIFF_SAMPLE_BYTES <= tail_off {
                     refine_types_from_window(
                         &src[mid_off..mid_off + EXTRA_SNIFF_SAMPLE_BYTES],
-                        base_offset + mid_off,
+                        base_offset.saturating_add(mid_off),
                         delimiter,
                         opts.quote,
                         ncols,
@@ -589,7 +613,7 @@ fn sniff_csv_inner(
                 if types.iter().any(|&t| t != InferredType::Utf8) {
                     refine_types_from_window(
                         &src[tail_off..],
-                        base_offset + tail_off,
+                        base_offset.saturating_add(tail_off),
                         delimiter,
                         opts.quote,
                         ncols,

@@ -11,16 +11,22 @@ use crate::ir::{Op, SqPrimType, SqSpecs, SqTypeSpec};
 use crate::model::columnar::TimeUnit;
 use crate::model::{NodeKind as NK, SPAN_OFFSET_MASK, node_flags, offset_to_line_col};
 
-use super::super::jq::type_name_of;
+use super::super::jq::{EvalLimits, type_name_of};
 use super::super::jq_exec::JqRuntimeHooks;
-use super::super::store::{VmStore, tape_next_sibling};
+use super::super::store::{MAX_JSON_DEPTH, VmStore, tape_next_sibling};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::{
-    SqHostHook, as_f64, as_i64, find_entry, make_obj, raw_f64, raw_i64, tree_array_child_idxs,
-    unwrap_anno, unwrap_val, vh_display, vh_str, vh_to_arr, vh_to_obj,
+    SqHostHook, as_f64, as_i64, check_sq_mem, find_entry, make_obj, raw_f64, raw_i64,
+    tree_array_child_idxs, unwrap_anno, unwrap_val, vh_display_into_limited, vh_display_limited,
+    vh_str, vh_to_arr, vh_to_obj,
 };
 
-pub(super) fn eval_cast_time(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Result<VH, String> {
+pub(super) fn eval_cast_time(
+    id: u16,
+    args: &[VH],
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
     let fallible = matches!(
         id,
         Op::SQ_BI_TRY_STRING
@@ -44,7 +50,7 @@ pub(super) fn eval_cast_time(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Resu
             if matches!(u.tag(), VT::Absent | VT::Pattern | VT::Closure) {
                 return ret(None, "string");
             }
-            let s = vh_display(u, st)?;
+            let s = vh_display_limited(u, st, limits, "to_string()")?;
             Ok(st.alloc_owned_str(s.as_bytes()))
         }
         Op::SQ_BI_TO_INT | Op::SQ_BI_TRY_INT => ret(
@@ -131,87 +137,268 @@ pub(super) fn eval_cast_time(id: u16, args: &[VH], st: &mut VmStore<'_>) -> Resu
     }
 }
 
-pub(super) fn vh_merge_patch(target: VH, patch: VH, st: &mut VmStore<'_>) -> VH {
-    let Ok(pe) = vh_to_obj(patch, st) else {
-        return patch;
+pub(super) fn vh_merge_patch(
+    target: VH,
+    patch: VH,
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    struct Frame {
+        te: Vec<(String, VH)>,
+        pend: Vec<(String, VH)>,
+        cur_key: String,
+        cur_pos: Option<usize>,
+    }
+
+    let Ok(mut root_pe) = vh_to_obj(patch, st) else {
+        return Ok(patch);
     };
-    let mut te = vh_to_obj(target, st).unwrap_or_default();
-    for (k, v) in pe {
-        if unwrap_val(v, st).tag() == VT::Null {
-            te.retain(|(ek, _)| ek != &k);
-        } else if let Some(p) = te.iter().position(|(ek, _)| ek == &k) {
-            te[p].1 = vh_merge_patch(te[p].1, v, st);
+    root_pe.reverse();
+    let mut stack = vec![Frame {
+        te: vh_to_obj(target, st).unwrap_or_default(),
+        pend: root_pe,
+        cur_key: String::new(),
+        cur_pos: None,
+    }];
+    let mut work = 0usize;
+    loop {
+        limits.check_work(&mut work, "merge_patch work budget exceeded")?;
+        check_sq_mem(st, limits, "merge_patch exceeds memory limit")?;
+        let next_item = stack.last_mut().unwrap().pend.pop();
+        if let Some((k, v)) = next_item {
+            if unwrap_val(v, st).tag() == VT::Null {
+                stack.last_mut().unwrap().te.retain(|(ek, _)| ek != &k);
+                continue;
+            }
+            if let Ok(mut child_pe) = vh_to_obj(v, st) {
+                if stack.len() >= MAX_JSON_DEPTH {
+                    return Err(String::from("merge_patch exceeds the depth limit"));
+                }
+                let frame = stack.last_mut().unwrap();
+                let pos = frame.te.iter().position(|(ek, _)| ek == &k);
+                let child_te = pos
+                    .and_then(|p| vh_to_obj(frame.te[p].1, st).ok())
+                    .unwrap_or_default();
+                frame.cur_key = k;
+                frame.cur_pos = pos;
+                child_pe.reverse();
+                stack.push(Frame {
+                    te: child_te,
+                    pend: child_pe,
+                    cur_key: String::new(),
+                    cur_pos: None,
+                });
+            } else {
+                let frame = stack.last_mut().unwrap();
+                if let Some(pos) = frame.te.iter().position(|(ek, _)| ek == &k) {
+                    frame.te[pos].1 = v;
+                } else {
+                    frame.te.push((k, v));
+                }
+            }
         } else {
-            let c = vh_merge_patch(make_obj(Vec::new(), st), v, st);
-            te.push((k, c));
+            let done = stack.pop().unwrap();
+            let obj = make_obj(done.te, st);
+            check_sq_mem(st, limits, "merge_patch exceeds memory limit")?;
+            let Some(parent) = stack.last_mut() else {
+                return Ok(obj);
+            };
+            if let Some(pos) = parent.cur_pos {
+                parent.te[pos].1 = obj;
+            } else {
+                let key = core::mem::take(&mut parent.cur_key);
+                parent.te.push((key, obj));
+            }
         }
     }
-    make_obj(te, st)
 }
 
-pub(super) fn vh_prune(v: VH, drop_empty: bool, st: &mut VmStore<'_>) -> VH {
-    let keep = |x: VH, st: &mut VmStore<'_>| -> Option<VH> {
-        if matches!(unwrap_val(x, st).tag(), VT::Null | VT::Absent) {
-            return None;
-        }
-        let cv = vh_prune(x, drop_empty, st);
-        let emp = drop_empty
+pub(super) fn vh_prune(
+    v: VH,
+    drop_empty: bool,
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<VH, String> {
+    enum Frame {
+        Obj {
+            out: Vec<(String, VH)>,
+            pend: Vec<(String, VH)>,
+            cur_key: String,
+        },
+        Arr {
+            out: Vec<VH>,
+            pend: Vec<VH>,
+        },
+    }
+
+    let is_empty_container = |cv: VH, st: &mut VmStore<'_>| -> bool {
+        drop_empty
             && match type_name_of(unwrap_val(cv, st), st) {
                 "array" => vh_to_arr(cv, st).is_ok_and(|a| a.is_empty()),
                 "object" => vh_to_obj(cv, st).is_ok_and(|o| o.is_empty()),
                 _ => false,
-            };
-        (!emp).then_some(cv)
+            }
     };
-    let u = unwrap_val(v, st);
-    if let Ok(es) = vh_to_obj(u, st) {
-        let out = es
-            .into_iter()
-            .filter_map(|(k, val)| keep(val, st).map(|cv| (k, cv)))
-            .collect();
-        return make_obj(out, st);
+
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut cur = v;
+    let mut work = 0usize;
+    loop {
+        limits.check_work(&mut work, "prune work budget exceeded")?;
+        check_sq_mem(st, limits, "prune exceeds memory limit")?;
+        let u = unwrap_val(cur, st);
+        let mut produced: Option<VH> = if let Ok(mut es) = vh_to_obj(u, st) {
+            if stack.len() >= MAX_JSON_DEPTH {
+                return Err(String::from("prune exceeds the depth limit"));
+            }
+            es.reverse();
+            stack.push(Frame::Obj {
+                out: Vec::with_capacity(es.len()),
+                pend: es,
+                cur_key: String::new(),
+            });
+            None
+        } else if !matches!(u.tag(), VT::Null | VT::Absent)
+            && let Ok(mut xs) = vh_to_arr(u, st)
+        {
+            if stack.len() >= MAX_JSON_DEPTH {
+                return Err(String::from("prune exceeds the depth limit"));
+            }
+            xs.reverse();
+            stack.push(Frame::Arr {
+                out: Vec::with_capacity(xs.len()),
+                pend: xs,
+            });
+            None
+        } else {
+            Some(cur)
+        };
+
+        loop {
+            if let Some(cv) = produced.take() {
+                match stack.last_mut() {
+                    None => return Ok(cv),
+                    Some(Frame::Obj { out, cur_key, .. }) => {
+                        let key = core::mem::take(cur_key);
+                        if !is_empty_container(cv, st) {
+                            out.push((key, cv));
+                        }
+                    }
+                    Some(Frame::Arr { out, .. }) => {
+                        if !is_empty_container(cv, st) {
+                            out.push(cv);
+                        }
+                    }
+                }
+            }
+            limits.check_work(&mut work, "prune work budget exceeded")?;
+            match stack.last_mut() {
+                None => return Ok(v),
+                Some(Frame::Obj { pend, cur_key, .. }) => {
+                    if let Some((k, val)) = pend.pop() {
+                        if matches!(unwrap_val(val, st).tag(), VT::Null | VT::Absent) {
+                            continue;
+                        }
+                        *cur_key = k;
+                        cur = val;
+                        break;
+                    }
+                    let Some(Frame::Obj { out, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    produced = Some(make_obj(out, st));
+                    check_sq_mem(st, limits, "prune exceeds memory limit")?;
+                }
+                Some(Frame::Arr { pend, .. }) => {
+                    if let Some(el) = pend.pop() {
+                        if matches!(unwrap_val(el, st).tag(), VT::Null | VT::Absent) {
+                            continue;
+                        }
+                        cur = el;
+                        break;
+                    }
+                    let Some(Frame::Arr { out, .. }) = stack.pop() else {
+                        unreachable!()
+                    };
+                    produced = Some(st.alloc_array(out));
+                    check_sq_mem(st, limits, "prune exceeds memory limit")?;
+                }
+            }
+        }
     }
-    if !matches!(u.tag(), VT::Null | VT::Absent)
-        && let Ok(xs) = vh_to_arr(u, st)
-    {
-        let out = xs.into_iter().filter_map(|el| keep(el, st)).collect();
-        return st.alloc_array(out);
-    }
-    v
 }
 
-pub(super) fn vh_extract_text(h: VH, st: &mut VmStore<'_>) -> String {
-    let inner = unwrap_anno(h, st);
-    if let Some((tid, nidx)) = inner.as_tree_node()
-        && let Some(tv) = st.tape_view(tid)
-        && let Some(&node) = tv
-            .nodes
-            .get(nidx as usize)
-            .filter(|n| n.kind() == Some(NK::Element))
-    {
-        let end = (nidx as usize)
-            .saturating_add(node.n() as usize)
-            .min(tv.nodes.len());
-        let (mut out, mut buf) = (String::new(), Vec::new());
-        for &cn in tv.nodes[nidx as usize + 1..end]
-            .iter()
-            .filter(|n| n.kind() == Some(NK::Text))
-        {
-            out.push_str(&String::from_utf8_lossy(tv.key_bytes(cn, &mut buf)));
+pub(super) fn vh_extract_text(
+    h: VH,
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+) -> Result<String, String> {
+    enum TextItem {
+        Val(VH, usize),
+        Sep,
+    }
+
+    let str_lim = limits.str_limit();
+    let mut stack = vec![TextItem::Val(h, 0)];
+    let (mut out, mut work) = (String::new(), 0usize);
+    while let Some(item) = stack.pop() {
+        limits.check_work(&mut work, "text() work budget exceeded")?;
+        match item {
+            TextItem::Sep => {
+                if out.len().saturating_add(1) > str_lim {
+                    return Err(String::from("text() exceeds memory limit"));
+                }
+                out.push('\n');
+            }
+            TextItem::Val(cur, depth) => {
+                let inner = unwrap_anno(cur, st);
+                if let Some((tid, nidx)) = inner.as_tree_node()
+                    && let Some(tv) = st.tape_view(tid)
+                    && let Some(&node) = tv
+                        .nodes
+                        .get(nidx as usize)
+                        .filter(|n| n.kind() == Some(NK::Element))
+                {
+                    let end = (nidx as usize)
+                        .saturating_add(node.n() as usize)
+                        .min(tv.nodes.len());
+                    let mut buf = Vec::new();
+                    for &cn in tv.nodes[nidx as usize + 1..end]
+                        .iter()
+                        .filter(|n| n.kind() == Some(NK::Text))
+                    {
+                        limits.check_work(&mut work, "text() work budget exceeded")?;
+                        let piece = String::from_utf8_lossy(tv.key_bytes(cn, &mut buf));
+                        if out.len().saturating_add(piece.len()) > str_lim {
+                            return Err(String::from("text() exceeds memory limit"));
+                        }
+                        out.push_str(&piece);
+                    }
+                    continue;
+                }
+                let u = unwrap_val(inner, st);
+                if let Some(s) = st.str_ref(&u) {
+                    if out.len().saturating_add(s.len()) > str_lim {
+                        return Err(String::from("text() exceeds memory limit"));
+                    }
+                    out.push_str(s);
+                } else if let Ok(xs) = vh_to_arr(u, st) {
+                    if depth >= MAX_JSON_DEPTH {
+                        return Err(String::from("text() exceeds the depth limit"));
+                    }
+                    for (i, x) in xs.into_iter().enumerate().rev() {
+                        stack.push(TextItem::Val(x, depth + 1));
+                        if i > 0 {
+                            stack.push(TextItem::Sep);
+                        }
+                    }
+                } else if !matches!(u.tag(), VT::Absent) {
+                    vh_display_into_limited(u, st, &mut out, limits, "text()")?;
+                }
+            }
         }
-        return out;
     }
-    let u = unwrap_val(inner, st);
-    if let Some(s) = st.str_ref(&u) {
-        String::from(s)
-    } else if let Ok(xs) = vh_to_arr(u, st) {
-        xs.into_iter()
-            .map(|x| vh_extract_text(x, st))
-            .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        vh_display(u, st).unwrap_or_default()
-    }
+    Ok(out)
 }
 
 pub(super) fn tree_node_loc_parts(

@@ -7,8 +7,9 @@ use alloc::{borrow::Cow, collections::BTreeMap, string::String, vec::Vec};
 use super::{DotenvOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex, decode_unicode_escape, is_hws, push_eol_trivia,
-    push_hws_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok, push_utf8_bom_trivia,
+    CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex, decode_unicode_escape, is_hws, next_utf8_char,
+    push_eol_trivia, push_hws_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok,
+    push_utf8_bom_trivia,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
@@ -47,11 +48,7 @@ fn decode_esc(b: &[u8], i: usize) -> Result<(char, usize), EE> {
         b'u' => decode_unicode_escape(b, i),
         c if c < 0x80 => Ok((char::from(c), 2)),
         _ => {
-            let c = core::str::from_utf8(&b[i + 1..])
-                .map_err(|_| EE::SyntaxError)?
-                .chars()
-                .next()
-                .ok_or(EE::SyntaxError)?;
+            let c = next_utf8_char(b, i + 1).ok_or(EE::SyntaxError)?;
             Ok((c, 1 + c.len_utf8()))
         }
     }
@@ -104,7 +101,7 @@ fn expand_bytes(
     if depth > MAX_EXPAND_DEPTH {
         return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
     }
-    let (mut i, mut cbuf) = (0usize, [0u8; 4]);
+    let (mut i, mut cbuf, mut no_closing_brace) = (0usize, [0u8; 4], false);
     while i < b.len() {
         if mode == ExpandMode::DoubleQuoted && b[i] == b'\\' {
             let (ch, step) = decode_esc(b, i)?;
@@ -121,7 +118,12 @@ fn expand_bytes(
             }
             push_checked(out, &b[s..i], budget)?;
         } else if b.get(i + 1) == Some(&b'{') {
-            let (mut d, mut j) = (1usize, i + 2);
+            if no_closing_brace {
+                push_checked(out, b"$", budget)?;
+                i += 1;
+                continue;
+            }
+            let (mut d, mut j, mut saw_rbrace) = (1usize, i + 2, false);
             while j < b.len() && d > 0 {
                 if mode == ExpandMode::DoubleQuoted && b[j] == b'\\' && j + 1 < b.len() {
                     j += decode_esc(b, j)?.1;
@@ -131,10 +133,22 @@ fn expand_bytes(
                     j += 2;
                     continue;
                 }
+                if b[j] == b'}' {
+                    saw_rbrace = true;
+                }
                 d = d + usize::from(b[j] == b'{') - usize::from(b[j] == b'}');
                 j += 1;
             }
             if d != 0 {
+                if !saw_rbrace {
+                    no_closing_brace = true;
+                } else {
+                    let scanned = j - (i + 2);
+                    if scanned > *budget {
+                        return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                    }
+                    *budget -= scanned;
+                }
                 push_checked(out, b"$", budget)?;
                 i += 1;
                 continue;

@@ -97,19 +97,10 @@ pub struct TomlParseOptions {
 }
 
 const TOML_DRIVER_V11: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_1);
-#[allow(dead_code)]
-const TOML_DRIVER_V10: TomlCstAdapter = TomlCstAdapter::new(TomlSpec::V1_0);
 
 /// Returns the default TOML 1.1 [`CstEditDriver`] for `ops::edit::EditSession`.
 #[allow(dead_code)]
 #[inline]
 pub(crate) fn toml_driver() -> &'static dyn CstEditDriver {
     &TOML_DRIVER_V11
-}
-
-/// Returns the TOML 1.0 [`CstEditDriver`].
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn toml_driver_v10() -> &'static dyn CstEditDriver {
-    &TOML_DRIVER_V10
 }

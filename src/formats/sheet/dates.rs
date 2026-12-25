@@ -212,16 +212,27 @@ pub fn format_timestamp_us_iso(us: i64) -> String {
     }
 }
 
-/// Parses an ODF ISO-8601 duration (`[-]PT[H]H[M]M[S[.f]]S`) into fractional days (matching Excel
-/// time serial representation).
+/// Outcome of parsing an ODF ISO-8601 duration (`[-]PT...`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum OdsDuration {
+    /// Valid finite duration in fractional days.
+    Days(f64),
+    /// Syntactically valid duration whose numeric magnitude overflowed `f64`.
+    Overflow,
+    /// Not a valid ODF ISO-8601 duration string.
+    Invalid,
+}
+
+/// Parses an ODF ISO-8601 duration (`[-]PT[H]H[M]M[S[.f]]S`), distinguishing numeric overflow
+/// from malformed syntax.
 #[must_use]
-pub fn parse_ods_time_duration_days(s: &str) -> Option<f64> {
+pub(crate) fn parse_ods_time_duration_days_checked(s: &str) -> OdsDuration {
     let (neg, b) = s
         .as_bytes()
         .strip_prefix(b"-")
         .map_or((false, s.as_bytes()), |r| (true, r));
     if !b.starts_with(b"P") {
-        return None;
+        return OdsDuration::Invalid;
     }
     let (mut i, mut in_time, mut total_secs, mut saw_any) = (1usize, false, 0.0f64, false);
     while i < b.len() {
@@ -235,24 +246,46 @@ pub fn parse_ods_time_duration_days(s: &str) -> Option<f64> {
             i += 1;
         }
         if i == start || i >= b.len() {
-            return None;
+            return OdsDuration::Invalid;
         }
-        let num_str = core::str::from_utf8(&b[start..i]).ok()?;
-        let val: f64 = if num_str.contains(',') {
-            num_str.replace(',', ".").parse().ok()?
+        let Ok(num_str) = core::str::from_utf8(&b[start..i]) else {
+            return OdsDuration::Invalid;
+        };
+        let Ok(val) = (if num_str.contains(',') {
+            num_str.replace(',', ".").parse::<f64>()
         } else {
-            num_str.parse().ok()?
+            num_str.parse::<f64>()
+        }) else {
+            return OdsDuration::Invalid;
         };
         let scale = match (in_time, b[i]) {
             (false, b'D') => SECS_PER_DAY,
             (true, b'H') => 3600.0,
             (true, b'M') => 60.0,
             (true, b'S') => 1.0,
-            _ => return None,
+            _ => return OdsDuration::Invalid,
         };
         total_secs += val * scale;
         i += 1;
         saw_any = true;
     }
-    saw_any.then_some(if neg { -total_secs } else { total_secs } / SECS_PER_DAY)
+    if !saw_any {
+        return OdsDuration::Invalid;
+    }
+    let days = if neg { -total_secs } else { total_secs } / SECS_PER_DAY;
+    if days.is_finite() {
+        OdsDuration::Days(days)
+    } else {
+        OdsDuration::Overflow
+    }
+}
+
+/// Parses an ODF ISO-8601 duration (`[-]PT[H]H[M]M[S[.f]]S`) into fractional days (matching Excel
+/// time serial representation).
+#[must_use]
+pub fn parse_ods_time_duration_days(s: &str) -> Option<f64> {
+    match parse_ods_time_duration_days_checked(s) {
+        OdsDuration::Days(d) => Some(d),
+        OdsDuration::Overflow | OdsDuration::Invalid => None,
+    }
 }

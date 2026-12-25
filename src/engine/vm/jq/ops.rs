@@ -181,7 +181,7 @@ pub(crate) fn eval_binop_dialect(
                 return Err(String::from("absent operand in 'same' comparison"));
             }
             Ok(VH::from_bool(eval_sq_same(
-                raw_lhs, raw_rhs, store, cancel,
+                raw_lhs, raw_rhs, store, limits,
             )?))
         }
         B::In => {
@@ -421,7 +421,7 @@ fn eval_sq_same(
     a: VH,
     b: VH,
     store: &mut VmStore<'_>,
-    cancel: Option<&dyn CancelToken>,
+    limits: EvalLimits<'_>,
 ) -> Result<bool, String> {
     let get_ov = |h: VH, store: &VmStore<'_>| {
         if h.tag() == VT::Annotated
@@ -431,68 +431,98 @@ fn eval_sq_same(
         }
         (h, Vec::new(), Vec::new())
     };
-    let ((ai, af, aa), (bi, bf, ba)) = (get_ov(a, store), get_ov(b, store));
-    if af.len() != bf.len() || aa.len() != ba.len() {
-        return Ok(false);
-    }
-    for ((k1, v1), (k2, v2)) in af.iter().zip(&bf).chain(aa.iter().zip(&ba)) {
-        if k1 != k2 || !jq_equal_checked(*v1, *v2, store, cancel)? {
+    let mut stack = vec![(a, b, 0usize)];
+    let mut work = 0usize;
+    while let Some((ca, cb, depth)) = stack.pop() {
+        limits.check_work(&mut work, "same comparison work budget exceeded")?;
+        if ca == cb && !ca.as_f64().is_some_and(f64::is_nan) {
+            continue;
+        }
+        if depth > MAX_JSON_DEPTH {
+            return Err(String::from("same comparison exceeds the depth limit"));
+        }
+        let ((ai, af, aa), (bi, bf, ba)) = (get_ov(ca, store), get_ov(cb, store));
+        if af.len() != bf.len() || aa.len() != ba.len() {
             return Ok(false);
         }
-    }
-    if ai.tag() == VT::TreeNode || bi.tag() == VT::TreeNode {
-        for &fname in super::super::sq::KNOWN_SQ_FACTS {
-            let fa = super::facts::eval_fact_step(ai, fname, false, true, store)?;
-            let fb = super::facts::eval_fact_step(bi, fname, false, true, store)?;
-            if (fa.tag() == VT::Absent) != (fb.tag() == VT::Absent)
-                || (fa.tag() != VT::Absent && !jq_equal_checked(fa, fb, store, cancel)?)
-            {
+        for ((k1, v1), (k2, v2)) in af.iter().zip(&bf).chain(aa.iter().zip(&ba)) {
+            if k1 != k2 || !jq_equal_with_work(*v1, *v2, store, &mut work, limits)? {
                 return Ok(false);
             }
         }
-    }
-    let (au, bu) = (unbox_primitive(ai, store), unbox_primitive(bi, store));
-    if matches!(
-        (au.tag(), bu.tag()),
-        (VT::Int, VT::Float) | (VT::Float, VT::Int)
-    ) || !jq_equal_checked(au, bu, store, cancel)?
-    {
-        return Ok(false);
-    }
-    match super::type_name_of(au, store) {
-        "object" => {
-            let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
-            let (ae, be) = (
-                object_entries_shared(ap, store).unwrap_or_default(),
-                object_entries_shared(bp, store).unwrap_or_default(),
-            );
-            if ae.len() != be.len() {
-                return Ok(false);
-            }
-            for ((k1, v1), (k2, v2)) in ae.iter().zip(&be) {
-                if store.str_bytes(k1) != store.str_bytes(k2)
-                    || !eval_sq_same(*v1, *v2, store, cancel)?
+        if ai.tag() == VT::TreeNode || bi.tag() == VT::TreeNode {
+            for &fname in super::super::sq::KNOWN_SQ_FACTS {
+                let fa = super::facts::eval_fact_step(ai, fname, false, true, store)?;
+                let fb = super::facts::eval_fact_step(bi, fname, false, true, store)?;
+                if (fa.tag() == VT::Absent) != (fb.tag() == VT::Absent)
+                    || (fa.tag() != VT::Absent
+                        && !jq_equal_with_work(fa, fb, store, &mut work, limits)?)
                 {
                     return Ok(false);
                 }
             }
         }
-        "array" => {
-            let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
-            let (ae, be) = (
-                array_elements_shared(ap, store).unwrap_or_default(),
-                array_elements_shared(bp, store).unwrap_or_default(),
-            );
-            if ae.len() != be.len() {
-                return Ok(false);
+        let (au, bu) = (unbox_primitive(ai, store), unbox_primitive(bi, store));
+        if au == bu && !au.as_f64().is_some_and(f64::is_nan) {
+            continue;
+        }
+        if matches!(
+            (au.tag(), bu.tag()),
+            (VT::Int, VT::Float) | (VT::Float, VT::Int)
+        ) {
+            return Ok(false);
+        }
+        let (ta, tb) = (
+            super::type_name_of(au, store),
+            super::type_name_of(bu, store),
+        );
+        if ta != tb {
+            return Ok(false);
+        }
+        match ta {
+            "object" => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(String::from("same comparison exceeds the depth limit"));
+                }
+                let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
+                let (ae, be) = (
+                    object_entries_shared(ap, store).unwrap_or_default(),
+                    object_entries_shared(bp, store).unwrap_or_default(),
+                );
+                if ae.len() != be.len() {
+                    return Ok(false);
+                }
+                for ((k1, v1), (k2, v2)) in ae.iter().zip(&be).rev() {
+                    limits.check_work(&mut work, "same comparison work budget exceeded")?;
+                    if store.str_bytes(k1) != store.str_bytes(k2) {
+                        return Ok(false);
+                    }
+                    stack.push((*v1, *v2, depth + 1));
+                }
             }
-            for (v1, v2) in ae.iter().zip(&be) {
-                if !eval_sq_same(*v1, *v2, store, cancel)? {
+            "array" => {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(String::from("same comparison exceeds the depth limit"));
+                }
+                let (ap, bp) = (promote_container(au, store)?, promote_container(bu, store)?);
+                let (ae, be) = (
+                    array_elements_shared(ap, store).unwrap_or_default(),
+                    array_elements_shared(bp, store).unwrap_or_default(),
+                );
+                if ae.len() != be.len() {
+                    return Ok(false);
+                }
+                for (v1, v2) in ae.iter().zip(&be).rev() {
+                    limits.check_work(&mut work, "same comparison work budget exceeded")?;
+                    stack.push((*v1, *v2, depth + 1));
+                }
+            }
+            _ => {
+                if !jq_equal_with_work(au, bu, store, &mut work, limits)? {
                     return Ok(false);
                 }
             }
         }
-        _ => {}
     }
     Ok(true)
 }
@@ -773,6 +803,9 @@ fn deep_merge_objects_iter(
     let (mut stack, mut work) = (vec![(root_l, pend_of(root_r, store), None::<VH>)], 0usize);
     loop {
         limits.check_work(&mut work, "Object merge work budget exceeded")?;
+        if limits.max_mem_bytes > 0 && store.estimated_owned_bytes() > limits.max_mem_bytes {
+            return Err(String::from("Object merge exceeds memory limit"));
+        }
         if let Some((kh, rv)) = stack.last_mut().unwrap().1.pop() {
             let cur_obj = stack.last().unwrap().0;
             let kb = store.str_bytes(&kh).to_vec();

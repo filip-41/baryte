@@ -3,6 +3,7 @@
 
 #![cfg(all(
     feature = "std",
+    feature = "fmt-json",
     feature = "fmt-yaml",
     feature = "fmt-xml",
     feature = "fmt-parquet"

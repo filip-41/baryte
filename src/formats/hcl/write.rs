@@ -204,6 +204,7 @@ impl<'a> HclEmitCtx<'a> {
     }
 
     fn emit_root(&mut self) -> Result<(), WE> {
+        self.emit_comments(0, 0);
         let root_ms = collect_tape_members(self.tape, 0, self.opts.sort_keys, &mut self.scratch)?;
         let mut st = vec![WFrame::Body(root_ms, 0, 0, false)];
         while let Some(top) = st.last_mut() {

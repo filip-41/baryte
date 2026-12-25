@@ -17,8 +17,8 @@ use crate::model::cst::tree::{
 use crate::model::cst::{CstLimitError, FormatId, SyntaxKind as SK, TokenKind as TK};
 
 use super::scalar::{
-    decode_hcl_string, is_ident_start_ascii, scan_hcl_heredoc, scan_hcl_quoted, scan_ident_end,
-    step_eol_at,
+    decode_hcl_string, is_ident_start_ascii, scan_hcl_heredoc_budgeted, scan_hcl_quoted_budgeted,
+    scan_ident_end, step_eol_at,
 };
 use super::{
     HclLimits, SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC, TF_HEREDOC_INDENTED,
@@ -42,12 +42,14 @@ fwd! {
 
 /// Parses an HCL2 document into a lossless [`CstTree`] enforcing `limits`.
 pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<CstTree, EditError> {
+    let rescan_budget = src.len().saturating_mul(4).max(64 * 1024);
     let builder = CstBuilder::new(FormatId::Hcl, src);
     let mut p = HclParser {
         builder,
         pos: 0,
         limits,
         node_count: 0,
+        rescan_budget,
         labels: Vec::new(),
         name_entries: Vec::with_capacity(32),
         key_arena: Vec::new(),
@@ -57,8 +59,8 @@ pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<Cs
 }
 
 enum ParseFrame {
-    Body(bool, usize, Option<NameIndex>, bool),
-    Tuple(bool, bool, bool, ExprSnap),
+    Body(bool, usize, Option<NameIndex>, bool, usize),
+    Tuple(bool, bool, bool, usize, ExprSnap),
     Object(
         bool,
         bool,
@@ -66,6 +68,7 @@ enum ParseFrame {
         usize,
         Option<NameIndex>,
         Option<usize>,
+        usize,
         ExprSnap,
     ),
 }
@@ -75,6 +78,7 @@ struct HclParser {
     pos: usize,
     limits: HclLimits,
     node_count: usize,
+    rescan_budget: usize,
     labels: Vec<(TK, u8, usize, usize, u32, u32)>,
     name_entries: Vec<KeyEntry>,
     key_arena: Vec<u8>,
@@ -91,7 +95,10 @@ impl HclParser {
         #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { let src = self.builder.source_bytes(); if let Some(i) = idx { return i.find(key, |ei| self.name_entries[ei as usize].bytes(src, &self.key_arena)).map(|ei| self.name_entries[ei as usize].2); } let first = key.first().copied().unwrap_or(0); self.name_entries[start..].iter().find_map(|&e| (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.key_arena) == key).then_some(e.2)) }
         #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { let (ei, src) = (self.name_entries.len() as u32, self.builder.source_bytes()); self.name_entries.push(e); let n = self.name_entries.len() - start; if let Some(i) = idx.as_mut() { if n * 2 > i.len() { *i = NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena)); } else { i.insert_slot(ei, e.bytes(src, &self.key_arena)); } } else if n > LINEAR_NAME_LIMIT { *idx = Some(NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena))); } }
         #[inline] fn push_src_name(&mut self, start: usize, idx: &mut Option<NameIndex>, s: usize, e: usize, tag: u32) { self.push_name(start, idx, KeyEntry(s as u32, (e - s) as u32, tag, self.src()[s], false)); }
-        #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap, se: bool, ab: bool, depth: usize) -> Result<(), EditError> { self.builder.rollback(bsnap); (self.pos, self.node_count) = (sp, nc); let end = self.scan_general_expr(se, depth)?; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_leaf(SK_EXPR, 0, TK::SCALAR, 0, (sp, end - sp), (l0, l1, t1)) }
+        #[inline] fn charge_rescan(&mut self, bytes: usize) -> Result<(), EditError> { if bytes > self.rescan_budget { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } self.rescan_budget -= bytes; Ok(()) }
+        #[inline] fn scan_quoted_at(&mut self, s: usize, d: usize) -> Result<(usize, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_quoted_budgeted(self.builder.source_bytes(), s, max_d, &mut self.rescan_budget) }
+        #[inline] fn scan_heredoc_at(&mut self, s: usize, d: usize) -> Result<(usize, bool, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_heredoc_budgeted(self.builder.source_bytes(), s, max_d, &mut self.rescan_budget) }
+        #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap, se: bool, ab: bool, depth: usize) -> Result<(), EditError> { self.builder.rollback(bsnap); (self.pos, self.node_count) = (sp, nc); let end = self.scan_general_expr(se, depth)?; self.charge_rescan(end.saturating_sub(sp))?; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_leaf(SK_EXPR, 0, TK::SCALAR, 0, (sp, end - sp), (l0, l1, t1)) }
         fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap) -> Result<(), EditError> { let cp = self.pos; if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, se, ab, depth); } self.pos = cp + 1; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_punct(cp, 1, l0, l1, t1)?; self.builder.finish_node()?; Ok(()) }
         fn finish_comma_item(&mut self, p0: u32, p1: u32) -> Result<(), EditError> { let cp = self.pos; self.pos += 1; self.collect_inline_tail()?; let t1 = self.builder.mark_trivia(); self.push_punct(cp, 1, p0, p1, t1)?; self.builder.finish_node()?; Ok(()) }
     }
@@ -104,16 +111,16 @@ impl HclParser {
             self.pos = 3;
             has_bom = true;
         }
-        let mut stack = vec![ParseFrame::Body(false, 0, None, false)];
+        let mut stack = vec![ParseFrame::Body(false, 0, None, false, 0)];
         while !stack.is_empty() {
-            let (depth, parent_in_blk) = (stack.len() - 1, stack.len() >= 3);
+            let (frame_idx, parent_in_blk) = (stack.len() - 1, stack.len() >= 3);
             match stack.last_mut().unwrap() {
-                ParseFrame::Body(in_blk, estart, idx, after_attr) => {
+                ParseFrame::Body(in_blk, estart, idx, after_attr, body_depth) => {
                     if *after_attr {
                         *after_attr = false;
                         self.builder.finish_node()?;
                     }
-                    let (ib, es) = (*in_blk, *estart);
+                    let (ib, es, depth) = (*in_blk, *estart, *body_depth);
                     let l0 = if has_bom {
                         has_bom = false;
                         0
@@ -171,7 +178,7 @@ impl HclParser {
                         self.push_punct(eq, 1, eq0, eq0, eq1)?;
                         let e0 = self.builder.mark_trivia();
                         if self.start_expr(e0, e0, true, ib, depth + 1, &mut stack)? {
-                            if let ParseFrame::Body(_, _, _, aa) = &mut stack[depth] {
+                            if let ParseFrame::Body(_, _, _, aa, _) = &mut stack[frame_idx] {
                                 *aa = true;
                             }
                         } else {
@@ -180,10 +187,12 @@ impl HclParser {
                     } else {
                         self.labels.clear();
                         while self.pos < self.src().len() && self.src()[self.pos] != b'{' {
+                            self.check_depth(
+                                depth.saturating_add(2).saturating_add(self.labels.len()),
+                            )?;
                             let ls = self.pos;
                             let (tk, tf, le) = if self.src()[ls] == b'"' {
-                                let (e, tpl) =
-                                    scan_hcl_quoted(self.src(), ls, self.limits.max_depth)?;
+                                let (e, tpl) = self.scan_quoted_at(ls, depth)?;
                                 self.pos = e;
                                 (
                                     TK::STRING,
@@ -205,13 +214,14 @@ impl HclParser {
                             return Err(EditError::SyntaxError);
                         }
                         let arity = self.labels.len();
+                        let next_depth = depth.saturating_add(1).saturating_add(arity);
                         match self.find_name(es, idx.as_ref(), &self.src()[start..ie]) {
                             Some(ATTR_TAG) => return Err(EditError::SyntaxError),
                             Some(p) if p as usize != arity => return Err(EditError::SyntaxError),
                             None => self.push_src_name(es, idx, start, ie, arity as u32),
                             _ => {}
                         }
-                        self.check_depth(depth + 1)?;
+                        self.check_depth(next_depth)?;
                         self.bump()?;
                         self.builder.start_node(SK_BLOCK, 0, 0)?;
                         if arity > 0 {
@@ -243,11 +253,17 @@ impl HclParser {
                         let _ = self.collect_stmt_tail(true)?;
                         let o1 = self.builder.mark_trivia();
                         self.push_punct(op, 1, o0, o0, o1)?;
-                        stack.push(ParseFrame::Body(true, self.name_entries.len(), None, false));
+                        stack.push(ParseFrame::Body(
+                            true,
+                            self.name_entries.len(),
+                            None,
+                            false,
+                            next_depth,
+                        ));
                     }
                 }
-                ParseFrame::Tuple(se, ab, after_item, snap) => {
-                    let (se, ab, snap) = (*se, *ab, *snap);
+                ParseFrame::Tuple(se, ab, after_item, tup_depth, snap) => {
+                    let (se, ab, depth, snap) = (*se, *ab, *tup_depth, *snap);
                     if *after_item {
                         *after_item = false;
                         let p0 = self.builder.mark_trivia();
@@ -281,8 +297,9 @@ impl HclParser {
                         }
                     }
                 }
-                ParseFrame::Object(se, ab, estart, astart, idx, val_start, snap) => {
-                    let (se, ab, es, as_, snap) = (*se, *ab, *estart, *astart, *snap);
+                ParseFrame::Object(se, ab, estart, astart, idx, val_start, obj_depth, snap) => {
+                    let (se, ab, es, as_, depth, snap) =
+                        (*se, *ab, *estart, *astart, *obj_depth, *snap);
                     let mut m0 = self.builder.mark_trivia();
                     if let Some(vs) = val_start.take() {
                         let av = self.pos;
@@ -387,7 +404,7 @@ impl HclParser {
     fn scan_obj_key(&mut self, ks: usize, c: u8, d: usize) -> Result<(TK, u8, usize), EditError> {
         let mut is_id = false;
         let (ktk, ktf, ke) = if c == b'"' {
-            let (e, tpl) = scan_hcl_quoted(self.src(), ks, self.limits.max_depth)?;
+            let (e, tpl) = self.scan_quoted_at(ks, d)?;
             self.pos = e;
             (
                 TK::STRING,
@@ -437,7 +454,7 @@ impl HclParser {
             let t1 = self.builder.mark_trivia();
             self.push_punct(s, 1, l0, l1, t1)?;
             stack.push(if b == b'[' {
-                ParseFrame::Tuple(se, ab, false, snap)
+                ParseFrame::Tuple(se, ab, false, d, snap)
             } else {
                 ParseFrame::Object(
                     se,
@@ -446,6 +463,7 @@ impl HclParser {
                     self.key_arena.len(),
                     None,
                     None,
+                    d,
                     snap,
                 )
             });
@@ -466,7 +484,7 @@ impl HclParser {
         d: usize,
     ) -> Result<(SK, TK, u8, usize), EditError> {
         if b == b'"' {
-            let (e, tpl) = scan_hcl_quoted(self.src(), s, self.limits.max_depth)?;
+            let (e, tpl) = self.scan_quoted_at(s, d)?;
             if !has_expr_cont(self.src(), e, se) {
                 self.pos = e;
                 return Ok((
@@ -476,8 +494,9 @@ impl HclParser {
                     e,
                 ));
             }
+            self.charge_rescan(e.saturating_sub(s))?;
         } else if b == b'<' && self.src().get(s + 1) == Some(&b'<') {
-            let (e, ind, tpl) = scan_hcl_heredoc(self.src(), s, self.limits.max_depth)?;
+            let (e, ind, tpl) = self.scan_heredoc_at(s, d)?;
             if !has_expr_cont(self.src(), e, se) {
                 self.pos = e;
                 return Ok((
@@ -487,6 +506,7 @@ impl HclParser {
                     e,
                 ));
             }
+            self.charge_rescan(e.saturating_sub(s))?;
         } else if let Some(e) = scan_ident_end(self.src(), s)? {
             let kw = match &self.src()[s..e] {
                 b"true" | b"false" => Some(TK::BOOL),
@@ -685,7 +705,7 @@ impl HclParser {
                     adv!(self.pos + 1, false, false, false, false);
                 }
                 b'"' => adv!(
-                    scan_hcl_quoted(self.src(), self.pos, self.limits.max_depth)?.0,
+                    self.scan_quoted_at(self.pos, depth + delims.len())?.0,
                     false,
                     false,
                     false,
@@ -693,7 +713,7 @@ impl HclParser {
                 ),
                 b'<' if self.src().get(self.pos + 1) == Some(&b'<') => {
                     adv!(
-                        scan_hcl_heredoc(self.src(), self.pos, self.limits.max_depth)?.0,
+                        self.scan_heredoc_at(self.pos, depth + delims.len())?.0,
                         false,
                         false,
                         false,

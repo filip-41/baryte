@@ -148,16 +148,37 @@ pub(crate) fn splice_reordered_slots(
     Ok(())
 }
 
+/// Maximum significant digits allowed in base-8 / base-16 to decimal conversion (1024 bits hex).
+#[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
+pub(crate) const MAX_RADIX_DIGITS: usize = 256;
+
 /// Converts an unsigned base-`base` (`8` or `16`) ASCII digit slice into decimal ASCII bytes.
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml"))]
 pub(crate) fn radix_to_decimal(src: &[u8], base: u32, out: &mut Vec<u8>) -> Result<(), EE> {
-    const LIMB_BASE: u64 = 1_000_000_000;
-    let mut limbs = vec![0u32];
-    for &b in src {
+    if src.is_empty() {
+        return Err(EE::SyntaxError);
+    }
+    let mut first_nz = src.len();
+    for (i, &b) in src.iter().enumerate() {
         let d = hex_nibble(b);
         if u32::from(d) >= base {
             return Err(EE::SyntaxError);
         }
+        if d != 0 && first_nz == src.len() {
+            first_nz = i;
+            if src.len() - first_nz > MAX_RADIX_DIGITS {
+                return Err(EE::Limit(crate::model::cst::CstLimitError::TokenTooLarge));
+            }
+        }
+    }
+    if first_nz == src.len() {
+        out.push(b'0');
+        return Ok(());
+    }
+    const LIMB_BASE: u64 = 1_000_000_000;
+    let mut limbs = vec![0u32];
+    for &b in &src[first_nz..] {
+        let d = hex_nibble(b);
         let mut carry = u64::from(d);
         for limb in &mut limbs {
             let v = u64::from(*limb) * u64::from(base) + carry;

@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::host::ByteWrite;
-use crate::model::facts::{FactKind, FactMask, NamespaceId, PrefixId, TreeFacts};
+use crate::model::facts::{FactKind, FactMask, PrefixId, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, encode_base64_std, present_facts,
@@ -280,29 +281,46 @@ impl<'a> XmlSink<'a> {
                     return Err(bad());
                 }
                 i += 1;
-            } else if in_sub && rest[i..].starts_with(b"<!--") {
-                let end = rest[i + 4..]
-                    .windows(3)
-                    .position(|w| w == b"-->")
-                    .ok_or_else(bad)?;
-                let cbody = &rest[i + 4..i + 4 + end];
-                if cbody.windows(2).any(|w| w == b"--") || cbody.ends_with(b"-") {
+            } else if in_sub {
+                if b.is_ascii_whitespace() {
+                    i += 1;
+                } else if b == b']' {
+                    (in_sub, after_sub) = (false, true);
+                    i += 1;
+                } else if rest[i..].starts_with(b"<!--") {
+                    let end = rest[i + 4..]
+                        .windows(3)
+                        .position(|w| w == b"-->")
+                        .ok_or_else(bad)?;
+                    let cbody = &rest[i + 4..i + 4 + end];
+                    if cbody.windows(2).any(|w| w == b"--") || cbody.ends_with(b"-") {
+                        return Err(bad());
+                    }
+                    i += 4 + end + 3;
+                } else if rest[i..].starts_with(b"<?") {
+                    let end = rest[i + 2..]
+                        .windows(2)
+                        .position(|w| w == b"?>")
+                        .filter(|&e| e > 0)
+                        .ok_or_else(bad)?;
+                    let pi_inner = &rest[i + 2..i + 2 + end];
+                    let t_end = pi_inner
+                        .iter()
+                        .position(u8::is_ascii_whitespace)
+                        .unwrap_or(pi_inner.len());
+                    let target = core::str::from_utf8(&pi_inner[..t_end]).map_err(|_| bad())?;
+                    if !is_valid_ncname(target) || target.eq_ignore_ascii_case("xml") {
+                        return Err(bad());
+                    }
+                    i += 2 + end + 2;
+                } else {
                     return Err(bad());
                 }
-                i += 4 + end + 3;
-            } else if in_sub && rest[i..].starts_with(b"<?") {
-                let end = rest[i + 2..]
-                    .windows(2)
-                    .position(|w| w == b"?>")
-                    .filter(|&e| e > 0)
-                    .ok_or_else(bad)?;
-                i += 2 + end + 2;
             } else {
                 match b {
                     b'"' | b'\'' => quote = b,
-                    b'[' if !in_sub => in_sub = true,
-                    b']' if in_sub => (in_sub, after_sub) = (false, true),
-                    b'>' if !in_sub => return Err(bad()),
+                    b'[' => in_sub = true,
+                    b'<' | b'>' | b']' => return Err(bad()),
                     _ => {}
                 }
                 i += 1;
@@ -360,6 +378,36 @@ fn collect_obj_pairs(tape: &TreeTape<'_>, idx: usize, end: usize) -> Vec<(usize,
     pairs
 }
 
+struct SmallSeen<'a> {
+    small: Vec<&'a [u8]>,
+    large: Option<BTreeSet<&'a [u8]>>,
+}
+
+impl<'a> SmallSeen<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            small: Vec::new(),
+            large: None,
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, key: &'a [u8]) -> bool {
+        if let Some(set) = self.large.as_mut() {
+            return set.insert(key);
+        }
+        if self.small.contains(&key) {
+            return false;
+        }
+        self.small.push(key);
+        if self.small.len() > 16 {
+            self.large = Some(self.small.iter().copied().collect());
+        }
+        true
+    }
+}
+
 struct XmlTapeEmitter<'a, 'b, 'c> {
     tape: &'a TreeTape<'a>,
     facts: Option<&'a TreeFacts>,
@@ -371,11 +419,11 @@ struct XmlTapeEmitter<'a, 'b, 'c> {
 impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
     fn emit_ns_binding(
         &mut self,
-        pfx: Option<&[u8]>,
+        pfx: Option<&'a [u8]>,
         is_def: bool,
         uri: &[u8],
         seen_def: &mut bool,
-        seen_pfx: &mut Vec<Vec<u8>>,
+        seen_pfx: &mut SmallSeen<'a>,
     ) -> Result<(), WriteError> {
         if is_def {
             if core::mem::replace(seen_def, true) {
@@ -384,12 +432,11 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
             self.sink.push_bytes(b" xmlns=")?;
         } else if let Some(p) = pfx {
             let _ = check_xml_name(p, false)?;
-            if p == b"xmlns" || uri.is_empty() || seen_pfx.iter().any(|s| s.as_slice() == p) {
+            if p == b"xmlns" || uri.is_empty() || !seen_pfx.insert(p) {
                 return Err(WriteError::UnsupportedValue(
                     "invalid XML namespace declaration",
                 ));
             }
-            seen_pfx.push(p.to_vec());
             self.sink.push_tag(b" xmlns:", p, b"=")?;
         } else {
             return Ok(());
@@ -398,7 +445,7 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
     }
 
     fn emit_ns_decls(&mut self, elem_idx: u32) -> Result<(), WriteError> {
-        let (mut seen_def, mut seen_pfx) = (false, Vec::new());
+        let (mut seen_def, mut seen_pfx) = (false, SmallSeen::new());
         if let Some(facts) = self.facts {
             let ns = facts.namespaces();
             if let Some(sc_id) = ns.scope_at(elem_idx).filter(|&id| {
@@ -416,32 +463,15 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                     )?;
                 }
             }
-        } else if let Some(ns) = self.tape.ns_scopes()
-            && let Some(sc) = ns.scope_at(elem_idx).filter(|s| s.node == elem_idx)
-        {
-            let active = ns.in_scope_namespaces(elem_idx);
-            let parent = (sc.parent != crate::model::facts::NsScope::NO_PARENT)
-                .then(|| ns.scopes().get(sc.parent as usize))
-                .flatten()
-                .map(|p| ns.in_scope_namespaces(p.node))
-                .unwrap_or_default();
-            for (p, u) in active {
-                if p != PrefixId::XML && !parent.contains(&(p, u)) {
-                    self.emit_ns_binding(
-                        ns.prefix_bytes(p),
-                        p == PrefixId::DEFAULT,
-                        ns.uri_bytes(u).unwrap_or(&[]),
-                        &mut seen_def,
-                        &mut seen_pfx,
-                    )?;
-                }
-            }
-            if parent
-                .iter()
-                .any(|&(p, u)| p == PrefixId::DEFAULT && u != NamespaceId::EMPTY)
-                && ns.resolve_in_scope(elem_idx, b"").is_none()
-            {
-                self.emit_ns_binding(None, true, b"", &mut seen_def, &mut seen_pfx)?;
+        } else if let Some(ns) = self.tape.ns_scopes() {
+            for b in ns.declared_bindings(elem_idx) {
+                self.emit_ns_binding(
+                    ns.prefix_bytes(b.prefix),
+                    b.prefix == PrefixId::DEFAULT,
+                    ns.uri_bytes(b.uri).unwrap_or(&[]),
+                    &mut seen_def,
+                    &mut seen_pfx,
+                )?;
             }
         }
         Ok(())
@@ -593,17 +623,16 @@ impl<'a, 'b, 'c> XmlTapeEmitter<'a, 'b, 'c> {
                     .cmp(&self.tape.raw_bytes(nodes[kb]))
             });
         }
-        let (mut elem_preserve, mut seen_attrs) = (preserve_space, Vec::with_capacity(attrs.len()));
+        let (mut elem_preserve, mut seen_attrs) = (preserve_space, SmallSeen::new());
         for (k_idx, v_idx) in attrs {
             let an = self.tape.raw_bytes(nodes[k_idx]).unwrap_or(&[]);
             let _ = check_xml_name(an, true)?;
-            if an == b"xmlns" || an.starts_with(b"xmlns:") || seen_attrs.contains(&an) {
+            if an == b"xmlns" || an.starts_with(b"xmlns:") || !seen_attrs.insert(an) {
                 return Err(WriteError::UnsupportedValue(
                     "invalid or duplicate XML attribute",
                 ));
             }
             self.check_qname_prefix(idx as u32, an)?;
-            seen_attrs.push(an);
             let av = self.tape.raw_bytes(nodes[v_idx]).unwrap_or(&[]);
             if an == b"xml:space" {
                 match av {
@@ -977,16 +1006,29 @@ fn write_scalar_xml(
 #[cfg(feature = "__columnar")]
 fn write_col_row_xml(
     tag: &[u8],
-    col: &ColumnVector<'_>,
-    row: usize,
+    mut col: &ColumnVector<'_>,
+    mut row: usize,
     depth: usize,
     sink: &mut XmlSink<'_>,
 ) -> Result<(), WriteError> {
-    if !col.is_valid(row) {
-        return Ok(());
-    }
-    if let ColumnData::Dictionary { keys, values } = &col.data {
-        return write_col_row_xml(tag, values, keys.get(row), depth, sink);
+    let mut dict_depth = 0usize;
+    loop {
+        if !col.is_valid(row) {
+            return Ok(());
+        }
+        match &col.data {
+            ColumnData::Dictionary { keys, values } => {
+                dict_depth += 1;
+                if dict_depth > MAX_XML_WRITE_DEPTH {
+                    return Err(WriteError::UnsupportedValue(
+                        "XML dictionary nesting depth limit exceeded",
+                    ));
+                }
+                row = keys.get(row);
+                col = values;
+            }
+            _ => break,
+        }
     }
     sink.push_indent(depth)?;
     write_scalar_xml(tag, &col.slice_row_typed_scalar(row), depth, false, sink)

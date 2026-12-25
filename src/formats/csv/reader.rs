@@ -19,9 +19,9 @@ pub use super::decode::CsvWorkerState;
 use super::decode::{ChunkInput, CsvRawPrefilter, CsvScanPlan, WorkerChunkSlab};
 use super::scan::{
     CHUNK_PARITY_ODD, CHUNK_PARITY_ZERO, CHUNK_UNREAD, ENTRY_INSIDE, ENTRY_OUTSIDE, ENTRY_UNKNOWN,
-    LOOKAHEAD_STRIP_BYTES, PAR_CSV_MIN_BYTES, SlicePlan, SliceSpecState, StreamBudgetGuard,
-    entry_to_state, extend_window_to_unquoted_nl_read_at, find_unquoted_nl_in_slice,
-    plan_slice_chunks,
+    LOOKAHEAD_STRIP_BYTES, MAX_STREAM_RECORD_BYTES, PAR_CSV_MIN_BYTES, SlicePlan, SliceSpecState,
+    StreamBudgetGuard, entry_to_state, extend_window_to_unquoted_nl_read_at,
+    find_unquoted_nl_in_slice, plan_slice_chunks,
 };
 use super::sniffer::{sniff_csv, sniff_csv_read_at};
 use super::{CsvError, CsvOptions, CsvSchema, DEFAULT_CHUNK_SIZE};
@@ -800,6 +800,7 @@ impl CsvReadAtSource {
                 has_quotes,
             }
         } else if req_chunk >= PAR_CSV_MIN_BYTES && exec.parallelism() <= 1 {
+            eff_chunk = eff_chunk.min(MAX_STREAM_RECORD_BYTES.min(data_len));
             ReadAtMode::StreamingSingle {
                 start: data_start,
                 end: file_len,
@@ -811,6 +812,7 @@ impl CsvReadAtSource {
                     .max(64 * 1024)
                     .next_multiple_of(64);
             }
+            eff_chunk = eff_chunk.min(MAX_STREAM_RECORD_BYTES.min(data_len));
             let num_chunks = data_len.div_ceil(eff_chunk);
             let workers = exec.parallelism();
             ReadAtMode::Speculative(SpeculativeChunksState {
@@ -1328,8 +1330,18 @@ impl CsvReadAtSource {
                 {
                     *chunk_buf = Vec::new();
                 }
+                tail_budget.reserve(base_len)?;
+                chunk_buf.clear();
+                if chunk_buf.try_reserve(base_len).is_err() {
+                    tail_budget.release_all();
+                    return Err(CsvError::OutOfMemory);
+                }
                 chunk_buf.resize(base_len, 0);
-                self.reader.read_exact_at(win_start as u64, chunk_buf)?;
+                if let Err(e) = self.reader.read_exact_at(win_start as u64, chunk_buf) {
+                    chunk_buf.clear();
+                    tail_budget.release_all();
+                    return Err(e.into());
+                }
                 let q_cnt = scan_csv_quote_parity_clamped(
                     chunk_buf,
                     self.core.plan.schema.quote,
@@ -1338,7 +1350,7 @@ impl CsvReadAtSource {
                 let mut has_quotes = q_cnt > 0;
                 let ends_clean_nl = (q_cnt & 1) == 0 && chunk_buf.last().copied() == Some(b'\n');
                 if win_start + base_len < morsel.file_end && !ends_clean_nl {
-                    has_quotes |= self.extend_tail(
+                    match self.extend_tail(
                         morsel.file_end,
                         win_start + base_len,
                         (q_cnt & 1) != 0,
@@ -1347,7 +1359,14 @@ impl CsvReadAtSource {
                         tail_budget,
                         chunk_buf,
                         cancel,
-                    )?;
+                    ) {
+                        Ok(ext_q) => has_quotes |= ext_q,
+                        Err(e) => {
+                            chunk_buf.clear();
+                            tail_budget.release_all();
+                            return Err(e);
+                        }
+                    }
                 }
                 let win_len = chunk_buf.len();
                 (morsel.chunk_file_base, morsel.file_start) = (win_start, win_start + win_len);

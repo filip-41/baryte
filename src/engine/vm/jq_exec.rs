@@ -2077,15 +2077,18 @@ impl<'prog> JqVm<'_, '_, 'prog, '_, '_> {
             } else {
                 Op::sq_builtin_id(self.key_str(imm32))
             };
+            let work = core::cell::Cell::new(0usize);
+            let limits = make_limits(self.cfg, self.s.st.steps, self.hooks.cancel, Some(&work));
             let out = match bid {
-                Some(id) => {
-                    super::sq::eval_sq_builtin_id(id, sq_args, self.prog, self.store, self.hooks)
-                }
+                Some(id) => super::sq::eval_sq_builtin_id(
+                    id, sq_args, self.prog, self.store, self.hooks, limits,
+                ),
                 None => Err(alloc::format!(
                     "unknown sq builtin '{}'",
                     self.key_str(imm32)
                 )),
             };
+            self.s.st.steps = self.s.st.steps.saturating_add(work.get() as u64);
             return match out {
                 Err(m) => Ok(Some((self.throw_or_cancel(m)?, false))),
                 Ok(super::sq::SqBuiltinOut::One(v)) => {

@@ -680,6 +680,9 @@ pub(crate) struct DeltaBinaryPackedDecoder<'a> {
     delta_len: usize,
 }
 
+/// Maximum permitted `DELTA_BINARY_PACKED` block size (1 Mi values per block).
+const MAX_DELTA_BLOCK_SIZE: usize = 1 << 20;
+
 impl<'a> DeltaBinaryPackedDecoder<'a> {
     /// Initializes a `DELTA_BINARY_PACKED` decoder from its encoded header.
     pub(crate) fn new(data: &'a [u8]) -> Result<Self, ParquetError> {
@@ -693,6 +696,7 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
         let first_value = read_zigzag_i64(data, &mut pos)?;
 
         if block_size == 0
+            || block_size > MAX_DELTA_BLOCK_SIZE
             || miniblocks_per_block == 0
             || !block_size.is_multiple_of(128)
             || !block_size.is_multiple_of(miniblocks_per_block)
@@ -709,9 +713,14 @@ impl<'a> DeltaBinaryPackedDecoder<'a> {
         }
         let mut bit_widths = Vec::new();
         if total_values > 1 {
-            if miniblocks_per_block > data.len() {
+            let rem_input = data.len() - pos;
+            let blocks_needed = (total_values - 1).div_ceil(block_size);
+            let min_bytes = 1usize
+                .checked_add(miniblocks_per_block)
+                .and_then(|per_blk| blocks_needed.checked_mul(per_blk));
+            if min_bytes.is_none_or(|need| need > rem_input) {
                 return Err(ParquetError::Corrupt(
-                    "DELTA_BINARY_PACKED miniblock count exceeds input",
+                    "DELTA_BINARY_PACKED truncated blocks",
                 ));
             }
             bit_widths
@@ -876,6 +885,7 @@ impl DeltaLengthByteArrayState {
     pub(crate) fn new(
         page_buf: &[u8],
         values_start: usize,
+        max_values: usize,
         max_page_bytes: usize,
         check_utf8: bool,
     ) -> Result<Self, ParquetError> {
@@ -889,6 +899,11 @@ impl DeltaLengthByteArrayState {
         }
         let mut len_dec = DeltaBinaryPackedDecoder::new(&page_buf[values_start..])?;
         let count = len_dec.remaining_values();
+        if count > max_values {
+            return Err(ParquetError::Corrupt(
+                "DELTA_LENGTH_BYTE_ARRAY value count exceeds page num_rows",
+            ));
+        }
         if count.saturating_mul(core::mem::size_of::<u32>()) > max_page_bytes {
             return Err(ParquetError::OutOfMemory);
         }
@@ -1118,10 +1133,10 @@ mod tests {
         encode_uleb(4, &mut buf);
         encode_uleb(500_000_000, &mut buf);
         encode_zigzag(1, &mut buf);
-        assert_eq!(
-            DeltaLengthByteArrayState::new(&buf, 0, 1024 * 1024, false).unwrap_err(),
-            ParquetError::OutOfMemory
-        );
+        assert!(matches!(
+            DeltaLengthByteArrayState::new(&buf, 0, usize::MAX, 1024 * 1024, false),
+            Err(ParquetError::Corrupt(_) | ParquetError::OutOfMemory)
+        ));
     }
 
     #[test]

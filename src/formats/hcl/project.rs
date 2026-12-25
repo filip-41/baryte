@@ -14,11 +14,14 @@ use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex};
 use crate::model::cst::layout::EditError;
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, TokenId};
-use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind as FK, FactStyle as FS, TreeFacts};
-use crate::model::{NodeKind as NK, NodeRole as NR, TreeTape};
+use crate::model::{DEFAULT_MAX_DEPTH, NodeKind as NK, NodeRole as NR, TreeTape};
 
-use super::scalar::{HclNumber, decode_hcl_heredoc, decode_hcl_string, parse_hcl_number};
+use super::scalar::{
+    HclNumber, decode_hcl_heredoc_preserving_tpl, decode_hcl_string,
+    decode_hcl_string_preserving_tpl, parse_hcl_number,
+};
 use super::{SK_ATTR, SK_BLOCK, SK_BLOCK_SEG, SK_EXPR, SK_HEREDOC, TF_TEMPLATE};
 
 enum BodySlot {
@@ -80,7 +83,11 @@ impl SlotArena {
         btype: &str,
         labels: &[String],
         blk: NodeId,
+        cur_depth: usize,
     ) -> Result<(), EditError> {
+        if cur_depth.saturating_add(1).saturating_add(labels.len()) > DEFAULT_MAX_DEPTH {
+            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+        }
         let (mut cur, mut key, mut rem) = (root_map, btype, labels);
         loop {
             if let Some(ei) = self.maps[cur].find(key) {
@@ -117,7 +124,12 @@ impl SlotArena {
         }
     }
 
-    fn collect_body(&mut self, tree: &CstTree, body: NodeId) -> Result<usize, EditError> {
+    fn collect_body(
+        &mut self,
+        tree: &CstTree,
+        body: NodeId,
+        cur_depth: usize,
+    ) -> Result<usize, EditError> {
         let mi = self.alloc_map();
         for &c in tree.children_of(body) {
             let Some(nid) = c.as_node() else { continue };
@@ -133,7 +145,7 @@ impl SlotArena {
                 }
                 Some(SK_BLOCK) => {
                     let (bt, lbls) = block_type_and_labels(tree, nid)?;
-                    self.insert_block(mi, &bt, &lbls, nid)?;
+                    self.insert_block(mi, &bt, &lbls, nid, cur_depth)?;
                 }
                 _ => {}
             }
@@ -212,8 +224,8 @@ pub(crate) fn block_type_and_labels(
 }
 
 enum EmitFrame {
-    Map(usize, usize),
-    BlkArr(usize, usize),
+    Map(usize, usize, usize),
+    BlkArr(usize, usize, usize),
     Tuple(Vec<NodeId>, usize),
     Obj(Vec<NodeId>, usize, BTreeSet<String>),
 }
@@ -238,6 +250,7 @@ impl<'t> Projector<'t> {
         &mut self,
         body: NodeId,
         is_root: bool,
+        depth: usize,
         st: &mut Vec<EmitFrame>,
     ) -> Result<(), EditError> {
         let oi = self
@@ -246,8 +259,8 @@ impl<'t> Projector<'t> {
         if !is_root && let Some(ft) = self.p.tree.first_token(body) {
             self.p.trivia_comments(self.p.tree.leading_trivia(ft), oi);
         }
-        let mi = self.arena.collect_body(self.p.tree, body)?;
-        st.push(EmitFrame::Map(mi, 0));
+        let mi = self.arena.collect_body(self.p.tree, body, depth)?;
+        st.push(EmitFrame::Map(mi, 0, depth));
         Ok(())
     }
 
@@ -284,13 +297,10 @@ impl<'t> Projector<'t> {
                         }
                     },
                     TK::STRING => {
-                        let style = if tok.has_flag(TF_TEMPLATE) {
-                            FS::Template
-                        } else {
-                            FS::Double
-                        };
+                        let is_tpl = tok.has_flag(TF_TEMPLATE);
+                        let style = if is_tpl { FS::Template } else { FS::Double };
                         self.p.facts.push(idx, FK::Style(style));
-                        let dec = decode_hcl_string(raw)?;
+                        let dec = decode_hcl_string_preserving_tpl(raw, is_tpl)?;
                         self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
                     }
                     _ => {
@@ -301,17 +311,13 @@ impl<'t> Projector<'t> {
             }
             Some(SK_HEREDOC) => {
                 let tid = self.p.tree.first_token(vn).ok_or(EditError::SyntaxError)?;
-                let dec = decode_hcl_heredoc(self.p.tree.token_bytes(tid))?;
-                let style = if self
+                let is_tpl = self
                     .p
                     .tree
                     .token(tid)
-                    .is_some_and(|t| t.has_flag(TF_TEMPLATE))
-                {
-                    FS::Template
-                } else {
-                    FS::Literal
-                };
+                    .is_some_and(|t| t.has_flag(TF_TEMPLATE));
+                let dec = decode_hcl_heredoc_preserving_tpl(self.p.tree.token_bytes(tid), is_tpl)?;
+                let style = if is_tpl { FS::Template } else { FS::Literal };
                 self.p.facts.push(idx, FK::Style(style));
                 self.p.str_val(None, dec.as_bytes(), NR::Value, 0, cid)?;
                 Ok(())
@@ -362,11 +368,11 @@ impl<'t> Projector<'t> {
 
     fn emit_root(&mut self) -> Result<(), EditError> {
         let mut st = Vec::new();
-        self.open_body(self.p.tree.root(), true, &mut st)?;
+        self.open_body(self.p.tree.root(), true, 0, &mut st)?;
         while let Some(top) = st.last_mut() {
             match top {
-                EmitFrame::Map(mi, next) => {
-                    let (m, ei) = (*mi, *next);
+                EmitFrame::Map(mi, next, depth) => {
+                    let (m, ei, d) = (*mi, *next, *depth);
                     if ei < self.arena.maps[m].entries.len() {
                         *next += 1;
                         let key = self.arena.maps[m].entries[ei].0.clone();
@@ -383,14 +389,14 @@ impl<'t> Projector<'t> {
                                 }
                                 self.emit_value(vn, &mut st)?;
                             }
-                            BodySlot::Block(bn) => self.open_body(bn, false, &mut st)?,
+                            BodySlot::Block(bn) => self.open_body(bn, false, d + 1, &mut st)?,
                             BodySlot::BlockArr(cst, ai) => {
                                 self.p.open_styled(0, NK::Array, cst, Some(FS::Implicit))?;
-                                st.push(EmitFrame::BlkArr(ai, 0));
+                                st.push(EmitFrame::BlkArr(ai, 0, d + 1));
                             }
                             BodySlot::LabelMap(cst, _, smi) => {
                                 self.p.open_styled(0, NK::Object, cst, Some(FS::Implicit))?;
-                                st.push(EmitFrame::Map(smi, 0));
+                                st.push(EmitFrame::Map(smi, 0, d + 1));
                             }
                         }
                     } else {
@@ -398,11 +404,11 @@ impl<'t> Projector<'t> {
                         self.p.close(0, NK::Object)?;
                     }
                 }
-                EmitFrame::BlkArr(ai, next) => {
-                    let (a, bi) = (*ai, *next);
+                EmitFrame::BlkArr(ai, next, depth) => {
+                    let (a, bi, d) = (*ai, *next, *depth);
                     if bi < self.arena.arrays[a].len() {
                         *next += 1;
-                        self.open_body(self.arena.arrays[a][bi], false, &mut st)?;
+                        self.open_body(self.arena.arrays[a][bi], false, d + 1, &mut st)?;
                     } else {
                         st.pop();
                         self.p.close(0, NK::Array)?;

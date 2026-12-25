@@ -72,7 +72,8 @@ pub(crate) fn emit_bytes(
     out: &mut OutWriter,
 ) -> OptExit {
     if o.in_place {
-        write_in_place_atomic(p.unwrap(), b)?;
+        let path = p.ok_or_else(|| E::usage("stury: --in-place requires a file path"))?;
+        write_in_place_atomic(path, b)?;
         return Ok(None);
     }
     match out.write_all(b).and_then(|()| out.flush_final()) {

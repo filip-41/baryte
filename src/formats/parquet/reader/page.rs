@@ -112,12 +112,16 @@ pub(super) enum ActivePageValues {
 
 const RLE_STREAM_CHUNK: usize = 2048;
 
+/// Hard upper bound on rows declared in a single Parquet data page (`4 Mi` rows) preventing tiny
+/// RLE / `RLE_DICTIONARY` / `DELTA_*` pages from amplifying into hundreds of millions of rows.
+const MAX_ROWS_PER_PAGE: usize = 4 * 1024 * 1024;
+
 /// SIMD-accelerated pure-ASCII (`all bytes < 0x80`) page pre-check.
 #[inline]
 fn is_all_ascii_simd(bytes: &[u8]) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
     {
-        // SAFETY: NEON is baseline on all AArch64 targets.
+        // SAFETY: `target_feature = "neon"` is enabled at compile time.
         unsafe {
             use core::arch::aarch64::*;
             let (ptr, len) = (bytes.as_ptr(), bytes.len());
@@ -138,7 +142,7 @@ fn is_all_ascii_simd(bytes: &[u8]) -> bool {
             return bytes[i..].is_ascii();
         }
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     {
         use crate::kern::{IsaTier, detect_tier};
         match detect_tier() {
@@ -196,7 +200,7 @@ fn is_all_ascii_simd(bytes: &[u8]) -> bool {
             _ => {}
         }
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128", not(miri)))]
     {
         use core::arch::wasm32::*;
         let (ptr, len) = (bytes.as_ptr(), bytes.len());
@@ -609,7 +613,8 @@ pub(super) fn open_data_page(
     }
     let raw_payload = ctx.view.exact_at(desc.payload_offset, comp_len)?;
     let (num_rows, page_enc) = data_page_info(&desc.header)?;
-    if num_rows > ctx.max_page_bytes {
+    let max_page_rows = MAX_ROWS_PER_PAGE.min(ctx.max_page_bytes);
+    if num_rows > max_page_rows {
         return Err(ParquetError::OutOfMemory);
     }
     let needs_shared = matches!(meta.logical_type, LogicalType::Utf8 | LogicalType::Binary)
@@ -753,6 +758,11 @@ pub(super) fn open_data_page(
             if !values_slice.is_empty() {
                 let mut dec = DeltaBinaryPackedDecoder::new(values_slice)?;
                 let count = dec.remaining_values();
+                if count > num_rows {
+                    return Err(ParquetError::Corrupt(
+                        "DELTA_BINARY_PACKED value count exceeds page num_rows",
+                    ));
+                }
                 if count.saturating_mul(8) > ctx.max_page_bytes {
                     return Err(ParquetError::OutOfMemory);
                 }
@@ -767,6 +777,7 @@ pub(super) fn open_data_page(
             ActivePageValues::DeltaLengthByteArray(DeltaLengthByteArrayState::new(
                 page_buf.as_slice(),
                 values_start,
+                num_rows,
                 ctx.max_page_bytes,
                 meta.logical_type == LogicalType::Utf8,
             )?)

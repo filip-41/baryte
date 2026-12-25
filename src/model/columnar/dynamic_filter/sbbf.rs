@@ -5,8 +5,7 @@ use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-use crate::host::Executor;
-use crate::host::parallel::DisjointBuf;
+use crate::host::{Executor, SyncLock};
 
 use super::super::ValidityBitmap;
 use super::super::hash::hash_numeric_i64;
@@ -53,6 +52,16 @@ const SBBF_SALT: [u32; 8] = [
     0x9efc_4947,
     0x5c6b_fb31,
 ];
+
+type SbbfBlockSlot<'a> = SyncLock<Option<&'a mut [MaybeUninit<[u32; 8]>]>>;
+type SbbfPhase1Slot<'a> = SyncLock<
+    Option<(
+        usize,
+        &'a mut [MaybeUninit<u64>],
+        Option<&'a mut [MaybeUninit<u64>]>,
+        &'a mut ([u32; 65], usize),
+    )>,
+>;
 
 /// 256-bit register-blocked Split-Block Bloom Filter (`[u32; 8]` blocks, 0 B build scratch).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,113 +166,118 @@ impl Sbbf256 {
             let tile_len = tile.len();
             let active_w = workers.min(tile_len.div_ceil(1_024)).max(1);
 
-            // Phase 1: Parallel 2-pass count + scatter into `actual_active` disjoint slices of `scratch`.
-            let actual_active = AtomicUsize::new(0);
-            let initialized_elems = AtomicUsize::new(0);
-            {
-                let scratch_shared = DisjointBuf::from_slice(&mut scratch[..tile_len]);
-                let prehash_shared = if PREHASH {
-                    DisjointBuf::from_slice(&mut prehash_buf[..tile_len])
-                } else {
-                    DisjointBuf::from_slice(&mut [])
+            // Phase 1: Parallel 2-pass count + scatter into `num_chunks` disjoint slices of
+            // `scratch` claimed lock-free via `next_chunk` and exclusive `SyncLock` slots.
+            let chunk_len = tile_len.div_ceil(active_w);
+            let num_chunks = tile_len.div_ceil(chunk_len);
+            let mut prehash_chunks = PREHASH.then(|| prehash_buf[..tile_len].chunks_mut(chunk_len));
+            let chunk_slots: Vec<SbbfPhase1Slot<'_>> = scratch[..tile_len]
+                .chunks_mut(chunk_len)
+                .zip(worker_ranges[..num_chunks].iter_mut())
+                .enumerate()
+                .map(|(c, (dst, range_slot))| {
+                    let ph = prehash_chunks.as_mut().and_then(Iterator::next);
+                    SyncLock::new(Some((c * chunk_len, dst, ph, range_slot)))
+                })
+                .collect();
+            debug_assert_eq!(chunk_slots.len(), num_chunks);
+            let next_chunk = AtomicUsize::new(0);
+            let done_chunks = AtomicUsize::new(0);
+            ex.run_parallel(num_chunks, &|_, _| loop {
+                if next_chunk.load(AtomicOrdering::Relaxed) >= num_chunks {
+                    break;
+                }
+                let c = next_chunk.fetch_add(1, AtomicOrdering::Relaxed);
+                if c >= num_chunks {
+                    break;
+                }
+                let Some((s, dst, ph_opt, range_slot)) = chunk_slots[c].with(Option::take) else {
+                    continue;
                 };
-                let ranges_shared = DisjointBuf::from_slice(&mut worker_ranges[..active_w]);
-                ex.run_parallel(active_w, &|wid, active| {
-                    assert!(
-                        active >= 1 && active <= active_w && wid < active,
-                        "Executor::run_parallel violated worker bounds"
-                    );
-                    actual_active.store(active, AtomicOrdering::Relaxed);
-                    let chunk_len = tile_len.div_ceil(active);
-                    let s = wid.saturating_mul(chunk_len).min(tile_len);
-                    let e = s.saturating_add(chunk_len).min(tile_len);
-                    let mut offs = [0u32; MAX_PARTS + 1];
-                    if s < e {
-                        let sub = &tile[s..e];
-                        let sub_len = e - s;
-                        let mut counts = [0u32; MAX_PARTS];
-                        // SAFETY: `[s..e]` is disjoint per worker `wid` across `0..active`.
-                        let dst = unsafe { scratch_shared.slice_mut(s, sub_len) };
-                        if PREHASH {
-                            // SAFETY: `[s..e]` is disjoint per worker `wid` and `PREHASH` sized `prehash_buf`.
-                            let ph = unsafe { prehash_shared.slice_mut(s, sub_len) };
-                            for (i, &item) in sub.iter().enumerate() {
-                                let h = hash_item(item);
-                                // SAFETY: `i < sub_len == ph.len()`.
-                                unsafe { ph.get_unchecked_mut(i).write(h) };
-                                counts[(h >> part_shift) as usize] += 1;
-                            }
-                            let mut acc = 0u32;
-                            for p in 0..num_parts {
-                                offs[p] = acc;
-                                acc += counts[p];
-                            }
-                            offs[num_parts] = acc;
-                            let mut cur = offs;
-                            // SAFETY: Every element of `ph[..sub_len]` was written above.
-                            let ph_init = unsafe {
-                                core::slice::from_raw_parts(ph.as_ptr().cast::<u64>(), sub_len)
-                            };
-                            for &h in ph_init {
-                                let p = (h >> part_shift) as usize;
-                                let idx = cur[p] as usize;
-                                cur[p] = (idx + 1) as u32;
-                                // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
-                                unsafe { dst.get_unchecked_mut(idx).write(h) };
-                            }
-                        } else {
-                            for &item in sub {
-                                counts[(hash_item(item) >> part_shift) as usize] += 1;
-                            }
-                            let mut acc = 0u32;
-                            for p in 0..num_parts {
-                                offs[p] = acc;
-                                acc += counts[p];
-                            }
-                            offs[num_parts] = acc;
-                            let mut cur = offs;
-                            for &item in sub {
-                                let h = hash_item(item);
-                                let p = (h >> part_shift) as usize;
-                                let idx = cur[p] as usize;
-                                cur[p] = (idx + 1) as u32;
-                                // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
-                                unsafe { dst.get_unchecked_mut(idx).write(h) };
-                            }
-                        }
-                        initialized_elems.fetch_add(sub_len, AtomicOrdering::Release);
+                let sub_len = dst.len();
+                let sub = &tile[s..s + sub_len];
+                let mut offs = [0u32; MAX_PARTS + 1];
+                let mut counts = [0u32; MAX_PARTS];
+                if PREHASH {
+                    let ph = ph_opt.expect("prehash chunk sized for tile");
+                    for (i, &item) in sub.iter().enumerate() {
+                        let h = hash_item(item);
+                        // SAFETY: `i < sub_len == ph.len()`.
+                        unsafe { ph.get_unchecked_mut(i).write(h) };
+                        counts[(h >> part_shift) as usize] += 1;
                     }
-                    // SAFETY: Unique slot `wid < active <= active_w` in `worker_ranges`.
-                    unsafe {
-                        *ranges_shared.get_mut(wid) = (offs, s);
+                    let mut acc = 0u32;
+                    for p in 0..num_parts {
+                        offs[p] = acc;
+                        acc += counts[p];
                     }
-                });
-            }
-            let actual_active = actual_active.load(AtomicOrdering::Acquire);
+                    offs[num_parts] = acc;
+                    let mut cur = offs;
+                    // SAFETY: Every element of `ph[..sub_len]` was written above.
+                    let ph_init =
+                        unsafe { core::slice::from_raw_parts(ph.as_ptr().cast::<u64>(), sub_len) };
+                    for &h in ph_init {
+                        let p = (h >> part_shift) as usize;
+                        let idx = cur[p] as usize;
+                        cur[p] = (idx + 1) as u32;
+                        // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
+                        unsafe { dst.get_unchecked_mut(idx).write(h) };
+                    }
+                } else {
+                    for &item in sub {
+                        counts[(hash_item(item) >> part_shift) as usize] += 1;
+                    }
+                    let mut acc = 0u32;
+                    for p in 0..num_parts {
+                        offs[p] = acc;
+                        acc += counts[p];
+                    }
+                    offs[num_parts] = acc;
+                    let mut cur = offs;
+                    for &item in sub {
+                        let h = hash_item(item);
+                        let p = (h >> part_shift) as usize;
+                        let idx = cur[p] as usize;
+                        cur[p] = (idx + 1) as u32;
+                        // SAFETY: `idx < sub_len` by exact prefix sum of `counts`.
+                        unsafe { dst.get_unchecked_mut(idx).write(h) };
+                    }
+                }
+                *range_slot = (offs, s);
+                done_chunks.fetch_add(1, AtomicOrdering::Release);
+            });
+            drop(chunk_slots);
             assert_eq!(
-                initialized_elems.load(AtomicOrdering::Acquire),
-                tile_len,
-                "Executor::run_parallel did not initialize all tile elements"
+                done_chunks.load(AtomicOrdering::Acquire),
+                num_chunks,
+                "Executor::run_parallel did not initialize all tile chunks"
             );
 
             // Phase 2: Zero-atomic parallel insert into disjoint 128 B-aligned block slices.
-            // SAFETY: Phase 1 initialized every slot in `scratch[..tile_len]`.
+            // SAFETY: Phase 1 initialized every chunk partitioning `scratch[..tile_len]` exactly once.
             let scratch_init: &[u64] =
                 unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u64>(), tile_len) };
-            let ranges_ref = &worker_ranges[..actual_active];
-            let blocks_shared =
-                DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
+            let ranges_ref = &worker_ranges[..num_chunks];
+            let block_slots: Vec<SbbfBlockSlot<'_>> = blocks.spare_capacity_mut()[..num_blocks]
+                .chunks_exact_mut(blocks_per_part)
+                .map(|s| SyncLock::new(Some(s)))
+                .collect();
+            debug_assert_eq!(block_slots.len(), num_parts);
             let next_part = AtomicUsize::new(0);
             let done_parts = AtomicUsize::new(0);
             let p_workers = ex.parallelism().min(num_parts).max(1);
             ex.run_parallel(p_workers, &|_, _| loop {
+                if next_part.load(AtomicOrdering::Relaxed) >= num_parts {
+                    break;
+                }
                 let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
                 if p >= num_parts {
                     break;
                 }
+                let Some(my_uninit) = block_slots[p].with(Option::take) else {
+                    continue;
+                };
                 let block_base = p * blocks_per_part;
-                // SAFETY: Partition `p` exclusively owns `[block_base..block_base + blocks_per_part]`.
-                let my_uninit = unsafe { blocks_shared.slice_mut(block_base, blocks_per_part) };
                 if first_tile {
                     for slot in my_uninit.iter_mut() {
                         slot.write([0u32; 8]);
@@ -286,6 +300,7 @@ impl Sbbf256 {
                 );
                 done_parts.fetch_add(1, AtomicOrdering::Release);
             });
+            drop(block_slots);
             assert_eq!(
                 done_parts.load(AtomicOrdering::Acquire),
                 num_parts,
@@ -374,19 +389,26 @@ impl Sbbf256 {
                 let shards_per_part = num_shards / num_parts;
                 let blocks_per_part = num_blocks / num_parts;
                 let mut blocks: Vec<[u32; 8]> = Vec::with_capacity(num_blocks);
-                let blocks_shared =
-                    DisjointBuf::from_slice(&mut blocks.spare_capacity_mut()[..num_blocks]);
+                let block_slots: Vec<SbbfBlockSlot<'_>> = blocks.spare_capacity_mut()[..num_blocks]
+                    .chunks_exact_mut(blocks_per_part)
+                    .map(|s| SyncLock::new(Some(s)))
+                    .collect();
+                debug_assert_eq!(block_slots.len(), num_parts);
                 let next_part = AtomicUsize::new(0);
                 let done_parts = AtomicUsize::new(0);
                 let workers = ex.parallelism().min(num_parts).max(1);
                 ex.run_parallel(workers, &|_, _| loop {
+                    if next_part.load(AtomicOrdering::Relaxed) >= num_parts {
+                        break;
+                    }
                     let p = next_part.fetch_add(1, AtomicOrdering::Relaxed);
                     if p >= num_parts {
                         break;
                     }
+                    let Some(my_uninit) = block_slots[p].with(Option::take) else {
+                        continue;
+                    };
                     let block_base = p * blocks_per_part;
-                    // SAFETY: Partition `p` exclusively owns `[block_base..block_base + blocks_per_part]`.
-                    let my_uninit = unsafe { blocks_shared.slice_mut(block_base, blocks_per_part) };
                     for slot in my_uninit.iter_mut() {
                         slot.write([0u32; 8]);
                     }
@@ -409,6 +431,7 @@ impl Sbbf256 {
                     );
                     done_parts.fetch_add(1, AtomicOrdering::Release);
                 });
+                drop(block_slots);
                 assert_eq!(
                     done_parts.load(AtomicOrdering::Acquire),
                     num_parts,
@@ -485,7 +508,7 @@ impl Sbbf256 {
         }
     }
 
-    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     #[inline(always)]
     fn insert_in_block_scalar(b: &mut [u32; 8], h: u64) {
         let m = Self::block_mask(h);
@@ -569,7 +592,7 @@ impl Sbbf256 {
 
     #[inline(always)]
     fn insert_in_block(b: &mut [u32; 8], h: u64) {
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             use core::arch::aarch64::{
                 vdupq_n_u32, vld1q_u32, vmulq_u32, vorrq_u32, vreinterpretq_s32_u32, vshlq_u32,
@@ -601,7 +624,7 @@ impl Sbbf256 {
             }
         }
         #[cfg(not(any(
-            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "aarch64", target_feature = "neon", not(miri)),
             all(target_arch = "x86_64", not(miri))
         )))]
         {
@@ -636,7 +659,7 @@ impl Sbbf256 {
         }
     }
 
-    #[cfg(not(all(target_arch = "aarch64", not(miri))))]
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
     #[inline(always)]
     fn contains_in_block_scalar(b: &[u32; 8], h: u64) -> bool {
         let k = (h ^ (h >> 32)) as u32;
@@ -651,7 +674,7 @@ impl Sbbf256 {
 
     #[inline(always)]
     fn contains_in_block(b: &[u32; 8], h: u64) -> bool {
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             use core::arch::aarch64::{
                 vbicq_u32, vdupq_n_u32, vld1q_u32, vmaxvq_u32, vmulq_u32, vorrq_u32,
@@ -685,7 +708,7 @@ impl Sbbf256 {
             }
         }
         #[cfg(not(any(
-            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "aarch64", target_feature = "neon", not(miri)),
             all(target_arch = "x86_64", not(miri))
         )))]
         {
@@ -921,7 +944,7 @@ impl Sbbf256 {
             (self.blocks.len(), self.shift),
             (other.blocks.len(), other.shift)
         );
-        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
         {
             use core::arch::aarch64::{vld1q_u32, vorrq_u32, vst1q_u32};
             for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
@@ -951,7 +974,7 @@ impl Sbbf256 {
             }
         }
         #[cfg(not(any(
-            all(target_arch = "aarch64", not(miri)),
+            all(target_arch = "aarch64", target_feature = "neon", not(miri)),
             all(target_arch = "x86_64", not(miri))
         )))]
         for (dst, src) in self.blocks.iter_mut().zip(&other.blocks) {
@@ -1006,5 +1029,58 @@ impl Sbbf256 {
     #[must_use]
     pub fn byte_len(&self) -> usize {
         self.blocks.len() * 32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SkipAllExecutor;
+    impl Executor for SkipAllExecutor {
+        fn parallelism(&self) -> usize {
+            4
+        }
+        fn run_parallel(&self, _workers: usize, _task: &(dyn Fn(usize, usize) + Sync)) {}
+    }
+
+    #[test]
+    #[should_panic(expected = "did not initialize all tile chunks")]
+    fn sbbf_parallel_build_panics_when_executor_skips_work() {
+        let hashes: Vec<u64> = (0..20_000u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let _ = Sbbf256::from_hashes_parallel(&hashes, Some(&SkipAllExecutor));
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[test]
+    fn sbbf_parallel_build_handles_lying_executor_worker_ids() {
+        struct LyingWorkerIdExecutor;
+        impl Executor for LyingWorkerIdExecutor {
+            fn parallelism(&self) -> usize {
+                4
+            }
+            fn run_parallel(&self, _workers: usize, task: &(dyn Fn(usize, usize) + Sync)) {
+                // Spawn concurrent threads that all report identical bogus `(wid = 0, active = 1)`.
+                std::thread::scope(|s| {
+                    for _ in 0..4 {
+                        s.spawn(|| task(0, 1));
+                    }
+                });
+            }
+        }
+
+        let hashes: Vec<u64> = (0..24_000u64)
+            .map(|i| i.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .collect();
+        let serial = Sbbf256::from_hashes(&hashes);
+        let parallel = Sbbf256::from_hashes_parallel(&hashes, Some(&LyingWorkerIdExecutor));
+        assert_eq!(serial, parallel);
+
+        let keys: Vec<i64> = (0..24_000i64).collect();
+        let serial_i64 = Sbbf256::from_i64_parallel(&keys, 42, None);
+        let parallel_i64 = Sbbf256::from_i64_parallel(&keys, 42, Some(&LyingWorkerIdExecutor));
+        assert_eq!(serial_i64, parallel_i64);
     }
 }

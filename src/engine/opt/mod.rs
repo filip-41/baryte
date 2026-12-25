@@ -9,6 +9,8 @@
 //!    transfer, column pruning, `PIVOT` lowering, top-N window elimination, DPhyp / AdaptiveLinDP
 //!    join ordering, and cost-based `DynamicFilterPushdown` selection).
 
+#![forbid(unsafe_code)]
+
 pub mod aegraph;
 pub mod decorrelate;
 pub mod passes;

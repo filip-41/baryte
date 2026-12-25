@@ -181,6 +181,10 @@ unsafe fn finish_numblocks_stop(
                 stop_p.offset_from(base) as usize,
                 ParseErrorKind::SinkAborted,
             )),
+            NumBlockStop::NodeLimit => Err(ParseError::new(
+                stop_p.offset_from(base) as usize,
+                ParseErrorKind::NodeLimitExceeded,
+            )),
             NumBlockStop::StopOpen => Ok(stop_p.offset_from(base) as u64),
             NumBlockStop::StopScalar | NumBlockStop::StopClose => {
                 // Inside `run_number_blocks`, every depth in `floor..=max` is an Array,
@@ -792,6 +796,7 @@ unsafe fn run_close_run<S: DemandSink>(
             }
         }
 
+        let before_inline = cur_p;
         let mut can_step = true;
         let (regs, act) = sink.close_inline_run(regs, || {
             assert!(
@@ -816,6 +821,10 @@ unsafe fn run_close_run<S: DemandSink>(
             can_step = more;
             (off, kind, more)
         });
+        assert!(
+            cur_p > before_inline && cur_p > p,
+            "DemandSink::close_inline_run returned without consuming a close"
+        );
         (cur_p, dk_from_parent(depth, close_ch), m, regs, act)
     }
 }
@@ -1001,6 +1010,7 @@ fn parse_core_body<S: DemandSink, T: ParserTier, const NO_NL: bool>(
     //   ind  - predicted indentation (`IndentState`)
     //   regs - sink cursor state (`S::Regs`, kept in registers by value)
     debug_assert!(rec_lo <= rec_hi && rec_hi <= gap_slice.len());
+    gaps.ensure_slice(gap_slice);
     let src_len = rec_hi - rec_lo;
     let max_depth = opts.max_depth;
     let fast_depth = max_depth.min(INLINE_DEPTH);
@@ -2224,5 +2234,42 @@ mod tests {
         // Corrupt token immediately glued to the stopped value MUST still be rejected even in relaxed mode!
         let glued_corrupt = br#"{"a":1,"b":2xyz,"c":3}"#;
         assert!(run_one(&relaxed_first, glued_corrupt).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "returned without consuming a close")]
+    fn non_advancing_close_inline_run_sink_panics() {
+        struct NonAdvancingSink;
+        impl DemandSink for NonAdvancingSink {
+            type Regs = ();
+            fn init_regs(&mut self) {}
+            fn finish_regs(&mut self, _: ()) {}
+            fn on_scalar(
+                &mut self,
+                _: (),
+                _: u64,
+                _: u32,
+                _: NodeKind,
+                _: NodeRole,
+                _: u16,
+            ) -> ((), SinkAction) {
+                ((), SinkAction::Continue)
+            }
+            fn on_open(&mut self, _: (), _: u64, _: NodeKind, _: NodeRole) -> ((), SinkAction) {
+                ((), SinkAction::Continue)
+            }
+            fn on_close(&mut self, _: (), _: u64, _: NodeKind) -> ((), SinkAction) {
+                ((), SinkAction::Continue)
+            }
+            fn close_inline_run<F>(&mut self, regs: (), _step_close: F) -> ((), SinkAction)
+            where
+                F: FnMut() -> (u64, NodeKind, bool),
+            {
+                (regs, SinkAction::Continue)
+            }
+        }
+
+        let mut sink = NonAdvancingSink;
+        let _ = parse(b"[[[[[[[[[[1]]]]]]]]]]", &mut sink);
     }
 }

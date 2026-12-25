@@ -27,7 +27,9 @@ pub(crate) use builtins::{BuiltinEnv, BuiltinOutcome, eval_native_builtin_id};
 pub use convert::{handle_to_scalar, handle_to_scalar_checked};
 pub(crate) use facts::{apply_with_facts, canonical_fact_name, eval_fact_step};
 pub(crate) use format::eval_jq_format;
-pub(crate) use json_ser::{NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node};
+pub(crate) use json_ser::{
+    NodeKey, NodeRef, UnpackedNode, format_json_short, unpack_node, write_handle_json_with_work,
+};
 pub use json_ser::{
     handle_to_json, write_handle_json_bytes_checked, write_handle_json_checked,
     write_handle_json_into,

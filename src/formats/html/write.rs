@@ -6,17 +6,20 @@
 use alloc::vec::Vec;
 
 use super::atoms::TagAtom;
+use super::tokenizer::{is_html_ws, is_tag_delimiter};
 use crate::host::{ByteWrite, IoError};
 use crate::model::facts::{FactKind, FactMask, TreeFacts};
 use crate::model::format::FormatId;
-use crate::model::write::{FormatWriter, WriteError, WriteOptions, WriteReport, present_facts};
-use crate::model::{NodeKind, NodeRole, TreeTape, node_ns};
+use crate::model::write::{
+    FormatWriter, WriteError, WriteOptions, WriteReport, present_facts, write_date32_bytes,
+    write_decimal128_bytes, write_i64_bytes, write_timestamp64_raw_bytes, write_u64_bytes,
+};
+use crate::model::{NodeKind, NodeRole, TreeTape, node_flags, node_ns};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::ScalarValue;
 
 const FLUSH_THRESHOLD: usize = 32 * 1024;
-#[cfg(feature = "__columnar")]
 const MAX_SCALAR_DEPTH: usize = 512;
 
 /// Shared HTML text/attribute escaper (`&`, `<`/`>` or `"`, and optionally U+00A0 -> `&nbsp;`).
@@ -26,12 +29,37 @@ pub(crate) fn write_html_escaped(
     is_attr: bool,
     escape_nbsp: bool,
 ) -> Result<(), IoError> {
+    write_html_escaped_inner(out, bytes, is_attr, !is_attr, escape_nbsp)
+}
+
+/// Escapes `&`, `"`, `<`, and `>` (and optionally U+00A0 -> `&nbsp;`) for attribute values in
+/// contexts like `<noscript>` where raw `<`/`>` can cause scripting-differential mXSS.
+pub(crate) fn write_html_escaped_all(
+    out: &mut impl ByteWrite,
+    bytes: &[u8],
+    escape_nbsp: bool,
+) -> Result<(), IoError> {
+    write_html_escaped_inner(out, bytes, true, true, escape_nbsp)
+}
+
+fn write_html_escaped_inner(
+    out: &mut impl ByteWrite,
+    bytes: &[u8],
+    escape_quote: bool,
+    escape_angle: bool,
+    escape_nbsp: bool,
+) -> Result<(), IoError> {
     let mut i = 0;
     while i < bytes.len() {
-        let stop = if is_attr {
-            memchr::memchr2(b'&', b'"', &bytes[i..])
-        } else {
-            memchr::memchr3(b'&', b'<', b'>', &bytes[i..])
+        let stop = match (escape_quote, escape_angle) {
+            (true, false) => memchr::memchr2(b'&', b'"', &bytes[i..]),
+            (false, true) => memchr::memchr3(b'&', b'<', b'>', &bytes[i..]),
+            (true, true) => {
+                let a = memchr::memchr3(b'&', b'<', b'>', &bytes[i..]);
+                let q = memchr::memchr(b'"', &bytes[i..i + a.unwrap_or(bytes.len() - i)]);
+                q.or(a)
+            }
+            (false, false) => memchr::memchr(b'&', &bytes[i..]),
         }
         .map_or(bytes.len(), |o| i + o);
         let mut j = i;
@@ -64,6 +92,25 @@ pub(crate) fn write_html_escaped(
         i += 1;
     }
     Ok(())
+}
+
+/// Returns `true` if `name` is safe to serialize as an HTML tag name without markup injection.
+#[inline]
+pub(crate) fn is_valid_html_tag_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && name[0].is_ascii_alphabetic()
+        && !name
+            .iter()
+            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'' | 0))
+}
+
+/// Returns `true` if `name` is safe to serialize as an HTML attribute name without markup injection.
+#[inline]
+pub(crate) fn is_valid_html_attr_name(name: &[u8]) -> bool {
+    !name.is_empty()
+        && !name
+            .iter()
+            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'/' | b'=' | b'"' | b'\'' | 0))
 }
 
 /// Streaming HTML5 serializer targeting any [`ByteWrite`] (`FormatWriter`).
@@ -233,18 +280,84 @@ impl<'a> HtmlSink<'a> {
         write_html_escaped(&mut self.buf, bytes, is_attr, true)?;
         self.flush_if_needed()
     }
+
+    fn push_escaped_attr_all(&mut self, bytes: &[u8]) -> Result<(), WriteError> {
+        write_html_escaped_all(&mut self.buf, bytes, true)?;
+        self.flush_if_needed()
+    }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptTagMatch {
+    Close,
+    EscapedClose,
+    DoubleStart,
+    DoubleEnd,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ScriptState {
+    #[default]
+    Data,
+    LessThan,
+    EscapeStart,
+    EscapeStartDash,
+    Escaped,
+    EscapedDash(bool),
+    EscapedLessThan,
+    DoubleEscaped,
+    DoubleEscapedDash(bool),
+    DoubleEscapedLessThan,
+    TagMatch(ScriptTagMatch, u8),
+}
+
+impl ScriptState {
+    #[inline]
+    const fn is_double_escaped(self) -> bool {
+        matches!(
+            self,
+            Self::DoubleEscaped
+                | Self::DoubleEscapedDash(_)
+                | Self::DoubleEscapedLessThan
+                | Self::TagMatch(ScriptTagMatch::DoubleEnd, _)
+        )
+    }
+}
+
 struct WriteFrame<'a> {
     tag: &'a [u8],
     end: usize,
     cur: usize,
     depth: usize,
     raw_text: bool,
+    raw_atom: TagAtom,
+    in_noscript: bool,
+    script_state: ScriptState,
+    raw_tail: [u8; 16],
+    raw_tail_len: u8,
     preserve_ws: bool,
     pretty_children: bool,
     emitted_any: bool,
+}
+
+impl Default for WriteFrame<'_> {
+    fn default() -> Self {
+        Self {
+            tag: b"",
+            end: 0,
+            cur: 0,
+            depth: 0,
+            raw_text: false,
+            raw_atom: TagAtom::Other,
+            in_noscript: false,
+            script_state: ScriptState::Data,
+            raw_tail: [0; 16],
+            raw_tail_len: 0,
+            preserve_ws: false,
+            pretty_children: false,
+            emitted_any: false,
+        }
+    }
 }
 
 fn serialize_tape(
@@ -285,18 +398,21 @@ fn serialize_tape(
                 ..Default::default()
             });
         }
-        _ => {
-            if let Some(raw) = tape.raw_bytes(first) {
-                sink.push_escaped(raw, false)?;
-            }
-            return Ok(());
-        }
+        _ => return serialize_data_tape(tape, sink),
     }
 
-    while let Some(frame) = stack.last_mut() {
-        if frame.cur >= frame.end {
+    while let Some(top) = stack.len().checked_sub(1) {
+        if stack[top].cur >= stack[top].end {
             let done = stack.pop().expect("frame");
-            if !done.tag.is_empty() {
+            if done.raw_text
+                && done.raw_atom == TagAtom::Script
+                && done.script_state.is_double_escaped()
+            {
+                return Err(WriteError::UnsupportedValue(
+                    "HTML script content leaves unclosed double-escaped comment",
+                ));
+            }
+            if !done.tag.is_empty() && done.raw_atom != TagAtom::Plaintext {
                 sink.indent_if(
                     done.pretty_children && done.emitted_any && !done.preserve_ws,
                     done.depth,
@@ -305,6 +421,7 @@ fn serialize_tape(
             }
             continue;
         }
+        let frame = &mut stack[top];
         let idx = frame.cur;
         let node = nodes[idx];
         let child_depth = if frame.tag.is_empty() {
@@ -312,25 +429,38 @@ fn serialize_tape(
         } else {
             frame.depth + 1
         };
-        let (raw_text, preserve_ws, pretty_parent, had_prev) = (
+        let (raw_text, preserve_ws, pretty_parent, had_prev, in_noscript) = (
             frame.raw_text,
             frame.preserve_ws,
             frame.pretty_children,
             frame.emitted_any,
+            frame.in_noscript,
         );
         let indent_child = pretty_parent && !preserve_ws && (had_prev || !frame.tag.is_empty());
 
         match node.kind() {
             Some(NodeKind::Doctype) => {
+                if raw_text {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML rawtext element cannot contain DOCTYPE nodes",
+                    ));
+                }
                 frame.cur = idx + 1;
                 sink.indent_if(pretty_parent && had_prev, child_depth)?;
                 emit_doctype_raw(tape.raw_bytes(node).unwrap_or(b"DOCTYPE html"), sink)?;
                 frame.emitted_any = true;
             }
             Some(NodeKind::Comment) => {
+                if raw_text {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML rawtext element cannot contain comment nodes",
+                    ));
+                }
                 frame.cur = idx + 1;
+                let body = tape.raw_bytes(node).unwrap_or(&[]);
+                validate_html_comment(body, in_noscript)?;
                 sink.indent_if(indent_child, child_depth)?;
-                sink.push_wrapped(b"<!--", tape.raw_bytes(node).unwrap_or(&[]), b"-->")?;
+                sink.push_wrapped(b"<!--", body, b"-->")?;
                 frame.emitted_any = true;
             }
             Some(NodeKind::String)
@@ -338,10 +468,17 @@ fn serialize_tape(
                     && idx + 1 < frame.end
                     && nodes[idx + 1].kind() == Some(NodeKind::Pi) =>
             {
+                if raw_text {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML rawtext element cannot contain processing instructions",
+                    ));
+                }
                 frame.cur = idx + 2;
-                sink.indent_if(indent_child, child_depth)?;
-                sink.push_wrapped(b"<?", tape.raw_bytes(node).unwrap_or(&[]), b"")?;
+                let target = tape.raw_bytes(node).unwrap_or(&[]);
                 let data = tape.raw_bytes(nodes[idx + 1]).unwrap_or(&[]);
+                validate_html_pi(target, data, in_noscript)?;
+                sink.indent_if(indent_child, child_depth)?;
+                sink.push_wrapped(b"<?", target, b"")?;
                 sink.push_wrapped(if data.is_empty() { b"" } else { b" " }, data, b"?>")?;
                 frame.emitted_any = true;
             }
@@ -351,6 +488,7 @@ fn serialize_tape(
                     && !(!preserve_ws && pretty_parent && node.is_ws_only())
                 {
                     if raw_text {
+                        validate_rawtext_chunk(frame, raw)?;
                         sink.push_bytes(raw)?;
                     } else {
                         sink.push_escaped(raw, false)?;
@@ -359,33 +497,56 @@ fn serialize_tape(
                 }
             }
             Some(NodeKind::Element) => {
+                if raw_text {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML rawtext element cannot contain child elements",
+                    ));
+                }
                 let elem_end = idx
                     .saturating_add(node.n().max(1) as usize)
                     .min(nodes.len());
                 frame.cur = elem_end;
                 frame.emitted_any = true;
-                sink.indent_if(indent_child, child_depth)?;
                 let tag = nodes
                     .get(idx + 1)
                     .and_then(|&n| tape.raw_bytes(n))
                     .unwrap_or(b"");
+                if !is_valid_html_tag_name(tag) {
+                    return Err(WriteError::UnsupportedValue("invalid HTML tag name"));
+                }
                 let is_html = node.is_html_ns() || node.ns_id() == node_ns::NONE;
                 let atom = if is_html {
                     TagAtom::from_ascii_ci(tag)
                 } else {
                     TagAtom::Other
                 };
+                if is_html && atom == TagAtom::Plaintext && stack.iter().any(|f| f.cur < f.end) {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML plaintext element cannot precede sibling nodes",
+                    ));
+                }
+                sink.indent_if(indent_child, child_depth)?;
+                let child_in_noscript = in_noscript || (is_html && atom == TagAtom::Noscript);
                 sink.push_byte(b'<')?;
                 sink.push_bytes(tag)?;
                 let fc = tape.first_content(idx as u32).min(elem_end);
                 let mut acur = idx + 2;
                 while acur + 1 < fc {
                     if let Some(k) = tape.raw_bytes(nodes[acur]) {
+                        if !is_valid_html_attr_name(k) {
+                            return Err(WriteError::UnsupportedValue(
+                                "invalid HTML attribute name",
+                            ));
+                        }
                         sink.push_byte(b' ')?;
                         sink.push_bytes(k)?;
                         sink.push_bytes(b"=\"")?;
                         if let Some(v) = tape.raw_bytes(nodes[acur + 1]) {
-                            sink.push_escaped(v, true)?;
+                            if child_in_noscript {
+                                sink.push_escaped_attr_all(v)?;
+                            } else {
+                                sink.push_escaped(v, true)?;
+                            }
                         }
                         sink.push_byte(b'"')?;
                     }
@@ -412,11 +573,13 @@ fn serialize_tape(
                     cur: fc,
                     depth: child_depth,
                     raw_text: is_html && atom.is_raw_serialize(),
+                    raw_atom: if is_html { atom } else { TagAtom::Other },
+                    in_noscript: child_in_noscript,
                     preserve_ws: child_preserve,
                     pretty_children: !sink.compact
                         && !child_preserve
                         && should_pretty_children(tape, fc, elem_end),
-                    emitted_any: false,
+                    ..Default::default()
                 });
             }
             _ => frame.cur = tape.next_sibling(idx),
@@ -451,12 +614,376 @@ fn should_pretty_children(tape: &TreeTape<'_>, first_content: usize, elem_end: u
     saw_elem
 }
 
-fn emit_doctype_raw(raw: &[u8], sink: &mut HtmlSink<'_>) -> Result<(), WriteError> {
-    if raw.starts_with(b"<!") {
-        sink.push_bytes(raw)
-    } else {
-        sink.push_wrapped(b"<!", raw, b">")
+fn contains_ci_closing_tag(haystack: &[u8], tag: &[u8]) -> bool {
+    let need = 2 + tag.len();
+    if haystack.len() <= need {
+        return false;
     }
+    let mut cur = 0;
+    while let Some(off) = memchr::memchr(b'<', &haystack[cur..]) {
+        cur += off;
+        if cur + need < haystack.len()
+            && haystack[cur + 1] == b'/'
+            && haystack[cur + 2..cur + need].eq_ignore_ascii_case(tag)
+            && is_tag_delimiter(haystack[cur + need])
+        {
+            return true;
+        }
+        cur += 1;
+    }
+    false
+}
+
+fn advance_script_state(state: &mut ScriptState, slice: &[u8]) -> Result<(), WriteError> {
+    use ScriptState::*;
+    use ScriptTagMatch as M;
+    let mut i = 0;
+    while i < slice.len() {
+        match *state {
+            Data => {
+                let Some(off) = memchr::memchr(b'<', &slice[i..]) else {
+                    break;
+                };
+                i += off + 1;
+                *state = LessThan;
+                continue;
+            }
+            Escaped | DoubleEscaped => {
+                let Some(off) = memchr::memchr2(b'<', b'-', &slice[i..]) else {
+                    break;
+                };
+                i += off;
+                let dbl = *state == DoubleEscaped;
+                *state = match (dbl, slice[i] == b'<') {
+                    (false, true) => EscapedLessThan,
+                    (false, false) => EscapedDash(false),
+                    (true, true) => DoubleEscapedLessThan,
+                    (true, false) => DoubleEscapedDash(false),
+                };
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let b = slice[i];
+        match *state {
+            LessThan => match b {
+                b'!' => (*state, i) = (EscapeStart, i + 1),
+                b'/' => (*state, i) = (TagMatch(M::Close, 0), i + 1),
+                _ => *state = Data,
+            },
+            EscapeStart => match b {
+                b'-' => (*state, i) = (EscapeStartDash, i + 1),
+                _ => *state = Data,
+            },
+            EscapeStartDash => match b {
+                b'-' => (*state, i) = (EscapedDash(true), i + 1),
+                _ => *state = Data,
+            },
+            EscapedDash(dd) => match b {
+                b'-' => (*state, i) = (EscapedDash(true), i + 1),
+                b'>' if dd => (*state, i) = (Data, i + 1),
+                _ => *state = Escaped,
+            },
+            EscapedLessThan => match b {
+                b'/' => (*state, i) = (TagMatch(M::EscapedClose, 0), i + 1),
+                b's' | b'S' => (*state, i) = (TagMatch(M::DoubleStart, 1), i + 1),
+                _ => *state = Escaped,
+            },
+            DoubleEscapedDash(dd) => match b {
+                b'-' => (*state, i) = (DoubleEscapedDash(true), i + 1),
+                b'>' if dd => (*state, i) = (Data, i + 1),
+                _ => *state = DoubleEscaped,
+            },
+            DoubleEscapedLessThan => match b {
+                b'/' => (*state, i) = (TagMatch(M::DoubleEnd, 0), i + 1),
+                _ => *state = DoubleEscaped,
+            },
+            TagMatch(kind, n) => {
+                if (n as usize) < 6 && b.eq_ignore_ascii_case(&b"script"[n as usize]) {
+                    (*state, i) = (TagMatch(kind, n + 1), i + 1);
+                } else if n == 6 && is_tag_delimiter(b) {
+                    match kind {
+                        M::Close | M::EscapedClose => {
+                            return Err(WriteError::UnsupportedValue(
+                                "HTML script content contains closing </script> tag",
+                            ));
+                        }
+                        M::DoubleStart => *state = DoubleEscaped,
+                        M::DoubleEnd => *state = Escaped,
+                    }
+                    i += 1;
+                } else {
+                    *state = match kind {
+                        M::Close => Data,
+                        M::EscapedClose | M::DoubleStart => Escaped,
+                        M::DoubleEnd => DoubleEscaped,
+                    };
+                }
+            }
+            Data | Escaped | DoubleEscaped => unreachable!(),
+        }
+    }
+    Ok(())
+}
+
+fn validate_rawtext_chunk(frame: &mut WriteFrame<'_>, raw: &[u8]) -> Result<(), WriteError> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if frame.raw_atom == TagAtom::Script {
+        advance_script_state(&mut frame.script_state, raw)?;
+    }
+    let check_self_close = !matches!(frame.raw_atom, TagAtom::Script | TagAtom::Plaintext);
+    if !check_self_close && !frame.in_noscript {
+        return Ok(());
+    }
+    let tail_len = usize::from(frame.raw_tail_len);
+    if tail_len > 0 {
+        let mut bridge = [0u8; 32];
+        let take = raw.len().min(16);
+        bridge[..tail_len].copy_from_slice(&frame.raw_tail[..tail_len]);
+        bridge[tail_len..tail_len + take].copy_from_slice(&raw[..take]);
+        let spanned = &bridge[..tail_len + take];
+        if check_self_close && contains_ci_closing_tag(spanned, frame.tag) {
+            return Err(WriteError::UnsupportedValue(
+                "HTML rawtext content contains closing tag sequence",
+            ));
+        }
+        if frame.in_noscript && contains_ci_closing_tag(spanned, b"noscript") {
+            return Err(WriteError::UnsupportedValue(
+                "HTML rawtext inside <noscript> cannot contain </noscript>",
+            ));
+        }
+    }
+    if check_self_close && contains_ci_closing_tag(raw, frame.tag) {
+        return Err(WriteError::UnsupportedValue(
+            "HTML rawtext content contains closing tag sequence",
+        ));
+    }
+    if frame.in_noscript && contains_ci_closing_tag(raw, b"noscript") {
+        return Err(WriteError::UnsupportedValue(
+            "HTML rawtext inside <noscript> cannot contain </noscript>",
+        ));
+    }
+    let keep = raw.len().min(frame.raw_tail.len());
+    if keep == frame.raw_tail.len() {
+        frame.raw_tail.copy_from_slice(&raw[raw.len() - keep..]);
+        frame.raw_tail_len = keep as u8;
+    } else {
+        let prev_keep = tail_len.min(frame.raw_tail.len() - keep);
+        frame
+            .raw_tail
+            .copy_within(tail_len - prev_keep..tail_len, 0);
+        frame.raw_tail[prev_keep..prev_keep + keep].copy_from_slice(&raw[raw.len() - keep..]);
+        frame.raw_tail_len = (prev_keep + keep) as u8;
+    }
+    Ok(())
+}
+
+fn validate_html_comment(body: &[u8], in_noscript: bool) -> Result<(), WriteError> {
+    if body.starts_with(b">")
+        || body.starts_with(b"->")
+        || body.ends_with(b"-")
+        || body.ends_with(b"--!")
+        || memchr::memchr(0, body).is_some()
+        || body.windows(2).any(|w| w == b"--")
+    {
+        return Err(WriteError::UnsupportedValue(
+            "HTML comment contains invalid delimiter sequence",
+        ));
+    }
+    if in_noscript && contains_ci_closing_tag(body, b"noscript") {
+        return Err(WriteError::UnsupportedValue(
+            "HTML comment inside <noscript> cannot contain </noscript>",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_html_pi(target: &[u8], data: &[u8], in_noscript: bool) -> Result<(), WriteError> {
+    if target.is_empty()
+        || !target[0].is_ascii_alphabetic()
+        || target.eq_ignore_ascii_case(b"xml")
+        || target.eq_ignore_ascii_case(b"xml-stylesheet")
+        || target
+            .iter()
+            .any(|&b| is_html_ws(b) || matches!(b, b'<' | b'>' | b'?' | b'/' | 0))
+    {
+        return Err(WriteError::UnsupportedValue(
+            "HTML processing instruction has invalid target",
+        ));
+    }
+    if memchr::memchr2(b'>', 0, data).is_some() {
+        return Err(WriteError::UnsupportedValue(
+            "HTML processing instruction data cannot contain '>' or NUL",
+        ));
+    }
+    if in_noscript && contains_ci_closing_tag(data, b"noscript") {
+        return Err(WriteError::UnsupportedValue(
+            "HTML processing instruction inside <noscript> cannot contain </noscript>",
+        ));
+    }
+    Ok(())
+}
+
+fn emit_doctype_raw(raw: &[u8], sink: &mut HtmlSink<'_>) -> Result<(), WriteError> {
+    let inner = if let Some(rest) = raw.strip_prefix(b"<!") {
+        rest.strip_suffix(b">").ok_or(WriteError::UnsupportedValue(
+            "HTML DOCTYPE missing closing '>'",
+        ))?
+    } else {
+        raw
+    };
+    if inner.len() < 7
+        || !inner[..7].eq_ignore_ascii_case(b"doctype")
+        || inner.get(7).is_some_and(|&b| !is_html_ws(b))
+    {
+        return Err(WriteError::UnsupportedValue("invalid HTML DOCTYPE"));
+    }
+    let mut quote = 0u8;
+    for &b in &inner[7..] {
+        if matches!(b, b'<' | b'>' | 0) {
+            return Err(WriteError::UnsupportedValue(
+                "HTML DOCTYPE contains invalid character",
+            ));
+        }
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if matches!(b, b'"' | b'\'') {
+            quote = b;
+        } else if matches!(b, b'[' | b']') {
+            return Err(WriteError::UnsupportedValue(
+                "HTML DOCTYPE cannot contain internal subset",
+            ));
+        }
+    }
+    sink.push_wrapped(b"<!", inner, b">")
+}
+
+fn serialize_data_tape(tape: &TreeTape<'_>, sink: &mut HtmlSink<'_>) -> Result<(), WriteError> {
+    enum Act {
+        Node(usize, usize),
+        Tag(&'static [u8]),
+    }
+    let nodes = tape.nodes();
+    let mut stack = alloc::vec![Act::Node(0, 0)];
+    let mut scratch = Vec::new();
+    while let Some(act) = stack.pop() {
+        match act {
+            Act::Tag(tag) => sink.push_bytes(tag)?,
+            Act::Node(idx, depth) => {
+                if depth > MAX_SCALAR_DEPTH {
+                    return Err(WriteError::UnsupportedValue(
+                        "HTML serialization depth limit exceeded",
+                    ));
+                }
+                let Some(&node) = nodes.get(idx) else {
+                    continue;
+                };
+                match node.kind() {
+                    Some(NodeKind::Object) => {
+                        let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+                        let mut pairs = Vec::new();
+                        let mut cur = idx + 1;
+                        while cur < end {
+                            let vi = tape.next_sibling(cur);
+                            if vi >= end {
+                                break;
+                            }
+                            pairs.push((cur, vi));
+                            cur = tape.next_sibling(vi);
+                        }
+                        sink.push_bytes(b"<dl>")?;
+                        stack.push(Act::Tag(b"</dl>"));
+                        for (ki, vi) in pairs.into_iter().rev() {
+                            stack.push(Act::Tag(b"</dd>"));
+                            stack.push(Act::Node(vi, depth + 1));
+                            stack.push(Act::Tag(b"</dt><dd>"));
+                            stack.push(Act::Node(ki, depth + 1));
+                            stack.push(Act::Tag(b"<dt>"));
+                        }
+                    }
+                    Some(NodeKind::Array) => {
+                        let end = idx.saturating_add(node.n() as usize).min(nodes.len());
+                        let mut items = Vec::new();
+                        let mut cur = idx + 1;
+                        while cur < end {
+                            items.push(cur);
+                            cur = tape.next_sibling(cur);
+                        }
+                        sink.push_bytes(b"<ul>")?;
+                        stack.push(Act::Tag(b"</ul>"));
+                        for item in items.into_iter().rev() {
+                            stack.push(Act::Tag(b"</li>"));
+                            stack.push(Act::Node(item, depth + 1));
+                            stack.push(Act::Tag(b"<li>"));
+                        }
+                    }
+                    Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
+                        if (node.flags() & node_flags::NEEDS_DECODE) != 0 =>
+                    {
+                        scratch.clear();
+                        let _ = tape.decode_string(node, &mut scratch);
+                        sink.push_escaped(&scratch, false)?;
+                    }
+                    Some(NodeKind::String | NodeKind::Text | NodeKind::Attr | NodeKind::Number) => {
+                        sink.push_escaped(tape.raw_bytes(node).unwrap_or(&[]), false)?;
+                    }
+                    Some(NodeKind::True) => sink.push_bytes(b"true")?,
+                    Some(NodeKind::False) => sink.push_bytes(b"false")?,
+                    Some(NodeKind::Null) => {}
+                    Some(NodeKind::Int) => {
+                        scratch.clear();
+                        write_i64_bytes(node.lo() as i64, &mut scratch);
+                        sink.push_bytes(&scratch)?;
+                    }
+                    Some(NodeKind::Uint) => {
+                        scratch.clear();
+                        write_u64_bytes(node.lo(), &mut scratch);
+                        sink.push_bytes(&scratch)?;
+                    }
+                    Some(NodeKind::Float) => {
+                        sink.push_bytes(
+                            alloc::format!("{}", f64::from_bits(node.lo())).as_bytes(),
+                        )?;
+                    }
+                    Some(NodeKind::Date32) => {
+                        scratch.clear();
+                        write_date32_bytes(node.lo() as i32, &mut scratch);
+                        sink.push_bytes(&scratch)?;
+                    }
+                    Some(NodeKind::Timestamp64) => {
+                        scratch.clear();
+                        write_timestamp64_raw_bytes(
+                            node.lo() as i64,
+                            ((node.n() >> 16) & 3) as u8,
+                            0,
+                            &mut scratch,
+                        );
+                        sink.push_bytes(&scratch)?;
+                    }
+                    Some(NodeKind::Decimal64) => {
+                        scratch.clear();
+                        write_decimal128_bytes(
+                            i128::from(node.lo() as i64),
+                            ((node.n() >> 8) & 0xFF) as i8,
+                            &mut scratch,
+                        );
+                        sink.push_bytes(&scratch)?;
+                    }
+                    _ => {
+                        if let Some(raw) = tape.raw_bytes(node) {
+                            sink.push_escaped(raw, false)?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "__columnar")]
@@ -502,5 +1029,78 @@ fn serialize_scalar(
         _ => Err(WriteError::UnsupportedValue(
             "unsupported scalar value for HTML writer",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DemandSink as _, TapeSink};
+
+    fn write_chunks(
+        outer: Option<&[u8]>,
+        tag: &[u8],
+        chunks: &[&[u8]],
+    ) -> Result<Vec<u8>, WriteError> {
+        let mut sink = TapeSink::new(b"");
+        let mut regs = sink.init_regs();
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Document, NodeRole::Value);
+        if let Some(o) = outer {
+            (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+            (regs, _) = sink.on_scalar_bytes(regs, o, NodeKind::String, NodeRole::Key, 0);
+        }
+        (regs, _) = sink.on_open(regs, 0, NodeKind::Element, NodeRole::Value);
+        (regs, _) = sink.on_scalar_bytes(regs, tag, NodeKind::String, NodeRole::Key, 0);
+        for &c in chunks {
+            (regs, _) = sink.on_scalar_bytes(regs, c, NodeKind::Text, NodeRole::Value, 0);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+        if outer.is_some() {
+            (regs, _) = sink.on_close(regs, 0, NodeKind::Element);
+        }
+        (regs, _) = sink.on_close(regs, 0, NodeKind::Document);
+        sink.finish_regs(regs);
+        let tape = sink.finish(0).expect("tape");
+        write_html(
+            &tape,
+            None,
+            &WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+    }
+
+    #[test]
+    fn multichunk_script_state_and_noscript_cross_chunk_bridge() {
+        // Valid multi-chunk `<script>` preserves exact escaped/double-escaped state.
+        assert_eq!(
+            write_chunks(None, b"script", &[b"<!-- <script>", b"</script> -->"]).unwrap(),
+            b"<script><!-- <script></script> --></script>"
+        );
+        let payload = b"<!-- <script></script> -->";
+        let byte_chunks: Vec<&[u8]> = payload.chunks(1).collect();
+        assert_eq!(
+            write_chunks(None, b"script", &byte_chunks).unwrap(),
+            b"<script><!-- <script></script> --></script>"
+        );
+        for bad in [
+            [b"<!-- <scr".as_slice(), b"ipt>unclosed"].as_slice(),
+            &[b"<!--", b">", b"<script>", b"</script>"],
+            &[b"var x = 1;</scr", b"ipt>"],
+        ] {
+            assert!(matches!(
+                write_chunks(None, b"script", bad),
+                Err(WriteError::UnsupportedValue(_))
+            ));
+        }
+
+        // Cross-chunk `</noscript>` rejected in all rawtext elements under `<noscript>`.
+        for tag in [b"style".as_slice(), b"script", b"xmp", b"plaintext"] {
+            assert!(matches!(
+                write_chunks(Some(b"noscript"), tag, &[b"a</nos", b"cript><img src=x>"]),
+                Err(WriteError::UnsupportedValue(_))
+            ));
+        }
     }
 }

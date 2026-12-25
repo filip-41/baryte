@@ -2,7 +2,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+use alloc::{vec, vec::Vec};
 
 use crate::engine::auto::{CompiledRegex, RegexOptions, RegexScratch};
 use crate::ir::Op;
@@ -10,14 +10,14 @@ use crate::ir::{JqProgram, SqPatternKind, SqPatternSpec, SqSpecs, SqStructPat};
 use crate::model::NodeKind as NK;
 use crate::model::facts::FactKind;
 
-use super::super::jq::{eval_fact_step, handle_to_json};
+use super::super::jq::{EvalLimits, eval_fact_step, write_handle_json_with_work};
 use super::super::jq_exec::JqRuntimeHooks;
-use super::super::store::VmStore;
+use super::super::store::{MAX_JSON_DEPTH, VmStore};
 use super::super::value::{ValueHandle as VH, ValueTag as VT};
 use super::dispatch::host_mut;
 use super::{Cx, SqBuiltinOut, SqHostHook};
 use super::{
-    as_i64, make_obj, next_char_pos, obj, unwrap_val, vh_str, vh_to_arr, vh_to_obj, visit_children,
+    as_i64, check_sq_mem, make_obj, next_char_pos, obj, unwrap_val, vh_str, vh_to_arr, vh_to_obj,
 };
 
 pub(super) fn eval_regex_builtin(
@@ -25,6 +25,7 @@ pub(super) fn eval_regex_builtin(
     c: &mut Cx<'_, '_>,
     prog: &JqProgram,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<SqBuiltinOut, String> {
     let s = c.s(0)?;
     let (flags_arg, is_match) = match id {
@@ -33,6 +34,7 @@ pub(super) fn eval_regex_builtin(
     };
     let (re, typed) = compile_regex_arg(c.a(1), flags_arg, prog, c.st, hooks)?;
     let mut sc = re.new_scratch();
+    let mut work = 0usize;
     if !is_match {
         let repl = c.s(2)?;
         let out = regex_replace_typed(
@@ -42,10 +44,14 @@ pub(super) fn eval_regex_builtin(
             &repl,
             id == Op::SQ_BI_REGEX_REPLACE_ALL,
             &typed,
-        );
+            &mut work,
+            limits,
+        )?;
         return c.so(out.as_bytes());
     }
-    let Some((ms, me, caps)) = regex_find_typed(&re, &mut sc, &s, 0, &typed, c.st)? else {
+    let Some((ms, me, caps)) =
+        regex_find_typed(&re, &mut sc, &s, 0, &typed, c.st, &mut work, limits)?
+    else {
         return Ok(SqBuiltinOut::One(VH::ABSENT));
     };
     let caps_obj = make_obj(caps, c.st);
@@ -155,13 +161,18 @@ fn match_regex_to_obj(
     typed: &[(String, String)],
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<Option<VH>, String> {
     let Some(s) = vh_str(subj, st) else {
         return Ok(None);
     };
     let re = compile_sq_regex(source, flags, hooks)?;
     let mut sc = re.new_scratch();
-    Ok(regex_find_typed(&re, &mut sc, &s, 0, typed, st)?.map(|(_, _, c)| make_obj(c, st)))
+    let mut work = 0usize;
+    Ok(
+        regex_find_typed(&re, &mut sc, &s, 0, typed, st, &mut work, limits)?
+            .map(|(_, _, c)| make_obj(c, st)),
+    )
 }
 
 type CompiledSqRegex = (Arc<CompiledRegex>, Vec<(String, String)>);
@@ -195,6 +206,7 @@ fn compile_regex_arg(
     Ok((compile_sq_regex(&src, &flags, hooks)?, typed))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn next_typed_match(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -202,13 +214,18 @@ fn next_typed_match(
     mut pos: usize,
     typed: &[(String, String)],
     spans: &mut Vec<Option<(usize, usize)>>,
-) -> Option<(usize, usize)> {
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+) -> Result<Option<(usize, usize)>, String> {
     while pos <= text.len() {
+        limits.check_work(work, "regex work budget exceeded")?;
         spans.clear();
         if !re.captures_at(text.as_bytes(), pos, false, sc, spans) {
-            return None;
+            return Ok(None);
         }
-        let (s, e) = spans.first().copied().flatten()?;
+        let Some((s, e)) = spans.first().copied().flatten() else {
+            return Ok(None);
+        };
         let ok = spans.iter().enumerate().skip(1).all(|(idx, sp)| {
             let (Some(gn), Some((gs, ge))) = (re.group_name(idx), sp) else {
                 return true;
@@ -227,7 +244,7 @@ fn next_typed_match(
             }
         });
         if ok {
-            return Some((s, e));
+            return Ok(Some((s, e)));
         }
         if e == s {
             if s >= text.len() {
@@ -238,11 +255,12 @@ fn next_typed_match(
             pos = e;
         }
     }
-    None
+    Ok(None)
 }
 
 type TypedMatchSpan = (usize, usize, Vec<(String, VH)>);
 
+#[allow(clippy::too_many_arguments)]
 fn regex_find_typed(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -250,9 +268,11 @@ fn regex_find_typed(
     pos: usize,
     typed: &[(String, String)],
     st: &mut VmStore<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
 ) -> Result<Option<TypedMatchSpan>, String> {
     let mut spans = Vec::new();
-    let Some((s, e)) = next_typed_match(re, sc, text, pos, typed, &mut spans) else {
+    let Some((s, e)) = next_typed_match(re, sc, text, pos, typed, &mut spans, work, limits)? else {
         return Ok(None);
     };
     let caps = spans
@@ -279,6 +299,7 @@ fn regex_find_typed(
     Ok(Some((s, e, caps)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn regex_replace_typed(
     re: &CompiledRegex,
     sc: &mut RegexScratch,
@@ -286,16 +307,31 @@ fn regex_replace_typed(
     repl: &str,
     all: bool,
     typed: &[(String, String)],
-) -> String {
-    let (mut out, mut last, mut pos, mut spans) =
-        (String::with_capacity(text.len()), 0, 0, Vec::new());
-    while let Some((s, e)) = next_typed_match(re, sc, text, pos, typed, &mut spans) {
-        out.push_str(&text[last..s]);
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+) -> Result<String, String> {
+    let str_lim = limits.str_limit();
+    let push_checked = |out: &mut String, piece: &str| -> Result<(), String> {
+        if out.len().saturating_add(piece.len()) > str_lim {
+            return Err(String::from("regex_replace exceeds memory limit"));
+        }
+        out.push_str(piece);
+        Ok(())
+    };
+    let (mut out, mut last, mut pos, mut spans) = (
+        String::with_capacity(text.len().min(str_lim)),
+        0,
+        0,
+        Vec::new(),
+    );
+    while let Some((s, e)) = next_typed_match(re, sc, text, pos, typed, &mut spans, work, limits)? {
+        limits.check_work(work, "regex_replace work budget exceeded")?;
+        push_checked(&mut out, &text[last..s])?;
         let (rb, mut i) = (repl.as_bytes(), 0);
         while i < rb.len() {
             if rb[i] == b'$' && i + 1 < rb.len() {
                 if rb[i + 1] == b'$' {
-                    out.push('$');
+                    push_checked(&mut out, "$")?;
                     i += 2;
                     continue;
                 }
@@ -314,14 +350,14 @@ fn regex_replace_typed(
                 };
                 if let Some((gi, next_i)) = group_cap {
                     if let Some(Some((gs, ge))) = gi.and_then(|g| spans.get(g)) {
-                        out.push_str(&text[*gs..*ge]);
+                        push_checked(&mut out, &text[*gs..*ge])?;
                     }
                     i = next_i;
                     continue;
                 }
             }
             let next = next_char_pos(repl, i);
-            out.push_str(&repl[i..next]);
+            push_checked(&mut out, &repl[i..next])?;
             i = next;
         }
         last = e;
@@ -333,14 +369,14 @@ fn regex_replace_typed(
                 break;
             }
             let next = next_char_pos(text, s);
-            out.push_str(&text[s..next]);
+            push_checked(&mut out, &text[s..next])?;
             (last, pos) = (next, next);
         } else {
             pos = e;
         }
     }
-    out.push_str(&text[last..]);
-    out
+    push_checked(&mut out, &text[last..])?;
+    Ok(out)
 }
 
 fn glob_matches(pat: &str, text: &str) -> bool {
@@ -366,6 +402,7 @@ pub(super) fn match_pattern_spec(
     sq_specs: Option<&SqSpecs>,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<Option<VH>, String> {
     match spec.kind {
         SqPatternKind::Glob => Ok(vh_str(subj, st)
@@ -378,6 +415,7 @@ pub(super) fn match_pattern_spec(
             &spec.typed_captures,
             st,
             hooks,
+            limits,
         ),
         SqPatternKind::Peg => {
             let Some(s) = vh_str(subj, st) else {
@@ -400,19 +438,30 @@ pub(super) fn match_pattern_spec(
             }))
         }
         SqPatternKind::Struct => match (spec.struct_pat, sq_specs) {
-            (Some(pid), Some(specs)) => match_struct_pat(subj, pid, specs, st, hooks),
+            (Some(pid), Some(specs)) => {
+                let mut work = 0usize;
+                match_struct_pat(subj, pid, specs, st, hooks, &mut work, limits, 0)
+            }
             _ => Ok(None),
         },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn match_struct_pat(
     subj: VH,
     pid: u32,
     sq_specs: &SqSpecs,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
+    depth: usize,
 ) -> Result<Option<VH>, String> {
+    if depth > 64 {
+        return Err(String::from("structural pattern depth limit exceeded"));
+    }
+    limits.check_work(work, "pattern match work budget exceeded")?;
     let Some(pat) = sq_specs.struct_pats.get(pid as usize) else {
         return Ok(None);
     };
@@ -424,10 +473,27 @@ fn match_struct_pat(
             .filter(|s| glob_matches(g, s))
             .map(|_| emp(st))),
         SqStructPat::Regex { source, flags } => {
-            match_regex_to_obj(subj, source, flags, &[], st, hooks)
+            match_regex_to_obj(subj, source, flags, &[], st, hooks, limits)
         }
         SqStructPat::LitJson(lit) => {
-            Ok((handle_to_json(unwrap_val(subj, st), st) == *lit).then(|| emp(st)))
+            let mut s = String::new();
+            let mut w = limits.work_used.map_or(*work, core::cell::Cell::get);
+            let matched = write_handle_json_with_work(
+                unwrap_val(subj, st),
+                st,
+                &mut s,
+                lit.len().min(limits.str_limit()),
+                &mut w,
+                limits.max_work,
+                limits.cancel,
+            )
+            .is_ok()
+                && s == *lit;
+            if let Some(cell) = limits.work_used {
+                cell.set(w);
+            }
+            *work = w;
+            Ok(matched.then(|| emp(st)))
         }
         SqStructPat::Object(fields) => {
             let Ok(es) = vh_to_obj(subj, st) else {
@@ -439,7 +505,9 @@ fn match_struct_pat(
                     .iter()
                     .rfind(|(ek, _)| ek == k)
                     .map_or(VH::ABSENT, |(_, v)| *v);
-                let Some(sc) = match_struct_pat(fv, *sub, sq_specs, st, hooks)? else {
+                let Some(sc) =
+                    match_struct_pat(fv, *sub, sq_specs, st, hooks, work, limits, depth + 1)?
+                else {
                     return Ok(None);
                 };
                 if let Ok(sce) = vh_to_obj(sc, st) {
@@ -464,6 +532,7 @@ pub(super) fn eval_sq_search(
     prog: &JqProgram,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
 ) -> Result<Vec<VH>, String> {
     let mut o = SearchOpts::default();
     if let Some(&opt_h) = args.get(2) {
@@ -489,6 +558,7 @@ pub(super) fn eval_sq_search(
             }
         }
     }
+    let hit_cap = limits.elem_limit(128);
     let (mut hits, pat) = (Vec::new(), args[1]);
     if let Some((_, slot)) = pat.as_pattern()
         && let Some(spec) = prog.patterns.get(slot as usize)
@@ -499,107 +569,202 @@ pub(super) fn eval_sq_search(
             spec,
             prog.sq_specs(),
             o.max_matches,
+            hit_cap,
             st,
             hooks,
+            limits,
             &mut hits,
         )?;
     } else {
-        search_text_tree(args[0], pat, &o, prog, st, hooks, &mut hits)?;
+        search_text_tree(
+            args[0], pat, &o, hit_cap, prog, st, hooks, limits, &mut hits,
+        )?;
     }
     Ok(hits)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_struct_tree(
-    node: VH,
+    root: VH,
     spec: &SqPatternSpec,
     sq_specs: Option<&SqSpecs>,
     max_m: Option<usize>,
+    hit_cap: usize,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
     hits: &mut Vec<VH>,
 ) -> Result<(), String> {
-    if max_m.is_some_and(|m| hits.len() >= m) {
-        return Ok(());
+    let mut stack = vec![(root, 0usize)];
+    let mut work = 0usize;
+    while let Some((node, depth)) = stack.pop() {
+        if max_m.is_some_and(|m| hits.len() >= m) {
+            break;
+        }
+        limits.check_work(&mut work, "search work budget exceeded")?;
+        check_sq_mem(st, limits, "search exceeds memory limit")?;
+        if let Some(caps) = match_pattern_spec(node, spec, sq_specs, st, hooks, limits)? {
+            if hits.len() >= hit_cap {
+                return Err(String::from("search exceeds memory limit"));
+            }
+            let kh = st.alloc_owned_str(b"node");
+            hits.push(obj!(st; "kind" => kh, "value" => node, "captures" => caps));
+            if max_m.is_some_and(|m| hits.len() >= m) {
+                break;
+            }
+        }
+        if let Ok(es) = vh_to_obj(node, st) {
+            if !es.is_empty() {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(String::from("search exceeds the depth limit"));
+                }
+                for (_, v) in es.into_iter().rev() {
+                    stack.push((v, depth + 1));
+                }
+            }
+        } else if !matches!(unwrap_val(node, st).tag(), VT::Null | VT::Absent)
+            && let Ok(xs) = vh_to_arr(node, st)
+            && !xs.is_empty()
+        {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(String::from("search exceeds the depth limit"));
+            }
+            for el in xs.into_iter().rev() {
+                stack.push((el, depth + 1));
+            }
+        }
     }
-    if let Some(caps) = match_pattern_spec(node, spec, sq_specs, st, hooks)? {
-        let kh = st.alloc_owned_str(b"node");
-        hits.push(obj!(st; "kind" => kh, "value" => node, "captures" => caps));
-    }
-    visit_children(node, st, |ch, st| {
-        search_struct_tree(ch, spec, sq_specs, max_m, st, hooks, hits)
-    })
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_text_tree(
-    node: VH,
+    root: VH,
     pat: VH,
     o: &SearchOpts,
+    hit_cap: usize,
     prog: &JqProgram,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    limits: EvalLimits<'_>,
     hits: &mut Vec<VH>,
 ) -> Result<(), String> {
-    if o.max_matches.is_some_and(|m| hits.len() >= m) {
-        return Ok(());
+    enum Item {
+        Node(VH, usize),
+        Comment(String),
     }
-    if o.comments
-        && let Ok(cs) = vh_to_arr(eval_fact_step(node, "comment", false, true, st)?, st)
-    {
-        for c in cs {
-            if let Some(s) = vh_str(c, st) {
-                search_text_slice(&s, pat, o, prog, st, hooks, hits)?;
+
+    let mut stack = vec![Item::Node(root, 0)];
+    let mut work = 0usize;
+    while let Some(item) = stack.pop() {
+        if o.max_matches.is_some_and(|m| hits.len() >= m) {
+            break;
+        }
+        limits.check_work(&mut work, "search work budget exceeded")?;
+        check_sq_mem(st, limits, "search exceeds memory limit")?;
+        let (node, depth) = match item {
+            Item::Comment(cs) => {
+                search_text_slice(
+                    &cs, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                )?;
+                continue;
+            }
+            Item::Node(n, d) => (n, d),
+        };
+        if o.comments
+            && let Ok(cs) = vh_to_arr(eval_fact_step(node, "comment", false, true, st)?, st)
+        {
+            for c in cs {
+                if let Some(s) = vh_str(c, st) {
+                    search_text_slice(
+                        &s, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
+                    )?;
+                }
+            }
+        }
+        if let Some(s) = vh_str(node, st) {
+            search_text_slice(
+                &s, pat, o, hit_cap, prog, st, hooks, &mut work, limits, hits,
+            )?;
+            continue;
+        }
+        if o.comments
+            && let Some((tid, nidx)) = node.as_tree_node()
+            && let Some(tv) = st.tape_view(tid)
+            && let Some(tf) = st.tape_facts(tid)
+            && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
+        {
+            let pairs: Vec<(Vec<String>, VH)> = tv
+                .object_pairs(nidx as usize)
+                .into_iter()
+                .map(|(ki, vi)| {
+                    let kcs = tf
+                        .entries()
+                        .iter()
+                        .filter(|e| e.node == ki)
+                        .filter_map(|e| match e.kind {
+                            FactKind::Comment(sp) => sp
+                                .resolve(tv.src, tf.arena())
+                                .map(|b| String::from_utf8_lossy(b).into_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    (kcs, VH::from_tree_node(tid, vi))
+                })
+                .collect();
+            if !pairs.is_empty() {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(String::from("search exceeds the depth limit"));
+                }
+                for (kcs, vh) in pairs.into_iter().rev() {
+                    stack.push(Item::Node(vh, depth + 1));
+                    for cs in kcs.into_iter().rev() {
+                        stack.push(Item::Comment(cs));
+                    }
+                }
+            }
+            continue;
+        }
+        if let Ok(es) = vh_to_obj(node, st) {
+            if !es.is_empty() {
+                if depth >= MAX_JSON_DEPTH {
+                    return Err(String::from("search exceeds the depth limit"));
+                }
+                for (_, v) in es.into_iter().rev() {
+                    stack.push(Item::Node(v, depth + 1));
+                }
+            }
+        } else if !matches!(unwrap_val(node, st).tag(), VT::Null | VT::Absent)
+            && let Ok(xs) = vh_to_arr(node, st)
+            && !xs.is_empty()
+        {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(String::from("search exceeds the depth limit"));
+            }
+            for el in xs.into_iter().rev() {
+                stack.push(Item::Node(el, depth + 1));
             }
         }
     }
-    if let Some(s) = vh_str(node, st) {
-        return search_text_slice(&s, pat, o, prog, st, hooks, hits);
-    }
-    if o.comments
-        && let Some((tid, nidx)) = node.as_tree_node()
-        && let Some(tv) = st.tape_view(tid)
-        && let Some(tf) = st.tape_facts(tid)
-        && tv.nodes.get(nidx as usize).and_then(|n| n.kind()) == Some(NK::Object)
-    {
-        let pairs: Vec<(Vec<String>, VH)> = tv
-            .object_pairs(nidx as usize)
-            .into_iter()
-            .map(|(ki, vi)| {
-                let kcs = tf
-                    .entries()
-                    .iter()
-                    .filter(|e| e.node == ki)
-                    .filter_map(|e| match e.kind {
-                        FactKind::Comment(sp) => sp
-                            .resolve(tv.src, tf.arena())
-                            .map(|b| String::from_utf8_lossy(b).into_owned()),
-                        _ => None,
-                    })
-                    .collect();
-                (kcs, VH::from_tree_node(tid, vi))
-            })
-            .collect();
-        for (kcs, vh) in pairs {
-            for cs in kcs {
-                search_text_slice(&cs, pat, o, prog, st, hooks, hits)?;
-            }
-            search_text_tree(vh, pat, o, prog, st, hooks, hits)?;
-        }
-        return Ok(());
-    }
-    visit_children(node, st, |ch, st| {
-        search_text_tree(ch, pat, o, prog, st, hooks, hits)
-    })
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_text_hit(
     text: &str,
     hits: &mut Vec<VH>,
+    hit_cap: usize,
+    limits: EvalLimits<'_>,
     val: Option<VH>,
     s: usize,
     e: usize,
     caps: Option<VH>,
     st: &mut VmStore<'_>,
-) {
+) -> Result<(), String> {
+    if hits.len() >= hit_cap {
+        return Err(String::from("search exceeds memory limit"));
+    }
+    check_sq_mem(st, limits, "search exceeds memory limit")?;
     let (s, e) = (s.min(text.len()), e.min(text.len()));
     let kh = st.alloc_owned_str(b"text");
     let vh = val.unwrap_or_else(|| st.alloc_owned_str(&text.as_bytes()[s..e]));
@@ -610,15 +775,20 @@ fn push_text_hit(
         "length" => VH::from_i64(text[s..e].chars().count() as i64),
         "captures" => ch,
     ));
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_text_slice(
     text: &str,
     pat: VH,
     o: &SearchOpts,
+    hit_cap: usize,
     prog: &JqProgram,
     st: &mut VmStore<'_>,
     hooks: &mut JqRuntimeHooks<'_>,
+    work: &mut usize,
+    limits: EvalLimits<'_>,
     hits: &mut Vec<VH>,
 ) -> Result<(), String> {
     if let Some(ndl) = vh_str(pat, st) {
@@ -632,11 +802,12 @@ fn search_text_slice(
         };
         let mut pos = 0;
         while pos <= hay.len() && o.max_matches.is_none_or(|m| hits.len() < m) {
+            limits.check_work(work, "search work budget exceeded")?;
             let Some(rel) = hay[pos..].find(&n) else {
                 break;
             };
             let (s, e) = (pos + rel, pos + rel + n.len());
-            push_text_hit(text, hits, None, s, e, None, st);
+            push_text_hit(text, hits, hit_cap, limits, None, s, e, None, st)?;
             pos = if o.overlap { next_char_pos(text, s) } else { e };
         }
         return Ok(());
@@ -657,8 +828,8 @@ fn search_text_slice(
             } else {
                 glob_matches(&spec.source, text)
             };
-            if ok {
-                push_text_hit(text, hits, None, 0, text.len(), None, st);
+            if ok && o.max_matches.is_none_or(|m| hits.len() < m) {
+                push_text_hit(text, hits, hit_cap, limits, None, 0, text.len(), None, st)?;
             }
         }
         SqPatternKind::Regex => {
@@ -669,13 +840,22 @@ fn search_text_slice(
             let re = compile_sq_regex(&spec.source, &fl, hooks)?;
             let (mut sc, mut pos) = (re.new_scratch(), 0);
             while pos <= text.len() && o.max_matches.is_none_or(|m| hits.len() < m) {
-                let Some((s, e, caps)) =
-                    regex_find_typed(&re, &mut sc, text, pos, &spec.typed_captures, st)?
+                limits.check_work(work, "search work budget exceeded")?;
+                let Some((s, e, caps)) = regex_find_typed(
+                    &re,
+                    &mut sc,
+                    text,
+                    pos,
+                    &spec.typed_captures,
+                    st,
+                    work,
+                    limits,
+                )?
                 else {
                     break;
                 };
                 let ch = make_obj(caps, st);
-                push_text_hit(text, hits, None, s, e, Some(ch), st);
+                push_text_hit(text, hits, hit_cap, limits, None, s, e, Some(ch), st)?;
                 pos = if o.overlap || e == s {
                     if s >= text.len() {
                         break;
@@ -689,12 +869,23 @@ fn search_text_slice(
         SqPatternKind::Peg => {
             let mut pos = 0;
             while pos < text.len() && o.max_matches.is_none_or(|m| hits.len() < m) {
+                limits.check_work(work, "search work budget exceeded")?;
                 if let Some((val, len)) = host_mut(hooks, "PEG parsing requires host bridge")?
                     .eval_peg(&spec.source, &text.as_bytes()[pos..], None, true, st)?
                     && len > 0
                 {
                     let caps = vh_to_obj(val, st).ok().map(|_| val);
-                    push_text_hit(text, hits, Some(val), pos, pos + len, caps, st);
+                    push_text_hit(
+                        text,
+                        hits,
+                        hit_cap,
+                        limits,
+                        Some(val),
+                        pos,
+                        pos + len,
+                        caps,
+                        st,
+                    )?;
                     pos = if o.overlap {
                         next_char_pos(text, pos)
                     } else {

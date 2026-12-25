@@ -15,7 +15,9 @@ use super::atoms::{
 };
 use super::entities::decode_entities_into;
 use super::tokenizer::{is_html_ws, is_script_delim_tag, is_tag_delimiter};
-use super::write::write_html_escaped;
+use super::write::{
+    is_valid_html_attr_name, is_valid_html_tag_name, write_html_escaped, write_html_escaped_all,
+};
 use crate::host::{ByteWrite, IoError};
 
 /// Default maximum open-element nesting depth tracked by [`HtmlRewriter`].
@@ -510,6 +512,7 @@ pub struct RewriterElement {
     replace_override: Option<Insertion>,
     removed: bool,
     remove_keep_content: bool,
+    invalid_mutation: Option<&'static str>,
 }
 
 impl RewriterElement {
@@ -526,6 +529,10 @@ impl RewriterElement {
 
     /// Renames this element's start and matching end tags.
     pub fn set_tag_name(&mut self, name: &str) {
+        if !is_valid_html_tag_name(name.as_bytes()) {
+            self.invalid_mutation = Some("invalid HTML tag name in rewriter");
+            return;
+        }
         self.tag_name = String::from(name);
         self.dirty_tag = true;
     }
@@ -544,6 +551,10 @@ impl RewriterElement {
 
     /// Sets attribute `name` to `value`, preserving camelCase inside foreign SVG/MathML elements.
     pub fn set_attribute(&mut self, name: &str, value: &str) {
+        if !is_valid_html_attr_name(name.as_bytes()) {
+            self.invalid_mutation = Some("invalid HTML attribute name in rewriter");
+            return;
+        }
         self.dirty_tag = true;
         let key = if self.in_foreign {
             String::from(name)
@@ -663,12 +674,45 @@ enum RawScanMode {
     Plaintext,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagScanState {
+    TagName,
+    BeforeName,
+    Name,
+    AfterName,
+    BeforeVal,
+    UnquotedVal,
+    QuotedVal(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingScan {
+    None,
+    Start,
+    BangPrefix,
+    Gt(usize),
+    Comment(usize),
+    Cdata(usize),
+    Tag {
+        is_end: bool,
+        offset: usize,
+        state: TagScanState,
+    },
+    RawPrefix,
+    RawEndTag {
+        offset: usize,
+        state: TagScanState,
+    },
+}
+
 /// Constant-RAM streaming token-level HTML rewriter.
 pub struct HtmlRewriter<'h, W: ByteWrite> {
     config: RewriterConfig,
+    scripting: bool,
     sink: W,
     handlers: Vec<RegisteredHandler<'h>>,
     carry: Vec<u8>,
+    pending: PendingScan,
     stack: Vec<OpenFrame>,
     suppress_depth: usize,
     raw_mode: RawScanMode,
@@ -680,13 +724,18 @@ pub struct HtmlRewriter<'h, W: ByteWrite> {
 
 impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
     /// Creates a new [`HtmlRewriter`] writing rewritten HTML bytes to `sink`.
+    ///
+    /// Scripting is enabled by default so `<noscript>` is scanned as rawtext, matching browsers
+    /// and preventing sanitizer/browser parser differentials.
     #[must_use]
     pub fn new(config: RewriterConfig, sink: W) -> Self {
         Self {
             config,
+            scripting: true,
             sink,
             handlers: Vec::new(),
             carry: Vec::new(),
+            pending: PendingScan::None,
             stack: Vec::with_capacity(32),
             suppress_depth: 0,
             raw_mode: RawScanMode::Data,
@@ -695,6 +744,20 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             script_double_escaped: false,
             ended: false,
         }
+    }
+
+    /// Configures whether `<noscript>` is parsed as rawtext (`true` by default, matching
+    /// scripting-enabled browsers).
+    #[must_use]
+    pub fn with_scripting(mut self, enabled: bool) -> Self {
+        self.scripting = enabled;
+        self
+    }
+
+    /// Sets whether `<noscript>` is parsed as rawtext (`true` by default).
+    pub fn set_scripting(&mut self, enabled: bool) -> &mut Self {
+        self.scripting = enabled;
+        self
     }
 
     /// Registers an element handler for a CSS-like selector.
@@ -710,28 +773,67 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
     }
 
     /// Feeds the next chunk of HTML bytes into the streaming rewriter.
-    pub fn write(&mut self, chunk: &[u8]) -> Result<(), RewriterError> {
+    pub fn write(&mut self, mut chunk: &[u8]) -> Result<(), RewriterError> {
         if self.ended {
             return Err(RewriterError::AlreadyEnded);
         }
         if chunk.is_empty() {
             return Ok(());
         }
-        let owned;
-        let buf: &[u8] = if self.carry.is_empty() {
-            chunk
-        } else {
-            self.carry.extend_from_slice(chunk);
-            owned = core::mem::take(&mut self.carry);
-            &owned
-        };
-        let consumed = self.process_buffer(buf, false)?;
-        let rem = buf.len() - consumed;
+        while !self.carry.is_empty() && !chunk.is_empty() {
+            let old_len = self.carry.len();
+            let max_carry = self.config.max_buffer_bytes.saturating_add(1);
+            let room = max_carry.saturating_sub(old_len);
+            if room == 0 {
+                self.carry.clear();
+                self.pending = PendingScan::None;
+                return Err(RewriterError::BufferExceeded);
+            }
+            let take = match self.pending {
+                PendingScan::RawPrefix => chunk.len().min(32).min(room),
+                _ => chunk.len().min(room),
+            };
+            self.carry
+                .try_reserve(take)
+                .map_err(|_| RewriterError::BufferExceeded)?;
+            self.carry.extend_from_slice(&chunk[..take]);
+            let Some(consumed) = self.step_pending_carry(false)? else {
+                if self.carry.len() > self.config.max_buffer_bytes {
+                    self.carry.clear();
+                    self.pending = PendingScan::None;
+                    return Err(RewriterError::BufferExceeded);
+                }
+                chunk = &chunk[take..];
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                continue;
+            };
+            if consumed >= old_len {
+                let used = consumed - old_len;
+                self.carry.clear();
+                self.pending = PendingScan::None;
+                chunk = &chunk[used..];
+            } else {
+                self.carry.drain(..consumed);
+                self.shift_pending(consumed);
+                chunk = &chunk[take..];
+            }
+        }
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let (consumed, pending) = self.process_buffer(chunk, false)?;
+        let rem = chunk.len() - consumed;
         if rem > self.config.max_buffer_bytes {
             return Err(RewriterError::BufferExceeded);
         }
         if rem > 0 {
-            self.carry.extend_from_slice(&buf[consumed..]);
+            self.carry
+                .try_reserve(rem)
+                .map_err(|_| RewriterError::BufferExceeded)?;
+            self.carry.extend_from_slice(&chunk[consumed..]);
+            self.pending = pending;
         }
         Ok(())
     }
@@ -743,15 +845,187 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         }
         self.ended = true;
         if !self.carry.is_empty() {
-            let buf = core::mem::take(&mut self.carry);
-            let consumed = self.process_buffer(&buf, true)?;
-            self.emit_raw(&buf[consumed..])?;
+            if let Some(consumed) = self.step_pending_carry(true)? {
+                let tail = core::mem::take(&mut self.carry);
+                self.pending = PendingScan::None;
+                if consumed < tail.len() {
+                    let (more, _) = self.process_buffer(&tail[consumed..], true)?;
+                    self.emit_raw(&tail[consumed + more..])?;
+                }
+            } else {
+                let tail = core::mem::take(&mut self.carry);
+                self.pending = PendingScan::None;
+                self.emit_raw(&tail)?;
+            }
         }
         while let Some(frame) = self.stack.pop() {
             self.finish_frame_unclosed(frame)?;
         }
         self.sink.flush()?;
         Ok(self.sink)
+    }
+
+    #[inline]
+    fn in_noscript_html(&self) -> bool {
+        self.stack
+            .iter()
+            .any(|f| f.ns == Namespace::Html && f.atom == TagAtom::Noscript)
+    }
+
+    fn shift_pending(&mut self, consumed: usize) {
+        match &mut self.pending {
+            PendingScan::Gt(off) | PendingScan::Comment(off) | PendingScan::Cdata(off) => {
+                *off = off.saturating_sub(consumed);
+            }
+            PendingScan::Tag { offset, .. } | PendingScan::RawEndTag { offset, .. } => {
+                *offset = offset.saturating_sub(consumed);
+            }
+            PendingScan::None
+            | PendingScan::Start
+            | PendingScan::BangPrefix
+            | PendingScan::RawPrefix => {}
+        }
+    }
+
+    fn step_pending_carry(&mut self, is_eof: bool) -> Result<Option<usize>, RewriterError> {
+        let carry = core::mem::take(&mut self.carry);
+        let res = self.resume_pending(&carry, 0, is_eof);
+        self.carry = carry;
+        res
+    }
+
+    fn pause_prefix(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        limit: usize,
+        is_eof: bool,
+        pend: PendingScan,
+    ) -> Result<Option<usize>, RewriterError> {
+        if is_eof && limit == buf.len() {
+            self.emit_raw(&buf[pos..limit])?;
+            self.pending = PendingScan::None;
+            return Ok(Some(limit));
+        }
+        if limit < buf.len() {
+            return Err(RewriterError::BufferExceeded);
+        }
+        self.pending = pend;
+        Ok(None)
+    }
+
+    fn resume_pending(
+        &mut self,
+        buf: &[u8],
+        pos: usize,
+        is_eof: bool,
+    ) -> Result<Option<usize>, RewriterError> {
+        let limit = buf
+            .len()
+            .min(pos.saturating_add(self.config.max_buffer_bytes));
+        let capped_eof = is_eof && limit == buf.len();
+        match self.pending {
+            PendingScan::None | PendingScan::Start | PendingScan::BangPrefix => {
+                self.dispatch_one_data_token(buf, pos, is_eof)
+            }
+            PendingScan::Gt(rel) => {
+                let mut off = pos + rel;
+                if let Some(end) = scan_gt_inc(&buf[..limit], &mut off, capped_eof) {
+                    self.emit_raw(&buf[pos..end])?;
+                    self.pending = PendingScan::None;
+                    Ok(Some(end))
+                } else if limit < buf.len() {
+                    Err(RewriterError::BufferExceeded)
+                } else {
+                    self.pending = PendingScan::Gt(off - pos);
+                    Ok(None)
+                }
+            }
+            PendingScan::Comment(rel) | PendingScan::Cdata(rel) => {
+                let is_comment = matches!(self.pending, PendingScan::Comment(_));
+                let mut off = pos + rel;
+                let found = if is_comment {
+                    scan_delim_inc(
+                        &buf[..limit],
+                        &mut off,
+                        b'-',
+                        b"-->",
+                        Some(b"--!>"),
+                        capped_eof,
+                    )
+                } else {
+                    scan_delim_inc(&buf[..limit], &mut off, b']', b"]]>", None, capped_eof)
+                };
+                if let Some(end) = found {
+                    self.emit_raw(&buf[pos..end])?;
+                    self.pending = PendingScan::None;
+                    Ok(Some(end))
+                } else if limit < buf.len() {
+                    Err(RewriterError::BufferExceeded)
+                } else {
+                    self.pending = if is_comment {
+                        PendingScan::Comment(off - pos)
+                    } else {
+                        PendingScan::Cdata(off - pos)
+                    };
+                    Ok(None)
+                }
+            }
+            PendingScan::Tag {
+                is_end,
+                offset,
+                mut state,
+            } => {
+                let mut off = pos + offset;
+                if let Some(end) = step_tag_scan(&buf[..limit], &mut off, &mut state) {
+                    if is_end {
+                        self.handle_end_tag(&buf[pos..end])?;
+                    } else {
+                        self.handle_start_tag(&buf[pos..end])?;
+                    }
+                    self.pending = PendingScan::None;
+                    Ok(Some(end))
+                } else if limit < buf.len() {
+                    Err(RewriterError::BufferExceeded)
+                } else if is_eof {
+                    self.emit_raw(&buf[pos..])?;
+                    self.pending = PendingScan::None;
+                    Ok(Some(buf.len()))
+                } else {
+                    self.pending = PendingScan::Tag {
+                        is_end,
+                        offset: off - pos,
+                        state,
+                    };
+                    Ok(None)
+                }
+            }
+            PendingScan::RawEndTag { offset, mut state } => {
+                let mut off = pos + offset;
+                let end_opt = step_tag_scan(&buf[..limit], &mut off, &mut state)
+                    .or_else(|| (limit == buf.len() && is_eof).then_some(buf.len()));
+                if let Some(end) = end_opt {
+                    self.raw_mode = RawScanMode::Data;
+                    (self.script_escaped, self.script_double_escaped) = (false, false);
+                    self.handle_end_tag(&buf[pos..end])?;
+                    self.pending = PendingScan::None;
+                    Ok(Some(end))
+                } else if limit < buf.len() {
+                    Err(RewriterError::BufferExceeded)
+                } else {
+                    self.pending = PendingScan::RawEndTag {
+                        offset: off - pos,
+                        state,
+                    };
+                    Ok(None)
+                }
+            }
+            PendingScan::RawPrefix => {
+                let (next, pend) = self.step_raw_mode(buf, pos, is_eof)?;
+                self.pending = pend;
+                Ok(next)
+            }
+        }
     }
 
     #[inline]
@@ -819,6 +1093,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             | TagAtom::Iframe
             | TagAtom::Noembed
             | TagAtom::Noframes => RawScanMode::Rawtext,
+            TagAtom::Noscript if self.scripting => RawScanMode::Rawtext,
             TagAtom::Title | TagAtom::Textarea => RawScanMode::Rcdata,
             TagAtom::Plaintext => RawScanMode::Plaintext,
             _ => return,
@@ -902,29 +1177,91 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         self.close_in_scope(targets, barriers)
     }
 
-    fn flush_eof_tail(
+    fn dispatch_one_data_token(
         &mut self,
         buf: &[u8],
-        pos: &mut usize,
+        pos: usize,
         is_eof: bool,
-    ) -> Result<(), RewriterError> {
-        if is_eof {
-            self.emit_raw(&buf[*pos..])?;
-            *pos = buf.len();
-        }
-        Ok(())
+    ) -> Result<Option<usize>, RewriterError> {
+        let limit = buf
+            .len()
+            .min(pos.saturating_add(self.config.max_buffer_bytes));
+        let Some(&next) = buf.get(pos + 1) else {
+            return self.pause_prefix(buf, pos, limit, is_eof, PendingScan::Start);
+        };
+        let pend = match next {
+            b'!' => {
+                let rem = &buf[pos..limit];
+                if rem.len() < 4 {
+                    return self.pause_prefix(buf, pos, limit, is_eof, PendingScan::BangPrefix);
+                }
+                if rem.starts_with(b"<!--") {
+                    if rem.len() == 4 || (rem.len() == 5 && rem[4] == b'-') {
+                        return self.pause_prefix(buf, pos, limit, is_eof, PendingScan::BangPrefix);
+                    }
+                    if rem.starts_with(b"<!-->") || rem.starts_with(b"<!--->") {
+                        let end = pos + 5 + usize::from(rem[4] == b'-');
+                        self.emit_raw(&buf[pos..end])?;
+                        self.pending = PendingScan::None;
+                        return Ok(Some(end));
+                    }
+                    PendingScan::Comment(4)
+                } else if self.in_foreign() && rem.len() < 9 && b"<![CDATA[".starts_with(rem) {
+                    return self.pause_prefix(buf, pos, limit, is_eof, PendingScan::BangPrefix);
+                } else if self.in_foreign() && rem.starts_with(b"<![CDATA[") {
+                    PendingScan::Cdata(9)
+                } else {
+                    PendingScan::Gt(2)
+                }
+            }
+            b'?' => PendingScan::Gt(2),
+            b'/' => {
+                let Some(&b) = buf.get(pos + 2) else {
+                    return self.pause_prefix(buf, pos, limit, is_eof, PendingScan::Start);
+                };
+                if b.is_ascii_alphabetic() {
+                    PendingScan::Tag {
+                        is_end: true,
+                        offset: 2,
+                        state: TagScanState::TagName,
+                    }
+                } else {
+                    PendingScan::Gt(2)
+                }
+            }
+            b if b.is_ascii_alphabetic() => PendingScan::Tag {
+                is_end: false,
+                offset: 1,
+                state: TagScanState::TagName,
+            },
+            _ => {
+                self.emit_raw(b"<")?;
+                self.pending = PendingScan::None;
+                return Ok(Some(pos + 1));
+            }
+        };
+        self.pending = pend;
+        self.resume_pending(buf, pos, is_eof)
     }
 
-    fn process_buffer(&mut self, buf: &[u8], is_eof: bool) -> Result<usize, RewriterError> {
+    fn process_buffer(
+        &mut self,
+        buf: &[u8],
+        is_eof: bool,
+    ) -> Result<(usize, PendingScan), RewriterError> {
         let mut pos = 0;
         while pos < buf.len() {
             if self.raw_mode != RawScanMode::Data {
-                match self.step_raw_mode(buf, pos, is_eof)? {
-                    Some(next) => {
-                        pos = next;
+                let (next, pend) = self.step_raw_mode(buf, pos, is_eof)?;
+                match next {
+                    Some(n) => {
+                        pos = n;
+                        if pend != PendingScan::None {
+                            return Ok((pos, pend));
+                        }
                         continue;
                     }
-                    None => break,
+                    None => return Ok((pos, pend)),
                 }
             }
             if buf[pos] != b'<' {
@@ -933,56 +1270,12 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                 pos = stop;
                 continue;
             }
-            let Some(&next) = buf.get(pos + 1) else {
-                self.flush_eof_tail(buf, &mut pos, is_eof)?;
-                break;
-            };
-            match next {
-                b'!' | b'?' => {
-                    let end = if next == b'!' {
-                        find_bang_token_end(buf, pos, is_eof, self.in_foreign())
-                    } else {
-                        find_gt_end(buf, pos + 2, is_eof)
-                    };
-                    let Some(end) = end else { break };
-                    self.emit_raw(&buf[pos..end])?;
-                    pos = end;
-                }
-                b'/' => {
-                    let Some(&b) = buf.get(pos + 2) else {
-                        self.flush_eof_tail(buf, &mut pos, is_eof)?;
-                        break;
-                    };
-                    if b.is_ascii_alphabetic() {
-                        let Some(end) = find_tag_end(buf, pos + 2) else {
-                            self.flush_eof_tail(buf, &mut pos, is_eof)?;
-                            break;
-                        };
-                        self.handle_end_tag(&buf[pos..end])?;
-                        pos = end;
-                    } else {
-                        let Some(end) = find_gt_end(buf, pos + 2, is_eof) else {
-                            break;
-                        };
-                        self.emit_raw(&buf[pos..end])?;
-                        pos = end;
-                    }
-                }
-                b if b.is_ascii_alphabetic() => {
-                    let Some(end) = find_tag_end(buf, pos + 1) else {
-                        self.flush_eof_tail(buf, &mut pos, is_eof)?;
-                        break;
-                    };
-                    self.handle_start_tag(&buf[pos..end])?;
-                    pos = end;
-                }
-                _ => {
-                    self.emit_raw(b"<")?;
-                    pos += 1;
-                }
+            match self.dispatch_one_data_token(buf, pos, is_eof)? {
+                Some(next) => pos = next,
+                None => return Ok((pos, self.pending)),
             }
         }
-        Ok(pos)
+        Ok((pos, PendingScan::None))
     }
 
     fn pause_raw(
@@ -991,9 +1284,9 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         pos: usize,
         emit_from: usize,
         cur: usize,
-    ) -> Result<Option<usize>, RewriterError> {
+    ) -> Result<(Option<usize>, PendingScan), RewriterError> {
         self.emit_raw(&buf[emit_from..cur])?;
-        Ok((cur > pos).then_some(cur))
+        Ok(((cur > pos).then_some(cur), PendingScan::RawPrefix))
     }
 
     fn commit_raw(
@@ -1012,10 +1305,10 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         buf: &[u8],
         pos: usize,
         is_eof: bool,
-    ) -> Result<Option<usize>, RewriterError> {
+    ) -> Result<(Option<usize>, PendingScan), RewriterError> {
         if self.raw_mode == RawScanMode::Plaintext {
             self.emit_raw(&buf[pos..])?;
-            return Ok(Some(buf.len()));
+            return Ok((Some(buf.len()), PendingScan::None));
         }
         let end_len = self.raw_end_tag.len();
         let (mut emit_from, mut cur) = (pos, pos);
@@ -1029,7 +1322,7 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
             };
             let Some(off) = next_off else {
                 self.emit_raw(&buf[emit_from..])?;
-                return Ok(Some(buf.len()));
+                return Ok((Some(buf.len()), PendingScan::None));
             };
             cur += off;
             if buf[cur] == b'-' {
@@ -1083,19 +1376,37 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
                 && is_tag_delimiter(buf[cur + 2 + end_len])
             {
                 self.emit_raw(&buf[emit_from..cur])?;
-                let Some(end) = find_tag_end(buf, cur + 2).or_else(|| is_eof.then_some(buf.len()))
-                else {
-                    return Ok((cur > pos).then_some(cur));
-                };
-                self.raw_mode = RawScanMode::Data;
-                (self.script_escaped, self.script_double_escaped) = (false, false);
-                self.handle_end_tag(&buf[cur..end])?;
-                return Ok(Some(end));
+                let limit = buf
+                    .len()
+                    .min(cur.saturating_add(self.config.max_buffer_bytes));
+                let (mut off, mut st) = (cur + 2, TagScanState::TagName);
+                if let Some(end) = step_tag_scan(&buf[..limit], &mut off, &mut st) {
+                    self.raw_mode = RawScanMode::Data;
+                    (self.script_escaped, self.script_double_escaped) = (false, false);
+                    self.handle_end_tag(&buf[cur..end])?;
+                    return Ok((Some(end), PendingScan::None));
+                }
+                if limit < buf.len() {
+                    return Err(RewriterError::BufferExceeded);
+                }
+                if is_eof {
+                    self.raw_mode = RawScanMode::Data;
+                    (self.script_escaped, self.script_double_escaped) = (false, false);
+                    self.handle_end_tag(&buf[cur..])?;
+                    return Ok((Some(buf.len()), PendingScan::None));
+                }
+                return Ok((
+                    (cur > pos).then_some(cur),
+                    PendingScan::RawEndTag {
+                        offset: off - cur,
+                        state: st,
+                    },
+                ));
             }
             cur += 1;
         }
         self.emit_raw(&buf[emit_from..])?;
-        Ok(Some(buf.len()))
+        Ok((Some(buf.len()), PendingScan::None))
     }
 
     fn handle_start_tag(&mut self, raw: &[u8]) -> Result<(), RewriterError> {
@@ -1193,15 +1504,20 @@ impl<'h, W: ByteWrite> HtmlRewriter<'h, W> {
         for idx in matched {
             (self.handlers[idx].handler)(&mut el)?;
         }
+        if let Some(msg) = el.invalid_mutation {
+            return Err(RewriterError::Handler(String::from(msg)));
+        }
         write_insertions(&mut self.sink, &el.before)?;
         let suppress_inner = el.inner_override.is_some() || (el.removed && !el.remove_keep_content);
+        let escape_attr_angle =
+            self.in_noscript_html() || (!is_foreign_elem && atom == TagAtom::Noscript);
         if let Some(ref rep) = el.replace_override {
             write_insertions(&mut self.sink, core::slice::from_ref(rep))?;
         } else if !el.removed {
             if !el.dirty_tag {
                 self.sink.write_all(raw)?;
             } else {
-                write_rebuilt_start_tag(&mut self.sink, &el)?;
+                write_rebuilt_start_tag(&mut self.sink, &el, escape_attr_angle)?;
             }
             write_insertions(&mut self.sink, &el.prepend)?;
             if let Some(ref inner) = el.inner_override {
@@ -1320,6 +1636,7 @@ fn write_insertions(sink: &mut impl ByteWrite, list: &[Insertion]) -> Result<(),
 fn write_rebuilt_start_tag(
     sink: &mut impl ByteWrite,
     el: &RewriterElement,
+    escape_attr_angle: bool,
 ) -> Result<(), RewriterError> {
     sink.write_all(b"<")?;
     sink.write_all(el.tag_name.as_bytes())?;
@@ -1327,7 +1644,11 @@ fn write_rebuilt_start_tag(
         sink.write_all(b" ")?;
         sink.write_all(k.as_bytes())?;
         sink.write_all(b"=\"")?;
-        write_html_escaped(sink, v.as_bytes(), true, false)?;
+        if escape_attr_angle {
+            write_html_escaped_all(sink, v.as_bytes(), false)?;
+        } else {
+            write_html_escaped(sink, v.as_bytes(), true, false)?;
+        }
         sink.write_all(b"\"")?;
     }
     sink.write_all(if el.self_closing { b" />" } else { b">" })?;
@@ -1338,110 +1659,102 @@ fn write_rebuilt_start_tag(
 // Streaming Raw Token Boundary Scanners
 // ================================================================================================
 
-fn find_gt_end(buf: &[u8], start: usize, is_eof: bool) -> Option<usize> {
-    memchr::memchr(b'>', &buf[start..])
-        .map(|o| start + o + 1)
-        .or_else(|| is_eof.then_some(buf.len()))
+fn scan_gt_inc(buf: &[u8], off: &mut usize, is_eof: bool) -> Option<usize> {
+    if let Some(rel) = memchr::memchr(b'>', &buf[*off..]) {
+        let end = *off + rel + 1;
+        *off = end;
+        return Some(end);
+    }
+    *off = buf.len();
+    is_eof.then_some(buf.len())
 }
 
-fn scan_delim(
+fn scan_delim_inc(
     buf: &[u8],
-    start: usize,
+    off: &mut usize,
     needle: u8,
     d1: &[u8],
     d2: Option<&[u8]>,
     is_eof: bool,
 ) -> Option<usize> {
     let max_len = d2.map_or(d1.len(), |b| d1.len().max(b.len()));
-    let mut cur = start;
-    while let Some(off) = memchr::memchr(needle, &buf[cur..]) {
-        cur += off;
+    let mut cur = *off;
+    while let Some(rel) = memchr::memchr(needle, &buf[cur..]) {
+        cur += rel;
         if buf[cur..].starts_with(d1) {
-            return Some(cur + d1.len());
+            *off = cur + d1.len();
+            return Some(*off);
         }
         if let Some(alt) = d2
             && buf[cur..].starts_with(alt)
         {
-            return Some(cur + alt.len());
+            *off = cur + alt.len();
+            return Some(*off);
         }
         if cur + max_len > buf.len() && !is_eof {
+            *off = cur;
             return None;
         }
         cur += 1;
     }
+    *off = buf.len();
     is_eof.then_some(buf.len())
 }
 
-fn find_bang_token_end(buf: &[u8], pos: usize, is_eof: bool, allow_cdata: bool) -> Option<usize> {
-    let rem = &buf[pos..];
-    if rem.len() < 4 && !is_eof {
-        return None;
-    }
-    if rem.starts_with(b"<!--") {
-        if rem.starts_with(b"<!-->") {
-            return Some(pos + 5);
-        }
-        if rem.starts_with(b"<!--->") {
-            return Some(pos + 6);
-        }
-        return scan_delim(buf, pos + 4, b'-', b"-->", Some(b"--!>"), is_eof);
-    }
-    if allow_cdata {
-        if rem.len() < 9 && b"<![CDATA[".starts_with(rem) && !is_eof {
-            return None;
-        }
-        if rem.starts_with(b"<![CDATA[") {
-            return scan_delim(buf, pos + 9, b']', b"]]>", None, is_eof);
-        }
-    }
-    find_gt_end(buf, pos + 2, is_eof)
-}
-
-/// Scans a start or end tag past its tag name using the WHATWG §13.2.5.32–39 attribute state
-/// machine so quotes inside attribute names or unquoted values stay literal.
-fn find_tag_end(buf: &[u8], start: usize) -> Option<usize> {
-    #[derive(Clone, Copy)]
-    enum St {
-        BeforeName,
-        Name,
-        AfterName,
-        BeforeVal,
-        UnquotedVal,
-        QuotedVal(u8),
-    }
-    let mut i = start;
-    while i < buf.len() && !is_tag_delimiter(buf[i]) {
-        i += 1;
-    }
-    let mut st = St::BeforeName;
-    while i < buf.len() {
-        let b = buf[i];
-        match st {
-            St::QuotedVal(q) => {
-                i += memchr::memchr(q, &buf[i..])? + 1;
-                st = St::BeforeName;
-                continue;
+/// Incrementally advances a start or end tag scan across chunk boundaries using the WHATWG
+/// §13.2.5.32–39 attribute state machine so quotes inside attribute names or unquoted values stay
+/// literal and previously scanned bytes are never re-examined.
+fn step_tag_scan(buf: &[u8], i: &mut usize, st: &mut TagScanState) -> Option<usize> {
+    while *i < buf.len() {
+        let b = buf[*i];
+        match *st {
+            TagScanState::TagName => {
+                if is_tag_delimiter(b) {
+                    *st = TagScanState::BeforeName;
+                    continue;
+                }
             }
-            St::BeforeName if b == b'>' => return Some(i + 1),
-            St::BeforeName if !is_html_ws(b) && b != b'/' => st = St::Name,
-            St::Name | St::AfterName => match b {
-                b'>' => return Some(i + 1),
-                b'=' => st = St::BeforeVal,
-                b'/' => st = St::BeforeName,
-                c if is_html_ws(c) => st = St::AfterName,
-                _ => st = St::Name,
+            TagScanState::QuotedVal(q) => {
+                if let Some(rel) = memchr::memchr(q, &buf[*i..]) {
+                    *i += rel + 1;
+                    *st = TagScanState::BeforeName;
+                    continue;
+                }
+                *i = buf.len();
+                return None;
+            }
+            TagScanState::BeforeName if b == b'>' => {
+                *i += 1;
+                return Some(*i);
+            }
+            TagScanState::BeforeName if !is_html_ws(b) && b != b'/' => *st = TagScanState::Name,
+            TagScanState::Name | TagScanState::AfterName => match b {
+                b'>' => {
+                    *i += 1;
+                    return Some(*i);
+                }
+                b'=' => *st = TagScanState::BeforeVal,
+                b'/' => *st = TagScanState::BeforeName,
+                c if is_html_ws(c) => *st = TagScanState::AfterName,
+                _ => *st = TagScanState::Name,
             },
-            St::BeforeVal => match b {
-                b'>' => return Some(i + 1),
-                b'"' | b'\'' => st = St::QuotedVal(b),
+            TagScanState::BeforeVal => match b {
+                b'>' => {
+                    *i += 1;
+                    return Some(*i);
+                }
+                b'"' | b'\'' => *st = TagScanState::QuotedVal(b),
                 c if is_html_ws(c) => {}
-                _ => st = St::UnquotedVal,
+                _ => *st = TagScanState::UnquotedVal,
             },
-            St::UnquotedVal if b == b'>' => return Some(i + 1),
-            St::UnquotedVal if is_html_ws(b) => st = St::BeforeName,
+            TagScanState::UnquotedVal if b == b'>' => {
+                *i += 1;
+                return Some(*i);
+            }
+            TagScanState::UnquotedVal if is_html_ws(b) => *st = TagScanState::BeforeName,
             _ => {}
         }
-        i += 1;
+        *i += 1;
     }
     None
 }
@@ -1500,9 +1813,16 @@ fn parse_raw_start_attrs(
             i += 1;
             continue;
         }
-        let nslice = take_while_raw(raw, &mut i, end, |b| {
-            !is_html_ws(b) && b != b'=' && b != b'/'
-        });
+        // WHATWG §13.2.5.32: a leading `=` in the Before attribute name state becomes the first
+        // character of the attribute name rather than being skipped.
+        let nstart = i;
+        if raw[i] == b'=' {
+            i += 1;
+        }
+        while i < end && !is_html_ws(raw[i]) && raw[i] != b'=' && raw[i] != b'/' {
+            i += 1;
+        }
+        let nslice = &raw[nstart..i];
         if nslice.is_empty() {
             i += 1;
             continue;

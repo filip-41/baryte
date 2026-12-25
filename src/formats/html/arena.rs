@@ -3,6 +3,8 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use super::HtmlError;
@@ -18,9 +20,11 @@ use crate::model::{
 
 pub(crate) const NONE: u32 = u32::MAX;
 const NAME_INDEX_LINEAR: usize = 16;
+const NAME_INDEX_MAX_PROBE: usize = 64;
 
 /// Open-addressed hash index for O(1) amortized attribute-name deduplication and lookup above
-/// `NAME_INDEX_LINEAR` entries (`no_std + alloc`, zero `unsafe`).
+/// `NAME_INDEX_LINEAR` entries, with automatic `BTreeMap` fallback if probe chains exceed
+/// `NAME_INDEX_MAX_PROBE` to prevent hash-flooding DoS (`no_std + alloc`, zero `unsafe`).
 #[inline]
 fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), HtmlError> {
     v.try_reserve(n).map_err(|_| HtmlError::OutOfMemory)
@@ -29,6 +33,7 @@ fn reserve<T>(v: &mut Vec<T>, n: usize) -> Result<(), HtmlError> {
 #[derive(Default)]
 pub(crate) struct NameIndex {
     slots: Vec<u32>,
+    fallback: Option<BTreeMap<Box<[u8]>, u32>>,
     count: usize,
 }
 
@@ -37,41 +42,74 @@ impl NameIndex {
     pub(crate) const fn with_initial_count(count: usize) -> Self {
         Self {
             slots: Vec::new(),
+            fallback: None,
             count,
         }
     }
 
     #[inline]
     fn hash_ci(bytes: &[u8]) -> u64 {
-        bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
-            (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x100_0000_01b3)
-        })
+        let mut h =
+            0x243f_6a88_85a3_08d3u64 ^ (bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        for &b in bytes {
+            h ^= u64::from(b.to_ascii_lowercase());
+            h = h.rotate_left(13).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        }
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^ (h >> 31)
+    }
+
+    fn lower_box(bytes: &[u8]) -> Result<Box<[u8]>, HtmlError> {
+        let mut v = Vec::new();
+        reserve(&mut v, bytes.len())?;
+        v.extend(bytes.iter().map(u8::to_ascii_lowercase));
+        Ok(v.into_boxed_slice())
     }
 
     #[inline]
-    fn probe<'a>(&self, key: &[u8], get: &impl Fn(u32) -> &'a [u8]) -> (usize, Option<u32>) {
+    fn probe<'a>(&self, key: &[u8], get: &impl Fn(u32) -> &'a [u8]) -> (usize, Option<u32>, usize) {
         let mask = self.slots.len() - 1;
         let mut pos = (Self::hash_ci(key) as usize) & mask;
+        let mut probes = 0usize;
         while self.slots[pos] != NONE {
             let s = self.slots[pos];
             if get(s).eq_ignore_ascii_case(key) {
-                return (pos, Some(s));
+                return (pos, Some(s), probes);
             }
             pos = (pos + 1) & mask;
+            probes += 1;
         }
-        (pos, None)
+        (pos, None, probes)
+    }
+
+    #[cold]
+    fn promote_to_fallback<'a>(&mut self, get: &impl Fn(u32) -> &'a [u8]) -> Result<(), HtmlError> {
+        let mut map = BTreeMap::new();
+        for i in 0..self.count as u32 {
+            let key = Self::lower_box(get(i))?;
+            map.entry(key).or_insert(i);
+        }
+        self.slots = Vec::new();
+        self.fallback = Some(map);
+        Ok(())
     }
 
     fn ensure_table<'a>(&mut self, get: &impl Fn(u32) -> &'a [u8]) -> Result<(), HtmlError> {
+        if self.fallback.is_some() {
+            return Ok(());
+        }
         if !self.slots.is_empty() && (self.count + 1) * 2 <= self.slots.len() {
             return Ok(());
         }
         let min_cap = self
             .count
-            .saturating_add(1)
-            .checked_next_power_of_two()
+            .checked_add(1)
+            .and_then(usize::checked_next_power_of_two)
             .and_then(|n| n.checked_mul(2))
-            .unwrap_or(64)
+            .ok_or(HtmlError::OutOfMemory)?
             .max(64);
         let new_cap = (self.slots.len().saturating_mul(2)).max(min_cap);
         let mut slots = Vec::new();
@@ -80,13 +118,29 @@ impl NameIndex {
         let mask = new_cap - 1;
         for i in 0..self.count as u32 {
             let mut pos = (Self::hash_ci(get(i)) as usize) & mask;
+            let mut probes = 0usize;
             while slots[pos] != NONE {
                 pos = (pos + 1) & mask;
+                probes += 1;
+                if probes > NAME_INDEX_MAX_PROBE {
+                    return self.promote_to_fallback(get);
+                }
             }
             slots[pos] = i;
         }
         self.slots = slots;
         Ok(())
+    }
+
+    fn insert_fallback(&mut self, idx: u32, key: &[u8]) -> Result<bool, HtmlError> {
+        let low = Self::lower_box(key)?;
+        let map = self.fallback.as_mut().expect("fallback");
+        if map.contains_key(low.as_ref()) {
+            return Ok(false);
+        }
+        map.insert(low, idx);
+        self.count += 1;
+        Ok(true)
     }
 
     pub(crate) fn insert_if_absent<'a>(
@@ -95,6 +149,9 @@ impl NameIndex {
         key: &[u8],
         get: impl Fn(u32) -> &'a [u8],
     ) -> Result<bool, HtmlError> {
+        if self.fallback.is_some() {
+            return self.insert_fallback(idx, key);
+        }
         if self.slots.is_empty() && self.count < NAME_INDEX_LINEAR {
             if (0..self.count as u32).any(|i| get(i).eq_ignore_ascii_case(key)) {
                 return Ok(false);
@@ -103,9 +160,16 @@ impl NameIndex {
             return Ok(true);
         }
         self.ensure_table(&get)?;
-        let (pos, found) = self.probe(key, &get);
+        if self.fallback.is_some() {
+            return self.insert_fallback(idx, key);
+        }
+        let (pos, found, probes) = self.probe(key, &get);
         if found.is_some() {
             return Ok(false);
+        }
+        if probes > NAME_INDEX_MAX_PROBE {
+            self.promote_to_fallback(&get)?;
+            return self.insert_fallback(idx, key);
         }
         self.slots[pos] = idx;
         self.count += 1;
@@ -113,6 +177,17 @@ impl NameIndex {
     }
 
     pub(crate) fn find<'a>(&self, key: &[u8], get: impl Fn(u32) -> &'a [u8]) -> Option<u32> {
+        if let Some(map) = &self.fallback {
+            if key.len() <= 64 {
+                let mut stack = [0u8; 64];
+                for (dst, &b) in stack.iter_mut().zip(key.iter()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                return map.get(&stack[..key.len()]).copied();
+            }
+            let low: Vec<u8> = key.iter().map(u8::to_ascii_lowercase).collect();
+            return map.get(low.as_slice()).copied();
+        }
         if self.slots.is_empty() {
             return (0..self.count as u32).find(|&i| get(i).eq_ignore_ascii_case(key));
         }
@@ -230,12 +305,18 @@ struct MergedAttrBag {
     index: NameIndex,
 }
 
+const MIN_ARENA_BYTE_BUDGET: usize = 16 * 1024 * 1024;
+const MAX_ARENA_BYTE_BUDGET: usize = 256 * 1024 * 1024;
+
 pub(crate) struct StagingArena {
     pub(crate) nodes: Vec<StagingNode>,
     pub(crate) attrs: Vec<StagingAttr>,
     merged_attrs: Vec<(u32, MergedAttrBag)>,
     pub(crate) utf8: Vec<u8>,
     pub(crate) max_nodes: usize,
+    pub(crate) projected_tape_nodes: usize,
+    pub(crate) projected_arena_bytes: usize,
+    pub(crate) max_arena_bytes: usize,
     pub(crate) any_attr_colon: bool,
 }
 
@@ -246,14 +327,59 @@ impl StagingArena {
         let _ = nodes.try_reserve((src_len / 24).clamp(16, 524_288).min(cap));
         let _ = attrs.try_reserve((src_len / 32).clamp(16, 524_288).min(cap));
         nodes.push(StagingNode::new(StagingKind::Document));
+        let max_arena_bytes = src_len
+            .saturating_mul(8)
+            .clamp(MIN_ARENA_BYTE_BUDGET, MAX_ARENA_BYTE_BUDGET)
+            .max(src_len.saturating_mul(2));
         Self {
             nodes,
             attrs,
             merged_attrs: Vec::new(),
             utf8: Vec::new(),
             max_nodes,
+            projected_tape_nodes: 1,
+            projected_arena_bytes: 0,
+            max_arena_bytes,
             any_attr_colon: false,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn check_additional_tape_nodes(&self, delta: usize) -> Result<(), HtmlError> {
+        let next = self
+            .projected_tape_nodes
+            .checked_add(delta)
+            .ok_or(HtmlError::NodeLimitExceeded)?;
+        if next > self.max_nodes || next >= (u32::MAX as usize) - 1 {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn charge_tape_nodes(&mut self, delta: usize) -> Result<(), HtmlError> {
+        let next = self
+            .projected_tape_nodes
+            .checked_add(delta)
+            .ok_or(HtmlError::NodeLimitExceeded)?;
+        if next > self.max_nodes || next >= (u32::MAX as usize) - 1 {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
+        self.projected_tape_nodes = next;
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn charge_arena_bytes(&mut self, delta: usize) -> Result<(), HtmlError> {
+        let next = self
+            .projected_arena_bytes
+            .checked_add(delta)
+            .ok_or(HtmlError::NodeLimitExceeded)?;
+        if next > self.max_arena_bytes {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
+        self.projected_arena_bytes = next;
+        Ok(())
     }
 
     #[inline]
@@ -266,6 +392,7 @@ impl StagingArena {
         {
             return Err(HtmlError::NodeLimitExceeded);
         }
+        self.charge_arena_bytes(bytes.len())?;
         reserve(&mut self.utf8, bytes.len())?;
         self.utf8.extend_from_slice(bytes);
         Ok(StrSpan::arena(lo, bytes.len()))
@@ -276,6 +403,15 @@ impl StagingArena {
         if self.nodes.len() >= self.max_nodes || self.nodes.len() >= (u32::MAX as usize) - 1 {
             return Err(HtmlError::NodeLimitExceeded);
         }
+        let tape_delta = match kind {
+            StagingKind::Document
+            | StagingKind::Doctype(_)
+            | StagingKind::Text(_)
+            | StagingKind::Comment(_) => 1,
+            StagingKind::Pi(..) => 2,
+            StagingKind::Element { attr_len, .. } => 2 + 2 * usize::from(attr_len),
+        };
+        self.charge_tape_nodes(tape_delta)?;
         let id = self.nodes.len() as u32;
         if self.nodes.len() == self.nodes.capacity() {
             reserve(&mut self.nodes, 1)?;
@@ -375,6 +511,7 @@ impl StagingArena {
             {
                 return Err(HtmlError::NodeLimitExceeded);
             }
+            self.charge_arena_bytes(text.len())?;
             reserve(&mut self.utf8, text.len())?;
             self.utf8.extend_from_slice(text);
             self.nodes[prev as usize].kind =
@@ -395,7 +532,38 @@ impl StagingArena {
     }
 
     pub(crate) fn clone_element(&mut self, orig: u32) -> Result<u32, HtmlError> {
-        self.alloc_node(self.nodes[orig as usize].kind)
+        let kind = self.nodes[orig as usize].kind;
+        if !self.utf8.is_empty()
+            && let StagingKind::Element {
+                name,
+                attr_lo,
+                attr_len,
+                ..
+            } = kind
+        {
+            let mut extra_arena = if name.in_arena() {
+                name.len() as usize
+            } else {
+                0
+            };
+            let lo = attr_lo as usize;
+            for a in &self.attrs[lo..lo + usize::from(attr_len)] {
+                if a.name.in_arena() {
+                    extra_arena = extra_arena
+                        .checked_add(a.name.len() as usize)
+                        .ok_or(HtmlError::NodeLimitExceeded)?;
+                }
+                if a.value.in_arena() {
+                    extra_arena = extra_arena
+                        .checked_add(a.value.len() as usize)
+                        .ok_or(HtmlError::NodeLimitExceeded)?;
+                }
+            }
+            if extra_arena > 0 {
+                self.charge_arena_bytes(extra_arena)?;
+            }
+        }
+        self.alloc_node(kind)
     }
 
     #[inline]
@@ -404,6 +572,51 @@ impl StagingArena {
             .iter()
             .find(|(id, _)| *id == elem_id)
             .map_or(&[], |(_, bag)| bag.extra.as_slice())
+    }
+
+    /// Checks whether `elem_id` already has an attribute matching `key` (ASCII case-insensitive),
+    /// initializing its merge index if needed so callers can skip interning duplicate attributes.
+    pub(crate) fn has_elem_attr_indexed(
+        &mut self,
+        elem_id: u32,
+        key: &[u8],
+        src: &[u8],
+    ) -> Result<bool, HtmlError> {
+        let StagingKind::Element {
+            attr_lo, attr_len, ..
+        } = self.nodes[elem_id as usize].kind
+        else {
+            return Ok(true);
+        };
+        let (base_lo, base_len) = (attr_lo as usize, attr_len as usize);
+        let bag_pos = match self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
+            Some(p) => p,
+            None => {
+                reserve(&mut self.merged_attrs, 1)?;
+                self.merged_attrs.push((
+                    elem_id,
+                    MergedAttrBag {
+                        extra: Vec::new(),
+                        index: NameIndex::with_initial_count(base_len),
+                    },
+                ));
+                self.merged_attrs.len() - 1
+            }
+        };
+        let (attrs, utf8) = (&self.attrs, &self.utf8);
+        let bag = &self.merged_attrs[bag_pos].1;
+        Ok(bag
+            .index
+            .find(key, |i| {
+                let i = i as usize;
+                let a = if i < base_len {
+                    attrs[base_lo + i]
+                } else {
+                    bag.extra[i - base_len]
+                };
+                a.name.as_bytes(src, utf8)
+            })
+            .is_some())
     }
 
     pub(crate) fn merge_attrs_onto(
@@ -425,6 +638,7 @@ impl StagingArena {
         let bag_pos = match self.merged_attrs.iter().position(|(id, _)| *id == elem_id) {
             Some(p) => p,
             None => {
+                reserve(&mut self.merged_attrs, 1)?;
                 self.merged_attrs.push((
                     elem_id,
                     MergedAttrBag {
@@ -435,27 +649,34 @@ impl StagingArena {
                 self.merged_attrs.len() - 1
             }
         };
-        let (attrs, utf8) = (&self.attrs, &self.utf8);
-        let bag = &mut self.merged_attrs[bag_pos].1;
-        for &cand in extra {
-            let total = base_len + bag.extra.len();
-            if total >= u16::MAX as usize {
-                return Err(HtmlError::NodeLimitExceeded);
+        let mut added = 0usize;
+        {
+            let (attrs, utf8) = (&self.attrs, &self.utf8);
+            let bag = &mut self.merged_attrs[bag_pos].1;
+            for &cand in extra {
+                let total = base_len + bag.extra.len();
+                if total >= u16::MAX as usize {
+                    return Err(HtmlError::NodeLimitExceeded);
+                }
+                let cn = cand.name.as_bytes(src, utf8);
+                let inserted = bag.index.insert_if_absent(total as u32, cn, |i| {
+                    let i = i as usize;
+                    let a = if i < base_len {
+                        attrs[base_lo + i]
+                    } else {
+                        bag.extra[i - base_len]
+                    };
+                    a.name.as_bytes(src, utf8)
+                })?;
+                if inserted {
+                    reserve(&mut bag.extra, 1)?;
+                    bag.extra.push(cand);
+                    added += 1;
+                }
             }
-            let cn = cand.name.as_bytes(src, utf8);
-            let inserted = bag.index.insert_if_absent(total as u32, cn, |i| {
-                let i = i as usize;
-                let a = if i < base_len {
-                    attrs[base_lo + i]
-                } else {
-                    bag.extra[i - base_len]
-                };
-                a.name.as_bytes(src, utf8)
-            })?;
-            if inserted {
-                reserve(&mut bag.extra, 1)?;
-                bag.extra.push(cand);
-            }
+        }
+        if added > 0 {
+            self.charge_tape_nodes(added.saturating_mul(2))?;
         }
         Ok(())
     }
@@ -491,7 +712,13 @@ impl StagingArena {
     ) -> Result<(TreeTape<'src>, Option<TreeFacts>), HtmlError> {
         let mut facts = TreeFacts::new();
         let (has_merged, any_colon) = (!self.merged_attrs.is_empty(), self.any_attr_colon);
-        let mut out = TapeOut::new(src, src.is_ascii(), self.utf8.is_ascii());
+        let mut out = TapeOut::new(
+            src,
+            src.is_ascii(),
+            self.utf8.is_ascii(),
+            self.max_nodes,
+            self.max_arena_bytes,
+        );
         let mut pending_scopes: Vec<(u32, u32, Vec<NsBinding>)> = Vec::new();
         let close_off = src.len() as u64;
         let (mut svg_ns, mut math_ns, mut xlink_ns) = (None, None, None);
@@ -584,12 +811,16 @@ impl StagingArena {
                         && matches!(nodes[last_sib as usize].kind, StagingKind::Text(_))
                     {
                         scratch_text.clear();
-                        scratch_text.extend_from_slice(span.as_bytes(src, utf8));
+                        let first_b = span.as_bytes(src, utf8);
+                        reserve(&mut scratch_text, first_b.len())?;
+                        scratch_text.extend_from_slice(first_b);
                         while last_sib != NONE {
                             let StagingKind::Text(s2) = nodes[last_sib as usize].kind else {
                                 break;
                             };
-                            scratch_text.extend_from_slice(s2.as_bytes(src, utf8));
+                            let b2 = s2.as_bytes(src, utf8);
+                            reserve(&mut scratch_text, b2.len())?;
+                            scratch_text.extend_from_slice(b2);
                             last_sib = nodes[last_sib as usize].next_sib;
                         }
                         top.1 = last_sib;
@@ -718,18 +949,30 @@ struct TapeOut<'src> {
     sink: TapeSink<'src>,
     regs: <TapeSink<'src> as crate::model::DemandSink>::Regs,
     count: u32,
+    max_nodes: usize,
+    arena_bytes: usize,
+    max_arena_bytes: usize,
     src_is_ascii: bool,
     arena_is_ascii: bool,
 }
 
 impl<'src> TapeOut<'src> {
-    fn new(src: &'src [u8], src_is_ascii: bool, arena_is_ascii: bool) -> Self {
+    fn new(
+        src: &'src [u8],
+        src_is_ascii: bool,
+        arena_is_ascii: bool,
+        max_nodes: usize,
+        max_arena_bytes: usize,
+    ) -> Self {
         let mut sink = TapeSink::new(src);
         let regs = sink.init_regs();
         Self {
             sink,
             regs,
             count: 0,
+            max_nodes,
+            arena_bytes: 0,
+            max_arena_bytes,
             src_is_ascii,
             arena_is_ascii,
         }
@@ -755,6 +998,9 @@ impl<'src> TapeOut<'src> {
     #[inline(always)]
     fn open(&mut self, lo: u64, kind: NodeKind) -> Result<u32, HtmlError> {
         let idx = self.count;
+        if (idx as usize) >= self.max_nodes {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
         let (r, act) = self.sink.on_open(self.regs, lo, kind, NodeRole::Value);
         self.regs = r;
         self.check(act)?;
@@ -780,7 +1026,19 @@ impl<'src> TapeOut<'src> {
         (ns_id, h16): (u8, u16),
     ) -> Result<u32, HtmlError> {
         let idx = self.count;
+        if (idx as usize) >= self.max_nodes {
+            return Err(HtmlError::NodeLimitExceeded);
+        }
         let in_arena = span.in_arena();
+        if in_arena {
+            self.arena_bytes = self
+                .arena_bytes
+                .checked_add(bytes.len())
+                .ok_or(HtmlError::NodeLimitExceeded)?;
+            if self.arena_bytes > self.max_arena_bytes {
+                return Err(HtmlError::NodeLimitExceeded);
+            }
+        }
         let is_ascii =
             (self.src_is_ascii && (!in_arena || self.arena_is_ascii)) || bytes.is_ascii();
         let fl = extra_fl | if is_ascii { node_flags::PURE_ASCII } else { 0 };

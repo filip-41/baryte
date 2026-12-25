@@ -2785,3 +2785,89 @@ fn edit_session_cross_spec_verify_accepts_xml_to_yaml_and_config_targets() {
         .expect("Json -> Yaml verify");
     stury::validate(&yaml2.bytes, FormatId::Yaml).expect("valid YAML output");
 }
+
+#[test]
+fn merge_toml_array_of_tables_keyed_and_unkeyed_edits() {
+    // 1. Keyed merge adding a field inside an existing `[[items]]` table.
+    let base = b"[[items]]\nid = 1\nv = 10\n";
+    let ours = b"[[items]]\nid = 1\nv = 20\n";
+    let theirs = b"[[items]]\nid = 1\nv = 10\nextra = 30\n";
+    let opts = MergeOptions {
+        array_key: Some("id"),
+        ..MergeOptions::default()
+    };
+    let MergeResult::Clean(merged) =
+        merge_cst(base, ours, theirs, FormatId::Toml, &opts).expect("keyed AOT merge")
+    else {
+        panic!("expected clean keyed TOML AOT merge");
+    };
+    let merged_s = core::str::from_utf8(&merged).unwrap();
+    assert!(
+        merged_s.contains("[[items]]")
+            && merged_s.contains("v = 20")
+            && merged_s.contains("extra = 30"),
+        "unexpected keyed TOML AOT output:\n{merged_s}"
+    );
+    let parsed = parse_cst_value(&merged, FormatId::Toml);
+    let expected = parse_cst_value(b"[[items]]\nid = 1\nv = 20\nextra = 30\n", FormatId::Toml);
+    assert!(parsed.semantically_eq(&expected));
+
+    // 2. Unkeyed merge with non-conflicting root + `[[items]]` edit preserves `[[items]]`.
+    let u_base = b"root = 1\n# item comment\n[[items]]\na = 1\n";
+    let u_ours = b"root = 2\n# item comment\n[[items]]\na = 1\n";
+    let u_theirs = b"root = 1\n# item comment\n[[items]]\na = 1\nb = 2\n";
+    let MergeResult::Clean(u_merged) = merge_cst(
+        u_base,
+        u_ours,
+        u_theirs,
+        FormatId::Toml,
+        &MergeOptions::default(),
+    )
+    .expect("unkeyed AOT merge") else {
+        panic!("expected clean unkeyed TOML AOT merge");
+    };
+    let u_s = core::str::from_utf8(&u_merged).unwrap();
+    assert!(
+        u_s.contains("root = 2")
+            && u_s.contains("# item comment")
+            && u_s.contains("[[items]]")
+            && u_s.contains("a = 1")
+            && u_s.contains("b = 2"),
+        "unexpected unkeyed TOML AOT output:\n{u_s}"
+    );
+    let u_parsed = parse_cst_value(&u_merged, FormatId::Toml);
+    let u_expected = parse_cst_value(b"root = 2\n[[items]]\na = 1\nb = 2\n", FormatId::Toml);
+    assert!(u_parsed.semantically_eq(&u_expected));
+
+    // 3. Keyed merge appending a second `[[items]]` entry + numeric key `"0"` inside `[[items]]`.
+    let k2_theirs = b"[[items]]\nid = 1\nv = 10\nextra = 30\n\n[[items]]\nid = 2\nv = 40\n";
+    let MergeResult::Clean(k2_merged) =
+        merge_cst(base, ours, k2_theirs, FormatId::Toml, &opts).expect("keyed AOT append")
+    else {
+        panic!("expected clean keyed TOML AOT append");
+    };
+    let k2_val = parse_cst_value(&k2_merged, FormatId::Toml);
+    let k2_want = parse_cst_value(
+        b"[[items]]\nid = 1\nv = 20\nextra = 30\n\n[[items]]\nid = 2\nv = 40\n",
+        FormatId::Toml,
+    );
+    assert!(k2_val.semantically_eq(&k2_want));
+
+    let num_key_toml = b"[[items]]\n0 = \"old\"\n";
+    let num_key_patch = [DiffOp::Replace {
+        path: "/items/0/0".into(),
+        old_value: None,
+        value: DiffValue::String("new".into()),
+    }];
+    let patched = apply_patch_cst(
+        num_key_toml,
+        FormatId::Toml,
+        &num_key_patch,
+        EditOptions::default(),
+    )
+    .expect("numeric key inside AOT");
+    assert_eq!(
+        core::str::from_utf8(&patched.bytes).unwrap(),
+        "[[items]]\n0 = \"new\"\n"
+    );
+}

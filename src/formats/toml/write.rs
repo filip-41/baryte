@@ -225,6 +225,8 @@ impl<'a> TomlEmitCtx<'a> {
                     self.wrote = true;
                     d += 1;
                 }
+            } else {
+                self.emit_comments(oi, d);
             }
             let ns = self.tape.nodes();
             let ms = collect_tape_members(self.tape, oi, self.opts.sort_keys, &mut self.scratch)?;

@@ -8,7 +8,8 @@ use crate::host::ByteWrite;
 use crate::model::facts::{FactKind, FactMask, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
-    FormatWriter, WriteError, WriteOptions, WriteReport, present_facts_fast, write_date32_bytes,
+    FormatWriter, WriteError, WriteOptions, WriteReport, collect_markup_element, find_first_elem,
+    present_facts_fast, write_date32_bytes,
 };
 use crate::model::{NodeKind, TreeTape, node_flags};
 
@@ -322,7 +323,9 @@ fn encode_node(
     }
     let fl = node.flags();
     match node.kind() {
-        Some(NodeKind::String) if (fl & node_flags::NEEDS_DECODE) != 0 => {
+        Some(NodeKind::String | NodeKind::Text | NodeKind::Attr)
+            if (fl & node_flags::NEEDS_DECODE) != 0 =>
+        {
             scratch.clear();
             let _ = tape.decode_string(node, scratch);
             write_bytes(3, scratch, out);
@@ -454,6 +457,54 @@ fn encode_node(
             out.extend_from_slice(&[0xC4, 0x82]);
             write_i64(-i64::from(((node.n() >> 8) & 0xFF) as i8), out);
             write_i64(node.lo() as i64, out);
+        }
+        Some(NodeKind::Document) => match find_first_elem(tape, idx) {
+            Some(el) => encode_node(tape, facts, el, opts, depth, out, scratch)?,
+            None => out.push(0xF6),
+        },
+        Some(NodeKind::Element) => {
+            let (attrs, children, text) = collect_markup_element(tape, idx, scratch);
+            if attrs.is_empty() && children.is_empty() {
+                write_bytes(3, &text, out);
+            } else {
+                let mut pairs = Vec::with_capacity(
+                    attrs.len() + usize::from(!text.is_empty()) + children.len(),
+                );
+                for (k, v) in attrs {
+                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
+                    write_bytes(3, k.as_bytes(), &mut kb);
+                    write_bytes(3, v, &mut vb);
+                    pairs.push((kb, vb));
+                }
+                if !text.is_empty() {
+                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
+                    write_bytes(3, b"#text", &mut kb);
+                    write_bytes(3, &text, &mut vb);
+                    pairs.push((kb, vb));
+                }
+                for (tag, list) in children {
+                    let (mut kb, mut vb) = (Vec::new(), Vec::new());
+                    write_bytes(3, tag, &mut kb);
+                    if list.len() == 1 {
+                        encode_node(tape, facts, list[0], opts, depth + 1, &mut vb, scratch)?;
+                    } else {
+                        write_head(4, list.len() as u64, &mut vb);
+                        for el in list {
+                            encode_node(tape, facts, el, opts, depth + 1, &mut vb, scratch)?;
+                        }
+                    }
+                    pairs.push((kb, vb));
+                }
+                write_head(5, pairs.len() as u64, out);
+                if opts.deterministic {
+                    finish_sorted_map(pairs, opts, out)?;
+                } else {
+                    for (kb, vb) in pairs {
+                        out.extend_from_slice(&kb);
+                        out.extend_from_slice(&vb);
+                    }
+                }
+            }
         }
         _ => out.push(0xF6),
     }

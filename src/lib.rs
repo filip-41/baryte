@@ -1,16 +1,23 @@
 //! High-performance multi-format data engine, lossless CST editor, and vectorized query library.
 //!
 //! `stury` provides:
-//! - **JSON / NDJSON / JSONC / JSON5** (`formats::json`): strict RFC 8259 validation, zero-copy
-//!   flat-tape building ([`model::TreeTape`]), parallel single-document & NDJSON / RFC 7464
-//!   stream scanning, custom [`model::DemandSink`] callbacks, and streaming JSON writers.
-//! - **CSV / TSV** (`formats::csv`): parallel SIMD RFC 4180 sniffing, scanning with projection
-//!   and filter-before-parse pushdown, and streaming batch writing.
-//! - **Apache Parquet** (`formats::parquet`): native parallel reading with RowGroup + Page Index +
-//!   Bloom-filter pruning, coalesced [`host::ReadAt`] fetches, VARIANT v1 support, and zero-copy
-//!   string pages.
-//! - **YAML & XML** (`formats::yaml`, `formats::xml`) and **lossless CST editing** (`ops::edit`):
-//!   byte-preserving comment/style-aware edits across JSON, JSONC, JSON5, YAML, and XML.
+//! - **Unified top-level facade** (`stury::*`, re-exported from [`api`]): `sniff`, `validate`,
+//!   `convert`, `edit`, and `diff` across all enabled formats.
+//! - **Core data formats**: **JSON / NDJSON / JSONC / JSON5 / RFC 7464** (`formats::json`),
+//!   **CSV / TSV** (`formats::csv`), **Apache Parquet** (`formats::parquet`, with Page Index,
+//!   Bloom-filter pruning, coalesced [`host::ReadAt`] fetches, and VARIANT v1), **Apache Arrow
+//!   IPC** (`formats::arrow`), **CBOR** (`formats::cbor`), **MessagePack** (`formats::msgpack`),
+//!   and non-draining format/encoding sniffer (`formats::detect`).
+//! - **Markup, config & spreadsheet formats**: **YAML** (`formats::yaml`), **XML**
+//!   (`formats::xml`), **HTML5** (`formats::html`, including streaming rewriter), **TOML 1.0/1.1**
+//!   (`formats::toml`), **HCL** (`formats::hcl`), **INI** (`formats::ini`), **Dotenv**
+//!   (`formats::dotenv`), **Java `.properties`** (`formats::properties`), **Lua tables**
+//!   (`formats::lua`), and **Excel/ODS workbooks** (`formats::sheet`, streaming reader, formula
+//!   engine, and surgical OOXML/ODS writeback).
+//! - **Lossless CST editing & semantic diff/merge** (`ops::edit`, `ops::diff`): byte-preserving
+//!   comment/style-aware edits across JSON, JSONC, JSON5, YAML, XML, TOML, HCL, INI, Dotenv,
+//!   `.properties`, and Lua, plus primary-key columnar & cross-format semantic `diff` and guarded
+//!   3-way `merge`.
 //! - **Unified Query & Execution Engine** (`ir`, `engine`, `lang`, `ops::query`): SQL, `jq`, `sq`
 //!   (with declarative `check` validation and lossless `doc update`), JSONPath, XPath, CSS, and
 //!   `~peg` grammars over Arrow-compatible [`model::columnar::VectorBatch`]es.

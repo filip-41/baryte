@@ -12,11 +12,18 @@ use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
 use crate::host::{ByteWrite, IoError};
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-binary"
+))]
+use crate::model::NodeRole;
 use crate::model::facts::{FactMask, TreeFacts};
 use crate::model::format::{FormatId, RecordFraming};
-use crate::model::{NodeKind, TreeTape};
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-use crate::model::{NodeRole, node_flags};
+use crate::model::node_flags;
+use crate::model::{NodeKind, TreeTape};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
@@ -1058,8 +1065,13 @@ impl<'a> JsonSink<'a> {
     }
 }
 
-#[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]
-fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usize> {
+#[cfg(any(
+    feature = "fmt-json",
+    feature = "fmt-yaml",
+    feature = "fmt-xml",
+    feature = "fmt-binary"
+))]
+pub(crate) fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usize> {
     let nodes = tape.nodes();
     let end = doc_idx
         .saturating_add(nodes[doc_idx].n() as usize)
@@ -1077,6 +1089,59 @@ fn find_first_elem(tape: &TreeTape<'_>, doc_idx: usize) -> Option<usize> {
         };
     }
     None
+}
+
+#[cfg(feature = "fmt-binary")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn collect_markup_element<'a>(
+    tape: &'a TreeTape<'a>,
+    idx: usize,
+    scratch: &mut Vec<u8>,
+) -> (
+    Vec<(String, &'a [u8])>,
+    Vec<(&'a [u8], Vec<usize>)>,
+    Vec<u8>,
+) {
+    let nodes = tape.nodes();
+    let end = idx
+        .saturating_add(nodes.get(idx).map_or(0, |n| n.n() as usize))
+        .min(nodes.len());
+    let (mut attrs, mut children, mut text) = (
+        Vec::<(String, &'a [u8])>::new(),
+        Vec::<(&'a [u8], Vec<usize>)>::new(),
+        Vec::<u8>::new(),
+    );
+    let mut cur = idx + 2;
+    while cur < end {
+        let n = nodes[cur];
+        match n.kind() {
+            Some(NodeKind::String) if n.role() == Some(NodeRole::Key) => {
+                if cur + 1 < end && nodes[cur + 1].kind() == Some(NodeKind::Attr) {
+                    let k = alloc::format!("@{}", tape.decode_string_lossy(n, scratch));
+                    attrs.push((k, tape.raw_bytes(nodes[cur + 1]).unwrap_or(&[])));
+                }
+                cur += 2;
+            }
+            Some(NodeKind::Element) => {
+                if let Some(tag) = nodes.get(cur + 1).and_then(|tn| tape.raw_bytes(*tn)) {
+                    if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                        list.push(cur);
+                    } else {
+                        children.push((tag, alloc::vec![cur]));
+                    }
+                }
+                cur = tape.next_sibling(cur);
+            }
+            Some(NodeKind::Text) if !n.is_ws_only() => {
+                if let Some(raw) = tape.raw_bytes(n) {
+                    text.extend_from_slice(raw);
+                }
+                cur += 1;
+            }
+            _ => cur = tape.next_sibling(cur),
+        }
+    }
+    (attrs, children, text)
 }
 
 #[cfg(any(feature = "fmt-json", feature = "fmt-yaml", feature = "fmt-xml"))]

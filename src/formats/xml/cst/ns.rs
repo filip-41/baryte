@@ -555,27 +555,41 @@ pub(crate) fn snapshot_subtree_ns_needs(
     elem: NodeId,
 ) -> Result<SubtreeNsNeeds, EE> {
     let src_anc = effective_scope_at(tree, elem, false)?;
-    let (mut needs, mut local_prefixes, mut local_def_depth) =
-        (SubtreeNsNeeds::default(), Vec::<Vec<u8>>::new(), 0usize);
-    let mut stack: Vec<Result<NodeId, (usize, bool)>> = vec![Ok(elem)];
+    let (mut needs, mut local_prefixes, mut local_def_depth) = (
+        SubtreeNsNeeds::default(),
+        BTreeMap::<Vec<u8>, usize>::new(),
+        0usize,
+    );
+    type WalkItem = Result<NodeId, (Vec<Vec<u8>>, bool)>;
+    let mut stack: Vec<WalkItem> = vec![Ok(elem)];
 
     while let Some(act) = stack.pop() {
         let cur = match act {
-            Err((prev_len, had_def)) => {
-                local_prefixes.truncate(prev_len);
+            Err((declared, had_def)) => {
+                for p in declared {
+                    if let Some(cnt) = local_prefixes.get_mut(&p) {
+                        if *cnt <= 1 {
+                            local_prefixes.remove(&p);
+                        } else {
+                            *cnt -= 1;
+                        }
+                    }
+                }
                 local_def_depth -= usize::from(had_def);
                 continue;
             }
             Ok(id) => id,
         };
-        let (prev_len, mut declared_def) = (local_prefixes.len(), false);
+        let (mut declared, mut declared_def) = (Vec::new(), false);
         let attrs = element_attrs(tree, cur);
         for &attr in &attrs {
             if let Some(dp) = attr_name_bytes(tree, attr).and_then(NamespaceTable::xmlns_prefix) {
                 if dp.is_empty() {
                     declared_def = true;
                 } else if dp != b"xml" {
-                    local_prefixes.push(dp.to_vec());
+                    let owned = dp.to_vec();
+                    *local_prefixes.entry(owned.clone()).or_insert(0) += 1;
+                    declared.push(owned);
                 }
             }
         }
@@ -583,7 +597,7 @@ pub(crate) fn snapshot_subtree_ns_needs(
         let mut require = |pfx: &[u8]| {
             if !pfx.is_empty()
                 && pfx != b"xml"
-                && !local_prefixes.iter().any(|p| p.as_slice() == pfx)
+                && !local_prefixes.contains_key(pfx)
                 && let Some(uri) = src_anc.prefixes.get(pfx)
             {
                 needs
@@ -608,7 +622,7 @@ pub(crate) fn snapshot_subtree_ns_needs(
                 require(NamespaceTable::split_qname(name).0);
             }
         }
-        stack.push(Err((prev_len, declared_def)));
+        stack.push(Err((declared, declared_def)));
         let mark = stack.len();
         stack.extend(XmlElement::child_elements(tree, cur).map(|(_, c)| Ok(c)));
         stack[mark..].reverse();

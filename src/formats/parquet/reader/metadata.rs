@@ -317,6 +317,51 @@ fn read_thrift_at<T>(
     parse(&buf).map(Some)
 }
 
+fn validate_offset_index(
+    oi: &OffsetIndex,
+    file_len: u64,
+    chunk_bounds: Option<(u64, u64)>,
+) -> Result<(), ParquetError> {
+    let mut prev_end = 4u64;
+    let mut prev_row: Option<u64> = None;
+    for loc in &oi.page_locations {
+        let off = pos_u64(loc.offset, "negative OffsetIndex page offset")?;
+        let sz = u64::try_from(loc.compressed_page_size)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(ParquetError::Corrupt(
+                "invalid OffsetIndex compressed_page_size",
+            ))?;
+        let end = off
+            .checked_add(sz)
+            .filter(|&e| e <= file_len)
+            .ok_or(ParquetError::Corrupt("OffsetIndex page out of file bounds"))?;
+        if off < prev_end {
+            return Err(ParquetError::Corrupt(
+                "OffsetIndex page locations must be monotonic and non-overlapping",
+            ));
+        }
+        if let Some((c_start, c_end)) = chunk_bounds
+            && (off < c_start || end > c_end)
+        {
+            return Err(ParquetError::Corrupt(
+                "OffsetIndex page location outside column chunk bounds",
+            ));
+        }
+        let first_row = pos_u64(loc.first_row_index, "negative OffsetIndex first_row_index")?;
+        if let Some(pr) = prev_row
+            && first_row < pr
+        {
+            return Err(ParquetError::Corrupt(
+                "OffsetIndex first_row_index must be monotonic",
+            ));
+        }
+        prev_end = end;
+        prev_row = Some(first_row);
+    }
+    Ok(())
+}
+
 pub(super) fn load_offset_index(
     reader: &dyn ReadAt,
     chunk: &ColumnChunk,
@@ -324,9 +369,19 @@ pub(super) fn load_offset_index(
     let (Some(off), Some(len)) = (chunk.offset_index_offset, chunk.offset_index_length) else {
         return Ok(None);
     };
-    read_thrift_at(reader, off, len, |b| {
+    let Some(oi) = read_thrift_at(reader, off, len, |b| {
         CompactReader::new(b).read_offset_index()
-    })
+    })?
+    else {
+        return Ok(None);
+    };
+    let bounds = chunk
+        .meta_data
+        .as_ref()
+        .map(column_chunk_bounds)
+        .transpose()?;
+    validate_offset_index(&oi, reader.len(), bounds)?;
+    Ok(Some(oi))
 }
 
 pub(super) fn load_page_indexes(

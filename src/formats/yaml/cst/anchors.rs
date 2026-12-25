@@ -2,12 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{string::String, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 use super::build::{clone_and_patch_block_scalar, is_block_scalar_node, shift_yaml_subtree_indent};
 use super::edit::{
-    decoded_entry_key, ensure_node_ends_with_nl, promote_compact_first_entry,
-    resolve_yaml_insert_index,
+    check_yaml_depth_for_subtree, decoded_entry_key, ensure_node_ends_with_nl,
+    promote_compact_first_entry, resolve_yaml_insert_index,
 };
 use super::facts::is_inside_implicit_block_key;
 use super::format::build_flow_from_node;
@@ -18,7 +23,6 @@ use super::{
     is_node_missing_nl, key_ends_with_unspaced_prop, node_anchor_token, node_base_indent_col,
     node_decorations, scalar_payload_token, spaces_trivia, synth_mapping_entry,
 };
-use crate::model::cst::SyntaxKind as SK;
 use crate::model::cst::driver::{MutationKind as MK, Position, UnshareEvent};
 use crate::model::cst::editor::BatchEditor;
 use crate::model::cst::helpers::{
@@ -28,6 +32,64 @@ use crate::model::cst::helpers::{
 use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, IndentedBlock as IB};
 use crate::model::cst::tree::{ChildId, CstTree, NodeId, node_flags as NF};
 use crate::model::cst::trivia::{CommentPolicy, is_multiline_interior};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK};
+
+const MAX_UNSHARE_CLONED_NODES: usize = 65_536;
+const MAX_UNSHARE_CLONED_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct CloneBudget {
+    nodes: usize,
+    bytes: usize,
+}
+
+impl CloneBudget {
+    fn charge_subtree(&mut self, tree: &CstTree, root: NodeId) -> Result<(), EE> {
+        let mut stack = vec![ChildId::node(root)?];
+        while let Some(cid) = stack.pop() {
+            if let Some(tid) = cid.as_token() {
+                self.nodes = self.nodes.saturating_add(1);
+                let add = tree.token_bytes(tid).len()
+                    + tree
+                        .leading_trivia(tid)
+                        .iter()
+                        .map(|p| tree.trivia_bytes(*p).len())
+                        .sum::<usize>()
+                    + tree
+                        .trailing_trivia(tid)
+                        .iter()
+                        .map(|p| tree.trivia_bytes(*p).len())
+                        .sum::<usize>();
+                self.bytes = self.bytes.saturating_add(add);
+            } else if let Some(nid) = cid.as_node() {
+                self.nodes = self.nodes.saturating_add(1);
+                stack.extend(tree.children_of(nid).iter().rev().copied());
+            }
+            if self.nodes > MAX_UNSHARE_CLONED_NODES || self.bytes > MAX_UNSHARE_CLONED_BYTES {
+                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Walks branch nodes in postorder from `roots` (left-to-right children before parents).
+fn walk_postorder(tree: &CstTree, roots: Vec<NodeId>, mut visit: impl FnMut(NodeId)) {
+    let mut stack: Vec<(NodeId, bool)> = roots.into_iter().rev().map(|n| (n, false)).collect();
+    while let Some((nid, done)) = stack.pop() {
+        if done {
+            visit(nid);
+        } else {
+            stack.push((nid, true));
+            stack.extend(
+                tree.children_of(nid)
+                    .iter()
+                    .rev()
+                    .filter_map(|c| c.as_node().map(|n| (n, false))),
+            );
+        }
+    }
+}
 
 /// Walks branch nodes in preorder from `roots`, stopping early when `visit` returns `false`.
 pub(super) fn walk_preorder(
@@ -121,6 +183,7 @@ pub(super) fn prepare_mutation(
     allow_unshare: bool,
     unshared: &mut Vec<UnshareEvent>,
 ) -> Result<ChildId, EE> {
+    let mut budget = CloneBudget::default();
     if let Ok(val_nid) = resolve_value_node(tree, target, entry_value_node)
         && tree.is_kind(val_nid, SK::YAML_ALIAS)
     {
@@ -129,7 +192,7 @@ pub(super) fn prepare_mutation(
             return Err(EE::AliasUnshare);
         }
         let was_direct = target.as_node() == Some(val_nid);
-        let new_nid = materialize_alias_site(tree, val_nid, anchor_node)?;
+        let new_nid = materialize_alias_site_budgeted(tree, val_nid, anchor_node, &mut budget)?;
         unshared.push(UnshareEvent {
             anchor: name,
             reason: "unshared YAML alias target",
@@ -148,32 +211,30 @@ pub(super) fn prepare_mutation(
         return Err(EE::LayoutConflict);
     }
 
+    let mut seen_anchored: BTreeSet<NodeId> = BTreeSet::new();
     let mut anchored: Vec<(NodeId, String)> = Vec::new();
-    let push_anc = |t: &CstTree, nid: NodeId, out: &mut Vec<(NodeId, String)>| {
+    let mut push_anc = |t: &CstTree, nid: NodeId| {
         if let Some(name) = anchor_name_of(t, nid)
-            && !out.iter().any(|(id, _)| *id == nid)
+            && seen_anchored.insert(nid)
         {
-            out.push((nid, name));
+            anchored.push((nid, name));
         }
     };
     let parent = tree.parent_of(anchor_root);
     let entry_key = matches!(tree.kind_of(parent), Some(SK::ENTRY | SK::YAML_MERGE_KEY))
         .then(|| entry_key_node(tree, parent))
         .flatten();
-    push_anc(tree, anchor_root, &mut anchored);
     let mut roots = Vec::new();
-    if matches!(kind, MK::ValueReplace | MK::DeleteEntry | MK::LayoutConvert) {
-        roots.push(anchor_root);
-    }
     if matches!(kind, MK::DeleteEntry | MK::RenameKey)
         && let Some(kn) = entry_key.filter(|&k| k != anchor_root || matches!(kind, MK::RenameKey))
     {
         roots.push(kn);
     }
-    walk_preorder(tree, roots, |nid| {
-        push_anc(tree, nid, &mut anchored);
-        true
-    });
+    if matches!(kind, MK::ValueReplace | MK::DeleteEntry | MK::LayoutConvert) {
+        roots.push(anchor_root);
+    }
+    walk_postorder(tree, roots, |nid| push_anc(tree, nid));
+    push_anc(tree, anchor_root);
     if !matches!(
         kind,
         MK::FactMutate {
@@ -182,30 +243,34 @@ pub(super) fn prepare_mutation(
     ) {
         let mut cur = parent;
         while !cur.is_none() && !tree.is_kind(cur, SK::YAML_DOCUMENT) {
-            push_anc(tree, cur, &mut anchored);
+            push_anc(tree, cur);
             cur = tree.parent_of(cur);
         }
     }
 
-    for (anc_nid, anc_name) in anchored {
-        let refs = find_live_aliases_for_anchor(tree, anc_nid, anc_name.as_bytes());
-        if refs.is_empty() {
-            continue;
-        }
-        if !allow_unshare {
-            return Err(EE::AliasUnshare);
-        }
-        for alias_site in refs.into_iter().rev() {
-            if tree.is_node_reachable_from_root(alias_site)
-                && !tree.is_ancestor_of(anc_nid, alias_site)
-            {
-                materialize_alias_site(tree, alias_site, anc_nid)?;
+    if !anchored.is_empty()
+        && let Some(doc) = enclosing_document(tree, anchor_root)
+    {
+        let refs_by_target = find_live_aliases_for_anchors(tree, doc, &anchored);
+        for ((anc_nid, anc_name), refs) in anchored.into_iter().zip(refs_by_target) {
+            if refs.is_empty() {
+                continue;
             }
+            if !allow_unshare {
+                return Err(EE::AliasUnshare);
+            }
+            for alias_site in refs.into_iter().rev() {
+                if tree.is_node_reachable_from_root(alias_site)
+                    && !tree.is_ancestor_of(anc_nid, alias_site)
+                {
+                    materialize_alias_site_budgeted(tree, alias_site, anc_nid, &mut budget)?;
+                }
+            }
+            unshared.push(UnshareEvent {
+                anchor: anc_name,
+                reason: "unshared aliases referencing mutated anchor",
+            });
         }
-        unshared.push(UnshareEvent {
-            anchor: anc_name,
-            reason: "unshared aliases referencing mutated anchor",
-        });
     }
 
     if matches!(kind, MK::DeleteEntry | MK::RenameKey) && tree.is_kind(parent, SK::ENTRY) {
@@ -220,7 +285,7 @@ pub(super) fn prepare_mutation(
             if !allow_unshare {
                 return Err(EE::AliasUnshare);
             }
-            expand_and_remove_merge_keys(tree, map_nid, unshared)?;
+            expand_and_remove_merge_keys(tree, map_nid, unshared, &mut budget)?;
         }
     }
     Ok(target)
@@ -230,8 +295,9 @@ fn expand_and_remove_merge_keys(
     tree: &mut CstTree,
     map_nid: NodeId,
     unshared: &mut Vec<UnshareEvent>,
+    budget: &mut CloneBudget,
 ) -> Result<(), EE> {
-    let mut seen_keys: Vec<Vec<u8>> = tree
+    let mut seen_keys: BTreeSet<Vec<u8>> = tree
         .children_of(map_nid)
         .iter()
         .filter_map(|&c| {
@@ -242,15 +308,14 @@ fn expand_and_remove_merge_keys(
     let mut to_materialize = Vec::new();
     walk_merge_entries(tree, map_nid, |en, cid, anc| {
         if let Some(kb) = decoded_entry_key(tree, cid).map(|k| k.into_owned())
-            && !seen_keys.contains(&kb)
+            && seen_keys.insert(kb)
         {
-            seen_keys.push(kb);
             to_materialize.push((en, String::from(anc)));
         }
         true
     });
     for (src_entry, anchor) in to_materialize {
-        materialize_inherited_entry(tree, map_nid, src_entry)?;
+        materialize_inherited_entry_budgeted(tree, map_nid, src_entry, budget)?;
         unshared.push(UnshareEvent {
             anchor,
             reason: "expanded YAML merge key before delete/rename",
@@ -345,29 +410,32 @@ pub(super) fn find_anchor_for_alias(
     Ok((name, latest.ok_or(EE::SyntaxError)?))
 }
 
-fn find_live_aliases_for_anchor(
+fn find_live_aliases_for_anchors(
     tree: &CstTree,
-    anchor_nid: NodeId,
-    anchor_name: &[u8],
-) -> Vec<NodeId> {
-    let Some(doc) = enclosing_document(tree, anchor_nid) else {
-        return Vec::new();
-    };
-    let (mut seen_def, mut refs) = (false, Vec::new());
+    doc: NodeId,
+    targets: &[(NodeId, String)],
+) -> Vec<Vec<NodeId>> {
+    let mut target_by_nid: BTreeMap<NodeId, usize> = BTreeMap::new();
+    let mut active: BTreeMap<&[u8], Option<usize>> = BTreeMap::new();
+    for (idx, (nid, name)) in targets.iter().enumerate() {
+        target_by_nid.insert(*nid, idx);
+        active.insert(name.as_bytes(), None);
+    }
+    let mut refs_by_target: Vec<Vec<NodeId>> = vec![Vec::new(); targets.len()];
     walk_preorder(tree, vec![doc], |cur| {
-        if cur == anchor_nid {
-            seen_def = true;
-        } else if seen_def {
-            if has_anchor(tree, cur, anchor_name) {
-                return false;
-            }
-            if tree.is_kind(cur, SK::YAML_ALIAS) && alias_bytes(tree, cur) == Some(anchor_name) {
-                refs.push(cur);
-            }
+        if let Some(name) = anchor_bytes(tree, cur)
+            && let Some(slot) = active.get_mut(name)
+        {
+            *slot = target_by_nid.get(&cur).copied();
+        } else if tree.is_kind(cur, SK::YAML_ALIAS)
+            && let Some(name) = alias_bytes(tree, cur)
+            && let Some(&Some(idx)) = active.get(name)
+        {
+            refs_by_target[idx].push(cur);
         }
         true
     });
-    refs
+    refs_by_target
 }
 
 pub(super) fn find_inherited_merge_entry(
@@ -391,7 +459,19 @@ pub(super) fn materialize_alias_site(
     alias_site: NodeId,
     anchor_node: NodeId,
 ) -> Result<NodeId, EE> {
+    let mut budget = CloneBudget::default();
+    materialize_alias_site_budgeted(tree, alias_site, anchor_node, &mut budget)
+}
+
+fn materialize_alias_site_budgeted(
+    tree: &mut CstTree,
+    alias_site: NodeId,
+    anchor_node: NodeId,
+    budget: &mut CloneBudget,
+) -> Result<NodeId, EE> {
+    budget.charge_subtree(tree, anchor_node)?;
     let (parent, slot) = node_parent_and_slot(tree, alias_site)?;
+    check_yaml_depth_for_subtree(tree, parent, tree, anchor_node)?;
     let (in_flow, is_entry) = (
         tree.node_has_flag(parent, NF::FLOW),
         tree.kind_of(parent).is_some_and(SK::is_entry_or_item),
@@ -480,6 +560,18 @@ pub(super) fn materialize_inherited_entry(
     target_map: NodeId,
     source_entry: NodeId,
 ) -> Result<NodeId, EE> {
+    let mut budget = CloneBudget::default();
+    materialize_inherited_entry_budgeted(tree, target_map, source_entry, &mut budget)
+}
+
+fn materialize_inherited_entry_budgeted(
+    tree: &mut CstTree,
+    target_map: NodeId,
+    source_entry: NodeId,
+    budget: &mut CloneBudget,
+) -> Result<NodeId, EE> {
+    budget.charge_subtree(tree, source_entry)?;
+    check_yaml_depth_for_subtree(tree, target_map, tree, source_entry)?;
     let (src_map, nl) = (
         tree.parent_of(source_entry),
         detect_newline_with_ancestors(tree, target_map),

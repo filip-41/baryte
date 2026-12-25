@@ -7,14 +7,16 @@ use alloc::{vec, vec::Vec};
 
 use super::{JsonDialect, entry_value_node, member_key_token, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
-use crate::model::cst::helpers::{eol_len, radix_to_decimal, record_token_comments_to_facts};
+use crate::model::cst::helpers::{
+    MAX_RADIX_DIGITS, eol_len, radix_to_decimal, record_token_comments_to_facts,
+};
 use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE};
 use crate::model::cst::source::{SourceBuf, SpanRef};
 use crate::model::cst::tree::{
     ChildId, CstBuilder, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece,
     node_flags as NF, token_flags as TF,
 };
-use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::{FactKind, FactStyle, TreeFacts};
 use crate::model::{
     DEFAULT_MAX_DEPTH, DemandSink, NodeKind as NK, NodeRole as NR, SinkAction, TapeSink, TreeTape,
@@ -398,8 +400,16 @@ fn scan_number(b: &[u8], start: usize, dialect: JsonDialect) -> Result<usize, EE
             }
         }
         if b[i] == b'0' && matches!(b.get(i + 1), Some(b'x' | b'X')) {
-            let end = skip_while(b, i + 2, u8::is_ascii_hexdigit);
-            return (end > i + 2).then_some(end).ok_or(EE::SyntaxError);
+            let hex_start = i + 2;
+            let end = skip_while(b, hex_start, u8::is_ascii_hexdigit);
+            if end == hex_start {
+                return Err(EE::SyntaxError);
+            }
+            let nz = skip_while(b, hex_start, |&c| c == b'0');
+            if end - nz > MAX_RADIX_DIGITS {
+                return Err(EE::Limit(CstLimitError::TokenTooLarge));
+            }
+            return Ok(end);
         }
     }
     let has_int = match b[i] {

@@ -3231,3 +3231,348 @@ fn xlsx_streaming_early_stop_budget_monotonicity_carry_cap_and_store_size_check(
     // Budget must NOT have been charged by the rejected forged STORED entry, so 8 KiB `ok.bin` succeeds!
     assert_eq!(arc.read_entry(&arc.entries()[1]).unwrap(), ok_payload);
 }
+
+#[test]
+fn sheet_dos_caps_sparse_tape_formula_fuel_xml_attrs_and_ods_overflow() {
+    use stury::formats::sheet::dates::parse_ods_time_duration_days;
+    use stury::formats::sheet::formula::{normalize_formula, recalculate_workbook};
+    use stury::formats::sheet::workbook_to_tree_tape;
+
+    // 1. Sparse sheet (`A1` = 64 KiB header, `A1048576` = 1) rejected by tree-tape byte cap.
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("Sparse");
+    sh.set(0, 0, CellData::value(CellValue::Str("H".repeat(64 * 1024))));
+    sh.set(1_048_575, 0, CellData::value(CellValue::Int(1)));
+    wb.sheets.push(sh);
+    let err = workbook_to_tree_tape(&wb, true, &SheetLimits::default()).unwrap_err();
+    assert!(matches!(err, SheetError::LimitExceeded(_)));
+
+    // 2. `normalize_formula` on 200k unclosed '[' finishes linearly without quadratic scans.
+    let unclosed = "[".repeat(200_000);
+    assert_eq!(normalize_formula(&unclosed).len(), 200_000);
+
+    // 3. Uncharged `<si/>`, numeric `<c><v>1</v></c>`, and ODS `<text:p/>` floods honor budgets.
+    let mut sst_flood = String::from(
+        r#"<?xml version="1.0"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">"#,
+    );
+    for _ in 0..4_000 {
+        sst_flood.push_str("<si/>");
+    }
+    sst_flood.push_str("</sst>");
+    let empty_ws = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#;
+    let xlsx_si = minimal_xlsx_with_parts(empty_ws.as_bytes(), Some(sst_flood.as_bytes()));
+    let err_si = SheetReader::open(&xlsx_si)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 64 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err_si, SheetError::LimitExceeded(_)));
+
+    let mut num_ws = String::from(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">"#,
+    );
+    for _ in 0..2_000 {
+        num_ws.push_str("<c><v>1</v></c>");
+    }
+    num_ws.push_str("</row></sheetData></worksheet>");
+    let xlsx_num = minimal_xlsx_with_parts(num_ws.as_bytes(), None);
+    let err_num = SheetReader::open(&xlsx_num)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 64 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err_num, SheetError::LimitExceeded(_)));
+
+    let mut ods_p = String::from(
+        r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet><table:table table:name="S"><table:table-row><table:table-cell office:value-type="string">"#,
+    );
+    for _ in 0..4_000 {
+        ods_p.push_str("<text:p/>");
+    }
+    ods_p.push_str(
+        "</table:table-cell></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>",
+    );
+    let mut zw = ZipWriter::new();
+    zw.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw.add_deflated("content.xml", ods_p.as_bytes()).unwrap();
+    let ods_bytes = zw.finish().unwrap();
+    let err_ods = SheetReader::open(&ods_bytes)
+        .unwrap()
+        .read_workbook(&SheetReadOptions {
+            limits: SheetLimits {
+                max_uncompressed_bytes: 64 * 1024,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(err_ods, SheetError::LimitExceeded(_)));
+
+    // 4. Formula fuel cap catches literal-range fan-out and wildcard runs cleanly.
+    let mut wb_fuel = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sf = SheetData::new("Fuel");
+    for r in 0..5_000u32 {
+        sf.set(r, 0, CellData::value(CellValue::Int(1)));
+    }
+    for r in 0..500u32 {
+        sf.set(
+            r,
+            1,
+            CellData {
+                value: CellValue::Empty,
+                formula: Some("SUM(A1:A5000)".into()),
+                style_id: None,
+            },
+        );
+    }
+    wb_fuel.sheets.push(sf);
+    let err_fuel = recalculate_workbook(&mut wb_fuel, None, &SheetLimits::default()).unwrap_err();
+    assert!(matches!(err_fuel, SheetError::LimitExceeded(_)));
+
+    // 5. XML start tag exceeding 4096 attributes rejected with LimitExceeded.
+    let mut wide_xml = String::from(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c "#,
+    );
+    for i in 0..4_200usize {
+        wide_xml.push_str(&format!(r#"a{i}="" "#));
+    }
+    wide_xml.push_str("/></row></sheetData></worksheet>");
+    let xlsx_wide = minimal_xlsx_with_parts(wide_xml.as_bytes(), None);
+    let err_wide = SheetReader::open(&xlsx_wide)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap_err();
+    assert!(matches!(err_wide, SheetError::LimitExceeded(_)));
+
+    // 6. Overflowing ODS duration returns `#NUM!` instead of `Float(inf)`.
+    let huge_dur = format!("PT{}S", "9".repeat(320));
+    assert_eq!(parse_ods_time_duration_days(&huge_dur), None);
+    let ods_dur_xml = format!(
+        r#"<?xml version="1.0"?><office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"><office:body><office:spreadsheet><table:table table:name="T"><table:table-row><table:table-cell office:value-type="time" office:time-value="{huge_dur}"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"#
+    );
+    let mut zw2 = ZipWriter::new();
+    zw2.add_stored(
+        "mimetype",
+        b"application/vnd.oasis.opendocument.spreadsheet",
+    )
+    .unwrap();
+    zw2.add_deflated("content.xml", ods_dur_xml.as_bytes())
+        .unwrap();
+    let ods_dur_bytes = zw2.finish().unwrap();
+    let wb_dur = SheetReader::open(&ods_dur_bytes)
+        .unwrap()
+        .read_workbook(&SheetReadOptions::default())
+        .unwrap();
+    assert_eq!(
+        wb_dur.sheets[0].value_at(0, 0),
+        &CellValue::Error("#NUM!".into())
+    );
+}
+
+#[test]
+fn sheet_formula_sparse_column_range_scan_charges_fuel_for_skipped_columns() {
+    use stury::formats::sheet::formula::recalculate_workbook;
+
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("SparseCol");
+    // Populate 5,000 values in column B while leaving column A completely empty.
+    for r in 0..5_000u32 {
+        sh.set(r, 1, CellData::value(CellValue::Int(1)));
+    }
+    // 500 formulas scanning empty A1:A5000 visit 500 * 5,000 = 2.5M BTree entries in column B
+    // (exceeding the 2M step fuel limit even though 0 cells match column A).
+    for r in 0..500u32 {
+        sh.set(r, 2, CellData::formula("SUM(A1:A5000)", CellValue::Empty));
+    }
+    wb.sheets.push(sh);
+    let err = recalculate_workbook(&mut wb, None, &SheetLimits::default()).unwrap_err();
+    assert!(matches!(err, SheetError::LimitExceeded(_)));
+}
+
+#[test]
+fn sheet_formula_dag_range_scan_bounds_non_matching_target_cells() {
+    use stury::formats::sheet::formula::recalculate_workbook;
+
+    let mut wb = WorkbookData::new(SheetFormat::Xlsx);
+    let mut sh = SheetData::new("DagScan");
+    // 2,000 formula cells in column B are in `target`, while column A has zero formula cells.
+    for r in 0..2_000u32 {
+        sh.set(r, 1, CellData::formula("1+0", CellValue::Empty));
+    }
+    // 1,500 formula cells in column C reference A1:A2000: 0 DAG edges are added, yet scanning
+    // `target.range` across rows 0..2000 visits >2M non-matching formula cells in columns B and C.
+    for r in 0..1_500u32 {
+        sh.set(r, 2, CellData::formula("SUM(A1:A2000)", CellValue::Empty));
+    }
+    wb.sheets.push(sh);
+    let err = recalculate_workbook(&mut wb, None, &SheetLimits::default()).unwrap_err();
+    assert!(matches!(err, SheetError::LimitExceeded(_)));
+}
+
+#[test]
+fn sheet_batch_writer_scales_decimals_and_preserves_complex_and_constant_types() {
+    use stury::formats::sheet::SheetBatchWriter;
+    use stury::model::columnar::{
+        BufferBacking, BufferBackingList, ColumnData, ColumnVector, LogicalType, ScalarValue,
+        StringView, VARIANT_EMPTY_METADATA, VariantColumn, VectorBatch,
+    };
+    use stury::model::format::FormatId;
+    use stury::model::write::{FormatBatchWriter, WriteOptions};
+
+    let mut vbufs = BufferBackingList::new();
+    // Variant BASIC_ARRAY `[7]`: hdr=0x03 (off_size=1), len=1, offsets=[0, 2], elem=[PRIM_INT8(3<<2), 7].
+    let vraw = vec![0x03u8, 1, 0, 2, 0x03 << 2, 7];
+    let _ = vbufs.push(BufferBacking::from_vec(vraw.clone()));
+    let vc = VariantColumn::from_parts(
+        VARIANT_EMPTY_METADATA.to_vec(),
+        vec![StringView::try_from_slice(&vraw, 0, 0).unwrap()],
+        vbufs,
+    );
+    let mut sbufs = BufferBackingList::new();
+    let _ = sbufs.push(BufferBacking::from_vec(b"v".to_vec()));
+    let sv = StringView::try_from_slice(b"v", 0, 0).unwrap();
+
+    let schema = vec![
+        LogicalType::Decimal {
+            precision: 9,
+            scale: 2,
+        },
+        LogicalType::Decimal {
+            precision: 18,
+            scale: -2,
+        },
+        LogicalType::Decimal {
+            precision: 38,
+            scale: 3,
+        },
+        LogicalType::Decimal {
+            precision: 10,
+            scale: 2,
+        },
+        LogicalType::UInt64,
+        LogicalType::Decimal {
+            precision: 38,
+            scale: 0,
+        },
+        LogicalType::List(Box::new(LogicalType::Int64)),
+        LogicalType::Struct(vec![("k".into(), LogicalType::Utf8)].into()),
+        LogicalType::Variant,
+    ];
+    let batch = VectorBatch {
+        columns: vec![
+            ColumnVector::new(schema[0].clone(), ColumnData::FlatI32(vec![12_345])),
+            ColumnVector::new(schema[1].clone(), ColumnData::FlatI64(vec![5])),
+            ColumnVector::new(schema[2].clone(), ColumnData::FlatI128(vec![-98_765])),
+            ColumnVector::new(
+                schema[3].clone(),
+                ColumnData::Constant {
+                    value: ScalarValue::Decimal128 {
+                        value: 4_250,
+                        precision: 10,
+                        scale: 2,
+                    },
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(
+                schema[4].clone(),
+                ColumnData::Constant {
+                    value: ScalarValue::UInt64(9_001),
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(
+                schema[5].clone(),
+                ColumnData::Constant {
+                    value: ScalarValue::Int128(-77),
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(
+                schema[6].clone(),
+                ColumnData::List {
+                    offsets: vec![0, 2],
+                    values: Box::new(ColumnVector::new(
+                        LogicalType::Int64,
+                        ColumnData::FlatI64(vec![1, 2]),
+                    )),
+                },
+            ),
+            ColumnVector::new(
+                schema[7].clone(),
+                ColumnData::Struct {
+                    fields: vec![(
+                        "k".into(),
+                        ColumnVector::new(
+                            LogicalType::Utf8,
+                            ColumnData::StringView {
+                                views: vec![sv],
+                                buffers: sbufs,
+                            },
+                        ),
+                    )],
+                    len: 1,
+                },
+            ),
+            ColumnVector::new(schema[8].clone(), ColumnData::Variant(Box::new(vc))),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    let cols = [
+        "d32", "d64", "d128", "dconst", "u64c", "i128c", "lst", "obj", "var",
+    ];
+    for fmt in [FormatId::Xlsx, FormatId::Ods] {
+        let mut bytes = Vec::new();
+        let mut w = SheetBatchWriter::new(fmt, WriteOptions::default()).unwrap();
+        w.begin(&cols, &schema, &mut bytes).unwrap();
+        w.write_batch(&batch, &mut bytes).unwrap();
+        w.finish(&mut bytes).unwrap();
+
+        let wb = SheetReader::open(&bytes)
+            .unwrap()
+            .read_workbook(&SheetReadOptions::default())
+            .unwrap();
+        let sh = &wb.sheets[0];
+        assert_eq!(sh.value_at(1, 0), &CellValue::Float(123.45), "fmt={fmt:?}");
+        assert_eq!(sh.value_at(1, 1), &CellValue::Int(500), "fmt={fmt:?}");
+        assert_eq!(sh.value_at(1, 2), &CellValue::Float(-98.765), "fmt={fmt:?}");
+        assert_eq!(sh.value_at(1, 3), &CellValue::Float(42.5), "fmt={fmt:?}");
+        assert_eq!(sh.value_at(1, 4), &CellValue::Int(9_001), "fmt={fmt:?}");
+        assert_eq!(sh.value_at(1, 5), &CellValue::Int(-77), "fmt={fmt:?}");
+        assert_eq!(
+            sh.value_at(1, 6),
+            &CellValue::Str("[1,2]".into()),
+            "fmt={fmt:?}"
+        );
+        assert_eq!(
+            sh.value_at(1, 7),
+            &CellValue::Str("{\"k\":\"v\"}".into()),
+            "fmt={fmt:?}"
+        );
+        assert_eq!(
+            sh.value_at(1, 8),
+            &CellValue::Str("[7]".into()),
+            "fmt={fmt:?}"
+        );
+    }
+}

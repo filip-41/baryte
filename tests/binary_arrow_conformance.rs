@@ -1,8 +1,13 @@
 //! Comprehensive conformance, round-trip, zero-copy, parallel SQL `TableSource`, differential
-//! Odin `stury`, and adversarial DoS tests for M3 Binary Formats (`cbor`, `msgpack`), Zero-Dep
+//! Odin `stury`, and adversarial DoS tests for Binary Formats (`cbor`, `msgpack`), Zero-Dep
 //! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
 
-#![cfg(all(feature = "std", feature = "fmt-binary", feature = "fmt-arrow"))]
+#![cfg(all(
+    feature = "std",
+    feature = "fmt-binary",
+    feature = "fmt-arrow",
+    feature = "query-core"
+))]
 
 use std::error::Error;
 use std::io::{Cursor, Read, Write};
@@ -2618,8 +2623,8 @@ fn arrow_compression_rejects_corrupt_zstd_lz4_bombs_dictid_trailing() {
 }
 
 #[test]
-fn binary_and_detect_edge_regressions() {
-    // P2-1: CBOR NodeKind::Number (-9223372036854775809) without facts emits exact MT 1 (no float loss).
+fn binary_and_detect_edge_cases() {
+    // CBOR NodeKind::Number (-9223372036854775809) without facts emits exact MT 1 (no float loss).
     let raw_neg = hex("3b 80 00 00 00 00 00 00 00");
     let doc_neg = cbor::parse(&raw_neg).unwrap();
     assert_eq!(cbor::to_bytes(&doc_neg.tape, None, false).unwrap(), raw_neg);
@@ -2630,7 +2635,7 @@ fn binary_and_detect_edge_regressions() {
         .unwrap();
     assert_eq!(out, hex("1b 80 00 00 00 00 00 00 00"));
 
-    // P2-3: CBOR Tag 24 preserves inner DepthExceeded; Tag 0 enforces uppercase T/Z & 23:59 leap second.
+    // CBOR Tag 24 preserves inner DepthExceeded; Tag 0 enforces uppercase T/Z & 23:59 leap second.
     let deep_inner = vec![0x81u8; 10];
     let mut t24_deep = vec![0xD8, 0x18, 0x40 | deep_inner.len() as u8];
     t24_deep.extend_from_slice(&deep_inner);
@@ -2663,7 +2668,7 @@ fn binary_and_detect_edge_regressions() {
     good_leap.extend_from_slice(b"2017-01-01T00:59:60+01:00");
     assert!(cbor::parse(&good_leap).is_ok());
 
-    // P2-4: detect.rs XML leading comment, UTF-16 surrogate pair, binary FF FE, deflated XLSX.
+    // detect.rs XML leading comment, UTF-16 surrogate pair, binary FF FE, deflated XLSX.
     assert_eq!(
         sniff_bytes(b"<!-- header comment -->\n<root><a/></root>").format,
         Some(FormatId::Xml)
@@ -3025,4 +3030,759 @@ fn cbor_and_msgpack_parse_stream_each_parity_and_errors() {
     .unwrap_err();
     assert_eq!(count, 1);
     assert!(matches!(err, MsgPackError::DepthExceeded(_)));
+}
+
+#[test]
+fn arrow_ipc_security_caps_and_non_aliasing_guards() {
+    // 1. Cumulative materialized bytes across columns enforce `max_buffer_bytes` per batch.
+    let n = 1024usize;
+    let batch = OwnedBatch {
+        columns: (0..4)
+            .map(|_| ColumnVector::new(LogicalType::Int64, ColumnData::FlatI64(vec![7i64; n])))
+            .collect(),
+        sel: None,
+        raw_len: n,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let stream = write_arrow_stream(
+        &["c0", "c1", "c2", "c3"],
+        &[const { LogicalType::Int64 }; 4],
+        &[batch],
+        ArrowWriteOptions {
+            compression: ArrowCompression::Lz4Frame,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // 4 cols * 1024 * 8 bytes = 32 KiB decompressed/materialized > 16 KiB cap (compressed body < 2 KiB).
+    let err = read_arrow_stream(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArrowError::OutOfMemory));
+
+    // 2. Shared dict_id with conflicting data_type across two fields is rejected.
+    let dict_str_col = {
+        let dvals = Arc::new(ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: vec![StringView::new_inline(b"hi")],
+                buffers: BufferBackingList::Empty,
+            },
+        ));
+        ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 32,
+                value_type: Box::new(LogicalType::Utf8),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::U32(vec![0]),
+                values: dvals,
+            },
+        )
+    };
+    let dict_i32_col = {
+        let dvals = Arc::new(ColumnVector::new(
+            LogicalType::Int32,
+            ColumnData::FlatI32(vec![42]),
+        ));
+        ColumnVector::new(
+            LogicalType::Dict {
+                key_bits: 32,
+                value_type: Box::new(LogicalType::Int32),
+            },
+            ColumnData::Dictionary {
+                keys: DictKeys::U32(vec![0]),
+                values: dvals,
+            },
+        )
+    };
+    let mut mixed_dict_stream = write_arrow_stream(
+        &["a", "b"],
+        &[
+            LogicalType::Dict {
+                key_bits: 32,
+                value_type: Box::new(LogicalType::Utf8),
+            },
+            LogicalType::Dict {
+                key_bits: 32,
+                value_type: Box::new(LogicalType::Int32),
+            },
+        ],
+        &[OwnedBatch {
+            columns: vec![dict_str_col, dict_i32_col],
+            sel: None,
+            raw_len: 1,
+            batch_seq: 0,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        }],
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    // Mutate the second field's DictionaryEncoding.id from 1i64 to 0i64 inside the Schema message
+    // (making both fields share dict_id = 0 with conflicting Utf8 vs Int32 types).
+    let schema_meta_len = i32::from_le_bytes(mixed_dict_stream[4..8].try_into().unwrap()) as usize;
+    let schema_fb = &mut mixed_dict_stream[8..8 + schema_meta_len];
+    let id1_pos = schema_fb
+        .windows(8)
+        .rposition(|w| w == 1i64.to_le_bytes())
+        .expect("locate dict_id = 1 in Schema");
+    schema_fb[id1_pos..id1_pos + 8].copy_from_slice(&0i64.to_le_bytes());
+    let err =
+        read_arrow_stream(mixed_dict_stream.as_slice(), ArrowReadOptions::default()).unwrap_err();
+    assert!(matches!(err, ArrowError::Corrupt(_)));
+
+    // 3. Delta dictionary cumulative bytes capped by `max_buffer_bytes`.
+    let dict_schema = [LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Utf8),
+    }];
+    let mut dict_batches = Vec::new();
+    let (mut all_views, mut all_slab) = (Vec::new(), Vec::new());
+    for b in 0..8usize {
+        for r in 0..64usize {
+            let s = format!("dict_entry_{b:02}_{r:03}_padding_bytes");
+            let off = all_slab.len() as u32;
+            all_slab.extend_from_slice(s.as_bytes());
+            all_views.push(StringView::try_new_outline(s.as_bytes(), 0, off).unwrap());
+        }
+        let dvals = Arc::new(ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: all_views.clone(),
+                buffers: BufferBackingList::One(BufferBacking::from_vec(all_slab.clone())),
+            },
+        ));
+        let col = ColumnVector::new(
+            dict_schema[0].clone(),
+            ColumnData::Dictionary {
+                keys: DictKeys::U32((0..64u32).collect()),
+                values: dvals,
+            },
+        );
+        dict_batches.push(OwnedBatch {
+            columns: vec![col],
+            sel: None,
+            raw_len: 64,
+            batch_seq: b as u64,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        });
+    }
+    let dict_stream = write_arrow_stream(
+        &["s"],
+        &dict_schema,
+        &dict_batches,
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    let err = read_arrow_stream(
+        dict_stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 8 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArrowError::OutOfMemory));
+
+    // 4. Utf8View batch with 20,000 rows aliasing one 64 KiB variadic buffer validates linearly.
+    let big_str = "é".repeat(32_768); // 65,536 bytes of valid multi-byte UTF-8
+    let view_rows = 20_000usize;
+    let sv = StringView::try_new_outline(big_str.as_bytes(), 0, 0).unwrap();
+    let view_batch = OwnedBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView {
+                views: vec![sv; view_rows],
+                buffers: BufferBackingList::One(BufferBacking::from_vec(
+                    big_str.as_bytes().to_vec(),
+                )),
+            },
+        )],
+        sel: None,
+        raw_len: view_rows,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let view_stream = write_arrow_stream(
+        &["v"],
+        &[LogicalType::Utf8],
+        &[view_batch],
+        ArrowWriteOptions {
+            use_string_view: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (_, decoded) =
+        read_arrow_stream(view_stream.as_slice(), ArrowReadOptions::default()).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].raw_len, view_rows);
+
+    // 5. Overlapping Footer::batches blocks in an Arrow IPC File are rejected.
+    let b1 = OwnedBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Int32,
+            ColumnData::FlatI32(vec![1, 2]),
+        )],
+        sel: None,
+        raw_len: 2,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut file_bytes = write_arrow_file(
+        &["x"],
+        &[LogicalType::Int32],
+        &[b1.clone(), b1],
+        ArrowWriteOptions::default(),
+    )
+    .unwrap();
+    // Corrupt the second IpcBlock in the Footer to duplicate the first IpcBlock's exact 24 bytes.
+    let flen = i32::from_le_bytes(
+        file_bytes[file_bytes.len() - 10..file_bytes.len() - 6]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let fstart = file_bytes.len() - 10 - flen;
+    let footer = &mut file_bytes[fstart..fstart + flen];
+    // Locate the 2-element recordBatches struct vector (`count = 2u32` followed by 2 * 24-byte blocks).
+    let pos = footer
+        .windows(12)
+        .position(|w| {
+            w[0..4] == 2u32.to_le_bytes()
+                && i64::from_le_bytes(w[4..12].try_into().unwrap()) >= 8
+                && (i64::from_le_bytes(w[4..12].try_into().unwrap()) as usize) < fstart
+        })
+        .expect("locate Footer::recordBatches");
+    let first_blk: [u8; 24] = footer[pos + 4..pos + 28].try_into().unwrap();
+    footer[pos + 28..pos + 52].copy_from_slice(&first_blk);
+    let err = ArrowFileSource::from_shared(Arc::from(file_bytes), ArrowReadOptions::default())
+        .err()
+        .expect("duplicate Footer::batches block must be rejected");
+    assert!(matches!(err, ArrowError::Corrupt(_)));
+}
+
+#[test]
+fn cbor_and_msgpack_parse_stream_enforces_cumulative_budget_without_amplification() {
+    let tiny_items = vec![0x00u8; 50_000];
+    let cbor_err = cbor::parse_stream_with_options(
+        &tiny_items,
+        CborOptions {
+            max_bytes: 512 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(cbor_err, CborError::LimitExceeded(_)));
+
+    let mp_err = msgpack::parse_stream_with_options(
+        &tiny_items,
+        MsgPackOptions {
+            max_bytes: 512 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(mp_err, MsgPackError::LimitExceeded(_)));
+
+    // Small stream parses cleanly with exact 1-node tapes.
+    let small = vec![0x00u8; 64];
+    let cdocs = cbor::parse_stream(&small).unwrap();
+    let mdocs = msgpack::parse_stream(&small).unwrap();
+    assert_eq!(cdocs.len(), 64);
+    assert_eq!(mdocs.len(), 64);
+    assert!(cdocs.iter().all(|d| d.tape.nodes().len() == 1));
+    assert!(mdocs.iter().all(|d| d.tape.nodes().len() == 1));
+}
+
+#[test]
+fn arrow_delta_dict_validity_growth_preserves_live_dict_budget() {
+    let schema = ArrowSchema {
+        big_endian: false,
+        fields: vec![
+            ArrowField {
+                name: "d0".into(),
+                data_type: ArrowType::Bool,
+                nullable: true,
+                dictionary: Some(ArrowDictEncoding {
+                    id: 0,
+                    index_bit_width: 32,
+                    index_signed: true,
+                    is_ordered: false,
+                }),
+            },
+            ArrowField {
+                name: "d1".into(),
+                data_type: ArrowType::Int32,
+                nullable: true,
+                dictionary: Some(ArrowDictEncoding {
+                    id: 1,
+                    index_bit_width: 32,
+                    index_signed: true,
+                    is_ordered: false,
+                }),
+            },
+        ],
+    };
+    let lt0 = LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Bool),
+    };
+    let lt1 = LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Int32),
+    };
+
+    // Batch 0: d0 has 8,192 all-valid Bools (8,192 bytes, no validity bitmap);
+    // d1 has 2,048 Int32s (8,192 bytes). Total live dict bytes = 16,384.
+    let d0_init = Arc::new(ColumnVector::new(
+        LogicalType::Bool,
+        ColumnData::FlatBool(vec![1; 8_192]),
+    ));
+    let d1_live = Arc::new(ColumnVector::new(
+        LogicalType::Int32,
+        ColumnData::FlatI32((0..2_048i32).collect()),
+    ));
+    let b0 = OwnedBatch {
+        columns: vec![
+            ColumnVector::new(
+                lt0.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![0]),
+                    values: Arc::clone(&d0_init),
+                },
+            ),
+            ColumnVector::new(
+                lt1.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![0]),
+                    values: Arc::clone(&d1_live),
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    // Batch 1: 1-row delta to d0 introducing a NULL (triggers a 1,032-byte validity bitmap on d0!).
+    let mut d0_with_null_bm = ValidityBitmap::all_valid(8_193);
+    d0_with_null_bm.set_null(8_192);
+    let mut d0_ext_vals = vec![1u8; 8_193];
+    d0_ext_vals[8_192] = 0;
+    let d0_ext = Arc::new(ColumnVector::with_validity(
+        LogicalType::Bool,
+        ColumnData::FlatBool(d0_ext_vals),
+        Some(d0_with_null_bm),
+    ));
+    let b1 = OwnedBatch {
+        columns: vec![
+            ColumnVector::new(
+                lt0.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![8_192]),
+                    values: d0_ext,
+                },
+            ),
+            ColumnVector::new(
+                lt1.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![1]),
+                    values: Arc::clone(&d1_live),
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 1,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    // Batch 2: replace d0 (non-delta) with 12,288 all-valid Bools (12,288 bytes).
+    // Combined live dict bytes = 8,192 (d1) + 12,288 (d0) = 20,480 bytes.
+    let d0_rep = Arc::new(ColumnVector::new(
+        LogicalType::Bool,
+        ColumnData::FlatBool(vec![0; 12_288]),
+    ));
+    let b2 = OwnedBatch {
+        columns: vec![
+            ColumnVector::new(
+                lt0,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![0]),
+                    values: d0_rep,
+                },
+            ),
+            ColumnVector::new(
+                lt1,
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![2]),
+                    values: d1_live,
+                },
+            ),
+        ],
+        sel: None,
+        raw_len: 1,
+        batch_seq: 2,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+
+    let mut stream = Vec::new();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+        format: ArrowFormat::Stream,
+        ..ArrowWriteOptions::default()
+    });
+    w.begin_arrow_schema(schema, &mut stream).unwrap();
+    w.write_batch(&b0, &mut stream).unwrap();
+    w.write_batch(&b1, &mut stream).unwrap();
+    w.write_batch(&b2, &mut stream).unwrap();
+    w.finish(&mut stream).unwrap();
+
+    // Streaming with dropped batches (no Arc clone amplification):
+    // 1) Budget 16,600 allows b0 (16,384 B) but MUST reject b1 because d0's new validity bitmap
+    //    adds 1,032 B (16,384 + 1 + 1,032 = 17,417 > 16,600).
+    let mut r_tight = ArrowStreamReader::try_new(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 16_600,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r_tight.next_batch().unwrap().is_some());
+    assert!(matches!(r_tight.next_batch(), Err(ArrowError::OutOfMemory)));
+
+    // 2) Budget 20,000 allows b0 (16,384 B) and b1 (17,417 B), and MUST reject b2 (20,480 B) —
+    //    proving replacing d0 did NOT wipe d1's 8,192 B from `dict_bytes`!
+    let mut r_rep = ArrowStreamReader::try_new(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 20_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r_rep.next_batch().unwrap().is_some());
+    assert!(r_rep.next_batch().unwrap().is_some());
+    assert!(matches!(r_rep.next_batch(), Err(ArrowError::OutOfMemory)));
+
+    // 3) Budget 24,000 succeeds for all 3 batches.
+    let mut r_ok = ArrowStreamReader::try_new(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 24_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut count = 0usize;
+    while let Some(_b) = r_ok.next_batch().unwrap() {
+        count += 1;
+    }
+    assert_eq!(count, 3);
+}
+
+#[test]
+fn arrow_delta_dict_many_single_row_null_deltas_and_retained_clone_budget() {
+    let schema = ArrowSchema {
+        big_endian: false,
+        fields: vec![ArrowField {
+            name: "n".into(),
+            data_type: ArrowType::Int32,
+            nullable: true,
+            dictionary: Some(ArrowDictEncoding {
+                id: 0,
+                index_bit_width: 32,
+                index_signed: true,
+                is_ordered: false,
+            }),
+        }],
+    };
+    let lt = LogicalType::Dict {
+        key_bits: 32,
+        value_type: Box::new(LogicalType::Int32),
+    };
+
+    // Start with a 1,024-entry nullable dictionary (4 KiB + 128 B validity), then emit 32
+    // alternating RecordBatch + 1-row delta DictionaryBatch messages.
+    let mut vals: Vec<i32> = (0..1_024i32).collect();
+    let mut bm = ValidityBitmap::all_valid(1_024);
+    bm.set_null(0);
+    let mut stream = Vec::new();
+    let mut w = ArrowBatchWriter::new(ArrowWriteOptions {
+        format: ArrowFormat::Stream,
+        ..ArrowWriteOptions::default()
+    });
+    w.begin_arrow_schema(schema, &mut stream).unwrap();
+    for step in 0..32usize {
+        let dcol = Arc::new(ColumnVector::with_validity(
+            LogicalType::Int32,
+            ColumnData::FlatI32(vals.clone()),
+            Some(bm.clone()),
+        ));
+        let idx = (vals.len() - 1) as u32;
+        let b = OwnedBatch {
+            columns: vec![ColumnVector::new(
+                lt.clone(),
+                ColumnData::Dictionary {
+                    keys: DictKeys::U32(vec![idx]),
+                    values: dcol,
+                },
+            )],
+            sel: None,
+            raw_len: 1,
+            batch_seq: step as u64,
+            batch_sub_seq: 0,
+            outlier_mask: None,
+            outlier_rows: None,
+        };
+        w.write_batch(&b, &mut stream).unwrap();
+        vals.push(1_024 + step as i32);
+        bm.push(step % 2 == 0);
+    }
+    w.finish(&mut stream).unwrap();
+
+    // Streaming reader dropping each batch keeps `Arc::strong_count == 1`, mutating the validity
+    // bitmap in place with zero clones under a tight 16 KiB cap.
+    let mut sr = ArrowStreamReader::try_new(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 16 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut seen = Vec::new();
+    while let Some(b) = sr.next_batch().unwrap() {
+        seen.push(b.columns[0].slice_row_scalar(0));
+    }
+    assert_eq!(seen.len(), 32);
+    assert_eq!(seen[0], ScalarValue::Int32(1_023));
+    assert_eq!(seen[1], ScalarValue::Int32(1_024));
+    assert_eq!(seen[2], ScalarValue::Null);
+    assert_eq!(seen[3], ScalarValue::Int32(1_026));
+
+    // `read_arrow_stream` retains every `OwnedBatch`, forcing `Arc::make_mut` to clone ~4.2 KiB
+    // on each of the 31 deltas (~130 KiB cumulative) -> rejected under a 32 KiB cap!
+    let err = read_arrow_stream(
+        stream.as_slice(),
+        ArrowReadOptions {
+            max_buffer_bytes: 32 * 1024,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, ArrowError::OutOfMemory));
+}
+
+#[test]
+fn arrow_utf8_view_aliased_variadic_buffers_validate_once() {
+    let big_str = "é".repeat(32_768); // 65,536 bytes of valid multi-byte UTF-8
+    let small_str = "0123456789abcdef"; // 16 bytes outline string
+    let k = 2_000usize;
+    let mut buffers = BufferBackingList::new();
+    let _ = buffers.push(BufferBacking::from_vec(big_str.as_bytes().to_vec()));
+    for _ in 1..k {
+        let _ = buffers.push(BufferBacking::from_vec(small_str.as_bytes().to_vec()));
+    }
+    let mut views = Vec::with_capacity(k);
+    views.push(StringView::try_new_outline(big_str.as_bytes(), 0, 0).unwrap());
+    for bi in 1..k {
+        views.push(StringView::try_new_outline(small_str.as_bytes(), bi as u32, 0).unwrap());
+    }
+    let batch = OwnedBatch {
+        columns: vec![ColumnVector::new(
+            LogicalType::Utf8,
+            ColumnData::StringView { views, buffers },
+        )],
+        sel: None,
+        raw_len: k,
+        batch_seq: 0,
+        batch_sub_seq: 0,
+        outlier_mask: None,
+        outlier_rows: None,
+    };
+    let mut stream = write_arrow_stream(
+        &["v"],
+        &[LogicalType::Utf8],
+        &[batch],
+        ArrowWriteOptions {
+            use_string_view: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Locate the RecordBatch message (2nd IPC message after Schema).
+    let schema_mlen = i32::from_le_bytes(stream[4..8].try_into().unwrap()) as usize;
+    let rb_start = 8 + schema_mlen;
+    assert_eq!(
+        &stream[rb_start..rb_start + 4],
+        &0xFFFF_FFFFu32.to_le_bytes()
+    );
+    let rb_mlen =
+        i32::from_le_bytes(stream[rb_start + 4..rb_start + 8].try_into().unwrap()) as usize;
+    let rb_meta = &mut stream[rb_start + 8..rb_start + 8 + rb_mlen];
+    let body_start = rb_start + 8 + rb_mlen;
+
+    // Locate the `buffers` vector (`count = k + 2` 16-byte `(offset, length)` structs):
+    // buf[0] = validity (0, 0), buf[1] = views (0, k*16), buf[2] = variadic[0] (off0, 65536).
+    let buf_count = (k + 2) as u32;
+    let views_len = (k * 16) as i64;
+    let vec_pos = rb_meta
+        .windows(4 + 3 * 16)
+        .position(|w| {
+            w[0..4] == buf_count.to_le_bytes()
+                && i64::from_le_bytes(w[4 + 16 + 8..4 + 32].try_into().unwrap()) == views_len
+                && i64::from_le_bytes(w[4 + 32 + 8..4 + 48].try_into().unwrap()) == 65_536
+        })
+        .expect("locate RecordBatch::buffers vector");
+    let views_off = i64::from_le_bytes(
+        rb_meta[vec_pos + 4 + 16..vec_pos + 4 + 24]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let var0_entry: [u8; 16] = rb_meta[vec_pos + 4 + 32..vec_pos + 4 + 48]
+        .try_into()
+        .unwrap();
+    let var0_off = i64::from_le_bytes(var0_entry[0..8].try_into().unwrap());
+
+    // 1. Point all `k` variadic buffers to the exact same `(var0_off, 65_536)` slice and point
+    //    each row `bi` to `(bi, off=0, len=65_536)`.
+    for bi in 1..k {
+        let entry_off = vec_pos + 4 + (2 + bi) * 16;
+        rb_meta[entry_off..entry_off + 16].copy_from_slice(&var0_entry);
+    }
+    let prefix = &big_str.as_bytes()[..4];
+    let views_raw = &mut stream[body_start + views_off..body_start + views_off + k * 16];
+    for bi in 1..k {
+        let slot = &mut views_raw[bi * 16..(bi + 1) * 16];
+        slot[0..4].copy_from_slice(&(65_536i32).to_le_bytes());
+        slot[4..8].copy_from_slice(prefix);
+        slot[8..12].copy_from_slice(&(bi as i32).to_le_bytes());
+        slot[12..16].copy_from_slice(&0i32.to_le_bytes());
+    }
+
+    let (_, decoded) = read_arrow_stream(stream.as_slice(), ArrowReadOptions::default()).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].raw_len, k);
+    assert_eq!(
+        decoded[0].columns[0].slice_row_scalar(k - 1),
+        ScalarValue::Utf8(big_str.as_str().into())
+    );
+
+    // 2. Splitting a multi-byte UTF-8 character on an aliased buffer is still rejected.
+    let mut bad_boundary = stream.clone();
+    let bad_slot = &mut bad_boundary[body_start + views_off + 16..body_start + views_off + 32];
+    bad_slot[0..4].copy_from_slice(&(65_534i32).to_le_bytes());
+    bad_slot[4..8].copy_from_slice(&big_str.as_bytes()[1..5]);
+    bad_slot[12..16].copy_from_slice(&1i32.to_le_bytes());
+    let err = read_arrow_stream(bad_boundary.as_slice(), ArrowReadOptions::default()).unwrap_err();
+    assert!(matches!(err, ArrowError::Corrupt(_)));
+
+    // 3. Shifted overlapping variadic buffer slices (`off0 + 2*bi`) hit the total UTF-8 scan cap
+    //    instead of quadratic validation.
+    let mut shifted = stream;
+    let rb_meta2 = &mut shifted[rb_start + 8..rb_start + 8 + rb_mlen];
+    for bi in 1..k {
+        let shift = (bi * 2) as i64;
+        let entry_off = vec_pos + 4 + (2 + bi) * 16;
+        rb_meta2[entry_off..entry_off + 8].copy_from_slice(&(var0_off + shift).to_le_bytes());
+        rb_meta2[entry_off + 8..entry_off + 16].copy_from_slice(&(65_536 - shift).to_le_bytes());
+    }
+    let views_raw2 = &mut shifted[body_start + views_off..body_start + views_off + k * 16];
+    for bi in 1..k {
+        let len = (65_536 - bi * 2) as i32;
+        views_raw2[bi * 16..bi * 16 + 4].copy_from_slice(&len.to_le_bytes());
+    }
+    let err_shift = read_arrow_stream(shifted.as_slice(), ArrowReadOptions::default()).unwrap_err();
+    assert!(matches!(err_shift, ArrowError::OutOfMemory));
+}
+
+#[cfg(all(feature = "fmt-xml", feature = "fmt-html", feature = "fmt-json"))]
+#[test]
+fn xml_and_html_tapes_project_into_cbor_and_msgpack_matching_json() {
+    use stury::formats::html::parse_html;
+    use stury::formats::json::write::JsonWriter;
+    use stury::formats::xml::parse_xml_to_tape;
+    use stury::model::format::FormatId;
+    use stury::model::write::{FormatWriter, WriteOptions};
+
+    let (xml_tape, _) =
+        parse_xml_to_tape(br#"<root id="1"><item>a</item><item>b</item></root>"#).unwrap();
+    let (html_tape, _) = parse_html(b"<!DOCTYPE html><p class=\"hi\">hello</p>").unwrap();
+
+    for tape in [&xml_tape, &html_tape] {
+        let mut expected_json = Vec::new();
+        let mut jw = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        jw.write_tree(tape, None, &mut expected_json).unwrap();
+        jw.finish(&mut expected_json).unwrap();
+
+        let mut cbor_bytes = Vec::new();
+        let mut cw = CborWriter::new(CborWriteOptions::default());
+        cw.write_tree(tape, None, &mut cbor_bytes).unwrap();
+        cw.finish(&mut cbor_bytes).unwrap();
+        assert_ne!(cbor_bytes, [0xF6], "CBOR must not emit silent null");
+        let cbor_rt = cbor::parse(&cbor_bytes).unwrap();
+        let mut cbor_json = Vec::new();
+        let mut jw2 = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        jw2.write_tree(&cbor_rt.tape, None, &mut cbor_json).unwrap();
+        jw2.finish(&mut cbor_json).unwrap();
+        assert_eq!(cbor_json, expected_json);
+
+        let mut mp_bytes = Vec::new();
+        let mut mw = MsgPackWriter::new(MsgPackWriteOptions::default());
+        mw.write_tree(tape, None, &mut mp_bytes).unwrap();
+        mw.finish(&mut mp_bytes).unwrap();
+        assert_ne!(mp_bytes, [0xC0], "MsgPack must not emit silent null");
+        let mp_rt = msgpack::parse(&mp_bytes).unwrap();
+        let mut mp_json = Vec::new();
+        let mut jw3 = JsonWriter::new(
+            FormatId::Json,
+            WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            },
+        )
+        .unwrap();
+        jw3.write_tree(&mp_rt.tape, None, &mut mp_json).unwrap();
+        jw3.finish(&mut mp_json).unwrap();
+        assert_eq!(mp_json, expected_json);
+    }
 }

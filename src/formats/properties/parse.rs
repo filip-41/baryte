@@ -7,8 +7,8 @@ use alloc::{borrow::Cow, vec::Vec};
 use super::{PropertiesOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    CstTapeProjector, decode_unicode_escape, dedup_entries_by_key, eol_len, push_eol_trivia,
-    push_line_comment_trivia, push_src_leaf, push_src_tok, push_utf8_bom_trivia,
+    CstTapeProjector, decode_unicode_escape, dedup_entries_by_key, eol_len, next_utf8_char,
+    push_eol_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok, push_utf8_bom_trivia,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
@@ -48,11 +48,7 @@ fn step_prop_escape(b: &[u8], i: usize, out: Option<&mut Vec<u8>>) -> Result<usi
         b'u' => decode_unicode_escape(b, i)?,
         c if c < 0x80 => (char::from(c), 2),
         _ => {
-            let ch = core::str::from_utf8(&b[i + 1..])
-                .map_err(|_| EE::SyntaxError)?
-                .chars()
-                .next()
-                .ok_or(EE::SyntaxError)?;
+            let ch = next_utf8_char(b, i + 1).ok_or(EE::SyntaxError)?;
             (ch, 1 + ch.len_utf8())
         }
     };

@@ -24,6 +24,7 @@ const MAX_EVAL_CALL_DEPTH: usize = 128;
 const MAX_LOOKUP_SCAN: usize = 1_048_576;
 const MAX_DAG_EDGES: usize = 2_000_000;
 const MAX_FORMULA_STR_BYTES: usize = 65_536;
+const DEFAULT_MAX_EVAL_STEPS: usize = 2_000_000;
 
 /// Single cell reference inside a parsed formula AST.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +263,7 @@ pub fn normalize_formula(raw: &str) -> String {
         return s.to_string();
     }
     let (bytes, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0usize);
+    let last_rbracket = s.rfind(']');
     while i < bytes.len() {
         match bytes[i] {
             b'"' => copy_quoted(s, &mut i, b'"', &mut out),
@@ -269,7 +271,7 @@ pub fn normalize_formula(raw: &str) -> String {
                 out.push(',');
                 i += 1;
             }
-            b'[' if s[i + 1..].contains(']') => {
+            b'[' if last_rbracket.is_some_and(|rb| rb > i) => {
                 let rel = s[i + 1..].find(']').unwrap();
                 let inner = &s[i + 1..i + 1 + rel];
                 if let Some((l, r)) = inner.split_once(':') {
@@ -827,6 +829,25 @@ struct Rect {
     c1: u32,
 }
 
+enum EvalErr {
+    Cell(CellValue),
+    FuelExhausted,
+}
+
+#[inline]
+fn consume_fuel(fuel: &mut usize, cost: usize) -> Result<(), EvalErr> {
+    match fuel.checked_sub(cost) {
+        Some(rem) => {
+            *fuel = rem;
+            Ok(())
+        }
+        None => {
+            *fuel = 0;
+            Err(EvalErr::FuelExhausted)
+        }
+    }
+}
+
 impl Rect {
     #[inline]
     const fn contains(self, c: CellCoord) -> bool {
@@ -844,14 +865,16 @@ impl Rect {
     fn for_each(
         self,
         wb: &WorkbookData,
-        mut f: impl FnMut(CellCoord, &CellValue) -> Result<(), CellValue>,
-    ) -> Result<(), CellValue> {
+        fuel: &mut usize,
+        mut f: impl FnMut(CellCoord, &CellValue, &mut usize) -> Result<(), EvalErr>,
+    ) -> Result<(), EvalErr> {
         for (&c, cd) in wb.sheets[self.si]
             .cells
             .range(CellCoord::new(self.r0, self.c0)..=CellCoord::new(self.r1, self.c1))
         {
+            consume_fuel(fuel, 1)?;
             if c.col >= self.c0 && c.col <= self.c1 {
-                f(c, &cd.value)?;
+                f(c, &cd.value, fuel)?;
             }
         }
         Ok(())
@@ -862,11 +885,12 @@ impl Rect {
         wb: &WorkbookData,
         needle: &CellValue,
         match_type: i64,
-    ) -> Result<u32, CellValue> {
+        fuel: &mut usize,
+    ) -> Result<u32, EvalErr> {
         let is_vert = self.c0 == self.c1;
         let len = if is_vert { self.rows() } else { self.cols() } as usize;
         if len > MAX_LOOKUP_SCAN {
-            return Err(err("#NUM!"));
+            return Err(EvalErr::Cell(err("#NUM!")));
         }
         let (sh, d1904) = (&wb.sheets[self.si], wb.date_1904);
         let off = |c: CellCoord| {
@@ -879,16 +903,18 @@ impl Rect {
         if match_type == 0
             && compare_cell_values(&CellValue::Empty, needle, d1904) == Ordering::Equal
         {
-            return (0..len as u32)
-                .find(|&i| {
-                    let (r, c) = if is_vert {
-                        (self.r0 + i, self.c0)
-                    } else {
-                        (self.r0, self.c0 + i)
-                    };
-                    compare_cell_values(sh.value_at(r, c), needle, d1904) == Ordering::Equal
-                })
-                .ok_or_else(|| err("#N/A"));
+            for i in 0..len as u32 {
+                consume_fuel(fuel, 1)?;
+                let (r, c) = if is_vert {
+                    (self.r0 + i, self.c0)
+                } else {
+                    (self.r0, self.c0 + i)
+                };
+                if compare_cell_values(sh.value_at(r, c), needle, d1904) == Ordering::Equal {
+                    return Ok(i);
+                }
+            }
+            return Err(EvalErr::Cell(err("#N/A")));
         }
         let stop = if match_type > 0 {
             Ordering::Greater
@@ -896,56 +922,60 @@ impl Rect {
             Ordering::Less
         };
         let mut best = None;
-        let _ = self.for_each(wb, |c, v| {
+        let res = self.for_each(wb, fuel, |c, v, _| {
             if match_type == 0 {
                 if compare_cell_values(v, needle, d1904) == Ordering::Equal {
                     best = Some(off(c));
-                    return Err(CellValue::Empty);
+                    return Err(EvalErr::Cell(CellValue::Empty));
                 }
             } else if same_lookup_type(v, needle) {
                 if compare_cell_values(v, needle, d1904) != stop {
                     best = Some(off(c));
                 } else {
-                    return Err(CellValue::Empty);
+                    return Err(EvalErr::Cell(CellValue::Empty));
                 }
             }
             Ok(())
         });
-        best.ok_or_else(|| err("#N/A"))
+        if matches!(res, Err(EvalErr::FuelExhausted)) {
+            return Err(EvalErr::FuelExhausted);
+        }
+        best.ok_or_else(|| EvalErr::Cell(err("#N/A")))
     }
 }
 
-#[derive(Clone, Copy)]
-struct EvalCtx<'a> {
+struct EvalCtx<'a, 'f> {
     wb: &'a WorkbookData,
     sheet: usize,
     depth: usize,
+    fuel: &'f mut usize,
 }
 
-impl<'a> EvalCtx<'a> {
+impl EvalCtx<'_, '_> {
     #[inline]
-    const fn d1904(self) -> bool {
+    const fn d1904(&self) -> bool {
         self.wb.date_1904
     }
-    fn eval(self, e: &Expr) -> CellValue {
+    fn eval(&mut self, e: &Expr) -> Result<CellValue, EvalErr> {
         eval_expr_ctx(e, self)
     }
-    fn val(self, e: &Expr) -> Result<CellValue, CellValue> {
-        let v = self.eval(e);
+    fn val(&mut self, e: &Expr) -> Result<CellValue, EvalErr> {
+        let v = self.eval(e)?;
         if matches!(v, CellValue::Error(_)) {
-            Err(v)
+            Err(EvalErr::Cell(v))
         } else {
             Ok(v)
         }
     }
-    fn num(self, e: &Expr) -> Result<f64, CellValue> {
-        to_number(&self.val(e)?, self.d1904()).ok_or_else(|| err("#VALUE!"))
+    fn num(&mut self, e: &Expr) -> Result<f64, EvalErr> {
+        to_number(&self.val(e)?, self.d1904()).ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
     }
-    fn bool(self, e: &Expr) -> Result<bool, CellValue> {
-        to_bool(&self.val(e)?, self.d1904()).ok_or_else(|| err("#VALUE!"))
+    fn bool(&mut self, e: &Expr) -> Result<bool, EvalErr> {
+        to_bool(&self.val(e)?, self.d1904()).ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
     }
-    fn rect(self, sheet: Option<&str>, s: &CellRef, e: &CellRef) -> Result<Rect, CellValue> {
-        let si = find_sheet_index(self.wb, sheet, self.sheet).ok_or_else(|| err("#REF!"))?;
+    fn rect(&self, sheet: Option<&str>, s: &CellRef, e: &CellRef) -> Result<Rect, EvalErr> {
+        let si = find_sheet_index(self.wb, sheet, self.sheet)
+            .ok_or_else(|| EvalErr::Cell(err("#REF!")))?;
         Ok(Rect {
             si,
             r0: s.row.min(e.row),
@@ -962,22 +992,22 @@ fn err(code: &str) -> CellValue {
 }
 
 #[inline]
-fn check_arity(args: &[Expr], lo: usize, hi: usize) -> Result<(), CellValue> {
+fn check_arity(args: &[Expr], lo: usize, hi: usize) -> Result<(), EvalErr> {
     (lo..=hi)
         .contains(&args.len())
         .then_some(())
-        .ok_or_else(|| err("#VALUE!"))
+        .ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
 }
 
 #[inline]
-fn offset_1based(base: u32, one_based: f64, limit: u32) -> Result<u32, CellValue> {
+fn offset_1based(base: u32, one_based: f64, limit: u32) -> Result<u32, EvalErr> {
     if !(1.0..=f64::from(limit)).contains(&one_based) {
-        return Err(err("#REF!"));
+        return Err(EvalErr::Cell(err("#REF!")));
     }
     (one_based as u32)
         .checked_sub(1)
         .and_then(|off| base.checked_add(off))
-        .ok_or_else(|| err("#REF!"))
+        .ok_or_else(|| EvalErr::Cell(err("#REF!")))
 }
 
 enum EvalFrame<'a> {
@@ -989,22 +1019,26 @@ enum EvalFrame<'a> {
 /// Evaluates a parsed formula [`Expr`] against `wb` in the context of sheet `sheet_idx`.
 #[must_use]
 pub fn eval_expr(expr: &Expr, wb: &WorkbookData, sheet_idx: usize) -> CellValue {
-    eval_expr_ctx(
-        expr,
-        EvalCtx {
-            wb,
-            sheet: sheet_idx,
-            depth: 0,
-        },
-    )
+    let mut fuel = DEFAULT_MAX_EVAL_STEPS;
+    let mut ctx = EvalCtx {
+        wb,
+        sheet: sheet_idx,
+        depth: 0,
+        fuel: &mut fuel,
+    };
+    match eval_expr_ctx(expr, &mut ctx) {
+        Ok(v) | Err(EvalErr::Cell(v)) => v,
+        Err(EvalErr::FuelExhausted) => err("#NUM!"),
+    }
 }
 
-fn eval_expr_ctx(expr: &Expr, ctx: EvalCtx<'_>) -> CellValue {
+fn eval_expr_ctx(expr: &Expr, ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     if ctx.depth > MAX_EVAL_CALL_DEPTH {
-        return err("#VALUE!");
+        return Ok(err("#VALUE!"));
     }
     let (mut frames, mut cur) = (Vec::new(), expr);
     loop {
+        consume_fuel(ctx.fuel, 1)?;
         let mut val = match cur {
             Expr::Unary { op, expr } => {
                 frames.push(EvalFrame::Unary(*op));
@@ -1025,19 +1059,22 @@ fn eval_expr_ctx(expr: &Expr, ctx: EvalCtx<'_>) -> CellValue {
                 |si| ctx.wb.sheets[si].value_at(cr.row, cr.col).clone(),
             ),
             Expr::Range { .. } => err("#VALUE!"),
-            Expr::Call { name, args } => eval_function(
-                name,
-                args,
-                EvalCtx {
+            Expr::Call { name, args } => {
+                let mut child_ctx = EvalCtx {
+                    wb: ctx.wb,
+                    sheet: ctx.sheet,
                     depth: ctx.depth + 1,
-                    ..ctx
-                },
-            )
-            .unwrap_or_else(|e| e),
+                    fuel: ctx.fuel,
+                };
+                match eval_function(name, args, &mut child_ctx) {
+                    Ok(v) | Err(EvalErr::Cell(v)) => v,
+                    Err(EvalErr::FuelExhausted) => return Err(EvalErr::FuelExhausted),
+                }
+            }
         };
         loop {
             match frames.pop() {
-                None => return val,
+                None => return Ok(val),
                 Some(EvalFrame::Unary(op)) if !matches!(val, CellValue::Error(_)) => {
                     val = to_number(&val, ctx.d1904()).map_or_else(
                         || err("#VALUE!"),
@@ -1228,23 +1265,23 @@ fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
 
 fn visit_args(
     args: &[Expr],
-    ctx: EvalCtx<'_>,
+    ctx: &mut EvalCtx<'_, '_>,
     prop_err: bool,
-    mut f: impl FnMut(&CellValue, bool) -> Result<(), CellValue>,
-) -> Result<(), CellValue> {
+    mut f: impl FnMut(&CellValue, bool) -> Result<(), EvalErr>,
+) -> Result<(), EvalErr> {
     for arg in args {
         if let Expr::Range { sheet, start, end } = arg {
-            ctx.rect(sheet.as_deref(), start, end)?
-                .for_each(ctx.wb, |_, v| {
-                    if prop_err && matches!(v, CellValue::Error(_)) {
-                        return Err(v.clone());
-                    }
-                    f(v, true)
-                })?;
+            let rect = ctx.rect(sheet.as_deref(), start, end)?;
+            rect.for_each(ctx.wb, ctx.fuel, |_, v, _| {
+                if prop_err && matches!(v, CellValue::Error(_)) {
+                    return Err(EvalErr::Cell(v.clone()));
+                }
+                f(v, true)
+            })?;
         } else {
-            let v = ctx.eval(arg);
+            let v = ctx.eval(arg)?;
             if prop_err && matches!(v, CellValue::Error(_)) {
-                return Err(v);
+                return Err(EvalErr::Cell(v));
             }
             f(&v, false)?;
         }
@@ -1254,14 +1291,15 @@ fn visit_args(
 
 fn visit_numeric_args(
     args: &[Expr],
-    ctx: EvalCtx<'_>,
+    ctx: &mut EvalCtx<'_, '_>,
     mut f: impl FnMut(f64),
-) -> Result<(), CellValue> {
+) -> Result<(), EvalErr> {
+    let d1904 = ctx.d1904();
     visit_args(args, ctx, true, |v, from_range| {
         let n = if from_range {
-            to_number_strict(v, ctx.d1904())
+            to_number_strict(v, d1904)
         } else {
-            Some(to_number(v, ctx.d1904()).ok_or_else(|| err("#VALUE!"))?)
+            Some(to_number(v, d1904).ok_or_else(|| EvalErr::Cell(err("#VALUE!")))?)
         };
         if let Some(x) = n {
             f(x);
@@ -1270,12 +1308,12 @@ fn visit_numeric_args(
     })
 }
 
-fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
-    let unary = || -> Result<CellValue, CellValue> {
-        check_arity(args, 1, 1)?;
-        ctx.val(&args[0])
-    };
-    let opt_num = |idx, def| args.get(idx).map_or(Ok(def), |e| ctx.num(e));
+fn eval_function(
+    name: &str,
+    args: &[Expr],
+    ctx: &mut EvalCtx<'_, '_>,
+) -> Result<CellValue, EvalErr> {
+    let d1904 = ctx.d1904();
     match name {
         "SUM" | "AVERAGE" | "AVG" | "MIN" | "MAX" => {
             let (mut acc, mut cnt, mut best, is_min) = (0.0, 0u64, None::<f64>, name == "MIN");
@@ -1287,52 +1325,57 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
             match name {
                 "SUM" => Ok(num_to_cell(acc)),
                 "MIN" | "MAX" => Ok(num_to_cell(best.unwrap_or(0.0))),
-                _ if cnt == 0 => Err(err("#DIV/0!")),
+                _ if cnt == 0 => Err(EvalErr::Cell(err("#DIV/0!"))),
                 _ => Ok(num_to_cell(acc / (cnt as f64))),
             }
         }
         "COUNT" | "COUNTA" => {
             let (mut cnt, all) = (0i64, name == "COUNTA");
-            let _ = visit_args(args, ctx, false, |v, from_range| {
+            let res = visit_args(args, ctx, false, |v, from_range| {
                 cnt += i64::from(if all {
                     !matches!(v, CellValue::Empty)
                 } else if from_range {
-                    to_number_strict(v, ctx.d1904()).is_some()
+                    to_number_strict(v, d1904).is_some()
                 } else {
                     !matches!(v, CellValue::Empty | CellValue::Error(_))
-                        && to_number(v, ctx.d1904()).is_some()
+                        && to_number(v, d1904).is_some()
                 });
                 Ok(())
             });
+            if matches!(res, Err(EvalErr::FuelExhausted)) {
+                return Err(EvalErr::FuelExhausted);
+            }
             Ok(CellValue::Int(cnt))
         }
         "IF" => {
             check_arity(args, 2, 3)?;
-            Ok(if ctx.bool(&args[0])? {
+            if ctx.bool(&args[0])? {
                 ctx.eval(&args[1])
+            } else if let Some(e) = args.get(2) {
+                ctx.eval(e)
             } else {
-                args.get(2).map_or(CellValue::Bool(false), |e| ctx.eval(e))
-            })
+                Ok(CellValue::Bool(false))
+            }
         }
         "IFS" => {
             if args.is_empty() || !args.len().is_multiple_of(2) {
-                return Err(err("#VALUE!"));
+                return Err(EvalErr::Cell(err("#VALUE!")));
             }
-            args.chunks_exact(2)
-                .try_fold(None, |found, p| match found {
-                    Some(v) => Ok(Some(v)),
-                    None => Ok(ctx.bool(&p[0])?.then(|| ctx.eval(&p[1]))),
-                })?
-                .ok_or_else(|| err("#N/A"))
+            for p in args.chunks_exact(2) {
+                if ctx.bool(&p[0])? {
+                    return ctx.eval(&p[1]);
+                }
+            }
+            Err(EvalErr::Cell(err("#N/A")))
         }
         "IFERROR" => {
             check_arity(args, 2, 2)?;
-            let v = ctx.eval(&args[0]);
-            Ok(if matches!(v, CellValue::Error(_)) {
+            let v = ctx.eval(&args[0])?;
+            if matches!(v, CellValue::Error(_)) {
                 ctx.eval(&args[1])
             } else {
-                v
-            })
+                Ok(v)
+            }
         }
         "AND" | "OR" => {
             let (is_and, mut saw, mut acc) = (name == "AND", false, name == "AND");
@@ -1345,7 +1388,7 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
                         _ => None,
                     }
                 } else {
-                    Some(to_bool(v, ctx.d1904()).ok_or_else(|| err("#VALUE!"))?)
+                    Some(to_bool(v, d1904).ok_or_else(|| EvalErr::Cell(err("#VALUE!")))?)
                 };
                 if let Some(bv) = b {
                     saw = true;
@@ -1354,24 +1397,46 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
                 Ok(())
             })?;
             saw.then_some(CellValue::Bool(acc))
-                .ok_or_else(|| err("#VALUE!"))
+                .ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
         }
-        "NOT" => to_bool(&unary()?, ctx.d1904())
-            .map(|b| CellValue::Bool(!b))
-            .ok_or_else(|| err("#VALUE!")),
-        "ABS" => to_number(&unary()?, ctx.d1904())
-            .map(|n| num_to_cell(n.abs()))
-            .ok_or_else(|| err("#VALUE!")),
-        "LEN" => Ok(CellValue::Int(to_text(&unary()?).chars().count() as i64)),
-        "UPPER" => Ok(CellValue::Str(to_text(&unary()?).to_uppercase())),
-        "LOWER" => Ok(CellValue::Str(to_text(&unary()?).to_lowercase())),
-        "TRIM" => Ok(CellValue::Str(
-            to_text(&unary()?)
-                .split(' ')
-                .filter(|w| !w.is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-        )),
+        "NOT" => {
+            check_arity(args, 1, 1)?;
+            let v = ctx.val(&args[0])?;
+            to_bool(&v, d1904)
+                .map(|b| CellValue::Bool(!b))
+                .ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
+        }
+        "ABS" => {
+            check_arity(args, 1, 1)?;
+            let v = ctx.val(&args[0])?;
+            to_number(&v, d1904)
+                .map(|n| num_to_cell(n.abs()))
+                .ok_or_else(|| EvalErr::Cell(err("#VALUE!")))
+        }
+        "LEN" => {
+            check_arity(args, 1, 1)?;
+            Ok(CellValue::Int(
+                to_text(&ctx.val(&args[0])?).chars().count() as i64
+            ))
+        }
+        "UPPER" => {
+            check_arity(args, 1, 1)?;
+            Ok(CellValue::Str(to_text(&ctx.val(&args[0])?).to_uppercase()))
+        }
+        "LOWER" => {
+            check_arity(args, 1, 1)?;
+            Ok(CellValue::Str(to_text(&ctx.val(&args[0])?).to_lowercase()))
+        }
+        "TRIM" => {
+            check_arity(args, 1, 1)?;
+            Ok(CellValue::Str(
+                to_text(&ctx.val(&args[0])?)
+                    .split(' ')
+                    .filter(|w| !w.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ))
+        }
         "ROUND" => {
             check_arity(args, 2, 2)?;
             let (x, dt) = (ctx.num(&args[0])?, libm::trunc(ctx.num(&args[1])?));
@@ -1392,25 +1457,34 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
         }
         "FLOOR" | "CEILING" => {
             check_arity(args, 1, 2)?;
-            let (is_floor, x, sig) = (name == "FLOOR", ctx.num(&args[0])?, opt_num(1, 1.0)?);
+            let is_floor = name == "FLOOR";
+            let x = ctx.num(&args[0])?;
+            let sig = match args.get(1) {
+                Some(e) => ctx.num(e)?,
+                None => 1.0,
+            };
             if sig == 0.0 {
                 return if is_floor {
-                    Err(err("#DIV/0!"))
+                    Err(EvalErr::Cell(err("#DIV/0!")))
                 } else {
                     Ok(CellValue::Int(0))
                 };
             }
             if x > 0.0 && sig < 0.0 {
-                return Err(err("#NUM!"));
+                return Err(EvalErr::Cell(err("#NUM!")));
             }
             let round = if is_floor { libm::floor } else { libm::ceil };
             Ok(num_to_cell(round(x / sig) * sig))
         }
         "LEFT" | "RIGHT" => {
             check_arity(args, 1, 2)?;
-            let (s, nf) = (to_text(&ctx.val(&args[0])?), opt_num(1, 1.0)?);
+            let s = to_text(&ctx.val(&args[0])?);
+            let nf = match args.get(1) {
+                Some(e) => ctx.num(e)?,
+                None => 1.0,
+            };
             if nf < 0.0 {
-                return Err(err("#VALUE!"));
+                return Err(EvalErr::Cell(err("#VALUE!")));
             }
             let n = f64_to_usize_sat(nf);
             Ok(CellValue::Str(if name == "LEFT" {
@@ -1429,7 +1503,7 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
                 libm::trunc(ctx.num(&args[2])?),
             );
             if st < 1.0 || ln < 0.0 {
-                return Err(err("#VALUE!"));
+                return Err(EvalErr::Cell(err("#VALUE!")));
             }
             Ok(CellValue::Str(
                 s.chars()
@@ -1443,7 +1517,7 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
             visit_args(args, ctx, true, |v, _| {
                 let s = to_text(v);
                 if out.len().saturating_add(s.len()) > MAX_FORMULA_STR_BYTES {
-                    return Err(err("#VALUE!"));
+                    return Err(EvalErr::Cell(err("#VALUE!")));
                 }
                 out.push_str(&s);
                 Ok(())
@@ -1455,7 +1529,7 @@ fn eval_function(name: &str, args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValu
         "MATCH" => eval_match(args, ctx),
         "SUMIF" => eval_sumif(args, ctx),
         "COUNTIF" => eval_countif(args, ctx),
-        _ => Err(err("#NAME?")),
+        _ => Err(EvalErr::Cell(err("#NAME?"))),
     }
 }
 
@@ -1482,42 +1556,46 @@ fn match_scalar(v: &CellValue, needle: &CellValue, mt: i64, d1904: bool) -> bool
     }
 }
 
-fn eval_vlookup(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+fn eval_vlookup(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     check_arity(args, 3, 4)?;
     let (needle, col_t) = (ctx.val(&args[0])?, libm::trunc(ctx.num(&args[2])?));
     if !col_t.is_finite() || col_t < 1.0 {
-        return Err(err("#VALUE!"));
+        return Err(EvalErr::Cell(err("#VALUE!")));
     }
-    let mt = i64::from(args.get(3).map_or(Ok(true), |e| ctx.bool(e))?);
+    let mt = i64::from(match args.get(3) {
+        Some(e) => ctx.bool(e)?,
+        None => true,
+    });
     let Expr::Range { sheet, start, end } = &args[1] else {
         if col_t != 1.0 {
-            return Err(err("#REF!"));
+            return Err(EvalErr::Cell(err("#REF!")));
         }
-        let v = ctx.eval(&args[1]);
+        let v = ctx.eval(&args[1])?;
         return match_scalar(&v, &needle, mt, ctx.d1904())
             .then_some(v)
-            .ok_or_else(|| err("#N/A"));
+            .ok_or_else(|| EvalErr::Cell(err("#N/A")));
     };
     let r = ctx.rect(sheet.as_deref(), start, end)?;
     let col = offset_1based(r.c0, col_t, r.cols())?;
-    let ro = Rect { c1: r.c0, ..r }.lookup_1d(ctx.wb, &needle, mt)?;
-    let row = r.r0.checked_add(ro).ok_or_else(|| err("#REF!"))?;
+    let ro = Rect { c1: r.c0, ..r }.lookup_1d(ctx.wb, &needle, mt, ctx.fuel)?;
+    let row =
+        r.r0.checked_add(ro)
+            .ok_or_else(|| EvalErr::Cell(err("#REF!")))?;
     Ok(ctx.wb.sheets[r.si].value_at(row, col).clone())
 }
 
-fn eval_index(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+fn eval_index(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     check_arity(args, 2, 3)?;
-    let (row_t, col_t) = (
-        libm::trunc(ctx.num(&args[1])?),
-        args.get(2)
-            .map(|e| ctx.num(e).map(libm::trunc))
-            .transpose()?,
-    );
+    let row_t = libm::trunc(ctx.num(&args[1])?);
+    let col_t = match args.get(2) {
+        Some(e) => Some(libm::trunc(ctx.num(e)?)),
+        None => None,
+    };
     let Expr::Range { sheet, start, end } = &args[0] else {
-        let v = ctx.eval(&args[0]);
+        let v = ctx.eval(&args[0])?;
         return (row_t == 1.0 && col_t.unwrap_or(1.0) == 1.0)
             .then_some(v)
-            .ok_or_else(|| err("#REF!"));
+            .ok_or_else(|| EvalErr::Cell(err("#REF!")));
     };
     let rect = ctx.rect(sheet.as_deref(), start, end)?;
     let (r, c) = match col_t {
@@ -1532,54 +1610,102 @@ fn eval_index(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
     Ok(ctx.wb.sheets[rect.si].value_at(row, col).clone())
 }
 
-fn eval_match(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+fn eval_match(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     check_arity(args, 2, 3)?;
     let needle = ctx.val(&args[0])?;
-    let mt = args
-        .get(2)
-        .map_or(Ok(1), |e| ctx.num(e).map(|n| libm::trunc(n) as i64))?;
+    let mt = match args.get(2) {
+        Some(e) => libm::trunc(ctx.num(e)?) as i64,
+        None => 1,
+    };
     let Expr::Range { sheet, start, end } = &args[1] else {
-        return match_scalar(&ctx.eval(&args[1]), &needle, mt, ctx.d1904())
+        let v = ctx.eval(&args[1])?;
+        return match_scalar(&v, &needle, mt, ctx.d1904())
             .then_some(CellValue::Int(1))
-            .ok_or_else(|| err("#N/A"));
+            .ok_or_else(|| EvalErr::Cell(err("#N/A")));
     };
     let r = ctx.rect(sheet.as_deref(), start, end)?;
     if r.r1 > r.r0 && r.c1 > r.c0 {
-        return Err(err("#N/A"));
+        return Err(EvalErr::Cell(err("#N/A")));
     }
     Ok(CellValue::Int(
-        i64::from(r.lookup_1d(ctx.wb, &needle, mt)?) + 1,
+        i64::from(r.lookup_1d(ctx.wb, &needle, mt, ctx.fuel)?) + 1,
     ))
 }
 
-fn wildcard_match_ci(pattern: &str, text: &str) -> bool {
-    let (mut pat, mut chars) = (Vec::<(u8, char)>::new(), pattern.chars());
+fn wildcard_match_ci(pattern: &str, text: &str, fuel: &mut usize) -> Result<bool, EvalErr> {
+    consume_fuel(fuel, pattern.len().saturating_add(text.len()).max(1))?;
+    let (mut pat, mut chars, mut has_qmark) = (Vec::<(u8, char)>::new(), pattern.chars(), false);
     while let Some(c) = chars.next() {
         match c {
             '~' => pat.push((0, chars.next().unwrap_or('~').to_ascii_lowercase())),
             '*' if pat.last().map(|t| t.0) != Some(2) => pat.push((2, '*')),
             '*' => {}
-            '?' => pat.push((1, '?')),
+            '?' => {
+                has_qmark = true;
+                pat.push((1, '?'));
+            }
             _ => pat.push((0, c.to_ascii_lowercase())),
         }
+    }
+    if !has_qmark {
+        let txt_lower: String = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+        let mut segs: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut saw_star = false;
+        for &(kind, ch) in &pat {
+            if kind == 2 {
+                saw_star = true;
+                segs.push(core::mem::take(&mut cur));
+            } else {
+                cur.push(ch);
+            }
+        }
+        segs.push(cur);
+        if !saw_star {
+            return Ok(txt_lower == segs[0]);
+        }
+        let Some(rest) = txt_lower.strip_prefix(segs[0].as_str()) else {
+            return Ok(false);
+        };
+        let Some(mut mid) = rest.strip_suffix(segs[segs.len() - 1].as_str()) else {
+            return Ok(false);
+        };
+        for seg in &segs[1..segs.len() - 1] {
+            if seg.is_empty() {
+                continue;
+            }
+            let Some(idx) = mid.find(seg.as_str()) else {
+                return Ok(false);
+            };
+            mid = &mid[idx + seg.len()..];
+        }
+        return Ok(true);
     }
     let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
     let (mut pi, mut ti, mut star) = (0, 0, None::<(usize, usize)>);
     while ti < txt.len() {
+        consume_fuel(fuel, 1)?;
         match pat.get(pi) {
             Some(&(2, _)) => (star, pi) = (Some((pi, ti)), pi + 1),
             Some(&(1, _)) => (pi, ti) = (pi + 1, ti + 1),
             Some(&(0, ch)) if ch == txt[ti] => (pi, ti) = (pi + 1, ti + 1),
             _ => {
-                let Some((sp, st)) = star else { return false };
+                let Some((sp, st)) = star else {
+                    return Ok(false);
+                };
                 (star, ti, pi) = (Some((sp, st + 1)), st + 1, sp + 1);
             }
         }
     }
-    pat[pi..].iter().all(|&(k, _)| k == 2)
+    Ok(pat[pi..].iter().all(|&(k, _)| k == 2))
 }
 
-fn matches_criteria(val: &CellValue, crit: &CellValue, d1904: bool) -> bool {
+fn matches_criteria(
+    val: &CellValue,
+    crit: &CellValue,
+    d1904: bool,
+    fuel: &mut usize,
+) -> Result<bool, EvalErr> {
     let eq_num = |v: &CellValue, n: f64| {
         to_number_strict(v, d1904) == Some(n)
             || matches!(v, CellValue::Str(t) if t.trim().parse::<f64>().ok() == Some(n))
@@ -1604,11 +1730,11 @@ fn matches_criteria(val: &CellValue, crit: &CellValue, d1904: bool) -> bool {
             if let Ok(num) = rhs.trim().parse::<f64>()
                 && num.is_finite()
             {
-                return to_number_strict(val, d1904)
+                return Ok(to_number_strict(val, d1904)
                     .and_then(|vn| vn.partial_cmp(&num))
-                    .is_some_and(|o| apply_ord(op, o));
+                    .is_some_and(|o| apply_ord(op, o)));
             }
-            return matches!(val, CellValue::Str(vs) if apply_ord(op, cmp_ascii_ci(vs, rhs)));
+            return Ok(matches!(val, CellValue::Str(vs) if apply_ord(op, cmp_ascii_ci(vs, rhs))));
         }
         let eq = if rhs.is_empty() {
             matches!(val, CellValue::Empty)
@@ -1623,39 +1749,45 @@ fn matches_criteria(val: &CellValue, crit: &CellValue, d1904: bool) -> bool {
             matches!(val, CellValue::Bool(b) if *b == want)
                 || matches!(val, CellValue::Str(t) if t.eq_ignore_ascii_case(rhs))
         } else {
-            matches!(val, CellValue::Str(vs) if wildcard_match_ci(rhs, vs))
+            match val {
+                CellValue::Str(vs) => wildcard_match_ci(rhs, vs, fuel)?,
+                _ => false,
+            }
         };
-        return if op == BinaryOp::Ne { !eq } else { eq };
+        return Ok(if op == BinaryOp::Ne { !eq } else { eq });
     }
-    match crit {
+    Ok(match crit {
         CellValue::Empty => {
             matches!(val, CellValue::Empty) || to_number_strict(val, d1904) == Some(0.0)
         }
         CellValue::Bool(cb) => matches!(val, CellValue::Bool(vb) if vb == cb),
         CellValue::Error(ce) => matches!(val, CellValue::Error(ve) if ve.eq_ignore_ascii_case(ce)),
         _ => to_number_strict(crit, d1904).is_some_and(|cn| eq_num(val, cn)),
-    }
+    })
 }
 
-fn eval_countif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+fn eval_countif(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     check_arity(args, 2, 2)?;
     let crit = ctx.val(&args[1])?;
+    let d1904 = ctx.d1904();
     let Expr::Range { sheet, start, end } = &args[0] else {
+        let v = ctx.eval(&args[0])?;
         return Ok(CellValue::Int(i64::from(matches_criteria(
-            &ctx.eval(&args[0]),
-            &crit,
-            ctx.d1904(),
-        ))));
+            &v, &crit, d1904, ctx.fuel,
+        )?)));
     };
     let r = ctx.rect(sheet.as_deref(), start, end)?;
     let (empty_hit, mut cnt) = (
-        matches_criteria(&CellValue::Empty, &crit, ctx.d1904()),
+        matches_criteria(&CellValue::Empty, &crit, d1904, ctx.fuel)?,
         0u64,
     );
-    let _ = r.for_each(ctx.wb, |_, v| {
-        cnt += u64::from(matches_criteria(v, &crit, ctx.d1904()) != empty_hit);
+    let res = r.for_each(ctx.wb, ctx.fuel, |_, v, fuel| {
+        cnt += u64::from(matches_criteria(v, &crit, d1904, fuel)? != empty_hit);
         Ok(())
     });
+    if matches!(res, Err(EvalErr::FuelExhausted)) {
+        return Err(EvalErr::FuelExhausted);
+    }
     let res = if empty_hit {
         u64::from(r.rows())
             .saturating_mul(u64::from(r.cols()))
@@ -1666,14 +1798,18 @@ fn eval_countif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue>
     Ok(CellValue::Int(res as i64))
 }
 
-fn eval_sumif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
+fn eval_sumif(args: &[Expr], ctx: &mut EvalCtx<'_, '_>) -> Result<CellValue, EvalErr> {
     check_arity(args, 2, 3)?;
     let crit = ctx.val(&args[1])?;
+    let d1904 = ctx.d1904();
     let Expr::Range { sheet, start, end } = &args[0] else {
-        let cv = ctx.eval(&args[0]);
-        let sv = args.get(2).map_or_else(|| cv.clone(), |e| ctx.eval(e));
-        let n = if matches_criteria(&cv, &crit, ctx.d1904()) {
-            to_number_strict(&sv, ctx.d1904()).unwrap_or(0.0)
+        let cv = ctx.eval(&args[0])?;
+        let sv = match args.get(2) {
+            Some(e) => ctx.eval(e)?,
+            None => cv.clone(),
+        };
+        let n = if matches_criteria(&cv, &crit, d1904, ctx.fuel)? {
+            to_number_strict(&sv, d1904).unwrap_or(0.0)
         } else {
             0.0
         };
@@ -1687,11 +1823,12 @@ fn eval_sumif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
             (sr.si, sr.r0, sr.c0)
         }
         Some(Expr::Cell(c)) => (
-            find_sheet_index(ctx.wb, c.sheet.as_deref(), ctx.sheet).ok_or_else(|| err("#REF!"))?,
+            find_sheet_index(ctx.wb, c.sheet.as_deref(), ctx.sheet)
+                .ok_or_else(|| EvalErr::Cell(err("#REF!")))?,
             c.row,
             c.col,
         ),
-        Some(_) => return Err(err("#VALUE!")),
+        Some(_) => return Err(EvalErr::Cell(err("#VALUE!"))),
     };
     let sr = Rect {
         si: ssi,
@@ -1701,19 +1838,22 @@ fn eval_sumif(args: &[Expr], ctx: EvalCtx<'_>) -> Result<CellValue, CellValue> {
         c1: sc0.saturating_add(cr.c1 - cr.c0),
     };
     let mut acc = 0.0;
-    let _ = sr.for_each(ctx.wb, |c, sv| {
-        if let Some(n) = to_number_strict(sv, ctx.d1904()) {
+    let res = sr.for_each(ctx.wb, ctx.fuel, |c, sv, fuel| {
+        if let Some(n) = to_number_strict(sv, d1904) {
             let cv = if args.len() == 2 {
                 sv
             } else {
                 ctx.wb.sheets[cr.si].value_at(cr.r0 + (c.row - sr0), cr.c0 + (c.col - sc0))
             };
-            if matches_criteria(cv, &crit, ctx.d1904()) {
+            if matches_criteria(cv, &crit, d1904, fuel)? {
                 acc += n;
             }
         }
         Ok(())
     });
+    if matches!(res, Err(EvalErr::FuelExhausted)) {
+        return Err(EvalErr::FuelExhausted);
+    }
     Ok(num_to_cell(acc))
 }
 
@@ -1817,9 +1957,10 @@ pub fn recalculate_workbook(
         return Ok(RecalcReport::default());
     }
 
-    let (mut in_deg, mut sub_rev, mut edges) = (
+    let (mut in_deg, mut sub_rev, mut edges, mut scan_steps) = (
         BTreeMap::new(),
         BTreeMap::<NodeKey, Vec<NodeKey>>::new(),
+        0usize,
         0usize,
     );
     for &node in &target {
@@ -1845,6 +1986,12 @@ pub fn recalculate_workbook(
             for &d in target.range(
                 (rd.si, CellCoord::new(rd.r0, rd.c0))..=(rd.si, CellCoord::new(rd.r1, rd.c1)),
             ) {
+                scan_steps += 1;
+                if scan_steps > MAX_DAG_EDGES {
+                    return Err(SheetError::LimitExceeded(
+                        "formula DAG dependency scan limit exceeded",
+                    ));
+                }
                 if rd.contains(d.1) {
                     add(d)?;
                 }
@@ -1858,13 +2005,32 @@ pub fn recalculate_workbook(
         .filter(|&(_, &d)| d == 0)
         .map(|(&k, _)| k)
         .collect();
-    let (mut report, mut evaluated) = (RecalcReport::default(), BTreeSet::new());
+    let (mut report, mut evaluated, mut fuel) = (
+        RecalcReport::default(),
+        BTreeSet::new(),
+        DEFAULT_MAX_EVAL_STEPS,
+    );
     while let Some(node) = ready.pop_front() {
         evaluated.insert(node);
-        let new_val = nodes[&node]
-            .0
-            .as_ref()
-            .map_or_else(|| err("#VALUE!"), |a| eval_expr(a, wb, node.0));
+        let new_val = match nodes[&node].0.as_ref() {
+            None => err("#VALUE!"),
+            Some(a) => {
+                let mut ctx = EvalCtx {
+                    wb,
+                    sheet: node.0,
+                    depth: 0,
+                    fuel: &mut fuel,
+                };
+                match eval_expr_ctx(a, &mut ctx) {
+                    Ok(v) | Err(EvalErr::Cell(v)) => v,
+                    Err(EvalErr::FuelExhausted) => {
+                        return Err(SheetError::LimitExceeded(
+                            "formula evaluation step limit exceeded",
+                        ));
+                    }
+                }
+            }
+        };
         wb.sheets[node.0]
             .cells
             .entry(node.1)

@@ -57,11 +57,32 @@ pub fn parse_stream_with_options(
     src: &[u8],
     opts: MsgPackOptions,
 ) -> Result<Vec<MsgPackDocument<'_>>, MsgPackError> {
-    let (mut docs, mut stack, mut pos) = (Vec::new(), Vec::with_capacity(16), 0usize);
+    let mut dec = Decoder::new(src, opts, (src.len() >> 4).min(256));
+    let (mut docs, mut stack, mut pos, mut total_bytes) =
+        (Vec::new(), Vec::with_capacity(16), 0usize, 0usize);
     while pos < src.len() {
-        let mut dec = Decoder::new(src, opts, ((src.len() - pos) >> 4).min(32));
+        dec.reset();
         let next = dec.decode_one(pos, &mut stack)?;
-        docs.push(dec.finish(next as u64)?);
+        let tape_ref = dec.sink.finish_in_place(next as u64)?;
+        let tape = tape_ref.clone();
+        let facts = if dec.facts.is_empty() {
+            TreeFacts::new()
+        } else {
+            dec.facts.finalize();
+            core::mem::take(&mut dec.facts)
+        };
+        let doc_bytes = core::mem::size_of::<MsgPackDocument<'_>>()
+            .saturating_add(tape.nodes().len().saturating_mul(16))
+            .saturating_add(tape.arena().len())
+            .saturating_add(facts.entries().len().saturating_mul(16))
+            .saturating_add(facts.arena().len());
+        total_bytes = total_bytes.saturating_add(doc_bytes);
+        if total_bytes > opts.max_bytes {
+            return Err(MsgPackError::LimitExceeded(pos as u64));
+        }
+        docs.try_reserve(1)
+            .map_err(|_| MsgPackError::LimitExceeded(pos as u64))?;
+        docs.push(MsgPackDocument { tape, facts });
         pos = next;
     }
     Ok(docs)
@@ -275,6 +296,8 @@ impl<'src> Decoder<'src> {
                         MsgPackError::UnexpectedEof(item_start as u64),
                     )?;
                     let k = [NodeKind::Array, NodeKind::Object][usize::from(is_map)];
+                    // `TapeSink::on_open` enforces `NodeRole::Value` on container nodes.
+                    let _ = role;
                     let r = self
                         .sink
                         .on_open(self.regs, item_start as u64, k, NodeRole::Value);

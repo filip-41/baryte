@@ -2,6 +2,8 @@
 //! spillable [`ArtifactStore`] / [`BatchSpool`], [`crate::model::columnar::DynamicFilterSlot`]
 //! barrier publishing, cooperative [`super::StageCancel`], and global parallel [`LimitSink`].
 
+#![forbid(unsafe_code)]
+
 mod graph;
 mod ops;
 mod sinks;

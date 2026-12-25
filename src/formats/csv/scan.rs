@@ -10,7 +10,7 @@ use crate::kern::csv::{
     scan_csv_block_clamped, scan_csv_block_quote_free_clamped, scan_csv_quote_parity_clamped,
 };
 use crate::kern::{ClampedTier, prefix_xor_u64};
-use crate::model::columnar::{BATCH_SIZE, BudgetAccount};
+use crate::model::columnar::BudgetAccount;
 
 use super::decode::CsvScanPlan;
 use super::{CsvError, CsvOptions, DEFAULT_CHUNK_SIZE};
@@ -637,7 +637,7 @@ impl CsvScanPlan {
         spans: &mut [FieldSpan],
     ) -> Result<(usize, usize, usize), CsvError> {
         let (delim, tier) = (self.schema.delimiter, self.tier);
-        let reject_errors = self.opts.reject_errors;
+        let (reject_errors, batch_rows) = (self.opts.reject_errors, self.batch_rows);
         let batch_start = *cursor;
         let (mut blk_base, mut field_start, mut row_start) =
             (batch_start, batch_start, batch_start);
@@ -670,7 +670,7 @@ impl CsvScanPlan {
                     row += 1;
                     col = 0;
                     row_start = abs + 1;
-                    if row == BATCH_SIZE {
+                    if row == batch_rows {
                         *cursor = abs + 1;
                         return Ok((row, batch_start, abs + 1));
                     }
@@ -730,7 +730,7 @@ impl CsvScanPlan {
         // directly from L2 cache instead of paying 3-mask `scan_csv_block_clamped` per 64 bytes.
         const QUOTE_CHECK_WIN: usize = 128 * 1024;
         let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
-        let reject_errors = self.opts.reject_errors;
+        let (reject_errors, batch_rows) = (self.opts.reject_errors, self.batch_rows);
         let batch_start = *cursor;
         let mut safe_end = batch_start.saturating_add(QUOTE_CHECK_WIN).min(end);
         if memchr::memchr(quote, &src[batch_start..safe_end]).is_some() {
@@ -775,7 +775,7 @@ impl CsvScanPlan {
                     row += 1;
                     col = 0;
                     row_start = abs + 1;
-                    if row == BATCH_SIZE {
+                    if row == batch_rows {
                         *cursor = abs + 1;
                         return Ok((row, batch_start, abs + 1));
                     }
@@ -830,10 +830,11 @@ impl CsvScanPlan {
         spans: &mut [FieldSpan],
     ) -> Result<(usize, usize, usize), CsvError> {
         let (delim, quote, tier) = (self.schema.delimiter, self.schema.quote, self.tier);
-        let (schema_ncols, num_needed, reject_errors) = (
+        let (schema_ncols, num_needed, reject_errors, batch_rows) = (
             self.schema.columns.len(),
             self.num_needed,
             self.opts.reject_errors,
+            self.batch_rows,
         );
         let batch_start = *cursor;
         let (mut blk_base, mut field_start, mut row_start) =
@@ -871,7 +872,7 @@ impl CsvScanPlan {
                         row += 1;
                         col = 0;
                         row_start = abs + 1;
-                        if row == BATCH_SIZE {
+                        if row == batch_rows {
                             *cursor = abs + 1;
                             return Ok((row, batch_start, abs + 1));
                         }
@@ -932,7 +933,7 @@ impl CsvScanPlan {
                     row += 1;
                     col = 0;
                     row_start = abs + 1;
-                    if row == BATCH_SIZE {
+                    if row == batch_rows {
                         // Safe invariant: `is_nl` was unquoted so quote parity at `abs + 1` is 0.
                         *cursor = abs + 1;
                         return Ok((row, batch_start, abs + 1));

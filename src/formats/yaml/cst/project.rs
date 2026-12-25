@@ -164,11 +164,13 @@ pub fn project_yaml_document_tape_with_limits(
     let regs = sink.init_regs();
     let mut proj = YamlProjector {
         tree,
+        root_val,
         sink,
         regs,
         facts: TreeFacts::with_seed(tree.index_seed()),
         prov: Vec::with_capacity(tree.nodes().len()),
         anchors: BTreeMap::new(),
+        anchor_timeline: None,
         tag_handles,
         dup_policy,
         limits,
@@ -399,13 +401,47 @@ impl<'a> KeySet<'a> {
     }
 }
 
+struct AnchorTimeline<'a> {
+    preorder: Vec<u32>,
+    by_name: BTreeMap<&'a [u8], Vec<(u32, NodeId)>>,
+}
+
+impl<'a> AnchorTimeline<'a> {
+    fn build(tree: &'a CstTree, root: NodeId) -> Self {
+        let mut preorder = vec![u32::MAX; tree.nodes().len()];
+        let mut by_name: BTreeMap<&'a [u8], Vec<(u32, NodeId)>> = BTreeMap::new();
+        let mut seq = 0u32;
+        super::anchors::walk_preorder(tree, vec![root], |nid| {
+            let p = seq;
+            seq = seq.saturating_add(1);
+            if let Some(slot) = preorder.get_mut(nid.0 as usize) {
+                *slot = p;
+            }
+            if let Some(name) = anchor_bytes(tree, nid) {
+                by_name.entry(name).or_default().push((p, nid));
+            }
+            true
+        });
+        Self { preorder, by_name }
+    }
+
+    #[inline]
+    fn latest_before(&self, name: &[u8], before_pos: u32) -> Option<NodeId> {
+        let list = self.by_name.get(name)?;
+        let idx = list.partition_point(|&(p, _)| p < before_pos);
+        idx.checked_sub(1).map(|i| list[i].1)
+    }
+}
+
 struct YamlProjector<'a> {
     tree: &'a CstTree,
+    root_val: NodeId,
     sink: TapeSink<'a>,
     regs: <TapeSink<'a> as DemandSink>::Regs,
     facts: TreeFacts,
     prov: Vec<TapeProvenance>,
     anchors: BTreeMap<&'a [u8], NodeId>,
+    anchor_timeline: Option<AnchorTimeline<'a>>,
     tag_handles: BTreeMap<String, String>,
     dup_policy: DuplicateKeyPolicy,
     limits: YamlProjectionLimits,
@@ -487,17 +523,10 @@ impl<'a> YamlProjector<'a> {
         }
     }
 
-    fn register_subtree_anchors_impl(
-        &mut self,
-        root: NodeId,
-        mut saved: Option<&mut Vec<(&'a [u8], Option<NodeId>)>>,
-    ) {
+    fn register_subtree_anchors(&mut self, root: NodeId) {
         super::anchors::walk_preorder(self.tree, vec![root], |nid| {
             if let Some(name) = anchor_bytes(self.tree, nid) {
-                let prev = self.anchors.insert(name, nid);
-                if let Some(s) = saved.as_deref_mut() {
-                    s.push((name, prev));
-                }
+                self.anchors.insert(name, nid);
             }
             true
         });
@@ -657,7 +686,7 @@ impl<'a> YamlProjector<'a> {
                 EmitTask::PopMergeFrame => {
                     self.merge_frames.pop();
                 }
-                EmitTask::RegisterAnchors(nid) => self.register_subtree_anchors_impl(nid, None),
+                EmitTask::RegisterAnchors(nid) => self.register_subtree_anchors(nid),
                 EmitTask::TokenComments(nid) => {
                     self.record_child_token_comments(nid, self.next_idx())
                 }
@@ -678,6 +707,9 @@ impl<'a> YamlProjector<'a> {
                     merge_out.clear();
                     let res = self.collect_merge_entries(mv, &mut merge_out);
                     if res.is_ok() {
+                        if matches!(ctx, ProvCtx::Direct) {
+                            self.register_subtree_anchors(merge_entry_nid);
+                        }
                         let (mark, seed) = (stack.len(), self.hash_seed);
                         let (direct_keys, merged_seen) =
                             self.merge_frames.last_mut().ok_or(EE::InvalidTarget)?;
@@ -768,15 +800,17 @@ impl<'a> YamlProjector<'a> {
 
     fn emit_complex_key(&mut self, nid: NodeId, ctx: ProvCtx) -> Result<(), EE> {
         self.resolve_tag_str(nid)?;
-        if !matches!(ctx, ProvCtx::Direct) {
-            self.charge_expansion_bytes(
-                self.tree
-                    .clean_subtree_origin_range(nid)
-                    .map_or(NODE_COST_BYTES, |r| r.len()),
-            )?;
+        let expanded = !matches!(ctx, ProvCtx::Direct);
+        if !expanded {
+            self.register_subtree_anchors(nid);
         }
-        let repr = self.canonical_complex_key(nid)?;
-        if !matches!(ctx, ProvCtx::Direct) {
+        let budget = expanded.then(|| {
+            self.limits
+                .max_alias_bytes
+                .saturating_sub(self.expanded_bytes)
+        });
+        let repr = self.canonical_complex_key_bounded(nid, budget)?;
+        if expanded {
             self.charge_expansion_bytes(repr.len())?;
         }
         self.prov.push(self.make_prov(nid, ctx)?);
@@ -943,36 +977,32 @@ impl<'a> YamlProjector<'a> {
         direct.clear();
 
         let res: Result<(), EE> = (|| {
-            let (mut has_any_merge, mut saved_anchors) = (false, Vec::new());
-            let scan_res: Result<(), EE> = (|| {
-                for &c in self.tree.children_of(nid) {
-                    let Some(en) = c.as_node() else { continue };
-                    match self.tree.kind_of(en) {
-                        Some(SK::YAML_MERGE_KEY) => {
-                            has_any_merge = true;
-                            direct.push(MapEntry(en, None, None, true));
-                        }
-                        Some(SK::ENTRY) => {
-                            let kn = entry_key_node(self.tree, en).ok_or(EE::InvalidTarget)?;
-                            let (rk, prepared) = self.resolve_key_prepared(kn)?;
-                            direct.push(MapEntry(en, Some(rk), Some(prepared), true));
-                        }
-                        _ => continue,
+            let is_direct = matches!(ctx, ProvCtx::Direct);
+            let mut has_any_merge = false;
+            for &c in self.tree.children_of(nid) {
+                let Some(en) = c.as_node() else { continue };
+                match self.tree.kind_of(en) {
+                    Some(SK::YAML_MERGE_KEY) => {
+                        has_any_merge = true;
+                        direct.push(MapEntry(en, None, None, true));
                     }
-                    if matches!(ctx, ProvCtx::Direct) {
-                        self.register_subtree_anchors_impl(en, Some(&mut saved_anchors));
+                    Some(SK::ENTRY) => {
+                        let kn = entry_key_node(self.tree, en).ok_or(EE::InvalidTarget)?;
+                        let direct_pos = if is_direct && self.tree.is_kind(kn, SK::YAML_ALIAS) {
+                            let tl = self.anchor_timeline.get_or_insert_with(|| {
+                                AnchorTimeline::build(self.tree, self.root_val)
+                            });
+                            Some(tl.preorder.get(en.0 as usize).copied().unwrap_or(0))
+                        } else {
+                            None
+                        };
+                        let (rk, prepared) =
+                            self.resolve_key_prepared(kn, !is_direct, direct_pos)?;
+                        direct.push(MapEntry(en, Some(rk), Some(prepared), true));
                     }
-                }
-                Ok(())
-            })();
-            for (name, prev) in saved_anchors.into_iter().rev() {
-                if let Some(old) = prev {
-                    self.anchors.insert(name, old);
-                } else {
-                    self.anchors.remove(name);
+                    _ => continue,
                 }
             }
-            scan_res?;
             let seed = self.hash_seed;
             dedup_entries(&mut direct, self.dup_policy, seed, &mut slots)?;
             self.emit_open(nid, lo, NK::Object, ctx)?;
@@ -992,8 +1022,10 @@ impl<'a> YamlProjector<'a> {
             let mark = stack.len();
             for entry in &mut direct {
                 if !entry.3 {
-                    if matches!(ctx, ProvCtx::Direct) {
+                    if is_direct {
                         stack.push(EmitTask::RegisterAnchors(entry.0));
+                    } else {
+                        self.charge_expansion_node(0)?;
                     }
                     continue;
                 }
@@ -1053,12 +1085,9 @@ impl<'a> YamlProjector<'a> {
                                                 .ok_or(EE::InvalidTarget)?;
                                             let _ = entry_value_node(self.tree, en)
                                                 .ok_or(EE::InvalidTarget)?;
-                                            let kb = self
-                                                .tree
-                                                .first_token(mk)
-                                                .map_or(0, |t| self.tree.token_bytes(t).len());
-                                            self.charge_expansion_node(kb)?;
-                                            let (rk, prepared) = self.resolve_key_prepared(mk)?;
+                                            self.charge_expansion_node(0)?;
+                                            let (rk, prepared) =
+                                                self.resolve_key_prepared(mk, true, None)?;
                                             local.push(MapEntry(
                                                 en,
                                                 Some(rk),
@@ -1122,22 +1151,89 @@ impl<'a> YamlProjector<'a> {
         res
     }
 
-    fn resolve_key_prepared(&mut self, key_nid: NodeId) -> Result<(RK<'a>, PreparedKey<'a>), EE> {
+    fn lookup_anchor_at(
+        &self,
+        alias_nid: NodeId,
+        direct_pos: Option<u32>,
+    ) -> Result<(TokenId, &'a [u8], NodeId), EE> {
+        let tid = self.tree.first_token(alias_nid).ok_or(EE::InvalidTarget)?;
+        let name = self
+            .tree
+            .token_bytes(tid)
+            .strip_prefix(b"*")
+            .ok_or(EE::SyntaxError)?;
+        let target = if let Some(pos) = direct_pos
+            && let Some(tl) = &self.anchor_timeline
+        {
+            tl.latest_before(name, pos).ok_or(EE::SyntaxError)?
+        } else {
+            *self.anchors.get(name).ok_or(EE::SyntaxError)?
+        };
+        Ok((tid, name, target))
+    }
+
+    fn resolve_key_prepared(
+        &mut self,
+        key_nid: NodeId,
+        expanded: bool,
+        direct_pos: Option<u32>,
+    ) -> Result<(RK<'a>, PreparedKey<'a>), EE> {
         if self.tree.is_kind(key_nid, SK::SCALAR) {
+            if expanded {
+                let raw_len = scalar_payload_token(self.tree, key_nid)
+                    .map_or(0, |(_, t)| self.tree.token_bytes(t).len());
+                self.charge_expansion_bytes(raw_len)?;
+            }
             let sc = self.prepare_scalar(key_nid)?;
-            return Ok((RK::from_scalar(&sc.val), PreparedKey::Scalar(sc)));
+            let rk = RK::from_scalar(&sc.val);
+            if expanded {
+                let dec_len = rk_byte_len(&rk);
+                if dec_len > sc.raw.len() {
+                    self.charge_expansion_bytes(dec_len - sc.raw.len())?;
+                }
+            }
+            return Ok((rk, PreparedKey::Scalar(sc)));
         }
-        let (mut cur, saved_exp_len) = (key_nid, self.expanding.len());
+        let (mut cur, saved_exp_len, mut via_alias) = (key_nid, self.expanding.len(), false);
         let res = (|| -> Result<RK<'a>, EE> {
             loop {
+                let charge = expanded || via_alias;
                 match self.tree.kind_of(cur).ok_or(EE::InvalidTarget)? {
-                    SK::SCALAR => return Ok(RK::from_scalar(&self.prepare_scalar(cur)?.val)),
+                    SK::SCALAR => {
+                        if charge {
+                            let raw_len = scalar_payload_token(self.tree, cur)
+                                .map_or(0, |(_, t)| self.tree.token_bytes(t).len());
+                            self.charge_expansion_bytes(raw_len)?;
+                        }
+                        let sc = self.prepare_scalar(cur)?;
+                        let rk = RK::from_scalar(&sc.val);
+                        if charge {
+                            let dec_len = rk_byte_len(&rk);
+                            if dec_len > sc.raw.len() {
+                                self.charge_expansion_bytes(dec_len - sc.raw.len())?;
+                            }
+                        }
+                        return Ok(rk);
+                    }
                     SK::YAML_ALIAS => {
-                        let (_, _, target) = self.lookup_anchor(cur)?;
+                        self.charge_expansion_node(0)?;
+                        let (_, _, target) = self.lookup_anchor_at(cur, direct_pos)?;
                         self.push_alias_target(target)?;
+                        via_alias = true;
                         cur = target;
                     }
-                    _ => return Ok(RK::Complex(self.canonical_complex_key(cur)?)),
+                    _ => {
+                        let budget = charge.then(|| {
+                            self.limits
+                                .max_alias_bytes
+                                .saturating_sub(self.expanded_bytes)
+                        });
+                        let repr = self.canonical_complex_key_bounded(cur, budget)?;
+                        if charge {
+                            self.charge_expansion_bytes(repr.len())?;
+                        }
+                        return Ok(RK::Complex(repr));
+                    }
                 }
             }
         })();
@@ -1145,7 +1241,43 @@ impl<'a> YamlProjector<'a> {
         Ok((res?, PreparedKey::Node(key_nid)))
     }
 
-    fn canonical_complex_key(&self, nid: NodeId) -> Result<Vec<u8>, EE> {
+    fn canonical_complex_key_bounded(
+        &self,
+        nid: NodeId,
+        max_bytes: Option<usize>,
+    ) -> Result<Vec<u8>, EE> {
+        if let Some(cap) = max_bytes {
+            if let Some(r) = self.tree.clean_subtree_origin_range(nid)
+                && r.len() > cap
+            {
+                return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+            }
+            let mut total = 0usize;
+            let mut stack = vec![ChildId::node(nid)?];
+            while let Some(cid) = stack.pop() {
+                if let Some(tid) = cid.as_token() {
+                    let add = self.tree.token_bytes(tid).len()
+                        + self
+                            .tree
+                            .leading_trivia(tid)
+                            .iter()
+                            .map(|p| self.tree.trivia_bytes(*p).len())
+                            .sum::<usize>()
+                        + self
+                            .tree
+                            .trailing_trivia(tid)
+                            .iter()
+                            .map(|p| self.tree.trivia_bytes(*p).len())
+                            .sum::<usize>();
+                    total = total.saturating_add(add);
+                    if total > cap {
+                        return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                    }
+                } else if let Some(cn) = cid.as_node() {
+                    stack.extend(self.tree.children_of(cn).iter().rev().copied());
+                }
+            }
+        }
         let mut out = Vec::new();
         self.tree.render_subtree_into(nid, &mut out);
         Ok(core::str::from_utf8(&out)
@@ -1153,6 +1285,15 @@ impl<'a> YamlProjector<'a> {
             .trim()
             .as_bytes()
             .to_vec())
+    }
+}
+
+#[inline]
+fn rk_byte_len(rk: &RK<'_>) -> usize {
+    match rk {
+        RK::Null | RK::Bool(_) => 0,
+        RK::Int(b) | RK::Float(b) | RK::String(b) => b.len(),
+        RK::Complex(b) => b.len(),
     }
 }
 

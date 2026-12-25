@@ -10,7 +10,7 @@ use alloc::{vec, vec::Vec};
 use crate::model::DEFAULT_MAX_DEPTH;
 use crate::model::cst::driver::ValueSpec;
 use crate::model::cst::helpers::{
-    decode_unicode_escape, next_utf8_char, parse_hex_u32, write_escaped_u_str, write_u_escape,
+    decode_unicode_escape, next_utf8_char, parse_hex_u32, write_escaped_u_str,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::tree::token_flags as TF;
@@ -47,11 +47,11 @@ fns!(
     #[must_use] pub fn is_hcl_ident(s: &str) -> bool = { let mut cs = s.chars(); let Some(f) = cs.next() else { return false }; (if f.is_ascii() { is_ident_start_ascii(f as u8) } else { f.is_alphabetic() }) && cs.all(|c| if c.is_ascii() { is_ident_cont_ascii(c as u8) } else { c.is_alphabetic() || c.is_numeric() }) };
     #[inline] pub(crate) fn step_eol_at(src: &[u8], i: usize) -> Option<usize> = if src.get(i) == Some(&b'\n') { Some(i + 1) } else if src.get(i..i + 2) == Some(b"\r\n") { Some(i + 2) } else { None };
     /// Iteratively scans an HCL2 double-quoted string starting at `src[start]`, returning `(end, has_tpl)`.
-    #[inline] pub(crate) fn scan_hcl_quoted(src: &[u8], start: usize, max_d: usize) -> Result<(usize, bool), EE> = { if src.get(start) != Some(&b'"') { return Err(EE::SyntaxError); } let (mut i, lim) = (start + 1, src.len()); while i < lim { for &b in &src[i..] { if STR_SAFE[b as usize] == 0 { break; } i += 1; } if i >= lim { return Err(EE::SyntaxError); } match src[i] { b'"' => return Ok((i + 1, false)), b'\\' => i = decode_hcl_escape(src, i)?.1, b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => i += 3, b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => { let (e, _, ht) = run_str_scan(src, i, StrFrame::Quoted(false, lim), max_d)?; return Ok((e, ht)); } b'$' | b'%' => i += 1, _ => return Err(EE::SyntaxError) } } Err(EE::SyntaxError) };
+    #[inline] pub(crate) fn scan_hcl_quoted_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool), EE> = { if src.get(start) != Some(&b'"') { return Err(EE::SyntaxError); } let (mut i, lim) = (start + 1, src.len()); while i < lim { for &b in &src[i..] { if STR_SAFE[b as usize] == 0 { break; } i += 1; } if i >= lim { return Err(EE::SyntaxError); } match src[i] { b'"' => return Ok((i + 1, false)), b'\\' => i = decode_hcl_escape(src, i)?.1, b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => i += 3, b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => { let (e, _, ht) = run_str_scan(src, i, StrFrame::Quoted(false, lim), max_d, budget)?; return Ok((e, ht)); } b'$' | b'%' => i += 1, _ => return Err(EE::SyntaxError) } } Err(EE::SyntaxError) };
     /// Iteratively scans an HCL2 heredoc starting at `src[start]`, returning `(close_hi, indented, has_tpl)`.
-    pub(crate) fn scan_hcl_heredoc(src: &[u8], start: usize, max_d: usize) -> Result<(usize, bool, bool), EE> = run_str_scan(src, start, open_heredoc_frame(src, start, src.len())?, max_d);
+    pub(crate) fn scan_hcl_heredoc_budgeted(src: &[u8], start: usize, max_d: usize, budget: &mut usize) -> Result<(usize, bool, bool), EE> = { let frame = open_heredoc_frame(src, start, src.len(), budget)?; run_str_scan(src, start, frame, max_d, budget) };
     /// Iteratively finds the closing `}` of a `${...}` / `%{...}` template starting just after `${` / `%{`.
-    pub(crate) fn scan_hcl_template_close(src: &[u8], start: usize, lim: usize, max_d: usize) -> Result<usize, EE> = Ok(run_str_scan(src, start, StrFrame::Tpl(1, lim), max_d)?.0);
+    pub(crate) fn scan_hcl_template_close(src: &[u8], start: usize, lim: usize, max_d: usize) -> Result<usize, EE> = { let mut budget = lim.saturating_sub(start).saturating_mul(4).max(64 * 1024); scan_hcl_template_close_budgeted(src, start, lim, max_d, &mut budget) };
     /// Parses an HCL2 numeric literal (allowing leading zeros such as `08` or `-007`).
     pub(crate) fn parse_hcl_number(raw: &[u8]) -> Result<HclNumber, EE> = { let s = core::str::from_utf8(raw).map_err(|_| EE::SyntaxError)?; if !s.contains(['.', 'e', 'E']) && let Ok(v) = s.parse::<i64>() { return Ok(HclNumber::Int(v)); } Ok(HclNumber::Float(s.parse::<f64>().map_err(|_| EE::SyntaxError)?)) };
     /// Writes an HCL2 double-quoted plain string literal into `out`, escaping quotes, backslashes, controls, and `${`/`%{` when `escape_templates` is `true`.
@@ -164,7 +164,12 @@ enum StrFrame {
     Hdoc(bool, bool, usize, usize, usize),
 }
 
-fn open_heredoc_frame(src: &[u8], start: usize, limit: usize) -> Result<StrFrame, EE> {
+fn open_heredoc_frame(
+    src: &[u8],
+    start: usize,
+    limit: usize,
+    budget: &mut usize,
+) -> Result<StrFrame, EE> {
     let ind = src.get(start + 2) == Some(&b'-');
     let ms = start + 2 + usize::from(ind);
     let me = scan_ident_end(&src[..limit], ms)?.ok_or(EE::SyntaxError)?;
@@ -173,10 +178,16 @@ fn open_heredoc_frame(src: &[u8], start: usize, limit: usize) -> Result<StrFrame
     let body_start = i;
     while i < limit {
         let lo = i;
-        while i < limit && step_eol_at(&src[..limit], i).is_none() {
-            i += 1;
+        let rel = memchr::memchr(b'\n', &src[lo..limit]).ok_or(EE::SyntaxError)?;
+        let nl = lo + rel;
+        let line_end = nl - usize::from(nl > lo && src[nl - 1] == b'\r');
+        let next_i = nl + 1;
+        let step = next_i - lo;
+        if step > *budget {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
         }
-        let (mut c, mut hi) = (lo, i);
+        *budget -= step;
+        let (mut c, mut hi) = (lo, line_end);
         if ind {
             while c < hi && matches!(src[c], b' ' | b'\t') {
                 c += 1;
@@ -186,14 +197,25 @@ fn open_heredoc_frame(src: &[u8], start: usize, limit: usize) -> Result<StrFrame
             hi -= 1;
         }
         if &src[c..hi] == marker {
-            if step_eol_at(&src[..limit], i).is_none() {
-                return Err(EE::SyntaxError);
-            }
-            return Ok(StrFrame::Hdoc(ind, false, lo, i, body_start));
+            return Ok(StrFrame::Hdoc(ind, false, lo, line_end, body_start));
         }
-        i = step_eol_at(&src[..limit], i).ok_or(EE::SyntaxError)?;
+        i = next_i;
     }
     Err(EE::SyntaxError)
+}
+
+fn scan_hcl_template_close_budgeted(
+    src: &[u8],
+    start: usize,
+    lim: usize,
+    max_d: usize,
+    budget: &mut usize,
+) -> Result<usize, EE> {
+    let mut i = start;
+    let res = run_str_scan_at(src, &mut i, StrFrame::Tpl(1, lim), max_d, budget);
+    let scanned = i.saturating_sub(start).max(1);
+    *budget = budget.saturating_sub(scanned);
+    Ok(res?.0)
 }
 
 fn run_str_scan(
@@ -201,18 +223,33 @@ fn run_str_scan(
     mut i: usize,
     init: StrFrame,
     max_d: usize,
+    budget: &mut usize,
 ) -> Result<(usize, bool, bool), EE> {
+    run_str_scan_at(src, &mut i, init, max_d, budget)
+}
+
+fn run_str_scan_at(
+    src: &[u8],
+    i_ref: &mut usize,
+    init: StrFrame,
+    max_d: usize,
+    budget: &mut usize,
+) -> Result<(usize, bool, bool), EE> {
+    let mut i = *i_ref;
     let (mut st, mut depth) = (vec![init], 1usize);
     let chk = |d: usize| {
         (d <= max_d)
             .then_some(())
             .ok_or(EE::Limit(CstLimitError::NodeLimitExceeded))
     };
-    while let Some(frame) = st.last_mut() {
+    let res = loop {
+        let Some(frame) = st.last_mut() else {
+            break Err(EE::SyntaxError);
+        };
         match *frame {
             StrFrame::Quoted(ref mut ht, lim) => {
                 if i >= lim {
-                    return Err(EE::SyntaxError);
+                    break Err(EE::SyntaxError);
                 }
                 match src[i] {
                     b'"' => {
@@ -220,34 +257,41 @@ fn run_str_scan(
                         i += 1;
                         st.pop();
                         if st.is_empty() {
-                            return Ok((i, false, r));
+                            break Ok((i, false, r));
                         }
                     }
-                    b'\\' => i = decode_hcl_escape(&src[..lim], i)?.1,
+                    b'\\' => match decode_hcl_escape(&src[..lim], i) {
+                        Ok((_, next)) => i = next,
+                        Err(e) => break Err(e),
+                    },
                     b @ (b'$' | b'%') if i + 2 < lim && src[i + 1] == b && src[i + 2] == b'{' => {
                         i += 3
                     }
                     b'$' | b'%' if i + 1 < lim && src[i + 1] == b'{' => {
                         *ht = true;
                         depth += 1;
-                        chk(depth)?;
+                        if let Err(e) = chk(depth) {
+                            break Err(e);
+                        }
                         i += 2;
                         st.push(StrFrame::Tpl(1, lim));
                     }
                     b'\n' | b'\r' | 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F => {
-                        return Err(EE::SyntaxError);
+                        break Err(EE::SyntaxError);
                     }
                     _ => i += 1,
                 }
             }
             StrFrame::Tpl(ref mut bd, lim) => {
                 if i >= lim {
-                    return Err(EE::SyntaxError);
+                    break Err(EE::SyntaxError);
                 }
                 match src[i] {
                     b'{' => {
                         *bd += 1;
-                        chk(depth + *bd)?;
+                        if let Err(e) = chk(depth + *bd) {
+                            break Err(e);
+                        }
                         i += 1;
                     }
                     b'}' => {
@@ -257,7 +301,7 @@ fn run_str_scan(
                             st.pop();
                             depth = depth.saturating_sub(1);
                             if st.is_empty() {
-                                return Ok((i, false, true));
+                                break Ok((i, false, true));
                             }
                             if let Some(StrFrame::Hdoc(.., cur)) = st.last_mut() {
                                 *cur = i;
@@ -266,14 +310,21 @@ fn run_str_scan(
                     }
                     b'"' => {
                         depth += 1;
-                        chk(depth)?;
+                        if let Err(e) = chk(depth) {
+                            break Err(e);
+                        }
                         i += 1;
                         st.push(StrFrame::Quoted(false, lim));
                     }
                     b'<' if i + 1 < lim && src[i + 1] == b'<' => {
                         depth += 1;
-                        chk(depth)?;
-                        st.push(open_heredoc_frame(src, i, lim)?);
+                        if let Err(e) = chk(depth) {
+                            break Err(e);
+                        }
+                        match open_heredoc_frame(src, i, lim, budget) {
+                            Ok(f) => st.push(f),
+                            Err(e) => break Err(e),
+                        }
                     }
                     b'#' => {
                         while i < lim && src[i] != b'\n' {
@@ -298,7 +349,7 @@ fn run_str_scan(
                             i += 1;
                         }
                         if !ok {
-                            return Err(EE::SyntaxError);
+                            break Err(EE::SyntaxError);
                         }
                     }
                     _ => i += 1,
@@ -311,7 +362,7 @@ fn run_str_scan(
                     st.pop();
                     depth = depth.saturating_sub(1);
                     if st.is_empty() {
-                        return Ok(res);
+                        break Ok(res);
                     }
                 } else {
                     let ch = src[*cur];
@@ -325,7 +376,9 @@ fn run_str_scan(
                     {
                         *ht = true;
                         depth += 1;
-                        chk(depth)?;
+                        if let Err(e) = chk(depth) {
+                            break Err(e);
+                        }
                         i = *cur + 2;
                         st.push(StrFrame::Tpl(1, bend));
                     } else {
@@ -334,12 +387,22 @@ fn run_str_scan(
                 }
             }
         }
-    }
-    Err(EE::SyntaxError)
+    };
+    *i_ref = i;
+    res
 }
 
 /// Decodes a validated HCL2 double-quoted string token (`"..."`) into UTF-8.
 pub fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
+    decode_hcl_string_preserving_tpl(raw, false)
+}
+
+/// Decodes a validated HCL2 double-quoted string token, optionally keeping `$${` / `%%{`
+/// escapes intact so strings mixing live templates and escaped literals round-trip safely.
+pub(crate) fn decode_hcl_string_preserving_tpl(
+    raw: &[u8],
+    preserve_tpl_esc: bool,
+) -> Result<Cow<'_, str>, EE> {
     if raw.len() < 2 || raw[0] != b'"' || raw[raw.len() - 1] != b'"' {
         return Err(EE::SyntaxError);
     }
@@ -353,10 +416,26 @@ pub fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
         match body[i] {
             b'\\' => {
                 let (ch, n) = decode_hcl_escape(body, i)?;
-                out.push(ch);
+                if preserve_tpl_esc {
+                    if ch == '{'
+                        && let Some(&prev) = out.as_bytes().last()
+                        && matches!(prev, b'$' | b'%')
+                    {
+                        out.push(prev as char);
+                    }
+                    out.push(ch);
+                    if matches!(ch, '$' | '%') && body.get(n) == Some(&b'{') {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push(ch);
+                }
                 i = n;
             }
             b @ (b'$' | b'%') if body.get(i + 1) == Some(&b) && body.get(i + 2) == Some(&b'{') => {
+                if preserve_tpl_esc {
+                    out.push(b as char);
+                }
                 out.push(b as char);
                 out.push('{');
                 i += 3;
@@ -387,6 +466,14 @@ pub fn decode_hcl_string(raw: &[u8]) -> Result<Cow<'_, str>, EE> {
 /// evaluated UTF-8 string value, preserving literal backslashes, template scopes, blank-whitespace
 /// lines, and common-whitespace stripping for `<<-` indented heredocs.
 pub fn decode_hcl_heredoc(raw: &[u8]) -> Result<String, EE> {
+    decode_hcl_heredoc_preserving_tpl(raw, false)
+}
+
+/// Decodes a validated HCL2 heredoc token, optionally keeping `$${` / `%%{` escapes intact.
+pub(crate) fn decode_hcl_heredoc_preserving_tpl(
+    raw: &[u8],
+    preserve_tpl_esc: bool,
+) -> Result<String, EE> {
     if !raw.starts_with(b"<<") {
         return Err(EE::SyntaxError);
     }
@@ -486,6 +573,9 @@ pub fn decode_hcl_heredoc(raw: &[u8]) -> Result<String, EE> {
                 sol = true;
             }
             b @ (b'$' | b'%') if body.get(i + 1) == Some(&b) && body.get(i + 2) == Some(&b'{') => {
+                if preserve_tpl_esc {
+                    out.push(b as char);
+                }
                 out.push(b as char);
                 out.push('{');
                 i += 3;
@@ -522,39 +612,62 @@ fn write_hcl_lit(s: &[u8], ascii: bool, esc_tpl: bool, out: &mut Vec<u8>) {
 }
 
 /// Writes an HCL2 double-quoted string containing live `${...}` / `%{...}` templates, emitting
-/// balanced template spans verbatim (without escaping inner `"`) while escaping literal segments.
+/// balanced template spans verbatim (without escaping inner `"`) while preserving `$${` / `%%{`
+/// escapes and bounding unclosed template rescans to O(N).
 pub(crate) fn write_hcl_template_string(s: &[u8], ascii: bool, out: &mut Vec<u8>) {
     out.push(b'"');
+    let mut scan_budget = s.len().saturating_mul(2).max(1024);
+    let mut line_end = 0usize;
     let mut i = 0;
     while i < s.len() {
         let b = s[i];
-        if matches!(b, b'$' | b'%') && s.get(i + 1) == Some(&b'{') {
-            if let Ok(end) = scan_hcl_template_close(s, i + 2, s.len(), DEFAULT_MAX_DEPTH)
-                && !s[i..end].iter().any(|&c| {
+        if matches!(b, b'$' | b'%') && s.get(i + 1) == Some(&b) && s.get(i + 2) == Some(&b'{') {
+            out.extend_from_slice(&[b, b, b'{']);
+            i += 3;
+        } else if matches!(b, b'$' | b'%') && s.get(i + 1) == Some(&b'{') {
+            let mut emitted_tpl = false;
+            if scan_budget > 0 {
+                if i >= line_end {
+                    line_end = s[i..]
+                        .iter()
+                        .position(|&c| matches!(c, b'\n' | b'\r'))
+                        .map_or(s.len(), |r| i + r);
+                }
+                if let Ok(end) = scan_hcl_template_close_budgeted(
+                    s,
+                    i + 2,
+                    line_end,
+                    DEFAULT_MAX_DEPTH,
+                    &mut scan_budget,
+                ) && !s[i..end].iter().any(|&c| {
                     matches!(
                         c,
                         b'\n' | b'\r' | 0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0x7F
                     )
-                })
-                && (!ascii || s[i..end].is_ascii())
-            {
-                out.extend_from_slice(&s[i..end]);
-                i = end;
-            } else {
+                }) && (!ascii || s[i..end].is_ascii())
+                {
+                    out.extend_from_slice(&s[i..end]);
+                    i = end;
+                    emitted_tpl = true;
+                }
+            }
+            if !emitted_tpl {
                 out.extend_from_slice(&[b, b, b'{']);
                 i += 2;
             }
         } else {
-            let n = s[i..]
-                .windows(2)
-                .position(|w| w == b"${" || w == b"%{")
-                .map_or(s.len(), |r| i + r);
-            if n < s.len() && n > i && s[n - 1] == s[n] {
-                write_hcl_lit(&s[i..n - 1], ascii, true, out);
-                write_u_escape(u32::from(s[n - 1]), false, out);
-            } else {
-                write_hcl_lit(&s[i..n], ascii, true, out);
+            let mut n = i + 1;
+            while n < s.len() {
+                let c = s[n];
+                if matches!(c, b'$' | b'%')
+                    && (s.get(n + 1) == Some(&b'{')
+                        || (s.get(n + 1) == Some(&c) && s.get(n + 2) == Some(&b'{')))
+                {
+                    break;
+                }
+                n += 1;
             }
+            write_hcl_lit(&s[i..n], ascii, false, out);
             i = n;
         }
     }

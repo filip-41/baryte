@@ -16,8 +16,11 @@ use crate::model::cst::layout::{DelimitedFlow as DF, EditError as EE, QuoteStyle
 use crate::model::cst::tree::{
     ChildId, CstTree, NodeId, TokenId, TriviaKind as TrK, TriviaPiece, token_flags as TF,
 };
-use crate::model::cst::{SyntaxKind as SK, TokenKind as TK};
+use crate::model::cst::{CstLimitError, SyntaxKind as SK, TokenKind as TK};
 use crate::model::facts::FactMask as FM;
+
+const MAX_FORMAT_SYNTH_BYTES: usize = 16 * 1024 * 1024;
+const MIN_FORMAT_SYNTH_CAP: usize = 256 * 1024;
 
 /// Converts any JSON / JSONC / JSON5 [`CstTree`] to strict RFC 8259 JSON bytes, stripping comments
 /// and trailing commas while preserving multiline layout and reporting dropped fact kinds in
@@ -30,6 +33,7 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
         Vec::<TokenId>::new(),
         Vec::new(),
     );
+    let (mut line_start, mut line_hws_only) = (0usize, true);
     let mut stack = vec![ChildId::node(tree.root())?];
     while let Some(cur) = stack.pop() {
         if let Some(nid) = cur.as_node() {
@@ -46,13 +50,18 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
         let Some((tid, tok)) = cur.as_token().and_then(|t| Some((t, tree.token(t)?))) else {
             continue;
         };
-        emit_strict_trivia(tree, tree.leading_trivia(tid), &mut dropped, &mut out);
-        if skip_commas
-            .iter()
-            .rposition(|&t| t == tid)
-            .map(|p| skip_commas.swap_remove(p))
-            .is_none()
-        {
+        emit_strict_trivia(
+            tree,
+            tree.leading_trivia(tid),
+            &mut dropped,
+            &mut out,
+            &mut line_start,
+            &mut line_hws_only,
+        );
+        let skip_trailing_comma = skip_commas.last() == Some(&tid);
+        if skip_trailing_comma {
+            skip_commas.pop();
+        } else {
             let raw = tree.token_bytes(tid);
             match tok.token_kind() {
                 TK::IDENT | TK::STRING
@@ -67,6 +76,7 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
                         &mut out,
                     );
                     dropped.insert(FM::STYLE);
+                    line_hws_only = false;
                 }
                 TK::NUMBER => {
                     num_buf.clear();
@@ -74,12 +84,23 @@ pub fn convert_cst_to_strict_json(tree: &CstTree) -> Result<(Vec<u8>, FM), EE> {
                         dropped.insert(FM::STYLE);
                     }
                     out.extend_from_slice(&num_buf);
+                    line_hws_only = false;
                 }
                 TK::EOF => {}
-                _ => out.extend_from_slice(raw),
+                _ => {
+                    out.extend_from_slice(raw);
+                    line_hws_only = false;
+                }
             }
         }
-        emit_strict_trivia(tree, tree.trailing_trivia(tid), &mut dropped, &mut out);
+        emit_strict_trivia(
+            tree,
+            tree.trailing_trivia(tid),
+            &mut dropped,
+            &mut out,
+            &mut line_start,
+            &mut line_hws_only,
+        );
     }
     Ok((out, dropped))
 }
@@ -110,20 +131,24 @@ fn has_json5_only_string_syntax(raw: &[u8]) -> bool {
     false
 }
 
-fn emit_strict_trivia(tree: &CstTree, trivia: &[TriviaPiece], dropped: &mut FM, out: &mut Vec<u8>) {
+fn emit_strict_trivia(
+    tree: &CstTree,
+    trivia: &[TriviaPiece],
+    dropped: &mut FM,
+    out: &mut Vec<u8>,
+    line_start: &mut usize,
+    line_hws_only: &mut bool,
+) {
     let mut i = 0;
     while i < trivia.len() {
         let p = trivia[i];
         if p.kind().is_comment() {
             dropped.insert(FM::COMMENT);
             let next_nl = trivia.get(i + 1).is_some_and(|n| n.kind() == TrK::Newline);
-            if p.kind() == TrK::LineComment && next_nl {
-                let ls = out.iter().rposition(|&b| b == b'\n').map_or(0, |k| k + 1);
-                if out[ls..].iter().all(|&b| matches!(b, b' ' | b'\t')) {
-                    out.truncate(ls);
-                    i += 2;
-                    continue;
-                }
+            if p.kind() == TrK::LineComment && next_nl && *line_hws_only {
+                out.truncate(*line_start);
+                i += 2;
+                continue;
             }
             while next_nl && matches!(out.last(), Some(b' ' | b'\t')) {
                 out.pop();
@@ -132,14 +157,23 @@ fn emit_strict_trivia(tree: &CstTree, trivia: &[TriviaPiece], dropped: &mut FM, 
             continue;
         }
         let bytes = tree.trivia_bytes(p);
-        if p.kind() == TrK::Newline && bytes.len() == 3 {
-            out.push(b'\n');
-            dropped.insert(FM::STYLE);
+        if p.kind() == TrK::Newline {
+            if bytes.len() == 3 {
+                out.push(b'\n');
+                dropped.insert(FM::STYLE);
+            } else {
+                out.extend_from_slice(bytes);
+            }
+            *line_start = out.len();
+            *line_hws_only = true;
         } else if p.kind() == TrK::Space && !bytes.iter().all(|&b| matches!(b, b' ' | b'\t')) {
             out.push(b' ');
             dropped.insert(FM::STYLE);
         } else {
             out.extend_from_slice(bytes);
+            if !p.kind().is_horizontal_ws() {
+                *line_hws_only = false;
+            }
         }
         i += 1;
     }
@@ -150,7 +184,13 @@ fn set_indented_lead(
     owner: NodeId,
     tok: TokenId,
     ind: &[u8],
+    synth_bytes: &mut usize,
+    synth_cap: usize,
 ) -> Result<(), EE> {
+    *synth_bytes = synth_bytes.saturating_add(ind.len());
+    if *synth_bytes > synth_cap {
+        return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+    }
     let raw = ed.tree().leading_trivia(tok);
     let mut lead = raw[..strip_trailing_hws_len(raw)].to_vec();
     push_indent_trivia(ed, ind, &mut lead)?;
@@ -165,8 +205,18 @@ pub(crate) fn format_flow_to_block(
     indent_step: &[u8],
 ) -> Result<(), EE> {
     let nl = detect_newline_with_ancestors(ed.tree(), container);
-    let mut stack = vec![(container, container_base_indent(ed.tree(), container))];
-    while let Some((nid, cur_ind)) = stack.pop() {
+    let synth_cap = ed
+        .tree()
+        .source()
+        .len()
+        .saturating_mul(16)
+        .clamp(MIN_FORMAT_SYNTH_CAP, MAX_FORMAT_SYNTH_BYTES);
+    let mut synth_bytes = 0usize;
+    let mut ind_buf = container_base_indent(ed.tree(), container);
+    let base_len = ind_buf.len();
+    let step_len = indent_step.len();
+    let mut stack: Vec<(NodeId, usize)> = vec![(container, 0)];
+    while let Some((nid, depth)) = stack.pop() {
         if !matches!(ed.tree().kind_of(nid), Some(SK::OBJECT | SK::ARRAY)) {
             continue;
         }
@@ -174,34 +224,73 @@ pub(crate) fn format_flow_to_block(
         if items.is_empty() {
             continue;
         }
-        let mut child_ind = cur_ind.clone();
-        child_ind.extend_from_slice(indent_step);
-        if let Some(ot) = ed.tree().child_tok(nid, 0) {
-            ensure_trailing_nl(ed, nid, ot, nl, true)?;
+        let cur_len = depth
+            .checked_mul(step_len)
+            .and_then(|d| base_len.checked_add(d))
+            .ok_or(EE::Limit(CstLimitError::TriviaLimitExceeded))?;
+        let child_len = cur_len
+            .checked_add(step_len)
+            .ok_or(EE::Limit(CstLimitError::TriviaLimitExceeded))?;
+        if child_len > synth_cap {
+            return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+        }
+        while ind_buf.len() < child_len {
+            ind_buf.extend_from_slice(indent_step);
+        }
+        if let Some(ot) = ed.tree().child_tok(nid, 0)
+            && ensure_trailing_nl(ed, nid, ot, nl, true)?
+        {
+            synth_bytes = synth_bytes.saturating_add(nl.len());
+            if synth_bytes > synth_cap {
+                return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+            }
         }
         for idx in items {
             let Some(item) = ed.tree().child_node(nid, idx) else {
                 continue;
             };
             if let Some((fo, ft)) = ed.tree().first_token_with_owner(item) {
-                set_indented_lead(ed, fo, ft, &child_ind)?;
+                set_indented_lead(
+                    ed,
+                    fo,
+                    ft,
+                    &ind_buf[..child_len],
+                    &mut synth_bytes,
+                    synth_cap,
+                )?;
             }
             if let Some(col) = ed.tree().child_tok(item, 1)
                 && ed.tree().token_bytes(col) == b":"
                 && ed.tree().trailing_trivia(col).is_empty()
             {
+                synth_bytes = synth_bytes.saturating_add(1);
+                if synth_bytes > synth_cap {
+                    return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+                }
                 let sp = ed.sp()?;
                 ed.set_trail(item, col, vec![sp]);
             }
-            if let Some((lo, lt)) = ed.tree().last_token_with_owner(item) {
-                ensure_trailing_nl(ed, lo, lt, nl, true)?;
+            if let Some((lo, lt)) = ed.tree().last_token_with_owner(item)
+                && ensure_trailing_nl(ed, lo, lt, nl, true)?
+            {
+                synth_bytes = synth_bytes.saturating_add(nl.len());
+                if synth_bytes > synth_cap {
+                    return Err(EE::Limit(CstLimitError::TriviaLimitExceeded));
+                }
             }
             if let Some(vn) = entry_value_node(ed.tree(), item) {
-                stack.push((vn, child_ind.clone()));
+                stack.push((vn, depth + 1));
             }
         }
         if let Some(ct) = ed.tree().last_child_token(nid) {
-            set_indented_lead(ed, nid, ct, &cur_ind)?;
+            set_indented_lead(
+                ed,
+                nid,
+                ct,
+                &ind_buf[..cur_len],
+                &mut synth_bytes,
+                synth_cap,
+            )?;
         }
     }
     Ok(())
@@ -363,5 +452,74 @@ mod tests {
         let (out, dropped) = convert_cst_to_strict_json(&tree).unwrap();
         assert_eq!(out, b"\t {\n\t\"a\": 1,\n\t\t\"b\": [2, 3]\n}\n");
         assert!(!dropped.contains(FM::STYLE));
+    }
+
+    #[test]
+    fn json5_hex_digit_cap_cr_comments_nested_commas_and_flow_to_block_cap() {
+        use crate::formats::json::cst::parse_json_cst_with_depth;
+        use crate::model::cst::helpers::radix_to_decimal;
+
+        // Hex digit cap rejects oversized radix literals while allowing <=256 significant digits.
+        let mut huge_hex = b"0x".to_vec();
+        huge_hex.resize(302, b'f');
+        assert_eq!(
+            parse_json_cst(SourceBuf::from_utf8(huge_hex).unwrap(), JsonDialect::Json5)
+                .unwrap_err(),
+            EE::Limit(CstLimitError::TokenTooLarge)
+        );
+        let mut leading_zeros_hex = b"0x".to_vec();
+        leading_zeros_hex.resize(502, b'0');
+        leading_zeros_hex.extend_from_slice(b"ff");
+        let lz_tree = parse_json_cst(
+            SourceBuf::from_utf8(leading_zeros_hex).unwrap(),
+            JsonDialect::Json5,
+        )
+        .unwrap();
+        assert_eq!(convert_cst_to_strict_json(&lz_tree).unwrap().0, b"255");
+        assert_eq!(
+            radix_to_decimal(&vec![b'a'; 257], 16, &mut Vec::new()),
+            Err(EE::Limit(CstLimitError::TokenTooLarge))
+        );
+
+        // Deep nested trailing commas and CR-only line comments stay linear.
+        let mut nested = Vec::new();
+        for _ in 0..200 {
+            nested.extend_from_slice(b"[1,");
+        }
+        nested.push(b'0');
+        for _ in 0..200 {
+            nested.extend_from_slice(b",]");
+        }
+        let ntree =
+            parse_json_cst(SourceBuf::from_utf8(nested).unwrap(), JsonDialect::Jsonc).unwrap();
+        let (strict, _) = convert_cst_to_strict_json(&ntree).unwrap();
+        assert!(!strict.windows(2).any(|w| w == b",]"));
+
+        let mut cr_comments = Vec::new();
+        for _ in 0..5_000 {
+            cr_comments.extend_from_slice(b"//c\r");
+        }
+        cr_comments.push(b'1');
+        let ctree = parse_json_cst(
+            SourceBuf::from_utf8(cr_comments).unwrap(),
+            JsonDialect::Jsonc,
+        )
+        .unwrap();
+        assert_eq!(convert_cst_to_strict_json(&ctree).unwrap().0, b"1");
+
+        // Deep flow_to_block enforces synthesized trivia byte cap.
+        let mut deep = Vec::with_capacity(2_401);
+        deep.resize(1_200, b'[');
+        deep.push(b'1');
+        deep.resize(2_401, b']');
+        let mut dtree = parse_json_cst_with_depth(
+            SourceBuf::from_utf8(deep).unwrap(),
+            JsonDialect::Json,
+            2_000,
+        )
+        .unwrap();
+        let root_arr = crate::formats::json::cst::root_value_node(&dtree).unwrap();
+        let res = BatchEditor::run(&mut dtree, |ed| format_flow_to_block(ed, root_arr, b"  "));
+        assert_eq!(res, Err(EE::Limit(CstLimitError::TriviaLimitExceeded)));
     }
 }

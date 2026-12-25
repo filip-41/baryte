@@ -1,7 +1,12 @@
 //! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and Odin
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
-#![cfg(all(feature = "std", feature = "fmt-config"))]
+#![cfg(all(
+    feature = "std",
+    feature = "fmt-config",
+    feature = "fmt-json",
+    feature = "__columnar"
+))]
 
 use stury::formats::hcl::{
     self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst,
@@ -2225,4 +2230,241 @@ e = { nested = [10, 20][1], plain = [3, 4] }
 
     let dup_escaped = format!("{wide}  \"k\\u0031\\u0037\" = 999\n}}\n");
     assert!(parse_hcl_str(&dup_escaped).is_err());
+}
+
+#[test]
+fn hcl_template_escape_preservation_label_depth_and_rescan_guards() {
+    use stury::model::cst::{CstLimitError, EditError};
+    use stury::model::facts::{FactKind, FactStyle, TreeFacts};
+
+    // 1. Mixed live `${...}` and escaped `$${...}` / `%%{...}` must not inject live templates.
+    let mixed = concat!(
+        "a = \"hi ${var.x} and $${not_live} and %%{not_dir}\"\n",
+        "b = <<EOF\nhi ${var.x}\n$${not_live}\n%%{not_dir}\nEOF\n",
+    );
+    let h1 = parse_hcl_str(mixed).unwrap();
+    let (t1, f1, _) = project_hcl_tape(&h1).unwrap();
+    let mut out = Vec::new();
+    write_hcl(&t1, f1.as_ref(), WriteOptions::default(), &mut out).unwrap();
+    let emitted = String::from_utf8(out).unwrap();
+    assert!(
+        emitted.contains("hi ${var.x} and $${not_live} and %%{not_dir}"),
+        "escaped template sequence became live:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("hi ${var.x}\\n$${not_live}\\n%%{not_dir}\\n"),
+        "heredoc escaped template sequence became live:\n{emitted}"
+    );
+    let h2 = parse_hcl_str(&emitted).unwrap();
+    let (t2, _, _) = project_hcl_tape(&h2).unwrap();
+    assert_eq!(tape_to_json(&t2), tape_to_json(&t1));
+
+    // 2. Unclosed `${#` / `${//` / `${/*` sequences under FactStyle::Template stay linear.
+    let mut adv_tpl = String::with_capacity(96 * 1024);
+    for _ in 0..8_000 {
+        adv_tpl.push_str("${#${//${/*");
+    }
+    let jsrc = format!("{{\"s\":\"{adv_tpl}\"}}");
+    let jtape = stury::formats::json::build(jsrc.as_bytes()).unwrap();
+    let mut facts = TreeFacts::new();
+    facts.push(2, FactKind::Style(FactStyle::Template));
+    let mut wout = Vec::new();
+    write_hcl(&jtape, Some(&facts), WriteOptions::default(), &mut wout).unwrap();
+    hcl::validate(&wout).expect("escaped unclosed templates must produce valid HCL");
+
+    // 3. Block label count is charged against `HclLimits::max_depth`.
+    let lbls_ok = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" {}\n";
+    parse_hcl_cst_with_limits(
+        SourceBuf::from_utf8(lbls_ok.as_bytes().to_vec()).unwrap(),
+        HclLimits {
+            max_depth: 8,
+            max_nodes: 0,
+        },
+    )
+    .expect("7 labels + block body fits max_depth 8");
+    let lbls_over = "blk \"l1\" \"l2\" \"l3\" \"l4\" \"l5\" \"l6\" \"l7\" \"l8\" {}\n";
+    assert_eq!(
+        parse_hcl_cst_with_limits(
+            SourceBuf::from_utf8(lbls_over.as_bytes().to_vec()).unwrap(),
+            HclLimits {
+                max_depth: 8,
+                max_nodes: 0,
+            },
+        )
+        .unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    // 4. Nested rollback-to-expr and nested heredoc rescans are capped by rescan budget.
+    let mut rollback_bomb = String::from("a = ");
+    for _ in 0..40 {
+        rollback_bomb.push('[');
+    }
+    rollback_bomb.push_str(&"1,".repeat(2_000));
+    rollback_bomb.push('1');
+    for _ in 0..40 {
+        rollback_bomb.push_str("]+1");
+    }
+    rollback_bomb.push('\n');
+    assert_eq!(
+        parse_hcl_cst(SourceBuf::from_utf8(rollback_bomb.into_bytes()).unwrap()).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+
+    let mut hdoc_bomb = String::from("a = <<E0\n");
+    for i in 1..40 {
+        hdoc_bomb.push_str(&format!("${{<<E{i}\n"));
+    }
+    hdoc_bomb.push_str(&"payload_line\n".repeat(1_000));
+    for i in (1..40).rev() {
+        hdoc_bomb.push_str(&format!("E{i}\n}}\n"));
+    }
+    hdoc_bomb.push_str("E0\n");
+    assert_eq!(
+        parse_hcl_cst(SourceBuf::from_utf8(hdoc_bomb.into_bytes()).unwrap()).unwrap_err(),
+        EditError::Limit(CstLimitError::NodeLimitExceeded)
+    );
+}
+
+#[test]
+fn hcl_unicode_escapes_in_template_strings_stay_literal_and_linear() {
+    // Escaped `$`/`%` or `{` next to a live `${x}` must stay escaped literals after round-trip.
+    let src = concat!(
+        "a = \"${x}\\u0024{evil}\"\n",
+        "b = \"${x}\\u0025{evil}\"\n",
+        "c = \"${x}$\\u007bevil}\"\n",
+        "d = \"${x}%\\u007bevil}\"\n",
+        "e = \"${x}\\u0024\\u007bevil}\"\n",
+        "f = \"${x}$$\\u007bevil}\"\n",
+        "g = \"${x}\\U00000024{evil}\"\n",
+    );
+    let tree = parse_hcl_str(src).expect("parse unicode-escaped hcl");
+    let (tape, facts, _) = project_hcl_tape(&tree).expect("project unicode-escaped hcl");
+    let mut out = Vec::new();
+    write_hcl(&tape, facts.as_ref(), WriteOptions::default(), &mut out).expect("write hcl");
+    let emitted = String::from_utf8(out).expect("utf8");
+    assert!(
+        emitted.contains("a = \"${x}$${evil}\""),
+        "\\u0024{{ became live template:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("b = \"${x}%%{evil}\""),
+        "\\u0025{{ became live template:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("c = \"${x}$${evil}\""),
+        "$\\u007b became live template:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("d = \"${x}%%{evil}\""),
+        "%\\u007b became live template:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("e = \"${x}$${evil}\""),
+        "\\u0024\\u007b became live template:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("f = \"${x}$$${evil}\""),
+        "$$\\u007b lost literal dollar:\n{emitted}"
+    );
+    assert!(
+        emitted.contains("g = \"${x}$${evil}\""),
+        "\\U00000024{{ became live template:\n{emitted}"
+    );
+    let tree2 = parse_hcl_str(&emitted).expect("reparse emitted hcl");
+    let (tape2, _, _) = project_hcl_tape(&tree2).expect("reproject emitted hcl");
+    assert_eq!(tape_to_json(&tape), tape_to_json(&tape2));
+
+    // Many repeated `\u0024{` on a single line stay strictly linear in `write_hcl_template_string`.
+    let mut long_src = String::from("a = \"${x}");
+    for _ in 0..50_000 {
+        long_src.push_str("\\u0024{");
+    }
+    long_src.push_str("\"\n");
+    let ltree = parse_hcl_str(&long_src).expect("parse long unicode-escaped template");
+    let (ltape, lfacts, _) = project_hcl_tape(&ltree).expect("project long template");
+    let mut lout = Vec::new();
+    write_hcl(&ltape, lfacts.as_ref(), WriteOptions::default(), &mut lout)
+        .expect("write long template");
+    hcl::validate(&lout).expect("valid long template HCL");
+}
+
+#[test]
+fn toml_and_hcl_writers_preserve_root_node_comments() {
+    let lua_src = b"-- leading lua comment\nreturn { a = 1 }\n";
+    let jsonc_src = b"// leading jsonc comment\n{\"a\": 1}\n";
+    let strict = WriteOptions {
+        facts_policy: stury::model::write::FactsPolicy::Refuse,
+        ..WriteOptions::default()
+    };
+
+    for (src, from, expected_frag) in [
+        (lua_src.as_slice(), FormatId::Lua, "leading lua comment"),
+        (
+            jsonc_src.as_slice(),
+            FormatId::Jsonc,
+            "leading jsonc comment",
+        ),
+    ] {
+        let toml_bytes =
+            stury::convert(src, from, FormatId::Toml, &strict).expect("strict convert to toml");
+        let toml_s = String::from_utf8(toml_bytes).expect("utf8");
+        assert!(
+            toml_s.contains(expected_frag) && toml_s.contains("a = 1"),
+            "TOML dropped root comment:\n{toml_s}"
+        );
+        toml::validate(toml_s.as_bytes()).expect("valid TOML with root comment");
+
+        let hcl_bytes =
+            stury::convert(src, from, FormatId::Hcl, &strict).expect("strict convert to hcl");
+        let hcl_s = String::from_utf8(hcl_bytes).expect("utf8");
+        assert!(
+            hcl_s.contains(expected_frag) && hcl_s.contains("a = 1"),
+            "HCL dropped root comment:\n{hcl_s}"
+        );
+        hcl::validate(hcl_s.as_bytes()).expect("valid HCL with root comment");
+    }
+}
+
+#[test]
+fn toml_tape_decimal_float_fast_path_matches_std_parse() {
+    let cases = [
+        ("a", "0.0"),
+        ("b", "2.28"),
+        ("c", "0.00000000000001"),
+        ("d", "99999999999999.9"),
+        ("e", "1234567890123456.5"),
+        ("f", "1.25e3"),
+        ("g", "0.123456789012345"),
+        ("h", "100.000000000001"),
+        ("i", "3.14159265358979"),
+        ("j", "-2.28"),
+    ];
+    let mut src = String::new();
+    for (k, v) in cases {
+        src.push_str(&format!("{k} = {v}\n"));
+    }
+    let direct = toml::parse_toml_tape(src.as_bytes()).expect("direct tape");
+    let cst = parse_toml_str(&src, TomlSpec::V1_1).expect("cst");
+    let (projected, _, _) = project_toml_tape(&cst).expect("project");
+    assert_eq!(tape_to_json(&direct), tape_to_json(&projected));
+
+    // Verify exact f64 bit parity with std str::parse::<f64>() for every case.
+    let nodes = direct.nodes();
+    let mut ki = 1usize;
+    for (_, raw) in cases {
+        let vi = direct.next_sibling(ki);
+        assert_eq!(nodes[vi].kind(), Some(stury::model::NodeKind::Float));
+        let stury::model::columnar::ScalarValue::Float64(got) = direct.to_scalar(vi) else {
+            panic!("expected Float64 scalar for {raw}");
+        };
+        let want_bits = raw.parse::<f64>().unwrap().to_bits();
+        assert_eq!(got.to_bits(), want_bits, "f64 bit mismatch for {raw}");
+        ki = direct.next_sibling(vi);
+    }
+
+    // Leading-zero and trailing-dot floats remain strictly rejected on the direct tape path.
+    assert!(toml::parse_toml_tape(b"x = 00.5\n").is_err());
+    assert!(toml::parse_toml_tape(b"x = 2.\n").is_err());
+    assert!(toml::parse_toml_tape(b"x = 2.5x\n").is_err());
 }

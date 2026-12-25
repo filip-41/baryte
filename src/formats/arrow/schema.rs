@@ -130,8 +130,9 @@ fn decode_field_inner<'b>(
     v: &mut FbVerifier<'b>,
     tbl: FbTable<'b>,
 ) -> Result<ArrowField, ArrowError> {
+    v.mark_field(tbl.pos())?;
     let (name, nullable) = (
-        String::from(tbl.get_str(4)?.unwrap_or("")),
+        String::from(tbl.get_str(v, 4)?.unwrap_or("")),
         tbl.get_bool(6, false)?,
     );
     let (tag, ttbl) = (tbl.get_u8(8, 0)?, tbl.get_table(v, 10)?);
@@ -196,7 +197,10 @@ fn decode_field_inner<'b>(
                 .ok_or(bad("Timestamp unit"))?;
             ArrowType::Timestamp {
                 unit,
-                timezone: tt.get_str(6)?.filter(|s| !s.is_empty()).map(String::from),
+                timezone: tt
+                    .get_str(v, 6)?
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
             }
         }
         7 => {
@@ -267,6 +271,16 @@ fn decode_rb<'b>(
             }
         }
     };
+    if compression != ArrowCompression::None && buffers.len() > 1 {
+        let mut spans: Vec<(u64, u64)> = buffers
+            .iter()
+            .filter_map(|&(o, l)| (l > 0).then_some((o as u64, (o as u64) + (l as u64))))
+            .collect();
+        spans.sort_unstable();
+        for w in spans.windows(2) {
+            ensure(w[0].1 <= w[1].0, "overlapping compressed buffers")?;
+        }
+    }
     let variadic_counts = match tbl.get_struct_bytes(12, 8, 8)? {
         Some((_, b)) => b
             .chunks_exact(8)

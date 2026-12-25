@@ -7,9 +7,9 @@ use alloc::{borrow::Cow, vec, vec::Vec};
 use super::{IniOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
 use crate::model::cst::helpers::{
-    CstTapeProjector, decode_unicode_escape, dedup_entries_by_key, eol_len, is_hws, parse_hex_u32,
-    push_eol_trivia, push_hws_trivia, push_line_comment_trivia, push_src_leaf, push_src_tok,
-    push_utf8_bom_trivia,
+    CstTapeProjector, LINEAR_NAME_LIMIT, NameIndex, decode_unicode_escape, dedup_entries_by_key,
+    eol_len, is_hws, parse_hex_u32, push_eol_trivia, push_hws_trivia, push_line_comment_trivia,
+    push_src_leaf, push_src_tok, push_utf8_bom_trivia,
 };
 use crate::model::cst::layout::EditError as EE;
 use crate::model::cst::source::SourceBuf;
@@ -379,29 +379,77 @@ pub fn project_ini_tape_with_options(
     opts: IniOptions,
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let root_obj = root_value_node(tree).ok_or(EE::InvalidTarget)?;
-    let (mut globals, mut sections): (Vec<KeyEntry<'_>>, Vec<SecGroup<'_>>) =
-        (Vec::new(), Vec::new());
+    let (mut globals, mut global_keys, mut global_idx): (
+        Vec<KeyEntry<'_>>,
+        Vec<&[u8]>,
+        Option<NameIndex>,
+    ) = (Vec::new(), Vec::new(), None);
+    let (mut sections, mut sec_idx): (Vec<SecGroup<'_>>, Option<NameIndex>) = (Vec::new(), None);
     for &c in tree.children_of(root_obj) {
         let Some(nid) = c.as_node() else { continue };
         match tree.kind_of(nid) {
             Some(SK::MEMBER) => {
                 let kb = tree.token_bytes(member_key_token(tree, nid).ok_or(EE::InvalidTarget)?);
-                if sections.iter().any(|(sn, _, _)| *sn == kb) {
+                let in_sec = match &sec_idx {
+                    Some(ni) => ni.find(kb, |i| sections[i as usize].0).is_some(),
+                    None => sections.iter().any(|(sn, _, _)| *sn == kb),
+                };
+                if in_sec {
                     return Err(EE::SyntaxError);
+                }
+                let already_g = match &global_idx {
+                    Some(ni) => ni.find(kb, |i| global_keys[i as usize]).is_some(),
+                    None => global_keys.contains(&kb),
+                };
+                if !already_g {
+                    let gi = global_keys.len() as u32;
+                    global_keys.push(kb);
+                    if let Some(ref mut ni) = global_idx {
+                        if global_keys.len() * 2 > ni.len() {
+                            *ni =
+                                NameIndex::build(0, global_keys.len(), |i| global_keys[i as usize]);
+                        } else {
+                            ni.insert_slot(gi, kb);
+                        }
+                    } else if global_keys.len() > LINEAR_NAME_LIMIT {
+                        global_idx = Some(NameIndex::build(0, global_keys.len(), |i| {
+                            global_keys[i as usize]
+                        }));
+                    }
                 }
                 globals.push((kb, nid));
             }
             Some(SK::MAPPING) => {
                 let sb = tree.token_bytes(section_name_token(tree, nid).ok_or(EE::InvalidTarget)?);
-                if globals.iter().any(|(gk, _)| *gk == sb) {
+                let in_g = match &global_idx {
+                    Some(ni) => ni.find(sb, |i| global_keys[i as usize]).is_some(),
+                    None => global_keys.contains(&sb),
+                };
+                if in_g {
                     return Err(EE::SyntaxError);
                 }
-                let si = if let Some(i) = sections.iter().position(|(sn, _, _)| *sn == sb) {
+                let found_sec = match &sec_idx {
+                    Some(ni) => ni.find(sb, |i| sections[i as usize].0).map(|i| i as usize),
+                    None => sections.iter().position(|(sn, _, _)| *sn == sb),
+                };
+                let si = if let Some(i) = found_sec {
                     sections[i].1.push(nid);
                     i
                 } else {
+                    let idx = sections.len();
                     sections.push((sb, vec![nid], Vec::new()));
-                    sections.len() - 1
+                    if let Some(ref mut ni) = sec_idx {
+                        if sections.len() * 2 > ni.len() {
+                            *ni = NameIndex::build(0, sections.len(), |i| sections[i as usize].0);
+                        } else {
+                            ni.insert_slot(idx as u32, sb);
+                        }
+                    } else if sections.len() > LINEAR_NAME_LIMIT {
+                        sec_idx = Some(NameIndex::build(0, sections.len(), |i| {
+                            sections[i as usize].0
+                        }));
+                    }
+                    idx
                 };
                 for &mc in tree.children_of(nid) {
                     if let Some(mn) = mc

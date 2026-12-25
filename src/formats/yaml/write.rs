@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -17,7 +18,9 @@ use crate::model::write::{
 };
 use crate::model::{Node, NodeKind, NodeRole, TreeTape, node_flags};
 
-use super::cst::{QuotingPolicy, YamlScalarStyle, format_yaml_string, needs_quoting};
+use super::cst::{
+    QuotingPolicy, YamlScalarStyle, format_yaml_string, is_yaml_anchor_char, needs_quoting,
+};
 
 #[cfg(feature = "__columnar")]
 use crate::model::columnar::{
@@ -226,6 +229,19 @@ impl<'a> YamlSink<'a> {
         mut at_ind: bool,
     ) -> Result<(), WriteError> {
         for &raw in comments {
+            let Ok(s) = core::str::from_utf8(raw) else {
+                return Err(WriteError::UnsupportedValue(
+                    "invalid UTF-8 in YAML comment",
+                ));
+            };
+            if s.chars().any(|c| {
+                ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r'))
+                    || matches!(c, '\x7F' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+            }) {
+                return Err(WriteError::UnsupportedValue(
+                    "YAML comment contains forbidden control character",
+                ));
+            }
             let mut rest = raw.trim_ascii_end();
             loop {
                 let pos = rest.iter().position(|&b| matches!(b, b'\n' | b'\r'));
@@ -334,15 +350,8 @@ impl<'a> YamlSink<'a> {
     }
 }
 
-fn is_yaml_ns_anchor_char(c: char) -> bool {
-    let cp = c as u32;
-    !matches!(c, ' ' | '\t' | '\r' | '\n' | ',' | '[' | ']' | '{' | '}')
-        && matches!(cp, 0x21..=0x7E | 0xA1..=0xD7FF | 0xE000..=0xFFFD | 0x1_0000..=0x10_FFFF)
-        && !matches!(cp, 0x2028 | 0x2029 | 0xFEFF)
-}
-
 fn is_valid_yaml_anchor(raw: &[u8]) -> bool {
-    core::str::from_utf8(raw).is_ok_and(|s| !s.is_empty() && s.chars().all(is_yaml_ns_anchor_char))
+    core::str::from_utf8(raw).is_ok_and(|s| !s.is_empty() && s.chars().all(is_yaml_anchor_char))
 }
 
 fn is_valid_yaml_uri(bytes: &[u8], tag_char_only: bool) -> bool {
@@ -454,35 +463,25 @@ struct TapeEmitter<'a, 'b, 'c> {
     sink: &'b mut YamlSink<'c>,
     scratch: Vec<u8>,
     scratch2: Vec<u8>,
-    emitted_anchors: Vec<(Vec<u8>, usize)>,
+    emitted_anchors: BTreeMap<&'a [u8], usize>,
+    fact_anchors: BTreeMap<&'a [u8], Vec<usize>>,
     dropped_extra: FactMask,
 }
 
 impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
     fn can_emit_alias(&self, alias_node: usize, clean: &[u8]) -> bool {
-        let Some(f) = self.facts else { return false };
-        let src = self.tape.src();
-        let limit = f
-            .entries()
-            .partition_point(|e| (e.node as usize) < alias_node);
-        let target = f.entries()[..limit].iter().rev().find_map(|e| {
-            let FactKind::YamlAnchor(sp) = e.kind else {
-                return None;
-            };
-            let raw = f.resolve_span(sp, src)?;
-            (raw.strip_prefix(b"&").unwrap_or(raw) == clean).then_some(e.node as usize)
-        });
-        target.is_some_and(|t| {
-            self.emitted_anchors
-                .iter()
-                .any(|(a, active)| a.as_slice() == clean && *active == t)
-        })
+        let Some(nodes) = self.fact_anchors.get(clean) else {
+            return false;
+        };
+        let p = nodes.partition_point(|&n| n < alias_node);
+        p.checked_sub(1)
+            .is_some_and(|i| self.emitted_anchors.get(clean) == Some(&nodes[i]))
     }
 
     fn emit_props(
         &mut self,
         node_idx: usize,
-        dec: Option<&NodeDec<'_>>,
+        dec: Option<&NodeDec<'a>>,
         trail_sp: bool,
     ) -> Result<bool, WriteError> {
         let Some(dec) = dec else { return Ok(false) };
@@ -494,15 +493,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
             }
             self.sink.push_byte(b'&')?;
             self.sink.push_bytes(clean)?;
-            if let Some((_, active)) = self
-                .emitted_anchors
-                .iter_mut()
-                .find(|(a, _)| a.as_slice() == clean)
-            {
-                *active = node_idx;
-            } else {
-                self.emitted_anchors.push((clean.to_vec(), node_idx));
-            }
+            self.emitted_anchors.insert(clean, node_idx);
             wrote = true;
         }
         if let Some(tag) = dec.tag {
@@ -678,7 +669,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         indent: usize,
         flow: bool,
         depth: usize,
-        dec: Option<&NodeDec<'_>>,
+        dec: Option<&NodeDec<'a>>,
     ) -> Result<(), WriteError> {
         let end = idx
             .saturating_add(self.tape.nodes()[idx].n() as usize)
@@ -729,7 +720,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         indent: usize,
         flow: bool,
         depth: usize,
-        dec: Option<&NodeDec<'_>>,
+        dec: Option<&NodeDec<'a>>,
     ) -> Result<(), WriteError> {
         let nodes = self.tape.nodes();
         let end = idx.saturating_add(nodes[idx].n() as usize).min(nodes.len());
@@ -846,7 +837,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
         flow: bool,
         indent: usize,
         depth: usize,
-        dec: Option<&NodeDec<'_>>,
+        dec: Option<&NodeDec<'a>>,
     ) -> Result<bool, WriteError> {
         let node = self.tape.nodes()[k_idx];
         if dec.is_none()
@@ -946,6 +937,7 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
             idx.saturating_add(nodes[idx].n() as usize).min(nodes.len()),
         );
         let (mut children, mut text) = (Vec::<(&[u8], Vec<usize>)>::new(), Vec::new());
+        let mut tag_index: Option<BTreeMap<&[u8], usize>> = None;
         while cur < end {
             let n = nodes[cur];
             match n.kind() {
@@ -955,10 +947,25 @@ impl<'a, 'b, 'c> TapeEmitter<'a, 'b, 'c> {
                         .get(cur + 1)
                         .and_then(|tn| self.tape.raw_bytes(*tn))
                         .unwrap_or(b"item");
-                    if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
+                    if let Some(map) = tag_index.as_mut() {
+                        if let Some(&pos) = map.get(tag) {
+                            children[pos].1.push(cur);
+                        } else {
+                            let pos = children.len();
+                            children.push((tag, alloc::vec![cur]));
+                            map.insert(tag, pos);
+                        }
+                    } else if let Some((_, list)) = children.iter_mut().find(|(t, _)| *t == tag) {
                         list.push(cur);
                     } else {
                         children.push((tag, alloc::vec![cur]));
+                        if children.len() == 16 {
+                            let mut map = BTreeMap::new();
+                            for (i, &(t, _)) in children.iter().enumerate() {
+                                map.insert(t, i);
+                            }
+                            tag_index = Some(map);
+                        }
                     }
                     cur = self.tape.next_sibling(cur);
                 }
@@ -1132,13 +1139,28 @@ impl FormatWriter for YamlWriter {
             if !sink.cfg.compact && !root_dec.comments.is_empty() {
                 sink.emit_comments(&root_dec.comments, 0, false)?;
             }
+            let mut fact_anchors: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
+            if let Some(f) = facts
+                && f.mask().contains(FactMask::YAML_ALIAS)
+            {
+                let src = tape.src();
+                for e in f.entries() {
+                    if let FactKind::YamlAnchor(sp) = e.kind
+                        && let Some(raw) = f.resolve_span(sp, src)
+                    {
+                        let clean = raw.strip_prefix(b"&").unwrap_or(raw);
+                        fact_anchors.entry(clean).or_default().push(e.node as usize);
+                    }
+                }
+            }
             let mut em = TapeEmitter {
                 tape,
                 facts,
                 sink,
                 scratch: Vec::new(),
                 scratch2: Vec::new(),
-                emitted_anchors: Vec::new(),
+                emitted_anchors: BTreeMap::new(),
+                fact_anchors,
                 dropped_extra: FactMask::NONE,
             };
             em.emit_node(0, 0, em.sink.cfg.compact, 0)?;
@@ -1291,12 +1313,37 @@ fn write_scalar_yaml(
 }
 
 #[cfg(feature = "__columnar")]
-fn col_row_is_block(col: &ColumnVector<'_>, phys: usize) -> bool {
-    if !col.is_valid(phys) {
-        return false;
+fn unwrap_dict<'a>(
+    mut col: &'a ColumnVector<'a>,
+    mut row: usize,
+) -> Result<Option<(&'a ColumnVector<'a>, usize)>, WriteError> {
+    let mut depth = 0usize;
+    loop {
+        if !col.is_valid(row) {
+            return Ok(None);
+        }
+        match &col.data {
+            ColumnData::Dictionary { keys, values } => {
+                depth += 1;
+                if depth > MAX_YAML_WRITE_DEPTH {
+                    return Err(WriteError::UnsupportedValue(
+                        "YAML dictionary nesting depth limit exceeded",
+                    ));
+                }
+                row = keys.get(row);
+                col = values;
+            }
+            _ => return Ok(Some((col, row))),
+        }
     }
+}
+
+#[cfg(feature = "__columnar")]
+fn col_row_is_block(col: &ColumnVector<'_>, phys: usize) -> bool {
+    let Ok(Some((col, phys))) = unwrap_dict(col, phys) else {
+        return false;
+    };
     match &col.data {
-        ColumnData::Dictionary { keys, values } => col_row_is_block(values, keys.get(phys)),
         ColumnData::Constant { value, .. } => is_block_scalar(value, false),
         ColumnData::Variant(vc) => vc.value_ref(phys).is_some_and(|vr| is_block_variant(&vr)),
         ColumnData::Struct { fields, .. } => !fields.is_empty(),
@@ -1313,12 +1360,9 @@ fn write_col_row_yaml(
     flow: bool,
     sink: &mut YamlSink<'_>,
 ) -> Result<(), WriteError> {
-    if !col.is_valid(row) {
+    let Some((col, row)) = unwrap_dict(col, row)? else {
         return sink.push_bytes(b"null");
-    }
-    if let ColumnData::Dictionary { keys, values } = &col.data {
-        return write_col_row_yaml(values, keys.get(row), indent, flow, sink);
-    }
+    };
     write_scalar_yaml(&col.slice_row_typed_scalar(row), indent, flow, 1, sink)
 }
 

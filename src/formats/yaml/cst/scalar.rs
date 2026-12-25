@@ -484,8 +484,11 @@ fn int_class_bytes(nc: &NumClass<'_>) -> Option<(Vec<u8>, YamlNumStyle)> {
             Some((out, YamlNumStyle::Decimal))
         }
         NumClass::RadixInt(d, base, st) => {
+            if d.len() > MAX_RADIX_INT_DIGITS {
+                return None;
+            }
             let mut out = Vec::with_capacity(d.len() + 8);
-            let _ = radix_to_decimal(d, base, &mut out);
+            radix_to_decimal(d, base, &mut out).ok()?;
             Some((out, st))
         }
         _ => None,

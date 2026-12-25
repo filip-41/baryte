@@ -248,7 +248,12 @@ pub(super) fn eval_sq_embed_batches(
     };
     let compiled = compile_sq_with_options(body, &opts.compile).map_err(QueryError::Sq)?;
     let mut out = Vec::new();
-    for row_sv in batches_to_scalars(batches, Some(col_names), false, false) {
+    let rows = if batches.is_empty() {
+        vec![ScalarValue::Null]
+    } else {
+        batches_to_scalars(batches, Some(col_names), false, false)
+    };
+    for row_sv in rows {
         out.extend(
             eng.eval_compiled_sq_scalar_at_depth(&compiled, row_sv, &opts, 1)?
                 .values,

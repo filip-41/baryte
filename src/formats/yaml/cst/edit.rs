@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use alloc::borrow::Cow;
+use alloc::collections::BTreeMap;
 use alloc::{format, string::String, vec, vec::Vec};
 
 use super::anchors::{
@@ -224,6 +225,13 @@ impl CstEditDriver for YamlCstAdapter {
             VS::Raw(raw) => Some(self.validate_raw_value(raw)?),
             _ => None,
         };
+        if let Some(ref parsed) = parsed_raw
+            && let Some(rv) = root_value_node(parsed)
+        {
+            check_yaml_depth_for_subtree(tree, parent, parsed, rv)?;
+        } else {
+            check_yaml_depth_for_value(tree, parent, &value)?;
+        }
         let raw_rv = parsed_raw
             .as_ref()
             .and_then(|p| root_value_node(p).map(|rv| (p, rv)));
@@ -365,6 +373,7 @@ impl CstEditDriver for YamlCstAdapter {
         if !is_flow && !is_block_container(tree, c_nid) {
             return Err(EE::InvalidTarget);
         }
+        check_yaml_depth_for_insert(self, tree, c_nid, &spec)?;
         let new_en = if is_flow
             && DF::first_item_index(tree, c_nid).is_none()
             && is_empty_flow_in_block_parent(tree, c_nid)
@@ -648,6 +657,7 @@ impl CstEditDriver for YamlCstAdapter {
         if tree.kind_of(src_c) != tree.kind_of(dst_nid) || tree.is_ancestor_of(entry_nid, dst_nid) {
             return Err(EE::InvalidTarget);
         }
+        check_yaml_depth_for_subtree(tree, dst_nid, tree, entry_nid)?;
         let insert_idx = resolve_yaml_insert_index(tree, dst_nid, pos)?;
         if src_c == dst_nid && (insert_idx == src_idx || insert_idx == src_idx + 1) {
             return Ok(DeleteOutcome::default());
@@ -1011,51 +1021,166 @@ fn mark_merged_map_if_needed(
     Ok(())
 }
 
+pub(super) fn check_yaml_depth_for_subtree(
+    dst_tree: &CstTree,
+    parent: NodeId,
+    src_tree: &CstTree,
+    root: NodeId,
+) -> Result<(), EE> {
+    let depth = yaml_ancestor_depth(dst_tree, parent)
+        .saturating_add(yaml_cst_subtree_height(src_tree, root));
+    if depth > super::parse::DEFAULT_YAML_MAX_DEPTH {
+        return Err(EE::Limit(
+            crate::model::cst::CstLimitError::NodeLimitExceeded,
+        ));
+    }
+    Ok(())
+}
+
+fn check_yaml_depth_for_value(tree: &CstTree, parent: NodeId, value: &VS) -> Result<(), EE> {
+    let depth = yaml_ancestor_depth(tree, parent).saturating_add(value_spec_height(value));
+    if depth > super::parse::DEFAULT_YAML_MAX_DEPTH {
+        return Err(EE::Limit(
+            crate::model::cst::CstLimitError::NodeLimitExceeded,
+        ));
+    }
+    Ok(())
+}
+
+fn check_yaml_depth_for_insert(
+    adapter: &YamlCstAdapter,
+    tree: &CstTree,
+    c_nid: NodeId,
+    spec: &IS,
+) -> Result<(), EE> {
+    match spec {
+        IS::Member { value, .. } | IS::Item(value) => {
+            if let VS::Raw(raw) = value {
+                let parsed = adapter.validate_raw_value(raw)?;
+                if let Some(rv) = root_value_node(&parsed) {
+                    return check_yaml_depth_for_subtree(tree, c_nid, &parsed, rv);
+                }
+                return Ok(());
+            }
+            check_yaml_depth_for_value(tree, c_nid, value)
+        }
+        IS::Raw(raw) => {
+            let parsed = adapter.validate_raw_value(raw)?;
+            if let Some(rv) = root_value_node(&parsed) {
+                return check_yaml_depth_for_subtree(tree, c_nid, &parsed, rv);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn yaml_ancestor_depth(tree: &CstTree, mut nid: NodeId) -> usize {
+    let mut depth = 0usize;
+    while !nid.is_none() && !tree.is_kind(nid, SK::YAML_DOCUMENT) {
+        if matches!(tree.kind_of(nid), Some(SK::MAPPING | SK::SEQUENCE)) {
+            depth += 1;
+        }
+        nid = tree.parent_of(nid);
+    }
+    depth
+}
+
+fn yaml_cst_subtree_height(tree: &CstTree, root: NodeId) -> usize {
+    let mut max_h = 0usize;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((nid, d)) = stack.pop() {
+        let nd = d + usize::from(matches!(
+            tree.kind_of(nid),
+            Some(SK::MAPPING | SK::SEQUENCE)
+        ));
+        if nd > max_h {
+            max_h = nd;
+        }
+        for &c in tree.children_of(nid) {
+            if let Some(cn) = c.as_node() {
+                stack.push((cn, nd));
+            }
+        }
+    }
+    max_h
+}
+
+fn value_spec_height(root: &VS) -> usize {
+    let mut max_h = 0usize;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((v, d)) = stack.pop() {
+        match v {
+            VS::Array(items) => {
+                let nd = d + 1;
+                max_h = max_h.max(nd);
+                for it in items {
+                    stack.push((it, nd));
+                }
+            }
+            VS::Object(entries) => {
+                let nd = d + 1;
+                max_h = max_h.max(nd);
+                for (_, val) in entries {
+                    stack.push((val, nd));
+                }
+            }
+            _ => {}
+        }
+    }
+    max_h
+}
+
 fn check_reorder_anchor_order(
     tree: &CstTree,
     c_nid: NodeId,
     items: &[usize],
     new_order: &[usize],
 ) -> Result<(), EE> {
-    let (n, mut any) = (items.len(), false);
-    let (mut defs, mut uses) = (Vec::with_capacity(n), Vec::with_capacity(n));
-    for &slot_idx in items {
-        let (mut d, mut u) = (Vec::new(), Vec::new());
-        if let Some(root) = tree.child_node(c_nid, slot_idx) {
-            walk_preorder(tree, vec![root], |nid| {
-                if let Some(name) = anchor_bytes(tree, nid) {
-                    d.push(name);
-                    any = true;
-                }
-                if tree.is_kind(nid, SK::YAML_ALIAS)
-                    && let Some(name) = alias_bytes(tree, nid)
-                {
-                    u.push(name);
-                    any = true;
-                }
-                true
-            });
-        }
-        defs.push(d);
-        uses.push(u);
-    }
-    if !any {
-        return Ok(());
-    }
+    let n = items.len();
     let mut new_pos = vec![0usize; n];
     for (pos, &orig) in new_order.iter().enumerate() {
         new_pos[orig] = pos;
     }
-    for a in 0..n {
-        for b in (a + 1)..n {
-            if new_pos[a] > new_pos[b]
-                && (defs[a]
-                    .iter()
-                    .any(|x| uses[b].contains(x) || defs[b].contains(x))
-                    || defs[b].iter().any(|x| uses[a].contains(x)))
+    let mut seen: BTreeMap<&[u8], (Option<usize>, Option<usize>)> = BTreeMap::new();
+    let (mut item_defs, mut item_uses) = (Vec::new(), Vec::new());
+    for (orig_idx, &slot_idx) in items.iter().enumerate() {
+        item_defs.clear();
+        item_uses.clear();
+        if let Some(root) = tree.child_node(c_nid, slot_idx) {
+            walk_preorder(tree, vec![root], |nid| {
+                if let Some(name) = anchor_bytes(tree, nid) {
+                    item_defs.push(name);
+                }
+                if tree.is_kind(nid, SK::YAML_ALIAS)
+                    && let Some(name) = alias_bytes(tree, nid)
+                {
+                    item_uses.push(name);
+                }
+                true
+            });
+        }
+        let cur_pos = new_pos[orig_idx];
+        for &name in &item_defs {
+            if let Some(&(max_d, max_u)) = seen.get(name)
+                && (max_d.is_some_and(|p| p > cur_pos) || max_u.is_some_and(|p| p > cur_pos))
             {
                 return Err(EE::AliasUnshare);
             }
+        }
+        for &name in &item_uses {
+            if let Some(&(max_d, _)) = seen.get(name)
+                && max_d.is_some_and(|p| p > cur_pos)
+            {
+                return Err(EE::AliasUnshare);
+            }
+        }
+        for &name in &item_defs {
+            let e = seen.entry(name).or_insert((None, None));
+            e.0 = Some(e.0.map_or(cur_pos, |p| p.max(cur_pos)));
+        }
+        for &name in &item_uses {
+            let e = seen.entry(name).or_insert((None, None));
+            e.1 = Some(e.1.map_or(cur_pos, |p| p.max(cur_pos)));
         }
     }
     Ok(())

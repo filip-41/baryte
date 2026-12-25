@@ -5,6 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::host::IoError;
 use crate::kern::utf8::validate_utf8_with_tier;
 use crate::kern::{ClampedTier, IsaTier};
 use crate::model::columnar::parse_num::{
@@ -19,7 +20,7 @@ use crate::model::columnar::{
 use super::scan::{
     FieldSpan, SPAN_HAS_DOUBLED_QUOTE, SPAN_MISSING, SPAN_QUOTED, StreamBudgetGuard,
 };
-use super::{CsvError, CsvOptions, CsvSchema};
+use super::{CsvError, CsvOptions, CsvSchema, MAX_CSV_COLUMNS, validate_csv_dialect};
 
 #[inline(always)]
 fn is_valid_utf8_cell(cell: &[u8], tier: IsaTier) -> bool {
@@ -477,6 +478,7 @@ pub(super) struct CsvScanPlan {
     pub(super) schema_to_slot: Vec<u32>,
     pub(super) proj_to_slot: Vec<usize>,
     pub(super) num_needed: usize,
+    pub(super) batch_rows: usize,
     pred_stages: Vec<(usize, Vec<PredicateOp>, Option<FusedStageFilter>)>,
     pub(super) non_pred_proj_cols: Vec<usize>,
     pub(super) raw_prefilters: Vec<Arc<dyn CsvRawPrefilter>>,
@@ -511,7 +513,16 @@ impl CsvScanPlan {
         projection: Option<&[usize]>,
         predicates: Vec<ScanPredicate>,
     ) -> Result<Self, CsvError> {
+        validate_csv_dialect(schema.delimiter, schema.quote)?;
+        if let Some(d) = opts.delimiter {
+            validate_csv_dialect(d, opts.quote)?;
+        } else if matches!(opts.quote, b'\n' | b'\r') {
+            return Err(CsvError::Io(IoError::InvalidInput));
+        }
         let schema_ncols = schema.columns.len();
+        if schema_ncols > MAX_CSV_COLUMNS {
+            return Err(CsvError::Io(IoError::InvalidInput));
+        }
         let proj_cols: Vec<usize> = match projection {
             Some(cols) => {
                 if let Some(&c) = cols.iter().find(|&&c| c >= schema_ncols) {
@@ -540,6 +551,10 @@ impl CsvScanPlan {
                 num_needed += 1;
             }
             proj_to_slot.push(schema_to_slot[sc] as usize);
+        }
+        let batch_rows = (65_536 / num_needed.max(1)).clamp(1, BATCH_SIZE);
+        if batch_rows.checked_mul(num_needed).is_none() {
+            return Err(CsvError::OutOfMemory);
         }
 
         let mut raw_stages: Vec<(usize, Vec<PredicateOp>)> = Vec::new();
@@ -592,6 +607,7 @@ impl CsvScanPlan {
             schema_to_slot,
             proj_to_slot,
             num_needed,
+            batch_rows,
             pred_stages,
             non_pred_proj_cols,
             raw_prefilters: Vec::new(),
@@ -632,17 +648,23 @@ impl CsvScanPlan {
 
     #[must_use]
     pub(super) fn new_batch<'out>(&self) -> VectorBatch<'out> {
-        VectorBatch::new_with_schema(&self.proj_types, BATCH_SIZE)
+        VectorBatch::new_with_schema(&self.proj_types, self.batch_rows)
     }
 
     #[must_use]
     pub(super) fn new_worker_state(&self) -> CsvWorkerState {
+        let mut spans = Vec::new();
+        if let Some(cap) = self.batch_rows.checked_mul(self.num_needed)
+            && spans.try_reserve_exact(cap).is_ok()
+        {
+            spans.resize(cap, FieldSpan::default());
+        }
         CsvWorkerState {
-            spans: vec![FieldSpan::default(); BATCH_SIZE * self.num_needed],
-            sel_a: Vec::with_capacity(BATCH_SIZE),
-            sel_b: Vec::with_capacity(BATCH_SIZE),
-            sub_sel_a: Vec::with_capacity(BATCH_SIZE),
-            sub_sel_b: Vec::with_capacity(BATCH_SIZE),
+            spans,
+            sel_a: Vec::with_capacity(self.batch_rows),
+            sel_b: Vec::with_capacity(self.batch_rows),
+            sub_sel_a: Vec::with_capacity(self.batch_rows),
+            sub_sel_b: Vec::with_capacity(self.batch_rows),
             unescape_tmp: Vec::with_capacity(256),
             col_unescape: Vec::new(),
             dyn_filter_gen: 0,
@@ -669,8 +691,15 @@ impl CsvScanPlan {
         state: &mut CsvWorkerState,
         out: &mut VectorBatch<'out>,
     ) -> Result<bool, CsvError> {
-        let required_spans = BATCH_SIZE * self.num_needed;
+        let required_spans = self
+            .batch_rows
+            .checked_mul(self.num_needed)
+            .ok_or(CsvError::OutOfMemory)?;
         if state.spans.len() < required_spans {
+            state
+                .spans
+                .try_reserve_exact(required_spans - state.spans.len())
+                .map_err(|_| CsvError::OutOfMemory)?;
             state.spans.resize(required_spans, FieldSpan::default());
         }
         if out.columns.len() != self.proj_types.len() {
@@ -1331,6 +1360,7 @@ impl CsvScanPlan {
                 let tier = self.tier.get();
                 let has_base_backing = col_src.borrow_src.is_some() || col_src.shared_arc.is_some();
                 state.col_unescape.clear();
+                let mut unescape_budget = StreamBudgetGuard::new(col_src.budget.cloned());
                 let mut base_buf_idx: Option<u32> = None;
                 let mut owned_cells: Vec<(usize, u32, u32)> = Vec::new();
                 let mut extra_spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -1405,9 +1435,17 @@ impl CsvScanPlan {
                         }
                     } else {
                         let off = state.col_unescape.len();
-                        if off + cell.len() > i32::MAX as usize {
+                        let next_len = off
+                            .checked_add(cell.len())
+                            .ok_or(CsvError::ScalarTooLarge { offset: span.start })?;
+                        if next_len > i32::MAX as usize {
                             return Err(CsvError::ScalarTooLarge { offset: span.start });
                         }
+                        unescape_budget.reserve(cell.len())?;
+                        state
+                            .col_unescape
+                            .try_reserve(cell.len())
+                            .map_err(|_| CsvError::OutOfMemory)?;
                         state.col_unescape.extend_from_slice(cell);
                         dst.push(StringView::EMPTY);
                         owned_cells.push((dst_idx, off as u32, cell.len() as u32));
@@ -1421,8 +1459,13 @@ impl CsvScanPlan {
                 }
                 if !state.col_unescape.is_empty() {
                     let owned = core::mem::take(&mut state.col_unescape);
-                    let bk = BufferBacking::from_vec_with_budget(owned, col_src.budget)
-                        .ok_or(CsvError::OutOfMemory)?;
+                    let reserved = unescape_budget.take_reserved();
+                    let bk = match (reserved > 0, col_src.budget) {
+                        (true, Some(acct)) => BufferBacking::from_tracked(Arc::new(
+                            TrackedBuf::with_budget(owned, reserved, Arc::clone(acct)),
+                        )),
+                        _ => BufferBacking::from_vec(owned),
+                    };
                     let bidx = buffers.push(bk);
                     let slice = buffers.as_slice()[bidx as usize].as_slice();
                     for (dst_idx, off, len) in owned_cells {
@@ -1520,6 +1563,7 @@ impl CsvScanPlan {
                 let tier = self.tier.get();
                 let has_base_backing = col_src.borrow_src.is_some() || col_src.shared_arc.is_some();
                 state.col_unescape.clear();
+                let mut unescape_budget = StreamBudgetGuard::new(col_src.budget.cloned());
                 let mut base_buf_idx: Option<u32> = None;
                 let mut owned_cells: Vec<(usize, u32, u32)> = Vec::new();
                 let mut extra_spans: Vec<(usize, usize, usize)> = Vec::new();
@@ -1586,9 +1630,17 @@ impl CsvScanPlan {
                             }
                         } else {
                             let off = state.col_unescape.len();
-                            if off + cell.len() > i32::MAX as usize {
+                            let next_len = off
+                                .checked_add(cell.len())
+                                .ok_or(CsvError::ScalarTooLarge { offset: span.start })?;
+                            if next_len > i32::MAX as usize {
                                 return Err(CsvError::ScalarTooLarge { offset: span.start });
                             }
+                            unescape_budget.reserve(cell.len())?;
+                            state
+                                .col_unescape
+                                .try_reserve(cell.len())
+                                .map_err(|_| CsvError::OutOfMemory)?;
                             state.col_unescape.extend_from_slice(cell);
                             dst.push(StringView::EMPTY);
                             owned_cells.push((out_i, off as u32, cell.len() as u32));
@@ -1597,8 +1649,13 @@ impl CsvScanPlan {
                     }
                     if !state.col_unescape.is_empty() {
                         let owned = core::mem::take(&mut state.col_unescape);
-                        let bk = BufferBacking::from_vec_with_budget(owned, col_src.budget)
-                            .ok_or(CsvError::OutOfMemory)?;
+                        let reserved = unescape_budget.take_reserved();
+                        let bk = match (reserved > 0, col_src.budget) {
+                            (true, Some(acct)) => BufferBacking::from_tracked(Arc::new(
+                                TrackedBuf::with_budget(owned, reserved, Arc::clone(acct)),
+                            )),
+                            _ => BufferBacking::from_vec(owned),
+                        };
                         let bidx = buffers.push(bk);
                         let slice = buffers.as_slice()[bidx as usize].as_slice();
                         for (out_i, off, len) in owned_cells {

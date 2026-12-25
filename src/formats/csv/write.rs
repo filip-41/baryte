@@ -91,7 +91,10 @@ enum CsvCol<'a> {
     Bool(&'a [u8]),
     Utf8(&'a [StringView], &'a [BufferBacking<'a>]),
     Binary(&'a [StringView], &'a [BufferBacking<'a>]),
-    Dict(&'a DictKeys, Option<&'a ValidityBitmap>, Box<CsvCol<'a>>),
+    Dict(
+        Vec<(&'a DictKeys, Option<&'a ValidityBitmap>)>,
+        Box<CsvCol<'a>>,
+    ),
     Const(Vec<u8>),
     Fallback(&'a ColumnVector<'a>),
 }
@@ -199,8 +202,13 @@ impl CsvBatchWriter {
         }
     }
 
-    fn prepare_col<'a>(&mut self, col: &'a ColumnVector<'a>) -> CsvCol<'a> {
-        match &col.data {
+    fn prepare_col<'a>(&mut self, mut col: &'a ColumnVector<'a>) -> CsvCol<'a> {
+        let mut dict_layers = Vec::new();
+        while let ColumnData::Dictionary { keys, values } = &col.data {
+            dict_layers.push((keys, values.validity()));
+            col = values;
+        }
+        let leaf = match &col.data {
             ColumnData::FlatI32(v) => match col.logical_type {
                 LogicalType::Date32 => CsvCol::Date32(v),
                 LogicalType::Decimal { scale, .. } => CsvCol::Dec32(v, scale),
@@ -225,10 +233,6 @@ impl CsvBatchWriter {
                     CsvCol::Utf8(views, buffers.as_slice())
                 }
             }
-            ColumnData::Dictionary { keys, values } => {
-                let inner = self.prepare_col(values);
-                CsvCol::Dict(keys, values.validity(), Box::new(inner))
-            }
             ColumnData::Constant { value, .. } if value.is_null_or_absent() => CsvCol::Null,
             ColumnData::Constant { value, .. } => {
                 let mut pre = Vec::new();
@@ -236,14 +240,28 @@ impl CsvBatchWriter {
                 CsvCol::Const(pre)
             }
             _ => CsvCol::Fallback(col),
+        };
+        if dict_layers.is_empty() {
+            leaf
+        } else {
+            CsvCol::Dict(dict_layers, Box::new(leaf))
         }
     }
 
     #[inline]
-    fn write_cell(&mut self, col: &CsvCol<'_>, phys: usize) {
+    fn write_cell(&mut self, mut col: &CsvCol<'_>, mut phys: usize) {
+        if let CsvCol::Dict(layers, inner) = col {
+            for &(keys, inner_val) in layers {
+                phys = keys.get(phys);
+                if inner_val.is_some_and(|bm| !bm.is_valid(phys)) {
+                    return;
+                }
+            }
+            col = inner;
+        }
         let (p, d) = (self.plain_delim, self.delimiter);
         match col {
-            CsvCol::Null => {}
+            CsvCol::Null | CsvCol::Dict(..) => {}
             CsvCol::I32(v) => emit_plain(&mut self.buf, &mut self.scratch, p, d, |o| {
                 write_i64_bytes(i64::from(v[phys]), o)
             }),
@@ -288,12 +306,6 @@ impl CsvBatchWriter {
                 emit_plain(&mut self.buf, &mut self.scratch, p, d, |o| {
                     write_hex_bytes(raw, o)
                 });
-            }
-            CsvCol::Dict(keys, inner_val, inner) => {
-                let k = keys.get(phys);
-                if inner_val.is_none_or(|bm| bm.is_valid(k)) {
-                    self.write_cell(inner, k);
-                }
             }
             CsvCol::Const(pre) => self.buf.extend_from_slice(pre),
             CsvCol::Fallback(c) => {

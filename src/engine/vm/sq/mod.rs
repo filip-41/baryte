@@ -20,7 +20,8 @@ use crate::model::write::{format_date32, format_timestamp64};
 
 use super::exec::unbox_primitive;
 use super::jq::{
-    array_elements, cmp_jq_checked, handle_to_json, handle_to_scalar, jq_equal, type_name_of,
+    EvalLimits, array_elements, cmp_jq_checked, handle_to_json, handle_to_scalar, jq_equal,
+    type_name_of, write_handle_json_with_work,
 };
 use super::jq_math::handle_as_f64;
 use super::store::{VmStore, tape_next_sibling};
@@ -289,21 +290,14 @@ pub(super) fn push_unique(out: &mut Vec<VH>, val: VH, st: &mut VmStore<'_>) {
     }
 }
 
-pub(super) fn visit_children(
-    node: VH,
-    st: &mut VmStore<'_>,
-    mut f: impl FnMut(VH, &mut VmStore<'_>) -> Result<(), String>,
+#[inline]
+pub(super) fn check_sq_mem(
+    st: &VmStore<'_>,
+    limits: EvalLimits<'_>,
+    msg: &'static str,
 ) -> Result<(), String> {
-    if let Ok(es) = vh_to_obj(node, st) {
-        for (_, v) in es {
-            f(v, st)?;
-        }
-    } else if !matches!(unwrap_val(node, st).tag(), VT::Null | VT::Absent)
-        && let Ok(xs) = vh_to_arr(node, st)
-    {
-        for el in xs {
-            f(el, st)?;
-        }
+    if limits.max_mem_bytes > 0 && st.estimated_owned_bytes() > limits.max_mem_bytes {
+        return Err(String::from(msg));
     }
     Ok(())
 }
@@ -323,6 +317,68 @@ pub(super) fn upsert_entry(entries: &mut Vec<(String, VH)>, k: String, v: VH) {
     } else {
         entries.push((k, v));
     }
+}
+
+pub(super) fn vh_display_into_limited(
+    h: VH,
+    st: &mut VmStore<'_>,
+    out: &mut String,
+    limits: EvalLimits<'_>,
+    ctx: &str,
+) -> Result<(), String> {
+    let str_lim = limits.str_limit();
+    let u = unwrap_val(h, st);
+    match u.tag() {
+        VT::Absent => return Err(String::from("absent value cannot be converted to string")),
+        VT::StrInline | VT::StrSpan => {
+            let s = st.str_ref(&u).unwrap_or("");
+            if out.len().saturating_add(s.len()) > str_lim {
+                return Err(alloc::format!("{ctx} exceeds memory limit"));
+            }
+            out.push_str(s);
+        }
+        VT::Date32 => {
+            format_date32(u.as_date32().unwrap_or(0), out);
+            if out.len() > str_lim {
+                return Err(alloc::format!("{ctx} exceeds memory limit"));
+            }
+        }
+        VT::Timestamp64 => {
+            let (ticks, tz, unit) = u.as_timestamp64().unwrap_or((0, 0, TimeUnit::Microsecond));
+            format_timestamp64(ticks, unit, tz, out);
+            if out.len() > str_lim {
+                return Err(alloc::format!("{ctx} exceeds memory limit"));
+            }
+        }
+        _ => {
+            let mut work = limits.work_used.map_or(0, core::cell::Cell::get);
+            let res = write_handle_json_with_work(
+                u,
+                st,
+                out,
+                str_lim,
+                &mut work,
+                limits.max_work,
+                limits.cancel,
+            );
+            if let Some(cell) = limits.work_used {
+                cell.set(work);
+            }
+            res?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn vh_display_limited(
+    h: VH,
+    st: &mut VmStore<'_>,
+    limits: EvalLimits<'_>,
+    ctx: &str,
+) -> Result<String, String> {
+    let mut out = String::new();
+    vh_display_into_limited(h, st, &mut out, limits, ctx)?;
+    Ok(out)
 }
 
 pub(super) fn vh_display_into(h: VH, st: &mut VmStore<'_>, out: &mut String) -> Result<(), String> {

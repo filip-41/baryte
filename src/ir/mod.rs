@@ -1,6 +1,8 @@
 //! Dialect-neutral intermediate representation for vectorized queries, arena-indexed plan DAGs,
 //! and resumable `JqVm` bytecode.
 
+#![forbid(unsafe_code)]
+
 #[cfg(feature = "query-peg")]
 pub mod auto;
 #[cfg(feature = "query-core")]

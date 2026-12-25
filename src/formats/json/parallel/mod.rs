@@ -7,6 +7,7 @@ mod phase2b;
 use alloc::vec::Vec;
 use core::mem::MaybeUninit;
 use core::ops::Range;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::formats::json::common::{ParseOptions, is_ws};
 use crate::formats::json::parser::{build_with_tier, validate_with_tier};
@@ -1000,6 +1001,7 @@ fn par_core<'src, const BUILD: bool>(
         let w_end = w_start + wave_len;
         let has_more_waves = w_end < part.num_chunks;
 
+        let init_blocks = AtomicUsize::new(0);
         {
             let masks_shared = DisjointBuf::from_slice(&mut masks_buf);
             let bs_shared = DisjointBuf::from_slice(&mut bs_ctrl_buf);
@@ -1022,6 +1024,7 @@ fn par_core<'src, const BUILD: bool>(
                 );
                 // SAFETY: Each chunk `c_local` maps to its own disjoint slot in `sum_shared`.
                 unsafe { *sum_shared.get_mut(c_local) = sum };
+                init_blocks.fetch_add(nblk, Ordering::Release);
             }) {
                 return Err(ParseError::new(0, ParseErrorKind::Cancelled));
             }
@@ -1046,6 +1049,10 @@ fn par_core<'src, const BUILD: bool>(
         let wave_blocks = plans
             .last()
             .map_or(0, |last| last.block_base + last.num_blocks);
+        assert!(
+            wave_blocks <= masks_buf.len() && init_blocks.load(Ordering::Acquire) == wave_blocks,
+            "Phase 1A did not initialize all wave BlockMasks slots"
+        );
         // SAFETY: Every element in `0..wave_blocks` was initialized by Phase 1A for this wave.
         let masks_init: &[BlockMasks] = unsafe {
             core::slice::from_raw_parts(masks_buf.as_ptr().cast::<BlockMasks>(), wave_blocks)
@@ -1383,5 +1390,29 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "did not complete all chunks")]
+    fn parallel_validate_panics_when_executor_skips_chunks() {
+        use crate::host::NeverCancel;
+
+        struct NoopExecutor;
+        impl Executor for NoopExecutor {
+            fn parallelism(&self) -> usize {
+                4
+            }
+            fn run_parallel(&self, _workers: usize, _task: &(dyn Fn(usize, usize) + Sync)) {}
+        }
+
+        let src = b"[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]";
+        let _ = validate_parallel_with_tier_and_chunk(
+            src,
+            ParseOptions::default(),
+            &NoopExecutor,
+            &NeverCancel,
+            detect_tier(),
+            64,
+        );
     }
 }

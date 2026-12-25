@@ -595,6 +595,9 @@ pub(crate) fn parse_args_from(mut p: lexopt::Parser) -> Result<CliOptions, CliEr
     if o.in_place && o.check {
         return Err(uerr("--in-place and --check cannot be combined"));
     }
+    if o.in_place && o.subcommand == Subcommand::Diff {
+        return Err(uerr("--in-place is not supported with 'diff'"));
+    }
     if let Some(OutputFormat::Format(fmt @ (FormatId::Ndjson | FormatId::Rfc7464))) = o.to
         && (o.tab || o.explicit_indent.is_some_and(|n| n > 0))
     {

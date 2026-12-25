@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::{BitAnd, BitOr, BitOrAssign, Sub};
@@ -342,6 +343,8 @@ impl InternPool {
     }
 }
 
+const LARGE_SCOPE_THRESHOLD: usize = 16;
+
 /// Interned XML namespace prefixes, URIs, and preorder lexical scopes (zero allocation when empty).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceTable {
@@ -450,6 +453,10 @@ impl NamespaceTable {
         let bindings_lo = self.bindings.len() as u32;
         let len = bindings.len().min(u16::MAX as usize);
         self.bindings.extend_from_slice(&bindings[..len]);
+        if len > LARGE_SCOPE_THRESHOLD {
+            let lo = bindings_lo as usize;
+            self.bindings[lo..lo + len].sort_by_key(|b| b.prefix.0);
+        }
         let id = self.scopes.len() as u32;
         self.scopes.push(NsScope {
             node,
@@ -538,12 +545,16 @@ impl NamespaceTable {
     fn resolve_walk(&self, mut scope_id: u32, target: PrefixId) -> Option<NamespaceId> {
         while scope_id != NsScope::NO_PARENT {
             let sc = self.scopes.get(scope_id as usize)?;
-            if let Some(b) = self
-                .scope_bindings(scope_id)
-                .iter()
-                .rev()
-                .find(|b| b.prefix == target)
-            {
+            let slice = self.scope_bindings(scope_id);
+            let found = if slice.len() > LARGE_SCOPE_THRESHOLD {
+                let hi = slice.partition_point(|b| b.prefix.0 <= target.0);
+                hi.checked_sub(1)
+                    .map(|i| slice[i])
+                    .filter(|b| b.prefix == target)
+            } else {
+                slice.iter().rev().find(|b| b.prefix == target).copied()
+            };
+            if let Some(b) = found {
                 return (b.uri != NamespaceId::EMPTY).then_some(b.uri);
             }
             scope_id = sc.parent;
@@ -588,9 +599,10 @@ impl NamespaceTable {
     /// built-in `(PrefixId::XML, NamespaceId::XML)` binding.
     #[must_use]
     pub fn in_scope_namespaces(&self, elem_idx: u32) -> Vec<(PrefixId, NamespaceId)> {
-        let mut seen: Vec<PrefixId> = Vec::new();
+        let mut seen_small: Vec<PrefixId> = Vec::new();
+        let mut seen_large: Option<BTreeSet<u32>> = None;
         let mut active: Vec<(PrefixId, NamespaceId)> = Vec::new();
-        seen.push(PrefixId::XML);
+        seen_small.push(PrefixId::XML);
         active.push((PrefixId::XML, NamespaceId::XML));
 
         if let Some(mut cur) = self.scope_at(elem_idx) {
@@ -599,11 +611,19 @@ impl NamespaceTable {
                     break;
                 };
                 for b in self.scope_bindings(cur).iter().rev() {
-                    if !seen.contains(&b.prefix) {
-                        seen.push(b.prefix);
-                        if b.uri != NamespaceId::EMPTY {
-                            active.push((b.prefix, b.uri));
+                    let inserted = if let Some(set) = seen_large.as_mut() {
+                        set.insert(b.prefix.0)
+                    } else if seen_small.contains(&b.prefix) {
+                        false
+                    } else {
+                        seen_small.push(b.prefix);
+                        if seen_small.len() > LARGE_SCOPE_THRESHOLD {
+                            seen_large = Some(seen_small.iter().map(|p| p.0).collect());
                         }
+                        true
+                    };
+                    if inserted && b.uri != NamespaceId::EMPTY {
+                        active.push((b.prefix, b.uri));
                     }
                 }
                 cur = sc.parent;
@@ -647,7 +667,6 @@ impl NsScopeTable {
     }
 
     /// Returns the bindings declared directly on `elem_idx` (empty if `elem_idx` declares none).
-    #[cfg(test)]
     #[inline]
     #[must_use]
     pub(crate) fn declared_bindings(&self, elem_idx: u32) -> &[NsBinding] {

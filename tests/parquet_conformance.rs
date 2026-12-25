@@ -4190,6 +4190,7 @@ fn deep_variant_json_and_csv_writers_avoid_stack_overflow_and_enforce_depth_limi
     stury::formats::json::validate(vw_out.trim_ascii()).unwrap();
 }
 
+#[cfg(all(feature = "fmt-json", feature = "fmt-yaml", feature = "cst"))]
 #[test]
 fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
     use stury::formats::json::write::JsonWriter;
@@ -4236,4 +4237,395 @@ fn yaml_non_string_keys_render_consistently_across_json_writer_and_converter() {
         assert!(conv_str.contains(r#""true""#));
         assert!(conv_str.contains(r#""false""#));
     }
+}
+
+#[test]
+fn parquet_delta_rle_compression_and_offset_index_security_guards() {
+    fn build_single_page_parquet(
+        phys_ty: i32,
+        codec: i32,
+        enc: i32,
+        num_rows: i32,
+        uncomp_size: i32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"PAR1");
+        let off = file.len() as i64;
+        let mut dph = ThriftWriter::new();
+        let mut l = 0i16;
+        dph.field_i32(&mut l, 1, 0); // DATA_PAGE
+        dph.field_i32(&mut l, 2, uncomp_size);
+        dph.field_i32(&mut l, 3, payload.len() as i32);
+        dph.field(&mut l, 5, 12);
+        {
+            let mut h1 = 0i16;
+            dph.field_i32(&mut h1, 1, num_rows);
+            dph.field_i32(&mut h1, 2, enc);
+            dph.field_i32(&mut h1, 3, 3);
+            dph.field_i32(&mut h1, 4, 3);
+            dph.stop();
+        }
+        dph.stop();
+        file.extend_from_slice(&dph.0);
+        file.extend_from_slice(payload);
+        let total = file.len() as i64 - off;
+
+        let mut fm = ThriftWriter::new();
+        let mut fl = 0i16;
+        fm.field_i32(&mut fl, 1, 2);
+        fm.field(&mut fl, 2, 9);
+        fm.list_hdr(12, 2);
+        {
+            let mut sl = 0i16;
+            fm.field_bytes(&mut sl, 4, b"schema");
+            fm.field_i32(&mut sl, 5, 1);
+            fm.stop();
+        }
+        {
+            let mut sl = 0i16;
+            fm.field_i32(&mut sl, 1, phys_ty);
+            fm.field_i32(&mut sl, 3, 0); // REQUIRED
+            fm.field_bytes(&mut sl, 4, b"c");
+            fm.stop();
+        }
+        fm.field_i64(&mut fl, 3, i64::from(num_rows));
+        fm.field(&mut fl, 4, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut rgl = 0i16;
+            fm.field(&mut rgl, 1, 9);
+            fm.list_hdr(12, 1);
+            {
+                let mut ccl = 0i16;
+                fm.field_i64(&mut ccl, 2, off);
+                fm.field(&mut ccl, 3, 12);
+                {
+                    let mut ml = 0i16;
+                    fm.field_i32(&mut ml, 1, phys_ty);
+                    fm.field(&mut ml, 2, 9);
+                    fm.list_hdr(5, 1);
+                    fm.zigzag_i32(enc);
+                    fm.field(&mut ml, 3, 9);
+                    fm.list_hdr(8, 1);
+                    fm.uleb(1);
+                    fm.0.push(b'c');
+                    fm.field_i32(&mut ml, 4, codec);
+                    fm.field_i64(&mut ml, 5, i64::from(num_rows));
+                    fm.field_i64(&mut ml, 6, i64::from(uncomp_size));
+                    fm.field_i64(&mut ml, 7, total);
+                    fm.field_i64(&mut ml, 9, off);
+                    fm.stop();
+                }
+                fm.stop();
+            }
+            fm.field_i64(&mut rgl, 2, total);
+            fm.field_i64(&mut rgl, 3, i64::from(num_rows));
+            fm.stop();
+        }
+        fm.stop();
+        let flen = fm.0.len() as u32;
+        file.extend_from_slice(&fm.0);
+        file.extend_from_slice(&flen.to_le_bytes());
+        file.extend_from_slice(b"PAR1");
+        file
+    }
+
+    // 1. 12-byte DELTA_BINARY_PACKED bomb (block_size = 1<<30, miniblocks=1, total_values=33.5M)
+    //    rejected immediately without allocating 256 MiB.
+    let mut delta_bomb = Vec::new();
+    let push_uleb = |mut v: u64, dst: &mut Vec<u8>| loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        dst.push(b);
+        if v == 0 {
+            break;
+        }
+    };
+    push_uleb(1 << 30, &mut delta_bomb);
+    push_uleb(1, &mut delta_bomb);
+    push_uleb(33_554_432, &mut delta_bomb);
+    delta_bomb.extend_from_slice(&[0, 0, 0]);
+    let pq_delta = build_single_page_parquet(
+        2, // INT64
+        0, // UNCOMPRESSED
+        5, // DELTA_BINARY_PACKED
+        1,
+        delta_bomb.len() as i32,
+        &delta_bomb,
+    );
+    let err = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(pq_delta)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt(_)));
+
+    // 2. 1-byte compressed payloads claiming 256 MiB fail immediately without preallocating 256 MiB.
+    for codec in [1, 2, 6, 7] {
+        // SNAPPY=1, GZIP=2, ZSTD=6, LZ4_RAW=7
+        let pq_comp = build_single_page_parquet(
+            1, // INT32
+            codec,
+            0, // PLAIN
+            4,
+            256 * 1024 * 1024,
+            &[0xFF],
+        );
+        let err = read_parquet_batches(
+            Arc::new(OwnedReadAt::from_vec(pq_comp)),
+            None,
+            Vec::new(),
+            &InlineExecutor,
+            &NeverCancel,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ParquetError::Corrupt(_)),
+            "codec={codec} expected Corrupt error, got {err:?}"
+        );
+    }
+
+    // 3. Tiny RLE boolean page declaring 20M rows rejected by per-page row cap.
+    let rle_bool = [4u8, 0, 0, 0, 0x80, 0x80, 0x80, 0x10];
+    let pq_rle = build_single_page_parquet(
+        0, // BOOLEAN
+        0, // UNCOMPRESSED
+        3, // RLE
+        20_000_000,
+        rle_bool.len() as i32,
+        &rle_bool,
+    );
+    let err = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(pq_rle)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::OutOfMemory));
+
+    // 4. Duplicate DictionaryPage in a single column chunk rejected cleanly.
+    let mut dup_dict = Vec::new();
+    dup_dict.extend_from_slice(b"PAR1");
+    let d_off = dup_dict.len() as i64;
+    let dict_val = 42i32.to_le_bytes();
+    for _ in 0..2 {
+        let mut dh = ThriftWriter::new();
+        let mut l = 0i16;
+        dh.field_i32(&mut l, 1, 2); // DICTIONARY_PAGE
+        dh.field_i32(&mut l, 2, 4);
+        dh.field_i32(&mut l, 3, 4);
+        dh.field(&mut l, 7, 12);
+        {
+            let mut inner = 0i16;
+            dh.field_i32(&mut inner, 1, 1);
+            dh.field_i32(&mut inner, 2, 0);
+            dh.stop();
+        }
+        dh.stop();
+        dup_dict.extend_from_slice(&dh.0);
+        dup_dict.extend_from_slice(&dict_val);
+    }
+    let data_off = dup_dict.len() as i64;
+    let rle_codes = [0u8];
+    let mut dph = ThriftWriter::new();
+    let mut l = 0i16;
+    dph.field_i32(&mut l, 1, 0);
+    dph.field_i32(&mut l, 2, 1);
+    dph.field_i32(&mut l, 3, 1);
+    dph.field(&mut l, 5, 12);
+    {
+        let mut h1 = 0i16;
+        dph.field_i32(&mut h1, 1, 1);
+        dph.field_i32(&mut h1, 2, 8);
+        dph.field_i32(&mut h1, 3, 3);
+        dph.field_i32(&mut h1, 4, 3);
+        dph.stop();
+    }
+    dph.stop();
+    dup_dict.extend_from_slice(&dph.0);
+    dup_dict.extend_from_slice(&rle_codes);
+    let total = dup_dict.len() as i64 - d_off;
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 1); // INT32
+        fm.field_i32(&mut sl, 3, 0);
+        fm.field_bytes(&mut sl, 4, b"c");
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, 1);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, d_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 1);
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(8);
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b'c');
+                fm.field_i32(&mut ml, 4, 0);
+                fm.field_i64(&mut ml, 5, 1);
+                fm.field_i64(&mut ml, 6, total);
+                fm.field_i64(&mut ml, 7, total);
+                fm.field_i64(&mut ml, 9, data_off);
+                fm.field_i64(&mut ml, 11, d_off);
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total);
+        fm.field_i64(&mut rgl, 3, 1);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    dup_dict.extend_from_slice(&fm.0);
+    dup_dict.extend_from_slice(&flen.to_le_bytes());
+    dup_dict.extend_from_slice(b"PAR1");
+    let err = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(dup_dict)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt(_)));
+}
+
+#[test]
+fn parquet_zstd_corrupt_high_expansion_page_rejects_without_eager_alloc() {
+    // 8 KiB corrupt Zstd frame (valid 128 KiB window header + 2,048 fake 1-byte compressed blocks)
+    // inside a Parquet DATA_PAGE declaring 256 MiB uncompressed_page_size must fail immediately
+    // through incremental Zstd decompression without allocating 256 MiB.
+    let mut zstd_corrupt = Vec::new();
+    zstd_corrupt.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    zstd_corrupt.push(0x00); // no FCS, single_segment = 0
+    zstd_corrupt.push(7u8 << 3); // 128 KiB window
+    for i in 0..2048usize {
+        let last = u32::from(i + 1 == 2048);
+        let hdr: u32 = (1u32 << 3) | (2u32 << 1) | last;
+        zstd_corrupt.extend_from_slice(&hdr.to_le_bytes()[..3]);
+        zstd_corrupt.push(0xFF);
+    }
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"PAR1");
+    let page_off = file.len() as i64;
+    let mut ph = ThriftWriter::new();
+    let mut l = 0i16;
+    ph.field_i32(&mut l, 1, 0); // DATA_PAGE
+    ph.field_i32(&mut l, 2, 256 * 1024 * 1024); // uncompressed_page_size = 256 MiB
+    ph.field_i32(&mut l, 3, zstd_corrupt.len() as i32); // compressed_page_size = ~8 KiB
+    ph.field(&mut l, 5, 12);
+    {
+        let mut h1 = 0i16;
+        ph.field_i32(&mut h1, 1, 1);
+        ph.field_i32(&mut h1, 2, 0); // PLAIN
+        ph.field_i32(&mut h1, 3, 3);
+        ph.field_i32(&mut h1, 4, 3);
+        ph.stop();
+    }
+    ph.stop();
+    file.extend_from_slice(&ph.0);
+    file.extend_from_slice(&zstd_corrupt);
+    let total = file.len() as i64 - page_off;
+
+    let mut fm = ThriftWriter::new();
+    let mut fl = 0i16;
+    fm.field_i32(&mut fl, 1, 2);
+    fm.field(&mut fl, 2, 9);
+    fm.list_hdr(12, 2);
+    {
+        let mut sl = 0i16;
+        fm.field_bytes(&mut sl, 4, b"schema");
+        fm.field_i32(&mut sl, 5, 1);
+        fm.stop();
+    }
+    {
+        let mut sl = 0i16;
+        fm.field_i32(&mut sl, 1, 1); // INT32
+        fm.field_i32(&mut sl, 3, 0);
+        fm.field_bytes(&mut sl, 4, b"c");
+        fm.stop();
+    }
+    fm.field_i64(&mut fl, 3, 1);
+    fm.field(&mut fl, 4, 9);
+    fm.list_hdr(12, 1);
+    {
+        let mut rgl = 0i16;
+        fm.field(&mut rgl, 1, 9);
+        fm.list_hdr(12, 1);
+        {
+            let mut ccl = 0i16;
+            fm.field_i64(&mut ccl, 2, page_off);
+            fm.field(&mut ccl, 3, 12);
+            {
+                let mut ml = 0i16;
+                fm.field_i32(&mut ml, 1, 1); // INT32
+                fm.field(&mut ml, 2, 9);
+                fm.list_hdr(5, 1);
+                fm.zigzag_i32(0); // PLAIN
+                fm.field(&mut ml, 3, 9);
+                fm.list_hdr(8, 1);
+                fm.uleb(1);
+                fm.0.push(b'c');
+                fm.field_i32(&mut ml, 4, 6); // CompressionCodec::ZSTD
+                fm.field_i64(&mut ml, 5, 1);
+                fm.field_i64(&mut ml, 6, 256 * 1024 * 1024);
+                fm.field_i64(&mut ml, 7, total);
+                fm.field_i64(&mut ml, 9, page_off);
+                fm.stop();
+            }
+            fm.stop();
+        }
+        fm.field_i64(&mut rgl, 2, total);
+        fm.field_i64(&mut rgl, 3, 1);
+        fm.stop();
+    }
+    fm.stop();
+    let flen = fm.0.len() as u32;
+    file.extend_from_slice(&fm.0);
+    file.extend_from_slice(&flen.to_le_bytes());
+    file.extend_from_slice(b"PAR1");
+
+    let err = read_parquet_batches(
+        Arc::new(OwnedReadAt::from_vec(file)),
+        None,
+        Vec::new(),
+        &InlineExecutor,
+        &NeverCancel,
+    )
+    .unwrap_err();
+    assert!(matches!(err, ParquetError::Corrupt(_)));
 }

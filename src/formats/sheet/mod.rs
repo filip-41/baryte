@@ -1147,68 +1147,115 @@ pub fn workbook_to_tree_tape(
     has_header: bool,
     limits: &SheetLimits,
 ) -> Result<TreeTape<'static>, SheetError> {
+    let max_bytes = limits.max_uncompressed_bytes;
     let mut total_cells = 0u64;
+    let mut est_bytes = 16usize; // root Object node
+    let mut sheet_headers: Vec<Vec<String>> = Vec::with_capacity(wb.sheets.len());
     for sh in &wb.sheets {
         let data_start = u32::from(has_header && sh.num_rows > 0);
-        let cells = u64::from(sh.num_rows.saturating_sub(data_start))
-            .saturating_mul(u64::from(sh.num_cols));
+        let data_rows = sh.num_rows.saturating_sub(data_start);
+        let cells = u64::from(data_rows).saturating_mul(u64::from(sh.num_cols));
         total_cells = total_cells.saturating_add(cells);
         if total_cells > limits.max_dense_cells as u64 {
             return Err(SheetError::LimitExceeded(
                 "workbook dense grid exceeds max_dense_cells budget",
             ));
         }
+        let headers: Vec<String> = if has_header && sh.num_rows > 0 {
+            (0..sh.num_cols).map(|c| header_name(sh, c)).collect()
+        } else {
+            Vec::new()
+        };
+        let header_row_bytes: usize = headers
+            .iter()
+            .map(|h| 16usize.saturating_add(h.len()))
+            .fold(0, usize::saturating_add);
+        let row_overhead = 16usize
+            .saturating_add(header_row_bytes)
+            .saturating_add((sh.num_cols as usize).saturating_mul(16));
+        let sheet_est = (data_rows as usize)
+            .checked_mul(row_overhead)
+            .and_then(|b| b.checked_add(32usize.saturating_add(sh.name.len())))
+            .ok_or(SheetError::LimitExceeded(
+                "workbook tree tape exceeds byte budget",
+            ))?;
+        est_bytes = est_bytes
+            .checked_add(sheet_est)
+            .filter(|&b| b <= max_bytes)
+            .ok_or(SheetError::LimitExceeded(
+                "workbook tree tape exceeds byte budget",
+            ))?;
+        sheet_headers.push(headers);
     }
 
-    struct Em(TapeSink<'static>, <TapeSink<'static> as DemandSink>::Regs);
+    struct Em {
+        sink: TapeSink<'static>,
+        regs: <TapeSink<'static> as DemandSink>::Regs,
+        emitted_bytes: usize,
+        max_bytes: usize,
+    }
     impl Em {
+        fn charge(&mut self, bytes: usize) -> Result<(), SheetError> {
+            let next = self.emitted_bytes.saturating_add(bytes);
+            if next > self.max_bytes {
+                self.sink.finish_regs(self.regs);
+                return Err(SheetError::LimitExceeded(
+                    "workbook tree tape exceeds byte budget",
+                ));
+            }
+            self.emitted_bytes = next;
+            Ok(())
+        }
         fn ok(
             &mut self,
             r: (<TapeSink<'static> as DemandSink>::Regs, SinkAction),
         ) -> Result<(), SheetError> {
-            self.1 = r.0;
+            self.regs = r.0;
             if r.1 == SinkAction::Continue {
                 Ok(())
             } else {
-                self.0.finish_regs(self.1);
+                self.sink.finish_regs(self.regs);
                 Err(SheetError::OutOfMemory)
             }
         }
         fn open(&mut self, k: NodeKind) -> Result<(), SheetError> {
-            let r = self.0.on_open(self.1, 0, k, NodeRole::Value);
+            self.charge(16)?;
+            let r = self.sink.on_open(self.regs, 0, k, NodeRole::Value);
             self.ok(r)
         }
         fn close(&mut self, k: NodeKind) -> Result<(), SheetError> {
-            let r = self.0.on_close(self.1, 0, k);
+            let r = self.sink.on_close(self.regs, 0, k);
             self.ok(r)
         }
         fn text(&mut self, s: &str, role: NodeRole) -> Result<(), SheetError> {
+            self.charge(16usize.saturating_add(s.len()))?;
             let r = self
-                .0
-                .on_scalar_bytes(self.1, s.as_bytes(), NodeKind::String, role, 0);
+                .sink
+                .on_scalar_bytes(self.regs, s.as_bytes(), NodeKind::String, role, 0);
             self.ok(r)
         }
         fn scalar(&mut self, d: u64, aux: u32, k: NodeKind) -> Result<(), SheetError> {
+            self.charge(16)?;
             let r = self
-                .0
-                .on_typed_scalar(self.1, d, aux, k, NodeRole::Value, 0);
+                .sink
+                .on_typed_scalar(self.regs, d, aux, k, NodeRole::Value, 0);
             self.ok(r)
         }
     }
 
     let mut sink = TapeSink::new(&[]);
     let regs = sink.init_regs();
-    let mut em = Em(sink, regs);
+    let mut em = Em {
+        sink,
+        regs,
+        emitted_bytes: 0,
+        max_bytes,
+    };
     em.open(NodeKind::Object)?;
-    for sh in &wb.sheets {
+    for (sh, headers) in wb.sheets.iter().zip(sheet_headers.iter()) {
         em.text(&sh.name, NodeRole::Key)?;
         em.open(NodeKind::Array)?;
         let data_start = u32::from(has_header && sh.num_rows > 0);
-        let headers: Vec<String> = if has_header && sh.num_rows > 0 {
-            (0..sh.num_cols).map(|c| header_name(sh, c)).collect()
-        } else {
-            Vec::new()
-        };
         let row_kind = if has_header {
             NodeKind::Object
         } else {
@@ -1241,6 +1288,6 @@ pub fn workbook_to_tree_tape(
         em.close(NodeKind::Array)?;
     }
     em.close(NodeKind::Object)?;
-    em.0.finish_regs(em.1);
-    Ok(em.0.finish(0)?)
+    em.sink.finish_regs(em.regs);
+    Ok(em.sink.finish(0)?)
 }

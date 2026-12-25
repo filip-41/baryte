@@ -4,6 +4,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 
 use super::arena::{NONE, NameIndex, StagingArena, StagingAttr, StagingKind, StrSpan};
@@ -135,11 +136,12 @@ struct StackEntry {
     scope_table: u16,
     in_select_scope: bool,
     html_integration: bool,
+    has_afe_marker: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum AfeEntry {
-    Marker,
+    Marker(u32),
     Elem(u32, TagAtom, u64),
 }
 
@@ -168,7 +170,7 @@ pub(crate) fn parse_fragment(
 ) -> Result<BuiltHtml, HtmlError> {
     let ctx_lower = context_tag.to_ascii_lowercase();
     let ctx_atom = TagAtom::from_lower(ctx_lower.as_bytes());
-    let mut tb = TreeBuilder::new(src, opts, Some((ctx_atom, ctx_lower.into_bytes())))?;
+    let mut tb = TreeBuilder::new(src, opts, Some(ctx_atom))?;
     tb.run()?;
     Ok(BuiltHtml {
         arena: tb.arena,
@@ -182,7 +184,7 @@ struct TreeBuilder<'a> {
     tok: Tokenizer<'a>,
     arena: StagingArena,
     stack: Vec<StackEntry>,
-    afe: Vec<AfeEntry>,
+    afe: VecDeque<AfeEntry>,
     mode: Mode,
     orig_mode: Mode,
     template_modes: Vec<Mode>,
@@ -206,14 +208,14 @@ impl<'a> TreeBuilder<'a> {
     fn new(
         src: &'a [u8],
         opts: &HtmlParseOptions,
-        fragment_ctx: Option<(TagAtom, Vec<u8>)>,
+        fragment_ctx: Option<TagAtom>,
     ) -> Result<Self, HtmlError> {
         let mut tb = Self {
             src,
             tok: Tokenizer::new(src, opts.spec_mode),
             arena: StagingArena::new(src.len(), opts.max_nodes),
             stack: Vec::with_capacity(32),
-            afe: Vec::with_capacity(16),
+            afe: VecDeque::with_capacity(16),
             mode: Mode::Initial,
             orig_mode: Mode::Initial,
             template_modes: Vec::new(),
@@ -229,10 +231,12 @@ impl<'a> TreeBuilder<'a> {
             text_mode_folded: None,
             max_depth: opts.max_depth.max(4),
             opts: *opts,
-            context_atom: fragment_ctx.as_ref().map(|(a, _)| *a),
+            context_atom: fragment_ctx,
             fragment_root: None,
         };
-        if let Some((ctx_atom, ctx_bytes)) = fragment_ctx {
+        if let Some(ctx_atom) = fragment_ctx {
+            // WHATWG §13.4: switch tokenizer state for rawtext/RCDATA/script/plaintext context
+            // elements without setting a last emitted start tag so `</context>` stays literal text.
             let tm = match ctx_atom {
                 TagAtom::Title | TagAtom::Textarea => Some(TextMode::Rcdata),
                 TagAtom::Style
@@ -247,9 +251,6 @@ impl<'a> TreeBuilder<'a> {
             };
             if let Some(m) = tm {
                 tb.tok.mode = m;
-                if m != TextMode::Plaintext {
-                    tb.tok.set_last_start_tag(&ctx_bytes);
-                }
             }
             let root = tb.insert_implied(TagAtom::Html, true)?;
             tb.fragment_root = Some(root);
@@ -267,6 +268,9 @@ impl<'a> TreeBuilder<'a> {
                 && self.stack.last().is_some_and(|e| e.ns == Namespace::Html);
             self.tok.allow_cdata = !fast && self.adjusted_current_ns_atom().0 != Namespace::Html;
             let token = self.tok.next_token();
+            if self.tok.attr_limit_exceeded {
+                return Err(HtmlError::NodeLimitExceeded);
+            }
             if fast {
                 self.mode_in_body(token)?;
             } else {
@@ -384,6 +388,7 @@ impl<'a> TreeBuilder<'a> {
             scope_table: st,
             in_select_scope: in_sel,
             html_integration,
+            has_afe_marker: false,
         }
     }
 
@@ -403,6 +408,9 @@ impl<'a> TreeBuilder<'a> {
                 Ok(false)
             };
         }
+        self.stack
+            .try_reserve(1)
+            .map_err(|_| HtmlError::OutOfMemory)?;
         self.stack.push(Self::compute_entry(
             self.stack.last(),
             node,
@@ -414,11 +422,38 @@ impl<'a> TreeBuilder<'a> {
         Ok(true)
     }
 
+    #[inline(always)]
+    fn pop_stack(&mut self) -> Option<StackEntry> {
+        let e = self.stack.pop()?;
+        if e.has_afe_marker {
+            self.clear_afe_to_marker_of(e.node);
+        }
+        Some(e)
+    }
+
+    #[inline(always)]
+    fn truncate_stack(&mut self, len: usize) {
+        while self.stack.len() > len {
+            self.pop_stack();
+        }
+    }
+
+    #[inline(always)]
+    fn remove_stack_at(&mut self, idx: usize) -> StackEntry {
+        let e = self.stack.remove(idx);
+        if e.has_afe_marker {
+            self.clear_afe_to_marker_of(e.node);
+        }
+        e
+    }
+
     fn recompute_scopes_from(&mut self, start: usize) {
         for i in start..self.stack.len() {
             let c = self.stack[i];
             let prev = i.checked_sub(1).map(|p| &self.stack[p]);
-            self.stack[i] = Self::compute_entry(prev, c.node, c.atom, c.ns, c.html_integration);
+            let mut next = Self::compute_entry(prev, c.node, c.atom, c.ns, c.html_integration);
+            next.has_afe_marker = c.has_afe_marker;
+            self.stack[i] = next;
         }
     }
 
@@ -466,7 +501,7 @@ impl<'a> TreeBuilder<'a> {
     #[inline]
     fn pop_if(&mut self, atom: TagAtom) -> bool {
         if self.cur_atom() == Some(atom) {
-            self.stack.pop();
+            self.pop_stack();
             true
         } else {
             false
@@ -474,7 +509,7 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn pop_until(&mut self, atom: TagAtom) {
-        while let Some(e) = self.stack.pop() {
+        while let Some(e) = self.pop_stack() {
             if e.ns == Namespace::Html && e.atom == atom {
                 break;
             }
@@ -483,7 +518,7 @@ impl<'a> TreeBuilder<'a> {
 
     fn remove_stack_node(&mut self, node: u32) {
         if let Some(p) = self.stack.iter().rposition(|e| e.node == node) {
-            self.stack.remove(p);
+            self.remove_stack_at(p);
             self.recompute_scopes_from(p);
         }
     }
@@ -491,7 +526,7 @@ impl<'a> TreeBuilder<'a> {
     fn generate_implied(&mut self, mask: u32, except: Option<TagAtom>) {
         while let Some(e) = self.stack.last() {
             if e.ns == Namespace::Html && (e.atom.flags() & mask) != 0 && Some(e.atom) != except {
-                self.stack.pop();
+                self.pop_stack();
             } else {
                 break;
             }
@@ -525,7 +560,6 @@ impl<'a> TreeBuilder<'a> {
             self.generate_implied(meta::IMPLIED_END | meta::THOROUGH_IMPLIED, None);
         }
         self.pop_until(TagAtom::Template);
-        self.clear_afe_to_last_marker();
         self.template_modes.pop();
         self.reset_insertion_mode();
     }
@@ -555,7 +589,7 @@ impl<'a> TreeBuilder<'a> {
             if e.ns == Namespace::Html && pred(e.atom) {
                 break;
             }
-            self.stack.pop();
+            self.pop_stack();
         }
     }
 
@@ -705,6 +739,8 @@ impl<'a> TreeBuilder<'a> {
         if count == 0 {
             return Ok((0, 0));
         }
+        self.arena
+            .check_additional_tape_nodes(2usize.saturating_add(count.saturating_mul(2)))?;
         let lo = self.arena.attrs.len();
         if lo.checked_add(count).is_none_or(|e| e > u32::MAX as usize) {
             return Err(HtmlError::NodeLimitExceeded);
@@ -983,12 +1019,24 @@ impl<'a> TreeBuilder<'a> {
         })
     }
 
+    fn push_afe_marker(&mut self) {
+        let Some(top) = self.stack.last_mut() else {
+            return;
+        };
+        top.has_afe_marker = true;
+        let owner = top.node;
+        if self.afe.len() >= MAX_AFE_ENTRIES {
+            self.afe.pop_front();
+        }
+        self.afe.push_back(AfeEntry::Marker(owner));
+    }
+
     fn push_afe(&mut self, node: u32, atom: TagAtom) {
         let attr_hash = self.compute_attr_hash(node);
         let (mut matches, mut earliest) = (0usize, None);
         for (i, &entry) in self.afe.iter().enumerate().rev() {
             match entry {
-                AfeEntry::Marker => break,
+                AfeEntry::Marker(_) => break,
                 AfeEntry::Elem(en, ea, eh)
                     if ea == atom && eh == attr_hash && self.attrs_equal(en, node) =>
                 {
@@ -1004,21 +1052,24 @@ impl<'a> TreeBuilder<'a> {
             self.afe.remove(idx);
         }
         if self.afe.len() >= MAX_AFE_ENTRIES {
-            self.afe.remove(0);
+            self.afe.pop_front();
         }
-        self.afe.push(AfeEntry::Elem(node, atom, attr_hash));
+        self.afe.push_back(AfeEntry::Elem(node, atom, attr_hash));
     }
 
-    fn clear_afe_to_last_marker(&mut self) {
-        while let Some(e) = self.afe.pop() {
-            if matches!(e, AfeEntry::Marker) {
-                break;
-            }
+    #[cold]
+    fn clear_afe_to_marker_of(&mut self, owner_node: u32) {
+        if let Some(pos) = self
+            .afe
+            .iter()
+            .rposition(|e| matches!(*e, AfeEntry::Marker(n) if n == owner_node))
+        {
+            self.afe.truncate(pos);
         }
     }
 
     fn is_afe_stop(&self, e: AfeEntry) -> bool {
-        matches!(e, AfeEntry::Marker)
+        matches!(e, AfeEntry::Marker(_))
             || matches!(e, AfeEntry::Elem(node, ..) if self.stack.iter().rev().any(|s| s.node == node))
     }
 
@@ -1032,7 +1083,7 @@ impl<'a> TreeBuilder<'a> {
 
     #[cold]
     fn reconstruct_afe_slow(&mut self) -> Result<(), HtmlError> {
-        let last = *self.afe.last().expect("non-empty afe");
+        let last = *self.afe.back().expect("non-empty afe");
         if self.is_afe_stop(last) {
             return Ok(());
         }
@@ -1069,9 +1120,11 @@ impl<'a> TreeBuilder<'a> {
             && !self
                 .afe
                 .iter()
+                .rev()
+                .take_while(|e| !matches!(e, AfeEntry::Marker(_)))
                 .any(|e| matches!(e, AfeEntry::Elem(node, ..) if *node == top.node))
         {
-            self.stack.pop();
+            self.pop_stack();
             return Ok(());
         }
         for _ in 0..8 {
@@ -1081,7 +1134,7 @@ impl<'a> TreeBuilder<'a> {
                 .enumerate()
                 .rev()
                 .find_map(|(i, &e)| match e {
-                    AfeEntry::Marker => Some(None),
+                    AfeEntry::Marker(_) => Some(None),
                     AfeEntry::Elem(node, atom, attr_hash) if atom == subject => {
                         Some(Some((i, node, attr_hash)))
                     }
@@ -1112,7 +1165,7 @@ impl<'a> TreeBuilder<'a> {
                     .then_some(i)
                 });
             let Some(mut fb_pos) = fb_opt else {
-                self.stack.truncate(fmt_stack_pos);
+                self.truncate_stack(fmt_stack_pos);
                 self.afe.remove(fmt_afe_pos);
                 return Ok(());
             };
@@ -1132,7 +1185,12 @@ impl<'a> TreeBuilder<'a> {
                 let mut in_afe = self
                     .afe
                     .iter()
-                    .position(|e| matches!(e, AfeEntry::Elem(node, ..) if *node == ne.node));
+                    .enumerate()
+                    .rev()
+                    .take_while(|(_, e)| !matches!(e, AfeEntry::Marker(_)))
+                    .find_map(|(i, e)| {
+                        matches!(e, AfeEntry::Elem(node, ..) if *node == ne.node).then_some(i)
+                    });
                 if inner > 3
                     && let Some(pos) = in_afe
                 {
@@ -1142,7 +1200,7 @@ impl<'a> TreeBuilder<'a> {
                     in_afe = None;
                 }
                 let Some(afe_pos) = in_afe else {
-                    self.stack.remove(node_pos);
+                    self.remove_stack_at(node_pos);
                     fb_pos -= 1;
                     continue;
                 };
@@ -1167,10 +1225,14 @@ impl<'a> TreeBuilder<'a> {
                 self.afe.remove(fmt_afe_pos);
                 bookmark -= usize::from(bookmark > fmt_afe_pos);
             }
+            if self.afe.len() >= MAX_AFE_ENTRIES {
+                self.afe.pop_front();
+                bookmark = bookmark.saturating_sub(1);
+            }
             let bm = bookmark.min(self.afe.len());
             self.afe
                 .insert(bm, AfeEntry::Elem(new_fmt, subject, fmt_hash));
-            self.stack.remove(fmt_stack_pos);
+            self.remove_stack_at(fmt_stack_pos);
             let ins_at = fb_pos.min(self.stack.len());
             self.stack.insert(
                 ins_at,
@@ -1201,7 +1263,7 @@ impl<'a> TreeBuilder<'a> {
             {
                 break;
             }
-            self.stack.pop();
+            self.pop_stack();
         }
     }
 
@@ -1248,7 +1310,7 @@ impl<'a> TreeBuilder<'a> {
                 let nb = self.tok.bytes(name);
                 for i in (0..self.stack.len()).rev() {
                     if self.elem_matches(self.stack[i], atom, nb, true) {
-                        self.stack.truncate(i);
+                        self.truncate_stack(i);
                         return Ok(());
                     }
                     if i > 0 && self.stack[i - 1].ns == Namespace::Html {
@@ -1398,7 +1460,7 @@ impl<'a> TreeBuilder<'a> {
                 Template => {
                     self.insert_html(t, true)?;
                     if self.last_pushed {
-                        self.afe.push(AfeEntry::Marker);
+                        self.push_afe_marker();
                         self.frameset_ok = false;
                         self.mode = Mode::InTemplate;
                         self.template_modes.push(Mode::InTemplate);
@@ -1519,7 +1581,7 @@ impl<'a> TreeBuilder<'a> {
                 let is_eof = matches!(token, Token::Eof);
                 self.skip_leading_lf = false;
                 if self.text_mode_folded.take().is_none() {
-                    self.stack.pop();
+                    self.pop_stack();
                 }
                 self.mode = self.orig_mode;
                 if is_eof {
@@ -1589,7 +1651,7 @@ impl<'a> TreeBuilder<'a> {
             Frameset => {
                 if self.frameset_ok && self.stack.len() > 1 && self.stack[1].atom == Body {
                     self.arena.remove_from_parent(self.stack[1].node);
-                    self.stack.truncate(1);
+                    self.truncate_stack(1);
                     self.insert_html(t, true)?;
                     self.mode = Mode::InFrameset;
                 }
@@ -1642,7 +1704,7 @@ impl<'a> TreeBuilder<'a> {
                     .afe
                     .iter()
                     .rev()
-                    .take_while(|e| !matches!(e, AfeEntry::Marker))
+                    .take_while(|e| !matches!(e, AfeEntry::Marker(_)))
                     .find_map(|&e| match e {
                         AfeEntry::Elem(node, A, _) => Some(node),
                         _ => None,
@@ -1673,7 +1735,7 @@ impl<'a> TreeBuilder<'a> {
                 self.reconstruct_afe()?;
                 self.insert_html(t, true)?;
                 if self.last_pushed {
-                    self.afe.push(AfeEntry::Marker);
+                    self.push_afe_marker();
                 }
                 self.frameset_ok = false;
                 Ok(())
@@ -1794,7 +1856,7 @@ impl<'a> TreeBuilder<'a> {
                         .last()
                         .is_some_and(|e| e.ns == Namespace::Html && e.atom.is_heading())
                 {
-                    self.stack.pop();
+                    self.pop_stack();
                 }
                 self.insert_html(t, true)?;
                 if matches!(a, Pre | Listing) {
@@ -1871,7 +1933,7 @@ impl<'a> TreeBuilder<'a> {
                     .is_some_and(|e| (e.scope_default & HEADING_SCOPE_MASK) != 0)
                 {
                     self.generate_implied_end_tags(None);
-                    while let Some(e) = self.stack.pop() {
+                    while let Some(e) = self.pop_stack() {
                         if e.ns == Namespace::Html && e.atom.is_heading() {
                             break;
                         }
@@ -1881,9 +1943,7 @@ impl<'a> TreeBuilder<'a> {
             }
             a if a.is_formatting() => self.run_adoption_agency(a),
             Applet | Marquee | Object => {
-                if self.close_in_scope(atom, None) {
-                    self.clear_afe_to_last_marker();
-                }
+                self.close_in_scope(atom, None);
                 Ok(())
             }
             Br => {
@@ -1905,7 +1965,7 @@ impl<'a> TreeBuilder<'a> {
             let e = self.stack[i];
             if e.ns == Namespace::Html && self.elem_matches(e, atom, nb, false) {
                 self.generate_implied_end_tags(Some(atom));
-                self.stack.truncate(i.min(self.stack.len()));
+                self.truncate_stack(i.min(self.stack.len()));
                 return;
             }
             if (e.ns == Namespace::Html && e.atom.is_special_html())
@@ -1948,7 +2008,7 @@ impl<'a> TreeBuilder<'a> {
                     self.insert_html(t, true)?;
                     if self.last_pushed {
                         if t.atom == Caption {
-                            self.afe.push(AfeEntry::Marker);
+                            self.push_afe_marker();
                         }
                         self.mode = next;
                     }
@@ -2042,7 +2102,6 @@ impl<'a> TreeBuilder<'a> {
             if self.in_table_scope(Caption) {
                 self.generate_implied_end_tags(None);
                 self.pop_until(Caption);
-                self.clear_afe_to_last_marker();
                 self.mode = Mode::InTable;
                 if !matches!(token, Token::EndTag(Caption, _)) {
                     return self.mode_in_table(token);
@@ -2100,7 +2159,7 @@ impl<'a> TreeBuilder<'a> {
         );
         if ok {
             self.clear_stack_until(|a| is_table_section(a) || matches!(a, Template | Html));
-            self.stack.pop();
+            self.pop_stack();
             self.mode = Mode::InTable;
         }
         ok
@@ -2110,7 +2169,7 @@ impl<'a> TreeBuilder<'a> {
         use TagAtom::*;
         if self.in_table_scope(Tr) {
             self.clear_stack_until(|a| matches!(a, Tr | Template | Html));
-            self.stack.pop();
+            self.pop_stack();
             self.mode = Mode::InTableBody;
             true
         } else {
@@ -2165,7 +2224,7 @@ impl<'a> TreeBuilder<'a> {
                 self.insert_html(t, true)?;
                 if self.last_pushed {
                     self.mode = Mode::InCell;
-                    self.afe.push(AfeEntry::Marker);
+                    self.push_afe_marker();
                 }
                 Ok(())
             }
@@ -2194,13 +2253,12 @@ impl<'a> TreeBuilder<'a> {
         if let Some(a) = target {
             self.pop_until(a);
         } else {
-            while let Some(e) = self.stack.pop() {
+            while let Some(e) = self.pop_stack() {
                 if e.ns == Namespace::Html && matches!(e.atom, TagAtom::Td | TagAtom::Th) {
                     break;
                 }
             }
         }
-        self.clear_afe_to_last_marker();
         self.mode = Mode::InRow;
     }
 
@@ -2272,7 +2330,7 @@ impl<'a> TreeBuilder<'a> {
                     && self.stack.len() >= 2
                     && self.stack[self.stack.len() - 2].atom == Optgroup
                 {
-                    self.stack.pop();
+                    self.pop_stack();
                 }
                 self.pop_if(Optgroup);
                 Ok(())
@@ -2336,11 +2394,25 @@ impl<'a> TreeBuilder<'a> {
             }
             Token::EndTag(..) => Ok(()),
             Token::Eof => {
-                if !self.has_on_stack(Template) {
-                    return Ok(());
+                while self.has_on_stack(Template) {
+                    self.close_template(false);
+                    if !matches!(
+                        self.mode,
+                        Mode::InTemplate
+                            | Mode::InBody
+                            | Mode::InTable
+                            | Mode::InTableBody
+                            | Mode::InRow
+                            | Mode::InCell
+                            | Mode::InCaption
+                            | Mode::InColumnGroup
+                            | Mode::InSelect
+                            | Mode::InSelectInTable
+                    ) {
+                        return self.process_in_mode(self.mode, Token::Eof);
+                    }
                 }
-                self.close_template(false);
-                self.process_in_mode(self.mode, Token::Eof)
+                Ok(())
             }
         }
     }
@@ -2420,9 +2492,19 @@ impl<'a> TreeBuilder<'a> {
     }
 
     fn merge_into_elem(&mut self, elem_id: u32) -> Result<(), HtmlError> {
-        let mut extra = Vec::with_capacity(self.tok.attrs.len());
-        for i in 0..self.tok.attrs.len() {
-            extra.push(self.intern_raw_attr(self.tok.attrs[i], Namespace::Html)?);
+        let count = self.tok.attrs.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut extra = Vec::new();
+        for i in 0..count {
+            let ra = self.tok.attrs[i];
+            let key = ra.name.as_bytes(self.src, &self.tok.scratch);
+            if self.arena.has_elem_attr_indexed(elem_id, key, self.src)? {
+                continue;
+            }
+            extra.try_reserve(1).map_err(|_| HtmlError::OutOfMemory)?;
+            extra.push(self.intern_raw_attr(ra, Namespace::Html)?);
         }
         self.arena.merge_attrs_onto(elem_id, &extra, self.src)
     }

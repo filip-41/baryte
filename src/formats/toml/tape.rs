@@ -158,7 +158,11 @@ impl<'a> DomArena<'a> {
         }
         #[inline] fn insert_index(&mut self, parent: u32, cid: u32, kh: u64) {
             if (self.indexed + 1) * 10 >= self.index.len() * 7 {
-                let new_len = (self.index.len() * 2).max(64);
+                let new_len = if self.index.is_empty() {
+                    (self.src.len() / 64).next_power_of_two().clamp(64, 1 << 18)
+                } else {
+                    self.index.len() * 2
+                };
                 let old = core::mem::replace(&mut self.index, alloc::vec![0u64; new_len]);
                 for slot in old.into_iter().filter(|&s| s != 0) {
                     let id = (slot as u32) - 1;
@@ -346,6 +350,10 @@ impl<'a> DirectTomlParser<'a> {
             }
         }
         #[inline] fn expect_eol(&mut self) -> Result<(), EE> {
+            if self.src.get(self.pos) == Some(&b'\n') {
+                self.pos += 1;
+                return Ok(());
+            }
             self.skip_hws();
             if self.src.get(self.pos) == Some(&b'#') { self.skip_comment()?; }
             (self.pos >= self.src.len() || self.eat_eol()?).then_some(()).ok_or(EE::SyntaxError)
@@ -451,7 +459,9 @@ impl<'a> DirectTomlParser<'a> {
 
     fn parse_document(&mut self) -> Result<(), EE> {
         loop {
-            if self.pos < self.src.len() && (BYTE_CLS[self.src[self.pos] as usize] & C_BARE) == 0 {
+            if self.pos < self.src.len()
+                && matches!(self.src[self.pos], b' ' | b'\t' | b'\n' | b'\r' | b'#')
+            {
                 self.skip_ws(true)?;
             }
             if self.pos >= self.src.len() {
@@ -603,6 +613,25 @@ impl<'a> DirectTomlParser<'a> {
                     (n.kind, n.val) = (K_INT, acc);
                     return Ok(());
                 }
+                if s[i] == b'.' && i - start <= 15 {
+                    let (mut j, mut digits, mut mant) = (i + 1, i - start, acc);
+                    while j < s.len() && s[j].is_ascii_digit() && digits < 15 {
+                        mant = mant * 10 + u64::from(s[j] - b'0');
+                        j += 1;
+                        digits += 1;
+                    }
+                    let frac = j - (i + 1);
+                    if frac > 0 && (j >= s.len() || (BYTE_CLS[s[j] as usize] & C_TERM) != 0) {
+                        const POW10: [f64; 16] = [
+                            1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12,
+                            1e13, 1e14, 1e15,
+                        ];
+                        self.pos = j;
+                        let n = &mut self.arena.nodes[slot as usize];
+                        (n.kind, n.val) = (K_FLOAT, ((mant as f64) / POW10[frac]).to_bits());
+                        return Ok(());
+                    }
+                }
                 if looks_like_datetime(s, start) {
                     return self.scan_datetime_into(slot, start);
                 }
@@ -616,7 +645,7 @@ impl<'a> DirectTomlParser<'a> {
 
 fn emit_tape<'a>(src: &'a [u8], arena: &DomArena<'a>) -> Result<TreeTape<'a>, EE> {
     let (nodes, sb) = (&arena.nodes, &arena.str_buf);
-    let mut sink = TapeSink::new(src);
+    let mut sink = TapeSink::with_capacity(src, nodes.len().saturating_mul(2));
     let mut r = sink.init_regs();
     macro_rules! step {
         ($e:expr) => {{

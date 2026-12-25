@@ -1,6 +1,8 @@
 //! Fixed-stride 64 KiB block-chunked row storage ([`RowLayout`], [`RowBlockStore`], [`RowId`])
 //! and 1-FD multiplexed spilling backed by [`MemoryReservation`] and [`SpillBatchWriter`].
 
+#![forbid(unsafe_code)]
+
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec;

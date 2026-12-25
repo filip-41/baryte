@@ -78,22 +78,35 @@ where
     let batch = batch.max(1);
     let workers = exec.parallelism().min(num_chunks).max(1);
     let next = CachePadded::new(AtomicUsize::new(0));
+    let completed = AtomicUsize::new(0);
     let cancelled = AtomicBool::new(false);
 
     exec.run_parallel(workers, &|_wid, _active| loop {
-        if cancelled.load(Ordering::Relaxed) || cancel.is_cancelled() {
-            cancelled.store(true, Ordering::Relaxed);
+        if cancelled.load(Ordering::Acquire) || cancel.is_cancelled() {
+            cancelled.store(true, Ordering::Release);
+            break;
+        }
+        if next.load(Ordering::Relaxed) >= num_chunks {
             break;
         }
         let c0 = next.fetch_add(batch, Ordering::Relaxed);
         if c0 >= num_chunks {
             break;
         }
-        let c_end = (c0 + batch).min(num_chunks);
+        let c_end = c0.saturating_add(batch).min(num_chunks);
         for c in c0..c_end {
             body(c);
         }
+        completed.fetch_add(c_end - c0, Ordering::Release);
     });
 
-    cancelled.load(Ordering::Relaxed)
+    let was_cancelled = cancelled.load(Ordering::Acquire);
+    if !was_cancelled {
+        assert_eq!(
+            completed.load(Ordering::Acquire),
+            num_chunks,
+            "Executor::run_parallel did not complete all chunks"
+        );
+    }
+    was_cancelled
 }

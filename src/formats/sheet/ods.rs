@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::io::zip::ZipArchive;
 
-use super::dates::{parse_iso_date_or_datetime, parse_ods_time_duration_days};
+use super::dates::{OdsDuration, parse_iso_date_or_datetime, parse_ods_time_duration_days_checked};
 use super::formula::normalize_formula;
 use super::xml::{
     XmlAttr, XmlEvent, XmlScanner, append_xml_text, attr_opt, attr_str, attr_u32, find_attr,
@@ -21,7 +21,7 @@ use super::{
 };
 
 const MAX_SPACE_REPEAT: usize = 4096;
-const CELL_OVERHEAD_BYTES: usize = 64;
+const CELL_OVERHEAD_BYTES: usize = 112;
 
 fn charge_ods_bytes(total: &mut usize, add: usize, limit: usize) -> Result<(), SheetError> {
     *total = total.saturating_add(add);
@@ -250,6 +250,11 @@ pub(crate) fn parse_ods_content_xml(
                     ann_depth = depth;
                 } else if p_depth == 0 && loc == "p" {
                     if self_closing {
+                        charge_ods_bytes(
+                            &mut total_mat_bytes,
+                            core::mem::size_of::<String>(),
+                            limits.max_uncompressed_bytes,
+                        )?;
                         cell.paragraphs.push(String::new());
                     } else {
                         p_depth = depth;
@@ -269,8 +274,22 @@ pub(crate) fn parse_ods_content_xml(
                                 cell.cur_p.push(' ');
                             }
                         }
-                        "tab" => cell.cur_p.push('\t'),
-                        "line-break" => cell.cur_p.push('\n'),
+                        "tab" => {
+                            charge_ods_bytes(
+                                &mut total_mat_bytes,
+                                1,
+                                limits.max_uncompressed_bytes,
+                            )?;
+                            cell.cur_p.push('\t');
+                        }
+                        "line-break" => {
+                            charge_ods_bytes(
+                                &mut total_mat_bytes,
+                                1,
+                                limits.max_uncompressed_bytes,
+                            )?;
+                            cell.cur_p.push('\n');
+                        }
                         _ => {}
                     }
                 }
@@ -292,6 +311,11 @@ pub(crate) fn parse_ods_content_xml(
                 }
                 if p_depth > 0 && depth < p_depth {
                     p_depth = 0;
+                    charge_ods_bytes(
+                        &mut total_mat_bytes,
+                        core::mem::size_of::<String>(),
+                        limits.max_uncompressed_bytes,
+                    )?;
                     cell.paragraphs.push(core::mem::take(&mut cell.cur_p));
                 }
                 if cell_depth > 0 && depth < cell_depth {
@@ -335,8 +359,13 @@ pub(crate) fn parse_ods_content_xml(
                         for r_off in 0..rep {
                             let r = cur_row + r_off as u32;
                             for (c, cd) in &row_cells {
-                                cur_max_row = cur_max_row.max(r + 1);
-                                cur_max_col = cur_max_col.max(*c + 1);
+                                cur_max_row =
+                                    cur_max_row.max(r.checked_add(1).ok_or(
+                                        SheetError::LimitExceeded("ODS row index overflow"),
+                                    )?);
+                                cur_max_col = cur_max_col.max(c.checked_add(1).ok_or(
+                                    SheetError::LimitExceeded("ODS column index overflow"),
+                                )?);
                                 cur_cells.insert(CellCoord::new(r, *c), cd.clone());
                             }
                         }
@@ -458,10 +487,14 @@ fn decode_ods_cell_value(cb: &OdsCellBuf) -> Result<CellValue, SheetError> {
         "date" => Ok(non_empty(&cb.date_a, |t| {
             parse_iso_date_or_datetime(t).unwrap_or_else(|| CellValue::Str(t.to_string()))
         })),
-        "time" => Ok(non_empty(&cb.time_a, |t| {
-            parse_ods_time_duration_days(t)
-                .map_or_else(|| CellValue::Str(t.to_string()), CellValue::Float)
-        })),
+        "time" => Ok(non_empty(
+            &cb.time_a,
+            |t| match parse_ods_time_duration_days_checked(t) {
+                OdsDuration::Days(d) => CellValue::Float(d),
+                OdsDuration::Overflow => CellValue::Error(String::from("#NUM!")),
+                OdsDuration::Invalid => CellValue::Str(t.to_string()),
+            },
+        )),
         "string" => Ok(CellValue::Str(cb.paragraphs.join("\n"))),
         _ if cb.paragraphs.is_empty() => Ok(CellValue::Empty),
         _ => Ok(CellValue::Str(cb.paragraphs.join("\n"))),

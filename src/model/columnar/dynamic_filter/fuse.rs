@@ -376,16 +376,25 @@ impl<W: FuseWord> ShardedBinaryFuse<W> {
         let seeds = self.shard_seeds.as_slice();
         let fps = self.fingerprints.as_slice();
         let num_shards = seeds.len();
+        if shard_shift > 64 || seg_count_len == 0 {
+            return;
+        }
         let expected_shards = if shard_shift == 64 {
             1usize
         } else {
-            1usize << (64 - shard_shift)
+            let Some(s) = 1usize.checked_shl(64 - shard_shift) else {
+                return;
+            };
+            s
         };
         if num_shards != expected_shards
             || !seg_len.is_power_of_two()
             || seg_len_mask != seg_len - 1
             || (seg_count_len & seg_len_mask) != 0
-            || seg_count_len.checked_add(seg_len.saturating_mul(2)) != Some(shard_array_len)
+            || seg_len
+                .checked_mul(2)
+                .and_then(|two| seg_count_len.checked_add(two))
+                != Some(shard_array_len)
             || num_shards.checked_mul(shard_array_len) != Some(fps.len())
         {
             return;

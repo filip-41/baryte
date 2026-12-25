@@ -2,6 +2,8 @@
 //! encoder, zero-allocation [`VariantRef`] cursor, and cross-batch schema-drift promotion
 //! ([`merge_and_promote`]).
 
+#![forbid(unsafe_code)]
+
 mod column;
 mod decode;
 mod encode;

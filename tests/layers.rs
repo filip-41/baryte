@@ -470,13 +470,13 @@ fn check_source_file(rel: &Path, raw: &str, violations: &mut Vec<String>) {
     let segs = module_segments(rel_str);
     let top = segs.first().map(String::as_str);
 
-    // 0. Reject undeclared top-level files/modules outside the 10-layer DAG.
+    // 0. Reject undeclared top-level files/modules outside the 11-layer DAG.
     if !is_main && !is_lib {
         match top {
             Some(t) if allowed_deps(t).is_some() => {}
             _ => {
                 violations.push(format!(
-                    "{rel_str}:1: undeclared top-level module outside the 10-layer DAG",
+                    "{rel_str}:1: undeclared top-level module outside the 11-layer DAG",
                 ));
                 return;
             }

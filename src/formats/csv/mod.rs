@@ -28,6 +28,18 @@ pub use sniffer::{sniff_csv, sniff_csv_read_at};
 /// Default parallel morsel chunk size (`2 MiB`).
 pub const DEFAULT_CHUNK_SIZE: usize = 2 << 20;
 
+/// Maximum number of columns accepted during CSV sniffing and scanning.
+pub(crate) const MAX_CSV_COLUMNS: usize = 16_384;
+
+/// Validates that a CSV `(delimiter, quote)` pair is distinct and neither is a line break.
+#[inline]
+pub(crate) fn validate_csv_dialect(delimiter: u8, quote: u8) -> Result<(), CsvError> {
+    if delimiter == quote || matches!(delimiter, b'\n' | b'\r') || matches!(quote, b'\n' | b'\r') {
+        return Err(CsvError::Io(IoError::InvalidInput));
+    }
+    Ok(())
+}
+
 /// Configuration options for CSV/TSV sniffing and parallel scanning.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvOptions {
@@ -1161,7 +1173,7 @@ mod tests {
         raw.resize(300 * 1024, b'x');
         let reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(raw));
         let budget = Arc::new(TightBudget {
-            limit: 8 * 1024,
+            limit: 256 * 1024 + 8 * 1024,
             used: AtomicUsize::new(0),
         });
         let opts = CsvOptions {
@@ -1189,8 +1201,8 @@ mod tests {
         assert_eq!(err, CsvError::OutOfMemory);
         assert_eq!(budget.used.load(Ordering::Acquire), 0);
 
-        // Successful tail extension keeps its budget reservation alive on `CsvReadAtWorkerState`
-        // while `chunk_buf` holds the extended window, and releases it on drop.
+        // Successful window + tail extension keeps its budget reservation alive on
+        // `CsvReadAtWorkerState` while `chunk_buf` holds the window, and releases it on drop.
         let mut big_row = Vec::with_capacity(280 * 1024);
         big_row.extend_from_slice(b"a,b\n");
         big_row.extend_from_slice(b"1,\"");
@@ -1198,7 +1210,7 @@ mod tests {
         big_row.extend_from_slice(b"\"\n");
         let ext_reader: Arc<dyn ReadAt> = Arc::new(NonSliceReader(big_row));
         let ext_budget = Arc::new(TightBudget {
-            limit: 64 * 1024,
+            limit: 256 * 1024 + 64 * 1024,
             used: AtomicUsize::new(0),
         });
         let ext_schema = sniff_csv_read_at(ext_reader.as_ref(), &opts).unwrap();
@@ -1222,13 +1234,13 @@ mod tests {
                 .unwrap()
         );
         assert!(
-            ext_budget.used.load(Ordering::Acquire) >= 12 * 1024,
-            "tail extension budget must remain reserved while chunk_buf holds extended bytes"
+            ext_budget.used.load(Ordering::Acquire) >= 256 * 1024 + 12 * 1024,
+            "window and tail extension budget must remain reserved while chunk_buf holds bytes"
         );
         drop(ext_batch);
         assert!(
-            ext_budget.used.load(Ordering::Acquire) >= 12 * 1024,
-            "tail extension budget must stay alive on worker state until next chunk or drop"
+            ext_budget.used.load(Ordering::Acquire) >= 256 * 1024 + 12 * 1024,
+            "window and tail extension budget must stay alive on worker state until next chunk or drop"
         );
         drop(ext_st);
         drop(ext_src);
@@ -1289,5 +1301,44 @@ mod tests {
             format!("{date_err}"),
             "CSV cell at byte offset 50 (column 5) failed to parse as date"
         );
+    }
+
+    #[test]
+    fn wide_schema_scales_batch_rows_and_caps_worker_spans() {
+        let mk_schema = |ncols: usize| CsvSchema {
+            columns: (0..ncols)
+                .map(|i| CsvColumn {
+                    name: format!("c{i}"),
+                    logical_type: LogicalType::Int64,
+                })
+                .collect(),
+            delimiter: b',',
+            quote: b'"',
+            has_header: false,
+            data_start: 0,
+        };
+
+        // Normal <= 32-column schemas keep the full 2048-row batch capacity.
+        let normal_plan =
+            decode::CsvScanPlan::new(mk_schema(32), CsvOptions::default(), None, Vec::new())
+                .unwrap();
+        assert_eq!(normal_plan.batch_rows, crate::model::columnar::BATCH_SIZE);
+        assert_eq!(normal_plan.new_worker_state().spans.len(), 32 * 2048);
+
+        // Max-width 16,384-column schemas scale down to 4 rows/batch (~1 MiB spans).
+        let wide_plan = decode::CsvScanPlan::new(
+            mk_schema(MAX_CSV_COLUMNS),
+            CsvOptions::default(),
+            None,
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(wide_plan.batch_rows, 4);
+        assert_eq!(
+            wide_plan.new_worker_state().spans.len(),
+            4 * MAX_CSV_COLUMNS
+        );
+        let batch = wide_plan.new_batch();
+        assert_eq!(batch.columns.len(), MAX_CSV_COLUMNS);
     }
 }

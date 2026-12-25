@@ -1,4 +1,4 @@
-//! Comprehensive conformance and integration test suite for M3 WHATWG HTML5:
+//! Comprehensive conformance and integration test suite for WHATWG HTML5:
 //! - Tokenizer & tree builder conformance (void tags, Adoption Agency Algorithm, implicit closing,
 //!   foster parenting, RCDATA/RAWTEXT/Script, SVG/MathML foreign content, all entity forms, quirks
 //!   mode, 2026 PI vs legacy mode, fragments, malformed/EOF/DoS bounds).
@@ -1696,7 +1696,7 @@ fn html_rewriter_foreign_namespace_integration_points_and_end_tag_breakouts() {
         "<svg><desc><![CDATA[ > <p class=\"x\">in</p> ]]></desc></svg>"
     );
 
-    // 5. P2: `<li>`, `<dt>`, and `<dd>` implicitly close an open `<p>` in button scope.
+    // 5. `<li>`, `<dt>`, and `<dd>` implicitly close an open `<p>` in button scope.
     for (src, want) in [
         ("<p class=\"rm\">one<li>two</li>", "<li>two</li>"),
         ("<p class=\"rm\">one<dt>k<dd>v", "<dt>k<dd>v"),
@@ -1712,4 +1712,599 @@ fn html_rewriter_foreign_namespace_integration_points_and_end_tag_breakouts() {
         .expect("li/dt/dd closes p");
         assert_eq!(String::from_utf8(out).unwrap(), want, "case: {src}");
     }
+}
+
+#[test]
+fn html5_clone_element_tape_node_and_arena_amplification_capped() {
+    let mut src = String::from("<!DOCTYPE html><div><b");
+    for i in 0..1000 {
+        src.push_str(&format!(" a{i}=\"&amp;v\""));
+    }
+    src.push_str("></div>");
+    for _ in 0..1500 {
+        src.push_str("<div>x</div>");
+    }
+    let opts = HtmlParseOptions {
+        max_nodes: 20_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        parse_html_with_options(src.as_bytes(), &opts).unwrap_err(),
+        HtmlError::NodeLimitExceeded
+    );
+}
+
+#[test]
+fn html5_afe_marker_unwind_and_unclosed_pi_linear_scaling() {
+    // Implicitly closed `<object>` inside table cells must unwind enclosed AFE markers without leaking.
+    let mut afe_src = String::from("<!DOCTYPE html><table>");
+    for _ in 0..4000 {
+        afe_src.push_str("<tr><td><b><object><td>x");
+    }
+    afe_src.push_str("</table>");
+    let (tape, _) = parse_html(afe_src.as_bytes()).expect("bounded AFE unwind");
+    assert!(!tape.nodes().is_empty());
+
+    // Repeated `<?a >` without any `?>` falls back to bogus comments in O(1) after EOF scan.
+    let mut pi_src = String::from("<!DOCTYPE html>");
+    for _ in 0..20_000 {
+        pi_src.push_str("<?a >");
+    }
+    let (pi_tape, _) = parse_html(pi_src.as_bytes()).expect("unclosed PI linear");
+    assert!(!pi_tape.nodes().is_empty());
+}
+
+#[cfg(feature = "fmt-xml")]
+#[test]
+fn html5_writer_noscript_mxss_pi_rawtext_comment_doctype_and_name_guards() {
+    use stury::formats::xml::cst::project_xml_tape;
+    use stury::formats::xml::parse_xml_to_tape;
+    use stury::model::cst::{CstBuilder, SourceBuf, SyntaxKind, TokenKind};
+
+    // 1. `<noscript>` inside `<body>` escapes `<`/`>` inside attribute values to prevent scripting-differential mXSS.
+    let noscript = b"<!DOCTYPE html><body><noscript><p title=\"</noscript><img src=x onerror=alert(1)>\"></noscript></body>";
+    let (ns_tape, _) = parse_html(noscript).expect("parse noscript");
+    let ns_out = serialize_compact(&ns_tape);
+    assert!(
+        !ns_out.contains("title=\"</noscript>"),
+        "raw </noscript> leaked in attribute: {ns_out}"
+    );
+    assert!(ns_out.contains("&lt;/noscript&gt;&lt;img src=x onerror=alert(1)&gt;"));
+
+    // 2. `<?pi ><img ...> ?>` rejected on serialization to prevent browser-differential mXSS.
+    let (pi_tape, _) = parse_html(b"<!DOCTYPE html><?pi ><img src=x> ?>").expect("parse pi");
+    assert!(matches!(
+        write_html(&pi_tape, None, &WriteOptions::default()),
+        Err(WriteError::UnsupportedValue(_))
+    ));
+
+    // 3. Rawtext closing-tag & `<script><!--<script>` double-escape breakouts rejected
+    //    (XML entity-decodes `&lt;` into literal `<` inside rawtext elements on the tape).
+    for xml in [
+        b"<style>&lt;/style&gt;&lt;img src=x&gt;</style>".as_slice(),
+        b"<script>&lt;/script&gt;&lt;img src=x&gt;</script>",
+        b"<script>&lt;!-- &lt;script&gt;alert(1)</script>",
+        b"<iframe>&lt;/IFRAME&gt;&lt;script&gt;x&lt;/script&gt;</iframe>",
+    ] {
+        let (t, _) = parse_xml_to_tape(xml).expect("parse xml");
+        assert!(
+            matches!(
+                write_html(&t, None, &WriteOptions::default()),
+                Err(WriteError::UnsupportedValue(_))
+            ),
+            "expected rawtext rejection for {:?}",
+            String::from_utf8_lossy(xml)
+        );
+    }
+
+    // 4. Invalid tag & attribute names on synthetic tapes rejected.
+    use stury::model::cst::SpanRef;
+    use stury::model::cst::tree::{TriviaKind, TriviaPiece};
+    let make_xml_elem = |tag: &[u8], attr: Option<&[u8]>| {
+        let mut raw = Vec::new();
+        raw.push(b'<');
+        let t_lo = raw.len();
+        raw.extend_from_slice(tag);
+        let t_hi = raw.len();
+        let a_span = attr.map(|a| {
+            raw.push(b' ');
+            let alo = raw.len();
+            raw.extend_from_slice(a);
+            let ahi = raw.len();
+            raw.extend_from_slice(b"=\"1\"");
+            (alo, ahi)
+        });
+        let close_lo = raw.len();
+        raw.extend_from_slice(b"/>");
+        let close_hi = raw.len();
+        let src = SourceBuf::from_utf8(raw).expect("utf8");
+        let mut b = CstBuilder::new(FormatId::Xml, src);
+        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(0, 1).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.push_token(
+            TokenKind::IDENT,
+            0,
+            SpanRef::source(t_lo, t_hi - t_lo).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        if let Some((alo, ahi)) = a_span {
+            b.start_node(SyntaxKind::XML_ATTR, 0, 0).unwrap();
+            b.push_token(
+                TokenKind::IDENT,
+                0,
+                SpanRef::source(alo, ahi - alo).unwrap(),
+                &[],
+                &[],
+            )
+            .unwrap();
+            b.push_token(
+                TokenKind::PUNCT,
+                0,
+                SpanRef::source(ahi, 1).unwrap(),
+                &[],
+                &[],
+            )
+            .unwrap();
+            b.push_token(
+                TokenKind::STRING,
+                0,
+                SpanRef::source(ahi + 1, 3).unwrap(),
+                &[],
+                &[],
+            )
+            .unwrap();
+            b.finish_node().unwrap();
+        }
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(close_lo, close_hi - close_lo).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.finish_node().unwrap();
+        b.push_token(
+            TokenKind::EOF,
+            0,
+            SpanRef::source(close_hi, 0).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.finish().unwrap()
+    };
+    for bad_tag in [b"div onclick=x".as_slice(), b"div><script", b"1div"] {
+        let tree = make_xml_elem(bad_tag, None);
+        let (t, f, _) = project_xml_tape(&tree).expect("project");
+        assert!(matches!(
+            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    }
+    for bad_attr in [b"a=b".as_slice(), b"a b", b"a\"onclick=1"] {
+        let tree = make_xml_elem(b"div", Some(bad_attr));
+        let (t, f, _) = project_xml_tape(&tree).expect("project");
+        assert!(matches!(
+            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    }
+
+    // 5. Invalid comments (`--`, `--!>`, leading `>`, trailing `-`) and XML DOCTYPE internal subsets rejected.
+    for bad_c in [
+        b"<!--a--b-->".as_slice(),
+        b"<!-->x-->",
+        b"<!--->x-->",
+        b"<!--x--->",
+    ] {
+        let mut raw = bad_c.to_vec();
+        let c_hi = raw.len();
+        raw.extend_from_slice(b"<p/>");
+        let end = raw.len();
+        let src = SourceBuf::from_utf8(raw).expect("utf8");
+        let mut b = CstBuilder::new(FormatId::Xml, src);
+        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+        let mut lead = Vec::new();
+        TriviaPiece::push_split(&mut lead, TriviaKind::BlockComment, false, 0, c_hi).unwrap();
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(c_hi, 1).unwrap(),
+            &lead,
+            &[],
+        )
+        .unwrap();
+        b.push_token(
+            TokenKind::IDENT,
+            0,
+            SpanRef::source(c_hi + 1, 1).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(c_hi + 2, 2).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.finish_node().unwrap();
+        b.push_token(
+            TokenKind::EOF,
+            0,
+            SpanRef::source(end, 0).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        let tree = b.finish().unwrap();
+        let (t, f, _) = project_xml_tape(&tree).expect("project");
+        assert!(matches!(
+            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    }
+    for bad_dt in [
+        b"<!DOCTYPE html [ <!ENTITY x \"y\"> ]>".as_slice(),
+        b"<!DOCTYPE html><script>alert(1)</script>>",
+    ] {
+        let mut raw = bad_dt.to_vec();
+        let n_hi = raw.len();
+        raw.extend_from_slice(b"<p/>");
+        let end = raw.len();
+        let src = SourceBuf::from_utf8(raw).expect("utf8");
+        let mut b = CstBuilder::new(FormatId::Xml, src);
+        b.start_node(SyntaxKind::XML_DOCUMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_DOCTYPE, 0, 0).unwrap();
+        b.push_token(
+            TokenKind::DIRECTIVE,
+            0,
+            SpanRef::source(0, n_hi).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.start_node(SyntaxKind::XML_ELEMENT, 0, 0).unwrap();
+        b.start_node(SyntaxKind::XML_EMPTY_TAG, 0, 0).unwrap();
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(n_hi, 1).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.push_token(
+            TokenKind::IDENT,
+            0,
+            SpanRef::source(n_hi + 1, 1).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.push_token(
+            TokenKind::PUNCT,
+            0,
+            SpanRef::source(n_hi + 2, 2).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        b.finish_node().unwrap();
+        b.push_token(
+            TokenKind::EOF,
+            0,
+            SpanRef::source(end, 0).unwrap(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        b.finish_node().unwrap();
+        let tree = b.finish().unwrap();
+        let (t, f, _) = project_xml_tape(&tree).expect("project");
+        assert!(matches!(
+            write_html(&t, f.as_ref(), &WriteOptions::default()),
+            Err(WriteError::UnsupportedValue(_))
+        ));
+    }
+}
+
+#[test]
+fn html5_fragment_rawtext_context_attr_cap_and_nested_template_eof() {
+    // WHATWG §13.4: fragment context element does not set last start tag, so `</textarea>` stays text.
+    let frag = parse_html_fragment(
+        b"</textarea><script>alert(1)</script>",
+        "textarea",
+        &HtmlParseOptions::default(),
+    )
+    .expect("textarea fragment");
+    assert!(
+        !frag
+            .tape
+            .nodes()
+            .iter()
+            .any(|n| n.kind() == Some(NodeKind::Element)),
+        "fragment </textarea> must not break out into <script> element"
+    );
+    assert_eq!(
+        serialize_compact(&frag.tape),
+        "&lt;/textarea&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+    );
+
+    // Per-tag attribute count cap rejects excessive unique attributes on one tag.
+    let mut wide = String::from("<!DOCTYPE html><div");
+    for i in 0..4200 {
+        wide.push_str(&format!(" a{i}=1"));
+    }
+    wide.push('>');
+    assert_eq!(
+        parse_html(wide.as_bytes()).unwrap_err(),
+        HtmlError::NodeLimitExceeded
+    );
+
+    // Nested `<template>` EOF unwinding is iterative and handles 400 levels cleanly.
+    let tmpl = "<template>".repeat(400);
+    let (ttape, _) = parse_html(tmpl.as_bytes()).expect("nested template eof");
+    assert!(!ttape.nodes().is_empty());
+}
+
+#[test]
+fn html_rewriter_incremental_cursor_buffer_cap_noscript_and_attr_hardening() {
+    // 1. Single-chunk token longer than `max_buffer_bytes` returns `BufferExceeded`.
+    let big_tag = format!("<div class=\"{}\">", "a".repeat(64));
+    let mut rw = HtmlRewriter::new(
+        RewriterConfig {
+            max_buffer_bytes: 32,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    assert_eq!(
+        rw.write(big_tag.as_bytes()),
+        Err(RewriterError::BufferExceeded)
+    );
+
+    // 2. Large chunk following tiny carry enforces `max_buffer_bytes` before extending carry.
+    let mut rw2 = HtmlRewriter::new(
+        RewriterConfig {
+            max_buffer_bytes: 32,
+            ..Default::default()
+        },
+        Vec::new(),
+    );
+    rw2.write(b"<div ").unwrap();
+    let tail = format!("class=\"{}\">", "b".repeat(128));
+    assert_eq!(
+        rw2.write(tail.as_bytes()),
+        Err(RewriterError::BufferExceeded)
+    );
+
+    // 3. 1-byte chunked large tag & comment complete linearly via incremental cursor.
+    let big_comment = format!("<!--{}--><p>ok</p>", "c".repeat(16_384));
+    let mut rw3 = HtmlRewriter::new(RewriterConfig::default(), Vec::new());
+    rw3.on_element("p", |el| {
+        el.set_attribute("data-ok", "1");
+        Ok(())
+    })
+    .unwrap();
+    for b in big_comment.as_bytes().chunks(1) {
+        rw3.write(b).unwrap();
+    }
+    let out3 = String::from_utf8(rw3.end().unwrap()).unwrap();
+    assert!(out3.ends_with("<p data-ok=\"1\">ok</p>"));
+
+    // 4. Default `scripting: true` treats `<noscript>` as rawtext so `</noscript>` closes it cleanly.
+    let ns_src = b"<noscript><p title=\"</noscript><img src=x>\"></noscript>";
+    let ns_out = rewrite_html(ns_src, RewriterConfig::default(), |rw| {
+        rw.on_element("img", |el| {
+            el.remove();
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("noscript default rawtext");
+    assert_eq!(
+        String::from_utf8(ns_out).unwrap(),
+        "<noscript><p title=\"</noscript>\"></noscript>"
+    );
+
+    // With `scripting(false)`, rewritten attributes inside `<noscript>` escape `<`/`>`.
+    let mut ns_rw = HtmlRewriter::new(RewriterConfig::default(), Vec::new()).with_scripting(false);
+    ns_rw
+        .on_element("p", |el| {
+            el.set_attribute("title", "</noscript><img src=x>");
+            Ok(())
+        })
+        .unwrap();
+    ns_rw.write(b"<noscript><p></p></noscript>").unwrap();
+    let ns_off_out = String::from_utf8(ns_rw.end().unwrap()).unwrap();
+    assert_eq!(
+        ns_off_out,
+        "<noscript><p title=\"&lt;/noscript&gt;&lt;img src=x&gt;\"></p></noscript>"
+    );
+
+    // 5. Leading `=` in attribute name is consumed as part of the name (WHATWG §13.2.5.32).
+    let eq_out = rewrite_html(b"<a =href=x>hi</a>", RewriterConfig::default(), |rw| {
+        rw.on_element("a[href]", |el| {
+            el.set_attribute("data-wrong", "1");
+            Ok(())
+        })?;
+        rw.on_element("a", |el| {
+            assert_eq!(el.get_attribute("=href"), Some("x"));
+            assert_eq!(el.get_attribute("href"), None);
+            Ok(())
+        })?;
+        Ok(())
+    })
+    .expect("leading eq attr");
+    assert_eq!(String::from_utf8(eq_out).unwrap(), "<a =href=x>hi</a>");
+
+    // 6. Mutators reject invalid tag and attribute names.
+    assert!(matches!(
+        rewrite_html(b"<div></div>", RewriterConfig::default(), |rw| {
+            rw.on_element("div", |el| {
+                el.set_tag_name("div onclick=alert(1)");
+                Ok(())
+            })?;
+            Ok(())
+        }),
+        Err(RewriterError::Handler(_))
+    ));
+    assert!(matches!(
+        rewrite_html(b"<div></div>", RewriterConfig::default(), |rw| {
+            rw.on_element("div", |el| {
+                el.set_attribute("x\" onclick=1", "y");
+                Ok(())
+            })?;
+            Ok(())
+        }),
+        Err(RewriterError::Handler(_))
+    ));
+}
+
+#[test]
+fn html5_tokenizer_attr_limit_aborts_without_panic_above_table_growth() {
+    // Exceeding MAX_ATTRS_PER_TAG past NameIndex's 8192 resize boundary must return
+    // NodeLimitExceeded cleanly without desyncing NameIndex or panicking.
+    let mut wide = String::from("<!DOCTYPE html><div");
+    for i in 0..8193 {
+        wide.push_str(&format!(" a{i}=1"));
+    }
+    wide.push('>');
+    assert_eq!(
+        parse_html(wide.as_bytes()).unwrap_err(),
+        HtmlError::NodeLimitExceeded
+    );
+
+    // Exact MAX_ATTRS_PER_TAG (4096) unique attributes still parses cleanly.
+    let mut exact = String::from("<!DOCTYPE html><div");
+    for i in 0..4096 {
+        exact.push_str(&format!(" a{i}=1"));
+    }
+    exact.push('>');
+    assert!(parse_html(exact.as_bytes()).is_ok());
+}
+
+#[cfg(feature = "fmt-xml")]
+#[test]
+fn html5_writer_rawtext_noscript_multichunk_script_and_plaintext_guards() {
+    use stury::formats::xml::parse_xml_to_tape;
+
+    // 1. Rawtext elements inside `<noscript>` reject `</noscript>` breakouts.
+    for src in [
+        b"<!DOCTYPE html><body><noscript><style></noscript><img src=x onerror=alert(1)></style></noscript></body>".as_slice(),
+        b"<!DOCTYPE html><body><noscript><xmp></noscript><img src=x></xmp></noscript></body>",
+        b"<!DOCTYPE html><body><noscript><iframe></noscript><img src=x></iframe></noscript></body>",
+        b"<!DOCTYPE html><body><noscript><script></noscript><img src=x></script></noscript></body>",
+    ] {
+        let (tape, _) = parse_html(src).expect("parse noscript rawtext");
+        assert!(
+            matches!(
+                write_html(&tape, None, &WriteOptions::default()),
+                Err(WriteError::UnsupportedValue(_))
+            ),
+            "expected </noscript> rejection for {:?}",
+            String::from_utf8_lossy(src)
+        );
+    }
+
+    // 2. Comment and PI nodes inside rawtext elements are rejected.
+    for bad_xml in [
+        b"<style><!-- hi --></style>".as_slice(),
+        b"<script><?pi data?></script>",
+    ] {
+        let (tape, _) = parse_xml_to_tape(bad_xml).expect("parse xml rawtext child");
+        assert!(
+            matches!(
+                write_html(&tape, None, &WriteOptions::default()),
+                Err(WriteError::UnsupportedValue(_))
+            ),
+            "expected rawtext non-text rejection for {:?}",
+            String::from_utf8_lossy(bad_xml)
+        );
+    }
+
+    // 3. Valid `<script>` with balanced escaped/double-escaped comment serializes cleanly,
+    //    while `<!-->` followed by `<script></script>` is rejected.
+    let (ok_script, _) =
+        parse_xml_to_tape(b"<script><![CDATA[<!-- <script></script> -->]]></script>")
+            .expect("valid script");
+    assert_eq!(
+        serialize_compact(&ok_script),
+        "<script><!-- <script></script> --></script>"
+    );
+    let (bad_script, _) = parse_xml_to_tape(b"<script><![CDATA[<!--><script></script>]]></script>")
+        .expect("bad script");
+    assert!(matches!(
+        write_html(&bad_script, None, &WriteOptions::default()),
+        Err(WriteError::UnsupportedValue(_))
+    ));
+
+    // 4. `<plaintext>` omits `</plaintext>` and rejects remaining siblings in any ancestor frame.
+    let (plain_tape, _) = parse_html(b"<!DOCTYPE html><body><plaintext>hello").expect("plaintext");
+    let plain_out = serialize_compact(&plain_tape);
+    assert!(
+        !plain_out.contains("</plaintext>"),
+        "unexpected end tag: {plain_out}"
+    );
+    assert_eq!(
+        plain_out,
+        "<!DOCTYPE html><html><head></head><body><plaintext>hello</body></html>"
+    );
+
+    // Ancestor frame (`body`) has a sibling `<p>` after `<div><plaintext>...</plaintext></div>`.
+    for bad_plain in [
+        b"<body><plaintext>hi</plaintext><p/></body>".as_slice(),
+        b"<body><div><plaintext>hi</plaintext></div><p/></body>",
+    ] {
+        let (tape, _) = parse_xml_to_tape(bad_plain).expect("parse plaintext siblings");
+        assert!(
+            matches!(
+                write_html(&tape, None, &WriteOptions::default()),
+                Err(WriteError::UnsupportedValue(_))
+            ),
+            "expected plaintext sibling rejection for {:?}",
+            String::from_utf8_lossy(bad_plain)
+        );
+    }
+}
+
+#[cfg(feature = "fmt-json")]
+#[test]
+fn html_writer_write_tree_renders_non_markup_tapes() {
+    let obj_tape = stury::formats::json::build(br#"{"name":"a&b","nums":[1,true,false,"<x>"]}"#)
+        .expect("json obj tape");
+    let obj_html = serialize_compact(&obj_tape);
+    assert_eq!(
+        obj_html,
+        "<dl><dt>name</dt><dd>a&amp;b</dd><dt>nums</dt><dd><ul><li>1</li><li>true</li><li>false</li><li>&lt;x&gt;</li></ul></dd></dl>"
+    );
+
+    let bool_tape = stury::formats::json::build(b"true").expect("json bool tape");
+    assert_eq!(serialize_compact(&bool_tape), "true");
+
+    let str_tape = stury::formats::json::build(br#""hi\n<b>""#).expect("json escaped str tape");
+    assert_eq!(serialize_compact(&str_tape), "hi\n&lt;b&gt;");
 }

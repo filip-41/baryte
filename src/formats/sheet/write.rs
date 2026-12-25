@@ -17,7 +17,10 @@ use crate::model::columnar::{
 };
 use crate::model::facts::FactMask;
 use crate::model::format::FormatId;
-use crate::model::write::{FormatBatchWriter, WriteError, WriteOptions, WriteReport};
+use crate::model::write::{
+    FormatBatchWriter, JsonSink, WriteError, WriteOptions, WriteReport, format_decimal128,
+    write_scalar_json,
+};
 
 use super::dates::{
     date32_to_excel_serial, format_date32_iso, format_timestamp_us_iso,
@@ -1598,6 +1601,63 @@ fn ticks_to_micros(ticks: i64, unit: TimeUnit) -> i64 {
     }
 }
 
+fn decimal_cell(value: i128, scale: i8) -> CellValue {
+    if scale == 0 {
+        return i64::try_from(value)
+            .map(CellValue::Int)
+            .unwrap_or(CellValue::Float(value as f64));
+    }
+    let mut s = String::new();
+    format_decimal128(value, scale, &mut s);
+    if scale < 0
+        && let Ok(i) = s.parse::<i64>()
+    {
+        return CellValue::Int(i);
+    }
+    match s.parse::<f64>() {
+        Ok(f) if f.is_finite() => CellValue::Float(f),
+        _ => CellValue::Str(s),
+    }
+}
+
+fn scalar_to_cell(value: &ScalarValue) -> CellValue {
+    match value {
+        ScalarValue::Null | ScalarValue::Absent => CellValue::Empty,
+        ScalarValue::Bool(b) => CellValue::Bool(*b),
+        ScalarValue::Int32(i) => CellValue::Int(i64::from(*i)),
+        ScalarValue::Int64(i) => CellValue::Int(*i),
+        ScalarValue::UInt64(u) => i64::try_from(*u)
+            .map(CellValue::Int)
+            .unwrap_or(CellValue::Float(*u as f64)),
+        ScalarValue::Int128(v) => i64::try_from(*v)
+            .map(CellValue::Int)
+            .unwrap_or(CellValue::Float(*v as f64)),
+        ScalarValue::Decimal128 { value, scale, .. } => decimal_cell(*value, *scale),
+        ScalarValue::Float64(f) => CellValue::Float(*f),
+        ScalarValue::Date32(d) => CellValue::Date(*d),
+        ScalarValue::Timestamp64 { ticks, unit, .. } => {
+            CellValue::Timestamp(ticks_to_micros(*ticks, *unit))
+        }
+        ScalarValue::Utf8(s) => CellValue::Str(s.clone()),
+        other => {
+            let mut buf = Vec::new();
+            let opts = WriteOptions {
+                compact: true,
+                ..WriteOptions::default()
+            };
+            let mut sink = JsonSink::new(&mut buf, &opts, None, false);
+            if write_scalar_json(other, 0, &mut sink).is_ok()
+                && sink.flush_buf().is_ok()
+                && let Ok(s) = String::from_utf8(buf)
+            {
+                CellValue::Str(s)
+            } else {
+                CellValue::Empty
+            }
+        }
+    }
+}
+
 fn column_cell_at(col: &ColumnVector<'_>, row: usize) -> CellValue {
     if !col.is_valid(row) {
         return CellValue::Empty;
@@ -1606,36 +1666,32 @@ fn column_cell_at(col: &ColumnVector<'_>, row: usize) -> CellValue {
         ColumnData::FlatBool(v) => CellValue::Bool(v[row] != 0),
         ColumnData::FlatI32(v) => match col.logical_type {
             LogicalType::Date32 => CellValue::Date(v[row]),
+            LogicalType::Decimal { scale, .. } => decimal_cell(i128::from(v[row]), scale),
             _ => CellValue::Int(i64::from(v[row])),
         },
         ColumnData::FlatI64(v) => match col.logical_type {
             LogicalType::Timestamp64 { unit, .. } => {
                 CellValue::Timestamp(ticks_to_micros(v[row], unit))
             }
+            LogicalType::Decimal { scale, .. } => decimal_cell(i128::from(v[row]), scale),
             _ => CellValue::Int(v[row]),
         },
         ColumnData::FlatU64(v) => i64::try_from(v[row])
             .map(CellValue::Int)
             .unwrap_or(CellValue::Float(v[row] as f64)),
         ColumnData::FlatF64(v) => CellValue::Float(v[row]),
-        ColumnData::FlatI128(v) => CellValue::Float(v[row] as f64),
+        ColumnData::FlatI128(v) => match col.logical_type {
+            LogicalType::Decimal { scale, .. } => decimal_cell(v[row], scale),
+            _ => i64::try_from(v[row])
+                .map(CellValue::Int)
+                .unwrap_or(CellValue::Float(v[row] as f64)),
+        },
         ColumnData::StringView { views, buffers } => CellValue::Str(
             String::from_utf8_lossy(views[row].as_bytes(buffers.as_slice())).into_owned(),
         ),
         ColumnData::Dictionary { keys, values } => column_cell_at(values, keys.get(row)),
-        ColumnData::Constant { value, .. } => match value {
-            ScalarValue::Bool(b) => CellValue::Bool(*b),
-            ScalarValue::Int32(i) => CellValue::Int(i64::from(*i)),
-            ScalarValue::Int64(i) => CellValue::Int(*i),
-            ScalarValue::Float64(f) => CellValue::Float(*f),
-            ScalarValue::Date32(d) => CellValue::Date(*d),
-            ScalarValue::Timestamp64 { ticks, unit, .. } => {
-                CellValue::Timestamp(ticks_to_micros(*ticks, *unit))
-            }
-            ScalarValue::Utf8(s) => CellValue::Str(s.clone()),
-            _ => CellValue::Empty,
-        },
-        _ => CellValue::Empty,
+        ColumnData::Constant { value, .. } => scalar_to_cell(value),
+        _ => scalar_to_cell(&col.slice_row_typed_scalar(row)),
     }
 }
 

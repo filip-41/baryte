@@ -2,7 +2,12 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::{borrow::Cow, vec, vec::Vec};
+use alloc::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
 
 use super::{LuaOptions, root_value_node};
 use crate::model::cst::editor::TapeProvenance;
@@ -146,7 +151,7 @@ pub fn parse_lua_number(raw: &[u8]) -> Result<LuaNumber, EE> {
 fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
     let (mut sig, mut bits, mut sticky, mut has_exp) = (0u64, 0usize, false, false);
     let (mut frac_n, mut in_f, mut nz, mut lz_f, mut p, mut digs) =
-        (0i32, false, false, 0i32, 0, 0);
+        (0i64, false, false, 0i64, 0, 0);
     while p < s.len() {
         let b = s[p];
         p += 1;
@@ -161,27 +166,32 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
         let d = u64::from(hex_val(b).ok_or(EE::SyntaxError)?);
         digs += 1;
         if !nz && d == 0 {
-            lz_f += i32::from(in_f);
+            lz_f = lz_f.saturating_add(i64::from(in_f));
             continue;
         }
-        (nz, frac_n) = (true, frac_n + i32::from(in_f));
+        nz = true;
+        frac_n = frac_n.saturating_add(i64::from(in_f));
         if bits < 60 {
             (sig, bits) = ((sig << 4) | d, bits + 4);
         } else {
             sticky |= d != 0;
-            frac_n -= i32::from(!in_f);
+            frac_n = frac_n.saturating_sub(i64::from(!in_f));
         }
     }
     if digs == 0 {
         return Err(EE::SyntaxError);
     }
-    let mut exp = 0i32;
+    let mut exp = 0i64;
     if has_exp {
         let eneg = s.get(p) == Some(&b'-');
         p += usize::from(matches!(s.get(p), Some(b'+' | b'-')));
         let es = p;
         while p < s.len() && s[p].is_ascii_digit() {
-            (exp, p) = ((exp * 10 + i32::from(s[p] - b'0')).min(100_000), p + 1);
+            exp = exp
+                .saturating_mul(10)
+                .saturating_add(i64::from(s[p] - b'0'))
+                .min(1_000_000_000);
+            p += 1;
         }
         if p == es || p != s.len() {
             return Err(EE::SyntaxError);
@@ -193,9 +203,11 @@ fn parse_hex_float(s: &[u8]) -> Result<f64, EE> {
     if !nz {
         return Ok(0.0);
     }
-    let lz = sig.leading_zeros() as i32;
+    let lz = i64::from(sig.leading_zeros());
     sig <<= lz as u32;
-    let mut msb = exp - 4 * (frac_n + lz_f) + (63 - lz);
+    let mut msb = exp
+        .saturating_sub(4i64.saturating_mul(frac_n.saturating_add(lz_f)))
+        .saturating_add(63 - lz);
     if msb > 1023 {
         return Err(EE::SyntaxError);
     }
@@ -627,7 +639,7 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
     let mut builder = CstBuilder::new(FormatId::Lua, src);
     builder.start_node(SK::ROOT, 0, 0)?;
     let (mut ti, mut used, mut depth) = (0usize, 0usize, 0usize);
-    let (mut bound, mut pending_bind): (Vec<&[u8]>, Option<&[u8]>) = (Vec::new(), None);
+    let (mut bound, mut pending_bind): (BTreeSet<&[u8]>, Option<&[u8]>) = (BTreeSet::new(), None);
     let is_p = |idx: usize, ch: u8| {
         toks.get(idx)
             .is_some_and(|t| t.tk == TK::PUNCT && b[t.start] == ch)
@@ -719,6 +731,10 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
     } else if is_p(ti, b'{') {
         want_val = true;
     } else if toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) {
+        depth = 1;
+        if opts.max_depth != 0 && depth > opts.max_depth {
+            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+        }
         builder.start_node(SK::OBJECT, 0, 0)?;
         frames.push((FKind::TopAssigns, false, false));
     } else {
@@ -738,9 +754,7 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
                 emit!(TK::PUNCT);
                 frames.push((FKind::Table, false, false));
             } else if matches!(toks[ti].tk, TK::STRING | TK::NUMBER | TK::BOOL | TK::NULL)
-                || (toks[ti].tk == TK::IDENT
-                    && !is_lua_keyword(word!())
-                    && bound.contains(&word!()))
+                || (toks[ti].tk == TK::IDENT && !is_lua_keyword(word!()) && bound.contains(word!()))
             {
                 builder.start_node(SK::SCALAR, 0, 0)?;
                 emit!();
@@ -767,7 +781,7 @@ pub fn parse_lua_cst_with_options(src: SourceBuf, opts: LuaOptions) -> Result<Cs
                 builder.finish_node()?;
                 frames.pop();
                 if let Some(name) = pending_bind.take() {
-                    bound.push(name);
+                    bound.insert(name);
                 }
                 next_preamble!();
             }
@@ -899,6 +913,7 @@ pub fn project_lua_tape_with_options(
 ) -> Result<(TreeTape<'_>, Option<TreeFacts>, Vec<TapeProvenance>), EE> {
     let root_val = root_value_node(tree).ok_or(EE::InvalidTarget)?;
     let mut env: Vec<(&[u8], NodeId)> = Vec::new();
+    let mut env_map: BTreeMap<&[u8], Vec<usize>> = BTreeMap::new();
     for &c in tree.children_of(tree.root()) {
         if let Some(en) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::ENTRY))
             && let Some(id_tok) = tree
@@ -907,10 +922,26 @@ pub fn project_lua_tape_with_options(
                 .find_map(|x| x.as_token().filter(|&t| tree.is_tok_kind(t, TK::IDENT)))
             && let Some(vn) = entry_val_node(tree, en)
         {
-            env.push((tree.token_bytes(id_tok), vn));
+            let name = tree.token_bytes(id_tok);
+            let idx = env.len();
+            env.push((name, vn));
+            env_map.entry(name).or_default().push(idx);
         }
     }
     let mut p = CstTapeProjector::new(tree, tree.nodes().len());
+    for &c in tree.children_of(tree.root()) {
+        if let Some(tid) = c.as_token() {
+            if !tree.is_tok_kind(tid, TK::EOF) {
+                record_token_comments_to_facts(tree, &mut p.facts, tid, 0);
+            }
+        } else if let Some(en) = c.as_node().filter(|&n| tree.kind_of(n) == Some(SK::ENTRY)) {
+            for &ec in tree.children_of(en) {
+                if let Some(tid) = ec.as_token() {
+                    record_token_comments_to_facts(tree, &mut p.facts, tid, 0);
+                }
+            }
+        }
+    }
     enum Work<'t> {
         Val(NodeId, NR, Option<TokenId>, usize, usize),
         Keyed(TableEntry<'t>, usize, usize),
@@ -926,9 +957,11 @@ pub fn project_lua_tape_with_options(
         MAX_ALIAS_NODES
     };
     let mut alias_bytes: usize = 0;
+    let mut alias_ops: usize = 0;
     macro_rules! charge_alias {
         ($bytes:expr) => {{
             if !env.is_empty() {
+                alias_ops = alias_ops.saturating_add(1);
                 alias_bytes = alias_bytes.saturating_add($bytes);
                 let fact_bytes = p
                     .facts
@@ -936,6 +969,7 @@ pub fn project_lua_tape_with_options(
                     .len()
                     .saturating_mul(core::mem::size_of::<crate::model::facts::FactEntry>());
                 if p.prov.len() >= node_cap
+                    || alias_ops > node_cap
                     || alias_bytes.saturating_add(fact_bytes) > MAX_ALIAS_BYTES
                 {
                     return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
@@ -988,6 +1022,9 @@ pub fn project_lua_tape_with_options(
                 let ti = p.prov.len() as u32;
                 match tree.kind_of(nid) {
                     Some(SK::OBJECT) => {
+                        if opts.max_depth != 0 && depth >= opts.max_depth {
+                            return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
+                        }
                         charge_alias!(16);
                         let is_arr = is_array_table(tree, nid);
                         let nk = if is_arr { NK::Array } else { NK::Object };
@@ -1026,14 +1063,17 @@ pub fn project_lua_tape_with_options(
                                 let Some(cn) = c.as_node() else { continue };
                                 let dt = entry_delim_token(tree, cn);
                                 if tree.kind_of(cn) == Some(SK::MEMBER) {
+                                    let dk = decode_member_key_bytes(tree, cn)?;
+                                    charge_alias!(dk.len().max(16));
                                     entries.push((
-                                        decode_member_key_bytes(tree, cn)?,
+                                        dk,
                                         Some(cn),
                                         member_key_token(tree, cn),
                                         entry_val_node(tree, cn).ok_or(EE::InvalidTarget)?,
                                         dt,
                                     ));
                                 } else if tree.kind_of(cn) == Some(SK::ITEM) {
+                                    charge_alias!(16);
                                     pos_idx += 1;
                                     let mut buf = Vec::new();
                                     write_u64_bytes(pos_idx, &mut buf);
@@ -1065,14 +1105,21 @@ pub fn project_lua_tape_with_options(
                             if opts.max_depth != 0 && depth >= opts.max_depth {
                                 return Err(EE::Limit(CstLimitError::NodeLimitExceeded));
                             }
-                            let Some((idx, &(_, target))) = env[..scope_limit]
-                                .iter()
-                                .enumerate()
-                                .rev()
-                                .find(|(_, (n, _))| *n == raw)
-                            else {
+                            charge_alias!(16);
+                            let Some(indices) = env_map.get(raw) else {
                                 return Err(EE::SyntaxError);
                             };
+                            let idx = match indices.last().copied() {
+                                Some(last) if last < scope_limit => last,
+                                _ => {
+                                    let pos = indices.partition_point(|&i| i < scope_limit);
+                                    if pos == 0 {
+                                        return Err(EE::SyntaxError);
+                                    }
+                                    indices[pos - 1]
+                                }
+                            };
+                            let target = env[idx].1;
                             rec_comments!(tid, ti);
                             stack.push(Work::Val(target, role, delim, depth + 1, idx));
                             continue;
