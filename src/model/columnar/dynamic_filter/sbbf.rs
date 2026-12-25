@@ -1044,6 +1044,7 @@ mod tests {
         fn run_parallel(&self, _workers: usize, _task: &(dyn Fn(usize, usize) + Sync)) {}
     }
 
+    #[cfg(not(miri))]
     #[test]
     #[should_panic(expected = "did not initialize all tile chunks")]
     fn sbbf_parallel_build_panics_when_executor_skips_work() {
@@ -1053,7 +1054,7 @@ mod tests {
         let _ = Sbbf256::from_hashes_parallel(&hashes, Some(&SkipAllExecutor));
     }
 
-    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    #[cfg(all(feature = "std", not(target_family = "wasm"), not(miri)))]
     #[test]
     fn sbbf_parallel_build_handles_lying_executor_worker_ids() {
         struct LyingWorkerIdExecutor;

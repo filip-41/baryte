@@ -691,8 +691,9 @@ mod tests {
         use alloc::format;
         use alloc::string::String;
 
+        let n_attrs = if cfg!(miri) { 64usize } else { 2_000usize };
         let mut plain = String::from("<r");
-        for i in 0..2_000 {
+        for i in 0..n_attrs {
             plain.push_str(&format!(" a{i}=\"{i}\""));
         }
         plain.push_str("/>");
@@ -705,7 +706,7 @@ mod tests {
         assert!(parse_xml_cst(SourceBuf::from_utf8(plain_dup.into_bytes()).unwrap()).is_err());
 
         let mut ns = String::from("<r");
-        for i in 0..2_000 {
+        for i in 0..n_attrs {
             ns.push_str(&format!(" xmlns:p{i}=\"urn:{i}\" p{i}:k=\"v\""));
         }
         ns.push_str("/>");

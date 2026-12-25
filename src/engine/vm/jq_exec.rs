@@ -3686,7 +3686,8 @@ mod tests {
             .map(|i| store2.alloc_owned_str(alloc::format!("{i}").as_bytes()))
             .collect();
         let mut map = store2.alloc_object(Vec::new());
-        for i in 0..100_000i64 {
+        let iters = if cfg!(miri) { 700i64 } else { 100_000i64 };
+        for i in 0..iters {
             let k = keys[(i % 7) as usize];
             let slot = map.arena_slot().unwrap();
             let kb = store2.str_bytes(&k).to_vec();
@@ -3707,7 +3708,8 @@ mod tests {
                 array_elements(arr, &store2).unwrap().len()
             })
             .collect();
-        assert_eq!(lens, vec![14286, 14286, 14286, 14286, 14286, 14285, 14285]);
+        let expected: Vec<usize> = (0..7).map(|rem| ((iters as usize) + 6 - rem) / 7).collect();
+        assert_eq!(lens, expected);
     }
 
     #[test]

@@ -931,6 +931,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(miri))]
     #[test]
     fn sniff_csv_read_at_large_row0_and_bom_parity() {
         use crate::host::{IoError, ReadAt};

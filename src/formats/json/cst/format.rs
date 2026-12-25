@@ -496,7 +496,8 @@ mod tests {
         assert!(!strict.windows(2).any(|w| w == b",]"));
 
         let mut cr_comments = Vec::new();
-        for _ in 0..5_000 {
+        let n_comments = if cfg!(miri) { 128 } else { 5_000 };
+        for _ in 0..n_comments {
             cr_comments.extend_from_slice(b"//c\r");
         }
         cr_comments.push(b'1');
@@ -508,18 +509,20 @@ mod tests {
         assert_eq!(convert_cst_to_strict_json(&ctree).unwrap().0, b"1");
 
         // Deep flow_to_block enforces synthesized trivia byte cap.
-        let mut deep = Vec::with_capacity(2_401);
-        deep.resize(1_200, b'[');
-        deep.push(b'1');
-        deep.resize(2_401, b']');
-        let mut dtree = parse_json_cst_with_depth(
-            SourceBuf::from_utf8(deep).unwrap(),
-            JsonDialect::Json,
-            2_000,
-        )
-        .unwrap();
-        let root_arr = crate::formats::json::cst::root_value_node(&dtree).unwrap();
-        let res = BatchEditor::run(&mut dtree, |ed| format_flow_to_block(ed, root_arr, b"  "));
-        assert_eq!(res, Err(EE::Limit(CstLimitError::TriviaLimitExceeded)));
+        if !cfg!(miri) {
+            let mut deep = Vec::with_capacity(2_401);
+            deep.resize(1_200, b'[');
+            deep.push(b'1');
+            deep.resize(2_401, b']');
+            let mut dtree = parse_json_cst_with_depth(
+                SourceBuf::from_utf8(deep).unwrap(),
+                JsonDialect::Json,
+                2_000,
+            )
+            .unwrap();
+            let root_arr = crate::formats::json::cst::root_value_node(&dtree).unwrap();
+            let res = BatchEditor::run(&mut dtree, |ed| format_flow_to_block(ed, root_arr, b"  "));
+            assert_eq!(res, Err(EE::Limit(CstLimitError::TriviaLimitExceeded)));
+        }
     }
 }

@@ -1144,14 +1144,15 @@ mod tests {
 
     #[test]
     fn interleaved_morsels_auto_reset_member_gaps() {
+        let n_rows = if cfg!(miri) { 64usize } else { 3_000usize };
         let mut big = Vec::new();
-        for i in 0..3000usize {
+        for i in 0..n_rows {
             big.extend_from_slice(
                 alloc::format!("{{\"a\":{i},\"b\":\"val_{i:05}\",\"c\":true}}\n").as_bytes(),
             );
         }
         let mut small = Vec::new();
-        for i in 0..3000usize {
+        for i in 0..n_rows {
             small.extend_from_slice(alloc::format!("{{\"a\":{i},\"b\":\"s\"}}\n").as_bytes());
         }
         let mut combined = Vec::with_capacity(big.len() + small.len());
@@ -1199,7 +1200,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(total, 6000);
+        assert_eq!(total, n_rows * 2);
 
         // Interleave two morsels sharing one `NdjsonWorkerState` on `NdjsonReadAtSource`.
         let ra =
@@ -1233,7 +1234,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rtotal, 6000);
+        assert_eq!(rtotal, n_rows * 2);
     }
 
     #[test]

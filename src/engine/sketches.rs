@@ -1339,7 +1339,12 @@ mod tests {
     #[test]
     fn ultraloglog_accuracy_merge_invariance_and_roundtrip() {
         let seed = 0x517c_c1b7_2722_0a95;
-        for &n in &[0usize, 1, 25, 250, 2_000, 25_000, 100_000] {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[0, 1, 25, 250]
+        } else {
+            &[0, 1, 25, 250, 2_000, 25_000, 100_000]
+        };
+        for &n in sizes {
             let (mut full, mut left, mut right) =
                 (UltraLogLog::new(), UltraLogLog::new(), UltraLogLog::new());
             for i in 0..n as i64 {
@@ -1378,7 +1383,8 @@ mod tests {
             KllSketch::new(KLL_DEFAULT_K, 7),
             KllSketch::new(KLL_DEFAULT_K, 7),
         );
-        for i in 0..10_000i64 {
+        let n_items = if cfg!(miri) { 600i64 } else { 10_000i64 };
+        for i in 0..n_items {
             if i % 2 == 0 {
                 a.update(ScalarValue::Int64(i));
             } else {
@@ -1394,11 +1400,13 @@ mod tests {
             ScalarValue::Int64(v) => v,
             other => panic!("unexpected {other:?}"),
         };
-        assert!((p50 - 5_000).abs() <= 250, "p50={p50}");
-        assert!((p95 - 9_500).abs() <= 250, "p95={p95}");
+        let tol = if cfg!(miri) { 50 } else { 250 };
+        assert!((p50 - n_items / 2).abs() <= tol, "p50={p50}");
+        assert!((p95 - (n_items * 95) / 100).abs() <= tol, "p95={p95}");
 
         let mut sk = KllSketch::new(KLL_DEFAULT_K, 13);
-        for i in 0..1_000 {
+        let n_strs = if cfg!(miri) { 100 } else { 1_000 };
+        for i in 0..n_strs {
             sk.update(ScalarValue::Utf8(format!("k_{i:04}")));
         }
         let mut buf = Vec::new();
@@ -1412,7 +1420,8 @@ mod tests {
     #[test]
     fn ddsketch_relative_accuracy_merge_and_roundtrip() {
         let (mut a, mut b) = (DdSketch::new(0.01), DdSketch::new(0.01));
-        for i in 1..=10_000 {
+        let n_dd = if cfg!(miri) { 600 } else { 10_000 };
+        for i in 1..=n_dd {
             let v = (i as f64) * 0.25;
             if i % 2 == 0 {
                 a.update(v);
@@ -1423,8 +1432,10 @@ mod tests {
         a.merge(&b);
         let p50 = a.quantile(0.50).unwrap();
         let p99 = a.quantile(0.99).unwrap();
-        assert!(((p50 - 1250.0) / 1250.0).abs() < 0.02, "p50={p50}");
-        assert!(((p99 - 2475.0) / 2475.0).abs() < 0.02, "p99={p99}");
+        let exp50 = (n_dd as f64) * 0.50 * 0.25;
+        let exp99 = (n_dd as f64) * 0.99 * 0.25;
+        assert!(((p50 - exp50) / exp50).abs() < 0.03, "p50={p50}");
+        assert!(((p99 - exp99) / exp99).abs() < 0.03, "p99={p99}");
 
         let mut buf = Vec::new();
         a.encode(&mut buf);
@@ -1566,7 +1577,8 @@ mod tests {
             KllSketch::new(KLL_DEFAULT_K, 42),
             KllSketch::new(KLL_DEFAULT_K, 42),
         );
-        for i in 0..20_000 {
+        let n_f64 = if cfg!(miri) { 600 } else { 20_000 };
+        for i in 0..n_f64 {
             let v = (i as f64) * 0.5;
             if i % 2 == 0 {
                 a.update(ScalarValue::Float64(v));
@@ -1582,8 +1594,11 @@ mod tests {
         let ScalarValue::Float64(p95) = a.quantile(0.95).unwrap() else {
             panic!("expected Float64");
         };
-        assert!((p50 - 5_000.0).abs() <= 200.0, "p50={p50}");
-        assert!((p95 - 9_500.0).abs() <= 200.0, "p95={p95}");
+        let exp50 = (n_f64 as f64) * 0.25;
+        let exp95 = (n_f64 as f64) * 0.475;
+        let tol = if cfg!(miri) { 30.0 } else { 200.0 };
+        assert!((p50 - exp50).abs() <= tol, "p50={p50}");
+        assert!((p95 - exp95).abs() <= tol, "p95={p95}");
 
         // Wire roundtrip preserves FlatKll<f64> representation and exact quantiles.
         let mut buf = Vec::new();

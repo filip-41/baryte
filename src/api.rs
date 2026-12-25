@@ -858,6 +858,7 @@ pub fn patch(
 ))]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn facade_sniff_validate_convert_diff_edit() {

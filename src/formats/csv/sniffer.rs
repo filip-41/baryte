@@ -664,15 +664,16 @@ mod tests {
 
     #[test]
     fn wide_all_string_header_inference_is_fast_and_checks_duplicates() {
+        let n_cols = if cfg!(miri) { 64usize } else { 2_000usize };
         let mut csv = String::new();
-        for i in 0..2_000 {
+        for i in 0..n_cols {
             if i > 0 {
                 csv.push(',');
             }
             csv.push_str(&format!("col_{i}"));
         }
         csv.push('\n');
-        for i in 0..2_000 {
+        for i in 0..n_cols {
             if i > 0 {
                 csv.push(',');
             }
@@ -682,11 +683,12 @@ mod tests {
 
         let schema = sniff_csv(csv.as_bytes(), &CsvOptions::default()).unwrap();
         assert!(schema.has_header);
-        assert_eq!(schema.columns.len(), 2_000);
-        assert_eq!(schema.columns[1_999].name, "col_1999");
+        assert_eq!(schema.columns.len(), n_cols);
+        let last_name = format!("col_{}", n_cols - 1);
+        assert_eq!(schema.columns[n_cols - 1].name, last_name);
 
         // Duplicate column name in row 0 disables header inference.
-        let dup_csv = csv.replacen("col_1999", "col_0", 1);
+        let dup_csv = csv.replacen(&last_name, "col_0", 1);
         let dup_schema = sniff_csv(dup_csv.as_bytes(), &CsvOptions::default()).unwrap();
         assert!(!dup_schema.has_header);
     }

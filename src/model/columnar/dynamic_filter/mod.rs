@@ -1219,74 +1219,76 @@ mod tests {
             assert!(t2.may_match_i64(k));
         }
 
-        let big: Vec<i64> = (0..35_000).map(|i| i * 13 + 7).collect();
-        let t3_16 = DynamicFilter::build_from_i64(
-            0,
-            big.clone(),
-            seed,
-            DynamicFilterConfig {
-                high_penalty_pushdown: true,
-                probe_build_ratio: 25.0,
-                deduplicated: true,
-                tight_ram: false,
-            },
-            None,
-        );
-        assert_eq!(t3_16.tier(), DynamicFilterTier::Tier3BinaryFuse16);
-        for &k in &big {
-            assert!(t3_16.may_match_i64(k));
-        }
-        let fps16 = (0..20_000i64)
-            .filter(|&i| t3_16.may_match_i64(i * 13 + 8))
-            .count();
-        assert!(fps16 <= 5, "BinaryFuse16 FPR too high: {fps16}/20000");
+        if !cfg!(miri) {
+            let big: Vec<i64> = (0..35_000).map(|i| i * 13 + 7).collect();
+            let t3_16 = DynamicFilter::build_from_i64(
+                0,
+                big.clone(),
+                seed,
+                DynamicFilterConfig {
+                    high_penalty_pushdown: true,
+                    probe_build_ratio: 25.0,
+                    deduplicated: true,
+                    tight_ram: false,
+                },
+                None,
+            );
+            assert_eq!(t3_16.tier(), DynamicFilterTier::Tier3BinaryFuse16);
+            for &k in &big {
+                assert!(t3_16.may_match_i64(k));
+            }
+            let fps16 = (0..20_000i64)
+                .filter(|&i| t3_16.may_match_i64(i * 13 + 8))
+                .count();
+            assert!(fps16 <= 5, "BinaryFuse16 FPR too high: {fps16}/20000");
 
-        let t2_low_ratio_hp = DynamicFilter::build_from_i64(
-            0,
-            big.clone(),
-            seed,
-            DynamicFilterConfig {
-                high_penalty_pushdown: true,
-                probe_build_ratio: 4.0,
-                deduplicated: true,
-                tight_ram: false,
-            },
-            None,
-        );
-        assert_eq!(t2_low_ratio_hp.tier(), DynamicFilterTier::Tier2Sbbf256);
+            let t2_low_ratio_hp = DynamicFilter::build_from_i64(
+                0,
+                big.clone(),
+                seed,
+                DynamicFilterConfig {
+                    high_penalty_pushdown: true,
+                    probe_build_ratio: 4.0,
+                    deduplicated: true,
+                    tight_ram: false,
+                },
+                None,
+            );
+            assert_eq!(t2_low_ratio_hp.tier(), DynamicFilterTier::Tier2Sbbf256);
 
-        let t2_sbbf = DynamicFilter::build_from_i64(
-            0,
-            big.clone(),
-            seed,
-            DynamicFilterConfig {
-                high_penalty_pushdown: false,
-                probe_build_ratio: 4.0,
-                deduplicated: true,
-                tight_ram: false,
-            },
-            None,
-        );
-        assert_eq!(t2_sbbf.tier(), DynamicFilterTier::Tier2Sbbf256);
-        for &k in &big {
-            assert!(t2_sbbf.may_match_i64(k));
-        }
+            let t2_sbbf = DynamicFilter::build_from_i64(
+                0,
+                big.clone(),
+                seed,
+                DynamicFilterConfig {
+                    high_penalty_pushdown: false,
+                    probe_build_ratio: 4.0,
+                    deduplicated: true,
+                    tight_ram: false,
+                },
+                None,
+            );
+            assert_eq!(t2_sbbf.tier(), DynamicFilterTier::Tier2Sbbf256);
+            for &k in &big {
+                assert!(t2_sbbf.may_match_i64(k));
+            }
 
-        let t3_8 = DynamicFilter::build_from_i64(
-            0,
-            big.clone(),
-            seed,
-            DynamicFilterConfig {
-                high_penalty_pushdown: false,
-                probe_build_ratio: 10.0,
-                deduplicated: true,
-                tight_ram: false,
-            },
-            None,
-        );
-        assert_eq!(t3_8.tier(), DynamicFilterTier::Tier3BinaryFuse8);
-        for &k in &big {
-            assert!(t3_8.may_match_i64(k));
+            let t3_8 = DynamicFilter::build_from_i64(
+                0,
+                big.clone(),
+                seed,
+                DynamicFilterConfig {
+                    high_penalty_pushdown: false,
+                    probe_build_ratio: 10.0,
+                    deduplicated: true,
+                    tight_ram: false,
+                },
+                None,
+            );
+            assert_eq!(t3_8.tier(), DynamicFilterTier::Tier3BinaryFuse8);
+            for &k in &big {
+                assert!(t3_8.may_match_i64(k));
+            }
         }
     }
 
