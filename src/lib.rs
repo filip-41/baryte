@@ -49,7 +49,12 @@ pub mod host;
 pub mod io;
 pub mod ir;
 pub mod kern;
-#[cfg(any(feature = "lang-nav", feature = "lang-sql", feature = "lang-peg"))]
+#[cfg(any(
+    feature = "lang-nav",
+    feature = "lang-sql",
+    feature = "lang-peg",
+    feature = "lang-jq"
+))]
 pub mod lang;
 pub mod model;
 #[cfg(any(feature = "cst", feature = "ops-query"))]

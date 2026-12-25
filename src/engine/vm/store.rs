@@ -1,6 +1,7 @@
 //! Persistent [`VmStore`] unifying backing storage onto `Vec<BufferBacking<'src>>` plus an
 //! active scratch slab and [`ValueArena`] for `O(writes + allocs)` detach and O(1) remap.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -11,8 +12,8 @@ use crate::host::Rng;
 use crate::ir::NumMode;
 use crate::model::columnar::{
     BudgetAccount, BufIdxRemap, BufferBacking, ColumnData, ColumnVector, LogicalType,
-    MAX_BUFFER_CHUNK_BYTES, MAX_VARIANT_DEPTH, ScalarValue, StringView, TimeUnit, TrackedBuf,
-    VARIANT_EMPTY_METADATA, VariantRef, decode_variant_framed,
+    MAX_BUFFER_CHUNK_BYTES, ScalarValue, StringView, TimeUnit, TrackedBuf, VARIANT_EMPTY_METADATA,
+    VariantRef, decode_variant_framed,
 };
 use crate::model::{NodeKind, TreeTape, node_flags};
 
@@ -22,6 +23,7 @@ use super::value::{
 };
 
 pub(crate) const DEFAULT_COMPACTION_THRESHOLD_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_JSON_DEPTH: usize = 10_000;
 const MIN_SCRATCH_CAP: usize = 8 * 1024;
 const MAX_SCRATCH_GROW_CAP: usize = 2 * 1024 * 1024;
 
@@ -38,6 +40,7 @@ pub struct VmStore<'src> {
     /// Cold container and wide-scalar arena with `SHARED` COW and `dirty_old_slots`.
     pub arena: ValueArena,
     tapes: Vec<&'src TreeTape<'src>>,
+    tape_facts: Vec<Option<&'src crate::model::facts::TreeFacts>>,
     chunk_base_buf: u32,
     chunk_buf_count: u32,
     chunk_src: &'src [u8],
@@ -188,6 +191,7 @@ impl<'src> VmStore<'src> {
             allocs_since_check: 0,
             arena: ValueArena::new(),
             tapes: Vec::new(),
+            tape_facts: Vec::new(),
             chunk_base_buf,
             chunk_buf_count,
             chunk_src,
@@ -216,8 +220,19 @@ impl<'src> VmStore<'src> {
     /// [`ValueHandle::from_tree_node`].
     #[inline]
     pub fn attach_tape(&mut self, tape: &'src TreeTape<'src>) -> u32 {
+        self.attach_tape_with_facts(tape, None)
+    }
+
+    /// Attaches a zero-copy [`TreeTape`] paired with optional semantic [`crate::model::facts::TreeFacts`].
+    #[inline]
+    pub fn attach_tape_with_facts(
+        &mut self,
+        tape: &'src TreeTape<'src>,
+        facts: Option<&'src crate::model::facts::TreeFacts>,
+    ) -> u32 {
         let id = u32::try_from(self.tapes.len()).expect("VmStore tapes exceeded u32::MAX");
         self.tapes.push(tape);
+        self.tape_facts.push(facts);
         id
     }
 
@@ -226,6 +241,67 @@ impl<'src> VmStore<'src> {
     #[must_use]
     pub fn tape(&self, tape_id: u32) -> Option<&'src TreeTape<'src>> {
         self.tapes.get(tape_id as usize).copied()
+    }
+
+    /// Returns the optional attached [`crate::model::facts::TreeFacts`] for `tape_id`.
+    #[inline]
+    #[must_use]
+    pub fn tape_facts(&self, tape_id: u32) -> Option<&'src crate::model::facts::TreeFacts> {
+        self.tape_facts.get(tape_id as usize).copied().flatten()
+    }
+
+    /// Decodes a scalar [`TreeTape`] node (non-container) directly into an owned [`ValueHandle`].
+    fn decode_tape_scalar(
+        &mut self,
+        tape: &TreeTape<'_>,
+        node: crate::model::Node,
+        tmp: &mut Vec<u8>,
+    ) -> ValueHandle {
+        if node.kind() != Some(NodeKind::Number)
+            && let Some(h) = decode_tree_scalar_inline(tape, node)
+        {
+            return h;
+        }
+        match node.kind() {
+            Some(NodeKind::Number) => core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[]))
+                .ok()
+                .map_or(ValueHandle::NULL, |s| {
+                    if (node.flags() & node_flags::HAS_FRAC_OR_EXP) == 0 {
+                        if let Ok(v) = s.parse::<i64>() {
+                            return ValueHandle::from_i64(v);
+                        }
+                        if self.num_mode != NumMode::JqBigInt {
+                            if let Ok(v) = s.parse::<u64>() {
+                                return ValueHandle::from_u64(v);
+                            }
+                            if let Ok(v) = s.parse::<i128>() {
+                                return self.alloc_decimal128(v, 38, 0);
+                            }
+                        } else if let Some(bi) = BigIntVal::parse_decimal_ascii(s) {
+                            return self.alloc_bigint(bi);
+                        }
+                    }
+                    if let Ok(f) = s.parse::<f64>() {
+                        let f = if self.num_mode == NumMode::JqBigInt && f.is_infinite() {
+                            if f.is_sign_negative() {
+                                -f64::MAX
+                            } else {
+                                f64::MAX
+                            }
+                        } else {
+                            f
+                        };
+                        ValueHandle::from_f64(f)
+                    } else {
+                        ValueHandle::NULL
+                    }
+                }),
+            Some(NodeKind::Bytes) => self.alloc_owned_bytes(tape.raw_bytes(node).unwrap_or(&[])),
+            _ => {
+                let bytes = tape_key_bytes(tape, node, tmp).to_vec();
+                self.alloc_owned_str(&bytes)
+            }
+        }
     }
 
     /// Decodes a [`TreeTape`] node at `(tape_id, node_idx)` into a [`ValueHandle`]: scalar nodes
@@ -238,37 +314,14 @@ impl<'src> VmStore<'src> {
         let Some(&node) = tape.nodes().get(node_idx as usize) else {
             return ValueHandle::NULL;
         };
-        if let Some(h) = decode_tree_scalar_inline(tape, node) {
-            return h;
+        if matches!(
+            node.kind(),
+            Some(NodeKind::Array | NodeKind::Object | NodeKind::Element | NodeKind::Document)
+        ) {
+            return ValueHandle::from_tree_node(tape_id, node_idx);
         }
-        match node.kind() {
-            Some(NodeKind::Number) => core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[]))
-                .ok()
-                .map_or(ValueHandle::NULL, |s| {
-                    if self.num_mode == NumMode::JqBigInt
-                        && let Some(bi) = BigIntVal::parse_decimal_ascii(s)
-                    {
-                        self.alloc_bigint(bi)
-                    } else if self.num_mode != NumMode::JqBigInt
-                        && let Ok(v) = s.parse::<i128>()
-                    {
-                        self.alloc_decimal128(v, 38, 0)
-                    } else if let Ok(f) = s.parse::<f64>() {
-                        ValueHandle::from_f64(f)
-                    } else {
-                        ValueHandle::NULL
-                    }
-                }),
-            Some(NodeKind::Bytes) => self.alloc_owned_bytes(tape.raw_bytes(node).unwrap_or(&[])),
-            Some(NodeKind::Array | NodeKind::Object | NodeKind::Element | NodeKind::Document) => {
-                ValueHandle::from_tree_node(tape_id, node_idx)
-            }
-            _ => {
-                let mut tmp = Vec::new();
-                let bytes = tape_key_bytes(tape, node, &mut tmp);
-                self.alloc_owned_str(bytes)
-            }
-        }
+        let mut tmp = Vec::new();
+        self.decode_tape_scalar(tape, node, &mut tmp)
     }
 
     /// Unboxes scalar [`ValueTag::TreeNode`] handles while keeping attached container nodes
@@ -287,60 +340,157 @@ impl<'src> VmStore<'src> {
         h
     }
 
-    pub(crate) fn promote_tree_node_owned(&mut self, h: ValueHandle, depth: usize) -> ValueHandle {
-        if depth >= MAX_VARIANT_DEPTH {
-            return ValueHandle::NULL;
+    /// Iteratively promotes a [`TreeTape`] subtree into owned [`ValueArena`] containers (up to
+    /// [`MAX_JSON_DEPTH`], deduplicating object keys keeping last per RFC 8259 / jq 1.8.2).
+    pub(crate) fn promote_tape_node_owned(
+        &mut self,
+        tape: &TreeTape<'_>,
+        root_idx: usize,
+    ) -> Result<ValueHandle, &'static str> {
+        enum BuildFrame {
+            Arr {
+                cur: usize,
+                end: usize,
+                elems: Vec<ValueHandle>,
+            },
+            Obj {
+                cur: usize,
+                end: usize,
+                entries: Vec<(ValueHandle, ValueHandle)>,
+                seen: Option<BTreeMap<Vec<u8>, usize>>,
+                pending_key: Option<(Vec<u8>, ValueHandle)>,
+            },
         }
+        let nodes = tape.nodes();
+        let Some(&root) = nodes.get(root_idx) else {
+            return Ok(ValueHandle::NULL);
+        };
+        let mut tmp = Vec::new();
+        if !matches!(root.kind(), Some(NodeKind::Array | NodeKind::Object)) {
+            return Ok(self.decode_tape_scalar(tape, root, &mut tmp));
+        }
+        let make_frame = |idx: usize| -> BuildFrame {
+            let n = nodes[idx];
+            let end = idx.saturating_add(n.n() as usize).min(nodes.len());
+            if n.kind() == Some(NodeKind::Array) {
+                BuildFrame::Arr {
+                    cur: idx + 1,
+                    end,
+                    elems: Vec::new(),
+                }
+            } else {
+                BuildFrame::Obj {
+                    cur: idx + 1,
+                    end,
+                    entries: Vec::new(),
+                    seen: None,
+                    pending_key: None,
+                }
+            }
+        };
+        let mut stack = vec![make_frame(root_idx)];
+        loop {
+            let next_child: Option<usize> = match stack.last_mut().unwrap() {
+                BuildFrame::Arr { cur, end, .. } => {
+                    if *cur < *end {
+                        let c = *cur;
+                        *cur = tape_next_sibling(nodes, c);
+                        Some(c)
+                    } else {
+                        None
+                    }
+                }
+                BuildFrame::Obj {
+                    cur,
+                    end,
+                    pending_key,
+                    ..
+                } => {
+                    if *cur + 1 < *end {
+                        let kidx = *cur;
+                        let vidx = kidx + 1;
+                        *cur = tape_next_sibling(nodes, vidx);
+                        let kb = tape_key_bytes(tape, nodes[kidx], &mut tmp).to_vec();
+                        let kh = self.alloc_owned_str(&kb);
+                        *pending_key = Some((kb, kh));
+                        Some(vidx)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            let produced = if let Some(cidx) = next_child {
+                let cn = nodes[cidx];
+                if matches!(cn.kind(), Some(NodeKind::Array | NodeKind::Object)) {
+                    if stack.len() >= MAX_JSON_DEPTH {
+                        return Err("Exceeds the depth limit");
+                    }
+                    stack.push(make_frame(cidx));
+                    continue;
+                }
+                self.decode_tape_scalar(tape, cn, &mut tmp)
+            } else {
+                let done = stack.pop().unwrap();
+                let h = match done {
+                    BuildFrame::Arr { elems, .. } => self.alloc_array(elems),
+                    BuildFrame::Obj { entries, .. } => self.alloc_object(entries),
+                };
+                if stack.is_empty() {
+                    return Ok(h);
+                }
+                h
+            };
+
+            match stack.last_mut().unwrap() {
+                BuildFrame::Arr { elems, .. } => elems.push(produced),
+                BuildFrame::Obj {
+                    entries,
+                    seen,
+                    pending_key,
+                    ..
+                } => {
+                    let (kb, kh) = pending_key.take().unwrap();
+                    if let Some(map) = seen.as_mut() {
+                        if let Some(&pos) = map.get(&kb) {
+                            entries[pos].1 = produced;
+                        } else {
+                            let pos = entries.len();
+                            entries.push((kh, produced));
+                            map.insert(kb, pos);
+                        }
+                    } else if let Some(pos) = entries
+                        .iter()
+                        .position(|(ek, _)| self.str_bytes(ek) == kb.as_slice())
+                    {
+                        entries[pos].1 = produced;
+                    } else {
+                        entries.push((kh, produced));
+                        if entries.len() > 16 {
+                            let mut m = BTreeMap::new();
+                            for (i, (ek, _)) in entries.iter().enumerate() {
+                                m.insert(self.str_bytes(ek).to_vec(), i);
+                            }
+                            *seen = Some(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Promotes an attached [`ValueTag::TreeNode`] handle into owned [`ValueArena`] storage.
+    pub(crate) fn promote_tree_node_owned(
+        &mut self,
+        h: ValueHandle,
+    ) -> Result<ValueHandle, &'static str> {
         let Some((tid, nidx)) = h.as_tree_node() else {
-            return h;
+            return Ok(h);
         };
         let Some(tape) = self.tape(tid) else {
-            return h;
+            return Ok(h);
         };
-        let nodes = tape.nodes();
-        let Some(&node) = nodes.get(nidx as usize) else {
-            return ValueHandle::NULL;
-        };
-        let end = (nidx as usize)
-            .saturating_add(node.n() as usize)
-            .min(nodes.len());
-        match node.kind() {
-            Some(NodeKind::Array) => {
-                let (mut cur, mut kids) = (nidx as usize + 1, Vec::new());
-                while cur < end {
-                    kids.push(cur as u32);
-                    cur = tape_next_sibling(nodes, cur);
-                }
-                let elems = kids
-                    .into_iter()
-                    .map(|c| {
-                        self.promote_tree_node_owned(ValueHandle::from_tree_node(tid, c), depth + 1)
-                    })
-                    .collect();
-                self.alloc_array(elems)
-            }
-            Some(NodeKind::Object) => {
-                let (mut cur, mut pairs) = (nidx as usize + 1, Vec::new());
-                while cur + 1 < end {
-                    pairs.push((cur as u32, (cur + 1) as u32));
-                    cur = tape_next_sibling(nodes, cur + 1);
-                }
-                let entries = pairs
-                    .into_iter()
-                    .map(|(k, v)| {
-                        (
-                            self.tree_node_to_handle(tid, k),
-                            self.promote_tree_node_owned(
-                                ValueHandle::from_tree_node(tid, v),
-                                depth + 1,
-                            ),
-                        )
-                    })
-                    .collect();
-                self.alloc_object(entries)
-            }
-            _ => self.tree_node_to_handle(tid, nidx),
-        }
+        self.promote_tape_node_owned(tape, nidx as usize)
     }
 
     fn push_chunked_slice(buffers: &mut Vec<BufferBacking<'src>>, slice: &'src [u8]) -> (u32, u32) {
@@ -493,6 +643,15 @@ impl<'src> VmStore<'src> {
             self.active_scratch_id,
             h,
         )
+    }
+
+    /// Zero-allocation borrow of a UTF-8 string handle (`StrInline` or `StrSpan`).
+    #[inline]
+    #[must_use]
+    pub fn str_ref<'a>(&'a self, h: &'a ValueHandle) -> Option<&'a str> {
+        matches!(h.tag(), ValueTag::StrInline | ValueTag::StrSpan)
+            .then(|| core::str::from_utf8(self.str_bytes(h)).ok())
+            .flatten()
     }
 
     /// Total byte length across all owned scratch slabs (flushed + active).
@@ -782,7 +941,8 @@ impl<'src> VmStore<'src> {
         }
     }
 
-    /// Looks up `key` in object slot `obj_slot` in O(1) once indexed (`> 16` entries).
+    /// Looks up `key` in object slot `obj_slot` in O(1) once indexed (`> 16` entries),
+    /// propagating `ARENA_FLAG_SHARED` onto the returned child when the parent slot is shared.
     pub fn get_object_field(&mut self, obj_slot: u32, key: &[u8]) -> Option<ValueHandle> {
         let (bufs, scratch, sid, seed) = (
             &self.buffers,
@@ -790,13 +950,89 @@ impl<'src> VmStore<'src> {
             self.active_scratch_id,
             self.arena.hash_seed(),
         );
-        let ArenaSlotKind::Object(obj) = &mut self.arena.slot_mut(obj_slot)?.kind else {
-            return None;
+        let (is_shared, before, after, val) = {
+            let slot = self.arena.slot_mut(obj_slot)?;
+            let is_shared = (slot.flags & ARENA_FLAG_SHARED) != 0;
+            let ArenaSlotKind::Object(obj) = &mut slot.kind else {
+                return None;
+            };
+            let before = obj.estimated_bytes();
+            let pos = obj.lookup_or_index(key, seed, |b, o, l| {
+                resolve_span(bufs, scratch, sid, b, o, l).unwrap_or(&[])
+            });
+            let after = obj.estimated_bytes();
+            let val = pos.map(|p| obj.entries[p].1);
+            (is_shared, before, after, val)
         };
-        let pos = obj.lookup_or_index(key, seed, |b, o, l| {
-            resolve_span(bufs, scratch, sid, b, o, l).unwrap_or(&[])
-        })?;
-        Some(obj.entries[pos].1)
+        if after != before {
+            self.arena.note_bytes_delta(before, after);
+        }
+        let val = val?;
+        if is_shared {
+            self.arena.mark_shared(val);
+        }
+        Some(val)
+    }
+
+    /// Reads element `idx` from array slot `arr_slot`, propagating `ARENA_FLAG_SHARED` when shared.
+    #[inline]
+    pub(crate) fn get_array_elem(&mut self, arr_slot: u32, idx: usize) -> Option<ValueHandle> {
+        let (is_shared, val) = {
+            let slot = self.arena.slot(arr_slot)?;
+            let ArenaSlotKind::Array(v) = &slot.kind else {
+                return None;
+            };
+            ((slot.flags & ARENA_FLAG_SHARED) != 0, *v.get(idx)?)
+        };
+        if is_shared {
+            self.arena.mark_shared(val);
+        }
+        Some(val)
+    }
+
+    /// Pushes `elem` onto array slot `arr_slot` using COW `prepare_array_write` + dirty tracking.
+    pub(crate) fn array_push(&mut self, arr_slot: u32, elem: ValueHandle) -> ValueHandle {
+        self.allocs_since_check = self.allocs_since_check.saturating_add(1);
+        let target = self.arena.prepare_array_write(arr_slot);
+        if let Some(ArenaSlotKind::Array(v)) = self.arena.slot_mut(target).map(|s| &mut s.kind) {
+            v.push(elem);
+            self.arena.note_bytes_delta(0, 16);
+        }
+        ValueHandle::from_arena_array(target)
+    }
+
+    /// Appends `extra` onto array slot `arr_slot` using COW `prepare_array_write` + dirty tracking.
+    pub(crate) fn array_extend(&mut self, arr_slot: u32, extra: &[ValueHandle]) -> ValueHandle {
+        self.allocs_since_check = self.allocs_since_check.saturating_add(1);
+        let target = self.arena.prepare_array_write(arr_slot);
+        if let Some(ArenaSlotKind::Array(v)) = self.arena.slot_mut(target).map(|s| &mut s.kind) {
+            v.extend_from_slice(extra);
+            self.arena
+                .note_bytes_delta(0, extra.len().saturating_mul(16));
+        }
+        ValueHandle::from_arena_array(target)
+    }
+
+    /// Sets `arr[idx] = val` (zero-filling with `null` if needed) via COW `prepare_array_write`.
+    pub(crate) fn array_set(&mut self, arr_slot: u32, idx: usize, val: ValueHandle) -> ValueHandle {
+        self.allocs_since_check = self.allocs_since_check.saturating_add(1);
+        let target = self.arena.prepare_array_write(arr_slot);
+        let added = if let Some(ArenaSlotKind::Array(v)) =
+            self.arena.slot_mut(target).map(|s| &mut s.kind)
+        {
+            let before = v.len();
+            if idx >= before {
+                v.resize(idx + 1, ValueHandle::NULL);
+            }
+            v[idx] = val;
+            v.len().saturating_sub(before).saturating_mul(16)
+        } else {
+            0
+        };
+        if added > 0 {
+            self.arena.note_bytes_delta(0, added);
+        }
+        ValueHandle::from_arena_array(target)
     }
 
     pub(crate) fn set_object_field_bytes(
@@ -807,6 +1043,41 @@ impl<'src> VmStore<'src> {
     ) -> ValueHandle {
         let key = self.alloc_owned_str(key_bytes);
         self.set_object_field(obj_slot, key, new_val)
+    }
+
+    /// Concatenates two string handles, using O(1) immutable tail-extension in `active_scratch`
+    /// when `lhs` sits at the end of `active_scratch` (existing slices of `lhs` remain valid).
+    pub(crate) fn concat_str_handles(&mut self, lhs: ValueHandle, rhs: ValueHandle) -> ValueHandle {
+        let r_len = self.str_bytes(&rhs).len();
+        if r_len == 0 {
+            return lhs;
+        }
+        let l_len = self.str_bytes(&lhs).len();
+        if l_len == 0 {
+            return rhs;
+        }
+        if lhs.tag() == ValueTag::StrSpan
+            && let Some(sid) = self.active_scratch_id
+            && let Some((buf_id, off, len)) = lhs.as_span()
+            && buf_id == sid
+            && (off as usize).saturating_add(len as usize) == self.active_scratch.len()
+            && self.active_scratch.len().saturating_add(r_len) <= MAX_BUFFER_CHUNK_BYTES
+            && (len as usize).saturating_add(r_len) <= u32::MAX as usize
+        {
+            if r_len <= 64 {
+                let mut stack_buf = [0u8; 64];
+                stack_buf[..r_len].copy_from_slice(self.str_bytes(&rhs));
+                self.active_scratch.extend_from_slice(&stack_buf[..r_len]);
+            } else {
+                let rb = self.str_bytes(&rhs).to_vec();
+                self.active_scratch.extend_from_slice(&rb);
+            }
+            return Self::make_span(ValueTag::StrSpan, buf_id, off, len + r_len as u32);
+        }
+        let mut out = Vec::with_capacity(l_len + r_len);
+        out.extend_from_slice(self.str_bytes(&lhs));
+        out.extend_from_slice(self.str_bytes(&rhs));
+        self.alloc_owned_str(&out)
     }
 
     /// Sets `key` to `new_val` on object slot `obj_slot` with `SHARED` COW and lazy indexing.
@@ -825,14 +1096,21 @@ impl<'src> VmStore<'src> {
             self.arena.hash_seed(),
         );
         let kb = resolve_handle_bytes(bufs, scratch, sid, &key);
-        if let Some(ArenaSlot {
+        let delta = if let Some(ArenaSlot {
             kind: ArenaSlotKind::Object(obj),
             ..
         }) = self.arena.slot_mut(target)
         {
+            let before = obj.estimated_bytes();
             obj.set_entry(kb, key, new_val, seed, |b, o, l| {
                 resolve_span(bufs, scratch, sid, b, o, l).unwrap_or(&[])
             });
+            Some((before, obj.estimated_bytes()))
+        } else {
+            None
+        };
+        if let Some((before, after)) = delta {
+            self.arena.note_bytes_delta(before, after);
         }
         ValueHandle::from_arena_object(target)
     }
@@ -878,7 +1156,9 @@ impl<'src> VmStore<'src> {
 
     fn detach_handle_in(&mut self, base: u32, count: u32, h: &mut ValueHandle) -> bool {
         if h.tag() == ValueTag::TreeNode && !self.tapes.is_empty() {
-            *h = self.promote_tree_node_owned(*h, 0);
+            *h = self
+                .promote_tree_node_owned(*h)
+                .unwrap_or(ValueHandle::NULL);
             return true;
         }
         if let Some((bid, off, len)) = h.as_span()
@@ -977,6 +1257,7 @@ impl<'src> VmStore<'src> {
             allocs_since_check: self.allocs_since_check,
             arena: self.arena,
             tapes: Vec::new(),
+            tape_facts: Vec::new(),
             chunk_base_buf: new_base,
             chunk_buf_count: new_count,
             chunk_src: next_chunk,

@@ -288,6 +288,9 @@ impl ValueHandle {
     }
 }
 
+/// Maximum `u64` magnitude limbs permitted in [`BigIntVal`] (`4096` limbs ≈ 262,144 bits).
+pub const MAX_BIGINT_LIMBS: usize = 4096;
+
 /// Arbitrary-precision signed integer stored in [`ValueArena`] (little-endian `u64` limbs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BigIntVal {
@@ -313,7 +316,8 @@ impl BigIntVal {
         }
     }
 
-    /// Parses an arbitrary-length signed base-10 ASCII integer (`-?[0-9]+`).
+    /// Parses an arbitrary-length signed base-10 ASCII integer (`-?[0-9]+`), rejecting inputs
+    /// that exceed `MAX_BIGINT_LIMBS`.
     #[must_use]
     pub fn parse_decimal_ascii(s: &str) -> Option<Self> {
         let bytes = s.as_bytes();
@@ -326,8 +330,15 @@ impl BigIntVal {
         if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
             return None;
         }
+        let trimmed = digits
+            .iter()
+            .position(|&b| b != b'0')
+            .map_or(&digits[digits.len()..], |p| &digits[p..]);
+        if trimmed.len() > MAX_BIGINT_LIMBS * 20 {
+            return None;
+        }
         let mut limbs: Vec<u64> = Vec::new();
-        for chunk in digits.chunks(9) {
+        for chunk in trimmed.chunks(9) {
             let mut val = 0u64;
             for &b in chunk {
                 val = val * 10 + u64::from(b - b'0');
@@ -339,6 +350,9 @@ impl BigIntVal {
                 (*limb, carry) = (p as u64, p >> 64);
             }
             if carry != 0 {
+                if limbs.len() >= MAX_BIGINT_LIMBS {
+                    return None;
+                }
                 limbs.push(carry as u64);
             }
         }
@@ -442,6 +456,168 @@ impl BigIntVal {
         }
     }
 
+    /// Returns `true` when this arbitrary-precision integer is zero.
+    #[inline]
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    /// Exact unary negation.
+    #[must_use]
+    pub fn negate(&self) -> Self {
+        Self {
+            neg: !self.neg && !self.limbs.is_empty(),
+            limbs: self.limbs.clone(),
+        }
+    }
+
+    /// Exact arbitrary-precision signed subtraction (`self - other`).
+    #[must_use]
+    pub fn sub_exact(&self, other: &Self) -> Self {
+        self.add_exact(&other.negate())
+    }
+
+    /// Exact arbitrary-precision signed addition, enforcing `MAX_BIGINT_LIMBS`.
+    pub fn try_add_exact(&self, other: &Self) -> Result<Self, &'static str> {
+        if self.limbs.len().max(other.limbs.len()) > MAX_BIGINT_LIMBS {
+            return Err("BigInt exceeds maximum precision limit");
+        }
+        let res = self.add_exact(other);
+        if res.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err("BigInt exceeds maximum precision limit");
+        }
+        Ok(res)
+    }
+
+    /// Exact arbitrary-precision signed subtraction (`self - other`), enforcing `MAX_BIGINT_LIMBS`.
+    pub fn try_sub_exact(&self, other: &Self) -> Result<Self, &'static str> {
+        self.try_add_exact(&other.negate())
+    }
+
+    /// Exact arbitrary-precision signed multiplication (`self * other`), enforcing `MAX_BIGINT_LIMBS`.
+    pub fn try_mul_exact(&self, other: &Self) -> Result<Self, &'static str> {
+        if self.limbs.is_empty() || other.limbs.is_empty() {
+            return Ok(Self {
+                neg: false,
+                limbs: Vec::new(),
+            });
+        }
+        if self.limbs.len().saturating_add(other.limbs.len()) > MAX_BIGINT_LIMBS + 1 {
+            return Err("BigInt multiplication exceeds maximum precision limit");
+        }
+        let res = self.mul_exact(other);
+        if res.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err("BigInt multiplication exceeds maximum precision limit");
+        }
+        Ok(res)
+    }
+
+    /// Exact truncated remainder (`self % other`), enforcing `MAX_BIGINT_LIMBS`.
+    pub fn try_rem_exact(&self, other: &Self) -> Result<Option<Self>, &'static str> {
+        if self.limbs.len() > MAX_BIGINT_LIMBS || other.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err("BigInt remainder exceeds maximum precision limit");
+        }
+        Ok(self.rem_exact(other))
+    }
+
+    /// Exact arbitrary-precision signed multiplication (`self * other`).
+    #[must_use]
+    pub fn mul_exact(&self, other: &Self) -> Self {
+        if self.limbs.is_empty() || other.limbs.is_empty() {
+            return Self {
+                neg: false,
+                limbs: Vec::new(),
+            };
+        }
+        let mut out = vec![0u64; self.limbs.len() + other.limbs.len()];
+        for (i, &a) in self.limbs.iter().enumerate() {
+            let mut carry = 0u128;
+            for (j, &b) in other.limbs.iter().enumerate() {
+                let prod = u128::from(a) * u128::from(b) + u128::from(out[i + j]) + carry;
+                out[i + j] = prod as u64;
+                carry = prod >> 64;
+            }
+            out[i + other.limbs.len()] = carry as u64;
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        Self {
+            neg: (self.neg != other.neg) && !out.is_empty(),
+            limbs: out,
+        }
+    }
+
+    /// Exact truncated remainder (`self % other`), returning `None` if `other` is zero.
+    #[must_use]
+    pub fn rem_exact(&self, other: &Self) -> Option<Self> {
+        if other.limbs.is_empty() {
+            return None;
+        }
+        if self.limbs.is_empty() {
+            return Some(Self {
+                neg: false,
+                limbs: Vec::new(),
+            });
+        }
+        if Self::cmp_mag(&self.limbs, &other.limbs) == Ordering::Less {
+            return Some(self.clone());
+        }
+        // Single-limb fast path.
+        if other.limbs.len() == 1 {
+            let d = u128::from(other.limbs[0]);
+            let mut rem = 0u128;
+            for &limb in self.limbs.iter().rev() {
+                rem = ((rem << 64) | u128::from(limb)) % d;
+            }
+            let limbs = if rem == 0 {
+                Vec::new()
+            } else {
+                vec![rem as u64]
+            };
+            return Some(Self {
+                neg: self.neg && !limbs.is_empty(),
+                limbs,
+            });
+        }
+        // Binary long division on magnitude for multi-limb divisors.
+        let mut rem = Self {
+            neg: false,
+            limbs: Vec::new(),
+        };
+        let div_abs = Self {
+            neg: false,
+            limbs: other.limbs.clone(),
+        };
+        let total_bits = self.limbs.len() * 64;
+        for bit in (0..total_bits).rev() {
+            // rem <<= 1
+            let mut carry = (self.limbs[bit / 64] >> (bit % 64)) & 1;
+            for l in &mut rem.limbs {
+                let nc = *l >> 63;
+                *l = (*l << 1) | carry;
+                carry = nc;
+            }
+            if carry != 0 {
+                rem.limbs.push(carry);
+            }
+            if Self::cmp_mag(&rem.limbs, &div_abs.limbs) != Ordering::Less {
+                rem.limbs = Self::sub_mag(&rem.limbs, &div_abs.limbs);
+            }
+        }
+        Some(Self {
+            neg: self.neg && !rem.limbs.is_empty(),
+            limbs: rem.limbs,
+        })
+    }
+
+    /// Attempts lossless conversion to `i64`.
+    #[must_use]
+    pub fn to_i64(&self) -> Option<i64> {
+        self.to_i128().and_then(|v| i64::try_from(v).ok())
+    }
+
     #[must_use]
     pub(crate) fn mul_pow10(&self, mut exp: u32) -> Self {
         if self.limbs.is_empty() || exp == 0 {
@@ -537,10 +713,22 @@ impl BigIntVal {
         if self.neg { -acc } else { acc }
     }
 
+    /// Formats this integer as a canonical base-10 ASCII string (`"0"`, `"-123..."`, etc.),
+    /// returning `Err` if limb count exceeds `MAX_BIGINT_LIMBS`.
+    pub fn try_to_decimal_string(&self) -> Result<String, &'static str> {
+        if self.limbs.len() > MAX_BIGINT_LIMBS {
+            return Err("BigInt exceeds maximum precision limit");
+        }
+        Ok(self.to_decimal_string())
+    }
+
     /// Formats this integer as a canonical base-10 ASCII string (`"0"`, `"-123..."`, etc.).
     #[must_use]
     pub fn to_decimal_string(&self) -> String {
         if self.limbs.is_empty() {
+            return String::from("0");
+        }
+        if self.limbs.len() > MAX_BIGINT_LIMBS {
             return String::from("0");
         }
         let (mut work, mut chunks) = (self.limbs.clone(), Vec::new());
@@ -742,6 +930,7 @@ pub struct ValueArena {
     alloc_watermark: usize,
     dirty_old_slots: Vec<u32>,
     hash_seed: u64,
+    live_bytes: usize,
     /// `true` once any container or wide-scalar slot has been allocated.
     pub has_live_containers: bool,
     /// Count of COW container clones triggered by mutating `ARENA_FLAG_SHARED` slots.
@@ -783,9 +972,19 @@ impl ValueArena {
             alloc_watermark: 0,
             dirty_old_slots: Vec::new(),
             hash_seed: seed,
+            live_bytes: 0,
             has_live_containers: false,
             cow_clones: 0,
         }
+    }
+    #[inline]
+    fn slot_bytes(kind: &ArenaSlotKind) -> usize {
+        size_of::<ArenaSlot>().saturating_add(match kind {
+            ArenaSlotKind::Array(v) => v.len().saturating_mul(16),
+            ArenaSlotKind::Object(o) => o.estimated_bytes(),
+            ArenaSlotKind::Decimal128 { .. } => 24,
+            ArenaSlotKind::BigInt(b) => b.limbs.len().saturating_mul(8),
+        })
     }
     /// Returns the 64-bit hash seed used for lazy [`ArenaObject`] hash indices.
     #[inline]
@@ -802,16 +1001,34 @@ impl ValueArena {
         self.hash_seed = seed;
         self.slots.iter_mut().for_each(|s| {
             if let ArenaSlotKind::Object(o) = &mut s.kind {
+                let before = o.estimated_bytes();
                 o.invalidate_index();
+                let after = o.estimated_bytes();
+                self.live_bytes = self.live_bytes.saturating_sub(before.saturating_sub(after));
             }
         });
     }
     #[inline]
     fn push_slot(&mut self, kind: ArenaSlotKind) -> u32 {
         self.has_live_containers = true;
+        self.live_bytes = self.live_bytes.saturating_add(Self::slot_bytes(&kind));
         let id = self.slots.len() as u32;
         self.slots.push(ArenaSlot { flags: 0, kind });
         id
+    }
+    #[inline]
+    pub(crate) fn note_bytes_delta(&mut self, before: usize, after: usize) {
+        if after >= before {
+            self.live_bytes = self.live_bytes.saturating_add(after - before);
+        } else {
+            self.live_bytes = self.live_bytes.saturating_sub(before - after);
+        }
+    }
+    #[inline]
+    pub(crate) fn is_shared(&self, slot: u32) -> bool {
+        self.slots
+            .get(slot as usize)
+            .is_some_and(|s| (s.flags & ARENA_FLAG_SHARED) != 0)
     }
     arena_alloc! {
         /// Allocates an array slot and returns its [`ValueHandle`].
@@ -876,21 +1093,31 @@ impl ValueArena {
         self.alloc_watermark = self.slots.len();
     }
 
-    pub(crate) fn prepare_object_write(&mut self, slot: u32) -> u32 {
+    pub(crate) fn prepare_container_write(&mut self, slot: u32, is_array: bool) -> u32 {
         let Some(flags) = self.slots.get(slot as usize).map(|s| s.flags) else {
             return slot;
         };
         if (flags & ARENA_FLAG_SHARED) != 0 {
             self.cow_clones += 1;
-            let cloned = match &self.slots[slot as usize].kind {
-                ArenaSlotKind::Object(o) => o.clone(),
-                _ => ArenaObject::new(Vec::new()),
+            let kind = if is_array {
+                let cloned = match &self.slots[slot as usize].kind {
+                    ArenaSlotKind::Array(v) => v.clone(),
+                    _ => Vec::new(),
+                };
+                cloned.iter().for_each(|&v| self.mark_shared(v));
+                ArenaSlotKind::Array(cloned)
+            } else {
+                let cloned = match &self.slots[slot as usize].kind {
+                    ArenaSlotKind::Object(o) => o.clone(),
+                    _ => ArenaObject::new(Vec::new()),
+                };
+                cloned
+                    .entries
+                    .iter()
+                    .for_each(|&(_, v)| self.mark_shared(v));
+                ArenaSlotKind::Object(cloned)
             };
-            cloned
-                .entries
-                .iter()
-                .for_each(|&(_, v)| self.mark_shared(v));
-            return self.push_slot(ArenaSlotKind::Object(cloned));
+            return self.push_slot(kind);
         }
         if (flags & ARENA_FLAG_OLD) != 0 && (flags & ARENA_FLAG_DIRTY) == 0 {
             self.slots[slot as usize].flags |= ARENA_FLAG_DIRTY;
@@ -899,25 +1126,27 @@ impl ValueArena {
         slot
     }
 
+    pub(crate) fn prepare_object_write(&mut self, slot: u32) -> u32 {
+        self.prepare_container_write(slot, false)
+    }
+
+    pub(crate) fn prepare_array_write(&mut self, slot: u32) -> u32 {
+        self.prepare_container_write(slot, true)
+    }
+
     pub(crate) fn replace_compacted(&mut self, new_slots: Vec<ArenaSlot>) {
+        self.live_bytes = new_slots
+            .iter()
+            .map(|s| Self::slot_bytes(&s.kind))
+            .fold(0usize, usize::saturating_add);
         (self.has_live_containers, self.slots, self.alloc_watermark) =
             (!new_slots.is_empty(), new_slots, 0);
         self.dirty_old_slots.clear();
     }
 
-    pub(crate) fn estimated_bytes(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|s| match &s.kind {
-                ArenaSlotKind::Array(v) => v.len() * 16,
-                ArenaSlotKind::Object(o) => o.estimated_bytes(),
-                ArenaSlotKind::Decimal128 { .. } => 24,
-                ArenaSlotKind::BigInt(b) => b.limbs.len() * 8,
-            })
-            .fold(
-                self.slots.len() * size_of::<ArenaSlot>(),
-                usize::saturating_add,
-            )
+    #[inline]
+    pub(crate) const fn estimated_bytes(&self) -> usize {
+        self.live_bytes
     }
 }
 

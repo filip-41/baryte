@@ -232,7 +232,21 @@ impl ExecState<'_> {
                 Ok((names, schema, out))
             }
             PlanOp::Project { input, exprs } => {
-                let (_, _, batches) = self.eval_node(plan, *input)?;
+                let (in_names, in_schema, batches) = self.eval_node(plan, *input)?;
+                // Pass through dynamic columns/names from `SELECT * FROM ~lang[:mode]{...}` where
+                // bind-time schema was the single placeholder `value`.
+                if exprs.len() == 1
+                    && matches!(
+                        plan.exprs().node(exprs[0]),
+                        Some(ExprNode::Col(crate::ir::ColId(0)))
+                    )
+                    && node.output_names.len() == 1
+                    && node.output_names[0] == "value"
+                    && matches!(plan.node(*input).map(|n| &n.op), Some(PlanOp::Embed { .. }))
+                {
+                    self.record_op("Project", count_rows(&batches), &batches, t0);
+                    return Ok((in_names, in_schema, batches));
+                }
                 let (rin, mut out) = (count_rows(&batches), Vec::with_capacity(batches.len()));
                 for b in &batches {
                     if self.cancel.is_cancelled() {
@@ -608,28 +622,70 @@ impl ExecState<'_> {
                 ))
             }
             PlanOp::Embed { input, lang, body } => {
-                let in_batches = match input {
-                    Some(inp) => self.eval_node(plan, *inp)?.2,
-                    None => Vec::new(),
+                let (base_lang, mode) = super::validate_embed_tag(lang)?;
+                let (in_names, in_batches) = match input {
+                    Some(inp) => {
+                        let (ns, _, bs) = self.eval_node(plan, *inp)?;
+                        (ns, bs)
+                    }
+                    None => (Vec::new(), Vec::new()),
                 };
-                let provider = self.engine.embeds.get(lang).ok_or_else(|| {
-                    QueryError::Embed(alloc::format!(
-                        "no embed provider registered for '~{lang}{{...}}'"
-                    ))
-                })?;
-                let (names, batches) = provider.eval_embed(lang, body, &in_batches)?;
+                let (names, batches) = {
+                    #[cfg(feature = "lang-jq")]
+                    let handled_jq = if base_lang == "jq" && !self.engine.embeds.is_custom("jq") {
+                        Some(super::jq_wire::eval_jq_embed_batches(
+                            body,
+                            &in_names,
+                            &in_batches,
+                            Some(self.engine),
+                            &self.engine.embeds,
+                            Some(self.clock),
+                            Some(self.cancel),
+                        )?)
+                    } else {
+                        None
+                    };
+                    #[cfg(not(feature = "lang-jq"))]
+                    let handled_jq: Option<(Vec<String>, Vec<OwnedBatch>)> = {
+                        let _ = &in_names;
+                        None
+                    };
+
+                    if let Some(res) = handled_jq {
+                        res
+                    } else {
+                        let provider = self.engine.embeds.get(&base_lang).ok_or_else(|| {
+                            QueryError::Embed(alloc::format!(
+                                "no embed provider registered for '~{base_lang}{{...}}'"
+                            ))
+                        })?;
+                        provider.eval_embed(&base_lang, body, &in_batches)?
+                    }
+                };
+                let (out_names, out_batches) = apply_sql_embed_mode(mode, names, batches)?;
                 Ok((
-                    names,
-                    infer_batch_schema(&batches, &[LogicalType::Variant]),
-                    batches,
+                    out_names,
+                    infer_batch_schema(&out_batches, &[LogicalType::Variant]),
+                    out_batches,
                 ))
             }
             PlanOp::DependentJoin { .. } => Err(QueryError::Engine(EngineError::InvalidPlan(
                 "DependentJoin must be decorrelated before execution",
             ))),
-            PlanOp::JqVm { .. } => Err(QueryError::Engine(EngineError::InvalidPlan(
-                "JqVm execution requires PipelineGraph stage",
-            ))),
+            PlanOp::JqVm { input, program, .. } => {
+                let (in_names, _, in_batches) = self.eval_node(plan, *input)?;
+                let (names, out) = super::jq_wire::eval_jq_program_on_batches(
+                    program,
+                    &in_names,
+                    &in_batches,
+                    Some(self.engine),
+                    &self.engine.embeds,
+                    Some(self.clock),
+                    Some(self.cancel),
+                    false,
+                )?;
+                Ok((names, vec![LogicalType::Variant], out))
+            }
         }
     }
 
@@ -719,6 +775,99 @@ pub(super) fn batches_to_rows(batches: &[OwnedBatch]) -> Vec<Vec<ScalarValue>> {
         }
     }
     out
+}
+
+fn apply_sql_embed_mode(
+    mode: Option<crate::ir::EmbedMode>,
+    names: Vec<String>,
+    batches: Vec<OwnedBatch>,
+) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    use crate::ir::EmbedMode;
+    match mode {
+        None => Ok((names, batches)),
+        Some(EmbedMode::Text) => {
+            let mut store = crate::engine::vm::VmStore::new(b"");
+            let text = super::jq_wire::format_rows_as_text(&batches_to_rows(&batches), &mut store);
+            let col = scalars_to_column(LogicalType::Utf8, &[ScalarValue::Utf8(text)])?;
+            Ok((vec![String::from("text")], vec![make_batch(vec![col], 1)]))
+        }
+        Some(EmbedMode::Scalar) if names.len() > 1 => {
+            let vals: Vec<ScalarValue> = batches_to_rows(&batches)
+                .into_iter()
+                .map(|row| {
+                    ScalarValue::Struct(
+                        row.into_iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                (
+                                    names
+                                        .get(i)
+                                        .cloned()
+                                        .unwrap_or_else(|| alloc::format!("col_{i}"))
+                                        .into_boxed_str(),
+                                    v,
+                                )
+                            })
+                            .collect(),
+                    )
+                })
+                .collect();
+            let out = if vals.is_empty() {
+                Vec::new()
+            } else {
+                vec![make_batch(
+                    vec![scalars_to_column(LogicalType::Variant, &vals)?],
+                    vals.len(),
+                )]
+            };
+            Ok((vec![String::from("value")], out))
+        }
+        Some(EmbedMode::Table) if names.len() == 1 => {
+            let mut store = crate::engine::vm::VmStore::new(b"");
+            let items: Vec<ScalarValue> = batches_to_rows(&batches)
+                .into_iter()
+                .filter_map(|mut r| r.pop())
+                .map(|v| {
+                    let h = store.from_scalar(&v);
+                    crate::engine::vm::handle_to_scalar(h, &store)
+                })
+                .flat_map(|v| match v {
+                    ScalarValue::List(xs)
+                        if xs.iter().all(|x| matches!(x, ScalarValue::Struct(_))) =>
+                    {
+                        xs
+                    }
+                    other => vec![other],
+                })
+                .collect();
+            if items.is_empty() || !items.iter().all(|v| matches!(v, ScalarValue::Struct(_))) {
+                return Ok((names, batches));
+            }
+            let src = super::BatchTableSource::from_object_entries(items.into_iter().map(|it| {
+                match it {
+                    ScalarValue::Struct(fs) => fs
+                        .into_iter()
+                        .map(|(k, v)| (String::from(k.as_ref()), v))
+                        .collect(),
+                    _ => Vec::new(),
+                }
+            }))?;
+            let out_names = super::TableSource::table_schema(&src)
+                .columns
+                .into_iter()
+                .map(|c| c.name)
+                .collect();
+            let out_batches = super::TableSource::scan(
+                &src,
+                None,
+                &[],
+                &crate::host::InlineExecutor,
+                &crate::host::NeverCancel,
+            )?;
+            Ok((out_names, out_batches))
+        }
+        Some(EmbedMode::Scalar | EmbedMode::Table) => Ok((names, batches)),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

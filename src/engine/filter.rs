@@ -458,7 +458,7 @@ fn try_fast_col_col_cmp(
                 views: b,
                 buffers: bb,
             },
-        ) => {
+        ) if lc.logical_type == rc.logical_type => {
             scan_sel!(|i| match cmp {
                 CmpOp::Eq => a[i].eq_with_buffers(&b[i], ba, bb),
                 CmpOp::Ne => !a[i].eq_with_buffers(&b[i], ba, bb),
@@ -556,7 +556,33 @@ fn apply_filter_arena_inner(
                 PredicateOp::Cmp(CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge, _)
                     | PredicateOp::Between { .. }
             );
-        if !skip_fast_null && !skip_sq_absent_ord {
+        let skip_binary_utf8 = matches!(col.logical_type, LogicalType::Binary)
+            && matches!(
+                &pred.op,
+                PredicateOp::Cmp(_, ScalarValue::Utf8(_))
+                    | PredicateOp::Between {
+                        lo: ScalarValue::Utf8(_),
+                        ..
+                    }
+                    | PredicateOp::Between {
+                        hi: ScalarValue::Utf8(_),
+                        ..
+                    }
+            )
+            || matches!(col.logical_type, LogicalType::Utf8)
+                && matches!(
+                    &pred.op,
+                    PredicateOp::Cmp(_, ScalarValue::Binary(_))
+                        | PredicateOp::Between {
+                            lo: ScalarValue::Binary(_),
+                            ..
+                        }
+                        | PredicateOp::Between {
+                            hi: ScalarValue::Binary(_),
+                            ..
+                        }
+                );
+        if !skip_fast_null && !skip_sq_absent_ord && !skip_binary_utf8 {
             eval_column_predicate(
                 col,
                 &pred.op,
@@ -3032,7 +3058,8 @@ fn eval_cmp_vectors<'src>(
             }
             (ColumnData::StringView { views, buffers }, ColumnData::Constant { value, .. })
             | (ColumnData::Constant { value, .. }, ColumnData::StringView { views, buffers })
-                if let Some(rhs) = scalar_bytes(value) =>
+                if lt == rt
+                    && let Some(rhs) = scalar_bytes(value) =>
             {
                 let flipped = matches!(l.data, ColumnData::Constant { .. });
                 fill_cmp!(|i| match cmp {
@@ -3042,7 +3069,8 @@ fn eval_cmp_vectors<'src>(
                 });
             }
             (ColumnData::Constant { value: va, .. }, ColumnData::Constant { value: vb, .. })
-                if let (Some(ba), Some(bb)) = (scalar_bytes(va), scalar_bytes(vb)) =>
+                if lt == rt
+                    && let (Some(ba), Some(bb)) = (scalar_bytes(va), scalar_bytes(vb)) =>
             {
                 out.fill(u8::from(cmp_bytes!(ba, bb, false)));
             }

@@ -732,6 +732,30 @@ pub enum FactStyle {
     Implicit = 13,
 }
 
+impl FactStyle {
+    /// Canonical lowercase style name exposed by `.@style`.
+    #[inline]
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Single => "single",
+            Self::Double => "double",
+            Self::Literal => "literal",
+            Self::Folded => "folded",
+            Self::MultilineDouble => "multiline-double",
+            Self::MultilineSingle => "multiline-single",
+            Self::Hex => "hex",
+            Self::Octal => "octal",
+            Self::Binary => "binary",
+            Self::Block => "block",
+            Self::Flow => "flow",
+            Self::Dotted => "dotted",
+            Self::Implicit => "implicit",
+        }
+    }
+}
+
 /// Semantic fact payload associated with a tape node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactKind {

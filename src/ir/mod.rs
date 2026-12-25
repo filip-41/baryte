@@ -7,7 +7,11 @@ mod expr;
 pub mod nav;
 mod plan;
 
-pub use bytecode::{ACC_STEP_BACKTRACK, Instr, JqProgram, Op, on_backtrack};
+pub use bytecode::{
+    ACC_STEP_BACKTRACK, EMBED_HAS_ARG2, EmbedMode, FACT_ATTR, HALT_WITH_VALUE, Instr,
+    JQ_BUILTIN_NAMES, JqBinOp, JqEmbedSpec, JqExitCode, JqFormatKind, JqFuncMeta, JqProgram, Op,
+    STEP_OPT, THROW_STATIC, on_backtrack,
+};
 #[cfg(feature = "engine-vec")]
 pub(crate) use expr::try_lower_arena_conjunct_with;
 pub use expr::{

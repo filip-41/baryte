@@ -1,0 +1,82 @@
+# Where the jq frontend answers otherwise than jq 1.8.2, case by case of jq's own tests, and why.
+# case	kind	reason
+# kind: `better` is a divergence kept on purpose; `reader` is the JSON reader's own wording; `platform` is what jq takes from its libc or libm, which differs by platform; `bug` is a difference not yet fixed or ruled on. A `pending` case (none now) waits on what is not built yet.
+# strftime by platform (2026-11-30 ruling): jq 1.8.2 calls the platform strftime, and v2 gives glibc's C-locale answer everywhere. macOS libc also differs where no case below reaches: it writes `%P` as `P`, leaves the `^`, `#` and width flags, `%N`, `%E`, `%O` and `%q` as text without the `%`, gives `%Ox` as a date and `%+` as `date`'s format, where glibc gives `pm`, honours the flags and writes the rest back with its `%`.
+# Math by platform (2026-11-25 ruling): `sin`, `cos`, `tan`, `exp` and `pow` call the platform libm through `core:math` and may differ by platform in the last digit (within 1 ulp), as jq's do. Every other math builtin is pure Odin and bit-exact across platforms.
+# Native bytes extension: binary byte strings from CBOR, MessagePack, and YAML `!!binary` have `type == "bytes"`, `length` equal to their byte count, native lexicographic ordering (distinct from strings), and encode as RFC 4648 base64 when serialized to JSON.
+jq.test:2014	better	have_decnum is false (no decNumber), yet integers are exact past 2^53 where jq without decNumber rounds them to double.
+jq.test:2196	better	have_decnum is false (no decNumber), yet integers are exact past 2^53 where jq without decNumber rounds them to double.
+jq.test:2200	better	have_decnum is false (no decNumber), yet integers are exact past 2^53 where jq without decNumber rounds them to double.
+jq.test:2204	better	have_decnum is false (no decNumber), yet integers are exact past 2^53 where jq without decNumber rounds them to double.
+jq.test:2211	better	Integers are exact: arithmetic past 2^53 keeps every digit, where jq rounds to a double.
+jq.test:2215	better	Integers are exact: arithmetic past 2^53 keeps every digit, where jq rounds to a double.
+jq.test:2219	better	Integers are exact: arithmetic past 2^53 keeps every digit, where jq rounds to a double.
+jq.test:2224	better	have_decnum is false (no decNumber), yet integers are exact past 2^53 where jq without decNumber rounds them to double.
+jq.test:2241	better	Integers are exact: adding 0 to an integer past 2^53 keeps it, where jq rounds to a double.
+jq.test:2315	reader	fromjson follows strict RFC 8259 and refuses NaN literals.
+jq.test:2324	reader	fromjson's parse errors are the JSON reader's messages, with the line and column first.
+jq.test:2498	reader	fromjson's parse errors are the JSON reader's messages, with the line and column first.
+jq.test:2563	reader	fromjson past the depth budget says so in the JSON reader's words, "Exceeds the depth limit", with the line and column first.
+ported.test:6	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:18	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:22	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:261	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:310	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:329	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:492	better	@base32 and @base32d encode and decode RFC 4648 base32, where jq 1.8.2's build refuses the format names.
+ported.test:679	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:683	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:687	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:691	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:695	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:715	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:769	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:776	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:805	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:812	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:895	better	@csv and @tsv errors use the format's own name and say an array is needed, where jq words the tsv row error as csv.
+ported.test:908	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:937	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:961	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:985	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:1012	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:1069	better	jq tracks paths inside the right side of an update operator, so a step there fails as an invalid path, v2 evaluates the right side as plain values and reports its own error.
+ported.test:1073	better	jq tracks paths inside the right side of an update operator, so a step there fails as an invalid path, v2 evaluates the right side as plain values and reports its own error.
+ported.test:1081	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1220	better	builtins also lists the functions stury adds to jq's, so a count of them differs.
+ported.test:1227	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:1231	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:1254	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1290	better	limit and skip with a string, array or object as the count are refused as no number, where jq fails with a subtraction error only once the generator gives an output.
+ported.test:1318	better	jq fails an update whose body destructures with ?// (Paths must be specified as an array), v2 gives the update's result.
+ported.test:1322	better	A sort key of nan: jq orders nan before itself, so its order follows its sort routine, v2 keeps the input order.
+ported.test:1329	better	Whether a computed value passes as a path follows how jq stores values (an array it was handed, a boolean or null equal to the value at the path passes, a fresh string does not), v2 follows how the value was made.
+ported.test:1341	better	Invalid path expression: jq names the step its own definition of the builtin took next (an access or an iteration of an internal value), v2 names the value that is no path or the plain error.
+ported.test:1443	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1491	platform	erf and erfc differ from the platform libm in the last digit.
+ported.test:1509	platform	strptime's weekday: jq leaves the libc's tm_wday as the platform computes it, v2 computes the date's.
+ported.test:1532	platform	Bessel jn and yn follow FreeBSD's algorithms, so their last digit can differ from the platform libm's, which jq takes.
+ported.test:1540	better	A sort key of nan: jq orders nan before itself, so its order follows its sort routine, v2 keeps the input order.
+ported.test:1691	better	Integers are exact: arithmetic past 2^53 keeps every digit, where jq rounds to a double.
+ported.test:1695	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1719	reader	The JSON reader refuses what jq's own parser repairs (a lone low surrogate escape, a leading zero) and words its parse errors its own way.
+ported.test:1731	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1819	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1891	better	@csv and @tsv errors use the format's own name and say an array is needed, where jq words the tsv row error as csv.
+ported.test:1915	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1927	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:1967	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:2112	better	The regex engine runs in bounded time on (a|b)(a|aa)+c, where jq hits Oniguruma's backtracking retry limit.
+ported.test:2128	better	The regex engine runs in bounded time on (a|aa)*\R, where jq hits Oniguruma's backtracking retry limit.
+ported.test:2408	better	Character properties use Unicode 17.0 (U+0C5C, U+0295, case-folding U+A7D2/U+A7D3), where jq 1.8.2 uses an older Oniguruma table.
+ported.test:2557	platform	gamma is lgamma on glibc and tgamma on macOS libc: jq follows the platform.
+ported.test:2563	better	Numbers are exact integers or doubles: jq keeps a decimal literal's digits (decNumber), so its literal comparison, ordering and printing differ.
+ported.test:2567	better	gmtime of a year past 2^31 gives the year, where jq wraps it through a 32-bit tm_year.
+ported.test:29	better	The library writes -0 as 0 and an infinity as null, where jq writes -0 and the largest double.
+ported.test:1456	better	Fact steps in a path are stury's and jq has none: a {"fact": ...} step names a fact of a node, so an unknown fact or a comment step before the last step is refused in its own words, where jq says it cannot index the value with an object.
+ported.test:1460	better	Fact steps in a path are stury's and jq has none: a {"fact": ...} step names a fact of a node, so an unknown fact or a comment step before the last step is refused in its own words, where jq says it cannot index the value with an object.
+ported.test:1464	better	Fact steps in a path are stury's and jq has none: a {"fact": ...} step names a fact of a node, so an unknown fact or a comment step before the last step is refused in its own words, where jq says it cannot index the value with an object.
+ported.test:1472	better	Fact steps in a path are stury's and jq has none: a {"fact": ...} step names a fact of a node, so an unknown fact or a comment step before the last step is refused in its own words, where jq says it cannot index the value with an object.
+ported.test:1468	better	Fact steps in a path are stury's and jq has none: jq reads a path through null as null and deletes nothing from null, so it never sees the step, where an unknown fact name is refused with the list of facts.
+ported.test:1476	better	Fact steps in a path are stury's and jq has none: jq reads a path through null as null and deletes nothing from null, so it never sees the step, where an unknown fact name is refused with the list of facts.
+ported.test:670	platform	macOS libc: strftime writes %x with a four-digit year, where glibc writes two.

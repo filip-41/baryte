@@ -19,7 +19,7 @@ use crate::model::{NodeKind, node_flags};
 use super::store::{
     VmStore, decode_tree_scalar_inline, subslice_offset, tape_key_bytes, tape_next_sibling,
 };
-use super::value::{ArenaSlotKind, BigIntVal, ValueHandle, ValueTag};
+use super::value::{ARENA_FLAG_SHARED, ArenaSlotKind, BigIntVal, ValueHandle, ValueTag};
 
 /// Default maximum bytecode steps executed per VM run.
 pub const DEFAULT_MAX_STEPS: u64 = 10_000_000;
@@ -331,7 +331,7 @@ pub enum StepResult {
 }
 
 #[derive(Clone, Copy)]
-enum ExtractedVariant {
+pub(super) enum ExtractedVariant {
     Handle(ValueHandle),
     Decimal16(i128, i8),
     SubVariant(u32, u32, u32, u32, u32),
@@ -366,7 +366,7 @@ fn extract_bytes_handle(
 }
 
 #[inline]
-fn extract_variant_child(
+pub(super) fn extract_variant_child(
     (buf_id, base_off): (u32, u32),
     framed: &[u8],
     meta: &[u8],
@@ -398,7 +398,7 @@ fn extract_variant_child(
 }
 
 #[inline]
-fn materialize_extracted(ext: ExtractedVariant, store: &mut VmStore<'_>) -> ValueHandle {
+pub(super) fn materialize_extracted(ext: ExtractedVariant, store: &mut VmStore<'_>) -> ValueHandle {
     match ext {
         ExtractedVariant::Handle(h) => h,
         ExtractedVariant::Decimal16(v, s) => store.alloc_decimal128(v, 38, s),
@@ -408,9 +408,12 @@ fn materialize_extracted(ext: ExtractedVariant, store: &mut VmStore<'_>) -> Valu
     }
 }
 
-type DecodedVariant<'a> = (u32, u32, &'a [u8], &'a [u8], &'a [u8], VariantRef<'a>);
+pub(super) type DecodedVariant<'a> = (u32, u32, &'a [u8], &'a [u8], &'a [u8], VariantRef<'a>);
 
-fn decode_variant_ref<'a>(h: ValueHandle, store: &'a VmStore<'_>) -> Option<DecodedVariant<'a>> {
+pub(super) fn decode_variant_ref<'a>(
+    h: ValueHandle,
+    store: &'a VmStore<'_>,
+) -> Option<DecodedVariant<'a>> {
     if h.tag() != ValueTag::VariantRef {
         return None;
     }
@@ -421,7 +424,7 @@ fn decode_variant_ref<'a>(h: ValueHandle, store: &'a VmStore<'_>) -> Option<Deco
 }
 
 #[inline]
-fn unbox_primitive(h: ValueHandle, store: &mut VmStore<'_>) -> ValueHandle {
+pub(super) fn unbox_primitive(h: ValueHandle, store: &mut VmStore<'_>) -> ValueHandle {
     if h.tag() == ValueTag::TreeNode {
         return store.unbox_tree_scalar(h);
     }
@@ -440,7 +443,7 @@ fn unbox_primitive(h: ValueHandle, store: &mut VmStore<'_>) -> ValueHandle {
     materialize_extracted(ext, store)
 }
 
-fn tree_field_lookup(
+pub(super) fn tree_field_lookup(
     store: &mut VmStore<'_>,
     tid: u32,
     obj_idx: u32,
@@ -461,13 +464,36 @@ fn tree_field_lookup(
         while cur + 1 < end {
             if tape_key_bytes(tape, nodes[cur], &mut tmp) == kb {
                 found = Some((cur + 1) as u32);
-                break;
             }
             cur = tape_next_sibling(nodes, cur + 1);
         }
         found?
     };
     Some(store.tree_node_to_handle(tid, hit))
+}
+
+/// Zero-copy `TreeNode` field lookup for `Op::Field` (handles `ArenaObj`, `TreeNode`, `VariantRef`).
+#[inline]
+pub(super) fn lookup_field_bytes(
+    target: ValueHandle,
+    kb: &[u8],
+    store: &mut VmStore<'_>,
+) -> Option<ValueHandle> {
+    if target.tag() == ValueTag::ArenaObj
+        && let Some(slot) = target.arena_slot()
+    {
+        store.get_object_field(slot, kb)
+    } else if let Some((tid, nidx)) = target.as_tree_node() {
+        tree_field_lookup(store, tid, nidx, kb)
+    } else {
+        let ext = decode_variant_ref(target, store).and_then(|(bid, base, f, m, _, v)| match v {
+            VariantRef::Object(o) => o
+                .get_raw_by_key(kb)
+                .map(|r| extract_variant_child((bid, base), f, m, r)),
+            _ => None,
+        });
+        ext.map(|e| materialize_extracted(e, store))
+    }
 }
 
 fn promote_tree_object_shallow(store: &mut VmStore<'_>, tid: u32, obj_idx: u32) -> Option<u32> {
@@ -499,14 +525,14 @@ fn promote_tree_object_shallow(store: &mut VmStore<'_>, tid: u32, obj_idx: u32) 
     store.alloc_object(entries).arena_slot()
 }
 
-struct IterStep {
-    elem: ValueHandle,
-    more: bool,
-    next_cursor: u32,
-    path_step: Option<ValueHandle>,
+pub(super) struct IterStep {
+    pub elem: ValueHandle,
+    pub more: bool,
+    pub next_cursor: u32,
+    pub path_step: Option<ValueHandle>,
 }
 
-fn iter_handle_elem(
+pub(super) fn iter_handle_elem(
     store: &mut VmStore<'_>,
     h: ValueHandle,
     idx: usize,
@@ -597,21 +623,31 @@ fn iter_handle_elem(
             path_step,
         });
     }
-    match &store.arena.slot(h.arena_slot()?)?.kind {
-        ArenaSlotKind::Array(v) => v.get(idx).map(|&elem| IterStep {
-            elem,
-            more: idx + 1 < v.len(),
-            next_cursor: 0,
-            path_step: record_path.then_some(ValueHandle::from_i64(idx as i64)),
-        }),
-        ArenaSlotKind::Object(o) => o.entries.get(idx).map(|&(k, elem)| IterStep {
-            elem,
-            more: idx + 1 < o.entries.len(),
-            next_cursor: 0,
-            path_step: record_path.then_some(k),
-        }),
-        ArenaSlotKind::Decimal128 { .. } | ArenaSlotKind::BigInt(_) => None,
+    let slot_id = h.arena_slot()?;
+    let (is_shared, step) = {
+        let slot = store.arena.slot(slot_id)?;
+        let is_shared = (slot.flags & ARENA_FLAG_SHARED) != 0;
+        let step = match &slot.kind {
+            ArenaSlotKind::Array(v) => v.get(idx).map(|&elem| IterStep {
+                elem,
+                more: idx + 1 < v.len(),
+                next_cursor: 0,
+                path_step: record_path.then_some(ValueHandle::from_i64(idx as i64)),
+            }),
+            ArenaSlotKind::Object(o) => o.entries.get(idx).map(|&(k, elem)| IterStep {
+                elem,
+                more: idx + 1 < o.entries.len(),
+                next_cursor: 0,
+                path_step: record_path.then_some(k),
+            }),
+            ArenaSlotKind::Decimal128 { .. } | ArenaSlotKind::BigInt(_) => None,
+        }?;
+        (is_shared, step)
+    };
+    if is_shared {
+        store.mark_shared(step.elem);
     }
+    Some(step)
 }
 
 fn promote_variant_object(h: ValueHandle, store: &mut VmStore<'_>) -> Option<u32> {
@@ -763,6 +799,7 @@ pub(crate) fn run_vm_with_budget(
                 let &c = consts
                     .get(instr.imm32 as usize)
                     .ok_or(EngineError::InvalidPlan("VM const index out of bounds"))?;
+                store.mark_shared(c);
                 push_s!(c);
             }
             Op::LoadInput => {
@@ -780,24 +817,7 @@ pub(crate) fn run_vm_with_budget(
                 } else {
                     ValueHandle::NULL
                 };
-                let found = if top.tag() == ValueTag::ArenaObj
-                    && let Some(slot) = top.arena_slot()
-                {
-                    store.get_object_field(slot, kb).unwrap_or(missing)
-                } else if let Some((tid, nidx)) = top.as_tree_node() {
-                    tree_field_lookup(store, tid, nidx, kb).unwrap_or(missing)
-                } else if let Some(ext) =
-                    decode_variant_ref(top, store).and_then(|(bid, base, f, m, _, v)| match v {
-                        VariantRef::Object(o) => o
-                            .get_raw_by_key(kb)
-                            .map(|r| extract_variant_child((bid, base), f, m, r)),
-                        _ => None,
-                    })
-                {
-                    materialize_extracted(ext, store)
-                } else {
-                    missing
-                };
+                let found = lookup_field_bytes(top, kb, store).unwrap_or(missing);
                 push_s!(found);
             }
             Op::Iter => {
@@ -954,6 +974,11 @@ pub(crate) fn run_vm_with_budget(
                 let v = pop_s!();
                 state.store_local(instr.reg_a, v)?;
             }
+            _ => {
+                return Err(EngineError::InvalidPlan(
+                    "extended jq opcode requires eval_jq_program",
+                ));
+            }
         }
         pc += 1;
     }
@@ -1010,6 +1035,112 @@ fn as_vm_num<'a>(h: ValueHandle, store: &'a VmStore<'_>) -> Option<VmNum<'a>> {
     }
 }
 
+/// Shared numeric scalar addition for `eval_vm_add` and `eval_jq_add`.
+/// Returns `Ok(Some(res))` if both operands are numeric, `Ok(None)` if not both numeric,
+/// or `Err(EngineError::Overflow)` on overflow / BigInt limb cap.
+pub(super) fn try_add_numbers(
+    lhs: ValueHandle,
+    rhs: ValueHandle,
+    store: &mut VmStore<'_>,
+    allow_bigint: bool,
+) -> Result<Option<ValueHandle>, EngineError> {
+    let (lt, rt) = (lhs.tag(), rhs.tag());
+    if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
+        return match a.checked_add(b) {
+            Some(s) => Ok(Some(ValueHandle::from_i64(s))),
+            None if allow_bigint => Ok(Some(
+                store.alloc_bigint(BigIntVal::from_i128(i128::from(a) + i128::from(b))),
+            )),
+            None => Err(EngineError::Overflow),
+        };
+    }
+    if let (Some(a), Some(b)) = (lhs.as_u64(), rhs.as_u64()) {
+        return match a.checked_add(b) {
+            Some(s) => Ok(Some(ValueHandle::from_u64(s))),
+            None if allow_bigint => Ok(Some(
+                store.alloc_bigint(BigIntVal::from_i128(i128::from(a) + i128::from(b))),
+            )),
+            None => Err(EngineError::Overflow),
+        };
+    }
+    let big_res = match as_vm_num(lhs, store).zip(as_vm_num(rhs, store)) {
+        Some((a, b)) if matches!(a, VmNum::Float(_)) || matches!(b, VmNum::Float(_)) => {
+            return Ok(Some(ValueHandle::from_f64(a.to_f64() + b.to_f64())));
+        }
+        Some((VmNum::Decimal(va, pa, sa), VmNum::Decimal(vb, pb, sb))) => {
+            let ts = sa.max(sb);
+            let sc = |v: i128, s: i8| {
+                if s == ts {
+                    Some(v)
+                } else {
+                    10i128
+                        .checked_pow((i32::from(ts) - i32::from(s)) as u32)
+                        .and_then(|p| v.checked_mul(p))
+                }
+            };
+            if let Some(sum) = sc(va, sa)
+                .zip(sc(vb, sb))
+                .and_then(|(a, b)| a.checked_add(b))
+            {
+                let both_int = ts == 0
+                    && matches!(lt, ValueTag::Int | ValueTag::UInt | ValueTag::ArenaBigInt)
+                    && matches!(rt, ValueTag::Int | ValueTag::UInt | ValueTag::ArenaBigInt);
+                return Ok(Some(if both_int {
+                    if let Ok(v64) = i64::try_from(sum) {
+                        ValueHandle::from_i64(v64)
+                    } else if let Ok(u64v) = u64::try_from(sum) {
+                        ValueHandle::from_u64(u64v)
+                    } else if allow_bigint {
+                        store.alloc_bigint(BigIntVal::from_i128(sum))
+                    } else {
+                        return Err(EngineError::Overflow);
+                    }
+                } else if pa.max(pb) <= 18
+                    && let Ok(v64) = i64::try_from(sum)
+                {
+                    ValueHandle::from_decimal64(v64, pa.max(pb), ts)
+                } else {
+                    store.alloc_decimal128(sum, 38, ts)
+                }));
+            }
+            if ts != 0 || !allow_bigint {
+                return Err(EngineError::Overflow);
+            }
+            Some(
+                dec_to_bigint(va, sa)
+                    .try_add_exact(&dec_to_bigint(vb, sb))
+                    .map_err(|_| EngineError::Overflow)?,
+            )
+        }
+        Some((VmNum::BigInt(a), VmNum::BigInt(b))) => {
+            if !allow_bigint {
+                return Err(EngineError::Overflow);
+            }
+            Some(a.try_add_exact(b).map_err(|_| EngineError::Overflow)?)
+        }
+        Some((VmNum::BigInt(a), VmNum::Decimal(vb, _, sb)))
+        | Some((VmNum::Decimal(vb, _, sb), VmNum::BigInt(a))) => {
+            if sb > 0 {
+                return Ok(Some(ValueHandle::from_f64(
+                    a.to_f64() + decimal_to_f64(vb, sb),
+                )));
+            }
+            if !allow_bigint {
+                return Err(EngineError::Overflow);
+            }
+            Some(
+                a.try_add_exact(&dec_to_bigint(vb, sb))
+                    .map_err(|_| EngineError::Overflow)?,
+            )
+        }
+        _ => None,
+    };
+    Ok(big_res.map(|bi| {
+        bi.to_i64()
+            .map_or_else(|| store.alloc_bigint(bi), ValueHandle::from_i64)
+    }))
+}
+
 fn eval_vm_add(
     lhs: ValueHandle,
     rhs: ValueHandle,
@@ -1040,97 +1171,14 @@ fn eval_vm_add(
             _ => Ok(ValueHandle::NULL),
         };
     }
-    if let (Some(a), Some(b)) = (lhs.as_i64(), rhs.as_i64()) {
-        return match a.checked_add(b) {
-            Some(s) => Ok(ValueHandle::from_i64(s)),
-            None if cfg.num_mode == NumMode::JqBigInt => {
-                Ok(store.alloc_bigint(BigIntVal::from_i128(i128::from(a) + i128::from(b))))
-            }
-            None => Err(EngineError::Overflow),
-        };
-    }
-    if let (Some(a), Some(b)) = (lhs.as_u64(), rhs.as_u64()) {
-        return match a.checked_add(b) {
-            Some(s) => Ok(ValueHandle::from_u64(s)),
-            None if cfg.num_mode == NumMode::JqBigInt => {
-                Ok(store.alloc_bigint(BigIntVal::from_i128(i128::from(a) + i128::from(b))))
-            }
-            None => Err(EngineError::Overflow),
-        };
-    }
-    let big_res = match as_vm_num(lhs, store).zip(as_vm_num(rhs, store)) {
-        Some((a, b)) if matches!(a, VmNum::Float(_)) || matches!(b, VmNum::Float(_)) => {
-            return Ok(ValueHandle::from_f64(a.to_f64() + b.to_f64()));
-        }
-        Some((VmNum::Decimal(va, pa, sa), VmNum::Decimal(vb, pb, sb))) => {
-            let ts = sa.max(sb);
-            let sc = |v: i128, s: i8| {
-                if s == ts {
-                    Some(v)
-                } else {
-                    10i128
-                        .checked_pow((i32::from(ts) - i32::from(s)) as u32)
-                        .and_then(|p| v.checked_mul(p))
-                }
-            };
-            if let Some(sum) = sc(va, sa)
-                .zip(sc(vb, sb))
-                .and_then(|(a, b)| a.checked_add(b))
-            {
-                let both_int = ts == 0
-                    && matches!(lt, ValueTag::Int | ValueTag::UInt | ValueTag::ArenaBigInt)
-                    && matches!(rt, ValueTag::Int | ValueTag::UInt | ValueTag::ArenaBigInt);
-                return Ok(if both_int {
-                    if let Ok(v64) = i64::try_from(sum) {
-                        ValueHandle::from_i64(v64)
-                    } else if let Ok(u64v) = u64::try_from(sum) {
-                        ValueHandle::from_u64(u64v)
-                    } else if cfg.num_mode == NumMode::JqBigInt {
-                        store.alloc_bigint(BigIntVal::from_i128(sum))
-                    } else {
-                        return Err(EngineError::Overflow);
-                    }
-                } else if pa.max(pb) <= 18
-                    && let Ok(v64) = i64::try_from(sum)
-                {
-                    ValueHandle::from_decimal64(v64, pa.max(pb), ts)
-                } else {
-                    store.alloc_decimal128(sum, 38, ts)
-                });
-            }
-            if ts != 0 || cfg.num_mode != NumMode::JqBigInt {
-                return Err(EngineError::Overflow);
-            }
-            Some(dec_to_bigint(va, sa).add_exact(&dec_to_bigint(vb, sb)))
-        }
-        Some((VmNum::BigInt(a), VmNum::BigInt(b))) => {
-            if cfg.num_mode != NumMode::JqBigInt {
-                return Err(EngineError::Overflow);
-            }
-            Some(a.add_exact(b))
-        }
-        Some((VmNum::BigInt(a), VmNum::Decimal(vb, _, sb)))
-        | Some((VmNum::Decimal(vb, _, sb), VmNum::BigInt(a))) => {
-            if sb > 0 {
-                return Ok(ValueHandle::from_f64(a.to_f64() + decimal_to_f64(vb, sb)));
-            }
-            if cfg.num_mode != NumMode::JqBigInt {
-                return Err(EngineError::Overflow);
-            }
-            Some(a.add_exact(&dec_to_bigint(vb, sb)))
-        }
-        _ => None,
-    };
-    if let Some(bi) = big_res {
-        return Ok(store.alloc_bigint(bi));
+    if let Some(v) = try_add_numbers(lhs, rhs, store, cfg.num_mode == NumMode::JqBigInt)? {
+        return Ok(v);
     }
     if dialect == EvalDialect::Jq2vl
         && matches!(lt, ValueTag::StrInline | ValueTag::StrSpan)
         && matches!(rt, ValueTag::StrInline | ValueTag::StrSpan)
     {
-        let mut combined = store.str_bytes(&lhs).to_vec();
-        combined.extend_from_slice(store.str_bytes(&rhs));
-        return Ok(store.alloc_owned_str(&combined));
+        return Ok(store.concat_str_handles(lhs, rhs));
     }
     Err(EngineError::TypeMismatch(
         "incompatible operands for VM Add",
@@ -1542,48 +1590,102 @@ enum CmpFrame<'a> {
     Array {
         a: ArrCursor<'a>,
         b: ArrCursor<'a>,
+        depth: usize,
     },
     Object {
         a_vals: Vec<CmpVal<'a>>,
         b_vals: Vec<CmpVal<'a>>,
         idx: usize,
+        depth: usize,
     },
 }
 
-fn cmp_values_jq_total<'a>(
-    mut cur_a: CmpVal<'a>,
-    mut cur_b: CmpVal<'a>,
-    store: &'a VmStore<'_>,
-) -> Ordering {
-    let mut stack: Vec<CmpFrame<'a>> = Vec::new();
+/// Unified iterative jq comparison supporting `Arena`, `TreeNode`, and `VariantRef` up to
+/// `max_depth`, optional `NaN != NaN` (`nan_neq`), node work budget, and `CancelToken` polling.
+pub(super) fn cmp_values_jq(
+    a: ValueHandle,
+    b: ValueHandle,
+    store: &VmStore<'_>,
+    max_depth: usize,
+    nan_neq: bool,
+    work_limit: usize,
+    cancel: Option<&dyn CancelToken>,
+) -> Result<Option<Ordering>, &'static str> {
+    if a == b
+        && !matches!(
+            a.tag(),
+            ValueTag::Float
+                | ValueTag::ArenaArr
+                | ValueTag::ArenaObj
+                | ValueTag::TreeNode
+                | ValueTag::VariantRef
+        )
+    {
+        return Ok(Some(Ordering::Equal));
+    }
+    let (mut cur_a, mut cur_b) = (CmpVal::from_handle(a, store), CmpVal::from_handle(b, store));
+    let (mut stack, mut depth, mut work): (Vec<CmpFrame<'_>>, usize, usize) = (Vec::new(), 0, 0);
+    let deep_err = if nan_neq {
+        "Equality check too deep"
+    } else {
+        "Comparison too deep"
+    };
     loop {
+        work = work.saturating_add(1);
+        if work > work_limit {
+            return Err("Comparison work budget exceeded");
+        }
+        if (work & 255) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err("cancelled");
+        }
         let (ra, rb) = (cur_a.jq_rank(store), cur_b.jq_rank(store));
         let ord = if ra != rb {
             ra.cmp(&rb)
         } else {
             match ra {
                 0..=2 => Ordering::Equal,
-                3 => cmp_val_num(cur_a, cur_b, store).unwrap_or_else(|| {
-                    let is_nan = |v: CmpVal<'_>| match v {
-                        CmpVal::Handle(h) => h.as_f64().is_some_and(f64::is_nan),
-                        CmpVal::Variant(VariantRef::Float64(f)) => f.is_nan(),
-                        _ => false,
-                    };
-                    is_nan(cur_b).cmp(&is_nan(cur_a))
-                }),
+                3 => match cmp_val_num(cur_a, cur_b, store) {
+                    Some(o) => o,
+                    None if nan_neq => return Ok(None),
+                    None => {
+                        let is_nan = |v: CmpVal<'_>| match v {
+                            CmpVal::Handle(h) => h.as_f64().is_some_and(f64::is_nan),
+                            CmpVal::Variant(VariantRef::Float64(f)) => f.is_nan(),
+                            _ => false,
+                        };
+                        is_nan(cur_b).cmp(&is_nan(cur_a))
+                    }
+                },
                 4 | 5 => cur_a.cmp_bytes(cur_b, store),
                 6 => cur_a
                     .to_temporal()
                     .unwrap_or((0, 0))
                     .cmp(&cur_b.to_temporal().unwrap_or((0, 0))),
-                7 if stack.len() < MAX_VARIANT_DEPTH => {
+                7 => {
+                    if depth >= max_depth {
+                        return Err(deep_err);
+                    }
                     let (mut ca, mut cb) = (
                         ArrCursor::from_val(cur_a, store),
                         ArrCursor::from_val(cur_b, store),
                     );
+                    if nan_neq
+                        && let (
+                            ArrCursor::Indexed { len: la, .. },
+                            ArrCursor::Indexed { len: lb, .. },
+                        ) = (&ca, &cb)
+                        && la != lb
+                    {
+                        return Ok(Some(la.cmp(lb)));
+                    }
                     match (ca.next(store), cb.next(store)) {
                         (Some(ea), Some(eb)) => {
-                            stack.push(CmpFrame::Array { a: ca, b: cb });
+                            depth += 1;
+                            stack.push(CmpFrame::Array {
+                                a: ca,
+                                b: cb,
+                                depth,
+                            });
                             (cur_a, cur_b) = (ea, eb);
                             continue;
                         }
@@ -1592,11 +1694,17 @@ fn cmp_values_jq_total<'a>(
                         (Some(_), None) => Ordering::Greater,
                     }
                 }
-                8 if stack.len() < MAX_VARIANT_DEPTH => {
+                8 => {
+                    if depth >= max_depth {
+                        return Err(deep_err);
+                    }
                     let (ea, eb) = (
                         cur_a.sorted_object_entries(store),
                         cur_b.sorted_object_entries(store),
                     );
+                    if nan_neq && ea.len() != eb.len() {
+                        return Ok(Some(ea.len().cmp(&eb.len())));
+                    }
                     let key_ord = ea
                         .iter()
                         .zip(&eb)
@@ -1611,11 +1719,13 @@ fn cmp_values_jq_total<'a>(
                         let a_vals: Vec<_> = ea.into_iter().map(|(_, v)| v).collect();
                         let b_vals: Vec<_> = eb.into_iter().map(|(_, v)| v).collect();
                         let (va0, vb0) = (a_vals[0], b_vals[0]);
+                        depth += 1;
                         if a_vals.len() > 1 {
                             stack.push(CmpFrame::Object {
                                 a_vals,
                                 b_vals,
                                 idx: 1,
+                                depth,
                             });
                         }
                         (cur_a, cur_b) = (va0, vb0);
@@ -1626,31 +1736,32 @@ fn cmp_values_jq_total<'a>(
             }
         };
         if ord != Ordering::Equal {
-            return ord;
+            return Ok(Some(ord));
         }
         loop {
             match stack.last_mut() {
-                None => return Ordering::Equal,
-                Some(CmpFrame::Array { a, b }) => match (a.next(store), b.next(store)) {
+                None => return Ok(Some(Ordering::Equal)),
+                Some(CmpFrame::Array { a, b, depth: d }) => match (a.next(store), b.next(store)) {
                     (Some(ea), Some(eb)) => {
-                        (cur_a, cur_b) = (ea, eb);
+                        (cur_a, cur_b, depth) = (ea, eb, *d);
                         break;
                     }
                     (None, None) => {
                         stack.pop();
                     }
-                    (None, Some(_)) => return Ordering::Less,
-                    (Some(_), None) => return Ordering::Greater,
+                    (None, Some(_)) => return Ok(Some(Ordering::Less)),
+                    (Some(_), None) => return Ok(Some(Ordering::Greater)),
                 },
                 Some(CmpFrame::Object {
                     a_vals,
                     b_vals,
                     idx,
+                    depth: d,
                 }) => {
                     if *idx < a_vals.len() {
                         let i = *idx;
                         *idx += 1;
-                        (cur_a, cur_b) = (a_vals[i], b_vals[i]);
+                        (cur_a, cur_b, depth) = (a_vals[i], b_vals[i], *d);
                         break;
                     }
                     stack.pop();
@@ -1666,15 +1777,17 @@ fn eval_vm_gt(
     store: &VmStore<'_>,
     dialect: EvalDialect,
 ) -> Result<ValueHandle, EngineError> {
+    if dialect == EvalDialect::Jq2vl {
+        let ord = cmp_values_jq(lhs, rhs, store, MAX_VARIANT_DEPTH, false, usize::MAX, None)
+            .ok()
+            .flatten()
+            .unwrap_or(Ordering::Equal);
+        return Ok(ValueHandle::from_bool(ord == Ordering::Greater));
+    }
     let (va, vb) = (
         CmpVal::from_handle(lhs, store),
         CmpVal::from_handle(rhs, store),
     );
-    if dialect == EvalDialect::Jq2vl {
-        return Ok(ValueHandle::from_bool(
-            cmp_values_jq_total(va, vb, store) == Ordering::Greater,
-        ));
-    }
     if matches!(lhs.tag(), ValueTag::Absent) || matches!(rhs.tag(), ValueTag::Absent) {
         return match dialect {
             EvalDialect::Sql3vl => Ok(ValueHandle::NULL),

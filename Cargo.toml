@@ -25,7 +25,7 @@ path = "examples/find_first_key.rs"
 required-features = ["std", "fmt-json"]
 
 [features]
-default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "ops-query"]
+default = ["std", "cst", "fmt-json", "fmt-csv", "fmt-yaml", "fmt-xml", "fmt-parquet", "fmt-parquet-zstd-c", "engine-vec", "engine-nav", "engine-peg", "lang-nav", "lang-sql", "lang-peg", "lang-jq", "ops-query"]
 std = []
 cst = []
 io-gzip = ["dep:miniz_oxide", "dep:zlib-rs"]
@@ -43,6 +43,7 @@ engine-peg = ["engine-vec", "dep:regex-automata"]
 lang-nav = []
 lang-sql = []
 lang-peg = []
+lang-jq = []
 ops-query = ["engine-vec", "lang-sql"]
 
 [dependencies]
@@ -50,7 +51,7 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"], opt
 libm = { version = "0.2", optional = true }
 memchr = { version = "2", default-features = false }
 miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"], optional = true }
-regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-word-boundary"], optional = true }
+regex-automata = { version = "0.4", default-features = false, features = ["alloc", "syntax", "dfa-build", "dfa-search", "dfa-onepass", "hybrid", "nfa-thompson", "nfa-pikevm", "perf-literal", "unicode-case", "unicode-perl", "unicode-gencat", "unicode-script", "unicode-word-boundary"], optional = true }
 ruzstd = { version = "0.8", default-features = false, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]

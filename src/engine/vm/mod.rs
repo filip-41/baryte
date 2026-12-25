@@ -2,7 +2,13 @@
 //! `BufferBacking` / `StringView` zero-copy boundary, `Arc<ColumnVector>` dictionary pass-through,
 //! and lossless Parquet VARIANT v1 output materialization.
 
+#![forbid(unsafe_code)]
+
 mod exec;
+mod jq_builtins;
+mod jq_exec;
+mod jq_math;
+mod jq_time;
 mod store;
 mod value;
 
@@ -25,6 +31,14 @@ use crate::model::columnar::{
 use crate::model::{NodeKind, TreeTape};
 
 pub use exec::{DEFAULT_MAX_STEPS, ForkFrame, STACK_EMPTY, StepResult, VmFrame, VmState};
+pub use jq_builtins::{
+    handle_to_json, handle_to_scalar, is_truthy, jq_equal, parse_json_strict_to_handle,
+    type_name_of,
+};
+pub use jq_exec::{
+    JqEmbedHook, JqEvalError, JqEvalErrorKind, JqRunConfig, JqRunOutcome, JqRuntimeHooks,
+    JqSession, ModuleMetaHook, eval_jq_program,
+};
 pub use store::VmStore;
 pub use value::{
     ARENA_FLAG_OLD, ARENA_FLAG_SHARED, ArenaObject, ArenaSlot, ArenaSlotKind, BigIntVal,
@@ -417,6 +431,17 @@ fn collect_tree_keys(
     Ok(())
 }
 
+fn encode_variant_fields(out: &mut Vec<u8>, mut fields: Vec<(u32, Vec<u8>)>) {
+    fields.sort_unstable_by_key(|&(id, _)| id);
+    let refs: Vec<(u32, &[u8])> = fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
+    variant_enc::encode_object(out, &refs);
+}
+
+fn encode_variant_elems(out: &mut Vec<u8>, enc: &[Vec<u8>]) {
+    let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
+    variant_enc::encode_array(out, &refs);
+}
+
 fn encode_tree_node_variant(
     tape: &TreeTape<'_>,
     idx: usize,
@@ -452,8 +477,7 @@ fn encode_tree_node_variant(
                 enc.push(buf);
                 cur = store::tape_next_sibling(nodes, cur);
             }
-            let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
-            variant_enc::encode_array(out, &refs);
+            encode_variant_elems(out, &enc);
         }
         Some(NodeKind::Object) => {
             let mut fields = Vec::new();
@@ -466,10 +490,7 @@ fn encode_tree_node_variant(
                 fields.push((fid, vbuf));
                 cur = store::tape_next_sibling(nodes, cur + 1);
             }
-            fields.sort_unstable_by_key(|&(id, _)| id);
-            let refs: Vec<(u32, &[u8])> =
-                fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
-            variant_enc::encode_object(out, &refs);
+            encode_variant_fields(out, fields);
         }
         Some(NodeKind::Number) => {
             let s = core::str::from_utf8(tape.raw_bytes(node).unwrap_or(&[])).unwrap_or("0");
@@ -535,6 +556,7 @@ pub(super) fn collect_object_keys(
 
 fn encode_variant_ref_with_meta(
     vref: crate::model::columnar::VariantRef<'_>,
+    store: &VmStore<'_>,
     meta: &VariantMetadata<'_>,
     out: &mut Vec<u8>,
     depth: usize,
@@ -545,27 +567,11 @@ fn encode_variant_ref_with_meta(
             "variant nesting depth limit exceeded",
         ));
     }
+    if let Some(h) = VmStore::decode_inline_variant_prim(vref) {
+        return encode_handle_variant(h, store, Some(meta), out, depth);
+    }
     match vref {
-        VariantRef::Null => variant_enc::encode_null(out),
-        VariantRef::Bool(b) => variant_enc::encode_bool(out, b),
-        VariantRef::Int8(v) => variant_enc::encode_i64(out, i64::from(v)),
-        VariantRef::Int16(v) => variant_enc::encode_i64(out, i64::from(v)),
-        VariantRef::Int32(v) => variant_enc::encode_i64(out, i64::from(v)),
-        VariantRef::Int64(v) => variant_enc::encode_i64(out, v),
-        VariantRef::Float64(v) => variant_enc::encode_f64(out, v),
-        VariantRef::Decimal4 { value, scale } => {
-            variant_enc::encode_decimal(out, i128::from(value), 9, scale)
-        }
-        VariantRef::Decimal8 { value, scale } => {
-            variant_enc::encode_decimal(out, i128::from(value), 18, scale)
-        }
         VariantRef::Decimal16 { value, scale } => variant_enc::encode_decimal16(out, value, scale),
-        VariantRef::Date32(d) => variant_enc::encode_date32(out, d),
-        VariantRef::Timestamp64 { ticks, tz_id, unit } => {
-            if !variant_enc::encode_timestamp64(out, ticks, tz_id, unit) {
-                return Err(EngineError::Overflow);
-            }
-        }
         VariantRef::Str(s) => variant_enc::encode_str(out, s),
         VariantRef::Binary(b) => variant_enc::encode_binary(out, b),
         VariantRef::Array(arr) => {
@@ -574,30 +580,27 @@ fn encode_variant_ref_with_meta(
                 let mut buf = Vec::new();
                 encode_variant_ref_with_meta(
                     arr.get(i).unwrap_or(VariantRef::Null),
+                    store,
                     meta,
                     &mut buf,
                     depth + 1,
                 )?;
                 enc.push(buf);
             }
-            let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
-            variant_enc::encode_array(out, &refs);
+            encode_variant_elems(out, &enc);
         }
         VariantRef::Object(obj) => {
             let mut fields = Vec::with_capacity(obj.len());
             for i in 0..obj.len() {
                 if let Some((k, v)) = obj.get_at(i) {
-                    let fid = meta.find_key(k).unwrap_or(0);
                     let mut vbuf = Vec::new();
-                    encode_variant_ref_with_meta(v, meta, &mut vbuf, depth + 1)?;
-                    fields.push((fid, vbuf));
+                    encode_variant_ref_with_meta(v, store, meta, &mut vbuf, depth + 1)?;
+                    fields.push((meta.find_key(k).unwrap_or(0), vbuf));
                 }
             }
-            fields.sort_unstable_by_key(|&(id, _)| id);
-            let refs: Vec<(u32, &[u8])> =
-                fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
-            variant_enc::encode_object(out, &refs);
+            encode_variant_fields(out, fields);
         }
+        _ => variant_enc::encode_null(out),
     }
     Ok(())
 }
@@ -657,7 +660,7 @@ pub(super) fn encode_handle_variant(
                     && let Some(dm) = meta
                     && let Some(vref) = crate::model::columnar::VariantRef::decode(sm, raw)
                 {
-                    encode_variant_ref_with_meta(vref, dm, out, depth)?;
+                    encode_variant_ref_with_meta(vref, store, dm, out, depth)?;
                 } else {
                     out.extend_from_slice(raw);
                 }
@@ -685,11 +688,10 @@ pub(super) fn encode_handle_variant(
                         encode_handle_variant(e, store, meta, &mut buf, depth + 1).map(|()| buf)
                     })
                     .collect::<Result<_, _>>()?;
-                let refs: Vec<&[u8]> = enc.iter().map(Vec::as_slice).collect();
-                variant_enc::encode_array(out, &refs);
+                encode_variant_elems(out, &enc);
             }
             Some(ArenaSlotKind::Object(obj)) => {
-                let mut fields: Vec<(u32, Vec<u8>)> = obj
+                let fields: Vec<(u32, Vec<u8>)> = obj
                     .entries
                     .iter()
                     .map(|&(k, v)| {
@@ -701,10 +703,7 @@ pub(super) fn encode_handle_variant(
                             .map(|()| (fid, vbuf))
                     })
                     .collect::<Result<_, _>>()?;
-                fields.sort_unstable_by_key(|&(id, _)| id);
-                let refs: Vec<(u32, &[u8])> =
-                    fields.iter().map(|(id, v)| (*id, v.as_slice())).collect();
-                variant_enc::encode_object(out, &refs);
+                encode_variant_fields(out, fields);
             }
             None => variant_enc::encode_null(out),
         },

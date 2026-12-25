@@ -15,8 +15,9 @@ use crate::engine::EngineError;
 use crate::engine::filter::{ErrorPolicy, EvalErrorCode};
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-pub(super) fn bytes_to_hex(bytes: &[u8]) -> String {
+pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         out.push(HEX_LOWER[(b >> 4) as usize] as char);
@@ -25,13 +26,76 @@ pub(super) fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
-fn hex_nib(b: u8) -> Option<u8> {
+pub(crate) fn hex_nib(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+pub(crate) fn hex_decode_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if !b.len().is_multiple_of(2) {
+        return Err("hex_decode requires even-length hex string");
+    }
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for ch in b.chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (hex_nib(ch[0]), hex_nib(ch[1])) else {
+            return Err("hex_decode: invalid hex character");
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+pub(crate) fn url_encode_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len());
+    for &ch in b {
+        if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~') {
+            out.push(ch);
+        } else {
+            out.extend_from_slice(&[
+                b'%',
+                HEX_UPPER[(ch >> 4) as usize],
+                HEX_UPPER[(ch & 0x0f) as usize],
+            ]);
+        }
+    }
+    out
+}
+
+pub(crate) fn url_decode_bytes(b: &[u8]) -> Option<Vec<u8>> {
+    let (mut dec, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        if b[i] == b'%' {
+            if i + 2 >= b.len() {
+                return None;
+            }
+            dec.push((hex_nib(b[i + 1])? << 4) | hex_nib(b[i + 2])?);
+            i += 3;
+        } else {
+            dec.push(b[i]);
+            i += 1;
+        }
+    }
+    core::str::from_utf8(&dec).ok()?;
+    Some(dec)
+}
+
+pub(crate) fn html_escape_str(s: &str, apos: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str(apos),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 pub(super) fn eval_to_hex(
@@ -56,20 +120,12 @@ pub(super) fn eval_from_hex(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Binary, |r| {
-        let b = row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .as_bytes();
-        if !b.len().is_multiple_of(2) {
-            return Err(EvalErrorCode::InvalidCast);
-        }
-        let mut out = Vec::with_capacity(b.len() / 2);
-        for ch in b.chunks_exact(2) {
-            out.push(
-                (hex_nib(ch[0]).ok_or(EvalErrorCode::InvalidCast)? << 4)
-                    | hex_nib(ch[1]).ok_or(EvalErrorCode::InvalidCast)?,
-            );
-        }
-        Ok(out)
+        hex_decode_bytes(
+            row_str(&a[0], r)
+                .ok_or(EvalErrorCode::TypeMismatch)?
+                .as_bytes(),
+        )
+        .map_err(|_| EvalErrorCode::InvalidCast)
     })
 }
 
@@ -126,20 +182,9 @@ pub(super) fn eval_url_encode(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let b = row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
-        let mut out = Vec::with_capacity(b.len());
-        for &ch in b {
-            if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b'~') {
-                out.push(ch);
-            } else {
-                out.extend_from_slice(&[
-                    b'%',
-                    HEX_LOWER[(ch >> 4) as usize].to_ascii_uppercase(),
-                    HEX_LOWER[(ch & 0x0f) as usize].to_ascii_uppercase(),
-                ]);
-            }
-        }
-        Ok(out)
+        Ok(url_encode_bytes(
+            row_bytes(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
+        ))
     })
 }
 
@@ -149,27 +194,12 @@ pub(super) fn eval_url_decode(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let b = row_str(&a[0], r)
-            .ok_or(EvalErrorCode::TypeMismatch)?
-            .as_bytes();
-        let (mut dec, mut i) = (Vec::with_capacity(b.len()), 0);
-        while i < b.len() {
-            if b[i] == b'%' {
-                if i + 2 >= b.len() {
-                    return Err(EvalErrorCode::InvalidCast);
-                }
-                dec.push(
-                    (hex_nib(b[i + 1]).ok_or(EvalErrorCode::InvalidCast)? << 4)
-                        | hex_nib(b[i + 2]).ok_or(EvalErrorCode::InvalidCast)?,
-                );
-                i += 3;
-            } else {
-                dec.push(b[i]);
-                i += 1;
-            }
-        }
-        core::str::from_utf8(&dec).map_err(|_| EvalErrorCode::InvalidCast)?;
-        Ok(dec)
+        url_decode_bytes(
+            row_str(&a[0], r)
+                .ok_or(EvalErrorCode::TypeMismatch)?
+                .as_bytes(),
+        )
+        .ok_or(EvalErrorCode::InvalidCast)
     })
 }
 
@@ -179,19 +209,11 @@ pub(super) fn eval_html_escape(
     p: &mut ErrorPolicy<'_>,
 ) -> Result<ColumnVector<'static>, EngineError> {
     eval_bytes_rows(a, c, p, LogicalType::Utf8, |r| {
-        let s = row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?;
-        let mut out = String::with_capacity(s.len());
-        for ch in s.chars() {
-            match ch {
-                '&' => out.push_str("&amp;"),
-                '<' => out.push_str("&lt;"),
-                '>' => out.push_str("&gt;"),
-                '"' => out.push_str("&quot;"),
-                '\'' => out.push_str("&#x27;"),
-                _ => out.push(ch),
-            }
-        }
-        Ok(out.into_bytes())
+        Ok(html_escape_str(
+            row_str(&a[0], r).ok_or(EvalErrorCode::TypeMismatch)?,
+            "&#x27;",
+        )
+        .into_bytes())
     })
 }
 

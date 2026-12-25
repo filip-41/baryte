@@ -25,9 +25,16 @@ use super::filter::{ErrorMask, ErrorPolicy, EvalErrorCode};
 use super::row_store::{append_arena_view, flush_arena_chunk};
 use super::unwrap_dict_type;
 
+pub(crate) use datetime::{
+    CivilTm, days_from_civil_i64, days_in_month, epoch_secs_to_tm, format_strftime_tm,
+    parse_digits_i64, parse_strptime_tm,
+};
 pub use datetime::{
     add_interval_timestamp_us, civil_from_days, day_of_year, days_from_civil, iso_week,
     parse_iso_date32, parse_iso_timestamp_us, weekday_from_days,
+};
+pub(crate) use encoding::{
+    bytes_to_hex, hex_decode_bytes, html_escape_str, url_decode_bytes, url_encode_bytes,
 };
 pub use encoding::{fnv1a64_bytes, md5_bytes, sha256_bytes};
 pub use string::{match_like, match_similar_to};

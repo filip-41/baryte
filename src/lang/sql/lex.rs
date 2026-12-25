@@ -4,7 +4,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use crate::lang::CompileErrorKind;
+use crate::ir::EmbedMode;
+use crate::lang::{CompileErrorKind, DEFAULT_MAX_QUERY_DEPTH, EmbedScanErrKind, scan_embed};
 
 use super::SqlError;
 
@@ -93,58 +94,30 @@ pub(super) fn tokenize(src: &str) -> Result<Vec<Token>, SqlError> {
             continue;
         }
         let start = i;
-        // `~lang{...}` embed literal
+        // `~lang[:mode]{...}` or `~lang[:mode]#{...}#` embed literal (with `~format` guardrail)
         if b == b'~' {
-            i += 1;
-            let lstart = i;
-            while i < n
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
-            {
-                i += 1;
-            }
-            let lang = String::from(&src[lstart..i]);
-            if lang.is_empty() || i >= n || bytes[i] != b'{' {
-                return Err(SqlError::new(
-                    start,
-                    CompileErrorKind::Syntax,
-                    "expected ~lang{...} embed expression",
-                ));
-            }
-            i += 1; // skip '{'
-            let bstart = i;
-            let mut depth = 1usize;
-            while i < n && depth > 0 {
-                match bytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => depth -= 1,
-                    b'\'' | b'"' => {
-                        let q = bytes[i];
-                        i += 1;
-                        while i < n && bytes[i] != q {
-                            if bytes[i] == b'\\' && i + 1 < n {
-                                i += 2;
-                            } else {
-                                i += 1;
-                            }
-                        }
+            let scanned = scan_embed(src, start, DEFAULT_MAX_QUERY_DEPTH).map_err(|e| {
+                let kind = match e.kind {
+                    EmbedScanErrKind::FormatTag | EmbedScanErrKind::BadMode => {
+                        CompileErrorKind::Semantic
                     }
-                    _ => {}
-                }
-                if depth > 0 {
-                    i += 1;
-                }
-            }
-            if depth != 0 {
-                return Err(SqlError::new(
-                    start,
-                    CompileErrorKind::Syntax,
-                    "unterminated ~lang{...} embed",
-                ));
-            }
-            let body = String::from(&src[bstart..i]);
-            i += 1; // skip '}'
+                    EmbedScanErrKind::Depth => CompileErrorKind::Depth,
+                    EmbedScanErrKind::Syntax => CompileErrorKind::Syntax,
+                };
+                SqlError::new(e.offset, kind, e.message)
+            })?;
+            let full_lang = match scanned.explicit_mode {
+                Some(EmbedMode::Scalar) => alloc::format!("{}:scalar", scanned.lang),
+                Some(EmbedMode::Table) => alloc::format!("{}:table", scanned.lang),
+                Some(EmbedMode::Text) => alloc::format!("{}:text", scanned.lang),
+                None => scanned.lang,
+            };
+            i = scanned.next_pos;
             out.push(Token {
-                kind: Tok::Embed { lang, body },
+                kind: Tok::Embed {
+                    lang: full_lang,
+                    body: scanned.body,
+                },
                 offset: start,
             });
             continue;

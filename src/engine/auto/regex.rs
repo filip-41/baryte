@@ -379,6 +379,17 @@ impl CompiledRegex {
             .to_index(PatternID::ZERO, name)
     }
 
+    /// Returns the capture group name for 0-based group `index`, if named.
+    #[must_use]
+    pub fn group_name(&self, index: usize) -> Option<&str> {
+        self.pikevm
+            .get_nfa()
+            .group_info()
+            .pattern_names(PatternID::ZERO)
+            .nth(index)
+            .flatten()
+    }
+
     fn try_dfa(
         owner: u64,
         tier: &Option<DfaTier>,

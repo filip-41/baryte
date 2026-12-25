@@ -8,17 +8,27 @@
 #![forbid(unsafe_code)]
 
 mod exec;
+mod jq_wire;
+pub mod stream;
 
-use alloc::collections::BTreeMap;
+pub use crate::lang::is_format_tag;
+pub use jq_wire::{JqQueryResult, RegistryEmbedHook, validate_embed_tag};
+pub use stream::{FusedFromStream, JsonStreamConfig, StreamEvent, StreamPathStep};
+#[cfg(feature = "fmt-json")]
+pub use stream::{fromstream_json_truncated, stream_json_zero_dom};
+
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
+#[cfg(any(feature = "fmt-csv", feature = "fmt-parquet", feature = "fmt-json"))]
+use crate::engine::PipelineGraph;
 use crate::engine::opt::{OptimizedPlan, OptimizerConfig, format_plan_tree, optimize_plan};
 use crate::engine::stdlib::scalars_to_column;
-use crate::engine::{EngineConfig, EngineError, PipelineGraph, QueryProfile};
+use crate::engine::{EngineConfig, EngineError, QueryProfile};
 use crate::host::{CancelToken, Clock, Executor, InlineExecutor, NeverCancel, NoopClock};
 use crate::ir::PlanArena;
 use crate::lang::sql::{
@@ -171,6 +181,51 @@ impl BatchTableSource {
         })
     }
 
+    /// Builds a [`BatchTableSource`] by inferring a unified column schema across an iterator of
+    /// object field lists (`(key, value)` pairs per row).
+    pub(super) fn from_object_entries<I, F>(objects: I) -> Result<Self, EngineError>
+    where
+        I: IntoIterator<Item = F>,
+        F: IntoIterator<Item = (String, ScalarValue)>,
+    {
+        let (mut col_names, mut col_types): (Vec<String>, Vec<LogicalType>) =
+            (Vec::new(), Vec::new());
+        let mut rows: Vec<Vec<ScalarValue>> = Vec::new();
+        for fields in objects {
+            let mut row = vec![ScalarValue::Null; col_names.len()];
+            for (key, val) in fields {
+                let vty = crate::engine::stdlib::scalar_type_of(&val);
+                let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
+                    if col_types[p] == LogicalType::Null {
+                        col_types[p] = vty;
+                    } else if vty != LogicalType::Null && col_types[p] != vty {
+                        col_types[p] = LogicalType::Variant;
+                    }
+                    p
+                } else {
+                    let p = col_names.len();
+                    col_names.push(key);
+                    col_types.push(vty);
+                    for prev in &mut rows {
+                        prev.push(ScalarValue::Null);
+                    }
+                    row.push(ScalarValue::Null);
+                    p
+                };
+                row[cpos] = val;
+            }
+            rows.push(row);
+        }
+        let schema = TableSchema {
+            columns: col_names
+                .into_iter()
+                .zip(col_types)
+                .map(|(n, ty)| ColumnDef::new(n, ty))
+                .collect(),
+        };
+        Self::from_rows(schema, &rows)
+    }
+
     /// Tabularizes a [`TreeTape`] (root array of objects or single object) into a
     /// [`BatchTableSource`] without inspecting source format identity.
     pub fn from_tree_tape(tape: &TreeTape<'_>) -> Result<Self, EngineError> {
@@ -198,52 +253,26 @@ impl BatchTableSource {
                 );
             }
         }
-        let (mut col_names, mut col_types): (Vec<String>, Vec<LogicalType>) =
-            (Vec::new(), Vec::new());
-        let mut rows: Vec<Vec<ScalarValue>> = Vec::with_capacity(obj_roots.len());
         let mut key_buf = Vec::new();
-        for &obj_idx in &obj_roots {
-            let mut row = vec![ScalarValue::Null; col_names.len()];
-            let end = obj_idx + nodes[obj_idx].n() as usize;
-            let mut kidx = obj_idx + 1;
-            while kidx < end && kidx < nodes.len() {
-                let key = decode_tape_str(tape, nodes[kidx], &mut key_buf);
-                let vidx = tape_next_sibling(nodes, kidx);
-                if vidx >= end || vidx >= nodes.len() {
-                    break;
+        let objects: Vec<Vec<(String, ScalarValue)>> = obj_roots
+            .iter()
+            .map(|&obj_idx| {
+                let mut fields = Vec::new();
+                let end = obj_idx + nodes[obj_idx].n() as usize;
+                let mut kidx = obj_idx + 1;
+                while kidx < end && kidx < nodes.len() {
+                    let key = decode_tape_str(tape, nodes[kidx], &mut key_buf);
+                    let vidx = tape_next_sibling(nodes, kidx);
+                    if vidx >= end || vidx >= nodes.len() {
+                        break;
+                    }
+                    fields.push((key, tape_node_to_scalar(tape, vidx)));
+                    kidx = tape_next_sibling(nodes, vidx);
                 }
-                let val = tape_node_to_scalar(tape, vidx);
-                let vty = crate::engine::stdlib::scalar_type_of(&val);
-                let cpos = if let Some(p) = col_names.iter().position(|n| n == &key) {
-                    if col_types[p] == LogicalType::Null {
-                        col_types[p] = vty;
-                    } else if vty != LogicalType::Null && col_types[p] != vty {
-                        col_types[p] = LogicalType::Variant;
-                    }
-                    p
-                } else {
-                    let p = col_names.len();
-                    col_names.push(key);
-                    col_types.push(vty);
-                    for prev in &mut rows {
-                        prev.push(ScalarValue::Null);
-                    }
-                    row.push(ScalarValue::Null);
-                    p
-                };
-                row[cpos] = val;
-                kidx = tape_next_sibling(nodes, vidx);
-            }
-            rows.push(row);
-        }
-        let schema = TableSchema {
-            columns: col_names
-                .into_iter()
-                .zip(col_types)
-                .map(|(n, ty)| ColumnDef::new(n, ty))
-                .collect(),
-        };
-        Self::from_rows(schema, &rows)
+                fields
+            })
+            .collect();
+        Self::from_object_entries(objects)
     }
 }
 
@@ -622,9 +651,10 @@ pub trait EmbedProvider: Send + Sync {
 
 /// Registry mapping embedded language names (`"jsonpath"`, `"xpath"`, `"css"`, ...) to their
 /// [`EmbedProvider`].
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct EmbedRegistry {
     providers: BTreeMap<String, Arc<dyn EmbedProvider>>,
+    custom_langs: BTreeSet<String>,
 }
 
 impl fmt::Debug for EmbedRegistry {
@@ -641,30 +671,44 @@ impl EmbedRegistry {
     pub const fn new() -> Self {
         Self {
             providers: BTreeMap::new(),
+            custom_langs: BTreeSet::new(),
         }
     }
 
-    /// Creates a registry pre-populated with all built-in enabled language providers (such as
-    /// `jsonpath`, `xpath`, and `css` when `engine-nav` + `lang-nav` are enabled).
+    /// Creates a registry pre-populated with all built-in enabled language providers (`jsonpath`,
+    /// `xpath`, `css`, `sql`, `jq`, `peg` according to enabled crate features).
     #[must_use]
     pub fn with_builtins() -> Self {
-        let reg = Self::new();
+        let mut reg = Self::new();
+        reg.register_builtin("sql", Arc::new(jq_wire::SqlEmbedProvider));
+        #[cfg(feature = "lang-jq")]
+        reg.register_builtin("jq", Arc::new(jq_wire::JqEmbedProvider));
+        #[cfg(all(feature = "engine-peg", feature = "lang-peg"))]
+        reg.register_builtin("peg", Arc::new(jq_wire::PegEmbedProvider));
         #[cfg(all(feature = "engine-nav", feature = "lang-nav", feature = "fmt-json"))]
         {
-            let mut reg = reg;
             let nav: Arc<dyn EmbedProvider> = Arc::new(NavEmbedProvider);
-            reg.register("jsonpath", Arc::clone(&nav));
-            reg.register("xpath", Arc::clone(&nav));
-            reg.register("css", nav);
-            return reg;
+            reg.register_builtin("jsonpath", Arc::clone(&nav));
+            reg.register_builtin("xpath", Arc::clone(&nav));
+            reg.register_builtin("css", nav);
         }
-        #[allow(unreachable_code)]
         reg
+    }
+
+    fn register_builtin(&mut self, lang: &str, provider: Arc<dyn EmbedProvider>) {
+        self.providers.insert(lang.to_ascii_lowercase(), provider);
     }
 
     /// Registers `provider` under case-insensitive language key `lang`.
     pub fn register(&mut self, lang: &str, provider: Arc<dyn EmbedProvider>) {
-        self.providers.insert(lang.to_ascii_lowercase(), provider);
+        let key = lang.to_ascii_lowercase();
+        self.custom_langs.insert(key.clone());
+        self.providers.insert(key, provider);
+    }
+
+    /// Returns `true` when `lang` was explicitly overridden via [`Self::register`].
+    pub(super) fn is_custom(&self, lang: &str) -> bool {
+        self.custom_langs.contains(&lang.to_ascii_lowercase())
     }
 
     /// Resolves a registered provider by case-insensitive language name.
@@ -740,7 +784,8 @@ impl EmbedProvider for NavEmbedProvider {
                     continue;
                 }
                 for row in 0..b.len() {
-                    if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(row) {
+                    let phys = b.sel.as_ref().map_or(row, |s| s[row] as usize);
+                    if let ScalarValue::Utf8(s) = b.columns[0].slice_row_typed_scalar(phys) {
                         eval_doc(s.as_bytes(), &mut results)?;
                     }
                 }
