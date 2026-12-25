@@ -989,8 +989,12 @@ mod tests {
             }
         }
 
-        // Verify stop position across boundary lengths 0..=80 with both ASCII and non-ASCII stops.
-        for len in 0..=80 {
+        // Verify stop position across boundary lengths 0..=80 natively (key boundaries under Miri).
+        #[cfg(miri)]
+        let lens: &[usize] = &[0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 80];
+        #[cfg(not(miri))]
+        let lens: [usize; 81] = core::array::from_fn(|i| i);
+        for &len in lens.iter() {
             let mut buf = vec![b'a'; len];
             for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
                 assert_eq!(
@@ -999,7 +1003,14 @@ mod tests {
                 );
             }
             for &stop_byte in &[b' ', b':', 0x00, 0x7F, 0x80, 0xC3, 0xFF] {
-                for stop_pos in 0..len {
+                #[cfg(miri)]
+                let positions = [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, len.saturating_sub(1)];
+                #[cfg(not(miri))]
+                let positions = 0..len;
+                for stop_pos in positions {
+                    if stop_pos >= len {
+                        continue;
+                    }
                     buf[stop_pos] = stop_byte;
                     for tier in IsaTier::ALL.into_iter().filter(|t| t.is_supported()) {
                         assert_eq!(

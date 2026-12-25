@@ -979,11 +979,17 @@ mod tests {
             }
         }
         // Exhaustive 65,536 adjacent `(prev, cur)` pairs across every lane pair `(lane, lane + 1)`
-        // to verify zero false positives / false negatives from cross-lane borrow propagation.
+        // natively to verify zero cross-lane borrow glitches; boundary set under Miri for CI speed.
+        #[cfg(miri)]
+        let pair_bytes: &[u8] = &[
+            0x00, 0x01, 0x1F, 0x20, b'"', b'\\', b'a', 0x7E, 0x7F, 0x80, 0xFF,
+        ];
+        #[cfg(not(miri))]
+        let pair_bytes: [u8; 256] = core::array::from_fn(|i| i as u8);
         for lane in 0..7usize {
-            for prev in 0u8..=255 {
+            for &prev in pair_bytes.iter() {
                 let prev_stop = is_stop(prev);
-                for cur in 0u8..=255 {
+                for &cur in pair_bytes.iter() {
                     let mut bytes = [b'a'; 8];
                     bytes[lane] = prev;
                     bytes[lane + 1] = cur;

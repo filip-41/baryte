@@ -385,12 +385,19 @@ mod tests {
                 }
             }
 
-            // Exhaustive 65,536 adjacent `(prev, cur)` pairs across every lane pair `(lane, lane + 1)`.
+            // Exhaustive 65,536 adjacent `(prev, cur)` pairs across every lane pair `(lane, lane + 1)`
+            // natively; representative boundary set under Miri so CI stays under a minute.
+            #[cfg(miri)]
+            let pair_bytes: &[u8] = &[
+                0x00, 0x01, 0x1F, 0x20, b'"', b'\'', b'\\', b'`', b'a', 0x7E, 0x7F, 0x80, 0xFF,
+            ];
+            #[cfg(not(miri))]
+            let pair_bytes: [u8; 256] = core::array::from_fn(|i| i as u8);
             for lane in 0..7usize {
-                for prev in 0u8..=255 {
+                for &prev in pair_bytes.iter() {
                     let prev_a = is_ascii_stop(prev);
                     let prev_u = is_utf8_stop(prev);
-                    for cur in 0u8..=255 {
+                    for &cur in pair_bytes.iter() {
                         let mut buf = [b'a'; 8];
                         buf[lane] = prev;
                         buf[lane + 1] = cur;
@@ -426,6 +433,12 @@ mod tests {
 
     #[test]
     fn exhaustive_byte_and_position_sweep() {
+        #[cfg(miri)]
+        let sweep_bytes: &[u8] = &[
+            0x00, 0x01, b'\n', b'\r', 0x1F, 0x20, b'"', b',', b'\\', b'a', 0x7E, 0x7F, 0x80, 0xFF,
+        ];
+        #[cfg(not(miri))]
+        let sweep_bytes: [u8; 256] = core::array::from_fn(|i| i as u8);
         for len in [0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 130] {
             let mut buf = alloc::vec![b'a'; len];
             assert_eq!(find_json_escape_ascii(&buf, b'"'), len);
@@ -435,7 +448,7 @@ mod tests {
                 if pos >= len {
                     continue;
                 }
-                for b in 0u8..=255 {
+                for &b in sweep_bytes.iter() {
                     buf[pos] = b;
                     let wa = if !(0x20..0x7F).contains(&b) || b == b'"' || b == b'\\' {
                         pos
