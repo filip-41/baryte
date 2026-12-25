@@ -1017,7 +1017,7 @@ impl<'src> ColumnVector<'src> {
     pub fn estimated_bytes(&self) -> usize {
         let data_bytes = for_flat_data!(
             &self.data,
-            v => v.len().saturating_mul(core::mem::size_of_val(v.as_slice().first().unwrap_or(&Default::default()))),
+            v => v.len().saturating_mul(core::mem::size_of_val(v.first().unwrap_or(&Default::default()))),
             {
                 match &self.data {
                     ColumnData::StringView { views, buffers } => views

@@ -661,6 +661,7 @@ impl SpillByteBudget {
         self.used_bytes.load(Ordering::Acquire)
     }
 
+    #[allow(deprecated)] // MSRV 1.89: AtomicU64::try_update was added after 1.89
     fn try_charge(&self, delta: u64) -> Result<(), IoError> {
         if delta == 0 {
             return Ok(());

@@ -248,11 +248,17 @@ macro_rules! impl_cmp_int_f64 {
 
 impl_cmp_int_f64!(
     /// Exact cross-type numeric comparison (`u64` vs `f64`) without precision loss above `2^53`.
-    cmp_u64_f64, u64, 0.0, 18_446_744_073_709_551_616.0
+    cmp_u64_f64,
+    u64,
+    0.0,
+    18_446_744_073_709_551_616.0
 );
 impl_cmp_int_f64!(
     /// Exact cross-type numeric comparison (`i64` vs `f64`) without precision loss above `2^53`.
-    cmp_i64_f64, i64, -9_223_372_036_854_775_808.0, 9_223_372_036_854_775_808.0
+    cmp_i64_f64,
+    i64,
+    -9_223_372_036_854_775_808.0,
+    9_223_372_036_854_775_808.0
 );
 
 #[cfg(feature = "__columnar")]

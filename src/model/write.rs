@@ -634,8 +634,7 @@ pub fn format_f64_json(f: f64, out: &mut String) {
 /// Encodes `input` bytes using standard RFC 4648 Base64 into `out`.
 pub fn encode_base64_std(input: &[u8], out: &mut String) {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let chunks = input.chunks_exact(3);
-    let rem = chunks.remainder();
+    let (chunks, rem) = input.as_chunks::<3>();
     for c in chunks {
         let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
         for s in [18, 12, 6, 0] {

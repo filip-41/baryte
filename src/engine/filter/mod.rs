@@ -1963,7 +1963,7 @@ fn eval_case_expr<'src>(
 ) -> Result<ColumnVector<'src>, EngineError> {
     let mut conds = Vec::with_capacity(pairs.len() / 2);
     let mut vals = Vec::with_capacity(pairs.len() / 2 + 1);
-    for ch in pairs.chunks_exact(2) {
+    for ch in pairs.as_chunks::<2>().0 {
         conds.push(env.child(ch[0], true)?);
         vals.push(env.child(ch[1], true)?);
     }

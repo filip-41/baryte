@@ -607,7 +607,7 @@ impl<'a> Parser<'a> {
             } else if !toks.len().is_multiple_of(2) {
                 return Err(self.err_here("malformed INTERVAL literal"));
             } else {
-                for pair in toks.chunks_exact(2) {
+                for pair in toks.as_chunks::<2>().0 {
                     let c: i64 = pair[0]
                         .parse()
                         .map_err(|_| self.err_here("invalid INTERVAL numeric component"))?;

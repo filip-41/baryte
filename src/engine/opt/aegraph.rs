@@ -304,7 +304,7 @@ impl ScopedAegraph {
             ExprNode::Case(s, n, el) => {
                 let raw = arena.args(s, n * 2).to_vec();
                 let (mut pairs, mut changed) = (Vec::with_capacity(n as usize), false);
-                for ch in raw.chunks_exact(2) {
+                for ch in raw.as_chunks::<2>().0 {
                     let nc = self.optimize_expr(arena, ch[0]);
                     changed |= nc != ch[0];
                     if let Some(ExprNode::Lit(li)) = arena.node(nc)

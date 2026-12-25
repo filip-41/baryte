@@ -402,7 +402,7 @@ fn encode_opt_blobs(
 }
 
 fn avg_col_from_iter(len: usize, items: impl Iterator<Item = (f64, u64)>) -> ColumnVector<'static> {
-    collect_nullable_f64(len, items.map(|(s, c)| (c != 0).then(|| s / c as f64)))
+    collect_nullable_f64(len, items.map(|(s, c)| (c != 0).then_some(s / c as f64)))
 }
 
 impl GroupAggCol {

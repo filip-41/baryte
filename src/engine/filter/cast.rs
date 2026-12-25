@@ -517,9 +517,9 @@ pub(super) fn eval_cast<'src>(
             let mut promoted = flat.clone();
             if let ColumnData::Variant(ref mut vc) = promoted.data {
                 if let Some(ref bm) = val_bm {
-                    for i in 0..len {
+                    for (i, slot) in vc.values[..len].iter_mut().enumerate() {
                         if !bm.is_valid(i) {
-                            vc.values[i] = VariantColumn::null_view();
+                            *slot = VariantColumn::null_view();
                         }
                     }
                 }

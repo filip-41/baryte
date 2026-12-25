@@ -72,7 +72,7 @@ pub(crate) fn decode_footer(
             return Ok(Vec::new());
         };
         let mut out = Vec::with_capacity(c.min(4096));
-        for ch in b.chunks_exact(24) {
+        for ch in b.as_chunks::<24>().0 {
             let blk = IpcBlock(
                 i64::from_le_bytes(ch[0..8].try_into().unwrap()),
                 i32::from_le_bytes(ch[8..12].try_into().unwrap()),
@@ -237,7 +237,7 @@ fn decode_pairs(
         return Ok(Vec::new());
     };
     let mut out = Vec::with_capacity(c.min(4096));
-    for ch in b.chunks_exact(16) {
+    for ch in b.as_chunks::<16>().0 {
         let (a, d) = (
             i64::from_le_bytes(ch[0..8].try_into().unwrap()),
             i64::from_le_bytes(ch[8..16].try_into().unwrap()),
@@ -283,10 +283,10 @@ fn decode_rb<'b>(
     }
     let variadic_counts = match tbl.get_struct_bytes(12, 8, 8)? {
         Some((_, b)) => b
-            .chunks_exact(8)
-            .map(|c| {
-                usize::try_from(i64::from_le_bytes(c.try_into().unwrap())).map_err(|_| bad("var"))
-            })
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| usize::try_from(i64::from_le_bytes(c)).map_err(|_| bad("var")))
             .collect::<Result<_, _>>()?,
         None => Vec::new(),
     };

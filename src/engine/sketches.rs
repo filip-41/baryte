@@ -385,9 +385,11 @@ impl UltraLogLog {
                 let n_bytes = (r.u32()? as usize).checked_mul(4)?;
                 let data = r.take(n_bytes)?;
                 let tokens = data
-                    .chunks_exact(4)
-                    .map(|c| {
-                        let tok = u32::from_le_bytes(c.try_into().ok()?);
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| {
+                        let tok = u32::from_le_bytes(c);
                         (((tok >> 8) as usize) < ULL_M).then_some(tok)
                     })
                     .collect::<Option<Vec<u32>>>()?;

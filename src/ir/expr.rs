@@ -1145,7 +1145,12 @@ impl ExprArena {
                     ne
                 });
                 if ch {
-                    let pairs: Vec<_> = next.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                    let pairs: Vec<_> = next
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|c| (c[0], c[1]))
+                        .collect();
                     self.case_expr(&pairs, nel)
                 } else {
                     id
@@ -1241,7 +1246,12 @@ impl ExprArena {
             }
             ExprNode::Case(s, n, el) => {
                 let flat = imp_args(self, s, n * 2, map_col);
-                let pairs: Vec<_> = flat.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+                let pairs: Vec<_> = flat
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| (c[0], c[1]))
+                    .collect();
                 let nel = el.map(|e| imp!(e));
                 self.case_expr(&pairs, nel)
             }
@@ -1428,7 +1438,9 @@ impl ExprArena {
                 let (mut nl, mut ab) = (el.is_none(), false);
                 for eid in self
                     .args(s, pairs * 2)
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .map(|c| c[1])
                     .chain(el)
                 {

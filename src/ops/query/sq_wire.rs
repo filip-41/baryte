@@ -1512,7 +1512,9 @@ fn extract_static_root_sets(prog: &JqProgram) -> Option<Vec<(String, ValueSpec)>
     let is_bi = |ins: crate::ir::Instr, id: u16| {
         (ins.flags & Op::BUILTIN_BY_ID) != 0 && ins.imm32 == u32::from(id)
     };
-    body.chunks_exact(23)
+    body.as_chunks::<23>()
+        .0
+        .iter()
         .enumerate()
         .map(|(ci, b)| {
             if !b.iter().zip(PAT).all(|(ins, op)| ins.op == op)

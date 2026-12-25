@@ -207,7 +207,7 @@ impl<'buf> FbTable<'buf> {
         };
         let base = self.uoffset(vt)?.unwrap() + 4;
         let mut out = Vec::with_capacity(count.min(1024));
-        for (i, c) in bytes.chunks_exact(4).enumerate() {
+        for (i, c) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let p = (base + i * 4)
                 .checked_add(le32(c, 0) as usize)
                 .ok_or(bad("vec tbl"))?;

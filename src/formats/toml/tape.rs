@@ -80,9 +80,9 @@ fns! {
     #[inline(always)] fn hash_key(bytes: &[u8]) -> u64 {
         const K: u64 = 0x517c_c1b7_2722_0a95;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks { h = (h.rotate_left(5) ^ u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).wrapping_mul(K); }
-        for &b in chunks.remainder() { h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K); }
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for &c in chunks { h = (h.rotate_left(5) ^ u64::from_le_bytes(c)).wrapping_mul(K); }
+        for &b in rem { h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K); }
         h ^= h >> 33; h = h.wrapping_mul(0xff51_afd7_ed55_8ccd); h ^ (h >> 33)
     }
     #[inline(always)] fn place_slot(index: &mut [u64], sh: u64, cid: u32) {
@@ -441,8 +441,8 @@ impl<'a> DirectTomlParser<'a> {
             let (s, cs, q, mask) = (self.src, start + 1, if lit { b'\'' } else { b'"' }, if lit { C_LIT } else { C_BASIC });
             let mut i = cs;
             if !lit {
-                for c in s[cs..].chunks_exact(8) {
-                    let bad = swar_basic_bad(u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]));
+                for &c in s[cs..].as_chunks::<8>().0 {
+                    let bad = swar_basic_bad(u64::from_le_bytes(c));
                     if bad != 0 {
                         i += (bad.trailing_zeros() >> 3) as usize;
                         if s[i] == b'"' { self.pos = i + 1; return Ok((K_STR_SRC, pack_span(cs, i - cs), F_VAL_ASCII)); }

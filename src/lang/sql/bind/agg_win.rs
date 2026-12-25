@@ -740,8 +740,8 @@ impl<'a> Binder<'a> {
                 )
             })
             .collect();
-        let post_having = having_resolved.as_ref().map(&rewrite_post);
-        let post_qualify = qualify_resolved.as_ref().map(&rewrite_post);
+        let post_having = having_resolved.as_ref().map(rewrite_post);
+        let post_qualify = qualify_resolved.as_ref().map(rewrite_post);
         let post_order = sel
             .order_by
             .iter()

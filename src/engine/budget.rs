@@ -227,6 +227,7 @@ impl BudgetPool {
             return Ok(());
         }
         let limit = self.inner.limit;
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let prev = self
             .inner
             .used
@@ -255,6 +256,7 @@ impl BudgetPool {
         } else {
             &self.inner.pinned.0
         };
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let _ = bucket.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
             debug_assert!(
                 cur >= bytes,
@@ -262,6 +264,7 @@ impl BudgetPool {
             );
             Some(cur.saturating_sub(bytes))
         });
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let _ = self
             .inner
             .used
@@ -448,6 +451,7 @@ impl MemoryReservation {
         if bytes == 0 {
             return;
         }
+        #[allow(deprecated)] // MSRV 1.89: AtomicUsize::try_update was added after 1.89
         let Ok(prev) = self
             .used
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {

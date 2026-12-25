@@ -444,10 +444,9 @@ impl ChunkTranscoder {
             input = &input[1..];
             self.emit_utf16_unit(unit, out)?;
         }
-        let chunks = input.chunks_exact(2);
-        let rem = chunks.remainder();
-        for pair in chunks {
-            self.emit_utf16_unit(u16_endian([pair[0], pair[1]], be), out)?;
+        let (chunks, rem) = input.as_chunks::<2>();
+        for &pair in chunks {
+            self.emit_utf16_unit(u16_endian(pair, be), out)?;
         }
         if let Some(&b) = rem.first() {
             self.pending[0] = b;
@@ -502,10 +501,9 @@ impl ChunkTranscoder {
             self.pending_len = 0;
             self.emit_utf32_scalar(u32_endian(self.pending, be), out)?;
         }
-        let chunks = input.chunks_exact(4);
-        let rem = chunks.remainder();
-        for quad in chunks {
-            self.emit_utf32_scalar(u32_endian([quad[0], quad[1], quad[2], quad[3]], be), out)?;
+        let (chunks, rem) = input.as_chunks::<4>();
+        for &quad in chunks {
+            self.emit_utf32_scalar(u32_endian(quad, be), out)?;
         }
         if !rem.is_empty() {
             self.pending[..rem.len()].copy_from_slice(rem);

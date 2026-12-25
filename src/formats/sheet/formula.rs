@@ -1361,7 +1361,7 @@ fn eval_function(
             if args.is_empty() || !args.len().is_multiple_of(2) {
                 return Err(EvalErr::Cell(err("#VALUE!")));
             }
-            for p in args.chunks_exact(2) {
+            for p in args.as_chunks::<2>().0 {
                 if ctx.bool(&p[0])? {
                     return ctx.eval(&p[1]);
                 }

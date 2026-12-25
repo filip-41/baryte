@@ -36,8 +36,8 @@ const CRC32_SLICE8: [[u32; 256]; 8] = {
 #[cfg(any(not(feature = "io-gzip"), target_family = "wasm", miri, test))]
 fn crc32_update_sw(init: u32, data: &[u8]) -> u32 {
     let mut crc = !init;
-    let mut chunks = data.chunks_exact(8);
-    for ch in &mut chunks {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for ch in chunks {
         let lo = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) ^ crc;
         let hi = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
         crc = CRC32_SLICE8[7][(lo & 0xFF) as usize]
@@ -49,7 +49,7 @@ fn crc32_update_sw(init: u32, data: &[u8]) -> u32 {
             ^ CRC32_SLICE8[1][((hi >> 16) & 0xFF) as usize]
             ^ CRC32_SLICE8[0][((hi >> 24) & 0xFF) as usize];
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc = CRC32_SLICE8[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc

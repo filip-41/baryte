@@ -329,7 +329,7 @@ fn lift_join_side(
         Some(ExprNode::Case(s, n, el)) => {
             let raw = plan.exprs().args(s, n * 2).to_vec();
             let mut prev_not_taken = guard;
-            for ch in raw.chunks_exact(2) {
+            for ch in raw.as_chunks::<2>().0 {
                 lift_join_side(
                     plan,
                     side,
@@ -431,7 +431,7 @@ fn lift_subqueries_guarded(
             let raw = plan.exprs().args(s, n * 2).to_vec();
             let mut pairs = Vec::with_capacity(n as usize);
             let mut prev_not_taken = guard;
-            for ch in raw.chunks_exact(2) {
+            for ch in raw.as_chunks::<2>().0 {
                 let (c1, nw) =
                     lift_subqueries_guarded(plan, cur, ch[0], prev_not_taken, dialect, ctx)?;
                 cur = c1;

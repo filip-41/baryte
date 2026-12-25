@@ -343,7 +343,7 @@ fn expr_s(a: &ExprArena, id: ExprId, ns: &[String], pp: u8, d: usize) -> String 
         ),
         E::Case(s, n, el) => {
             let mut o = String::from("CASE");
-            for pr in a.args(s, n * 2).chunks_exact(2) {
+            for pr in a.args(s, n * 2).as_chunks::<2>().0 {
                 let _ = write!(o, " WHEN {} THEN {}", e(pr[0], 0), e(pr[1], 0));
             }
             format!(

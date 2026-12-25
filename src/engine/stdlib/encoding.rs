@@ -39,7 +39,7 @@ pub(crate) fn hex_decode_bytes(b: &[u8]) -> Result<Vec<u8>, &'static str> {
         return Err("hex_decode requires even-length hex string");
     }
     let mut out = Vec::with_capacity(b.len() / 2);
-    for ch in b.chunks_exact(2) {
+    for ch in b.as_chunks::<2>().0 {
         let (Some(hi), Some(lo)) = (hex_nib(ch[0]), hex_nib(ch[1])) else {
             return Err("hex_decode: invalid hex character");
         };
@@ -158,11 +158,11 @@ builtin_fns! {
 
 /// Shared Merkle-Damgard 64-byte block padding and compression driver for SHA-256 and MD5.
 fn md_pad_and_compress(data: &[u8], be_len: bool, mut compress: impl FnMut(&[u8; 64])) {
-    let mut chunks = data.chunks_exact(64);
-    for ch in &mut chunks {
-        compress(ch.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<64>();
+    for ch in chunks {
+        compress(ch);
     }
-    let (rem, mut tail) = (chunks.remainder(), [0u8; 128]);
+    let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let total = if rem.len() < 56 { 64 } else { 128 };
@@ -697,11 +697,11 @@ pub fn sha512_bytes(data: &[u8]) -> [u8; 64] {
             *dst = dst.wrapping_add(add);
         }
     };
-    let mut chunks = data.chunks_exact(128);
-    for ch in &mut chunks {
-        compress(ch.try_into().unwrap());
+    let (chunks, rem) = data.as_chunks::<128>();
+    for ch in chunks {
+        compress(ch);
     }
-    let (rem, mut tail) = (chunks.remainder(), [0u8; 256]);
+    let mut tail = [0u8; 256];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;
     let total = if rem.len() < 112 { 128 } else { 256 };

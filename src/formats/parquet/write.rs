@@ -179,7 +179,7 @@ fn encode_rle_hybrid(values: &[u32], bw_u8: u8, out: &mut Vec<u8>) {
         }
         uleb((((*len >> 3) as u64) << 1) | 1, dst);
         dst.reserve((*len >> 3) * bw);
-        for grp in bp[..*len].chunks_exact(8) {
+        for grp in bp[..*len].as_chunks::<8>().0 {
             let mut acc = 0u128;
             for (l, &v) in grp.iter().enumerate() {
                 acc |= u128::from(v) << (l * bw);
@@ -652,8 +652,8 @@ enum ColBuffer {
 fn cf<T: Copy, const N: usize>(dst: &mut Vec<u8>, src: &[T], conv: impl Fn(T) -> [u8; N]) {
     let old = dst.len();
     dst.resize(old + src.len() * N, 0);
-    for (d, &x) in dst[old..].chunks_exact_mut(N).zip(src) {
-        d.copy_from_slice(&conv(x));
+    for (d, &x) in dst[old..].as_chunks_mut::<N>().0.iter_mut().zip(src) {
+        *d = conv(x);
     }
 }
 

@@ -767,8 +767,12 @@ impl<'a> Ctx<'a> {
                     let (raw, mut prev) = (check_fixed(bk.as_ref(), rp1, 4)?, 0i32);
                     self.charge(rp1.checked_mul(4).ok_or(ArrowError::OutOfMemory)?)?;
                     reserve_exact(&mut offs, rp1)?;
-                    for (i, c) in raw[..rp1 * 4].chunks_exact(4).enumerate() {
-                        let v = end_int!(c, i32, self.be);
+                    for (i, &c) in raw[..rp1 * 4].as_chunks::<4>().0.iter().enumerate() {
+                        let v = if self.be {
+                            i32::from_be_bytes(c)
+                        } else {
+                            i32::from_le_bytes(c)
+                        };
                         ensure(
                             v >= 0 && (i == 0 || v >= prev) && (v as usize) <= cc.len(),
                             "List",
@@ -829,7 +833,7 @@ impl<'a> Ctx<'a> {
         let mut slice_utf8 = BTreeMap::<(usize, usize), bool>::new();
         let mut validated_ranges = BTreeSet::<(usize, usize)>::new();
         let mut utf8_scanned = 0usize;
-        for (row, c) in raw[..rows * 16].chunks_exact(16).enumerate() {
+        for (row, c) in raw[..rows * 16].as_chunks::<16>().0.iter().enumerate() {
             if val.as_ref().is_some_and(|bm| !bm.is_valid(row)) {
                 views.push(StringView::EMPTY);
                 continue;
