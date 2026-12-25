@@ -1,7 +1,5 @@
 //! JSON / JSONC / JSON5 lossless CST conformance and byte-preserving editing suite.
 
-#![cfg(all(feature = "cst", feature = "fmt-json"))]
-
 use stury::formats::json;
 use stury::formats::json::cst::{JsonDialect, parse_json_cst, project_json_tape};
 use stury::model::cst::{

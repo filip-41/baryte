@@ -8,8 +8,6 @@
 //! coalesced `ReadAt` skipping unread pages, `BudgetAccount` tracking, and `ThreadPoolExecutor`
 //! vs `InlineExecutor` exact parity.
 
-#![cfg(all(feature = "std", feature = "fmt-parquet"))]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

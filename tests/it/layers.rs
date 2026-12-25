@@ -1,7 +1,5 @@
 //! Enforces the exact acyclic per-layer module DAG, intra-format rules, ambient-I/O ban, and zero-global-state hygiene.
 
-#![cfg(feature = "std")]
-
 use std::fs;
 use std::path::{Path, PathBuf};
 

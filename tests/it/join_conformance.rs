@@ -10,13 +10,6 @@
 //! - Advanced window frames (`GROUPS`, `EXCLUDE CURRENT ROW`/`GROUP`/`TIES`, `IGNORE NULLS` on
 //!   `FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`/`LAG`/`LEAD`, and `INTERVAL` `RANGE` offsets).
 
-#![cfg(all(
-    feature = "std",
-    feature = "query-core",
-    feature = "fmt-csv",
-    feature = "fmt-parquet"
-))]
-
 use std::sync::Arc;
 
 use stury::engine::{

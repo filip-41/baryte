@@ -7,8 +7,6 @@
 //! - Constant-RAM streaming `HtmlRewriter` (verbatim byte preservation, all mutations, selectors,
 //!   1-byte chunked streaming equivalence, DoS caps).
 
-#![cfg(feature = "fmt-html")]
-
 use std::error::Error as _;
 
 use stury::formats::html::{

@@ -103,6 +103,24 @@ ruzstd = { version = "0.8", default-features = false, optional = true }
 zlib-rs = { version = "0.6", default-features = false, features = ["rust-allocator"], optional = true }
 zstd = { version = "0.14", default-features = false, optional = true }
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+opt-level = 1
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
+[profile.test.package."*"]
+debug = false
+
 [profile.release]
 opt-level = 3
 lto = "thin"

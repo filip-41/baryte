@@ -12,8 +12,6 @@
 //!   RFC 7464, tight budget, linear tail reads, pipeline parity)
 //! - Generic arena-indexed `PlanGraph<PlanOp>` DAG
 
-#![cfg(all(feature = "std", feature = "fmt-json", feature = "query-core"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

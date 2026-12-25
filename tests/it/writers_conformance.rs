@@ -1,14 +1,6 @@
 //! Conformance suite covering streaming YAML 1.2, XML 1.0, Apache Parquet writers
 //! (including DuckDB v2.0.1 differential read-back), and pull-based chunked text transcoding.
 
-#![cfg(all(
-    feature = "std",
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-xml",
-    feature = "fmt-parquet"
-))]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

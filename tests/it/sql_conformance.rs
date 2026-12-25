@@ -1,8 +1,6 @@
 //! End-to-end analytical SQL conformance, optimizer soundness, multi-format execution, and
 //! optional DuckDB differential cross-check suite.
 
-#![cfg(all(feature = "std", feature = "query-core"))]
-
 use std::sync::Arc;
 
 use stury::engine::opt::aegraph::ScopedAegraph;

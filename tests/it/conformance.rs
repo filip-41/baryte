@@ -1,14 +1,10 @@
 //! RFC 8259 conformance, SIMD-vs-scalar differential tests, and `stury` oracle checks.
 
-#![cfg(all(feature = "std", feature = "fmt-json"))]
-
-mod common;
-
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{FoundSpan, find_first_key, find_first_key_with_tier};
+use crate::common::{FoundSpan, find_first_key, find_first_key_with_tier};
 use stury::formats::json::{
     ParseOptions, build, build_parallel, build_parallel_with_tier_and_chunk, build_with_options,
     build_with_tier, parse_with_tier, validate_parallel, validate_parallel_with_tier_and_chunk,

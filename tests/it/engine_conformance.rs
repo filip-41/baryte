@@ -13,13 +13,6 @@
 //!   (`ORDER BY ... DESC NULLS LAST LIMIT 25`).
 //! - Exact 4-thread `ThreadPoolExecutor` vs `InlineExecutor` parity on every query.
 
-#![cfg(all(
-    feature = "std",
-    feature = "fmt-csv",
-    feature = "fmt-parquet",
-    feature = "query-core"
-))]
-
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

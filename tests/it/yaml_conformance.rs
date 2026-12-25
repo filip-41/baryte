@@ -1,7 +1,5 @@
 //! YAML 1.2 projection budgets, CST unshare/depth limits, parser lookahead, and writer hardening.
 
-#![cfg(all(feature = "cst", feature = "fmt-yaml", feature = "fmt-xml"))]
-
 use stury::formats::xml::parse_xml_to_tape;
 use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, YamlProjectionLimits, parse_yaml_cst,

@@ -1,8 +1,6 @@
 //! End-to-end real-binary CLI conformance, cold-start latency, SIGPIPE, jq 1.8.2 flag matrix,
 //! multi-language query, validate/check, lossless edit, and streaming seam tests.
 
-#![cfg(feature = "cli")]
-
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -56,7 +54,11 @@ fn run_cli(args: &[&str], stdin: Option<&[u8]>) -> Output {
     let mut child = cmd.spawn().expect("spawn stury");
     if let Some(input) = stdin {
         let mut sin = child.stdin.take().expect("stdin pipe");
-        sin.write_all(input).expect("write stdin");
+        if let Err(err) = sin.write_all(input)
+            && err.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            panic!("write stdin: {err}");
+        }
     }
     child.wait_with_output().expect("wait stury")
 }

@@ -1,8 +1,6 @@
 //! Conformance, writer round-trip, lossless CST editing, DoS/malformed, and Odin `stury`
 //! differential parity test suite for INI, Dotenv, Java `.properties`, and Lua Tables.
 
-#![cfg(all(feature = "fmt-config", feature = "fmt-json"))]
-
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::{Command, Stdio};

@@ -2,9 +2,10 @@
 .PHONY: check gate fmt test lint wasm msrv miri asan fuzz-smoke clean
 
 HOST_TARGET := $(shell rustc -vV | sed -n 's/^host: //p')
+HOST_TARGET_ENV := $(shell echo $(HOST_TARGET) | tr 'a-z-' 'A-Z_')
 NO_STD_ALL := cst,fmt-json,fmt-csv,fmt-parquet,fmt-arrow,fmt-sheet,fmt-yaml,fmt-xml,fmt-html,fmt-config,fmt-binary,query-nav,query-peg,query-core,io-gzip,io-zstd
 NO_STD_TEST := $(NO_STD_ALL)
-ASAN_TESTS := --lib --test conformance --test csv_conformance --test parquet_conformance --test engine_conformance --test dialect_conformance --test cst_jsonc --test cst_yaml --test cst_xml --test xml_conformance --test yaml_conformance --test join_conformance --test nav_conformance --test sql_conformance --test peg_conformance --test jq_conformance --test sq_conformance --test html_conformance --test toml_hcl_conformance --test config_kv_lua_conformance --test sheet_conformance --test writers_conformance --test diff_merge_conformance --test binary_arrow_conformance --test cli_conformance --test layers --test corpus_replay
+ASAN_TESTS := --lib --test it
 
 check: fmt
 	@if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run; else cargo test; fi
@@ -14,11 +15,11 @@ gate: fmt test lint wasm msrv
 
 msrv:
 	@if rustup toolchain list | grep -q '^1\.89\.0'; then \
-		cargo +1.89.0 check --all-targets && \
-		cargo +1.89.0 check --all-features --all-targets && \
-		cargo +1.89.0 check --all-targets --no-default-features --features std && \
-		cargo +1.89.0 check --lib --no-default-features && \
-		cargo +1.89.0 check --lib --no-default-features --features $(NO_STD_ALL); \
+		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --all-targets && \
+		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --all-features --all-targets && \
+		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --all-targets --no-default-features --features std && \
+		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features && \
+		CARGO_TARGET_DIR=target/msrv cargo +1.89.0 check --lib --no-default-features --features $(NO_STD_ALL); \
 	fi
 
 fmt:
@@ -49,13 +50,13 @@ wasm:
 	cargo check --lib --no-default-features --features fmt-sheet --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features fmt-binary,fmt-arrow,fmt-sheet --target wasm32-unknown-unknown
 	cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
-	RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
+	CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS="-C target-feature=+simd128" cargo check --lib --no-default-features --features $(NO_STD_ALL) --target wasm32-unknown-unknown
 	cargo check --target wasm32-wasip1
 	cargo check --target wasm32-wasip1 --no-default-features --features $(NO_STD_ALL)
 	cargo clippy --lib --target wasm32-unknown-unknown -- -D warnings
 	@if command -v wasmtime >/dev/null 2>&1; then \
 		CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1 && \
-		RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1; \
+		CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS="-C target-feature=+simd128" CARGO_TARGET_WASM32_WASIP1_RUNNER=wasmtime cargo test --lib --target wasm32-wasip1; \
 	fi
 
 miri:
@@ -65,7 +66,7 @@ miri:
 	MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-tree-borrows" cargo +nightly miri test --lib --no-default-features --features cst,fmt-json,fmt-yaml,fmt-xml
 
 asan:
-	RUSTFLAGS="-Zsanitizer=address" cargo +nightly test $(ASAN_TESTS) -Zbuild-std --target $(HOST_TARGET)
+	env CARGO_TARGET_$(HOST_TARGET_ENV)_RUSTFLAGS="-Zsanitizer=address" cargo +nightly test $(ASAN_TESTS) -Zbuild-std --target $(HOST_TARGET)
 
 fuzz-smoke:
 	@for spec in \

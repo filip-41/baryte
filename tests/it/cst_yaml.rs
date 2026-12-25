@@ -1,8 +1,6 @@
 //! YAML 1.2 lossless CST conformance, Core Schema, `Yaml11Safe` quoting, alias/merge projection,
 //! Δ-indent editing, and `Flow <-> Block` layout conversion test suite.
 
-#![cfg(all(feature = "cst", feature = "fmt-yaml"))]
-
 use stury::formats::yaml::cst::{
     DuplicateKeyPolicy, QuotingPolicy, YamlProjectionLimits, YamlScalarStyle, decode_block_scalar,
     decode_double_quoted, decode_single_quoted, document_nodes, format_yaml_string, needs_quoting,

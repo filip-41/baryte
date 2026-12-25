@@ -1,13 +1,5 @@
 //! Conformance, property, columnar, and lossless 3-way CST merge tests for `stury::ops::diff`.
 
-#![cfg(all(
-    feature = "cst",
-    feature = "__columnar",
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-xml"
-))]
-
 use std::error::Error;
 
 use stury::formats::json;

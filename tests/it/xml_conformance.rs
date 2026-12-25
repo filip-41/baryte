@@ -1,7 +1,5 @@
 //! XML 1.0 writer, namespace scaling, and CST namespace-fixup hardening conformance tests.
 
-#![cfg(all(feature = "cst", feature = "fmt-xml"))]
-
 use stury::formats::xml::cst::project_xml_tape;
 use stury::formats::xml::parse_xml_to_tape;
 use stury::formats::xml::write::{XmlWriteOptions, XmlWriter};

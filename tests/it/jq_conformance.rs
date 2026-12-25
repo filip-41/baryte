@@ -3,8 +3,6 @@
 //! fused `fromstream`, 3-mode `~lang{...}`/`~lang#{...}#` embeds + `~format` guardrails, CVE
 //! budgets, exit codes `0..=5`, `.@fact`, native `bytes`, and `ModuleLoader`.
 
-#![cfg(all(feature = "std", feature = "query-core", feature = "fmt-json"))]
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;

@@ -1,13 +1,6 @@
 //! Conformance, lossless CST round-trip, surgical editing, writer round-trip, and Odin
 //! differential test suite for TOML 1.0/1.1 and HCL2 (`fmt-config`).
 
-#![cfg(all(
-    feature = "std",
-    feature = "fmt-config",
-    feature = "fmt-json",
-    feature = "__columnar"
-))]
-
 use stury::formats::hcl::{
     self, HclAlignmentPolicy, HclCstAdapter, HclLimits, HclWriter, parse_hcl_cst,
     parse_hcl_cst_with_limits, project_hcl_tape, write_hcl,

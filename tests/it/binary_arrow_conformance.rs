@@ -2,13 +2,6 @@
 //! Odin `stury`, and adversarial DoS tests for Binary Formats (`cbor`, `msgpack`), Zero-Dep
 //! Arrow IPC (`arrow`), and Non-Draining Format Sniffer (`detect`).
 
-#![cfg(all(
-    feature = "std",
-    feature = "fmt-binary",
-    feature = "fmt-arrow",
-    feature = "query-core"
-))]
-
 use std::error::Error;
 use std::io::{Cursor, Read, Write};
 use std::path::Path;

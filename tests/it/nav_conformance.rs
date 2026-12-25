@@ -3,13 +3,6 @@
 //! - W3C XPath 1.0 (all 13 axes, virtual namespaces, all 27 §4 functions, existential comparisons)
 //! - CSS Selectors Level 4 (all combinators, 7 attr ops + 46 HTML CI attrs, :nth-child of S, all 4 :has() scopes, pup suffixes)
 
-#![cfg(all(
-    feature = "cst",
-    feature = "fmt-json",
-    feature = "fmt-xml",
-    feature = "query-nav"
-))]
-
 use stury::engine::nav::{
     ElementView, IRegexp, NavError, NavOptions, NavValue, TapeElementView, TapeIndex, eval_nodes,
     eval_plan, eval_plan_indexed, is_valid_iregexp, is_vns,

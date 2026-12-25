@@ -2,8 +2,6 @@
 //! virtual arrays, mandatory namespace fixup pass, 4-zone comments, and XML-to-JSON conversion
 //! test suite.
 
-#![cfg(all(feature = "cst", feature = "fmt-xml"))]
-
 use stury::formats::xml::cst::{
     MAX_XML_DEPTH, convert_xml_to_json, parse_xml_cst, parse_xml_cst_with_depth, project_xml_tape,
     xml_tape_to_json_bytes,

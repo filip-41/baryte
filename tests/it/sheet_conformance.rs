@@ -2,8 +2,6 @@
 //! ZIP/ZIP64 security, formula engine + DAG recalculation, Arrow `VectorBatch` + `TreeTape`
 //! projection, and surgical OOXML/ODS writeback.
 
-#![cfg(feature = "fmt-sheet")]
-
 use std::collections::BTreeMap;
 use std::error::Error as StdError;
 

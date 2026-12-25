@@ -3,14 +3,6 @@
 //! comprehensions, joins, grouping/rollup/cube, approximate sketches, windows, pattern matching,
 //! regex fragments, PEG grammars, search, check, lossless CST updates, and bidirectional embeds.
 
-#![cfg(all(
-    feature = "query-core",
-    feature = "cst",
-    feature = "fmt-json",
-    feature = "fmt-yaml",
-    feature = "fmt-xml"
-))]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
