@@ -2523,5 +2523,318 @@ fn toml_tape_string_simd_bloom_transition_and_header_cache_edge_cases() {
                 "expected reject for control byte 0x{bad:02x} at offset {len}"
             );
         }
+
+#[test]
+fn hcl_fast_edit_matches_cst_session_byte_for_byte_across_paths_comments_and_encodings() {
+    use stury::ops::edit::{BatchEditOp, EditOptions, EditSession, EditStep};
+
+    let assert_fast_parity = |raw: &[u8], ops: &[BatchEditOp<'_>], label: &str| {
+        let fast = EditSession::try_fast_hcl_commit(raw, ops, EditOptions::default())
+            .unwrap_or_else(|e| panic!("{label}: fast_edit unexpected err: {e:?}"))
+            .unwrap_or_else(|| panic!("{label}: expected fast path hit, got fallback"));
+        let mut sess = EditSession::parse_encoded(raw, None, FormatId::Hcl)
+            .unwrap_or_else(|e| panic!("{label}: CST parse err: {e:?}"));
+        sess.apply_batch(ops)
+            .unwrap_or_else(|e| panic!("{label}: CST apply_batch err: {e:?}"));
+        let cst = sess
+            .commit(EditOptions::default())
+            .unwrap_or_else(|e| panic!("{label}: CST commit err: {e:?}"));
+        assert_eq!(fast.bytes, cst.bytes, "{label}: bytes mismatch");
+        assert_eq!(fast.edits, cst.edits, "{label}: TextEdit mismatch");
+        assert_eq!(fast.encoding, cst.encoding, "{label}: encoding mismatch");
+        assert_eq!(
+            fast.render_original_encoding(),
+            cst.render_original_encoding(),
+            "{label}: re-encoded bytes mismatch"
+        );
+    };
+
+    // 1. Normal top-level + commented + block-nested + repeated block + object + tuple + heredoc + rollback expr.
+    let doc = concat!(
+        "# header comment\n",
+        "region = /* pre */ \"us-east-1\" /* post */ # inline\n",
+        "replicas = 3 // slash comment\n",
+        "enabled = true\n",
+        "tpl = \"${var.env}\"\n",
+        "note = <<-EOF\n",
+        "  multi-line\n",
+        "  heredoc body\n",
+        "EOF\n",
+        "expr_obj = { a = 1 }.a\n",
+        "expr_tup = [1, 2] + [3, 4]\n",
+        "locals {\n",
+        "  tags = {\n",
+        "    \"env\\nkey\" = \"dev\"\n",
+        "    owner = \"ops\", tier = 2\n",
+        "  }\n",
+        "  ports = [80, 443, 8080]\n",
+        "}\n",
+        "resource \"aws_instance\" \"web\" {\n",
+        "  ami           = \"ami-old-0\"\n",
+        "  instance_type = \"t3.micro\"\n",
+        "}\n",
+        "resource \"aws_instance\" \"web\" {\n",
+        "  ami = \"ami-old-1\"\n",
+        "}\n",
+        "resource \"aws_instance\" \"esc\\\"lbl\" {\n",
+        "  ami = \"ami-esc\"\n",
+        "}\n",
+    );
+
+    assert_fast_parity(
+        doc.as_bytes(),
+        &[
+            BatchEditOp::Set {
+                path: &[EditStep::Key("region")],
+                value: ValueSpec::String("eu-west-1".into()),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("replicas")],
+                value: ValueSpec::Int(12),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("enabled")],
+                value: ValueSpec::Bool(false),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("tpl")],
+                value: ValueSpec::String("literal ${not_tpl} %{also}".into()),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("note")],
+                value: ValueSpec::String("short".into()),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("expr_obj")],
+                value: ValueSpec::Float(2.5),
+            },
+            BatchEditOp::Set {
+                path: &[EditStep::Key("expr_tup")],
+                value: ValueSpec::Null,
+            },
+            BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("locals"),
+                    EditStep::Key("tags"),
+                    EditStep::Key("env\nkey"),
+                ],
+                value: ValueSpec::String("prod".into()),
+            },
+            BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("locals"),
+                    EditStep::Key("ports"),
+                    EditStep::Index(1),
+                ],
+                value: ValueSpec::Int(8443),
+            },
+            BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("resource"),
+                    EditStep::Key("aws_instance"),
+                    EditStep::Key("web"),
+                    EditStep::Key("ami"),
+                ],
+                value: ValueSpec::String("ami-new-0".into()),
+            },
+            BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("resource"),
+                    EditStep::Key("aws_instance"),
+                    EditStep::Key("web"),
+                    EditStep::Index(1),
+                    EditStep::Key("ami"),
+                ],
+                value: ValueSpec::String("ami-new-1".into()),
+            },
+            BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("resource"),
+                    EditStep::Key("aws_instance"),
+                    EditStep::Key("esc\"lbl"),
+                    EditStep::Key("ami"),
+                ],
+                value: ValueSpec::String("ami-esc-new".into()),
+            },
+        ],
+        "multi-path full HCL matrix",
+    );
+
+    // 2. Replacing a whole container value (object/tuple) with a scalar.
+    assert_fast_parity(
+        doc.as_bytes(),
+        &[BatchEditOp::Set {
+            path: &[EditStep::Key("locals"), EditStep::Key("ports")],
+            value: ValueSpec::Null,
+        }],
+        "replace container with scalar",
+    );
+
+    // 3. No-op edit (identical value) produces empty TextEdits matching CST.
+    assert_fast_parity(
+        doc.as_bytes(),
+        &[BatchEditOp::Set {
+            path: &[EditStep::Key("replicas")],
+            value: ValueSpec::Int(3),
+        }],
+        "no-op identical scalar",
+    );
+
+    // 4. UTF-8 BOM and UTF-16LE BOM encoding round-trip parity.
+    let mut with_bom = vec![0xEF, 0xBB, 0xBF];
+    with_bom.extend_from_slice(b"a = 1\n");
+    assert_fast_parity(
+        &with_bom,
+        &[BatchEditOp::Set {
+            path: &[EditStep::Key("a")],
+            value: ValueSpec::Int(99),
+        }],
+        "utf8-bom",
+    );
+    let mut utf16le = vec![0xFF, 0xFE];
+    for cu in "a = \"old\"\n".encode_utf16() {
+        utf16le.extend_from_slice(&cu.to_le_bytes());
+    }
+    assert_fast_parity(
+        &utf16le,
+        &[BatchEditOp::Set {
+            path: &[EditStep::Key("a")],
+            value: ValueSpec::String("new".into()),
+        }],
+        "utf16le-bom",
+    );
+}
+
+#[test]
+fn hcl_fast_edit_falls_back_cleanly_and_rejects_duplicate_or_invalid_inputs() {
+    use stury::ops::edit::{BatchEditOp, EditOptions, EditSession, EditStep};
+
+    let valid = b"a = 1\nexpr = { k = 1 }.k\nresource \"aws\" \"web\" {\n  ami = \"x\"\n}\n";
+
+    // Complex ops, verify=true, reflow, cross-format, non-scalar, duplicate paths, missing/block targets -> Ok(None).
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[EditStep::Key("a")],
+                value: ValueSpec::Int(2),
+            }],
+            EditOptions {
+                verify: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[EditStep::Key("a")],
+                value: ValueSpec::Int(2),
+            }],
+            EditOptions {
+                target_format: Some(FormatId::Json),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Delete {
+                path: &[EditStep::Key("a")],
+            }],
+            EditOptions::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[EditStep::Key("a")],
+                value: ValueSpec::Float(f64::NAN),
+            }],
+            EditOptions::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Target pointing into a rolled-back expression `{ k = 1 }.k` must NOT match inner `k`.
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[EditStep::Key("expr"), EditStep::Key("k")],
+                value: ValueSpec::Int(9),
+            }],
+            EditOptions::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    // Target pointing directly at a block or block label segment must fall back.
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[
+                    EditStep::Key("resource"),
+                    EditStep::Key("aws"),
+                    EditStep::Key("web"),
+                ],
+                value: ValueSpec::Int(1),
+            }],
+            EditOptions::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+    assert!(
+        EditSession::try_fast_hcl_commit(
+            valid,
+            &[BatchEditOp::Set {
+                path: &[EditStep::Key("resource")],
+                value: ValueSpec::Int(1),
+            }],
+            EditOptions::default(),
+        )
+        .unwrap()
+        .is_none()
+    );
+
+    // Invalid HCL & duplicate keys anywhere AFTER the matched attribute must fail identically to CST.
+    let invalid_cases: &[(&str, &[u8])] = &[
+        ("duplicate root attr", b"a = 1\nb = 2\na = 3\n"),
+        ("attr vs block collision", b"a = 1\na {}\n"),
+        (
+            "mismatched block arity",
+            b"a = 1\nblk \"x\" {}\nblk \"x\" \"y\" {}\n",
+        ),
+        ("duplicate object key", b"a = 1\nobj = { x = 1, x = 2 }\n"),
+        ("unclosed block comment", b"a = 1\n/* unclosed\n"),
+        ("unclosed string", b"a = 1\nb = \"unterminated\n"),
+        ("unclosed block", b"a = 1\nblk {\n  x = 2\n"),
+        ("invalid UTF-8 tail", b"a = 1\n# \xFF\xFE\n"),
+    ];
+    let op = [BatchEditOp::Set {
+        path: &[EditStep::Key("a")],
+        value: ValueSpec::Int(42),
+    }];
+    for &(name, bad) in invalid_cases {
+        let fast_err = EditSession::try_fast_hcl_commit(bad, &op, EditOptions::default());
+        let cst_err = EditSession::parse_encoded(bad, None, FormatId::Hcl);
+        assert!(fast_err.is_err(), "{name}: fast_edit accepted invalid HCL");
+        assert!(cst_err.is_err(), "{name}: CST accepted invalid HCL");
+        assert_eq!(
+            fast_err.unwrap_err(),
+            cst_err.unwrap_err(),
+            "{name}: error variant mismatch"
+        );
     }
 }

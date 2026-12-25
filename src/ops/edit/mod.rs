@@ -351,6 +351,45 @@ impl EditSession {
         fast_json::try_fast_json_commit(raw, ops, opts)
     }
 
+    /// Attempts a zero-CST surgical byte-span patch on HCL2 `raw` bytes for static scalar `Set`
+    /// operations on top-level or nested attribute/block/object/tuple paths, returning
+    /// `Ok(Some(commit))` when applicable or `Ok(None)` when the caller should fall back to
+    /// [`EditSession::parse_encoded`].
+    #[cfg(feature = "fmt-config")]
+    pub fn try_fast_hcl_commit(
+        raw: &[u8],
+        ops: &[BatchEditOp<'_>],
+        opts: EditOptions,
+    ) -> Result<Option<CommitResult>, EditError> {
+        if ops.is_empty()
+            || opts.verify
+            || (opts.reflow && (opts.indent.is_some() || opts.tab))
+            || opts.target_format.is_some_and(|tf| tf != FormatId::Hcl)
+        {
+            return Ok(None);
+        }
+        let Some(sets) = ops
+            .iter()
+            .map(|op| match op {
+                BatchEditOp::Set { path, value } if !path.is_empty() => Some((*path, value)),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(None);
+        };
+        let Some(res) = crate::formats::hcl::fast_edit(raw, &sets)? else {
+            return Ok(None);
+        };
+        Ok(Some(CommitResult {
+            bytes: res.bytes,
+            edits: res.edits,
+            dropped: FactMask::NONE,
+            unshared: Vec::new(),
+            encoding: res.encoding,
+        }))
+    }
+
     /// Decodes `raw` bytes using `encoding` (or auto-detected BOM encoding when `None`).
     pub fn parse_encoded(
         raw: &[u8],

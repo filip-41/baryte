@@ -25,19 +25,129 @@ use super::{
     TF_TEMPLATE,
 };
 
-const ATTR_TAG: u32 = u32::MAX;
+pub(super) const ATTR_TAG: u32 = u32::MAX;
 
 macro_rules! fwd { ($($i:item)*) => { $($i)* }; }
 fwd! {
     /// Parses an HCL2 document into a lossless [`CstTree`] with default [`HclLimits`].
     pub fn parse_hcl_cst(src: SourceBuf) -> Result<CstTree, EditError> { parse_hcl_cst_with_limits(src, HclLimits::default()) }
-    /// Validates raw UTF-8 bytes as HCL2.
-    pub fn validate(src: &[u8]) -> Result<(), EditError> { parse_hcl_cst(SourceBuf::from_utf8(src.to_vec())?).map(|_| ()) }
-    #[derive(Clone, Copy)] struct KeyEntry(u32, u32, u32, u8, bool);
+    /// Validates raw UTF-8 bytes as HCL2 without allocating a CST.
+    pub fn validate(src: &[u8]) -> Result<(), EditError> { super::fast_edit::validate_hcl_streaming(src) }
+    #[derive(Clone, Copy)] pub(super) struct KeyEntry(pub(super) u32, pub(super) u32, pub(super) u32, pub(super) u8, pub(super) bool);
     impl KeyEntry {
-        #[inline(always)] fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
+        #[inline(always)] pub(super) fn bytes<'a>(self, src: &'a [u8], arena: &'a [u8]) -> &'a [u8] { let base = if self.4 { arena } else { src }; &base[self.0 as usize..self.0 as usize + self.1 as usize] }
     }
     #[derive(Clone, Copy)] struct ExprSnap(usize, usize, u32, u32, CstSnapshot);
+}
+
+pub(super) struct NameTable {
+    pub(super) entries: Vec<KeyEntry>,
+    pub(super) arena: Vec<u8>,
+}
+
+impl NameTable {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(32),
+            arena: Vec::new(),
+        }
+    }
+    #[inline]
+    pub(super) fn find(
+        &self,
+        src: &[u8],
+        start: usize,
+        idx: Option<&NameIndex>,
+        key: &[u8],
+    ) -> Option<u32> {
+        if let Some(i) = idx {
+            return i
+                .find(key, |ei| self.entries[ei as usize].bytes(src, &self.arena))
+                .map(|ei| self.entries[ei as usize].2);
+        }
+        let first = key.first().copied().unwrap_or(0);
+        self.entries[start..].iter().find_map(|&e| {
+            (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.arena) == key)
+                .then_some(e.2)
+        })
+    }
+    #[inline]
+    pub(super) fn push(
+        &mut self,
+        src: &[u8],
+        start: usize,
+        idx: &mut Option<NameIndex>,
+        e: KeyEntry,
+    ) {
+        let ei = self.entries.len() as u32;
+        self.entries.push(e);
+        let n = self.entries.len() - start;
+        if let Some(i) = idx.as_mut() {
+            if n * 2 > i.len() {
+                *i = NameIndex::build(start, self.entries.len(), |k| {
+                    self.entries[k as usize].bytes(src, &self.arena)
+                });
+            } else {
+                i.insert_slot(ei, e.bytes(src, &self.arena));
+            }
+        } else if n > LINEAR_NAME_LIMIT {
+            *idx = Some(NameIndex::build(start, self.entries.len(), |k| {
+                self.entries[k as usize].bytes(src, &self.arena)
+            }));
+        }
+    }
+    #[inline]
+    pub(super) fn push_src(
+        &mut self,
+        src: &[u8],
+        start: usize,
+        idx: &mut Option<NameIndex>,
+        s: usize,
+        e: usize,
+        tag: u32,
+    ) {
+        self.push(
+            src,
+            start,
+            idx,
+            KeyEntry(s as u32, (e - s) as u32, tag, src[s], false),
+        );
+    }
+    pub(super) fn intern_obj_key(
+        &mut self,
+        src: &[u8],
+        ktk: TK,
+        ks: usize,
+        ke: usize,
+    ) -> Result<KeyEntry, EditError> {
+        if ktk != TK::STRING {
+            return Ok(KeyEntry(
+                ks as u32,
+                (ke - ks) as u32,
+                ATTR_TAG,
+                src[ks],
+                false,
+            ));
+        }
+        Ok(match decode_hcl_string(&src[ks..ke])? {
+            Cow::Borrowed(s) => KeyEntry(
+                (ks + 1) as u32,
+                (ke - ks - 2) as u32,
+                ATTR_TAG,
+                s.as_bytes().first().copied().unwrap_or(0),
+                false,
+            ),
+            Cow::Owned(s) => {
+                let off = u32::try_from(self.arena.len())
+                    .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
+                let len = u32::try_from(s.len())
+                    .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
+                let first = s.as_bytes().first().copied().unwrap_or(0);
+                self.arena.extend_from_slice(s.as_bytes());
+                KeyEntry(off, len, ATTR_TAG, first, true)
+            }
+        })
+    }
 }
 
 /// Parses an HCL2 document into a lossless [`CstTree`] enforcing `limits`.
@@ -51,8 +161,7 @@ pub fn parse_hcl_cst_with_limits(src: SourceBuf, limits: HclLimits) -> Result<Cs
         node_count: 0,
         rescan_budget,
         labels: Vec::new(),
-        name_entries: Vec::with_capacity(32),
-        key_arena: Vec::new(),
+        names: NameTable::new(),
     };
     p.parse_root()?;
     Ok(p.builder.finish()?)
@@ -80,8 +189,7 @@ struct HclParser {
     node_count: usize,
     rescan_budget: usize,
     labels: Vec<(TK, u8, usize, usize, u32, u32)>,
-    name_entries: Vec<KeyEntry>,
-    key_arena: Vec<u8>,
+    names: NameTable,
 }
 
 impl HclParser {
@@ -92,12 +200,11 @@ impl HclParser {
         #[inline] fn push_tok(&mut self, tk: TK, tf: u8, (s, len): (usize, usize), (l0, l1, t1): (u32, u32, u32)) -> Result<(), EditError> { self.builder.push_token_marked(tk, tf, SpanRef::source(s, len)?, l0, l1, t1)?; Ok(()) }
         #[inline] fn push_punct(&mut self, s: usize, len: usize, l0: u32, l1: u32, t1: u32) -> Result<(), EditError> { self.push_tok(TK::PUNCT, 0, (s, len), (l0, l1, t1)) }
         #[inline] fn push_leaf(&mut self, nk: SK, meta: u32, tk: TK, tf: u8, (s, len): (usize, usize), tr: (u32, u32, u32)) -> Result<(), EditError> { self.builder.push_leaf_node_marked(nk, meta, tk, tf, SpanRef::source(s, len)?, tr)?; Ok(()) }
-        #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { let src = self.builder.source_bytes(); if let Some(i) = idx { return i.find(key, |ei| self.name_entries[ei as usize].bytes(src, &self.key_arena)).map(|ei| self.name_entries[ei as usize].2); } let first = key.first().copied().unwrap_or(0); self.name_entries[start..].iter().find_map(|&e| (e.1 as usize == key.len() && e.3 == first && e.bytes(src, &self.key_arena) == key).then_some(e.2)) }
-        #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { let (ei, src) = (self.name_entries.len() as u32, self.builder.source_bytes()); self.name_entries.push(e); let n = self.name_entries.len() - start; if let Some(i) = idx.as_mut() { if n * 2 > i.len() { *i = NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena)); } else { i.insert_slot(ei, e.bytes(src, &self.key_arena)); } } else if n > LINEAR_NAME_LIMIT { *idx = Some(NameIndex::build(start, self.name_entries.len(), |k| self.name_entries[k as usize].bytes(src, &self.key_arena))); } }
-        #[inline] fn push_src_name(&mut self, start: usize, idx: &mut Option<NameIndex>, s: usize, e: usize, tag: u32) { self.push_name(start, idx, KeyEntry(s as u32, (e - s) as u32, tag, self.src()[s], false)); }
+        #[inline] fn find_name(&self, start: usize, idx: Option<&NameIndex>, key: &[u8]) -> Option<u32> { self.names.find(self.builder.source_bytes(), start, idx, key) }
+        #[inline] fn push_name(&mut self, start: usize, idx: &mut Option<NameIndex>, e: KeyEntry) { self.names.push(self.builder.source_bytes(), start, idx, e); }
+        #[inline] fn push_src_name(&mut self, start: usize, idx: &mut Option<NameIndex>, s: usize, e: usize, tag: u32) { self.names.push_src(self.builder.source_bytes(), start, idx, s, e, tag); }
         #[inline] fn charge_rescan(&mut self, bytes: usize) -> Result<(), EditError> { if bytes > self.rescan_budget { return Err(EditError::Limit(CstLimitError::NodeLimitExceeded)); } self.rescan_budget -= bytes; Ok(()) }
         #[inline] fn scan_quoted_at(&mut self, s: usize, d: usize) -> Result<(usize, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_quoted_budgeted(self.builder.source_bytes(), s, max_d, &mut self.rescan_budget) }
-        #[inline] fn scan_heredoc_at(&mut self, s: usize, d: usize) -> Result<(usize, bool, bool), EditError> { let max_d = self.limits.max_depth.saturating_sub(d).saturating_add(1); scan_hcl_heredoc_budgeted(self.builder.source_bytes(), s, max_d, &mut self.rescan_budget) }
         #[cold] fn rollback_to_expr(&mut self, ExprSnap(sp, nc, l0, l1, bsnap): ExprSnap, se: bool, ab: bool, depth: usize) -> Result<(), EditError> { self.builder.rollback(bsnap); (self.pos, self.node_count) = (sp, nc); let end = self.scan_general_expr(se, depth)?; self.charge_rescan(end.saturating_sub(sp))?; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_leaf(SK_EXPR, 0, TK::SCALAR, 0, (sp, end - sp), (l0, l1, t1)) }
         fn close_delim(&mut self, l0: u32, l1: u32, se: bool, ab: bool, depth: usize, snap: ExprSnap) -> Result<(), EditError> { let cp = self.pos; if has_expr_cont(self.src(), cp + 1, se) { return self.rollback_to_expr(snap, se, ab, depth); } self.pos = cp + 1; self.finish_val_trailing(se, ab)?; let t1 = self.builder.mark_trivia(); self.push_punct(cp, 1, l0, l1, t1)?; self.builder.finish_node()?; Ok(()) }
         fn finish_comma_item(&mut self, p0: u32, p1: u32) -> Result<(), EditError> { let cp = self.pos; self.pos += 1; self.collect_inline_tail()?; let t1 = self.builder.mark_trivia(); self.push_punct(cp, 1, p0, p1, t1)?; self.builder.finish_node()?; Ok(()) }
@@ -135,7 +242,7 @@ impl HclParser {
                         }
                         self.push_tok(TK::EOF, 0, (self.pos, 0), (l0, l1, l1))?;
                         self.builder.finish_node()?;
-                        self.name_entries.truncate(es);
+                        self.names.entries.truncate(es);
                         stack.pop();
                         break;
                     }
@@ -148,7 +255,7 @@ impl HclParser {
                         let t1 = self.builder.mark_trivia();
                         self.push_punct(cp, 1, l0, l1, t1)?;
                         self.builder.finish_node()?;
-                        self.name_entries.truncate(es);
+                        self.names.entries.truncate(es);
                         stack.pop();
                         continue;
                     }
@@ -255,7 +362,7 @@ impl HclParser {
                         self.push_punct(op, 1, o0, o0, o1)?;
                         stack.push(ParseFrame::Body(
                             true,
-                            self.name_entries.len(),
+                            self.names.entries.len(),
                             None,
                             false,
                             next_depth,
@@ -313,8 +420,8 @@ impl HclParser {
                             }
                             Some(b'}') => {
                                 self.builder.finish_node()?;
-                                self.name_entries.truncate(es);
-                                self.key_arena.truncate(as_);
+                                self.names.entries.truncate(es);
+                                self.names.arena.truncate(as_);
                                 self.close_delim(m0, p1, se, ab, depth, snap)?;
                                 stack.pop();
                                 continue;
@@ -329,8 +436,8 @@ impl HclParser {
                     let m1 = self.builder.mark_trivia();
                     let c = *self.src().get(self.pos).ok_or(EditError::SyntaxError)?;
                     if c == b'}' {
-                        self.name_entries.truncate(es);
-                        self.key_arena.truncate(as_);
+                        self.names.entries.truncate(es);
+                        self.names.arena.truncate(as_);
                         self.close_delim(m0, m1, se, ab, depth, snap)?;
                         stack.pop();
                         continue;
@@ -342,33 +449,14 @@ impl HclParser {
                     self.builder.start_node(SK::MEMBER, NF::FLOW, 0)?;
                     let ks = self.pos;
                     let (ktk, ktf, ke) = self.scan_obj_key(ks, c, depth + 1)?;
-                    let ke_entry = if ktk == TK::STRING {
-                        match decode_hcl_string(&self.src()[ks..ke])? {
-                            Cow::Borrowed(s) => KeyEntry(
-                                (ks + 1) as u32,
-                                (ke - ks - 2) as u32,
-                                ATTR_TAG,
-                                s.as_bytes().first().copied().unwrap_or(0),
-                                false,
-                            ),
-                            Cow::Owned(s) => {
-                                let off = u32::try_from(self.key_arena.len())
-                                    .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
-                                let len = u32::try_from(s.len())
-                                    .map_err(|_| EditError::Limit(CstLimitError::SourceTooLarge))?;
-                                let first = s.as_bytes().first().copied().unwrap_or(0);
-                                self.key_arena.extend_from_slice(s.as_bytes());
-                                KeyEntry(off, len, ATTR_TAG, first, true)
-                            }
-                        }
-                    } else {
-                        KeyEntry(ks as u32, (ke - ks) as u32, ATTR_TAG, self.src()[ks], false)
-                    };
+                    let ke_entry =
+                        self.names
+                            .intern_obj_key(self.builder.source_bytes(), ktk, ks, ke)?;
                     if self
                         .find_name(
                             es,
                             idx.as_ref(),
-                            ke_entry.bytes(self.src(), &self.key_arena),
+                            ke_entry.bytes(self.src(), &self.names.arena),
                         )
                         .is_some()
                     {
@@ -402,34 +490,18 @@ impl HclParser {
     }
 
     fn scan_obj_key(&mut self, ks: usize, c: u8, d: usize) -> Result<(TK, u8, usize), EditError> {
-        let mut is_id = false;
-        let (ktk, ktf, ke) = if c == b'"' {
-            let (e, tpl) = self.scan_quoted_at(ks, d)?;
-            self.pos = e;
-            (
-                TK::STRING,
-                TF::DOUBLE_QUOTED | if tpl { TF_TEMPLATE } else { 0 },
-                e,
-            )
-        } else if c != b'('
-            && let Some(e) = scan_ident_end(self.src(), ks)?
-        {
-            (self.pos, is_id) = (e, true);
-            (TK::IDENT, 0, e)
-        } else if c.is_ascii_digit() {
-            let e = self.try_scan_num(ks)?.ok_or(EditError::SyntaxError)?;
-            self.pos = e;
-            (TK::NUMBER, 0, e)
-        } else {
-            return Ok((TK::SCALAR, 0, self.scan_general_expr(true, d)?));
-        };
-        if (is_id && self.src().get(self.pos) == Some(&b'('))
-            || has_expr_cont(self.src(), self.pos, true)
-        {
-            self.pos = ks;
-            return Ok((TK::SCALAR, 0, self.scan_general_expr(true, d)?));
-        }
-        Ok((ktk, ktf, ke))
+        let mut pos = self.pos;
+        let res = scan_obj_key_raw(
+            self.builder.source_bytes(),
+            &mut pos,
+            ks,
+            c,
+            d,
+            self.limits.max_depth,
+            &mut self.rescan_budget,
+        );
+        self.pos = pos;
+        res
     }
 
     fn start_expr(
@@ -459,8 +531,8 @@ impl HclParser {
                 ParseFrame::Object(
                     se,
                     ab,
-                    self.name_entries.len(),
-                    self.key_arena.len(),
+                    self.names.entries.len(),
+                    self.names.arena.len(),
                     None,
                     None,
                     d,
@@ -483,51 +555,19 @@ impl HclParser {
         se: bool,
         d: usize,
     ) -> Result<(SK, TK, u8, usize), EditError> {
-        if b == b'"' {
-            let (e, tpl) = self.scan_quoted_at(s, d)?;
-            if !has_expr_cont(self.src(), e, se) {
-                self.pos = e;
-                return Ok((
-                    SK::SCALAR,
-                    TK::STRING,
-                    TF::DOUBLE_QUOTED | if tpl { TF_TEMPLATE } else { 0 },
-                    e,
-                ));
-            }
-            self.charge_rescan(e.saturating_sub(s))?;
-        } else if b == b'<' && self.src().get(s + 1) == Some(&b'<') {
-            let (e, ind, tpl) = self.scan_heredoc_at(s, d)?;
-            if !has_expr_cont(self.src(), e, se) {
-                self.pos = e;
-                return Ok((
-                    SK_HEREDOC,
-                    TK::SCALAR,
-                    (if ind { TF_HEREDOC_INDENTED } else { 0 }) | if tpl { TF_TEMPLATE } else { 0 },
-                    e,
-                ));
-            }
-            self.charge_rescan(e.saturating_sub(s))?;
-        } else if let Some(e) = scan_ident_end(self.src(), s)? {
-            let kw = match &self.src()[s..e] {
-                b"true" | b"false" => Some(TK::BOOL),
-                b"null" => Some(TK::NULL),
-                _ => None,
-            };
-            if let Some(tk) = kw
-                && !has_expr_cont(self.src(), e, se)
-            {
-                self.pos = e;
-                return Ok((SK::SCALAR, tk, 0, e));
-            }
-        } else if (b.is_ascii_digit()
-            || (b == b'-' && self.src().get(s + 1).is_some_and(u8::is_ascii_digit)))
-            && let Some(e) = self.try_scan_num(s)?
-            && !has_expr_cont(self.src(), e, se)
-        {
-            self.pos = e;
-            return Ok((SK::SCALAR, TK::NUMBER, 0, e));
-        }
-        Ok((SK_EXPR, TK::SCALAR, 0, self.scan_general_expr(se, d)?))
+        let mut pos = self.pos;
+        let res = scan_leaf_or_expr_raw(
+            self.builder.source_bytes(),
+            &mut pos,
+            s,
+            b,
+            se,
+            d,
+            self.limits.max_depth,
+            &mut self.rescan_budget,
+        );
+        self.pos = pos;
+        res
     }
 
     fwd! {
@@ -586,199 +626,354 @@ impl HclParser {
         }
     }
 
-    fn try_scan_num(&self, start: usize) -> Result<Option<usize>, EditError> {
-        let src = self.src();
-        let mut i = start + usize::from(src.get(start) == Some(&b'-'));
+    fn scan_general_expr(&mut self, stop_nl: bool, depth: usize) -> Result<usize, EditError> {
+        let mut pos = self.pos;
+        let res = scan_general_expr_raw(
+            self.builder.source_bytes(),
+            &mut pos,
+            stop_nl,
+            depth,
+            self.limits.max_depth,
+            &mut self.rescan_budget,
+        );
+        self.pos = pos;
+        res
+    }
+}
+
+pub(super) fn try_scan_num(src: &[u8], start: usize) -> Result<Option<usize>, EditError> {
+    let mut i = start + usize::from(src.get(start) == Some(&b'-'));
+    if !src.get(i).is_some_and(u8::is_ascii_digit) {
+        return Ok(None);
+    }
+    while i < src.len() && src[i].is_ascii_digit() {
+        i += 1;
+    }
+    if src.get(i) == Some(&b'.') && src.get(i + 1).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+        while i < src.len() && src[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if matches!(src.get(i), Some(b'e' | b'E')) {
+        i += 1 + usize::from(matches!(src.get(i + 1), Some(b'+' | b'-')));
         if !src.get(i).is_some_and(u8::is_ascii_digit) {
-            return Ok(None);
+            return Err(EditError::SyntaxError);
         }
         while i < src.len() && src[i].is_ascii_digit() {
             i += 1;
         }
-        if src.get(i) == Some(&b'.') && src.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-            while i < src.len() && src[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        if matches!(src.get(i), Some(b'e' | b'E')) {
-            i += 1 + usize::from(matches!(src.get(i + 1), Some(b'+' | b'-')));
-            if !src.get(i).is_some_and(u8::is_ascii_digit) {
-                return Err(EditError::SyntaxError);
-            }
-            while i < src.len() && src[i].is_ascii_digit() {
-                i += 1;
-            }
-        }
-        if src
-            .get(i)
-            .is_some_and(|&ch| ch >= 0x80 || is_ident_start_ascii(ch))
-        {
-            return Err(EditError::SyntaxError);
-        }
-        Ok(Some(i))
     }
+    if src
+        .get(i)
+        .is_some_and(|&ch| ch >= 0x80 || is_ident_start_ascii(ch))
+    {
+        return Err(EditError::SyntaxError);
+    }
+    Ok(Some(i))
+}
 
-    fn scan_general_expr(&mut self, stop_nl: bool, depth: usize) -> Result<usize, EditError> {
-        self.check_depth(depth)?;
-        let (start, len) = (self.pos, self.src().len());
-        let (
-            mut delims,
-            mut last_end,
-            mut expect_op,
-            mut prev_dot,
-            mut prev_lbrack,
-            mut dangling_op,
-            mut tern_depth,
-        ) = (Vec::<u8>::new(), start, true, false, false, false, 0usize);
-        macro_rules! adv {
-            ($p:expr, $eo:expr, $pd:expr, $pl:expr, $do_:expr) => {{
-                let next = $p;
-                (
-                    self.pos,
-                    last_end,
-                    expect_op,
-                    prev_dot,
-                    prev_lbrack,
-                    dangling_op,
-                ) = (next, next, $eo, $pd, $pl, $do_);
-            }};
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_obj_key_raw(
+    src: &[u8],
+    pos: &mut usize,
+    ks: usize,
+    c: u8,
+    d: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Result<(TK, u8, usize), EditError> {
+    let mut is_id = false;
+    let max_d = max_depth.saturating_sub(d).saturating_add(1);
+    let (ktk, ktf, ke) = if c == b'"' {
+        let (e, tpl) = scan_hcl_quoted_budgeted(src, ks, max_d, budget)?;
+        *pos = e;
+        (
+            TK::STRING,
+            TF::DOUBLE_QUOTED | if tpl { TF_TEMPLATE } else { 0 },
+            e,
+        )
+    } else if c != b'('
+        && let Some(e) = scan_ident_end(src, ks)?
+    {
+        (*pos, is_id) = (e, true);
+        (TK::IDENT, 0, e)
+    } else if c.is_ascii_digit() {
+        let e = try_scan_num(src, ks)?.ok_or(EditError::SyntaxError)?;
+        *pos = e;
+        (TK::NUMBER, 0, e)
+    } else {
+        return Ok((
+            TK::SCALAR,
+            0,
+            scan_general_expr_raw(src, pos, true, d, max_depth, budget)?,
+        ));
+    };
+    if (is_id && src.get(*pos) == Some(&b'(')) || has_expr_cont(src, *pos, true) {
+        *pos = ks;
+        return Ok((
+            TK::SCALAR,
+            0,
+            scan_general_expr_raw(src, pos, true, d, max_depth, budget)?,
+        ));
+    }
+    Ok((ktk, ktf, ke))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scan_leaf_or_expr_raw(
+    src: &[u8],
+    pos: &mut usize,
+    s: usize,
+    b: u8,
+    se: bool,
+    d: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Result<(SK, TK, u8, usize), EditError> {
+    let max_d = max_depth.saturating_sub(d).saturating_add(1);
+    if b == b'"' {
+        let (e, tpl) = scan_hcl_quoted_budgeted(src, s, max_d, budget)?;
+        if !has_expr_cont(src, e, se) {
+            *pos = e;
+            return Ok((
+                SK::SCALAR,
+                TK::STRING,
+                TF::DOUBLE_QUOTED | if tpl { TF_TEMPLATE } else { 0 },
+                e,
+            ));
         }
-        while self.pos < len {
-            let (nested, b) = (!delims.is_empty(), self.src()[self.pos]);
-            if let Some(nnl) = step_eol_at(self.src(), self.pos) {
-                if !nested {
-                    if expect_op {
-                        return Err(EditError::SyntaxError);
-                    }
-                    let (next, _, ok) = skip_ign_raw(self.src(), self.pos);
-                    if stop_nl || !ok || !starts_bin_or_tern(self.src(), next) {
-                        break;
-                    }
+        let cost = e.saturating_sub(s);
+        if cost > *budget {
+            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        *budget -= cost;
+    } else if b == b'<' && src.get(s + 1) == Some(&b'<') {
+        let (e, ind, tpl) = scan_hcl_heredoc_budgeted(src, s, max_d, budget)?;
+        if !has_expr_cont(src, e, se) {
+            *pos = e;
+            return Ok((
+                SK_HEREDOC,
+                TK::SCALAR,
+                (if ind { TF_HEREDOC_INDENTED } else { 0 }) | if tpl { TF_TEMPLATE } else { 0 },
+                e,
+            ));
+        }
+        let cost = e.saturating_sub(s);
+        if cost > *budget {
+            return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+        }
+        *budget -= cost;
+    } else if let Some(e) = scan_ident_end(src, s)? {
+        let kw = match &src[s..e] {
+            b"true" | b"false" => Some(TK::BOOL),
+            b"null" => Some(TK::NULL),
+            _ => None,
+        };
+        if let Some(tk) = kw
+            && !has_expr_cont(src, e, se)
+        {
+            *pos = e;
+            return Ok((SK::SCALAR, tk, 0, e));
+        }
+    } else if (b.is_ascii_digit() || (b == b'-' && src.get(s + 1).is_some_and(u8::is_ascii_digit)))
+        && let Some(e) = try_scan_num(src, s)?
+        && !has_expr_cont(src, e, se)
+    {
+        *pos = e;
+        return Ok((SK::SCALAR, TK::NUMBER, 0, e));
+    }
+    Ok((
+        SK_EXPR,
+        TK::SCALAR,
+        0,
+        scan_general_expr_raw(src, pos, se, d, max_depth, budget)?,
+    ))
+}
+
+pub(super) fn scan_general_expr_raw(
+    src: &[u8],
+    pos: &mut usize,
+    stop_nl: bool,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Result<usize, EditError> {
+    if depth > max_depth {
+        return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
+    }
+    let (start, len) = (*pos, src.len());
+    let (
+        mut delims,
+        mut last_end,
+        mut expect_op,
+        mut prev_dot,
+        mut prev_lbrack,
+        mut dangling_op,
+        mut tern_depth,
+    ) = (Vec::<u8>::new(), start, true, false, false, false, 0usize);
+    macro_rules! adv {
+        ($p:expr, $eo:expr, $pd:expr, $pl:expr, $do_:expr) => {{
+            let next = $p;
+            (
+                *pos,
+                last_end,
+                expect_op,
+                prev_dot,
+                prev_lbrack,
+                dangling_op,
+            ) = (next, next, $eo, $pd, $pl, $do_);
+        }};
+    }
+    while *pos < len {
+        let (nested, b) = (!delims.is_empty(), src[*pos]);
+        if let Some(nnl) = step_eol_at(src, *pos) {
+            if !nested {
+                if expect_op {
+                    return Err(EditError::SyntaxError);
                 }
-                self.pos = nnl;
-                continue;
-            }
-            if b == b'#' || self.src().get(self.pos..self.pos + 2) == Some(b"//") {
-                if !nested {
-                    if expect_op {
-                        return Err(EditError::SyntaxError);
-                    }
+                let (next, _, ok) = skip_ign_raw(src, *pos);
+                if stop_nl || !ok || !starts_bin_or_tern(src, next) {
                     break;
                 }
-                while self.pos < len && self.src()[self.pos] != b'\n' {
-                    self.pos += 1;
-                }
-                continue;
             }
-            match b {
-                b' ' | b'\t' => self.pos += 1,
-                b'/' if self.src().get(self.pos + 1) == Some(&b'*') => {
-                    self.pos = skip_bc(self.src(), self.pos).ok_or(EditError::SyntaxError)?;
+            *pos = nnl;
+            continue;
+        }
+        if b == b'#' || src.get(*pos..*pos + 2) == Some(b"//") {
+            if !nested {
+                if expect_op {
+                    return Err(EditError::SyntaxError);
                 }
-                b',' | b']' | b'}' | b')' if !nested => break,
-                b',' => adv!(self.pos + 1, true, false, false, false),
-                b'=' if !nested && !matches!(self.src().get(self.pos + 1), Some(b'=' | b'>')) => {
+                break;
+            }
+            *pos = memchr::memchr(b'\n', &src[*pos..]).map_or(len, |r| *pos + r);
+            continue;
+        }
+        match b {
+            b' ' | b'\t' => *pos += 1,
+            b'/' if src.get(*pos + 1) == Some(&b'*') => {
+                *pos = skip_bc(src, *pos).ok_or(EditError::SyntaxError)?;
+            }
+            b',' | b']' | b'}' | b')' if !nested => break,
+            b',' => adv!(*pos + 1, true, false, false, false),
+            b'=' if !nested && !matches!(src.get(*pos + 1), Some(b'=' | b'>')) => {
+                break;
+            }
+            b':' if !nested && !expect_op => {
+                if tern_depth > 0 {
+                    tern_depth -= 1;
+                    adv!(*pos + 1, true, false, false, true);
+                } else {
                     break;
                 }
-                b':' if !nested && !expect_op => {
-                    if tern_depth > 0 {
-                        tern_depth -= 1;
-                        adv!(self.pos + 1, true, false, false, true);
-                    } else {
-                        break;
-                    }
+            }
+            b'(' | b'[' | b'{' => {
+                delims.push(match b {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                });
+                if depth + delims.len() > max_depth {
+                    return Err(EditError::Limit(CstLimitError::NodeLimitExceeded));
                 }
-                b'(' | b'[' | b'{' => {
-                    delims.push(match b {
-                        b'(' => b')',
-                        b'[' => b']',
-                        _ => b'}',
-                    });
-                    self.check_depth(depth + delims.len())?;
-                    adv!(self.pos + 1, true, false, b == b'[', false);
+                adv!(*pos + 1, true, false, b == b'[', false);
+            }
+            b')' | b']' | b'}' => {
+                if dangling_op || delims.pop() != Some(b) {
+                    return Err(EditError::SyntaxError);
                 }
-                b')' | b']' | b'}' => {
-                    if dangling_op || delims.pop() != Some(b) {
-                        return Err(EditError::SyntaxError);
-                    }
-                    adv!(self.pos + 1, false, false, false, false);
-                }
-                b'"' => adv!(
-                    self.scan_quoted_at(self.pos, depth + delims.len())?.0,
+                adv!(*pos + 1, false, false, false, false);
+            }
+            b'"' => {
+                let max_d = max_depth
+                    .saturating_sub(depth + delims.len())
+                    .saturating_add(1);
+                adv!(
+                    scan_hcl_quoted_budgeted(src, *pos, max_d, budget)?.0,
                     false,
                     false,
                     false,
                     false
-                ),
-                b'<' if self.src().get(self.pos + 1) == Some(&b'<') => {
-                    adv!(
-                        self.scan_heredoc_at(self.pos, depth + delims.len())?.0,
-                        false,
-                        false,
-                        false,
-                        false
-                    );
+                );
+            }
+            b'<' if src.get(*pos + 1) == Some(&b'<') => {
+                let max_d = max_depth
+                    .saturating_sub(depth + delims.len())
+                    .saturating_add(1);
+                adv!(
+                    scan_hcl_heredoc_budgeted(src, *pos, max_d, budget)?.0,
+                    false,
+                    false,
+                    false,
+                    false
+                );
+            }
+            b'*' if prev_dot || prev_lbrack => adv!(*pos + 1, false, false, false, false),
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'!' | b'?' | b'&' | b'|' | b'<' | b'>' | b'='
+            | b':' => {
+                if b == b'?' && !nested {
+                    tern_depth += 1;
                 }
-                b'*' if prev_dot || prev_lbrack => adv!(self.pos + 1, false, false, false, false),
-                b'+' | b'-' | b'*' | b'/' | b'%' | b'!' | b'?' | b'&' | b'|' | b'<' | b'>'
-                | b'=' | b':' => {
-                    if b == b'?' && !nested {
-                        tern_depth += 1;
-                    }
-                    let step = match (b, self.src().get(self.pos + 1)) {
-                        (b'=', Some(b'=' | b'>'))
-                        | (b'!' | b'<' | b'>', Some(b'='))
-                        | (b'&', Some(b'&'))
-                        | (b'|', Some(b'|')) => 2,
-                        _ => 1,
-                    };
-                    adv!(self.pos + step, true, false, false, true);
-                }
-                b'.' => {
-                    let ell = self.src().get(self.pos..self.pos + 3) == Some(b"...");
-                    adv!(self.pos + if ell { 3 } else { 1 }, !ell, !ell, false, !ell);
-                }
-                _ => {
-                    let end = if let Some(e) = scan_ident_end(self.src(), self.pos)? {
-                        e
-                    } else if b.is_ascii_digit() {
-                        self.try_scan_num(self.pos)?.ok_or(EditError::SyntaxError)?
-                    } else {
-                        return Err(EditError::SyntaxError);
-                    };
-                    adv!(end, false, false, false, false);
-                }
+                let step = match (b, src.get(*pos + 1)) {
+                    (b'=', Some(b'=' | b'>'))
+                    | (b'!' | b'<' | b'>', Some(b'='))
+                    | (b'&', Some(b'&'))
+                    | (b'|', Some(b'|')) => 2,
+                    _ => 1,
+                };
+                adv!(*pos + step, true, false, false, true);
+            }
+            b'.' => {
+                let ell = src.get(*pos..*pos + 3) == Some(b"...");
+                adv!(*pos + if ell { 3 } else { 1 }, !ell, !ell, false, !ell);
+            }
+            _ => {
+                let end = if let Some(e) = scan_ident_end(src, *pos)? {
+                    e
+                } else if b.is_ascii_digit() {
+                    try_scan_num(src, *pos)?.ok_or(EditError::SyntaxError)?
+                } else {
+                    return Err(EditError::SyntaxError);
+                };
+                adv!(end, false, false, false, false);
             }
         }
-        if !delims.is_empty() || tern_depth != 0 || last_end == start || expect_op {
-            return Err(EditError::SyntaxError);
-        }
-        self.pos = last_end;
-        Ok(last_end)
     }
+    if !delims.is_empty() || tern_depth != 0 || last_end == start || expect_op {
+        return Err(EditError::SyntaxError);
+    }
+    *pos = last_end;
+    Ok(last_end)
 }
 
 fwd! {
     #[inline(always)]
-    fn skip_run(src: &[u8], mut p: usize, b: u8) -> usize {
+    pub(super) fn skip_run(src: &[u8], mut p: usize, b: u8) -> usize {
         for &c in &src[p..] { if c != b { break; } p += 1; }
         p
     }
-    fn skip_bc(src: &[u8], start: usize) -> Option<usize> {
+    pub(super) fn skip_bc(src: &[u8], start: usize) -> Option<usize> {
         let mut i = start + 2;
-        while i + 1 < src.len() { if src[i] == b'*' && src[i + 1] == b'/' { return Some(i + 2); } i += 1; }
+        while i + 1 < src.len() {
+            let rel = memchr::memchr(b'*', &src[i..src.len() - 1])?;
+            let p = i + rel;
+            if src[p + 1] == b'/' { return Some(p + 2); }
+            i = p + 1;
+        }
         None
     }
-    fn skip_ign_raw(src: &[u8], mut p: usize) -> (usize, bool, bool) {
+    pub(super) fn skip_ign_raw(src: &[u8], mut p: usize) -> (usize, bool, bool) {
         let mut nl = false;
         while p < src.len() {
             match src[p] {
                 b' ' | b'\t' => p += 1,
                 b'\n' => { nl = true; p += 1; }
                 b'\r' if src.get(p + 1) == Some(&b'\n') => { nl = true; p += 2; }
-                b'#' | b'/' if src[p] == b'#' || src.get(p + 1) == Some(&b'/') => while p < src.len() && src[p] != b'\n' { p += 1; },
-                b'/' if src.get(p + 1) == Some(&b'*') => { let Some(e) = skip_bc(src, p) else { return (src.len(), nl, false); }; nl |= src[p..e].contains(&b'\n'); p = e; }
+                b'#' | b'/' if src[p] == b'#' || src.get(p + 1) == Some(&b'/') => {
+                    p = memchr::memchr(b'\n', &src[p..]).map_or(src.len(), |r| p + r);
+                }
+                b'/' if src.get(p + 1) == Some(&b'*') => { let Some(e) = skip_bc(src, p) else { return (src.len(), nl, false); }; nl |= memchr::memchr(b'\n', &src[p..e]).is_some(); p = e; }
                 _ => break,
             }
         }
@@ -794,7 +989,7 @@ fwd! {
         }
     }
     #[inline(always)]
-    fn has_expr_cont(src: &[u8], pos: usize, stop_nl: bool) -> bool {
+    pub(super) fn has_expr_cont(src: &[u8], pos: usize, stop_nl: bool) -> bool {
         let Some(&b) = src.get(pos) else { return false; };
         if matches!(b, b',' | b']' | b'}') || (stop_nl && matches!(b, b'\n' | b'\r' | b'#')) {
             return false;
@@ -829,7 +1024,7 @@ fwd! {
         cur < src.len() && (starts_bin_or_tern(src, cur) || src[cur] == b'[' || (src[cur] == b'.' && src.get(cur..cur + 3) != Some(b"...")))
     }
     #[inline]
-    fn looks_like_for(src: &[u8], after_open: usize, open_ch: u8) -> bool {
+    pub(super) fn looks_like_for(src: &[u8], after_open: usize, open_ch: u8) -> bool {
         if !matches!(src.get(after_open), Some(b'f' | b' ' | b'\t' | b'\n' | b'\r' | b'#' | b'/')) {
             return false;
         }

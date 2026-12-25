@@ -9,7 +9,7 @@ use crate::engine::auto::regex::{RegexCache, RegexScratch};
 use crate::host::CancelToken;
 use crate::ir::{BuiltinId, EvalDialect, JqBinOp, JqFormatKind, Op};
 use crate::model::columnar::hash::{f64_to_sortable_u64, hash_bytes, mix64};
-use crate::model::{NodeKind as NK, TreeTape};
+use crate::model::{NodeKind as NK, TreeTape, node_flags};
 
 use super::super::eval_vm_stdlib_builtin;
 use super::super::exec::{lookup_field_bytes, unbox_primitive};
@@ -733,6 +733,30 @@ fn sort_indices_by_keys(
     err.map_or(Ok(idxs), Err)
 }
 
+#[inline]
+fn bucket_rehash<T>(
+    tbl: &mut Vec<u32>,
+    mask: &mut usize,
+    hv: u64,
+    items: &[T],
+    h_of: impl Fn(&T) -> u64,
+) -> usize {
+    *mask = tbl.len() * 2 - 1;
+    *tbl = vec![0u32; tbl.len() * 2];
+    for (gi, it) in items.iter().enumerate() {
+        let mut p = (h_of(it) as usize) & *mask;
+        while tbl[p] != 0 {
+            p = (p + 1) & *mask;
+        }
+        tbl[p] = (gi + 1) as u32;
+    }
+    let mut at = (hv as usize) & *mask;
+    while tbl[at] != 0 {
+        at = (at + 1) & *mask;
+    }
+    at
+}
+
 /// Unified `O(N + G log G)` hash-bucketing for integer or string keys.
 fn bucket_emit(
     elems: &[VH],
@@ -743,13 +767,13 @@ fn bucket_emit(
     cmp_idx: impl Fn(usize, usize, &VmStore<'_>) -> Ordering,
 ) -> VH {
     let (mut tbl, mut mask) = (vec![0u32; 128], 127usize);
-    let mut gs: Vec<(u32, u64, u32, u32)> = Vec::with_capacity(32);
-    let mut nxt = if is_group {
-        vec![u32::MAX; elems.len()]
+    let mut gs: Vec<(u32, u64, u32)> = Vec::with_capacity(32);
+    let mut groups: Vec<Vec<VH>> = if is_group {
+        Vec::with_capacity(32)
     } else {
         Vec::new()
     };
-    for i in 0..elems.len() {
+    for (i, &el) in elems.iter().enumerate() {
         let hv = hash_at(i, store);
         let (mut at, mut hit) = ((hv as usize) & mask, None);
         while tbl[at] != 0 {
@@ -762,42 +786,28 @@ fn bucket_emit(
         }
         if let Some(gi) = hit {
             if is_group {
-                nxt[gs[gi].2 as usize] = i as u32;
-                (gs[gi].2, gs[gi].3) = (i as u32, gs[gi].3 + 1);
+                groups[gi].push(el);
             }
             continue;
         }
         if gs.len() * 2 >= tbl.len() {
-            mask = tbl.len() * 2 - 1;
-            tbl = vec![0u32; tbl.len() * 2];
-            for (gi, g) in gs.iter().enumerate() {
-                let mut p = (g.1 as usize) & mask;
-                while tbl[p] != 0 {
-                    p = (p + 1) & mask;
-                }
-                tbl[p] = (gi + 1) as u32;
-            }
-            at = (hv as usize) & mask;
-            while tbl[at] != 0 {
-                at = (at + 1) & mask;
-            }
+            at = bucket_rehash(&mut tbl, &mut mask, hv, &gs, |g| g.1);
         }
-        gs.push((i as u32, hv, i as u32, 1));
-        tbl[at] = gs.len() as u32;
+        let gi = gs.len() as u32;
+        gs.push((i as u32, hv, gi));
+        if is_group {
+            groups.push(vec![el]);
+        }
+        tbl[at] = gi + 1;
     }
     gs.sort_unstable_by(|a, b| cmp_idx(a.0 as usize, b.0 as usize, store));
     let out = gs
         .into_iter()
-        .map(|(head, _, _, count)| {
+        .map(|(head, _, gi)| {
             if !is_group {
                 return elems[head as usize];
             }
-            let (mut run, mut cur) = (Vec::with_capacity(count as usize), head);
-            while cur != u32::MAX {
-                run.push(elems[cur as usize]);
-                cur = nxt[cur as usize];
-            }
-            store.alloc_array(run)
+            store.alloc_array(core::mem::take(&mut groups[gi as usize]))
         })
         .collect();
     store.alloc_array(out)
@@ -863,6 +873,268 @@ fn group_or_unique_with_keys(
     Ok(store.alloc_array(out))
 }
 
+enum TapeOrderOut {
+    Empty,
+    Single(VH),
+    Flat(Vec<VH>),
+    Groups(Vec<Vec<VH>>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tape_bucket_field<K: Copy + Eq + Ord>(
+    tv: TapeView<'_>,
+    tid: u32,
+    first: usize,
+    end: usize,
+    kb: &[u8],
+    is_group: bool,
+    cancel: Option<&dyn CancelToken>,
+    key_at: impl Fn(crate::model::Node) -> Option<(K, u64)>,
+) -> Option<Result<TapeOrderOut, String>> {
+    let nodes = tv.nodes;
+    let (mut tbl, mut mask) = (vec![0u32; 128], 127usize);
+    let mut keys: Vec<(K, u64, u32)> = Vec::with_capacity(32);
+    let (mut groups, mut firsts) = (Vec::<Vec<VH>>::new(), Vec::<VH>::new());
+    let (mut cur, mut step) = (first, 0usize);
+    while cur < end {
+        if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+            return Some(Err(String::from("cancelled")));
+        }
+        step += 1;
+        if nodes[cur].kind() != Some(NK::Object) {
+            return None;
+        }
+        let (kv, hv) = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+        let (mut at, mut hit) = ((hv as usize) & mask, None);
+        while tbl[at] != 0 {
+            let gi = (tbl[at] - 1) as usize;
+            if keys[gi].1 == hv && keys[gi].0 == kv {
+                hit = Some(gi);
+                break;
+            }
+            at = (at + 1) & mask;
+        }
+        let eh = VH::from_tree_node(tid, cur as u32);
+        if let Some(gi) = hit {
+            if is_group {
+                groups[gi].push(eh);
+            }
+        } else {
+            if keys.len() * 2 >= tbl.len() {
+                at = bucket_rehash(&mut tbl, &mut mask, hv, &keys, |g| g.1);
+            }
+            let gi = keys.len() as u32;
+            keys.push((kv, hv, gi));
+            if is_group {
+                groups.push(vec![eh]);
+            } else {
+                firsts.push(eh);
+            }
+            tbl[at] = gi + 1;
+        }
+        cur = tape_next_sibling(nodes, cur);
+    }
+    keys.sort_unstable_by_key(|a| a.0);
+    Some(Ok(if is_group {
+        TapeOrderOut::Groups(
+            keys.into_iter()
+                .map(|(_, _, gi)| core::mem::take(&mut groups[gi as usize]))
+                .collect(),
+        )
+    } else {
+        TapeOrderOut::Flat(
+            keys.into_iter()
+                .map(|(_, _, gi)| firsts[gi as usize])
+                .collect(),
+        )
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tape_sort_or_minmax<K: Copy + Ord>(
+    tv: TapeView<'_>,
+    tid: u32,
+    first: usize,
+    end: usize,
+    kb: &[u8],
+    cap: usize,
+    k_lim: Option<usize>,
+    minmax_max: Option<bool>,
+    cancel: Option<&dyn CancelToken>,
+    key_at: impl Fn(crate::model::Node) -> Option<K>,
+) -> Option<Result<TapeOrderOut, String>> {
+    let nodes = tv.nodes;
+    if let Some(is_max) = minmax_max {
+        let mut best_k = key_at(nodes[tv.field_node(first as u32, kb)? as usize])?;
+        let (mut best_i, mut cur, mut step) =
+            (first as u32, tape_next_sibling(nodes, first), 1usize);
+        while cur < end {
+            if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+                return Some(Err(String::from("cancelled")));
+            }
+            step += 1;
+            if nodes[cur].kind() != Some(NK::Object) {
+                return None;
+            }
+            let kv = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+            if (is_max && kv >= best_k) || (!is_max && kv < best_k) {
+                (best_k, best_i) = (kv, cur as u32);
+            }
+            cur = tape_next_sibling(nodes, cur);
+        }
+        return Some(Ok(TapeOrderOut::Single(VH::from_tree_node(tid, best_i))));
+    }
+    let mut pairs: Vec<(K, u32)> = Vec::with_capacity(cap);
+    let (mut cur, mut step) = (first, 0usize);
+    while cur < end {
+        if (step & 4095) == 0 && cancel.is_some_and(CancelToken::is_cancelled) {
+            return Some(Err(String::from("cancelled")));
+        }
+        step += 1;
+        if nodes[cur].kind() != Some(NK::Object) {
+            return None;
+        }
+        let kv = key_at(nodes[tv.field_node(cur as u32, kb)? as usize])?;
+        pairs.push((kv, cur as u32));
+        cur = tape_next_sibling(nodes, cur);
+    }
+    let ord = finish_pair_sort(pairs, k_lim);
+    Some(Ok(TapeOrderOut::Flat(
+        ord.into_iter()
+            .map(|idx| VH::from_tree_node(tid, idx))
+            .collect(),
+    )))
+}
+
+/// Zero-copy single-pass `TapeView` fast path for `group_by(.k)`, `unique_by(.k)`,
+/// `sort_by(.k)`, `min_by(.k)`, and `max_by(.k)` on homogeneous `TreeNode` object arrays.
+fn try_eval_tape_field_order(
+    id: u16,
+    input: VH,
+    args: &[VH],
+    store: &mut VmStore<'_>,
+    cancel: Option<&dyn CancelToken>,
+) -> Option<Result<VH, String>> {
+    let (tid, nidx) = input.as_tree_node()?;
+    let kh = single_key_handle(args.first().copied()?, store)?;
+    let mut kbuf = [0u8; 64];
+    let klen = {
+        let kb = store.str_bytes(&kh);
+        if kb.len() > kbuf.len() {
+            return None;
+        }
+        kbuf[..kb.len()].copy_from_slice(kb);
+        kb.len()
+    };
+    let (kb, seed) = (&kbuf[..klen], store.arena.hash_seed());
+
+    let out = {
+        let tv = store.tape_view(tid)?;
+        let nodes = tv.nodes;
+        let arr = *nodes.get(nidx as usize)?;
+        if arr.kind() != Some(NK::Array) {
+            return None;
+        }
+        let end = (nidx as usize)
+            .saturating_add(arr.n() as usize)
+            .min(nodes.len());
+        let first = nidx as usize + 1;
+        if first >= end {
+            Ok(TapeOrderOut::Empty)
+        } else {
+            if nodes[first].kind() != Some(NK::Object) {
+                return None;
+            }
+            let n0 = nodes[tv.field_node(first as u32, kb)? as usize];
+            let plain_str = |n: crate::model::Node| -> Option<&[u8]> {
+                (n.kind() == Some(NK::String) && (n.flags() & node_flags::NEEDS_DECODE) == 0)
+                    .then(|| tv.raw_bytes(n))?
+            };
+            let int_key =
+                |n: crate::model::Node| -> Option<i64> { tv.decode_scalar_inline(n)?.as_i64() };
+            let float_key = |n: crate::model::Node| -> Option<u64> {
+                let h = tv.decode_scalar_inline(n)?;
+                let fv = match h.as_f64() {
+                    Some(f) => f,
+                    None => {
+                        let iv = h.as_i64()?;
+                        if iv.unsigned_abs() > (1u64 << 53) {
+                            return None;
+                        }
+                        iv as f64
+                    }
+                };
+                Some(f64_to_sortable_u64(fv))
+            };
+            match id {
+                Op::JQ_BI_GROUP_FIELD | Op::JQ_BI_UNIQUE_FIELD => {
+                    let is_group = id == Op::JQ_BI_GROUP_FIELD;
+                    if plain_str(n0).is_some() {
+                        tape_bucket_field(tv, tid, first, end, kb, is_group, cancel, |n| {
+                            let s = plain_str(n)?;
+                            Some((s, hash_bytes(s, seed)))
+                        })?
+                    } else if int_key(n0).is_some() {
+                        tape_bucket_field(tv, tid, first, end, kb, is_group, cancel, |n| {
+                            let v = int_key(n)?;
+                            Some((v, mix64(v as u64)))
+                        })?
+                    } else {
+                        return None;
+                    }
+                }
+                Op::JQ_BI_SORT_FIELD | Op::JQ_BI_MINMAX_FIELD => {
+                    let cap = tv.container_len(nidx).unwrap_or(0) as usize;
+                    let (k_lim, mm) = if id == Op::JQ_BI_SORT_FIELD {
+                        let k = args.get(1).copied().and_then(VH::as_i64).unwrap_or(-1);
+                        ((k >= 0).then_some(k as usize), None)
+                    } else {
+                        (
+                            None,
+                            Some(args.get(1).copied().and_then(VH::as_bool).unwrap_or(false)),
+                        )
+                    };
+                    if int_key(n0).is_some() {
+                        tape_sort_or_minmax(
+                            tv, tid, first, end, kb, cap, k_lim, mm, cancel, int_key,
+                        )?
+                    } else if tv
+                        .decode_scalar_inline(n0)
+                        .is_some_and(|h| h.tag() == VT::Float)
+                    {
+                        tape_sort_or_minmax(
+                            tv, tid, first, end, kb, cap, k_lim, mm, cancel, float_key,
+                        )?
+                    } else if mm.is_some() && plain_str(n0).is_some() {
+                        tape_sort_or_minmax(
+                            tv, tid, first, end, kb, cap, None, mm, cancel, plain_str,
+                        )?
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    };
+
+    Some(out.map(|res| match res {
+        TapeOrderOut::Empty => {
+            if id == Op::JQ_BI_MINMAX_FIELD {
+                VH::NULL
+            } else {
+                store.alloc_array(Vec::new())
+            }
+        }
+        TapeOrderOut::Single(h) => h,
+        TapeOrderOut::Flat(v) => store.alloc_array(v),
+        TapeOrderOut::Groups(gs) => {
+            let arr = gs.into_iter().map(|g| store.alloc_array(g)).collect();
+            store.alloc_array(arr)
+        }
+    }))
+}
+
 fn eval_order_op(
     id: u16,
     input: VH,
@@ -870,6 +1142,16 @@ fn eval_order_op(
     store: &mut VmStore<'_>,
     cancel: Option<&dyn CancelToken>,
 ) -> Result<VH, String> {
+    if matches!(
+        id,
+        Op::JQ_BI_SORT_FIELD
+            | Op::JQ_BI_GROUP_FIELD
+            | Op::JQ_BI_UNIQUE_FIELD
+            | Op::JQ_BI_MINMAX_FIELD
+    ) && let Some(res) = try_eval_tape_field_order(id, input, args, store, cancel)
+    {
+        return res;
+    }
     let verb = if matches!(id, Op::JQ_BI_GROUP_BY_IMPL | Op::JQ_BI_GROUP_FIELD) {
         "grouped"
     } else {
@@ -931,6 +1213,21 @@ fn eval_order_op(
             }
             Ok(elems[best])
         }
+    }
+}
+
+#[inline]
+fn single_key_handle(spec: VH, store: &VmStore<'_>) -> Option<VH> {
+    match spec.tag() {
+        VT::StrInline | VT::StrSpan => Some(spec),
+        VT::ArenaArr => match arena_kind(spec, store) {
+            Some(ASK::Array(v)) if v.len() == 1 => {
+                let h = v[0];
+                matches!(h.tag(), VT::StrInline | VT::StrSpan).then_some(h)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1057,10 +1354,7 @@ fn eval_field_fold(
     store: &mut VmStore<'_>,
     limits: EvalLimits<'_>,
 ) -> Result<VH, String> {
-    let (path, init) = (
-        parse_key_spec(key_spec, store),
-        unbox_primitive(init, store),
-    );
+    let init = unbox_primitive(init, store);
     let init_st = if is_map_add {
         Some((0u8, 0i64, 0.0f64))
     } else {
@@ -1068,10 +1362,10 @@ fn eval_field_fold(
             .map(|i| (1, i, 0.0))
             .or_else(|| init.as_f64().map(|f| (2, 0, f)))
     };
-    if path.len() == 1
-        && let Some(mut st) = init_st
+    if let Some(mut st) = init_st
+        && let Some(kh) = single_key_handle(key_spec, store)
     {
-        let kb = path[0].as_slice();
+        let kb = store.str_bytes(&kh);
         let fold_obj = |st: &mut (u8, i64, f64), tv: TapeView<'_>, eidx: u32| -> bool {
             if tv.nodes.get(eidx as usize).and_then(|n| n.kind()) != Some(NK::Object) {
                 return false;
@@ -1112,16 +1406,22 @@ fn eval_field_fold(
             }
         } else if input.tag() == VT::ArenaArr
             && let Some(ASK::Array(elems)) = arena_kind(input, store)
-            && let Some((tid, _)) = elems.first().and_then(|h| h.as_tree_node())
-            && let Some(tv) = store.tape_view(tid)
-            && elems.iter().all(|eh| {
-                eh.as_tree_node()
-                    .is_some_and(|(et, ei)| et == tid && fold_obj(&mut st, tv, ei))
-            })
         {
-            return Ok(done(st));
+            if elems.is_empty() {
+                return Ok(if is_map_add { VH::NULL } else { init });
+            }
+            if let Some((tid, _)) = elems.first().and_then(|h| h.as_tree_node())
+                && let Some(tv) = store.tape_view(tid)
+                && elems.iter().all(|eh| {
+                    eh.as_tree_node()
+                        .is_some_and(|(et, ei)| et == tid && fold_obj(&mut st, tv, ei))
+                })
+            {
+                return Ok(done(st));
+            }
         }
     }
+    let path = parse_key_spec(key_spec, store);
     let elems = if let Some(arr) = array_child_handles(input, store)? {
         arr
     } else if type_name_of(input, store) == "object" {

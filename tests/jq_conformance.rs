@@ -4043,3 +4043,116 @@ fn mid_row_compaction_preserves_hooks_vars_extra_inputs_and_col_keys() {
         );
     }
 }
+
+#[test]
+fn jq_tape_field_order_fast_paths_match_arena_array_semantics() {
+    // Compare direct TreeNode JSON array (TapeView fast path) vs `map(.)` (ArenaArr general path)
+    // across group_by, unique_by, sort_by (full + top-k), min_by, max_by, and fused field folds.
+    let inputs: &[(&str, &str)] = &[
+        (
+            "str_keys_and_folds",
+            r#"[
+                {"cat":"category_beta_long","val":10,"id":0},
+                {"cat":"category_alpha_long","val":2.5,"id":1},
+                {"cat":"category_beta_long","val":30,"id":2},
+                {"cat":"","val":5,"id":3},
+                {"cat":"category_alpha_long","val":7.5,"id":4},
+                {"cat":"café","val":1,"id":5}
+            ]"#,
+        ),
+        (
+            "int_keys_stability",
+            r#"[
+                {"k":3,"v":10,"id":0},
+                {"k":-5,"v":20,"id":1},
+                {"k":3,"v":30,"id":2},
+                {"k":0,"v":40,"id":3},
+                {"k":-5,"v":50,"id":4}
+            ]"#,
+        ),
+        (
+            "float_and_mixed_keys",
+            r#"[
+                {"k":2.5,"v":1,"id":0},
+                {"k":-0.0,"v":2,"id":1},
+                {"k":0,"v":3,"id":2},
+                {"k":1.25,"v":4,"id":3}
+            ]"#,
+        ),
+        (
+            "escaped_and_missing_keys_fallback",
+            r#"[
+                {"cat":"a\nb","val":1},
+                {"cat":"a\nb","val":2},
+                {"val":3}
+            ]"#,
+        ),
+        (
+            "duplicate_object_keys_last_wins",
+            r#"[
+                {"k":"old","k":"b","v":1,"v":10},
+                {"k":"a","v":5},
+                {"k":"x","k":"b","v":20}
+            ]"#,
+        ),
+        ("empty_array", r#"[]"#),
+    ];
+
+    let filters: &[(&str, &str)] = &[
+        (
+            "group_by_str_fold",
+            r#"group_by(.cat) | map({k: .[0].cat, n: length, s: (map(.val) | add)})"#,
+        ),
+        (
+            "group_by_k_fold",
+            r#"group_by(.k) | map({k: .[0].k, n: length, s: (map(.v) | add)})"#,
+        ),
+        ("unique_by_cat", r#"unique_by(.cat)"#),
+        ("unique_by_k", r#"unique_by(.k)"#),
+        ("sort_by_k", r#"sort_by(.k)"#),
+        ("sort_by_k_top2", r#"sort_by(.k)[:2]"#),
+        ("sort_by_k_top0", r#"sort_by(.k)[:0]"#),
+        ("min_by_k", r#"min_by(.k)"#),
+        ("max_by_k", r#"max_by(.k)"#),
+        ("min_by_cat", r#"min_by(.cat)"#),
+        ("max_by_cat", r#"max_by(.cat)"#),
+    ];
+
+    for &(in_name, json) in inputs {
+        for &(f_name, filter) in filters {
+            let direct = eval_jq_json_outputs(json, filter);
+            let via_arena = eval_jq_json_outputs(json, &format!("map(.) | {filter}"));
+            assert_eq!(
+                direct, via_arena,
+                "TapeView vs ArenaArr mismatch on input={in_name}, filter={f_name}"
+            );
+        }
+    }
+
+    let eval_jq_err = |input_json: &str, expr: &str| -> String {
+        let prog = compile_jq(expr).unwrap().program;
+        let mut store = VmStore::new(input_json.as_bytes());
+        let h = parse_json_strict_to_handle(input_json.as_bytes(), &mut store).unwrap();
+        let res = JqSession::new(&prog).eval_row(
+            h,
+            &mut store,
+            JqRunConfig::default(),
+            &mut jq_test_hooks(),
+        );
+        res.error.expect("expected jq runtime error").message
+    };
+
+    // Non-object element error parity (including sort_by(.k)[:0]).
+    for filter in [
+        "group_by(.k)",
+        "unique_by(.k)",
+        "sort_by(.k)",
+        "sort_by(.k)[:0]",
+        "min_by(.k)",
+        "max_by(.k)",
+    ] {
+        let e1 = eval_jq_err(r#"[{"k":1}, 42]"#, filter);
+        let e2 = eval_jq_err(r#"[{"k":1}, 42]"#, &format!("map(.) | {filter}"));
+        assert_eq!(e1, e2, "error parity mismatch for {filter}");
+    }
+}
