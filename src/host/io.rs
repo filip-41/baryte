@@ -4,6 +4,7 @@
 //! engine stays `no_std + alloc` clean and deterministic under Miri and WebAssembly.
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
@@ -21,6 +22,12 @@ pub enum IoError {
     InvalidInput,
     /// Target file or spill handle does not exist.
     NotFound,
+    /// Target file or resource already exists.
+    AlreadyExists,
+    /// Non-blocking operation or exclusive lock acquisition would block.
+    WouldBlock,
+    /// Underlying storage device or filesystem has no space left.
+    StorageFull,
     /// Operating system denied permission for the requested operation.
     PermissionDenied,
     /// Spill write would exceed the configured `max_spill_bytes` budget.
@@ -43,6 +50,9 @@ impl fmt::Display for IoError {
             Self::UnexpectedEof => "unexpected end of input",
             Self::InvalidInput => "invalid I/O input",
             Self::NotFound => "resource not found",
+            Self::AlreadyExists => "resource already exists",
+            Self::WouldBlock => "operation would block",
+            Self::StorageFull => "storage full",
             Self::PermissionDenied => "permission denied",
             Self::SpillLimitExceeded => "spill byte limit exceeded",
             Self::OutOfMemory => "out of memory",
@@ -64,6 +74,9 @@ impl From<std::io::Error> for IoError {
             ErrorKind::UnexpectedEof => Self::UnexpectedEof,
             ErrorKind::InvalidInput => Self::InvalidInput,
             ErrorKind::NotFound => Self::NotFound,
+            ErrorKind::AlreadyExists => Self::AlreadyExists,
+            ErrorKind::WouldBlock => Self::WouldBlock,
+            ErrorKind::StorageFull => Self::StorageFull,
             ErrorKind::PermissionDenied => Self::PermissionDenied,
             ErrorKind::OutOfMemory => Self::OutOfMemory,
             ErrorKind::BrokenPipe => Self::BrokenPipe,
@@ -227,6 +240,11 @@ impl<R: ReadAt + ?Sized> ReadAt for Arc<R> {
     }
 
     #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+        (**self).read_at(offset, buf)
+    }
+
+    #[inline]
     fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
         (**self).read_exact_at(offset, buf)
     }
@@ -358,6 +376,18 @@ pub trait ReadAt: Send + Sync {
     #[inline]
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Reads up to `buf.len()` bytes starting at `offset`, returning `Ok(0)` at or past EOF.
+    #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+        let total = self.len();
+        if offset >= total || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (total - offset).min(buf.len() as u64) as usize;
+        self.read_exact_at(offset, &mut buf[..avail])?;
+        Ok(avail)
     }
 
     /// Reads exactly `buf.len()` bytes starting at `offset`, looping over any short reads.
@@ -543,6 +573,113 @@ impl PosFile {
         }
     }
 
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            loop {
+                match self.0.read_at(buf, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IoError::from(e)),
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            loop {
+                match self.0.seek_read(buf, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IoError::from(e)),
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Read, Seek, SeekFrom};
+            self.0.with(|f| {
+                f.seek(SeekFrom::Start(offset))?;
+                loop {
+                    match f.read(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(IoError::from(e)),
+                    }
+                }
+            })
+        }
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            loop {
+                match self.0.write_at(buf, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IoError::from(e)),
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            loop {
+                match self.0.seek_write(buf, offset) {
+                    Ok(n) => return Ok(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(IoError::from(e)),
+                }
+            }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            self.0.with(|f| {
+                f.seek(SeekFrom::Start(offset))?;
+                loop {
+                    match f.write(buf) {
+                        Ok(n) => return Ok(n),
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(IoError::from(e)),
+                    }
+                }
+            })
+        }
+    }
+
+    fn len(&self) -> Result<u64, IoError> {
+        #[cfg(any(unix, windows))]
+        return self.0.metadata().map(|m| m.len()).map_err(IoError::from);
+        #[cfg(not(any(unix, windows)))]
+        return self
+            .0
+            .with(|f| f.metadata().map(|m| m.len()).map_err(IoError::from));
+    }
+
+    fn sync_data(&self) -> Result<(), IoError> {
+        #[cfg(any(unix, windows))]
+        return self.0.sync_data().map_err(IoError::from);
+        #[cfg(not(any(unix, windows)))]
+        return self.0.with(|f| f.sync_data().map_err(IoError::from));
+    }
+
+    fn sync_all(&self) -> Result<(), IoError> {
+        #[cfg(any(unix, windows))]
+        return self.0.sync_all().map_err(IoError::from);
+        #[cfg(not(any(unix, windows)))]
+        return self.0.with(|f| f.sync_all().map_err(IoError::from));
+    }
+
     fn set_len(&self, new_len: u64) -> Result<(), IoError> {
         #[cfg(any(unix, windows))]
         return self.0.set_len(new_len).map_err(IoError::from);
@@ -666,6 +803,7 @@ impl SpillByteBudget {
         if delta == 0 {
             return Ok(());
         }
+        #[allow(deprecated)]
         self.used_bytes
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |cur| {
                 cur.checked_add(delta)
@@ -943,10 +1081,330 @@ impl SpillIo for TempSpillIo {
     }
 }
 
+/// Random-access, concurrent positional byte writer (`no_std + alloc` compatible).
+///
+/// Implementations must be safe to call concurrently from multiple worker threads without
+/// external synchronization.
+pub trait WriteAt: Send + Sync {
+    /// Writes up to `buf.len()` bytes starting at `offset`, returning the number of bytes
+    /// written.
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError>;
+
+    /// Writes every byte in `buf` starting at `offset`, looping over short writes.
+    fn write_all_at(&self, mut offset: u64, mut buf: &[u8]) -> Result<(), IoError> {
+        while !buf.is_empty() {
+            let n = self.write_at(offset, buf)?;
+            if n == 0 {
+                return Err(IoError::Other);
+            }
+            offset = offset.checked_add(n as u64).ok_or(IoError::InvalidInput)?;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+}
+
+impl<W: WriteAt + ?Sized> WriteAt for Arc<W> {
+    #[inline]
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        (**self).write_at(offset, buf)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        (**self).write_all_at(offset, buf)
+    }
+}
+
+/// Durable random-access storage file handle (`no_std + alloc` compatible).
+///
+/// Inherits positional reads and [`ReadAt::len`] from [`ReadAt`] and positional writes from
+/// [`WriteAt`], adding resize and durability barriers for persistent storage engines.
+pub trait StoreFile: ReadAt + WriteAt {
+    /// Truncates or zero-extends the file to exactly `new_len` bytes.
+    fn set_len(&self, new_len: u64) -> Result<(), IoError>;
+
+    /// Flushes file data to durable storage (analogous to `fdatasync`).
+    fn sync_data(&self) -> Result<(), IoError>;
+
+    /// Flushes file data and metadata to durable storage (analogous to `fsync`).
+    fn sync_all(&self) -> Result<(), IoError>;
+}
+
+/// RAII exclusive advisory lock handle returned by [`StoreVfs::try_lock_exclusive`].
+///
+/// Dropping this handle releases the lock.
+pub trait StoreLock: Send + Sync {}
+
+/// Rooted virtual filesystem seam for persistent storage engines (`no_std + alloc` compatible).
+///
+/// Every file name is a single relative segment (`&str`, never a path containing directory
+/// separators or traversal components).
+pub trait StoreVfs: Send + Sync {
+    /// Opens an existing file named `name` for positional read/write access.
+    fn open_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError>;
+
+    /// Creates a new file named `name` for positional read/write access, failing with
+    /// [`IoError::AlreadyExists`] if it already exists.
+    fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError>;
+
+    /// Atomically renames `from` to `to` within the store root directory.
+    fn rename(&self, from: &str, to: &str) -> Result<(), IoError>;
+
+    /// Removes the file named `name` from the store root directory.
+    fn remove_file(&self, name: &str) -> Result<(), IoError>;
+
+    /// Lists entry names currently present in the store root directory.
+    fn read_dir_names(&self) -> Result<Vec<String>, IoError>;
+
+    /// Flushes directory metadata (create/rename/remove entries) to durable storage.
+    fn sync_dir(&self) -> Result<(), IoError>;
+
+    /// Attempts to acquire a non-blocking exclusive lock on `name`, returning
+    /// [`IoError::WouldBlock`] if the lock is already held.
+    fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError>;
+}
+
+#[cfg(feature = "std")]
+fn validate_store_segment(name: &str) -> Result<&str, IoError> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'\\' | b'\0' | b':'))
+    {
+        return Err(IoError::InvalidInput);
+    }
+    let mut comps = std::path::Path::new(name).components();
+    if matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none() {
+        Ok(name)
+    } else {
+        Err(IoError::InvalidInput)
+    }
+}
+
+/// OS file-backed [`StoreFile`] using lock-free positional I/O on Unix and Windows.
+#[cfg(feature = "std")]
+pub struct OsStoreFile {
+    file: PosFile,
+}
+
+#[cfg(feature = "std")]
+impl fmt::Debug for OsStoreFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OsStoreFile")
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+#[cfg(feature = "std")]
+impl OsStoreFile {
+    /// Wraps an already-opened [`std::fs::File`] as an [`OsStoreFile`].
+    #[must_use]
+    pub fn from_file(file: std::fs::File) -> Self {
+        Self {
+            file: PosFile::new(file),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl ReadAt for OsStoreFile {
+    #[inline]
+    fn len(&self) -> u64 {
+        self.file.len().unwrap_or(0)
+    }
+
+    #[inline]
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, IoError> {
+        self.file.read_at(offset, buf)
+    }
+
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Result<(), IoError> {
+        if buf.is_empty() {
+            return if offset <= self.len() {
+                Ok(())
+            } else {
+                Err(IoError::UnexpectedEof)
+            };
+        }
+        self.file.read_exact_at(offset, buf)
+    }
+}
+
+#[cfg(feature = "std")]
+impl WriteAt for OsStoreFile {
+    #[inline]
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, IoError> {
+        self.file.write_at(offset, buf)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8]) -> Result<(), IoError> {
+        if buf.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all_at(offset, buf)
+    }
+}
+
+#[cfg(feature = "std")]
+impl StoreFile for OsStoreFile {
+    #[inline]
+    fn set_len(&self, new_len: u64) -> Result<(), IoError> {
+        self.file.set_len(new_len)
+    }
+
+    #[inline]
+    fn sync_data(&self) -> Result<(), IoError> {
+        self.file.sync_data()
+    }
+
+    #[inline]
+    fn sync_all(&self) -> Result<(), IoError> {
+        self.file.sync_all()
+    }
+}
+
+/// OS advisory file lock guard implementing [`StoreLock`].
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct OsStoreLock {
+    file: std::fs::File,
+}
+
+#[cfg(feature = "std")]
+impl StoreLock for OsStoreLock {}
+
+#[cfg(feature = "std")]
+impl Drop for OsStoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// OS directory-rooted [`StoreVfs`] rejecting all path-traversal and multi-segment file names.
+#[cfg(feature = "std")]
+#[derive(Debug, Clone)]
+pub struct OsStoreVfs {
+    root: std::path::PathBuf,
+}
+
+#[cfg(feature = "std")]
+impl OsStoreVfs {
+    /// Creates an [`OsStoreVfs`] rooted at `root`.
+    #[must_use]
+    pub fn new(root: std::path::PathBuf) -> Self {
+        Self { root }
+    }
+
+    /// Returns the root directory path of this store.
+    #[inline]
+    #[must_use]
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    fn resolve(&self, name: &str) -> Result<std::path::PathBuf, IoError> {
+        let seg = validate_store_segment(name)?;
+        Ok(self.root.join(seg))
+    }
+}
+
+#[cfg(feature = "std")]
+impl StoreVfs for OsStoreVfs {
+    fn open_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
+        let path = self.resolve(name)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Box::new(OsStoreFile::from_file(file)))
+    }
+
+    fn create_file(&self, name: &str) -> Result<Box<dyn StoreFile>, IoError> {
+        let path = self.resolve(name)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        Ok(Box::new(OsStoreFile::from_file(file)))
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<(), IoError> {
+        let src = self.resolve(from)?;
+        let dst = self.resolve(to)?;
+        std::fs::rename(src, dst).map_err(IoError::from)
+    }
+
+    fn remove_file(&self, name: &str) -> Result<(), IoError> {
+        let path = self.resolve(name)?;
+        std::fs::remove_file(path).map_err(IoError::from)
+    }
+
+    fn read_dir_names(&self) -> Result<Vec<String>, IoError> {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let os_name = entry.file_name();
+            if let Some(name) = os_name.to_str() {
+                names.push(String::from(name));
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn sync_dir(&self) -> Result<(), IoError> {
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&self.root)?.sync_all()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = std::fs::metadata(&self.root)?;
+            Ok(())
+        }
+    }
+
+    fn try_lock_exclusive(&self, name: &str) -> Result<Box<dyn StoreLock>, IoError> {
+        let path = self.resolve(name)?;
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Box::new(OsStoreLock { file })),
+            Err(std::fs::TryLockError::WouldBlock) => Err(IoError::WouldBlock),
+            Err(std::fs::TryLockError::Error(e)) => Err(IoError::from(e)),
+        }
+    }
+}
+
 /// Deterministic or OS-seeded 64-bit random number generator.
 pub trait Rng {
     /// Produces the next pseudorandom 64-bit word.
     fn next_u64(&mut self) -> u64;
+
+    /// Fills `dst` with pseudorandom bytes produced by [`Self::next_u64`] in little-endian order.
+    #[inline]
+    fn fill_bytes(&mut self, dst: &mut [u8]) {
+        let (chunks, rem) = dst.as_chunks_mut::<8>();
+        for chunk in chunks {
+            *chunk = self.next_u64().to_le_bytes();
+        }
+        if !rem.is_empty() {
+            let tail = self.next_u64().to_le_bytes();
+            rem.copy_from_slice(&tail[..rem.len()]);
+        }
+    }
 }
 
 /// Fast `no_std` SplitMix64 pseudorandom number generator.
@@ -997,10 +1455,17 @@ pub fn os_seed() -> u64 {
     a ^ b.rotate_left(31)
 }
 
-/// Monotonic nanosecond clock for profiling, timeouts, and observability.
+/// Monotonic and wall-clock nanosecond clock for profiling, timeouts, and observability.
 pub trait Clock: Send + Sync {
     /// Returns monotonic elapsed nanoseconds from an implementation-defined origin.
     fn now_ns(&self) -> u64;
+
+    /// Returns wall-clock nanoseconds since the Unix epoch (defaults to [`Self::now_ns`] for
+    /// deterministic and monotonic-only clocks).
+    #[inline]
+    fn wall_ns(&self) -> u64 {
+        self.now_ns()
+    }
 }
 
 /// `no_std` clock that always returns `0`.
@@ -1051,6 +1516,59 @@ impl Clock for MonotonicClock {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         {
             u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            0
+        }
+    }
+}
+
+/// System clock returning monotonic elapsed nanoseconds via [`Clock::now_ns`] and Unix-epoch
+/// wall-clock nanoseconds via [`Clock::wall_ns`] (both return `0` on `wasm32-unknown-unknown`,
+/// where `Instant::now()` and `SystemTime::now()` panic at runtime).
+#[cfg(feature = "std")]
+#[derive(Debug, Clone, Copy)]
+pub struct SystemClock {
+    mono: MonotonicClock,
+}
+
+#[cfg(feature = "std")]
+impl SystemClock {
+    /// Creates a new [`SystemClock`] anchored to the current monotonic instant.
+    #[inline]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            mono: MonotonicClock::new(),
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+impl Default for SystemClock {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "std")]
+impl Clock for SystemClock {
+    #[inline]
+    fn now_ns(&self) -> u64 {
+        self.mono.now_ns()
+    }
+
+    #[inline]
+    fn wall_ns(&self) -> u64 {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_nanos()).ok())
+                .unwrap_or(0)
         }
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         {
@@ -1144,6 +1662,33 @@ mod tests {
         assert_ne!(seq_a, seq_c);
         assert_ne!(seq_a[0], seq_a[1]);
         assert_eq!(NoopClock.now_ns(), 0);
+        assert_eq!(NoopClock.wall_ns(), 0);
+
+        // Deterministic fill_bytes across aligned and unaligned lengths.
+        let mut r1 = SplitMix64::new(99);
+        let mut r2 = SplitMix64::new(99);
+        let mut buf1 = [0u8; 19];
+        let mut buf2 = [0u8; 19];
+        r1.fill_bytes(&mut buf1);
+        r2.fill_bytes(&mut buf2);
+        assert_eq!(buf1, buf2);
+        assert_ne!(buf1, [0u8; 19]);
+        let mut r3 = SplitMix64::new(99);
+        assert_eq!(&buf1[0..8], &r3.next_u64().to_le_bytes());
+        assert_eq!(&buf1[8..16], &r3.next_u64().to_le_bytes());
+        assert_eq!(&buf1[16..19], &r3.next_u64().to_le_bytes()[..3]);
+    }
+
+    #[test]
+    fn io_error_display_and_source() {
+        for (err, expected) in [
+            (IoError::AlreadyExists, "resource already exists"),
+            (IoError::WouldBlock, "operation would block"),
+            (IoError::StorageFull, "storage full"),
+        ] {
+            assert_eq!(alloc::format!("{err}"), expected);
+            assert!(core::error::Error::source(&err).is_none());
+        }
     }
 
     #[cfg(feature = "std")]
@@ -1158,6 +1703,98 @@ mod tests {
         let t0 = clock.now_ns();
         let t1 = clock.now_ns();
         assert!(t1 >= t0);
+        assert!(clock.wall_ns() >= t0);
+
+        let sys = SystemClock::new();
+        let s0 = sys.now_ns();
+        let s1 = sys.now_ns();
+        assert!(s1 >= s0);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        assert!(sys.wall_ns() > 1_577_836_800_000_000_000); // > 2020-01-01 UTC
+    }
+
+    #[cfg(all(feature = "std", not(miri), not(target_family = "wasm")))]
+    #[test]
+    fn os_store_vfs_crud_lock_and_traversal_reject() {
+        let seed = os_seed();
+        let base = std::env::temp_dir().join(alloc::format!("stury-vfs-test-{seed:016x}"));
+        std::fs::create_dir_all(&base).unwrap();
+        let vfs = OsStoreVfs::new(base.clone());
+        assert_eq!(vfs.root(), base.as_path());
+
+        // Path-traversal and invalid segment rejection.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            "/abs",
+            "nul\0byte",
+            "C:drive",
+        ] {
+            assert_eq!(vfs.create_file(bad).err(), Some(IoError::InvalidInput));
+            assert_eq!(vfs.open_file(bad).err(), Some(IoError::InvalidInput));
+            assert_eq!(vfs.remove_file(bad), Err(IoError::InvalidInput));
+            assert_eq!(vfs.rename(bad, "ok"), Err(IoError::InvalidInput));
+            assert_eq!(vfs.rename("ok", bad), Err(IoError::InvalidInput));
+            assert_eq!(
+                vfs.try_lock_exclusive(bad).err(),
+                Some(IoError::InvalidInput)
+            );
+        }
+
+        // Create, duplicate reject, write_all_at, read_at / read_exact_at, set_len, sync.
+        assert_eq!(vfs.open_file("missing.wal").err(), Some(IoError::NotFound));
+        let f = vfs.create_file("seg1.tmp").unwrap();
+        assert_eq!(
+            vfs.create_file("seg1.tmp").err(),
+            Some(IoError::AlreadyExists)
+        );
+        f.write_all_at(0, b"hello storage world").unwrap();
+        assert_eq!(f.len(), 19);
+        f.sync_data().unwrap();
+        f.sync_all().unwrap();
+
+        let mut buf = [0u8; 7];
+        f.read_exact_at(6, &mut buf).unwrap();
+        assert_eq!(&buf, b"storage");
+        let mut short = [0u8; 16];
+        let n = f.read_at(14, &mut short).unwrap();
+        assert_eq!(n, 5);
+        assert_eq!(&short[..n], b"world");
+
+        f.set_len(13).unwrap();
+        assert_eq!(f.len(), 13);
+        assert_eq!(f.read_exact_at(10, &mut buf), Err(IoError::UnexpectedEof));
+        drop(f);
+
+        // Rename, read_dir_names, sync_dir, open_file, remove_file.
+        vfs.rename("seg1.tmp", "seg1.wal").unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.read_dir_names().unwrap(), alloc::vec!["seg1.wal"]);
+        let reopened = vfs.open_file("seg1.wal").unwrap();
+        let mut got = [0u8; 13];
+        reopened.read_exact_at(0, &mut got).unwrap();
+        assert_eq!(&got, b"hello storage");
+        drop(reopened);
+
+        // Exclusive lock contention and release on drop.
+        let lock1 = vfs.try_lock_exclusive("LOCK").unwrap();
+        assert_eq!(
+            vfs.try_lock_exclusive("LOCK").err(),
+            Some(IoError::WouldBlock)
+        );
+        drop(lock1);
+        let lock2 = vfs.try_lock_exclusive("LOCK").unwrap();
+        drop(lock2);
+
+        vfs.remove_file("seg1.wal").unwrap();
+        vfs.remove_file("LOCK").unwrap();
+        assert!(vfs.read_dir_names().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(all(feature = "std", not(miri), not(target_family = "wasm")))]

@@ -11,6 +11,7 @@ mod batch;
 mod bitmap;
 #[cfg(feature = "__columnar")]
 mod dynamic_filter;
+pub mod encoding;
 pub mod hash;
 #[cfg(feature = "__columnar")]
 mod morsel;

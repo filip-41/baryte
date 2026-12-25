@@ -1070,14 +1070,14 @@ impl ExprArena {
         &mut self,
         s: u32,
         n: u32,
-        f: &mut impl FnMut(&mut Self, ExprId, ExprNode) -> Option<ExprId>,
+        f: &mut dyn FnMut(&mut Self, ExprId, ExprNode) -> Option<ExprId>,
     ) -> (bool, Vec<ExprId>) {
         let orig = self.args(s, n).to_vec();
         let mut ch = false;
         let next = orig
             .into_iter()
             .map(|x| {
-                let nx = self.rewrite_expr(x, f);
+                let nx = self.rewrite_expr_dyn(x, f);
                 ch |= nx != x;
                 nx
             })
@@ -1086,10 +1086,20 @@ impl ExprArena {
     }
 
     /// Rewrites an expression subtree bottom-up, invoking `f` on every node first.
+    #[inline]
     pub fn rewrite_expr(
         &mut self,
         id: ExprId,
         f: &mut impl FnMut(&mut Self, ExprId, ExprNode) -> Option<ExprId>,
+    ) -> ExprId {
+        self.rewrite_expr_dyn(id, f)
+    }
+
+    #[inline(never)]
+    fn rewrite_expr_dyn(
+        &mut self,
+        id: ExprId,
+        f: &mut dyn FnMut(&mut Self, ExprId, ExprNode) -> Option<ExprId>,
     ) -> ExprId {
         let Some(node) = self.node(id) else { return id };
         if let Some(rep) = f(self, id, node) {
@@ -1097,13 +1107,13 @@ impl ExprArena {
         }
         macro_rules! rew1 {
             ($a:expr, |$na:ident| $build:expr) => {{
-                let $na = self.rewrite_expr($a, f);
+                let $na = self.rewrite_expr_dyn($a, f);
                 if $na == $a { id } else { $build }
             }};
         }
         macro_rules! rew2 {
             ($l:expr, $r:expr, |$nl:ident, $nr:ident| $build:expr) => {{
-                let ($nl, $nr) = (self.rewrite_expr($l, f), self.rewrite_expr($r, f));
+                let ($nl, $nr) = (self.rewrite_expr_dyn($l, f), self.rewrite_expr_dyn($r, f));
                 if ($nl, $nr) == ($l, $r) { id } else { $build }
             }};
         }
@@ -1112,9 +1122,9 @@ impl ExprArena {
             ExprNode::Unary(op, a) => rew1!(a, |na| self.unary(op, na)),
             ExprNode::Between(a, l, h, li, hi) => {
                 let (na, nl, nh) = (
-                    self.rewrite_expr(a, f),
-                    self.rewrite_expr(l, f),
-                    self.rewrite_expr(h, f),
+                    self.rewrite_expr_dyn(a, f),
+                    self.rewrite_expr_dyn(l, f),
+                    self.rewrite_expr_dyn(h, f),
                 );
                 if (na, nl, nh) == (a, l, h) {
                     id
@@ -1123,7 +1133,7 @@ impl ExprArena {
                 }
             }
             ExprNode::InList(a, s, n) => {
-                let (na, (ch, next)) = (self.rewrite_expr(a, f), self.rewrite_slice(s, n, f));
+                let (na, (ch, next)) = (self.rewrite_expr_dyn(a, f), self.rewrite_slice(s, n, f));
                 if ch || na != a {
                     self.in_list(na, &next)
                 } else {
@@ -1140,7 +1150,7 @@ impl ExprArena {
             ExprNode::Case(s, n, el) => {
                 let (mut ch, next) = self.rewrite_slice(s, n * 2, f);
                 let nel = el.map(|e| {
-                    let ne = self.rewrite_expr(e, f);
+                    let ne = self.rewrite_expr_dyn(e, f);
                     ch |= ne != e;
                     ne
                 });
@@ -1149,7 +1159,7 @@ impl ExprArena {
                         .as_chunks::<2>()
                         .0
                         .iter()
-                        .map(|c| (c[0], c[1]))
+                        .map(|&[c, v]| (c, v))
                         .collect();
                     self.case_expr(&pairs, nel)
                 } else {
@@ -1165,11 +1175,11 @@ impl ExprArena {
                 };
                 let next_kind = match sub.kind {
                     SubqueryKind::In { expr, negated } => {
-                        let ne = self.rewrite_expr(expr, f);
+                        let ne = self.rewrite_expr_dyn(expr, f);
                         (ne != expr).then_some(SubqueryKind::In { expr: ne, negated })
                     }
                     SubqueryKind::Quantified { op, expr, all } => {
-                        let ne = self.rewrite_expr(expr, f);
+                        let ne = self.rewrite_expr_dyn(expr, f);
                         (ne != expr).then_some(SubqueryKind::Quantified { op, expr: ne, all })
                     }
                     _ => None,
@@ -1250,7 +1260,7 @@ impl ExprArena {
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .map(|c| (c[0], c[1]))
+                    .map(|&[c, v]| (c, v))
                     .collect();
                 let nel = el.map(|e| imp!(e));
                 self.case_expr(&pairs, nel)

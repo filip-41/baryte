@@ -1380,6 +1380,243 @@ pub(crate) fn decompress_block(
     }
 }
 
+#[allow(dead_code)]
+fn compress_snappy_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    let len_u32 = u32::try_from(src.len()).map_err(|_| CompressError::OutOfMemory)?;
+    dst.clear();
+    let reserve = src
+        .len()
+        .checked_add(src.len() >> 10)
+        .and_then(|n| n.checked_add(64))
+        .ok_or(CompressError::OutOfMemory)?;
+    dst.try_reserve(reserve)
+        .map_err(|_| CompressError::OutOfMemory)?;
+    let mut v = len_u32;
+    loop {
+        let b = (v & 0x7F) as u8;
+        v >>= 7;
+        dst.push(if v != 0 { b | 0x80 } else { b });
+        if v == 0 {
+            break;
+        }
+    }
+    #[inline(always)]
+    fn emit_lit(lit: &[u8], out: &mut Vec<u8>) {
+        let Some(n) = lit.len().checked_sub(1) else {
+            return;
+        };
+        if n < 60 {
+            out.push((n as u8) << 2);
+        } else {
+            let k = (32 - (n as u32).leading_zeros()).div_ceil(8) as usize;
+            out.push((59 + k as u8) << 2);
+            out.extend_from_slice(&(n as u32).to_le_bytes()[..k]);
+        }
+        out.extend_from_slice(lit);
+    }
+    #[inline(always)]
+    fn emit_copy(off: usize, mut len: usize, out: &mut Vec<u8>) {
+        let o16 = (off as u16).to_le_bytes();
+        while len > 0 {
+            let step = if len >= 68 {
+                64
+            } else if len > 64 {
+                60
+            } else {
+                0
+            };
+            if step != 0 {
+                out.push((((step - 1) as u8) << 2) | 2);
+                out.extend_from_slice(&o16);
+                len -= step;
+            } else if (4..=11).contains(&len) && off < 2048 {
+                out.push((((off >> 8) as u8) << 5) | (((len - 4) as u8) << 2) | 1);
+                out.push(off as u8);
+                break;
+            } else {
+                out.push((((len - 1) as u8) << 2) | 2);
+                out.extend_from_slice(&o16);
+                break;
+            }
+        }
+    }
+    #[inline(always)]
+    fn ld32(b: &[u8], p: usize) -> u32 {
+        u32::from_le_bytes(b[p..p + 4].try_into().unwrap())
+    }
+    let mut table = [0u16; 1 << 12];
+    for blk in src.chunks(32 * 1024) {
+        let len = blk.len();
+        if len < 15 {
+            emit_lit(blk, dst);
+            continue;
+        }
+        table.fill(0);
+        let (limit, mut next_emit, mut ip, mut skip) = (len - 4, 0usize, 1usize, 32usize);
+        while ip <= limit {
+            let w = ld32(blk, ip);
+            let h = (w.wrapping_mul(0x1E35_A7BD) >> 20) as usize;
+            let cand = usize::from(table[h]);
+            table[h] = ip as u16;
+            if cand < ip && ld32(blk, cand) == w {
+                emit_lit(&blk[next_emit..ip], dst);
+                let mut m = 4usize;
+                while ip + m + 8 <= len {
+                    let a = u64::from_le_bytes(blk[cand + m..cand + m + 8].try_into().unwrap());
+                    let b = u64::from_le_bytes(blk[ip + m..ip + m + 8].try_into().unwrap());
+                    if a != b {
+                        m += ((a ^ b).trailing_zeros() >> 3) as usize;
+                        break;
+                    }
+                    m += 8;
+                }
+                while ip + m < len && blk[cand + m] == blk[ip + m] {
+                    m += 1;
+                }
+                emit_copy(ip - cand, m, dst);
+                ip += m;
+                next_emit = ip;
+                skip = 32;
+                if ip <= limit {
+                    let ph = (ld32(blk, ip - 1).wrapping_mul(0x1E35_A7BD) >> 20) as usize;
+                    table[ph] = (ip - 1) as u16;
+                }
+            } else {
+                ip += skip >> 5;
+                skip += 2;
+            }
+        }
+        emit_lit(&blk[next_emit..], dst);
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
+fn compress_lz4_raw(src: &[u8], dst: &mut Vec<u8>) -> Result<(), CompressError> {
+    dst.clear();
+    if src.is_empty() {
+        return Ok(());
+    }
+    let _ = u32::try_from(src.len()).map_err(|_| CompressError::OutOfMemory)?;
+    let reserve = src
+        .len()
+        .checked_add(src.len() / 255)
+        .and_then(|n| n.checked_add(16))
+        .ok_or(CompressError::OutOfMemory)?;
+    dst.try_reserve(reserve)
+        .map_err(|_| CompressError::OutOfMemory)?;
+
+    #[inline(always)]
+    fn push_ext(n: usize, out: &mut Vec<u8>) {
+        if n < 15 {
+            return;
+        }
+        let mut rem = n - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    }
+    #[inline(always)]
+    fn ld32(b: &[u8], p: usize) -> u32 {
+        u32::from_le_bytes([b[p], b[p + 1], b[p + 2], b[p + 3]])
+    }
+
+    let mut tab = [u32::MAX; 1 << 11];
+    let (mut anchor, mut ip) = (0usize, 0usize);
+    let len = src.len();
+    while ip + 12 < len {
+        let h = (ld32(src, ip).wrapping_mul(2_654_435_761) >> 21) as usize;
+        let cand = core::mem::replace(&mut tab[h], ip as u32) as usize;
+        if cand == u32::MAX as usize || ip - cand > 65_535 || src[cand..cand + 4] != src[ip..ip + 4]
+        {
+            ip += 1;
+            continue;
+        }
+        let mut m = 4usize;
+        while ip + m + 5 < len && src[cand + m] == src[ip + m] {
+            m += 1;
+        }
+        let lit = ip - anchor;
+        let mex = m - 4;
+        dst.push(((lit.min(15) as u8) << 4) | (mex.min(15) as u8));
+        push_ext(lit, dst);
+        dst.extend_from_slice(&src[anchor..ip]);
+        dst.extend_from_slice(&((ip - cand) as u16).to_le_bytes());
+        push_ext(mex, dst);
+        ip += m;
+        anchor = ip;
+    }
+    let rem = &src[anchor..];
+    dst.push((rem.len().min(15) as u8) << 4);
+    push_ext(rem.len(), dst);
+    dst.extend_from_slice(rem);
+    Ok(())
+}
+
+/// Compresses `src` into `dst` according to `codec` (`Uncompressed`, pure-Rust `Snappy` &
+/// `Lz4Raw`, `Gzip` when `io-gzip` is enabled, and native `Zstd` when `io-zstd-c` is active).
+///
+/// Returns [`CompressError::Unsupported`] when the requested codec is unavailable on the current
+/// target or Cargo feature set (for example `Zstd` on non-C WebAssembly builds).
+#[allow(dead_code)]
+pub(crate) fn compress_block(
+    codec: Codec,
+    src: &[u8],
+    dst: &mut Vec<u8>,
+) -> Result<(), CompressError> {
+    match codec {
+        Codec::Uncompressed => {
+            dst.clear();
+            dst.try_reserve(src.len())
+                .map_err(|_| CompressError::OutOfMemory)?;
+            dst.extend_from_slice(src);
+            Ok(())
+        }
+        Codec::Snappy => compress_snappy_raw(src, dst),
+        Codec::Lz4Raw => compress_lz4_raw(src, dst),
+        Codec::Gzip => {
+            #[cfg(feature = "io-gzip")]
+            {
+                let crc = crate::io::checksum::crc32_ieee(src);
+                let def = miniz_oxide::deflate::compress_to_vec(src, 6);
+                dst.clear();
+                dst.try_reserve(18usize.saturating_add(def.len()))
+                    .map_err(|_| CompressError::OutOfMemory)?;
+                dst.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
+                dst.extend_from_slice(&def);
+                dst.extend_from_slice(&crc.to_le_bytes());
+                dst.extend_from_slice(&(src.len() as u32).to_le_bytes());
+                Ok(())
+            }
+            #[cfg(not(feature = "io-gzip"))]
+            {
+                let _ = (src, dst);
+                Err(CompressError::Unsupported(
+                    "Gzip compression requires the `io-gzip` feature",
+                ))
+            }
+        }
+        Codec::Zstd => {
+            #[cfg(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri)))]
+            {
+                let compressed = zstd::bulk::compress(src, 3)
+                    .map_err(|_| CompressError::Corrupt("Zstd compression failed"))?;
+                *dst = compressed;
+                Ok(())
+            }
+            #[cfg(not(all(feature = "io-zstd-c", not(target_family = "wasm"), not(miri))))]
+            {
+                let _ = (src, dst);
+                Err(CompressError::Unsupported(
+                    "Zstd compression requires native `io-zstd-c`",
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1843,5 +2080,69 @@ mod tests {
         assert_eq!(out_multi.len(), part_a.len() + part_b.len());
         assert!(out_multi[..part_a.len()].iter().all(|&b| b == b'A'));
         assert!(out_multi[part_a.len()..].iter().all(|&b| b == b'B'));
+    }
+
+    #[test]
+    fn compress_block_roundtrips_all_enabled_codecs() {
+        let mut big = Vec::with_capacity(80 * 1024);
+        for i in 0..2048u32 {
+            big.extend_from_slice(b"{\"key\":\"stury-columnar-page\",\"n\":");
+            big.extend_from_slice(&i.to_le_bytes());
+            big.extend_from_slice(b",\"pad\":\"aaaaaaaaaaaaaaaa\"}\n");
+        }
+        let samples: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"hello world",
+            b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            b"abcabcabcabcabcabcxyz1234567890abcabcabcabc",
+            &big,
+        ];
+
+        let mut comp = Vec::new();
+        let mut decomp = Vec::new();
+        for &codec in &[
+            Codec::Uncompressed,
+            Codec::Snappy,
+            Codec::Lz4Raw,
+            Codec::Gzip,
+            Codec::Zstd,
+        ] {
+            for &sample in samples {
+                let res = compress_block(codec, sample, &mut comp);
+                match codec {
+                    Codec::Gzip if !cfg!(feature = "io-gzip") => {
+                        assert!(matches!(res, Err(CompressError::Unsupported(_))));
+                        continue;
+                    }
+                    Codec::Zstd
+                        if !cfg!(all(
+                            feature = "io-zstd-c",
+                            not(target_family = "wasm"),
+                            not(miri)
+                        )) =>
+                    {
+                        assert!(matches!(res, Err(CompressError::Unsupported(_))));
+                        continue;
+                    }
+                    _ => res.unwrap(),
+                }
+                if sample.len() > 1024 && codec != Codec::Uncompressed {
+                    assert!(
+                        comp.len() < sample.len(),
+                        "{codec:?} failed to shrink repetitive block ({} vs {})",
+                        comp.len(),
+                        sample.len()
+                    );
+                }
+                decompress_block(codec, &comp, sample.len(), &mut decomp, 1 << 20).unwrap();
+                assert_eq!(
+                    decomp.as_slice(),
+                    sample,
+                    "round-trip mismatch for {codec:?} len={}",
+                    sample.len()
+                );
+            }
+        }
     }
 }

@@ -13,10 +13,14 @@ mod pool;
 
 pub use io::{
     ByteRead, ByteWrite, Clock, IoError, MemSpillIo, NoopClock, OwnedReadAt, ReadAt,
-    ReadAtByteRead, Rng, SliceReadAt, SpillFile, SpillIo, SplitMix64,
+    ReadAtByteRead, Rng, SliceReadAt, SpillFile, SpillIo, SplitMix64, StoreFile, StoreLock,
+    StoreVfs, WriteAt,
 };
 #[cfg(feature = "std")]
-pub use io::{FileReadAt, MonotonicClock, StdRead, StdWrite, TempSpillIo, os_seed};
+pub use io::{
+    FileReadAt, MonotonicClock, OsStoreFile, OsStoreLock, OsStoreVfs, StdRead, StdWrite,
+    SystemClock, TempSpillIo, os_seed,
+};
 #[cfg(all(feature = "std", not(target_family = "wasm")))]
 pub use pool::ThreadPoolExecutor;
 

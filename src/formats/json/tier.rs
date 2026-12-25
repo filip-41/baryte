@@ -17,9 +17,11 @@ use crate::formats::json::skip::{skip_json_rest_of_container_impl, skip_json_val
 use crate::host::CancelToken;
 #[cfg(target_arch = "aarch64")]
 use crate::kern::json::Arm64Neon;
+use crate::kern::json::JsonKernel;
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri))))]
+use crate::kern::json::Portable;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::kern::json::WasmSimd128;
-use crate::kern::json::{JsonKernel, Portable};
 #[cfg(target_arch = "x86_64")]
 use crate::kern::json::{X86V2, X86V3, X86V4};
 use crate::model::{DemandSink, ParseError};
@@ -271,6 +273,7 @@ macro_rules! impl_parser_tier {
     };
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(test), not(miri))))]
 impl_parser_tier!(PortableTier, Portable);
 
 #[cfg(target_arch = "aarch64")]
@@ -298,36 +301,55 @@ impl_parser_tier!(Wasm128Tier, WasmSimd128);
 
 macro_rules! dispatch_parser_tier {
     ($tier:expr, $method:ident ( $($arg:expr),* $(,)? )) => {{
-        let tier = $tier.clamp_supported();
-        #[cfg(target_arch = "aarch64")]
-        if tier == crate::kern::IsaTier::Arm64Neon {
-            // SAFETY: `clamp_supported()` verified NEON is supported on this CPU.
-            return unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) };
+        #[cfg(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(test),
+            not(miri)
+        ))]
+        {
+            let _ = $tier;
+            // SAFETY: `target_feature = "neon"` is enabled at compile time on this aarch64 build.
+            unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) }
         }
-        #[cfg(target_arch = "x86_64")]
-        match tier {
-            crate::kern::IsaTier::X86V4 => {
-                // SAFETY: `clamp_supported()` verified AVX-512 support on this CPU.
-                return unsafe { crate::formats::json::tier::X86V4Tier::$method($($arg),*) };
+        #[cfg(not(all(
+            target_arch = "aarch64",
+            target_feature = "neon",
+            not(test),
+            not(miri)
+        )))]
+        {
+            let tier = $tier.clamp_supported();
+            #[cfg(target_arch = "aarch64")]
+            if tier == crate::kern::IsaTier::Arm64Neon {
+                // SAFETY: `clamp_supported()` verified NEON is supported on this CPU.
+                return unsafe { crate::formats::json::tier::NeonTier::$method($($arg),*) };
             }
-            crate::kern::IsaTier::X86V3 => {
-                // SAFETY: `clamp_supported()` verified AVX2 support on this CPU.
-                return unsafe { crate::formats::json::tier::X86V3Tier::$method($($arg),*) };
+            #[cfg(target_arch = "x86_64")]
+            match tier {
+                crate::kern::IsaTier::X86V4 => {
+                    // SAFETY: `clamp_supported()` verified AVX-512 support on this CPU.
+                    return unsafe { crate::formats::json::tier::X86V4Tier::$method($($arg),*) };
+                }
+                crate::kern::IsaTier::X86V3 => {
+                    // SAFETY: `clamp_supported()` verified AVX2 support on this CPU.
+                    return unsafe { crate::formats::json::tier::X86V3Tier::$method($($arg),*) };
+                }
+                crate::kern::IsaTier::X86V2 => {
+                    // SAFETY: `clamp_supported()` verified SSE4.2 + POPCNT support on this CPU.
+                    return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
+                }
+                _ => {}
             }
-            crate::kern::IsaTier::X86V2 => {
-                // SAFETY: `clamp_supported()` verified SSE4.2 + POPCNT support on this CPU.
-                return unsafe { crate::formats::json::tier::X86V2Tier::$method($($arg),*) };
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if tier == crate::kern::IsaTier::WasmSimd128 {
+                // SAFETY: Compiled with `-C target-feature=+simd128`.
+                return unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) };
             }
-            _ => {}
+            let _ = tier;
+            // SAFETY: `PortableTier` requires no ISA extensions.
+            unsafe { crate::formats::json::tier::PortableTier::$method($($arg),*) }
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        if tier == crate::kern::IsaTier::WasmSimd128 {
-            // SAFETY: Compiled with `-C target-feature=+simd128`.
-            return unsafe { crate::formats::json::tier::Wasm128Tier::$method($($arg),*) };
-        }
-        let _ = tier;
-        // SAFETY: `PortableTier` requires no ISA extensions.
-        unsafe { crate::formats::json::tier::PortableTier::$method($($arg),*) }
     }};
 }
 

@@ -1,354 +1,59 @@
 //! Parquet value, level, and dictionary encodings.
 //!
-//! Includes compile-time unrolled 32-value bit-unpackers for all bit widths `0..=32`, a Hybrid
-//! RLE / Bit-Packed decoder with single-run `Constant` fast paths, `PLAIN` fixed/variable-length
-//! decoders emitting zero-copy [`StringView`]s, `DELTA_BINARY_PACKED`, and
+//! Reuses codec-neutral 32-value bit-unpackers, Hybrid RLE / Bit-Packed streaming state, and
+//! `DELTA_BINARY_PACKED` decoders from [`crate::model::columnar::encoding`], adding Parquet
+//! `PLAIN` fixed/variable-length decoders emitting zero-copy [`StringView`]s and
 //! `DELTA_LENGTH_BYTE_ARRAY`.
 
 use alloc::vec::Vec;
 
 use crate::model::columnar::StringView;
+use crate::model::columnar::encoding::{self as col_enc, EncodingError};
 
-use super::{ParquetError, read_uleb128_u64, read_zigzag_i64};
+use super::ParquetError;
 
-/// Unpacks a single `BW`-bit value at lane `LANE` from `src` (length `BW * 4`).
-#[inline(always)]
-fn extract_lane<const BW: usize, const LANE: usize>(src: &[u8]) -> u32 {
-    const {
-        assert!(BW >= 1 && BW <= 31);
-        assert!(LANE < 32);
-    }
-    let bit_pos = LANE * BW;
-    let byte_idx = bit_pos >> 3;
-    let bit_off = bit_pos & 7;
-    let mask = (1u32 << BW) - 1;
-    let block_bytes = BW * 4;
-    if byte_idx + 8 <= block_bytes {
-        let w = u64::from_le_bytes(src[byte_idx..byte_idx + 8].try_into().unwrap());
-        ((w >> bit_off) as u32) & mask
-    } else if byte_idx + 4 <= block_bytes && bit_off + BW <= 32 {
-        let w = u32::from_le_bytes(src[byte_idx..byte_idx + 4].try_into().unwrap());
-        (w >> bit_off) & mask
-    } else {
-        let mut tmp = [0u8; 8];
-        let rem = block_bytes - byte_idx;
-        tmp[..rem].copy_from_slice(&src[byte_idx..block_bytes]);
-        let w = u64::from_le_bytes(tmp);
-        ((w >> bit_off) as u32) & mask
-    }
-}
-
-macro_rules! unpack32_lanes {
-    ($src:expr, $out:expr, $bw:ident, $($lane:literal),+ $(,)?) => {
-        $(
-            $out[$lane] = extract_lane::<$bw, $lane>($src);
-        )+
-    };
-}
-
-/// Compile-time specialized 32-value bit-unpacker for `1 <= BW <= 31`.
 #[inline]
-fn unpack32_const<const BW: usize>(src: &[u8], out: &mut [u32; 32]) {
-    let block = &src[..BW * 4];
-    unpack32_lanes!(
-        block, out, BW, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
-        21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    );
-}
-
-macro_rules! dispatch_unpack32 {
-    ($bw:expr, $src:expr, $out:expr; $($w:literal),+ $(,)?) => {
-        match $bw {
-            0 => *$out = [0; 32],
-            $($w => unpack32_const::<$w>($src, $out),)+
-            32 => {
-                let (chunks, _) = $src.as_chunks::<4>();
-                for (dst, &chunk) in $out.iter_mut().zip(chunks) {
-                    *dst = u32::from_le_bytes(chunk);
-                }
-            }
-            _ => unreachable!("bit_width > 32"),
+fn map_enc_err(err: EncodingError) -> ParquetError {
+    match err {
+        EncodingError::UnexpectedEof(msg) | EncodingError::Corrupt(msg) => {
+            ParquetError::Corrupt(msg)
         }
-    };
-}
-
-/// Unpacks 32 LSB-packed `bit_width`-bit unsigned integers (`bit_width <= 32`) from `src` into
-/// `out`.
-///
-/// # Panics
-/// Panics if `bit_width > 32` or `src.len() < (bit_width as usize) * 4`.
-#[inline]
-pub(crate) fn unpack32_u32(src: &[u8], bit_width: u8, out: &mut [u32; 32]) {
-    debug_assert!(bit_width <= 32);
-    debug_assert!(src.len() >= (bit_width as usize) * 4);
-    dispatch_unpack32!(
-        bit_width, src, out;
-        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
-    );
-}
-
-/// Unpacks 32 `bit_width`-bit unsigned integers (`bit_width <= 64`) into `out`.
-#[inline]
-pub(crate) fn unpack32_u64(src: &[u8], bit_width: u8, out: &mut [u64; 32]) {
-    if bit_width <= 32 {
-        let mut tmp = [0u32; 32];
-        unpack32_u32(src, bit_width, &mut tmp);
-        for i in 0..32 {
-            out[i] = u64::from(tmp[i]);
-        }
-        return;
+        EncodingError::OutOfMemory => ParquetError::OutOfMemory,
     }
-    if bit_width == 64 {
-        let (chunks, _) = src.as_chunks::<8>();
-        for (dst, &chunk) in out.iter_mut().zip(chunks) {
-            *dst = u64::from_le_bytes(chunk);
-        }
-        return;
-    }
-    let bw = bit_width as usize;
-    let mask = (1u64 << bw) - 1;
-    let block_bytes = bw * 4;
-    for (lane, dst) in out.iter_mut().enumerate() {
-        let bit_pos = lane * bw;
-        let byte_idx = bit_pos >> 3;
-        let bit_off = bit_pos & 7;
-        // Up to 9 bytes may be spanned for bw in 57..=63 when bit_off > 0.
-        let mut lo_bytes = [0u8; 8];
-        let avail = (block_bytes - byte_idx).min(8);
-        lo_bytes[..avail].copy_from_slice(&src[byte_idx..byte_idx + avail]);
-        let mut v = u64::from_le_bytes(lo_bytes) >> bit_off;
-        if bit_off + bw > 64 {
-            let hi = u64::from(src[byte_idx + 8]);
-            v |= hi << (64 - bit_off);
-        }
-        *dst = v & mask;
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-enum RleRun {
-    #[default]
-    Empty,
-    /// Repeated scalar value for `rem` remaining entries.
-    Repeat { value: u32, rem: usize },
-    /// Bit-packed run with `rem_groups` remaining 8-value groups in `data[pos..]`,
-    /// plus `buf_pos..buf_len` buffered decoded values in `buf`.
-    BitPacked { rem_groups: usize },
 }
 
 /// Lifetime-free streaming Hybrid RLE / Bit-Packed decoder cursor (`bit_width <= 32`) that borrows
 /// its backing page slice per call, enabling bounded-chunk streaming decode and O(runs) skips.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct RleStreamState {
-    pos: usize,
-    bit_width: u8,
-    run: RleRun,
-    buf: [u32; 32],
-    buf_pos: usize,
-    buf_len: usize,
-}
+pub(crate) struct RleStreamState(col_enc::RleStreamState);
 
 impl RleStreamState {
     #[inline]
     pub(crate) fn new(bit_width: u8) -> Result<Self, ParquetError> {
-        if bit_width > 32 {
-            return Err(ParquetError::Corrupt("RLE bit_width exceeds 32"));
-        }
-        Ok(Self {
-            pos: 0,
-            bit_width,
-            run: RleRun::Empty,
-            buf: [0; 32],
-            buf_pos: 0,
-            buf_len: 0,
-        })
+        col_enc::RleStreamState::new(bit_width)
+            .map(Self)
+            .map_err(map_enc_err)
     }
 
     #[inline]
-    const fn set_repeat(&mut self, value: u32, rem: usize) {
-        self.run = if rem == 0 {
-            RleRun::Empty
-        } else {
-            RleRun::Repeat { value, rem }
-        };
-    }
-
-    #[inline]
-    const fn set_bitpacked(&mut self, rem_groups: usize) {
-        self.run = if rem_groups == 0 {
-            RleRun::Empty
-        } else {
-            RleRun::BitPacked { rem_groups }
-        };
-    }
-
-    fn load_next_run(&mut self, data: &[u8]) -> Result<(), ParquetError> {
-        let header = read_uleb128_u64(data, &mut self.pos)?;
-        let header_u32 =
-            u32::try_from(header).map_err(|_| ParquetError::Corrupt("RLE run header overflow"))?;
-        if (header_u32 & 1) == 0 {
-            let count = (header_u32 >> 1) as usize;
-            let byte_w = usize::from(self.bit_width).div_ceil(8);
-            let end = self
-                .pos
-                .checked_add(byte_w)
-                .ok_or(ParquetError::Corrupt("RLE value slice overflow"))?;
-            let bytes = data
-                .get(self.pos..end)
-                .ok_or(ParquetError::Corrupt("truncated RLE run value"))?;
-            self.pos = end;
-            let mut value = 0u32;
-            for (i, &b) in bytes.iter().enumerate() {
-                value |= u32::from(b) << (i * 8);
-            }
-            if self.bit_width < 32 {
-                value &= (1u32 << self.bit_width) - 1;
-            }
-            self.set_repeat(value, count);
-        } else {
-            let groups = (header_u32 >> 1) as usize;
-            let needed = groups
-                .checked_mul(usize::from(self.bit_width))
-                .ok_or(ParquetError::Corrupt("RLE bit-packed byte length overflow"))?;
-            if self.pos.checked_add(needed).is_none_or(|e| e > data.len()) {
-                return Err(ParquetError::Corrupt("truncated RLE bit-packed run"));
-            }
-            self.set_bitpacked(groups);
-        }
-        Ok(())
-    }
-
-    fn refill_bitpacked_buf(&mut self, data: &[u8], rem_groups: usize) {
-        let bw = usize::from(self.bit_width);
-        let (take_groups, bytes) = if rem_groups >= 4 {
-            let bytes = bw * 4;
-            unpack32_u32(
-                &data[self.pos..self.pos + bytes],
-                self.bit_width,
-                &mut self.buf,
-            );
-            (4, bytes)
-        } else {
-            // 1..=3 trailing groups (8, 16, or 24 values): pad into a 128 B stack buffer.
-            let bytes = rem_groups * bw;
-            let mut pad = [0u8; 128];
-            pad[..bytes].copy_from_slice(&data[self.pos..self.pos + bytes]);
-            unpack32_u32(&pad[..bw * 4], self.bit_width, &mut self.buf);
-            (rem_groups, bytes)
-        };
-        self.pos += bytes;
-        self.buf_pos = 0;
-        self.buf_len = take_groups * 8;
-        self.set_bitpacked(rem_groups - take_groups);
-    }
-
     pub(crate) fn try_take_constant(
         &mut self,
         data: &[u8],
         n: usize,
     ) -> Result<Option<u32>, ParquetError> {
-        if n == 0 || self.bit_width == 0 {
-            return Ok(Some(0));
-        }
-        if self.buf_pos < self.buf_len {
-            return Ok(None);
-        }
-        if matches!(self.run, RleRun::Empty) {
-            if self.pos >= data.len() {
-                return Err(ParquetError::Corrupt("unexpected EOF in RLE stream"));
-            }
-            self.load_next_run(data)?;
-        }
-        if let RleRun::Repeat { value, rem } = self.run
-            && rem >= n
-        {
-            self.set_repeat(value, rem - n);
-            return Ok(Some(value));
-        }
-        Ok(None)
+        self.0.try_take_constant(data, n).map_err(map_enc_err)
     }
 
     /// Decodes exactly `dst.len()` values from `data` into `dst`.
+    #[inline]
     pub(crate) fn read_u32(&mut self, data: &[u8], dst: &mut [u32]) -> Result<(), ParquetError> {
-        if self.bit_width == 0 {
-            dst.fill(0);
-            return Ok(());
-        }
-        let mut out_idx = 0usize;
-        let total = dst.len();
-        while out_idx < total {
-            if self.buf_pos < self.buf_len {
-                let take = (self.buf_len - self.buf_pos).min(total - out_idx);
-                dst[out_idx..out_idx + take]
-                    .copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + take]);
-                self.buf_pos += take;
-                out_idx += take;
-                continue;
-            }
-            match self.run {
-                RleRun::Empty => self.load_next_run(data)?,
-                RleRun::Repeat { value, rem } => {
-                    let take = rem.min(total - out_idx);
-                    dst[out_idx..out_idx + take].fill(value);
-                    out_idx += take;
-                    self.set_repeat(value, rem - take);
-                }
-                RleRun::BitPacked { rem_groups } => {
-                    let need = total - out_idx;
-                    let bw = usize::from(self.bit_width);
-                    // Direct 32-value fast path straight into `dst` without staging through `self.buf`.
-                    if need >= 32 && rem_groups >= 4 {
-                        let full_32 = (need / 32).min(rem_groups / 4);
-                        for _ in 0..full_32 {
-                            let chunk: &mut [u32; 32] =
-                                (&mut dst[out_idx..out_idx + 32]).try_into().unwrap();
-                            unpack32_u32(&data[self.pos..self.pos + bw * 4], self.bit_width, chunk);
-                            self.pos += bw * 4;
-                            out_idx += 32;
-                        }
-                        self.set_bitpacked(rem_groups - full_32 * 4);
-                    } else {
-                        self.refill_bitpacked_buf(data, rem_groups);
-                    }
-                }
-            }
-        }
-        Ok(())
+        self.0.read_u32(data, dst).map_err(map_enc_err)
     }
 
     /// Advances past `n` values in `data` in `O(runs)` time without unpacking full bit-packed groups.
-    pub(crate) fn skip(&mut self, data: &[u8], mut n: usize) -> Result<(), ParquetError> {
-        if self.bit_width == 0 || n == 0 {
-            return Ok(());
-        }
-        while n > 0 {
-            if self.buf_pos < self.buf_len {
-                let take = (self.buf_len - self.buf_pos).min(n);
-                self.buf_pos += take;
-                n -= take;
-                continue;
-            }
-            match self.run {
-                RleRun::Empty => self.load_next_run(data)?,
-                RleRun::Repeat { value, rem } => {
-                    let take = rem.min(n);
-                    self.set_repeat(value, rem - take);
-                    n -= take;
-                }
-                RleRun::BitPacked { rem_groups } => {
-                    let full_groups = (n / 8).min(rem_groups);
-                    if full_groups > 0 {
-                        self.pos += full_groups * usize::from(self.bit_width);
-                        self.set_bitpacked(rem_groups - full_groups);
-                        n -= full_groups * 8;
-                    } else {
-                        self.refill_bitpacked_buf(data, rem_groups);
-                    }
-                }
-            }
-        }
-        Ok(())
+    #[inline]
+    pub(crate) fn skip(&mut self, data: &[u8], n: usize) -> Result<(), ParquetError> {
+        self.0.skip(data, n).map_err(map_enc_err)
     }
 }
 
@@ -661,209 +366,39 @@ impl<'a> PlainDecoder<'a> {
 
 /// Streaming Parquet `DELTA_BINARY_PACKED` decoder for `INT32` and `INT64` pages.
 #[derive(Debug, Clone)]
-pub(crate) struct DeltaBinaryPackedDecoder<'a> {
-    data: &'a [u8],
-    pos: usize,
-    miniblocks_per_block: usize,
-    values_per_miniblock: usize,
-    remaining_values: usize,
-    first_emitted: bool,
-    cur_value: i64,
-    // Current block state
-    min_delta: i64,
-    bit_widths: Vec<u8>,
-    cur_miniblock: usize,
-    miniblock_rem: usize,
-    // Buffered 32-value unpacked deltas
-    delta_buf: [u64; 32],
-    delta_pos: usize,
-    delta_len: usize,
-}
-
-/// Maximum permitted `DELTA_BINARY_PACKED` block size (1 Mi values per block).
-const MAX_DELTA_BLOCK_SIZE: usize = 1 << 20;
+pub(crate) struct DeltaBinaryPackedDecoder<'a>(col_enc::DeltaBinaryPackedDecoder<'a>);
 
 impl<'a> DeltaBinaryPackedDecoder<'a> {
     /// Initializes a `DELTA_BINARY_PACKED` decoder from its encoded header.
-    pub(crate) fn new(data: &'a [u8]) -> Result<Self, ParquetError> {
-        let mut pos = 0usize;
-        let block_size = usize::try_from(read_uleb128_u64(data, &mut pos)?)
-            .map_err(|_| ParquetError::Corrupt("DELTA_BINARY_PACKED block_size overflow"))?;
-        let miniblocks_per_block = usize::try_from(read_uleb128_u64(data, &mut pos)?)
-            .map_err(|_| ParquetError::Corrupt("DELTA_BINARY_PACKED miniblock count overflow"))?;
-        let total_values = usize::try_from(read_uleb128_u64(data, &mut pos)?)
-            .map_err(|_| ParquetError::Corrupt("DELTA_BINARY_PACKED value count overflow"))?;
-        let first_value = read_zigzag_i64(data, &mut pos)?;
-
-        if block_size == 0
-            || block_size > MAX_DELTA_BLOCK_SIZE
-            || miniblocks_per_block == 0
-            || !block_size.is_multiple_of(128)
-            || !block_size.is_multiple_of(miniblocks_per_block)
-        {
-            return Err(ParquetError::Corrupt(
-                "invalid DELTA_BINARY_PACKED block geometry",
-            ));
-        }
-        let values_per_miniblock = block_size / miniblocks_per_block;
-        if !values_per_miniblock.is_multiple_of(32) {
-            return Err(ParquetError::Corrupt(
-                "DELTA_BINARY_PACKED values_per_miniblock must be multiple of 32",
-            ));
-        }
-        let mut bit_widths = Vec::new();
-        if total_values > 1 {
-            let rem_input = data.len() - pos;
-            let blocks_needed = (total_values - 1).div_ceil(block_size);
-            let min_bytes = 1usize
-                .checked_add(miniblocks_per_block)
-                .and_then(|per_blk| blocks_needed.checked_mul(per_blk));
-            if min_bytes.is_none_or(|need| need > rem_input) {
-                return Err(ParquetError::Corrupt(
-                    "DELTA_BINARY_PACKED truncated blocks",
-                ));
-            }
-            bit_widths
-                .try_reserve_exact(miniblocks_per_block)
-                .map_err(|_| ParquetError::OutOfMemory)?;
-        }
-
-        Ok(Self {
-            data,
-            pos,
-            miniblocks_per_block,
-            values_per_miniblock,
-            remaining_values: total_values,
-            first_emitted: total_values == 0,
-            cur_value: first_value,
-            min_delta: 0,
-            bit_widths,
-            cur_miniblock: miniblocks_per_block,
-            miniblock_rem: 0,
-            delta_buf: [0; 32],
-            delta_pos: 0,
-            delta_len: 0,
-        })
-    }
-
     #[inline]
-    fn take(&mut self, n: usize, err: &'static str) -> Result<&'a [u8], ParquetError> {
-        let end = self.pos.checked_add(n).ok_or(ParquetError::Corrupt(err))?;
-        let slice = self
-            .data
-            .get(self.pos..end)
-            .ok_or(ParquetError::Corrupt(err))?;
-        self.pos = end;
-        Ok(slice)
+    pub(crate) fn new(data: &'a [u8]) -> Result<Self, ParquetError> {
+        col_enc::DeltaBinaryPackedDecoder::new(data)
+            .map(Self)
+            .map_err(map_enc_err)
     }
 
     /// Returns total encoded values remaining in this stream.
     #[inline]
     pub(crate) const fn remaining_values(&self) -> usize {
-        self.remaining_values
+        self.0.remaining_values()
     }
 
     /// Returns bytes consumed from `data` so far (exact start of string bytes in
     /// `DELTA_LENGTH_BYTE_ARRAY` after all lengths are decoded).
     #[inline]
     pub(crate) const fn consumed_bytes(&self) -> usize {
-        self.pos
-    }
-
-    fn start_next_block(&mut self) -> Result<(), ParquetError> {
-        self.min_delta = read_zigzag_i64(self.data, &mut self.pos)?;
-        let bw_slice = self.take(
-            self.miniblocks_per_block,
-            "truncated DELTA_BINARY_PACKED bit_widths",
-        )?;
-        self.bit_widths.clear();
-        self.bit_widths.extend_from_slice(bw_slice);
-        self.cur_miniblock = 0;
-        self.miniblock_rem = self.values_per_miniblock;
-        Ok(())
-    }
-
-    fn refill_deltas(&mut self) -> Result<(), ParquetError> {
-        if self.miniblock_rem == 0 {
-            if self.cur_miniblock >= self.miniblocks_per_block {
-                self.start_next_block()?;
-            } else {
-                self.miniblock_rem = self.values_per_miniblock;
-            }
-        }
-        let bw = self.bit_widths[self.cur_miniblock];
-        if bw > 64 {
-            return Err(ParquetError::Corrupt(
-                "DELTA_BINARY_PACKED bit width exceeds 64",
-            ));
-        }
-        let slice = self.take(
-            usize::from(bw) * 4,
-            "truncated DELTA_BINARY_PACKED miniblock",
-        )?;
-        unpack32_u64(slice, bw, &mut self.delta_buf);
-        (self.delta_pos, self.delta_len) = (0, 32);
-        self.miniblock_rem -= 32;
-        if self.miniblock_rem == 0 {
-            self.cur_miniblock += 1;
-        }
-        Ok(())
-    }
-
-    /// Consumes any padding bytes remaining in the final partially used miniblock once
-    /// `remaining_values == 0` so `consumed_bytes()` points to the exact end of the stream.
-    fn finish_final_miniblock_padding(&mut self) -> Result<(), ParquetError> {
-        if self.remaining_values == 0 && self.miniblock_rem > 0 {
-            let bw = self.bit_widths[self.cur_miniblock];
-            if bw > 64 {
-                return Err(ParquetError::Corrupt(
-                    "DELTA_BINARY_PACKED invalid padding bw",
-                ));
-            }
-            let _ = self.take(
-                (self.miniblock_rem / 32) * usize::from(bw) * 4,
-                "truncated DELTA_BINARY_PACKED padding",
-            )?;
-            self.miniblock_rem = 0;
-            self.cur_miniblock += 1;
-        }
-        Ok(())
+        self.0.consumed_bytes()
     }
 
     /// Decodes the next `i64` value.
     #[inline]
     pub(crate) fn next_i64(&mut self) -> Result<i64, ParquetError> {
-        if self.remaining_values == 0 {
-            return Err(ParquetError::Corrupt("DELTA_BINARY_PACKED exhausted"));
-        }
-        if !self.first_emitted {
-            self.first_emitted = true;
-            self.remaining_values -= 1;
-            return Ok(self.cur_value);
-        }
-        if self.delta_pos >= self.delta_len {
-            self.refill_deltas()?;
-        }
-        let d = self.delta_buf[self.delta_pos];
-        self.delta_pos += 1;
-        self.cur_value = self
-            .cur_value
-            .wrapping_add(self.min_delta)
-            .wrapping_add(d as i64);
-        self.remaining_values -= 1;
-        if self.remaining_values == 0 {
-            self.finish_final_miniblock_padding()?;
-        }
-        Ok(self.cur_value)
+        self.0.next_i64().map_err(map_enc_err)
     }
 
+    #[inline]
     pub(crate) fn read_i64(&mut self, n: usize, out: &mut Vec<i64>) -> Result<(), ParquetError> {
-        out.try_reserve(n.min(4096))
-            .map_err(|_| ParquetError::OutOfMemory)?;
-        for _ in 0..n {
-            out.push(self.next_i64()?);
-        }
-        Ok(())
+        self.0.read_i64(n, out).map_err(map_enc_err)
     }
 }
 
@@ -986,6 +521,7 @@ impl DeltaLengthByteArrayState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::columnar::encoding::unpack32_u32;
     use alloc::vec;
 
     fn pack32_u32(vals: &[u32; 32], bw: u8) -> Vec<u8> {
