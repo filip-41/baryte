@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use super::atoms::TagAtom;
 use super::tokenizer::{is_html_ws, is_tag_delimiter};
 use crate::host::{ByteWrite, IoError};
-use crate::model::facts::{FactKind, FactMask, TreeFacts};
+use crate::model::facts::{FactKind, FactMask, PrefixId, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
     FormatWriter, WriteError, WriteOptions, WriteReport, present_facts, write_date32_bytes,
@@ -158,9 +158,14 @@ impl FormatWriter for HtmlWriter {
         facts: Option<&TreeFacts>,
         out: &mut dyn ByteWrite,
     ) -> Result<WriteReport, WriteError> {
-        let dropped = present_facts(tape, facts) - FormatId::Html.caps().native_facts;
+        let present = present_facts(tape, facts);
+        let mut dropped = present - FormatId::Html.caps().native_facts;
+        if present.contains(FactMask::XML_CDATA) {
+            dropped.insert(FactMask::XML_CDATA);
+        }
         let mut sink = HtmlSink::new(out, &self.opts);
-        serialize_tape(tape, facts, &mut sink)?;
+        let extra_dropped = serialize_tape(tape, facts, &mut sink)?;
+        dropped |= extra_dropped;
         sink.flush()?;
         self.bytes_written += sink.written;
         Ok(WriteReport {
@@ -360,15 +365,162 @@ impl Default for WriteFrame<'_> {
     }
 }
 
+fn emit_sanitized_fact_comment(
+    raw: &[u8],
+    in_noscript: bool,
+    sink: &mut HtmlSink<'_>,
+) -> Result<bool, WriteError> {
+    if in_noscript && contains_ci_closing_tag(raw, b"noscript") {
+        return Ok(false);
+    }
+    let mut clean = Vec::with_capacity(raw.len() + 2);
+    let mut prev_dash = false;
+    for &b in raw {
+        let c = if b == 0 { b' ' } else { b };
+        if c == b'-' && prev_dash {
+            clean.push(b' ');
+        }
+        clean.push(c);
+        prev_dash = c == b'-';
+    }
+    if clean.starts_with(b">") || clean.starts_with(b"->") {
+        clean.insert(0, b' ');
+    }
+    if clean.ends_with(b"-") {
+        clean.push(b' ');
+    }
+    sink.push_wrapped(b"<!--", &clean, b"-->")?;
+    Ok(true)
+}
+
+fn emit_fact_comments_for(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    idx: usize,
+    indent: Option<usize>,
+    in_noscript: bool,
+    sink: &mut HtmlSink<'_>,
+    emitted: &mut usize,
+) -> Result<bool, WriteError> {
+    let Some(f) = facts else { return Ok(false) };
+    let Ok(ni) = u32::try_from(idx) else {
+        return Ok(false);
+    };
+    let mut wrote = false;
+    for e in f.facts_for(ni) {
+        if let FactKind::Comment(sp) = e.kind
+            && let Some(raw) = f.resolve_span(sp, tape.src())
+        {
+            if let Some(d) = indent {
+                sink.push_indent(d)?;
+            }
+            if emit_sanitized_fact_comment(raw, in_noscript, sink)? {
+                *emitted += 1;
+                wrote = true;
+            }
+        }
+    }
+    Ok(wrote)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_element_ns_decls(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    elem_idx: u32,
+    tag: &[u8],
+    is_html: bool,
+    seen_xmlns: &[&[u8]],
+    in_noscript: bool,
+    sink: &mut HtmlSink<'_>,
+) -> Result<(), WriteError> {
+    const SVG_URI: &[u8] = b"http://www.w3.org/2000/svg";
+    const MATHML_URI: &[u8] = b"http://www.w3.org/1998/Math/MathML";
+    const XLINK_URI: &[u8] = b"http://www.w3.org/1999/xlink";
+
+    let mut emit_one =
+        |prefix: Option<&[u8]>, is_default: bool, uri: &[u8]| -> Result<(), WriteError> {
+            if is_default {
+                if (is_html && uri.is_empty())
+                    || (uri == SVG_URI && tag.eq_ignore_ascii_case(b"svg"))
+                    || (uri == MATHML_URI && tag.eq_ignore_ascii_case(b"math"))
+                    || seen_xmlns.contains(&b"xmlns".as_slice())
+                {
+                    return Ok(());
+                }
+                sink.push_bytes(b" xmlns=\"")?;
+            } else {
+                let Some(pfx) = prefix.filter(|p| !p.is_empty()) else {
+                    return Ok(());
+                };
+                if (!is_html && pfx == b"xlink" && uri == XLINK_URI)
+                    || !is_valid_html_attr_name(pfx)
+                    || seen_xmlns
+                        .iter()
+                        .any(|k| k.strip_prefix(b"xmlns:").is_some_and(|rest| rest == pfx))
+                {
+                    return Ok(());
+                }
+                sink.push_bytes(b" xmlns:")?;
+                sink.push_bytes(pfx)?;
+                sink.push_bytes(b"=\"")?;
+            }
+            if in_noscript {
+                sink.push_escaped_attr_all(uri)?;
+            } else {
+                sink.push_escaped(uri, true)?;
+            }
+            sink.push_byte(b'"')
+        };
+
+    if let Some(f) = facts {
+        let ns = f.namespaces();
+        if let Some(sc_id) = ns.scope_at(elem_idx).filter(|&id| {
+            ns.scopes()
+                .get(id as usize)
+                .is_some_and(|s| s.node == elem_idx)
+        }) {
+            for b in ns.scope_bindings(sc_id) {
+                emit_one(
+                    ns.prefix_bytes(b.prefix),
+                    b.prefix == PrefixId::DEFAULT,
+                    ns.uri_bytes(b.uri).unwrap_or(&[]),
+                )?;
+            }
+            return Ok(());
+        }
+    }
+    if let Some(ns) = tape.ns_scopes() {
+        for b in ns.declared_bindings(elem_idx) {
+            emit_one(
+                ns.prefix_bytes(b.prefix),
+                b.prefix == PrefixId::DEFAULT,
+                ns.uri_bytes(b.uri).unwrap_or(&[]),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn serialize_tape(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
     sink: &mut HtmlSink<'_>,
-) -> Result<(), WriteError> {
+) -> Result<FactMask, WriteError> {
     let nodes = tape.nodes();
     let Some(&first) = nodes.first() else {
-        return Ok(());
+        return Ok(FactMask::NONE);
     };
+    let total_fact_comments = facts.map_or(0, |f| {
+        f.entries()
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, FactKind::Comment(_))
+                    && nodes.get(e.node as usize).and_then(|n| n.kind()) != Some(NodeKind::Comment)
+            })
+            .count()
+    });
+    let mut emitted_fact_comments = 0usize;
     let mut stack: Vec<WriteFrame<'_>> = Vec::with_capacity(32);
     match first.kind() {
         Some(NodeKind::Document | NodeKind::Element) => {
@@ -390,6 +542,19 @@ fn serialize_tape(
                     }
                 }
             }
+            if is_doc
+                && emit_fact_comments_for(
+                    tape,
+                    facts,
+                    0,
+                    (!sink.compact && emitted).then_some(0),
+                    false,
+                    sink,
+                    &mut emitted_fact_comments,
+                )?
+            {
+                emitted = true;
+            }
             stack.push(WriteFrame {
                 end,
                 cur: usize::from(is_doc),
@@ -398,7 +563,21 @@ fn serialize_tape(
                 ..Default::default()
             });
         }
-        _ => return serialize_data_tape(tape, sink),
+        _ => {
+            serialize_data_tape(tape, facts, sink, &mut emitted_fact_comments)?;
+            let mut extra = FactMask::NONE;
+            if emitted_fact_comments < total_fact_comments {
+                extra.insert(FactMask::COMMENT);
+            }
+            if let Some(f) = facts {
+                extra |= f.mask()
+                    & (FactMask::XML_NAMESPACE
+                        | FactMask::XML_DOCTYPE
+                        | FactMask::XML_PI
+                        | FactMask::XML_ATTR);
+            }
+            return Ok(extra);
+        }
     }
 
     while let Some(top) = stack.len().checked_sub(1) {
@@ -525,11 +704,21 @@ fn serialize_tape(
                         "HTML plaintext element cannot precede sibling nodes",
                     ));
                 }
-                sink.indent_if(indent_child, child_depth)?;
                 let child_in_noscript = in_noscript || (is_html && atom == TagAtom::Noscript);
+                let _ = emit_fact_comments_for(
+                    tape,
+                    facts,
+                    idx,
+                    indent_child.then_some(child_depth),
+                    in_noscript,
+                    sink,
+                    &mut emitted_fact_comments,
+                )?;
+                sink.indent_if(indent_child, child_depth)?;
                 sink.push_byte(b'<')?;
                 sink.push_bytes(tag)?;
                 let fc = tape.first_content(idx as u32).min(elem_end);
+                let mut seen_xmlns: Vec<&[u8]> = Vec::new();
                 let mut acur = idx + 2;
                 while acur + 1 < fc {
                     if let Some(k) = tape.raw_bytes(nodes[acur]) {
@@ -537,6 +726,9 @@ fn serialize_tape(
                             return Err(WriteError::UnsupportedValue(
                                 "invalid HTML attribute name",
                             ));
+                        }
+                        if k == b"xmlns" || k.starts_with(b"xmlns:") {
+                            seen_xmlns.push(k);
                         }
                         sink.push_byte(b' ')?;
                         sink.push_bytes(k)?;
@@ -552,6 +744,16 @@ fn serialize_tape(
                     }
                     acur += 2;
                 }
+                emit_element_ns_decls(
+                    tape,
+                    facts,
+                    idx as u32,
+                    tag,
+                    is_html,
+                    &seen_xmlns,
+                    child_in_noscript,
+                    sink,
+                )?;
                 sink.push_byte(b'>')?;
                 if is_html && atom.is_serialize_void() {
                     continue;
@@ -585,7 +787,11 @@ fn serialize_tape(
             _ => frame.cur = tape.next_sibling(idx),
         }
     }
-    Ok(())
+    Ok(if emitted_fact_comments < total_fact_comments {
+        FactMask::COMMENT
+    } else {
+        FactMask::NONE
+    })
 }
 
 fn should_pretty_children(tape: &TreeTape<'_>, first_content: usize, elem_end: usize) -> bool {
@@ -863,7 +1069,12 @@ fn emit_doctype_raw(raw: &[u8], sink: &mut HtmlSink<'_>) -> Result<(), WriteErro
     sink.push_wrapped(b"<!", inner, b">")
 }
 
-fn serialize_data_tape(tape: &TreeTape<'_>, sink: &mut HtmlSink<'_>) -> Result<(), WriteError> {
+fn serialize_data_tape(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    sink: &mut HtmlSink<'_>,
+    emitted_fact_comments: &mut usize,
+) -> Result<(), WriteError> {
     enum Act {
         Node(usize, usize),
         Tag(&'static [u8]),
@@ -883,6 +1094,15 @@ fn serialize_data_tape(tape: &TreeTape<'_>, sink: &mut HtmlSink<'_>) -> Result<(
                 let Some(&node) = nodes.get(idx) else {
                     continue;
                 };
+                let _ = emit_fact_comments_for(
+                    tape,
+                    facts,
+                    idx,
+                    None,
+                    false,
+                    sink,
+                    emitted_fact_comments,
+                )?;
                 match node.kind() {
                     Some(NodeKind::Object) => {
                         let end = idx.saturating_add(node.n() as usize).min(nodes.len());

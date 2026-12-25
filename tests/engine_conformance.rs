@@ -2749,3 +2749,340 @@ fn parallel_write_sink_and_streaming_collect_order_parity() {
         assert_eq!(res.trim(), format!("12000,0,11999,{expected_sum}"));
     }
 }
+
+#[cfg(all(
+    feature = "query-core",
+    feature = "fmt-binary",
+    feature = "fmt-xml",
+    feature = "fmt-config",
+    feature = "cst"
+))]
+#[test]
+fn vm_fact_steps_cover_cbor_msgpack_xml_pi_comment_and_placement_filtering() {
+    use stury::engine::vm::{
+        JqRunConfig, JqRuntimeHooks, ValueHandle, VmStore, eval_jq_program, handle_to_json,
+    };
+    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape};
+    use stury::lang::sq::compile_sq;
+    use stury::model::cst::source::SourceBuf;
+
+    let eval_sq_on = |tape: &stury::model::TreeTape<'_>,
+                      facts: Option<&stury::model::facts::TreeFacts>,
+                      query: &str|
+     -> String {
+        let compiled = compile_sq(query).expect("compile sq");
+        let prog = compiled.bytecode.expect("sq bytecode");
+        let mut st = VmStore::new(tape.src());
+        let tid = st.attach_tape_with_facts(tape, facts);
+        let mut hooks = JqRuntimeHooks::default();
+        let out = eval_jq_program(
+            &prog,
+            ValueHandle::from_tree_node(tid, 0),
+            &mut st,
+            JqRunConfig::default(),
+            &mut hooks,
+        );
+        assert!(
+            out.error.is_none(),
+            "query `{query}` failed: {:?}",
+            out.error
+        );
+        handle_to_json(out.outputs[0], &st)
+    };
+
+    // 1. CBOR tag number, RawBigInt (tag 2), and RawDecimal (tag 4).
+    // Tag 2 (positive bignum) with 9-byte big-endian payload > u64::MAX: 0xC2 0x49 0x01 0x00..0x00
+    let cbor_bigint = [0xC2u8, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let cdoc_bi = stury::formats::cbor::parse(&cbor_bigint).unwrap();
+    assert_eq!(
+        eval_sq_on(&cdoc_bi.tape, Some(&cdoc_bi.facts), "input.@tag_number"),
+        "2"
+    );
+    assert!(eval_sq_on(&cdoc_bi.tape, Some(&cdoc_bi.facts), "input.@raw_bigint") != "null");
+
+    // Tag 4 (decimal fraction): [-2, 12345] -> 0xC4 0x82 0x21 0x19 0x30 0x39
+    let cbor_dec = [0xC4u8, 0x82, 0x21, 0x19, 0x30, 0x39];
+    let cdoc_dec = stury::formats::cbor::parse(&cbor_dec).unwrap();
+    assert_eq!(
+        eval_sq_on(&cdoc_dec.tape, Some(&cdoc_dec.facts), "input.@tag_number"),
+        "4"
+    );
+    assert!(eval_sq_on(&cdoc_dec.tape, Some(&cdoc_dec.facts), "input.@raw_decimal") != "null");
+
+    // 2. MsgPack extension type + data accessors.
+    // fixext 2: 0xD5, ext_type=7, payload=[0xCA, 0xFE]
+    let mp_ext = [0xD5u8, 7, 0xCA, 0xFE];
+    let mdoc = stury::formats::msgpack::parse(&mp_ext).unwrap();
+    assert_eq!(
+        eval_sq_on(&mdoc.tape, Some(&mdoc.facts), "input.@ext_type"),
+        "7"
+    );
+    assert_eq!(
+        eval_sq_on(&mdoc.tape, Some(&mdoc.facts), "input.@msgpack_ext.type"),
+        "7"
+    );
+    assert!(eval_sq_on(&mdoc.tape, Some(&mdoc.facts), "input.@ext_data") != "null");
+
+    // 3. XML NodeKind::Pi and NodeKind::Comment.
+    let xml = b"<?xml-stylesheet href=\"s.xsl\"?><!-- doc note --><root><!-- elem note --><?app ping?></root>";
+    let (xtape, xfacts) = stury::formats::xml::parse_xml_to_tape(xml).unwrap();
+    assert_eq!(
+        eval_sq_on(&xtape, xfacts.as_ref(), "input.@pi"),
+        r#"[{"target":"xml-stylesheet","data":"href=\"s.xsl\""}]"#
+    );
+    assert_eq!(
+        eval_sq_on(&xtape, xfacts.as_ref(), "input.@comment"),
+        r#"[" doc note "]"#
+    );
+
+    // 4. Distinct head (`@comment`), inline (`@comment_inline`), and footer (`@comment_foot`) filtering.
+    let toml_src = b"# head a\na = 1 # inline a\n# footer doc\n";
+    let ttree = parse_toml_cst_with_spec(
+        SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
+        TomlSpec::V1_1,
+    )
+    .unwrap();
+    let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
+    assert_eq!(
+        eval_sq_on(&ttape, tfacts.as_ref(), "input.a.@comment"),
+        r##"["# head a"]"##
+    );
+    assert_eq!(
+        eval_sq_on(&ttape, tfacts.as_ref(), "input.a.@comment_inline"),
+        r##"["# inline a"]"##
+    );
+    assert_eq!(
+        eval_sq_on(&ttape, tfacts.as_ref(), "input.a.@comment_foot"),
+        "[]"
+    );
+    assert_eq!(
+        eval_sq_on(&ttape, tfacts.as_ref(), "input.@comment_foot"),
+        r##"["# footer doc"]"##
+    );
+}
+
+#[cfg(feature = "query-core")]
+#[test]
+fn cross_dialect_embeds_propagate_depth_context_and_format_tag_guards() {
+    use stury::host::{AtomicCancelToken, MonotonicClock};
+    use stury::lang::is_format_tag;
+    use stury::lang::sql::TableSchema;
+    use stury::model::columnar::LogicalType;
+    use stury::ops::query::{BatchTableSource, QueryEngine, validate_embed_tag};
+
+    // 1. Format tags include lua/properties/xlsm/jsonl and validate_embed_tag mentions ~sq.
+    for tag in ["lua", "properties", "xlsm", "jsonl", "LUA", "JSONL"] {
+        assert!(is_format_tag(tag), "expected format tag: {tag}");
+    }
+    let tag_err = format!("{}", validate_embed_tag("lua").unwrap_err());
+    assert!(
+        tag_err.contains("~sq"),
+        "error should mention ~sq: {tag_err}"
+    );
+
+    // 2. Mutual jq <-> sql recursion strictly enforces MAX_EMBED_DEPTH = 8.
+    let mut expr = String::from(".");
+    for hop in 0..9 {
+        expr = if hop % 2 == 0 {
+            format!("~sql{{ SELECT * FROM ~jq{{ {expr} }} }}")
+        } else {
+            format!("~jq{{ {expr} }}")
+        };
+    }
+    let eng = QueryEngine::new();
+    let res = eng
+        .query_jq_json(&expr, b"42")
+        .expect("query_jq_json returns result struct");
+    assert!(
+        res.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("nesting depth limit exceeded")),
+        "expected depth limit error across jq<->sql hops, got: {:?}",
+        res
+    );
+
+    // 3. jq -> ~sq{...} preserves arg2 bindings, registered tables, and cancel token.
+    let ref_tbl = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("k", LogicalType::Int64), ("v", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(1), ScalarValue::Int64(100)]],
+    )
+    .unwrap();
+    let eng_ctx = QueryEngine::new()
+        .with_table("ref", Arc::new(ref_tbl))
+        .with_param("p", ScalarValue::Int64(7));
+    let sq_out = eng_ctx
+        .query_jq_json(
+            r#"~sq{ input + args.p + args.bonus + sources.ref[0].v }({"bonus": 3})"#,
+            b"5",
+        )
+        .unwrap();
+    assert!(sq_out.error.is_none(), "{:?}", sq_out.error);
+    assert_eq!(sq_out.values, vec![ScalarValue::Int64(115)]);
+
+    // 4. sql -> ~sql{...} preserves params, registered tables, input column names, and cancel.
+    let prim = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("id", LogicalType::Int64), ("amt", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(1), ScalarValue::Int64(10)]],
+    )
+    .unwrap();
+    let ref_tbl2 = BatchTableSource::from_rows(
+        TableSchema::from_pairs([("k", LogicalType::Int64), ("v", LogicalType::Int64)]),
+        &[vec![ScalarValue::Int64(1), ScalarValue::Int64(20)]],
+    )
+    .unwrap();
+    let eng_sql = QueryEngine::new()
+        .with_primary(Arc::new(prim))
+        .with_table("lookup", Arc::new(ref_tbl2))
+        .with_param("mult", ScalarValue::Int64(3));
+    let nested_sql = eng_sql
+        .query_sql_serial(
+            "SELECT * FROM ~sql(SELECT id, amt FROM input){ SELECT i.amt * $mult + l.v AS total FROM input i JOIN lookup l ON i.id = l.k }",
+        )
+        .unwrap();
+    assert_eq!(nested_sql.column_names, vec!["total"]);
+    assert_eq!(
+        collect_rows(&nested_sql.batches),
+        vec![vec![ScalarValue::Int64(50)]]
+    );
+
+    // Pre-cancelled token is observed inside sql -> ~sql{...}.
+    let cancel = AtomicCancelToken::new();
+    cancel.cancel();
+    let plan = eng_sql
+        .compile_sql("SELECT * FROM ~sql{ SELECT 1 }")
+        .unwrap();
+    assert!(
+        eng_sql
+            .execute(&plan, &InlineExecutor, &cancel, &MonotonicClock::new())
+            .is_err()
+    );
+}
+
+#[cfg(feature = "query-core")]
+#[test]
+fn optimizer_table_stats_and_unpartitioned_window_spill_under_tight_budget() {
+    use stury::engine::{BatchSliceSource, BudgetPool, EngineError};
+    use stury::host::SpillIo;
+    use stury::lang::sql::TableSchema;
+    use stury::model::columnar::{ColumnData, LogicalType, VectorBatch};
+    use stury::ops::query::{BatchTableSource, QueryEngine, SqRunOptions};
+
+    // 1. QueryEngine populates OptimizerConfig::table_stats from TableSource and passes it in both SQL and sq.
+    let small_rows: Vec<Vec<ScalarValue>> = (0..20i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 10)])
+        .collect();
+    let big_rows: Vec<Vec<ScalarValue>> = (0..2_000i64)
+        .map(|i| vec![ScalarValue::Int64(i), ScalarValue::Int64(i * 2)])
+        .collect();
+    let small = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("sv", LogicalType::Int64)]),
+            &small_rows,
+        )
+        .unwrap(),
+    );
+    let big = Arc::new(
+        BatchTableSource::from_rows(
+            TableSchema::from_pairs([("id", LogicalType::Int64), ("bv", LogicalType::Int64)]),
+            &big_rows,
+        )
+        .unwrap(),
+    );
+    let eng = QueryEngine::new()
+        .with_table("small", Arc::clone(&small) as _)
+        .with_table("big", Arc::clone(&big) as _);
+    let join_plan = eng
+        .compile_sql("SELECT small.id, big.bv FROM small JOIN big ON small.id = big.id")
+        .unwrap();
+    assert!(
+        join_plan.optimized.stats.joins_reordered >= 1,
+        "expected small-left / big-right join reorder driven by table_stats, stats={:?}",
+        join_plan.optimized.stats
+    );
+
+    // sq query over named table (`sources.small`) with primary=None uses relational plan + optimizer stats.
+    let sq_res = eng
+        .query_sq_with_options(
+            "for r in sources.small { where r.id < 3; order by r.id; yield r.sv }",
+            &SqRunOptions::default(),
+        )
+        .unwrap();
+    assert!(sq_res.used_relational_plan);
+    assert_eq!(
+        sq_res.values,
+        vec![
+            ScalarValue::Int64(0),
+            ScalarValue::Int64(10),
+            ScalarValue::Int64(20)
+        ]
+    );
+
+    // 2. Unpartitioned Window spills cleanly when SpillIo is available under tight budget,
+    //    and matches unbounded in-memory output row-for-row.
+    let n = 8_192usize;
+    let schema = vec![LogicalType::Int64, LogicalType::Int64];
+    let mut batches = Vec::new();
+    for chunk in 0..8 {
+        let len = n / 8;
+        let base = (chunk * len) as i64;
+        let mut b = VectorBatch::new_with_schema(&schema, len);
+        if let ColumnData::FlatI64(v) = &mut b.columns[0].data {
+            v.extend((0..len as i64).map(|i| n as i64 - 1 - (base + i)));
+        }
+        if let ColumnData::FlatI64(v) = &mut b.columns[1].data {
+            v.extend((0..len as i64).map(|i| (base + i) % 17));
+        }
+        b.raw_len = len;
+        b.batch_seq = chunk as u64;
+        batches.push(b);
+    }
+    let spec = WindowSpec::new(
+        Vec::new(),
+        vec![SortKey::asc(0)],
+        WindowFrame {
+            kind: FrameKind::Rows,
+            start: FrameBound::Preceding(3),
+            end: FrameBound::CurrentRow,
+            exclude: stury::ir::FrameExclude::NoOthers,
+        },
+        vec![WindowOp::RowNumber, WindowOp::Sum(1)],
+    );
+    let clock = MonotonicClock::new();
+
+    // Unbounded baseline.
+    let base_src = BatchSliceSource::new(schema.clone(), &batches);
+    let (base_out, _) = PipelineGraph::new()
+        .with_sink(Sink::Window(spec.clone()))
+        .execute(&base_src, &InlineExecutor, &NeverCancel, &clock)
+        .unwrap();
+    let base_rows = collect_rows(&base_out);
+    assert_eq!(base_rows.len(), n);
+
+    // Tight budget without SpillIo must return OutOfMemory.
+    let oom_cfg = EngineConfig {
+        budget_pool: Some(Arc::new(BudgetPool::new(48 * 1024, None))),
+        ..EngineConfig::default()
+    };
+    let oom_src = BatchSliceSource::new(schema.clone(), &batches);
+    assert!(matches!(
+        PipelineGraph::with_config(oom_cfg)
+            .with_sink(Sink::Window(spec.clone()))
+            .execute(&oom_src, &InlineExecutor, &NeverCancel, &clock),
+        Err(EngineError::OutOfMemory)
+    ));
+
+    // Same tight budget WITH SpillIo spills cleanly and matches baseline row-for-row!
+    let spill_io: Arc<dyn SpillIo> = Arc::new(stury::host::MemSpillIo::new(16 * 1024 * 1024));
+    let spill_cfg = EngineConfig {
+        budget_pool: Some(Arc::new(BudgetPool::new(48 * 1024, Some(spill_io)))),
+        ..EngineConfig::default()
+    };
+    let spill_src = BatchSliceSource::new(schema, &batches);
+    let (spill_out, prof) = PipelineGraph::with_config(spill_cfg)
+        .with_sink(Sink::Window(spec))
+        .execute(&spill_src, &InlineExecutor, &NeverCancel, &clock)
+        .unwrap();
+    let spilled: u64 = prof.ops.iter().map(|o| o.spilled_bytes).sum();
+    assert!(spilled > 0, "expected unpartitioned window to spill");
+    assert_eq!(collect_rows(&spill_out), base_rows);
+}

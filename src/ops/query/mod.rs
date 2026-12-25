@@ -48,13 +48,15 @@ use crate::lang::sql::{
     CompiledSql, SqlCatalog, SqlError, SqlOptions, TableSchema, compile_sql_with_options,
 };
 use crate::model::columnar::{
-    BudgetAccount, ColumnPredicate, DynamicFilter, DynamicFilterSlot, LogicalType, OwnedBatch,
-    ScalarValue, ScanPredicate, SelectivityGate, VectorBatch, apply_dynamic_filters_to_batch,
-    eval_column_predicate,
+    BudgetAccount, ColumnData, ColumnPredicate, ColumnStats, DynamicFilter, DynamicFilterSlot,
+    LogicalType, OwnedBatch, ScalarValue, ScanPredicate, SelectivityGate, TableStats, VectorBatch,
+    apply_dynamic_filters_to_batch, eval_column_predicate,
 };
 #[cfg(feature = "fmt-json")]
 use crate::model::columnar::{CmpOp, PredicateOp};
 use crate::model::{NodeKind, SourceError, SourceErrorKind, TreeTape};
+
+pub(super) const MAX_EMBED_DEPTH: usize = 8;
 
 /// Unified error returned by [`QueryEngine`] compilation or execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,6 +137,17 @@ pub trait TableSource: Send + Sync {
     /// scanning batches.
     fn exact_row_count(&self) -> Option<u64> {
         None
+    }
+
+    /// Optional rich table and per-column statistics supplied to the cost-based optimizer.
+    fn table_stats(&self) -> Option<TableStats> {
+        let rc = self
+            .exact_row_count()
+            .or_else(|| self.row_count_hint().and_then(|n| u64::try_from(n).ok()))?;
+        Some(TableStats {
+            row_count: rc,
+            ..TableStats::default()
+        })
     }
 
     /// Opens a lock-free parallel [`DynMorselSource`] without eagerly materializing all batches
@@ -803,10 +816,112 @@ macro_rules! impl_table_source_meta {
     };
 }
 
+fn compute_batch_col_stats(batches: &[OwnedBatch], col_idx: usize) -> ColumnStats {
+    let mut null_count = 0u64;
+    let mut min_i64: Option<i64> = None;
+    let mut max_i64: Option<i64> = None;
+    let mut min_u64: Option<u64> = None;
+    let mut max_u64: Option<u64> = None;
+    let mut min_f64: Option<f64> = None;
+    let mut max_f64: Option<f64> = None;
+    let mut col_ty: Option<LogicalType> = None;
+    for b in batches {
+        let Some(col) = b.columns.get(col_idx) else {
+            return ColumnStats::default();
+        };
+        if col_ty.is_none() {
+            col_ty = Some(col.logical_type.clone());
+        }
+        for r in 0..b.len() {
+            let p = b.sel.as_ref().map_or(r, |s| s[r] as usize);
+            if !col.is_valid(p) || col.is_absent(p) {
+                null_count += 1;
+                continue;
+            }
+            match &col.data {
+                ColumnData::FlatI64(v) => {
+                    let x = v[p];
+                    min_i64 = Some(min_i64.map_or(x, |m| m.min(x)));
+                    max_i64 = Some(max_i64.map_or(x, |m| m.max(x)));
+                }
+                ColumnData::FlatI32(v) => {
+                    let x = i64::from(v[p]);
+                    min_i64 = Some(min_i64.map_or(x, |m| m.min(x)));
+                    max_i64 = Some(max_i64.map_or(x, |m| m.max(x)));
+                }
+                ColumnData::FlatU64(v) => {
+                    let x = v[p];
+                    min_u64 = Some(min_u64.map_or(x, |m| m.min(x)));
+                    max_u64 = Some(max_u64.map_or(x, |m| m.max(x)));
+                }
+                ColumnData::FlatF64(v) => {
+                    let x = v[p];
+                    if !x.is_nan() {
+                        min_f64 = Some(min_f64.map_or(x, |m| m.min(x)));
+                        max_f64 = Some(max_f64.map_or(x, |m| m.max(x)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (min, max) = match col_ty {
+        Some(LogicalType::Int64) => (
+            min_i64.map(ScalarValue::Int64),
+            max_i64.map(ScalarValue::Int64),
+        ),
+        Some(LogicalType::Int32) => (
+            min_i64.map(|v| ScalarValue::Int32(v as i32)),
+            max_i64.map(|v| ScalarValue::Int32(v as i32)),
+        ),
+        Some(LogicalType::Date32) => (
+            min_i64.map(|v| ScalarValue::Date32(v as i32)),
+            max_i64.map(|v| ScalarValue::Date32(v as i32)),
+        ),
+        Some(LogicalType::Timestamp64 { unit, tz_id }) => (
+            min_i64.map(|ticks| ScalarValue::Timestamp64 { ticks, unit, tz_id }),
+            max_i64.map(|ticks| ScalarValue::Timestamp64 { ticks, unit, tz_id }),
+        ),
+        Some(LogicalType::UInt64) => (
+            min_u64.map(ScalarValue::UInt64),
+            max_u64.map(ScalarValue::UInt64),
+        ),
+        Some(LogicalType::Float64) => (
+            min_f64.map(ScalarValue::Float64),
+            max_f64.map(ScalarValue::Float64),
+        ),
+        _ => (None, None),
+    };
+    ColumnStats {
+        ndv: None,
+        null_count: Some(null_count),
+        min,
+        max,
+    }
+}
+
 impl TableSource for BatchTableSource {
     impl_table_source_meta!(schema, |s: &Self| Some(
         s.batches.iter().map(VectorBatch::len).sum()
     ));
+    fn exact_row_count(&self) -> Option<u64> {
+        let total: usize = self.batches.iter().map(VectorBatch::len).sum();
+        u64::try_from(total).ok()
+    }
+    fn table_stats(&self) -> Option<TableStats> {
+        let total_rows: usize = self.batches.iter().map(VectorBatch::len).sum();
+        let mut columns = Vec::new();
+        if total_rows <= 65_536 && !self.schema.columns.is_empty() {
+            columns = (0..self.schema.columns.len())
+                .map(|ci| compute_batch_col_stats(&self.batches, ci))
+                .collect();
+        }
+        Some(TableStats {
+            row_count: total_rows as u64,
+            columns,
+            ..TableStats::default()
+        })
+    }
     fn open_source(
         &self,
         projection: Option<&[usize]>,
@@ -1697,19 +1812,25 @@ impl QueryEngine {
         self
     }
 
-    fn build_catalog_and_opt_cfg(&self) -> (SqlCatalog, OptimizerConfig) {
+    pub(super) fn build_catalog_and_opt_cfg(&self) -> (SqlCatalog, OptimizerConfig) {
         let (mut cat, mut opt) = (SqlCatalog::new(), self.options.optimizer.clone());
+        let mut register_hints = |name: &str, src: &dyn TableSource| {
+            if let Some(rc) = src.row_count_hint() {
+                opt.source_row_estimates
+                    .entry(String::from(name))
+                    .or_insert(rc);
+            }
+            if let Some(ts) = src.table_stats() {
+                opt.table_stats.entry(String::from(name)).or_insert(ts);
+            }
+        };
         if let Some(p) = &self.primary {
             cat = cat.with_primary(p.table_schema());
-            if let Some(rc) = p.row_count_hint() {
-                opt.source_row_estimates.insert(String::from("input"), rc);
-            }
+            register_hints("input", p.as_ref());
         }
         for (name, src) in &self.tables {
             cat.add_table(name.clone(), src.table_schema());
-            if let Some(rc) = src.row_count_hint() {
-                opt.source_row_estimates.insert(name.clone(), rc);
-            }
+            register_hints(name, src.as_ref());
         }
         (cat, opt)
     }

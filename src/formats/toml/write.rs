@@ -109,7 +109,12 @@ impl_config_format_writer!(
     }
 );
 
-struct TableJob(usize, Vec<String>, usize, Option<(usize, bool)>);
+struct TableJob(
+    usize,
+    Vec<String>,
+    usize,
+    Option<(usize, Option<usize>, bool)>,
+);
 enum InlineJob {
     Val(usize),
     Arr(usize, usize, bool),
@@ -131,16 +136,46 @@ impl<'a> TomlEmitCtx<'a> {
         tape_style_of(self.facts, i)
     }
 
+    fn has_temporal_tag(&self, i: usize) -> bool {
+        let Some(f) = self.facts else {
+            return false;
+        };
+        let Ok(ni) = u32::try_from(i) else {
+            return false;
+        };
+        let src = self.tape.src();
+        f.facts_for(ni).iter().any(|e| {
+            matches!(e.kind, FactKind::YamlTag(sp) if matches!(
+                f.resolve_span(sp, src),
+                Some(b"!!timestamp" | b"tag:yaml.org,2002:timestamp")
+            ))
+        })
+    }
+
     fn push_indent(&mut self, d: usize) {
         if !self.opts.compact {
             push_write_indent(self.out, d, self.opts, 0);
         }
     }
 
+    fn push_sanitized_comment_line(&mut self, line: &[u8], force_hash: bool) {
+        if force_hash || !line.starts_with(b"#") {
+            self.out.extend_from_slice(b"# ");
+        }
+        for &b in line {
+            self.out.push(if b < 0x80 && !is_plain_toml_ascii(b) {
+                b' '
+            } else {
+                b
+            });
+        }
+    }
+
     fn emit_comments(&mut self, i: usize, ind: usize) {
         let Some(f) = self.facts else { return };
+        let Ok(ni) = u32::try_from(i) else { return };
         let src = self.tape.src();
-        for e in f.facts_for(i as u32) {
+        for e in f.facts_for(ni) {
             if let FactKind::Comment(sp) = e.kind
                 && let Some(raw) = f.resolve_span(sp, src)
                 && !raw.is_empty()
@@ -148,18 +183,35 @@ impl<'a> TomlEmitCtx<'a> {
                 for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
                     let line = line.strip_suffix(b"\r").unwrap_or(line);
                     self.push_indent(ind);
-                    if li > 0 || !line.starts_with(b"#") {
-                        self.out.extend_from_slice(b"# ");
-                    }
-                    for &b in line {
-                        self.out.push(if b < 0x80 && !is_plain_toml_ascii(b) {
-                            b' '
-                        } else {
-                            b
-                        });
-                    }
+                    self.push_sanitized_comment_line(line, li > 0);
                     self.out.push(b'\n');
                     self.wrote = true;
+                }
+            }
+        }
+    }
+
+    fn emit_inline_comments(&mut self, i: usize, ind: usize) {
+        let Some(f) = self.facts else { return };
+        let Ok(ni) = u32::try_from(i) else { return };
+        let src = self.tape.src();
+        let mut first = true;
+        for e in f.facts_for(ni) {
+            if let FactKind::Comment(sp) = e.kind
+                && let Some(raw) = f.resolve_span(sp, src)
+                && !raw.is_empty()
+            {
+                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    if first {
+                        self.out.push(b' ');
+                        self.push_sanitized_comment_line(line, li > 0);
+                        first = false;
+                    } else {
+                        self.out.push(b'\n');
+                        self.push_indent(ind);
+                        self.push_sanitized_comment_line(line, li > 0);
+                    }
                 }
             }
         }
@@ -206,15 +258,18 @@ impl<'a> TomlEmitCtx<'a> {
     fn emit_root(&mut self) -> Result<(), WE> {
         let mut work = vec![TableJob(0, Vec::new(), 0, None)];
         while let Some(TableJob(oi, path, mut d, hdr)) = work.pop() {
-            if let Some((ki, aot)) = hdr {
+            if let Some((ki, arr_idx, aot)) = hdr {
                 let emit_h =
                     aot || self.style_of(oi) != Some(FactStyle::Implicit) || self.has_direct(oi);
                 if emit_h {
                     if self.wrote {
                         self.out.push(b'\n');
                     }
-                    if !aot {
+                    if !aot || arr_idx.is_some() {
                         self.emit_comments(ki, d);
+                    }
+                    if let Some(ai) = arr_idx {
+                        self.emit_comments(ai, d);
                     }
                     self.emit_comments(oi, d);
                     self.push_indent(d);
@@ -239,10 +294,15 @@ impl<'a> TomlEmitCtx<'a> {
                     Some(NK::Array) if self.is_aot(vi) => subs.push((k, ki, vi, true)),
                     _ => {
                         self.emit_comments(ki, d);
+                        let v_end = vi.saturating_add(ns[vi].n().max(1) as usize).min(ns.len());
+                        for ci in (vi + 1)..v_end {
+                            self.emit_comments(ci, d);
+                        }
                         self.push_indent(d);
                         emit_key_raw(&k, self.opts.ascii, self.out);
                         self.out.extend_from_slice(b" = ");
                         self.emit_inline(vi)?;
+                        self.emit_inline_comments(vi, d);
                         self.out.push(b'\n');
                         self.wrote = true;
                     }
@@ -253,13 +313,15 @@ impl<'a> TomlEmitCtx<'a> {
                 let mut sp = path.clone();
                 sp.push(k);
                 if aot {
-                    let (ea, mut el) = (vi + ns[vi].n() as usize, vi + 1);
+                    let (ea, mut el, mut first_el) = (vi + ns[vi].n() as usize, vi + 1, true);
                     while el < ea {
-                        q.push(TableJob(el, sp.clone(), d, Some((ki, true))));
+                        let arr_owner = first_el.then_some(vi);
+                        first_el = false;
+                        q.push(TableJob(el, sp.clone(), d, Some((ki, arr_owner, true))));
                         el = self.tape.next_sibling(el);
                     }
                 } else {
-                    q.push(TableJob(vi, sp, d, Some((ki, false))));
+                    q.push(TableJob(vi, sp, d, Some((ki, None, false))));
                 }
             }
             work.extend(q.into_iter().rev());
@@ -318,7 +380,8 @@ impl<'a> TomlEmitCtx<'a> {
                         Some(NK::String) => {
                             let mut tmp = Vec::new();
                             let raw = decode_tape_raw_or_alloc(self.tape, n, &mut tmp);
-                            if self.style_of(idx) == Some(FactStyle::Plain)
+                            if (self.style_of(idx) == Some(FactStyle::Temporal)
+                                || self.has_temporal_tag(idx))
                                 && parse_toml_datetime(raw, self.spec).is_ok()
                             {
                                 self.out.extend_from_slice(raw);

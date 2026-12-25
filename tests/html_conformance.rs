@@ -2308,3 +2308,79 @@ fn html_writer_write_tree_renders_non_markup_tapes() {
     let str_tape = stury::formats::json::build(br#""hi\n<b>""#).expect("json escaped str tape");
     assert_eq!(serialize_compact(&str_tape), "hi\n&lt;b&gt;");
 }
+
+#[cfg(all(feature = "fmt-xml", feature = "fmt-config"))]
+#[test]
+fn html_writer_emits_tree_facts_comments_xmlns_and_reports_dropped_cdata() {
+    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape};
+    use stury::formats::xml::parse_xml_to_tape;
+    use stury::model::cst::source::SourceBuf;
+    use stury::model::facts::FactMask;
+    use stury::model::format::FormatId;
+    use stury::model::write::{FactsPolicy, FormatWriter, WriteOptions};
+
+    // 1. Custom XML namespaces and comments are emitted with zero dropped facts.
+    let xml_ns =
+        b"<root xmlns=\"urn:example\" xmlns:x=\"urn:x\"><!-- note --><x:item>ok</x:item></root>";
+    let (xtape, xfacts) = parse_xml_to_tape(xml_ns).expect("parse xml");
+    let mut out = Vec::new();
+    let rep = HtmlWriter::new(WriteOptions {
+        compact: true,
+        ..Default::default()
+    })
+    .unwrap()
+    .write_tree(&xtape, xfacts.as_ref(), &mut out)
+    .unwrap();
+    let html = String::from_utf8(out).unwrap();
+    assert_eq!(rep.dropped_facts, FactMask::NONE);
+    assert!(html.contains("xmlns=\"urn:example\""), "got: {html}");
+    assert!(html.contains("xmlns:x=\"urn:x\""), "got: {html}");
+    assert!(html.contains("<!-- note -->"), "got: {html}");
+
+    // 2. XML CDATA is accurately reported as dropped and refused under FactsPolicy::Refuse.
+    let xml_cdata = b"<root><![CDATA[raw <tag>]]></root>";
+    let (ctape, cfacts) = parse_xml_to_tape(xml_cdata).expect("parse cdata xml");
+    let mut cout = Vec::new();
+    let crep = HtmlWriter::new(WriteOptions {
+        compact: true,
+        ..Default::default()
+    })
+    .unwrap()
+    .write_tree(&ctape, cfacts.as_ref(), &mut cout)
+    .unwrap();
+    assert!(crep.dropped_facts.contains(FactMask::XML_CDATA));
+    assert!(
+        stury::api::convert(
+            xml_cdata,
+            FormatId::Xml,
+            FormatId::Html,
+            &WriteOptions {
+                facts_policy: FactsPolicy::Refuse,
+                ..Default::default()
+            }
+        )
+        .is_err(),
+        "XML CDATA -> HTML under FactsPolicy::Refuse must refuse"
+    );
+
+    // 3. Non-markup TreeFacts comments (e.g. TOML -> HTML) are emitted and not dropped.
+    let toml_src = b"# top note\na = 1 # inline note\n";
+    let ttree = parse_toml_cst_with_spec(
+        SourceBuf::from_utf8(toml_src.to_vec()).unwrap(),
+        TomlSpec::V1_1,
+    )
+    .unwrap();
+    let (ttape, tfacts, _) = project_toml_tape(&ttree).unwrap();
+    let mut tout = Vec::new();
+    let trep = HtmlWriter::new(WriteOptions {
+        compact: true,
+        ..Default::default()
+    })
+    .unwrap()
+    .write_tree(&ttape, tfacts.as_ref(), &mut tout)
+    .unwrap();
+    let thtml = String::from_utf8(tout).unwrap();
+    assert!(!trep.dropped_facts.contains(FactMask::COMMENT));
+    assert!(thtml.contains("<!--# top note-->"), "got: {thtml}");
+    assert!(thtml.contains("<!--# inline note-->"), "got: {thtml}");
+}

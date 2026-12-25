@@ -7,7 +7,6 @@
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::{vec, vec::Vec};
 
 use crate::engine::auto::RegexCache;
@@ -54,7 +53,7 @@ use super::jq_wire::{
 };
 use super::{EmbedProvider, QueryEngine, QueryError, QueryPlan, TableSource, scalars_to_column};
 
-const MAX_EMBED_DEPTH: usize = 8;
+use super::MAX_EMBED_DEPTH;
 
 /// Result of executing a `sq` query on [`QueryEngine`].
 #[derive(Debug, Clone)]
@@ -175,18 +174,6 @@ impl EmbedProvider for SqEmbedProvider {
     }
 }
 
-struct DepthSqEmbedProvider(usize);
-impl EmbedProvider for DepthSqEmbedProvider {
-    fn eval_embed(
-        &self,
-        _: &str,
-        body: &str,
-        input: &[OwnedBatch],
-    ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_sq_embed_at_depth(body, input, self.0 + 1)
-    }
-}
-
 fn eval_sq_embed_at_depth(
     body: &str,
     input: &[OwnedBatch],
@@ -231,14 +218,20 @@ fn eval_sq_embed_at_depth(
 }
 
 /// Executes a `~sq{ ... }` embed per row over SQL batches while preserving input column names.
-pub(super) fn eval_sq_embed_batches(
+pub(super) fn eval_sq_embed_batches_at_depth(
     body: &str,
     col_names: &[String],
     batches: &[OwnedBatch],
     engine: Option<&QueryEngine>,
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    if embed_depth > MAX_EMBED_DEPTH {
+        return Err(QueryError::Embed(String::from(
+            "embedded query nesting depth limit exceeded",
+        )));
+    }
     let owned = engine.is_none().then(QueryEngine::new);
     let eng = engine.unwrap_or_else(|| owned.as_ref().unwrap());
     let opts = SqRunOptions {
@@ -246,7 +239,7 @@ pub(super) fn eval_sq_embed_batches(
         cancel,
         ..SqRunOptions::default()
     };
-    let compiled = compile_sq_with_options(body, &opts.compile).map_err(QueryError::Sq)?;
+    let compiled = eng.compile_sq_with_options(body, &opts.compile)?;
     let mut out = Vec::new();
     let rows = if batches.is_empty() {
         vec![ScalarValue::Null]
@@ -255,7 +248,7 @@ pub(super) fn eval_sq_embed_batches(
     };
     for row_sv in rows {
         out.extend(
-            eng.eval_compiled_sq_scalar_at_depth(&compiled, row_sv, &opts, 1)?
+            eng.eval_compiled_sq_scalar_at_depth(&compiled, row_sv, &opts, embed_depth)?
                 .values,
         );
     }
@@ -385,16 +378,14 @@ impl QueryEngine {
             opts.cancel.unwrap_or(&NeverCancel),
         );
         if let Some(plan) = compiled.plan.clone()
-            && self.primary.is_some()
+            && (self.primary.is_some() || !self.tables.is_empty())
         {
             let root = plan.root().and_then(|rid| plan.node(rid));
             let (output_names, output_schema) = root
                 .map(|n| (n.output_names.clone(), n.output_schema.clone()))
                 .unwrap_or_default();
-            let optimized = crate::engine::opt::optimize_plan(
-                plan.clone(),
-                &crate::engine::opt::OptimizerConfig::default(),
-            )?;
+            let (_, opt_cfg) = self.build_catalog_and_opt_cfg();
+            let optimized = crate::engine::opt::optimize_plan(plan.clone(), &opt_cfg)?;
             let qp = QueryPlan {
                 logical_plan: plan,
                 optimized,
@@ -765,7 +756,7 @@ impl QueryEngine {
             .map_err(|e| QueryError::SqRuntime(alloc::format!("CST commit failed: {e}")))
     }
 
-    fn eval_compiled_sq_scalar_at_depth(
+    pub(super) fn eval_compiled_sq_scalar_at_depth(
         &self,
         compiled: &CompiledSq,
         input_sv: ScalarValue,
@@ -934,20 +925,9 @@ impl JqEmbedHook for SqDepthEmbedHook<'_> {
             let outs: Vec<ValueHandle> = res.values.iter().map(|v| store.from_scalar(v)).collect();
             return project_embed_handles(spec.mode, outs, self.cfg, self.opts.cancel, store);
         }
-        let mut nested_eng = QueryEngine {
-            primary: self.engine.primary.clone(),
-            tables: self.engine.tables.clone(),
-            params: self.engine.params.clone(),
-            embeds: self.engine.embeds.clone(),
-            options: self.engine.options.clone(),
-        };
-        if !nested_eng.embeds.is_custom("sq") {
-            nested_eng
-                .embeds
-                .register("sq", Arc::new(DepthSqEmbedProvider(self.embed_depth + 1)));
-        }
-        RegistryEmbedHook::from_engine(&nested_eng)
+        RegistryEmbedHook::from_engine(self.engine)
             .with_runtime(self.cfg, self.opts.clock, self.opts.cancel)
+            .with_embed_depth(self.embed_depth)
             .eval_embed(spec, input, arg2, store)
     }
 }

@@ -538,7 +538,7 @@ fn dotenv_writer_roundtrip_and_lossless_edits() {
         &tape,
         facts.as_ref(),
     );
-    assert_eq!(out, "A=\"one # hash\"\nB='two'\nC=bare\n");
+    assert_eq!(out, "A=\"one # hash\"\n# header\nB='two'\nC=bare # trail\n");
 
     let b = adapter
         .resolve_path(&mut tree, &[EditStep::Key("B")])
@@ -1818,12 +1818,16 @@ fn lua_semicolon_delimiters_move_node_preamble_comments_and_scaling() {
         "bracketed key head and post-comma inline comments must be captured"
     );
 
-    // Dropped facts accurately reflect unemitted comments and preserved style.
+    // Comments and style are preserved by LuaWriter.
     let mut lw = LuaWriter::new(WriteOptions::default()).unwrap();
     let mut out = Vec::new();
     let rep = lw.write_tree(&brk_tape, brk_f.as_ref(), &mut out).unwrap();
-    assert!(rep.dropped_facts.contains(FactMask::COMMENT));
+    assert!(!rep.dropped_facts.contains(FactMask::COMMENT));
     assert!(!rep.dropped_facts.contains(FactMask::STYLE));
+    let out_s = String::from_utf8(out).unwrap();
+    assert!(out_s.contains("-- head"), "got: {out_s}");
+    assert!(out_s.contains("-- inline"), "got: {out_s}");
+    assert!(validate_lua(out_s.as_bytes()).is_ok());
 
     // Mixed indent insert produces valid trivia & Lua.
     let mut mi = lua
@@ -2602,4 +2606,227 @@ fn config_escape_expansion_ini_index_and_lua_security_and_leading_comments() {
         refused.is_err(),
         "Lua->JSON under FactsPolicy::Refuse must reject dropped leading comment"
     );
+}
+
+#[test]
+fn hcl_template_expr_uses_dedicated_fact_mask_and_refuses_lossy_writes() {
+    use stury::formats::hcl::{parse_hcl_cst, project_hcl_tape};
+    use stury::formats::toml::TomlWriter;
+    use stury::model::facts::FactMask;
+    use stury::model::write::{FactsPolicy, FormatWriter};
+
+    let hcl_src = b"expr = var.foo + 1\ntpl = \"hello ${var.name}\"\n";
+    let tree = parse_hcl_cst(SourceBuf::from_utf8(hcl_src.to_vec()).unwrap()).unwrap();
+    let (tape, facts, _) = project_hcl_tape(&tree).unwrap();
+    let facts = facts.expect("HCL facts present");
+    assert!(facts.mask().contains(FactMask::TEMPLATE_EXPR));
+    assert!(!facts.mask().contains(FactMask::STYLE));
+
+    // TomlWriter, IniWriter, DotenvWriter, LuaWriter all report TEMPLATE_EXPR as dropped.
+    let mut out = Vec::new();
+    let rep_toml = TomlWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&tape, Some(&facts), &mut out)
+        .unwrap();
+    assert!(rep_toml.dropped_facts.contains(FactMask::TEMPLATE_EXPR));
+
+    let mut out_ini = Vec::new();
+    let rep_ini = IniWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&tape, Some(&facts), &mut out_ini)
+        .unwrap();
+    assert!(rep_ini.dropped_facts.contains(FactMask::TEMPLATE_EXPR));
+
+    let mut out_lua = Vec::new();
+    let rep_lua = LuaWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&tape, Some(&facts), &mut out_lua)
+        .unwrap();
+    assert!(rep_lua.dropped_facts.contains(FactMask::TEMPLATE_EXPR));
+
+    // FactsPolicy::Refuse must refuse HCL -> TOML/INI/Dotenv/Lua/YAML when TEMPLATE_EXPR is present.
+    let refuse = WriteOptions {
+        facts_policy: FactsPolicy::Refuse,
+        ..Default::default()
+    };
+    for dst in [FormatId::Toml, FormatId::Ini, FormatId::Lua] {
+        assert!(
+            stury::api::convert(hcl_src, FormatId::Hcl, dst, &refuse).is_err(),
+            "expected FactsPolicy::Refuse error converting HCL template/expr to {dst}"
+        );
+    }
+    #[cfg(feature = "fmt-yaml")]
+    assert!(
+        stury::api::convert(hcl_src, FormatId::Hcl, FormatId::Yaml, &refuse).is_err(),
+        "expected FactsPolicy::Refuse error converting HCL template/expr to YAML"
+    );
+}
+
+#[test]
+fn toml_writer_quotes_foreign_plain_datetime_strings_and_emits_value_inline_comments() {
+    use stury::formats::toml::{TomlSpec, parse_toml_cst_with_spec, project_toml_tape, write_toml};
+    use stury::model::NodeKind;
+    use stury::model::facts::{FactKind, FactMask, FactStyle};
+
+    // 1. Plain strings from INI/Dotenv matching TOML datetime syntax must stay quoted strings.
+    let ini_src = b"d = 2024-01-15\nt = 12:30:00\nts = 2024-01-15T12:30:00Z\n";
+    let ini_tree = parse_ini_cst(SourceBuf::from_utf8(ini_src.to_vec()).unwrap()).unwrap();
+    let (ini_tape, ini_facts, _) = project_ini_tape(&ini_tree).unwrap();
+    let mut toml_out = Vec::new();
+    write_toml(
+        &ini_tape,
+        ini_facts.as_ref(),
+        WriteOptions::default(),
+        &mut toml_out,
+    )
+    .unwrap();
+    let toml_s = String::from_utf8(toml_out).unwrap();
+    assert!(toml_s.contains("d = \"2024-01-15\""), "got:\n{toml_s}");
+    assert!(toml_s.contains("t = \"12:30:00\""), "got:\n{toml_s}");
+    assert!(
+        toml_s.contains("ts = \"2024-01-15T12:30:00Z\""),
+        "got:\n{toml_s}"
+    );
+    let rt_tree = parse_toml_cst_with_spec(
+        SourceBuf::from_utf8(toml_s.into_bytes()).unwrap(),
+        TomlSpec::V1_1,
+    )
+    .unwrap();
+    let (rt_tape, _, _) = project_toml_tape(&rt_tree).unwrap();
+    assert!(
+        rt_tape
+            .nodes()
+            .iter()
+            .all(|n| !matches!(n.kind(), Some(NodeKind::Date32 | NodeKind::Timestamp64))),
+        "foreign plain strings must NOT be retyped into TOML temporals"
+    );
+
+    // 2. Explicit FactStyle::Temporal on a valid TOML local-time string emits unquoted.
+    let raw_tape = stury::formats::json::build(br#"{"lt":"07:32:00"}"#).unwrap();
+    let mut tf = stury::model::facts::TreeFacts::new();
+    tf.push(2, FactKind::Style(FactStyle::Temporal));
+    let mut temporal_out = Vec::new();
+    write_toml(
+        &raw_tape,
+        Some(&tf),
+        WriteOptions::default(),
+        &mut temporal_out,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(temporal_out).unwrap(), "lt = 07:32:00\n");
+
+    // 3. Value-node inline comments in TOML are emitted cleanly without dropping COMMENT.
+    let commented_toml =
+        b"# head\na = 1 # inline note\narr = [\n  # item note\n  2\n] # arr note\n";
+    let ct = parse_toml_cst_with_spec(
+        SourceBuf::from_utf8(commented_toml.to_vec()).unwrap(),
+        TomlSpec::V1_1,
+    )
+    .unwrap();
+    let (ctape, cfacts, _) = project_toml_tape(&ct).unwrap();
+    let mut cout = Vec::new();
+    let crep = write_toml(&ctape, cfacts.as_ref(), WriteOptions::default(), &mut cout).unwrap();
+    assert_eq!(crep.dropped_facts, FactMask::NONE);
+    let cs = String::from_utf8(cout).unwrap();
+    assert!(cs.contains("# head"), "got:\n{cs}");
+    assert!(cs.contains("a = 1 # inline note"), "got:\n{cs}");
+    assert!(cs.contains("# item note"), "got:\n{cs}");
+    assert!(cs.contains("# arr note"), "got:\n{cs}");
+    assert!(stury::formats::toml::validate(cs.as_bytes()).is_ok());
+}
+
+#[test]
+fn ini_dotenv_properties_and_lua_writers_emit_tree_facts_comments() {
+    use stury::model::facts::FactMask;
+    use stury::model::write::FormatWriter;
+
+    // 1. INI comments (root/section/key/inline) round-trip cleanly.
+    let ini_src = b"# top\na = 1 # inline a\n# sec note\n[srv]\n# host note\nhost = localhost # inline host\n";
+    let itree = parse_ini_cst(SourceBuf::from_utf8(ini_src.to_vec()).unwrap()).unwrap();
+    let (itape, ifacts, _) = project_ini_tape(&itree).unwrap();
+    let mut iout = Vec::new();
+    let irep = IniWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&itape, ifacts.as_ref(), &mut iout)
+        .unwrap();
+    assert!(!irep.dropped_facts.contains(FactMask::COMMENT));
+    let is = String::from_utf8(iout).unwrap();
+    for frag in [
+        "# top",
+        "# inline a",
+        "# sec note",
+        "# host note",
+        "# inline host",
+    ] {
+        assert!(is.contains(frag), "INI missing {frag:?} in:\n{is}");
+    }
+    let irt = parse_ini_cst(SourceBuf::from_utf8(is.into_bytes()).unwrap()).unwrap();
+    let (irt_tape, _, _) = project_ini_tape(&irt).unwrap();
+    assert_eq!(render_tape_json(&irt_tape), render_tape_json(&itape));
+
+    // 2. Dotenv comments (head + inline) round-trip cleanly.
+    let env_src = b"# env head\nFOO=bar # env inline\n";
+    let etree = parse_dotenv_cst(SourceBuf::from_utf8(env_src.to_vec()).unwrap()).unwrap();
+    let (etape, efacts, _) = project_dotenv_tape(&etree).unwrap();
+    let mut eout = Vec::new();
+    let erep = DotenvWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&etape, efacts.as_ref(), &mut eout)
+        .unwrap();
+    assert!(!erep.dropped_facts.contains(FactMask::COMMENT));
+    let es = String::from_utf8(eout).unwrap();
+    assert!(
+        es.contains("# env head") && es.contains("FOO=bar # env inline"),
+        "got:\n{es}"
+    );
+    let ert = parse_dotenv_cst(SourceBuf::from_utf8(es.into_bytes()).unwrap()).unwrap();
+    let (ert_tape, _, _) = project_dotenv_tape(&ert).unwrap();
+    assert_eq!(render_tape_json(&ert_tape), render_tape_json(&etape));
+
+    // 3. Properties comments round-trip cleanly (full-line, never corrupting values).
+    let prop_src = b"! prop header\n# key comment\nk = val\n";
+    let ptree = parse_properties_cst(SourceBuf::from_utf8(prop_src.to_vec()).unwrap()).unwrap();
+    let (ptape, pfacts, _) = project_properties_tape(&ptree).unwrap();
+    let mut pout = Vec::new();
+    let prep = PropertiesWriter::new(WriteOptions::default())
+        .unwrap()
+        .write_tree(&ptape, pfacts.as_ref(), &mut pout)
+        .unwrap();
+    assert!(!prep.dropped_facts.contains(FactMask::COMMENT));
+    let ps = String::from_utf8(pout).unwrap();
+    assert!(
+        ps.contains("! prop header") && ps.contains("# key comment"),
+        "got:\n{ps}"
+    );
+    let prt = parse_properties_cst(SourceBuf::from_utf8(ps.into_bytes()).unwrap()).unwrap();
+    let (prt_tape, _, _) = project_properties_tape(&prt).unwrap();
+    assert_eq!(render_tape_json(&prt_tape), render_tape_json(&ptape));
+
+    // 4. Lua comments round-trip cleanly in BOTH pretty and compact mode.
+    let lua_src = b"-- file lead\nreturn {\n  -- entry note\n  a = 1, -- inline a\n}\n";
+    let ltree = parse_lua_cst(SourceBuf::from_utf8(lua_src.to_vec()).unwrap()).unwrap();
+    let (ltape, lfacts, _) = project_lua_tape(&ltree).unwrap();
+    for compact in [false, true] {
+        let mut lout = Vec::new();
+        let lrep = LuaWriter::new(WriteOptions {
+            compact,
+            ..Default::default()
+        })
+        .unwrap()
+        .write_tree(&ltape, lfacts.as_ref(), &mut lout)
+        .unwrap();
+        assert!(!lrep.dropped_facts.contains(FactMask::COMMENT));
+        let ls = String::from_utf8(lout).unwrap();
+        assert!(
+            ls.contains("file lead") && ls.contains("entry note") && ls.contains("inline a"),
+            "compact={compact} got:\n{ls}"
+        );
+        assert!(
+            validate_lua(ls.as_bytes()).is_ok(),
+            "invalid lua compact={compact}:\n{ls}"
+        );
+        let lrt = parse_lua_cst(SourceBuf::from_utf8(ls.into_bytes()).unwrap()).unwrap();
+        let (lrt_tape, _, _) = project_lua_tape(&lrt).unwrap();
+        assert_eq!(render_tape_json(&lrt_tape), render_tape_json(&ltape));
+    }
 }

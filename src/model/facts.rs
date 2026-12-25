@@ -55,8 +55,10 @@ impl FactMask {
     pub const MSGPACK_EXT: Self = Self(1 << 11);
     /// Raw arbitrary-precision integer or decimal spelling.
     pub const RAW_NUMERIC: Self = Self(1 << 12);
+    /// Live expression or template syntax (e.g. HCL raw expressions and interpolated templates).
+    pub const TEMPLATE_EXPR: Self = Self(1 << 13);
     /// All recognized fact bits.
-    pub const ALL: Self = Self((1 << 13) - 1);
+    pub const ALL: Self = Self((1 << 14) - 1);
 
     const_methods!(
         /// Raw `u32` bits.
@@ -749,6 +751,8 @@ pub enum FactStyle {
     RawExpr = 14,
     /// String or heredoc containing live interpolation/template directives.
     Template = 15,
+    /// Native temporal literal spelling (e.g. TOML local time).
+    Temporal = 16,
 }
 
 impl FactStyle {
@@ -773,6 +777,7 @@ impl FactStyle {
             Self::Implicit => "implicit",
             Self::RawExpr => "raw-expr",
             Self::Template => "template",
+            Self::Temporal => "temporal",
         }
     }
 }
@@ -820,6 +825,7 @@ impl FactKind {
             Self::YamlTag(_) => FactMask::YAML_TAG,
             Self::YamlAnchor(_) => FactMask::YAML_ANCHOR,
             Self::YamlAlias(_) => FactMask::YAML_ALIAS,
+            Self::Style(FactStyle::RawExpr | FactStyle::Template) => FactMask::TEMPLATE_EXPR,
             Self::Style(_) => FactMask::STYLE,
             Self::Comment(_) => FactMask::COMMENT,
             Self::CborTag(_) => FactMask::CBOR_TAG,
@@ -1077,6 +1083,16 @@ mod tests {
         facts.push(0, FactKind::YamlTag(FactSpan::source(0, 4)));
         facts.push(1, FactKind::XmlDoctype(FactSpan::source(5, 10)));
         assert_eq!(facts.dropped_for(yaml_supported), FactMask::XML_DOCTYPE);
+
+        let mut hcl_facts = TreeFacts::new();
+        hcl_facts.push(0, FactKind::Style(FactStyle::RawExpr));
+        hcl_facts.push(1, FactKind::Style(FactStyle::Template));
+        assert!(hcl_facts.mask().contains(FactMask::TEMPLATE_EXPR));
+        assert!(!hcl_facts.mask().contains(FactMask::STYLE));
+        assert_eq!(
+            hcl_facts.dropped_for(FactMask::STYLE | FactMask::COMMENT),
+            FactMask::TEMPLATE_EXPR
+        );
     }
 
     #[test]

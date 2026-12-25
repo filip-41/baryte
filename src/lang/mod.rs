@@ -136,6 +136,7 @@ pub fn is_format_tag(tag: &str) -> bool {
             | "jsonc"
             | "json5"
             | "ndjson"
+            | "jsonl"
             | "yaml"
             | "yml"
             | "toml"
@@ -150,7 +151,10 @@ pub fn is_format_tag(tag: &str) -> bool {
             | "ini"
             | "hcl"
             | "dotenv"
+            | "properties"
+            | "lua"
             | "xlsx"
+            | "xlsm"
             | "ods"
     )
 }

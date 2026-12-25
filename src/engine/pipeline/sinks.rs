@@ -25,6 +25,7 @@ use super::super::hash_agg::{
     aggregate_output_schema, merge_grouped_workers_into_sink,
     merge_grouping_sets_workers_into_sink,
 };
+use super::super::radix_partition::RadixPartitionStore;
 use super::super::sort::{SortCollector, TopKCollector};
 use super::super::window::{
     WindowPartitionCollector, eval_window_owned, eval_window_partitioned_into_sink,
@@ -748,6 +749,7 @@ enum BuiltInWorker {
     Sort(Box<SortCollector>),
     TopK(TopKCollector),
     WindowPart(Box<WindowPartitionCollector>),
+    WindowSingleSpill(Box<RadixPartitionStore>, Vec<u64>),
 }
 
 impl WorkerSink for BuiltInWorker {
@@ -799,6 +801,17 @@ impl WorkerSink for BuiltInWorker {
             }
             Self::WindowPart(c) => {
                 c.push_batch(batch, Some(ctx.spilled_bytes))?;
+                Ok(false)
+            }
+            Self::WindowSingleSpill(store, zeros) => {
+                if zeros.len() < batch.len() {
+                    zeros.resize(batch.len(), 0);
+                }
+                store.push_batch_with_hashes(
+                    batch,
+                    &zeros[..batch.len()],
+                    Some(ctx.spilled_bytes),
+                )?;
                 Ok(false)
             }
         }
@@ -988,6 +1001,16 @@ impl PipelineSink for Sink {
         let w = match self {
             Self::Collect => BuiltInWorker::Collect(Vec::new(), ctx.budget.register_reservation(0)),
             Self::Discard => BuiltInWorker::Discard,
+            Self::Window(s) if s.partition_by.is_empty() && ctx.budget.spill_io().is_some() => {
+                BuiltInWorker::WindowSingleSpill(
+                    Box::new(RadixPartitionStore::new(
+                        schema,
+                        2,
+                        ctx.budget.register_default_reservation(),
+                    )),
+                    Vec::new(),
+                )
+            }
             Self::Window(s) if s.partition_by.is_empty() => {
                 BuiltInWorker::Collect(Vec::new(), ctx.budget.register_reservation(0))
             }
@@ -1131,19 +1154,66 @@ impl PipelineSink for Sink {
                 push_all_batches(out_sink, merged.finish_with_budget(Some(ctx.budget_acct))?)?;
             }
             Self::Window(spec) if spec.partition_by.is_empty() => {
-                let (all, res) = collect_sorted_workers(workers);
-                push_all_batches(
-                    out_sink,
-                    eval_window_owned(
-                        all,
-                        res,
-                        spec,
-                        ctx.cmp_mode,
-                        Some(ctx.budget),
-                        exec,
-                        cancel,
-                    )?,
-                )?;
+                if ctx.budget.spill_io().is_some() {
+                    let stores: Vec<RadixPartitionStore> =
+                        take_builtin!(BuiltInWorker::WindowSingleSpill(st, _) => *st);
+                    let Some(flat_schema) = stores.first().map(|s| s.schema().to_vec()) else {
+                        return Ok(None);
+                    };
+                    let mut buckets = Vec::with_capacity(stores.len());
+                    let mut input_res = Vec::with_capacity(stores.len());
+                    let mut any_spilled = false;
+                    for st in stores {
+                        let (bs, res) = st.into_parts();
+                        if let Some(b0) = bs.into_iter().next() {
+                            any_spilled |= b0.has_spilled();
+                            if b0.total_rows() > 0 {
+                                buckets.push(b0);
+                            }
+                        }
+                        input_res.push(res);
+                    }
+                    if buckets.is_empty() {
+                        return Ok(None);
+                    }
+                    let mut all = Vec::new();
+                    let budget_acct: Option<Arc<dyn BudgetAccount>> =
+                        (!any_spilled).then(|| Arc::clone(ctx.budget_acct));
+                    for b in buckets {
+                        b.drain_batches_into(&flat_schema, budget_acct.as_ref(), |batch| {
+                            all.push(batch);
+                            Ok(())
+                        })?;
+                    }
+                    drop(input_res);
+                    let eval_budget = (!any_spilled).then_some(ctx.budget.as_ref());
+                    push_all_batches(
+                        out_sink,
+                        eval_window_owned(
+                            all,
+                            Vec::new(),
+                            spec,
+                            ctx.cmp_mode,
+                            eval_budget,
+                            exec,
+                            cancel,
+                        )?,
+                    )?;
+                } else {
+                    let (all, res) = collect_sorted_workers(workers);
+                    push_all_batches(
+                        out_sink,
+                        eval_window_owned(
+                            all,
+                            res,
+                            spec,
+                            ctx.cmp_mode,
+                            Some(ctx.budget),
+                            exec,
+                            cancel,
+                        )?,
+                    )?;
+                }
             }
             Self::Window(spec) => eval_window_partitioned_into_sink(
                 take_builtin!(BuiltInWorker::WindowPart(c) => *c),

@@ -22,8 +22,10 @@ use crate::engine::{
     BatchSink, DynMorselCursor, DynMorselSource, EngineConfig, EngineError, MemoryReservation,
     PipelineGraph, PipelineSink, PipelineStage, Sink, SinkContext, StageArtifact, WorkerSink,
 };
-use crate::host::{ByteWrite, Executor, IoError, SyncLock};
-use crate::host::{CancelToken, Clock};
+use crate::host::{
+    ByteWrite, CancelToken, Clock, Executor, InlineExecutor, IoError, NeverCancel, NoopClock,
+    SyncLock,
+};
 use crate::ir::{EmbedMode, JqEmbedSpec, JqProgram};
 use crate::ir::{EvalDialect, PlanArena, PlanOp};
 use crate::lang::is_format_tag;
@@ -41,7 +43,7 @@ use super::{BatchTableSource, EmbedProvider, EmbedRegistry, QueryEngine, QueryEr
 
 use crate::lang::jq::{CompiledJq, JqCompileOptions, compile_jq_with_options};
 
-const MAX_EMBED_DEPTH: usize = 8;
+use super::MAX_EMBED_DEPTH;
 const MAX_WIRE_STR_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIRE_WORK: usize = 4_000_000;
 #[cfg(feature = "fmt-json")]
@@ -256,7 +258,7 @@ pub fn validate_embed_tag(raw_lang: &str) -> Result<(String, Option<EmbedMode>),
     };
     if is_format_tag(&base) {
         return Err(QueryError::Embed(alloc::format!(
-            "~{base}{{...}} is a data format, not a query language; supported embedded query languages are ~jq, ~sql, ~jsonpath, ~xpath, ~css, ~peg"
+            "~{base}{{...}} is a data format, not a query language; supported embedded query languages are ~sq, ~jq, ~sql, ~jsonpath, ~xpath, ~css, ~peg"
         )));
     }
     Ok((base, mode))
@@ -345,6 +347,7 @@ fn drive_batch_session<T>(
     cfg: JqRunConfig,
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
     emit_on_empty: bool,
     mut on_row: impl FnMut(
         &mut JqSession<'_>,
@@ -360,7 +363,8 @@ fn drive_batch_session<T>(
             || RegistryEmbedHook::new(registry),
             RegistryEmbedHook::from_engine,
         )
-        .with_runtime(cfg, clock, cancel);
+        .with_runtime(cfg, clock, cancel)
+        .with_embed_depth(embed_depth);
     let mut session = JqSession::new(program);
     let mut hooks = JqRuntimeHooks {
         vars,
@@ -424,6 +428,7 @@ fn run_session_over_batches(
     cfg: JqRunConfig,
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
     emit_on_empty: bool,
     out_values: &mut Vec<ScalarValue>,
 ) -> Result<(i32, Option<JqEvalError>), QueryError> {
@@ -438,6 +443,7 @@ fn run_session_over_batches(
         cfg,
         clock,
         cancel,
+        embed_depth,
         emit_on_empty,
         |session, row_h, store, hooks| {
             let out = session.eval_row(row_h, store, cfg, hooks);
@@ -472,6 +478,31 @@ pub(super) fn eval_jq_program_on_batches(
     cancel: Option<&dyn CancelToken>,
     emit_on_empty: bool,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
+    eval_jq_program_on_batches_at_depth(
+        program,
+        in_names,
+        input,
+        engine,
+        registry,
+        clock,
+        cancel,
+        0,
+        emit_on_empty,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_jq_program_on_batches_at_depth(
+    program: &JqProgram,
+    in_names: &[String],
+    input: &[OwnedBatch],
+    engine: Option<&QueryEngine>,
+    registry: &EmbedRegistry,
+    clock: Option<&dyn Clock>,
+    cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
+    emit_on_empty: bool,
+) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     let mut results = Vec::new();
     let (_, err) = run_session_over_batches(
         program,
@@ -483,6 +514,7 @@ pub(super) fn eval_jq_program_on_batches(
         JqRunConfig::default(),
         clock,
         cancel,
+        embed_depth,
         emit_on_empty,
         &mut results,
     )?;
@@ -497,7 +529,8 @@ pub(super) fn eval_jq_program_on_batches(
 
 pub(super) struct JqEmbedProvider;
 
-pub(super) fn eval_jq_embed_batches(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn eval_jq_embed_batches_at_depth(
     body: &str,
     in_names: &[String],
     input: &[OwnedBatch],
@@ -505,12 +538,13 @@ pub(super) fn eval_jq_embed_batches(
     registry: &EmbedRegistry,
     clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
 ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
     let vars: Vec<&str> = engine
         .map(|e| e.params.keys().map(String::as_str).collect())
         .unwrap_or_default();
     let compiled = compile_jq_vars(body, &vars).map_err(QueryError::Embed)?;
-    eval_jq_program_on_batches(
+    eval_jq_program_on_batches_at_depth(
         &compiled.program,
         in_names,
         input,
@@ -518,6 +552,7 @@ pub(super) fn eval_jq_embed_batches(
         registry,
         clock,
         cancel,
+        embed_depth,
         true,
     )
 }
@@ -529,7 +564,7 @@ impl EmbedProvider for JqEmbedProvider {
         body: &str,
         input: &[OwnedBatch],
     ) -> Result<(Vec<String>, Vec<OwnedBatch>), QueryError> {
-        eval_jq_embed_batches(
+        eval_jq_embed_batches_at_depth(
             body,
             &[],
             input,
@@ -537,6 +572,7 @@ impl EmbedProvider for JqEmbedProvider {
             &EmbedRegistry::with_builtins(),
             None,
             None,
+            1,
         )
     }
 }
@@ -663,6 +699,10 @@ impl<'a> RegistryEmbedHook<'a> {
         (self.cfg, self.clock, self.cancel) = (cfg, clock, cancel);
         self
     }
+    pub(super) const fn with_embed_depth(mut self, embed_depth: usize) -> Self {
+        self.embed_depth = embed_depth;
+        self
+    }
 }
 
 fn handle_as_embed_text(
@@ -747,7 +787,9 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 self.engine,
                 self.registry,
                 self.cfg,
+                self.clock,
                 self.cancel,
+                self.embed_depth + 1,
                 store,
             )?;
             return project_embed_mode(
@@ -758,6 +800,34 @@ impl JqEmbedHook for RegistryEmbedHook<'_> {
                 self.cancel,
                 store,
             );
+        }
+        if lang == "sq" && !self.registry.is_custom("sq") {
+            let in_sv = handle_to_scalar_checked(input, store, byte_lim, work_lim, self.cancel)?;
+            let sub_eng = QueryEngine {
+                primary: None,
+                tables: self.engine.map(|e| e.tables.clone()).unwrap_or_default(),
+                params,
+                embeds: self
+                    .engine
+                    .map_or_else(|| self.registry.clone(), |e| e.embeds.clone()),
+                options: self.engine.map(|e| e.options.clone()).unwrap_or_default(),
+            };
+            let sq_opts = super::SqRunOptions {
+                max_steps: self.cfg.max_steps,
+                max_mem_bytes: self.cfg.max_mem_bytes,
+                extra_inputs: vec![in_sv.clone()],
+                clock: self.clock,
+                cancel: self.cancel,
+                ..super::SqRunOptions::default()
+            };
+            let compiled = sub_eng
+                .compile_sq_with_options(&spec.body, &sq_opts.compile)
+                .map_err(|e| alloc::format!("{e}"))?;
+            let res = sub_eng
+                .eval_compiled_sq_scalar_at_depth(&compiled, in_sv, &sq_opts, self.embed_depth + 1)
+                .map_err(|e| alloc::format!("{e}"))?;
+            let outs: Vec<VH> = res.values.iter().map(|v| store.from_scalar(v)).collect();
+            return project_embed_handles(spec.mode, outs, self.cfg, self.cancel, store);
         }
         if lang == "jq" && !self.registry.is_custom("jq") {
             let vnames: Vec<&str> = params.keys().map(String::as_str).collect();
@@ -819,7 +889,9 @@ fn eval_sql_on_jq_input(
     parent: Option<&QueryEngine>,
     registry: &EmbedRegistry,
     cfg: JqRunConfig,
+    clock: Option<&dyn Clock>,
     cancel: Option<&dyn CancelToken>,
+    embed_depth: usize,
     store: &VmStore<'_>,
 ) -> Result<super::QueryResult, String> {
     let (byte_lim, _, work_lim) = wire_limits(cfg);
@@ -856,9 +928,17 @@ fn eval_sql_on_jq_input(
         ),
     }
     .map_err(|e| alloc::format!("{e}"))?;
-    eng.with_primary(Arc::new(src))
-        .query_sql_serial(sql)
-        .map_err(|e| alloc::format!("{e}"))
+    let eng = eng.with_primary(Arc::new(src));
+    let plan = eng.compile_sql(sql).map_err(|e| alloc::format!("{e}"))?;
+    super::exec::execute_plan_at_depth(
+        &eng,
+        &plan,
+        &InlineExecutor,
+        cancel.unwrap_or(&NeverCancel),
+        clock.unwrap_or(&NoopClock),
+        embed_depth,
+    )
+    .map_err(|e| alloc::format!("{e}"))
 }
 
 fn scalar_to_jq_handle(v: &ScalarValue, store: &mut VmStore<'_>) -> VH {
@@ -1302,6 +1382,7 @@ impl QueryEngine {
                     cfg,
                     Some(clock),
                     Some(cancel),
+                    0,
                     false,
                     &mut all_values,
                 )?;
@@ -1371,6 +1452,7 @@ impl QueryEngine {
             cfg,
             Some(clock),
             Some(cancel),
+            0,
             false,
             &mut all_values,
         )?;
@@ -1695,6 +1777,7 @@ impl QueryEngine {
             cfg,
             Some(clock),
             Some(cancel),
+            0,
             false,
             |session, row_h, store, hooks| {
                 let step = self.eval_handle_json(

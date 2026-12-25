@@ -283,6 +283,7 @@ struct ExecState<'a> {
     cte_tables: BTreeMap<String, (Vec<LogicalType>, Vec<OwnedBatch>)>,
     profile_ops: Vec<OperatorProfile>,
     force_grace_join: bool,
+    embed_depth: usize,
 }
 
 pub(super) fn execute_plan_into_sink(
@@ -293,7 +294,7 @@ pub(super) fn execute_plan_into_sink(
     clock: &dyn Clock,
     sink: &mut dyn BatchSink,
 ) -> Result<QueryStreamResult, QueryError> {
-    execute_plan_with_budget(
+    execute_plan_with_budget_at_depth(
         engine,
         plan,
         resolve_budget(engine),
@@ -301,10 +302,12 @@ pub(super) fn execute_plan_into_sink(
         cancel,
         clock,
         sink,
+        0,
     )
 }
 
-fn execute_plan_with_budget(
+#[allow(clippy::too_many_arguments)]
+fn execute_plan_with_budget_at_depth(
     engine: &QueryEngine,
     plan: &QueryPlan,
     budget: Arc<BudgetPool>,
@@ -312,6 +315,7 @@ fn execute_plan_with_budget(
     cancel: &dyn CancelToken,
     clock: &dyn Clock,
     sink: &mut dyn BatchSink,
+    embed_depth: usize,
 ) -> Result<QueryStreamResult, QueryError> {
     let t0 = clock.now_ns();
     let mut run_plan = plan.optimized.plan.clone();
@@ -327,6 +331,7 @@ fn execute_plan_with_budget(
         cte_tables: BTreeMap::new(),
         profile_ops: Vec::new(),
         force_grace_join: false,
+        embed_depth,
     };
     let root = run_plan.root().ok_or_else(|| invalid_plan("empty plan"))?;
     let mut use_dag = can_lower_to_dag(&run_plan, root, false);
@@ -377,13 +382,33 @@ pub(super) fn execute_plan(
     cancel: &dyn CancelToken,
     clock: &dyn Clock,
 ) -> Result<QueryResult, QueryError> {
+    execute_plan_at_depth(engine, plan, exec, cancel, clock, 0)
+}
+
+pub(super) fn execute_plan_at_depth(
+    engine: &QueryEngine,
+    plan: &QueryPlan,
+    exec: &dyn Executor,
+    cancel: &dyn CancelToken,
+    clock: &dyn Clock,
+    embed_depth: usize,
+) -> Result<QueryResult, QueryError> {
     let budget = resolve_budget(engine);
     let mut sink = if budget.spill_io().is_none() {
         CollectBatchSink::with_reservation(budget.register_reservation(0))
     } else {
         CollectBatchSink::new()
     };
-    let res = execute_plan_with_budget(engine, plan, budget, exec, cancel, clock, &mut sink)?;
+    let res = execute_plan_with_budget_at_depth(
+        engine,
+        plan,
+        budget,
+        exec,
+        cancel,
+        clock,
+        &mut sink,
+        embed_depth,
+    )?;
     let batches = sink.into_batches();
     Ok(QueryResult {
         column_names: res.column_names,
@@ -1549,45 +1574,85 @@ impl ExecState<'_> {
                 ))
             }
             PlanOp::Embed { input, lang, body } => {
+                if self.embed_depth >= super::MAX_EMBED_DEPTH {
+                    return Err(QueryError::Embed(String::from(
+                        "embedded query nesting depth limit exceeded",
+                    )));
+                }
                 let (base_lang, mode) = super::validate_embed_tag(lang)?;
-                let (in_names, in_batches) = match input {
-                    Some(inp) => {
-                        let (ns, _, bs) = self.eval_node(plan, *inp)?;
-                        (ns, bs)
-                    }
-                    None => (Vec::new(), Vec::new()),
+                let (in_names, in_schema, in_batches) = match input {
+                    Some(inp) => self.eval_node(plan, *inp)?,
+                    None => (Vec::new(), Vec::new(), Vec::new()),
                 };
-                let handled_jq = (base_lang == "jq" && !self.engine.embeds.is_custom("jq"))
-                    .then(|| {
-                        super::jq_wire::eval_jq_embed_batches(
-                            body,
-                            &in_names,
-                            &in_batches,
-                            Some(self.engine),
-                            &self.engine.embeds,
-                            Some(self.clock),
-                            Some(self.cancel),
-                        )
-                    })
-                    .transpose()?;
-                let handled_sq = (handled_jq.is_none()
-                    && base_lang == "sq"
-                    && !self.engine.embeds.is_custom("sq"))
-                .then(|| {
-                    super::sq_wire::eval_sq_embed_batches(
+                let next_depth = self.embed_depth + 1;
+                let (names, batches) = if base_lang == "jq" && !self.engine.embeds.is_custom("jq") {
+                    super::jq_wire::eval_jq_embed_batches_at_depth(
+                        body,
+                        &in_names,
+                        &in_batches,
+                        Some(self.engine),
+                        &self.engine.embeds,
+                        Some(self.clock),
+                        Some(self.cancel),
+                        next_depth,
+                    )?
+                } else if base_lang == "sq" && !self.engine.embeds.is_custom("sq") {
+                    super::sq_wire::eval_sq_embed_batches_at_depth(
                         body,
                         &in_names,
                         &in_batches,
                         Some(self.engine),
                         Some(self.clock),
                         Some(self.cancel),
-                    )
-                })
-                .transpose()?;
-                let (names, batches) = match handled_jq.or(handled_sq) {
-                    Some(res) => res,
-                    None => self
-                        .engine
+                        next_depth,
+                    )?
+                } else if base_lang == "sql" && !self.engine.embeds.is_custom("sql") {
+                    let mut sub_eng = QueryEngine {
+                        primary: if input.is_some() {
+                            None
+                        } else {
+                            self.engine.primary.clone()
+                        },
+                        tables: self.engine.tables.clone(),
+                        params: self.engine.params.clone(),
+                        embeds: self.engine.embeds.clone(),
+                        options: self.engine.options.clone(),
+                    };
+                    if input.is_some() {
+                        let col_types: Vec<LogicalType> = in_batches
+                            .first()
+                            .map(|b| b.columns.iter().map(|c| c.logical_type.clone()).collect())
+                            .unwrap_or_else(|| in_schema.clone());
+                        let schema = crate::lang::sql::TableSchema {
+                            columns: col_types
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, ty)| {
+                                    let name = in_names
+                                        .get(i)
+                                        .filter(|s| !s.is_empty())
+                                        .cloned()
+                                        .unwrap_or_else(|| alloc::format!("col_{i}"));
+                                    crate::lang::sql::ColumnDef::new(name, ty)
+                                })
+                                .collect(),
+                        };
+                        sub_eng = sub_eng.with_primary(Arc::new(super::BatchTableSource::new(
+                            schema, in_batches,
+                        )));
+                    }
+                    let sub_plan = sub_eng.compile_sql(body)?;
+                    let sub_res = execute_plan_at_depth(
+                        &sub_eng,
+                        &sub_plan,
+                        self.exec,
+                        self.cancel,
+                        self.clock,
+                        next_depth,
+                    )?;
+                    (sub_res.column_names, sub_res.batches)
+                } else {
+                    self.engine
                         .embeds
                         .get(&base_lang)
                         .ok_or_else(|| {
@@ -1595,7 +1660,7 @@ impl ExecState<'_> {
                                 "no embed provider registered for '~{base_lang}{{...}}'"
                             ))
                         })?
-                        .eval_embed(&base_lang, body, &in_batches)?,
+                        .eval_embed(&base_lang, body, &in_batches)?
                 };
                 let (out_names, out_batches) = apply_sql_embed_mode(mode, names, batches)?;
                 Ok((

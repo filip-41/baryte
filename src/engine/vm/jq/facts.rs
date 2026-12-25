@@ -4,11 +4,127 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::model::facts::{FactKind, NamespaceTable};
-use crate::model::{Node, NodeKind as NK, TreeTape};
+use crate::model::facts::{FactKind, FactSpan, FactStyle, NamespaceTable};
+use crate::model::{Node, NodeKind as NK, NodeRole, TreeTape};
 
 use super::super::store::{VmStore, tape_key_bytes};
 use super::super::value::{ArenaSlotKind as ASK, FactOverlay, ValueHandle as VH, ValueTag as VT};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommentPlacement {
+    Head,
+    Inline,
+    Foot,
+}
+
+fn is_only_ws_and_comments(bytes: &[u8]) -> bool {
+    let mut i = usize::from(bytes.starts_with(&[0xEF, 0xBB, 0xBF])) * 3;
+    let n = bytes.len();
+    while i < n {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'#' | b';' | b'!' => {
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                i += 2;
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let Some(end) = bytes[i..].windows(2).position(|w| w == b"*/") else {
+                    return true;
+                };
+                i += end + 2;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                if bytes.get(i) == Some(&b'[') {
+                    let mut eq = 0usize;
+                    while bytes.get(i + 1 + eq) == Some(&b'=') {
+                        eq += 1;
+                    }
+                    if bytes.get(i + 1 + eq) == Some(&b'[') {
+                        i += 2 + eq;
+                        let mut found = false;
+                        while i < n {
+                            if bytes[i] == b']'
+                                && i + 1 + eq < n
+                                && bytes[i + 1..i + 1 + eq].iter().all(|&c| c == b'=')
+                                && bytes[i + 1 + eq] == b']'
+                            {
+                                i += 2 + eq;
+                                found = true;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if !found {
+                            return true;
+                        }
+                        continue;
+                    }
+                }
+                while i < n && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'<' if bytes[i..].starts_with(b"<!--") => {
+                i += 4;
+                let Some(end) = bytes[i..].windows(3).position(|w| w == b"-->") else {
+                    return true;
+                };
+                i += end + 3;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn classify_fact_comment(
+    src: &[u8],
+    nodes: &[Node],
+    nidx: usize,
+    sp: FactSpan,
+) -> CommentPlacement {
+    if sp.in_arena || src.is_empty() {
+        return CommentPlacement::Head;
+    }
+    let c_off = (sp.offset as usize).min(src.len());
+    let c_end = c_off.saturating_add(sp.len as usize).min(src.len());
+    let line_start = src[..c_off]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    if src[line_start..c_off]
+        .iter()
+        .any(|&b| !matches!(b, b' ' | b'\t' | b'\r'))
+    {
+        return CommentPlacement::Inline;
+    }
+    if nidx == 0 {
+        if is_only_ws_and_comments(&src[c_end..]) && !is_only_ws_and_comments(&src[..line_start]) {
+            return CommentPlacement::Foot;
+        }
+        return CommentPlacement::Head;
+    }
+    if let Some(&node) = nodes.get(nidx)
+        && !matches!(
+            node.kind(),
+            Some(NK::Int | NK::Uint | NK::Float | NK::Date32 | NK::Timestamp64 | NK::Decimal64)
+        )
+        && node.lo() > 0
+        && c_off > node.lo() as usize
+    {
+        return CommentPlacement::Foot;
+    }
+    CommentPlacement::Head
+}
 
 #[inline]
 fn element_range(nodes: &[Node], nidx: usize) -> Option<(usize, usize)> {
@@ -19,6 +135,20 @@ fn element_range(nodes: &[Node], nidx: usize) -> Option<(usize, usize)> {
             nidx.saturating_add(node.n() as usize).min(nodes.len()),
         )
     })
+}
+
+#[inline]
+fn markup_content_range(tape: &TreeTape<'_>, nidx: usize) -> Option<(usize, usize)> {
+    let nodes = tape.nodes();
+    let &node = nodes.get(nidx)?;
+    let end = nidx
+        .saturating_add(node.n().max(1) as usize)
+        .min(nodes.len());
+    match node.kind() {
+        Some(NK::Document) => Some((nidx + 1, end)),
+        Some(NK::Element) => Some((tape.first_content(nidx as u32).min(end), end)),
+        _ => None,
+    }
 }
 
 #[inline]
@@ -53,6 +183,14 @@ const READONLY_FACTS: &[&str] = &[
     "doctype",
     "directives",
     "merge",
+    "tag_number",
+    "template_syntax",
+    "ext_type",
+    "ext_data",
+    "msgpack_ext",
+    "raw_bigint",
+    "raw_decimal",
+    "raw_numeric",
 ];
 const ALL_FACTS: &[&str] = &[
     "comment",
@@ -75,6 +213,12 @@ const ALL_FACTS: &[&str] = &[
     "directives",
     "merge",
     "cdata",
+    "ext_type",
+    "ext_data",
+    "msgpack_ext",
+    "raw_bigint",
+    "raw_decimal",
+    "raw_numeric",
 ];
 
 fn upsert_fact(list: &mut Vec<(String, VH)>, name: String, val: VH) {
@@ -265,20 +409,59 @@ pub(crate) fn eval_fact_step(
             Ok(missing)
         }
         "comment" | "comment_inline" | "comment_foot" => {
-            let items: Vec<Vec<u8>> = facts
-                .into_iter()
-                .flat_map(|f| {
-                    f.entries()
-                        .iter()
-                        .filter(move |e| e.node == nidx)
-                        .filter_map(move |e| match e.kind {
-                            FactKind::Comment(sp) => {
-                                sp.resolve(tape.src(), f.arena()).map(<[u8]>::to_vec)
+            let want = match cname {
+                "comment" => CommentPlacement::Head,
+                "comment_inline" => CommentPlacement::Inline,
+                _ => CommentPlacement::Foot,
+            };
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            let mut tmp = Vec::new();
+            let self_kind = nodes[nidx as usize].kind();
+            if self_kind == Some(NK::Comment) {
+                if want == CommentPlacement::Head {
+                    items.push(tape_key_bytes(tape, nodes[nidx as usize], &mut tmp).to_vec());
+                }
+            } else {
+                if want == CommentPlacement::Head
+                    && let Some((mut cur, end)) = markup_content_range(tape, nidx as usize)
+                {
+                    while cur < end {
+                        let ch = nodes[cur];
+                        if ch.kind() == Some(NK::Comment) {
+                            items.push(tape_key_bytes(tape, ch, &mut tmp).to_vec());
+                            cur += 1;
+                        } else if ch.kind() == Some(NK::String)
+                            && ch.role() == Some(NodeRole::Key)
+                            && cur + 1 < end
+                            && nodes[cur + 1].kind() == Some(NK::Pi)
+                        {
+                            cur += 2;
+                        } else {
+                            cur = tape.next_sibling(cur);
+                        }
+                    }
+                }
+                if let Some(f) = facts {
+                    let key_owner = (nidx > 0
+                        && nodes[nidx as usize - 1].role() == Some(NodeRole::Key)
+                        && !matches!(self_kind, Some(NK::Attr | NK::Pi))
+                        && nodes
+                            .get((nidx as usize).wrapping_sub(2))
+                            .is_none_or(|p| p.kind() != Some(NK::Element)))
+                    .then(|| nidx - 1);
+                    let src = tape.src();
+                    for owner in key_owner.into_iter().chain(core::iter::once(nidx)) {
+                        for e in f.entries().iter().filter(|e| e.node == owner) {
+                            if let FactKind::Comment(sp) = e.kind
+                                && classify_fact_comment(src, nodes, nidx as usize, sp) == want
+                                && let Some(b) = sp.resolve(src, f.arena())
+                            {
+                                items.push(b.to_vec());
                             }
-                            _ => None,
-                        })
-                })
-                .collect();
+                        }
+                    }
+                }
+            }
             Ok(if items.is_empty() {
                 empty_or_missing(store)
             } else {
@@ -286,8 +469,49 @@ pub(crate) fn eval_fact_step(
                 store.alloc_array(hs)
             })
         }
-        "tag" | "anchor" | "alias" | "doctype" | "cdata" | "style" | "pi" | "tag_number"
-        | "template_syntax" | "formula" | "link" | "directives" | "merge" => {
+        "pi" => {
+            let mut pis: Vec<VH> = Vec::new();
+            let push_pi = |target: Option<Node>, data: Node, store: &mut VmStore<'_>| {
+                let kt = store.alloc_owned_str(b"target");
+                let kd = store.alloc_owned_str(b"data");
+                let tv = match target {
+                    Some(tn) => alloc_tape_str(tape, tn, store),
+                    None => store.alloc_owned_str(b""),
+                };
+                let dv = alloc_tape_str(tape, data, store);
+                store.alloc_object(vec![(kt, tv), (kd, dv)])
+            };
+            if nodes[nidx as usize].kind() == Some(NK::Pi) {
+                let target = (nidx > 0 && nodes[nidx as usize - 1].role() == Some(NodeRole::Key))
+                    .then(|| nodes[nidx as usize - 1]);
+                pis.push(push_pi(target, nodes[nidx as usize], store));
+            } else if let Some((mut cur, end)) = markup_content_range(tape, nidx as usize) {
+                while cur < end {
+                    let ch = nodes[cur];
+                    if ch.kind() == Some(NK::String)
+                        && ch.role() == Some(NodeRole::Key)
+                        && cur + 1 < end
+                        && nodes[cur + 1].kind() == Some(NK::Pi)
+                    {
+                        pis.push(push_pi(Some(ch), nodes[cur + 1], store));
+                        cur += 2;
+                    } else if ch.kind() == Some(NK::Pi) {
+                        pis.push(push_pi(None, ch, store));
+                        cur += 1;
+                    } else {
+                        cur = tape.next_sibling(cur);
+                    }
+                }
+            }
+            Ok(if pis.is_empty() {
+                empty_or_missing(store)
+            } else {
+                store.alloc_array(pis)
+            })
+        }
+        "tag" | "anchor" | "alias" | "doctype" | "cdata" | "style" | "tag_number"
+        | "template_syntax" | "formula" | "link" | "directives" | "merge" | "ext_type"
+        | "ext_data" | "msgpack_ext" | "raw_bigint" | "raw_decimal" | "raw_numeric" => {
             if let Some(f) = facts {
                 for ent in f.entries().iter().filter(|e| e.node == nidx) {
                     match (cname, ent.kind) {
@@ -304,8 +528,58 @@ pub(crate) fn eval_fact_step(
                         ("style", FactKind::Style(st)) => {
                             return Ok(store.alloc_owned_str(st.as_str().as_bytes()));
                         }
+                        (
+                            "template_syntax",
+                            FactKind::Style(st @ (FactStyle::RawExpr | FactStyle::Template)),
+                        ) => {
+                            return Ok(store.alloc_owned_str(st.as_str().as_bytes()));
+                        }
+                        ("tag_number", FactKind::CborTag(tag)) => {
+                            return Ok(
+                                i64::try_from(tag).map_or_else(|_| VH::from_u64(tag), VH::from_i64)
+                            );
+                        }
+                        ("ext_type", FactKind::MsgPackExt { ext_type, .. }) => {
+                            return Ok(VH::from_i64(i64::from(ext_type)));
+                        }
+                        ("ext_data", FactKind::MsgPackExt { data, .. }) => {
+                            if let Some(b) = data.resolve(tape.src(), f.arena()) {
+                                let owned = b.to_vec();
+                                return Ok(store.alloc_owned_bytes(&owned));
+                            }
+                        }
+                        ("msgpack_ext", FactKind::MsgPackExt { ext_type, data }) => {
+                            if let Some(b) = data.resolve(tape.src(), f.arena()) {
+                                let owned = b.to_vec();
+                                let kt = store.alloc_owned_str(b"type");
+                                let kd = store.alloc_owned_str(b"data");
+                                let dv = store.alloc_owned_bytes(&owned);
+                                return Ok(store.alloc_object(vec![
+                                    (kt, VH::from_i64(i64::from(ext_type))),
+                                    (kd, dv),
+                                ]));
+                            }
+                        }
+                        ("raw_bigint", FactKind::RawBigInt(sp))
+                        | ("raw_decimal", FactKind::RawDecimal(sp))
+                        | ("raw_numeric", FactKind::RawBigInt(sp) | FactKind::RawDecimal(sp)) => {
+                            if let Some(b) = sp.resolve(tape.src(), f.arena()) {
+                                let owned = b.to_vec();
+                                return Ok(store.alloc_owned_bytes(&owned));
+                            }
+                        }
                         _ => {}
                     }
+                }
+            }
+            if cname == "doctype"
+                && let Some((mut cur, end)) = markup_content_range(tape, nidx as usize)
+            {
+                while cur < end {
+                    if nodes[cur].kind() == Some(NK::Doctype) {
+                        return Ok(alloc_tape_str(tape, nodes[cur], store));
+                    }
+                    cur = tape.next_sibling(cur);
                 }
             }
             Ok(empty_or_missing(store))

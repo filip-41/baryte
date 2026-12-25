@@ -10,7 +10,7 @@ use crate::model::cst::helpers::{
     decode_tape_str, define_config_writer, finish_buf_write, push_write_indent, tape_style_of,
 };
 use crate::model::cst::tree::token_flags as TF;
-use crate::model::facts::{FactMask, FactStyle, TreeFacts};
+use crate::model::facts::{FactKind, FactMask, FactStyle, TreeFacts};
 use crate::model::format::FormatId;
 use crate::model::write::{
     WriteError, WriteOptions, present_facts, write_f64_json_bytes, write_i64_bytes, write_u64_bytes,
@@ -137,6 +137,56 @@ pub(crate) fn emit_lua_string_bytes(
     }
 }
 
+fn emit_lua_comments(
+    tape: &TreeTape<'_>,
+    facts: Option<&TreeFacts>,
+    idx: usize,
+    depth: usize,
+    opts: &WriteOptions,
+    compact: bool,
+    out: &mut Vec<u8>,
+) {
+    let Some(f) = facts else { return };
+    let Ok(ni) = u32::try_from(idx) else { return };
+    let src = tape.src();
+    for e in f.facts_for(ni) {
+        if let FactKind::Comment(sp) = e.kind
+            && let Some(raw) = f.resolve_span(sp, src)
+            && !raw.is_empty()
+        {
+            if compact {
+                let body = raw.strip_prefix(b"--").unwrap_or(raw);
+                let eq = min_long_eq(body);
+                out.extend_from_slice(b"--[");
+                out.resize(out.len() + eq, b'=');
+                out.push(b'[');
+                for &b in body {
+                    out.push(if b == 0 { b' ' } else { b });
+                }
+                out.push(b']');
+                out.resize(out.len() + eq, b'=');
+                out.extend_from_slice(b"] ");
+            } else {
+                for (li, line) in raw.split(|&b| b == b'\n').enumerate() {
+                    let line = line.strip_suffix(b"\r").unwrap_or(line);
+                    push_write_indent(out, depth, opts, 0);
+                    if li > 0 || !line.starts_with(b"--") {
+                        out.extend_from_slice(b"-- ");
+                    }
+                    for &b in line {
+                        out.push(if (b < 0x20 && b != b'\t') || b == 0x7F {
+                            b' '
+                        } else {
+                            b
+                        });
+                    }
+                    out.push(b'\n');
+                }
+            }
+        }
+    }
+}
+
 fn write_tape_lua(
     tape: &TreeTape<'_>,
     facts: Option<&TreeFacts>,
@@ -145,18 +195,16 @@ fn write_tape_lua(
 ) -> Result<Vec<u8>, WriteError> {
     enum Frame {
         Arr(usize, usize, usize),
-        Obj(Vec<(String, usize)>, usize),
+        Obj(Vec<(String, usize, usize)>, usize),
     }
     let nodes = tape.nodes();
     if nodes.is_empty() {
         return Err(WriteError::UnsupportedValue("empty tape"));
     }
-    let (mut buf, mut scratch, mut stack, mut emit_idx) = (
-        b"return ".to_vec(),
-        Vec::new(),
-        Vec::<Frame>::new(),
-        Some(0usize),
-    );
+    let mut buf = Vec::new();
+    emit_lua_comments(tape, facts, 0, 0, opts, compact, &mut buf);
+    buf.extend_from_slice(b"return ");
+    let (mut scratch, mut stack, mut emit_idx) = (Vec::new(), Vec::<Frame>::new(), Some(0usize));
     loop {
         if let Some(idx) = emit_idx.take() {
             let n = nodes[idx];
@@ -197,7 +245,7 @@ fn write_tape_lua(
                         if vi >= end {
                             break;
                         }
-                        es.push((decode_tape_str(tape, cur, &mut scratch)?, vi));
+                        es.push((decode_tape_str(tape, cur, &mut scratch)?, cur, vi));
                         cur = tape.next_sibling(vi);
                     }
                     if es.is_empty() {
@@ -224,20 +272,23 @@ fn write_tape_lua(
                 if *pos > 0 {
                     buf.extend_from_slice(if compact { b"," } else { b",\n" });
                 }
+                let next = *cur;
+                emit_lua_comments(tape, facts, next, depth, opts, compact, &mut buf);
                 if !compact {
                     push_write_indent(&mut buf, depth, opts, 0);
                 }
-                let next = *cur;
                 (*cur, *pos, emit_idx) = (tape.next_sibling(next), *pos + 1, Some(next));
             }
             Some(Frame::Obj(es, pos)) if *pos < es.len() => {
                 if *pos > 0 {
                     buf.extend_from_slice(if compact { b"," } else { b",\n" });
                 }
+                let (ref k, ki, vi) = es[*pos];
+                emit_lua_comments(tape, facts, ki, depth, opts, compact, &mut buf);
+                emit_lua_comments(tape, facts, vi, depth, opts, compact, &mut buf);
                 if !compact {
                     push_write_indent(&mut buf, depth, opts, 0);
                 }
-                let (ref k, vi) = es[*pos];
                 if is_valid_ident(k) {
                     buf.extend_from_slice(k.as_bytes());
                 } else {
@@ -269,7 +320,7 @@ define_config_writer!(
     false,
     |w: &mut LuaWriter, tape, facts, out| {
         let compact = w.opts.compact || (w.opts.indent == 0 && !w.opts.tab);
-        let dropped = present_facts(tape, facts) - FactMask::STYLE;
+        let dropped = present_facts(tape, facts) - FactMask::STYLE.union(FactMask::COMMENT);
         let buf = write_tape_lua(tape, facts, &w.opts, compact)?;
         finish_buf_write(&buf, out, &mut w.bytes_written, dropped)
     }
