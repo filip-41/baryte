@@ -2834,7 +2834,7 @@ mod tests {
             b"prefix_\xff\xfe_bad_utf8_\x01",
         ];
         for &raw in samples {
-            for quote in [b'"', b'\''] {
+            for quote in *b"\"'" {
                 for ascii in [false, true] {
                     let mut out = Vec::new();
                     write_quoted_escaped_str(raw, quote, ascii, &mut out);

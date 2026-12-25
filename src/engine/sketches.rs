@@ -1138,7 +1138,7 @@ impl CollapsingStore {
             self.counts.resize(rel + 1, 0);
             self.counts[rel] = count;
         } else {
-            let shift = (rel + 1) - self.max_bins;
+            let shift = rel.saturating_sub(self.max_bins - 1);
             let mut next = vec![0u64; self.max_bins];
             if shift >= self.counts.len() {
                 next[0] = self.total.saturating_sub(count);

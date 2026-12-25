@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn swar_json_escape_exhaustive_pairs_all_lanes() {
-        for q in [b'"', b'\'', b'`'] {
+        for q in *b"\"'`" {
             let is_ascii_stop = |b: u8| !(0x20..0x7F).contains(&b) || b == q || b == b'\\';
             let is_utf8_stop = |b: u8| b < 0x20 || b == 0x7F || b == q || b == b'\\';
 

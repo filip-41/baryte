@@ -1430,7 +1430,7 @@ fn csv_wide_row0_cr_before_delim_strict_row0_quotes_budget_and_leading_blanks() 
     }
 
     // 1. >32 KiB Row 0 header & delimiter classification (CSV + TSV, slice + ReadAt).
-    for delim in [b',', b'\t'] {
+    for delim in *b",\t" {
         let sep = delim as char;
         let mut data = String::new();
         for i in 0..4000usize {
