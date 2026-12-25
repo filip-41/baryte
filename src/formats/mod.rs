@@ -10,6 +10,9 @@ pub mod json;
 /// Native parallel Apache Parquet reader with Page Index pruning and dictionary pushdown.
 #[cfg(feature = "fmt-parquet")]
 pub mod parquet;
+/// Streaming `.xlsx`/`.xlsm` and `.ods` spreadsheet reader, formula engine, and surgical writeback.
+#[cfg(feature = "fmt-sheet")]
+pub mod sheet;
 /// XML 1.0 + Namespaces lossless Concrete Syntax Tree (CST) parser, tape projector, and edit driver.
 #[cfg(feature = "fmt-xml")]
 pub mod xml;
